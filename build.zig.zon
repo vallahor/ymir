@@ -4,7 +4,12 @@
     // Changing the fingerprint has security and trust implications.
     .fingerprint = 0x7d48a8876870e8c1,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .sqlite = .{
+            .url = "https://sqlite.org/2025/sqlite-amalgamation-3510000.zip",
+            .hash = "N-V-__8AALNYqgDpBBECZ3Jn_VpVGjX4xX7uTSZg00tYjmy3",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",
