@@ -1,0 +1,42 @@
+# AGENTS.md
+
+## Layout
+
+- `server/`: `ymir-server`, the server (host and runners). The one external contract is the wire.
+- `ui/gui/` and `ui/tui/`: clients (not started yet). They talk to the server only through the wire.
+- `tools/`: project scripts (`tools/*.lua`).
+
+## Rules
+
+- Zig: load the project's Zig skill (`.agents/skills/zig/SKILL.md`) before you write Zig.
+- Names: `snake_case` for functions and variables, `PascalCase` for types, `SCREAMING_SNAKE_CASE` for constants;
+  compound words take `_` (`host_conn`, `turn_loop`).
+- Write what the code does and why, in its own terms. Do not call code a port, a translation or a copy of another
+  project. A needed outside reference (licence, algorithm, specification) goes in a comment that says where it comes
+  from and why.
+- Scripts are Lua, never sh: every project script (checks, smoke runs, bench, release, conformance) is a `tools/*.lua`
+  file run by `ymir-server script FILE`, the same native evaluator as codemode, so it runs on macOS, Linux and Windows.
+- Lua is the main extension path. One evaluator: codemode, scripts and Lua plugins. Never add a C Lua VM, or `io`,
+  `os`, `require` or FFI for plugins: a plugin's only effects are harness API calls through the policy check.
+- Commit messages use ASD-STE100 (Simplified Technical English): short sentences, active verbs, one topic per
+  sentence.
+
+## Build and test
+
+- While you work: `zig build check` (type check, no binary: the fastest), or `zig build` when you need the binary.
+  Debug is the default mode because it compiles fastest.
+- When a change is done: its tests once, `zig build test -Dfilter=NAME`.
+- Benchmarks and profiling only: `zig build -Doptimize=ReleaseFast`. A speed claim needs a ReleaseFast measurement.
+- Gate, once before a merge into main: `zig fmt --check . && zig build test && zig build conformance && zig build doc_check`.
+  Tests have zero leaks (`std.testing.allocator`).
+
+## Worktrees and the Zig cache
+
+- Each worktree gets its own `.zig-cache/` and `zig-out/` (ignored by git, often hundreds of MB). The global cache
+  `~/.cache/zig` is shared by all worktrees.
+- ymir holds a worktree cleanup while ignored files remain. Before cleanup (after the branch is merged), delete them
+  in the background, because `rm` can take minutes: `rm -rf <worktree>/.zig-cache <worktree>/zig-out`, then run
+  the cleanup again. Copy any uncommitted work you want to keep first.
+- Clean build measurements use empty caches without touching the shared ones:
+  `ZIG_GLOBAL_CACHE_DIR=/tmp/zc-g zig build --cache-dir /tmp/zc-l -Doptimize=ReleaseFast`.
+- Zig never prunes its caches; deleting them is safe (the next build recompiles).
