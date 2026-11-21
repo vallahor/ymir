@@ -8,6 +8,9 @@
 //!   bytes that a replay sends.
 //! - `step` moves the running turn one agent output forward. The process loop calls it while
 //!   `wants_step` is true; tests call it directly.
+//! - An agent's `approval` opens one request: `request.opened`, then a `request/approval`
+//!   call to the host. The host's reply (or a `request/respond`) resolves it: `request.resolved`,
+//!   the answer in the ask's audit row, then the agent goes on. A later answer gets conflict.
 //! - `close` ends a running turn as interrupted, then releases the writer lock.
 //!
 //! Every output line goes to `out` with its LF; the caller flushes it.
@@ -30,6 +33,7 @@ const Clock = @import("../clock.zig").Clock;
 const queue_module = @import("queue.zig");
 const agent_module = @import("agent.zig");
 const folders_module = @import("folders.zig");
+const audit = @import("../policy/audit.zig");
 
 pub const Agent = agent_module.Agent;
 pub const Queue = queue_module.Queue;
@@ -156,6 +160,16 @@ pub const Runner = struct {
     /// Ids are `<prefix><epoch>.<n>`: the open time and a counter, unique across opens.
     id_epoch: i64,
     id_count: u64 = 0,
+    /// The open approval: its request id (empty: none), the tool call that waits, its audit
+    /// row (0: none) and the id of the `request/approval` call to the host.
+    approval_request: std.ArrayList(u8) = .empty,
+    approval_call: std.ArrayList(u8) = .empty,
+    approval_audit: i64 = 0,
+    approval_rpc: u64 = 0,
+    /// The last resolved request: a later answer to it gets conflict.
+    resolved_request: std.ArrayList(u8) = .empty,
+    /// The ids of the runner's calls to the host.
+    rpc_count: u64 = 0,
 
     /// Opens the session. `out` takes every line the runner writes.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options: Options) OpenError!Runner {
@@ -338,8 +352,12 @@ pub const Runner = struct {
     pub fn close(runner: *Runner) void {
         if (runner.turn.items.len > 0) {
             _ = runner.agent.abort();
+            runner.cancel_approval() catch {};
             runner.end_turn(.interrupted, false) catch {};
         }
+        runner.approval_request.deinit(runner.gpa);
+        runner.approval_call.deinit(runner.gpa);
+        runner.resolved_request.deinit(runner.gpa);
         runner.writer.close();
         runner.project_db.close();
         runner.queue.deinit(runner.gpa);
@@ -362,9 +380,14 @@ pub const Runner = struct {
         return runner.turn.items.len > 0;
     }
 
-    /// The running turn has output to pull: call `step`.
+    /// The running turn has output to pull: call `step`. An open approval waits for its answer.
     pub fn wants_step(runner: *const Runner) bool {
-        return runner.busy();
+        return runner.busy() and runner.approval_request.items.len == 0;
+    }
+
+    /// The id of the open approval request; empty: none.
+    pub fn open_request(runner: *const Runner) []const u8 {
+        return runner.approval_request.items;
     }
 
     /// Writes the `runner/ready` line.
@@ -535,6 +558,7 @@ pub const Runner = struct {
     /// boundary first.
     pub fn step(runner: *Runner) !void {
         if (!runner.busy()) return;
+        if (runner.approval_request.items.len > 0) return;
         if (runner.message_id.items.len == 0) {
             if (runner.queue.take(.steer)) |taken| {
                 var entry = taken;
@@ -576,7 +600,91 @@ pub const Runner = struct {
                 try runner.publish_run_ended();
                 try runner.end_turn(.completed, true);
             },
+            .approval => |approval| try runner.open_approval(approval),
         }
+    }
+
+    // Approvals
+
+    const APPROVAL_DECISIONS = [_]protocol.ApprovalDecision{ .once, .deny };
+
+    /// Opens the user's card for a tool call: `request.opened`, then `request/approval` to the
+    /// host, which sends it to the drive clients.
+    fn open_approval(runner: *Runner, approval: agent_module.Approval) !void {
+        assert(runner.approval_request.items.len == 0);
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        try runner.approval_request.appendSlice(runner.gpa, runner.new_id(&id_buffer, "rq"));
+        errdefer runner.approval_request.clearRetainingCapacity();
+        runner.approval_call.clearRetainingCapacity();
+        try runner.approval_call.appendSlice(runner.gpa, approval.call_id);
+        runner.approval_audit = approval.audit_id;
+        runner.rpc_count += 1;
+        runner.approval_rpc = runner.rpc_count;
+        const request: protocol.Request = .{
+            .request = runner.approval_request.items,
+            .session = runner.session_id,
+            .kind = .tool,
+            .reason = approval.question,
+            .available_decisions = &APPROVAL_DECISIONS,
+        };
+        _ = try runner.publish(.@"request.opened", runner.turn.items, null, null, request, null);
+        try event.write_request(runner.out, runner.approval_rpc, "request/approval", request);
+        try runner.out.writeByte('\n');
+    }
+
+    /// Resolves the open approval: `request.resolved`, the audit answer, then the agent goes
+    /// on. Returns the event's seq.
+    fn resolve_approval(runner: *Runner, decision: protocol.ApprovalDecision, author: protocol.Author, answer_agent: bool) !i64 {
+        assert(runner.approval_request.items.len > 0);
+        var decision_buffer: [16]u8 = undefined;
+        const decision_json = std.fmt.bufPrint(&decision_buffer, "\"{s}\"", .{@tagName(decision)}) catch unreachable;
+        const seq = try runner.publish(.@"request.resolved", runner.turn_or_null(), null, author, protocol.RequestResolvedData{
+            .request = runner.approval_request.items,
+            .decision = .{ .json = decision_json },
+            .author = author,
+        }, null);
+        if (runner.approval_audit != 0) {
+            // Best effort, as every audit write: a lost answer loses nothing else.
+            audit.write_answer(runner.writer.db, runner.approval_audit, audit_answer(decision), author.id, runner.clock.wall_ms()) catch {};
+        }
+        runner.resolved_request.clearRetainingCapacity();
+        try runner.resolved_request.appendSlice(runner.gpa, runner.approval_request.items);
+        runner.approval_request.clearRetainingCapacity();
+        runner.approval_audit = 0;
+        const allow = decision == .once or decision == .session or decision == .project;
+        if (answer_agent) runner.agent.answer(runner.approval_call.items, allow);
+        return seq;
+    }
+
+    /// The turn ends while its approval is open: the request resolves as cancelled. The
+    /// agent's turn is already aborted, so it gets no answer.
+    fn cancel_approval(runner: *Runner) !void {
+        if (runner.approval_request.items.len == 0) return;
+        _ = try runner.resolve_approval(.cancel, LOCAL_AUTHOR, false);
+    }
+
+    fn audit_answer(decision: protocol.ApprovalDecision) audit.Answer {
+        return switch (decision) {
+            .once => .allow_once,
+            .session => .allow_session,
+            .project => .allow_project,
+            .deny, .cancel => .deny,
+        };
+    }
+
+    /// The host's reply to `request/approval`: the first client answer, with its author. An
+    /// error reply cancels the request.
+    fn approval_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        if (runner.approval_request.items.len == 0) return;
+        const id = std.fmt.parseInt(u64, message.id.json, 10) catch return;
+        if (id != runner.approval_rpc) return;
+        if (message.@"error" != null or message.result.json.len == 0) {
+            _ = try runner.resolve_approval(.cancel, LOCAL_AUTHOR, true);
+            return;
+        }
+        const Answer = struct { decision: protocol.ApprovalDecision, author: ?protocol.Author = null };
+        const answer = codec.decode(Answer, arena, message.result.json, null) catch Answer{ .decision = .cancel };
+        _ = try runner.resolve_approval(answer.decision, answer.author orelse LOCAL_AUTHOR, true);
     }
 
     // Requests
@@ -590,7 +698,8 @@ pub const Runner = struct {
             .failure => |failure| return runner.reply_error(failure.id, failure.rpc_error),
             .message => |message| message,
         };
-        // Notifications get no reply; replies would answer runner asks, and the fake agent asks nothing.
+        // Notifications get no reply; a reply answers the runner's own call.
+        if (message.kind == .reply) return runner.approval_reply(arena, message);
         if (message.kind != .request) return;
         const index = methods.find(message.method) orelse {
             return runner.reply_error(message.id, envelope.method_not_found(message.method));
@@ -610,7 +719,7 @@ pub const Runner = struct {
         if (std.mem.eql(u8, name, "queue/list")) return runner.queue_list(arena, message);
         if (std.mem.eql(u8, name, "queue/cancel")) return runner.queue_cancel(arena, message, caller);
         if (std.mem.eql(u8, name, "queue/clear")) return runner.queue_clear(arena, message);
-        if (std.mem.eql(u8, name, "request/respond")) return runner.request_respond(arena, message);
+        if (std.mem.eql(u8, name, "request/respond")) return runner.request_respond(arena, message, caller);
         if (std.mem.eql(u8, name, "settings/read")) return runner.settings_read(arena, message);
         if (std.mem.eql(u8, name, "settings/write")) return runner.settings_write(arena, message, caller);
         return runner.reply_unsupported(message.id, name, "not served by the fake agent");
@@ -736,6 +845,7 @@ pub const Runner = struct {
         if (!runner.busy() or !runner.agent.abort()) {
             return runner.reply_kind(message.id, .conflict, "nothing to abort: no turn runs");
         }
+        try runner.cancel_approval();
         const then = params.then;
         const has_then = then != null and then.?.text.len > 0;
         try runner.end_turn(.interrupted, !has_then);
@@ -787,10 +897,20 @@ pub const Runner = struct {
         try runner.reply(message.id, protocol.QueueClearResult{ .withdrawn = withdrawn, .seq = seq });
     }
 
-    fn request_respond(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        _ = try runner.params_of(protocol.RespondParams, arena, message) orelse return;
-        // The fake agent opens no requests.
-        try runner.reply_kind(message.id, .not_found, "no such open request");
+    /// An answer by `request/respond`: the open request resolves; a resolved one gets conflict.
+    fn request_respond(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+        const params = try runner.params_of(protocol.RespondParams, arena, message) orelse return;
+        if (runner.approval_request.items.len == 0 or !std.mem.eql(u8, params.request, runner.approval_request.items)) {
+            if (std.mem.eql(u8, params.request, runner.resolved_request.items) and params.request.len > 0) {
+                return runner.reply_kind(message.id, .conflict, "the request is resolved");
+            }
+            return runner.reply_kind(message.id, .not_found, "no such open request");
+        }
+        const decision = codec.decode(protocol.ApprovalDecision, arena, params.decision.json, null) catch {
+            return runner.reply_kind(message.id, .invalid_params, "decision: once, session, project, deny or cancel");
+        };
+        const seq = try runner.resolve_approval(decision, caller.author, true);
+        try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
     }
 
     // Settings

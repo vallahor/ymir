@@ -10,6 +10,8 @@ const FakeAgent = @import("agent.zig").FakeAgent;
 const session = @import("../session/session.zig");
 const protocol = @import("../wire/protocol.zig");
 const FakeClock = @import("../clock.zig").FakeClock;
+const policy_gate = @import("../policy/gate.zig");
+const Policy = @import("../policy/layers.zig").Policy;
 
 const T0: i64 = 1767323100000;
 const STEPS_MAX = 1000;
@@ -264,6 +266,116 @@ test "runner: a method that the runner does not serve answers unsupported" {
     const third = it.next().?;
     try testing.expect(std.mem.indexOf(u8, third, "\"id\":7,\"result\":{") != null);
     try testing.expect(it.next() == null);
+}
+
+/// A runner whose fake agent writes `out.txt` through the policy in ask mode.
+fn approval_runner(fixture: *Fixture, gate: *policy_gate.PolicyGate) !Runner {
+    fixture.fake.tool = .{ .id = "c1", .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}" };
+    fixture.fake.gate = gate.agent_gate();
+    const runner = try fixture.open();
+    gate.db = runner.writer.db;
+    return runner;
+}
+
+fn ask_gate(fixture: *Fixture) !policy_gate.PolicyGate {
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .project = fixture.root, .workspace = fixture.root });
+    policy.mode = .ask;
+    return .init(testing.allocator, policy, .main, fixture.clock.clock());
+}
+
+fn answer_of(db_path: [:0]const u8) ![2][]u8 {
+    var db = try @import("../store/sqlite.zig").Db.open(db_path, .read_only);
+    defer db.close();
+    var statement = try db.prepare("SELECT decision, answer, answered_by FROM policy_event");
+    defer statement.finalize();
+    if (!try statement.step()) return error.TestUnexpectedResult;
+    const answer = try testing.allocator.dupe(u8, statement.column_text(1));
+    errdefer testing.allocator.free(answer);
+    const by = try testing.allocator.dupe(u8, statement.column_text(2));
+    try testing.expectEqualStrings("ask", statement.column_text(0));
+    try testing.expect(!try statement.step());
+    return .{ answer, by };
+}
+
+test "runner: an ask opens request/approval; the first answer resolves it, a late one gets conflict" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var gate = try ask_gate(fixture);
+    defer gate.deinit();
+    var runner = try approval_runner(fixture, &gate);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"write out.txt\"}}}");
+    try run_turn(&runner);
+    // The turn waits on the card.
+    try testing.expect(runner.busy());
+    try testing.expect(!runner.wants_step());
+    const opened = try fixture.take();
+    defer testing.allocator.free(opened);
+    try testing.expectEqual(@as(usize, 1), count(opened, "\"type\":\"request.opened\""));
+    try testing.expectEqual(@as(usize, 1), count(opened, "\"id\":1,\"method\":\"request/approval\""));
+    // request.opened and request/approval carry the same request.
+    try testing.expectEqual(@as(usize, 2), count(opened, "\"available_decisions\":[\"once\",\"deny\"]"));
+    try testing.expectEqual(@as(usize, 0), count(opened, "\"type\":\"turn.completed\""));
+    const request = try testing.allocator.dupe(u8, runner.open_request());
+    defer testing.allocator.free(request);
+
+    // The host's reply: the first client answer with its author.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"decision\":\"once\",\"author\":{\"id\":\"u_b\",\"name\":\"B\",\"via\":\"local\"}}}");
+    try testing.expectEqualStrings("", runner.open_request());
+    try run_turn(&runner);
+    const resolved = try fixture.take();
+    defer testing.allocator.free(resolved);
+    try testing.expectEqual(@as(usize, 1), count(resolved, "\"type\":\"request.resolved\""));
+    try testing.expectEqual(@as(usize, 1), count(resolved, "\"decision\":\"once\",\"author\":{\"id\":\"u_b\""));
+    try testing.expect(count(resolved, "fake tool ran: write") >= 1);
+    try testing.expectEqual(@as(usize, 1), count(resolved, "\"type\":\"turn.completed\""));
+
+    // A late request/respond gets conflict; an unknown request gets not_found.
+    var buffer: [256]u8 = undefined;
+    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"deny\"}}}}", .{request}));
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"request/respond\",\"params\":{\"session\":\"s_1\",\"request\":\"rq_none\",\"decision\":\"deny\"}}");
+    const late = try fixture.take();
+    defer testing.allocator.free(late);
+    try testing.expectEqual(@as(usize, 1), count(late, "\"id\":2,\"error\":"));
+    try testing.expectEqual(@as(usize, 1), count(late, "conflict"));
+    try testing.expectEqual(@as(usize, 1), count(late, "\"id\":3,\"error\":"));
+
+    // One audit row: the ask, with its answer and who gave it.
+    const path = try fixture.db_path();
+    defer testing.allocator.free(path);
+    const row = try answer_of(path);
+    defer for (row) |text| testing.allocator.free(text);
+    try testing.expectEqualStrings("allow_once", row[0]);
+    try testing.expectEqualStrings("u_b", row[1]);
+}
+
+test "runner: request/respond deny refuses the call; an interrupt cancels an open request" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var gate = try ask_gate(fixture);
+    defer gate.deinit();
+    var runner = try approval_runner(fixture, &gate);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try run_turn(&runner);
+    var buffer: [256]u8 = undefined;
+    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"deny\"}}}}", .{runner.open_request()}));
+    try run_turn(&runner);
+    const denied = try fixture.take();
+    defer testing.allocator.free(denied);
+    try testing.expectEqual(@as(usize, 1), count(denied, "\"id\":2,\"result\":{\"seq\":"));
+    try testing.expect(count(denied, "fake tool refused: the user denied it") >= 1);
+
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"again\"}}}");
+    try run_turn(&runner);
+    try testing.expect(runner.open_request().len > 0);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/interrupt\",\"params\":{\"session\":\"s_1\"}}");
+    const cancelled = try fixture.take();
+    defer testing.allocator.free(cancelled);
+    try testing.expectEqual(@as(usize, 1), count(cancelled, "\"decision\":\"cancel\""));
+    try testing.expectEqual(@as(usize, 1), count(cancelled, "\"status\":\"interrupted\""));
+    try testing.expect(!runner.busy());
+    try testing.expectEqualStrings("", runner.open_request());
 }
 
 test "runner: session_start picks the working folder; session/read reports it and the root" {

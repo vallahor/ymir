@@ -1,0 +1,147 @@
+//! The things a policy decides on. The check never matches tool names: each call becomes one
+//! or more actions first, so `write`, `edit`, a nested `tools.write` and `echo > f` in bash all
+//! meet the same `file.write` rule.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+/// What an action does. The word of each kind in a rule is `KIND_WORDS`.
+pub const Kind = enum(u8) {
+    /// A program and its argument words.
+    exec,
+    /// A real path that is read.
+    file_read,
+    /// A real path that is written.
+    file_write,
+    /// A host[:port] or `*`.
+    net,
+    /// A git sub-command, with its risky flag: `push.force`, `reset.hard`, `worktree.remove`.
+    git,
+    /// A worker id that gets a signal.
+    signal,
+    /// A named secret set.
+    secret,
+    /// `<kind> model=<id> worktree=yes|no`.
+    spawn,
+    /// A recipient.
+    msg,
+    /// A plan verb: create, step, close, review, done, decide.
+    plan,
+    /// `server/tool`; a plugin tool is `plugin/tool`.
+    mcp,
+};
+
+pub const KIND_WORDS = std.EnumArray(Kind, []const u8).init(.{
+    .exec = "exec",
+    .file_read = "file.read",
+    .file_write = "file.write",
+    .net = "net",
+    .git = "git",
+    .signal = "signal",
+    .secret = "secret",
+    .spawn = "spawn",
+    .msg = "msg",
+    .plan = "plan",
+    .mcp = "mcp",
+});
+
+pub fn kind_word(kind: Kind) []const u8 {
+    return KIND_WORDS.get(kind);
+}
+
+/// The kind of a rule word; null: not a kind.
+pub fn kind_parse(word: []const u8) ?Kind {
+    for (std.enums.values(Kind)) |kind| {
+        if (std.mem.eql(u8, KIND_WORDS.get(kind), word)) return kind;
+    }
+    return null;
+}
+
+/// The target of a file kind is a path; the other kinds have words.
+pub fn is_file(kind: Kind) bool {
+    return kind == .file_read or kind == .file_write;
+}
+
+/// One action. The target is a view: a real path for the file kinds, words for the others.
+pub const Action = struct {
+    kind: Kind,
+    target: []const u8,
+};
+
+/// The order is the strength: deny > ask > allow.
+pub const Decision = enum(u8) {
+    allow,
+    ask,
+    deny,
+
+    pub fn stronger(a: Decision, b: Decision) bool {
+        return @backingInt(a) > @backingInt(b);
+    }
+};
+
+pub const DECISION_WORDS = std.EnumArray(Decision, []const u8).init(.{
+    .allow = "allow",
+    .ask = "ask",
+    .deny = "deny",
+});
+
+/// Where a decision comes from, lowest first. The floor runs first and nothing overrides it.
+/// The user-owned layers (global, project local, session) decide: the most local one with a
+/// matching rule wins. The narrow layers (project shared, worker chain, role) only add a deny
+/// or an ask. The mode decides when no rule does.
+pub const Layer = enum(u8) {
+    floor,
+    global,
+    project_shared,
+    project_local,
+    session,
+    worker_chain,
+    role,
+    mode,
+};
+
+/// The layer names of the audit log and the texts.
+pub const LAYER_NAMES = std.EnumArray(Layer, []const u8).init(.{
+    .floor = "floor",
+    .global = "global",
+    .project_shared = "project",
+    .project_local = "project_local",
+    .session = "session",
+    .worker_chain = "worker",
+    .role = "role",
+    .mode = "mode",
+});
+
+pub fn layer_name(layer: Layer) []const u8 {
+    return LAYER_NAMES.get(layer);
+}
+
+/// The layers that come from a settings JSON text, in the order of `Policy.load`'s argument.
+pub const TEXT_LAYERS = [_]Layer{ .global, .project_shared, .project_local, .session, .worker_chain };
+
+/// Does the layer belong to the user (it decides), or does it only narrow?
+pub fn is_user_owned(layer: Layer) bool {
+    return switch (layer) {
+        .global, .project_local, .session => true,
+        .floor, .project_shared, .worker_chain, .role, .mode => false,
+    };
+}
+
+/// The roots that the named path sets expand to. Empty: the set has no root here and matches
+/// nothing. `workspace` is the worker's worktree, else the project.
+pub const Roots = struct {
+    home: []const u8 = "",
+    project: []const u8 = "",
+    workspace: []const u8 = "",
+    tmp: []const u8 = "",
+};
+
+test "kind words parse back" {
+    for (std.enums.values(Kind)) |kind| {
+        try std.testing.expectEqual(kind, kind_parse(kind_word(kind)).?);
+    }
+    try std.testing.expect(kind_parse("file") == null);
+    try std.testing.expect(Decision.deny.stronger(.ask));
+    try std.testing.expect(!Decision.allow.stronger(.ask));
+    assert(TEXT_LAYERS.len == 5);
+}
