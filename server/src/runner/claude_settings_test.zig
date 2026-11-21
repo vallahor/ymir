@@ -97,6 +97,33 @@ test "claude settings: left out: a path glob with a class or braces" {
     try testing.expect(!try has(settings, "deny", "Read(//p/[ab]/**)") and !try has(settings, "deny", "Read(//p/{a,b}/**)"));
 }
 
+/// The profile of Claude's own trees with `config_dir` ($CLAUDE_CONFIG_DIR, "" for none).
+fn own_profile(arena: std.mem.Allocator, config_dir: []const u8) !Profile {
+    const own = try claude_settings.own_trees(arena, "/h", config_dir);
+    return claude_settings.sandbox_profile(.{ .write_roots = &.{"/p"} }, own);
+}
+
+test "claude settings: own trees: $CLAUDE_CONFIG_DIR is writable" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const profile = try own_profile(arena_state.allocator(), "/c/claude");
+    try testing.expect(profile.writable("/c/claude/settings.json"));
+}
+
+test "claude settings: own trees: $CLAUDE_CONFIG_DIR replaces ~/.claude and ~/.claude.json" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const profile = try own_profile(arena_state.allocator(), "/c/claude");
+    try testing.expect(!profile.writable("/h/.claude/settings.json") and !profile.writable("/h/.claude.json"));
+}
+
+test "claude settings: own trees: Claude's data, state and cache folders are always writable" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const profile = try own_profile(arena_state.allocator(), "/c/claude");
+    try testing.expect(profile.writable("/h/.local/share/claude/a") and profile.writable("/h/.local/state/claude/a") and profile.writable("/h/.cache/claude/a"));
+}
+
 test "claude settings: sandbox profile: the network is on and Claude's own trees are writable" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
