@@ -856,6 +856,7 @@ pub const Native = struct {
             .output = got.output,
             .cache_read = got.cache_read,
             .cache_write = got.cache_write,
+            .cache_write_1h = got.cache_write_1h,
         }) else null;
         native.lock();
         defer native.unlock();
