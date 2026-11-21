@@ -247,7 +247,7 @@ test "session: a 10k-item replay ends in resync at event 6321 of 15000" {
     }
 }
 
-test "session: snapshot shape, cut, queue only when running, read while a writer holds the file" {
+test "session: snapshot shape, cut, turn and queue only when running, read while a writer holds the file" {
     var dir = try TestDir.init();
     defer dir.deinit();
     const path = try dir.db("s_1");
@@ -282,7 +282,7 @@ test "session: snapshot shape, cut, queue only when running, read while a writer
     try testing.expectEqual(@as(i64, 203), running.last_seq);
     const snapshot = running.snapshot;
     try testing.expect(std.mem.startsWith(u8, snapshot,
-        \\{"snapshot_seq":203,"session":{"id":"s_1","project":"p_1","title":"","created_at":"2026-01-02T03:05:00.000Z","status":"running","settings_rev":0,"last_seq":203},"items":[{"id":"it_2",
+        \\{"snapshot_seq":203,"session":{"id":"s_1","project":"p_1","title":"","created_at":"2026-01-02T03:05:00.000Z","status":"running","settings_rev":0,"last_seq":203},"turn":{"id":"t_1"},"items":[{"id":"it_2",
     ));
     try testing.expect(std.mem.endsWith(u8, snapshot,
         \\{"id":"it_201","kind":"agent_message","status":"completed","at":"A","data":{}}],"queue":[{"id":"q_1"}],"history_cursor":"3"}
@@ -293,6 +293,7 @@ test "session: snapshot shape, cut, queue only when running, read while a writer
     defer idle.deinit(testing.allocator);
     try testing.expect(std.mem.indexOf(u8, idle.snapshot, "\"status\":\"idle\"") != null);
     try testing.expect(std.mem.indexOf(u8, idle.snapshot, "\"queue\"") == null);
+    try testing.expect(std.mem.indexOf(u8, idle.snapshot, "\"turn\"") == null);
     try testing.expect(std.mem.indexOf(u8, idle.snapshot, "history_cursor") == null);
     try testing.expectEqual(@as(usize, 201), std.mem.count(u8, idle.snapshot, "\"kind\":\"agent_message\""));
 

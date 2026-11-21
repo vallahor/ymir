@@ -401,12 +401,21 @@ fn snapshot(gpa: std.mem.Allocator, db: Db, request: SubscribeRead, seq: i64, w:
         }
     }
     var running = false;
+    // The data of the running turn's turn.started: the client shows a turn that already ran
+    // when it subscribed. A turn.started after `seq` comes as an event.
+    var turn: []const u8 = "";
     {
-        var statement = try db.prepare("SELECT type FROM event WHERE type IN ('turn.started', 'turn.completed') ORDER BY seq DESC LIMIT 1");
+        var statement = try db.prepare("SELECT type, seq, json_extract(data, '$.data'), length(CAST(json_extract(data, '$.data') AS BLOB)) " ++
+            "FROM event WHERE type IN ('turn.started', 'turn.completed') ORDER BY seq DESC LIMIT 1");
         defer statement.finalize();
         // A sleeping session (no runner) is idle, even when its last turn did not end.
         if (try statement.step()) {
             running = request.runner_ready and std.mem.eql(u8, statement.column_text(0), "turn.started");
+            if (running and statement.column_int(1) <= seq) {
+                if (statement.column_int(3) > SNAPSHOT_BYTES) return .limit;
+                const data = statement.column_text(2);
+                if (std.mem.startsWith(u8, data, "{")) turn = try arena.dupe(u8, data);
+            }
         }
     }
     var items: std.ArrayList([]const u8) = .empty;
@@ -465,6 +474,7 @@ fn snapshot(gpa: std.mem.Allocator, db: Db, request: SubscribeRead, seq: i64, w:
         if (running) "running" else "idle",
         seq,
     });
+    if (turn.len > 0) try w.print(",\"turn\":{s}", .{turn});
     if (items.items.len > 0) {
         try w.writeAll(",\"items\":[");
         var index = items.items.len;
