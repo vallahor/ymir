@@ -30,6 +30,8 @@ pub const wire = struct {
     pub const envelope = @import("wire/envelope.zig");
 };
 pub const script = @import("script.zig");
+/// The policy: actions, rules, layers, the floor, the check and the audit log.
+pub const policy = @import("policy/root.zig");
 pub const providers = @import("providers/root.zig");
 /// session.db: the writer lock, durable appends, snapshot and replay reads.
 pub const session = @import("session/session.zig");
@@ -71,6 +73,7 @@ test {
     _ = loop;
     _ = process;
     _ = script;
+    _ = policy;
     _ = @import("lua/script_lib.zig");
     _ = @import("lua/ast.zig");
     _ = @import("lua/lexer.zig");
