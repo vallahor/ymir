@@ -226,7 +226,7 @@ pub const Writer = struct {
         defer statement.finalize();
         const has_row = statement.step() catch return error.Store;
         if (!has_row) return null;
-        if (!std.mem.eql(u8, statement.column_text(0), "turn.started")) return null;
+        if (turn_event(statement.column_text(0)) != .@"turn.started") return null;
         const turn = statement.column_text(1);
         if (turn.len > buffer.len) return error.Store;
         @memcpy(buffer[0..turn.len], turn);
@@ -313,7 +313,7 @@ pub fn read_subscribe(gpa: std.mem.Allocator, request: SubscribeRead) error{OutO
     };
     defer db.close();
     db.exec("BEGIN") catch return result;
-    defer db.exec("ROLLBACK") catch {};
+    defer db.exec("ROLLBACK") catch |err| std.log.warn("session: the read rollback failed: {t}", .{err});
     result.last_seq = seq_max(db) catch return result;
     result.cursor = request.after_seq orelse 0;
     const after = request.after_seq orelse 0;
@@ -406,7 +406,7 @@ fn snapshot(gpa: std.mem.Allocator, db: Db, request: SubscribeRead, seq: i64, w:
         defer statement.finalize();
         // A sleeping session (no runner) is idle, even when its last turn did not end.
         if (try statement.step()) {
-            running = request.runner_ready and std.mem.eql(u8, statement.column_text(0), "turn.started");
+            running = request.runner_ready and turn_event(statement.column_text(0)) == .@"turn.started";
         }
     }
     var items: std.ArrayList([]const u8) = .empty;
@@ -520,12 +520,14 @@ fn skill_baseline(arena: std.mem.Allocator, db: Db, before: i64) !?[]const u8 {
         bytes += statement.column_int(2) + SKILL_OVERHEAD;
         if (count > 0) bytes += 1;
         if (count == SKILLS_MAX or bytes > SKILLS_BYTES) return null;
-        const kind = statement.column_text(1);
+        // The query gives only the three mark types: the `type IN` filter and two literals.
+        const mark = std.meta.stringToEnum(SkillMark, statement.column_text(1)) orelse unreachable;
         try out.writer.writeAll(if (count == 0) "[{\"name\":" else ",{\"name\":");
         try codec.write_string(&out.writer, statement.column_text(0));
-        try out.writer.print(",\"off\":{s},\"drop\":{s}}}", .{
-            if (std.mem.eql(u8, kind, "ymir-skill")) "false" else "true",
-            if (std.mem.eql(u8, kind, "ymir-skill-drop")) "true" else "false",
+        try out.writer.print(",\"off\":{s},\"drop\":{s}}}", switch (mark) {
+            .@"ymir-skill" => .{ "false", "false" },
+            .@"ymir-skill-off" => .{ "true", "false" },
+            .@"ymir-skill-drop" => .{ "true", "true" },
         });
         count += 1;
     }
@@ -546,5 +548,13 @@ pub fn last_turn_running(db_file: [:0]const u8) error{ Read, OutOfMemory }!bool 
     var statement = db.prepare("SELECT type FROM event WHERE type IN ('turn.started', 'turn.completed') ORDER BY seq DESC LIMIT 1") catch return error.Read;
     defer statement.finalize();
     const has_row = statement.step() catch return error.Read;
-    return has_row and std.mem.eql(u8, statement.column_text(0), "turn.started");
+    return has_row and turn_event(statement.column_text(0)) == .@"turn.started";
 }
+
+/// The type of a stored turn event; null for a type that is not an event type.
+fn turn_event(text: []const u8) ?protocol.EventType {
+    return std.meta.stringToEnum(protocol.EventType, text);
+}
+
+/// The skill mark types of `skill_baseline`: on, off, dropped.
+const SkillMark = enum { @"ymir-skill", @"ymir-skill-off", @"ymir-skill-drop" };
