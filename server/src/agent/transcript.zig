@@ -1,0 +1,660 @@
+//! The history's rows in session.db `agent_message` (`n`, `at`, `data`, `ctx_window`). Each
+//! row's `data` is one message in pi's message JSON, the shape that the app and the transcript
+//! readers read: `{"role":"user"|"assistant"|"toolResult","content":[...],...,"timestamp":T,
+//! "ymirNotice":B}`.
+//!
+//! A user message of the history holds the results of the calls and the texts after them; pi
+//! keeps each result as a `toolResult` message of its own. So a user message becomes one row per
+//! result and one `user` row per run of texts and images, and a text added later to the last
+//! user message is one more row. The load joins them again: rows in the user role (`user` and
+//! `toolResult`) after one another are one history message, unless a row has
+//! `"ymirApart":true` (a new user message right after a user message).
+//!
+//! A fold writes one row: the summary note with `"ymirFoldKeep":N`, the first row of the kept
+//! messages. The history after the fold is the note, then the rows from N on that are not fold
+//! notes. So the load reads from the newest row back to the kept rows of the last fold only:
+//! the rows that a fold took out are never read again.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const types = @import("../providers/types.zig");
+const codec = @import("../wire/codec.zig");
+const scan = @import("../wire/scan.zig");
+
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+const Message = types.Message;
+const Block = types.Block;
+
+/// The most rows that one load reads.
+pub const ROWS_MAX: u32 = 1_000_000;
+/// The most row bytes that one load reads.
+pub const LOAD_BYTES_MAX: u64 = 512 << 20;
+/// The kept part of a fold whose kept messages have no stored row: the load stops at the note.
+pub const KEEP_NONE: i64 = std.math.maxInt(i64);
+
+/// Takes the rows of one load, the newest first. False: no more rows are needed.
+pub const Visit = struct {
+    context: *anyopaque,
+    row_fn: *const fn (context: *anyopaque, n: i64, data: []const u8) bool,
+
+    pub fn row(visit: Visit, n: i64, data: []const u8) bool {
+        return visit.row_fn(visit.context, n, data);
+    }
+};
+
+/// Where the history's rows live between processes. `none`: in memory only.
+pub const Log = struct {
+    context: ?*anyopaque = null,
+    /// Stores one row; returns its `n`, or null when the row was not stored. `ctx_window`: the
+    /// model's context window for an answer, 0 for the other rows.
+    append_fn: ?*const fn (context: ?*anyopaque, at_ms: i64, data: []const u8, ctx_window: u64) ?i64 = null,
+    /// Gives the rows to `visit` from the newest back until it returns false. A missing table
+    /// has no rows.
+    newest_fn: ?*const fn (context: ?*anyopaque, visit: Visit) error{LogFailed}!void = null,
+
+    pub const none: Log = .{};
+};
+
+/// What a row records beyond the message.
+pub const Mark = struct {
+    /// A new user message right after a user message.
+    apart: bool = false,
+    /// A text of ymir (the policy notice), not of the user.
+    notice: bool = false,
+    /// A fold's note: the first row of the kept messages.
+    fold_keep: ?i64 = null,
+};
+
+/// The rows of `message`, in `arena`. `calls`: the assistant message before it, whose calls
+/// name the results.
+pub fn rows_of(arena: Allocator, message: Message, calls: ?Message, mark: Mark, at_ms: i64) error{OutOfMemory}![]const []const u8 {
+    var rows: std.ArrayList([]const u8) = .empty;
+    if (message.role == .assistant) {
+        var out: Writer.Allocating = .init(arena);
+        write_assistant(&out.writer, message.blocks, mark, at_ms) catch return error.OutOfMemory;
+        try rows.append(arena, out.written());
+        return rows.items;
+    }
+    const blocks = message.blocks;
+    var index: usize = 0;
+    while (index < blocks.len) {
+        // Only the first row starts the message or holds the fold's mark.
+        var row_mark = mark;
+        if (index > 0) {
+            row_mark.apart = false;
+            row_mark.fold_keep = null;
+        }
+        var out: Writer.Allocating = .init(arena);
+        if (blocks[index] == .tool_result) {
+            const result = blocks[index].tool_result;
+            row_mark.notice = false;
+            write_result(&out.writer, result, name_of(calls, result.call_id), row_mark, at_ms) catch return error.OutOfMemory;
+            index += 1;
+        } else {
+            var end = index;
+            while (end < blocks.len and blocks[end] != .tool_result) end += 1;
+            write_user(&out.writer, blocks[index..end], row_mark, at_ms) catch return error.OutOfMemory;
+            index = end;
+        }
+        try rows.append(arena, out.written());
+    }
+    if (blocks.len == 0) {
+        // A user message with no block keeps its place.
+        var out: Writer.Allocating = .init(arena);
+        write_user(&out.writer, &.{}, mark, at_ms) catch return error.OutOfMemory;
+        try rows.append(arena, out.written());
+    }
+    return rows.items;
+}
+
+fn name_of(calls: ?Message, id: []const u8) []const u8 {
+    const message = calls orelse return "";
+    for (message.blocks) |block| {
+        if (block == .tool_call and std.mem.eql(u8, block.tool_call.id, id)) return block.tool_call.name;
+    }
+    return "";
+}
+
+fn write_assistant(w: *Writer, blocks: []const Block, mark: Mark, at_ms: i64) Writer.Error!void {
+    try w.writeAll("{\"role\":\"assistant\",\"content\":[");
+    var first = true;
+    for (blocks) |block| {
+        // An answer holds no result; the results go in the user role.
+        if (block == .tool_result) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        try write_block(w, block);
+    }
+    try w.writeByte(']');
+    try write_tail(w, mark, at_ms);
+}
+
+fn write_user(w: *Writer, blocks: []const Block, mark: Mark, at_ms: i64) Writer.Error!void {
+    try w.writeAll("{\"role\":\"user\",\"content\":[");
+    for (blocks, 0..) |block, index| {
+        assert(block != .tool_result);
+        if (index > 0) try w.writeByte(',');
+        try write_block(w, block);
+    }
+    try w.writeByte(']');
+    try write_tail(w, mark, at_ms);
+}
+
+fn write_result(w: *Writer, result: types.ToolResult, name: []const u8, mark: Mark, at_ms: i64) Writer.Error!void {
+    try w.writeAll("{\"role\":\"toolResult\",\"content\":[");
+    for (result.parts, 0..) |part, index| {
+        if (index > 0) try w.writeByte(',');
+        switch (part) {
+            .text => |text| try write_text(w, text),
+            .image => |image| try write_image(w, image),
+        }
+    }
+    try w.writeAll("],\"toolCallId\":");
+    try codec.write_string(w, result.call_id);
+    try w.writeAll(",\"toolName\":");
+    try codec.write_string(w, name);
+    try w.writeAll(if (result.is_error) ",\"isError\":true" else ",\"isError\":false");
+    try write_tail(w, mark, at_ms);
+}
+
+fn write_tail(w: *Writer, mark: Mark, at_ms: i64) Writer.Error!void {
+    if (mark.apart) try w.writeAll(",\"ymirApart\":true");
+    if (mark.fold_keep) |keep| try w.print(",\"ymirFoldKeep\":{d}", .{keep});
+    try w.print(",\"timestamp\":{d},\"ymirNotice\":{s}}}", .{ at_ms, if (mark.notice) "true" else "false" });
+}
+
+fn write_block(w: *Writer, block: Block) Writer.Error!void {
+    switch (block) {
+        .text => |text| try write_text(w, text),
+        .image => |image| try write_image(w, image),
+        .thinking => |thinking| {
+            try w.writeAll("{\"type\":\"thinking\",\"thinking\":");
+            try codec.write_string(w, thinking.text);
+            if (thinking.signature.len > 0) {
+                try w.writeAll(",\"thinkingSignature\":");
+                try codec.write_string(w, thinking.signature);
+            }
+            try w.writeByte('}');
+        },
+        .redacted_thinking => |data| {
+            try w.writeAll("{\"type\":\"thinking\",\"thinking\":\"\",\"redacted\":");
+            try codec.write_string(w, data);
+            try w.writeByte('}');
+        },
+        .tool_call => |call| {
+            try w.writeAll("{\"type\":\"toolCall\",\"id\":");
+            try codec.write_string(w, call.id);
+            try w.writeAll(",\"name\":");
+            try codec.write_string(w, call.name);
+            try w.writeAll(",\"arguments\":");
+            try write_args(w, call.args_json);
+            try w.writeByte('}');
+        },
+        // The callers write each result as a row of its own.
+        .tool_result => unreachable,
+    }
+}
+
+fn write_text(w: *Writer, text: []const u8) Writer.Error!void {
+    try w.writeAll("{\"type\":\"text\",\"text\":");
+    try codec.write_string(w, text);
+    try w.writeByte('}');
+}
+
+fn write_image(w: *Writer, image: types.Image) Writer.Error!void {
+    try w.writeAll("{\"type\":\"image\",\"data\":");
+    try codec.write_string(w, image.data);
+    try w.writeAll(",\"mimeType\":");
+    try codec.write_string(w, image.media_type);
+    try w.writeByte('}');
+}
+
+/// An object goes as it is, so the load gives the same bytes back (the request after a
+/// restart is byte-equal); any other text goes as a JSON string.
+fn write_args(w: *Writer, args: []const u8) Writer.Error!void {
+    if (is_object(args)) return w.writeAll(args);
+    try codec.write_string(w, args);
+}
+
+fn is_object(text: []const u8) bool {
+    if (text.len == 0 or text[0] != '{') return false;
+    const end = scan.value_end(text, 0) catch return false;
+    return end == text.len;
+}
+
+// Reading rows
+
+pub const Kind = enum { user, tool_result, assistant };
+
+/// One row read back. Its texts point into the row's data or into the arena.
+pub const Row = struct {
+    kind: Kind,
+    /// A `tool_result` row holds one `tool_result` block.
+    blocks: []const Block,
+    apart: bool = false,
+    fold_keep: ?i64 = null,
+};
+
+pub const RowError = error{ OutOfMemory, BadRow };
+
+/// Reads one row's data. A refusal leaves the reason in `why`.
+pub fn parse_row(arena: Allocator, text: []const u8, why: *[]const u8) RowError!Row {
+    var reader: Reader = .{ .text = text, .arena = arena, .why = why };
+    try reader.take('{');
+    var kind: ?Kind = null;
+    var blocks: []const Block = &.{};
+    var call_id: []const u8 = "";
+    var is_error = false;
+    var apart = false;
+    var fold_keep: ?i64 = null;
+    var first = true;
+    var pass: usize = 0;
+    while (pass <= text.len) : (pass += 1) {
+        const name = try reader.member(&first) orelse break;
+        if (std.mem.eql(u8, name, "role")) {
+            const role = try reader.string();
+            kind = kind_of(role) orelse return reader.fail("the role is not user, assistant or toolResult");
+        } else if (std.mem.eql(u8, name, "content")) {
+            blocks = try reader.content();
+        } else if (std.mem.eql(u8, name, "toolCallId")) {
+            call_id = try reader.string();
+        } else if (std.mem.eql(u8, name, "isError")) {
+            is_error = try reader.boolean();
+        } else if (std.mem.eql(u8, name, "ymirApart")) {
+            apart = try reader.boolean();
+        } else if (std.mem.eql(u8, name, "ymirFoldKeep")) {
+            fold_keep = try reader.integer();
+        } else {
+            _ = try reader.value();
+        }
+    } else return reader.fail("not JSON");
+    if (reader.peek() != null) return reader.fail("text after the message");
+    const row_kind = kind orelse return reader.fail("the role is missing");
+    if (row_kind != .tool_result) return .{ .kind = row_kind, .blocks = blocks, .apart = apart, .fold_keep = fold_keep };
+    var parts: std.ArrayList(types.ResultPart) = .empty;
+    for (blocks) |block| switch (block) {
+        .text => |part| try parts.append(arena, .{ .text = part }),
+        .image => |image| try parts.append(arena, .{ .image = image }),
+        else => {},
+    };
+    const result = try arena.alloc(Block, 1);
+    result[0] = .{ .tool_result = .{ .call_id = call_id, .parts = parts.items, .is_error = is_error } };
+    return .{ .kind = .tool_result, .blocks = result, .apart = apart };
+}
+
+fn kind_of(role: []const u8) ?Kind {
+    if (std.mem.eql(u8, role, "user")) return .user;
+    // ymir's hidden user messages (an injected skill) are in the context as the user's.
+    if (std.mem.eql(u8, role, "custom")) return .user;
+    if (std.mem.eql(u8, role, "assistant")) return .assistant;
+    if (std.mem.eql(u8, role, "toolResult")) return .tool_result;
+    return null;
+}
+
+/// A cursor over one row's JSON text. Strings without escapes point into the text.
+const Reader = struct {
+    text: []const u8,
+    index: usize = 0,
+    arena: Allocator,
+    why: *[]const u8,
+
+    fn fail(reader: *Reader, why: []const u8) error{BadRow} {
+        reader.why.* = why;
+        return error.BadRow;
+    }
+
+    /// The next byte after whitespace; null at the end.
+    fn peek(reader: *Reader) ?u8 {
+        reader.index = scan.skip_whitespace(reader.text, reader.index);
+        return if (reader.index < reader.text.len) reader.text[reader.index] else null;
+    }
+
+    fn take(reader: *Reader, byte: u8) error{BadRow}!void {
+        if (reader.peek() != byte) return reader.fail("not JSON");
+        reader.index += 1;
+    }
+
+    fn string(reader: *Reader) RowError![]const u8 {
+        if (reader.peek() != '"') return reader.fail("a text is not a string");
+        const start = reader.index;
+        const end = scan.string_end(reader.text, start) catch return reader.fail("not JSON");
+        reader.index = end.end;
+        const inner = reader.text[start + 1 .. end.end - 1];
+        if (!end.escaped) return inner;
+        const out = try reader.arena.alloc(u8, inner.len);
+        return out[0..scan.unescape(inner, out)];
+    }
+
+    /// The bytes of the next value.
+    fn value(reader: *Reader) error{BadRow}![]const u8 {
+        _ = reader.peek();
+        const start = reader.index;
+        const end = scan.value_end(reader.text, start) catch return reader.fail("not JSON");
+        reader.index = end;
+        return reader.text[start..end];
+    }
+
+    fn boolean(reader: *Reader) error{BadRow}!bool {
+        const text = try reader.value();
+        if (std.mem.eql(u8, text, "true")) return true;
+        if (std.mem.eql(u8, text, "false")) return false;
+        return reader.fail("a flag is not true or false");
+    }
+
+    fn integer(reader: *Reader) error{BadRow}!i64 {
+        const text = try reader.value();
+        return std.fmt.parseInt(i64, text, 10) catch reader.fail("a row number is not an integer");
+    }
+
+    /// The name of the next member of an object whose `{` was taken; null after its `}`.
+    fn member(reader: *Reader, first: *bool) RowError!?[]const u8 {
+        if (reader.peek() == '}') {
+            reader.index += 1;
+            return null;
+        }
+        if (!first.*) try reader.take(',');
+        first.* = false;
+        const name = try reader.string();
+        try reader.take(':');
+        return name;
+    }
+
+    /// True when the array whose `[` was taken has one more element.
+    fn element(reader: *Reader, first: *bool) error{BadRow}!bool {
+        if (reader.peek() == ']') {
+            reader.index += 1;
+            return false;
+        }
+        if (!first.*) try reader.take(',');
+        first.* = false;
+        return true;
+    }
+
+    /// A message's content: one string, or an array of blocks. Blocks of an unknown type are
+    /// left out.
+    fn content(reader: *Reader) RowError![]const Block {
+        if (reader.peek() == '"') {
+            const blocks = try reader.arena.alloc(Block, 1);
+            blocks[0] = .{ .text = try reader.string() };
+            return blocks;
+        }
+        try reader.take('[');
+        var blocks: std.ArrayList(Block) = .empty;
+        var first = true;
+        var pass: usize = 0;
+        while (pass <= reader.text.len) : (pass += 1) {
+            if (!try reader.element(&first)) return blocks.items;
+            if (try reader.block()) |one| try blocks.append(reader.arena, one);
+        }
+        return reader.fail("not JSON");
+    }
+
+    fn block(reader: *Reader) RowError!?Block {
+        try reader.take('{');
+        var kind: []const u8 = "";
+        var text: []const u8 = "";
+        var thinking: []const u8 = "";
+        var signature: []const u8 = "";
+        var thinking_signature: []const u8 = "";
+        var redacted: []const u8 = "";
+        var id: []const u8 = "";
+        var name: []const u8 = "";
+        var arguments: []const u8 = "";
+        var data: []const u8 = "";
+        var mime: []const u8 = "";
+        var first = true;
+        var pass: usize = 0;
+        while (pass <= reader.text.len) : (pass += 1) {
+            const member_name = try reader.member(&first) orelse break;
+            if (std.mem.eql(u8, member_name, "type")) {
+                kind = try reader.string();
+            } else if (std.mem.eql(u8, member_name, "text")) {
+                text = try reader.string();
+            } else if (std.mem.eql(u8, member_name, "thinking")) {
+                thinking = try reader.string();
+            } else if (std.mem.eql(u8, member_name, "signature")) {
+                signature = try reader.string();
+            } else if (std.mem.eql(u8, member_name, "thinkingSignature")) {
+                thinking_signature = try reader.string();
+            } else if (std.mem.eql(u8, member_name, "redacted")) {
+                redacted = try reader.string();
+            } else if (std.mem.eql(u8, member_name, "id")) {
+                id = try reader.string();
+            } else if (std.mem.eql(u8, member_name, "name")) {
+                name = try reader.string();
+            } else if (std.mem.eql(u8, member_name, "arguments")) {
+                // A string holds arguments that were not a JSON object; an object is kept as
+                // its bytes.
+                arguments = if (reader.peek() == '"') try reader.string() else try reader.value();
+            } else if (std.mem.eql(u8, member_name, "data")) {
+                data = try reader.string();
+            } else if (std.mem.eql(u8, member_name, "mimeType")) {
+                mime = try reader.string();
+            } else {
+                _ = try reader.value();
+            }
+        } else return reader.fail("not JSON");
+        if (std.mem.eql(u8, kind, "text")) return .{ .text = text };
+        if (std.mem.eql(u8, kind, "image")) return .{ .image = .{ .media_type = mime, .data = data } };
+        if (std.mem.eql(u8, kind, "toolCall")) return .{ .tool_call = .{ .id = id, .name = name, .args_json = arguments } };
+        if (std.mem.eql(u8, kind, "thinking")) {
+            if (redacted.len > 0) return .{ .redacted_thinking = redacted };
+            return .{ .thinking = .{ .text = thinking, .signature = if (signature.len > 0) signature else thinking_signature } };
+        }
+        return null;
+    }
+};
+
+/// One row of a load with its number.
+pub const Stored = struct {
+    n: i64,
+    row: Row,
+};
+
+/// The history messages and the first row of each.
+pub const Assembled = struct {
+    messages: []const Message,
+    firsts: []const i64,
+};
+
+/// The messages of `rows` (oldest first), after the fold's `note` when there is one.
+pub fn assemble(arena: Allocator, note: ?Stored, rows: []const Stored) error{OutOfMemory}!Assembled {
+    var messages: std.ArrayList(Message) = .empty;
+    var firsts: std.ArrayList(i64) = .empty;
+    const count = rows.len + 1;
+    try messages.ensureTotalCapacity(arena, count);
+    try firsts.ensureTotalCapacity(arena, count);
+    if (note) |stored| {
+        messages.appendAssumeCapacity(.{ .role = .user, .blocks = stored.row.blocks });
+        firsts.appendAssumeCapacity(stored.n);
+    }
+    // The note is a message of its own: the first row after it starts a new one.
+    var open_user = false;
+    for (rows) |stored| {
+        const row = stored.row;
+        if (open_user and !row.apart and row.kind != .assistant) {
+            const last = &messages.items[messages.items.len - 1];
+            last.blocks = try std.mem.concat(arena, Block, &.{ last.blocks, row.blocks });
+            continue;
+        }
+        messages.appendAssumeCapacity(.{ .role = if (row.kind == .assistant) .assistant else .user, .blocks = row.blocks });
+        firsts.appendAssumeCapacity(stored.n);
+        open_user = row.kind != .assistant;
+    }
+    return .{ .messages = messages.items, .firsts = firsts.items };
+}
+
+/// Takes the rows of a load, the newest first, up to the last fold's kept rows.
+pub const Loader = struct {
+    arena: Allocator,
+    /// The rows that make the history, the newest first.
+    rows: std.ArrayList(Stored) = .empty,
+    /// The last fold's note.
+    note: ?Stored = null,
+    count: u32 = 0,
+    bytes: u64 = 0,
+    failure: ?error{ OutOfMemory, BadRow, TooLarge } = null,
+    /// The row that failed and why.
+    failed_n: i64 = 0,
+    why: []const u8 = "",
+
+    pub fn visit(loader: *Loader) Visit {
+        return .{ .context = loader, .row_fn = take };
+    }
+
+    fn take(context: *anyopaque, n: i64, data: []const u8) bool {
+        const loader: *Loader = @ptrCast(@alignCast(context));
+        if (loader.note) |note| {
+            if (n < note.row.fold_keep.?) return false;
+        }
+        if (loader.count >= ROWS_MAX or loader.bytes + data.len > LOAD_BYTES_MAX) {
+            loader.failure = error.TooLarge;
+            loader.failed_n = n;
+            return false;
+        }
+        loader.count += 1;
+        loader.bytes += data.len;
+        const copy = loader.arena.dupe(u8, data) catch {
+            loader.failure = error.OutOfMemory;
+            return false;
+        };
+        var why: []const u8 = "";
+        const row = parse_row(loader.arena, copy, &why) catch |err| {
+            loader.failure = err;
+            loader.failed_n = n;
+            loader.why = why;
+            return false;
+        };
+        if (row.fold_keep != null) {
+            // The newest note starts the history; an older note was folded into it.
+            if (loader.note == null) loader.note = .{ .n = n, .row = row };
+            return true;
+        }
+        loader.rows.append(loader.arena, .{ .n = n, .row = row }) catch {
+            loader.failure = error.OutOfMemory;
+            return false;
+        };
+        return true;
+    }
+
+    /// The history of the rows taken. The load must have no failure.
+    pub fn finish(loader: *Loader) error{OutOfMemory}!Assembled {
+        assert(loader.failure == null);
+        std.mem.reverse(Stored, loader.rows.items);
+        return assemble(loader.arena, loader.note, loader.rows.items);
+    }
+};
+
+const testing = std.testing;
+
+/// The rows of `messages` as one store writes them, numbered from 1.
+fn store_rows(arena: Allocator, messages: []const Message, marks: []const Mark) ![]const []const u8 {
+    var rows: std.ArrayList([]const u8) = .empty;
+    for (messages, marks, 0..) |message, mark, index| {
+        const calls: ?Message = if (index > 0) messages[index - 1] else null;
+        try rows.appendSlice(arena, try rows_of(arena, message, calls, mark, 7));
+    }
+    return rows.items;
+}
+
+fn load_rows(loader: *Loader, rows: []const []const u8) void {
+    var index = rows.len;
+    while (index > 0) {
+        index -= 1;
+        if (!loader.visit().row(@intCast(index + 1), rows[index])) return;
+    }
+}
+
+test "agent transcript: each block kind and the results come back as they were stored" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const image: types.Image = .{ .media_type = "image/png", .data = "iVBO" };
+    const answer = [_]Block{
+        .{ .text = "a \"quoted\"\nline" },
+        .{ .thinking = .{ .text = "think", .signature = "sig" } },
+        .{ .thinking = .{ .text = "plain" } },
+        .{ .redacted_thinking = "secret" },
+        .{ .tool_call = .{ .id = "c1", .name = "bash", .args_json = "{ \"command\": \"ls\" }" } },
+        .{ .tool_call = .{ .id = "c2", .name = "read", .args_json = "{\"path\":" } },
+        .{ .tool_call = .{ .id = "c3", .name = "read", .args_json = "" } },
+    };
+    const parts = [_]types.ResultPart{ .{ .text = "out" }, .{ .image = image } };
+    const results = [_]Block{
+        .{ .tool_result = .{ .call_id = "c1", .parts = parts[0..1] } },
+        .{ .tool_result = .{ .call_id = "c2", .parts = &parts, .is_error = true } },
+        .{ .text = "a steer" },
+    };
+    const messages = [_]Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "one" }} },
+        .{ .role = .assistant, .blocks = &answer },
+        .{ .role = .user, .blocks = &results },
+        .{ .role = .user, .blocks = &.{.{ .text = "apart" }} },
+    };
+    const marks = [_]Mark{ .{}, .{}, .{}, .{ .apart = true } };
+    const rows = try store_rows(arena, &messages, &marks);
+    // A result is a row of its own; the steer after the results is one more row.
+    try testing.expectEqual(@as(usize, 6), rows.len);
+    try testing.expect(std.mem.find(u8, rows[2], "\"role\":\"toolResult\"") != null);
+    try testing.expect(std.mem.find(u8, rows[2], "\"toolName\":\"bash\"") != null);
+    // Object arguments go as they are; other arguments go as a string.
+    try testing.expect(std.mem.find(u8, rows[1], "\"arguments\":{ \"command\": \"ls\" }") != null);
+    try testing.expect(std.mem.find(u8, rows[1], "\"arguments\":\"{\\\"path\\\":\"") != null);
+    var loader: Loader = .{ .arena = arena };
+    load_rows(&loader, rows);
+    try testing.expect(loader.failure == null);
+    const loaded = try loader.finish();
+    try testing.expectEqual(@as(usize, 4), loaded.messages.len);
+    try testing.expectEqualSlices(i64, &.{ 1, 2, 3, 6 }, loaded.firsts);
+    // The same rows again: every block and text came back byte for byte.
+    const again = try store_rows(arena, loaded.messages, &marks);
+    try testing.expectEqual(rows.len, again.len);
+    for (rows, again) |row, other| try testing.expectEqualStrings(row, other);
+}
+
+test "agent transcript: a fold row keeps its kept rows; an older note goes; a bad row is refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Rows 1-4: two turns; row 5: a fold that keeps from row 4; rows 6-7: a turn; row 8: a
+    // fold that keeps from row 4 again (the older note at row 5 is folded away).
+    const texts = [_]struct { role: types.Role, text: []const u8, mark: Mark }{
+        .{ .role = .user, .text = "u1", .mark = .{} },
+        .{ .role = .assistant, .text = "a1", .mark = .{} },
+        .{ .role = .user, .text = "u2", .mark = .{} },
+        .{ .role = .assistant, .text = "a2", .mark = .{} },
+        .{ .role = .user, .text = "note 1", .mark = .{ .fold_keep = 4 } },
+        .{ .role = .user, .text = "u3", .mark = .{} },
+        .{ .role = .assistant, .text = "a3", .mark = .{} },
+        .{ .role = .user, .text = "note 2", .mark = .{ .fold_keep = 4 } },
+        .{ .role = .user, .text = "u4", .mark = .{} },
+    };
+    var rows: std.ArrayList([]const u8) = .empty;
+    for (texts) |entry| {
+        const blocks = try arena.alloc(Block, 1);
+        blocks[0] = .{ .text = entry.text };
+        try rows.appendSlice(arena, try rows_of(arena, .{ .role = entry.role, .blocks = blocks }, null, entry.mark, 1));
+    }
+    var loader: Loader = .{ .arena = arena };
+    load_rows(&loader, rows.items);
+    try testing.expect(loader.failure == null);
+    // The rows before the kept ones are never read.
+    try testing.expectEqual(@as(u32, 6), loader.count);
+    const loaded = try loader.finish();
+    const want = [_][]const u8{ "note 2", "a2", "u3", "a3", "u4" };
+    try testing.expectEqual(want.len, loaded.messages.len);
+    for (want, loaded.messages) |text, message| try testing.expectEqualStrings(text, message.blocks[0].text);
+    // "u3" follows the kept answer, not the older note: it is a message of its own.
+    try testing.expectEqual(types.Role.user, loaded.messages[2].role);
+
+    var bad: Loader = .{ .arena = arena };
+    const bad_rows = [_][]const u8{ rows.items[0], "{\"role\":\"user\",\"content\":[" };
+    load_rows(&bad, &bad_rows);
+    try testing.expectEqual(@as(?@TypeOf(bad.failure.?), error.BadRow), bad.failure);
+    try testing.expectEqual(@as(i64, 2), bad.failed_n);
+    try testing.expectEqualStrings("not JSON", bad.why);
+    var why: []const u8 = "";
+    try testing.expectError(error.BadRow, parse_row(arena, "{\"role\":\"system\"}", &why));
+    try testing.expectEqualStrings("the role is not user, assistant or toolResult", why);
+}

@@ -17,8 +17,10 @@ const agent_module = @import("agent.zig");
 const FakeAgent = agent_module.FakeAgent;
 const native_module = @import("../agent/agent.zig");
 const prompt = @import("../agent/prompt.zig");
+const transcript = @import("../agent/transcript.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
 const sqlite = @import("../store/sqlite.zig");
+const MessageLog = @import("message_log.zig").MessageLog;
 const policy_section = @import("../policy/section.zig");
 const session = @import("../session/session.zig");
 const paths = @import("../platform/paths.zig");
@@ -184,6 +186,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     gate.db = runner.writer.db;
     var pin_kv: PinKv = .{ .db = runner.writer.db };
     models.set_pins(pin_kv.store());
+    // The native agent reads its history from session.db at its first prompt.
+    var message_log: MessageLog = .{ .db = runner.writer.db };
+    models.set_log(message_log.log());
     try runner.write_ready();
     try out.flush();
 
@@ -320,6 +325,7 @@ const Models = struct {
     gate: agent_module.Gate = .none,
     wake: agent_module.Wake = .none,
     pins: native_module.PinStore = .none,
+    log: transcript.Log = .none,
 
     fn init(gpa: std.mem.Allocator, io: std.Io, clock: Clock, env: *const std.process.Environ.Map, fake_only: bool, base: native_module.Config) Models {
         return .{ .gpa = gpa, .io = io, .clock = clock, .env = env, .fake_only = fake_only, .base = base, .fake = .init(gpa), .model_arena = .init(gpa) };
@@ -356,6 +362,11 @@ const Models = struct {
     fn set_pins(models: *Models, pins: native_module.PinStore) void {
         models.pins = pins;
         if (models.native_ready) models.native.pins = pins;
+    }
+
+    fn set_log(models: *Models, log: transcript.Log) void {
+        models.log = log;
+        if (models.native_ready) models.native.log = log;
     }
 
     /// Stops the native agent's thread; after this it calls no wake.
@@ -406,6 +417,7 @@ const Models = struct {
             models.native.gate = models.gate;
             models.native.wake = models.wake;
             models.native.pins = models.pins;
+            models.native.log = models.log;
             models.native_ready = true;
         }
         models.slot = slot;

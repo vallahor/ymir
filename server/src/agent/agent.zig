@@ -32,6 +32,7 @@ const tools_module = @import("tools.zig");
 const keepwarm_module = @import("keepwarm.zig");
 const guide_module = @import("guide.zig");
 const policy_section = @import("../policy/section.zig");
+const transcript = @import("transcript.zig");
 
 const History = history_module.History;
 const Tools = tools_module.Tools;
@@ -149,11 +150,20 @@ pub const Native = struct {
     gate: seam.Gate = .none,
     wake: seam.Wake = .none,
     pins: PinStore = .none,
+    /// Where the history's rows live between processes (session.db `agent_message`).
+    log: transcript.Log = .none,
 
     client: std.http.Client,
     detached: std.Io.Group = .init,
     lookups: transport.Lookups = .{},
     history: History,
+    /// The history came from the log, or there is no log to read.
+    history_loaded: bool = false,
+    /// The log's first row of each history message (`transcript.KEEP_NONE`: not stored).
+    message_rows: std.ArrayList(i64) = .empty,
+    /// The history messages whose rows are in the log, and the blocks of the last of them.
+    saved_messages: u32 = 0,
+    saved_blocks: u32 = 0,
     pin: ?prompt.Pin = null,
     pin_loaded: bool = false,
     /// A fold or a rewind changed the history since the last request.
@@ -228,6 +238,7 @@ pub const Native = struct {
         if (native.pin) |*pin| pin.deinit();
         native.guide.deinit();
         native.history.deinit();
+        native.message_rows.deinit(native.gpa);
         native.policy_sent.deinit(native.gpa);
         native.policy_known.deinit(native.gpa);
         native.* = undefined;
@@ -268,6 +279,11 @@ pub const Native = struct {
         const native = from(context);
         assert(!native.running);
         _ = native.end_task();
+        var why_buffer: [160]u8 = undefined;
+        if (try native.load_history(&why_buffer)) |why| {
+            native.running = true;
+            return native.push_text(.failure, why) catch error.OutOfMemory;
+        }
         native.history.append_text(.user, text) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.HistoryFull => {
@@ -382,8 +398,124 @@ pub const Native = struct {
         const change = try policy_section.change_notice(arena, native.policy_known.items, now) orelse return;
         native.policy_known.clearRetainingCapacity();
         try native.policy_known.appendSlice(native.gpa, now);
+        try native.save(false);
         try native.append_user_text(change);
+        // The stored notice comes back with the history; a reopened agent knows the block in
+        // force from its first request, so the notice is never sent twice.
+        try native.save(true);
         try native.push_text(.notice, change);
+    }
+
+    // The log
+
+    /// Reads the history from the log before the first request. A refusal leaves the history
+    /// empty and returns why; the next prompt tries again.
+    fn load_history(native: *Native, buffer: []u8) error{OutOfMemory}!?[]const u8 {
+        if (native.history_loaded) return null;
+        const newest = native.log.newest_fn orelse {
+            native.history_loaded = true;
+            return null;
+        };
+        // A history made before the log was set stays as it is.
+        if (native.history.items().len > 0) {
+            native.history_loaded = true;
+            return null;
+        }
+        var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+        defer arena_state.deinit();
+        var loader: transcript.Loader = .{ .arena = arena_state.allocator() };
+        newest(native.log.context, loader.visit()) catch return "the history could not be read from session.db";
+        if (loader.failure) |failure| switch (failure) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooLarge => return "the history in session.db is too large to load",
+            error.BadRow => return std.fmt.bufPrint(buffer, "the history row {d} in session.db is not valid: {s}", .{ loader.failed_n, loader.why }) catch
+                "the history in session.db has a row that is not valid",
+        };
+        const loaded = try loader.finish();
+        if (loaded.messages.len > history_module.MESSAGES_MAX) return "the history in session.db is too large to load";
+        errdefer {
+            native.history.deinit();
+            native.history = .init(native.gpa);
+            native.message_rows.clearRetainingCapacity();
+        }
+        try native.message_rows.appendSlice(native.gpa, loaded.firsts);
+        for (loaded.messages) |message| native.history.append(message) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.HistoryFull => unreachable,
+        };
+        errdefer comptime unreachable;
+        const messages = native.history.items();
+        native.saved_messages = @intCast(messages.len);
+        native.saved_blocks = if (messages.len > 0) @intCast(messages[messages.len - 1].blocks.len) else 0;
+        native.history_loaded = true;
+        return null;
+    }
+
+    /// Writes the rows of the history that the log does not hold yet. Best effort: a row the
+    /// log did not store is missing in the next process. `is_notice`: the rows are ymir's notice.
+    fn save(native: *Native, is_notice: bool) error{OutOfMemory}!void {
+        const append = native.log.append_fn orelse return;
+        const messages = native.history.items();
+        var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const at_ms = native.clock.wall_ms();
+        if (native.saved_messages > 0) {
+            // Texts added to the last saved message (a steer, a notice after the results).
+            const index = native.saved_messages - 1;
+            const message = messages[index];
+            if (message.blocks.len > native.saved_blocks) {
+                assert(message.role == .user);
+                const rest: types.Message = .{ .role = .user, .blocks = message.blocks[native.saved_blocks..] };
+                const rows = try transcript.rows_of(arena, rest, calls_before(messages, index), .{ .notice = is_notice }, at_ms);
+                for (rows) |row| _ = append(native.log.context, at_ms, row, 0);
+                native.saved_blocks = @intCast(message.blocks.len);
+            }
+        }
+        try native.message_rows.ensureTotalCapacity(native.gpa, messages.len);
+        var index: usize = native.saved_messages;
+        while (index < messages.len) : (index += 1) {
+            const message = messages[index];
+            const apart = message.role == .user and index > 0 and messages[index - 1].role == .user;
+            const window: u64 = if (message.role == .assistant) native.config.window else 0;
+            const rows = try transcript.rows_of(arena, message, calls_before(messages, index), .{ .apart = apart, .notice = is_notice }, at_ms);
+            var first: i64 = transcript.KEEP_NONE;
+            for (rows, 0..) |row, k| {
+                const n = append(native.log.context, at_ms, row, window);
+                if (k == 0) first = n orelse transcript.KEEP_NONE;
+            }
+            native.message_rows.appendAssumeCapacity(first);
+            native.saved_messages = @intCast(index + 1);
+            native.saved_blocks = @intCast(message.blocks.len);
+        }
+    }
+
+    /// Writes the fold's note row after `history.fold(note, keep)`: the history after it is
+    /// the note and the rows of the kept messages.
+    fn save_fold(native: *Native, keep: usize) error{OutOfMemory}!void {
+        const append = native.log.append_fn orelse return;
+        const messages = native.history.items();
+        const rows = native.message_rows.items;
+        // `save` ran before the fold: each message before it has its row.
+        assert(rows.len >= keep);
+        assert(messages.len == rows.len - keep + 1);
+        var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+        defer arena_state.deinit();
+        const at_ms = native.clock.wall_ms();
+        const keep_row = if (keep < rows.len) rows[keep] else transcript.KEEP_NONE;
+        const note_rows = try transcript.rows_of(arena_state.allocator(), messages[0], null, .{ .fold_keep = keep_row }, at_ms);
+        assert(note_rows.len == 1);
+        const n = append(native.log.context, at_ms, note_rows[0], 0) orelse transcript.KEEP_NONE;
+        std.mem.copyForwards(i64, rows[1..], rows[keep..]);
+        rows[0] = n;
+        native.message_rows.shrinkRetainingCapacity(messages.len);
+        native.saved_messages = @intCast(messages.len);
+        native.saved_blocks = @intCast(messages[messages.len - 1].blocks.len);
+    }
+
+    fn calls_before(messages: []const types.Message, index: usize) ?types.Message {
+        if (index == 0 or messages[index - 1].role != .assistant) return null;
+        return messages[index - 1];
     }
 
     /// A mid-session change for the model (a setting, a policy change): it goes into the next
@@ -449,7 +581,13 @@ pub const Native = struct {
             .none => unreachable,
             .ping => native.ping(),
             .turn => {
-                native.turn() catch |err| {
+                const turned = native.turn();
+                // The rows of the answer and of a cancel's results; on no memory they go with
+                // the next save.
+                native.save(false) catch |err| switch (err) {
+                    error.OutOfMemory => {},
+                };
+                turned catch |err| {
                     if (!native.stopped()) native.push_text(.failure, switch (err) {
                         error.OutOfMemory => "the agent ran out of memory",
                         error.HistoryFull => "the history is full: fold or start a new session",
@@ -605,6 +743,7 @@ pub const Native = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const pin = try native.prefix(arena);
+        try native.save(false);
         try native.policy_notice(arena);
         const sent = try native.request_of(arena, pin);
         var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
@@ -664,6 +803,8 @@ pub const Native = struct {
         const messages = native.history.items();
         const keep = fold.keep_from(messages);
         if (keep == 0) return;
+        // The note row names the first row of the kept messages: each needs its row first.
+        try native.save(false);
         var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -692,6 +833,7 @@ pub const Native = struct {
         native.fold_id = fold.fold_id(rendered.written());
         const note = try std.mem.concat(arena, u8, &.{ fold.NOTE_PREFIX, collect.text.items });
         try native.history.fold(note, keep);
+        try native.save_fold(keep);
         native.folds += 1;
         native.rewritten = true;
         native.context_tokens = 0;
