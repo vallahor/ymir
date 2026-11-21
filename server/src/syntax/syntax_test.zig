@@ -289,6 +289,14 @@ test "syntax store: auto_download is off by default; off, nothing starts and no 
     // The grammar shows as not installed: no coverage, and the Odin hint.
     try testing.expect(!fixture.store.has_installed("json"));
     try testing.expectEqualStrings("json grammar is not installed; fix: ask the user to press Install for json on the grammar notice above the composer; line-based guesses do not establish symbol absence", fixture.finder.finder().note("a.json").?);
+    // The Install notice names it once, with its pinned version and extensions.
+    const missing = try fixture.store.take_missing(arena);
+    try testing.expectEqual(@as(usize, 1), missing.len);
+    try testing.expectEqualStrings("json", missing[0].id);
+    try testing.expectEqualStrings(grammars.DOWNLOADS.get(.json).rev, missing[0].version);
+    try testing.expectEqualStrings("json", missing[0].extensions[0]);
+    _ = try fixture.finder.finder().defs(arena, "b.json", "{}\n");
+    try testing.expectEqual(@as(usize, 0), (try fixture.store.take_missing(arena)).len);
     // On: the install runs (the fake download, then the failing compile).
     fixture.store.set_auto_download(true);
     try testing.expectEqual(@as(?grammars.Grammar, null), fixture.store.download_grammar(.json));

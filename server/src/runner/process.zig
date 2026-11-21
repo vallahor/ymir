@@ -581,6 +581,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         }
         // A wake or the poll timeout: pull again; an empty pull waits again.
         runner.agent_woke();
+        try publish_grammar_notices(gpa, &runner, &session_catalog.store);
         if (!runner.busy()) {
             if (models.active()) |native| _ = native.keepwarm_fire(system_clock.clock().wall_ms());
         }
@@ -776,6 +777,15 @@ fn plugin_model_of(arena: std.mem.Allocator, provider: plugin.descriptor.Provide
 
 /// The runner's policy seam: each new set of settings builds the gate's policy and its block
 /// first, then puts both in force. The agent sends the new block as a notice.
+/// The Install notice: each pinned grammar a tool found missing since the last pass, once.
+fn publish_grammar_notices(gpa: std.mem.Allocator, runner: *Runner, grammars: *installer.Store) !void {
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    for (try grammars.take_missing(scratch.allocator())) |missing| {
+        try runner.publish_grammar_notice(.{ .id = missing.id, .version = missing.version, .extensions = missing.extensions });
+    }
+}
+
 const PolicyFeed = struct {
     gate: *policy_gate.PolicyGate,
     models: *Models,

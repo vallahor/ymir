@@ -72,6 +72,7 @@ pub const EventType = enum {
     resync,
     @"x-ymir/pty.output",
     @"x-ymir/oracle",
+    @"x-ymir/grammar.notice",
 
     /// A durable event has a seq and is stored in the session log.
     pub fn durable(event_type: EventType) bool {
@@ -97,6 +98,7 @@ pub const EventType = enum {
             .resync,
             .@"x-ymir/pty.output",
             .@"x-ymir/oracle",
+            .@"x-ymir/grammar.notice",
             => false,
         };
     }
@@ -577,6 +579,17 @@ pub const XOracleData = struct {
     calls: []const i64,
 };
 
+/// The Install notice: a pinned grammar is not installed and `auto_download` is off, so the
+/// server installs nothing. Its files get the line finder until the install.
+pub const XGrammarNoticeData = struct {
+    /// The grammar id (its store folder).
+    id: []const u8,
+    /// The pinned version an install gets.
+    version: []const u8,
+    /// The file extensions it reads.
+    extensions: []const []const u8,
+};
+
 /// The data type of an event type.
 pub fn EventData(comptime event_type: EventType) type {
     return switch (event_type) {
@@ -599,6 +612,7 @@ pub fn EventData(comptime event_type: EventType) type {
         .resync => ResyncData,
         .@"x-ymir/pty.output" => PtyOutputData,
         .@"x-ymir/oracle" => XOracleData,
+        .@"x-ymir/grammar.notice" => XGrammarNoticeData,
     };
 }
 
@@ -1506,6 +1520,11 @@ fn expect_json(expected: []const u8, value: anytype) !void {
     defer out.deinit();
     try codec.encode(&out.writer, value);
     try testing.expectEqualStrings(expected, out.written());
+}
+
+test "protocol: the grammar Install notice is an x-ymir event that is not stored" {
+    try testing.expect(!EventType.@"x-ymir/grammar.notice".durable());
+    try expect_json("{\"id\":\"json\",\"version\":\"v1\",\"extensions\":[\"json\"]}", XGrammarNoticeData{ .id = "json", .version = "v1", .extensions = &.{"json"} });
 }
 
 test "protocol: omit rules and non-finite floats" {

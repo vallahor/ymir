@@ -235,6 +235,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `resync` | no | `reason` ("slow"), `last_seq` |
 | `x-ymir/pty.output` | no | PtyOutputData |
 | `x-ymir/oracle` | no | XOracleData |
+| `x-ymir/grammar.notice` | no | XGrammarNoticeData: `id`, `version`, `extensions` of a pinned grammar that is not installed while `auto_download` is off (the Install notice) |
 
 Order rules:
 
@@ -333,7 +334,7 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 | `x-ymir/project_root` | `session/read` settings | the session's project root |
 | `x-ymir/error` | agent message item data | why an agent message failed |
 | `x-ymir/custom` | item kind | an item of an extension |
-| `x-ymir/pty.output`, `x-ymir/oracle` | event types | terminal output and oracle progress |
+| `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/grammar.notice` | event types | terminal output, oracle progress and the grammar Install notice |
 | `x-ymir/...` methods | method table | experimental methods; their shapes are not fixed in version 1. The table marks them for `capabilities.experimental`; the host does not check that flag yet |
 
 ## A minimal client

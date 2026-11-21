@@ -140,6 +140,16 @@ const Slot = struct {
     language: ?*const ts.Language = null,
     outline: []const u8 = "",
     note: ?[]const u8 = null,
+    /// A missing grammar went out in an Install notice (`take_missing`).
+    announced: bool = false,
+};
+
+/// A pinned grammar that is not installed while `auto_download` is off: what the Install notice
+/// names. The texts are static.
+pub const Missing = struct {
+    id: []const u8,
+    version: []const u8,
+    extensions: []const []const u8,
 };
 
 pub const Options = struct {
@@ -191,6 +201,19 @@ pub const Store = struct {
         }
         store.arena.deinit();
         store.* = undefined;
+    }
+
+    /// The pinned grammars found missing since the last call, each once: the Install notice.
+    pub fn take_missing(store: *Store, arena: Allocator) Allocator.Error![]const Missing {
+        store.mutex.lockUncancelable(store.io);
+        defer store.mutex.unlock(store.io);
+        var out: std.ArrayList(Missing) = .empty;
+        for (store.slots[0..store.slot_count]) |*slot| {
+            if (slot.state != .missing or slot.announced) continue;
+            try out.append(arena, .{ .id = slot.id, .version = grammars.DOWNLOADS.get(slot.download.?).rev, .extensions = slot.extensions });
+            slot.announced = true;
+        }
+        return out.items;
     }
 
     /// Turns the install of missing pinned grammars on or off (the `auto_download` setting).
