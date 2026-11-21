@@ -15,11 +15,16 @@ pub const Options = struct {
     /// The one operation to call after the registration, as `tool.greet`.
     operation: ?[]const u8 = null,
     input: []const u8 = "{}",
+    /// More calls of the operation after the first, timed: the per-call overhead.
+    repeat: u32 = 0,
 };
 
-const USAGE = "usage: ymir-server plugin-check DIR [--config JSON] [--call OPERATION [--input JSON]]\n";
+/// The most timed calls of one check.
+pub const REPEAT_MAX: u32 = 1_000_000;
 
-const Flag = enum { @"--config", @"--call", @"--input" };
+const USAGE = "usage: ymir-server plugin-check DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]]\n";
+
+const Flag = enum { @"--config", @"--call", @"--input", @"--repeat" };
 
 /// Exit 0 when the plugin passes, 1 when it is refused, 2 on a usage error.
 pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: *Writer) !u8 {
@@ -43,6 +48,14 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
             .@"--config" => options.config = text,
             .@"--call" => options.operation = text,
             .@"--input" => options.input = text,
+            .@"--repeat" => {
+                const repeat = std.fmt.parseInt(u32, text, 10) catch REPEAT_MAX + 1;
+                if (repeat > REPEAT_MAX) {
+                    try err.print("plugin-check: --repeat is 0 to {d}\n" ++ USAGE, .{REPEAT_MAX});
+                    return 2;
+                }
+                options.repeat = repeat;
+            },
         }
     }
     const root = args[0];
@@ -107,6 +120,17 @@ pub fn check(
     if (outcome.log.len > 0) try out.print("log:\n{s}", .{outcome.log});
     if (outcome.is_error) return try std.fmt.allocPrint(scratch, "call {s} failed: {s}", .{ operation, outcome.text });
     try out.print("call {s}: {s}\n", .{ operation, outcome.text });
+    if (options.repeat == 0) return null;
+    var call_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer call_arena.deinit();
+    const start = std.Io.Timestamp.now(io, .awake);
+    for (0..options.repeat) |_| {
+        _ = call_arena.reset(.retain_capacity);
+        const again = try package.as_plugin().invoke(call_arena.allocator(), operation, options.input);
+        if (again.is_error) return try std.fmt.allocPrint(scratch, "call {s} failed: {s}", .{ operation, again.text });
+    }
+    const total_ns: u64 = @intCast(@max(0, start.untilNow(io, .awake).toNanoseconds()));
+    try out.print("repeat {s} x {d}: {d} ns per call\n", .{ operation, options.repeat, total_ns / options.repeat });
     return null;
 }
 

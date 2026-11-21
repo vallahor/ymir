@@ -1,6 +1,6 @@
 -- The plugin check a plugin author runs before publishing (docs/plugins.md, "How to test"):
 --
---   ymir-server script tools/plugin_check.lua BIN DIR [--config JSON] [--call OPERATION [--input JSON]]
+--   ymir-server script tools/plugin_check.lua BIN DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]]
 --
 -- It runs `BIN plugin-check` on the package in DIR. The server loads the package as it does at a
 -- reload, checks that a native entry returns NULL for another ABI major, registers the plugin,
@@ -8,7 +8,7 @@
 -- result of that call must be JSON text. Exit 0 when the plugin passes, 1 when it fails, 2 on a
 -- usage error.
 
-local usage = "usage: ymir-server script tools/plugin_check.lua BIN DIR [--config JSON] [--call OPERATION [--input JSON]]\n"
+local usage = "usage: ymir-server script tools/plugin_check.lua BIN DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]]\n"
 local bin, dir = arg[1], arg[2]
 if not bin or not dir then
   io.stderr:write(usage)
@@ -35,7 +35,7 @@ if not r.ok then
   os.exit(1)
 end
 if operation then
-  local result = r.stdout:match("\ncall " .. operation:gsub("%p", "%%%0") .. ": (.-)\nok\n$")
+  local result = r.stdout:match("\ncall " .. operation:gsub("%p", "%%%0") .. ": (.-)\n")
   if not result or not pcall(json.decode, result) then
     print("plugin_check: the result of " .. operation .. " is not JSON text")
     os.exit(1)

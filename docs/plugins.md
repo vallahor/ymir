@@ -302,13 +302,14 @@ end
 Run the plugin check on the package folder:
 
 ```
-ymir-server script tools/plugin_check.lua BIN DIR [--config JSON] [--call OPERATION [--input JSON]]
+ymir-server script tools/plugin_check.lua BIN DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]]
 ymir-server script tools/plugin_check.lua zig-out/bin/ymir-server hello --call tool.greet --input '{"name":"Ada"}'
 ```
 
 The check loads the package as the server does, checks that a native entry returns NULL for another ABI major,
 registers the plugin, publishes its descriptors beside the built-in providers, and makes the one call you ask for.
-The result of a call must be JSON text. Exit 0 when the plugin passes, 1 when it fails, 2 on a usage error. The
+The result of a call must be JSON text. `--repeat N` calls the operation N more times and prints the mean time of
+one call. Exit 0 when the plugin passes, 1 when it fails, 2 on a usage error. The
 steps are in `server/src/plugin/check.zig:check`; the tests are in `server/src/plugin/check.zig`, for example
 `server/src/plugin/check.zig` "plugin check: the C example loads, registers and answers its tool". The doc check
 builds the example above and runs the plugin check on it.

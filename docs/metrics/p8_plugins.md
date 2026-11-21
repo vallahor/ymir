@@ -1,0 +1,25 @@
+# P8 plugins: plugin call overhead
+
+The time of one plugin call through the server's call path (`server/src/plugin/invoke.zig:Plugin`), measured by
+`ymir-server plugin-check DIR --call tool.greet --input '{"name":"Ada"}' --repeat N`
+(`server/src/plugin/check.zig:check`). The plugin is the `greet` tool of docs/plugins.md, "A minimal example", in C
+(`examples/plugins/hello_c/plugin.c`) and in Lua (the Lua block of the same section). Each timed call is one
+`invoke` with a fresh arena: the operation and the input go in, one JSON text comes out.
+
+- Build: Debug (`zig build`), Zig 0.17.1. The C library is built with `zig cc -shared -fPIC -std=c11` (no `-O`).
+- Machine: Apple M4, macOS (Darwin 25.6.0, arm64).
+- Date: 2026-11-21. Three runs each; the table gives each run.
+
+| Runtime | Calls per run | ns per call, runs 1 to 3 |
+|---|---|---|
+| native (C) | 100000 | 529, 346, 349 |
+| Lua | 20000 | 679283, 681325, 693169 |
+
+Notes:
+
+- A native call is one indirect C call, the emit callback and one copy of the result.
+- A Lua call runs the entry chunk in a fresh evaluator run (no state lives between calls), then the dispatch function,
+  then `json.decode` and `json.encode`. The fresh run is most of the cost: the libraries and the `ymir` table are set
+  up again for each call.
+- These are Debug numbers. A speed claim needs a ReleaseFast measurement; none was made here.
+- No earlier number exists to compare with.
