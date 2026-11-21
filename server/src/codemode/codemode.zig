@@ -796,7 +796,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    try helpers.setup(ev, table, runner.tools, read_file, read_page, runner.catalog_global, runner.options.checks, runner.options.log_dir);
+    try helpers.setup(ev, table, runner.tools, read_file, read_page, amend_record, runner.catalog_global, runner.options.checks, runner.options.log_dir);
     if (runner.trace != null) try trace_helpers(ev, table);
 }
 
@@ -1067,6 +1067,19 @@ fn nested_record(runner: *Runner, name: []const u8, args_json: []const u8, text:
         .failed = failed,
         .refused = runner.gate_refused,
     });
+}
+
+/// A helper's call in place of the last `replaced` bash calls it made (helpers.Amend); it stops
+/// at a record of another tool.
+fn amend_record(ev: *Eval, replaced: u32, name: []const u8, args_json: []const u8, text: []const u8, failed: bool) LuaFailure!void {
+    const runner = runner_of(ev);
+    var left = replaced;
+    while (left > 0 and runner.nested.items.len > 0) : (left -= 1) {
+        if (!std.mem.eql(u8, runner.nested.items[runner.nested.items.len - 1].name, "bash")) break;
+        const last = runner.nested.pop().?;
+        runner.nested_bytes -|= last.args_json.len + last.text.len;
+    }
+    try nested_record(runner, name, args_json, text, failed);
 }
 
 /// The fields of a JSON object whose values have at most NESTED_FIELD_MAX bytes of JSON.
