@@ -188,7 +188,11 @@ name of the environment variable that holds a bearer credential; the plugin neve
 3. The server adds `Authorization: Bearer <credential>` and sends the requests to the origin in order. It follows no
    redirect and uses no proxy. A transport failure, a timeout or a body over 1 MiB stops the operation; requests sent
    before it are not undone and are never sent again.
-4. `tool.<id>.response` gets `{"responses":[{"status","body"}]}` in request order and returns the tool result.
+4. `tool.<id>.response` gets `{"responses":[{"status","body"}]}` in request order and returns the tool result, at most
+   1 MiB. A non-2xx status is a response: the later requests still run.
+
+A `key_env` that is not set or is empty fails the call with "plugin service credential is not configured" before any
+request.
 
 Only a tool call sends requests: a command call or the plugin check never does. `"kind":"websocket"` is refused.
 
