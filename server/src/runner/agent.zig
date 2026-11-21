@@ -11,6 +11,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const settings_layers = @import("../settings/layers.zig");
+const payload_module = @import("../agent/payload.zig");
 
 pub const Output = union(enum) {
     /// An agent message starts.
@@ -55,6 +56,8 @@ pub const ToolEnd = struct {
     call_id: []const u8,
     output: []const u8,
     is_error: bool = false,
+    /// The tool's result details as JSON: the item's `result`. Empty: none.
+    details: []const u8 = "",
 };
 
 /// What the runner reports of the agent in `session/read` and `session/stats`. The strings
@@ -212,6 +215,12 @@ pub const Agent = struct {
         /// The capture of the last provider request: the newest history row it sent (0:
         /// none). Null: the agent has no such rows, so it has no oracle seed.
         capture: ?*const fn (context: *anyopaque) i64 = null,
+        /// The `x-ymir/payload` value of the last request, in `arena`. Null: the agent sends
+        /// no requests, so the value says that none went out.
+        payload: ?*const fn (context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 = null,
+        /// A hidden text for the model's next request (a skill's text): no turn and no user
+        /// item. Null: the agent sends no requests, so it drops the text.
+        notice: ?*const fn (context: *anyopaque, text: []const u8) error{OutOfMemory}!void = null,
     };
 
     pub fn prompt(agent: Agent, text: []const u8) error{OutOfMemory}!void {
@@ -268,6 +277,18 @@ pub const Agent = struct {
     pub fn capture(agent: Agent) i64 {
         const capture_fn = agent.vtable.capture orelse return 0;
         return capture_fn(agent.context);
+    }
+
+    pub fn payload(agent: Agent, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+        if (agent.vtable.payload) |payload_fn| return payload_fn(agent.context, arena);
+        var out: std.Io.Writer.Allocating = .init(arena);
+        payload_module.write(&out.writer, payload_module.NONE) catch return error.OutOfMemory;
+        return out.written();
+    }
+
+    pub fn notice(agent: Agent, text: []const u8) error{OutOfMemory}!void {
+        const notice_fn = agent.vtable.notice orelse return;
+        return notice_fn(agent.context, text);
     }
 };
 

@@ -147,7 +147,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .await = .{ .fields = null, .usage = "await(v)", .returns = "v, or the value of v() when v is a function" },
     .outcome = .{ .fields = null, .usage = "outcome()", .returns = "the details of the last call, null without details, nil before any call" },
     .wait = .{ .fields = &.{ "ids", "mail", "seconds", "call", "timeout" }, .usage = "wait{ids?, mail?, seconds?}", .returns = "the runs or mail that ended the wait" },
-    .start = .{ .fields = &.{ "task", "step", "of", "scout", "scout_skip", "plan", "name", "model", "effort", "worktree", "lessons" }, .usage = "start{task, step?, of?, scout or scout_skip}", .returns = "{run, text}" },
+    // A start without a step needs a name (04 §2): the tool refuses it, so the helper takes it.
+    .start = .{ .fields = &.{ "task", "step", "of", "scout", "scout_skip", "plan", "name", "model", "effort", "worktree", "policy", "lessons" }, .usage = "start{task, step?, of?, scout or scout_skip, name (required without step), model?, worktree?, policy?, lessons?}", .returns = "{run, text}" },
     .plan = .{ .fields = &.{ "title", "summary", "steps", "plan", "step", "state", "brief" }, .usage = "plan{title, steps} or plan{step=N, state?, brief?}", .returns = "{plan, text}" },
     .close = .{ .fields = &.{ "step", "checks", "brief", "plan" }, .usage = "close{step, checks}", .returns = "{text}" },
     .review = .{ .fields = &.{ "verdict", "text", "step", "plan" }, .usage = "review{verdict, text, step?}", .returns = "{text}" },

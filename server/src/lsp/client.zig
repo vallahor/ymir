@@ -354,7 +354,9 @@ pub const Client = struct {
                 try rows.locations(result);
             },
         }
-        return .{ .text = try render(arena, request.kind, shown, config.server, rows.items.items, rows.cut), .items = rows.items.items, .truncated = rows.cut, .source = .server };
+        // References come sorted by path, then line.
+        if (request.kind == .references) std.mem.sort(Item, rows.items.items, {}, path_line_less);
+        return .{ .text = try render(arena, request.kind, shown, config.server, rows.items.items, rows.cut, rows.left), .items = rows.items.items, .truncated = rows.cut, .source = .server };
     }
 
     const Synced = struct {
@@ -597,6 +599,7 @@ pub const Client = struct {
         const finder = client.options.fallback orelse return .{ .text = try std.fmt.allocPrint(arena, "lsp: {s}; no definition finder answers.\n", .{why}), .failed = true, .outcome = .unavailable, .reason = why };
         var items: std.ArrayList(Item) = .empty;
         var cut = false;
+        var left: usize = 0;
         const lines = try line_finder.split_lines(arena, data);
         const name = last_part(request.symbol);
         switch (request.kind) {
@@ -618,17 +621,18 @@ pub const Client = struct {
             .references => {
                 const refs = try finder.refs(arena, absolute, data, request.symbol) orelse &.{};
                 for (refs) |r| {
+                    if (r.kind == .comment or r.line == 0 or r.line > lines.len) continue;
                     if (items.items.len >= ROWS_MAX) {
                         cut = true;
-                        break;
+                        left += 1;
+                        continue;
                     }
-                    if (r.kind == .comment or r.line == 0 or r.line > lines.len) continue;
                     try items.append(arena, .{ .path = shown, .line = r.line, .text = std.mem.trim(u8, lines[r.line - 1], " \t") });
                 }
             },
         }
         const head = try std.fmt.allocPrint(arena, "lsp: {s}; tree-sitter or the line finder answers, by syntax only.\n", .{why});
-        const body = try render(arena, request.kind, shown, "syntax", items.items, cut);
+        const body = try render(arena, request.kind, shown, "syntax", items.items, cut, left);
         return .{ .text = try std.mem.concat(arena, u8, &.{ head, body }), .items = items.items, .truncated = cut, .source = .finder, .outcome = .unavailable, .reason = why };
     }
 };
@@ -853,6 +857,8 @@ const Rows = struct {
     arena: Allocator,
     items: std.ArrayList(Item) = .empty,
     cut: bool = false,
+    /// The rows `add` left out after ROWS_MAX.
+    left: usize = 0,
     files: std.ArrayList(File) = .empty,
 
     const File = struct { path: []const u8, lines: []const []const u8 };
@@ -874,6 +880,7 @@ const Rows = struct {
     fn add(rows: *Rows, item: Item) Allocator.Error!void {
         if (rows.items.items.len >= ROWS_MAX) {
             rows.cut = true;
+            rows.left += 1;
             return;
         }
         try rows.items.append(rows.arena, item);
@@ -993,15 +1000,37 @@ fn hover_text(arena: Allocator, result: JsonValue) Allocator.Error![]const u8 {
     return out.items;
 }
 
-fn render(arena: Allocator, kind: Kind, path: []const u8, by: []const u8, items: []const Item, cut: bool) Allocator.Error![]const u8 {
+fn path_line_less(_: void, a: Item, b: Item) bool {
+    return switch (std.mem.order(u8, a.path, b.path)) {
+        .lt => true,
+        .gt => false,
+        .eq => a.line < b.line,
+    };
+}
+
+/// The answer's text. References start with a line of the count, the files and the server; `left` rows over ROWS_MAX end it.
+fn render(arena: Allocator, kind: Kind, path: []const u8, by: []const u8, items: []const Item, cut: bool, left: usize) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.print(arena, "lsp {t} {s} ({s}): {d} rows{s}\n", .{ kind, path, by, items.len, if (cut) try std.fmt.allocPrint(arena, ", cut at {d}", .{if (kind == .diagnostics) DIAGNOSTICS_MAX else ROWS_MAX}) else "" });
-    for (items) |item| {
-        if (item.column > 0) {
-            try out.print(arena, "{s}:{d}:{d}: {s}\n", .{ item.path, item.line, item.column, item.text });
-        } else try out.print(arena, "{s}:{d}: {s}\n", .{ item.path, item.line, item.text });
+    if (kind == .references) {
+        var files: usize = 0;
+        for (items, 0..) |item, index| {
+            if (index == 0 or !std.mem.eql(u8, items[index - 1].path, item.path)) files += 1;
+        }
+        const count = items.len + left;
+        try out.print(arena, "{d} reference{s} in {d} file{s} ({s})\n", .{ count, if (count == 1) "" else "s", files, if (files == 1) "" else "s", by });
+        for (items) |item| try write_item(arena, &out, item);
+        if (left > 0) try out.print(arena, "… {d} more (path= with line= narrows to one use)\n", .{left});
+        return out.items;
     }
+    try out.print(arena, "lsp {t} {s} ({s}): {d} rows{s}\n", .{ kind, path, by, items.len, if (cut) try std.fmt.allocPrint(arena, ", cut at {d}", .{if (kind == .diagnostics) DIAGNOSTICS_MAX else ROWS_MAX}) else "" });
+    for (items) |item| try write_item(arena, &out, item);
     return out.items;
+}
+
+fn write_item(arena: Allocator, out: *std.ArrayList(u8), item: Item) Allocator.Error!void {
+    if (item.column > 0) {
+        try out.print(arena, "{s}:{d}:{d}: {s}\n", .{ item.path, item.line, item.column, item.text });
+    } else try out.print(arena, "{s}:{d}: {s}\n", .{ item.path, item.line, item.text });
 }
 
 // ---- socket I/O with deadlines

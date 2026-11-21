@@ -523,6 +523,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .backend = backend,
         .home = folders.home,
         .limit = if (worker_run == null) limit_route.hook() else null,
+        .shells = session_tools.harness.shells(),
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {
@@ -595,7 +596,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
                 timeout = @as(u64, @intCast(wait_ms)) * std.time.ns_per_ms;
             };
         }
-        if (runner.oracle_wants_check()) timeout = @min(timeout orelse ORACLE_CHECK_NS, ORACLE_CHECK_NS);
+        // An idle main watches its mail too: the same period.
+        if (runner.oracle_wants_check() or !runner.busy()) timeout = @min(timeout orelse ORACLE_CHECK_NS, ORACLE_CHECK_NS);
         for (try loop.wait(&events, timeout)) |ready| {
             if (ready.token != STDIN_TOKEN) continue;
             ended = try input.read(&reader);
@@ -613,6 +615,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             else => {},
         };
         runner.oracle_check() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            else => {},
+        };
+        runner.mail_watch() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
         };
@@ -1097,10 +1103,20 @@ const Models = struct {
         .usable = vt_usable,
         .selected = vt_selected,
         .capture = vt_capture,
+        .payload = vt_payload,
+        .notice = vt_notice,
     };
 
     fn vt_capture(context: *anyopaque) i64 {
         return from(context).current().capture();
+    }
+
+    fn vt_payload(context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+        return from(context).current().payload(arena);
+    }
+
+    fn vt_notice(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return from(context).current().notice(text);
     }
 
     fn from(context: *anyopaque) *Models {

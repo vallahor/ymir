@@ -251,6 +251,22 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     const answered = try client.expect("\"id\":5,");
     try testing.expect(std.mem.find(u8, answered, "\"result\":{\"ok\":1}") != null);
 
+    // The project had no project.db: the runner's start made it, with the host's bell in it.
+    {
+        const db_module = @import("../workers/db.zig");
+        const requests = @import("../workers/requests.zig");
+        const store = @import("../store/store.zig");
+        const db_path = try paths.project_file(gpa, .native, root, .project_db);
+        defer gpa.free(db_path);
+        const db_path_z = try gpa.dupeSentinel(u8, db_path, 0);
+        defer gpa.free(db_path_z);
+        var refusal: store.Refusal = undefined;
+        var db = try store.open(.project, db_path_z, .read_write, &refusal);
+        defer db.close();
+        var ports_buffer: [4]u16 = undefined;
+        try testing.expectEqual(@as(usize, 1), (try db_module.bell_ports(db, requests.HOST, &ports_buffer)).len);
+    }
+
     // An ask: the subscriber gets it under "h1"; the first answer reaches the runner with the
     // host's author; a second answer gets conflict.
     try runner.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"request/approval\",\"params\":{\"session\":\"s_1\",\"request\":\"rq\"}}\n");

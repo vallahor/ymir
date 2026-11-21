@@ -775,7 +775,8 @@ local function case_oracle(home, project)
     end
   end
   local after = project_rows(project, ("SELECT value FROM kv WHERE key = 'oracle_handler:sup:%s'"):format(session))
-  local call = project_rows(project, ("SELECT read FROM mail WHERE text = '%s'"):format(question))
+  -- The call is main's again: no route to an oracle. An idle main may take it into a turn at once.
+  local call = project_rows(project, ("SELECT count(*) FROM kv WHERE key = 'route:' || (SELECT id FROM mail WHERE text = '%s')"):format(question))
   c.conn:close()
   host:kill()
   fake:kill()
@@ -792,7 +793,7 @@ local function case_oracle(home, project)
   if oracle_left > 0 then return oracle_left .. " processes of the oracle " .. handler .. " remain 5 s after the end" end
   local left = after and after[1] and after[1][1]
   if left and left ~= "" then return "the handler stays after the end: " .. tostring(left) end
-  if not (call and call[1] and tostring(call[1][1]) == "0") then return "the call is not main's again: " .. json.encode(call) end
+  if not (call and call[1] and tostring(call[1][1]) == "0") then return "the call is still routed to the oracle: " .. json.encode(call) end
   print(("oracle: from the call row to the ask %.1f s"):format(ask_s))
 end
 
