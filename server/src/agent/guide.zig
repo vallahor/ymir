@@ -1204,6 +1204,17 @@ test "guide: a refused call is neither a verification nor a mutation" {
     try testing.expect(guide.mutated);
 }
 
+test "guide: a refused plugin call is neither a verification nor a mutation" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io };
+    const refused = [_]Call{.{ .name = "plugin__notes__write", .args = "{\"path\":\"a.zig\"}", .text = "Blocked by the global policy rule", .failed = true, .refused = true }};
+    _ = try guide.turn(arena.allocator(), context, &refused, false);
+    try testing.expect(!guide.mutated);
+}
+
 test "guide: test_file knows test names and folders" {
     for ([_][]const u8{ "a_test.zig", "test_a.py", "x/a.test.ts", "a.spec.js", "tests/a.zig", "src/__tests__/a.js" }) |path| try testing.expect(test_file(path));
     for ([_][]const u8{ "a.zig", "src/latest.zig", "contest/a.zig" }) |path| try testing.expect(!test_file(path));

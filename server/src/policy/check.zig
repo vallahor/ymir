@@ -12,6 +12,7 @@ const bash = @import("bash.zig");
 const audit = @import("audit.zig");
 const Document = @import("../wire/document.zig").Document;
 const Index = @import("../wire/document.zig").Index;
+const plugin_registry = @import("../plugin/registry.zig");
 
 pub const Action = action.Action;
 pub const Decision = action.Decision;
@@ -204,6 +205,11 @@ pub fn actions_of(arena: std.mem.Allocator, policy: *const Policy, call: Call, r
         const rest = tool["mcp__".len..];
         const split = std.mem.find(u8, rest, "__") orelse return .{ .refusal = .{ .rule = "tool", .why = "an MCP tool name without its server" } };
         try out.append(arena, .{ .kind = .mcp, .target = try std.fmt.allocPrint(arena, "{s}/{s}", .{ rest[0..split], rest[split + 2 ..] }) });
+        return .{ .actions = out.items };
+    }
+    // A plugin tool is the action `mcp plugin/tool`, the same rules as an MCP tool.
+    if (plugin_registry.split_tool_name(tool)) |split| {
+        try out.append(arena, .{ .kind = .mcp, .target = try std.fmt.allocPrint(arena, "{s}/{s}", .{ split.plugin, split.tool }) });
         return .{ .actions = out.items };
     }
     return .{ .refusal = .{
