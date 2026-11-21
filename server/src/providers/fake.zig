@@ -216,6 +216,8 @@ pub const Server = struct {
                 while (rest.len > 0 and frames <= bytes.len) : (frames += 1) {
                     const end = if (std.mem.find(u8, rest, "\n\n")) |at| at + 2 else rest.len;
                     try out.writer.writeAll(rest[0..end]);
+                    // The body writer's buffer first (one chunk), then the connection's.
+                    try out.writer.flush();
                     try out.flush();
                     rest = rest[end..];
                     if (server.frame_delay_ms > 0 and rest.len > 0) {
