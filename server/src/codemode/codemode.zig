@@ -35,6 +35,7 @@ const tool_fields = @import("tool_fields.zig");
 const trace_module = @import("trace.zig");
 const failure_module = @import("failure.zig");
 const executed = @import("executed.zig");
+const revert_module = @import("revert.zig");
 const hint_module = @import("hint.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
@@ -289,6 +290,10 @@ const Runner = struct {
     /// The project's hint lines of the calls, each once, at most HINT_LINES_MAX: after the
     /// navigation lines.
     hints: std.ArrayList([]const u8) = .empty,
+    /// The file changes the script can undo (mark, revert).
+    revert: revert_module.Revert,
+    /// The change of the last call when it was an edit or write; null: another call.
+    last_change: ?u32 = null,
 };
 
 /// The navigation lines one run shows.
@@ -342,7 +347,7 @@ fn run_parsed(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []cons
         const refused = try check.check(check.context, arena, calls);
         if (refused.len > 0) return read_ahead(arena, try refusal(arena, "", refused, source.len), options.prefetched);
     }
-    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source), .trace = trace_of(options), .clock = .start(options), .statements = try failure_module.statements(arena, &parser.ast, catalog), .top_spans = parser.ast.top_spans.items };
+    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source), .trace = trace_of(options), .clock = .start(options), .statements = try failure_module.statements(arena, &parser.ast, catalog), .top_spans = parser.ast.top_spans.items, .revert = .{ .gpa = gpa, .files = options.files } };
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
     const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner, .check = check_names, .notes = true }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -417,7 +422,7 @@ pub fn stream_run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: lu
     const tools = catalog.list();
     const names = try arena.alloc([]const u8, tools.len);
     for (tools, names) |tool, *name| name.* = tool.name;
-    s.* = .{ .runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .trace = trace_of(options), .clock = .start(options) }, .hold = hold, .names = names };
+    s.* = .{ .runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .trace = trace_of(options), .clock = .start(options), .revert = .{ .gpa = gpa, .files = options.files } }, .hold = hold, .names = names };
     const host: lua_host.Host = .{ .ctx = &s.runner, .vtable = &HOST_VTABLE };
     const gate: engine.StreamGate = .{ .context = s, .check = stream_check };
     s.end = engine.run_streamed(gpa, host, source, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &s.runner, .notes = true }, gate) catch |e| switch (e) {
@@ -624,6 +629,8 @@ fn setup(ev: *Eval) LuaFailure!void {
     try lib.set_fn(ev, ev.globals, "lsp", lua_lsp);
     try lib.set_fn(ev, ev.globals, "edit_files", lua_edit_files);
     try lib.set_fn(ev, ev.globals, "outcome", lua_outcome);
+    try lib.set_fn(ev, ev.globals, "mark", lua_mark);
+    try lib.set_fn(ev, ev.globals, "revert", lua_revert);
     for (helpers.COORDINATION) |helper| {
         const f = try lib.builtin(ev, @tagName(helper), lua_coordination);
         const vals = try ev.arena.alloc(Value, 1);
@@ -747,7 +754,12 @@ fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "{s}: {s}", .{ tool.name, why }));
     }
     const result = try nested_call(ev, runner, tool.name, args_json, form.structured, tool.effect, form.expect);
-    return give_result(ev, runner, tool.name, result, form);
+    const change = runner.last_change;
+    const out = try give_result(ev, runner, tool.name, result, form);
+    if (form.structured) {
+        if (change) |change_index| try attach_revert(ev, out[0], change_index);
+    }
+    return out;
 }
 
 /// Keeps a call's navigation line for the end of the run: once, and while there is room.
@@ -793,7 +805,8 @@ fn rewrite_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
 /// limit, the stop, the call, and its line in the "already ran" list.
 fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool, effect: catalog_module.Effect, expect: Expect) LuaFailure!Result {
     if (effect != .read) {
-        try outcome_gate(ev, runner, name);
+        // A revert's restore runs like always=true: after a failure the script did not read.
+        if (!runner.revert.busy) try outcome_gate(ev, runner, name);
         runner.effect_ran = true;
     }
     try eval.check_stop(ev, 0);
@@ -812,7 +825,10 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     if (runner.trace) |*t| traced = try t.call_start(runner.arena, at_of(ev), name, try call_path(runner.arena, args_json), effect == .read);
     runner.gate_refused = false;
     const untimed_from = runner.clock.mark();
+    const change = try runner.revert.before(runner.arena, name, try call_path(runner.arena, args_json), effect == .read);
     const result = try call_catalog(ev, runner, name, args_json, structured);
+    try runner.revert.after(runner.arena, change);
+    runner.last_change = change;
     if (UNTIMED.has(name)) runner.clock.add_untimed(runner.clock.since(untimed_from));
     if (traced) |i| {
         const t = &runner.trace.?;
@@ -958,6 +974,138 @@ const Link = struct {
         return if (result.failed) result.text else "";
     }
 };
+
+// ---- mark and revert
+
+/// e:revert() of a structured edit or write result: the method reads its change.
+fn attach_revert(ev: *Eval, result: Value, index: u32) LuaFailure!void {
+    if (result.kind != .table) return;
+    const mt = ev.o.tables.items(.mt)[@backingInt(result.u.t)];
+    if (mt == .none) return;
+    const f = try lib.builtin(ev, "revert", lua_revert_change);
+    const vals = try ev.arena.alloc(Value, 1);
+    vals[0] = value.int_value(index);
+    ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__revert", f);
+}
+
+/// mark{paths?}: a point in the script; paths: files and folders kept too, so a bash or MCP
+/// change inside them can be undone.
+fn lua_mark(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    const runner = runner_of(ev);
+    var paths: std.ArrayList([]const u8) = .empty;
+    const a = lib.arg(args, 0);
+    if (a.kind == .table) {
+        var key = NIL;
+        // Each step takes the next key of the table: bounded by its size.
+        while (value.table_next(&ev.o, a.u.t, key)) |next| {
+            if (next.k.kind == .nil) break;
+            key = next.k;
+            if (next.k.kind != .string or !std.mem.eql(u8, value.as_str(&ev.o, next.k), "paths")) return eval.throw_at_caller(ev, revert_module.MARK_USAGE);
+            if (next.v.kind == .string) try paths.append(ev.arena, value.as_str(&ev.o, next.v));
+            if (next.v.kind != .table) continue;
+            const n = value.raw_len(&ev.o, next.v.u.t);
+            var i: i64 = 1;
+            while (i <= n) : (i += 1) {
+                const path = value.raw_get(&ev.o, next.v.u.t, value.int_value(i));
+                if (path.kind == .string) try paths.append(ev.arena, value.as_str(&ev.o, path));
+            }
+        }
+    } else if (a.kind != .nil) return eval.throw_at_caller(ev, revert_module.MARK_USAGE);
+    if (runner.revert.marks.items.len >= revert_module.MARKS_MAX) {
+        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "mark: at most {d} marks in one run", .{revert_module.MARKS_MAX}));
+    }
+    const m = try runner.revert.mark(runner.arena, paths.items);
+    const t = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, t, "mark", value.int_value(m.number));
+    try value.raw_set_str(&ev.o, ev.arena, t, "files", value.int_value(m.files));
+    var over: []const u8 = "";
+    if (m.over.len > 0) over = try std.fmt.allocPrint(ev.arena, "; not kept (over {d} bytes or no folder): {s}", .{ revert_module.BUDGET, try std.mem.join(ev.arena, ", ", m.over) });
+    const text = try std.fmt.allocPrint(ev.arena, "mark {d}: {d} files kept{s}", .{ m.number, m.files, over });
+    try value.raw_set_str(&ev.o, ev.arena, t, "text", try value.str_copy(&ev.o, ev.arena, text));
+    return lib.ret1(ev, helpers.text_result(ev, t));
+}
+
+/// revert(m) or revert{m, always=true}: every change since the mark, the last first; the
+/// mark's files as they were.
+fn lua_revert(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    const runner = runner_of(ev);
+    var a = lib.arg(args, 0);
+    if (a.kind == .table and value.raw_get_str(&ev.o, a.u.t, "mark").kind == .nil) a = value.raw_get(&ev.o, a.u.t, value.int_value(1));
+    const id = if (a.kind == .table) value.raw_get_str(&ev.o, a.u.t, "mark") else NIL;
+    if (id.kind != .int or id.u.i < 1 or id.u.i > runner.revert.marks.items.len) return eval.throw_at_caller(ev, revert_module.REVERT_USAGE);
+    const got = try runner.revert.mark_targets(runner.arena, @intCast(id.u.i));
+    var undone: revert_module.Report = .{ .outside = got.outside };
+    try run_revert(ev, runner, "revert", got.targets, &undone);
+    return revert_value(ev, runner, &undone);
+}
+
+/// e:revert(): the one change of a structured edit or write result; a second call reverts
+/// nothing.
+fn lua_revert_change(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = args;
+    const runner = runner_of(ev);
+    const index: u32 = @intCast(ev.o.funcs.items(.vals)[@backingInt(f)][0].u.i);
+    var undone: revert_module.Report = .{};
+    if (runner.revert.change_target(index)) |target| {
+        const label = try std.fmt.allocPrint(runner.arena, "revert {s}", .{runner.revert.shown(target.path)});
+        try run_revert(ev, runner, label, &.{target}, &undone);
+    }
+    return revert_value(ev, runner, &undone);
+}
+
+/// Restores the targets: with a trace, one row call named `label`, its restores not named.
+fn run_revert(ev: *Eval, runner: *Runner, label: []const u8, targets: []const revert_module.Target, undone: *revert_module.Report) LuaFailure!void {
+    var traced: ?u32 = null;
+    if (runner.trace) |*t| {
+        traced = try t.label_start(runner.arena, at_of(ev), label);
+        t.inner += 1;
+    }
+    var link: Link = .{ .ev = ev, .runner = runner };
+    const restore: revert_module.Restore = .{ .context = &link, .put = restore_put };
+    runner.revert.apply(runner.arena, targets, restore, undone) catch |e| {
+        if (runner.trace) |*t| t.inner -= 1;
+        return e;
+    };
+    if (runner.trace) |*t| {
+        t.inner -= 1;
+        if (traced) |i| t.entry_end(i, !undone.ok());
+    }
+}
+
+/// A restore: a write of the content before, or a bash rm of a file the script created.
+fn restore_put(context: *anyopaque, path: []const u8, content: ?[]const u8) LuaFailure![]const u8 {
+    const link: *Link = @ptrCast(@alignCast(context));
+    const arena = link.ev.arena;
+    if (content) |bytes| return Link.write(link, arena, path, bytes);
+    const quoted = try std.mem.replaceOwned(u8, arena, path, "'", "'\\''");
+    const command = try std.fmt.allocPrint(arena, "rm -f -- '{s}'", .{quoted});
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command }, .{});
+    const result = try nested_call(link.ev, link.runner, "bash", args, false, link.effect_of("bash"), .ok);
+    return if (result.failed) result.text else "";
+}
+
+/// A revert's result: the lists of files by outcome, ok, and its text.
+fn revert_value(ev: *Eval, runner: *Runner, undone: *const revert_module.Report) LuaFailure![]const Value {
+    const t = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const lists = [_]struct { key: []const u8, paths: []const []const u8 }{
+        .{ .key = "reverted", .paths = undone.reverted.items },
+        .{ .key = "removed", .paths = undone.removed.items },
+        .{ .key = "conflicts", .paths = undone.conflicts.items },
+        .{ .key = "not_revertible", .paths = undone.not_revertible.items },
+    };
+    for (lists) |list| {
+        const array = try value.new_table(&ev.o, ev.arena, 0, .array);
+        for (list.paths, 1..) |path, i| try value.raw_set(&ev.o, ev.arena, array, value.int_value(@intCast(i)), try value.str_copy(&ev.o, ev.arena, path));
+        try value.raw_set_str(&ev.o, ev.arena, t, list.key, value.table_value(array));
+    }
+    if (undone.outside.len > 0) try value.raw_set_str(&ev.o, ev.arena, t, "outside", try value.str_copy(&ev.o, ev.arena, undone.outside));
+    try value.raw_set_str(&ev.o, ev.arena, t, "ok", value.bool_value(undone.ok()));
+    try value.raw_set_str(&ev.o, ev.arena, t, "text", try value.str_copy(&ev.o, ev.arena, try undone.text(runner.arena)));
+    return lib.ret1(ev, helpers.text_result(ev, t));
+}
 
 /// The exact bytes of a file for the helpers, as read_all reads them.
 fn read_file(ev: *Eval, path: []const u8) LuaFailure!file_helpers.Read {
@@ -1318,6 +1466,10 @@ fn outcome_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     const mt = ev.o.tables.items(.mt)[@backingInt(t.u.t)];
     const outcome = value.raw_get_str(&ev.o, mt, "__outcome");
     if (outcome.kind != .table) return lib.ret1(ev, NIL);
+    if (k.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, k), "revert")) {
+        const method = value.raw_get_str(&ev.o, mt, "__revert");
+        if (method.kind == .function) return lib.ret1(ev, method);
+    }
     const runner = runner_of(ev);
     if (runner.miss.set and runner.miss.watch == t.u.t and k.kind == .string) {
         const key = value.as_str(&ev.o, k);
@@ -1495,6 +1647,7 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
     var edited: std.ArrayList([]const u8) = .empty;
     for (calls) |call| {
         if (call.failed or call.path.len == 0 or !std.mem.eql(u8, call.name, "edit")) continue;
+        if (runner.revert.reverted.contains(call.path)) continue;
         for (edited.items) |path| {
             if (std.mem.eql(u8, path, call.path)) break;
         } else try edited.append(runner.arena, call.path);

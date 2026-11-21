@@ -6,6 +6,7 @@ const catalog_module = @import("catalog.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const trace_module = @import("trace.zig");
+const revert_module = @import("revert.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -1071,4 +1072,269 @@ test "codemode notes: a script that rewrote 2 existing files whole gets the repl
         \\tools.write{path='b.txt', content='5'}
     , o);
     try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
+}
+
+/// Files in memory behind a catalog: write and edit change them, bash runs `put PATH TEXT`,
+/// `rm -f -- 'PATH'` and `fail`; the trace and the reverts read them. "d" is a folder.
+const Disk = struct {
+    gpa: std.mem.Allocator,
+    files: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    pending: std.ArrayList(Result) = .empty,
+
+    const TOOLS = [_]Tool{
+        .{ .name = "read", .description = "", .schema_json = "{}", .effect = .read, .path_scoped = true },
+        .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },
+        .{ .name = "edit", .description = "", .schema_json = "{}", .effect = .write },
+        .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
+    };
+
+    fn deinit(disk: *Disk) void {
+        for (disk.files.keys(), disk.files.values()) |key, content| {
+            disk.gpa.free(key);
+            disk.gpa.free(content);
+        }
+        disk.files.deinit(disk.gpa);
+        for (disk.pending.items) |result| disk.gpa.free(result.text);
+        disk.pending.deinit(disk.gpa);
+    }
+
+    fn put(disk: *Disk, path: []const u8, content: []const u8) !void {
+        const copy = try disk.gpa.dupe(u8, content);
+        errdefer disk.gpa.free(copy);
+        if (disk.files.getPtr(path)) |old| {
+            disk.gpa.free(old.*);
+            old.* = copy;
+            return;
+        }
+        const key = try disk.gpa.dupe(u8, path);
+        errdefer disk.gpa.free(key);
+        try disk.files.put(disk.gpa, key, copy);
+    }
+
+    fn remove(disk: *Disk, path: []const u8) void {
+        const entry = disk.files.fetchOrderedRemove(path) orelse return;
+        disk.gpa.free(entry.key);
+        disk.gpa.free(entry.value);
+    }
+
+    fn catalog(disk: *Disk) catalog_module.Catalog {
+        return .{ .context = disk, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+    }
+
+    fn list(_: *anyopaque) []const Tool {
+        return &TOOLS;
+    }
+
+    /// The call's text: "" when it worked, else why it failed.
+    fn apply(disk: *Disk, name: []const u8, args_json: []const u8) ![]const u8 {
+        const Args = struct { path: []const u8 = "", content: []const u8 = "", oldText: []const u8 = "", newText: []const u8 = "", command: []const u8 = "" };
+        const parsed = try std.json.parseFromSlice(Args, disk.gpa, args_json, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const args = parsed.value;
+        if (std.mem.eql(u8, name, "write")) {
+            try disk.put(args.path, args.content);
+        } else if (std.mem.eql(u8, name, "edit")) {
+            const old = disk.files.get(args.path) orelse return "edit: no file";
+            const at = std.mem.find(u8, old, args.oldText) orelse return "edit: no match";
+            const new = try std.mem.concat(disk.gpa, u8, &.{ old[0..at], args.newText, old[at + args.oldText.len ..] });
+            defer disk.gpa.free(new);
+            try disk.put(args.path, new);
+        } else if (std.mem.eql(u8, name, "bash")) {
+            const command = args.command;
+            if (std.mem.startsWith(u8, command, "rm -f -- '")) {
+                disk.remove(command["rm -f -- '".len .. command.len - 1]);
+            } else if (std.mem.startsWith(u8, command, "put ")) {
+                const path, const content = std.mem.cutScalar(u8, command["put ".len..], ' ').?;
+                try disk.put(path, content);
+            } else return "exit 1";
+        }
+        return "";
+    }
+
+    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+        _ = stop;
+        const disk: *Disk = @ptrCast(@alignCast(context));
+        const failure = disk.apply(name, args_json) catch return error.OutOfMemory;
+        const text = try disk.gpa.dupe(u8, if (failure.len > 0) failure else name);
+        errdefer disk.gpa.free(text);
+        const details = if (!structured) "" else if (failure.len > 0) "{\"exit\":1}" else "{}";
+        try disk.pending.append(disk.gpa, .{ .text = text, .details_json = details, .failed = failure.len > 0 });
+        return @fromBackingInt(@intCast(disk.pending.items.len - 1));
+    }
+
+    fn wait(context: *anyopaque, id: CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result {
+        const disk: *Disk = @ptrCast(@alignCast(context));
+        const result = disk.pending.items[@backingInt(id)];
+        return .{ .text = try arena.dupe(u8, result.text), .details_json = result.details_json, .failed = result.failed };
+    }
+
+    fn workspace(disk: *Disk) trace_module.Files {
+        return .{ .context = disk, .read = read, .display = display, .list = folder };
+    }
+
+    fn read(context: *anyopaque, arena: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!trace_module.Snapshot {
+        const disk: *Disk = @ptrCast(@alignCast(context));
+        const content = disk.files.get(path) orelse return .absent;
+        return .{ .content = try arena.dupe(u8, content) };
+    }
+
+    fn display(_: *anyopaque, path: []const u8) []const u8 {
+        return path;
+    }
+
+    fn folder(context: *anyopaque, arena: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!?trace_module.Listing {
+        const disk: *Disk = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, path, "d")) return null;
+        var paths: std.ArrayList([]const u8) = .empty;
+        for (disk.files.keys()) |key| {
+            if (std.mem.startsWith(u8, key, "d/")) try paths.append(arena, try arena.dupe(u8, key));
+        }
+        return .{ .paths = paths.items, .truncated = false };
+    }
+
+    /// Runs `source` over the files; `workspace` false: the run reads no file.
+    fn go(disk: *Disk, arena: std.mem.Allocator, source: []const u8, with_files: bool) !Result {
+        var stop: std.atomic.Value(bool) = .init(false);
+        return codemode.run(testing.allocator, arena, disk.catalog(), source, .{ .stop = &stop, .files = if (with_files) disk.workspace() else null });
+    }
+};
+
+fn expect_has(text: []const u8, part: []const u8) !void {
+    if (std.mem.find(u8, text, part) == null) {
+        std.debug.print("missing: {s}\nin: {s}\n", .{ part, text });
+        return error.TestExpectedPart;
+    }
+}
+
+test "codemode revert: e:revert() restores the file one edit changed; a second call reverts nothing" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    try disk.put("a.txt", "one\n");
+    const result = try disk.go(arena_state.allocator(),
+        \\local e = tools.edit({path="a.txt", oldText="one", newText="two"}, {structured=true})
+        \\local first = e:revert()
+        \\return first.text .. " | " .. e:revert().text
+    , true);
+    try testing.expectEqualStrings("one\n", disk.files.get("a.txt").?);
+    try expect_has(result.text, "reverted: a.txt | nothing to revert");
+}
+
+test "codemode revert: revert(m) undoes each change since the mark, the last first, and removes a created file" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    try disk.put("a.txt", "one\n");
+    const result = try disk.go(arena_state.allocator(),
+        \\tools.edit{path="a.txt", oldText="one", newText="two"}
+        \\local m = mark{}
+        \\tools.edit{path="a.txt", oldText="two", newText="three"}
+        \\tools.edit{path="a.txt", oldText="three", newText="four"}
+        \\tools.write{path="b.txt", content="new"}
+        \\return revert(m).text
+    , true);
+    try testing.expectEqualStrings("two\n", disk.files.get("a.txt").?);
+    try testing.expect(!disk.files.contains("b.txt"));
+    try expect_has(result.text, "reverted: a.txt; removed: b.txt");
+}
+
+test "codemode revert: a file changed since the script's change is a conflict and stays" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    try disk.put("a.txt", "one\n");
+    const result = try disk.go(arena_state.allocator(),
+        \\local m = mark{}
+        \\tools.edit{path="a.txt", oldText="one", newText="two"}
+        \\tools.bash{command="put a.txt other"}
+        \\local r = revert(m)
+        \\return tostring(r.ok) .. " " .. r.text
+    , true);
+    try testing.expectEqualStrings("other", disk.files.get("a.txt").?);
+    try expect_has(result.text, "false conflict (changed since this script's change; left as it is): a.txt (1 bash call since the mark: only files under its paths are known)");
+}
+
+test "codemode revert: mark{paths} keeps a folder, so a bash change inside it is undone" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    try disk.put("d/x.txt", "x");
+    const result = try disk.go(arena_state.allocator(),
+        \\local m = mark{paths={"d"}}
+        \\tools.bash{command="put d/x.txt changed"}
+        \\tools.bash{command="put d/new.txt made"}
+        \\return m.text .. " | " .. revert(m).text
+    , true);
+    try testing.expectEqualStrings("x", disk.files.get("d/x.txt").?);
+    try testing.expect(!disk.files.contains("d/new.txt"));
+    try expect_has(result.text, "mark 1: 1 files kept | reverted: d/x.txt; removed: d/new.txt (2 bash calls since the mark: only files under its paths are known)");
+}
+
+test "codemode revert: a file past the budget, or a run without a workspace, is not revertible" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    const big = try testing.allocator.alloc(u8, revert_module.BUDGET + 1);
+    defer testing.allocator.free(big);
+    @memset(big, 'z');
+    try disk.put("big.txt", big);
+    try disk.put("a.txt", "one\n");
+    const script =
+        \\local m = mark{}
+        \\tools.write{path="big.txt", content="y"}
+        \\tools.write{path="a.txt", content="y"}
+        \\return revert(m).text
+    ;
+    const over = try disk.go(arena_state.allocator(), script, true);
+    try expect_has(over.text, "reverted: a.txt; not revertible (no snapshot): big.txt");
+    const blind = try disk.go(arena_state.allocator(), script, false);
+    try expect_has(blind.text, "not revertible (no snapshot): a.txt, big.txt");
+}
+
+test "codemode revert: mark takes only paths, revert only a mark" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    const bad_mark = try disk.go(arena_state.allocator(), "mark{path='a.txt'}", true);
+    try expect_has(bad_mark.text, revert_module.MARK_USAGE);
+    const bad_revert = try disk.go(arena_state.allocator(), "revert({})", true);
+    try expect_has(bad_revert.text, revert_module.REVERT_USAGE);
+}
+
+test "codemode revert: the restore of revert{m, always=true} runs after a failure the script did not read" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    try disk.put("a.txt", "one\n");
+    _ = try disk.go(arena_state.allocator(),
+        \\local m = mark{}
+        \\tools.write{path="a.txt", content="new"}
+        \\local b = tools.bash({command="fail"}, {structured=true})
+        \\revert{m, always=true}
+    , true);
+    try testing.expectEqualStrings("one\n", disk.files.get("a.txt").?);
+}
+
+test "codemode revert: a reverted edit is no edit in place in the failure summary" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    try disk.put("a.txt", "one\n");
+    try disk.put("b.txt", "one\n");
+    const result = try disk.go(arena_state.allocator(),
+        \\tools.edit{path="b.txt", oldText="one", newText="two"}
+        \\local m = mark{}
+        \\tools.edit{path="a.txt", oldText="one", newText="two"}
+        \\revert(m)
+        \\error("stop")
+    , true);
+    try expect_has(result.text, "edits in place: b.txt (applied");
 }
