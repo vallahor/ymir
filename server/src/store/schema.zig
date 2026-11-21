@@ -140,13 +140,6 @@ const project = [_]Object{
     \\ DELETE FROM step WHERE plan=OLD.id; DELETE FROM plan_link WHERE plan=OLD.id;
     \\ DELETE FROM criterion WHERE plan=OLD.id; DELETE FROM entry WHERE plan=OLD.id; END
     },
-    .{ .name = "decision", .sql =
-    \\CREATE TABLE decision (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, session TEXT NOT NULL, key TEXT NOT NULL,
-    \\ question TEXT NOT NULL, answer TEXT NOT NULL)
-    },
-    .{ .name = "decision_key", .sql =
-    \\CREATE INDEX decision_key ON decision (key)
-    },
     .{ .name = "summary", .sql =
     \\CREATE TABLE summary (session TEXT PRIMARY KEY, at INTEGER NOT NULL, through_seq INTEGER NOT NULL, text TEXT NOT NULL)
     },
