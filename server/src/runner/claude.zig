@@ -10,8 +10,9 @@
 //!   config trees writable.
 //! The child starts at the session's open; a start failure is kept, and the first prompt fails
 //! with it. Claude's session id is kept (the `SessionKeep` seam) and given back with
-//! `--resume` to the next child: a crash or an abort ends the child, and the next prompt
-//! starts a new one.
+//! `--resume` to the next child: a crash ends the child, and the next prompt starts a new one.
+//! A cancel sends Claude's interrupt control request; only a child that does not end its turn
+//! within `interrupt_wait_ms` is ended.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -53,6 +54,9 @@ const ENDED_TEXT = "Claude Code ended before the turn was done";
 const WRITE_FAILED_TEXT = "Claude Code did not take the input: its stdin is closed";
 const LINE_LIMIT_TEXT = "Claude Code sent a line over the size limit";
 const USER_DENIED_TEXT = "the user denied it";
+const INTERRUPTED_TEXT = "the turn was interrupted";
+/// A cancel waits at most this long for Claude to end its turn, then ends the child.
+pub const INTERRUPT_WAIT_MS: u32 = 2000;
 /// The settings file, beside the session's session.db.
 pub const SETTINGS_FILE = "claude-settings.json";
 /// The longest line from Claude.
@@ -226,6 +230,8 @@ pub const Config = struct {
     settings_path: []const u8 = "",
     /// The sandbox of the child; null: no sandbox.
     sandbox: ?stdio.Sandbox = null,
+    /// How long a cancel waits for Claude to end its turn.
+    interrupt_wait_ms: u32 = INTERRUPT_WAIT_MS,
 };
 
 /// The line types of Claude's stream-json output that the backend reads; others are skipped.
@@ -251,6 +257,8 @@ pub const ClaudeAgent = struct {
     live: bool = false,
     /// The failure text of the start at `open`, kept for the first prompt; null: none.
     start_failure: ?[]const u8 = null,
+    /// When a cancel's wait for the end of Claude's turn runs out; null: no cancel waits.
+    interrupt_deadline_ms: ?i64 = null,
     fd: Fd = -1,
     /// Bytes read past the last whole line.
     pending: std.ArrayList(u8) = .empty,
@@ -364,6 +372,7 @@ pub const ClaudeAgent = struct {
         claude.outstanding = 0;
         claude.message_open = false;
         claude.clear_outputs();
+        try claude.finish_interrupt();
         if (claude.live) {
             // A child that ended while idle: a new one takes the prompt.
             try claude.read_available();
@@ -384,15 +393,83 @@ pub const ClaudeAgent = struct {
         try claude.send_user(text);
     }
 
-    /// Ends the child: Claude has no turn to keep. The next prompt resumes its session in a
-    /// new child.
+    /// Sends Claude's interrupt control request: Claude ends its turn, and the child stays for
+    /// the next prompt, which drops the rest of the interrupted turn first. A failed write
+    /// ends the child.
     fn abort(context: *anyopaque) bool {
         const claude = from(context);
         if (!claude.running) return false;
-        claude.stop_child();
         claude.running = false;
         claude.clear_outputs();
+        claude.clear_ask();
+        if (!claude.live) return true;
+        var buffer: [160]u8 = undefined;
+        const line = std.fmt.bufPrint(&buffer, "{{\"type\":\"control_request\",\"request_id\":\"ymir-interrupt-{d}\",\"request\":{{\"subtype\":\"interrupt\"}}}}", .{claude.clock.wall_ms()}) catch unreachable;
+        claude.send(line) catch {
+            claude.stop_child();
+            return true;
+        };
+        claude.interrupt_deadline_ms = claude.clock.wall_ms() + claude.config.interrupt_wait_ms;
         return true;
+    }
+
+    /// Drops the rest of the interrupted turn, up to Claude's result line. Waits at most until
+    /// the cancel's deadline, then ends the child: the next prompt starts a new one.
+    fn finish_interrupt(claude: *ClaudeAgent) error{OutOfMemory}!void {
+        const deadline = claude.interrupt_deadline_ms orelse return;
+        const waits_max = claude.config.interrupt_wait_ms / @as(u32, @intCast(POLL_MS)) + 1;
+        var waits: u32 = 0;
+        while (waits <= waits_max) : (waits += 1) {
+            if (try claude.drop_interrupted()) {
+                claude.interrupt_deadline_ms = null;
+                return;
+            }
+            if (!claude.live or claude.clock.wall_ms() >= deadline) break;
+            var poll_fd = [1]std.c.pollfd{.{ .fd = claude.fd, .events = std.c.POLL.IN, .revents = 0 }};
+            _ = std.c.poll(&poll_fd, 1, POLL_MS);
+        }
+        claude.stop_child();
+    }
+
+    /// Reads what Claude sent and drops the lines of the interrupted turn. True: its result
+    /// line came. The end of the stream ends the child.
+    fn drop_interrupted(claude: *ClaudeAgent) error{OutOfMemory}!bool {
+        try claude.read_available();
+        var lines: u32 = 0;
+        while (lines < LINES_PER_PULL_MAX) : (lines += 1) {
+            const arena = claude.arena.allocator();
+            const line = try claude.take_line(arena) orelse break;
+            if (try claude.drop_line(arena, line)) return true;
+        }
+        if (claude.pending.items.len > LINE_BYTES_MAX or (lines == 0 and claude.closed)) claude.stop_child();
+        return false;
+    }
+
+    /// One line of an interrupted turn: the session id is kept, a permission prompt is
+    /// denied, the rest is dropped. True: Claude's result line, the end of the turn.
+    fn drop_line(claude: *ClaudeAgent, arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!bool {
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        const object = object_of(value) orelse return false;
+        const line_type = std.meta.stringToEnum(LineType, string_of(object.get("type")) orelse return false) orelse return false;
+        switch (line_type) {
+            .system => try claude.keep_session(string_of(object.get("session_id")) orelse return false),
+            .result => return true,
+            .control_request => {
+                const request_id = string_of(object.get("request_id")) orelse return false;
+                try claude.send_permission(request_id, .deny, "{}", INTERRUPTED_TEXT);
+            },
+            .assistant, .user, .stream_event => {},
+        }
+        return false;
+    }
+
+    fn clear_ask(claude: *ClaudeAgent) void {
+        claude.ask_request.clearRetainingCapacity();
+        claude.ask_call.clearRetainingCapacity();
+        claude.ask_input.clearRetainingCapacity();
     }
 
     fn answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
@@ -400,9 +477,7 @@ pub const ClaudeAgent = struct {
         if (!std.mem.eql(u8, call_id, claude.ask_call.items)) return;
         const behavior: Behavior = if (allow) .allow else .deny;
         claude.send_permission(claude.ask_request.items, behavior, claude.ask_input.items, USER_DENIED_TEXT) catch {};
-        claude.ask_request.clearRetainingCapacity();
-        claude.ask_call.clearRetainingCapacity();
-        claude.ask_input.clearRetainingCapacity();
+        claude.clear_ask();
     }
 
     fn next(context: *anyopaque) ?Output {
@@ -451,12 +526,8 @@ pub const ClaudeAgent = struct {
         try claude.read_available();
         var lines: u32 = 0;
         while (lines < LINES_PER_PULL_MAX) : (lines += 1) {
-            const end = std.mem.findScalar(u8, claude.pending.items, '\n') orelse break;
             const arena = claude.arena.allocator();
-            const line = try arena.dupe(u8, std.mem.trimEnd(u8, claude.pending.items[0..end], "\r"));
-            const rest = claude.pending.items.len - end - 1;
-            std.mem.copyForwards(u8, claude.pending.items[0..rest], claude.pending.items[end + 1 ..]);
-            claude.pending.shrinkRetainingCapacity(rest);
+            const line = try claude.take_line(arena) orelse break;
             try claude.handle_line(arena, line);
             if (!claude.running) return;
         }
@@ -468,6 +539,16 @@ pub const ClaudeAgent = struct {
             claude.stop_child();
             if (claude.running) try claude.outputs.append(claude.gpa, .{ .ended = ENDED_TEXT });
         }
+    }
+
+    /// The first whole line read, copied to `arena` and taken out; null: none yet.
+    fn take_line(claude: *ClaudeAgent, arena: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+        const end = std.mem.findScalar(u8, claude.pending.items, '\n') orelse return null;
+        const line = try arena.dupe(u8, std.mem.trimEnd(u8, claude.pending.items[0..end], "\r"));
+        const rest = claude.pending.items.len - end - 1;
+        std.mem.copyForwards(u8, claude.pending.items[0..rest], claude.pending.items[end + 1 ..]);
+        claude.pending.shrinkRetainingCapacity(rest);
+        return line;
     }
 
     fn read_available(claude: *ClaudeAgent) error{OutOfMemory}!void {
@@ -696,6 +777,7 @@ pub const ClaudeAgent = struct {
         claude.fd = -1;
         claude.closed = true;
         claude.message_open = false;
+        claude.interrupt_deadline_ms = null;
     }
 };
 

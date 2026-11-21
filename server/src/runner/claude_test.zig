@@ -467,3 +467,44 @@ test "runner claude: open missing: a start failure at the open fails the first p
     defer arena_state.deinit();
     try testing.expectEqualStrings(claude_module.MISSING_TEXT, try agent_turn(&fixture.claude, arena_state.allocator(), "hi"));
 }
+
+test "runner claude: cancel: the interrupt request ends Claude's turn and the same child takes the next prompt" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=slow", null);
+    defer fixture.deinit();
+    var runner = try fixture.open(.@"claude-code");
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"work slowly\"}}}");
+    try run_until(&runner, &fixture, "WORKING_1");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/interrupt\",\"params\":{\"session\":\"s_1\"}}");
+    try testing.expect(fixture.claude.live);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"quick again\"}}}");
+    try run_turn(&runner);
+    const lines = fixture.out.written();
+    // The interrupted turn's error result is dropped: the next turn gets its own reply.
+    try testing.expectEqual(@as(usize, 1), count(lines, "{\"status\":\"interrupted\""));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"data\":{\"text\":\"fake claude: quick again\"}"));
+    try testing.expectEqual(@as(usize, 0), count(lines, "error_during_execution"));
+    try testing.expectEqual(@as(usize, 1), starts(&fixture));
+}
+
+test "runner claude: cancel wait: a child that does not end its turn within the wait is ended, and a new child takes the next prompt" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=slow", null);
+    defer fixture.deinit();
+    fixture.claude.config.interrupt_wait_ms = 200;
+    var runner = try fixture.open(.@"claude-code");
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"work slowly\"}}}");
+    try run_until(&runner, &fixture, "WORKING_1");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"DEAF now\"},\"mode\":\"steer\"}}");
+    try run_until_steer(&runner, &fixture, "DEAF now");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/interrupt\",\"params\":{\"session\":\"s_1\"}}");
+    try testing.expect(fixture.claude.live);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"quick again\"}}}");
+    try run_turn(&runner);
+    try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"data\":{\"text\":\"fake claude: quick again\"}"));
+    try testing.expectEqual(@as(usize, 2), starts(&fixture));
+}
