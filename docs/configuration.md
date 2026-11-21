@@ -1,0 +1,73 @@
+# Configuration
+
+ymir reads its settings from JSON files. Each file is one JSON object: a key is a setting name,
+its value is the setting's value. The files have no version field. ymir keeps keys it does not
+know when it writes a file.
+
+## Layers
+
+A setting comes from the most specific layer that sets it, in this order (the last wins):
+
+1. **default**: the value in the table below.
+2. **global**: `~/.ymir/settings.json`. On Windows: `%USERPROFILE%\.ymir\settings.json`. With
+   `--state DIR` or `YMIR_STATE_DIR`: `DIR/settings.json`.
+3. **project shared**: `<root>/.ymir/settings.json`, committed with the repository. It only
+   narrows security: `mode`, `sandbox_net` and `sandbox_bash` apply only when they are not wider
+   than the layers below, `sandbox` applies only as `"on"`, and `policy` keeps only its deny and
+   ask rules. It may not set `env`, `secrets`, `secret_grants`, `policy_grants`, `roots_file` or
+   `net_allow`. In a working tree that is not trusted, it gives only `mode`, the sandbox keys and
+   `policy`.
+4. **project local**: `<root>/.ymir/local/settings.json`, ignored by git.
+5. **session**: `settings.json` in the session's folder.
+
+The project root is the first folder at or above the working folder that has a `.git` entry (a
+folder, or a file in a worktree). Without one, the working folder is the root.
+
+A value that is not valid for its setting, or that sits in a layer the setting does not allow,
+is refused: ymir names the file and the key, and the layer below gives the value. A file that is
+not valid JSON is an empty layer; ymir names the file and the line, and that layer's policy
+denies everything until the file is fixed. ymir reads a file again when its modification time or
+size changes.
+
+Two settings add up instead of replacing: every layer keeps its `policy` rules (lowest layer
+first), and the `secret_grants` and `policy_grants` lists of the project and session layers join.
+
+The setting `workers_budget` was removed: ymir does not read it and refuses to write it.
+
+Keys that start with `x-ymir/` belong to the server: `settings/write` refuses them.
+
+## Settings
+
+<!-- settings table: rendered from server/src/settings/table.zig -->
+| Name | Value | Default | Layers | Effect |
+|---|---|---|---|---|
+| `mode` | one of "read-only", "ask", "auto", "full" | `"auto"` | global, project shared, project local, session | The security mode: what asks. read-only denies writes, ask asks for every action that is not a read inside the workspace, auto and full allow all. The shared project file applies it only when it is not wider than the layers below. |
+| `model` | a string "provider/id" | none | global, project shared, project local, session | The model a session runs. |
+| `fallback` | a string "provider/id" | none | global, project shared, project local, session | The model to use when model is not usable here. |
+| `thinking` | one of "adaptive", "off", "low", "medium", "high", "xhigh" | `"adaptive"` | global, project shared, project local, session | The thinking level of requests. |
+| `context` | a JSON object | none | global, project shared, project local, session | Context window limits; each layer's object merges field by field into the fold policy. |
+| `tools_mode` | one of "all", "codemode" | `"all"` | global, project shared, project local, session | The tools the provider gets: all sends every tool and codemode, codemode sends codemode alone. The environment variable YMIR_TOOLS overrides it. |
+| `tools_mode_models` | an object of "provider/id" to "all" or "codemode" | none | global, project shared, project local, session | A model's own tools mode, over tools_mode. A layer replaces the object of the layers below whole. |
+| `sandbox` | one of "on", "off" | `"on"` | global, project shared, project local, session | The OS sandbox around the agent's shells, in every mode. The shared project file may only set it to on. |
+| `sandbox_net` | one of "off", "localhost", "allowlist", "on" | `"allowlist"` | global, project shared, project local, session | The network of sandboxed shells: off, localhost only, the hosts of net_allow, or open. The shared project file may only narrow it (off < localhost < allowlist < on). |
+| `net_allow` | an array of "host" or "host:port" strings | none | global, project local | The hosts sandboxed shells may reach when sandbox_net is allowlist. A leading *. matches every subdomain; no port means ports 80 and 443; :* means every port. |
+| `sandbox_bash` | one of "ask", "read", "all" | `"all"` | global, project shared, project local, session | In ask mode, which sandboxed bash calls run without a card: none, read-only commands, or all. The shared project file may only narrow it (ask < read < all). |
+| `policy` | an object whose "rules" is an array of objects | none | global, project shared, project local, session | The security policy rules. Every layer keeps its own rules; the shared project file gives only its deny and ask rules. A bad value fails closed. |
+| `secret_grants` | an array of absolute paths | none | project local, session | Hidden paths the user allowed. The project local and session lists add up. |
+| `policy_grants` | an array of non-empty strings | none | project local, session | Asked actions the user allowed ("<kind> <target>"). The project local and session lists add up. |
+| `env` | a JSON object | none | global, project local | Environment variables for the agent's processes. |
+| `secrets` | any JSON value | none | global, project local | Secret values the server masks and passes to tools. |
+| `roots_file` | a string: an absolute path or one that starts with "~/" | none | global, project local | The user's library roots file, in place of ~/.ymir/roots.json. |
+| `codemode_stream` | one of "on", "off" | `"on"` | global, project shared, project local, session | Run a codemode call's completed statements while the model still writes it. The environment variable YMIR_CODEMODE_STREAM overrides it. |
+| `effort_escalate` | one of "off", "on", "force" | `"off"` | global, project shared, project local, session | After a structured failure, send the next request one effort level up: on where the prompt cache keeps, force always, off never. |
+| `session_start` | one of "launch_folder", "git_root" | `"launch_folder"` | global, project shared, project local | Where a new session starts: the folder where ymir was started (or the path given), or the project root (the first folder at or above it with a .git entry). |
+| `claim_policy` | any JSON value | none | global, project shared, project local | How workers claim files. |
+| `checks` | any JSON value | none | global, project shared, project local | The project's checks. |
+| `gate` | any JSON value | none | global, project shared, project local | The gate a worker's result passes before a merge. |
+| `share_policy` | any JSON value | none | global, project shared, project local | What a shared session may show. |
+| `review_risky` | one of "off", "on" | `"off"` | global, project shared, project local, session | A risky diff in a worker's report gets an independent review. |
+| `review_model` | a string "provider/id" | none | global, project shared, project local, session | The model of that review; unset: the reviewer of the workers' settings. |
+| `review_timeout` | an integer of 1 or more | `15` | global, project shared, project local, session | Minutes before a review counts as failed. |
+| `languages` | an array of language entries, each an object with a non-empty "id" | none | global, project shared, project local, session | What the server knows per language, merged over the built-in list: an entry with a known id replaces the fields it gives, "remove": true removes the id, a new id goes first. |
+| `test_parsers` | an object of format name to Lua source, a .lua file or null | none | global, project shared, project local, session | Test-output parsers in Lua by format name, over the bundled ones; null removes a name. Only the global layer may name a .lua file. |
+<!-- end of settings table -->
