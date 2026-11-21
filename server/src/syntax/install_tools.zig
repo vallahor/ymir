@@ -292,7 +292,9 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
     var system: @import("../clock.zig").SystemClock = .init(io);
     const seatbelt = guard_module.detect(testing.allocator, io, system.clock(), .seatbelt);
     if (!seatbelt.available) return error.SkipZigTest;
-    const path_env = testing.environ.getAlloc(arena, "PATH") catch return error.SkipZigTest;
+    // The zig of this build first: a zig found on PATH can be a shim that needs HOME.
+    const zig_folder = std.fs.path.dirname(@import("build_options").zig_exe) orelse return error.SkipZigTest;
+    const path_env = try std.fmt.allocPrint(arena, "{s}:{s}", .{ zig_folder, testing.environ.getAlloc(arena, "PATH") catch "" });
     if (try lsp_config.find_program(arena, io, path_env, "zig") == null) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

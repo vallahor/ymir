@@ -12,6 +12,9 @@ pub fn build(b: *std.Build) void {
 
     const options = b.addOptions();
     options.addOption([]const u8, "build_id", build_id);
+    // The zig that runs this build: the grammar compile test runs it (a zig found on PATH can be a
+    // version manager's shim that needs more than PATH).
+    options.addOption([]const u8, "zig_exe", b.graph.zig_exe);
     // The fake language server the lsp client tests start (server/src/lsp/lsp_test.zig).
     const fake_lsp = b.addExecutable(.{
         .name = "fake-lsp",
