@@ -2,6 +2,7 @@
 //! cancel, the retry, the keepwarm timer, the cached prefix across turns and the tool payload.
 
 const std = @import("std");
+const metric = @import("../metric.zig");
 const testing = std.testing;
 const native_module = @import("agent.zig");
 const seam = @import("../runner/agent.zig");
@@ -672,7 +673,7 @@ test "agent core: metrics: fake prompt to first event and to completion" {
     }
     std.mem.sort(i96, &firsts, {}, std.sort.asc(i96));
     std.mem.sort(i96, &totals, {}, std.sort.asc(i96));
-    std.debug.print("metric agent fake prompt to first event: p50 {d:.3} ms, to completion: p50 {d:.3} ms ({d} runs)\n", .{
+    try metric.line("metric agent fake prompt to first event: p50 {d:.3} ms, to completion: p50 {d:.3} ms ({d} runs)", .{
         @as(f64, @floatFromInt(firsts[RUNS / 2])) / 1e6, @as(f64, @floatFromInt(totals[RUNS / 2])) / 1e6, RUNS,
     });
     try h.finish();

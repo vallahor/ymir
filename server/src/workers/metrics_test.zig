@@ -1,7 +1,9 @@
-//! Debug timings of the worker side, printed as `[metric]` lines. They prove a shape (what
+//! Debug timings of the worker side, written as `[metric]` lines to the metric file
+//! (server/src/metric.zig). They prove a shape (what
 //! scales with what), not a speed: speed claims need a ReleaseFast run on a quiet machine.
 
 const std = @import("std");
+const metric = @import("../metric.zig");
 const testing = std.testing;
 const clock_module = @import("../clock.zig");
 const run_module = @import("run.zig");
@@ -67,7 +69,7 @@ test "workers metrics: mail send and take round trip" {
         try testing.expectEqual(@as(usize, 1), mails.len);
         db_module.Mail.free_all(testing.allocator, mails);
     }
-    std.debug.print("[metric] mail round trip p50 {d:.3} us, p99 {d:.3} us, max {d:.3} us\n", .{ samples.p(50), samples.p(99), samples.p(100) });
+    try metric.line("[metric] mail round trip p50 {d:.3} us, p99 {d:.3} us, max {d:.3} us", .{ samples.p(50), samples.p(99), samples.p(100) });
 }
 
 test "workers metrics: review pair at 100 slots, actor and store parts" {
@@ -119,7 +121,7 @@ test "workers metrics: review pair at 100 slots, actor and store parts" {
     }
     const total = whole.p(50);
     const in_actor = pure.p(50);
-    std.debug.print("[metric] review pair at {d} slots p50 {d:.3} us: actor {d:.3} us, store and notices {d:.3} us\n", .{ SLOTS, total, in_actor, total - in_actor });
+    try metric.line("[metric] review pair at {d} slots p50 {d:.3} us: actor {d:.3} us, store and notices {d:.3} us", .{ SLOTS, total, in_actor, total - in_actor });
 }
 
 test "workers metrics: terminal history does not slow a start" {
@@ -151,7 +153,7 @@ test "workers metrics: terminal history does not slow a start" {
             samples.add(start);
         }
     }
-    std.debug.print("[metric] start p50 with no history {d:.3} us, with {d} terminal runs {d:.3} us\n", .{ empty.p(50), HISTORY, full.p(50) });
+    try metric.line("[metric] start p50 with no history {d:.3} us, with {d} terminal runs {d:.3} us", .{ empty.p(50), HISTORY, full.p(50) });
     // Off the request path: the start does not grow with the history.
     try testing.expect(full.p(50) < empty.p(50) * 4 + 200);
 }

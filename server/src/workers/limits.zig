@@ -8,6 +8,7 @@
 //! it had one, or TREE_UNUSED_MS without one) or when its plan ends.
 
 const std = @import("std");
+const metric = @import("../metric.zig");
 const db_module = @import("db.zig");
 const planner = @import("planner.zig");
 const actor_module = @import("actor.zig");
@@ -236,7 +237,7 @@ test "workers limits: the persisted limit round trip (Debug timing)" {
         _ = arena.reset(.retain_capacity);
     }
     std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
-    std.debug.print("[metric] limit round trip p50 {d:.3} us, p99 {d:.3} us, max {d:.3} us\n", .{
+    try metric.line("[metric] limit round trip p50 {d:.3} us, p99 {d:.3} us, max {d:.3} us", .{
         @as(f64, @floatFromInt(samples[ROUNDS / 2])) / 1000.0,
         @as(f64, @floatFromInt(samples[ROUNDS * 99 / 100])) / 1000.0,
         @as(f64, @floatFromInt(samples[ROUNDS - 1])) / 1000.0,

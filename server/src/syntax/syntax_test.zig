@@ -1,6 +1,7 @@
 //! Tests of the syntax finder: the built-in grammars, the reference kinds, the line finder
 //! fallback and the grammar store (download checks, compile failures, a user grammar).
 const std = @import("std");
+const metric = @import("../metric.zig");
 const builtin = @import("builtin");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -399,7 +400,7 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
         line_count = (try line_finder.defs(state.allocator(), .zig, source.items)).len;
         line_ns = @min(line_ns, @as(u64, @intCast(middle.untilNow(testing.io, .awake).toNanoseconds())));
     }
-    std.debug.print("\nsyntax metric: {d} lines; tree-sitter {d} defs in {d} us (parse alone {d} us, query matches alone {d} us); line finder {d} defs in {d} us (best of {d})\n", .{
+    try metric.line("syntax metric: {d} lines; tree-sitter {d} defs in {d} us (parse alone {d} us, query matches alone {d} us); line finder {d} defs in {d} us (best of {d})", .{
         std.mem.count(u8, source.items, "\n"), tree_count, tree_ns / 1000, parse_ns / 1000, match_ns / 1000, line_count, line_ns / 1000, runs,
     });
     try testing.expect(tree_count >= line_count);
@@ -438,6 +439,6 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
             const elapsed: u64 = @intCast(begin.untilNow(testing.io, .awake).toNanoseconds());
             if (run == 0) first_ns = elapsed else best_ns = @min(best_ns, elapsed);
         }
-        std.debug.print("syntax metric: {s} sample: first defs {d} us (query compile {d} us), later defs {d} us\n", .{ @tagName(id), first_ns / 1000, query_ns / 1000, best_ns / 1000 });
+        try metric.line("syntax metric: {s} sample: first defs {d} us (query compile {d} us), later defs {d} us", .{ @tagName(id), first_ns / 1000, query_ns / 1000, best_ns / 1000 });
     }
 }

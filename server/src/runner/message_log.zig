@@ -2,6 +2,7 @@
 //! this log, so the agent holds no store. A missing table has no rows.
 
 const std = @import("std");
+const metric = @import("../metric.zig");
 const sqlite = @import("../store/sqlite.zig");
 const transcript = @import("../agent/transcript.zig");
 
@@ -129,5 +130,5 @@ test "message log: metric: load 10k messages" {
     const loaded = try load(arena, &message_log);
     const elapsed = start.durationTo(std.Io.Timestamp.now(testing.io, .awake)).nanoseconds;
     try testing.expectEqual(@as(usize, MESSAGES), loaded.messages.len);
-    std.debug.print("metric message log load {d} messages: {d:.3} ms\n", .{ MESSAGES, @as(f64, @floatFromInt(elapsed)) / 1e6 });
+    try metric.line("metric message log load {d} messages: {d:.3} ms", .{ MESSAGES, @as(f64, @floatFromInt(elapsed)) / 1e6 });
 }

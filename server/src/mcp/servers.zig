@@ -5,6 +5,7 @@
 //! makes a new `Servers` at an idle boundary and ends the old one, with all its children.
 
 const std = @import("std");
+const metric = @import("../metric.zig");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Clock = @import("../clock.zig").Clock;
@@ -393,7 +394,7 @@ test "mcp servers: call overhead with a local server" {
         try testing.expectEqualStrings("ok", result.text);
     }
     std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
-    std.debug.print("mcp call overhead (Debug, stdio sh server, {d} calls): p50 {d} us, p90 {d} us, max {d} us\n", .{
+    try metric.line("mcp call overhead (Debug, stdio sh server, {d} calls): p50 {d} us, p90 {d} us, max {d} us", .{
         CALLS, samples[CALLS / 2] / 1000, samples[CALLS * 9 / 10] / 1000, samples[CALLS - 1] / 1000,
     });
 }
