@@ -357,8 +357,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // The session's tools: every shell in the OS sandbox, its network through the proxy. It
     // outlives the agent (its defer runs after the one of `models`).
     const shell_env = try env_of(arena, init.environ_map);
-    var sandbox_guard = guard_module.detect(gpa, io, system_clock.clock(), .native());
-    try guard_module.add_ps(&sandbox_guard, arena, gpa, io, system_clock.clock(), folders.home);
+    var sandbox_guard = guard_module.detect(gpa, io, .native());
+    try guard_module.add_ps(&sandbox_guard, arena, gpa, io, folders.home);
     var session_tools: SessionTools = undefined;
     session_tools.start(gpa, io, system_clock.clock(), arena, .{
         .root = if (worker_run != null) launch else root,
@@ -1505,6 +1505,8 @@ const Input = struct {
     loop: *loop_module.Loop,
     mutex: std.Io.Mutex = .init,
     pending: std.ArrayList(u8) = .empty,
+    /// Windows: signaled under the mutex when the loop takes bytes from `pending`.
+    room: std.Io.Condition = .init,
     /// Windows: the reader thread saw the end of stdin.
     eof: bool = false,
     /// macOS and Linux: stdin is a file that can seek (a redirected file). The kernel never
@@ -1549,6 +1551,7 @@ const Input = struct {
         const taken = try reader.feed(input.gpa, input.pending.items);
         std.mem.copyForwards(u8, input.pending.items[0 .. input.pending.items.len - taken], input.pending.items[taken..]);
         input.pending.shrinkRetainingCapacity(input.pending.items.len - taken);
+        if (taken > 0) input.room.signal(input.io);
         // Bytes left over wait for the next post; a full queue already wakes the loop.
         if (input.pending.items.len > 0) input.loop.post(STDIN_TOKEN) catch |err| switch (err) {
             error.QueueFull => {},
@@ -1563,25 +1566,23 @@ const Input = struct {
         while (true) {
             const count = stdin.readStreaming(input.io, &.{&buffer}) catch 0;
             var offset: usize = 0;
-            // Waits while the loop has not taken enough; each pass moves bytes or sleeps 1 ms.
+            input.mutex.lockUncancelable(input.io);
+            if (count == 0) input.eof = true;
+            // Waits while the loop has not taken enough; each pass moves bytes, and the loop
+            // signals `room` when it takes bytes.
             while (true) {
-                input.mutex.lockUncancelable(input.io);
-                if (count == 0) input.eof = true;
                 const room = PENDING_BYTES_MAX - input.pending.items.len;
                 const moved = @min(room, count - offset);
                 input.pending.appendSliceAssumeCapacity(buffer[offset .. offset + moved]);
                 offset += moved;
-                input.mutex.unlock(input.io);
                 // A full queue already wakes the loop.
                 input.loop.post(STDIN_TOKEN) catch |err| switch (err) {
                     error.QueueFull => {},
                 };
                 if (offset == count) break;
-                // A plain thread is not canceled: the sleep has no other error.
-                input.io.sleep(.fromMilliseconds(1), .awake) catch |err| switch (err) {
-                    error.Canceled => {},
-                };
+                input.room.waitUncancelable(input.io, &input.mutex);
             }
+            input.mutex.unlock(input.io);
             if (count == 0) return;
         }
     }
@@ -1881,7 +1882,7 @@ test "runner process: a session's bash call runs in the sandbox and its network 
     const gpa = testing.allocator;
     const fake = @import("../providers/fake.zig");
     var system_clock: SystemClock = .init(io);
-    const sandbox_guard = guard_module.detect(gpa, io, system_clock.clock(), .seatbelt);
+    const sandbox_guard = guard_module.detect(gpa, io, .seatbelt);
     if (!sandbox_guard.available) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -2033,7 +2034,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     });
     defer session_catalog.deinit();
     // The fake language server reads .fk files.
-    const fake_lsp = std.json.fmt(try std.Io.Dir.cwd().realPathFileAlloc(io, @import("build_options").fake_lsp, arena), .{});
+    const fake_lsp = std.json.fmt(try std.Io.Dir.cwd().realPathFileAlloc(io, @import("test_options").fake_lsp, arena), .{});
     const table = try languages.merge(arena, &.{try std.fmt.allocPrint(arena,
         \\[{{"id":"fake","extensions":[".fk"],"lsp":{{"id":"fake-lsp","command":[{f},"serve"]}}}}]
     , .{fake_lsp})});

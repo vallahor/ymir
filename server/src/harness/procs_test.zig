@@ -262,7 +262,7 @@ test "harness procs: live sandbox: a denied write fails, the proxy allows only t
     const gpa = testing.allocator;
     var fixture: Fixture = undefined;
     try fixture.init();
-    const seatbelt = guard.detect(gpa, io, fixture.system.clock(), .seatbelt);
+    const seatbelt = guard.detect(gpa, io, .seatbelt);
     if (!seatbelt.available) {
         fixture.arena_state.deinit();
         fixture.tmp.cleanup();
@@ -350,7 +350,7 @@ test "harness procs: shell call cost, warm and cold" {
     const plain_cold = try call_cost(&fixture, PLAIN, &plain, false, calls);
     try metric.line("shell call cost ({d} calls, {s}): no sandbox: warm {d} us, cold {d} us\n", .{ calls, @tagName(builtin.mode), plain_warm / 1000, plain_cold / 1000 });
     if (builtin.os.tag != .macos) return;
-    const seatbelt = guard.detect(testing.allocator, testing.io, fixture.system.clock(), .seatbelt);
+    const seatbelt = guard.detect(testing.allocator, testing.io, .seatbelt);
     if (!seatbelt.available) return;
     const arena = fixture.arena_state.allocator();
     const profile = try profile_module.build(arena, testing.io, .{ .write = &.{fixture.root}, .home = fixture.home, .net = .{ .mode = .off } });

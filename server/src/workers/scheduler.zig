@@ -230,6 +230,35 @@ pub const Scheduler = struct {
         for (effects.slice()) |effect| try scheduler.run_effect(effect);
     }
 
+    /// Takes a message whose loss leaves a run stuck: a turn end, a runner exit or the `told`
+    /// of an end notice. It has no error path. The actor's step comes first, so a failed row write cannot keep the run
+    /// running; then the full answer goes on the row; then every effect runs, also after one
+    /// fails, so the end notice and the parent's wake still go. Each failure is logged. When
+    /// the actor's own step fails (out of memory), the effects it made so far still run.
+    pub fn send_end(scheduler: *Scheduler, msg: Msg) void {
+        const index = switch (msg) {
+            .turn_ended => |t| t.run,
+            .exited => |e| e.run,
+            .told => |t| t.run,
+            // A programmer error: the other messages go through `send`.
+            else => unreachable,
+        };
+        var effects: Effects = .{};
+        scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects) catch |err| {
+            std.log.warn("workers: the end of run {d} was not fully taken: {t}", .{ index, err });
+        };
+        if (msg == .turn_ended and msg.turn_ended.end == .done) {
+            db_module.run_answer_put(scheduler.db, scheduler.actor.get(index).id, msg.turn_ended.end.done) catch |err| {
+                std.log.warn("workers: the answer of run {d} was not written: {t}", .{ index, err });
+            };
+        }
+        for (effects.slice()) |effect| {
+            scheduler.run_effect(effect) catch |err| {
+                std.log.warn("workers: an effect of the end of run {d} failed: {t}", .{ index, err });
+            };
+        }
+    }
+
     /// Admits a start request: the run is written queued before the reply goes. The actor
     /// owns `run` from here, on an error too. A run the actor took whose admission failed
     /// ends failed with cause `start`: it never runs without its reply.
@@ -407,7 +436,12 @@ pub const Scheduler = struct {
         const run = scheduler.actor.get(index);
         // The parent is a run id or `sup:<session>`: the session's own workers report to it.
         const recipient = run.parent;
-        const answer = (try db_module.run_answer(scheduler.db, gpa, run.id)) orelse try gpa.dupe(u8, "");
+        // An answer that cannot be read does not stop the notice: it then has the result line.
+        const stored = db_module.run_answer(scheduler.db, gpa, run.id) catch |err| stored: {
+            std.log.warn("workers: the answer of run {s} was not read: {t}", .{ run.id, err });
+            break :stored null;
+        };
+        const answer = stored orelse try gpa.dupe(u8, "");
         defer gpa.free(answer);
         const text = try end_text(gpa, run, scheduler.actor.subtree_usage(index), if (answer.len != 0) answer else run.result, scheduler.actor.config);
         defer gpa.free(text);
@@ -429,7 +463,7 @@ pub const Scheduler = struct {
                 if (scheduler.options.ring) |r| r.ring(watcher);
             }
         }
-        try scheduler.send(.{ .told = .{ .run = index } });
+        scheduler.send_end(.{ .told = .{ .run = index } });
     }
 
     /// Sends the nudge notice of `index` to its parent as mail from `ymir` and rings it. Not
@@ -722,6 +756,28 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
         testing.allocator.free(rows);
     }
     try testing.expectEqualStrings("HTTP 429: usage limit reached", rows[0].@"error");
+}
+
+test "workers scheduler: a turn end whose row writes fail still ends the run and tells the parent" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const p = try s.start(try new_run("yw_p", "sup:s1", false));
+    const c = try s.start(try new_run("yw_c", "yw_p", false));
+    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .children } } } });
+    // The run table is gone: the answer and every row write of the end fail. Their warnings
+    // are expected here: only errors go to the test output.
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+    try rig.t.db.exec("DROP TABLE run");
+    s.send_end(.{ .turn_ended = .{ .run = c, .end = .{ .done = "child result" } } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(c).state);
+    try testing.expect(s.actor.get(c).told);
+    // The parent heard the end: its notice is mail, and a new runner started from its session.
+    try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "yw_p"));
+    try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
+    try testing.expectEqualStrings("yw_p", rig.runners.spawned.items[rig.runners.spawned.items.len - 1]);
 }
 
 test "workers scheduler: a monitor gets the down notice; there is no other end text" {

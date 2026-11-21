@@ -15,6 +15,12 @@ pub fn build(b: *std.Build) void {
     // The zig that runs this build: the grammar compile test runs it (a zig found on PATH can be a
     // version manager's shim that needs more than PATH).
     options.addOption([]const u8, "zig_exe", b.graph.zig_exe);
+    // The test fixtures go in their own options set that only the test module imports, so
+    // `zig build` and `check` do not build them. The exe and check module get the same names
+    // with empty paths, so the test code type checks.
+    const fixture_options = b.addOptions();
+    const no_fixture_options = b.addOptions();
+    for (FIXTURE_NAMES) |name| no_fixture_options.addOption([]const u8, name, "");
     // The fake language server the lsp client tests start (server/src/lsp/lsp_test.zig).
     const fake_lsp = b.addExecutable(.{
         .name = "fake-lsp",
@@ -24,7 +30,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    options.addOptionPath("fake_lsp", fake_lsp.getEmittedBin());
+    fixture_options.addOptionPath("fake_lsp", fake_lsp.getEmittedBin());
     // The fake stdio MCP server the MCP server tests start (server/src/mcp/servers.zig).
     const fake_mcp = b.addExecutable(.{
         .name = "fake-mcp",
@@ -34,7 +40,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    options.addOptionPath("fake_mcp", fake_mcp.getEmittedBin());
+    fixture_options.addOptionPath("fake_mcp", fake_mcp.getEmittedBin());
     // The fake `claude` the Claude Code backend tests start (server/src/runner/claude_test.zig).
     const fake_claude = b.addExecutable(.{
         .name = "fake-claude",
@@ -44,31 +50,44 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    options.addOptionPath("fake_claude", fake_claude.getEmittedBin());
+    fixture_options.addOptionPath("fake_claude", fake_claude.getEmittedBin());
 
-    const server = b.addModule("ymir_server", .{
-        .root_source_file = b.path("server/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    server.addOptions("build_options", options);
-    // The settings doc test compares docs/configuration.md with the settings table.
-    server.addAnonymousImport("configuration_doc", .{ .root_source_file = b.path("docs/configuration.md") });
-    // server_info.wire is the fnv64a hash of the wire schema text.
-    server.addAnonymousImport("wire_schema", .{ .root_source_file = b.path("docs/api/schema-v1.json") });
-    // The Lua custom-wire example, loaded unchanged by the plugin tests.
-    server.addAnonymousImport("custom_wire_lua", .{ .root_source_file = b.path("examples/plugins/custom_wire_lua/plugin.lua") });
-    server.addAnonymousImport("custom_wire_lua_manifest", .{ .root_source_file = b.path("examples/plugins/custom_wire_lua/plugin.json") });
-    link_sqlite(b, server, target);
-    link_tree_sitter(b, server, target);
     // The native plugin ABI: the server reads the header's own translation.
     const plugin_header = b.addTranslateC(.{
         .root_source_file = b.path("sdk/plugin/ymir_plugin.h"),
         .target = target,
         .optimize = optimize,
     }).createModule();
-    server.addImport("ymir_plugin_h", plugin_header);
+    // Two modules on the same sources: the exe and check use `server`, the test run uses
+    // `server_test`. Only their `test_options` differ; the C libraries are built once.
+    const server = b.addModule("ymir_server", .{
+        .root_source_file = b.path("server/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const server_test = b.createModule(.{
+        .root_source_file = b.path("server/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const modules = [_]*std.Build.Module{ server, server_test };
+    for (modules) |module| {
+        module.addOptions("build_options", options);
+        // The settings doc test compares docs/configuration.md with the settings table.
+        module.addAnonymousImport("configuration_doc", .{ .root_source_file = b.path("docs/configuration.md") });
+        // server_info.wire is the fnv64a hash of the wire schema text.
+        module.addAnonymousImport("wire_schema", .{ .root_source_file = b.path("docs/api/schema-v1.json") });
+        // The Lua custom-wire example, loaded unchanged by the plugin tests.
+        module.addAnonymousImport("custom_wire_lua", .{ .root_source_file = b.path("examples/plugins/custom_wire_lua/plugin.lua") });
+        module.addAnonymousImport("custom_wire_lua_manifest", .{ .root_source_file = b.path("examples/plugins/custom_wire_lua/plugin.json") });
+        module.addImport("ymir_plugin_h", plugin_header);
+    }
+    server.addOptions("test_options", no_fixture_options);
+    server_test.addOptions("test_options", fixture_options);
+    link_sqlite(b, &modules, target);
+    link_tree_sitter(b, &modules, target);
     // The native plugin examples the plugin tests load: the custom wire in Zig and a tool in C.
     const custom_wire_native = b.addLibrary(.{
         .name = "custom_wire_native",
@@ -80,7 +99,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "ymir_plugin_h", .module = plugin_header }},
         }),
     });
-    options.addOptionPath("custom_wire_native", custom_wire_native.getEmittedBin());
+    fixture_options.addOptionPath("custom_wire_native", custom_wire_native.getEmittedBin());
     const hello_c = b.addLibrary(.{
         .name = "hello_c",
         .linkage = .dynamic,
@@ -88,7 +107,7 @@ pub fn build(b: *std.Build) void {
     });
     hello_c.root_module.addIncludePath(b.path("sdk/plugin"));
     hello_c.root_module.addCSourceFile(.{ .file = b.path("examples/plugins/hello_c/plugin.c"), .flags = &.{"-std=c11"} });
-    options.addOptionPath("hello_c", hello_c.getEmittedBin());
+    fixture_options.addOptionPath("hello_c", hello_c.getEmittedBin());
 
     const exe = b.addExecutable(.{
         .name = "ymir-server",
@@ -106,7 +125,7 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     b.step("run", "Run ymir-server").dependOn(&run_cmd.step);
 
-    const server_tests = b.addTest(.{ .root_module = server, .filters = test_filters });
+    const server_tests = b.addTest(.{ .root_module = server_test, .filters = test_filters });
     b.step("test", "Run the tests").dependOn(&b.addRunArtifact(server_tests).step);
 
     // The project scripts run on the binary just built, from the repository root, on every OS.
@@ -132,6 +151,9 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&check_exe.step);
     check.dependOn(&check_tests.step);
 }
+
+/// The fixture paths of `test_options`: binaries and libraries the tests start or load.
+const FIXTURE_NAMES = [_][]const u8{ "fake_lsp", "fake_mcp", "fake_claude", "custom_wire_native", "hello_c" };
 
 /// `ymir-server script FILE BIN`: FILE gets the binary's path as arg[1].
 fn script_step(b: *std.Build, exe: *std.Build.Step.Compile, file: []const u8) *std.Build.Step.Run {
@@ -163,7 +185,7 @@ const BUILTIN_GRAMMARS = [_]BuiltinGrammar{
 /// The tree-sitter runtime (`src/lib.c` of the published 0.27.1 crate, without
 /// TREE_SITTER_FEATURE_WASM: no wasm grammars) and the built-in grammars, in one static library.
 /// The sources are pinned by their build.zig.zon hashes.
-fn link_tree_sitter(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+fn link_tree_sitter(b: *std.Build, modules: []const *std.Build.Module, target: std.Build.ResolvedTarget) void {
     const runtime = b.dependency("tree_sitter", .{});
     const library = c_library(b, target, "tree_sitter");
     library.root_module.addIncludePath(runtime.path("src"));
@@ -172,7 +194,7 @@ fn link_tree_sitter(b: *std.Build, module: *std.Build.Module, target: std.Build.
         .file = runtime.path("src/lib.c"),
         .flags = &.{ "-std=c11", "-D_DEFAULT_SOURCE", "-D_BSD_SOURCE", "-D_DARWIN_C_SOURCE" },
     });
-    module.linkLibrary(library);
+    for (modules) |module| module.linkLibrary(library);
     // One library per grammar: each one includes its own `tree_sitter/*.h` from its source folder.
     for (BUILTIN_GRAMMARS) |grammar| {
         const source = b.dependency(grammar.dependency, .{});
@@ -186,7 +208,7 @@ fn link_tree_sitter(b: *std.Build, module: *std.Build.Module, target: std.Build.
             .file = source.path(b.fmt("{s}/scanner.c", .{grammar.src})),
             .flags = &.{"-std=c11"},
         });
-        module.linkLibrary(grammar_library);
+        for (modules) |module| module.linkLibrary(grammar_library);
     }
 }
 
@@ -207,9 +229,9 @@ fn c_library(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8) 
 /// macOS links the system SQLite (the SDK's library), so A/B runs against other builds on the
 /// same machine measure the same library. Linux and Windows compile the official amalgamation
 /// of the same release (build.zig.zon), so every target has the same SQLite features.
-fn link_sqlite(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+fn link_sqlite(b: *std.Build, modules: []const *std.Build.Module, target: std.Build.ResolvedTarget) void {
     if (target.result.os.tag == .macos) {
-        module.linkSystemLibrary("sqlite3", .{});
+        for (modules) |module| module.linkSystemLibrary("sqlite3", .{});
         return;
     }
     const source = b.lazyDependency("sqlite", .{}) orelse return;
@@ -234,5 +256,5 @@ fn link_sqlite(b: *std.Build, module: *std.Build.Module, target: std.Build.Resol
             "-DSQLITE_OMIT_LOAD_EXTENSION",
         },
     });
-    module.linkLibrary(library);
+    for (modules) |module| module.linkLibrary(library);
 }

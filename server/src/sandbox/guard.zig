@@ -172,16 +172,13 @@ pub const Status = struct {
 /// Probes the running system: macOS needs `sandbox-exec` and must not already run inside a
 /// sandbox (Seatbelt refuses a second one; the outer one holds); Linux needs bwrap. The probe
 /// starts a process, so the caller's thread must not own a loop.
-pub fn detect(gpa: std.mem.Allocator, io: std.Io, clock: Clock, kind: Kind) Guard {
+pub fn detect(gpa: std.mem.Allocator, io: std.Io, kind: Kind) Guard {
     switch (kind) {
         .seatbelt => {
             if (!file_exists(io, seatbelt.SANDBOX_EXEC)) return .{ .kind = kind, .available = false, .why = seatbelt.SANDBOX_EXEC ++ " is missing" };
-            var output = process.child.run(gpa, io, clock, .{
-                .argv = &.{ seatbelt.SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true" },
-                .env = &.{},
-            }, 10 * std.time.ns_per_s) catch return .{ .kind = kind, .available = false, .why = "the sandbox probe could not run" };
-            defer output.deinit(gpa);
-            if (!output.end.success()) return .{ .kind = kind, .available = false, .why = "already inside a sandbox (its rules apply)" };
+            const success = run_once(gpa, io, &.{ seatbelt.SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true" }, PROBE_TIMEOUT_MS) catch
+                return .{ .kind = kind, .available = false, .why = "the sandbox probe could not run" };
+            if (!success) return .{ .kind = kind, .available = false, .why = "already inside a sandbox (its rules apply)" };
             return .{ .kind = kind, .available = true };
         },
         .bwrap => {
@@ -196,7 +193,7 @@ pub fn detect(gpa: std.mem.Allocator, io: std.Io, clock: Clock, kind: Kind) Guar
 /// the copy when it is missing. The folder is allocated in `arena`. Nothing when the copy cannot
 /// be made: a command in the sandbox then finds `/bin/ps`, which Seatbelt refuses to run. Starts
 /// processes, so the caller's thread must not own a loop.
-pub fn add_ps(guard: *Guard, arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, clock: Clock, home: []const u8) error{OutOfMemory}!void {
+pub fn add_ps(guard: *Guard, arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, home: []const u8) error{OutOfMemory}!void {
     if (builtin.os.tag != .macos) return;
     if (!guard.available or guard.kind != .seatbelt or home.len == 0) return;
     var parts: [seatbelt.PS_FOLDER.len + 1][]const u8 = undefined;
@@ -216,12 +213,8 @@ pub fn add_ps(guard: *Guard, arena: std.mem.Allocator, gpa: std.mem.Allocator, i
         &.{ "/usr/bin/codesign", "-s", "-", "-f", temp },
     };
     for (steps) |argv| {
-        var output = process.child.run(gpa, io, clock, .{ .argv = argv, .env = &.{} }, 20 * std.time.ns_per_s) catch {
-            std.Io.Dir.cwd().deleteFile(io, temp) catch {};
-            return;
-        };
-        defer output.deinit(gpa);
-        if (!output.end.success()) {
+        const success = run_once(gpa, io, argv, PS_STEP_TIMEOUT_MS) catch false;
+        if (!success) {
             std.Io.Dir.cwd().deleteFile(io, temp) catch {};
             return;
         }
@@ -231,6 +224,29 @@ pub fn add_ps(guard: *Guard, arena: std.mem.Allocator, gpa: std.mem.Allocator, i
         return;
     };
     guard.ps_dir = dir;
+}
+
+/// The time limits and the output limit of the one-shot commands of `detect` and `add_ps`.
+const PROBE_TIMEOUT_MS = 10 * std.time.ms_per_s;
+const PS_STEP_TIMEOUT_MS = 20 * std.time.ms_per_s;
+const ONE_SHOT_OUTPUT_MAX = 64 * 1024;
+
+/// Runs a one-shot command with an empty environment and waits at most `timeout_ms`; true:
+/// it exited with 0. These commands start no process tree, so std's run is enough.
+fn run_once(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, timeout_ms: i64) std.process.RunError!bool {
+    const no_environment: std.process.Environ.Map = .init(gpa);
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
+    const result = try std.process.run(gpa, io, .{
+        .argv = argv,
+        .environ_map = &no_environment,
+        .stdout_limit = .limited(ONE_SHOT_OUTPUT_MAX),
+        .stderr_limit = .limited(ONE_SHOT_OUTPUT_MAX),
+        // One deadline for the whole run, not one per read.
+        .timeout = timeout.toDeadline(io),
+    });
+    gpa.free(result.stdout);
+    gpa.free(result.stderr);
+    return result.term.success();
 }
 
 fn file_exists(io: std.Io, path: []const u8) bool {

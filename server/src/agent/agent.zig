@@ -1114,15 +1114,19 @@ pub const Native = struct {
             try native.push_tool_start(&slots[index]);
             slots[index].allowed = try native.admit(&slots[index]);
         }
-        var threads: [CALLS_MAX]?std.Thread = @splat(null);
-        for (order, 0..) |index, k| {
+        // One task per read; each writes only its own slot. With no free thread the Io runs the
+        // read here.
+        var group: std.Io.Group = .init;
+        for (order) |index| {
             if (!slots[index].allowed or native.stopped()) continue;
-            // No thread: the read runs here; the spawn error needs no other handling.
-            threads[k] = std.Thread.spawn(.{}, run_read, .{ native, &slots[index] }) catch null;
-            if (threads[k] == null) run_read(native, &slots[index]);
+            group.async(native.io, run_read, .{ native, &slots[index] });
         }
-        for (order, 0..) |index, k| {
-            if (threads[k]) |thread| thread.join();
+        // The turn runs on its own thread, so no Io cancel request reaches it. If one does, every
+        // read has still run when `await` returns; the request stays armed for the next point.
+        group.await(native.io) catch |err| switch (err) {
+            error.Canceled => native.io.recancel(),
+        };
+        for (order) |index| {
             const slot = &slots[index];
             if (slot.allowed or !std.mem.eql(u8, slot.result.text, history_module.NOT_STARTED)) try native.push_tool_end(slot);
         }

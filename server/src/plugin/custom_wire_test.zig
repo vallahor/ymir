@@ -2,7 +2,7 @@
 //! NDJSON bytes give the same events, and every invalid record fails closed.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const build_options = @import("build_options");
+const test_options = @import("test_options");
 const custom_wire = @import("custom_wire.zig");
 const lua_plugin = @import("lua_plugin.zig");
 const native_plugin = @import("native_plugin.zig");
@@ -25,7 +25,7 @@ const Fixture = struct {
         const scratch = fixture.arena.allocator();
         const why = switch (runtime) {
             .lua => try fixture.lua.load(testing.allocator, scratch, "plugin.lua", @embedFile("custom_wire_lua"), config, null),
-            .native => try fixture.native.load(testing.allocator, scratch, build_options.custom_wire_native, config),
+            .native => try fixture.native.load(testing.allocator, scratch, test_options.custom_wire_native, config),
         };
         if (why) |text| {
             std.debug.print("{s}\n", .{text});
@@ -338,7 +338,7 @@ test "plugin hello_c: the C example built from the header registers its tool" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var plugin: native_plugin.NativePlugin = undefined;
-    try testing.expectEqual(@as(?[]const u8, null), try plugin.load(testing.allocator, arena.allocator(), build_options.hello_c, "{}"));
+    try testing.expectEqual(@as(?[]const u8, null), try plugin.load(testing.allocator, arena.allocator(), test_options.hello_c, "{}"));
     defer plugin.deinit();
     const parsed = try descriptor.parse_batch(arena.allocator(), (try plugin.invoke(arena.allocator(), "register", "{}")).text);
     try testing.expectEqualStrings("greet", parsed.descriptors[0].tool.id);
@@ -348,7 +348,7 @@ test "plugin hello_c: the C example's tool answers" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var plugin: native_plugin.NativePlugin = undefined;
-    _ = try plugin.load(testing.allocator, arena.allocator(), build_options.hello_c, "{}");
+    _ = try plugin.load(testing.allocator, arena.allocator(), test_options.hello_c, "{}");
     defer plugin.deinit();
     try testing.expectEqualStrings("{\"text\":\"hello, Ada\"}", (try plugin.invoke(arena.allocator(), "tool.greet", "{\"name\":\"Ada\"}")).text);
 }

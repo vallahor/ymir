@@ -33,7 +33,7 @@ const Fixture = struct {
         if (builtin.os.tag != .macos) return false;
         const io = testing.io;
         fixture.system = .init(io);
-        fixture.seatbelt = guard.detect(testing.allocator, io, fixture.system.clock(), .seatbelt);
+        fixture.seatbelt = guard.detect(testing.allocator, io, .seatbelt);
         if (!fixture.seatbelt.available) return false;
         fixture.tmp = testing.tmpDir(.{});
         fixture.arena_state = .init(testing.allocator);
@@ -126,7 +126,7 @@ test "sandbox macos: ps runs in the sandbox from the signed copy first on PATH" 
     defer plain.deinit(testing.allocator);
     try testing.expect(!plain.end.success());
 
-    try guard.add_ps(&fixture.seatbelt, fixture.arena_state.allocator(), testing.allocator, testing.io, fixture.system.clock(), fixture.home);
+    try guard.add_ps(&fixture.seatbelt, fixture.arena_state.allocator(), testing.allocator, testing.io, fixture.home);
     try testing.expect(fixture.exists("home/Library/Caches/ymir/sandbox-bin/ps"));
     var copied = try fixture.bash(&p, "command -v ps; ps -o pid= -p $$");
     defer copied.deinit(testing.allocator);
@@ -134,8 +134,8 @@ test "sandbox macos: ps runs in the sandbox from the signed copy first on PATH" 
     try testing.expect(std.mem.find(u8, copied.stdout, "sandbox-bin/ps\n") != null);
 
     // The second guard finds the copy and makes none.
-    var again = guard.detect(testing.allocator, testing.io, fixture.system.clock(), .seatbelt);
-    try guard.add_ps(&again, fixture.arena_state.allocator(), testing.allocator, testing.io, fixture.system.clock(), fixture.home);
+    var again = guard.detect(testing.allocator, testing.io, .seatbelt);
+    try guard.add_ps(&again, fixture.arena_state.allocator(), testing.allocator, testing.io, fixture.home);
     try testing.expectEqualStrings(fixture.seatbelt.ps_dir, again.ps_dir);
 }
 

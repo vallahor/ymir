@@ -107,6 +107,8 @@ pub const Servers = struct {
     start_failed: bool = false,
     quit: std.atomic.Value(bool) = .init(false),
     mutex: Io.Mutex = .init,
+    /// Broadcast under the mutex when a server ends (`Slot.end` is set).
+    ended: Io.Condition = .init,
     slots: [SLOTS_MAX]Slot = @splat(.{}),
 
     /// Starts the thread. `servers` must not move until `deinit`.
@@ -202,6 +204,20 @@ pub const Servers = struct {
         return .{ .ended = slot.phase == .ended, .end = slot.end };
     }
 
+    /// How the server ended, after a wait of at most `timeout` for its end; null: it has not
+    /// ended by then.
+    pub fn wait_end(servers: *Servers, id: ServerId, timeout: Io.Timeout) ?End {
+        const deadline = timeout.toDeadline(servers.io);
+        servers.lock();
+        defer servers.unlock();
+        const slot = &servers.slots[@backingInt(id)];
+        // Each pass is a wake-up from an end; the deadline bounds the loop.
+        while (slot.end == null) {
+            servers.ended.waitTimeout(servers.io, &servers.mutex, deadline) catch return null;
+        }
+        return slot.end;
+    }
+
     /// Stops the server and frees its slot; its socket closes. The caller must not use the
     /// id or the socket again.
     pub fn free(servers: *Servers, id: ServerId) void {
@@ -265,6 +281,7 @@ pub const Servers = struct {
         defer servers.unlock();
         slot.end = end;
         if (slot.phase == .running) slot.phase = .ended;
+        servers.ended.broadcast(servers.io);
     }
 
     /// Acts on what callers asked: starts and releases.

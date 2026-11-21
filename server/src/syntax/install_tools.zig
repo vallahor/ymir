@@ -290,7 +290,7 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
     const arena = state.allocator();
     const io = testing.io;
     var system: @import("../clock.zig").SystemClock = .init(io);
-    const seatbelt = guard_module.detect(testing.allocator, io, system.clock(), .seatbelt);
+    const seatbelt = guard_module.detect(testing.allocator, io, .seatbelt);
     if (!seatbelt.available) return error.SkipZigTest;
     // The zig of this build first: a zig found on PATH can be a shim that needs HOME.
     const zig_folder = std.fs.path.dirname(@import("build_options").zig_exe) orelse return error.SkipZigTest;

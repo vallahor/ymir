@@ -143,6 +143,7 @@ fn git(io: Io, memory: []u8, root: []const u8, args: []const []const u8) !Git {
         .argv = argv[0 .. 3 + args.len],
         .stdout_limit = .limited(OUTPUT_MAX),
         .stderr_limit = .limited(OUTPUT_MAX),
+        .timeout = prep_module.git_deadline(io),
     });
     return if (result.term.success()) .{ .succeeded = result.stdout } else .{ .failed = result.stderr };
 }
