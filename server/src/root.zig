@@ -3,6 +3,31 @@
 pub const build_id: []const u8 = @import("build_options").build_id;
 pub const sqlite = @import("store/sqlite.zig");
 
+/// The wire: framing, the JSON codec, the raw member scanner, the writers and the tables.
+pub const wire = struct {
+    pub const scan = @import("wire/scan.zig");
+    pub const codec = @import("wire/codec.zig");
+    pub const document = @import("wire/document.zig");
+    pub const members = @import("wire/members.zig");
+    pub const frame = @import("wire/frame.zig");
+    pub const ids = @import("wire/ids.zig");
+    pub const methods = @import("wire/methods.zig");
+    pub const errors = @import("wire/errors.zig");
+    pub const protocol = @import("wire/protocol.zig");
+    pub const event = @import("wire/event.zig");
+};
+
 test {
     _ = sqlite;
+    _ = wire.scan;
+    _ = wire.codec;
+    _ = wire.document;
+    _ = wire.members;
+    _ = wire.frame;
+    _ = wire.ids;
+    _ = wire.methods;
+    _ = wire.errors;
+    _ = wire.protocol;
+    _ = wire.event;
+    _ = @import("wire/golden_test.zig");
 }

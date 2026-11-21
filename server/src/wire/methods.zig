@@ -1,0 +1,192 @@
+//! The one method table of the session API: each method with its level, its direction, its
+//! flags and who serves it. Dispatch, the advertised method list and the checks read it.
+
+const std = @import("std");
+
+/// Rights of a client, least first.
+pub const Level = enum(u8) {
+    view,
+    mail,
+    drive,
+    admin,
+};
+
+pub const Side = enum(u8) {
+    /// A client sends the request and the server answers.
+    client,
+    /// The server sends it to clients (asks and the `event` notification).
+    server,
+};
+
+pub const Flags = packed struct(u8) {
+    /// No id and no reply.
+    notification: bool = false,
+    /// The reply carries the seq of its event; `client_request_id` applies.
+    mutating: bool = false,
+    /// Needs `capabilities.experimental`.
+    experimental: bool = false,
+    reserved: u5 = 0,
+};
+
+/// Who answers a client request of the method.
+pub const Served = enum(u8) {
+    /// Nobody: the request gets `unsupported`.
+    none,
+    host,
+    runner,
+};
+
+pub const Method = struct {
+    name: []const u8,
+    level: Level,
+    side: Side,
+    flags: Flags,
+    served: Served,
+};
+
+const mutating: Flags = .{ .mutating = true };
+const experimental: Flags = .{ .experimental = true };
+const notification: Flags = .{ .notification = true };
+const mutating_experimental: Flags = .{ .mutating = true, .experimental = true };
+
+fn entry(name: []const u8, level: Level, side: Side, flags: Flags, served: Served) Method {
+    return .{ .name = name, .level = level, .side = side, .flags = flags, .served = served };
+}
+
+pub const table = [_]Method{
+    entry("initialize", .view, .client, .{}, .host),
+    entry("initialized", .view, .client, notification, .host),
+    entry("event", .view, .server, notification, .none),
+    entry("session/read", .view, .client, .{}, .runner),
+    entry("session/subscribe", .view, .client, .{}, .host),
+    entry("session/unsubscribe", .view, .client, .{}, .host),
+    entry("session/items", .view, .client, .{}, .none),
+    entry("session/update", .admin, .client, mutating, .runner),
+    entry("session/stats", .view, .client, .{}, .runner),
+    entry("session/policy_log", .view, .client, .{}, .none),
+    entry("session/end", .admin, .client, .{}, .none),
+    entry("project/sessions", .view, .client, .{}, .none),
+    entry("session/create", .admin, .client, mutating, .host),
+    entry("session/close", .drive, .client, .{}, .host),
+    entry("turn/start", .drive, .client, mutating, .runner),
+    entry("turn/interrupt", .drive, .client, mutating, .runner),
+    entry("queue/list", .view, .client, .{}, .runner),
+    entry("queue/cancel", .drive, .client, mutating, .runner),
+    entry("queue/clear", .drive, .client, mutating, .runner),
+    entry("command/exec", .drive, .client, mutating, .runner),
+    entry("command/interrupt", .drive, .client, mutating, .runner),
+    entry("model/list", .view, .client, .{}, .runner),
+    entry("commands/list", .view, .client, .{}, .runner),
+    entry("skills/set", .admin, .client, mutating, .none),
+    entry("context/compact", .drive, .client, mutating, .runner),
+    entry("context/fold", .drive, .client, mutating, .none),
+    entry("session/fork", .admin, .client, .{}, .host),
+    entry("session/revert", .admin, .client, mutating, .none),
+    entry("session/unrevert", .admin, .client, mutating, .none),
+    entry("context/attach", .drive, .client, mutating, .none),
+    entry("workers/list", .view, .client, .{}, .none),
+    entry("workers/start", .admin, .client, .{}, .none),
+    entry("workers/resume", .admin, .client, .{}, .none),
+    entry("workers/pause", .admin, .client, .{}, .none),
+    entry("workers/cancel", .admin, .client, .{}, .none),
+    entry("workers/discard", .admin, .client, .{}, .none),
+    entry("plan/read", .view, .client, .{}, .none),
+    entry("inbox/list", .view, .client, .{}, .none),
+    entry("inbox/release", .drive, .client, mutating, .none),
+    entry("x-ymir/continuation", .drive, .client, experimental, .runner),
+    entry("mail/send", .mail, .client, .{}, .none),
+    entry("mail/call", .mail, .client, .{}, .none),
+    entry("mail/reply", .mail, .client, .{}, .none),
+    entry("participants/list", .view, .client, .{}, .host),
+    entry("share/create", .admin, .client, .{}, .none),
+    entry("share/list", .admin, .client, .{}, .none),
+    entry("share/revoke", .admin, .client, .{}, .none),
+    entry("settings/read", .view, .client, .{}, .runner),
+    // Drive for scope session; scopes project and global need admin.
+    entry("settings/write", .drive, .client, mutating, .runner),
+    entry("settings/schema", .view, .client, .{}, .none),
+    entry("request/approval", .drive, .server, .{}, .none),
+    entry("request/dialog", .drive, .server, .{}, .none),
+    entry("request/respond", .drive, .client, mutating, .runner),
+    entry("fs/list", .view, .client, .{}, .none),
+    entry("fs/read", .view, .client, .{}, .none),
+    entry("fs/write", .drive, .client, .{}, .none),
+    entry("vcs/status", .view, .client, .{}, .none),
+    entry("vcs/diff", .view, .client, .{}, .none),
+    entry("x-ymir/pty/open", .drive, .client, experimental, .none),
+    entry("x-ymir/pty/write", .drive, .client, experimental, .none),
+    entry("x-ymir/pty/resize", .drive, .client, experimental, .none),
+    entry("x-ymir/mcp/inspect", .view, .client, experimental, .runner),
+    entry("x-ymir/mcp/reload", .drive, .client, mutating_experimental, .runner),
+    entry("x-ymir/plugin/inspect", .view, .client, experimental, .runner),
+    entry("x-ymir/plugin/reload", .drive, .client, mutating_experimental, .runner),
+    entry("x-ymir/plugin/command", .drive, .client, mutating_experimental, .runner),
+    entry("x-ymir/settings/reload", .drive, .client, mutating_experimental, .none),
+    entry("x-ymir/payload", .view, .client, experimental, .runner),
+    entry("x-ymir/oracle", .drive, .client, experimental, .none),
+    entry("x-ymir/continue_at", .drive, .client, experimental, .none),
+    entry("x-ymir/usage", .view, .client, experimental, .none),
+};
+
+/// An index into `table`.
+pub const Index = enum(u8) { _ };
+
+const by_name = blk: {
+    var pairs: [table.len]struct { []const u8, Index } = undefined;
+    for (table, 0..) |method, position| pairs[position] = .{ method.name, @fromBackingInt(position) };
+    break :blk std.StaticStringMap(Index).initComptime(pairs);
+};
+
+/// The table entry of a method name; null for a method the API does not name.
+pub fn find(name: []const u8) ?Index {
+    return by_name.get(name);
+}
+
+pub fn get(index: Index) Method {
+    return table[@backingInt(index)];
+}
+
+/// The methods a server advertises in `capabilities.methods`: the client requests that someone
+/// serves, in table order. Notifications are left out, because they get no reply.
+pub const advertised: []const []const u8 = blk: {
+    var names: [table.len][]const u8 = undefined;
+    var count: usize = 0;
+    for (table) |method| {
+        if (method.side == .client and method.served != .none and !method.flags.notification) {
+            names[count] = method.name;
+            count += 1;
+        }
+    }
+    const final = names[0..count].*;
+    break :blk &final;
+};
+
+comptime {
+    // The duplicate check compares each pair of names.
+    @setEvalBranchQuota(table.len * table.len * 64);
+    std.debug.assert(table.len <= std.math.maxInt(u8));
+    for (table, 0..) |method, position| {
+        if (method.side == .server) std.debug.assert(method.served == .none);
+        for (table[0..position]) |earlier| {
+            if (std.mem.eql(u8, earlier.name, method.name)) @compileError("method twice: " ++ method.name);
+        }
+    }
+}
+
+test "methods: table lookups and the advertised list" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(usize, 69), table.len);
+    const start = get(find("turn/start").?);
+    try testing.expectEqual(Served.runner, start.served);
+    try testing.expect(start.flags.mutating);
+    try testing.expectEqual(Level.drive, start.level);
+    try testing.expect(find("turn/steer") == null);
+    try testing.expect(find("nope/never") == null);
+    try testing.expectEqual(Served.none, get(find("session/items").?).served);
+    try testing.expectEqual(@as(usize, 30), advertised.len);
+    try testing.expectEqualStrings("initialize", advertised[0]);
+    for (advertised) |name| {
+        try testing.expect(!std.mem.eql(u8, name, "initialized"));
+        try testing.expect(!std.mem.eql(u8, name, "session/items"));
+    }
+}

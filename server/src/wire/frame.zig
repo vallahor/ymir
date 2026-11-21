@@ -1,0 +1,284 @@
+//! JSON lines framing: one message per line, for every wire (clients, host, runners, tests).
+//!
+//! Lines split only on LF; a CR before the LF is dropped; U+2028 and U+2029 are text, never line
+//! ends. An input line longer than its limit is reported once and dropped up to its LF, so the
+//! next line reads again. Output goes through an `Outbox` with a byte limit; a message that does
+//! not fit tells the caller to drop or resync, never to grow without a bound.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+/// The most bytes of one message line, without its line end.
+pub const message_bytes_max: u32 = 4 * 1024 * 1024;
+/// The most bytes queued for one receiver; past it the sender resyncs the receiver.
+pub const output_bytes_max: u32 = 8 * 1024 * 1024;
+
+pub const Status = enum {
+    /// `line` holds a message.
+    line,
+    /// Feed more bytes.
+    more,
+    /// A line passed the limit; it is dropped.
+    too_long,
+};
+
+pub const Next = struct {
+    status: Status,
+    line: []const u8 = "",
+};
+
+/// Splits a byte stream into lines. The buffer is taken once at init: limit + 2 bytes (the line,
+/// a CR and the LF), so the steady state never allocates.
+pub const LineReader = struct {
+    buffer: []u8,
+    /// Bytes of `buffer` that hold data.
+    end: u32 = 0,
+    /// Bytes of `buffer` already returned or dropped.
+    start: u32 = 0,
+    /// Bytes of `buffer` known to hold no LF.
+    scanned: u32 = 0,
+    /// The most bytes of a line, without its line end.
+    limit: u32,
+    /// In a line that passed the limit.
+    skipping: bool = false,
+
+    pub fn init(gpa: std.mem.Allocator, limit: u32) std.mem.Allocator.Error!LineReader {
+        assert(limit > 0);
+        assert(limit <= message_bytes_max);
+        return .{ .buffer = try gpa.alloc(u8, limit + 2), .limit = limit };
+    }
+
+    pub fn deinit(reader: *LineReader, gpa: std.mem.Allocator) void {
+        gpa.free(reader.buffer);
+        reader.* = undefined;
+    }
+
+    /// The free space to read transport bytes into; then call `commit`. Lines returned before
+    /// are no longer valid. Never empty after `next` returned `.more`.
+    pub fn writable(reader: *LineReader) []u8 {
+        if (reader.start > 0) {
+            const pending = reader.end - reader.start;
+            std.mem.copyForwards(u8, reader.buffer[0..pending], reader.buffer[reader.start..reader.end]);
+            reader.scanned -= reader.start;
+            reader.end = pending;
+            reader.start = 0;
+        }
+        return reader.buffer[reader.end..];
+    }
+
+    pub fn commit(reader: *LineReader, count: usize) void {
+        assert(count <= reader.buffer.len - reader.end);
+        reader.end += @intCast(count);
+    }
+
+    /// Copies as many of `bytes` as fit and returns the count. Call `next` until `.more`
+    /// before the next feed.
+    pub fn feed(reader: *LineReader, bytes: []const u8) usize {
+        const free = reader.writable();
+        const count = @min(free.len, bytes.len);
+        @memcpy(free[0..count], bytes[0..count]);
+        reader.commit(count);
+        return count;
+    }
+
+    /// The next line, borrowed until the next `writable` or `feed`. Empty lines are skipped.
+    pub fn next(reader: *LineReader) Next {
+        // Each pass consumes one line end, so the buffer length bounds the loop.
+        var pass: usize = 0;
+        while (pass <= reader.buffer.len) : (pass += 1) {
+            const window = reader.buffer[reader.scanned..reader.end];
+            const found = std.mem.findScalar(u8, window, '\n') orelse {
+                reader.scanned = reader.end;
+                if (reader.skipping) {
+                    reader.start = reader.end;
+                    return .{ .status = .more };
+                }
+                // One byte more than the limit may be the CR of a CRLF.
+                if (reader.end - reader.start > reader.limit + 1) {
+                    reader.skipping = true;
+                    reader.start = reader.end;
+                    return .{ .status = .too_long };
+                }
+                return .{ .status = .more };
+            };
+            const line_feed: u32 = reader.scanned + @as(u32, @intCast(found));
+            var line_end = line_feed;
+            if (line_end > reader.start and reader.buffer[line_end - 1] == '\r') line_end -= 1;
+            const line_start = reader.start;
+            reader.start = line_feed + 1;
+            reader.scanned = reader.start;
+            if (reader.skipping) {
+                reader.skipping = false;
+                continue;
+            }
+            if (line_end - line_start > reader.limit) return .{ .status = .too_long };
+            if (line_end == line_start) continue;
+            return .{ .status = .line, .line = reader.buffer[line_start..line_end] };
+        }
+        unreachable;
+    }
+};
+
+pub const PushError = error{ MessageTooLarge, OutputFull } || std.mem.Allocator.Error;
+
+/// The bytes queued for one receiver, at most `limit`, line ends included.
+pub const Outbox = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    /// Bytes at the front already sent.
+    head: u32 = 0,
+    limit: u32,
+
+    pub fn init(limit: u32) Outbox {
+        assert(limit > 0);
+        return .{ .limit = limit };
+    }
+
+    pub fn deinit(outbox: *Outbox, gpa: std.mem.Allocator) void {
+        outbox.bytes.deinit(gpa);
+        outbox.* = undefined;
+    }
+
+    /// Bytes queued and not sent.
+    pub fn pendingBytes(outbox: *const Outbox) u32 {
+        return @as(u32, @intCast(outbox.bytes.items.len)) - outbox.head;
+    }
+
+    /// Queues one message and its LF. `error.OutputFull` leaves the queue unchanged, so the
+    /// caller can resync the receiver.
+    pub fn push(outbox: *Outbox, gpa: std.mem.Allocator, message: []const u8) PushError!void {
+        assert(message.len > 0);
+        assert(std.mem.findScalar(u8, message, '\n') == null);
+        if (message.len > message_bytes_max) return error.MessageTooLarge;
+        const size: u32 = @intCast(message.len + 1);
+        if (size > outbox.limit - outbox.pendingBytes()) return error.OutputFull;
+        if (outbox.head > 0 and outbox.bytes.items.len + size > outbox.bytes.capacity) outbox.compact();
+        try outbox.bytes.ensureUnusedCapacity(gpa, size);
+        outbox.bytes.appendSliceAssumeCapacity(message);
+        outbox.bytes.appendAssumeCapacity('\n');
+    }
+
+    /// The queued bytes to send.
+    pub fn pending(outbox: *const Outbox) []const u8 {
+        return outbox.bytes.items[outbox.head..];
+    }
+
+    /// Marks `count` queued bytes as sent.
+    pub fn consume(outbox: *Outbox, count: usize) void {
+        assert(count <= outbox.pendingBytes());
+        outbox.head += @intCast(count);
+        if (outbox.head == outbox.bytes.items.len) {
+            outbox.bytes.clearRetainingCapacity();
+            outbox.head = 0;
+        }
+    }
+
+    fn compact(outbox: *Outbox) void {
+        const rest = outbox.bytes.items[outbox.head..];
+        std.mem.copyForwards(u8, outbox.bytes.items[0..rest.len], rest);
+        outbox.bytes.shrinkRetainingCapacity(rest.len);
+        outbox.head = 0;
+    }
+};
+
+const testing = std.testing;
+
+/// Reads all lines of `parts` (fed in order) and joins them as `line|` or `!|` for a long line.
+fn readParts(reader: *LineReader, parts: []const []const u8, out: *std.ArrayList(u8)) !void {
+    for (parts) |part| {
+        var rest = part;
+        while (true) {
+            rest = rest[reader.feed(rest)..];
+            while (true) {
+                const result = reader.next();
+                switch (result.status) {
+                    .line => {
+                        try out.appendSlice(testing.allocator, result.line);
+                        try out.append(testing.allocator, '|');
+                    },
+                    .too_long => try out.appendSlice(testing.allocator, "!|"),
+                    .more => break,
+                }
+            }
+            if (rest.len == 0) break;
+        }
+    }
+}
+
+test "frame: split at every offset" {
+    const xs: [20]u8 = @splat('x');
+    const ys: [17]u8 = @splat('y');
+    const zs: [18]u8 = @splat('z');
+    const input = "{\"a\":1}\r\n\n\n{\"b\":\"\u{2028}\"}\nshort\n" ++ xs ++ "\r\n" ++
+        ys ++ "\r\n" ++ zs ++ "\nlast\r\n";
+    const expected = "{\"a\":1}|{\"b\":\"\u{2028}\"}|short|!|" ++ ys ++ "|!|last|";
+    var reader: LineReader = try .init(testing.allocator, 17);
+    defer reader.deinit(testing.allocator);
+    for (0..input.len + 1) |split| {
+        for (split..input.len + 1) |split_two| {
+            reader.start = 0;
+            reader.end = 0;
+            reader.scanned = 0;
+            reader.skipping = false;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(testing.allocator);
+            try readParts(&reader, &.{ input[0..split], input[split..split_two], input[split_two..] }, &out);
+            try testing.expectEqualStrings(expected, out.items);
+        }
+    }
+}
+
+test "frame: byte by byte, and a line without LF waits" {
+    var reader: LineReader = try .init(testing.allocator, 8);
+    defer reader.deinit(testing.allocator);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const input = "12345678\n123456789\nab";
+    for (0..input.len) |index| try readParts(&reader, &.{input[index .. index + 1]}, &out);
+    try testing.expectEqualStrings("12345678|!|", out.items);
+    try readParts(&reader, &.{"\n"}, &out);
+    try testing.expectEqualStrings("12345678|!|ab|", out.items);
+}
+
+test "frame: message limit" {
+    var reader: LineReader = try .init(testing.allocator, message_bytes_max);
+    defer reader.deinit(testing.allocator);
+    const big = try testing.allocator.alloc(u8, message_bytes_max + 2);
+    defer testing.allocator.free(big);
+    @memset(big, 'a');
+    big[message_bytes_max] = '\r';
+    big[message_bytes_max + 1] = '\n';
+    try testing.expectEqual(big.len, reader.feed(big));
+    const at_limit = reader.next();
+    try testing.expectEqual(Status.line, at_limit.status);
+    try testing.expectEqual(@as(usize, message_bytes_max), at_limit.line.len);
+    big[message_bytes_max] = 'a';
+    try testing.expectEqual(big.len, reader.feed(big));
+    try testing.expectEqual(Status.too_long, reader.next().status);
+    try testing.expectEqual(Status.more, reader.next().status);
+}
+
+test "frame: the 8,388,608-byte output limit" {
+    try testing.expectEqual(@as(u32, 8_388_608), output_bytes_max);
+    var outbox: Outbox = .init(output_bytes_max);
+    defer outbox.deinit(testing.allocator);
+    const too_large = try testing.allocator.alloc(u8, message_bytes_max + 1);
+    defer testing.allocator.free(too_large);
+    @memset(too_large, 'm');
+    try testing.expectError(error.MessageTooLarge, outbox.push(testing.allocator, too_large));
+    try testing.expectEqual(@as(u32, 0), outbox.pendingBytes());
+    // Two messages of message_bytes_max - 1 bytes and their LFs fill the limit exactly.
+    const message = too_large[0 .. message_bytes_max - 1];
+    try outbox.push(testing.allocator, message);
+    try outbox.push(testing.allocator, message);
+    try testing.expectEqual(output_bytes_max, outbox.pendingBytes());
+    try testing.expectError(error.OutputFull, outbox.push(testing.allocator, "x"));
+    try testing.expectEqual(output_bytes_max, outbox.pendingBytes());
+    outbox.consume(1);
+    try testing.expectError(error.OutputFull, outbox.push(testing.allocator, "x"));
+    outbox.consume(1);
+    try outbox.push(testing.allocator, "x");
+    try testing.expectEqual(output_bytes_max, outbox.pendingBytes());
+    try testing.expectEqualStrings("x\n", outbox.pending()[outbox.pendingBytes() - 2 ..]);
+    outbox.consume(outbox.pendingBytes());
+    try testing.expectEqual(@as(u32, 0), outbox.pendingBytes());
+}
