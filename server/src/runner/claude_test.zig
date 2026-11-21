@@ -152,7 +152,7 @@ test "runner claude: backend: a turn runs in the claude child and ends with its 
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
     defer fixture.deinit();
-    var runner = try fixture.open(.claude_code);
+    var runner = try fixture.open(.@"claude-code");
     defer runner.close();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try run_turn(&runner);
@@ -166,7 +166,7 @@ test "runner claude: missing: no claude on PATH fails the turn with the install 
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", "claude");
     defer fixture.deinit();
-    var runner = try fixture.open(.claude_code);
+    var runner = try fixture.open(.@"claude-code");
     defer runner.close();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try run_turn(&runner);
@@ -178,7 +178,7 @@ test "runner claude: backend unknown: a name that is not a backend is an error" 
 }
 
 test "runner claude: backend names: the empty name is ymir, claude-code is Claude Code" {
-    try testing.expect(try claude_module.backend_of("") == .ymir and try claude_module.backend_of("claude-code") == .claude_code);
+    try testing.expect(try claude_module.backend_of("") == .ymir and try claude_module.backend_of("claude-code") == .@"claude-code");
 }
 
 test "runner claude: backend kept: a session keeps the backend of its first open" {
@@ -187,12 +187,12 @@ test "runner claude: backend kept: a session keeps the backend of its first open
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
     defer fixture.deinit();
     {
-        var runner = try fixture.open(.claude_code);
+        var runner = try fixture.open(.@"claude-code");
         runner.close();
     }
     var runner = try fixture.open(.ymir);
     defer runner.close();
-    try testing.expectEqual(claude_module.Backend.claude_code, runner.backend);
+    try testing.expectEqual(claude_module.Backend.@"claude-code", runner.backend);
 }
 
 test "runner claude: steer cancel: the steer reaches Claude and the interrupt ends the turn interrupted" {
@@ -200,7 +200,7 @@ test "runner claude: steer cancel: the steer reaches Claude and the interrupt en
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=slow", null);
     defer fixture.deinit();
-    var runner = try fixture.open(.claude_code);
+    var runner = try fixture.open(.@"claude-code");
     defer runner.close();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"work slowly\"}}}");
     try run_until(&runner, &fixture, "WORKING_1");
@@ -218,7 +218,7 @@ test "runner claude: crash steer: Claude's end interrupts the turn and a new Cla
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=slow", null);
     defer fixture.deinit();
-    var runner = try fixture.open(.claude_code);
+    var runner = try fixture.open(.@"claude-code");
     defer runner.close();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"work slowly\"}}}");
     try run_until(&runner, &fixture, "WORKING_1");
@@ -324,7 +324,7 @@ test "runner claude: lever bypass on: without an ask the full mode is bypassPerm
 /// A turn of "hi" in a claude-code session whose enabled provider plugins are `providers`.
 fn route_turn(fixture: *Fixture, fake: *agent_module.FakeAgent, providers: []const plugin_descriptor.Provider) !void {
     var backend_agent: claude_module.BackendAgent = .{ .native = fake.agent(), .claude = fixture.claude.agent(), .route = claude_module.route_of(providers) };
-    var runner = try fixture.open_agent(backend_agent.agent(), .claude_code);
+    var runner = try fixture.open_agent(backend_agent.agent(), .@"claude-code");
     defer runner.close();
     backend_agent.backend = runner.backend;
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
@@ -340,7 +340,7 @@ test "runner claude: route native: a claude-subscription provider plugin runs th
     defer fake.deinit();
     const providers = [_]plugin_descriptor.Provider{
         .{ .id = "plain", .wire = .anthropic, .base = "https://x" },
-        .{ .id = "claude-native", .wire = .anthropic, .base = "https://api.anthropic.com", .credential_strategy = .claude_subscription },
+        .{ .id = "claude-native", .wire = .anthropic, .base = "https://api.anthropic.com", .credential_strategy = .@"claude-subscription" },
     };
     try route_turn(&fixture, &fake, &providers);
     const lines = fixture.out.written();

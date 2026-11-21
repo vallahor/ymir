@@ -473,7 +473,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     gate.db = runner.writer.db;
     backend_agent.backend = runner.backend;
     var claude_session: ClaudeSession = .{ .db = runner.writer.db, .clock = system_clock.clock() };
-    if (runner.backend == .claude_code and backend_agent.route == .child) {
+    if (runner.backend == .@"claude-code" and backend_agent.route == .child) {
         if (claude_session.load(arena)) |id| try claude_agent.set_session(id);
         claude_agent.keep = claude_session.keep();
         claude_agent.set_settings(try claude_settings.build(gpa, &gate.policy));

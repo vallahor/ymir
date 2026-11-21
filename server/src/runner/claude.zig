@@ -26,32 +26,19 @@ const plugin_descriptor = @import("../plugin/descriptor.zig");
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = stdio.Fd;
 
-/// The agent backends of a session (`--backend`, session/create's `backend`).
+/// The agent backends of a session (`--backend`, session/create's `backend`); the tags are
+/// the wire names.
 pub const Backend = enum {
     ymir,
     /// The agent with no model, for tests.
     fake,
-    claude_code,
+    @"claude-code",
 };
 
-/// The backend names at the wire edge; the empty name is the default, ymir.
-const BACKEND_NAMES = std.StaticStringMap(Backend).initComptime(.{
-    .{ "", .ymir },
-    .{ "ymir", .ymir },
-    .{ "fake", .fake },
-    .{ "claude-code", .claude_code },
-});
-
+/// The backend of a wire name; the empty name is the default, ymir.
 pub fn backend_of(text: []const u8) error{Backend}!Backend {
-    return BACKEND_NAMES.get(text) orelse error.Backend;
-}
-
-pub fn backend_name(backend: Backend) []const u8 {
-    return switch (backend) {
-        .ymir => "ymir",
-        .fake => "fake",
-        .claude_code => "claude-code",
-    };
+    if (text.len == 0) return .ymir;
+    return std.meta.stringToEnum(Backend, text) orelse error.Backend;
 }
 
 /// The provider name the backend reports in its stats.
@@ -119,7 +106,7 @@ pub fn route_of(providers: []const plugin_descriptor.Provider) Route {
     for (providers) |provider| {
         const strategy = provider.credential_strategy orelse continue;
         switch (strategy) {
-            .claude_subscription => return .native,
+            .@"claude-subscription" => return .native,
         }
     }
     return .child;
@@ -144,7 +131,7 @@ pub const BackendAgent = struct {
         const backend_agent: *BackendAgent = @ptrCast(@alignCast(context));
         return switch (backend_agent.backend) {
             .ymir, .fake => backend_agent.native,
-            .claude_code => switch (backend_agent.route) {
+            .@"claude-code" => switch (backend_agent.route) {
                 .native => backend_agent.native,
                 .child => backend_agent.claude,
             },

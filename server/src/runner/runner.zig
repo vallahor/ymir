@@ -417,7 +417,7 @@ pub const Runner = struct {
             return claude_module.backend_of(layers.plain_string(text) orelse return error.Backend);
         }
         const backend = given orelse .ymir;
-        runner.store_setting_row(arena, BACKEND_KEY, claude_module.backend_name(backend)) catch return error.Session;
+        runner.store_setting_row(arena, BACKEND_KEY, @tagName(backend)) catch return error.Session;
         return backend;
     }
 
