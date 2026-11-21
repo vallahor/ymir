@@ -559,7 +559,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .home = folders.home,
         .limit = if (worker_run == null) limit_route.hook() else null,
         .shells = session_tools.harness.shells(),
-        .gate = gate.agent_gate(),
+        .gate = gate.user_gate(),
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {

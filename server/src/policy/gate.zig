@@ -68,6 +68,12 @@ pub const PolicyGate = struct {
         return .{ .context = gate, .check_fn = check_call };
     }
 
+    /// The gate of the user's own shell lines: a refusal has no guide line, which is for the
+    /// model.
+    pub fn user_gate(gate: *PolicyGate) agent_module.Gate {
+        return .{ .context = gate, .check_fn = check_user };
+    }
+
     /// Adds one grant for the next checks. At `GRANTS_MAX` the grant is not kept: the action
     /// keeps asking, the safe side.
     pub fn grant(gate: *PolicyGate, entry: []const u8) std.mem.Allocator.Error!void {
@@ -149,11 +155,19 @@ pub const PolicyGate = struct {
 
     fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
         const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-        return gate.decide(call) catch .{ .deny = OUT_OF_MEMORY_TEXT };
+        return gate.decide(call, .model) catch .{ .deny = OUT_OF_MEMORY_TEXT };
     }
 
+    fn check_user(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
+        const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+        return gate.decide(call, .user) catch .{ .deny = OUT_OF_MEMORY_TEXT };
+    }
+
+    /// Who made the call: a refusal of the model's call may get the guide line.
+    pub const Caller = enum { model, user };
+
     /// The decision on one call; the texts are valid until the next call.
-    pub fn decide(gate: *PolicyGate, tool_call: agent_module.ToolCall) std.mem.Allocator.Error!agent_module.GateResult {
+    pub fn decide(gate: *PolicyGate, tool_call: agent_module.ToolCall, caller: Caller) std.mem.Allocator.Error!agent_module.GateResult {
         gate.mutex.lockUncancelable(gate.io);
         defer gate.mutex.unlock(gate.io);
         _ = gate.arena.reset(.retain_capacity);
@@ -163,7 +177,10 @@ pub const PolicyGate = struct {
         const outcome = try check_module.check(arena, &gate.policy, call, gate.session, gate.resolver, list.grants());
         if (outcome.decision == .allow) return .allow;
         const audit_id = try gate.write_audit(arena, call, &outcome);
-        if (outcome.decision == .deny) return .{ .deny = try gate.guided(arena, &outcome) };
+        if (outcome.decision == .deny) return .{ .deny = switch (caller) {
+            .model => try gate.guided(arena, &outcome),
+            .user => outcome.text,
+        } };
         assert(gate.session == .main);
         assert(outcome.verdicts.len == outcome.actions.len);
         var asked: std.ArrayList(u8) = .empty;
@@ -312,6 +329,11 @@ test "policy gate: the first refusal by a rule gets the guide line, a worker its
     // Another rule: its first refusal gets the line.
     const other = agent_module.ToolCall{ .id = "c2", .name = "write", .args = "{\"path\":\"/p/out/a.md\",\"content\":\"\"}" };
     try testing.expect(std.mem.endsWith(u8, gate.agent_gate().check(other).deny, "\n" ++ section.GUIDE));
+    // The user's own shell line: no line.
+    const third = agent_module.ToolCall{ .id = "c3", .name = "write", .args = "{\"path\":\"/p/out/b.md\",\"content\":\"\"}" };
+    var user: PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{rules}, .{ .workspace = "/p", .project = "/p" }), .main, clock.clock());
+    defer user.deinit();
+    try testing.expect(std.mem.find(u8, user.user_gate().check(third).deny, "[ymir guide]") == null);
     var worker: PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{rules}, .{ .workspace = "/p", .project = "/p" }), .worker, clock.clock());
     defer worker.deinit();
     try testing.expect(std.mem.endsWith(u8, worker.agent_gate().check(write).deny, "\n" ++ section.GUIDE_WORKER));

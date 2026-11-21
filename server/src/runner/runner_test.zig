@@ -1465,7 +1465,7 @@ fn start_shells(fixture: *Fixture, procs: *procs_module.Procs, system: *@import(
 fn shell_runner(fixture: *Fixture, procs: *procs_module.Procs, gate: *policy_gate.PolicyGate) !Runner {
     var options = fixture.options(fixture.root, null);
     options.shells = procs;
-    options.gate = gate.agent_gate();
+    options.gate = gate.user_gate();
     fixture.fake.gate = gate.agent_gate();
     const runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     gate.db = runner.writer.db;
