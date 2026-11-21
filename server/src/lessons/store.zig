@@ -357,7 +357,10 @@ pub fn load(arena: Allocator, s: *const Store, where: Where) Error![]Lesson {
 /// edit); a row that lesson{} wrote after the file's last change keeps its fields. Rows of
 /// files this tree lacks stay (another tree may have them) but are not served. Returns the
 /// lessons imported.
-pub fn sync(arena: Allocator, s: *Store) Error!u32 {
+///
+/// One file at a time: its bytes, chunks and parsed fields live in a scratch arena on `gpa`
+/// that is reset before the next file, so the peak is the biggest file's work, not the sum.
+pub fn sync(gpa: Allocator, arena: Allocator, s: *Store) Error!u32 {
     s.synced = true;
     var units: search.Units = .empty;
     if (s.index) |index| units = try search.units(arena, index, .lessons);
@@ -377,9 +380,15 @@ pub fn sync(arena: Allocator, s: *Store) Error!u32 {
             });
         }
     }
-    const Pending = struct { file: File, data: []const u8 };
-    var pending: std.ArrayList(Pending) = .empty;
+    // The git dates and the top folders, read once at the first import.
+    const Context = struct { dates: Dates, tops: []const []const u8 };
+    var context: ?Context = null;
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    var imported: u32 = 0;
     for (files) |file| {
+        _ = scratch_state.reset(.retain_capacity);
+        const scratch = scratch_state.allocator();
         try s.seen.put(arena, file.rel, {});
         const head = heads.get(file.rel);
         const unit_stamp = units.get(file.rel);
@@ -387,11 +396,11 @@ pub fn sync(arena: Allocator, s: *Store) Error!u32 {
         if (head) |h| {
             if (indexed and std.mem.eql(u8, h.stamp, file.stamp)) continue;
         }
-        const data = try read_file(arena, s.io, try full_path(arena, s.top, file.rel)) orelse continue;
-        const sum = try lesson.hash_text(arena, data);
+        const data = try read_file(scratch, s.io, try full_path(scratch, s.top, file.rel)) orelse continue;
+        const sum = try lesson.hash_text(scratch, data);
         if (s.index) |index| {
             const same = if (unit_stamp) |u| std.mem.eql(u8, u, sum) else false;
-            if (!same) try search.unit_put(arena, index, .lessons, file.rel, sum, try search.chunk_markdown(arena, data, file.rel, lesson.stem(file.rel)));
+            if (!same) try search.unit_put(scratch, index, .lessons, file.rel, sum, try search.chunk_markdown(scratch, data, file.rel, lesson.stem(file.rel)));
         }
         if (head) |h| {
             if (std.mem.eql(u8, h.hash, sum)) {
@@ -404,25 +413,20 @@ pub fn sync(arena: Allocator, s: *Store) Error!u32 {
                 continue;
             }
         }
-        try pending.append(arena, .{ .file = file, .data = data });
+        if (context == null) context = .{ .dates = try git_dates(arena, s), .tops = try top_dirs(arena, s) };
+        const dates = context.?.dates;
+        var l = try lesson.parse(scratch, data, file.rel);
+        l.paths = try lesson.cited_paths(scratch, data, context.?.tops, s.dir);
+        l.symbols = try cited_symbols(scratch, s, data, l.paths);
+        if (l.created == 0) l.created = dates.created.get(file.rel) orelse file.mtime_ms;
+        if (l.updated == 0) l.updated = dates.updated.get(file.rel) orelse file.mtime_ms;
+        if (try upsert(scratch, s.db, l, file.stamp, 0) > 0) imported += 1;
     }
     if (s.index) |index| {
         var it = units.keyIterator();
         while (it.next()) |unit| {
             if (!s.seen.contains(unit.*)) try search.unit_drop(index, .lessons, unit.*);
         }
-    }
-    if (pending.items.len == 0) return 0;
-    const dates = try git_dates(arena, s);
-    const tops = try top_dirs(arena, s);
-    var imported: u32 = 0;
-    for (pending.items) |p| {
-        var l = try lesson.parse(arena, p.data, p.file.rel);
-        l.paths = try lesson.cited_paths(arena, p.data, tops, s.dir);
-        l.symbols = try cited_symbols(arena, s, p.data, l.paths);
-        if (l.created == 0) l.created = dates.created.get(p.file.rel) orelse p.file.mtime_ms;
-        if (l.updated == 0) l.updated = dates.updated.get(p.file.rel) orelse p.file.mtime_ms;
-        if (try upsert(arena, s.db, l, p.file.stamp, 0) > 0) imported += 1;
     }
     return imported;
 }
@@ -899,7 +903,7 @@ const Fixture = struct {
     fn store(fixture: *Fixture) !Store {
         const index = try search.prepare(fixture.arena(), fixture.db);
         var s = try open(fixture.db, index, testing.io, fixture.top, lesson.DEFAULT_DIR, null);
-        _ = try sync(fixture.arena(), &s);
+        _ = try sync(testing.allocator, fixture.arena(), &s);
         return s;
     }
 
@@ -916,7 +920,79 @@ test "lesson store: sync imports each lesson file; README is no lesson" {
     defer fixture.deinit();
     const index = try search.prepare(fixture.arena(), fixture.db);
     var s = try open(fixture.db, index, testing.io, fixture.top, lesson.DEFAULT_DIR, null);
-    try testing.expectEqual(2, try sync(fixture.arena(), &s));
+    try testing.expectEqual(2, try sync(testing.allocator, fixture.arena(), &s));
+}
+
+/// Counts the live bytes of `parent` and keeps their peak.
+const PeakAllocator = struct {
+    parent: Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(counter: *PeakAllocator) Allocator {
+        return .{ .ptr = counter, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn change(counter: *PeakAllocator, old_len: usize, new_len: usize) void {
+        counter.live = counter.live - old_len + new_len;
+        counter.peak = @max(counter.peak, counter.live);
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const counter: *PeakAllocator = @ptrCast(@alignCast(context));
+        const out = counter.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
+        counter.change(0, len);
+        return out;
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const counter: *PeakAllocator = @ptrCast(@alignCast(context));
+        if (!counter.parent.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        counter.change(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const counter: *PeakAllocator = @ptrCast(@alignCast(context));
+        const out = counter.parent.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        counter.change(memory.len, new_len);
+        return out;
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const counter: *PeakAllocator = @ptrCast(@alignCast(context));
+        counter.parent.rawFree(memory, alignment, ret_addr);
+        counter.change(memory.len, 0);
+    }
+};
+
+test "lesson store: the first sync of many files holds one file's work at a time" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const files = 64;
+    const file_bytes = 128 << 10;
+    const line = "the quokka bulk lesson holds many words on every line of it\n";
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(testing.allocator);
+    try fixture.tmp.dir.createDirPath(testing.io, "docs/lessons/bulk");
+    for (0..files) |n| {
+        data.clearRetainingCapacity();
+        try data.print(testing.allocator, "# Bulk lesson {d}\n\n", .{n});
+        while (data.items.len + line.len <= file_bytes) try data.appendSlice(testing.allocator, line);
+        const name = try fixture.arena().print("docs/lessons/bulk/b{d}.md", .{n});
+        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = data.items });
+    }
+    var counter: PeakAllocator = .{ .parent = testing.allocator };
+    const counted = counter.allocator();
+    var arena_state: std.heap.ArenaAllocator = .init(counted);
+    defer arena_state.deinit();
+    const index = try search.prepare(counted, fixture.db);
+    var s = try open(fixture.db, index, testing.io, fixture.top, lesson.DEFAULT_DIR, null);
+    try testing.expectEqual(files + 2, try sync(counted, arena_state.allocator(), &s));
+    // The files hold 8 MiB. Without the reset per file the peak grows with their count; with
+    // it, the peak is one file's bytes, chunks, terms and fields (about 2 MiB here).
+    try testing.expect(counter.peak < 24 * file_bytes);
 }
 
 test "lesson store: a sync of unchanged files imports nothing" {
@@ -924,7 +1000,7 @@ test "lesson store: a sync of unchanged files imports nothing" {
     try fixture.init();
     defer fixture.deinit();
     var s = try fixture.store();
-    try testing.expectEqual(0, try sync(fixture.arena(), &s));
+    try testing.expectEqual(0, try sync(testing.allocator, fixture.arena(), &s));
 }
 
 test "lesson store: an imported lesson has its fields, dates and cited path" {
@@ -1139,7 +1215,7 @@ test "lesson store: a plain edit of a written file is imported again" {
     const edited = try std.mem.replaceOwned(u8, arena, md, "the arena is not freed", "the pool is not freed");
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = edited });
     var again = try open(fixture.db, s.index, testing.io, fixture.top, lesson.DEFAULT_DIR, null);
-    _ = try sync(arena, &again);
+    _ = try sync(testing.allocator, arena, &again);
     const w = (try get(arena, &again, saved.id, 10)).?;
     try testing.expectEqualStrings("the pool is not freed", w.cause);
 }

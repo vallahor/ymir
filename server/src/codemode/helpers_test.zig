@@ -698,6 +698,10 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
         .{ .source = "return lessons('w')", .text = "sent", .seen = "lessons {\"about\":\"w\"}" },
         .{ .source = "return lessons{path='a', since=3, q='w'}", .text = "sent", .seen = "lessons {\"about\":\"w\",\"file\":\"a\",\"since\":\"3d\"}" },
         .{ .source = "return lessons{id=2, full=true, about='x'}", .text = "sent", .seen = "lessons {\"full\":true,\"id\":2}" },
+        // a typo taken as a field: its note follows the text, as a tool call's does
+        .{ .source = "return lessons{abuot='x'}", .text = "sent\n(took abuot as about)", .seen = "lessons {\"about\":\"x\"}" },
+        .{ .source = "return search{qeury='x'}.note", .text = "(took qeury as query)", .seen = "search {\"query\":\"x\"}" },
+        .{ .source = "return lesson{topic='t', symtpom='s'}", .text = "sent\n(took symtpom as symptom)", .seen = "lesson {\"symptom\":\"s\",\"topic\":\"t\"}" },
         // lessons{items=true}: the items of the details
         .{ .source = "return tostring(lessons{about='x', items=true})", .text = "nil", .seen = "lessons {\"about\":\"x\"}" },
         // lesson: problem= is symptom, a rule= list its lines, files= a string is a list of one
