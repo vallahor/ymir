@@ -18,6 +18,11 @@
   file run by `ymir-server script FILE`, the same native evaluator as codemode, so it runs on macOS, Linux and Windows.
 - Lua is the main extension path. One evaluator: codemode, scripts and Lua plugins. Never add a C Lua VM, or `io`,
   `os`, `require` or FFI for plugins: a plugin's only effects are harness API calls through the policy check.
+- Closed sets are enums: a string with a closed set of values (kinds, states, modes, decisions, method names, error
+  kinds, tool names, setting keys) is an enum inside the server. Pass and store the enum; compare with `switch`, not
+  `std.mem.eql`. Convert from a string only where it enters (wire decode, settings parse, db read, script call) with one
+  table lookup (`std.meta.stringToEnum` or a comptime `StaticStringMap`), and to a string only where it leaves (wire
+  encode, db write, display). An unknown string at the edge is an error value, not a stored string.
 - Commit messages use ASD-STE100 (Simplified Technical English): short sentences, active verbs, one topic per
   sentence.
 
