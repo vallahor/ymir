@@ -107,6 +107,7 @@ test {
     _ = spend.prices;
     _ = wire.scan;
     _ = @import("host/host_test.zig");
+    _ = host.host;
     _ = wire.codec;
     _ = wire.document;
     _ = wire.members;
