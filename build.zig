@@ -12,6 +12,16 @@ pub fn build(b: *std.Build) void {
 
     const options = b.addOptions();
     options.addOption([]const u8, "build_id", build_id);
+    // The fake language server the lsp client tests start (server/src/lsp/lsp_test.zig).
+    const fake_lsp = b.addExecutable(.{
+        .name = "fake-lsp",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("server/tests/lsp/fake_server.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    options.addOptionPath("fake_lsp", fake_lsp.getEmittedBin());
 
     const server = b.addModule("ymir_server", .{
         .root_source_file = b.path("server/src/root.zig"),

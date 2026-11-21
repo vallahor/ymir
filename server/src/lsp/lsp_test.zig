@@ -1,0 +1,261 @@
+//! The lsp client against a fake language server (server/tests/lsp/fake_server.zig, built by
+//! build.zig): initialize, each request kind, a crash, a timeout, the idle stop and a missing
+//! server. Each case runs in a private temp folder.
+const std = @import("std");
+const builtin = @import("builtin");
+const testing = std.testing;
+const Io = std.Io;
+const languages = @import("../settings/languages.zig");
+const guard = @import("../sandbox/guard.zig");
+const SystemClock = @import("../clock.zig").SystemClock;
+const paths = @import("../platform/paths.zig");
+const LineFinder = @import("../scout/line_finder.zig").LineFinder;
+const servers_module = @import("servers.zig");
+const Servers = servers_module.Servers;
+const client_module = @import("client.zig");
+const Client = client_module.Client;
+const Request = client_module.Request;
+const tool_module = @import("tool.zig");
+const catalog_module = @import("../codemode/catalog.zig");
+const codemode = @import("../codemode/codemode.zig");
+const scout_tool = @import("../scout/tool.zig");
+const query = @import("../scout/query.zig");
+const DiskTree = @import("../scout/tree.zig").DiskTree;
+const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
+const FAKE_LSP = @import("build_options").fake_lsp;
+
+const PLAIN: guard.Guard = .{ .kind = .passthrough, .available = false };
+const SOURCE = "fn alpha() {\n  beta(alpha)\n}\n";
+const WAIT_MS_MAX: u32 = 5000;
+
+const Fixture = struct {
+    tmp: testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    workspace: []const u8,
+    table: languages.Table,
+    system: SystemClock,
+    servers: Servers,
+    line_finder: LineFinder = .{},
+    client: Client,
+
+    const Setup = struct { idle_ns: u64 = servers_module.IDLE_NS_DEFAULT, request_ns: u64 = 10 * std.time.ns_per_s };
+
+    fn init(fixture: *Fixture, setup: Setup) !void {
+        const io = testing.io;
+        fixture.system = .init(io);
+        fixture.tmp = testing.tmpDir(.{});
+        errdefer fixture.tmp.cleanup();
+        fixture.arena_state = .init(testing.allocator);
+        errdefer fixture.arena_state.deinit();
+        const arena = fixture.arena_state.allocator();
+        try fixture.tmp.dir.createDirPath(io, "ws/sub");
+        for ([_][]const u8{ "ws/a.fk", "ws/c.fkc", "ws/h.fkh", "ws/m.lua", "ws/sub/b.fk" }) |name| {
+            try fixture.tmp.dir.writeFile(io, .{ .sub_path = name, .data = SOURCE });
+        }
+        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "ws/m.lua", .data = "local function alpha()\n  return beta(alpha)\nend\n" });
+        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "ws/sub/fake.json", .data = "{}" });
+        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "ws/z.zig", .data = "fn alpha() void {\n    _ = alpha;\n}\n" });
+        const base = try paths.real_path(arena, io, try fixture.tmp.dir.realPathFileAlloc(io, ".", arena));
+        fixture.workspace = try std.fs.path.join(arena, &.{ base, "ws" });
+        // The build gives a path relative to the build root; the servers start in the workspace.
+        const fake = std.json.fmt(try Io.Dir.cwd().realPathFileAlloc(io, FAKE_LSP, arena), .{});
+        fixture.table = try languages.merge(arena, &.{try std.fmt.allocPrint(arena,
+            \\[{{"id":"fake","extensions":[".fk"],"lsp":{{"id":"fake-lsp","markers":["fake.json"],"command":[{f},"serve"],"init":{{"probe":7}}}}}},
+            \\ {{"id":"fake-crash","extensions":[".fkc"],"lsp":{{"id":"fake-crash","command":[{f},"crash"]}}}},
+            \\ {{"id":"fake-hang","extensions":[".fkh"],"lsp":{{"id":"fake-hang","command":[{f},"hang"]}}}},
+            \\ {{"id":"lua","lsp":{{"id":"lua-missing","command":["ymir-no-such-language-server"]}}}},
+            \\ {{"id":"zig","lsp":{{"id":"fake-zig","command":[{f},"serve"]}}}}]
+        , .{ fake, fake, fake, fake })});
+        try fixture.servers.start(.{
+            .gpa = testing.allocator,
+            .io = io,
+            .clock = fixture.system.clock(),
+            .guard = PLAIN,
+            .profile = null,
+            .env = &.{"PATH=/usr/bin:/bin"},
+            .idle_ns = setup.idle_ns,
+        });
+        fixture.client = .init(.{
+            .gpa = testing.allocator,
+            .io = io,
+            .clock = fixture.system.clock(),
+            .servers = &fixture.servers,
+            .workspace = fixture.workspace,
+            .path_env = "/usr/bin:/bin",
+            .fallback = fixture.line_finder.finder(),
+            .request_ns = setup.request_ns,
+            .diagnostics_ns = 2 * std.time.ns_per_s,
+        });
+    }
+
+    fn deinit(fixture: *Fixture) void {
+        fixture.client.deinit();
+        fixture.servers.deinit();
+        fixture.arena_state.deinit();
+        fixture.tmp.cleanup();
+    }
+
+    fn ask(fixture: *Fixture, request: Request) !client_module.Answer {
+        return fixture.client.ask(fixture.arena_state.allocator(), &fixture.table, request);
+    }
+};
+
+fn expect_contains(text: []const u8, part: []const u8) !void {
+    if (std.mem.find(u8, text, part) != null) return;
+    std.debug.print("expected \"{s}\" in:\n{s}\n", .{ part, text });
+    return error.TestUnexpectedResult;
+}
+
+test "lsp client: initialize sends the table's init options; the root comes from the markers" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const answer = try fixture.ask(.{ .kind = .hover, .path = "a.fk", .symbol = "alpha" });
+    try expect_contains(answer.text, "fake hover at 0:3 init={\"probe\":7}");
+    const arena = fixture.arena_state.allocator();
+    const nested = try std.fs.path.join(arena, &.{ fixture.workspace, "sub/b.fk" });
+    const root = try client_module.root_of(arena, testing.io, fixture.workspace, nested, &.{"fake.json"});
+    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ fixture.workspace, "sub" }), root);
+    // A file under another root gets its own server.
+    _ = try fixture.ask(.{ .kind = .hover, .path = "sub/b.fk", .symbol = "alpha" });
+    try testing.expectEqual(@as(u32, 2), fixture.servers.count());
+}
+
+test "lsp client: definition, references, hover, symbols and diagnostics" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const definition = try fixture.ask(.{ .kind = .definition, .path = "a.fk", .line = 2, .symbol = "alpha" });
+    try expect_contains(definition.text, "a.fk:1:4: fn alpha() {");
+    const references = try fixture.ask(.{ .kind = .references, .path = "a.fk", .symbol = "alpha" });
+    try testing.expectEqual(@as(usize, 2), references.items.len);
+    try testing.expectEqual(@as(u32, 8), references.items[1].column);
+    const hover = try fixture.ask(.{ .kind = .hover, .path = "a.fk", .line = 2, .symbol = "beta" });
+    try expect_contains(hover.text, "fake hover at 1:2");
+    const symbols = try fixture.ask(.{ .kind = .symbols, .path = "a.fk" });
+    try expect_contains(symbols.text, "a.fk:2:   variable inner lines 2-2");
+    const diagnostics = try fixture.ask(.{ .kind = .diagnostics, .path = "a.fk" });
+    try expect_contains(diagnostics.text, "a.fk:2:3: warning: fake warning v1");
+    // One server answered every call.
+    try testing.expectEqual(@as(u32, 1), fixture.servers.count());
+}
+
+test "lsp client: a crash is reported, and the next call starts a fresh server" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const first = try fixture.ask(.{ .kind = .definition, .path = "c.fkc", .symbol = "alpha" });
+    try testing.expect(first.failed);
+    try expect_contains(first.text, "fake-crash ended during textDocument/definition (exit 3)");
+    try testing.expectEqual(@as(u32, 0), fixture.servers.count());
+    // The next call initializes a fresh server: it gets as far as the request again.
+    const second = try fixture.ask(.{ .kind = .definition, .path = "c.fkc", .symbol = "alpha" });
+    try expect_contains(second.text, "ended during textDocument/definition");
+}
+
+test "lsp client: a server that does not answer in time is stopped" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{ .request_ns = 300 * std.time.ns_per_ms });
+    defer fixture.deinit();
+    const answer = try fixture.ask(.{ .kind = .references, .path = "h.fkh", .symbol = "alpha" });
+    try expect_contains(answer.text, "fake-hang did not answer textDocument/references in time");
+    try testing.expectEqual(@as(u32, 0), fixture.client.sessions.items.len);
+}
+
+test "lsp client: an idle server is stopped, and the next call starts a fresh one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{ .idle_ns = 100 * std.time.ns_per_ms });
+    defer fixture.deinit();
+    _ = try fixture.ask(.{ .kind = .symbols, .path = "a.fk" });
+    const id = fixture.client.sessions.items[0].id;
+    var waited: u32 = 0;
+    while (waited < WAIT_MS_MAX and !fixture.servers.state(id).ended) : (waited += 10) {
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(fixture.servers.state(id).idled);
+    const again = try fixture.ask(.{ .kind = .symbols, .path = "a.fk" });
+    try testing.expect(!again.failed);
+    try expect_contains(again.text, "function alpha");
+}
+
+test "lsp client: a missing server says why in one line, and the line finder answers" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const answer = try fixture.ask(.{ .kind = .definition, .path = "m.lua", .symbol = "alpha" });
+    try testing.expectEqual(client_module.Source.finder, answer.source);
+    try expect_contains(answer.text, "lsp: the language server lua-missing is not installed");
+    try testing.expectEqual(@as(u32, 1), answer.items[0].line);
+}
+
+/// A catalog with no tools: the lsp catalog adds the only one.
+const EmptyCatalog = struct {
+    const VTABLE: catalog_module.Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
+
+    fn catalog(empty: *EmptyCatalog) catalog_module.Catalog {
+        return .{ .context = empty, .vtable = &VTABLE };
+    }
+
+    fn list(_: *anyopaque) []const catalog_module.Tool {
+        return &.{};
+    }
+
+    fn start(_: *anyopaque, _: []const u8, _: []const u8, _: bool, _: *const std.atomic.Value(bool)) catalog_module.StartError!catalog_module.CallId {
+        return error.UnknownTool;
+    }
+
+    fn wait(_: *anyopaque, _: catalog_module.CallId, _: std.mem.Allocator) error{OutOfMemory}!catalog_module.Result {
+        unreachable;
+    }
+};
+
+test "lsp tool: codemode calls lsp{} and tools.lsp through the lsp catalog; a bad action fails" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var lsp_tool: tool_module.LspTool = .{ .client = &fixture.client, .table = &fixture.table };
+    var empty: EmptyCatalog = .{};
+    var lsp_catalog = try tool_module.LspCatalog.init(testing.allocator, empty.catalog(), &lsp_tool);
+    defer lsp_catalog.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(testing.allocator, fixture.arena_state.allocator(), lsp_catalog.catalog(),
+        \\local r = lsp{action="references", path="a.fk", symbol="alpha"}
+        \\text(r.source .. " " .. #r.items .. " " .. r.items[2].line .. ":" .. r.items[2].column)
+        \\text(tools.lsp{action="symbols", path="a.fk"})
+        \\local ok, err = pcall(lsp, {action="rename", path="a.fk"})
+        \\text(tostring(ok) .. " " .. tostring(err))
+    , .{ .stop = &stop });
+    try testing.expect(!result.failed);
+    try expect_contains(result.text, "server 2 2:8\n");
+    try expect_contains(result.text, "a.fk:1: function alpha lines 1-3");
+    try expect_contains(result.text, "]:4: lsp: unknown action rename;");
+}
+
+test "lsp scout: references come from the language server; without one, syntax answers and says why" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var lsp_tool: tool_module.LspTool = .{ .client = &fixture.client, .table = &fixture.table };
+    var root = try Io.Dir.cwd().openDir(testing.io, fixture.workspace, .{ .iterate = true });
+    defer root.close(testing.io);
+    var disk: DiskTree = .{ .io = testing.io, .root = root };
+    var finder_state: TreeFinder = .{};
+    var scout: scout_tool.Scout = .{ .io = testing.io, .tree = disk.tree(), .finder = finder_state.finder(), .store = null, .session = "", .semantic = lsp_tool.semantic() };
+    const arena = fixture.arena_state.allocator();
+    const semantic = try scout.call(arena,
+        \\{"path":"z.zig","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
+    , false);
+    try expect_contains(semantic.text, query.SEMANTIC_LINE);
+    const syntax = try scout.call(arena,
+        \\{"path":"m.lua","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
+    , false);
+    try expect_contains(syntax.text, "lsp: the language server lua-missing is not installed");
+}
