@@ -673,3 +673,29 @@ test "agent core: metrics: fake prompt to first event and to completion" {
     });
     try h.finish();
 }
+
+test "agent core: a tooling change sends one notice and keeps the prefix" {
+    const replies = [_]fake.Reply{ .{ .script = .{ .text = "a" } }, .{ .script = .{ .text = "b" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    try h.native.set_tooling_block("\n<code_tooling>\nTree-sitter covers .zig: outline.\n</code_tooling>\n");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const texts = [_][]const u8{ "one", "two" };
+    for (texts, 0..) |text, index| {
+        if (index == 1) try h.native.set_tooling_block("\n<code_tooling>\nTree-sitter covers .lua .zig: outline.\n</code_tooling>\n");
+        h.clock.set_wall_ms(h.clock.clock().wall_ms() + 60_000);
+        try h.native.agent().prompt(text);
+        try pull(&h.native, &out, null);
+    }
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 2), bodies.len);
+    const notice = "[ymir tooling] The code tooling changed; this list replaces the one in the system prompt.";
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "notice " ++ notice));
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, bodies[0], notice));
+    try testing.expect(std.mem.find(u8, head_of(bodies[0]), "covers .zig: outline") != null);
+    try testing.expectEqualStrings(head_of(bodies[0]), head_of(bodies[1]));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bodies[1], notice));
+}

@@ -32,6 +32,7 @@ const tools_module = @import("tools.zig");
 const keepwarm_module = @import("keepwarm.zig");
 const guide_module = @import("guide.zig");
 const policy_section = @import("../policy/section.zig");
+const tooling = @import("../codemode/tooling.zig");
 
 const History = history_module.History;
 const Tools = tools_module.Tools;
@@ -173,6 +174,8 @@ pub const Native = struct {
     policy_known: std.ArrayList(u8) = .empty,
     /// This process has set `policy_sent` once.
     policy_pinned: bool = false,
+    /// The code tooling block: kept as the policy block is (under `mutex`).
+    tooling: tooling.Block = .{},
     /// The last fold's id (0: none).
     fold_id: u64 = 0,
     folds: u32 = 0,
@@ -230,6 +233,7 @@ pub const Native = struct {
         native.history.deinit();
         native.policy_sent.deinit(native.gpa);
         native.policy_known.deinit(native.gpa);
+        native.tooling.deinit(native.gpa);
         native.* = undefined;
     }
 
@@ -386,6 +390,25 @@ pub const Native = struct {
         try native.push_text(.notice, change);
     }
 
+    /// The code tooling block in force from now on (codemode/tooling.zig). The next request
+    /// sends one `[ymir tooling]` notice when the model does not know it.
+    pub fn set_tooling_block(native: *Native, text: []const u8) error{OutOfMemory}!void {
+        native.lock();
+        defer native.unlock();
+        try native.tooling.set(native.gpa, text);
+    }
+
+    /// A tooling block the model does not know yet: one notice, stored as the policy's is.
+    fn tooling_notice(native: *Native, arena: Allocator) TurnError!void {
+        const change = change: {
+            native.lock();
+            defer native.unlock();
+            break :change try native.tooling.notice(arena, native.gpa);
+        } orelse return;
+        try native.append_user_text(change);
+        try native.push_text(.notice, change);
+    }
+
     /// A mid-session change for the model (a setting, a policy change): it goes into the next
     /// request as a text after the pin, never into the cached head.
     pub fn notice(native: *Native, text: []const u8) error{OutOfMemory}!void {
@@ -514,10 +537,11 @@ pub const Native = struct {
 
     // Requests
 
-    /// The system tail after the pin: the pinned tail, then the policy block of the pin.
+    /// The system tail after the pin: the pinned tail, then the policy and tooling blocks of
+    /// the pin.
     fn system_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{OutOfMemory}!types.System {
-        if (native.policy_sent.items.len == 0) return .{ .head = pin.head, .tail = pin.tail };
-        return .{ .head = pin.head, .tail = try std.mem.concat(arena, u8, &.{ pin.tail, native.policy_sent.items }) };
+        if (native.policy_sent.items.len == 0 and native.tooling.sent.items.len == 0) return .{ .head = pin.head, .tail = pin.tail };
+        return .{ .head = pin.head, .tail = try std.mem.concat(arena, u8, &.{ pin.tail, native.policy_sent.items, native.tooling.sent.items }) };
     }
 
     fn pin_key(native: *const Native, buffer: []u8) []const u8 {
@@ -557,6 +581,9 @@ pub const Native = struct {
             native.policy_known.clearRetainingCapacity();
             try native.policy_known.appendSlice(native.gpa, now);
             native.policy_pinned = true;
+            native.lock();
+            defer native.unlock();
+            try native.tooling.adopt(native.gpa);
         }
         if (adopts) {
             const next = try prompt.Pin.of(native.gpa, fresh);
@@ -606,6 +633,7 @@ pub const Native = struct {
         const arena = arena_state.allocator();
         const pin = try native.prefix(arena);
         try native.policy_notice(arena);
+        try native.tooling_notice(arena);
         const sent = try native.request_of(arena, pin);
         var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
         const outcome = transport.call(&native.client, &native.detached, &native.lookups, native.gpa, &sent, native.config.descriptor, native.config.credential, &native.abort_call, collect.sink(), native.options(.normal));
