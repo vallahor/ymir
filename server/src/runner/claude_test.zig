@@ -359,7 +359,7 @@ test "runner claude: route native: a claude-subscription provider plugin runs th
     defer fake.deinit();
     var registry: plugin_registry.Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
-    try publish_provider(&registry, .{ .id = "claude-native", .wire = .anthropic, .base = "https://api.anthropic.com", .credential_strategy = .@"claude-subscription" });
+    try publish_provider(&registry, .{ .id = "claude-subscription", .wire = .anthropic, .base = "https://api.anthropic.com", .credential_strategy = .@"claude-subscription", .override = true });
     try route_turn(&fixture, &fake, &registry);
     const lines = fixture.out.written();
     try testing.expect(count(lines, "\"text\":\"fake reply: hi\"") >= 1 and count(lines, "fake claude") == 0 and !fixture.claude.live);
@@ -386,7 +386,7 @@ const ROUTE_ENTRY =
     \\return function(operation, input)
     \\  if operation == "register" then
     \\    return ymir.json.encode(ymir.json.array({
-    \\      {kind = "provider", id = "claude-native", wire = "anthropic", base = "https://api.anthropic.com", credential_strategy = "claude-subscription"}}))
+    \\      {kind = "provider", id = "claude-subscription", wire = "anthropic", base = "https://api.anthropic.com", credential_strategy = "claude-subscription", override = true}}))
     \\  end
     \\  error("no operation " .. operation)
     \\end

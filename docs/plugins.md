@@ -131,7 +131,7 @@ emit of JSON text.
 ### Provider
 
 The descriptor:
-`{"kind":"provider","id","wire","base","credential_env","models":[{"id","name","window"}],"hook","provider_api","framing","description","override"}`.
+`{"kind":"provider","id","wire","base","key_env","credential_strategy","models":[{"id","name","window"}],"hook","provider_api","framing","description","override"}`.
 `wire` is `anthropic`, `responses`, `openai` or `custom`. With `custom`, the plugin builds the request and reads the
 frames, and the descriptor has `"provider_api":1`; the server owns HTTP, framing (`ndjson` or `sse`) and
 cancellation.

@@ -160,7 +160,7 @@ fn copy(arena: Allocator, descriptor: Descriptor) Allocator.Error!Descriptor {
             var out = provider;
             out.id = try arena.dupe(u8, provider.id);
             out.base = try arena.dupe(u8, provider.base);
-            out.credential_env = try arena.dupe(u8, provider.credential_env);
+            out.key_env = try arena.dupe(u8, provider.key_env);
             out.description = try arena.dupe(u8, provider.description);
             const models = try arena.alloc(descriptor_module.Model, provider.models.len);
             for (provider.models, models) |model, *slot| slot.* = .{

@@ -15,9 +15,13 @@ pub const Wire = enum { anthropic, responses, openai, custom };
 pub const Framing = sse.Framing;
 pub const ProviderHook = enum { response };
 pub const ContextHook = enum { before_request, fold };
-/// A provider's credential strategy instead of `credential_env`; the tags are the descriptor's
-/// words. `claude-subscription`: the user's Claude login.
+/// A provider's credential strategy instead of `key_env`; the tags are the descriptor's words.
+/// `claude-subscription`: the user's Claude login (`CLAUDE_CODE_OAUTH_TOKEN`, else the Claude
+/// Code login). Only the provider `claude-subscription` on the Anthropic wire with
+/// `override: true` may use it.
 pub const CredentialStrategy = enum { @"claude-subscription" };
+/// The one provider id that may use the `claude-subscription` strategy.
+pub const CLAUDE_SUBSCRIPTION_ID = "claude-subscription";
 
 /// The most descriptors one registration returns.
 pub const DESCRIPTORS_MAX: u32 = 256;
@@ -38,9 +42,10 @@ pub const Provider = struct {
     id: []const u8,
     wire: Wire,
     base: []const u8,
-    /// The one environment variable the host reads the credential from ("" for none).
-    credential_env: []const u8 = "",
-    /// null: the credential comes from `credential_env`.
+    /// The one environment variable the host reads the credential from ("" for none). Not
+    /// read with a credential strategy.
+    key_env: []const u8 = "",
+    /// null: the credential comes from `key_env`.
     credential_strategy: ?CredentialStrategy = null,
     models: []const Model = &.{},
     hook: ?ProviderHook = null,
@@ -141,7 +146,7 @@ fn parse_one(arena: Allocator, item: std.json.Value) Allocator.Error!One {
 /// The fields of each kind; `kind` is read already.
 fn FieldsOf(comptime kind: Kind) type {
     return switch (kind) {
-        .provider => enum { kind, id, wire, base, credential_env, credential_strategy, models, hook, provider_api, framing, description, override },
+        .provider => enum { kind, id, wire, base, key_env, credential_strategy, models, hook, provider_api, framing, description, override },
         .tool => enum { kind, id, description, input_schema, service_version, base, key_env },
         .context => enum { kind, id, hook },
         .command => enum { kind, id, description },
@@ -202,15 +207,25 @@ fn provider_of(arena: Allocator, id: []const u8, object: std.json.ObjectMap) All
     const wire = enum_field(Wire, wire_value) orelse return one_refused(arena, "provider {s}: wire is not anthropic, responses, openai or custom", .{id});
     var provider: Provider = .{ .id = id, .wire = wire, .base = text_field(object, "base") orelse "" };
     if (provider.base.len == 0) return one_refused(arena, "provider {s}: base is not a nonempty string", .{id});
-    provider.credential_env = text_field(object, "credential_env") orelse "";
+    provider.key_env = text_field(object, "key_env") orelse "";
     provider.description = text_field(object, "description") orelse "";
-    if (object.get("credential_strategy")) |v| {
-        const text = if (v == .string) v.string else "";
-        provider.credential_strategy = std.meta.stringToEnum(CredentialStrategy, text) orelse return one_refused(arena, "provider {s}: credential_strategy is not \"claude-subscription\"", .{id});
-    }
     if (object.get("override")) |v| {
         if (v != .bool) return one_refused(arena, "provider {s}: override is not a boolean", .{id});
         provider.override = v.bool;
+    }
+    if (object.get("credential_strategy")) |v| {
+        const text = if (v == .string) v.string else "";
+        const strategy = std.meta.stringToEnum(CredentialStrategy, text) orelse return one_refused(arena, "provider {s}: unknown provider credential strategy", .{id});
+        switch (strategy) {
+            .@"claude-subscription" => {
+                // A custom wire gives no native model, so it cannot be the native Claude route.
+                if (wire == .custom) return one_refused(arena, "provider {s}: the custom wire cannot use the claude-subscription strategy", .{id});
+                if (wire != .anthropic) return one_refused(arena, "provider {s}: the claude-subscription strategy needs the anthropic wire", .{id});
+                if (!std.mem.eql(u8, id, CLAUDE_SUBSCRIPTION_ID)) return one_refused(arena, "provider {s}: only the provider claude-subscription may use the claude-subscription strategy", .{id});
+                if (!provider.override) return one_refused(arena, "provider {s}: the claude-subscription strategy needs \"override\": true", .{id});
+            },
+        }
+        provider.credential_strategy = strategy;
     }
     if (object.get("hook")) |v| {
         provider.hook = enum_field(ProviderHook, v) orelse return one_refused(arena, "provider {s}: hook is not \"response\"", .{id});
@@ -319,15 +334,66 @@ test "plugin descriptor: a custom wire needs provider_api 1" {
     try testing.expect(try parse_test("[{\"kind\":\"provider\",\"id\":\"a\",\"wire\":\"custom\",\"base\":\"http://x\"}]") == .refused);
 }
 
-test "plugin descriptor: a provider with the claude-subscription strategy registers it" {
+/// The refusal text of a one-descriptor registration; "" when it registers.
+fn refusal_test(arena: Allocator, text: []const u8) ![]const u8 {
+    return switch (try parse_batch(arena, text)) {
+        .descriptors => "",
+        .refused => |why| why,
+    };
+}
+
+const SUBSCRIPTION_HEAD = "[{\"kind\":\"provider\",\"base\":\"https://api.anthropic.com\",\"credential_strategy\":\"claude-subscription\",";
+
+test "plugin descriptor: the claude-subscription strategy registers on claude-subscription, anthropic, override" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const parsed = try parse_batch(arena_state.allocator(), "[{\"kind\":\"provider\",\"id\":\"claude-native\",\"wire\":\"anthropic\",\"base\":\"https://api.anthropic.com\",\"credential_strategy\":\"claude-subscription\"}]");
+    const parsed = try parse_batch(arena_state.allocator(), SUBSCRIPTION_HEAD ++ "\"id\":\"claude-subscription\",\"wire\":\"anthropic\",\"override\":true}]");
     try testing.expectEqual(@as(?CredentialStrategy, .@"claude-subscription"), parsed.descriptors[0].provider.credential_strategy);
 }
 
 test "plugin descriptor: an unknown credential strategy is refused" {
-    try testing.expect(try parse_test("[{\"kind\":\"provider\",\"id\":\"a\",\"wire\":\"anthropic\",\"base\":\"http://x\",\"credential_strategy\":\"oauth\"}]") == .refused);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const why = try refusal_test(arena_state.allocator(), "[{\"kind\":\"provider\",\"id\":\"a\",\"wire\":\"anthropic\",\"base\":\"http://x\",\"credential_strategy\":\"oauth\"}]");
+    try testing.expect(std.mem.find(u8, why, "unknown provider credential strategy") != null);
+}
+
+test "plugin descriptor: claude-subscription on another provider id is refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const why = try refusal_test(arena_state.allocator(), SUBSCRIPTION_HEAD ++ "\"id\":\"claude-native\",\"wire\":\"anthropic\",\"override\":true}]");
+    try testing.expect(std.mem.find(u8, why, "only the provider claude-subscription") != null);
+}
+
+test "plugin descriptor: claude-subscription on a wire other than anthropic is refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const why = try refusal_test(arena_state.allocator(), SUBSCRIPTION_HEAD ++ "\"id\":\"claude-subscription\",\"wire\":\"openai\",\"override\":true}]");
+    try testing.expect(std.mem.find(u8, why, "needs the anthropic wire") != null);
+}
+
+test "plugin descriptor: claude-subscription without override is refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const why = try refusal_test(arena_state.allocator(), SUBSCRIPTION_HEAD ++ "\"id\":\"claude-subscription\",\"wire\":\"anthropic\"}]");
+    try testing.expect(std.mem.find(u8, why, "needs \"override\": true") != null);
+}
+
+test "plugin descriptor: the custom wire with claude-subscription is refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const why = try refusal_test(arena_state.allocator(), SUBSCRIPTION_HEAD ++ "\"id\":\"claude-subscription\",\"wire\":\"custom\",\"provider_api\":1,\"override\":true}]");
+    try testing.expect(std.mem.find(u8, why, "the custom wire cannot use the claude-subscription strategy") != null);
+}
+
+test "plugin descriptor: a provider names its credential variable with key_env, not credential_env" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try parse_batch(arena, "[{\"kind\":\"provider\",\"id\":\"a\",\"wire\":\"openai\",\"base\":\"http://x\",\"key_env\":\"A_KEY\"}]");
+    try testing.expectEqualStrings("A_KEY", parsed.descriptors[0].provider.key_env);
+    const why = try refusal_test(arena, "[{\"kind\":\"provider\",\"id\":\"a\",\"wire\":\"openai\",\"base\":\"http://x\",\"credential_env\":\"A_KEY\"}]");
+    try testing.expect(std.mem.find(u8, why, "no field \"credential_env\"") != null);
 }
 
 test "plugin descriptor: a registration that is not an array is refused" {
