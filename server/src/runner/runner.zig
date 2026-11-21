@@ -38,6 +38,8 @@ const audit = @import("../policy/audit.zig");
 const GRANTS_MAX = @import("../policy/check.zig").GRANTS_MAX;
 
 pub const Agent = agent_module.Agent;
+const claude_module = @import("claude.zig");
+pub const Backend = claude_module.Backend;
 pub const Queue = queue_module.Queue;
 pub const QUEUE_MAX = queue_module.QUEUE_MAX;
 
@@ -52,6 +54,9 @@ pub const SESSION_ID_BYTES_MAX = 128;
 /// JSON strings. Without a work row the session works in its project root.
 pub const WORK_DIR_KEY = "x-ymir/work_dir";
 pub const PROJECT_ROOT_KEY = "x-ymir/project_root";
+/// session.db settings row of the session's agent backend, a JSON string: the first open stores
+/// it, later opens keep it.
+pub const BACKEND_KEY = "x-ymir/backend";
 /// The author of what the runner does on its own (and of requests without a host author).
 pub const LOCAL_AUTHOR: protocol.Author = .{ .id = "local", .name = "", .via = "local" };
 const ID_BYTES = 48;
@@ -101,6 +106,9 @@ pub const Options = struct {
     /// session.db in another place than the session folder (a worker run's); null: the
     /// session folder's.
     db_path: ?[]const u8 = null,
+    /// The backend that session/create named; null: none (ymir). A session keeps the backend of
+    /// its first open.
+    backend: ?Backend = null,
 };
 
 /// A valid session id: 1 to 128 of `[A-Za-z0-9_-]`.
@@ -184,6 +192,8 @@ pub const Runner = struct {
     /// The running turn's id; empty when idle.
     turn: std.ArrayList(u8) = .empty,
     turns: i64 = 0,
+    /// The session's agent backend, settled at open.
+    backend: Backend = .ymir,
     /// The open agent message: its id (empty: none) and its text so far.
     message_id: std.ArrayList(u8) = .empty,
     message_text: std.ArrayList(u8) = .empty,
@@ -296,6 +306,7 @@ pub const Runner = struct {
         }
         runner.work = try runner.settle_folders(options.launch_folder);
         errdefer gpa.free(runner.work);
+        runner.backend = try runner.settle_backend(options.backend);
         runner.turns = runner.count_turns() catch return error.Session;
         runner.end_stale_turn() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -388,6 +399,20 @@ pub const Runner = struct {
         runner.store_setting_row(arena, WORK_DIR_KEY, work) catch return error.Session;
         runner.store_setting_row(arena, PROJECT_ROOT_KEY, runner.root) catch return error.Session;
         return runner.gpa.dupe(u8, work);
+    }
+
+    /// The session's backend: the stored one; at the first open the given one (else ymir) is
+    /// stored. A stored name that this build does not know is an error.
+    fn settle_backend(runner: *Runner, given: ?Backend) OpenError!Backend {
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        if (runner.setting_row(arena, BACKEND_KEY) catch return error.Session) |text| {
+            return claude_module.backend_of(layers.plain_string(text) orelse return error.Backend);
+        }
+        const backend = given orelse .ymir;
+        runner.store_setting_row(arena, BACKEND_KEY, claude_module.backend_name(backend)) catch return error.Session;
+        return backend;
     }
 
     fn setting_row(runner: *Runner, arena: std.mem.Allocator, key: []const u8) !?[]const u8 {

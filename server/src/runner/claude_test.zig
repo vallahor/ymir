@@ -53,7 +53,7 @@ const Fixture = struct {
         fixture.tmp.cleanup();
     }
 
-    fn open(fixture: *Fixture) !Runner {
+    fn open(fixture: *Fixture, backend: claude_module.Backend) !Runner {
         return Runner.open(testing.allocator, testing.io, &fixture.out.writer, .{
             .root = fixture.root,
             .session = "s_1",
@@ -62,6 +62,7 @@ const Fixture = struct {
             .agent = fixture.claude.agent(),
             .clock = fixture.clock.clock(),
             .lock_wait_ms = 0,
+            .backend = backend,
         });
     }
 
@@ -119,7 +120,7 @@ test "runner claude: backend: a turn runs in the claude child and ends with its 
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
     defer fixture.deinit();
-    var runner = try fixture.open();
+    var runner = try fixture.open(.claude_code);
     defer runner.close();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try run_turn(&runner);
@@ -133,7 +134,7 @@ test "runner claude: missing: no claude on PATH fails the turn with the install 
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", "claude");
     defer fixture.deinit();
-    var runner = try fixture.open();
+    var runner = try fixture.open(.claude_code);
     defer runner.close();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try run_turn(&runner);
@@ -146,4 +147,18 @@ test "runner claude: backend unknown: a name that is not a backend is an error" 
 
 test "runner claude: backend names: the empty name is ymir, claude-code is Claude Code" {
     try testing.expect(try claude_module.backend_of("") == .ymir and try claude_module.backend_of("claude-code") == .claude_code);
+}
+
+test "runner claude: backend kept: a session keeps the backend of its first open" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    {
+        var runner = try fixture.open(.claude_code);
+        runner.close();
+    }
+    var runner = try fixture.open(.ymir);
+    defer runner.close();
+    try testing.expectEqual(claude_module.Backend.claude_code, runner.backend);
 }

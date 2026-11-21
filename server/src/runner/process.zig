@@ -14,6 +14,8 @@ const builtin = @import("builtin");
 const runner_module = @import("runner.zig");
 const Runner = runner_module.Runner;
 const agent_module = @import("agent.zig");
+const claude_module = @import("claude.zig");
+const Backend = claude_module.Backend;
 const FakeAgent = agent_module.FakeAgent;
 const native_module = @import("../agent/agent.zig");
 const prompt = @import("../agent/prompt.zig");
@@ -52,7 +54,7 @@ const worker_db = @import("../workers/db.zig");
 const worker_wire = @import("../workers/wire.zig");
 const WorkerRun = @import("../workers/run.zig").Run;
 
-pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]\n";
+pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend ymir|claude-code|fake] [--cwd DIR] [--state DIR]\n";
 pub const WORKER_USAGE = "usage: ymir-server --run --worker --session RUN --cwd DIR --session-db FILE [--model M]\n";
 /// The worker runner's project state folder (`<root>/.ymir/local`), set by the host.
 pub const WORKERS_DIR_ENV = "YMIR_WORKERS_DIR";
@@ -70,9 +72,9 @@ const WORKER_MAIL_MAX: u32 = 32;
 const READ_BYTES = 64 << 10;
 /// Bytes the Windows reader thread may hold before the loop takes them.
 const PENDING_BYTES_MAX = 2 * frame.MESSAGE_BYTES_MAX;
-/// "ymir": the native agent (the default when the host passes no backend); "fake": the
-/// agent with no model.
-const BACKENDS = [_][]const u8{ "ymir", "fake" };
+/// session.db settings row of Claude Code's session id, a JSON string: the next claude child
+/// resumes it.
+const CLAUDE_SESSION_KEY = "x-ymir/claude_session";
 /// The grammar store's folder in the global state root (13-state-layout).
 const GRAMMARS_FOLDER = "grammars";
 /// The instruction files of the system tail, looked for in the launch folder.
@@ -230,11 +232,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     else
         null;
     const session_db: ?[]const u8 = if (parsed.session_db) |path| paths.absolute(arena, os, current, path) catch return fail.send(out, session_id, "the worker runner did not open: Session") else null;
-    if (parsed.backend) |backend| {
-        var known = false;
-        for (BACKENDS) |name| known = known or std.mem.eql(u8, name, backend);
-        if (!known) return fail.send(out, session_id, runner_module.open_error_text(&message_buffer, session_id, error.Backend, 0));
-    }
+    // "ymir" (the default), "claude-code", or "fake": the agent with no model. Another name
+    // ends the runner before session.db is made.
+    const backend: ?Backend = if (parsed.backend) |text| claude_module.backend_of(text) catch {
+        _ = try fail.send(out, session_id, runner_module.open_error_text(&message_buffer, session_id, error.Backend, 0));
+        return 2;
+    } else null;
 
     const folders = paths.native_folders(arena, init.environ_map) catch return fail.send(out, session_id, "the session runner did not open: no home folder");
     var layout = paths.state_layout(gpa, os, folders, paths.state_override(parsed.state, init.environ_map), current) catch return fail.send(out, session_id, "the session runner did not open: no state folder");
@@ -321,7 +324,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     defer session_catalog.deinit();
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
-    const wants_fake = if (parsed.backend) |backend| std.mem.eql(u8, backend, "fake") else false;
+    const wants_fake = backend == .fake;
     var models: Models = .init(gpa, io, system_clock.clock(), init.environ_map, wants_fake, .{
         .descriptor = undefined,
         .model = "",
@@ -345,6 +348,16 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         const text = if (value.value) |json| settings_layers.plain_string(json) orelse "" else "";
         try models.select(text);
     }
+    // The Claude Code backend: its child starts at the first prompt of a claude-code session.
+    var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
+        .env = shell_env,
+        .path_env = init.environ_map.get("PATH") orelse "",
+        .cwd = launch,
+        .settings_path = try std.fs.path.join(arena, &.{ session_folder, claude_module.SETTINGS_FILE }),
+    });
+    defer claude_agent.deinit();
+    claude_agent.gate = gate.agent_gate();
+    var backend_agent: BackendAgent = .{ .models = models.agent(), .claude = claude_agent.agent() };
     var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on };
     // A worker's session events go to its session.db only; its stdout has the end line.
     var discard_buffer: [256]u8 = undefined;
@@ -355,11 +368,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .session = session_id,
         .launch_folder = launch,
         .settings_files = settings_files,
-        .agent = models.agent(),
+        .agent = backend_agent.agent(),
         .clock = system_clock.clock(),
         .grants = gate.grant_sink(),
         .policy = policy_feed.sink(),
         .db_path = session_db,
+        .backend = backend,
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {
@@ -371,6 +385,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     };
     defer runner.close();
     gate.db = runner.writer.db;
+    backend_agent.backend = runner.backend;
+    var claude_session: ClaudeSession = .{ .db = runner.writer.db, .clock = system_clock.clock() };
+    if (runner.backend == .claude_code) {
+        if (claude_session.load(arena)) |id| try claude_agent.set_session(id);
+        claude_agent.keep = claude_session.keep();
+    }
     session_catalog.set_table(&runner.languages);
     {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
@@ -917,6 +937,91 @@ fn instructions_of(arena: std.mem.Allocator, io: std.Io, folder: []const u8) ![]
     }
     return list.items;
 }
+
+/// The agent of the session's backend: the native or fake agent of `Models`, or Claude Code.
+/// The backend is settled at the runner's open, before the first call.
+const BackendAgent = struct {
+    backend: Backend = .ymir,
+    models: agent_module.Agent,
+    claude: agent_module.Agent,
+
+    fn agent(backend_agent: *BackendAgent) agent_module.Agent {
+        return .{ .context = backend_agent, .vtable = &vtable };
+    }
+
+    const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model };
+
+    fn current(context: *anyopaque) agent_module.Agent {
+        const backend_agent: *BackendAgent = @ptrCast(@alignCast(context));
+        return switch (backend_agent.backend) {
+            .ymir, .fake => backend_agent.models,
+            .claude_code => backend_agent.claude,
+        };
+    }
+
+    fn forward_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return current(context).prompt(text);
+    }
+
+    fn forward_steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return current(context).steer(text);
+    }
+
+    fn forward_abort(context: *anyopaque) bool {
+        return current(context).abort();
+    }
+
+    fn forward_next(context: *anyopaque) ?agent_module.Output {
+        return current(context).next();
+    }
+
+    fn forward_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
+        current(context).answer(call_id, allow);
+    }
+
+    fn forward_stats(context: *anyopaque) agent_module.Stats {
+        return current(context).stats();
+    }
+
+    fn forward_select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
+        return current(context).select_model(model);
+    }
+};
+
+/// Claude Code's session id in the session's settings rows.
+const ClaudeSession = struct {
+    db: sqlite.Db,
+    clock: Clock,
+
+    fn keep(claude_session: *ClaudeSession) claude_module.SessionKeep {
+        return .{ .context = claude_session, .keep_fn = store_id };
+    }
+
+    /// The stored id; null: none.
+    fn load(claude_session: *ClaudeSession, arena: std.mem.Allocator) ?[]const u8 {
+        var statement = claude_session.db.prepare("SELECT value FROM setting WHERE key = ?") catch return null;
+        defer statement.finalize();
+        statement.bind_text(1, CLAUDE_SESSION_KEY) catch return null;
+        const row = statement.step() catch return null;
+        if (!row) return null;
+        const text = arena.dupe(u8, statement.column_text(0)) catch return null;
+        return settings_layers.plain_string(text);
+    }
+
+    /// Best effort: a lost id costs Claude's history in the next child.
+    fn store_id(context: ?*anyopaque, id: []const u8) void {
+        const claude_session: *ClaudeSession = @ptrCast(@alignCast(context.?));
+        var buffer: [512]u8 = undefined;
+        var text: std.Io.Writer = .fixed(&buffer);
+        codec.write_string(&text, id) catch return;
+        var statement = claude_session.db.prepare("INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)") catch return;
+        defer statement.finalize();
+        statement.bind_text(1, CLAUDE_SESSION_KEY) catch return;
+        statement.bind_text(2, text.buffered()) catch return;
+        statement.bind_int(3, claude_session.clock.wall_ms()) catch return;
+        _ = statement.step() catch {};
+    }
+};
 
 /// The pin record in the session database's kv table.
 const PinKv = struct {
