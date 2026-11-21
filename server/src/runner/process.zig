@@ -1013,6 +1013,7 @@ const Models = struct {
         .select_model = vt_select_model,
         .models = vt_models,
         .usable = vt_usable,
+        .selected = vt_selected,
     };
 
     fn from(context: *anyopaque) *Models {
@@ -1055,6 +1056,11 @@ const Models = struct {
         const models = from(context);
         const entries: []const plugin.registry.Entry = if (models.registry) |registry| registry.entries else &.{};
         return model_usable(arena, model, models.env, entries);
+    }
+
+    /// The setting or `YMIR_MODEL` of the last `select`, also when no agent can run it.
+    fn vt_selected(context: *anyopaque) []const u8 {
+        return from(context).selected.items;
     }
 };
 
@@ -1565,6 +1571,8 @@ test "runner process: the model in force picks the agent and its provider model"
     // A model that is not usable here: the fake agent answers.
     try agent.select_model("nowhere/x");
     try testing.expectEqualStrings("", agent.stats().provider);
+    // The agent still names the model that it is set to run.
+    try testing.expectEqualStrings("nowhere/x", try agent.selected(testing.allocator));
 }
 
 test "runner process: a custom provider of the environment: its models, the usable models and its chat descriptor" {

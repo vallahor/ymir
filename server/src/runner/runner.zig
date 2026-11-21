@@ -1834,7 +1834,7 @@ pub const Runner = struct {
     };
 
     /// x-ymir/start: the client's start settings. `fallback` runs, with a warning notice, when
-    /// the agent cannot run `model` (or the model it runs). A session with no `model` setting
+    /// the agent cannot run `model` (or the model that it is set to run). A session with no `model` setting
     /// keeps the model as its own. The value stays in no file and no event: `env` can hold
     /// credentials. This runner does not apply `env` and `thinking`.
     fn start_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, scope: protocol.WriteScope, text: ?[]const u8, author: protocol.Author) !void {
@@ -1845,11 +1845,7 @@ pub const Runner = struct {
         };
         var model = start.model orelse "";
         const fallback = start.fallback orelse "";
-        const current = if (model.len > 0) model else current: {
-            const of = runner.agent.stats();
-            if (of.provider.len == 0 or of.model.len == 0) break :current "";
-            break :current try std.fmt.allocPrint(arena, "{s}/{s}", .{ of.provider, of.model });
-        };
+        const current = if (model.len > 0) model else try runner.agent.selected(arena);
         if (fallback.len > 0 and !std.mem.eql(u8, fallback, current) and
             !try runner.agent.usable(arena, current) and try runner.agent.usable(arena, fallback))
         {

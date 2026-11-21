@@ -1069,12 +1069,14 @@ test "runner: a settings/write of model changes the model of the next turn" {
 const ListAgent = struct {
     fake: *FakeAgent,
     list: []const agent_seam.Model,
+    /// The model that the agent is set to run; empty: the model of its stats.
+    selected: []const u8 = "",
 
     fn agent(list_agent: *ListAgent) Agent {
         return .{ .context = list_agent, .vtable = &vtable };
     }
 
-    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats, .select_model = select_model, .models = models };
+    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats, .select_model = select_model, .models = models, .selected = selected_model };
 
     fn of(context: *anyopaque) *ListAgent {
         return @ptrCast(@alignCast(context));
@@ -1111,6 +1113,10 @@ const ListAgent = struct {
     fn models(context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const agent_seam.Model {
         _ = arena;
         return of(context).list;
+    }
+
+    fn selected_model(context: *anyopaque) []const u8 {
+        return of(context).selected;
     }
 };
 
@@ -1177,6 +1183,24 @@ test "runner: x-ymir/start runs the fallback with a warning when the model canno
     const bad = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/start\",\"value\":\"x\"}}");
     defer testing.allocator.free(bad);
     try testing.expectEqual(@as(usize, 1), count(bad, "\"id\":5,\"error\""));
+}
+
+test "runner: x-ymir/start with no model: the fallback runs when the agent cannot run the model that it is set to run" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    var list_agent: ListAgent = .{ .fake = &fixture.fake, .list = &LIST, .selected = "gone/x" };
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .local = names[0], .session = names[1] };
+    options.agent = list_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    const start = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/start\",\"value\":{\"fallback\":\"fake/m\"}}}");
+    defer testing.allocator.free(start);
+    try testing.expectEqual(@as(usize, 1), count(start, "gone/x is not available here: this session runs fake/m"));
+    try testing.expectEqualStrings("\"fake/m\"", layer_value(&runner, .session, "model").?);
 }
 const plugin_host = @import("../plugin/host.zig");
 

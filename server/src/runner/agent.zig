@@ -205,6 +205,9 @@ pub const Agent = struct {
         models: ?*const fn (context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const Model = null,
         /// The agent can run `model` (`provider/id`); null: only a listed model.
         usable: ?*const fn (context: *anyopaque, arena: std.mem.Allocator, model: []const u8) error{OutOfMemory}!bool = null,
+        /// The model that the agent is set to run (`provider/id`), also one that it cannot
+        /// run; empty: none. Null: the model of `stats`.
+        selected: ?*const fn (context: *anyopaque) []const u8 = null,
     };
 
     pub fn prompt(agent: Agent, text: []const u8) error{OutOfMemory}!void {
@@ -244,6 +247,18 @@ pub const Agent = struct {
     pub fn usable(agent: Agent, arena: std.mem.Allocator, model: []const u8) error{OutOfMemory}!bool {
         if (agent.vtable.usable) |usable_fn| return usable_fn(agent.context, arena, model);
         return listed(try agent.models(arena), model);
+    }
+
+    /// The model that the agent is set to run (`provider/id`), in `arena` when it is made
+    /// from `stats`; empty: none.
+    pub fn selected(agent: Agent, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+        if (agent.vtable.selected) |selected_fn| {
+            const model = selected_fn(agent.context);
+            if (model.len > 0) return model;
+        }
+        const of = agent.stats();
+        if (of.provider.len == 0 or of.model.len == 0) return "";
+        return std.fmt.allocPrint(arena, "{s}/{s}", .{ of.provider, of.model });
     }
 };
 

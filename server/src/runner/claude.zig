@@ -169,7 +169,7 @@ pub const BackendAgent = struct {
         }
     }
 
-    const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model, .models = forward_models, .usable = forward_usable };
+    const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model, .models = forward_models, .usable = forward_usable, .selected = forward_selected };
 
     fn from(context: *anyopaque) *BackendAgent {
         return @ptrCast(@alignCast(context));
@@ -231,6 +231,13 @@ pub const BackendAgent = struct {
             .ymir, .fake => backend_agent.native.usable(arena, model),
             .@"claude-code" => agent_module.listed(&MODELS, model),
         };
+    }
+
+    /// The selected model of the agent of the route; empty: the model of its stats.
+    fn forward_selected(context: *anyopaque) []const u8 {
+        const route_agent = from(context).current();
+        const selected_fn = route_agent.vtable.selected orelse return "";
+        return selected_fn(route_agent.context);
     }
 };
 
