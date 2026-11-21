@@ -104,6 +104,9 @@ pub const Request = struct {
 
 pub const RequestError = error{ Busy, TooManyJobs, CommandTooLong, BadCommand };
 
+/// One change of the shells' environment: `value` null unsets `name`.
+pub const EnvChange = struct { name: []const u8, value: ?[]const u8 };
+
 const Phase = enum(u8) {
     free,
     /// The thread is starting a warm shell here.
@@ -316,7 +319,12 @@ pub const Procs = struct {
     /// once) and outlives this thread.
     proxy: ?*Proxy,
     root: []const u8,
+    /// Read by the process thread only; `set_env` hands a new one through `env_next`.
     env: []const []const u8,
+    /// The environment of the next shells, set under `mutex`; null: no change waits.
+    env_next: ?[]const []const u8 = null,
+    /// The environments `set_env` made; they live until `deinit` (changes are rare).
+    env_memory: std.heap.ArenaAllocator,
     spill_dir: []const u8,
     spill_run: u64,
     spill_number: u64 = 0,
@@ -347,6 +355,7 @@ pub const Procs = struct {
             .proxy = options.proxy,
             .root = options.root,
             .env = options.env,
+            .env_memory = .init(options.gpa),
             .spill_dir = options.spill_dir,
             .spill_run = options.spill_run,
             .bash = options.bash,
@@ -374,6 +383,7 @@ pub const Procs = struct {
             thread.join();
         }
         for (&procs.slots) |*slot| slot.command.deinit(procs.gpa);
+        procs.env_memory.deinit();
         procs.* = undefined;
     }
 
@@ -383,6 +393,34 @@ pub const Procs = struct {
     }
 
     // Callers ---------------------------------------------------------------------------------
+
+    /// The value of `name` that the next shells get; null: not set.
+    pub fn env_get(procs: *Procs, name: []const u8) ?[]const u8 {
+        procs.mutex.lockUncancelable(procs.io);
+        defer procs.mutex.unlock(procs.io);
+        return env_value(procs.env_next orelse procs.env, name);
+    }
+
+    /// Changes the environment of the shells that start next (a running command keeps its own).
+    pub fn set_env(procs: *Procs, changes: []const EnvChange) error{OutOfMemory}!void {
+        procs.mutex.lockUncancelable(procs.io);
+        defer procs.mutex.unlock(procs.io);
+        const memory = procs.env_memory.allocator();
+        var list: std.ArrayList([]const u8) = .empty;
+        entries: for (procs.env_next orelse procs.env) |entry| {
+            const name = entry[0 .. std.mem.findScalar(u8, entry, '=') orelse entry.len];
+            for (changes) |change| {
+                if (std.mem.eql(u8, change.name, name)) continue :entries;
+            }
+            try list.append(memory, entry);
+        }
+        for (changes) |change| {
+            const value = change.value orelse continue;
+            try list.append(memory, try std.fmt.allocPrint(memory, "{s}={s}", .{ change.name, value }));
+        }
+        procs.env_next = list.items;
+        procs.wake();
+    }
 
     /// Hands a command to the thread. A warm shell of the request's profile takes it when one
     /// waits.
@@ -400,8 +438,9 @@ pub const Procs = struct {
             if (jobs >= JOBS_MAX) return error.TooManyJobs;
         }
         var chosen: ?usize = null;
+        // A warm shell has the old environment while a new one waits.
         for (procs.slots, 0..) |slot, index| {
-            if (slot.phase == .warm and slot.profile == request.profile) {
+            if (procs.env_next == null and slot.phase == .warm and slot.profile == request.profile) {
                 chosen = index;
                 break;
             }
@@ -619,6 +658,14 @@ pub const Procs = struct {
         var cancels: [SLOTS_MAX]outcome.Stop = @splat(.none);
         var releases: [SLOTS_MAX]bool = @splat(false);
         procs.mutex.lockUncancelable(procs.io);
+        if (procs.env_next) |next| {
+            procs.env = next;
+            procs.env_next = null;
+            // The warm shells have the old environment: they go, and refill starts new ones.
+            for (&procs.slots) |*slot| {
+                if (slot.phase == .warm) slot.phase = .releasing;
+            }
+        }
         for (&procs.slots, 0..) |*slot, index| {
             switch (slot.phase) {
                 .start_pending => {

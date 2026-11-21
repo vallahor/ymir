@@ -15,6 +15,7 @@ const FakeClock = @import("../clock.zig").FakeClock;
 const policy_gate = @import("../policy/gate.zig");
 const Policy = @import("../policy/layers.zig").Policy;
 const limit_module = @import("../workers/limit.zig");
+const procs_module = @import("../harness/procs.zig");
 
 const T0: i64 = 1767323100000;
 const STEPS_MAX = 1000;
@@ -1315,6 +1316,42 @@ test "runner: x-ymir/start runs the fallback with a warning when the model canno
     const bad = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/start\",\"value\":\"x\"}}");
     defer testing.allocator.free(bad);
     try testing.expectEqual(@as(usize, 1), count(bad, "\"id\":5,\"error\""));
+}
+
+test "runner: x-ymir/start sets its env in the next shells, but no credential name and no name the host set" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try procs.start(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = system.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = fixture.root,
+        .env = &.{ "PATH=/usr/bin:/bin", "YMIR_WORKERS_DIR=/host/w", "YMIR_OLD=1" },
+        .spill_dir = fixture.root,
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+    defer procs.deinit();
+    var options = fixture.options(fixture.root, null);
+    options.shells = &procs;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    const start = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/start\",\"value\":{\"env\":{\"YMIR_SEARCH\":\"odin\",\"OPENAI_API_KEY\":\"k\",\"gh_token\":\"t\",\"YMIR_WORKERS_DIR\":\"/app/w\",\"YMIR_OLD\":null,\"YMIR_NUMBER\":3,\"\":\"x\"}}}}");
+    defer testing.allocator.free(start);
+    try testing.expectEqual(@as(usize, 1), count(start, "\"id\":2,\"result\":{\"rev\""));
+    try testing.expectEqualStrings("odin", procs.env_get("YMIR_SEARCH").?);
+    try testing.expect(procs.env_get("OPENAI_API_KEY") == null);
+    try testing.expect(procs.env_get("gh_token") == null);
+    try testing.expectEqualStrings("/host/w", procs.env_get("YMIR_WORKERS_DIR").?);
+    try testing.expect(procs.env_get("YMIR_OLD") == null);
+    try testing.expect(procs.env_get("YMIR_NUMBER") == null);
+    try testing.expectEqualStrings("/usr/bin:/bin", procs.env_get("PATH").?);
 }
 
 test "runner: x-ymir/start with no model: the fallback runs when the agent cannot run the model that it is set to run" {

@@ -48,6 +48,7 @@ const worker_db = @import("../workers/db.zig");
 const oracle_module = @import("../workers/oracle.zig");
 const oracle_seed = @import("oracle_seed.zig");
 const skills_module = @import("skills.zig");
+const procs_module = @import("../harness/procs.zig");
 
 pub const Agent = agent_module.Agent;
 const claude_module = @import("claude.zig");
@@ -102,6 +103,24 @@ const SKILL_OFF_TEXT = "Stop using the {s} skill: disregard its instructions fro
 /// The session key of the client's start settings, `{env?, model?, thinking?, fallback?}`:
 /// write only, kept in memory.
 pub const START_KEY = "x-ymir/start";
+/// Words of an x-ymir/start environment name that may hold a credential (Odin src/api/start.odin).
+const START_SECRET_WORDS = [_][]const u8{ "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "COOKIE", "SESSION_ID" };
+/// x-ymir/start environment names that the host sets for a runner (Odin src/api/start.odin).
+const START_HOST_OWNED = [_][]const u8{"YMIR_WORKERS_DIR"};
+
+fn start_env_secret(name: []const u8) bool {
+    for (START_SECRET_WORDS) |word| {
+        if (std.ascii.findIgnoreCase(name, word) != null) return true;
+    }
+    return false;
+}
+
+fn start_env_host_owned(name: []const u8) bool {
+    for (START_HOST_OWNED) |owned| {
+        if (std.mem.eql(u8, name, owned)) return true;
+    }
+    return false;
+}
 
 pub const OpenError = error{
     /// project.db could not be opened.
@@ -149,6 +168,8 @@ pub const Options = struct {
     /// The limit asked after each model call of the session; null: none (a worker run, whose
     /// usage the host's limit route decides on).
     limit: ?limit_module.Hook = null,
+    /// The session's shells: x-ymir/start's `env` goes to the next ones. Null: nowhere.
+    shells: ?*procs_module.Procs = null,
 };
 
 /// A valid session id: 1 to 128 of `[A-Za-z0-9_-]`.
@@ -266,6 +287,7 @@ pub const Runner = struct {
     last_text: std.ArrayList(u8) = .empty,
     plugins: ?*plugin_host.Host,
     limit: ?limit_module.Hook,
+    shells: ?*procs_module.Procs,
     /// The agent's totals at the last usage report.
     calls_seen: agent_module.Stats = .{},
     /// The model calls of the last usage report, and the reports so far (a worker runner sends
@@ -338,6 +360,7 @@ pub const Runner = struct {
             .io = io,
             .plugins = options.plugins,
             .limit = options.limit,
+            .shells = options.shells,
             .clock = options.clock,
             .out = out,
             .agent = options.agent,
@@ -2131,20 +2154,23 @@ pub const Runner = struct {
     }
 
     const StartValue = struct {
+        env: std.json.Value = .null,
         model: ?[]const u8 = null,
         fallback: ?[]const u8 = null,
     };
 
-    /// x-ymir/start: the client's start settings. `fallback` runs, with a warning notice, when
-    /// the agent cannot run `model` (or the model that it is set to run). A session with no `model` setting
-    /// keeps the model as its own. The value stays in no file and no event: `env` can hold
-    /// credentials. This runner does not apply `env` and `thinking`.
+    /// x-ymir/start: the client's start settings. `env` goes to the session's next shells, as
+    /// Odin's start_apply sets it (src/runner/runner.odin). `fallback` runs, with a warning
+    /// notice, when the agent cannot run `model` (or the model that it is set to run). A session
+    /// with no `model` setting keeps the model as its own. The value stays in no file and no
+    /// event: `env` can hold credentials. This runner does not apply `thinking`.
     fn start_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, scope: protocol.WriteScope, text: ?[]const u8, author: protocol.Author) !void {
         const bad = "value: the session's start settings (an object, scope session)";
         if (scope != .session) return runner.reply_kind(message.id, .invalid_params, bad);
         const start = std.json.parseFromSliceLeaky(StartValue, arena, text orelse "null", .{ .ignore_unknown_fields = true }) catch {
             return runner.reply_kind(message.id, .invalid_params, bad);
         };
+        if (start.env == .object) if (runner.shells) |shells| try start_env(arena, shells, start.env.object);
         var model = start.model orelse "";
         const fallback = start.fallback orelse "";
         const current = if (model.len > 0) model else try runner.agent.selected(arena);
@@ -2166,6 +2192,25 @@ pub const Runner = struct {
         }
         runner.settings_rev += 1;
         try runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = runner.writer.last_seq });
+    }
+
+    /// Sets x-ymir/start's `env` in the shells: a string sets a name, null unsets it. A name
+    /// that may hold a credential is not the client's to set; a name the host set stays.
+    fn start_env(arena: std.mem.Allocator, shells: *procs_module.Procs, env: std.json.ObjectMap) !void {
+        var changes: std.ArrayList(procs_module.EnvChange) = .empty;
+        var entries = env.iterator();
+        while (entries.next()) |entry| {
+            const name = entry.key_ptr.*;
+            if (name.len == 0 or start_env_secret(name)) continue;
+            const host_set = if (shells.env_get(name)) |value| value.len > 0 else false;
+            if (start_env_host_owned(name) and host_set) continue;
+            switch (entry.value_ptr.*) {
+                .string => |value| try changes.append(arena, .{ .name = name, .value = value }),
+                .null => try changes.append(arena, .{ .name = name, .value = null }),
+                else => {},
+            }
+        }
+        if (changes.items.len > 0) try shells.set_env(changes.items);
     }
 
     /// A warning notice item, in the running turn when one runs.
