@@ -71,6 +71,11 @@ pub fn tbc_goto(ev: *Eval, list: []const NodeId, label: usize, at: usize) Error!
             if (value.truthy(eval.get_local(ev, lv))) n += 1;
         }
     }
+    return tbc_close_last(ev, n);
+}
+
+/// Closes the last n values of the list (a backward goto's), as a block's normal end does.
+pub fn tbc_close_last(ev: *Eval, n: usize) Error!void {
     if (n == 0) return;
     assert(n <= ev.cs.tbc.items.len);
     const r = try tbc_close(ev, ev.cs.tbc.items.len - n, NIL, false);

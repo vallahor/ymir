@@ -8,6 +8,7 @@ const ast = @import("ast.zig");
 const value = @import("value.zig");
 const eval = @import("eval.zig");
 const eval_ast = @import("eval_ast.zig");
+const ir = @import("ir.zig");
 const host = @import("host.zig");
 const lib = @import("lib.zig");
 const Parser = @import("parser.zig").Parser;
@@ -351,6 +352,7 @@ fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, options: Options, ga
     var returned: ?[]const Value = null;
     var first_node: u32 = @intCast(p.ast.nodes.len);
     var captures: StreamCaptures = .{};
+    var lowering: ir.Stream = .init(ev.arena);
     // Each step parses at least one statement or ends: bounded by the source.
     while (true) {
         const step = try p.stream_next();
@@ -375,7 +377,9 @@ fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, options: Options, ga
                     const start = s.statements;
                     s.statements = @intCast(list.len);
                     try captures.update(ev, p);
-                    returned = eval.stream_run(ev, list, start, p.stream_slots()) catch |e| {
+                    const nslots = p.stream_slots();
+                    const code_ir = try lowering.batch(&ev.codes.items[cid], list, start, nslots);
+                    returned = eval.stream_run(ev, list, start, nslots, code_ir) catch |e| {
                         if (e != error.LuaError or ev.unsupported) return e;
                         return eval.stream_fail(ev);
                     };
@@ -615,6 +619,26 @@ test "a streamed run: a function of a later batch captures a local of an earlier
     defer r[1].deinit();
     try testing.expect(r[0].end == .done);
     // `local n` ran as a plain value before the function that captures it came.
+    try testing.expectEqualStrings("", r[1].seen[1]);
+}
+
+test "a streamed run: a goto back to an earlier batch after a later batch captured a local" {
+    // `n = n + 1` was lowered while n was a plain value; the second batch moves n to a cell,
+    // and the goto closes `c` before the first batch's code runs again.
+    const text =
+        \\local n = 0
+        \\::top::
+        \\n = n + 1
+        \\print('n', n)
+        \\local get = function() return n end
+        \\local c <close> = setmetatable({}, {__close = function() print('close', n) end})
+        \\if n < 2 then goto top end
+        \\print(get())
+        \\
+    ;
+    var r = try expect_streamed(text, &.{ 44, text.len }, "n 1\nclose 1\nn 2\n2\nclose 2\n");
+    defer r[1].deinit();
+    try testing.expect(r[0].end == .done);
     try testing.expectEqualStrings("", r[1].seen[1]);
 }
 

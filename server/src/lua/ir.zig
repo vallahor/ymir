@@ -116,6 +116,9 @@ pub const Tag = enum(u8) {
     /// The main chunk's statement a (src) starts: in chunk mode (`exec_chunk`) the evaluator
     /// sets its index and line and calls `on_stmt`; a loaded chunk's call skips it.
     top,
+    /// A backward goto in a streamed main block: the values of the `<close>` vars
+    /// extra[b+1 ..][0..extra[b]] that went to the `<close>` list close (close.zig `tbc_goto`).
+    close_vars,
 };
 
 pub const Inst = struct {
@@ -177,6 +180,78 @@ pub fn lower_all(arena: Allocator, c: *const Code) Allocator.Error![]const Fn {
     return fns;
 }
 
+/// The lowering of a streamed main chunk (engine.zig `run_streamed`): each batch of top
+/// statements is lowered when it runs, after the instructions of the earlier batches, so a
+/// backward goto to an earlier batch's label resolves. The functions of a batch are lowered with
+/// it. The main chunk's locals take the dynamic path (get_var, bind, assign): a later batch can
+/// move one into a cell (eval.zig `stream_capture`) after earlier code ran with it.
+pub const Stream = struct {
+    l: Lower,
+    fns: std.ArrayList(Fn) = .empty,
+    /// A batch did not lower: it and the later ones run on the tree.
+    failed: bool = false,
+
+    pub fn init(arena: Allocator) Stream {
+        return .{ .l = .{
+            .arena = arena,
+            .c = undefined,
+            .nslots = 0,
+            .top = 0,
+            .max = 0,
+            .chunk = true,
+            .stream = true,
+        } };
+    }
+
+    /// Lowers `list[start..]`, the new statements of `c`'s main block, with `nslots` locals;
+    /// `c.fns` gets the new functions. Null: the batch runs on the tree.
+    pub fn batch(s: *Stream, c: *Code, list: []const NodeId, start: usize, nslots: u32) Allocator.Error!?Fn {
+        assert(start <= list.len);
+        const arena = s.l.arena;
+        const protos = c.tree.protos.items.len;
+        if (s.fns.items.len < protos) {
+            try s.fns.ensureTotalCapacity(arena, protos);
+            for (s.fns.items.len..protos) |i| {
+                var f: Fn = .{};
+                // proto 0 is none; the main one runs from the batches
+                if (i != 0 and i != c.tree.main) {
+                    f = lower_proto(arena, c, @intCast(i)) catch |e| switch (e) {
+                        error.Unsupported => .{},
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                }
+                s.fns.appendAssumeCapacity(f);
+            }
+            c.fns = s.fns.items;
+        }
+        if (s.failed) return null;
+        s.lower_batch(c, list, start, nslots) catch |e| switch (e) {
+            error.Unsupported => {
+                s.failed = true;
+                return null;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        return s.l.fn_of();
+    }
+
+    fn lower_batch(s: *Stream, c: *const Code, list: []const NodeId, start: usize, nslots: u32) Fail!void {
+        const l = &s.l;
+        l.c = c;
+        l.nslots = nslots;
+        l.top = nslots;
+        l.max = @max(l.max, nslots);
+        if (l.extra.items.len == 0) try l.extra.append(l.arena, 0); // c = 0: no marks
+        if (l.scopes.items.len == 0) try l.scopes.append(l.arena, .{ .list = list, .marks_len = 0 });
+        assert(l.scopes.items.len == 1);
+        l.scopes.items[0].list = list;
+        try l.top_pcs.ensureTotalCapacity(l.arena, list.len);
+        for (list[start..], start..) |st, i| try l.block_stmt(st, i, 0, true);
+        // the parser holds a main-block goto until its label comes
+        assert(l.gotos.items.len == 0);
+    }
+};
+
 fn lower_proto(arena: Allocator, c: *const Code, pid: ast.ProtoId) Fail!Fn {
     const p = eval_ast.proto_of(c, pid);
     const nslots: u32 = @intCast(p.nslots);
@@ -191,19 +266,7 @@ fn lower_proto(arena: Allocator, c: *const Code, pid: ast.ProtoId) Fail!Fn {
     try l.extra.append(arena, 0); // c = 0: no marks
     try l.block(p.body);
     _ = try l.emit(.ret, 0, 0, 0, p.body);
-    const s = l.insts.slice();
-    return .{
-        .tags = s.items(.tag),
-        .a = s.items(.a),
-        .b = s.items(.b),
-        .c = s.items(.c),
-        .src = s.items(.src),
-        .consts = l.consts.items,
-        .extra = l.extra.items,
-        .nregs = l.max,
-        .top_pcs = l.top_pcs.items,
-        .chunk_mark = l.chunk_mark,
-    };
+    return l.fn_of();
 }
 
 const Lower = struct {
@@ -229,6 +292,8 @@ const Lower = struct {
     gotos: std.ArrayList(Label) = .empty,
     /// The main proto: its block's statements get `top` instructions.
     chunk: bool = false,
+    /// A streamed main chunk (Stream).
+    stream: bool = false,
     top_pcs: std.ArrayList(u32) = .empty,
     chunk_mark: u32 = OPEN,
 
@@ -237,6 +302,29 @@ const Lower = struct {
         if (pc >= INSTS_MAX) return error.Unsupported;
         try l.insts.append(l.arena, .{ .tag = tag, .a = a, .b = b, .c = c, .src = src });
         return pc;
+    }
+
+    fn fn_of(l: *const Lower) Fn {
+        const s = l.insts.slice();
+        return .{
+            .tags = s.items(.tag),
+            .a = s.items(.a),
+            .b = s.items(.b),
+            .c = s.items(.c),
+            .src = s.items(.src),
+            .consts = l.consts.items,
+            .extra = l.extra.items,
+            .nregs = l.max,
+            .top_pcs = l.top_pcs.items,
+            .chunk_mark = l.chunk_mark,
+        };
+    }
+
+    /// A local that lives as a plain value in its register: not captured, and not a streamed
+    /// main chunk's (Stream).
+    fn plain(l: *const Lower, lv: *const ast.Var) bool {
+        if (lv.flags.captured) return false;
+        return !(l.stream and lv.proto == l.c.tree.main);
     }
 
     fn here(l: *const Lower) u32 {
@@ -276,7 +364,7 @@ const Lower = struct {
     fn plain_local(l: *const Lower, id: NodeId) ?u32 {
         if (l.kind(id) != .local) return null;
         const v = l.var_of(l.data(id).lhs);
-        if (v.flags.captured) return null;
+        if (!l.plain(v)) return null;
         return @intCast(v.slot);
     }
 
@@ -314,7 +402,7 @@ const Lower = struct {
             .function => _ = try l.emit(.closure, dst, d.lhs, 0, id),
             .local => {
                 const v = l.var_of(d.lhs);
-                if (v.flags.captured) {
+                if (!l.plain(v)) {
                     _ = try l.emit(.get_var, dst, d.lhs, 0, id);
                 } else if (@as(u32, @intCast(v.slot)) != dst) {
                     _ = try l.emit(.move, dst, @intCast(v.slot), 0, id);
@@ -501,33 +589,7 @@ const Lower = struct {
         }
         try l.scopes.append(l.arena, .{ .list = list, .marks_len = @intCast(l.marks.items.len) });
         const labels_len = l.labels.items.len;
-        for (list, 0..) |s, i| {
-            l.scopes.items[scope].stmt = s;
-            if (top_level) {
-                l.top_pcs.appendAssumeCapacity(l.here());
-                _ = try l.emit(.top, @intCast(i), 0, 0, s);
-            }
-            if (l.kind(s) != .label) {
-                try l.stmt(s);
-                continue;
-            }
-            // A goto lands on the mark, past the line: the walk did not set it again either.
-            _ = try l.emit(.line, 0, 0, 0, s);
-            const r = l.alloc(1);
-            const label: Label = .{ .name = l.data(s).rhs, .scope = scope, .pc = l.here(), .mark = r };
-            _ = try l.emit(.mark, r, 0, 0, s);
-            try l.labels.append(l.arena, label);
-            var kept: usize = 0;
-            for (l.gotos.items) |g| {
-                if (g.scope == scope and g.name == label.name) {
-                    l.insts.items(.a)[g.pc] = label.pc;
-                } else {
-                    l.gotos.items[kept] = g;
-                    kept += 1;
-                }
-            }
-            l.gotos.shrinkRetainingCapacity(kept);
-        }
+        for (list, 0..) |s, i| try l.block_stmt(s, i, scope, top_level);
         if (top_level) l.top_pcs.appendAssumeCapacity(l.here());
         for (l.gotos.items) |g| assert(g.scope < scope); // the parser checked every label
         l.labels.shrinkRetainingCapacity(labels_len);
@@ -536,6 +598,58 @@ const Lower = struct {
             _ = l.marks.pop();
             _ = try l.emit(.close, m, 0, 0, b);
         }
+    }
+
+    /// Statement s, the i-th of the block `scope`: a label is its place for the gotos.
+    fn block_stmt(l: *Lower, s: NodeId, i: usize, scope: u32, top_level: bool) Fail!void {
+        l.scopes.items[scope].stmt = s;
+        if (top_level) {
+            l.top_pcs.appendAssumeCapacity(l.here());
+            _ = try l.emit(.top, @intCast(i), 0, 0, s);
+        }
+        if (l.kind(s) != .label) return l.stmt(s);
+        // A goto lands on the mark, past the line: the walk did not set it again either.
+        _ = try l.emit(.line, 0, 0, 0, s);
+        var label: Label = .{ .name = l.data(s).rhs, .scope = scope, .pc = l.here(), .mark = OPEN };
+        // A streamed main block's later local can take a label's register: no mark there.
+        if (!(l.stream and scope == 0)) {
+            label.mark = l.alloc(1);
+            _ = try l.emit(.mark, label.mark, 0, 0, s);
+        }
+        try l.labels.append(l.arena, label);
+        var kept: usize = 0;
+        for (l.gotos.items) |g| {
+            if (g.scope == scope and g.name == label.name) {
+                l.insts.items(.a)[g.pc] = label.pc;
+            } else {
+                l.gotos.items[kept] = g;
+                kept += 1;
+            }
+        }
+        l.gotos.shrinkRetainingCapacity(kept);
+    }
+
+    /// A backward goto in a streamed main block: the `<close>` vars declared between the label
+    /// and the statement that holds the goto close (`close_vars`).
+    fn close_vars(l: *Lower, sc: Scope, name: ast.NameId, src: NodeId) Fail!void {
+        var from: usize = 0;
+        var to: usize = 0;
+        for (sc.list, 0..) |s, i| {
+            if (l.kind(s) == .label and l.data(s).rhs == name) from = i;
+            if (s == sc.stmt) to = i;
+        }
+        assert(from < to);
+        const at: u32 = @intCast(l.extra.items.len);
+        try l.extra.append(l.arena, 0);
+        for (sc.list[from + 1 .. to]) |s| {
+            if (l.kind(s) != .local_decl) continue;
+            for (l.kids(s, .vars)) |v| {
+                if (l.var_of(v).attrib != .close) continue;
+                try l.extra.append(l.arena, v);
+                l.extra.items[at] += 1;
+            }
+        }
+        if (l.extra.items[at] > 0) _ = try l.emit(.close_vars, 0, at, 0, src);
     }
 
     fn has_close(l: *const Lower, list: []const NodeId) bool {
@@ -572,7 +686,11 @@ const Lower = struct {
         _ = try l.emit(.tick, 0, 0, 0, l.scopes.items[si].stmt);
         for (l.labels.items) |label| {
             if (label.scope != scope or label.name != name) continue;
-            _ = try l.emit(.close, label.mark, 0, 0, id);
+            if (label.mark == OPEN) {
+                try l.close_vars(l.scopes.items[si], name, id);
+            } else {
+                _ = try l.emit(.close, label.mark, 0, 0, id);
+            }
             _ = try l.emit(.jump, label.pc, 0, 0, id);
             return;
         }
@@ -590,7 +708,7 @@ const Lower = struct {
     /// Var v (a new binding) gets R[r].
     fn bind(l: *Lower, v: ast.VarId, r: u32, src: NodeId) Fail!void {
         const lv = l.var_of(v);
-        if (lv.flags.captured) {
+        if (!l.plain(lv)) {
             _ = try l.emit(.bind, v, r, 0, src);
         } else if (@as(u32, @intCast(lv.slot)) != r) {
             _ = try l.emit(.move, @intCast(lv.slot), r, 0, src);
@@ -608,7 +726,7 @@ const Lower = struct {
                 const list = l.kids(id, .list);
                 const n: u32 = @intCast(vars.len);
                 var at: u32 = undefined;
-                if (n == 1 and list.len == 1 and !l.var_of(vars[0]).flags.captured) {
+                if (n == 1 and list.len == 1 and l.plain(l.var_of(vars[0]))) {
                     at = @intCast(l.var_of(vars[0]).slot);
                     try l.expr(list[0], at);
                 } else {
@@ -624,7 +742,7 @@ const Lower = struct {
             .local_function => {
                 const v = l.kids(id, .vars)[0];
                 const lv = l.var_of(v);
-                if (!lv.flags.captured) {
+                if (l.plain(lv)) {
                     _ = try l.emit(.closure, @intCast(lv.slot), d.lhs, 0, id);
                     return;
                 }
@@ -850,7 +968,7 @@ const Lower = struct {
             }
             if (l.kind(t) == .local) {
                 const lv = l.var_of(v);
-                if (!lv.flags.captured) {
+                if (l.plain(lv)) {
                     if (@as(u32, @intCast(lv.slot)) != r) _ = try l.emit(.move, @intCast(lv.slot), r, 0, src);
                     return;
                 }

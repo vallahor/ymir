@@ -864,11 +864,13 @@ pub fn call_function(ev: *Eval, f: FuncId, args: []const Value) Error![]const Va
     }
     ev.ret = &.{};
     if (code_ir.lowered()) {
-        const r = run_ir(ev, code_ir, 0, false) catch |e| {
+        const ran = run_ir(ev, code_ir, 0, false) catch |e| {
             @branchHint(.cold);
             if (e == error.LuaError and ev.msgh.items.len > 0) try xpcall.msgh_raise(ev);
             return e;
         };
+        // a function's instructions end with a return
+        const r = ran orelse unreachable;
         ev.ret = &.{};
         return r;
     }
@@ -1586,7 +1588,9 @@ pub fn exec_chunk(ev: *Eval, f: FuncId) Error![]const Value {
 
 /// The lowered main chunk from its statement `start`: its returned values.
 fn chunk_ir(ev: *Eval, f: ir.Fn, start: usize) Error!?[]const Value {
-    const out = try run_ir(ev, f, f.top_pcs[start], true);
+    if (start >= f.top_pcs.len) return null;
+    // a streamed batch's instructions run to their end
+    const out = try run_ir(ev, f, f.top_pcs[start], true) orelse return null;
     // the values may be above the value stack's top: the run's end calls Lua again
     return try ev.arena.dupe(Value, out);
 }
@@ -1629,17 +1633,19 @@ pub fn stream_open(ev: *Eval, f: FuncId) Error!void {
     try push_frame(ev, .{ .func = f, .nslots = 0, .line = 0 }, &.{});
 }
 
-/// Runs `list[start..]` with the frame grown to `nslots`: the chunk's returned values, or null
-/// at the end of `list`.
-pub fn stream_run(ev: *Eval, list: []const NodeId, start: usize, nslots: u32) Error!?[]const Value {
+/// Runs `list[start..]` with the frame grown to `nslots` locals: the chunk's returned values, or
+/// null at the end of `list`. `code_ir`: the chunk's IR with the batch (ir.zig `Stream`); null:
+/// the batch runs on the tree.
+pub fn stream_run(ev: *Eval, list: []const NodeId, start: usize, nslots: u32, code_ir: ?ir.Fn) Error!?[]const Value {
     const cs = &ev.cs;
     assert(cs.frames.len == 1);
     const have = cs.frames.items(.nslots)[0];
-    assert(nslots >= have);
     assert(cs.slots.items.len == cs.base + have);
-    try grow.list_unused(Value, &cs.slots, ev.arena, nslots - have);
-    @memset(cs.slots.addManyAsSliceAssumeCapacity(nslots - have), NIL);
-    cs.frames.items(.nslots)[0] = nslots;
+    const want = @max(have, nslots, if (code_ir) |f| f.nregs else 0);
+    try grow.list_unused(Value, &cs.slots, ev.arena, want - have);
+    @memset(cs.slots.addManyAsSliceAssumeCapacity(want - have), NIL);
+    cs.frames.items(.nslots)[0] = want;
+    if (code_ir) |f| return chunk_ir(ev, f, start);
     return chunk_from(ev, list, ev.cur().nodes.items(.line), start, 0);
 }
 
@@ -1680,8 +1686,9 @@ inline fn site_at(lines: []const i32, datas: []const ast.Data, src: NodeId) Site
 }
 
 /// Runs the running frame's function from its IR at `start`: its returned values, valid until
-/// the next push of the value stack. `chunk`: the main chunk's run (`exec_chunk`).
-fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error![]const Value {
+/// the next push of the value stack, or null at the end of the instructions (a streamed batch's
+/// end). `chunk`: the main chunk's run (`exec_chunk`, `stream_run`).
+fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error!?[]const Value {
     const cs = &ev.cs;
     const entry_vtop = cs.vtop;
     defer cs.vtop = entry_vtop;
@@ -1691,8 +1698,7 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error![]const Value {
     const datas = nodes.items(.data);
     var pc: u32 = start;
     // Bounded by the script: each backward jump ticks (loop, for_loop, the calls).
-    while (true) {
-        assert(pc < f.tags.len);
+    while (pc < f.tags.len) {
         const a = f.a[pc];
         const b = f.b[pc];
         const c = f.c[pc];
@@ -1819,8 +1825,16 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error![]const Value {
                 ev.stmt_line = @intCast(@max(lines[src], 0));
                 if (ev.on_stmt) |on_stmt| try on_stmt(ev);
             },
+            .close_vars => {
+                var n: usize = 0;
+                for (f.extra[b + 1 ..][0..f.extra[b]]) |v| {
+                    if (value.truthy(get_local(ev, eval_ast.var_of(ev.cur(), v)))) n += 1;
+                }
+                try close.tbc_close_last(ev, n);
+            },
         }
     }
+    return null;
 }
 
 /// A call instruction: the function in R[a], the arguments after it and the open list.
