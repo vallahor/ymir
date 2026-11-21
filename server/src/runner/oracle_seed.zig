@@ -1,80 +1,93 @@
-//! The seed of an oracle: main's history, which the oracle session starts with. Main encodes
-//! it when it asks for an oracle; `session/fork {side: oracle, seed}` writes it into the new
-//! session's setting row `x-ymir/oracle`; the oracle's runner imports it once into its
-//! `agent_message` rows and reports the import as `oracleImport`.
+//! The seed of an oracle: the capture of main's last provider request. Main's agent keeps
+//! the capture in memory as the newest `agent_message` row of that request (its history is
+//! the rows up to it, after the last fold). Main publishes `x-ymir/oracle` with the capture's
+//! id; `session/fork {side: oracle, seed: id}` writes the messages of the capture as the
+//! oracle's `agent_message` rows and the setting row `x-ymir/oracle`, in one transaction. The
+//! oracle's runner reads the setting and its own rows; it never reads the seed again.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const sqlite = @import("../store/sqlite.zig");
-const store = @import("../store/store.zig");
-const schema = @import("../store/schema.zig");
 const codec = @import("../wire/codec.zig");
 const transcript = @import("../agent/transcript.zig");
-const MessageLog = @import("message_log.zig").MessageLog;
-const frame = @import("../wire/frame.zig");
+const Message = @import("../providers/types.zig").Message;
 
-/// The setting row of an oracle session: `{seed, source}`.
+/// The setting row of an oracle session: `{seed, source, generation}`.
 pub const SETTING_KEY = "x-ymir/oracle";
-pub const SEED_VERSION: u32 = 1;
-/// The most bytes of a seed: it goes out in one event line, quoted once more.
-pub const SEED_BYTES_MAX: usize = frame.MESSAGE_BYTES_MAX / 4;
+/// The most bytes of a capture id: `<source>#<generation>@<row>`.
+pub const ID_BYTES_MAX = 80;
 
-const SeedType = enum { session };
-
-const Envelope = struct {
-    type: SeedType,
-    oracleSeedVersion: u32,
-    source: []const u8,
-    generation: i64,
-    id: []const u8,
-    messages: []const []const u8,
+/// A capture of main's history: the generation of the oracle cycle and the newest row of the
+/// last request.
+pub const Capture = struct {
+    generation: u32,
+    row: i64,
 };
 
-/// Main's history from its last fold on, up to its newest user row: a turn that runs has
-/// rows after it that a request cannot repeat (calls with no results yet). Null: the
-/// history gives no seed (a bad row, or more than `SEED_BYTES_MAX`).
-pub fn encode(arena: Allocator, db: sqlite.Db, source: []const u8, generation: u32) error{OutOfMemory}!?[]const u8 {
-    var message_log: MessageLog = .{ .db = db };
+/// The id of capture `capture` of main session `source`, in `buffer`.
+pub fn capture_id(buffer: *[ID_BYTES_MAX]u8, source: []const u8, capture: Capture) error{NoSpaceLeft}![]const u8 {
+    return std.fmt.bufPrint(buffer, "{s}#{d}@{d}", .{ source, capture.generation, capture.row });
+}
+
+/// The capture of id `id` of main session `source`; null: not an id of `source`.
+pub fn capture_of(id: []const u8, source: []const u8) ?Capture {
+    if (id.len <= source.len + 1 or !std.mem.startsWith(u8, id, source) or id[source.len] != '#') return null;
+    const rest = id[source.len + 1 ..];
+    const at = std.mem.findScalar(u8, rest, '@') orelse return null;
+    const generation = std.fmt.parseInt(u32, rest[0..at], 10) catch return null;
+    const row = std.fmt.parseInt(i64, rest[at + 1 ..], 10) catch return null;
+    if (generation == 0 or row <= 0) return null;
+    return .{ .generation = generation, .row = row };
+}
+
+pub const WriteError = sqlite.Error || error{ OutOfMemory, BadRow, TooLarge };
+
+/// Writes the messages of capture row `row` of main's history (`main_db`) as the
+/// `agent_message` rows of the oracle (`oracle_db`, in its open transaction): `at` = `now_ms`,
+/// an answer's `ctx_window` is main's. Rows after the capture are not in it.
+pub fn write(arena: Allocator, main_db: sqlite.Db, oracle_db: sqlite.Db, row: i64, now_ms: i64) WriteError!u32 {
     var loader: transcript.Loader = .{ .arena = arena };
-    message_log.log().newest_fn.?(&message_log, loader.visit()) catch return null;
-    if (loader.failure) |failure| switch (failure) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.BadRow, error.TooLarge => return null,
-    };
-    // The rows are the newest first.
-    var first: i64 = if (loader.note) |note| note.n else std.math.maxInt(i64);
-    var last: i64 = 0;
-    for (loader.rows.items) |stored| {
-        first = @min(first, stored.n);
-        if (last == 0 and stored.row.kind == .user) last = stored.n;
-    }
-    if (last == 0) if (loader.note) |note| {
-        last = note.n;
-    };
-    var out: std.Io.Writer.Allocating = .init(arena);
-    const w = &out.writer;
-    w.print("{{\"type\":\"session\",\"oracleSeedVersion\":{d},\"source\":", .{SEED_VERSION}) catch return error.OutOfMemory;
-    codec.write_string(w, source) catch return error.OutOfMemory;
-    w.print(",\"generation\":{d},\"id\":", .{generation}) catch return error.OutOfMemory;
-    const id = try std.fmt.allocPrint(arena, "{s}#{d}", .{ source, generation });
-    codec.write_string(w, id) catch return error.OutOfMemory;
-    w.writeAll(",\"messages\":[") catch return error.OutOfMemory;
-    if (last > 0) {
-        var statement = db.prepare("SELECT data FROM agent_message WHERE n >= ?1 AND n <= ?2 ORDER BY n") catch return null;
+    var window: i64 = 0;
+    {
+        var statement = try main_db.prepare("SELECT n, data, ctx_window FROM agent_message WHERE n <= ?1 ORDER BY n DESC");
         defer statement.finalize();
-        statement.bind_int(1, first) catch return null;
-        statement.bind_int(2, last) catch return null;
-        var count: u32 = 0;
-        while (statement.step() catch return null) : (count += 1) {
-            if (count >= transcript.ROWS_MAX) return null;
-            if (count > 0) w.writeByte(',') catch return error.OutOfMemory;
-            codec.write_string(w, statement.column_text(0)) catch return error.OutOfMemory;
-            if (out.written().len > SEED_BYTES_MAX) return null;
+        try statement.bind_int(1, row);
+        // The loader stops at its own row limit; this bound only ends the loop.
+        var pass: u32 = 0;
+        while (pass <= transcript.ROWS_MAX) : (pass += 1) {
+            if (!try statement.step()) break;
+            window = @max(window, statement.column_int(2));
+            if (!loader.visit().row(statement.column_int(0), statement.column_text(1))) break;
         }
     }
-    w.writeAll("]}") catch return error.OutOfMemory;
-    if (out.written().len > SEED_BYTES_MAX) return null;
-    return out.written();
+    if (loader.failure) |failure| return failure;
+    const messages = (try loader.finish()).messages;
+    var insert = try oracle_db.prepare("INSERT INTO agent_message (at, data, ctx_window) VALUES (?1, ?2, ?3)");
+    defer insert.finalize();
+    var count: u32 = 0;
+    for (messages, 0..) |message, index| {
+        const apart = message.role == .user and index > 0 and messages[index - 1].role == .user;
+        const calls: ?Message = if (index > 0 and messages[index - 1].role == .assistant) messages[index - 1] else null;
+        const rows = try transcript.rows_of(arena, message, calls, .{ .apart = apart }, now_ms);
+        for (rows) |data| {
+            try insert.bind_int(1, now_ms);
+            try insert.bind_text(2, data);
+            try insert.bind_int(3, if (message.role == .assistant) window else 0);
+            _ = try insert.step();
+            insert.reset();
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// The setting value: `{"seed":<capture id>,"source":<main session id>,"generation":N}`.
+pub fn write_setting(w: *std.Io.Writer, seed: []const u8, source: []const u8, generation: u32) std.Io.Writer.Error!void {
+    try w.writeAll("{\"seed\":");
+    try codec.write_string(w, seed);
+    try w.writeAll(",\"source\":");
+    try codec.write_string(w, source);
+    try w.print(",\"generation\":{d}}}", .{generation});
 }
 
 /// What the oracle's runner reports as `oracleImport`. The fields are in name order, the
@@ -84,30 +97,27 @@ pub const Import = struct {
     @"error": []const u8 = "",
     generation: i64 = 0,
     ok: bool = false,
-    /// The seed's id: `<source>#<generation>`.
+    /// The capture id.
     seed: []const u8 = "",
     /// Main's session id.
     source: []const u8 = "",
 };
 
-pub const Imported = struct {
-    report: Import,
-    /// The rows went in now: the first open of the oracle.
-    fresh: bool = false,
-};
+const Setting = struct { seed: []const u8, source: []const u8, generation: i64 = 0 };
 
-const Setting = struct { seed: []const u8 = "", source: []const u8 = "" };
-
-/// The oracle setting row of a session db, its strings in `arena`; null: none (not an oracle).
-fn setting_of(arena: Allocator, db: sqlite.Db) error{ OutOfMemory, Unreadable }!?Setting {
+/// The oracle setting of a session db, its strings in `arena`. Null: no row, a row that is not
+/// valid JSON or has no source: the session is not an oracle.
+pub fn setting_of(arena: Allocator, db: sqlite.Db) error{ OutOfMemory, Unreadable }!?Import {
     var statement = db.prepare("SELECT value FROM setting WHERE key = ?1") catch return error.Unreadable;
     defer statement.finalize();
     statement.bind_text(1, SETTING_KEY) catch return error.Unreadable;
     if (!(statement.step() catch return error.Unreadable)) return null;
-    return std.json.parseFromSliceLeaky(Setting, arena, statement.column_text(0), .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.Unreadable,
+    const setting = std.json.parseFromSliceLeaky(Setting, arena, statement.column_text(0), .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
     };
+    if (setting.source.len == 0) return null;
+    return .{ .ok = true, .generation = setting.generation, .seed = setting.seed, .source = setting.source };
 }
 
 /// Main's session id when the session db at `path` is an oracle's; null: not an oracle, or
@@ -116,72 +126,12 @@ pub fn source_of(arena: Allocator, path: [:0]const u8) ?[]const u8 {
     var db = sqlite.Db.open(path, .read_only) catch return null;
     defer db.close();
     const setting = (setting_of(arena, db) catch return null) orelse return null;
-    if (setting.source.len == 0) return null;
     return setting.source;
 }
 
-/// Imports the seed of an oracle session into its `agent_message` rows, once: a reopened
-/// oracle has its rows and does not read the seed again. Null: the session is not an oracle.
-/// A failure is the import's `error`.
-pub fn import(arena: Allocator, db: sqlite.Db, now_ms: i64) error{OutOfMemory}!?Imported {
-    const setting = (setting_of(arena, db) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Unreadable => return .{ .report = .{ .@"error" = "the oracle setting is unreadable" } },
-    }) orelse return null;
-    var imported: Imported = .{ .report = .{ .source = setting.source } };
-    const result = &imported.report;
-    const envelope = std.json.parseFromSliceLeaky(Envelope, arena, setting.seed, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            result.@"error" = "the seed envelope is invalid";
-            return imported;
-        },
-    };
-    if (envelope.oracleSeedVersion != SEED_VERSION) {
-        result.@"error" = "the seed version is unknown";
-        return imported;
-    }
-    if (setting.source.len == 0 or !std.mem.eql(u8, envelope.source, setting.source)) {
-        result.@"error" = "the seed is of another session";
-        return imported;
-    }
-    result.generation = envelope.generation;
-    result.seed = envelope.id;
-    imported.fresh = store_messages(db, envelope.messages, now_ms) catch {
-        result.@"error" = "the seed was not stored";
-        return imported;
-    };
-    result.ok = true;
-    return imported;
-}
-
-/// True: the rows went in now; false: the session had rows already.
-fn store_messages(db: sqlite.Db, messages: []const []const u8, now_ms: i64) !bool {
-    var refusal: store.Refusal = .{};
-    try store.ensure(db, schema.in_place.agent_message, &refusal);
-    try db.begin_immediate();
-    var committed = false;
-    defer if (!committed) db.rollback();
-    {
-        var statement = try db.prepare("SELECT count(*) FROM agent_message");
-        defer statement.finalize();
-        _ = try statement.step();
-        if (statement.column_int(0) > 0) return false;
-    }
-    var insert = try db.prepare("INSERT INTO agent_message (at, data) VALUES (?1, ?2)");
-    defer insert.finalize();
-    for (messages) |data| {
-        try insert.bind_int(1, now_ms);
-        try insert.bind_text(2, data);
-        _ = try insert.step();
-        insert.reset();
-    }
-    try db.commit();
-    committed = true;
-    return true;
-}
-
 const testing = std.testing;
+const schema = @import("../store/schema.zig");
+const MessageLog = @import("message_log.zig").MessageLog;
 
 fn memory_db() !sqlite.Db {
     var db = try sqlite.Db.open(":memory:", .read_write_create);
@@ -191,101 +141,77 @@ fn memory_db() !sqlite.Db {
     return db;
 }
 
-fn append(arena: Allocator, db: sqlite.Db, role: @import("../providers/types.zig").Role, text: []const u8) !void {
+/// Appends one text message to `db`; the newest row.
+fn append(arena: Allocator, db: sqlite.Db, role: @import("../providers/types.zig").Role, text: []const u8, window: u64) !i64 {
     var message_log: MessageLog = .{ .db = db };
     const rows = try transcript.rows_of(arena, .{ .role = role, .blocks = &.{.{ .text = text }} }, null, .{}, 1);
-    for (rows) |row| _ = message_log.log().append_fn.?(&message_log, 1, row, 0);
+    var last: i64 = 0;
+    for (rows) |row| last = message_log.log().append_fn.?(&message_log, 1, row, window) orelse return error.NotStored;
+    return last;
 }
 
-fn set_seed(arena: Allocator, db: sqlite.Db, seed: []const u8, source: []const u8) !void {
-    var value: std.Io.Writer.Allocating = .init(arena);
-    try value.writer.writeAll("{\"seed\":");
-    try codec.write_string(&value.writer, seed);
-    try value.writer.writeAll(",\"source\":");
-    try codec.write_string(&value.writer, source);
-    try value.writer.writeByte('}');
+fn put_setting(db: sqlite.Db, value: []const u8) !void {
     var statement = try db.prepare("INSERT OR REPLACE INTO setting (key, value, at) VALUES (?1, ?2, 1)");
     defer statement.finalize();
     try statement.bind_text(1, SETTING_KEY);
-    try statement.bind_text(2, value.written());
+    try statement.bind_text(2, value);
     _ = try statement.step();
 }
 
-fn row_count(db: sqlite.Db) !i64 {
-    var statement = try db.prepare("SELECT count(*) FROM agent_message");
-    defer statement.finalize();
-    _ = try statement.step();
-    return statement.column_int(0);
+test "oracle seed: a capture id names its source, generation and row; another session's id is refused" {
+    var buffer: [ID_BYTES_MAX]u8 = undefined;
+    const id = try capture_id(&buffer, "s_main", .{ .generation = 3, .row = 42 });
+    try testing.expectEqualStrings("s_main#3@42", id);
+    try testing.expectEqual(Capture{ .generation = 3, .row = 42 }, capture_of(id, "s_main").?);
+    try testing.expectEqual(@as(?Capture, null), capture_of(id, "s_other"));
+    try testing.expectEqual(@as(?Capture, null), capture_of("s_main#0@42", "s_main"));
+    try testing.expectEqual(@as(?Capture, null), capture_of("s_main#3", "s_main"));
 }
 
-test "oracle seed: main's history up to its newest user row goes into the oracle once" {
+test "oracle seed: the oracle's rows are the messages up to the capture row, with main's window" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var main = try memory_db();
     defer main.close();
-    try append(arena, main, .user, "which db?");
-    try append(arena, main, .assistant, "project.db");
-    try append(arena, main, .user, "and the port?");
-    // The running turn's answer: not in the seed.
-    try append(arena, main, .assistant, "half an answer");
-    const seed = (try encode(arena, main, "s_main", 2)).?;
-    try testing.expect(std.mem.find(u8, seed, "half an answer") == null);
-    try testing.expect(std.mem.find(u8, seed, "and the port?") != null);
-
+    _ = try append(arena, main, .user, "which db?", 0);
+    _ = try append(arena, main, .assistant, "project.db", 200_000);
+    const row = try append(arena, main, .user, "and the port?", 0);
+    // After the capture: not in the seed.
+    _ = try append(arena, main, .assistant, "half an answer", 200_000);
     var oracle = try memory_db();
     defer oracle.close();
-    try testing.expectEqual(@as(?Imported, null), try import(arena, oracle, 5));
-    try set_seed(arena, oracle, seed, "s_main");
-    const imported = (try import(arena, oracle, 5)).?;
-    try testing.expect(imported.fresh);
-    const first = imported.report;
-    try testing.expect(first.ok);
-    try testing.expectEqualStrings("", first.@"error");
-    try testing.expectEqual(@as(i64, 2), first.generation);
-    try testing.expectEqualStrings("s_main#2", first.seed);
-    try testing.expectEqualStrings("s_main", first.source);
-    try testing.expectEqual(@as(i64, 3), try row_count(oracle));
-    // A reopen: the rows are there, the seed is not read again.
-    const again = (try import(arena, oracle, 6)).?;
-    try testing.expect(again.report.ok);
-    try testing.expect(!again.fresh);
-    try testing.expectEqual(@as(i64, 3), try row_count(oracle));
-    // The oracle's loader reads the imported history.
+    try testing.expectEqual(@as(u32, 3), try write(arena, main, oracle, row, 9));
     var message_log: MessageLog = .{ .db = oracle };
     var loader: transcript.Loader = .{ .arena = arena };
     try message_log.log().newest_fn.?(&message_log, loader.visit());
     const loaded = try loader.finish();
     try testing.expectEqual(@as(usize, 3), loaded.messages.len);
     try testing.expectEqualStrings("which db?", loaded.messages[0].blocks[0].text);
+    try testing.expectEqualStrings("and the port?", loaded.messages[2].blocks[0].text);
+    var statement = try oracle.prepare("SELECT at, ctx_window FROM agent_message WHERE n = 2");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqual(@as(i64, 9), statement.column_int(0));
+    try testing.expectEqual(@as(i64, 200_000), statement.column_int(1));
 }
 
-test "oracle seed: a bad envelope, an unknown version and another session's seed are refused" {
+test "oracle seed: the setting is {seed, source, generation}; no row or invalid JSON is not an oracle" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var oracle = try memory_db();
-    defer oracle.close();
-    const cases = [_]struct { seed: []const u8, why: []const u8 }{
-        .{ .seed = "{}", .why = "the seed envelope is invalid" },
-        .{ .seed = "{\"type\":\"other\",\"oracleSeedVersion\":1,\"source\":\"s_main\",\"generation\":1,\"id\":\"x\",\"messages\":[]}", .why = "the seed envelope is invalid" },
-        .{ .seed = "{\"type\":\"session\",\"oracleSeedVersion\":9,\"source\":\"s_main\",\"generation\":1,\"id\":\"x\",\"messages\":[]}", .why = "the seed version is unknown" },
-        .{ .seed = "{\"type\":\"session\",\"oracleSeedVersion\":1,\"source\":\"s_other\",\"generation\":1,\"id\":\"x\",\"messages\":[]}", .why = "the seed is of another session" },
-    };
-    for (cases) |case| {
-        try set_seed(arena, oracle, case.seed, "s_main");
-        const result = (try import(arena, oracle, 5)).?.report;
-        try testing.expect(!result.ok);
-        try testing.expectEqualStrings(case.why, result.@"error");
-    }
-    try testing.expectEqual(@as(i64, 0), try row_count(oracle));
-}
-
-test "oracle seed: an empty history gives a seed with no messages" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    var main = try memory_db();
-    defer main.close();
-    const seed = (try encode(arena_state.allocator(), main, "s_main", 1)).?;
-    try testing.expectEqualStrings("{\"type\":\"session\",\"oracleSeedVersion\":1,\"source\":\"s_main\",\"generation\":1,\"id\":\"s_main#1\",\"messages\":[]}", seed);
+    var value: std.Io.Writer.Allocating = .init(arena);
+    try write_setting(&value.writer, "s_main#2@7", "s_main", 2);
+    try testing.expectEqualStrings("{\"seed\":\"s_main#2@7\",\"source\":\"s_main\",\"generation\":2}", value.written());
+    var db = try memory_db();
+    defer db.close();
+    try testing.expectEqual(@as(?Import, null), try setting_of(arena, db));
+    try put_setting(db, "{\"seed\":");
+    try testing.expectEqual(@as(?Import, null), try setting_of(arena, db));
+    try put_setting(db, value.written());
+    const report = (try setting_of(arena, db)).?;
+    try testing.expect(report.ok);
+    try testing.expectEqualStrings("s_main#2@7", report.seed);
+    try testing.expectEqualStrings("s_main", report.source);
+    try testing.expectEqual(@as(i64, 2), report.generation);
 }

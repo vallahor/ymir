@@ -174,6 +174,10 @@ pub const Native = struct {
     /// A fold or a rewind changed the history since the last request.
     rewritten: bool = false,
     last_request_ms: ?i64 = null,
+    /// The newest log row that this process wrote (task thread), and the one of the last
+    /// request: the capture an oracle seed names. Read from the runner's thread.
+    last_row: i64 = 0,
+    capture_row: std.atomic.Value(i64) = .init(0),
     /// The tokens of the last request and its answer.
     context_tokens: u64 = 0,
     keepwarm: keepwarm_module.Keepwarm = .{},
@@ -266,7 +270,12 @@ pub const Native = struct {
         .next = vt_next,
         .answer = vt_answer,
         .stats = vt_stats,
+        .capture = vt_capture,
     };
+
+    fn vt_capture(context: *anyopaque) i64 {
+        return from(context).capture_row.load(.acquire);
+    }
 
     fn from(context: *anyopaque) *Native {
         return @ptrCast(@alignCast(context));
@@ -515,7 +524,7 @@ pub const Native = struct {
                 assert(message.role == .user);
                 const rest: types.Message = .{ .role = .user, .blocks = message.blocks[native.saved_blocks..] };
                 const rows = try transcript.rows_of(arena, rest, calls_before(messages, index), .{ .notice = is_notice }, at_ms);
-                for (rows) |row| _ = append(native.log.context, at_ms, row, 0);
+                for (rows) |row| native.note_row(append(native.log.context, at_ms, row, 0));
                 native.saved_blocks = @intCast(message.blocks.len);
             }
         }
@@ -529,6 +538,7 @@ pub const Native = struct {
             var first: i64 = transcript.KEEP_NONE;
             for (rows, 0..) |row, k| {
                 const n = append(native.log.context, at_ms, row, window);
+                native.note_row(n);
                 if (k == 0) first = n orelse transcript.KEEP_NONE;
             }
             native.message_rows.appendAssumeCapacity(first);
@@ -552,12 +562,18 @@ pub const Native = struct {
         const keep_row = if (keep < rows.len) rows[keep] else transcript.KEEP_NONE;
         const note_rows = try transcript.rows_of(arena_state.allocator(), messages[0], null, .{ .fold_keep = keep_row }, at_ms);
         assert(note_rows.len == 1);
-        const n = append(native.log.context, at_ms, note_rows[0], 0) orelse transcript.KEEP_NONE;
+        const stored = append(native.log.context, at_ms, note_rows[0], 0);
+        native.note_row(stored);
+        const n = stored orelse transcript.KEEP_NONE;
         std.mem.copyForwards(i64, rows[1..], rows[keep..]);
         rows[0] = n;
         native.message_rows.shrinkRetainingCapacity(messages.len);
         native.saved_messages = @intCast(messages.len);
         native.saved_blocks = @intCast(messages[messages.len - 1].blocks.len);
+    }
+
+    fn note_row(native: *Native, stored: ?i64) void {
+        if (stored) |n| native.last_row = @max(native.last_row, n);
     }
 
     fn calls_before(messages: []const types.Message, index: usize) ?types.Message {
@@ -796,6 +812,7 @@ pub const Native = struct {
         try native.tooling_recheck(arena);
         const pin = try native.prefix(arena);
         try native.save(false);
+        native.capture_row.store(native.last_row, .release);
         try native.policy_notice(arena);
         try native.tooling_notice(arena);
         const sent = try native.request_of(arena, pin);

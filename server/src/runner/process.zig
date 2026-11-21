@@ -530,7 +530,14 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     }
     var pin_kv: PinKv = .{ .db = runner.writer.db };
     models.set_pins(pin_kv.store());
-    // The native agent reads its history from session.db at its first prompt.
+    // The native agent reads its history from session.db at its first prompt. The table is
+    // made here, on first use: without it no row is kept, and an oracle has no capture.
+    {
+        var log_refusal: store.Refusal = .{};
+        store.ensure(runner.writer.db, @import("../store/schema.zig").in_place.agent_message, &log_refusal) catch |err| {
+            std.log.warn("session: the history table did not open: {t}", .{err});
+        };
+    }
     var message_log: MessageLog = .{ .db = runner.writer.db };
     models.set_log(message_log.log());
     try runner.write_ready();
@@ -976,7 +983,12 @@ const Models = struct {
         .answer = vt_answer,
         .stats = vt_stats,
         .select_model = vt_select_model,
+        .capture = vt_capture,
     };
+
+    fn vt_capture(context: *anyopaque) i64 {
+        return from(context).current().capture();
+    }
 
     fn from(context: *anyopaque) *Models {
         return @ptrCast(@alignCast(context));
