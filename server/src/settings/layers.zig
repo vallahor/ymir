@@ -622,7 +622,8 @@ pub fn shared_narrow(
             },
             .mode, .sandbox, .sandbox_net, .sandbox_bash => {
                 const base = try merge(arena, below, entry.key);
-                if (!not_wider(known, entry.value, base.value orelse "")) {
+                // The arm holds only narrowable keys.
+                if (!not_wider(narrowable(known).?, entry.value, base.value orelse "")) {
                     try ignored.append(arena, try std.fmt.allocPrint(arena, "{s} {s}: the shared project file only narrows it", .{ entry.key, entry.value }));
                     continue;
                 }
@@ -634,16 +635,32 @@ pub fn shared_narrow(
     return .{ .members = try out.toOwnedSlice(arena) };
 }
 
+/// The keys the shared project file applies only when not wider than the layers below.
+const Narrowable = enum { mode, sandbox, sandbox_net, sandbox_bash };
+
+/// The narrowable form of `key`; null: a key that does not narrow by an order. A new key
+/// needs its arm here.
+fn narrowable(key: table.Key) ?Narrowable {
+    return switch (key) {
+        .mode => .mode,
+        .sandbox => .sandbox,
+        .sandbox_net => .sandbox_net,
+        .sandbox_bash => .sandbox_bash,
+        .model, .fallback, .thinking, .context, .tools_mode, .tools_mode_models, .net_allow, .policy => null,
+        .secret_grants, .policy_grants, .env, .secrets, .roots_file, .codemode_stream, .effort_escalate => null,
+        .session_start, .claim_policy, .checks, .gate, .share_policy, .review_risky, .review_model => null,
+        .review_timeout, .languages, .test_parsers, .auto_download => null,
+    };
+}
+
 /// `value` is as strict as `base` or stricter. Each order goes from the strictest.
-fn not_wider(key: table.Key, value: []const u8, base: []const u8) bool {
+fn not_wider(key: Narrowable, value: []const u8, base: []const u8) bool {
     const v = plain_string(value) orelse return false;
     const order: []const []const u8 = switch (key) {
         .sandbox => return std.meta.stringToEnum(OnOff, v) == .on,
         .mode => &table.MODES,
         .sandbox_net => &table.SANDBOX_NET_VALUES,
         .sandbox_bash => &table.SANDBOX_BASH_VALUES,
-        // Only the keys above narrow by an order.
-        else => unreachable,
     };
     const b = plain_string(base) orelse "";
     var value_at: usize = order.len;
