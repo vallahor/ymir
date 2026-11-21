@@ -26,6 +26,7 @@ const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
 const static_check = @import("static_check.zig");
+const file_helpers = @import("file_helpers.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -210,6 +211,9 @@ fn setup(ev: *Eval) LuaFailure!void {
         ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
         try value.raw_set_str(&ev.o, ev.arena, table, tool.name, f);
     }
+    try lib.set_fn(ev, ev.globals, "read_all", lua_read_all);
+    try lib.set_fn(ev, ev.globals, "replace_all", lua_replace_all);
+    try lib.set_fn(ev, ev.globals, "edit_files", lua_edit_files);
 }
 
 /// How one call was asked for.
@@ -240,19 +244,118 @@ fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     if (tool.nested_refusal) |why| {
         return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "tools.{s}: {s}", .{ tool.name, why }));
     }
-    if (tool.effect != .read) try outcome_gate(ev, runner, tool.name);
+    const result = try nested_call(ev, runner, tool.name, args_json, form.structured, tool.effect);
+    return give_result(ev, runner, tool.name, result, form);
+}
+
+/// One catalog call of the script or of a helper: the outcome gate before an effect, the call
+/// limit, the stop, the call, and its line in the "already ran" list.
+fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool, effect: catalog_module.Effect) LuaFailure!Result {
+    if (effect != .read) try outcome_gate(ev, runner, name);
     if (runner.calls.items.len >= runner.options.calls_max) {
         ev.unsupported = true;
         return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "the run made {d} tool calls, the limit of one run; split the work into more runs", .{runner.calls.items.len}));
     }
     try eval.check_stop(ev, 0);
-    const result = try call_catalog(ev, runner, tool.name, args_json, form.structured);
+    const result = try call_catalog(ev, runner, name, args_json, structured);
     try runner.calls.append(runner.arena, .{
-        .name = try runner.arena.dupe(u8, tool.name),
+        .name = try runner.arena.dupe(u8, name),
         .what = try call_what(runner.arena, args_json),
         .failed = result.failed,
     });
-    return give_result(ev, runner, tool.name, result, form);
+    return result;
+}
+
+// ---- the file helpers
+
+/// The catalog calls of the file helpers, made inside the script.
+const Link = struct {
+    ev: *Eval,
+    runner: *Runner,
+
+    const VTABLE: file_helpers.Files.VTable = .{ .read = read, .find = find, .write = write };
+
+    fn files(link: *Link) file_helpers.Files {
+        return .{ .context = link, .vtable = &VTABLE };
+    }
+
+    fn effect_of(link: *Link, name: []const u8) catalog_module.Effect {
+        return if (link.runner.catalog.find(name)) |tool| tool.effect else .write;
+    }
+
+    fn read(context: *anyopaque, arena: Allocator, path: []const u8) LuaFailure!file_helpers.Read {
+        const link: *Link = @ptrCast(@alignCast(context));
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .raw = true }, .{});
+        const result = try nested_call(link.ev, link.runner, "read", args, true, link.effect_of("read"));
+        if (result.failed) {
+            if (std.mem.find(u8, result.text, "is a binary file") != null) return .{ .binary = true };
+            return .{ .err = result.text };
+        }
+        const Details = struct { content: []const u8 };
+        const details = std.json.parseFromSliceLeaky(Details, arena, result.details_json, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .err = try std.fmt.allocPrint(arena, "read {s} gave no exact content (read raw=true)", .{path}) },
+        };
+        return .{ .content = details.content };
+    }
+
+    fn find(context: *anyopaque, arena: Allocator, pattern: []const u8, limit: u32) LuaFailure!file_helpers.Found {
+        const link: *Link = @ptrCast(@alignCast(context));
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .pattern = pattern, .limit = limit }, .{});
+        const result = try nested_call(link.ev, link.runner, "find", args, true, link.effect_of("find"));
+        if (result.failed) return .{ .err = result.text };
+        const Details = struct { paths: []const []const u8 = &.{}, truncated: bool = false };
+        const details = std.json.parseFromSliceLeaky(Details, arena, result.details_json, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .err = "find gave no file list" },
+        };
+        return .{ .paths = details.paths, .truncated = details.truncated };
+    }
+
+    fn write(context: *anyopaque, arena: Allocator, path: []const u8, content: []const u8) LuaFailure![]const u8 {
+        const link: *Link = @ptrCast(@alignCast(context));
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = content }, .{});
+        const result = try nested_call(link.ev, link.runner, "write", args, false, link.effect_of("write"));
+        return if (result.failed) result.text else "";
+    }
+};
+
+/// read_all(path): the file's exact bytes, never cut.
+fn lua_read_all(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    const p = lib.arg(args, 0);
+    if (p.kind != .string or p.n == 0) return eval.throw_at_caller(ev, "read_all(path): a path string is required");
+    const path = value.as_str(&ev.o, p);
+    var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
+    const read = try Link.read(&link, ev.arena, path);
+    if (read.binary) return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "read_all({s}): is a binary file", .{path}));
+    if (read.err.len > 0) return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "read_all({s}): {s}", .{ path, read.err }));
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, read.content));
+}
+
+fn lua_replace_all(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    return file_helper(ev, args, file_helpers.replace_all, file_helpers.REPLACE_USAGE);
+}
+
+fn lua_edit_files(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    return file_helper(ev, args, file_helpers.edit_files, file_helpers.EDIT_FILES_USAGE);
+}
+
+/// A file helper over its argument table: its error raises, its result is a table.
+fn file_helper(ev: *Eval, args: []const Value, helper: *const fn (Allocator, file_helpers.Files, std.json.Value) LuaFailure!file_helpers.Outcome, usage: []const u8) LuaFailure![]const Value {
+    const fields = lib.arg(args, 0);
+    if (fields.kind != .table) return eval.throw_at_caller(ev, usage);
+    const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{fields}));
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, ev.arena, encoded, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return eval.throw_at_caller(ev, usage),
+    };
+    var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
+    const outcome = try helper(ev.arena, link.files(), parsed);
+    if (outcome.failed) return eval.throw_at_caller(ev, outcome.text);
+    return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, outcome.details_json)));
 }
 
 /// expect="ok"|"fail"|"any" of a table.

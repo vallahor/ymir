@@ -85,6 +85,10 @@ fn none_run(_: *anyopaque, _: std.mem.Allocator, _: Call, _: *const std.atomic.V
     return .{ .text = "no such tool", .is_error = true };
 }
 
+/// The codemode tool (codemode/agent_tool.zig): the agent registers `codemode{code}` through
+/// `codemode.AgentTool.tools`, which gives its schema, its lane (bash) and its run.
+pub const codemode = @import("../codemode/agent_tool.zig");
+
 /// The points where later layers (file undo, secret masking) attach. Each gets the calls of
 /// its batch; none changes the order.
 pub const Hooks = struct {

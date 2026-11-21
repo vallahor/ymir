@@ -115,6 +115,8 @@ test {
     _ = @import("lua/support/regex.zig");
     _ = @import("codemode/static_check.zig");
     _ = @import("codemode/codemode_test.zig");
+    _ = @import("codemode/agent_tool.zig");
+    _ = @import("codemode/file_helpers_test.zig");
     _ = paths;
     _ = project;
     _ = lifeline;

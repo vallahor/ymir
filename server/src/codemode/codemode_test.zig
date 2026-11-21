@@ -20,6 +20,7 @@ const Fake = struct {
         .{ .name = "read", .description = "", .schema_json = "{}", .effect = .read, .path_scoped = true },
         .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },
         .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
+        .{ .name = "find", .description = "", .schema_json = "{}", .effect = .read, .path_scoped = true },
         .{ .name = "plan", .description = "", .schema_json = "{}", .effect = .agents, .nested_refusal = "plan is a direct call only" },
     };
 
@@ -44,7 +45,17 @@ const Fake = struct {
         errdefer fake.gpa.free(call);
         try fake.calls.append(fake.gpa, call);
         const failed = std.mem.find(u8, args_json, "\"fail\":true") != null or stop.load(.acquire);
-        const details = if (!structured) "" else if (failed) "{\"exit\":1}" else "{\"n\":1}";
+        const raw_read = std.mem.eql(u8, name, "read") and std.mem.find(u8, args_json, "\"raw\":true") != null;
+        const details = if (!structured)
+            ""
+        else if (failed)
+            "{\"exit\":1}"
+        else if (raw_read)
+            "{\"path\":\"a.txt\",\"content\":\"old x\\n\"}"
+        else if (std.mem.eql(u8, name, "find"))
+            "{\"paths\":[\"a.txt\"],\"total\":1,\"truncated\":false}"
+        else
+            "{\"n\":1}";
         const text = try fake.gpa.dupe(u8, call);
         errdefer fake.gpa.free(text);
         const id: CallId = @fromBackingInt(@intCast(fake.pending.items.len));
@@ -231,4 +242,61 @@ test "codemode: the already-ran list counts per tool past its limit" {
     defer r.deinit();
     try r.go("for i = 1, 10 do tools.read{path='f' .. i} end\ntools.bash{command='x', fail=true}", r.opts());
     try testing.expect(std.mem.find(u8, r.result.text, "already ran 11 calls: read 10 ok; bash 1 failed. The last 8: read f4 ok;") != null);
+}
+
+const agent_tool = @import("agent_tool.zig");
+const agent_tools = @import("../agent/tools.zig");
+const agent_seam = @import("../runner/agent.zig");
+
+fn gate_seam(_: ?*anyopaque, call: agent_seam.ToolCall) agent_seam.GateResult {
+    if (std.mem.eql(u8, call.name, "bash")) return .{ .deny = "Blocked by rule deny exec *" };
+    if (std.mem.eql(u8, call.name, "write")) return .{ .ask = .{ .call_id = "", .what = "b.txt" } };
+    return .allow;
+}
+
+test "codemode agent tool: one schema under the payload ceiling, the bash lane, the gate per call" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .catalog = r.fake.catalog(), .gate = .{ .check_fn = gate_seam } };
+    const tools = tool.tools();
+    try testing.expectEqual(@as(usize, 1), tools.schemas().len);
+    try testing.expectEqualStrings("codemode", tools.schemas()[0].name);
+    try testing.expect(@import("../agent/agent.zig").tool_payload(tools.schemas()) <= @import("../agent/agent.zig").TOOL_PAYLOAD_CEILING);
+    try testing.expectEqual(agent_tools.Lane.bash, tools.lane("codemode"));
+    const arena = r.arena.allocator();
+    var result = tools.run(arena, .{ .id = "c1", .name = "codemode", .args_json = "{\"source\":\"x\"}" }, &r.stop);
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings(agent_tool.ARGS_ERROR, result.text);
+    result = tools.run(arena, .{ .id = "c2", .name = "codemode", .args_json =
+        \\{"code":"print(tools.bash{command='ls', expect='any'}) print(tools.write{path='b.txt', content='c', expect='any'}) return tools.read{path='a'}"}
+    }, &r.stop);
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings(
+        \\Blocked by rule deny exec *
+        \\Blocked: the policy asks before write b.txt, and a script cannot ask; make this call directly.
+        \\
+        \\[returned]
+        \\read {"path":"a"}
+    , result.text);
+    // Only the read passed the gate.
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+}
+
+test "codemode: replace_all finds, reads raw and writes through the catalog; read_all gives the bytes" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local r = replace_all{find="old", with="new", glob="*.txt"}
+        \\print(r.total, r.files[1].path, r.written)
+        \\return read_all("a.txt")
+    , r.opts());
+    try testing.expectEqualStrings("1 a.txt true\n\n[returned]\nold x\n", r.result.text);
+    try testing.expectEqual(@as(usize, 4), r.fake.calls.items.len);
+    try testing.expectEqualStrings("find {\"pattern\":\"*.txt\",\"limit\":10000}", r.fake.calls.items[0]);
+    try testing.expectEqualStrings("read {\"path\":\"a.txt\",\"raw\":true}", r.fake.calls.items[1]);
+    try testing.expectEqualStrings("write {\"path\":\"a.txt\",\"content\":\"new x\\n\"}", r.fake.calls.items[2]);
+    // A helper error raises; the bad table names the usage.
+    try r.go("edit_files{paths={'a.txt'}}", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "edit_files{paths=") != null);
 }
