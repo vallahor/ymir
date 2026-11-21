@@ -19,6 +19,7 @@ const PATH_ENTRIES_MAX = 1024;
 /// Reads per readiness event, so one busy stream cannot hold the loop.
 const READS_PER_EVENT = 16;
 const READ_CHUNK = 16 * 1024;
+pub const STDOUT_BURST_MAX: u32 = READS_PER_EVENT * READ_CHUNK;
 const X_OK: c_uint = 1;
 
 pub const State = struct {
@@ -329,7 +330,8 @@ fn close_stream(child: *Child, part: u32) void {
     const fd_slot = if (part == child_module.PART_STDOUT) &child.os.stdout_fd else &child.os.stderr_fd;
     const capture = if (part == child_module.PART_STDOUT) &child.stdout else &child.stderr;
     if (fd_slot.* >= 0) {
-        if (capture.open) child.loop.unwatch_fd(fd_slot.*) catch unreachable;
+        const watched = capture.open and !(part == child_module.PART_STDOUT and child.stdout_paused);
+        if (watched) child.loop.unwatch_fd(fd_slot.*) catch unreachable;
         fd_module.close(fd_slot.*);
         fd_slot.* = -1;
     }
@@ -339,6 +341,17 @@ fn close_stream(child: *Child, part: u32) void {
 fn close_streams(child: *Child) void {
     close_stream(child, child_module.PART_STDOUT);
     close_stream(child, child_module.PART_STDERR);
+}
+
+/// Stops the readiness watch of stdout; the pipe keeps its bytes.
+pub fn pause_stdout(child: *Child) void {
+    child.loop.unwatch_fd(child.os.stdout_fd) catch unreachable;
+}
+
+/// Watches stdout again; a watch that fails ends the stream. Called while still paused.
+pub fn resume_stdout(child: *Child) void {
+    child.loop.watch_fd(child.os.stdout_fd, .{ .read = true }, child.token_base + child_module.PART_STDOUT) catch
+        close_stream(child, child_module.PART_STDOUT);
 }
 
 pub fn on_exit(child: *Child) void {

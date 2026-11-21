@@ -16,6 +16,8 @@ const loop_module = @import("../loop/loop.zig");
 const Event = loop_module.Event;
 
 const READ_CHUNK = 16 * 1024;
+/// A pause comes after the next read was issued, so one more chunk can land after it.
+pub const STDOUT_BURST_MAX: u32 = 2 * READ_CHUNK;
 const PIPE_BUFFER = 64 * 1024;
 const PATH_ENTRIES_MAX = 1024;
 const PATHEXT_DEFAULT = ".COM;.EXE;.BAT;.CMD";
@@ -373,7 +375,18 @@ pub fn on_stream(child: *Child, capture: *Capture, part: u32, ev: Event) void {
         return;
     }
     capture.append(child.os.buffers.?[index][0..ev.bytes]);
+    // A paused stdout gets no next read until resume_stdout.
+    if (part == child_module.PART_STDOUT and child.stdout_paused) return;
     issue_read(child, index);
+}
+
+/// The read in flight still completes; on_stream issues no next one while paused.
+pub fn pause_stdout(child: *Child) void {
+    _ = child;
+}
+
+pub fn resume_stdout(child: *Child) void {
+    if (!child.os.pending[0] and child.stdout.open) issue_read(child, 0);
 }
 
 fn close_stream(child: *Child, index: usize) void {
