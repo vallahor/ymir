@@ -179,11 +179,12 @@ test "harness bash: status_only needs a job, reads it and keeps it; kill=true st
     const running = fixture.bash(
         \\{"job":"1","status_only":true}
     );
-    try testing.expect(std.mem.startsWith(u8, running.text, "job 1 running after "));
+    try testing.expect(std.mem.startsWith(u8, running.text, "[job 1 · running · "));
+    try testing.expect(std.mem.endsWith(u8, running.text, "]\n"));
     const killed = fixture.bash(
         \\{"job":"1","kill":true,"status_only":true}
     );
-    try testing.expect(std.mem.startsWith(u8, killed.text, "job 1 cancelled after "));
+    try testing.expect(std.mem.startsWith(u8, killed.text, "[job 1 · cancelled · "));
     // The status read did not take the job: a plain read still finds it.
     const taken = fixture.bash(
         \\{"job":"1"}

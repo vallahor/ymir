@@ -47,6 +47,21 @@ pub const Config = struct {
     parsers: []const Parser = &.{},
     /// The clock of the parsers' time limit; null: only the calling run's stop ends them.
     io: ?std.Io = null,
+    /// The checks.json files (the user's, then the project's) that each tests{}, headless{},
+    /// steps{} and gate{} call reads again with `io`. Empty: the runners and the gate stay.
+    files: []const []const u8 = &.{},
+
+    /// The config as the files are now: their runners and gate, with these parsers, io and
+    /// files. A file that is missing or not valid is skipped, as at the start.
+    pub fn reread(config: Config, arena: Allocator) Allocator.Error!Config {
+        const io = config.io orelse return config;
+        if (config.files.len == 0) return config;
+        var fresh = (try load(arena, io, config.files)).config;
+        fresh.parsers = config.parsers;
+        fresh.io = config.io;
+        fresh.files = config.files;
+        return fresh;
+    }
 
     /// The Lua source of the user's parser of that format; null: none.
     pub fn parser(config: Config, name: []const u8) ?[]const u8 {
@@ -362,4 +377,25 @@ test "checks config: load skips a missing file and names a file that is not vali
     try std.testing.expectEqualStrings("make", loaded.config.gate[0]);
     const want = try std.fmt.allocPrint(arena, "checks: error: {s} is not valid JSON\nchecks: error: {s} is not valid JSON", .{ bad, latin1 });
     try std.testing.expectEqualStrings(want, loaded.problems);
+}
+
+test "checks config: reread reads the files again and keeps the parsers" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "checks.json", .data = "{runners: [{id: 'tests', run: ['one']}]}" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ root, "checks.json" });
+    const parsers = [_]Parser{.{ .name = "mine", .source = "return {}" }};
+    const config: Config = .{ .parsers = &parsers, .io = io, .files = &.{path} };
+    const first = try config.reread(arena);
+    try std.testing.expectEqualStrings("one", first.runner("tests").?.run[0]);
+    try tmp.dir.writeFile(io, .{ .sub_path = "checks.json", .data = "{runners: [{id: 'tests', run: ['two']}]}" });
+    const second = try first.reread(arena);
+    try std.testing.expectEqualStrings("two", second.runner("tests").?.run[0]);
+    try std.testing.expectEqualStrings("return {}", second.parser("mine").?);
+    try std.testing.expectEqual(@as(usize, 1), second.files.len);
 }

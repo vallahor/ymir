@@ -220,8 +220,10 @@ fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, 
     return .{ .text = out.written(), .details_json = details };
 }
 
-/// A job's state without taking it: an ended job stays readable by job=ID. The output is its
-/// last bytes; ms is the time since its start (to its end once it ended).
+/// A job's state without taking it: an ended job stays readable by job=ID. The text is one facts
+/// line, `[job N · STATE · TIME · whole output: PATH]` (the path only when the output has a spill
+/// file); the details keep the output's last bytes. ms is the time since its start (to its end
+/// once it ended).
 fn status(arena: std.mem.Allocator, shells: *Procs, id: procs_module.SlotId, number: u32, structured: bool) error{OutOfMemory}!Result {
     const peek = try shells.peek(id, arena);
     var state: []const u8 = "running";
@@ -232,8 +234,7 @@ fn status(arena: std.mem.Allocator, shells: *Procs, id: procs_module.SlotId, num
         if (end == .exited) exit = end.exited;
     }
     var out: std.Io.Writer.Allocating = .init(arena);
-    out.writer.print("job {d} {s} after {d} s", .{ number, state, peek.ms / std.time.ms_per_s }) catch return error.OutOfMemory;
-    if (exit) |code| out.writer.print(", exit {d}", .{code}) catch return error.OutOfMemory;
+    write_status(&out.writer, number, state, exit, peek.ms, peek.spill) catch return error.OutOfMemory;
     var details: []const u8 = "";
     if (structured) {
         const cleaned = try model_text.clean(arena, peek.tail);
@@ -248,6 +249,30 @@ fn status(arena: std.mem.Allocator, shells: *Procs, id: procs_module.SlotId, num
         });
     }
     return .{ .text = out.written(), .details_json = details };
+}
+
+/// The facts line of a status read: the running, timeout and cancelled states by their word, an
+/// ended job by its exit.
+fn write_status(writer: *std.Io.Writer, number: u32, state: []const u8, exit: ?u32, ms: u64, spill: []const u8) std.Io.Writer.Error!void {
+    try writer.print("[job {d} · ", .{number});
+    if (std.mem.eql(u8, state, "timeout")) {
+        try writer.print("timed out after {d} s", .{@as(f64, @floatFromInt(ms)) / std.time.ms_per_s});
+    } else if (exit) |code| {
+        try writer.print("exit {d}", .{code});
+    } else {
+        try writer.writeAll(state);
+    }
+    try writer.writeAll(" · ");
+    try write_time(writer, ms);
+    if (spill.len > 0) try writer.print(" · whole output: {s}", .{spill});
+    try writer.writeAll("]\n");
+}
+
+/// A run time as people read it: `850 ms`, `2.5 s`, `3m 7s`.
+fn write_time(writer: *std.Io.Writer, ms: u64) std.Io.Writer.Error!void {
+    if (ms < std.time.ms_per_s) return writer.print("{d} ms", .{ms});
+    if (ms < std.time.ms_per_min) return writer.print("{d:.1} s", .{@as(f64, @floatFromInt(ms)) / std.time.ms_per_s});
+    return writer.print("{d}m {d}s", .{ ms / std.time.ms_per_min, ms / std.time.ms_per_s % 60 });
 }
 
 /// Runs one check, test or gate command and gives its outcome. `stop` interrupts it.
@@ -284,5 +309,22 @@ pub fn check_all(arena: std.mem.Allocator, shells: *Procs, commands: []const []c
             .timed_out, .interrupted => stopped = result.state,
             else => {},
         }
+    }
+}
+
+test "harness bash: a status read is one facts line: state or exit, time, whole output" {
+    const Case = struct { state: []const u8, exit: ?u32, ms: u64, spill: []const u8, text: []const u8 };
+    const cases = [_]Case{
+        .{ .state = "running", .exit = null, .ms = 850, .spill = "", .text = "[job 1 · running · 850 ms]\n" },
+        .{ .state = "ended", .exit = 0, .ms = 2500, .spill = "/x/bash-1-1.log", .text = "[job 1 · exit 0 · 2.5 s · whole output: /x/bash-1-1.log]\n" },
+        .{ .state = "ended", .exit = 2, .ms = 187_000, .spill = "", .text = "[job 1 · exit 2 · 3m 7s]\n" },
+        .{ .state = "cancelled", .exit = null, .ms = 9000, .spill = "", .text = "[job 1 · cancelled · 9.0 s]\n" },
+        .{ .state = "timeout", .exit = null, .ms = 9000, .spill = "", .text = "[job 1 · timed out after 9 s · 9.0 s]\n" },
+    };
+    for (cases) |c| {
+        var buffer: [128]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        try write_status(&writer, 1, c.state, c.exit, c.ms, c.spill);
+        try std.testing.expectEqualStrings(c.text, writer.buffered());
     }
 }

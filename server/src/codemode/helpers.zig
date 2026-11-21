@@ -266,6 +266,8 @@ const Context = struct {
     catalog: []const catalog_module.Tool,
     read_file: ReadFile,
     re_find: Value,
+    /// The checks config of the last tests{}, headless{}, steps{} or gate{} call: each one reads
+    /// the checks.json files again.
     checks: checks_config.Config,
 };
 
@@ -2001,6 +2003,7 @@ fn strings_into(ev: *Eval, out: *std.ArrayList([]const u8), v: Value) LuaFailure
 fn run_runner(c: Call, kind: checks_config.Kind, items_given: []const []const u8, names: []const []const u8, seconds: Value) LuaFailure!TableId {
     const ev = c.ev;
     const arena = ev.arena;
+    c.context.checks = try c.context.checks.reread(arena);
     const r = c.context.checks.runner(@tagName(kind)) orelse return c.failf(
         "{s}: the project has no {s} runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: {s}).",
         .{ c.name(), @tagName(kind), try lua_parsers.format_names(ev.arena, c.context.checks.parsers) },
@@ -2194,6 +2197,7 @@ fn lua_gate(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const t = if (given.kind == .nil) try new_table(ev) else try c.named(given);
     const seconds = get(ev, t, "seconds");
     if (seconds.kind != .nil and number_of(seconds) == null) return c.fail("gate: seconds is a number of seconds");
+    c.context.checks = try c.context.checks.reread(ev.arena);
     const wait = number_of(either(get(ev, t, "wait"), value.int_value(GATE_WAIT_SECONDS))) orelse
         return c.fail("gate: wait is a number of seconds (150)");
     const list = try gate_list(c, seconds);
@@ -2563,6 +2567,7 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const usage = comptime SPECS.get(.steps).usage ++ ": name and command per step";
     const list = lib.arg(args, 0);
     if (!is_table(ev, list) or at(ev, list.u.t, 1).kind == .nil) return c.fail(usage);
+    c.context.checks = try c.context.checks.reread(ev.arena);
     var key = NIL;
     // A table has fewer than 2^32 keys: the loop ends at its last one.
     while (value.table_next(&ev.o, list.u.t, key)) |next| {

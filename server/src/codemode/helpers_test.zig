@@ -8,6 +8,7 @@ const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const helpers = @import("helpers.zig");
 const file_helpers = @import("file_helpers.zig");
+const checks_config = @import("checks_config.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -70,7 +71,7 @@ const RULES = [_]Rule{
     .{ .name = "bash", .has = "ps -eo", .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30\n  303   101    00:01    64 ps -eo pid=,ppid=,etime=,rss=,args=", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "make fail", .text = "err1\nerr2", .details = "{\"exit\":2}", .failed = true },
     .{ .name = "bash", .has = "py-spy dump", .text = "Thread_0: main\n  frame 1", .details = "{\"exit\":0}" },
-    .{ .name = "bash", .has = "\"status_only\":true", .text = "job 1 passed after 0 s, exit 0", .details = "{\"state\":\"ended\",\"exit\":0,\"ms\":0,\"output\":\"start\\nready at 3\\n\",\"truncated\":false,\"job\":\"j1\"}" },
+    .{ .name = "bash", .has = "\"status_only\":true", .text = "[job 1 · exit 0 · 0 ms]\n", .details = "{\"state\":\"ended\",\"exit\":0,\"ms\":0,\"output\":\"start\\nready at 3\\n\",\"truncated\":false,\"job\":\"j1\"}" },
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 
@@ -165,6 +166,29 @@ fn expect_cases(cases: []const Case) !void {
         });
     }
     try testing.expectEqual(@as(u32, 0), differ);
+}
+
+test "codemode helpers: each tests{} call reads checks.json again" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{runners: [{id: 'tests', run: ['first-runner'], format: 'lines'}]}" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" });
+    // The session's config: what the runner start read, and the file to read again.
+    const checks: checks_config.Config = .{ .io = testing.io, .files = &.{path} };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    _ = try codemode.run(testing.allocator, arena, fake.catalog(), "pcall(tests, {})", .{ .stop = &stop, .checks = checks });
+    try testing.expect(std.mem.find(u8, fake.calls.items, "first-runner") != null);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{runners: [{id: 'tests', run: ['second-runner'], format: 'lines'}]}" });
+    fake.calls.clearRetainingCapacity();
+    _ = try codemode.run(testing.allocator, arena, fake.catalog(), "pcall(tests, {})", .{ .stop = &stop, .checks = checks });
+    try testing.expect(std.mem.find(u8, fake.calls.items, "second-runner") != null);
+    try testing.expect(std.mem.find(u8, fake.calls.items, "first-runner") == null);
 }
 
 test "codemode helpers: pick keeps the fields of each item" {
