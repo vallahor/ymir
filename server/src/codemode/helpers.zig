@@ -1314,16 +1314,9 @@ fn schema_text(arena: Allocator, schema_json: []const u8) Allocator.Error![]cons
     return out.items;
 }
 
-/// What signature("parallel") says: there is no parallel helper.
-pub const PARALLEL_GONE = "parallel is gone: call tools directly; independent calls already run in parallel.";
-
 /// signature(name): the call form of a tool or helper.
 fn lua_signature(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const name = lib.arg(args, 0);
-    if (name.kind == .string and std.mem.eql(u8, try text_of(ev, name), "parallel")) {
-        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, PARALLEL_GONE));
-    }
     const text = switch (try lookup(c, lib.arg(args, 0))) {
         .tool => |t| try std.fmt.allocPrint(ev.arena, "tools.{s}{s}{s}{s}", .{ t.name, try schema_text(ev.arena, t.schema_json), if (t.description.len > 0) ": " else "", t.description }),
         .helper => |h| try std.fmt.allocPrint(ev.arena, "{s} -> {s}", .{ SPECS.get(h).usage, SPECS.get(h).returns }),

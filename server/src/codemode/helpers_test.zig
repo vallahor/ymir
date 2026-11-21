@@ -346,10 +346,10 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
     });
 }
 
-test "codemode helpers: parallel is gone, await and outcome" {
+test "codemode helpers: parallel is an unknown name, await and outcome" {
     try expect_cases(&.{
         .{ .source = "return type(parallel)..' '..type(_G.parallel)", .text = "nil nil" },
-        .{ .source = "return signature('parallel')", .text = helpers.PARALLEL_GONE },
+        .{ .source = "return select(2, pcall(signature, 'parallel'))", .text = "signature(parallel): no tool or helper of that name" },
         .{ .source = "return select(2, pcall(function() return parallel{} end))", .text = "[string \"codemode\"]:1: attempt to call a nil value (global 'parallel')" },
         .{ .source = "return await(5)..' '..await(function() return 6 end)", .text = "5 6" },
         .{ .source = "return tostring(outcome())", .text = "nil" },
