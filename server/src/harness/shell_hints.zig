@@ -264,6 +264,22 @@ fn nav_words(arena: Allocator, segment: []const u8) Allocator.Error![]const []co
 
 pub const Found = struct { habit: Habit, written: []const []const u8 };
 
+/// The first '>' of `word` outside quotes. `quote` is the open quote at the word's start (0:
+/// none) and at its end after the call: a quoted text can span words.
+fn unquoted_gt(word: []const u8, quote: *u8) ?usize {
+    var found: ?usize = null;
+    for (word, 0..) |c, index| {
+        if (quote.* != 0) {
+            if (c == quote.*) quote.* = 0;
+        } else if (c == '"' or c == '\'') {
+            quote.* = c;
+        } else if (c == '>' and found == null) {
+            found = index;
+        }
+    }
+    return found;
+}
+
 /// The habit `command` shows and the files it writes with >. `logs`: files earlier calls wrote,
 /// so a read of one in a later call is a log file too. A > to /dev/null or to a stream is no log.
 pub fn habit_of(arena: Allocator, command: []const u8, logs: []const []const u8) Allocator.Error!Found {
@@ -318,9 +334,11 @@ pub fn habit_of(arena: Allocator, command: []const u8, logs: []const []const u8)
             // cmd 2>&1 | tail -N: the exit is tail's.
             if (part_index > 0 and pipe_reader and std.mem.find(u8, parts.items[part_index - 1], "2>&1") != null and habit == .none) habit = .pipe_tail;
             if (std.mem.eql(u8, name, "echo") and std.mem.findAny(u8, part, "<>") == null and (std.mem.find(u8, part, "$?") != null or std.mem.find(u8, part, "PIPESTATUS") != null) and habit == .none) habit = .echo_exit;
-            // The files written: > F, >> F, &> F, >F, 1>F; not 2>&1, >&2 or /dev/null.
+            // The files written: > F, >> F, &> F, >F, 1>F; not 2>&1, >&2 or /dev/null, and not
+            // a '>' in quoted text (echo "a>b").
+            var quote: u8 = 0;
             for (w, 0..) |x, i| {
-                const gt = std.mem.findScalar(u8, x, '>') orelse continue;
+                const gt = unquoted_gt(x, &quote) orelse continue;
                 var target = std.mem.trimStart(u8, x[gt..], ">");
                 if (std.mem.startsWith(u8, target, "&")) continue;
                 if (target.len == 0 and i + 1 < w.len) target = w[i + 1];
@@ -367,6 +385,18 @@ test "shell hints: the habits a result covers" {
     const quiet = try habit_of(arena, "make >/dev/null 2>&1 >&2", &.{});
     try testing.expectEqual(Habit.none, quiet.habit);
     try testing.expectEqual(@as(usize, 0), quiet.written.len);
+}
+
+test "shell hints: a '>' in quoted text writes no file, also when the quote spans words" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "echo \"a>b\"", "echo 'a > b'", "grep \"x >\" a.zig" }) |command| {
+        try testing.expectEqual(@as(usize, 0), (try habit_of(arena, command, &.{})).written.len);
+    }
+    const after_quote = try habit_of(arena, "echo \"a>b\" > out.txt", &.{});
+    try testing.expectEqual(@as(usize, 1), after_quote.written.len);
+    try testing.expectEqualStrings("out.txt", after_quote.written[0]);
 }
 
 test "shell hints: each habit line once per shell; a failed call gets no navigation line" {
