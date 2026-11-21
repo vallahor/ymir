@@ -526,13 +526,31 @@ fn finish(h: *Host, proc: *Proc) void {
     const output = child.stdout.data.items;
     const msg: actor_module.Msg = if (wire.find_end(arena, output)) |line| switch (line.status) {
         .completed => .{ .turn_ended = .{ .run = index, .end = .{ .done = line.text }, .usage = line.usage } },
-        .interrupted => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .cancelled, .@"error" = clip(line.text) } }, .usage = line.usage } },
-        .failed => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .provider, .@"error" = clip(line.text) } }, .usage = line.usage } },
+        // An interrupted turn is no cause by itself: a cancel ended the run already, so
+        // here the agent went away, a death.
+        .interrupted => interrupted: {
+            if (line.usage.calls > 0) project.scheduler.send(.{ .usage = .{ .run = index, .call = line.usage } }) catch {};
+            break :interrupted .{ .exited = .{ .run = index, .why = clip(line.text) } };
+        },
+        .failed => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = run_module.cause_of_text(line.text, .provider), .@"error" = clip(line.text) } }, .usage = line.usage } },
     } else if (wire.find_failed(arena, output)) |text|
         .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = clip(text) } } } }
     else
-        .{ .exited = .{ .run = index } };
+        .{ .exited = .{ .run = index, .why = exit_why(arena, child) } };
     project.scheduler.send(msg) catch {};
+}
+
+/// Why a runner went away: "killed by signal N", then " · " and its last stderr line.
+fn exit_why(arena: std.mem.Allocator, child: *const child_module.Child) []const u8 {
+    const stderr = std.mem.trimEnd(u8, child.stderr.data.items, " \t\r\n");
+    const last = std.mem.trim(u8, stderr[if (std.mem.findLast(u8, stderr, "\n")) |at| at + 1 else 0..], " \t\r");
+    return switch (child.end.?) {
+        .signaled => |signal| if (last.len > 0)
+            std.fmt.allocPrint(arena, "killed by signal {d} · {s}", .{ signal, clip(last) }) catch last
+        else
+            std.fmt.allocPrint(arena, "killed by signal {d}", .{signal}) catch "",
+        else => clip(last),
+    };
 }
 
 /// Sends each usage line the runner wrote so far to the scheduler, as one model call: a limit

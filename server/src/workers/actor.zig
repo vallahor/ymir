@@ -102,8 +102,9 @@ pub const Msg = union(enum) {
     /// `usage`: the model calls of the turn; they count before the end, so the end's usage
     /// event has them.
     turn_ended: struct { run: u32, end: TurnEnd, usage: run_module.Usage = .{} },
-    /// The runner process went away before its turn ended.
-    exited: struct { run: u32 },
+    /// The runner process went away before its turn ended. `why`: its exit (a signal, the
+    /// last stderr line); its end cause is `run.cause_of_death(why)`.
+    exited: struct { run: u32, why: []const u8 = "" },
     cancel: struct { run: u32 },
     /// The parent (or a person) sends a run text: a done or sleeping run starts again.
     @"resume": struct { run: u32, text: []const u8 },
@@ -254,7 +255,7 @@ pub const Actor = struct {
             .exited => |e| {
                 const run = actor.get(e.run);
                 if (run.state != .running) return;
-                try actor.died(e.run, now_ms, out);
+                try actor.died(e.run, run_module.cause_of_death(e.why), e.why, now_ms, out);
             },
             .cancel => |c| {
                 const run = actor.get(c.run);
@@ -425,7 +426,7 @@ pub const Actor = struct {
         }
     }
 
-    fn died(actor: *Actor, index: u32, now_ms: i64, out: *Effects) Error!void {
+    fn died(actor: *Actor, index: u32, cause: EndCause, why: []const u8, now_ms: i64, out: *Effects) Error!void {
         const run = actor.get(index);
         if (run.restart == .transient) {
             if (now_ms - run.window_at > actor.config.restart_window_ms) {
@@ -435,13 +436,13 @@ pub const Actor = struct {
             if (run.window_n < actor.config.restart_max) {
                 run.window_n += 1;
                 run.restarts += 1;
-                run.cause = .crash;
+                run.cause = cause;
                 actor.requeue(index);
                 try out.add(.{ .persist = index });
                 return;
             }
         }
-        try actor.end(index, .died, .crash, "", now_ms, out);
+        try actor.end(index, .died, cause, why, now_ms, out);
     }
 
     /// A transient cause is retried by the host; the others end the run.
@@ -880,6 +881,21 @@ test "workers actor: a dead agent is resumed within its restart window" {
     try f.send(.{ .exited = .{ .run = b } });
     try testing.expectEqual(State.died, f.state(b));
     try testing.expect(f.has(.{ .end_notice = b }));
+}
+
+test "workers actor: a death takes its cause from its exit text, else crash" {
+    var f = Fixture.init(.{ .restart_max = 0 });
+    defer f.deinit();
+    const a = try f.admit("yw_a", "sup:s1", .{});
+    try f.send(.{ .exited = .{ .run = a } });
+    try testing.expectEqual(EndCause.crash, f.actor.get(a).cause);
+    const b = try f.admit("yw_b", "sup:s1", .{});
+    try f.send(.{ .exited = .{ .run = b, .why = "killed by signal 9 · connection reset by peer" } });
+    try testing.expectEqual(EndCause.connection, f.actor.get(b).cause);
+    try testing.expectEqualStrings("killed by signal 9 · connection reset by peer", f.actor.get(b).@"error");
+    const c = try f.admit("yw_c", "sup:s1", .{});
+    try f.send(.{ .exited = .{ .run = c, .why = "tool call panicked" } });
+    try testing.expectEqual(EndCause.crash, f.actor.get(c).cause);
 }
 
 test "workers actor: tree links and group strategies" {
