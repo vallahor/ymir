@@ -26,6 +26,10 @@ pub const SESSION_PREFIX = "sup:";
 /// The notice text a run gets when its turn ended without `report{}`.
 pub const NUDGE_TEXT = "Your turn ended without report{}. Send report{status, summary} now.";
 
+/// A tree's own limit: runs at once under session `root`, in place of the global and
+/// session limits (limits.zig).
+pub const TreeSlots = struct { root: []const u8, max: u32 };
+
 pub const Config = struct {
     /// Runs that hold a process at the same time, over all sessions.
     slots_max: u32 = 8,
@@ -38,6 +42,9 @@ pub const Config = struct {
     restart_window_ms: i64 = 10 * 60 * 1000,
     /// A turn that ends without `report{}` is sent back once.
     nudge_report: bool = true,
+    /// The tree limits that hold; the slice belongs to the caller and lives until the next
+    /// change.
+    trees: []const TreeSlots = &.{},
 };
 
 /// How a runner's turn ended.
@@ -397,6 +404,13 @@ pub const Actor = struct {
         return "";
     }
 
+    fn tree_max(actor: *const Actor, session: []const u8) ?u32 {
+        for (actor.config.trees) |tree| {
+            if (std.mem.eql(u8, tree.root, session)) return tree.max;
+        }
+        return null;
+    }
+
     fn running_in(actor: *Actor, session: []const u8) u32 {
         var count: u32 = 0;
         for (0..actor.entries.items.len) |i| {
@@ -422,9 +436,12 @@ pub const Actor = struct {
                 try out.add(.{ .prepare = index });
                 continue;
             }
-            const held: run_module.Held = if (running >= actor.config.slots_max)
+            const session = actor.session_of(index);
+            const held: run_module.Held = if (actor.tree_max(session)) |max|
+                (if (actor.running_in(session) >= max) .tree else .none)
+            else if (running >= actor.config.slots_max)
                 .global
-            else if (actor.running_in(actor.session_of(index)) >= actor.config.session_slots_max)
+            else if (actor.running_in(session) >= actor.config.session_slots_max)
                 .session
             else
                 .none;
@@ -504,6 +521,23 @@ test "workers actor: a request is admitted, spawned, and its end told" {
     try testing.expect(!f.actor.get(a).told);
     try f.send(.{ .told = .{ .run = a } });
     try testing.expect(f.actor.get(a).told);
+}
+
+test "workers actor: a tree limit replaces the global and session limits for its tree" {
+    const trees = [_]TreeSlots{.{ .root = "s1", .max = 3 }};
+    var f = Fixture.init(.{ .slots_max = 1, .session_slots_max = 1, .trees = &trees });
+    defer f.deinit();
+    const other = try f.admit("yw_o", "sup:s2", .{});
+    try testing.expectEqual(State.running, f.state(other));
+    // s1's tree runs 3 at once although the global limit is full.
+    var ids: [4]u32 = undefined;
+    for (&ids, [_][]const u8{ "yw_1", "yw_2", "yw_3", "yw_4" }) |*index, id| index.* = try f.admit(id, "sup:s1", .{});
+    for (ids[0..3]) |index| try testing.expectEqual(State.running, f.state(index));
+    try testing.expectEqual(State.queued, f.state(ids[3]));
+    try testing.expectEqual(run_module.Held.tree, f.actor.get(ids[3]).held);
+    // s2 is still held by the global limit.
+    const second = try f.admit("yw_p", "sup:s2", .{});
+    try testing.expectEqual(run_module.Held.global, f.actor.get(second).held);
 }
 
 test "workers actor: a turn without report is sent back once" {

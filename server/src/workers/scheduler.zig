@@ -313,6 +313,34 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqualStrings("[ymir end] yw_c done: child result", mails[0].text);
 }
 
+test "workers scheduler: a provider 429 ends the run with an error the parent sees; no quota gate" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    // A start needs no confirm at any quota percentage: quota is data only.
+    const w = try s.start(try new_run("yw_w", "sup:s1", false));
+    try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
+    const failure: @import("../providers/types.zig").Failure = .{ .class = .retryable, .message = "HTTP 429: usage limit reached" };
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{ .cause = run_module.cause_of_failure(failure), .@"error" = failure.message } } } });
+    const run = s.actor.get(w);
+    try testing.expectEqual(run_module.State.failed, run.state);
+    try testing.expectEqual(run_module.EndCause.quota, run.cause);
+    // Not retried by the host: one spawn only.
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "supervisor", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expectEqualStrings("[ymir end] yw_w failed: HTTP 429: usage limit reached", mails[0].text);
+    // The run row keeps the error for every client that reads it.
+    const rows = try db_module.run_load(rig.t.db, testing.allocator, false);
+    defer {
+        for (rows) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(rows);
+    }
+    try testing.expectEqualStrings("HTTP 429: usage limit reached", rows[0].@"error");
+}
+
 test "workers scheduler: the hook holds an end notice until release" {
     var rig = try Rig.init();
     defer rig.deinit();

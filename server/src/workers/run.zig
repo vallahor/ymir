@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const provider_types = @import("../providers/types.zig");
 
 pub const State = enum {
     /// Waits for a slot.
@@ -61,6 +62,26 @@ pub const EndCause = enum {
 };
 
 pub const END_CAUSE_COUNT = @typeInfo(EndCause).@"enum".field_names.len;
+
+/// The end cause of a provider failure that reached the host (the provider client retried
+/// it first). A 429 is the provider's own refusal: it ends the call with `quota` and its
+/// message, which the end notice and the run row carry to clients; the host does not retry
+/// it. Quota percentages never stop a run: only this refusal does.
+pub fn cause_of_failure(failure: provider_types.Failure) EndCause {
+    if (std.mem.startsWith(u8, failure.message, "HTTP 429")) return .quota;
+    return switch (failure.class) {
+        .auth_renew => .login,
+        .retryable => .overload,
+        .fatal => .provider,
+    };
+}
+
+test "workers run: a provider 429 is the quota cause; other failures keep their class" {
+    try std.testing.expectEqual(EndCause.quota, cause_of_failure(.{ .class = .retryable, .message = "HTTP 429: slow down" }));
+    try std.testing.expectEqual(EndCause.overload, cause_of_failure(.{ .class = .retryable, .message = "HTTP 529: Overloaded" }));
+    try std.testing.expectEqual(EndCause.login, cause_of_failure(.{ .class = .auth_renew, .message = "HTTP 401" }));
+    try std.testing.expectEqual(EndCause.provider, cause_of_failure(.{ .class = .fatal, .message = "HTTP 400: bad" }));
+}
 
 /// What a sleeping run waits for.
 pub const WaitKind = enum {
