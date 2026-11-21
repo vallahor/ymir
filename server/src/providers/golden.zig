@@ -783,12 +783,16 @@ fn call_fake(
     errdefer serving.cancel(io) catch |err| std.debug.print("fake server: {t}\n", .{err});
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
+    var detached: std.Io.Group = .init;
+    defer detached.cancel(io);
     var url_buffer: [64]u8 = undefined;
     var call_options = options;
     call_options.base_url = server.url(&url_buffer);
     const request = request_of(entry, FIXTURES[1]);
-    const outcome = try transport.call(&client, gpa, &request, entry, .{ .secret = "test-key" }, &collector.abort, collector.sink(), call_options);
+    const outcome = try transport.call(&client, &detached, gpa, &request, entry, .{ .secret = "test-key" }, &collector.abort, collector.sink(), call_options);
     // The client keeps the connection open: close it so the server's last read ends.
+    try detached.await(io);
+    try detached.await(io);
     client.deinit();
     client = .{ .allocator = gpa, .io = io };
     try serving.await(io);
@@ -908,9 +912,9 @@ const READY_MS_MAX: u32 = 5_000;
 const CallFuture = std.Io.Future(transport.Error!transport.Outcome);
 
 /// One call of FIXTURES[1], as a request task runs it.
-fn call_task(client: *std.http.Client, entry: *const Descriptor, collector: *Collector, options: transport.Options) transport.Error!transport.Outcome {
+fn call_task(client: *std.http.Client, detached: *std.Io.Group, entry: *const Descriptor, collector: *Collector, options: transport.Options) transport.Error!transport.Outcome {
     const request = request_of(entry, FIXTURES[1]);
-    return transport.call(client, testing.allocator, &request, entry, .{ .secret = "test-key" }, &collector.abort, collector.sink(), options);
+    return transport.call(client, detached, testing.allocator, &request, entry, .{ .secret = "test-key" }, &collector.abort, collector.sink(), options);
 }
 
 /// Cancels a call from this thread when `ready` is set and checks that the call ends within
@@ -938,10 +942,12 @@ test "providers transport: a cancel during a blocked read stops the call within 
     defer serving.cancel(io) catch |err| std.debug.print("fake server: {t}\n", .{err});
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
+    var detached: std.Io.Group = .init;
+    defer detached.cancel(io);
     var collector: Collector = .{ .out = .init(gpa) };
     defer collector.out.deinit();
     var url_buffer: [64]u8 = undefined;
-    var calling: CallFuture = try io.concurrent(call_task, .{ &client, descriptor.find("openai").?, &collector, transport.Options{ .base_url = server.url(&url_buffer) } });
+    var calling: CallFuture = try io.concurrent(call_task, .{ &client, &detached, descriptor.find("openai").?, &collector, transport.Options{ .base_url = server.url(&url_buffer) } });
     defer _ = calling.cancel(io) catch {};
     try expect_cancel(io, &calling, &collector, &server.hanging);
     try testing.expectEqualStrings("stop cancelled\n", collector.out.written());
@@ -960,10 +966,12 @@ test "providers transport: a cancel mid-stream stops the call within 100 ms" {
     defer serving.cancel(io) catch |err| std.debug.print("fake server: {t}\n", .{err});
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
+    var detached: std.Io.Group = .init;
+    defer detached.cancel(io);
     var collector: Collector = .{ .out = .init(gpa), .signal_after = 1 };
     defer collector.out.deinit();
     var url_buffer: [64]u8 = undefined;
-    var calling: CallFuture = try io.concurrent(call_task, .{ &client, descriptor.find("anthropic").?, &collector, transport.Options{ .base_url = server.url(&url_buffer) } });
+    var calling: CallFuture = try io.concurrent(call_task, .{ &client, &detached, descriptor.find("anthropic").?, &collector, transport.Options{ .base_url = server.url(&url_buffer) } });
     defer _ = calling.cancel(io) catch {};
     try expect_cancel(io, &calling, &collector, &collector.signal);
     try testing.expectEqual(@as(u32, 1), collector.content);
@@ -981,16 +989,19 @@ test "providers transport: 40 sequential calls on one client open one connection
     defer serving.cancel(io) catch |err| std.debug.print("fake server: {t}\n", .{err});
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
+    var detached: std.Io.Group = .init;
+    defer detached.cancel(io);
     var url_buffer: [64]u8 = undefined;
     const options: transport.Options = .{ .base_url = server.url(&url_buffer) };
     for (0..CALLS) |_| {
         var collector: Collector = .{ .out = .init(gpa) };
         defer collector.out.deinit();
-        const outcome = try call_task(&client, descriptor.find("openai").?, &collector, options);
+        const outcome = try call_task(&client, &detached, descriptor.find("openai").?, &collector, options);
         try testing.expect(!outcome.failed);
         try testing.expectEqualStrings(STREAMS[3].events, collector.out.written());
     }
     // The client keeps the connection open: close it so the server's last read ends.
+    try detached.await(io);
     client.deinit();
     client = .{ .allocator = gpa, .io = io };
     try serving.await(io);
@@ -1008,22 +1019,109 @@ test "providers transport: a cancelled connection is not reused" {
     defer serving.cancel(io) catch |err| std.debug.print("fake server: {t}\n", .{err});
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
+    var detached: std.Io.Group = .init;
+    defer detached.cancel(io);
     var url_buffer: [64]u8 = undefined;
     const options: transport.Options = .{ .base_url = server.url(&url_buffer) };
     const entry = descriptor.find("openai").?;
     var first: Collector = .{ .out = .init(gpa) };
     defer first.out.deinit();
-    var calling: CallFuture = try io.concurrent(call_task, .{ &client, entry, &first, options });
+    var calling: CallFuture = try io.concurrent(call_task, .{ &client, &detached, entry, &first, options });
     defer _ = calling.cancel(io) catch {};
     try expect_cancel(io, &calling, &first, &server.hanging);
     try testing.expectEqual(@as(usize, 0), client.connection_pool.free_len);
     var second: Collector = .{ .out = .init(gpa) };
     defer second.out.deinit();
-    const outcome = try call_task(&client, entry, &second, options);
+    const outcome = try call_task(&client, &detached, entry, &second, options);
     try testing.expectEqual(@as(u32, 1), outcome.attempts);
     try testing.expectEqualStrings(STREAMS[3].events, second.out.written());
+    try detached.await(io);
     client.deinit();
     client = .{ .allocator = gpa, .io = io };
     try serving.await(io);
     try testing.expectEqual(@as(u32, 2), server.accepted);
+}
+
+/// The most filler connects that fill the kernel's accept queue of a listener with a backlog of 1.
+const FILLERS_MAX: u32 = 16;
+/// A filler connect that takes longer than this waits in a full queue.
+const FILL_WAIT_MS: u32 = 200;
+/// The cancel comes this long after the call started; the call must return before CALL_NS_MAX.
+const CANCEL_AT_MS: u32 = 50;
+const CALL_NS_MAX: u64 = 150 * std.time.ns_per_ms;
+/// The test's connect timeout: short, so that the detached task ends soon.
+const CONNECT_TIMEOUT_MS_TEST: u32 = 1_000;
+
+fn filler_connect(io: std.Io, address: *const std.Io.net.IpAddress, done: *std.Io.Event) !std.Io.net.Stream {
+    defer done.set(io);
+    return address.connect(io, .{ .mode = .stream });
+}
+
+test "providers transport: a cancel during the connect returns at once and the detached task ends" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // A listener that accepts nothing: the fillers fill its queue, so the call's connect waits.
+    // A backlog of 1, because macOS reads 0 as its default of 128.
+    var address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var listener = try address.listen(io, .{ .kernel_backlog = 1 });
+    defer listener.deinit(io);
+    const bound = listener.socket.address;
+    var fillers: [FILLERS_MAX]std.Io.net.Stream = undefined;
+    var filled: u32 = 0;
+    defer for (fillers[0..filled]) |stream| stream.close(io);
+    var full = false;
+    while (!full and filled < FILLERS_MAX) {
+        var done: std.Io.Event = .unset;
+        var connecting = try io.concurrent(filler_connect, .{ io, &bound, &done });
+        done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(FILL_WAIT_MS), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => full = true,
+            error.Canceled => return error.Canceled,
+        };
+        if (connecting.cancel(io)) |stream| {
+            fillers[filled] = stream;
+            filled += 1;
+        } else |err| if (!full) return err;
+    }
+    // A system that refuses instead of a silent drop cannot hold a connect open.
+    if (!full) return error.SkipZigTest;
+
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var detached: std.Io.Group = .init;
+    defer detached.cancel(io);
+    var collector: Collector = .{ .out = .init(gpa) };
+    defer collector.out.deinit();
+    var url_buffer: [64]u8 = undefined;
+    const options: transport.Options = .{
+        .base_url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}", .{bound.getPort()}),
+        .connect_timeout_ms = CONNECT_TIMEOUT_MS_TEST,
+    };
+    const start = std.Io.Timestamp.now(io, .awake);
+    var calling: CallFuture = try io.concurrent(call_task, .{ &client, &detached, descriptor.find("openai").?, &collector, options });
+    defer _ = calling.cancel(io) catch {};
+    try io.sleep(.fromMilliseconds(CANCEL_AT_MS), .awake);
+    const cancelled_at = std.Io.Timestamp.now(io, .awake);
+    collector.abort.set(io);
+    const outcome = try calling.await(io);
+    const call_ns: u64 = @intCast(@max(0, start.untilNow(io, .awake).toNanoseconds()));
+    const cancel_ns: u64 = @intCast(@max(0, cancelled_at.untilNow(io, .awake).toNanoseconds()));
+    try testing.expect(outcome.cancelled);
+    try testing.expectEqual(@as(u32, 1), outcome.attempts);
+    try testing.expect(cancel_ns <= CANCEL_NS_MAX);
+    try testing.expect(call_ns <= CALL_NS_MAX);
+    try testing.expectEqualStrings("stop cancelled\n", collector.out.written());
+
+    // The detached task still waits in the connect; it ends at its timeout.
+    const wait_start = std.Io.Timestamp.now(io, .awake);
+    try detached.await(io);
+    const wait_ns: u64 = @intCast(@max(0, wait_start.untilNow(io, .awake).toNanoseconds()));
+    std.debug.print("connect cancel: call {d} ms, cancel {d} ms, detached task {d} ms\n", .{
+        call_ns / std.time.ns_per_ms, cancel_ns / std.time.ns_per_ms, wait_ns / std.time.ns_per_ms,
+    });
+    try testing.expect(wait_ns >= (CONNECT_TIMEOUT_MS_TEST / 2) * std.time.ns_per_ms);
+    try testing.expect(wait_ns <= @as(u64, transport.CONNECT_TIMEOUT_MS) * std.time.ns_per_ms);
+    // No event after the stop, and nothing went back to the pool.
+    try testing.expectEqualStrings("stop cancelled\n", collector.out.written());
+    try testing.expectEqual(@as(usize, 0), client.connection_pool.free_len);
+    try testing.expect(client.connection_pool.used.first == null);
 }
