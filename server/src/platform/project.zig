@@ -66,15 +66,21 @@ pub fn valid_id(id: []const u8) bool {
     return true;
 }
 
-/// Why `root` (a real path) must not be a project; null when it may. HOME itself would make a
-/// project of all the user's files; the state folder or a folder in it would put sessions in
-/// the state folder. `home` and `state` are real paths or empty.
-pub fn refused_root(root: []const u8, home: []const u8, state: []const u8) ?[]const u8 {
-    if (home.len > 0 and paths.equal(.native, root, home)) return "the home folder itself";
+pub const RootError = error{
+    /// The home folder itself.
+    HomeFolder,
+    /// ymir's state folder or a folder in it.
+    StateFolder,
+};
+
+/// Fails when `root` (a real path) must not be a project. HOME itself would make a project of
+/// all the user's files; the state folder or a folder in it would put sessions in the state
+/// folder. `home` and `state` are real paths or empty.
+pub fn check_root(root: []const u8, home: []const u8, state: []const u8) RootError!void {
+    if (home.len > 0 and paths.equal(.native, root, home)) return error.HomeFolder;
     if (state.len > 0 and (paths.equal(.native, root, state) or paths.is_inside(.native, root, state))) {
-        return "ymir's state folder";
+        return error.StateFolder;
     }
-    return null;
 }
 
 fn file_path(gpa: std.mem.Allocator, root: []const u8) Error![]u8 {
@@ -116,13 +122,13 @@ fn make_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8, out: *[ID_LEN]u
     var dir = cwd.openDir(io, dir_path, .{}) catch return error.Io;
     defer dir.close(io);
     // Sessions, databases and worktrees stay out of the user's git status.
-    dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "*\n" }) catch {};
+    dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "*\n" }) catch |err| std.log.debug("project: .gitignore: {t}", .{err});
     var name_buffer: [64]u8 = undefined;
     const temp_name = std.fmt.bufPrint(&name_buffer, ".{s}.{x}.tmp", .{ FILE, std.mem.readInt(u64, raw[0..8], .little) }) catch unreachable;
     var body_buffer: [80]u8 = undefined;
     const body = std.fmt.bufPrint(&body_buffer, "{{\"id\": \"{s}\", \"version\": {d}}}\n", .{ out, FILE_VERSION }) catch unreachable;
     dir.writeFile(io, .{ .sub_path = temp_name, .data = body }) catch return error.Io;
-    defer dir.deleteFile(io, temp_name) catch {};
+    defer dir.deleteFile(io, temp_name) catch |err| std.log.debug("project: temp file: {t}", .{err});
     dir.hardLink(temp_name, dir, FILE, io, .{}) catch |err| switch (err) {
         // Another process made it first: its id wins.
         error.PathAlreadyExists => {
@@ -156,8 +162,8 @@ test "project: the id is made once and read again" {
 }
 
 test "project: home and the state folder are refused" {
-    try testing.expectEqualStrings("the home folder itself", refused_root("/h", "/h", "/h/.ymir").?);
-    try testing.expectEqualStrings("ymir's state folder", refused_root("/h/.ymir", "/h", "/h/.ymir").?);
-    try testing.expectEqualStrings("ymir's state folder", refused_root("/h/.ymir/x", "/h", "/h/.ymir").?);
-    try testing.expect(refused_root("/h/code", "/h", "/h/.ymir") == null);
+    try testing.expectError(error.HomeFolder, check_root("/h", "/h", "/h/.ymir"));
+    try testing.expectError(error.StateFolder, check_root("/h/.ymir", "/h", "/h/.ymir"));
+    try testing.expectError(error.StateFolder, check_root("/h/.ymir/x", "/h", "/h/.ymir"));
+    try check_root("/h/code", "/h", "/h/.ymir");
 }

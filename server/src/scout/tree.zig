@@ -73,7 +73,7 @@ pub const DiskTree = struct {
         var dir = disk.root.openDir(disk.io, path, .{ .iterate = true, .follow_symlinks = false }) catch return out.items;
         defer dir.close(disk.io);
         var it = dir.iterate();
-        while (it.next(disk.io) catch null) |entry| {
+        while (it.next(disk.io) catch |err| list_end(err)) |entry| {
             const entry_kind: Kind = switch (entry.kind) {
                 .file => .file,
                 .directory => .directory,
@@ -95,3 +95,9 @@ pub const DiskTree = struct {
         return .{ .data = data };
     }
 };
+
+/// A folder read that fails ends the list: the entries read so far stay.
+fn list_end(err: std.Io.Dir.Iterator.Error) ?std.Io.Dir.Entry {
+    std.log.debug("scout tree: folder read: {t}", .{err});
+    return null;
+}

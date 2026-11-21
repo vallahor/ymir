@@ -69,21 +69,25 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
         .root = root,
     });
     defer host.deinit();
-    const refused = switch (action) {
-        .install => try host.install(arena, positional[1]),
-        .trust => try host.set(arena, positional[1], .trust),
-        .enable => try host.set(arena, positional[1], .enable),
-        .disable => try host.set(arena, positional[1], .disable),
-        .config => try host.configure(arena, positional[1], positional[2]),
+    var refused: host_module.Diagnostics = .{};
+    const result = switch (action) {
+        .install => host.install(arena, positional[1], &refused),
+        .trust => host.set(arena, positional[1], .trust, &refused),
+        .enable => host.set(arena, positional[1], .enable, &refused),
+        .disable => host.set(arena, positional[1], .disable, &refused),
+        .config => host.configure(arena, positional[1], positional[2], &refused),
         .inspect => {
             try out.print("{s}\n", .{try host.inspect(arena)});
             return 0;
         },
     };
-    if (refused) |why| {
-        try err.print("plugin {t}: {s}\n", .{ action, why });
-        return 1;
-    }
+    result catch |failure| switch (failure) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |refusal| {
+            try err.print("plugin {t}: {s}\n", .{ action, try host_module.describe(arena, refusal, refused) });
+            return 1;
+        },
+    };
     try out.print("plugin {t}: done\n", .{action});
     return 0;
 }

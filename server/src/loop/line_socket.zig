@@ -231,7 +231,7 @@ test "line socket: lines, a timeout, a partial line, the line limit and the end"
     const listener = try unix_socket.listen(path);
     defer {
         fd_module.close(listener);
-        std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        std.Io.Dir.cwd().deleteFile(io, path) catch |err| std.log.debug("line socket test: {t}", .{err});
     }
 
     var socket = try LineSocket.connect(path);

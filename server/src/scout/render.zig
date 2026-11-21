@@ -197,7 +197,7 @@ fn chain(arena: Allocator, request: JsonValue, id: []const u8, paged: []const u8
         var own: std.json.ObjectMap = .empty;
         var it = item.object.iterator();
         while (it.next()) |entry| {
-            if (drop_scope and (std.mem.eql(u8, entry.key_ptr.*, "path") or std.mem.eql(u8, entry.key_ptr.*, "offset"))) continue;
+            if (drop_scope and std.meta.stringToEnum(enum { path, offset }, entry.key_ptr.*) != null) continue;
             try own.put(arena, entry.key_ptr.*, entry.value_ptr.*);
         }
         if (paged.len > 0 and std.mem.eql(u8, string_of(get(item, "id")), paged)) {

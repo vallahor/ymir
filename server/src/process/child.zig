@@ -249,7 +249,11 @@ pub const Child = struct {
         if (self.end != null or self.killed) return;
         self.killed = true;
         if (Os.request_stop(self)) {
-            self.grace_timer = self.loop.timer_after(grace_ns, self.token_base + PART_GRACE) catch null;
+            // With no timer the group is killed at once below.
+            self.grace_timer = self.loop.timer_after(grace_ns, self.token_base + PART_GRACE) catch |err| timer: {
+                std.log.debug("child: grace timer: {t}", .{err});
+                break :timer null;
+            };
             if (self.grace_timer != null) return;
         }
         Os.kill_group(self);

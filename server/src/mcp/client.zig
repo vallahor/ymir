@@ -249,7 +249,7 @@ pub const Client = struct {
     fn cancel(client: *Client, arena: std.mem.Allocator, id: u64, reason: []const u8) void {
         const bytes = protocol.cancelled(arena, id, reason) catch return;
         const until = client.clock.monotonic_ns() +| @as(u64, CANCEL_GRACE_MS) * std.time.ns_per_ms;
-        client.channel.send(bytes, .notification, until) catch {};
+        client.channel.send(bytes, .notification, until) catch |err| std.log.debug("mcp: cancel: {t}", .{err});
     }
 };
 

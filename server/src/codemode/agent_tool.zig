@@ -122,7 +122,10 @@ pub const AgentTool = struct {
             .checks = tool.checks,
             .log_dir = tool.log_dir,
         };
-        pick.stream = stream_module.Stream.create(tool.gpa, tool.io, tool.catalog, config) catch return null;
+        // No memory for the early reads: the call still runs whole at its end.
+        pick.stream = stream_module.Stream.create(tool.gpa, tool.io, tool.catalog, config) catch |err| switch (err) {
+            error.OutOfMemory => return null,
+        };
         @memcpy(pick.id[0..id.len], id);
         pick.id_len = @intCast(id.len);
         tool.serial += 1;

@@ -456,7 +456,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
-        if (try plugins.reload(scratch.allocator())) |why| std.log.warn("plugins: no plugin loads: {s}", .{why});
+        var refused: plugin.host.Diagnostics = .{};
+        plugins.reload(scratch.allocator(), &refused) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |refusal| std.log.warn("plugins: no plugin loads: {s}", .{try plugin.host.describe(scratch.allocator(), refusal, refused)}),
+        };
     }
     // server.db's model_price prices a call whose provider reports no cost; with no file the
     // cost of such a call stays unknown.
@@ -1800,8 +1804,7 @@ fn publish_provider(registry: *plugin.registry.Registry, provider: plugin.descri
     var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer scratch.deinit();
     const descriptors = [_]plugin.descriptor.Descriptor{.{ .provider = provider }};
-    const refused = try registry.publish(scratch.allocator(), &.{.{ .plugin = "demo", .descriptors = &descriptors }});
-    try std.testing.expectEqual(@as(?[]const u8, null), refused);
+    try registry.publish(scratch.allocator(), &.{.{ .plugin = "demo", .descriptors = &descriptors }}, null);
 }
 
 test "runner process: a provider plugin's model runs on the native agent from the reload that publishes it" {

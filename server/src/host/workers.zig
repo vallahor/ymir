@@ -389,11 +389,15 @@ fn open_plugins(h: *Host, project: *Project, root: []const u8) void {
     }) catch return;
     project.plugins_open = true;
     project.limit_route = .{ .plugins = &project.plugins };
-    const refusal = project.plugins.reload(arena) catch |err| {
-        std.log.warn("plugins: no limit plugin loads: {t}", .{err});
-        return;
+    var refused: plugin_host.Diagnostics = .{};
+    project.plugins.reload(arena, &refused) catch |err| switch (err) {
+        error.OutOfMemory => std.log.warn("plugins: no limit plugin loads: {t}", .{err}),
+        else => |refusal| if (plugin_host.describe(arena, refusal, refused)) |why| {
+            std.log.warn("plugins: no limit plugin loads: {s}", .{why});
+        } else |describe_error| {
+            std.log.warn("plugins: no limit plugin loads: {t}", .{describe_error});
+        },
     };
-    if (refusal) |why| std.log.warn("plugins: no limit plugin loads: {s}", .{why});
 }
 
 /// Sends an `x-ymir/usage` event to the subscribers of the run's session (not durable).

@@ -229,7 +229,11 @@ pub fn parse(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
     if (all != .array or all.array.items.len == 0 or all.array.items.len > QUERIES_MAX) return .{ .failure = "queries must contain 1..8 objects" };
     const queries = try arena.alloc(Query, all.array.items.len);
     for (all.array.items, queries, 0..) |x, *q, index| {
-        if (try parse_query(arena, x, queries[0..index], roots, q)) |failure| return .{ .failure = failure };
+        var diagnostics: QueryDiagnostics = .{};
+        parse_query(arena, x, queries[0..index], roots, q, &diagnostics) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |refusal| return .{ .failure = try describe_query(arena, refusal, diagnostics) },
+        };
     }
     request.queries = queries;
     return .{ .request = request };
@@ -259,9 +263,9 @@ fn parse_roots(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
     return .{ .request = .{ .roots = roots, .queries = &.{} } };
 }
 
-/// Fills `q` from `x`; the failure text, or null.
-fn parse_query(arena: Allocator, x: JsonValue, earlier: []const Query, roots: []const []const u8, q: *Query) Allocator.Error!?[]const u8 {
-    if (x != .object) return "query must be an object";
+/// Fills `q` from `x`. A refusal names its field, op or id in `diagnostics`.
+fn parse_query(arena: Allocator, x: JsonValue, earlier: []const Query, roots: []const []const u8, q: *Query, diagnostics: *QueryDiagnostics) (QueryError || Allocator.Error)!void {
+    if (x != .object) return error.NotObject;
     var op_name: []const u8 = "";
     var text_given: ?[]const u8 = null;
     var offset: ?JsonValue = null;
@@ -269,11 +273,14 @@ fn parse_query(arena: Allocator, x: JsonValue, earlier: []const Query, roots: []
     q.* = .{ .id = "", .op = .orient };
     var it = x.object.iterator();
     while (it.next()) |entry| {
-        const field = std.meta.stringToEnum(Field, entry.key_ptr.*) orelse return try std.fmt.allocPrint(arena, "unknown query field: {s}; use id, op, path, symbol, pattern (text or query for occurrences), from, target, offset or limit", .{entry.key_ptr.*});
+        const field = std.meta.stringToEnum(Field, entry.key_ptr.*) orelse {
+            diagnostics.name = entry.key_ptr.*;
+            return error.UnknownField;
+        };
         const y = entry.value_ptr.*;
         switch (field) {
             .id, .op, .path, .symbol, .pattern, .text, .query, .from => {
-                const s = string_of(y) orelse return "query string field has wrong type";
+                const s = string_of(y) orelse return error.StringFieldType;
                 switch (field) {
                     .id => q.id = s,
                     .op => op_name = s,
@@ -283,7 +290,7 @@ fn parse_query(arena: Allocator, x: JsonValue, earlier: []const Query, roots: []
                     .from => q.from = s,
                     .text, .query => {
                         if (text_given) |old| {
-                            if (!std.mem.eql(u8, old, s)) return "conflicting pattern, text or query; keep one literal selector, e.g. {\"id\":\"hits\",\"op\":\"occurrences\",\"pattern\":\"literal\"}";
+                            if (!std.mem.eql(u8, old, s)) return error.ConflictingSelector;
                         }
                         text_given = s;
                     },
@@ -293,57 +300,125 @@ fn parse_query(arena: Allocator, x: JsonValue, earlier: []const Query, roots: []
             .offset => offset = y,
             .limit => limit = y,
             .target => {
-                if (y != .object) return "target must be an object";
+                if (y != .object) return error.TargetNotObject;
                 var target_it = y.object.iterator();
                 while (target_it.next()) |t| {
-                    const target_field = std.meta.stringToEnum(TargetField, t.key_ptr.*) orelse return "unknown target field";
+                    const target_field = std.meta.stringToEnum(TargetField, t.key_ptr.*) orelse return error.UnknownTargetField;
                     switch (target_field) {
-                        .path => q.target.path = string_of(t.value_ptr.*) orelse return "target path/name must be strings",
-                        .name => q.target.name = string_of(t.value_ptr.*) orelse return "target path/name must be strings",
+                        .path => q.target.path = string_of(t.value_ptr.*) orelse return error.TargetStringType,
+                        .name => q.target.name = string_of(t.value_ptr.*) orelse return error.TargetStringType,
                         .first => {
                             const n = t.value_ptr.*;
-                            if (n != .integer or n.integer < 1 or n.integer > std.math.maxInt(u32)) return "target first must be positive";
+                            if (n != .integer or n.integer < 1 or n.integer > std.math.maxInt(u32)) return error.TargetFirst;
                             q.target.first = @intCast(n.integer);
                         },
                     }
                 }
             },
-            .glob => return "query field \"glob\" is unsupported: narrow with path or paths; literal text goes in pattern, e.g. {\"id\":\"hits\",\"op\":\"occurrences\",\"path\":\"src/ui\",\"pattern\":\"filter\"}",
+            .glob => return error.GlobUnsupported,
         }
     }
-    if (q.id.len == 0) return "query id is required";
-    q.op = OPS.get(op_name) orelse return try std.fmt.allocPrint(arena, "unknown query op \"{s}\"; supported ops: orient, files, symbols, body, occurrences (search; text/pattern literal), references, definition", .{op_name});
+    if (q.id.len == 0) return error.MissingId;
+    q.op = OPS.get(op_name) orelse {
+        diagnostics.name = op_name;
+        return error.UnknownOp;
+    };
     if (text_given) |t| {
-        if (q.op != .occurrences) return "text and query are only supported for search/occurrences; use {\"id\":\"hits\",\"op\":\"occurrences\",\"pattern\":\"literal\"}";
-        if (q.pattern.len > 0 and !std.mem.eql(u8, q.pattern, t)) return "conflicting pattern, text or query; keep one literal selector, e.g. {\"id\":\"hits\",\"op\":\"occurrences\",\"pattern\":\"literal\"}";
+        if (q.op != .occurrences) return error.TextNotOccurrences;
+        if (q.pattern.len > 0 and !std.mem.eql(u8, q.pattern, t)) return error.ConflictingSelector;
         q.pattern = t;
     }
     const has_target = q.target.path.len > 0 or q.target.name.len > 0 or q.target.first > 0;
-    if (q.op == .occurrences and (q.symbol.len > 0 or (has_target and q.from.len == 0))) return "literal search does not accept symbol/target; use {\"id\":\"hits\",\"op\":\"occurrences\",\"pattern\":\"literal\"}, or symbols with symbol and a dependent body query";
-    if (q.pattern.len > 0 and q.op != .files and q.op != .occurrences) return "pattern is supported only for files and occurrences";
-    if (q.symbol.len > 0 and (q.op == .orient or q.op == .files or q.op == .occurrences)) return "symbol is not supported for this op";
-    if (q.from.len > 0 and (q.op == .orient or q.op == .files)) return "from is not supported for orient/files";
+    if (q.op == .occurrences and (q.symbol.len > 0 or (has_target and q.from.len == 0))) return error.SearchTarget;
+    if (q.pattern.len > 0 and q.op != .files and q.op != .occurrences) return error.PatternOp;
+    if (q.symbol.len > 0 and (q.op == .orient or q.op == .files or q.op == .occurrences)) return error.SymbolOp;
+    if (q.from.len > 0 and (q.op == .orient or q.op == .files)) return error.FromOp;
     var prior = q.from.len == 0;
     for (earlier) |old| {
-        if (std.mem.eql(u8, old.id, q.id)) return "duplicate query id";
+        if (std.mem.eql(u8, old.id, q.id)) return error.DuplicateId;
         if (std.mem.eql(u8, old.id, q.from)) prior = true;
     }
-    if (!prior) return try std.fmt.allocPrint(arena, "from=\"{s}\" names no earlier query in this call: from takes the id of a query listed before it in the same queries; repeat an earlier result's query in this call", .{q.from});
+    if (!prior) {
+        diagnostics.name = q.from;
+        return error.FromUnknown;
+    }
     const default_limit = if (q.op == .occurrences or q.op == .references) HITS_DEFAULT else ROWS_MAX;
-    q.offset = option(offset, 0, 0) orelse return "invalid query offset/limit";
-    q.limit = option(limit, default_limit, 1) orelse return "invalid query offset/limit";
-    if (q.limit > ROWS_MAX) return "invalid query offset/limit";
-    if (q.op == .occurrences and q.pattern.len == 0 and q.from.len == 0) return "occurrences requires pattern or from";
-    if ((q.op == .body or q.op == .definition or q.op == .references) and q.symbol.len == 0 and q.from.len == 0) return "operation requires symbol or from";
+    q.offset = option(offset, 0, 0) orelse return error.BadOffsetLimit;
+    q.limit = option(limit, default_limit, 1) orelse return error.BadOffsetLimit;
+    if (q.limit > ROWS_MAX) return error.BadOffsetLimit;
+    if (q.op == .occurrences and q.pattern.len == 0 and q.from.len == 0) return error.OccurrencesNeedsPattern;
+    if ((q.op == .body or q.op == .definition or q.op == .references) and q.symbol.len == 0 and q.from.len == 0) return error.NeedsSymbol;
     if (q.path.len > 0) {
-        q.path = try clean_path(arena, q.path) orelse return "query path must be inside the project";
-        if (!inside(q.path, roots)) return "query path exceeds explicit roots";
+        q.path = try clean_path(arena, q.path) orelse return error.PathOutside;
+        if (!inside(q.path, roots)) return error.PathOutsideRoots;
     }
     if (q.target.path.len > 0) {
-        q.target.path = try clean_path(arena, q.target.path) orelse return "target path must be inside the project";
-        if (!inside(q.target.path, roots)) return "target path exceeds explicit roots";
+        q.target.path = try clean_path(arena, q.target.path) orelse return error.TargetOutside;
+        if (!inside(q.target.path, roots)) return error.TargetOutsideRoots;
     }
-    return null;
+}
+
+const QueryError = error{
+    NotObject,
+    UnknownField,
+    StringFieldType,
+    ConflictingSelector,
+    TargetNotObject,
+    UnknownTargetField,
+    TargetStringType,
+    TargetFirst,
+    GlobUnsupported,
+    MissingId,
+    UnknownOp,
+    TextNotOccurrences,
+    SearchTarget,
+    PatternOp,
+    SymbolOp,
+    FromOp,
+    DuplicateId,
+    FromUnknown,
+    BadOffsetLimit,
+    OccurrencesNeedsPattern,
+    NeedsSymbol,
+    PathOutside,
+    PathOutsideRoots,
+    TargetOutside,
+    TargetOutsideRoots,
+};
+
+/// The name a query refusal shows: the unknown field, the unknown op or the `from` id.
+const QueryDiagnostics = struct { name: []const u8 = "" };
+
+/// The text the model reads for a query refusal.
+fn describe_query(arena: Allocator, err: QueryError, diagnostics: QueryDiagnostics) Allocator.Error![]const u8 {
+    const literal = "{\"id\":\"hits\",\"op\":\"occurrences\",\"pattern\":\"literal\"}";
+    return switch (err) {
+        error.NotObject => "query must be an object",
+        error.UnknownField => std.fmt.allocPrint(arena, "unknown query field: {s}; use id, op, path, symbol, pattern (text or query for occurrences), from, target, offset or limit", .{diagnostics.name}),
+        error.StringFieldType => "query string field has wrong type",
+        error.ConflictingSelector => "conflicting pattern, text or query; keep one literal selector, e.g. " ++ literal,
+        error.TargetNotObject => "target must be an object",
+        error.UnknownTargetField => "unknown target field",
+        error.TargetStringType => "target path/name must be strings",
+        error.TargetFirst => "target first must be positive",
+        error.GlobUnsupported => "query field \"glob\" is unsupported: narrow with path or paths; literal text goes in pattern, e.g. {\"id\":\"hits\",\"op\":\"occurrences\",\"path\":\"src/ui\",\"pattern\":\"filter\"}",
+        error.MissingId => "query id is required",
+        error.UnknownOp => std.fmt.allocPrint(arena, "unknown query op \"{s}\"; supported ops: orient, files, symbols, body, occurrences (search; text/pattern literal), references, definition", .{diagnostics.name}),
+        error.TextNotOccurrences => "text and query are only supported for search/occurrences; use " ++ literal,
+        error.SearchTarget => "literal search does not accept symbol/target; use " ++ literal ++ ", or symbols with symbol and a dependent body query",
+        error.PatternOp => "pattern is supported only for files and occurrences",
+        error.SymbolOp => "symbol is not supported for this op",
+        error.FromOp => "from is not supported for orient/files",
+        error.DuplicateId => "duplicate query id",
+        error.FromUnknown => std.fmt.allocPrint(arena, "from=\"{s}\" names no earlier query in this call: from takes the id of a query listed before it in the same queries; repeat an earlier result's query in this call", .{diagnostics.name}),
+        error.BadOffsetLimit => "invalid query offset/limit",
+        error.OccurrencesNeedsPattern => "occurrences requires pattern or from",
+        error.NeedsSymbol => "operation requires symbol or from",
+        error.PathOutside => "query path must be inside the project",
+        error.PathOutsideRoots => "query path exceeds explicit roots",
+        error.TargetOutside => "target path must be inside the project",
+        error.TargetOutsideRoots => "target path exceeds explicit roots",
+    };
 }
 
 /// An integer option: `default` when absent, null when it is not an integer of at least `min`.

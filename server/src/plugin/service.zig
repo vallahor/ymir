@@ -207,7 +207,7 @@ fn request_of(arena: Allocator, item: std.json.Value) Allocator.Error!One {
         return .{ .refused = "the method is not GET, POST, PUT, PATCH or DELETE" };
     const path_value = item.object.get("path") orelse return .{ .refused = "the path is missing" };
     if (path_value != .string) return .{ .refused = "the path is not a string" };
-    if (path_refusal(path_value.string)) |why| return .{ .refused = why };
+    check_path(path_value.string) catch |err| return .{ .refused = describe(err) };
     var request: Request = .{ .method = method, .path = path_value.string };
     if (item.object.get("body")) |body| {
         if (body != .string) return .{ .refused = "the body is not text" };
@@ -225,7 +225,7 @@ fn request_of(arena: Allocator, item: std.json.Value) Allocator.Error!One {
             const name = entry.object.get("name") orelse return .{ .refused = "a header is not {name, value}" };
             const value = entry.object.get("value") orelse return .{ .refused = "a header is not {name, value}" };
             if (name != .string or value != .string) return .{ .refused = "a header is not {name, value}" };
-            if (header_refusal(name.string, value.string)) |why| return .{ .refused = why };
+            check_header(name.string, value.string) catch |err| return .{ .refused = describe(err) };
             for (headers[0..index]) |earlier| {
                 if (std.ascii.eqlIgnoreCase(earlier.name, name.string)) return .{ .refused = "a header name is used twice" };
             }
@@ -238,35 +238,64 @@ fn request_of(arena: Allocator, item: std.json.Value) Allocator.Error!One {
     return .{ .request = request };
 }
 
-/// Why `path` could leave the origin or break the request line, or null. `path` starts with
+/// Why a request path, a header or a credential is refused.
+pub const PathError = error{ PathLength, PathStart, PathDoubleSlash, PathNotPrintable, PathBackslash, PathFragment, PathDotSegment, PathBrokenEscape, PathEncodedControl, PathEncodedSeparator };
+pub const HeaderError = error{ HeaderNameEmpty, HeaderNameByte, HeaderValueControl, HeaderHostOwned };
+pub const CredentialError = error{ CredentialLength, CredentialByte };
+pub const RequestError = PathError || HeaderError || CredentialError;
+
+/// The refusal line of a request error. The text never holds the credential.
+pub fn describe(err: RequestError) []const u8 {
+    return switch (err) {
+        error.PathLength => "the path is not 1 to 8192 bytes",
+        error.PathStart => "the path does not start with /",
+        error.PathDoubleSlash => "the path starts with //",
+        error.PathNotPrintable => "the path has a byte that is not printable ASCII",
+        error.PathBackslash => "the path has a backslash",
+        error.PathFragment => "the path has a fragment",
+        error.PathDotSegment => "the path has a dot segment",
+        error.PathBrokenEscape => "the path has a broken percent escape",
+        error.PathEncodedControl => "the path has an encoded NUL, CR or LF",
+        error.PathEncodedSeparator => "the path has an encoded slash, backslash or dot",
+        error.HeaderNameEmpty => "a header name is empty",
+        error.HeaderNameByte => "a header name has a byte that is not a token byte",
+        error.HeaderValueControl => "a header value has a control byte",
+        error.HeaderHostOwned => "a header the host owns is refused",
+        error.CredentialLength => "the credential is not 1 to 8192 bytes",
+        error.CredentialByte => "the credential has a space or a control byte",
+    };
+}
+
+/// Refuses a `path` that could leave the origin or break the request line. `path` starts with
 /// one `/`; it is printable ASCII; an encoded slash or backslash is refused before the query,
 /// an encoded NUL, CR or LF anywhere; a dot segment and a fragment are refused.
-pub fn path_refusal(path: []const u8) ?[]const u8 {
-    if (path.len == 0 or path.len > PATH_BYTES_MAX) return "the path is not 1 to 8192 bytes";
-    if (path[0] != '/') return "the path does not start with /";
-    if (path.len > 1 and path[1] == '/') return "the path starts with //";
+pub fn check_path(path: []const u8) PathError!void {
+    if (path.len == 0 or path.len > PATH_BYTES_MAX) return error.PathLength;
+    if (path[0] != '/') return error.PathStart;
+    if (path.len > 1 and path[1] == '/') return error.PathDoubleSlash;
     for (path) |byte| {
-        if (byte <= 0x20 or byte >= 0x7f) return "the path has a byte that is not printable ASCII";
-        if (byte == '\\') return "the path has a backslash";
-        if (byte == '#') return "the path has a fragment";
+        if (byte <= 0x20 or byte >= 0x7f) return error.PathNotPrintable;
+        if (byte == '\\') return error.PathBackslash;
+        if (byte == '#') return error.PathFragment;
     }
     const query_at = std.mem.findScalar(u8, path, '?') orelse path.len;
     var segments = std.mem.splitScalar(u8, path[1..query_at], '/');
     while (segments.next()) |segment| {
-        if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return "the path has a dot segment";
+        if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return error.PathDotSegment;
     }
     var at: usize = 0;
     while (std.mem.findScalarPos(u8, path, at, '%')) |percent| {
-        if (percent + 2 >= path.len) return "the path has a broken percent escape";
-        const code = std.fmt.parseInt(u8, path[percent + 1 .. percent + 3], 16) catch return "the path has a broken percent escape";
+        if (percent + 2 >= path.len) return error.PathBrokenEscape;
+        const code = std.fmt.parseInt(u8, path[percent + 1 .. percent + 3], 16) catch |err| switch (err) {
+            error.Overflow, error.InvalidCharacter => return error.PathBrokenEscape,
+        };
         switch (code) {
-            0, '\r', '\n' => return "the path has an encoded NUL, CR or LF",
-            '/', '\\', '.' => if (percent < query_at) return "the path has an encoded slash, backslash or dot",
+            0, '\r', '\n' => return error.PathEncodedControl,
+            '/', '\\', '.' => if (percent < query_at) return error.PathEncodedSeparator,
             else => {},
         }
         at = percent + 3;
     }
-    return null;
 }
 
 /// The headers the host owns: credentials, routing and transport.
@@ -276,31 +305,29 @@ const HOST_HEADERS = [_][]const u8{
 };
 const HOST_HEADER_PREFIXES = [_][]const u8{ "proxy-", "sec-websocket-" };
 
-fn header_refusal(name: []const u8, value: []const u8) ?[]const u8 {
-    if (name.len == 0) return "a header name is empty";
+fn check_header(name: []const u8, value: []const u8) HeaderError!void {
+    if (name.len == 0) return error.HeaderNameEmpty;
     for (name) |byte| {
         const token = std.ascii.isAlphanumeric(byte) or std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", byte) != null;
-        if (!token) return "a header name has a byte that is not a token byte";
+        if (!token) return error.HeaderNameByte;
     }
     for (value) |byte| {
-        if ((byte < 0x20 and byte != '\t') or byte == 0x7f) return "a header value has a control byte";
+        if ((byte < 0x20 and byte != '\t') or byte == 0x7f) return error.HeaderValueControl;
     }
     for (HOST_HEADERS) |owned| {
-        if (std.ascii.eqlIgnoreCase(name, owned)) return "a header the host owns is refused";
+        if (std.ascii.eqlIgnoreCase(name, owned)) return error.HeaderHostOwned;
     }
     for (HOST_HEADER_PREFIXES) |prefix| {
-        if (name.len >= prefix.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) return "a header the host owns is refused";
+        if (name.len >= prefix.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) return error.HeaderHostOwned;
     }
-    return null;
 }
 
-/// Why the credential cannot go in a header, or null. The text never holds the credential.
-pub fn credential_refusal(value: []const u8) ?[]const u8 {
-    if (value.len == 0 or value.len > CREDENTIAL_BYTES_MAX) return "the credential is not 1 to 8192 bytes";
+/// Refuses a credential that cannot go in a header.
+pub fn check_credential(value: []const u8) CredentialError!void {
+    if (value.len == 0 or value.len > CREDENTIAL_BYTES_MAX) return error.CredentialLength;
     for (value) |byte| {
-        if (byte <= 0x20 or byte == 0x7f) return "the credential has a space or a control byte";
+        if (byte <= 0x20 or byte == 0x7f) return error.CredentialByte;
     }
-    return null;
 }
 
 /// Runs the service tool `tool_id` of `plugin` on the final arguments: the request callback,
@@ -322,7 +349,7 @@ pub fn call(
     };
     const secret = services.credentials.get(service.key_env) orelse "";
     if (secret.len == 0) return .{ .is_error = true, .text = NO_CREDENTIAL_TEXT };
-    if (credential_refusal(secret)) |why| return failed(arena, "tool {s}: {s}", .{ tool_id, why });
+    check_credential(secret) catch |err| return failed(arena, "tool {s}: {s}", .{ tool_id, describe(err) });
     const authorization = try std.fmt.allocPrint(arena, "Bearer {s}", .{secret});
     const responses = try arena.alloc(Response, envelope.requests.len);
     var bytes: usize = 0;
@@ -382,7 +409,10 @@ pub const HttpTransport = struct {
         assert(request.origin.len <= BASE_BYTES_MAX);
         var abort: provider_transport.Abort = .{};
         // The deadline of the whole exchange: the watch shuts the socket down.
-        var watch_future: ?Io.Future(void) = io.concurrent(watch, .{ io, &abort, request.timeout_ms }) catch null;
+        // With no concurrency the exchange has no deadline watch; the connect still has its limit.
+        var watch_future: ?Io.Future(void) = io.concurrent(watch, .{ io, &abort, request.timeout_ms }) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => null,
+        };
         defer if (watch_future) |*future| future.cancel(io);
         const connection = switch (provider_transport.connect(client, &http.detached, &http.lookups, request.origin, &abort, request.timeout_ms) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -523,10 +553,10 @@ test "plugin service: a WebSocket operation is refused" {
 }
 
 test "plugin service: a credential with a space or a control byte is refused" {
-    try testing.expectEqual(@as(?[]const u8, null), credential_refusal("abc123"));
-    try testing.expect(credential_refusal("a b") != null);
-    try testing.expect(credential_refusal("a\nb") != null);
-    try testing.expect(credential_refusal("") != null);
+    try check_credential("abc123");
+    try testing.expectError(error.CredentialByte, check_credential("a b"));
+    try testing.expectError(error.CredentialByte, check_credential("a\nb"));
+    try testing.expectError(error.CredentialLength, check_credential(""));
 }
 
 /// A service plugin: `tool.t` returns `envelope`; `tool.t.response` keeps its input and

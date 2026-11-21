@@ -281,8 +281,10 @@ fn next_token(text: []const u8, from: u32) Token {
         '[' => return .{ .kind = .open_bracket, .start = start, .end = start + 1 },
         ']' => return .{ .kind = .close_bracket, .start = start, .end = start + 1 },
         '"', '\'' => {
-            const string = string_end(text, start);
-            return .{ .kind = .string, .start = start, .end = string.end, .bad = !string.valid };
+            return switch (string_end(text, start)) {
+                .valid => |end| .{ .kind = .string, .start = start, .end = end },
+                .invalid => |end| .{ .kind = .string, .start = start, .end = end, .bad = true },
+            };
         },
         'A'...'Z', 'a'...'z', '_', '$' => {
             const end = name_end(text, start + 1);
@@ -423,7 +425,8 @@ fn number_token(text: []const u8, start: u32, body: u32) Token {
     return .{ .kind = .number, .start = start, .end = at, .bad = bad };
 }
 
-const StringEnd = struct { end: u32, valid: bool };
+/// The end of a string token: valid, or not valid (it does not close, or it has a bad escape).
+const StringEnd = union(enum) { valid: u32, invalid: u32 };
 
 /// Where the string token at `text[start]` ends: after its closing quote, or at a raw LF or the
 /// end of the text when it does not close (not valid). Checks its escapes.
@@ -434,9 +437,9 @@ fn string_end(text: []const u8, start: u32) StringEnd {
     // Each pass moves `at` forward by at least one byte.
     while (at < text.len) {
         const byte = text[at];
-        if (byte == quote) return .{ .end = at + 1, .valid = valid };
+        if (byte == quote) return if (valid) .{ .valid = at + 1 } else .{ .invalid = at + 1 };
         switch (byte) {
-            '\n' => return .{ .end = at, .valid = false },
+            '\n' => return .{ .invalid = at },
             '\r' => {
                 valid = false;
                 at += 1;
@@ -465,7 +468,7 @@ fn string_end(text: []const u8, start: u32) StringEnd {
             else => at += 1,
         }
     }
-    return .{ .end = @intCast(text.len), .valid = false };
+    return .{ .invalid = @intCast(text.len) };
 }
 
 fn hex_run(text: []const u8, from: u32, count: u32) bool {
