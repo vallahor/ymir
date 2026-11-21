@@ -17,6 +17,9 @@ pub const KNOWN_MIN: usize = 8;
 pub const KNOWN_MAX: usize = 4096;
 /// A live tail held past this many bytes goes as it is (a PEM block's size).
 pub const STREAM_HOLD_MAX: usize = 16 << 10;
+/// The bytes before a chunk that `FileMask` keeps as look-behind: a secret's name and its sign
+/// before a value, or the byte before a prefix that makes it a word start.
+pub const LOOK_BEHIND: usize = 96;
 /// Bytes per 4 base64 characters: the offsets a value may have inside a longer encoded text.
 const BASE64_GROUP: usize = 3;
 /// The value characters after a secret's name, besides the key characters.
@@ -250,6 +253,81 @@ pub fn mask(arena: Allocator, text: []const u8, known: ?*const Known) Allocator.
     return .{ .text = out.items, .count = scanned.count };
 }
 
+/// `text` with each secret masked and no count line, in `arena`: for a text that a reader
+/// parses (a script's nested call text, a spill file). The input itself when `count` is 0.
+pub fn replace(arena: Allocator, text: []const u8, known: ?*const Known) Allocator.Error!Masked {
+    var out: std.ArrayList(u8) = .empty;
+    const scanned = try scan(arena, &out, text, 0, known, false);
+    assert(scanned.cut == text.len);
+    if (scanned.count == 0) return .{ .text = text, .count = 0 };
+    return .{ .text = out.items, .count = scanned.count };
+}
+
+/// The JSON text `json` with each secret in its string values masked and no count line, so it
+/// stays JSON; in `arena`. The input itself when `count` is 0. A string is masked decoded, so a
+/// secret with escaped bytes (a private key block's `\n`) is found too. A text that is not JSON
+/// is masked as plain text.
+pub fn mask_json(arena: Allocator, json: []const u8, known: ?*const Known) Allocator.Error!Masked {
+    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return replace(arena, json, known),
+    };
+    var count: u32 = 0;
+    // Each value is pushed once, and the values are fewer than the bytes of the text.
+    var stack: std.ArrayList(*std.json.Value) = .empty;
+    try stack.append(arena, &root);
+    var visited: usize = 0;
+    while (stack.pop()) |value| {
+        visited += 1;
+        assert(visited <= json.len);
+        switch (value.*) {
+            .string => |text| {
+                const masked = try replace(arena, text, known);
+                count += masked.count;
+                value.* = .{ .string = masked.text };
+            },
+            .array => |*array| for (array.items) |*item| try stack.append(arena, item),
+            .object => |*object| for (object.values()) |*item| try stack.append(arena, item),
+            .null, .bool, .integer, .float, .number_string => {},
+        }
+    }
+    if (count == 0) return .{ .text = json, .count = 0 };
+    const text = std.json.Stringify.valueAlloc(arena, root, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return .{ .text = text, .count = count };
+}
+
+/// Masks a file written in chunks: a secret that two chunks split is masked too. The tail that
+/// may still grow into a secret waits for the next chunk; the `final` feed writes it.
+pub const FileMask = struct {
+    /// Up to LOOK_BEHIND bytes already written, then the held tail.
+    kept: std.ArrayList(u8) = .empty,
+    /// Where the held tail starts in `kept`.
+    from: usize = 0,
+
+    pub fn deinit(file_mask: *FileMask, gpa: Allocator) void {
+        file_mask.kept.deinit(gpa);
+        file_mask.* = undefined;
+    }
+
+    /// The masked bytes to write for `bytes`, in `scratch`: `kept` grows by at most `bytes`, and
+    /// keeps only the look-behind and the held tail after.
+    pub fn feed(file_mask: *FileMask, gpa: Allocator, scratch: Allocator, bytes: []const u8, known: ?*const Known, final: bool) Allocator.Error![]const u8 {
+        try file_mask.kept.appendSlice(gpa, bytes);
+        const kept = file_mask.kept.items;
+        const part = try stream(scratch, kept, file_mask.from, known, final);
+        // An unmasked part points into `kept`, which moves below.
+        const text = try scratch.dupe(u8, part.text);
+        const start = part.cut -| LOOK_BEHIND;
+        @memmove(kept[0 .. kept.len - start], kept[start..]);
+        file_mask.kept.shrinkRetainingCapacity(kept.len - start);
+        file_mask.from = part.cut - start;
+        assert(file_mask.from <= LOOK_BEHIND);
+        return text;
+    }
+};
+
 pub const Streamed = struct {
     /// `text[from..cut]` masked, without a count line.
     text: []const u8,
@@ -477,7 +555,8 @@ fn open_from(s: []const u8, from: usize, known: ?*const Known) usize {
     var t = n;
     while (t > lo and !space_byte(s[t - 1])) t -= 1;
     if (t < n and t < cut) {
-        // A value after "Bearer " or after a secret's name and spaces.
+        // A value after "Bearer " or after a secret's name, its sign and any spaces; the sign
+        // may be in the part sent already.
         if (t >= 7) {
             const b = t - 7;
             const bearer = std.mem.eql(u8, s[b..t], "Bearer ") or std.mem.eql(u8, s[b..t], "bearer ");
@@ -486,7 +565,7 @@ fn open_from(s: []const u8, from: usize, known: ?*const Known) usize {
         if (t > 0) {
             var k = t - 1;
             while (k > 0 and s[k] == ' ') k -= 1;
-            if (k < t - 1 and (s[k] == '=' or s[k] == ':') and assigned_open(s, k)) return t;
+            if ((s[k] == '=' or s[k] == ':') and assigned_open(s, k)) return t;
         }
         for (t..@min(n, cut)) |i| if (open_at(s, i, known)) return i;
     }
@@ -792,6 +871,63 @@ test "secret mask: a secret's name in one chunk masks the value in the next" {
     const final = try stream(arena, joined, first.len, null, true);
     try testing.expectEqualStrings("[secret: password]", final.text);
     try testing.expectEqual(joined.len, final.cut);
+}
+
+test "secret mask: replace masks without the count line" {
+    var a: [64]u8 = undefined;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const text = try std.mem.concat(arena_state.allocator(), u8, &.{ "t ", sample(&a, "ghp" ++ "_", 20) });
+    const got = try replace(arena_state.allocator(), text, null);
+    try testing.expectEqual(1, got.count);
+    try testing.expectEqualStrings("t [secret: github_token]", got.text);
+}
+
+test "secret mask: JSON details mask decoded string values and stay JSON" {
+    var a: [64]u8 = undefined;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token = sample(&a, "ghp" ++ "_", 20);
+    // A private key block with escaped line feeds, a token deep in an array, a number kept.
+    const json = try std.mem.concat(arena, u8, &.{ "{\"n\":3,\"out\":[\"x\",{\"t\":\"tok ", token, "\"}],\"k\":\"" ++ DASHES ++ "BEGIN " ++ "PRIVATE KEY" ++ DASHES ++ "\\nAAAA\\n" ++ DASHES ++ "END " ++ "PRIVATE KEY" ++ DASHES ++ "\"}" });
+    const got = try mask_json(arena, json, null);
+    try testing.expectEqual(2, got.count);
+    try testing.expectEqualStrings("{\"n\":3,\"out\":[\"x\",{\"t\":\"tok [secret: github_token]\"}],\"k\":\"[secret: private_key]\"}", got.text);
+    _ = try std.json.parseFromSliceLeaky(std.json.Value, arena, got.text, .{});
+    // No secret: the same bytes. Not JSON: masked as text.
+    const plain = "{\"a\": 1}";
+    try testing.expectEqual(plain.ptr, (try mask_json(arena, plain, null)).text.ptr);
+    const broken = try std.mem.concat(arena, u8, &.{ "{x ", token });
+    try testing.expectEqualStrings("{x [secret: github_token]", (try mask_json(arena, broken, null)).text);
+}
+
+test "secret mask: a file masked in chunks equals the whole text masked, a split secret too" {
+    const gpa = testing.allocator;
+    var a: [64]u8 = undefined;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token = sample(&a, "ghp" ++ "_", 20);
+    const whole = try std.mem.concat(arena, u8, &.{ "line one\nx password=abc123def456 and ", token, " end\n" });
+    const want = (try replace(arena, whole, null)).text;
+    // Every split point and 1-byte chunks.
+    for (1..whole.len) |split| {
+        var file_mask: FileMask = .{};
+        defer file_mask.deinit(gpa);
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(arena, try file_mask.feed(gpa, arena, whole[0..split], null, false));
+        try out.appendSlice(arena, try file_mask.feed(gpa, arena, whole[split..], null, false));
+        try out.appendSlice(arena, try file_mask.feed(gpa, arena, "", null, true));
+        try testing.expectEqualStrings(want, out.items);
+    }
+    var file_mask: FileMask = .{};
+    defer file_mask.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    for (whole) |byte| try out.appendSlice(arena, try file_mask.feed(gpa, arena, &.{byte}, null, false));
+    try out.appendSlice(arena, try file_mask.feed(gpa, arena, "", null, true));
+    try testing.expectEqualStrings(want, out.items);
+    try testing.expect(file_mask.kept.items.len <= LOOK_BEHIND);
 }
 
 test "secret mask: a known value's start is held; a tail past the hold limit goes" {

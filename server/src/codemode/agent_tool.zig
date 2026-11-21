@@ -14,6 +14,7 @@ const stream_module = @import("stream.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const checks_config = @import("checks_config.zig");
 const cap = @import("../harness/cap.zig");
+const secret_mask = @import("../agent/secret_mask.zig");
 
 pub const NAME = "codemode";
 
@@ -62,6 +63,9 @@ pub const AgentTool = struct {
     /// folder, whose files go after SPILL_DAYS. "": a runner step has no log of its own.
     /// The string outlives the tool.
     log_dir: []const u8 = "",
+    /// The secret values masked in a spill file besides the shapes; null: the shapes only.
+    /// Must outlive the tool.
+    secrets: ?*const secret_mask.Known = null,
     /// The calls whose arguments stream. The agent sends the deltas of one answer before it
     /// runs the answer's calls, on one thread at a time: no lock.
     streams: [STREAMS_MAX]Streaming = @splat(.{}),
@@ -186,8 +190,9 @@ pub const AgentTool = struct {
     }
 
     /// The result text cut to the tool limit (cap.zig): a quarter from the head, the rest from
-    /// the end. The whole text goes to a spill file in `log_dir`, which the cut line names; with
-    /// no folder or a failed write the line names no file.
+    /// the end. The whole text, its secrets masked, goes to a spill file in `log_dir`, which the
+    /// cut line names; with no folder or a failed write the line names no file. The cut text
+    /// itself is masked with the other results, by the agent.
     fn capped(tool: *AgentTool, arena: Allocator, id: []const u8, text: []const u8) Allocator.Error![]const u8 {
         if (!cap.over(.of_text(text), cap.CAP, cap.OUT_LINES)) return text;
         const path = try tool.write_spill(arena, id, text);
@@ -209,7 +214,8 @@ pub const AgentTool = struct {
         const now: u64 = @intCast(@max(0, std.Io.Timestamp.now(tool.io, .real).nanoseconds));
         const path = try std.fmt.allocPrint(arena, "{s}{c}{s}-{x}.txt", .{ tool.log_dir, std.fs.path.sep, name.items, now +% tool.spill_number });
         std.Io.Dir.cwd().createDirPath(tool.io, tool.log_dir) catch return "";
-        std.Io.Dir.cwd().writeFile(tool.io, .{ .sub_path = path, .data = text }) catch return "";
+        const masked = try secret_mask.replace(arena, text, tool.secrets);
+        std.Io.Dir.cwd().writeFile(tool.io, .{ .sub_path = path, .data = masked.text }) catch return "";
         return path;
     }
 

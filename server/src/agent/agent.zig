@@ -151,6 +151,21 @@ const Item = struct {
 
 const Task = enum { none, turn, ping };
 
+/// The result with its secrets masked: the text ends with its count line, so the notes of the
+/// batch come after it. The details (JSON for the app and the session) and a script's nested
+/// call texts (the guide reads them) are masked too, without a count line, so they stay as their
+/// readers parse them.
+pub fn mask_result(arena: std.mem.Allocator, result: tools_module.Result, known: ?*const secret_mask.Known) error{OutOfMemory}!tools_module.Result {
+    var masked = result;
+    masked.text = (try secret_mask.mask(arena, result.text, known)).text;
+    if (result.details.len > 0) masked.details = (try secret_mask.mask_json(arena, result.details, known)).text;
+    if (result.nested.len == 0) return masked;
+    const nested = try arena.dupe(tools_module.Nested, result.nested);
+    for (nested) |*call| call.text = (try secret_mask.replace(arena, call.text, known)).text;
+    masked.nested = nested;
+    return masked;
+}
+
 pub const Native = struct {
     gpa: Allocator,
     io: std.Io,
@@ -1159,11 +1174,9 @@ pub const Native = struct {
         };
     }
 
-    /// Masks the secrets in a result before its end event, the history and the session see it;
-    /// the masked text ends with its count line, so the notes of the batch come after it.
+    /// Masks the secrets in a result before its end event, the history and the session see it.
     fn mask(native: *Native, slot: *Slot) error{OutOfMemory}!void {
-        const masked = try secret_mask.mask(slot.arena.allocator(), slot.result.text, native.config.secrets);
-        slot.result.text = masked.text;
+        slot.result = try mask_result(slot.arena.allocator(), slot.result, native.config.secrets);
     }
 
     fn push_tool_start(native: *Native, slot: *const Slot) TurnError!void {

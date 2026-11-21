@@ -267,6 +267,29 @@ test "agent core: the tool's result details go out with its end" {
     try h.finish();
 }
 
+test "agent core: a result's details and nested call texts are masked, the details stay JSON" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The parts keep a whole token out of the source.
+    const token = "ghp" ++ "_ab12ab12ab12ab12ab12";
+    const nested = [_]tools_module.Nested{
+        .{ .name = "grep", .args_json = "{}", .text = "a.txt:1: " ++ token },
+        .{ .name = "read", .args_json = "{}" },
+    };
+    const result = try native_module.mask_result(arena, .{
+        .text = "out " ++ token,
+        .details = "{\"tail\":\"x " ++ token ++ "\",\"exit\":0}",
+        .nested = &nested,
+    }, null);
+    try testing.expect(std.mem.startsWith(u8, result.text, "out [secret: github_token]"));
+    try testing.expectEqualStrings("{\"tail\":\"x [secret: github_token]\",\"exit\":0}", result.details);
+    try testing.expectEqualStrings("a.txt:1: [secret: github_token]", result.nested[0].text);
+    try testing.expectEqualStrings("", result.nested[1].text);
+    // The caller's nested calls stay as they were.
+    try testing.expectEqualStrings("a.txt:1: " ++ token, nested[0].text);
+}
+
 test "agent core: a call with no reported cost is priced from model_price in server.db" {
     var home = try server_db.TestHome.init();
     defer home.deinit();
