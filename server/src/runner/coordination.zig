@@ -14,6 +14,7 @@ const bell_module = @import("../workers/bell.zig");
 const requests = @import("../workers/requests.zig");
 const tools = @import("../workers/tools.zig");
 const run_module = @import("../workers/run.zig");
+const planner = @import("../workers/planner.zig");
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -100,6 +101,10 @@ pub const Coordination = struct {
         return switch (helper) {
             .claim => coordination.claim(arena, args_json),
             .msg => coordination.msg(arena, args_json),
+            .start => coordination.start(arena, args_json),
+            .plan => coordination.plan(arena, args_json),
+            .close => coordination.close(arena, args_json),
+            .review => coordination.review(arena, args_json),
             else => .{ .text = try std.fmt.allocPrint(arena, "{t}: not available in this server yet", .{helper}), .failed = true },
         };
     }
@@ -176,6 +181,203 @@ pub const Coordination = struct {
         const Queued = struct { id: i64, state: []const u8 };
         const queued = std.json.parseFromSliceLeaky(Queued, arena, result.details_json, .{}) catch return result;
         return .{ .text = result.text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = queued.id, .state = queued.state, .text = result.text }, .{}) };
+    }
+
+    /// A helper's arguments; the field check ran in codemode, so a field this helper does not
+    /// use is left out.
+    /// An empty table comes as `[]`: no fields.
+    fn parse_args(comptime T: type, arena: Allocator, args_json: []const u8) !T {
+        const text = if (std.mem.eql(u8, args_json, "[]")) "{}" else args_json;
+        return std.json.parseFromSliceLeaky(T, arena, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    }
+
+    fn bad_args(arena: Allocator, helper: helpers_module.Helper, err: anyerror) Allocator.Error!catalog_module.Result {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{ .text = try std.fmt.allocPrint(arena, "{t} refused: bad arguments ({t}); {s}", .{ helper, err, helpers_module.SPECS.get(helper).usage }), .failed = true };
+    }
+
+    /// A call of the coordinator; its text joins its details, the helper's result table.
+    fn forward(coordination: *Coordination, arena: Allocator, name: tools.Name, args: anytype) Allocator.Error!catalog_module.Result {
+        return coordination.coordinator.call(arena, name, try std.json.Stringify.valueAlloc(arena, args, .{}));
+    }
+
+    fn with_text(arena: Allocator, result: catalog_module.Result, details: anytype) Allocator.Error!catalog_module.Result {
+        return .{ .text = result.text, .details_json = try std.json.Stringify.valueAlloc(arena, details, .{}) };
+    }
+
+    /// A reviewer's run reviews: it starts no workers (the policy's spawn rule of a reviewer).
+    const REVIEWER_STARTS = "start refused: a reviewer starts no workers; it reviews and reports";
+
+    const StartArgs = struct {
+        task: ?[]const u8 = null,
+        step: u32 = 0,
+        plan: i64 = 0,
+        of: []const u8 = "",
+        scout: ?std.json.Value = null,
+        scout_skip: []const u8 = "",
+        name: []const u8 = "",
+        model: []const u8 = "",
+        worktree: bool = false,
+        lessons: []const u8 = "",
+    };
+
+    /// start{task, step?, of?, scout or scout_skip, name?, ...}: starts a worker run; without a
+    /// step it needs a name. details: {run, text}.
+    fn start(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
+        const args = parse_args(StartArgs, arena, args_json) catch |err| return bad_args(arena, .start, err);
+        if (coordination.coordinator.caller.role == .reviewer) return .{ .text = REVIEWER_STARTS, .failed = true };
+        const task = args.task orelse return .{ .text = "start: task is required: start{task=\"...\", step=N, scout_skip=\"...\"}", .failed = true };
+        if (args.step == 0 and std.mem.trim(u8, args.name, " \t\r\n").len == 0)
+            return .{ .text = "start: name is required without step=. Think of a short name (2-5 words) that describes the task: start{task=\"...\", name=\"fix login timeout\", scout_skip=\"...\"}", .failed = true };
+        if (args.step != 0) coordination.use_plan(args.plan) catch |err| return failed(arena, "start", err);
+        const result = try coordination.forward(arena, .start, .{ .task = task, .step = args.step, .of = args.of, .scout = args.scout, .scout_skip = args.scout_skip, .name = args.name, .model = args.model, .worktree = args.worktree, .lessons = args.lessons });
+        if (result.failed) return result;
+        const Started = struct { run: []const u8 };
+        const started = std.json.parseFromSliceLeaky(Started, arena, result.details_json, .{}) catch return result;
+        return with_text(arena, result, .{ .run = started.run, .text = result.text });
+    }
+
+    const StepIn = struct { title: []const u8 = "", summary: []const u8 = "", accept: ?std.json.Value = null, needs: []const u32 = &.{}, task: []const u8 = "", name: []const u8 = "" };
+    const StepOut = struct { title: []const u8, summary: []const u8, accept: []const []const u8, needs: []const u32, task: []const u8, name: []const u8 };
+    const PlanArgs = struct { title: ?[]const u8 = null, summary: []const u8 = "", steps: []const StepIn = &.{}, plan: i64 = 0, step: u32 = 0, state: []const u8 = "", brief: []const u8 = "" };
+
+    /// plan{title, steps} creates a plan (one accept text is one criterion) and starts its
+    /// first step when it has a task: details {plan, text}. plan{step=N, state?, brief?}
+    /// changes a step (a step closes with close{}); plan{} shows the plan: details {text}.
+    fn plan(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
+        const args = parse_args(PlanArgs, arena, args_json) catch |err| return bad_args(arena, .plan, err);
+        if (args.title) |title| {
+            if (args.steps.len != 0 and coordination.coordinator.caller.role == .reviewer) return .{ .text = REVIEWER_STARTS, .failed = true };
+            const steps = try arena.alloc(StepOut, args.steps.len);
+            for (args.steps, steps) |in, *out| {
+                out.* = .{ .title = in.title, .summary = in.summary, .accept = &.{}, .needs = in.needs, .task = in.task, .name = in.name };
+                const accept = in.accept orelse continue;
+                out.accept = switch (accept) {
+                    .string => |one| try arena.dupe([]const u8, &.{one}),
+                    .array => |list| texts: {
+                        const texts = try arena.alloc([]const u8, list.items.len);
+                        for (list.items, texts) |item, *text| text.* = switch (item) {
+                            .string => |s| s,
+                            else => return .{ .text = "plan: each accept is a text: accept={\"it builds\", \"tests pass\"}", .failed = true },
+                        };
+                        break :texts texts;
+                    },
+                    else => return .{ .text = "plan: each accept is a text: accept={\"it builds\", \"tests pass\"}", .failed = true },
+                };
+            }
+            const result = try coordination.forward(arena, .plan, .{ .title = title, .summary = args.summary, .steps = steps });
+            if (result.failed) return result;
+            return with_text(arena, result, .{ .plan = coordination.coordinator.caller.plan, .text = result.text });
+        }
+        coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
+        if (args.step != 0) {
+            if (std.mem.eql(u8, args.state, "done"))
+                return .{ .text = try std.fmt.allocPrint(arena, "plan: a step closes with close{{step={d}, checks={{{{n=1, pass=true}}}}}}, not state=\"done\".", .{args.step}), .failed = true };
+            const result = try coordination.forward(arena, .plan, .{ .step = args.step, .state = args.state, .brief = args.brief });
+            if (result.failed) return result;
+            return with_text(arena, result, .{ .text = result.text });
+        }
+        const result = try coordination.forward(arena, .plan, struct {}{});
+        if (result.failed) return result;
+        return with_text(arena, result, .{ .text = result.text });
+    }
+
+    const CheckIn = struct { n: u32 = 0, pass: bool = false, note: []const u8 = "", cmd: []const u8 = "", exit: ?i64 = null };
+    const CheckOut = struct { n: u32, pass: bool, note: []const u8 };
+    const CloseArgs = struct { step: u32 = 0, checks: ?std.json.Value = null, plan: i64 = 0 };
+
+    /// close{step, checks}: the owner closes a step. checks: {n, pass, note?} per criterion,
+    /// "claimed" (each criterion passes on the owner's word), or a passing {cmd, exit=0} when
+    /// one criterion is open. A worker's own step is its owner's to close. details: {plan,
+    /// ended, text}.
+    fn close(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
+        const args = parse_args(CloseArgs, arena, args_json) catch |err| return bad_args(arena, .close, err);
+        const n = args.step;
+        if (n < 1) return .{ .text = "close: step= is required (close acts on one step): close{step=N, checks={{n=1, pass=true}}}", .failed = true };
+        coordination.use_plan(args.plan) catch |err| return failed(arena, "close", err);
+        const id = coordination.coordinator.caller.plan;
+        if (coordination.own_step(id, n) catch |err| return failed(arena, "close", err))
+            return .{ .text = try std.fmt.allocPrint(arena, "close: step {d} is your own work; its owner closes it. End your work with done{{status=\"pass\", summary=\"...\", checks={{{{cmd=\"...\", exit=0}}}}}}.", .{n}), .failed = true };
+        var checks: std.ArrayList(CheckOut) = .empty;
+        const loaded = planner.load(coordination.planner_db, arena, id) catch |err| return failed(arena, "close", err);
+        if (loaded) |found| if (n <= found.steps.len) {
+            const criteria = found.steps[n - 1].criteria;
+            var open_count: u32 = 0;
+            var which: u32 = 0;
+            for (criteria, 1..) |criterion, k| if (!(criterion.pass orelse false)) {
+                open_count += 1;
+                which = @intCast(k);
+            };
+            if (args.checks) |given| switch (given) {
+                .string => |word| {
+                    if (!std.mem.eql(u8, word, "claimed")) return .{ .text = "close: checks is a list or \"claimed\".", .failed = true };
+                    for (1..criteria.len + 1) |k| try checks.append(arena, .{ .n = @intCast(k), .pass = true, .note = "claimed by the owner" });
+                },
+                .array => |list| for (list.items) |item| {
+                    const check = std.json.parseFromValueLeaky(CheckIn, arena, item, .{ .ignore_unknown_fields = true }) catch |err| return bad_args(arena, .close, err);
+                    if (check.n != 0) {
+                        try checks.append(arena, .{ .n = check.n, .pass = check.pass, .note = check.note });
+                        continue;
+                    }
+                    if (open_count != 1 or (check.exit orelse 1) != 0 or check.cmd.len == 0) return criteria_refusal(arena, n, criteria);
+                    try checks.append(arena, .{ .n = which, .pass = true, .note = try std.fmt.allocPrint(arena, "{s} exit 0", .{check.cmd}) });
+                },
+                else => {},
+            };
+        };
+        const result = try coordination.forward(arena, .close, .{ .step = n, .checks = checks.items });
+        if (result.failed) return result;
+        return with_text(arena, result, .{ .plan = id, .ended = std.mem.endsWith(u8, result.text, "the plan ended"), .text = result.text });
+    }
+
+    /// The refusal that names the step's criteria: what checks= has to give.
+    fn criteria_refusal(arena: Allocator, n: u32, criteria: []const planner.Criterion) Allocator.Error!catalog_module.Result {
+        var text: std.Io.Writer.Allocating = .init(arena);
+        text.writer.print("close: step {d} has {d} open criteria; give one check per criterion, checks={{{{n=1, pass=true, note=\"...\"}}}} (n: the number), or checks=\"claimed\":", .{ n, criteria.len }) catch return error.OutOfMemory;
+        for (criteria, 1..) |criterion, k| if (!(criterion.pass orelse false)) {
+            text.writer.print(" {d} \"{s}\";", .{ k, criterion.text }) catch return error.OutOfMemory;
+        };
+        return .{ .text = text.written(), .failed = true };
+    }
+
+    const ReviewArgs = struct { verdict: []const u8 = "", text: []const u8 = "", step: u32 = 0, plan: i64 = 0 };
+
+    /// review{verdict, text, step}: a verdict entry on a step; approve does not close the
+    /// step. details: {verdict, text}.
+    fn review(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
+        const args = parse_args(ReviewArgs, arena, args_json) catch |err| return bad_args(arena, .review, err);
+        const approve = std.mem.eql(u8, args.verdict, "approve");
+        if (!approve and !std.mem.eql(u8, args.verdict, "changes")) return .{ .text = "review: verdict is \"approve\" or \"changes\": review{verdict=\"approve\", text=\"...\", step=N}", .failed = true };
+        coordination.use_plan(args.plan) catch |err| return failed(arena, "review", err);
+        var result = try coordination.forward(arena, .review, .{ .verdict = args.verdict, .text = args.text, .step = args.step });
+        if (result.failed) return result;
+        if (approve) result.text = try std.fmt.allocPrint(arena, "{s}\nApprove records the verdict; it does not close the step: its owner closes it with close{{step={d}}}.", .{ result.text, args.step });
+        return with_text(arena, result, .{ .verdict = args.verdict, .text = result.text });
+    }
+
+    /// Points the coordinator at plan `given`; without one, a caller with no plan yet takes
+    /// the open plan of its session.
+    fn use_plan(coordination: *Coordination, given: i64) !void {
+        const caller = &coordination.coordinator.caller;
+        if (given != 0) {
+            caller.plan = given;
+            return;
+        }
+        if (caller.plan != 0) return;
+        var statement = try coordination.planner_db.prepare("SELECT id FROM plan WHERE session = ?1 AND state = 0 ORDER BY id DESC LIMIT 1");
+        defer statement.finalize();
+        try statement.bind_text(1, caller.session);
+        if (try statement.step()) caller.plan = statement.column_int(0);
+    }
+
+    /// Step `n` of plan `id` is the caller's own work: its run row names them.
+    fn own_step(coordination: *Coordination, id: i64, n: u32) !bool {
+        var statement = try coordination.db.prepare("SELECT plan, step FROM run WHERE id = ?1");
+        defer statement.finalize();
+        try statement.bind_text(1, coordination.coordinator.caller.id);
+        if (!try statement.step()) return false;
+        const plan_id = std.fmt.parseInt(i64, statement.column_text(0), 10) catch return false;
+        return plan_id == id and statement.column_int(1) == n;
     }
 
     /// The parent of the caller's run; null: the caller is no run (a session) or has none.

@@ -2178,6 +2178,48 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     try testing.expectEqualStrings("project.db", reply.text);
 }
 
+test "runner process: plan{}, start{}, review{} and close{} in a worker's codemode call keep a plan; a reviewer starts no workers" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    // The worker's own work is step 2 of the plan it creates (P1).
+    try worker_db.run_put(rig.coordination.db, gpa, &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running, .plan = 1, .step = 2 }, "s_1", null);
+
+    const SCRIPT =
+        \\local p = plan{title='ship', steps={{title='build', accept='it builds'}, {title='test', accept={'unit', 'e2e'}}}}
+        \\local shown = plan{}
+        \\local _, noname = pcall(start, {task='x'})
+        \\local _, done_state = pcall(plan, {step=1, state='done'})
+        \\local r = review{verdict='approve', text='looks right', step=1}
+        \\local _, own = pcall(close, {step=2, checks='claimed'})
+        \\local _, failing = pcall(close, {step=1, checks={{cmd='zig build', exit=1}}})
+        \\local c = close{step=1, checks={{cmd='zig build', exit=0}}}
+        \\return table.concat({p.plan, p.text, shown.text, noname, done_state, r.verdict .. ' ' .. r.text, own, failing, tostring(c.ended) .. ' ' .. c.text}, '|')
+    ;
+    const output = try rig.run(SCRIPT);
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expect(!output.failed);
+    // A step start needs no name; a start without one does. A step closes with close{}, not a
+    // state. Approve does not close. Step 2 is the worker's own work. A failing command is no
+    // check: the refusal names the open criteria. A passing one checks the one open criterion.
+    try testing.expectEqualStrings(
+        \\1|created P1 with 2 steps|P1 "ship" (open)
+        \\  1 build [active]  0/1 criteria passed
+        \\  2 test [todo]  0/2 criteria passed
+        \\|[string "codemode"]:3: start: name is required without step=. Think of a short name (2-5 words) that describes the task: start{task="...", name="fix login timeout", scout_skip="..."}|[string "codemode"]:4: plan: a step closes with close{step=1, checks={{n=1, pass=true}}}, not state="done".|approve review of step 1: approve
+        \\Approve records the verdict; it does not close the step: its owner closes it with close{step=1}.|[string "codemode"]:6: close: step 2 is your own work; its owner closes it. End your work with done{status="pass", summary="...", checks={{cmd="...", exit=0}}}.|[string "codemode"]:7: close: step 1 has 1 open criteria; give one check per criterion, checks={{n=1, pass=true, note="..."}} (n: the number), or checks="claimed": 1 "it builds";|false P1 step 1 closed
+    , output.text);
+
+    var reviewer: CoordinationRig = undefined;
+    try reviewer.init(.{ .id = "yw_r", .agent = .reviewer });
+    defer reviewer.deinit();
+    const refused = try reviewer.run("local _, e = pcall(start, {task='x', name='y'}) return e");
+    try testing.expectEqualStrings("[string \"codemode\"]:1: start refused: a reviewer starts no workers; it reviews and reports", refused.text);
+}
+
 test "runner process: a codemode script with a literal denied call is refused before any statement runs, with one audit row" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
