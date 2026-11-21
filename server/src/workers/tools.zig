@@ -14,6 +14,7 @@ const run_module = @import("run.zig");
 const db_module = @import("db.zig");
 const planner = @import("planner.zig");
 const requests = @import("requests.zig");
+const scheduler_module = @import("scheduler.zig");
 
 const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
@@ -21,7 +22,7 @@ const Result = catalog_module.Result;
 const CallId = catalog_module.CallId;
 const Run = run_module.Run;
 
-pub const Name = enum { start, worker_start, plan, close, review, msg, wait, query };
+pub const Name = enum { start, worker_start, plan, close, review, msg, wait, consult, query };
 
 const START_FIELDS = [_][]const u8{ "task", "name", "step", "of", "policy", "model", "worktree", "copy", "group", "scout", "scout_skip", "lessons" };
 
@@ -33,6 +34,7 @@ pub const TOOLS = [_]Tool{
     .{ .name = "review", .description = "Write a review verdict on a step.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "verdict", "text", "step" } },
     .{ .name = "msg", .description = "Send mail, a call or a reply.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "to", "text", "call", "reply", "urgent" } },
     .{ .name = "wait", .description = "End the turn and wait for workers or mail.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "ids", "mail", "seconds" } },
+    .{ .name = "consult", .description = "Ask a read-only consultant one question; its answer is this call's result. Blocks until it ends or you are stopped. No recursion.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "question", "handoff", "model" } },
     .{ .name = "query", .description = "Read runs, mail or plans.", .schema_json = "{\"type\":\"object\"}", .effect = .read, .fields = &.{ "from", "limit" } },
 };
 
@@ -42,10 +44,28 @@ pub const Control = struct {
     context: *anyopaque,
     request_fn: *const fn (context: *anyopaque, arena: Allocator, request: requests.Request) anyerror!requests.Reply,
 
+    /// Sleeps until a ring or `timeout_ms`; a blocking tool (consult) reads its rows again
+    /// after it. Null: no blocking tools here.
+    wait_fn: ?*const fn (context: *anyopaque, timeout_ms: i64) void = null,
+
     fn request(control: Control, arena: Allocator, req: requests.Request) anyerror!requests.Reply {
         return control.request_fn(control.context, arena, req);
     }
 };
+
+/// What the caller is: it decides which coordination tools it may use.
+pub const Role = enum { main, worker, reviewer, consultant, oracle };
+
+/// The brief at the head of a consultant's task.
+const CONSULT_BRIEF = "You are a read-only consultant. Another agent (the caller) waits for your answer in the same step. Your final message is the answer: make it direct and complete, with file paths and line numbers where they help. Read what you need, but do not edit or write files, do not start workers and do not ask another consultant.";
+/// A consultant reads only.
+const CONSULT_SECURITY = "read-only";
+/// The longest a consult waits for its consultant, and the reads of its row at most.
+const CONSULT_WAIT_MS: i64 = 2 * 60 * 60 * 1000;
+const CONSULT_ROUNDS_MAX: u32 = 100_000;
+const CONSULT_SLICE_MS: i64 = 500;
+/// The head of the notice that tells main what its oracle answered.
+pub const ORACLE_PREFIX = "[ymir oracle] ";
 
 /// Who calls the tools.
 pub const Caller = struct {
@@ -55,6 +75,7 @@ pub const Caller = struct {
     cwd: []const u8,
     /// The caller's own worker chain (JSON policy text); empty: none.
     policy: []const u8 = "",
+    role: Role = .main,
     /// The plan the caller owns or works on; 0: none.
     plan: i64 = 0,
 };
@@ -71,6 +92,8 @@ pub const Coordinator = struct {
     ring: ?*const fn (who: []const u8) void = null,
     /// The text of the last refusal, in the arena of that call.
     last_refusal: []const u8 = "",
+    /// The stop flag of the current call: a blocking tool ends when it is set.
+    stop: ?*const std.atomic.Value(bool) = null,
 
     /// Runs one tool call; the texts go in `arena`.
     pub fn call(coordinator: *Coordinator, arena: Allocator, name: Name, args_json: []const u8) Allocator.Error!Result {
@@ -96,7 +119,62 @@ pub const Coordinator = struct {
             .msg => coordinator.msg(arena, try parse(MsgArgs, arena, args_json)),
             .wait => coordinator.wait(arena, try parse(WaitArgs, arena, args_json)),
             .query => coordinator.query(arena, try parse(QueryArgs, arena, args_json)),
+            .consult => coordinator.consult(arena, try parse(ConsultArgs, arena, args_json)),
         };
+    }
+
+    /// Refuses a start of workers by a caller that may not start them.
+    fn may_start(coordinator: *Coordinator, arena: Allocator) anyerror!void {
+        switch (coordinator.caller.role) {
+            .consultant => return coordinator.refuse(arena, "start refused: a consultant starts no workers", .{}),
+            .oracle => return coordinator.refuse(arena, "start refused: an oracle only answers the workers' calls; the main session starts workers", .{}),
+            .main, .worker, .reviewer => {},
+        }
+    }
+
+    const ConsultArgs = struct { question: []const u8, handoff: []const u8 = "", model: []const u8 = "" };
+
+    /// Starts a read-only consultant run, waits for its end and returns its answer.
+    fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) anyerror!Result {
+        switch (coordinator.caller.role) {
+            .oracle => return coordinator.refuse(arena, "consult: an oracle only answers the workers' calls", .{}),
+            .consultant => return coordinator.refuse(arena, "consult: a consultant asks no consultant (no recursion)", .{}),
+            .main, .worker, .reviewer => {},
+        }
+        const question = std.mem.trim(u8, args.question, " \t\r\n");
+        if (question.len == 0) return coordinator.refuse(arena, "consult: the question is empty", .{});
+        const wait_fn = coordinator.control.wait_fn orelse return coordinator.refuse(arena, "consult: no host to wait on here", .{});
+        var task: std.Io.Writer.Allocating = .init(arena);
+        try task.writer.print(CONSULT_BRIEF ++ "\n\nQuestion:\n{s}", .{question});
+        if (std.mem.trim(u8, args.handoff, " \t\r\n").len != 0) try task.writer.print("\n\nHandoff from the caller:\n{s}", .{args.handoff});
+        var buffer: [19]u8 = undefined;
+        const id = try arena.dupe(u8, coordinator.new_id(&buffer));
+        const now = coordinator.clock.wall_ms();
+        const run: Run = .{
+            .id = id,
+            .parent = coordinator.caller.id,
+            .cwd = coordinator.caller.cwd,
+            .task = task.written(),
+            .agent = .consultant,
+            .model = args.model,
+            .policy = coordinator.caller.policy,
+            .security = CONSULT_SECURITY,
+            // A death is the answer's failure, not a resume this wait would not see.
+            .restart = .temporary,
+            .created_ms = now,
+        };
+        const reply = try coordinator.control.request(arena, .{ .kind = .start, .run = run });
+        if (!reply.ok) return coordinator.refuse(arena, "consult: the consultant {s} did not start: {s}", .{ id, reply.@"error" });
+        var round: u32 = 0;
+        while (round < CONSULT_ROUNDS_MAX and coordinator.clock.wall_ms() - now < CONSULT_WAIT_MS) : (round += 1) {
+            if (coordinator.stop) |stop| if (stop.load(.acquire)) {
+                _ = coordinator.control.request(arena, .{ .kind = .cancel, .id = id }) catch {};
+                return coordinator.refuse(arena, "consult: cancelled, the caller was stopped (consultant {s})", .{id});
+            };
+            if (try consult_end(coordinator.db, arena, id)) |result| return result;
+            wait_fn(coordinator.control.context, CONSULT_SLICE_MS);
+        }
+        return coordinator.refuse(arena, "consult: the consultant {s} did not end in time", .{id});
     }
 
     const StartArgs = struct {
@@ -126,6 +204,7 @@ pub const Coordinator = struct {
     }
 
     fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) anyerror!Result {
+        try coordinator.may_start(arena);
         if (std.mem.trim(u8, args.task, " \t\r\n").len == 0) return coordinator.refuse(arena, "start needs a task", .{});
         if (args.step == 0 and args.name.len == 0)
             return coordinator.refuse(arena, "start{{}} without a step needs a name: start{{task=..., name=\"...\"}}", .{});
@@ -184,6 +263,7 @@ pub const Coordinator = struct {
     fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) anyerror!Result {
         const now = coordinator.clock.wall_ms();
         if (args.steps.len != 0) {
+            try coordinator.may_start(arena);
             const steps = try arena.alloc(planner.StepIn, args.steps.len);
             for (args.steps, steps) |in, *out| out.* = .{ .title = in.title, .summary = in.summary, .accept = in.accept, .needs = in.needs };
             const id = switch (try planner.create(coordinator.planner_db, coordinator.caller.cwd, coordinator.caller.session, args.title, args.summary, steps, now)) {
@@ -254,12 +334,21 @@ pub const Coordinator = struct {
 
     fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) anyerror!Result {
         var to = args.to;
+        var asked: ?Call = null;
         if (args.reply != 0) {
-            to = (try reply_sender(coordinator.db, arena, args.reply)) orelse return coordinator.refuse(arena, "no call {d}", .{args.reply});
+            asked = (try call_of(coordinator.db, arena, args.reply)) orelse return coordinator.refuse(arena, "no call {d}", .{args.reply});
+            to = asked.?.sender;
         }
         if (to.len == 0) return coordinator.refuse(arena, "msg needs to= or reply=", .{});
-        const id = try db_module.mail_send(coordinator.db, .{ .sender = coordinator.caller.id, .recipient = to, .text = args.text, .call = args.call, .reply_to = args.reply, .urgent = args.urgent }, coordinator.clock.wall_ms());
+        const now = coordinator.clock.wall_ms();
+        const id = try db_module.mail_send(coordinator.db, .{ .sender = coordinator.caller.id, .recipient = to, .text = args.text, .call = args.call, .reply_to = args.reply, .urgent = args.urgent }, now);
         if (coordinator.ring) |ring| ring(to);
+        // An oracle answers for main: main hears what it answered.
+        if (coordinator.caller.role == .oracle) if (asked) |question| {
+            const notice = try std.fmt.allocPrint(arena, ORACLE_PREFIX ++ "While you were busy, your oracle answered #{d} from {s}.\nQ: {s}\nA: {s}", .{ args.reply, question.sender, question.text, args.text });
+            _ = try db_module.mail_send(coordinator.db, .{ .sender = db_module.SENDER_YMIR, .recipient = coordinator.caller.id, .text = notice }, now);
+            if (coordinator.ring) |ring| ring(coordinator.caller.id);
+        };
         const kind: db_module.MailKind = if (args.reply != 0) .reply else if (args.call) .call else .message;
         return .{
             .text = try std.fmt.allocPrint(arena, "{t} {d} queued to {s}", .{ kind, id, to }),
@@ -317,12 +406,33 @@ pub const Coordinator = struct {
     }
 };
 
-fn reply_sender(db: db_module.Db, arena: Allocator, call_id: i64) anyerror!?[]const u8 {
-    var statement = try db.prepare("SELECT sender FROM mail WHERE id = ?1 AND call = 1");
+const Call = struct { sender: []const u8, text: []const u8 };
+
+/// The call row `call_id`: who asked and what.
+fn call_of(db: db_module.Db, arena: Allocator, call_id: i64) anyerror!?Call {
+    var statement = try db.prepare("SELECT sender, text FROM mail WHERE id = ?1 AND call = 1");
     defer statement.finalize();
     try statement.bind_int(1, call_id);
     if (!try statement.step()) return null;
-    return try arena.dupe(u8, statement.column_text(0));
+    return .{ .sender = try arena.dupe(u8, statement.column_text(0)), .text = try arena.dupe(u8, statement.column_text(1)) };
+}
+
+/// The consultant's end as the consult result; null while it runs.
+fn consult_end(db: db_module.Db, arena: Allocator, id: []const u8) anyerror!?Result {
+    var statement = try db.prepare("SELECT data, answer FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return null;
+    const run = try Run.decode(arena, statement.column_text(0));
+    if (!run.state.terminal()) return null;
+    var footer: std.Io.Writer.Allocating = .init(arena);
+    try footer.writer.print("[consultant {s} · {d} in · {d} cache read · {d} cache write · {d} out · ", .{ run.model, @max(0, run.input - run.cache_read - run.cache_write), run.cache_read, run.cache_write, run.output });
+    try scheduler_module.cost_text(&footer.writer, run.cost);
+    try footer.writer.writeByte(']');
+    const answer = std.mem.trim(u8, statement.column_text(1), " \t\r\n");
+    if (run.state == .done and answer.len != 0) return .{ .text = try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ answer, footer.written() }) };
+    const why = if (run.@"error".len != 0) run.@"error" else "it gave no answer";
+    return .{ .text = try std.fmt.allocPrint(arena, "consult: the consultant {s} ended {t}: {s}\n{s}", .{ id, run.state, why, footer.written() }), .failed = true };
 }
 
 fn parse(comptime T: type, arena: Allocator, args_json: []const u8) anyerror!T {
@@ -400,6 +510,7 @@ pub const CoordCatalog = struct {
         for (&coord.slots, 0..) |*slot, index| {
             if (slot.used) continue;
             _ = slot.memory.reset(.retain_capacity);
+            coord.coordinator.stop = stop;
             slot.result = if (stop.load(.acquire))
                 .{ .text = "interrupted", .failed = true }
             else

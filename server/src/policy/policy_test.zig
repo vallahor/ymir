@@ -167,6 +167,11 @@ test "roles: a worker writes in its worktree and asks before a push" {
     try testing.expectEqual(policy_module.Decision.ask, decide(&policy, .git, "push.force").decision);
     policy.role = .reviewer;
     try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .exec, "rm x").decision);
+    // A consultant reads only and asks no other consultant.
+    policy.role = .consultant;
+    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_write, "/p/.ymir/local/worktrees/w/a").decision);
+    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .spawn, "consultant model=a").decision);
+    try testing.expectEqual(policy_module.Decision.allow, decide(&policy, .file_read, "/p/src/a.zig").decision);
 }
 
 test "deny paths and floor paths" {

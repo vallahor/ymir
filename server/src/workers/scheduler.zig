@@ -125,7 +125,7 @@ fn end_text_write(w: *std.Io.Writer, run: *const Run, answer: []const u8, config
     if (answer.len != 0) try w.print("\n\n{s}", .{answer});
 }
 
-fn cost_text(w: *std.Io.Writer, cost: f64) std.Io.Writer.Error!void {
+pub fn cost_text(w: *std.Io.Writer, cost: f64) std.Io.Writer.Error!void {
     if (cost <= 0) return w.writeAll("cost unknown");
     if (cost < 0.005) return w.writeAll("reported <$0.01");
     try w.print("reported ${d:.2}", .{cost});
@@ -169,6 +169,10 @@ pub const Scheduler = struct {
     /// Takes one message and runs its effects; effects may feed more messages (a told
     /// notice), which run before this returns.
     pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
+        // The full last answer goes on the row before the end notice reads it.
+        if (msg == .turn_ended and msg.turn_ended.end == .done) {
+            try db_module.run_answer_put(scheduler.db, scheduler.actor.get(msg.turn_ended.run).id, msg.turn_ended.end.done);
+        }
         var effects: Effects = .{};
         try scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects);
         for (effects.slice()) |effect| try scheduler.run_effect(effect);
@@ -224,7 +228,9 @@ pub const Scheduler = struct {
         const text = try end_text(gpa, run, if (answer.len != 0) answer else run.result, scheduler.actor.config);
         defer gpa.free(text);
         const now = scheduler.clock.wall_ms();
-        _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = recipient, .text = text }, now);
+        // A consultant's answer is its caller's tool result: the notice is read history, and
+        // the ring still ends the caller's wait.
+        _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = recipient, .text = text, .read = run.agent == .consultant }, now);
         if (scheduler.options.ring) |r| r.ring(run.parent);
         const watchers = try db_module.monitors_of(scheduler.db, gpa, run.id);
         defer {

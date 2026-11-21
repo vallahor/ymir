@@ -72,6 +72,15 @@ pub fn run_load(db: Db, gpa: std.mem.Allocator, live_only: bool) Error![]Run {
     return runs.toOwnedSlice(gpa);
 }
 
+/// Keeps `answer` as the run's full last answer; the row must exist.
+pub fn run_answer_put(db: Db, id: []const u8, answer: []const u8) Error!void {
+    var statement = try db.prepare("UPDATE run SET answer = ?2 WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    try statement.bind_text(2, answer);
+    _ = try statement.step();
+}
+
 pub fn run_answer(db: Db, gpa: std.mem.Allocator, id: []const u8) Error!?[]u8 {
     var statement = try db.prepare("SELECT answer FROM run WHERE id = ?1");
     defer statement.finalize();
@@ -166,8 +175,8 @@ pub const Mail = struct {
 pub fn mail_send(db: Db, mail: Mail, now_ms: i64) Error!i64 {
     if (mail.hops > HOPS_MAX) return error.Constraint;
     var statement = try db.prepare(
-        \\INSERT INTO mail (at, sender, recipient, text, urgent, call, reply_to, hops, chain)
-        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        \\INSERT INTO mail (at, sender, recipient, text, urgent, call, reply_to, hops, chain, read)
+        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
     );
     defer statement.finalize();
     try statement.bind_int(1, now_ms);
@@ -179,6 +188,7 @@ pub fn mail_send(db: Db, mail: Mail, now_ms: i64) Error!i64 {
     try statement.bind_int(7, mail.reply_to);
     try statement.bind_int(8, mail.hops);
     try statement.bind_text(9, mail.chain);
+    try statement.bind_int(10, @intFromBool(mail.read));
     _ = try statement.step();
     return db.last_insert_rowid();
 }

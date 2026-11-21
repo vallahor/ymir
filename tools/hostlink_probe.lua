@@ -21,7 +21,7 @@ if path.sep == "\\" then
   os.exit(0)
 end
 
-local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin", "policy", "restart", "cleanup" }
+local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin", "policy", "restart", "cleanup", "consult" }
 local SKIPPED = {
   parallel = "needs workers (P7)",
   claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
@@ -384,6 +384,41 @@ local function case_policy(home, project)
   if not tostring(data):find("exec rm", 1, true) then return "the run's policy: " .. tostring(data) end
 end
 
+-- consult: a consultant run (agent consultant, security read-only, restart temporary, as consult{} writes its start
+-- request) reads only: the fake model asks it for `rm -f victim.txt` and the file stays. Its last text is the run's
+-- answer, and its end notice is read history: the caller has the answer as its tool result.
+local function case_consult(home, project)
+  local victim = path.join(project, "victim.txt")
+  local fake, url = fake_start({ "--tool", "rm -f victim.txt", "--text", "ANSWERED" })
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  -- A first worker opens the project's scheduler and project.db.
+  run_end(project, c:call("workers/start", { session = session, task = "first" }).session)
+  assert(fs.write(victim, "keep"))
+  local run = "yw_00000000000000d1"
+  local request = json.encode({ kind = "start", run = { id = run, parent = "sup:" .. session, task = "remove the file",
+    cwd = project, agent = "consultant", security = "read-only", restart = "temporary" } })
+  local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
+    :format(math.floor(time.now() * 1000), session, request:gsub("'", "''"))
+  local inserted = proc.run({ "sqlite3", path.join(project, ".ymir", "local", "project.db"), sql })
+  local state, data
+  if inserted.ok then state, data = run_end(project, run) end
+  local kept = fs.exists(victim)
+  local answer = project_rows(project, ("SELECT answer FROM run WHERE id = '%s'"):format(run))
+  local notice = project_rows(project, ("SELECT read FROM mail WHERE recipient = 'supervisor' AND text LIKE '%%%s%%'"):format(run))
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if not inserted.ok then return "sqlite3: " .. tostring(inserted.error) end
+  if state ~= "done" then return "the consultant is " .. tostring(state) .. ": " .. tostring(data) end
+  if not kept then return "the read-only consultant removed the file" end
+  local text = answer and answer[1] and answer[1][1]
+  if text ~= "ANSWERED" then return "the consultant's answer: " .. tostring(text) end
+  local read = notice and notice[1] and notice[1][1]
+  if tostring(read) ~= "1" then return "the consultant's end notice is not read history: " .. tostring(read) end
+end
+
 -- restart: a waiting worker survives a host restart with no process, and mail wakes it in a new runner from its
 -- session. The run sleeps on a message wait as a worker's wait{mail=true} leaves it (the sqlite3 command line writes
 -- the row here); a new host keeps it sleeping; a mail row wakes it; the new runner's prompt says why and has the mail.
@@ -552,7 +587,7 @@ end
 assert(fs.mkdir(base))
 local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan,
   workers = case_workers, pin = case_pin, policy = case_policy, restart = case_restart,
-  cleanup = case_cleanup }
+  cleanup = case_cleanup, consult = case_consult }
 for _, name in ipairs(CASES) do
   if want(name) then run_case(name, bodies[name]) end
 end

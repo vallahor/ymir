@@ -63,7 +63,7 @@ pub const Coordination = struct {
             .coordinator = .{
                 .db = db,
                 .planner_db = planner_db,
-                .control = .{ .context = coordination, .request_fn = request },
+                .control = .{ .context = coordination, .request_fn = request, .wait_fn = wait },
                 .clock = clock,
                 .caller = options.caller,
                 .seed = std.mem.readInt(u64, &seed, .little),
@@ -86,6 +86,12 @@ pub const Coordination = struct {
         coordination.coord = try .init(coordination.gpa, inner, &coordination.coordinator);
         coordination.coord_ready = true;
         return coordination.coord.catalog();
+    }
+
+    /// Waits for a ring of the caller's bell: the host rings it when a row for it changes.
+    fn wait(context: *anyopaque, timeout_ms: i64) void {
+        const coordination: *Coordination = @ptrCast(@alignCast(context));
+        _ = coordination.bell.wait(coordination.io, timeout_ms);
     }
 
     /// Writes the request row, rings the host and waits for the reply row.

@@ -20,9 +20,20 @@ const Run = run_module.Run;
 /// The host-process control: a request goes straight to the scheduler.
 const DirectControl = struct {
     scheduler: *scheduler_module.Scheduler,
+    /// What a running consultant answers when the caller waits.
+    answer: []const u8 = "",
 
     fn control(direct: *DirectControl) tools.Control {
-        return .{ .context = direct, .request_fn = request };
+        return .{ .context = direct, .request_fn = request, .wait_fn = wait };
+    }
+
+    /// A wait of the caller: each running consultant ends its turn with `answer`.
+    fn wait(context: *anyopaque, _: i64) void {
+        const direct: *DirectControl = @ptrCast(@alignCast(context));
+        for (direct.scheduler.actor.entries.items, 0..) |entry, index| {
+            if (entry.run.agent != .consultant or entry.run.state != .running) continue;
+            direct.scheduler.send(.{ .turn_ended = .{ .run = @intCast(index), .end = .{ .done = direct.answer } } }) catch {};
+        }
     }
 
     fn request(context: *anyopaque, arena: std.mem.Allocator, req: requests.Request) anyerror!requests.Reply {
@@ -124,6 +135,61 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     const copier = try rig.go("return tools.start{task=\"x\", name=\"copier\", worktree=true, copy={\"local.env\", \"conf/dev.json\"}}");
     try testing.expect(!copier.failed);
     try testing.expectEqualStrings("local.env\nconf/dev.json", rig.scheduler.actor.get(1).copy);
+}
+
+test "workers tools: consult starts a read-only consultant and returns its answer" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.direct.answer = "Use the bell.";
+    const empty = try rig.go("return tools.consult({question=\" \"}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, empty.text, "the question is empty") != null);
+    const got = try rig.go("return tools.consult{question=\"how do runners wake?\", handoff=\"see bell.zig\"}");
+    try testing.expect(!got.failed);
+    try testing.expect(std.mem.startsWith(u8, got.text, "Use the bell.\n\n[consultant "));
+    const run = rig.scheduler.actor.get(0);
+    try testing.expectEqual(run_module.Agent.consultant, run.agent);
+    try testing.expectEqualStrings("read-only", run.security);
+    try testing.expectEqual(run_module.Restart.temporary, run.restart);
+    try testing.expectEqual(run_module.State.done, run.state);
+    try testing.expect(std.mem.find(u8, run.task, "Question:\nhow do runners wake?\n\nHandoff from the caller:\nsee bell.zig") != null);
+    // The end notice is read history: the answer already came as the tool result.
+    try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.db, "supervisor"));
+    // A consultant that ends without an answer is a failed consult.
+    rig.direct.answer = "";
+    const none = try rig.go("return tools.consult({question=\"again?\"}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, none.text, "ended done: it gave no answer") != null);
+}
+
+test "workers tools: a consultant and an oracle start no workers; an oracle's reply is told to main" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.coordinator.caller.role = .consultant;
+    const nested = try rig.go("return tools.consult({question=\"x\"}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, nested.text, "no recursion") != null);
+    const consultant_start = try rig.go("return tools.start({task=\"x\", name=\"y\"}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, consultant_start.text, "a consultant starts no workers") != null);
+    rig.coordinator.caller.role = .oracle;
+    const oracle_start = try rig.go("return tools.worker_start({task=\"x\", name=\"y\"}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, oracle_start.text, "an oracle only answers") != null);
+    const oracle_plan = try rig.go("return tools.plan({title=\"P\", steps={{title=\"s\"}}}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, oracle_plan.text, "an oracle only answers") != null);
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
+    // The oracle answers a worker's call to main; main gets a notice of the answer.
+    const call = try db_module.mail_send(rig.db, .{ .sender = "yw_w", .recipient = "sup:s1", .text = "which db?", .call = true }, 1);
+    const script = try std.fmt.allocPrint(rig.arena.allocator(), "return tools.msg{{reply={d}, text=\"project.db\"}}", .{call});
+    const replied = try rig.go(script);
+    try testing.expect(!replied.failed);
+    const mails = try db_module.mail_take(rig.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    var notices: u32 = 0;
+    for (mails) |mail| {
+        if (!std.mem.startsWith(u8, mail.text, tools.ORACLE_PREFIX)) continue;
+        notices += 1;
+        try testing.expectEqualStrings("[ymir oracle] While you were busy, your oracle answered #1 from yw_w.\nQ: which db?\nA: project.db", mail.text);
+    }
+    try testing.expectEqual(@as(u32, 1), notices);
 }
 
 test "workers tools: start, worker_start and plan steps pass the same policy; the worker refuses what it denies" {
