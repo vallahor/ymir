@@ -54,16 +54,23 @@ fn stream_text(runtime: Runtime, bytes: []const []const u8) ![]u8 {
     var stream: custom_wire.Stream = try .init(testing.allocator, fixture.plugin(), "custom-wire", .ndjson, &.{"lookup"});
     defer stream.deinit();
     var events: std.ArrayList(@import("../providers/types.zig").Event) = .empty;
-    var failure: ?[]const u8 = null;
+    var failed: custom_wire.Diagnostics = .{};
+    var failure: ?custom_wire.StreamError = null;
     for (bytes) |chunk| {
-        failure = try stream.push(arena, chunk, &events);
+        stream.push(arena, chunk, &events, &failed) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |stream_error| failure = stream_error,
+        };
         if (failure != null) break;
     }
-    if (failure == null) failure = try stream.finish(arena, &events);
+    if (failure == null) stream.finish(arena, &events, &failed) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |stream_error| failure = stream_error,
+    };
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     errdefer out.deinit();
     for (events.items) |event| try out.writer.print("{f}\n", .{event});
-    if (failure) |why| try out.writer.print("failed: {s}\n", .{why});
+    if (failure) |err| try out.writer.print("failed: {s}\n", .{custom_wire.describe(err, failed)});
     return out.toOwnedSlice();
 }
 

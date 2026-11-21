@@ -29,6 +29,45 @@ const JSON_INTEGER_MAX: i64 = (1 << 53) - 1;
 
 pub const Header = struct { name: []const u8, value: []const u8 };
 
+/// Why a stream fails: a transport limit, or invalid output of the stream callback.
+pub const StreamError = error{
+    FrameTooLarge,
+    StreamTooLarge,
+    TerminalMissing,
+    CallbackFailed,
+    NoJson,
+    NoObject,
+    NoState,
+    StateTooLarge,
+    NoEvents,
+    EventsInvalid,
+    EventAfterStop,
+    EventInvalid,
+};
+
+/// The detail of a stream failure.
+pub const Diagnostics = struct {
+    /// The plugin's error text (`CallbackFailed`) or the reason an event is invalid (`EventInvalid`).
+    message: []const u8 = "",
+};
+
+/// The failure line of `err`.
+pub fn describe(err: StreamError, diagnostics: Diagnostics) []const u8 {
+    return switch (err) {
+        error.FrameTooLarge => "a frame is over 8 MiB",
+        error.StreamTooLarge => "the stream is over 256 MiB",
+        error.TerminalMissing => "the stream ended without a terminal event",
+        error.CallbackFailed, error.EventInvalid => diagnostics.message,
+        error.NoJson => "the stream callback returned no JSON",
+        error.NoObject => "the stream callback returned no object",
+        error.NoState => "the stream callback returned no state",
+        error.StateTooLarge => "the stream state is over 64 KiB",
+        error.NoEvents => "the stream callback returned no events",
+        error.EventsInvalid => "the events are not an array of at most 4096",
+        error.EventAfterStop => "an event after the terminal event",
+    };
+}
+
 pub const Request = struct {
     url: []const u8,
     headers: []const Header,
@@ -177,40 +216,32 @@ pub const Stream = struct {
     }
 
     /// Bytes from the transport: the complete frames go to the plugin, its events are
-    /// appended to `events` (texts in `arena`). A failure is the stream's end.
-    pub fn push(stream: *Stream, arena: Allocator, bytes: []const u8, events: *std.ArrayList(Event)) Allocator.Error!?[]const u8 {
-        stream.framer.push(stream.gpa, bytes) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.FrameTooLarge => return "a frame is over 8 MiB",
-            error.StreamTooLarge => return "the stream is over 256 MiB",
-        };
-        return stream.drain(arena, false, events);
+    /// appended to `events` (texts in `arena`). A failure is the stream's end; `diagnostics`
+    /// gets its detail.
+    pub fn push(stream: *Stream, arena: Allocator, bytes: []const u8, events: *std.ArrayList(Event), diagnostics: ?*Diagnostics) (StreamError || Allocator.Error)!void {
+        try stream.framer.push(stream.gpa, bytes);
+        return stream.drain(arena, false, events, diagnostics);
     }
 
     /// The end of the transport: the last frames go with `final: true`, and the stream must
     /// have ended with a stop or an error event.
-    pub fn finish(stream: *Stream, arena: Allocator, events: *std.ArrayList(Event)) Allocator.Error!?[]const u8 {
+    pub fn finish(stream: *Stream, arena: Allocator, events: *std.ArrayList(Event), diagnostics: ?*Diagnostics) (StreamError || Allocator.Error)!void {
         stream.framer.end();
-        if (try stream.drain(arena, true, events)) |why| return why;
-        if (!stream.stopped) return "the stream ended without a terminal event";
-        return null;
+        try stream.drain(arena, true, events, diagnostics);
+        if (!stream.stopped) return error.TerminalMissing;
     }
 
-    fn drain(stream: *Stream, arena: Allocator, final: bool, events: *std.ArrayList(Event)) Allocator.Error!?[]const u8 {
+    fn drain(stream: *Stream, arena: Allocator, final: bool, events: *std.ArrayList(Event), diagnostics: ?*Diagnostics) (StreamError || Allocator.Error)!void {
         var input: std.Io.Writer.Allocating = .init(arena);
         const w = &input.writer;
         var frames: u32 = 0;
         w.print("{{\"version\":1,\"state\":{s},\"frames\":[", .{stream.state.items}) catch return error.OutOfMemory;
         while (true) {
-            const frame = stream.framer.next(stream.gpa) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.FrameTooLarge => return "a frame is over 8 MiB",
-                error.StreamTooLarge => return "the stream is over 256 MiB",
-            } orelse break;
+            const frame = try stream.framer.next(stream.gpa) orelse break;
             if (frames == FRAMES_PER_CALL_MAX) {
                 // Give the frames so far, then go on with the rest.
                 w.print("],\"final\":false}}", .{}) catch return error.OutOfMemory;
-                if (try stream.call(arena, input.written(), events)) |why| return why;
+                try stream.call(arena, input.written(), events, diagnostics);
                 input = .init(arena);
                 frames = 0;
                 input.writer.print("{{\"version\":1,\"state\":{s},\"frames\":[", .{stream.state.items}) catch return error.OutOfMemory;
@@ -219,37 +250,41 @@ pub const Stream = struct {
             codec.write_string(&input.writer, frame) catch return error.OutOfMemory;
             frames += 1;
         }
-        if (frames == 0 and !final) return null;
+        if (frames == 0 and !final) return;
         input.writer.print("],\"final\":{s}}}", .{if (final) "true" else "false"}) catch return error.OutOfMemory;
-        return stream.call(arena, input.written(), events);
+        return stream.call(arena, input.written(), events, diagnostics);
     }
 
     /// One stream call: the new state and the events.
-    fn call(stream: *Stream, arena: Allocator, input: []const u8, events: *std.ArrayList(Event)) Allocator.Error!?[]const u8 {
+    fn call(stream: *Stream, arena: Allocator, input: []const u8, events: *std.ArrayList(Event), diagnostics: ?*Diagnostics) (StreamError || Allocator.Error)!void {
         const outcome = try stream.plugin.invoke(arena, stream.operation, input);
-        if (outcome.is_error) return outcome.text;
+        if (outcome.is_error) return refuse(diagnostics, outcome.text, error.CallbackFailed);
         const root = std.json.parseFromSliceLeaky(std.json.Value, arena, outcome.text, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return "the stream callback returned no JSON",
+            else => return error.NoJson,
         };
-        if (root != .object) return "the stream callback returned no object";
-        const state = root.object.get("state") orelse return "the stream callback returned no state";
+        if (root != .object) return error.NoObject;
+        const state = root.object.get("state") orelse return error.NoState;
         const state_text = std.json.Stringify.valueAlloc(arena, state, .{}) catch return error.OutOfMemory;
-        if (state_text.len > STATE_BYTES_MAX) return "the stream state is over 64 KiB";
-        const list = root.object.get("events") orelse return "the stream callback returned no events";
-        if (list != .array or list.array.items.len > EVENTS_PER_CALL_MAX) return "the events are not an array of at most 4096";
+        if (state_text.len > STATE_BYTES_MAX) return error.StateTooLarge;
+        const list = root.object.get("events") orelse return error.NoEvents;
+        if (list != .array or list.array.items.len > EVENTS_PER_CALL_MAX) return error.EventsInvalid;
         try events.ensureUnusedCapacity(arena, list.array.items.len);
         for (list.array.items) |item| {
-            if (stream.stopped) return "an event after the terminal event";
+            if (stream.stopped) return error.EventAfterStop;
             const event = switch (try stream.event_of(arena, item)) {
                 .event => |event| event,
-                .failed => |why| return why,
+                .failed => |why| return refuse(diagnostics, why, error.EventInvalid),
             };
             events.appendAssumeCapacity(event);
         }
         stream.state.clearRetainingCapacity();
         try stream.state.appendSlice(stream.gpa, state_text);
-        return null;
+    }
+
+    fn refuse(diagnostics: ?*Diagnostics, message: []const u8, err: StreamError) StreamError {
+        if (diagnostics) |out| out.message = message;
+        return err;
     }
 
     const Decoded = union(enum) { event: Event, failed: []const u8 };

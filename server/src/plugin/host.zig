@@ -299,8 +299,11 @@ pub const Host = struct {
         defer plugins.close(io);
         var ids: std.ArrayList([]const u8) = .empty;
         var it = plugins.iterate();
-        while (it.next(io) catch null) |entry| {
-            if (ids.items.len == PLUGINS_MAX) break;
+        while (ids.items.len < PLUGINS_MAX) {
+            const entry = it.next(io) catch |err| {
+                std.log.debug("plugins: the plugin folder list stops: {t}", .{err});
+                break;
+            } orelse break;
             // A link, a file and a stage are not packages.
             if (entry.kind != .directory or !manifest_module.valid_id(entry.name)) continue;
             try ids.append(arena, try arena.dupe(u8, entry.name));
