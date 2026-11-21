@@ -233,6 +233,17 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     try testing.expectEqualStrings("call_fake_1", messages[2].blocks[0].tool_result.call_id);
     const stats = h.native.agent().stats();
     try testing.expectEqual(@as(i64, 200), stats.input);
+    // The payload of the last request: the tools, the system parts, the messages and the usage.
+    var payload_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer payload_arena.deinit();
+    const payload = try h.native.agent().payload(payload_arena.allocator());
+    try testing.expect(std.mem.startsWith(u8, payload, "{\"known\":true,\"why\":\"keep\",\"pinned\":true,"));
+    for ([_][]const u8{ "\"usage\":{\"known\":true,\"input\":100,", "\"kind\":\"tool\",\"name\":\"bash\"", "\"kind\":\"workdir\"", "\"kind\":\"conversation\"", "\"kind\":\"tool_result\"" }) |part| {
+        if (std.mem.find(u8, payload, part) == null) {
+            std.debug.print("payload: {s}\nmissing: {s}\n", .{ payload, part });
+            return error.TestExpectedEqual;
+        }
+    }
     try testing.expectEqual(@as(i64, 200_000), stats.context_window);
     try testing.expectEqual(@as(i64, 2), stats.unknown);
     try h.finish();

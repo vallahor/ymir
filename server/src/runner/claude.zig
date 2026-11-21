@@ -172,7 +172,7 @@ pub const BackendAgent = struct {
         }
     }
 
-    const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model, .models = forward_models, .usable = forward_usable, .selected = forward_selected, .capture = forward_capture };
+    const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model, .models = forward_models, .usable = forward_usable, .selected = forward_selected, .capture = forward_capture, .payload = forward_payload, .notice = forward_notice };
 
     fn from(context: *anyopaque) *BackendAgent {
         return @ptrCast(@alignCast(context));
@@ -214,6 +214,14 @@ pub const BackendAgent = struct {
 
     fn forward_capture(context: *anyopaque) i64 {
         return from(context).current().capture();
+    }
+
+    fn forward_payload(context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+        return from(context).current().payload(arena);
+    }
+
+    fn forward_notice(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return from(context).current().notice(text);
     }
 
     /// The runner gives the model at the start of each turn: the route settles first.

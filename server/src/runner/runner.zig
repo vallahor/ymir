@@ -91,6 +91,12 @@ const MODE_COMMAND = "/ymir-mode ";
 /// A `turn/start` text that starts with this and is not a command of the runner is a client's
 /// own command for its agent (as `/ymir-workers {…}`): no prompt. The reply has item "".
 const CLIENT_COMMAND = "/ymir-";
+/// `/ymir-skill {"name","path"}` (the client's skills menu): the skill's text goes to the agent
+/// as a hidden text of its next request; no turn and no user item. The reply has item "".
+const SKILL_COMMAND = "/ymir-skill ";
+/// `/ymir-skill-off {"name","path"}`: a hidden text that tells the model to stop using the skill.
+const SKILL_OFF_COMMAND = "/ymir-skill-off ";
+const SKILL_OFF_TEXT = "Stop using the {s} skill: disregard its instructions from now on, unless it is loaded again.";
 /// The session key of the client's start settings, `{env?, model?, thinking?, fallback?}`:
 /// write only, kept in memory.
 pub const START_KEY = "x-ymir/start";
@@ -1397,6 +1403,7 @@ pub const Runner = struct {
             .@"x-ymir/plugin/command" => runner.plugin_command(arena, message),
             .@"model/list" => runner.model_list(arena, message),
             .@"commands/list" => runner.commands_list(arena, message),
+            .@"x-ymir/payload" => runner.payload(arena, message),
             else => runner.reply_unsupported(message.id, message.method, "not served by the fake agent"),
         };
     }
@@ -1559,6 +1566,12 @@ pub const Runner = struct {
         });
     }
 
+    /// What the last request sent, by segment (the app's Payload list).
+    fn payload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.XParams, arena, message) orelse return;
+        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try runner.agent.payload(arena) } });
+    }
+
     fn session_stats(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
         try runner.reply(message.id, runner.stats());
@@ -1588,6 +1601,12 @@ pub const Runner = struct {
         if (std.mem.startsWith(u8, params.input.text, MODE_COMMAND)) {
             const word = std.mem.trim(u8, params.input.text[MODE_COMMAND.len..], " \t\r\n");
             return runner.mode_command(arena, message, caller, word);
+        }
+        if (std.mem.startsWith(u8, params.input.text, SKILL_COMMAND)) {
+            return runner.skill_command(arena, message, false, params.input.text[SKILL_COMMAND.len..]);
+        }
+        if (std.mem.startsWith(u8, params.input.text, SKILL_OFF_COMMAND)) {
+            return runner.skill_command(arena, message, true, params.input.text[SKILL_OFF_COMMAND.len..]);
         }
         if (std.mem.startsWith(u8, params.input.text, CLIENT_COMMAND)) {
             return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
@@ -1624,6 +1643,24 @@ pub const Runner = struct {
             .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
             .seq => |seq| return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq }),
         }
+    }
+
+    /// `/ymir-skill` and `/ymir-skill-off`: the hidden text goes to the agent, idle or busy.
+    fn skill_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, off: bool, value: []const u8) !void {
+        const Skill = struct { name: []const u8 = "", path: []const u8 = "" };
+        const skill = codec.decode(Skill, arena, value, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return runner.reply_kind(message.id, .invalid_params, "the skill command takes {\"name\",\"path\"}"),
+        };
+        if (skill.name.len == 0) return runner.reply_kind(message.id, .invalid_params, "no skill name");
+        const text = if (off) try std.fmt.allocPrint(arena, SKILL_OFF_TEXT, .{skill.name}) else load: {
+            const file = std.Io.Dir.cwd().readFileAlloc(runner.io, skill.path, arena, .limited(skills_module.FILE_BYTES_MAX)) catch {
+                return runner.reply_kind(message.id, .invalid_params, try std.fmt.allocPrint(arena, "cannot read the skill {s}", .{skill.name}));
+            };
+            break :load try skills_module.load_text(arena, skill.name, skill.path, file);
+        };
+        try runner.agent.notice(text);
+        try runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
     }
 
     fn turn_interrupt(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {

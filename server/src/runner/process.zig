@@ -1054,10 +1054,20 @@ const Models = struct {
         .usable = vt_usable,
         .selected = vt_selected,
         .capture = vt_capture,
+        .payload = vt_payload,
+        .notice = vt_notice,
     };
 
     fn vt_capture(context: *anyopaque) i64 {
         return from(context).current().capture();
+    }
+
+    fn vt_payload(context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+        return from(context).current().payload(arena);
+    }
+
+    fn vt_notice(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return from(context).current().notice(text);
     }
 
     fn from(context: *anyopaque) *Models {
