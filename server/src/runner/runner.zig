@@ -50,6 +50,8 @@ const oracle_seed = @import("oracle_seed.zig");
 const skills_module = @import("skills.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const procs_module = @import("../harness/procs.zig");
+const bash_tool = @import("../harness/bash.zig");
+const Spill = @import("../harness/spill.zig").Spill;
 
 pub const Agent = agent_module.Agent;
 const claude_module = @import("claude.zig");
@@ -176,9 +178,42 @@ pub const Options = struct {
     /// The limit asked after each model call of the session; null: none (a worker run, whose
     /// usage the host's limit route decides on).
     limit: ?limit_module.Hook = null,
-    /// The session's shells: x-ymir/start's `env` goes to the next ones. Null: nowhere.
+    /// The session's shells: x-ymir/start's `env` goes to the next ones, and the user's shell
+    /// lines (`command/exec`) run there. Null: nowhere, and `command/exec` is unsupported.
     shells: ?*procs_module.Procs = null,
+    /// The policy check of the user's shell lines, the one of the agent's bash; none: each
+    /// line runs.
+    gate: agent_module.Gate = .none,
 };
+
+/// `command` run in `folder` first: the line ends with 126 when the folder is gone.
+fn in_folder(arena: std.mem.Allocator, folder: []const u8, command: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    try w.writeAll("cd -- '");
+    for (folder) |c| {
+        if (c == '\'') try w.writeAll("'\\''") else try w.writeByte(c);
+    }
+    try w.writeAll("' || exit 126\n");
+    try w.writeAll(command);
+    return out.written();
+}
+
+/// The end of `bytes` without a cut UTF-8 sequence at its end, and at least `from`: a delta
+/// never splits a character.
+fn utf8_end(bytes: []const u8, from: u64) usize {
+    var end = bytes.len;
+    // A sequence has at most 4 bytes: its lead byte is at most 3 bytes back.
+    var back: usize = 0;
+    while (back < 3 and back < end) : (back += 1) {
+        const byte = bytes[end - 1 - back];
+        if (byte & 0xC0 == 0x80) continue;
+        const length = std.unicode.utf8ByteSequenceLength(byte) catch break;
+        if (length > back + 1) end = end - 1 - back;
+        break;
+    }
+    return @max(end, @as(usize, @intCast(from)));
+}
 
 /// A valid session id: 1 to 128 of `[A-Za-z0-9_-]`.
 pub fn valid_session_id(id: []const u8) bool {
@@ -298,6 +333,14 @@ pub const Runner = struct {
     plugins: ?*plugin_host.Host,
     limit: ?limit_module.Hook,
     shells: ?*procs_module.Procs,
+    gate: agent_module.Gate,
+    /// The user's shell line that waits for its card or runs; null: none.
+    user_command: ?UserCommand = null,
+    /// The user's ended shell lines that the next turn's prompt starts with; at most
+    /// COMMAND_CONTEXT_BYTES_MAX.
+    command_context: std.ArrayList(u8) = .empty,
+    /// Never set: the wait on an ended shell line has no stop.
+    command_stop: std.atomic.Value(bool) = .init(false),
     /// The skills that `/ymir-skill` put in the context; the names are owned.
     skill_states: std.StringHashMapUnmanaged(SkillState) = .empty,
     /// The agent's totals at the last usage report.
@@ -340,6 +383,45 @@ pub const Runner = struct {
         }
     };
 
+    /// A user's shell line from `command/exec`. Owned by `gpa`.
+    const UserCommand = struct {
+        item: []u8,
+        command: []u8,
+        author_id: []u8,
+        author_name: []u8,
+        author_via: []u8,
+        exclude: bool,
+        /// `!!`: a plain child, no policy check; it gets a `user_bypass` audit row.
+        bypass: bool,
+        /// The running command; null while its card waits.
+        slot: ?procs_module.SlotId = null,
+        /// The output bytes that went out as `item.delta`.
+        sent: u64 = 0,
+
+        fn author(command: *const UserCommand) protocol.Author {
+            return .{ .id = command.author_id, .name = command.author_name, .via = command.author_via };
+        }
+
+        fn free(command: *UserCommand, gpa: std.mem.Allocator) void {
+            gpa.free(command.item);
+            gpa.free(command.command);
+            gpa.free(command.author_id);
+            gpa.free(command.author_name);
+            gpa.free(command.author_via);
+            command.* = undefined;
+        }
+    };
+
+    /// A user's shell line runs at most as long as the bash tool's longest time limit.
+    const COMMAND_TIMEOUT_S: u32 = bash_tool.TIMEOUT_S_MAX;
+    /// The most bytes of shell lines that wait for the next turn: a few lines at the bash
+    /// tool's cap.
+    const COMMAND_CONTEXT_BYTES_MAX: u32 = 4 * @import("../harness/cap.zig").CAP;
+    /// The head of each shell line in the next prompt.
+    pub const COMMAND_CONTEXT_HEAD = "[the user ran a shell line]\n$ ";
+    /// The output of a shell line whose card the user denied.
+    pub const COMMAND_DENIED = "the user denied it";
+
     /// The most tool calls open at once (the agent's batch limit).
     const OPEN_TOOLS_MAX = 64;
     /// The error of a tool call that the end of its turn stopped.
@@ -373,6 +455,7 @@ pub const Runner = struct {
             .plugins = options.plugins,
             .limit = options.limit,
             .shells = options.shells,
+            .gate = options.gate,
             .clock = options.clock,
             .out = out,
             .agent = options.agent,
@@ -603,6 +686,10 @@ pub const Runner = struct {
             runner.cancel_approval() catch |err| std.log.warn("runner: the approval was not cancelled at close: {t}", .{err});
             runner.end_turn(.interrupted, false) catch |err| std.log.warn("runner: the turn did not end at close: {t}", .{err});
         }
+        if (runner.user_command) |command| {
+            if (command.slot) |id| runner.shells.?.cancel(id, .kill);
+            runner.finish_command(.failed, TOOL_INTERRUPTED, null) catch |err| std.log.warn("runner: the shell line did not end at close: {t}", .{err});
+        }
         for (runner.open_tools.items) |*tool| tool.free(runner.gpa);
         runner.open_tools.deinit(runner.gpa);
         runner.approval_request.deinit(runner.gpa);
@@ -621,6 +708,7 @@ pub const Runner = struct {
         runner.writer.close();
         runner.project_db.close();
         runner.queue.deinit(runner.gpa);
+        runner.command_context.deinit(runner.gpa);
         runner.turn.deinit(runner.gpa);
         runner.message_id.deinit(runner.gpa);
         runner.message_text.deinit(runner.gpa);
@@ -758,6 +846,7 @@ pub const Runner = struct {
     /// the oracle check ends it first. A failed read changes nothing.
     pub fn mail_watch(runner: *Runner) !void {
         if (runner.oracle_source.len > 0 or runner.busy() or runner.oracle_open) return;
+        if (runner.user_command != null) return;
         if (runner.oracle_cycle.asked_ms != 0) return;
         const now = runner.clock.wall_ms();
         if (runner.mail_checked_ms != 0 and now - runner.mail_checked_ms < ORACLE_CHECK_MS) return;
@@ -1049,7 +1138,11 @@ pub const Runner = struct {
         try runner.publish_busy();
         _ = try runner.publish_queue(arena_state.allocator());
         try runner.publish_user_item(user_id, text, mode, author);
-        try runner.agent.prompt(text);
+        if (runner.command_context.items.len == 0) return runner.agent.prompt(text);
+        // The model sees the user's shell lines first, in the user message; the user item
+        // keeps the user's own text.
+        defer runner.command_context.clearRetainingCapacity();
+        try runner.agent.prompt(try std.mem.concat(arena_state.allocator(), u8, &.{ runner.command_context.items, text }));
     }
 
     /// Ends the running turn. `drain`: the first queued prompt starts the next turn.
@@ -1302,7 +1395,7 @@ pub const Runner = struct {
                 .message = approval.what,
                 .available_decisions = &APPROVAL_DECISIONS,
             };
-            _ = try runner.publish(.@"request.opened", runner.turn.items, null, null, request, null);
+            _ = try runner.publish(.@"request.opened", runner.turn_or_null(), null, null, request, null);
             try event.write_request(runner.out, runner.approval_rpc, "request/approval", request);
             try runner.out.writeByte('\n');
             return;
@@ -1316,7 +1409,7 @@ pub const Runner = struct {
             .title = text,
             .options = &POLICY_OPTIONS,
         };
-        _ = try runner.publish(.@"request.opened", runner.turn.items, null, null, request, null);
+        _ = try runner.publish(.@"request.opened", runner.turn_or_null(), null, null, request, null);
         try event.write_request(runner.out, runner.approval_rpc, "request/dialog", request);
         try runner.out.writeByte('\n');
     }
@@ -1368,6 +1461,11 @@ pub const Runner = struct {
         if (decision == .session or decision == .project) try runner.store_grants(decision, author);
         runner.approval_asked.clearRetainingCapacity();
         const allow = decision == .once or decision == .session or decision == .project;
+        // A user's shell line waits for this card: it runs, or it ends denied.
+        if (runner.user_command) |command| if (command.slot == null) {
+            if (allow) try runner.start_command() else try runner.end_command(.failed, COMMAND_DENIED, null);
+            return seq;
+        };
         if (answer_agent) runner.agent.answer(runner.approval_call.items, allow);
         return seq;
     }
@@ -1503,6 +1601,8 @@ pub const Runner = struct {
             .@"session/update" => runner.session_update(arena, message),
             .@"turn/start" => runner.turn_start(arena, message, caller),
             .@"turn/interrupt" => runner.turn_interrupt(arena, message, caller),
+            .@"command/exec" => runner.command_exec(arena, message, caller),
+            .@"command/interrupt" => runner.command_interrupt(arena, message),
             .@"queue/list" => runner.queue_list(arena, message),
             .@"queue/cancel" => runner.queue_cancel(arena, message, caller),
             .@"queue/clear" => runner.queue_clear(arena, message),
@@ -1723,7 +1823,8 @@ pub const Runner = struct {
         if (std.mem.startsWith(u8, params.input.text, CLIENT_COMMAND)) {
             return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
         }
-        const was_busy = runner.busy();
+        // A prompt waits for a user's shell line as for a turn.
+        const was_busy = runner.busy() or runner.user_command != null;
         if (was_busy and runner.queue.full()) {
             var rpc_error = errors.rpc_error(.overloaded, "the queue is full; retry later");
             rpc_error.data.?.retry_after_ms = RETRY_AFTER_MS;
@@ -1803,6 +1904,204 @@ pub const Runner = struct {
             try runner.begin_turn(user_id, then.?.text, .steer, caller.author);
         }
         try runner.reply(message.id, protocol.SeqResult{ .seq = runner.writer.last_seq });
+    }
+
+    // User shell lines
+
+    /// `command/exec`: the user's shell line runs in the session's working folder, on the
+    /// agent's bash route: the policy check (the hard locks too) first, then a shell of the
+    /// session's sandbox profile, whose network goes through the allowlist proxy. A deny ends
+    /// the item failed with the rule and its layer; an ask opens the card first. Refused while
+    /// a turn or another line runs.
+    fn command_exec(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+        const params = try runner.params_of(protocol.CommandExecParams, arena, message) orelse return;
+        const bypass = params.@"x-ymir/bypass";
+        // A share must not give an unsandboxed shell on the host.
+        if (bypass and !std.mem.eql(u8, caller.author.via, LOCAL_AUTHOR.via)) {
+            return runner.reply_kind(message.id, .forbidden, "a !! shell line needs a local client");
+        }
+        if (runner.busy()) return runner.reply_kind(message.id, .conflict, "a turn runs: a shell line waits for its end");
+        if (runner.user_command != null) return runner.reply_kind(message.id, .conflict, "a shell line runs: interrupt it first");
+        if (std.mem.trim(u8, params.command, " \t\r\n").len == 0) return runner.reply_kind(message.id, .invalid_params, "command: empty");
+        if (runner.shells == null) return runner.reply_unsupported(message.id, message.method, "this runner has no shell");
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const item = runner.new_id(&id_buffer, "c");
+        try runner.begin_command(item, params.command, params.exclude, bypass, caller.author);
+        try runner.publish_command_item(.@"item.started", .running, "", null);
+        if (bypass) {
+            try runner.start_command();
+            return runner.reply(message.id, protocol.ItemResult{ .item = item, .seq = runner.writer.last_seq });
+        }
+        var args: std.Io.Writer.Allocating = .init(arena);
+        try args.writer.writeAll("{\"command\":");
+        try codec.write_string(&args.writer, params.command);
+        try args.writer.writeByte('}');
+        switch (runner.gate.check(.{ .id = item, .name = "bash", .args = args.written() })) {
+            .allow => try runner.start_command(),
+            .deny => |text| try runner.end_command(.failed, text, null),
+            .ask => |approval| try runner.open_approval(approval),
+        }
+        try runner.reply(message.id, protocol.ItemResult{ .item = item, .seq = runner.writer.last_seq });
+    }
+
+    /// `command/interrupt`: the running line ends interrupted at its next poll; a line whose
+    /// card waits ends at once (the card resolves as cancelled).
+    fn command_interrupt(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const params = try runner.params_of(protocol.CommandInterruptParams, arena, message) orelse return;
+        if (runner.busy()) return runner.reply_kind(message.id, .conflict, "a turn runs: no shell line to interrupt");
+        const command = if (runner.user_command) |*command| command else null;
+        if (command == null or !std.mem.eql(u8, command.?.item, params.item)) {
+            return runner.reply_kind(message.id, .not_found, "no shell line with this item runs");
+        }
+        if (command.?.slot) |id| {
+            runner.shells.?.cancel(id, .interrupt);
+        } else {
+            _ = try runner.resolve_approval(.cancel, LOCAL_AUTHOR, false);
+        }
+        try runner.reply(message.id, protocol.SeqResult{ .seq = runner.writer.last_seq });
+    }
+
+    fn begin_command(runner: *Runner, item: []const u8, command: []const u8, exclude: bool, bypass: bool, author: protocol.Author) !void {
+        assert(runner.user_command == null);
+        const gpa = runner.gpa;
+        var taken: UserCommand = .{ .item = &.{}, .command = &.{}, .author_id = &.{}, .author_name = &.{}, .author_via = &.{}, .exclude = exclude, .bypass = bypass };
+        errdefer taken.free(gpa);
+        taken.item = try gpa.dupe(u8, item);
+        taken.command = try gpa.dupe(u8, command);
+        taken.author_id = try gpa.dupe(u8, author.id);
+        taken.author_name = try gpa.dupe(u8, author.name);
+        taken.author_via = try gpa.dupe(u8, author.via);
+        runner.user_command = taken;
+    }
+
+    fn drop_command(runner: *Runner) void {
+        if (runner.user_command) |*command| command.free(runner.gpa);
+        runner.user_command = null;
+    }
+
+    fn publish_command_item(runner: *Runner, comptime event_type: protocol.EventType, status: protocol.ItemStatus, output: []const u8, exit: ?i64) !void {
+        const command = &runner.user_command.?;
+        var time_buffer: [24]u8 = undefined;
+        const Item = protocol.ItemOf(protocol.CommandData);
+        const item: Item = .{
+            .id = command.item,
+            .kind = .command,
+            .author = command.author(),
+            .status = status,
+            .at = runner.now_text(&time_buffer),
+            .data = .{ .command = command.command, .exclude = command.exclude, .output = output, .exit = exit, .@"x-ymir/bypass" = command.bypass },
+        };
+        _ = try runner.publish(event_type, null, command.item, command.author(), item, item);
+    }
+
+    /// Hands the line to the shells. The shells start in the project root, so a line of a
+    /// session with another working folder goes there first.
+    fn start_command(runner: *Runner) !void {
+        const command = &runner.user_command.?;
+        assert(command.slot == null);
+        const shells = runner.shells.?;
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const text = if (std.mem.eql(u8, runner.work, shells.root)) command.command else try in_folder(arena_state.allocator(), runner.work, command.command);
+        command.slot = shells.submit(.{ .command = text, .timeout_ns = @as(u64, COMMAND_TIMEOUT_S) * std.time.ns_per_s, .plain = command.bypass }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Busy => return runner.end_command(.failed, "the shells are busy: too many shells and jobs run", null),
+            error.CommandTooLong => return runner.end_command(.failed, "the command is too long", null),
+            error.BadCommand => return runner.end_command(.failed, "the command has a NUL byte", null),
+            // A shell line is no background job.
+            error.TooManyJobs => unreachable,
+        };
+    }
+
+    /// Ends the user's shell line with `item.completed`; then a prompt that waited for it
+    /// starts its turn.
+    fn end_command(runner: *Runner, status: protocol.ItemStatus, output: []const u8, exit: ?i64) !void {
+        try runner.finish_command(status, output, exit);
+        if (runner.busy()) return;
+        var entry = runner.queue.take(null) orelse return;
+        defer entry.deinit(runner.gpa);
+        try runner.begin_turn(entry.id, entry.text, entry.mode, entry.author);
+    }
+
+    /// Ends the user's shell line: `item.completed`, the `user_bypass` row of a `!!` line,
+    /// then the line is gone even when the publish failed.
+    fn finish_command(runner: *Runner, status: protocol.ItemStatus, output: []const u8, exit: ?i64) !void {
+        defer runner.drop_command();
+        if (runner.user_command.?.bypass) runner.audit_bypass(exit);
+        try runner.keep_command_context(output);
+        try runner.publish_command_item(.@"item.completed", status, output, exit);
+    }
+
+    /// Keeps the ended line for the next turn's prompt, unless it has `exclude`. A line past
+    /// COMMAND_CONTEXT_BYTES_MAX is left out.
+    fn keep_command_context(runner: *Runner, output: []const u8) !void {
+        const command = &runner.user_command.?;
+        if (command.exclude) return;
+        const context = &runner.command_context;
+        const size = COMMAND_CONTEXT_HEAD.len + command.command.len + output.len + 3;
+        if (context.items.len + size > COMMAND_CONTEXT_BYTES_MAX) return;
+        try context.ensureUnusedCapacity(runner.gpa, size);
+        context.appendSliceAssumeCapacity(COMMAND_CONTEXT_HEAD);
+        context.appendSliceAssumeCapacity(command.command);
+        context.appendAssumeCapacity('\n');
+        context.appendSliceAssumeCapacity(output);
+        if (output.len > 0 and output[output.len - 1] != '\n') context.appendAssumeCapacity('\n');
+        context.appendAssumeCapacity('\n');
+    }
+
+    /// Best effort, as every audit write: a lost row loses nothing else.
+    fn audit_bypass(runner: *Runner, exit: ?i64) void {
+        const command = &runner.user_command.?;
+        const db = runner.writer.db;
+        var refusal: store.Refusal = .{};
+        store.ensure(db, @import("../store/schema.zig").in_place.user_bypass, &refusal) catch |err| {
+            std.log.warn("runner: the user_bypass table is not there: {t}", .{err});
+            return;
+        };
+        audit.write_bypass(db, .{
+            .at_ms = runner.clock.wall_ms(),
+            .item = command.item,
+            .command = command.command,
+            .author = command.author_id,
+            .via = command.author_via,
+            .exit = exit,
+        }) catch |err| std.log.warn("runner: the user_bypass row was not written: {t}", .{err});
+    }
+
+    /// A user's shell line runs: the loop calls `command_poll` until it ends.
+    pub fn command_runs(runner: *const Runner) bool {
+        const command = runner.user_command orelse return false;
+        return command.slot != null;
+    }
+
+    /// Sends the new output of the running shell line as `item.delta`; at its end, the item
+    /// completes with the bash tool's text. The deltas stop at the bash tool's cap (the bytes
+    /// the process thread keeps first); the item keeps the cut end.
+    pub fn command_poll(runner: *Runner) !void {
+        const command = if (runner.user_command) |*command| command else return;
+        const id = command.slot orelse return;
+        const shells = runner.shells.?;
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const peek = try shells.peek(id, arena);
+        const until = utf8_end(peek.head, command.sent);
+        if (until > command.sent) {
+            const from: usize = @intCast(command.sent);
+            _ = try runner.publish(.@"item.delta", null, command.item, null, protocol.ItemDeltaData{
+                .item = command.item,
+                .field = "output",
+                .offset = @intCast(from),
+                .text = peek.head[from..until],
+            }, null);
+            command.sent = until;
+        }
+        if (peek.end == null) return;
+        if (!shells.wait(id, &runner.command_stop, 0, false)) return;
+        const finished = try shells.take(id, arena);
+        var spill: Spill = .{ .io = runner.io, .dir = shells.spill_dir, .run = shells.spill_run };
+        const end = try bash_tool.user_end(arena, &spill, finished, COMMAND_TIMEOUT_S, shells.root);
+        try runner.end_command(if (end.failed) .failed else .completed, end.text, if (end.exit) |code| code else null);
     }
 
     fn queue_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {

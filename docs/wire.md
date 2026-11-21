@@ -338,6 +338,7 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 | `x-ymir/work_dir` | `session/read` settings | the session's working folder |
 | `x-ymir/project_root` | `session/read` settings | the session's project root |
 | `x-ymir/start` | `settings/write` key, scope `session` | the client's start settings `{env?, model?, thinking?, fallback?}`, write only and kept in memory (no file, no event). When the agent cannot run `model` (or, with no `model`, the model that it is set to run) and it can run `fallback`, the session runs `fallback` and gets a warning `notice` item. A session with no `model` setting keeps the model as its own (one `settings.updated`). The runner does not apply `env` and `thinking` yet. Another `x-ymir/` key gets `setting_scope` |
+| `x-ymir/bypass` | `command/exec` params, command item data | `!!cmd`: the line runs with no policy check and no sandbox; a local client only, else `forbidden` (see security.md) |
 | `x-ymir/error` | agent message item data | why an agent message failed |
 | `x-ymir/custom` | item kind | an item of an extension |
 | `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/usage`, `x-ymir/grammar.notice` | event types | terminal output, oracle progress, the usage of model calls and the grammar Install notice |

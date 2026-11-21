@@ -237,7 +237,9 @@ pub const CommandData = struct {
     exclude: bool = false,
     output: []const u8 = "",
     exit: ?i64 = null,
-    pub const omit_empty = .{ "exclude", "output" };
+    /// `!!cmd`: it ran with no policy check and no sandbox.
+    @"x-ymir/bypass": bool = false,
+    pub const omit_empty = .{ "exclude", "output", "x-ymir/bypass" };
 };
 
 pub const FileChangeData = struct {
@@ -930,7 +932,9 @@ pub const CommandExecParams = struct {
     command: []const u8,
     exclude: bool = false,
     client_request_id: ?[]const u8 = null,
-    pub const omit_empty = .{"exclude"};
+    /// `!!cmd`: run with no policy check and no sandbox; a local client only.
+    @"x-ymir/bypass": bool = false,
+    pub const omit_empty = .{ "exclude", "x-ymir/bypass" };
 };
 
 pub const CommandInterruptParams = struct {

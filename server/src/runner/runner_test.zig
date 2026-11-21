@@ -1400,6 +1400,331 @@ test "runner: x-ymir/start sets its env in the next shells, but no credential na
     try testing.expectEqualStrings("/usr/bin:/bin", procs.env_get("PATH").?);
 }
 
+/// Shells for user shell lines in the fixture's root, with no warm shell.
+fn start_shells(fixture: *Fixture, procs: *procs_module.Procs, system: *@import("../clock.zig").SystemClock) !void {
+    try procs.start(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = system.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = fixture.root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = fixture.root,
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+}
+
+/// A runner with shells and `gate` as its policy check.
+fn shell_runner(fixture: *Fixture, procs: *procs_module.Procs, gate: *policy_gate.PolicyGate) !Runner {
+    var options = fixture.options(fixture.root, null);
+    options.shells = procs;
+    options.gate = gate.agent_gate();
+    fixture.fake.gate = gate.agent_gate();
+    const runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    gate.db = runner.writer.db;
+    return runner;
+}
+
+/// Polls the running shell line until it ends.
+fn wait_command(runner: *Runner) !void {
+    var polls: u32 = 0;
+    while (runner.command_runs()) : (polls += 1) {
+        if (polls >= 1000) return error.TestUnexpectedResult;
+        try runner.command_poll();
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
+fn exec(fixture: *Fixture, runner: *Runner, id: u32, command: []const u8) ![]u8 {
+    var buffer: [512]u8 = undefined;
+    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"command/exec\",\"params\":{{\"session\":\"s_1\",\"command\":\"{s}\"}}}}", .{ id, command }));
+    return fixture.take();
+}
+
+fn mode_gate(fixture: *Fixture, mode: @import("../policy/layers.zig").Mode) !policy_gate.PolicyGate {
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .project = fixture.root, .workspace = fixture.root });
+    policy.mode = mode;
+    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
+    gate.roots = .{ .project = fixture.root, .workspace = fixture.root };
+    return gate;
+}
+
+test "runner: a shell line runs in the working folder and streams its output; a turn waits for its end" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .full);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+
+    const started = try exec(fixture, &runner, 1, "echo hi; pwd");
+    defer testing.allocator.free(started);
+    try testing.expectEqual(@as(usize, 1), count(started, "\"type\":\"item.started\""));
+    try testing.expectEqual(@as(usize, 1), count(started, "\"kind\":\"command\""));
+    try testing.expectEqual(@as(usize, 1), count(started, "\"id\":1,\"result\":{\"item\":\"c1767"));
+    try testing.expect(runner.command_runs());
+    // A prompt waits in the queue while the line runs.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"after\"}}}");
+    try testing.expect(!runner.busy());
+    try wait_command(&runner);
+    const ended = try fixture.take();
+    defer testing.allocator.free(ended);
+    try testing.expect(count(ended, "\"type\":\"item.delta\"") >= 1);
+    try testing.expect(count(ended, "\"field\":\"output\",\"offset\":0,\"text\":\"hi\\n") == 1);
+    try testing.expectEqual(@as(usize, 1), count(ended, "\"status\":\"completed\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{\"command\":\"echo hi; pwd\""));
+    var folder_buffer: [512]u8 = undefined;
+    try testing.expectEqual(@as(usize, 1), count(ended, try std.fmt.bufPrint(&folder_buffer, "\"output\":\"hi\\n{s}\\n\",\"exit\":0", .{fixture.root})));
+    try testing.expectEqual(@as(usize, 1), count(ended, "\"type\":\"turn.started\""));
+    try testing.expect(runner.busy());
+}
+
+test "runner: command/exec and command/interrupt get conflict while a turn runs" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .ask);
+    defer gate.deinit();
+    fixture.fake.tool = .{ .id = "c1", .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"x\"}" };
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    try start_turn(&runner, 1);
+    try testing.expect(runner.busy());
+    testing.allocator.free(try fixture.take());
+    const refused = try exec(fixture, &runner, 2, "echo hi");
+    defer testing.allocator.free(refused);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"command/interrupt\",\"params\":{\"session\":\"s_1\",\"item\":\"c_x\"}}");
+    const interrupt = try fixture.take();
+    defer testing.allocator.free(interrupt);
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":2,\"error\":"));
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"kind\":\"conflict\""));
+    try testing.expectEqual(@as(usize, 0), count(refused, "\"type\":\"item.started\""));
+    try testing.expectEqual(@as(usize, 1), count(interrupt, "\"id\":3,\"error\":"));
+    try testing.expectEqual(@as(usize, 1), count(interrupt, "\"kind\":\"conflict\""));
+    try testing.expect(!runner.command_runs());
+}
+
+test "runner: a shell line that the policy denies ends failed with the rule and its layer; nothing runs" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .full);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    const denied = try exec(fixture, &runner, 1, "sudo touch made.txt");
+    defer testing.allocator.free(denied);
+    try testing.expect(!runner.command_runs());
+    try testing.expectEqual(@as(usize, 1), count(denied, "\"type\":\"item.completed\""));
+    try testing.expectEqual(@as(usize, 1), count(denied, "\"status\":\"failed\""));
+    // The layer and the rule that denied it.
+    try testing.expectEqual(@as(usize, 1), count(denied, "\"output\":\"Blocked by the floor policy: no command runs as another user (rule \\\"deny exec sudo|doas *\\\").\""));
+    try testing.expectEqual(@as(usize, 1), count(denied, "\"id\":1,\"result\":{\"item\":\"c1767"));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
+}
+
+test "runner: a shell line that the policy asks about opens a card; once runs it, deny ends it failed" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .ask);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+
+    const asked = try exec(fixture, &runner, 1, "touch made.txt");
+    defer testing.allocator.free(asked);
+    try testing.expectEqual(@as(usize, 1), count(asked, "\"type\":\"request.opened\""));
+    try testing.expectEqual(@as(usize, 1), count(asked, "\"method\":\"request/approval\",\"params\":{\"request\":\"rq1767323100000.2\",\"session\":\"s_1\",\"kind\":\"tool\",\"reason\":\"touch made.txt\",\"title\":\"Allow bash?\""));
+    try testing.expect(runner.open_request().len > 0);
+    try testing.expect(!runner.command_runs());
+    try respond(&runner, 2, "once");
+    try testing.expect(runner.command_runs());
+    try wait_command(&runner);
+    const ran = try fixture.take();
+    defer testing.allocator.free(ran);
+    try testing.expectEqual(@as(usize, 1), count(ran, "\"type\":\"request.resolved\""));
+    try testing.expectEqual(@as(usize, 1), count(ran, "\"status\":\"completed\",\"at\""));
+    try fixture.tmp.dir.access(testing.io, "made.txt", .{});
+
+    const second = try exec(fixture, &runner, 3, "touch other.txt");
+    defer testing.allocator.free(second);
+    try respond(&runner, 4, "deny");
+    const refused = try fixture.take();
+    defer testing.allocator.free(refused);
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"output\":\"" ++ runner_module.Runner.COMMAND_DENIED ++ "\""));
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"status\":\"failed\""));
+    try testing.expect(!runner.command_runs());
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "other.txt", .{}));
+}
+
+test "runner: command/interrupt ends a running shell line as interrupted" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .full);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    const started = try exec(fixture, &runner, 1, "sleep 30");
+    defer testing.allocator.free(started);
+    const item = runner.user_command.?.item;
+    var buffer: [256]u8 = undefined;
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"command/interrupt\",\"params\":{\"session\":\"s_1\",\"item\":\"c_none\"}}");
+    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"command/interrupt\",\"params\":{{\"session\":\"s_1\",\"item\":\"{s}\"}}}}", .{item}));
+    try wait_command(&runner);
+    const ended = try fixture.take();
+    defer testing.allocator.free(ended);
+    try testing.expectEqual(@as(usize, 1), count(ended, "\"id\":2,\"error\":"));
+    try testing.expectEqual(@as(usize, 1), count(ended, "\"id\":3,\"result\":{\"seq\":"));
+    try testing.expectEqual(@as(usize, 1), count(ended, "\"status\":\"failed\""));
+    try testing.expect(!runner.command_runs());
+}
+
+test "runner: a shell line's output keeps the bash tool's cap" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .full);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    const started = try exec(fixture, &runner, 1, "seq 1 200000");
+    defer testing.allocator.free(started);
+    try wait_command(&runner);
+    const ended = try fixture.take();
+    defer testing.allocator.free(ended);
+    const cap = @import("../harness/cap.zig");
+    // The item has the head and the end of the output, not its middle.
+    try testing.expectEqual(@as(usize, 1), count(ended, "\"output\":\"1\\n2\\n"));
+    try testing.expectEqual(@as(usize, 1), count(ended, "199999\\n200000\\n"));
+    try testing.expectEqual(@as(usize, 0), count(ended, "\\n100000\\n"));
+    const completed = ended[std.mem.lastIndexOf(u8, ended, "\"type\":\"item.completed\"").?..];
+    try testing.expect(completed.len < 2 * cap.CAP + 4096);
+}
+
+test "runner: a !! shell line runs with no policy check, has x-ymir/bypass and writes a user_bypass row" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .ask);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    // In ask mode `touch` asks; with bypass it runs at once.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"command/exec\",\"params\":{\"session\":\"s_1\",\"command\":\"touch made.txt; exit 3\",\"x-ymir/bypass\":true,\"author\":{\"id\":\"u_a\",\"name\":\"A\",\"via\":\"local\"}}}");
+    try testing.expect(runner.command_runs());
+    try wait_command(&runner);
+    const ran = try fixture.take();
+    defer testing.allocator.free(ran);
+    try testing.expectEqual(@as(usize, 0), count(ran, "\"type\":\"request.opened\""));
+    try testing.expectEqual(@as(usize, 2), count(ran, "\"x-ymir/bypass\":true"));
+    try testing.expectEqual(@as(usize, 1), count(ran, "\"status\":\"failed\""));
+    try testing.expectEqual(@as(usize, 1), count(ran, "\"exit\":3,\"x-ymir/bypass\":true"));
+    try fixture.tmp.dir.access(testing.io, "made.txt", .{});
+    // A plain line has no bypass member.
+    const plain = try exec(fixture, &runner, 2, "true");
+    defer testing.allocator.free(plain);
+    try testing.expectEqual(@as(usize, 0), count(plain, "x-ymir/bypass"));
+    try respond(&runner, 3, "deny");
+
+    const path = try fixture.db_path();
+    defer testing.allocator.free(path);
+    var db = try @import("../store/sqlite.zig").Db.open(path, .read_only);
+    defer db.close();
+    var statement = try db.prepare("SELECT command, author, via, exit FROM user_bypass");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqualStrings("touch made.txt; exit 3", statement.column_text(0));
+    try testing.expectEqualStrings("u_a", statement.column_text(1));
+    try testing.expectEqualStrings("local", statement.column_text(2));
+    try testing.expectEqual(@as(i64, 3), statement.column_int(3));
+    // The plain line wrote no row.
+    try testing.expect(!try statement.step());
+}
+
+test "runner: the next turn's prompt has each ended shell line first, but not one with exclude" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .full);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    testing.allocator.free(try exec(fixture, &runner, 1, "echo seen"));
+    try wait_command(&runner);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"command/exec\",\"params\":{\"session\":\"s_1\",\"command\":\"echo hidden\",\"exclude\":true}}");
+    try wait_command(&runner);
+    testing.allocator.free(try fixture.take());
+    try start_turn(&runner, 3);
+    const turn = try fixture.take();
+    defer testing.allocator.free(turn);
+    // The fake agent replies with the prompt it got; the user item keeps only "go".
+    try testing.expect(count(turn, "fake reply: [the user ran a shell line]\\n$ echo seen\\nseen\\n\\ngo") >= 1);
+    try testing.expectEqual(@as(usize, 0), count(turn, "hidden"));
+    try testing.expectEqual(@as(usize, 2), count(turn, "\"data\":{\"text\":\"go\",\"mode\":\"steer\""));
+    // The lines go to one turn only.
+    try start_turn(&runner, 4);
+    const next = try fixture.take();
+    defer testing.allocator.free(next);
+    try testing.expectEqual(@as(usize, 0), count(next, "echo seen"));
+}
+
+test "runner: a !! shell line from a shared client gets forbidden; nothing runs" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .full);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"command/exec\",\"params\":{\"session\":\"s_1\",\"command\":\"touch made.txt\",\"x-ymir/bypass\":true,\"author\":{\"id\":\"u_b\",\"name\":\"B\",\"via\":\"link:l_1\"}}}");
+    const refused = try fixture.take();
+    defer testing.allocator.free(refused);
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":1,\"error\":{\"code\":-32003"));
+    try testing.expectEqual(@as(usize, 0), count(refused, "\"type\":\"item.started\""));
+    try testing.expect(!runner.command_runs());
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
+}
+
 test "runner: x-ymir/start with no model: the fallback runs when the agent cannot run the model that it is set to run" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
