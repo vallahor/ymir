@@ -1,0 +1,412 @@
+//! The field check of a strict catalog tool: its schema lists every field it takes. Before the
+//! call, a field one typo from a schema field is taken as that field, a missing required field
+//! fails the call, and an unknown field is dropped from the call with a note that names the
+//! fields (an error for plan). The coordination tools (worker, msg, plan, claim) also get their
+//! likely intent fixed first: an alias moved to its field, a default set, a mistake named. The
+//! fixes go into the script's table, so it shows what the call took.
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const value = @import("../lua/value.zig");
+const eval = @import("../lua/eval.zig");
+const helpers = @import("helpers.zig");
+
+const Eval = eval.Eval;
+const Value = value.Value;
+const TableId = value.TableId;
+const LuaFailure = value.Error;
+const NIL = value.NIL;
+
+/// The most named fields of one strict call.
+const FIELDS_MAX = 64;
+/// A name longer than this is no typo of a field.
+const TYPO_LEN_MAX = 40;
+/// The fields intent may add to a call (action, kind, text).
+const INTENT_FIELDS_MAX = 4;
+/// The most problems one error names.
+const PROBLEMS_MAX = FIELDS_MAX + 8;
+
+/// The fields whose slip changes what a call does: an unknown field near one of them is a typo
+/// even when the call ignores other unknown fields.
+const BEHAVIOR = [_][]const u8{ "oldText", "newText", "path", "paths", "command", "edits", "content", "pattern", "action", "text", "query", "task", "kind", "verdict", "id", "ids", "step", "to", "timeout", "seconds", "limit", "name", "model" };
+
+/// The tools whose intent is fixed before the field check.
+const Intent = enum { worker, msg, plan, claim };
+
+/// What the check gives the call: the note for the result text ("": none) and the fields
+/// the call does not send.
+pub const Fixed = struct {
+    note: []const u8 = "",
+    dropped: []const []const u8 = &.{},
+};
+
+/// One field of the call. `from`: the script's field this value is, or "" for a value the
+/// check made.
+const Entry = struct { key: []const u8, val: Value, from: []const u8 };
+
+const Fields = struct {
+    items: [FIELDS_MAX]Entry = undefined,
+    len: u32 = 0,
+
+    fn index(f: *const Fields, key: []const u8) ?u32 {
+        for (f.items[0..f.len], 0..) |e, i| {
+            if (std.mem.eql(u8, e.key, key)) return @intCast(i);
+        }
+        return null;
+    }
+
+    fn get(f: *const Fields, key: []const u8) Value {
+        const i = f.index(key) orelse return NIL;
+        return f.items[i].val;
+    }
+
+    fn present(f: *const Fields, key: []const u8) bool {
+        return f.get(key).kind != .nil;
+    }
+
+    fn remove(f: *Fields, key: []const u8) void {
+        const i = f.index(key) orelse return;
+        f.items[i] = f.items[f.len - 1];
+        f.len -= 1;
+    }
+
+    /// Sets key to e's value; a nil value removes it. The count never grows past the
+    /// script's fields plus the ones intent makes (at most 3).
+    fn set(f: *Fields, key: []const u8, val: Value, from: []const u8) void {
+        if (val.kind == .nil) return f.remove(key);
+        if (f.index(key)) |i| {
+            f.items[i] = .{ .key = key, .val = val, .from = from };
+            return;
+        }
+        assert(f.len < FIELDS_MAX);
+        f.items[f.len] = .{ .key = key, .val = val, .from = from };
+        f.len += 1;
+    }
+
+    fn move(f: *Fields, to: []const u8, from_key: []const u8) void {
+        const i = f.index(from_key) orelse return f.remove(to);
+        const e = f.items[i];
+        f.remove(from_key);
+        f.set(to, e.val, e.from);
+    }
+
+    fn from_of(f: *const Fields, key: []const u8) []const u8 {
+        const i = f.index(key) orelse return "";
+        return f.items[i].from;
+    }
+};
+
+/// Checks and fixes the fields of `t` (null: no table, as {}) for the strict tool `name`.
+/// Raises the problems as one error, after the fixes went into `t`.
+pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) LuaFailure!Fixed {
+    const schema = try helpers.schema_fields(ev.arena, schema_json) orelse return .{};
+    var fields: Fields = .{};
+    if (t) |table| {
+        var key = NIL;
+        // A table has fewer than 2^32 keys: the loop ends at its last one.
+        while (value.table_next(&ev.o, table, key)) |next| {
+            if (next.k.kind == .nil) break;
+            key = next.k;
+            // A list item fails later, as every tool call's does.
+            if (next.k.kind != .string) continue;
+            const k = try ev.arena.dupe(u8, value.as_str(&ev.o, next.k));
+            if (is_option(k)) continue;
+            if (fields.len == FIELDS_MAX - INTENT_FIELDS_MAX) return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "{s}: more than {d} fields", .{ name, FIELDS_MAX - INTENT_FIELDS_MAX }));
+            fields.set(k, next.v, k);
+        }
+    }
+    const original = fields;
+    var problems: std.ArrayList([]const u8) = try .initCapacity(ev.arena, PROBLEMS_MAX);
+    if (std.meta.stringToEnum(Intent, name)) |tool| try intent(ev, tool, &fields, &problems);
+    var taken: std.ArrayList([]const u8) = .empty;
+    var ignored: std.ArrayList([]const u8) = .empty;
+    try check_fields(ev.arena, &fields, schema, name, &problems, &taken, &ignored);
+    if (t) |table| try apply(ev, table, &original, &fields);
+    const list = try std.mem.join(ev.arena, ", ", schema.names);
+    if (problems.items.len > 0) {
+        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "{s}: {s}; fields: {s}", .{ name, try std.mem.join(ev.arena, "; ", problems.items), list }));
+    }
+    var note: std.ArrayList(u8) = .empty;
+    if (taken.items.len > 0) try note.print(ev.arena, "(took {s})", .{try std.mem.join(ev.arena, ", ", taken.items)});
+    if (ignored.items.len > 0) {
+        if (note.items.len > 0) try note.append(ev.arena, '\n');
+        try note.print(ev.arena, "(ignored unknown field{s}{s}; fields: {s})", .{ if (ignored.items.len > 1) "s " else " ", try std.mem.join(ev.arena, ", ", ignored.items), list });
+    }
+    return .{ .note = note.items, .dropped = ignored.items };
+}
+
+fn is_option(key: []const u8) bool {
+    return std.mem.eql(u8, key, "expect") or std.mem.eql(u8, key, "always");
+}
+
+/// The fixes into the script's table: a field gone is removed; a moved or made field is set.
+fn apply(ev: *Eval, t: TableId, original: *const Fields, fields: *const Fields) LuaFailure!void {
+    for (original.items[0..original.len]) |e| {
+        if (fields.index(e.key) == null) try value.raw_set_str(&ev.o, ev.arena, t, e.key, NIL);
+    }
+    for (fields.items[0..fields.len]) |e| {
+        if (std.mem.eql(u8, e.from, e.key)) continue;
+        try value.raw_set_str(&ev.o, ev.arena, t, e.key, e.val);
+    }
+}
+
+/// The schema check: typos taken, unknown fields ignored (or named, for plan), required
+/// fields named with their choices.
+fn check_fields(
+    arena: Allocator,
+    fields: *Fields,
+    schema: helpers.SchemaFields,
+    name: []const u8,
+    problems: *std.ArrayList([]const u8),
+    taken: *std.ArrayList([]const u8),
+    ignored: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    const lenient = !std.mem.eql(u8, name, "plan");
+    var unknown: [FIELDS_MAX][]const u8 = undefined;
+    var unknown_count: usize = 0;
+    for (fields.items[0..fields.len]) |e| {
+        if (contains(schema.names, e.key)) continue;
+        unknown[unknown_count] = e.key;
+        unknown_count += 1;
+    }
+    std.mem.sort([]const u8, unknown[0..unknown_count], {}, text_less);
+    for (unknown[0..unknown_count]) |k| {
+        const want = typo_of(k, schema.names, schema.required, !lenient);
+        if (want.len > 0 and !fields.present(want)) {
+            fields.move(want, k);
+            try taken.append(arena, try std.fmt.allocPrint(arena, "{s} as {s}", .{ k, want }));
+        } else if (want.len > 0) {
+            try problems.append(arena, try std.fmt.allocPrint(arena, "unknown field {s} (did you mean {s}? it is given too)", .{ k, want }));
+        } else if (lenient) {
+            try ignored.append(arena, k);
+        } else {
+            try problems.append(arena, try std.fmt.allocPrint(arena, "unknown field {s}", .{k}));
+        }
+    }
+    for (schema.required) |k| {
+        if (fields.present(k)) continue;
+        const choices = try choices_of(arena, schema, k);
+        try problems.append(arena, if (choices.len > 0)
+            try std.fmt.allocPrint(arena, "{s} is required ({s})", .{ k, choices })
+        else
+            try std.fmt.allocPrint(arena, "{s} is required", .{k}));
+    }
+}
+
+/// The enum values of field k, as "a, b"; "" when it has none.
+fn choices_of(arena: Allocator, schema: helpers.SchemaFields, k: []const u8) Allocator.Error![]const u8 {
+    const property = schema.properties.get(k) orelse return "";
+    if (property != .object) return "";
+    const values = property.object.get("enum") orelse return "";
+    if (values != .array) return "";
+    var out: std.ArrayList(u8) = .empty;
+    for (values.array.items) |v| {
+        const start = out.items.len;
+        switch (v) {
+            .string => |s| try out.appendSlice(arena, s),
+            .integer => |n| try out.print(arena, "{d}", .{n}),
+            .float => |x| try out.print(arena, "{d}", .{x}),
+            else => continue,
+        }
+        if (start > 0) try out.insertSlice(arena, start, ", ");
+    }
+    return out.items;
+}
+
+/// The field k is a typo of (oldtext, comand, pth), or "". any: every field may be the one
+/// meant; else only the required and behavior fields.
+fn typo_of(k: []const u8, valid: []const []const u8, required: []const []const u8, any: bool) []const u8 {
+    if (k.len > TYPO_LEN_MAX) return "";
+    var lower_k: [TYPO_LEN_MAX]u8 = undefined;
+    const lk = std.ascii.lowerString(&lower_k, k);
+    for (valid) |v| {
+        if (!(any or contains(required, v) or contains(&BEHAVIOR, v)) or std.mem.eql(u8, k, v)) continue;
+        if (v.len > TYPO_LEN_MAX) continue;
+        var lower_v: [TYPO_LEN_MAX]u8 = undefined;
+        const lv = std.ascii.lowerString(&lower_v, v);
+        const d = distance(lk, lv);
+        if (d == 0 or (d <= 1 and v.len >= 4) or (d <= 2 and v.len >= 6) or swapped(lk, lv)) return v;
+    }
+    return "";
+}
+
+/// s is t with two neighbour bytes swapped (di for id, verdcit for verdict).
+fn swapped(s: []const u8, t: []const u8) bool {
+    if (s.len != t.len or s.len < 2) return false;
+    var i: usize = 0;
+    while (i < s.len and s[i] == t[i]) i += 1;
+    return i + 1 < s.len and s[i] == t[i + 1] and s[i + 1] == t[i] and std.mem.eql(u8, s[i + 2 ..], t[i + 2 ..]);
+}
+
+/// The edit distance of s and t in bytes; both are at most TYPO_LEN_MAX long.
+fn distance(s: []const u8, t: []const u8) usize {
+    assert(s.len <= TYPO_LEN_MAX and t.len <= TYPO_LEN_MAX);
+    var prev: [TYPO_LEN_MAX + 1]usize = undefined;
+    var cur: [TYPO_LEN_MAX + 1]usize = undefined;
+    for (0..t.len + 1) |j| prev[j] = j;
+    for (1..s.len + 1) |i| {
+        cur[0] = i;
+        for (1..t.len + 1) |j| {
+            const change: usize = if (s[i - 1] == t[j - 1]) 0 else 1;
+            cur[j] = @min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + change);
+        }
+        prev = cur;
+    }
+    return prev[t.len];
+}
+
+fn contains(list: []const []const u8, name: []const u8) bool {
+    for (list) |x| {
+        if (std.mem.eql(u8, x, name)) return true;
+    }
+    return false;
+}
+
+fn text_less(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+// ---- intent: the likely meaning of a coordination call
+
+fn is_str(ev: *Eval, f: *const Fields, key: []const u8, s: []const u8) bool {
+    const v = f.get(key);
+    return v.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, v), s);
+}
+
+fn truth(v: Value) bool {
+    return value.truthy(v);
+}
+
+fn first_truthy(f: *const Fields, keys: []const []const u8) Value {
+    for (keys) |k| {
+        const v = f.get(k);
+        if (truth(v)) return v;
+    }
+    return NIL;
+}
+
+/// "P1", "1": the plan or step number meant; another value as it is.
+fn as_number(ev: *Eval, v: Value) Value {
+    if (v.kind != .string) return v;
+    var s = value.as_str(&ev.o, v);
+    if (s.len > 0 and (s[0] == 'P' or s[0] == 'p')) s = s[1..];
+    // Nine digits fit a 32-bit number.
+    if (s.len == 0 or s.len > 9) return v;
+    var n: i64 = 0;
+    for (s) |ch| {
+        if (ch < '0' or ch > '9') return v;
+        n = n * 10 + (ch - '0');
+    }
+    return value.int_value(n);
+}
+
+/// Lua's tostring of a field value; a table gives "table".
+fn val_text(ev: *Eval, v: Value) Allocator.Error![]const u8 {
+    var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+    return switch (v.kind) {
+        .nil => "nil",
+        .bool, .int, .float => try ev.arena.dupe(u8, value.basic_tostring(&ev.o, &buf, v)),
+        .string => try ev.arena.dupe(u8, value.as_str(&ev.o, v)),
+        else => "table",
+    };
+}
+
+fn text_value(ev: *Eval, s: []const u8) Allocator.Error!Value {
+    return value.str_copy(&ev.o, ev.arena, s);
+}
+
+/// The fixes a coordination call likely means, and the mistakes it makes (added to problems).
+fn intent(ev: *Eval, tool: Intent, f: *Fields, problems: *std.ArrayList([]const u8)) LuaFailure!void {
+    const arena = ev.arena;
+    switch (tool) {
+        .plan => {
+            if (f.present("id") and !f.present("plan")) f.move("plan", "id");
+            f.set("plan", as_number(ev, f.get("plan")), number_from(ev, f, "plan"));
+            f.set("step", as_number(ev, f.get("step")), number_from(ev, f, "step"));
+            if (is_str(ev, f, "action", "list") and f.present("plan")) f.set("action", try text_value(ev, "show"), "");
+            if (f.present("criteria")) {
+                try problems.append(arena, "no field criteria: plan_create steps take accept={\"...\"}; step_done takes checks={{n=1,pass=true,note=\"...\"}}");
+                f.remove("criteria");
+            }
+            if (is_str(ev, f, "action", "entry")) try plan_entry(ev, f, problems);
+        },
+        .claim => {
+            if (!f.present("action") and f.present("paths")) f.set("action", try text_value(ev, "claim"), "");
+        },
+        .worker => {
+            if (f.present("arg") and !f.present("id")) f.move("id", "arg");
+            const resume_like = is_str(ev, f, "action", "steer") or is_str(ev, f, "action", "resume");
+            if (resume_like and (!f.present("text") or is_str(ev, f, "text", ""))) {
+                const alt = first_truthy(f, &.{ "message", "msg", "task" });
+                if (alt.kind == .string and value.as_str(&ev.o, alt).len > 0) {
+                    f.set("text", alt, "");
+                    for ([_][]const u8{ "message", "msg", "task" }) |k| f.remove(k);
+                } else {
+                    const act = try val_text(ev, f.get("action"));
+                    const id = first_truthy(f, &.{"id"});
+                    try problems.append(arena, try std.fmt.allocPrint(arena, "{s} needs text: tools.worker{{action=\"{s}\", id={s}, text=\"what to do now\"}}", .{ act, act, if (truth(id)) try val_text(ev, id) else "ID" }));
+                }
+            }
+        },
+        .msg => {
+            if (!f.present("to") or is_str(ev, f, "to", "")) {
+                if (is_str(ev, f, "action", "progress")) {
+                    try problems.append(arena, "progress goes to your supervisor: tools.msg{action=\"progress\", to=\"supervisor\", text=\"...\"}");
+                } else if (is_str(ev, f, "action", "send") or is_str(ev, f, "action", "call")) {
+                    try problems.append(arena, "to is required: \"supervisor\", parent().id, a worker id or name, \"*\" (your tree) or an array of ids");
+                }
+            }
+        },
+    }
+}
+
+/// The `from` of a number field after as_number: the script's field when the value stays.
+fn number_from(ev: *Eval, f: *const Fields, key: []const u8) []const u8 {
+    const v = f.get(key);
+    if (v.kind == .string and as_number(ev, v).kind == .int) return "";
+    return f.from_of(key);
+}
+
+/// plan{action="entry"}: the text under the names models write for it, the kind an entry
+/// with none is, and the mistakes of an entry.
+fn plan_entry(ev: *Eval, f: *Fields, problems: *std.ArrayList([]const u8)) LuaFailure!void {
+    const arena = ev.arena;
+    if (!f.present("text") or is_str(ev, f, "text", "")) {
+        const alt = first_truthy(f, &.{ "body", "summary", "message", "note" });
+        if (alt.kind == .string) f.set("text", alt, "");
+    }
+    for ([_][]const u8{ "body", "message", "note" }) |k| f.remove(k);
+    if (f.present("text")) f.remove("summary");
+    if (!f.present("kind")) f.set("kind", try text_value(ev, if (f.present("verdict")) "review" else "report"), "");
+    if (f.present("state")) {
+        const step = first_truthy(f, &.{"step"});
+        const plan = first_truthy(f, &.{"plan"});
+        const plan_text = if (truth(plan)) try std.fmt.allocPrint(arena, ", plan={s}", .{try val_text(ev, plan)}) else "";
+        try problems.append(arena, try std.fmt.allocPrint(arena, "state belongs to a step, not an entry: step_done{{step={s}{s}}} closes it; an entry only records text", .{ if (truth(step)) try val_text(ev, step) else "N", plan_text }));
+        f.remove("state");
+    }
+    const review = is_str(ev, f, "kind", "review");
+    // A review of a run on no step goes on the reviewer's run.
+    if (!f.present("step") and !(review and !f.present("plan"))) try problems.append(arena, "entry needs step");
+    if (review and !is_str(ev, f, "verdict", "approve") and !is_str(ev, f, "verdict", "changes")) try problems.append(arena, "a review entry needs verdict=approve or verdict=changes");
+    if (f.present("kind") and !review and f.present("verdict")) try problems.append(arena, "verdict belongs to kind=review only");
+    if (!f.present("kind")) try problems.append(arena, "entry needs kind=report|review|task|fix");
+    const text = f.get("text");
+    var blank = true;
+    if (text.kind == .string) {
+        for (value.as_str(&ev.o, text)) |ch| {
+            if (ch != ' ' and ch != '\n' and ch != '\t' and ch != '\r') {
+                blank = false;
+                break;
+            }
+        }
+    }
+    if (blank) try problems.append(arena, "entry needs text");
+}
+
+test "typo_of: a swap, one edit, and no near field" {
+    const valid = [_][]const u8{ "action", "id", "task", "text" };
+    try std.testing.expectEqualStrings("task", typo_of("taks", &valid, &.{"action"}, false));
+    try std.testing.expectEqualStrings("action", typo_of("acton", &valid, &.{"action"}, false));
+    try std.testing.expectEqualStrings("", typo_of("zzz", &valid, &.{"action"}, false));
+}

@@ -2,7 +2,8 @@
 //! §6.1). A chunk load compiles is a new Code in the run arena; the same source and name parse
 //! once a run. string.dump gives "\x1bLuaT" and an index into the run's dumps, so load takes it
 //! back only in the run that made it. loadfile, dofile, require, package and the store helper
-//! reading of load(key) are not part of this runtime (design.md 1.4).
+//! reading of load(key) are not part of this runtime (design.md 1.4). store(key, v) keeps v as
+//! JSON through the host's store; a one-argument load of a kept key gives the value back.
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
@@ -10,6 +11,7 @@ const value = @import("value.zig");
 const eval = @import("eval.zig");
 const eval_ast = @import("eval_ast.zig");
 const lib = @import("lib.zig");
+const json = @import("json.zig");
 const close = @import("close.zig");
 const Parser = @import("parser.zig").Parser;
 const chunk_id = @import("parser.zig").chunk_id;
@@ -24,6 +26,8 @@ const NIL = value.NIL;
 /// The store key limit: a one-argument load of a string this long or
 /// shorter that does not compile gives both readings.
 const STORE_KEY_MAX = 1024;
+/// The longest JSON text store keeps.
+const STORE_VALUE_MAX = 1 << 20;
 const MISSING_KEY = "no stored key of that name; as a Lua chunk: ";
 /// lua.h LUA_SIGNATURE: a binary chunk starts with it; this engine's dumps add the version byte.
 const DUMP_SIG = "\x1bLua";
@@ -48,6 +52,7 @@ pub const State = struct {
 
 pub fn setup(ev: *Eval) Error!void {
     try lib.set_fn(ev, ev.globals, "load", lib_load);
+    try lib.set_fn(ev, ev.globals, "store", lib_store);
     try lib.set_fn(ev, ev.string_lib, "dump", lib_dump);
 }
 
@@ -174,6 +179,13 @@ fn read_pieces(ev: *Eval, reader: Value) Error!Pieces {
 fn lib_load(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const v = lib.arg(args, 0);
+    if (args.len <= 1 and v.kind == .string) {
+        if (ev.host.vtable.load) |load_kept| {
+            if (try load_kept(ev.host.ctx, value.as_str(&ev.o, v), ev.arena)) |kept| {
+                return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, kept)));
+            }
+        }
+    }
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
     var src: []const u8 = undefined;
     var name: []const u8 = undefined;
@@ -206,6 +218,20 @@ fn lib_load(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         return lib.ret2(ev, NIL, msg);
     }
     return r;
+}
+
+/// store(key, v): v as JSON in the host's store, for load(key) later.
+fn lib_store(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const v = lib.arg(args, 1);
+    if (v.kind == .function) return eval.throw_at_caller(ev, "json.encode: function is not a JSON value");
+    const text = try ev.arena.dupe(u8, try json.encode(ev, &.{v}));
+    if (lib.arg(args, 0).kind != .string) return lib.type_error(ev, args, 0, "store", "string");
+    if (text.len > STORE_VALUE_MAX) return eval.throw_at_caller(ev, "value exceeds 1 MiB");
+    const keep = ev.host.vtable.store orelse return eval.throw_at_caller(ev, "store: this run keeps no values");
+    const refused = try keep(ev.host.ctx, value.as_str(&ev.o, lib.arg(args, 0)), text);
+    if (refused.len > 0) return eval.throw_at_caller(ev, refused);
+    return &.{};
 }
 
 /// string.dump.

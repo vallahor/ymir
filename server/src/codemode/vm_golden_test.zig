@@ -1,11 +1,13 @@
 //! The recorded codemode golden: 60 scripts with the text and the calls the codemode
 //! evaluator must give on one fake catalog. A case that calls a helper this server does not
-//! have yet counts as not run, not as a failure.
+//! have yet counts as not run, not as a failure. The diffs and the counts go to the metric file
+//! (metric.zig).
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
+const metric = @import("../metric.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -203,6 +205,7 @@ fn tools_of(arena: Allocator, catalog_json: []const u8) ![]const Tool {
             .schema_json = try std.json.Stringify.valueAlloc(arena, o.get("schema") orelse .null, .{}),
             .effect = effect_of(name),
             .nested_refusal = if (nested) null else reason,
+            .strict = if (o.get("strict")) |s| s.bool else false,
         };
     }
     return out;
@@ -241,7 +244,26 @@ fn without_prelude_lines(arena: Allocator, text: []const u8) Allocator.Error![]c
     return out.items;
 }
 
+/// The bytes of a diff line: an escaped window fits a metric line.
+const DIFF_BYTES_MAX = 900;
+
+/// The part of a text around byte `at`: 80 bytes before, 300 from it.
+fn window(text: []const u8, at: usize) []const u8 {
+    const from = @min(at -| 80, text.len);
+    return text[from..@min(text.len, at + 300)];
+}
+
+/// The text as a Zig string literal body, cut at the buffer's end.
+fn escaped(buffer: *[DIFF_BYTES_MAX]u8, text: []const u8) []const u8 {
+    var writer: std.Io.Writer = .fixed(buffer);
+    // A full buffer cuts the line: the start of the window is the part a reader needs.
+    writer.print("{f}", .{std.zig.fmtString(text)}) catch {};
+    return writer.buffered();
+}
+
 test "codemode vm_golden: the recorded scripts give the recorded text and calls" {
+    var want_buffer: [DIFF_BYTES_MAX]u8 = undefined;
+    var got_buffer: [DIFF_BYTES_MAX]u8 = undefined;
     var passed: u32 = 0;
     var failed: u32 = 0;
     var skipped: u32 = 0;
@@ -263,22 +285,17 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             passed += 1;
         } else if (not_run(result.text)) {
             skipped += 1;
-            std.debug.print("vm_golden {d}: not run\n", .{number});
+            try metric.line("vm_golden {d}: not run", .{number});
         } else {
             failed += 1;
             const want = if (!same_text) row.text else row.calls;
             const got = if (!same_text) result.text else fake.calls.items;
             const at = std.mem.indexOfDiff(u8, want, got) orelse 0;
-            const from = at -| 80;
-            std.debug.print("vm_golden {d}: {s} differ at byte {d}\n  want: {f}\n  got:  {f}\n", .{
-                number,
-                if (!same_text) "text" else "calls",
-                at,
-                std.zig.fmtString(want[@min(from, want.len)..@min(want.len, at + 300)]),
-                std.zig.fmtString(got[@min(from, got.len)..@min(got.len, at + 300)]),
-            });
+            try metric.line("vm_golden {d}: {s} differ at byte {d}", .{ number, if (!same_text) "text" else "calls", at });
+            try metric.line("  want: {s}", .{escaped(&want_buffer, window(want, at))});
+            try metric.line("  got:  {s}", .{escaped(&got_buffer, window(got, at))});
         }
     }
-    std.debug.print("vm_golden: {d} passed, {d} failed, {d} not run, of {d}\n", .{ passed, failed, skipped, number });
+    try metric.line("vm_golden: {d} passed, {d} failed, {d} not run, of {d}", .{ passed, failed, skipped, number });
     try testing.expectEqual(@as(u32, 60), number);
 }
