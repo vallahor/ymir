@@ -117,6 +117,8 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
     return switch (helper) {
         .wait => if (has(args, "\"seconds\":7"))
             .{ .text = "No mail after 7 s.", .details_json = "{\"outcome\":\"timeout\"}" }
+        else if (has(args, "\"call\":9"))
+            .{ .text = "mail #9 from w2: the answer" }
         else if (has(args, "\"mail\":true"))
             .{ .text = "mail #4 from w1: done", .details_json = "{\"outcome\":\"found\",\"mail_id\":4}" }
         else
@@ -505,6 +507,36 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
     try testing.expectEqualStrings("{}", nested[2].args_json);
     try testing.expect(std.mem.startsWith(u8, nested[2].text, "gate: FAIL at tests"));
     try testing.expect(nested[2].failed);
+}
+
+fn run_desk(arena: Allocator, code: []const u8) ![]const u8 {
+    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
+    var desk: Desk = .{ .fake = &fake };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+    return result.text;
+}
+
+test "codemode vm_golden: mail a wait took joins the result when the output does not show it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Taken and dropped: the result shows it under its head.
+    try testing.expectEqualStrings("(no output)\n\n[mail this script took and did not show]\n\nmail #9 from w2: the answer", try run_desk(arena, "wait{mail = true, call = 9}"));
+    // Shown by the script: no note.
+    try testing.expectEqualStrings("mail #9 from w2: the answer", try run_desk(arena, "text(wait{mail = true, call = 9})"));
+    // A wait that took no mail: no note.
+    try testing.expectEqualStrings("(no output)", try run_desk(arena, "pcall(wait, {seconds = 7})"));
+}
+
+test "codemode vm_golden: a filed report gives its line in place of no output, else after the output" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("report filed: pass · s", try run_desk(arena, "done{status = 'pass', summary = 's'}"));
+    try testing.expectEqualStrings("x\nreport filed: pass · s", try run_desk(arena, "text('x') done{status = 'pass', summary = 's'}"));
+    // The output holds the line already: no second line.
+    try testing.expectEqualStrings("pass · s", try run_desk(arena, "text(done{status = 'pass', summary = 's'}.line)"));
 }
 
 test "codemode vm_golden: a gate runner step reads its report from the log its start line names" {

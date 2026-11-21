@@ -321,6 +321,12 @@ const Runner = struct {
     hints: std.ArrayList([]const u8) = .empty,
     /// The explore block of the request's first search: the last note of the result.
     explore_block: []const u8 = "",
+    /// The mail texts the script's waits took, at most MAIL_KEPT_MAX: what the output does not
+    /// show joins the result, so a script that drops a wait's result loses no message.
+    mail: std.ArrayList([]const u8) = .empty,
+    /// The confirmation line of the report the script filed (REPORT_FILED and the result's
+    /// line); empty: none.
+    filed: []const u8 = "",
     /// The time the run's waits took so far (Options.script_wait_cap_ms).
     waited_ms: i64 = 0,
     /// The file changes the script can undo (mark, revert).
@@ -335,6 +341,10 @@ const Runner = struct {
 const NAV_LINES_MAX: usize = 4;
 /// The project's hint lines one run shows.
 const HINT_LINES_MAX: usize = 4;
+/// The mail texts one run keeps for its result.
+const MAIL_KEPT_MAX: usize = 16;
+/// The head of the line that confirms a filed report.
+pub const REPORT_FILED = "report filed: ";
 
 /// The bytes store takes in one run, keys and values.
 const STORE_BYTES_MAX: usize = 4 << 20;
@@ -1421,6 +1431,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     if (helper == .wait) runner.waited_ms += took_ms;
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     if (result.failed) return eval.throw_at_caller(ev, result.text);
+    // A wait that took mail gives its text; the run's result shows it when the output does not.
+    if (helper == .wait and result.details_json.len == 0 and runner.mail.items.len < MAIL_KEPT_MAX) try runner.mail.append(runner.arena, try runner.arena.dupe(u8, result.text));
+    if (helper == .done) runner.filed = try filed_line(runner.arena, result.details_json);
     if (helper == .claim) return claim_result(ev, result);
     // wait{mail=true} that no mail ended: nil and the text.
     if (helper == .wait and std.mem.eql(u8, result.details_json, "{\"outcome\":\"timeout\"}")) return lib.ret2(ev, NIL, try value.str_copy(&ev.o, ev.arena, result.text));
@@ -1428,6 +1441,41 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     if (std.mem.eql(u8, result.details_json, "null")) return lib.ret1(ev, NIL);
     if (result.details_json.len > 0) return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json)));
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+}
+
+/// REPORT_FILED and the line of a filed report's result; empty when the details have none.
+fn filed_line(arena: Allocator, details_json: []const u8) Allocator.Error![]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, details_json, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
+    if (parsed != .object) return "";
+    const line = parsed.object.get("line") orelse return "";
+    if (line != .string or line.string.len == 0) return "";
+    return std.mem.concat(arena, u8, &.{ REPORT_FILED, line.string });
+}
+
+/// `text` and the mail the script's waits took that it does not show.
+fn mail_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (runner.mail.items) |mail| {
+        if (std.mem.find(u8, text, mail) != null) continue;
+        if (out.items.len == 0) try out.appendSlice(runner.arena, "\n\n[mail this script took and did not show]");
+        try out.appendSlice(runner.arena, "\n\n");
+        try out.appendSlice(runner.arena, mail);
+    }
+    if (out.items.len == 0) return text;
+    return std.mem.concat(runner.arena, u8, &.{ text, out.items });
+}
+
+/// `text` with the filed report's line: in place of "(no output)", else on a new line when the
+/// text does not hold it yet.
+fn report_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
+    if (runner.filed.len == 0) return text;
+    const empty = text.len == 0 or std.mem.eql(u8, text, "(no output)");
+    if (empty) return runner.filed;
+    if (std.mem.find(u8, text, runner.filed[REPORT_FILED.len..]) != null) return text;
+    return std.mem.concat(runner.arena, u8, &.{ text, "\n", runner.filed });
 }
 
 /// The arguments of a wait{} that waits at most `left_ms`: a longer `seconds` (or `timeout`, or
@@ -2018,7 +2066,9 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     // The trace comes before the navigation lines: they point past the run.
     if (runner.trace) |*t| try part(&w, arena, "", try t.text(arena, ending));
     var text: []const u8 = if (w.items.len == 0) "(no output)" else w.items;
+    text = try mail_note(runner, text);
     text = try rewrite_note(runner, text);
+    text = try report_note(runner, text);
     text = try with_lines(arena, text, runner.navs.items);
     text = try with_lines(arena, text, runner.hints.items);
     if (runner.explore_block.len > 0) {
