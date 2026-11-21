@@ -481,24 +481,49 @@ fn edit_batch(arena: std.mem.Allocator, context: *const Context, args: Args, str
     const single = replacements.items.len == 1;
     var content = original;
     var first_line: u32 = 0;
+    // The original spans of the edits so far, and the edits that matched the original text.
+    var spans: std.ArrayList(edit_match.Span) = .empty;
+    var mapped: std.ArrayList(usize) = .empty;
     for (replacements.items, 1..) |replacement, number| {
         if (replacement.old.len == 0) return fail(arena, "edit {d}: oldText is empty", .{number});
-        var at = std.mem.find(u8, content, replacement.old) orelse
-            return .{ .text = try edit_match.missing(arena, original, replacement.old, replacement.new, number, shown_path, path, single), .failed = true };
-        if (std.mem.find(u8, content[at + 1 ..], replacement.old) != null) {
-            const pick = if (replacement.near > 0) edit_match.pick_near(content, replacement.old, replacement.near) else null;
-            at = pick orelse
-                return .{ .text = try edit_match.repeated(arena, content, replacement.old, number, shown_path, number > 1), .failed = true };
+        var from_original = false;
+        var at: usize = 0;
+        if (std.mem.find(u8, content, replacement.old)) |found| {
+            at = found;
+            if (std.mem.findPos(u8, content, found + 1, replacement.old) != null) {
+                var pick = if (replacement.near > 0) edit_match.pick_near(content, replacement.old, replacement.near) else null;
+                if (pick == null and number > 1) {
+                    pick = edit_match.staged_at(original, replacement.old, replacement.near, spans.items);
+                    from_original = pick != null;
+                }
+                at = pick orelse
+                    return .{ .text = try edit_match.repeated(arena, content, replacement.old, number, shown_path, number > 1), .failed = true };
+            }
+        } else {
+            const staged = if (number > 1) edit_match.staged_at(original, replacement.old, replacement.near, spans.items) else null;
+            at = staged orelse
+                return .{ .text = try edit_match.missing(arena, original, replacement.old, replacement.new, number, shown_path, path, single), .failed = true };
+            from_original = true;
         }
+        try edit_match.staged_keep(arena, &spans, at, at + replacement.old.len, replacement.new.len);
+        if (from_original) try mapped.append(arena, number);
         if (number == 1) first_line = @intCast(std.mem.count(u8, content[0..at], "\n") + 1);
         content = try std.mem.concat(arena, u8, &.{ content[0..at], replacement.new, content[at + replacement.old.len ..] });
     }
     if (content.len > FILE_BYTES_MAX) return fail(arena, "the edited {s} would be larger than {d} MiB", .{ shown_path, FILE_BYTES_MAX >> 20 });
     store(context, full, content) catch |err| return file_error(arena, shown_path, err);
     const count = replacements.items.len;
-    const text = try std.fmt.allocPrint(arena, "Edited {s} ({d} {s})", .{ shown_path, count, if (count == 1) "change" else "changes" });
+    var text: std.ArrayList(u8) = .empty;
+    try text.print(arena, "Edited {s} ({d} {s})", .{ shown_path, count, if (count == 1) "change" else "changes" });
+    for (mapped.items) |number| {
+        if (number == 2) {
+            try text.appendSlice(arena, "; edit 2 matched the original text; applied after edit 1");
+        } else {
+            try text.print(arena, "; edit {d} matched the original text; applied after edits 1-{d}", .{ number, number - 1 });
+        }
+    }
     const details = if (structured) try json(arena, .{ .path = shown_path, .edits = count, .line = first_line }) else "";
-    return .{ .text = text, .details_json = details };
+    return .{ .text = text.items, .details_json = details };
 }
 
 // walks --------------------------------------------------------------------------------------
@@ -1265,10 +1290,55 @@ test "harness edit: near=LINE picks the match of a repeated oldText closest to t
     try testing.expectEqualStrings("disk original\n", try disk(&fixture, "f.txt"));
 }
 
+test "harness edit: an edits item written against the original file applies there" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const file = "a\nx = 1\nb\nc\n";
+    // Edit 1 adds a copy of edit 2's oldText; edit 2 means the original one.
+    try fixture.put("f.txt", file);
+    const two = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"b\\n\",\"newText\":\"b\\nx = 1\\n\"},{\"oldText\":\"x = 1\\n\",\"newText\":\"x = 2\\n\"}]}", false);
+    try testing.expectEqualStrings("Edited f.txt (2 changes); edit 2 matched the original text; applied after edit 1", two.text);
+    try testing.expectEqualStrings("a\nx = 2\nb\nx = 1\nc\n", try disk(&fixture, "f.txt"));
+    // The third edit names the edits before it.
+    try fixture.put("f.txt", file);
+    const three = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"c\\n\",\"newText\":\"c\\nx = 1\\n\"},{\"oldText\":\"b\\n\",\"newText\":\"B\\n\"},{\"oldText\":\"x = 1\\n\",\"newText\":\"x = 2\\n\"}]}", false);
+    try testing.expectEqualStrings("Edited f.txt (3 changes); edit 3 matched the original text; applied after edits 1-2", three.text);
+    try testing.expectEqualStrings("a\nx = 2\nB\nc\nx = 1\n", try disk(&fixture, "f.txt"));
+    // An earlier edit before the match moves it.
+    try fixture.put("f.txt", "a\nx = 1\nb\n");
+    const moved = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"a\\n\",\"newText\":\"a\\nx = 1\\nq\\n\"},{\"oldText\":\"x = 1\\n\",\"newText\":\"x = 2\\n\"}]}", false);
+    try testing.expect(!moved.failed);
+    try testing.expectEqualStrings("a\nx = 1\nq\nx = 2\nb\n", try disk(&fixture, "f.txt"));
+    // A batch that needs no mapping says nothing more.
+    try fixture.put("f.txt", file);
+    const plain = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"a\\n\",\"newText\":\"A\\n\"},{\"oldText\":\"c\\n\",\"newText\":\"C\\n\"}]}", false);
+    try testing.expectEqualStrings("Edited f.txt (2 changes)", plain.text);
+    // An original match that overlaps an earlier edit fails: not found, then found more than once.
+    try fixture.put("f.txt", file);
+    const covered = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"x = 1\\n\",\"newText\":\"y\\nx = 1\\n\"},{\"oldText\":\"a\\nx = 1\\n\",\"newText\":\"z\\n\"}]}", false);
+    try testing.expect(std.mem.startsWith(u8, covered.text, "edit 2: oldText not found in f.txt after earlier staged edits"));
+    const quoted = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"x = 1\\nb\\n\",\"newText\":\"x = 1\\nb\\nx = 1\\n\"},{\"oldText\":\"x = 1\\n\",\"newText\":\"x = 2\\n\"}]}", false);
+    try testing.expect(std.mem.startsWith(u8, quoted.text, "edit 2: oldText is found more than once in f.txt."));
+    try testing.expectEqualStrings(file, try disk(&fixture, "f.txt"));
+    // Several original matches without near fail.
+    try fixture.put("f.txt", "x = 1\nb\nx = 1\n");
+    const many = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"b\\n\",\"newText\":\"b\\nx = 1\\n\"},{\"oldText\":\"x = 1\\n\",\"newText\":\"x = 2\\n\"}]}", false);
+    try testing.expect(std.mem.startsWith(u8, many.text, "edit 2: oldText is found more than once in f.txt."));
+    try testing.expectEqualStrings("x = 1\nb\nx = 1\n", try disk(&fixture, "f.txt"));
+    // near=19 ties in the staged text (lines 18 and 20) and picks line 20 of the original.
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("f.txt", try near_lines(arena, 30, &.{ 2, 20 }));
+    const near = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"l18\\n\",\"newText\":\"x = 1\\n\"},{\"oldText\":\"x = 1\",\"newText\":\"x = 2\",\"near\":19}]}", false);
+    try testing.expectEqualStrings("Edited f.txt (2 changes); edit 2 matched the original text; applied after edit 1", near.text);
+    try testing.expect(std.mem.startsWith(u8, try disk(&fixture, "f.txt"), "l1\nx = 1\n"));
+    try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "l17\nx = 1\nl19\nx = 2\nl21\n") != null);
+}
+
 test "harness edit: the edit tool takes near at the top and in each edits item" {
     const tool = catalog.TOOLS[@backingInt(catalog.Kind.edit)];
     try testing.expectEqual(2, std.mem.count(u8, tool.schema_json, "\"near\":{\"type\":\"integer\""));
-    try testing.expect(std.mem.endsWith(u8, tool.description, " near=LINE picks the match closest to that line."));
+    try testing.expect(std.mem.endsWith(u8, tool.description, " near=LINE picks the match closest to that line. An edits item written against the original file applies there when it overlaps no earlier item."));
 }
 
 test "harness files: grep rows carry a role and an enclosing definition, find and ls group their names" {

@@ -407,6 +407,61 @@ pub fn pick_near(text: []const u8, old: []const u8, line: u64) ?usize {
     return best;
 }
 
+/// An applied edit's span [start, end) in the original file and its size in the staged text.
+pub const Span = struct { start: usize, end: usize, size: usize };
+
+/// Keeps in `spans` (sorted by start) the original span of the staged range [s, e) that n bytes
+/// replace, merged with the spans of earlier edits it touches (an oldText that quotes their
+/// newText).
+pub fn staged_keep(arena: Allocator, spans: *std.ArrayList(Span), s: usize, e: usize, n: usize) Allocator.Error!void {
+    assert(s <= e);
+    var delta: isize = 0;
+    var pre: isize = 0;
+    var first: usize = 0;
+    var last: ?usize = null;
+    for (spans.items, 0..) |g, j| {
+        const at = @as(isize, @intCast(g.start)) + delta;
+        const change = @as(isize, @intCast(g.size)) - @as(isize, @intCast(g.end - g.start));
+        if (at + @as(isize, @intCast(g.size)) <= @as(isize, @intCast(s))) {
+            delta += change;
+            pre = delta;
+            first = j + 1;
+            continue;
+        }
+        if (at >= @as(isize, @intCast(e))) break;
+        delta += change;
+        last = j;
+    }
+    var start: isize = @as(isize, @intCast(s)) - pre;
+    var end: isize = @as(isize, @intCast(e)) - delta;
+    if (last) |l| {
+        assert(l >= first);
+        start = @min(start, @as(isize, @intCast(spans.items[first].start)));
+        end = @max(end, @as(isize, @intCast(spans.items[l].end)));
+        spans.replaceRangeAssumeCapacity(first, l + 1 - first, &.{});
+    }
+    const size = end + delta - (start + pre) - @as(isize, @intCast(e - s)) + @as(isize, @intCast(n));
+    try spans.insert(arena, first, .{ .start = @intCast(start), .end = @intCast(end), .size = @intCast(size) });
+}
+
+/// The staged offset of an oldText written against the original text: its one match there
+/// (near > 0: near's pick among several, counting the original's lines), when that match
+/// overlaps no span of the earlier edits; null otherwise.
+pub fn staged_at(original: []const u8, old: []const u8, near: u64, spans: []const Span) ?usize {
+    assert(old.len > 0);
+    var a = std.mem.find(u8, original, old) orelse return null;
+    if (std.mem.findPos(u8, original, a + 1, old) != null) {
+        if (near == 0) return null;
+        a = pick_near(original, old, near) orelse return null;
+    }
+    var delta: isize = 0;
+    for (spans) |g| {
+        if (a < g.end and a + old.len > g.start) return null;
+        if (g.end <= a) delta += @as(isize, @intCast(g.size)) - @as(isize, @intCast(g.end - g.start));
+    }
+    return @intCast(@as(isize, @intCast(a)) + delta);
+}
+
 const testing = std.testing;
 
 fn lines_of(arena: Allocator, text: []const u8) ![]const []const u8 {
@@ -545,4 +600,21 @@ test "harness edit match: a file over HINT_LINES_MAX lines gets no hint" {
     const file = try arena.alloc(u8, HINT_LINES_MAX);
     @memset(file, '\n');
     try testing.expectEqualStrings("edit 1: oldText not found in f.txt (it must match exactly, whitespace included). Original disk context (earlier edits in this batch were not applied): ", try missing(arena, file, "x", "y", 1, "f.txt", "f.txt", true));
+}
+
+test "harness edit match: a staged span merges the earlier spans its oldText touches" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var spans: std.ArrayList(Span) = .empty;
+    // "a\nb\n": a -> A, then "A\nb" -> Z covers the first span.
+    try staged_keep(arena, &spans, 0, 1, 1);
+    try staged_keep(arena, &spans, 0, 3, 1);
+    try testing.expectEqualSlices(Span, &.{.{ .start = 0, .end = 3, .size = 1 }}, spans.items);
+    // A match after a span that grew moves by its growth.
+    spans.clearRetainingCapacity();
+    try staged_keep(arena, &spans, 0, 2, 10);
+    try testing.expectEqual(10, staged_at("a\nx = 1\nb\n", "x = 1\n", 0, spans.items));
+    // A match that overlaps a span is none.
+    try testing.expectEqual(null, staged_at("a\nx = 1\nb\n", "a\nx", 0, spans.items));
 }
