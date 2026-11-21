@@ -190,6 +190,9 @@ pub const Native = struct {
     policy_pinned: bool = false,
     /// The code tooling block: kept as the policy block is (under `mutex`).
     tooling: tooling.Block = .{},
+    /// Gives the tooling block again at a request, at most every `tooling.RECHECK_NS`.
+    tooling_source: ?tooling.Source = null,
+    tooling_checked_ns: u64 = 0,
     /// The last fold's id (0: none).
     fold_id: u64 = 0,
     folds: u32 = 0,
@@ -420,6 +423,21 @@ pub const Native = struct {
         native.lock();
         defer native.unlock();
         try native.tooling.set(native.gpa, text);
+    }
+
+    /// The source of the tooling recheck; the block set now counts as checked now.
+    pub fn set_tooling_source(native: *Native, source: tooling.Source) void {
+        native.tooling_source = source;
+        native.tooling_checked_ns = native.clock.monotonic_ns();
+    }
+
+    /// Checks the code tooling again when `tooling.RECHECK_NS` passed since the last check.
+    fn tooling_recheck(native: *Native, arena: Allocator) error{OutOfMemory}!void {
+        const source = native.tooling_source orelse return;
+        const now = native.clock.monotonic_ns();
+        if (now -| native.tooling_checked_ns < tooling.RECHECK_NS) return;
+        native.tooling_checked_ns = now;
+        try native.set_tooling_block(try source.block(source.context, arena));
     }
 
     /// A tooling block the model does not know yet: one notice, stored as the policy's is.
@@ -775,6 +793,7 @@ pub const Native = struct {
         var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        try native.tooling_recheck(arena);
         const pin = try native.prefix(arena);
         try native.save(false);
         try native.policy_notice(arena);

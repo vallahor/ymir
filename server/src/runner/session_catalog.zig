@@ -111,6 +111,9 @@ pub const SessionCatalog = struct {
     policy_hooks: PolicyHooks,
     agent_tools: AgentTools,
     probe: tooling.SystemProbe,
+    /// The project's code file types, listed once at the first tooling block.
+    file_types: ?[]const tooling.FileType = null,
+    file_types_arena: std.heap.ArenaAllocator,
 
     /// The language table until the runner gives the session's (`set_table`).
     const EMPTY_TABLE: languages.Table = .{};
@@ -190,6 +193,8 @@ pub const SessionCatalog = struct {
         errdefer comptime unreachable;
         session.probe = .init(gpa, io, &EMPTY_TABLE, inputs.path_env);
         session.probe.store = &session.store;
+        session.file_types = null;
+        session.file_types_arena = .init(gpa);
         // The read and grep definition forms use the same finder.
         inputs.harness.context.finder = session.trees.finder();
     }
@@ -197,6 +202,7 @@ pub const SessionCatalog = struct {
     /// No call may be open: the agent is gone.
     pub fn deinit(session: *SessionCatalog) void {
         session.harness.context.finder = null;
+        session.file_types_arena.deinit();
         session.probe.deinit();
         session.agent_tools.deinit(session.gpa);
         session.codemode.deinit();
@@ -228,16 +234,32 @@ pub const SessionCatalog = struct {
     }
 
     /// The code tooling block of the files under `root` now; "" when no tool covers a type.
+    /// The files are listed at the first call only; each call checks the tools again.
     pub fn tooling_block(session: *SessionCatalog, arena: Allocator, root: []const u8) Allocator.Error![]const u8 {
-        const walked = try files.walk(arena, session.io, root);
-        var listing: std.ArrayList(u8) = .empty;
-        for (walked.files.items, 0..) |path, index| {
-            if (index == tooling.FILES_MAX) break;
-            if (index > 0) try listing.append(arena, 0);
-            try listing.appendSlice(arena, path);
-        }
-        const file_types = try tooling.file_types(arena, listing.items);
+        const file_types = session.file_types orelse listed: {
+            const kept = session.file_types_arena.allocator();
+            const walked = try files.walk(arena, session.io, root);
+            var listing: std.ArrayList(u8) = .empty;
+            for (walked.files.items, 0..) |path, index| {
+                if (index == tooling.FILES_MAX) break;
+                if (index > 0) try listing.append(arena, 0);
+                try listing.appendSlice(arena, path);
+            }
+            const found = try tooling.file_types(kept, listing.items);
+            session.file_types = found;
+            break :listed found;
+        };
         return tooling.section(arena, file_types, session.probe.probe());
+    }
+
+    /// The tooling recheck of the agent: the listed file types against the probe now.
+    pub fn tooling_source(session: *SessionCatalog) tooling.Source {
+        return .{ .context = session, .block = tooling_again };
+    }
+
+    fn tooling_again(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+        const session: *SessionCatalog = @ptrCast(@alignCast(context));
+        return tooling.section(arena, session.file_types orelse &.{}, session.probe.probe());
     }
 };
 

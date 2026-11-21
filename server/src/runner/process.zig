@@ -52,6 +52,7 @@ const store = @import("../store/store.zig");
 const server_db = @import("../store/server_db.zig");
 const prices = @import("../spend/prices.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
+const tooling = @import("../codemode/tooling.zig");
 const plugin = @import("../plugin/root.zig");
 const codec = @import("../wire/codec.zig");
 const worker_db = @import("../workers/db.zig");
@@ -524,6 +525,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
         try models.set_tooling_block(try session_catalog.tooling_block(scratch.allocator(), root));
+        models.set_tooling_source(session_catalog.tooling_source());
     }
     var pin_kv: PinKv = .{ .db = runner.writer.db };
     models.set_pins(pin_kv.store());
@@ -822,6 +824,8 @@ const Models = struct {
     policy_text: []u8 = &.{},
     /// The code tooling block (owned); empty: none.
     tooling_text: []u8 = &.{},
+    /// The recheck of the tooling block at a request.
+    tooling_source: ?tooling.Source = null,
     gate: agent_module.Gate = .none,
     /// The tools of the native agent; set before the first `select`.
     tools: tools_module.Tools = .none,
@@ -862,6 +866,11 @@ const Models = struct {
         models.gpa.free(models.tooling_text);
         models.tooling_text = owned;
         if (models.native_ready) try models.native.set_tooling_block(owned);
+    }
+
+    fn set_tooling_source(models: *Models, source: tooling.Source) void {
+        models.tooling_source = source;
+        if (models.native_ready) models.native.set_tooling_source(source);
     }
 
     fn set_gate(models: *Models, gate: agent_module.Gate) void {
@@ -945,6 +954,7 @@ const Models = struct {
             models.native.log = models.log;
             // No memory for the block: the agent runs without it.
             models.native.set_tooling_block(models.tooling_text) catch {};
+            if (models.tooling_source) |source| models.native.set_tooling_source(source);
             models.native_ready = true;
         }
         models.slot = slot;
