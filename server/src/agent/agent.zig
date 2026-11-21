@@ -847,6 +847,8 @@ pub const Native = struct {
         lane: tools_module.Lane = .read,
         result: tools_module.Result = .{ .text = history_module.NOT_STARTED, .is_error = true },
         allowed: bool = false,
+        /// The gate refused the call: for the guide it ran nothing.
+        refused: bool = false,
         arena: std.heap.ArenaAllocator,
     };
 
@@ -866,7 +868,8 @@ pub const Native = struct {
             const call = block.tool_call;
             slots[count_calls] = .{
                 .call = .{ .id = call.id, .name = call.name, .args_json = if (call.args_json.len > 0) call.args_json else "{}" },
-                // A tool outside the catalog (codemode) may change the tree: it runs alone.
+                // A tool outside the catalog (codemode, an MCP tool) may change the tree: it
+                // runs alone.
                 .lane = if (catalog.kind_of(call.name)) |kind| native.tools.lane(kind) else .bash,
                 .arena = .init(native.gpa),
             };
@@ -896,6 +899,7 @@ pub const Native = struct {
             .args = slot.call.args_json,
             .text = slot.result.text,
             .failed = slot.result.is_error,
+            .refused = slot.refused,
         };
         var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
         defer arena_state.deinit();
@@ -920,6 +924,7 @@ pub const Native = struct {
             .allow => return true,
             .deny => |why| {
                 slot.result = .{ .text = try arena.dupe(u8, why), .is_error = true };
+                slot.refused = true;
                 return false;
             },
             .ask => |approval| {
@@ -944,6 +949,7 @@ pub const Native = struct {
                 if (native.stopped()) return false;
                 if (native.answer_allow) return true;
                 slot.result = .{ .text = seam.FakeAgent.USER_DENIED, .is_error = true };
+                slot.refused = true;
                 return false;
             },
         }
