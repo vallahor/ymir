@@ -263,3 +263,21 @@ pub extern "advapi32" fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
     SecurityDescriptor: *?*anyopaque,
     SecurityDescriptorSize: ?*ULONG,
 ) callconv(.winapi) BOOL;
+pub extern "advapi32" fn GetSecurityInfo(
+    handle: HANDLE,
+    ObjectType: c_int,
+    SecurityInfo: DWORD,
+    ppsidOwner: ?*?*anyopaque,
+    ppsidGroup: ?*?*anyopaque,
+    ppDacl: ?*?*anyopaque,
+    ppSacl: ?*?*anyopaque,
+    ppSecurityDescriptor: *?*anyopaque,
+) callconv(.winapi) DWORD;
+pub extern "advapi32" fn GetAce(pAcl: *anyopaque, dwAceIndex: DWORD, pAce: *?*anyopaque) callconv(.winapi) BOOL;
+pub extern "advapi32" fn IsWellKnownSid(pSid: *anyopaque, WellKnownSidType: c_int) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetFileInformationByHandleEx(
+    hFile: HANDLE,
+    FileInformationClass: c_int,
+    lpFileInformation: *anyopaque,
+    dwBufferSize: DWORD,
+) callconv(.winapi) BOOL;
