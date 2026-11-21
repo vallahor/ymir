@@ -1,0 +1,483 @@
+//! The syntax finder: definitions and references from a tree-sitter tree. A file's grammar comes
+//! from its extension: a user grammar of the store wins, then a built-in grammar, then a pinned
+//! grammar the store downloads and compiles. A file with no grammar, or one whose grammar failed,
+//! gets the line finder's answer.
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const ts = @import("ts.zig");
+const grammars = @import("grammars.zig");
+const installer = @import("installer.zig");
+const finder_module = @import("../scout/finder.zig");
+const line_finder = @import("../scout/line_finder.zig");
+
+const Def = finder_module.Def;
+const DefKind = finder_module.DefKind;
+const Ref = finder_module.Ref;
+const RefKind = finder_module.RefKind;
+const Finder = finder_module.Finder;
+const Grammar = grammars.Grammar;
+
+/// The largest file parsed; a larger one gets the line finder (tree-sitter lengths are u32).
+pub const SOURCE_BYTES_MAX: u32 = 16 << 20;
+/// Query matches read per file at most.
+const MATCHES_MAX: u32 = 1 << 20;
+/// Tree nodes a reference walk visits at most.
+const NODES_MAX: u32 = 1 << 24;
+/// References kept per file at most.
+pub const REFS_MAX: u32 = 2_000;
+/// Items open around one item at most; a deeper item is left out.
+const DEPTH_MAX: u32 = 64;
+/// Parents an item climbs at most to hold its names or to reach its declaration.
+const CLIMB_MAX: u32 = 16;
+/// Captures of one match read at most.
+const CAPTURES_MAX: u32 = 64;
+
+pub const TreeFinder = struct {
+    line: line_finder.LineFinder = .{},
+    /// Downloaded and user grammars; null: the built-ins only.
+    store: ?*installer.Store = null,
+
+    const VTABLE: Finder.VTable = .{ .defs = defs_entry, .refs = refs_entry, .note = note_entry };
+
+    pub fn finder(tree_finder: *TreeFinder) Finder {
+        return .{ .context = tree_finder, .vtable = &VTABLE };
+    }
+
+    /// The grammar of a path, or null: the line finder answers.
+    pub fn grammar_of(tree_finder: *TreeFinder, path: []const u8) ?Grammar {
+        const extension = grammars.extension_of(path);
+        if (tree_finder.store) |store| {
+            if (store.user_grammar(extension)) |grammar| return grammar;
+        }
+        const known = grammars.known_of_extension(extension) orelse return null;
+        return switch (known) {
+            .builtin => |builtin| grammars.builtin_grammar(builtin),
+            .download => |download| if (tree_finder.store) |store| store.download_grammar(download) else null,
+        };
+    }
+
+    fn defs_entry(context: *anyopaque, arena: Allocator, path: []const u8, data: []const u8) Allocator.Error!?[]const Def {
+        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+        if (tree_finder.grammar_of(path)) |grammar| {
+            if (try defs(arena, grammar, data)) |found| return found;
+        }
+        return tree_finder.line.finder().defs(arena, path, data);
+    }
+
+    fn refs_entry(context: *anyopaque, arena: Allocator, path: []const u8, data: []const u8, name: []const u8) Allocator.Error!?[]const Ref {
+        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+        if (tree_finder.grammar_of(path)) |grammar| {
+            if (try refs(arena, grammar, data, name)) |found| return found;
+        }
+        return tree_finder.line.finder().refs(arena, path, data, name);
+    }
+
+    fn note_entry(context: *anyopaque, path: []const u8) ?[]const u8 {
+        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+        const store = tree_finder.store orelse return null;
+        return store.note_of(grammars.extension_of(path));
+    }
+};
+
+/// One parse: the parser, its tree and the outline query. `open` gives null when a step fails.
+const Parsed = struct {
+    parser: *ts.Parser,
+    tree: *ts.Tree,
+    query: *ts.Query,
+
+    fn open(grammar: Grammar, data: []const u8) ?Parsed {
+        if (data.len > SOURCE_BYTES_MAX) return null;
+        const parser = ts.ts_parser_new() orelse return null;
+        if (!ts.ts_parser_set_language(parser, grammar.language)) {
+            ts.ts_parser_delete(parser);
+            return null;
+        }
+        const tree = ts.ts_parser_parse_string(parser, null, data.ptr, @intCast(data.len)) orelse {
+            ts.ts_parser_delete(parser);
+            return null;
+        };
+        var error_offset: u32 = 0;
+        var error_type: ts.QueryError = .none;
+        const query = ts.ts_query_new(grammar.language, grammar.outline.ptr, @intCast(grammar.outline.len), &error_offset, &error_type) orelse {
+            ts.ts_tree_delete(tree);
+            ts.ts_parser_delete(parser);
+            return null;
+        };
+        return .{ .parser = parser, .tree = tree, .query = query };
+    }
+
+    fn close(parsed: Parsed) void {
+        ts.ts_query_delete(parsed.query);
+        ts.ts_tree_delete(parsed.tree);
+        ts.ts_parser_delete(parsed.parser);
+    }
+};
+
+/// What a capture of an outline query is for.
+const Role = enum { none, item, name };
+
+const ROLES = std.StaticStringMap(Role).initComptime(.{ .{ "item", .item }, .{ "name", .name } });
+
+/// One outline item before nesting: its bytes, its name bytes, its rows (from 0) and its kind.
+const Item = struct {
+    start: u32,
+    end: u32,
+    name_start: u32,
+    name_end: u32,
+    first_row: u32,
+    last_row: u32,
+    kind: DefKind,
+
+    fn before(_: void, a: Item, b: Item) bool {
+        if (a.start != b.start) return a.start < b.start;
+        if (a.end != b.end) return a.end > b.end;
+        return a.name_start < b.name_start;
+    }
+};
+
+/// The definitions of `data` with `grammar`, in source order; null: the parse or the query failed.
+pub fn defs(arena: Allocator, grammar: Grammar, data: []const u8) Allocator.Error!?[]const Def {
+    const parsed = Parsed.open(grammar, data) orelse return null;
+    defer parsed.close();
+    const items = try outline(arena, parsed, data) orelse return null;
+    return try nest(arena, items, data);
+}
+
+/// The outline items of a parse, sorted, each once; null: no query cursor.
+fn outline(arena: Allocator, parsed: Parsed, data: []const u8) Allocator.Error!?[]const Item {
+    const query = parsed.query;
+    const roles = try arena.alloc(Role, ts.ts_query_capture_count(query));
+    for (roles, 0..) |*role, index| {
+        var length: u32 = 0;
+        const name = ts.ts_query_capture_name_for_id(query, @intCast(index), &length);
+        role.* = ROLES.get(name[0..length]) orelse .none;
+    }
+    const cursor = ts.ts_query_cursor_new() orelse return null;
+    defer ts.ts_query_cursor_delete(cursor);
+    ts.ts_query_cursor_exec(cursor, query, ts.ts_tree_root_node(parsed.tree));
+
+    var items: std.ArrayList(Item) = .empty;
+    var match: ts.QueryMatch = undefined;
+    var matches: u32 = 0;
+    while (matches < MATCHES_MAX and ts.ts_query_cursor_next_match(cursor, &match)) : (matches += 1) {
+        if (!predicates_pass(query, match, data)) continue;
+        const captures = match.captures[0..@min(match.capture_count, CAPTURES_MAX)];
+        var item_count: u32 = 0;
+        for (captures) |capture| item_count += @intFromBool(roles[capture.index] == .item);
+        for (captures, 0..) |capture, at| {
+            if (roles[capture.index] != .item) continue;
+            if (item_of(captures, roles, at, item_count)) |item| try items.append(arena, item);
+        }
+    }
+    std.mem.sort(Item, items.items, {}, Item.before);
+    // The same item from two patterns (or one pattern twice) is kept once.
+    var kept: usize = 0;
+    for (items.items, 0..) |item, index| {
+        if (index > 0) {
+            const last = items.items[kept - 1];
+            if (last.start == item.start and last.end == item.end and last.name_start == item.name_start) continue;
+        }
+        items.items[kept] = item;
+        kept += 1;
+    }
+    return items.items[0..kept];
+}
+
+/// The item of capture `at` with the names it owns (each name goes to its smallest holding item
+/// of the match); null: it owns no name.
+fn item_of(captures: []const ts.QueryCapture, roles: []const Role, at: usize, item_count: u32) ?Item {
+    var name_start: u32 = std.math.maxInt(u32);
+    var name_end: u32 = 0;
+    for (captures) |name| {
+        if (roles[name.index] != .name) continue;
+        const start = ts.ts_node_start_byte(name.node);
+        const end = ts.ts_node_end_byte(name.node);
+        var owner: ?usize = null;
+        var size: u32 = std.math.maxInt(u32);
+        for (captures, 0..) |item, index| {
+            if (roles[item.index] != .item) continue;
+            const item_start = ts.ts_node_start_byte(item.node);
+            const item_end = ts.ts_node_end_byte(item.node);
+            if (item_start <= start and item_end >= end and item_end - item_start < size) {
+                owner = index;
+                size = item_end - item_start;
+            }
+        }
+        const owned = if (owner) |index| index == at else item_count == 1;
+        if (!owned) continue;
+        name_start = @min(name_start, start);
+        name_end = @max(name_end, end);
+    }
+    if (name_start == std.math.maxInt(u32)) return null;
+    // The item holds its names: a narrow @item (one identifier) climbs to its declaration.
+    var node = captures[at].node;
+    var climbs: u32 = 0;
+    while (climbs < CLIMB_MAX and (ts.ts_node_start_byte(node) > name_start or ts.ts_node_end_byte(node) < name_end)) : (climbs += 1) {
+        const parent = ts.ts_node_parent(node);
+        if (ts.ts_node_is_null(parent)) break;
+        node = parent;
+    }
+    const declaration = if (ts.ts_node_named_child_count(node) == 0) declaration_of(node) else node;
+    const start_point = ts.ts_node_start_point(node);
+    const end_point = ts.ts_node_end_point(node);
+    // A node that ends with its line end (a Markdown section) ends on the line before.
+    const last_row = if (end_point.column == 0 and end_point.row > start_point.row) end_point.row - 1 else end_point.row;
+    return .{
+        .start = ts.ts_node_start_byte(node),
+        .end = ts.ts_node_end_byte(node),
+        .name_start = name_start,
+        .name_end = name_end,
+        .first_row = start_point.row,
+        .last_row = last_row,
+        .kind = kind_of(declaration),
+    };
+}
+
+/// The nearest declaration above a leaf item (a destructured or grouped name), else the leaf.
+fn declaration_of(node: ts.Node) ts.Node {
+    var current = node;
+    var climbs: u32 = 0;
+    while (climbs < CLIMB_MAX) : (climbs += 1) {
+        const node_type = ts.kind(current);
+        if (std.mem.eql(u8, node_type, "field") or std.mem.find(u8, node_type, "declaration") != null or
+            std.mem.find(u8, node_type, "declarator") != null or std.mem.endsWith(u8, node_type, "_spec")) return current;
+        const parent = ts.ts_node_parent(current);
+        if (ts.ts_node_is_null(parent)) return node;
+        current = parent;
+    }
+    return node;
+}
+
+/// The kind of a declaration; a constant or a variable that holds a type or a function takes
+/// the kind of its value (`const Point = struct {...}`, `const f = () => {}`).
+fn kind_of(declaration: ts.Node) DefKind {
+    const kind = grammars.kind_of_node_type(ts.kind(declaration));
+    if (kind != .constant and kind != .variable) return kind;
+    const count = @min(ts.ts_node_named_child_count(declaration), 8);
+    for (0..count) |index| {
+        const child = ts.ts_node_named_child(declaration, @intCast(index));
+        const child_kind = grammars.kind_of_node_type(ts.kind(child));
+        switch (child_kind) {
+            .@"struct", .@"enum", .@"union", .class, .interface, .type, .function => return child_kind,
+            else => {},
+        }
+    }
+    return kind;
+}
+
+/// One open item while the items nest: `kept` false is a dropped local, and what it holds is
+/// dropped too.
+const Open = struct { end: u32, start: u32, kept: bool, kind: DefKind };
+
+/// The definitions of sorted items. A constant or a variable inside a function body is a local
+/// and is left out; a function inside a type is a method.
+fn nest(arena: Allocator, items: []const Item, data: []const u8) Allocator.Error![]const Def {
+    var out: std.ArrayList(Def) = try .initCapacity(arena, items.len);
+    var stack_buffer: [DEPTH_MAX]Open = undefined;
+    var stack: std.ArrayList(Open) = .initBuffer(&stack_buffer);
+    for (items) |item| {
+        while (stack.items.len > 0) {
+            const top = stack.items[stack.items.len - 1];
+            if (top.end > item.start and !(top.start == item.start and top.end == item.end)) break;
+            _ = stack.pop();
+        }
+        var inside_body = false;
+        for (stack.items) |open| inside_body = inside_body or !open.kept or open.kind == .function or open.kind == .method;
+        const parent: ?Open = if (stack.items.len > 0) stack.items[stack.items.len - 1] else null;
+        var kind = item.kind;
+        const local = inside_body and (kind == .constant or kind == .variable);
+        const dropped = if (parent) |p| !p.kept else false;
+        if (local or dropped) {
+            stack.appendBounded(.{ .start = item.start, .end = item.end, .kept = false, .kind = kind }) catch continue;
+            continue;
+        }
+        if (parent) |p| {
+            if (kind == .function and p.kind != .function and p.kind != .method and p.kind != .module and p.kind != .section) kind = .method;
+        }
+        stack.appendBounded(.{ .start = item.start, .end = item.end, .kept = true, .kind = kind }) catch continue;
+        out.appendAssumeCapacity(.{
+            .name = try squash(arena, data[item.name_start..item.name_end]),
+            .kind = kind,
+            .first = item.first_row + 1,
+            .last = item.last_row + 1,
+        });
+    }
+    return out.items;
+}
+
+/// A name over several lines (a heading, an `impl A for B`) on one line, runs of white space as
+/// one space.
+fn squash(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.findAny(u8, name, "\r\n\t") == null) return name;
+    var out: std.ArrayList(u8) = try .initCapacity(arena, name.len);
+    var space = false;
+    for (name) |byte| {
+        if (std.ascii.isWhitespace(byte)) {
+            space = out.items.len > 0;
+            continue;
+        }
+        if (space) out.appendAssumeCapacity(' ');
+        space = false;
+        out.appendAssumeCapacity(byte);
+    }
+    return out.items;
+}
+
+const Predicate = enum { @"eq?", @"not-eq?", @"any-of?", @"not-any-of?" };
+
+/// Whether a match passes the text predicates of its pattern (eq?, any-of? and their not-
+/// forms). Another predicate fails the match: a DSL pattern (Ruby's `describe`) must not take
+/// every call. Directives (`#set!`) are skipped.
+fn predicates_pass(query: *const ts.Query, match: ts.QueryMatch, data: []const u8) bool {
+    var step_count: u32 = 0;
+    const steps = ts.ts_query_predicates_for_pattern(query, match.pattern_index, &step_count);
+    var at: u32 = 0;
+    while (at < step_count) {
+        var end = at;
+        while (end < step_count and steps[end].type != .done) end += 1;
+        const predicate = steps[at..end];
+        at = end + 1;
+        if (predicate.len == 0 or predicate[0].type != .string) continue;
+        const operator = string_value(query, predicate[0].value_id);
+        if (std.mem.endsWith(u8, operator, "!")) continue;
+        const known = std.meta.stringToEnum(Predicate, operator) orelse return false;
+        const args = predicate[1..];
+        if (args.len < 2 or args[0].type != .capture) return false;
+        const subject = capture_text(match, args[0].value_id, data) orelse continue;
+        var any = false;
+        for (args[1..]) |arg| {
+            const value = switch (arg.type) {
+                .string => string_value(query, arg.value_id),
+                .capture => capture_text(match, arg.value_id, data) orelse "",
+                .done => "",
+            };
+            any = any or std.mem.eql(u8, subject, value);
+        }
+        const pass = switch (known) {
+            .@"eq?", .@"any-of?" => any,
+            .@"not-eq?", .@"not-any-of?" => !any,
+        };
+        if (!pass) return false;
+    }
+    return true;
+}
+
+fn string_value(query: *const ts.Query, id: u32) []const u8 {
+    var length: u32 = 0;
+    const value = ts.ts_query_string_value_for_id(query, id, &length);
+    return value[0..length];
+}
+
+fn capture_text(match: ts.QueryMatch, id: u32, data: []const u8) ?[]const u8 {
+    for (match.captures[0..match.capture_count]) |capture| {
+        if (capture.index == id) return ts.text(capture.node, data);
+    }
+    return null;
+}
+
+/// The uses of `name` (its last part after `.` or `:`) in `data`, one per line in line order:
+/// identifier leaves outside strings, a word in a comment as `comment`, a callee as `call`. The
+/// names of the definitions are left out. Null: the parse failed.
+pub fn refs(arena: Allocator, grammar: Grammar, data: []const u8, name: []const u8) Allocator.Error!?[]const Ref {
+    var word = name;
+    if (std.mem.findLastAny(u8, word, ".:")) |cut| word = word[cut + 1 ..];
+    var out: std.ArrayList(Ref) = .empty;
+    if (word.len == 0) return out.items;
+    const parsed = Parsed.open(grammar, data) orelse return null;
+    defer parsed.close();
+    const items = try outline(arena, parsed, data) orelse return null;
+
+    var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(parsed.tree));
+    defer ts.ts_tree_cursor_delete(&cursor);
+    var visited: u32 = 0;
+    walk: while (visited < NODES_MAX and out.items.len < REFS_MAX) : (visited += 1) {
+        const node = ts.ts_tree_cursor_current_node(&cursor);
+        const node_type = ts.kind(node);
+        var descend = true;
+        if (std.mem.find(u8, node_type, "comment") != null) {
+            descend = false;
+            try comment_refs(arena, &out, node, data, word);
+        } else if (std.mem.find(u8, node_type, "string") != null or std.mem.eql(u8, node_type, "heredoc_body")) {
+            descend = false;
+        } else if (ts.ts_node_child_count(node) == 0) {
+            descend = false;
+            if (ts.ts_node_is_named(node) and std.mem.eql(u8, ts.text(node, data), word) and !is_definition_name(items, ts.ts_node_start_byte(node))) {
+                const kind: RefKind = if (is_callee(node, data)) .call else .ref;
+                try add_ref(arena, &out, ts.ts_node_start_point(node).row + 1, kind);
+            }
+        }
+        if (descend and ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
+        }
+    }
+    return out.items;
+}
+
+fn is_definition_name(items: []const Item, start: u32) bool {
+    for (items) |item| {
+        if (item.name_start <= start and start < item.name_end) return true;
+    }
+    return false;
+}
+
+/// A leaf followed by `(` under a call node (at most 3 parents up): the callee of a call.
+fn is_callee(node: ts.Node, data: []const u8) bool {
+    const after = std.mem.trimStart(u8, data[ts.ts_node_end_byte(node)..], " \t");
+    if (after.len == 0 or after[0] != '(') return false;
+    var current = node;
+    for (0..3) |_| {
+        current = ts.ts_node_parent(current);
+        if (ts.ts_node_is_null(current)) return false;
+        const node_type = ts.kind(current);
+        if (std.mem.find(u8, node_type, "call") != null or std.mem.find(u8, node_type, "invocation") != null) return true;
+    }
+    return false;
+}
+
+/// The lines of a comment that hold `word` as a whole word.
+fn comment_refs(arena: Allocator, out: *std.ArrayList(Ref), node: ts.Node, data: []const u8, word: []const u8) Allocator.Error!void {
+    const comment = ts.text(node, data);
+    var row = ts.ts_node_start_point(node).row;
+    var from: usize = 0;
+    var line_start: usize = 0;
+    while (std.mem.findPos(u8, comment, from, word)) |at| {
+        from = at + 1;
+        const end = at + word.len;
+        const before_ok = at == 0 or !is_word_byte(comment[at - 1]);
+        const after_ok = end >= comment.len or !is_word_byte(comment[end]);
+        if (!before_ok or !after_ok) continue;
+        row += @intCast(std.mem.count(u8, comment[line_start..at], "\n"));
+        line_start = at;
+        try add_ref(arena, out, row + 1, .comment);
+    }
+}
+
+fn is_word_byte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+
+/// One reference per line: a later use on the same line keeps the strongest kind (a call, then
+/// a reference, then a comment).
+fn add_ref(arena: Allocator, out: *std.ArrayList(Ref), line: u32, kind: RefKind) Allocator.Error!void {
+    if (out.items.len > 0) {
+        const last = &out.items[out.items.len - 1];
+        if (last.line == line) {
+            if (strength(kind) > strength(last.kind)) last.kind = kind;
+            return;
+        }
+        // Nodes come in source order; a grammar that breaks it loses the out-of-order use.
+        if (last.line > line) return;
+    }
+    if (out.items.len >= REFS_MAX) return;
+    try out.append(arena, .{ .line = line, .kind = kind });
+}
+
+fn strength(kind: RefKind) u8 {
+    return switch (kind) {
+        .comment => 0,
+        .ref => 1,
+        .call => 2,
+    };
+}

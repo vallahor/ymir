@@ -1,4 +1,5 @@
-//! Scout tests over a file tree in memory and the line finder.
+//! Scout tests over a file tree in memory and the tree-sitter finder (the line finder for the
+//! files no grammar reads).
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -6,7 +7,7 @@ const tree_module = @import("tree.zig");
 const query = @import("query.zig");
 const render = @import("render.zig");
 const packet_module = @import("packet.zig");
-const line_finder = @import("line_finder.zig");
+const tree_finder = @import("../syntax/tree_finder.zig");
 
 const File = struct { path: []const u8, data: []const u8 };
 
@@ -101,7 +102,7 @@ const Run = struct {
 /// test with its text.
 fn run(arena: Allocator, files: []const File, request: []const u8, bounds: query.Bounds) !Run {
     var memory: MemoryTree = .{ .files = files };
-    var finder_state: line_finder.LineFinder = .{};
+    var finder_state: tree_finder.TreeFinder = .{};
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, request, .{});
     const parsed = switch (try query.parse(arena, value)) {
         .request => |r| r,
@@ -211,6 +212,18 @@ test "scout query: a body from occurrences takes the enclosing definitions of th
     try testing.expectEqual(packet_module.Status.ok, b.status);
     try testing.expectEqualStrings("main", b.groups.items[0].symbols.items[0].name);
     try testing.expect(std.mem.find(u8, out.text, "4:     helper(1);\n") != null);
+}
+
+test "scout query: a grammar the line finder does not know gives the symbols of its files" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{.{ .path = "src/Point.java", .data = "class Point {\n  int sum() {\n    return 1;\n  }\n}\n" }};
+    const out = try run(arena, &files,
+        \\{"path":"src","queries":[{"id":"s","op":"symbols","path":"src/Point.java"}]}
+    , .{});
+    try testing.expect(std.mem.find(u8, out.text, "1-5,class,Point\n") != null);
+    try testing.expect(std.mem.find(u8, out.text, "2-4,method,sum\n") != null);
 }
 
 test "scout query: references list the uses of one definition, comments left out" {
@@ -331,7 +344,7 @@ test "scout tool: a result starts with its recall id; recall checks the session 
     const arena = state.allocator();
     var files = FILES;
     var memory: MemoryTree = .{ .files = &files };
-    var finder_state: line_finder.LineFinder = .{};
+    var finder_state: tree_finder.TreeFinder = .{};
     var store: store_module.Store = .init(testing.allocator, "ab".*);
     defer store.deinit();
     var scout: tool.Scout = .{ .io = testing.io, .tree = memory.tree(), .finder = finder_state.finder(), .store = &store, .session = "s1" };
@@ -364,7 +377,7 @@ test "scout tool: codemode calls scout through the scout catalog, text and struc
     defer state.deinit();
     const arena = state.allocator();
     var memory: MemoryTree = .{ .files = &FILES };
-    var finder_state: line_finder.LineFinder = .{};
+    var finder_state: tree_finder.TreeFinder = .{};
     var store: store_module.Store = .init(testing.allocator, "cd".*);
     defer store.deinit();
     var scout: tool.Scout = .{ .io = testing.io, .tree = memory.tree(), .finder = finder_state.finder(), .store = &store, .session = "s1" };

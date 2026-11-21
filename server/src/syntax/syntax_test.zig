@@ -1,0 +1,374 @@
+//! Tests of the syntax finder: the built-in grammars, the reference kinds, the line finder
+//! fallback and the grammar store (download checks, compile failures, a user grammar).
+const std = @import("std");
+const builtin = @import("builtin");
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const grammars = @import("grammars.zig");
+const ts = @import("ts.zig");
+const tree_finder = @import("tree_finder.zig");
+const installer = @import("installer.zig");
+const finder_module = @import("../scout/finder.zig");
+const line_finder = @import("../scout/line_finder.zig");
+
+const Def = finder_module.Def;
+const DefKind = finder_module.DefKind;
+
+/// The definition of `name` in `source`, read by a built-in grammar.
+fn def_named(arena: Allocator, builtin_grammar: grammars.Builtin, source: []const u8, name: []const u8) !Def {
+    const found = (try tree_finder.defs(arena, grammars.builtin_grammar(builtin_grammar), source)) orelse return error.ParseFailed;
+    for (found) |d| {
+        if (std.mem.eql(u8, d.name, name)) return d;
+    }
+    std.debug.print("no {s} in {any}\n", .{ name, found });
+    return error.NotFound;
+}
+
+fn expect_def(builtin_grammar: grammars.Builtin, source: []const u8, expected: Def) !void {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    try testing.expectEqualDeep(expected, try def_named(state.allocator(), builtin_grammar, source, expected.name));
+}
+
+test "syntax builtin lua: a function and its lines" {
+    try expect_def(.lua, "local x = 1\nfunction M.greet(name)\n  return name\nend\n", .{ .name = "M.greet", .kind = .function, .first = 2, .last = 4 });
+}
+
+test "syntax builtin go: a method" {
+    try expect_def(.go, "package main\n\nfunc (s *S) Run() {\n}\n", .{ .name = "Run", .kind = .method, .first = 3, .last = 4 });
+}
+
+test "syntax builtin rust: a struct" {
+    try expect_def(.rust, "fn run() {}\n\nstruct Point {\n    x: u32,\n}\n", .{ .name = "Point", .kind = .@"struct", .first = 3, .last = 5 });
+}
+
+test "syntax builtin cpp: a class" {
+    try expect_def(.cpp, "int run() { return 0; }\nclass Point {\n  int x;\n};\n", .{ .name = "Point", .kind = .class, .first = 2, .last = 4 });
+}
+
+test "syntax builtin java: a method inside its class" {
+    try expect_def(.java, "class Point {\n  void run() {\n  }\n}\n", .{ .name = "run", .kind = .method, .first = 2, .last = 3 });
+}
+
+test "syntax builtin csharp: a method inside its class" {
+    try expect_def(.csharp, "class Point {\n  void Run() {\n  }\n}\n", .{ .name = "Run", .kind = .method, .first = 2, .last = 3 });
+}
+
+test "syntax builtin ruby: a method inside its class" {
+    try expect_def(.ruby, "class Point\n  def run\n  end\nend\n", .{ .name = "run", .kind = .method, .first = 2, .last = 3 });
+}
+
+test "syntax builtin php: a function" {
+    try expect_def(.php, "<?php\nfunction run() {\n}\nclass Point {}\n", .{ .name = "run", .kind = .function, .first = 2, .last = 3 });
+}
+
+test "syntax builtin zig: a struct constant and its method" {
+    try expect_def(.zig, "const Point = struct {\n    x: u32,\n    pub fn sum(p: Point) u32 {\n        return p.x;\n    }\n};\n", .{ .name = "sum", .kind = .method, .first = 3, .last = 5 });
+}
+
+test "syntax builtin zig: a struct constant is a struct" {
+    try expect_def(.zig, "const Point = struct {\n    x: u32,\n};\n", .{ .name = "Point", .kind = .@"struct", .first = 1, .last = 3 });
+}
+
+test "syntax builtin yaml: a key" {
+    try expect_def(.yaml, "server:\n  port: 8080\n", .{ .name = "port", .kind = .section, .first = 2, .last = 2 });
+}
+
+test "syntax refs: a call, a use, a comment; strings, longer words and the definition left out" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const source =
+        \\fn run() void {}
+        \\// run it once
+        \\const x = run();
+        \\const running = 1;
+        \\const s = "run";
+        \\const f = run;
+        \\
+    ;
+    const found = (try tree_finder.refs(state.allocator(), grammars.builtin_grammar(.zig), source, "run")).?;
+    const expected = [_]finder_module.Ref{
+        .{ .line = 2, .kind = .comment },
+        .{ .line = 3, .kind = .call },
+        .{ .line = 6, .kind = .ref },
+    };
+    try testing.expectEqualSlices(finder_module.Ref, &expected, found);
+}
+
+test "syntax finder: a language with no grammar gets the line finder's definitions" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const source = "package p\ntarget :: proc() -> int {\n\treturn 1\n}\n";
+    var finder_state: tree_finder.TreeFinder = .{};
+    var lines: line_finder.LineFinder = .{};
+    const from_tree = (try finder_state.finder().defs(arena, "a/p.odin", source)).?;
+    const from_lines = (try lines.finder().defs(arena, "a/p.odin", source)).?;
+    try testing.expectEqualDeep(from_lines, from_tree);
+}
+
+/// A network that serves the test copy of the json grammar (testdata/json), or other bytes.
+const FakeNetwork = struct {
+    fetches: u32 = 0,
+    /// Serve these bytes for parser.c instead of the right ones.
+    parser_override: ?[]const u8 = null,
+
+    fn network(fake: *FakeNetwork) installer.Network {
+        return .{ .context = fake, .fetch = fetch };
+    }
+
+    fn fetch(context: *anyopaque, arena: Allocator, url: []const u8, bytes_max: u32) Allocator.Error!installer.Fetched {
+        _ = arena;
+        _ = bytes_max;
+        const fake: *FakeNetwork = @ptrCast(@alignCast(context));
+        fake.fetches += 1;
+        const files = [_]struct { []const u8, []const u8 }{
+            .{ "/src/parser.c", fake.parser_override orelse @embedFile("testdata/json/src/parser.c") },
+            .{ "/src/tree_sitter/parser.h", @embedFile("testdata/json/src/tree_sitter/parser.h") },
+            .{ "/src/tree_sitter/alloc.h", @embedFile("testdata/json/src/tree_sitter/alloc.h") },
+            .{ "/src/tree_sitter/array.h", @embedFile("testdata/json/src/tree_sitter/array.h") },
+            .{ "/LICENSE", @embedFile("testdata/json/LICENSE") },
+        };
+        for (files) |file| {
+            if (std.mem.endsWith(u8, url, file[0])) return .{ .data = file[1] };
+        }
+        return .{ .failure = "404" };
+    }
+};
+
+/// A compiler: none found, one that always fails, or the real `zig cc` run as a process.
+const FakeCompiler = struct {
+    mode: enum { none, failing, real },
+    runs: u32 = 0,
+
+    const VTABLE: installer.Compiler.VTable = .{ .found = found, .run = run };
+
+    fn compiler(fake: *FakeCompiler) installer.Compiler {
+        return .{ .context = fake, .vtable = &VTABLE };
+    }
+
+    fn found(context: *anyopaque, _: Allocator, program: []const u8) Allocator.Error!bool {
+        const fake: *FakeCompiler = @ptrCast(@alignCast(context));
+        return switch (fake.mode) {
+            .none => false,
+            .failing => true,
+            .real => std.mem.eql(u8, program, "zig"),
+        };
+    }
+
+    fn run(context: *anyopaque, arena: Allocator, argv: []const []const u8) Allocator.Error!?[]const u8 {
+        const fake: *FakeCompiler = @ptrCast(@alignCast(context));
+        fake.runs += 1;
+        switch (fake.mode) {
+            .none => unreachable,
+            .failing => return "parser.c:1:1: error: expected identifier\nparser.c:2:1: error: more",
+            .real => {},
+        }
+        const result = std.process.run(arena, testing.io, .{ .argv = argv }) catch |err| return try std.fmt.allocPrint(arena, "{t}", .{err});
+        return switch (result.term) {
+            .exited => |code| if (code == 0) null else result.stderr,
+            else => "the compiler did not end normally",
+        };
+    }
+};
+
+const StoreFixture = struct {
+    tmp: std.testing.TmpDir,
+    root: []const u8,
+    store: installer.Store = undefined,
+    finder: tree_finder.TreeFinder = .{},
+
+    fn init(fixture: *StoreFixture, arena: Allocator, network: installer.Network, compiler: installer.Compiler) !void {
+        fixture.tmp = testing.tmpDir(.{});
+        const base = try fixture.tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+        fixture.root = try std.fs.path.join(arena, &.{ base, "grammars" });
+        try fixture.store.init(.{ .gpa = testing.allocator, .io = testing.io, .root = fixture.root, .network = network, .compiler = compiler });
+        fixture.finder = .{ .store = &fixture.store };
+    }
+
+    fn deinit(fixture: *StoreFixture) void {
+        fixture.store.deinit();
+        fixture.tmp.cleanup();
+    }
+
+    fn exists(fixture: *StoreFixture, arena: Allocator, parts: []const []const u8) !bool {
+        var all: std.ArrayList([]const u8) = .empty;
+        try all.append(arena, fixture.root);
+        try all.appendSlice(arena, parts);
+        Io.Dir.cwd().access(testing.io, try std.fs.path.join(arena, all.items), .{}) catch return false;
+        return true;
+    }
+};
+
+test "syntax store: a download with a bad sha256 is refused and nothing is installed" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var network: FakeNetwork = .{ .parser_override = "int x;\n" };
+    var compiler: FakeCompiler = .{ .mode = .failing };
+    var fixture: StoreFixture = undefined;
+    try fixture.init(arena, network.network(), compiler.compiler());
+    defer fixture.deinit();
+    try testing.expectEqual(@as(?grammars.Grammar, null), fixture.store.download_grammar(.json));
+    try testing.expectEqualStrings("grammar json: src/parser.c does not match its sha256; it is not installed; the line finder reads its files", fixture.finder.finder().note("a.json").?);
+    try testing.expect(!try fixture.exists(arena, &.{"json"}));
+}
+
+test "syntax store: no compiler gives one line and the line finder" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var network: FakeNetwork = .{};
+    var compiler: FakeCompiler = .{ .mode = .none };
+    var fixture: StoreFixture = undefined;
+    try fixture.init(arena, network.network(), compiler.compiler());
+    defer fixture.deinit();
+    const source = "int add(int a, int b)\n{\n  return a + b;\n}\n";
+    var lines: line_finder.LineFinder = .{};
+    try testing.expectEqualDeep((try lines.finder().defs(arena, "a.json", source)), try fixture.finder.finder().defs(arena, "a.json", source));
+    const name = if (builtin.os.tag == .windows) "zig cc, clang" else "zig cc, clang, cc";
+    const expected = try std.fmt.allocPrint(arena, "grammar json: no C compiler found ({s}); install one to read these files with the grammar; the line finder reads its files", .{name});
+    try testing.expectEqualStrings(expected, fixture.finder.finder().note("b.json").?);
+}
+
+test "syntax store: a failed compile gives its first line and the line finder" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var network: FakeNetwork = .{};
+    var compiler: FakeCompiler = .{ .mode = .failing };
+    var fixture: StoreFixture = undefined;
+    try fixture.init(arena, network.network(), compiler.compiler());
+    defer fixture.deinit();
+    _ = try fixture.finder.finder().defs(arena, "a.json", "{\"a\": 1}\n");
+    try testing.expectEqualStrings("grammar json: compile with zig failed: parser.c:1:1: error: expected identifier; the line finder reads its files", fixture.finder.finder().note("a.json").?);
+}
+
+test "syntax store: a failure is kept, so the next file starts no second install" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var network: FakeNetwork = .{};
+    var compiler: FakeCompiler = .{ .mode = .failing };
+    var fixture: StoreFixture = undefined;
+    try fixture.init(arena, network.network(), compiler.compiler());
+    defer fixture.deinit();
+    _ = try fixture.finder.finder().defs(arena, "a.json", "{}\n");
+    _ = try fixture.finder.finder().defs(arena, "b.json", "{}\n");
+    try testing.expectEqual(@as(u32, 1), compiler.runs);
+}
+
+/// `zig` on the PATH, for the tests that compile a real grammar.
+fn have_zig(arena: Allocator) bool {
+    const result = std.process.run(arena, testing.io, .{ .argv = &.{ "zig", "version" } }) catch return false;
+    return result.term == .exited and result.term.exited == 0;
+}
+
+test "syntax store: a pinned grammar downloads, compiles with zig cc and loads" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    if (!have_zig(arena)) return error.SkipZigTest;
+    var network: FakeNetwork = .{};
+    var compiler: FakeCompiler = .{ .mode = .real };
+    var fixture: StoreFixture = undefined;
+    try fixture.init(arena, network.network(), compiler.compiler());
+    defer fixture.deinit();
+    const found = (try fixture.finder.finder().defs(arena, "a.json", "{\n  \"name\": 1\n}\n")).?;
+    try testing.expectEqualDeep(@as([]const Def, &.{.{ .name = "name", .kind = .variable, .first = 2, .last = 2 }}), found);
+}
+
+test "syntax store: a user grammar of the same id wins over the pinned download" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    if (!have_zig(arena)) return error.SkipZigTest;
+    var network: FakeNetwork = .{};
+    var compiler: FakeCompiler = .{ .mode = .real };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "grammars" });
+    // The user's json grammar: its sources and its own query, which names the values.
+    const local = try std.fs.path.join(arena, &.{ root, "json", "local" });
+    const files = [_]struct { []const u8, []const u8 }{
+        .{ "src/parser.c", @embedFile("testdata/json/src/parser.c") },
+        .{ "src/tree_sitter/parser.h", @embedFile("testdata/json/src/tree_sitter/parser.h") },
+        .{ "queries/outline.scm", "(pair value: (number) @name) @item\n" },
+    };
+    for (files) |file| {
+        const path = try std.fs.path.join(arena, &.{ local, file[0] });
+        try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+        try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = file[1] });
+    }
+    var store: installer.Store = undefined;
+    try store.init(.{ .gpa = testing.allocator, .io = testing.io, .root = root, .network = network.network(), .compiler = compiler.compiler() });
+    defer store.deinit();
+    var finder_state: tree_finder.TreeFinder = .{ .store = &store };
+    const found = (try finder_state.finder().defs(arena, "a.json", "{\n  \"name\": 42\n}\n")).?;
+    try testing.expectEqualDeep(@as([]const Def, &.{.{ .name = "42", .kind = .variable, .first = 2, .last = 2 }}), found);
+}
+
+test "syntax metric: defs time on a 10k-line file, tree-sitter against the line finder" {
+    if (!(testing.environ.containsUnempty(testing.allocator, "YMIR_SYNTAX_METRIC") catch false)) return error.SkipZigTest;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    // The source outlives the arena resets between runs.
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    var index: u32 = 0;
+    while (source.items.len == 0 or std.mem.count(u8, source.items, "\n") < 10_000) : (index += 1) {
+        try source.print(testing.allocator, "pub fn f{d}(a: u32) u32 {{\n    // add one\n    const b = a + {d};\n    return b;\n}}\n\nconst S{d} = struct {{\n    x: u32,\n}};\n\n", .{ index, index, index });
+    }
+    const runs = 5;
+    var tree_ns: u64 = std.math.maxInt(u64);
+    var line_ns: u64 = std.math.maxInt(u64);
+    var tree_count: usize = 0;
+    var line_count: usize = 0;
+    for (0..runs) |_| {
+        _ = state.reset(.retain_capacity);
+        const begin = Io.Timestamp.now(testing.io, .awake);
+        tree_count = (try tree_finder.defs(state.allocator(), grammars.builtin_grammar(.zig), source.items)).?.len;
+        tree_ns = @min(tree_ns, @as(u64, @intCast(begin.untilNow(testing.io, .awake).toNanoseconds())));
+        const middle = Io.Timestamp.now(testing.io, .awake);
+        line_count = (try line_finder.defs(state.allocator(), .zig, source.items)).len;
+        line_ns = @min(line_ns, @as(u64, @intCast(middle.untilNow(testing.io, .awake).toNanoseconds())));
+    }
+    std.debug.print("\nsyntax metric: {d} lines; tree-sitter {d} defs in {d} us; line finder {d} defs in {d} us (best of {d})\n", .{
+        std.mem.count(u8, source.items, "\n"), tree_count, tree_ns / 1000, line_count, line_ns / 1000, runs,
+    });
+    try testing.expect(tree_count >= line_count);
+    // Per built-in grammar on its test sample: the outline query compile alone, and all of defs
+    // (parse, query compile, matches, nesting).
+    const SAMPLES = std.EnumArray(grammars.Builtin, []const u8).init(.{
+        .lua = "local x = 1\nfunction M.greet(name)\n  return name\nend\n",
+        .go = "package main\n\nfunc (s *S) Run() {\n}\n",
+        .rust = "fn run() {}\n\nstruct Point {\n    x: u32,\n}\n",
+        .cpp = "int run() { return 0; }\nclass Point {\n  int x;\n};\n",
+        .java = "class Point {\n  void run() {\n  }\n}\n",
+        .csharp = "class Point {\n  void Run() {\n  }\n}\n",
+        .ruby = "class Point\n  def run\n  end\nend\n",
+        .php = "<?php\nfunction run() {\n}\nclass Point {}\n",
+        .zig = "const Point = struct {\n    x: u32,\n};\n",
+        .yaml = "server:\n  port: 8080\n",
+    });
+    inline for (comptime std.enums.values(grammars.Builtin)) |id| {
+        const grammar = grammars.builtin_grammar(id);
+        var query_ns: u64 = std.math.maxInt(u64);
+        var best_ns: u64 = std.math.maxInt(u64);
+        for (0..runs) |_| {
+            const query_begin = Io.Timestamp.now(testing.io, .awake);
+            var error_offset: u32 = 0;
+            var error_type: ts.QueryError = .none;
+            const query = ts.ts_query_new(grammar.language, grammar.outline.ptr, @intCast(grammar.outline.len), &error_offset, &error_type).?;
+            ts.ts_query_delete(query);
+            query_ns = @min(query_ns, @as(u64, @intCast(query_begin.untilNow(testing.io, .awake).toNanoseconds())));
+            _ = state.reset(.retain_capacity);
+            const begin = Io.Timestamp.now(testing.io, .awake);
+            _ = (try tree_finder.defs(state.allocator(), grammar, SAMPLES.get(id))).?;
+            best_ns = @min(best_ns, @as(u64, @intCast(begin.untilNow(testing.io, .awake).toNanoseconds())));
+        }
+        std.debug.print("syntax metric: {s} sample: defs {d} us, of which the query compile {d} us\n", .{ @tagName(id), best_ns / 1000, query_ns / 1000 });
+    }
+}
