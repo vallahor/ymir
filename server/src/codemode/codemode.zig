@@ -143,7 +143,10 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
     defer parser.deinit();
     if (!try parser.parse(source, .{})) {
         const message = parser.err().message;
-        return read_ahead(arena, try refusal(arena, "syntax error: no code ran", if (message.len > 0) message else "the script does not parse", source.len), options.prefetched);
+        const body = if (message.len > 0) message else "the script does not parse";
+        var refused = try refusal(arena, "syntax error: no code ran", body, source.len);
+        refused.text = try with_excerpt(arena, refused.text, source, error_line(body));
+        return read_ahead(arena, refused, options.prefetched);
     }
     const tools = catalog.list();
     const names = try arena.alloc([]const u8, tools.len);
@@ -166,7 +169,7 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
         error.LuaError => unreachable,
     };
     if (runner.write_failed) return error.OutOfMemory;
-    return report(&runner, end, source.len);
+    return report(&runner, end, source);
 }
 
 /// The result of a script that did not run.
@@ -696,8 +699,31 @@ fn part(w: *std.ArrayList(u8), arena: Allocator, head: []const u8, body: []const
     try w.appendSlice(arena, body);
 }
 
+/// The longest script line an excerpt quotes, in bytes.
+const EXCERPT_LINE_MAX: u32 = 160;
+
+/// `text`, then line `line` of `source` marked with ">", as "> %4d | text": the model and the
+/// client see where the script failed. `text` alone when the source has no such line.
+fn with_excerpt(arena: Allocator, text: []const u8, source: []const u8, line: u32) Allocator.Error![]const u8 {
+    if (line == 0) return text;
+    var it = std.mem.splitScalar(u8, source, '\n');
+    var number: u32 = 0;
+    // The split gives at most source.len + 1 lines: the loop ends.
+    while (it.next()) |raw| {
+        number += 1;
+        if (number < line) continue;
+        const quoted = std.mem.trimEnd(u8, raw, "\r");
+        if (quoted.len <= EXCERPT_LINE_MAX) return std.fmt.allocPrint(arena, "{s}\n> {d:>4} | {s}", .{ text, line, quoted });
+        var cut: usize = EXCERPT_LINE_MAX;
+        while (cut > 0 and (quoted[cut] & 0xC0) == 0x80) cut -= 1;
+        return std.fmt.allocPrint(arena, "{s}\n> {d:>4} | {s}…", .{ text, line, quoted[0..cut] });
+    }
+    return text;
+}
+
 /// The model's text: the printed text, the console, the returned value, then how the run ended.
-fn report(runner: *Runner, end: engine.End, code_bytes: usize) Allocator.Error!Result {
+fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!Result {
+    const code_bytes = source.len;
     const arena = runner.arena;
     var w: std.ArrayList(u8) = .empty;
     const texts = std.mem.trimEnd(u8, runner.texts.items, "\n");
@@ -719,6 +745,8 @@ fn report(runner: *Runner, end: engine.End, code_bytes: usize) Allocator.Error!R
             } else {
                 line = error_line(runner.err);
                 try part(&w, arena, "script error", if (runner.err.len > 0) runner.err else "the script failed");
+                const quoted = try with_excerpt(arena, "", source, line);
+                try w.appendSlice(arena, quoted);
             }
             const ran = try ran_list(arena, runner.calls.items);
             if (ran.len > 0) try w.print(arena, "\n{s}", .{ran});

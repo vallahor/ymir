@@ -110,6 +110,18 @@ test "codemode: a call returns its text, the args drop expect, prints come first
     try testing.expect(std.mem.find(u8, r.result.details_json, "\"calls\":1") != null);
 }
 
+test "codemode: a script error and a syntax error quote their line" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("local a = 1\nreturn \"a\" + a\n", r.opts());
+    try testing.expectEqualStrings("[script error]\n[string \"codemode\"]:2: attempt to add a 'string' with a 'number'\n>    2 | return \"a\" + a", r.result.text);
+    var s: Run = .init();
+    defer s.deinit();
+    try s.go("local a = 1\nlocal = 2\n", s.opts());
+    try testing.expect(std.mem.startsWith(u8, s.result.text, "[syntax error: no code ran]\n[string \"codemode\"]:2:"));
+    try testing.expect(std.mem.endsWith(u8, s.result.text, "\n>    2 | local = 2"));
+}
+
 test "codemode: a syntax error, an unknown tool and a long source run no call" {
     var r: Run = .init();
     defer r.deinit();
