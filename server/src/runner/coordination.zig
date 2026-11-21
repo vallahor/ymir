@@ -109,6 +109,7 @@ pub const Coordination = struct {
             .query => coordination.query(arena, args_json),
             .me, .parent, .children, .siblings => coordination.runs_of(arena, helper),
             .worker => coordination.worker(arena, args_json),
+            .done => coordination.done(arena, args_json),
             else => .{ .text = try std.fmt.allocPrint(arena, "{t}: not available in this server yet", .{helper}), .failed = true },
         };
     }
@@ -508,6 +509,219 @@ pub const Coordination = struct {
         if (!try statement.step()) return "";
         const run = try run_module.Run.decode(arena, statement.column_text(0));
         return arena.dupe(u8, run.task);
+    }
+
+    /// The whole form of done{}, at the end of each refusal of a shape.
+    const REPORT_FORM = "report{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", checks={{cmd=\"./test.sh\", exit=0}, ...} or {\"./test.sh exit 0\", ...}, issues={\"...\"}, not_checked={\"...\"}}";
+    /// checks, issues, not_checked: at most this many each.
+    const RESULT_LIST_MAX = 64;
+    /// Bytes of the summary and of each item; longer ones are cut.
+    const RESULT_TEXT_MAX = 2000;
+    /// The status words agents write.
+    const STATUS_WORDS = std.StaticStringMap(run_module.Report).initComptime(.{
+        .{ "pass", .pass },       .{ "done", .pass },    .{ "ok", .pass },     .{ "passed", .pass },   .{ "success", .pass },
+        .{ "issues", .issues },   .{ "issue", .issues }, .{ "fail", .issues }, .{ "failed", .issues }, .{ "partial", .issues },
+        .{ "blocked", .blocked },
+    });
+
+    const DoneArgs = struct { status: []const u8 = "", summary: []const u8 = "", text: []const u8 = "", checks: ?std.json.Value = null, issues: ?std.json.Value = null, not_checked: ?std.json.Value = null };
+    const ResultCheck = struct { cmd: []const u8, exit: i64 };
+
+    /// done{status, summary, checks?, issues?, not_checked?}: a worker run's result. The
+    /// status goes to the host (the run's report); the result table comes back with its line.
+    /// A pass needs checks, each with exit 0. The git facts of the result are not built.
+    fn done(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
+        switch (coordination.coordinator.caller.role) {
+            .main, .oracle => return .{ .text = "report{}: only a worker run reports a result; this session is not one.", .failed = true },
+            .worker, .reviewer, .consultant => {},
+        }
+        const args = parse_args(DoneArgs, arena, args_json) catch |err| return bad_args(arena, .done, err);
+        const word = std.mem.trim(u8, args.status, " \t\r\n");
+        const status = STATUS_WORDS.get(std.ascii.lowerString(try arena.alloc(u8, word.len), word)) orelse
+            return refused(arena, "report{{}}: status {f} is not one of \"pass\", \"issues\" or \"blocked\". Form: {s}", .{ std.json.fmt(args.status, .{}), REPORT_FORM });
+        var summary = std.mem.trim(u8, args.summary, " \t\r\n");
+        if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
+        var checks: std.ArrayList(ResultCheck) = .empty;
+        var notes: std.ArrayList([]const u8) = .empty;
+        if (args.checks) |given| if (try result_checks(arena, given, &checks, &notes)) |why| return refused(arena, "{s} Form: {s}", .{ why, REPORT_FORM });
+        if (notes.items.len > 0) summary = try std.fmt.allocPrint(arena, "{s}\nCheck notes: {s}", .{ summary, try std.mem.join(arena, "; ", notes.items) });
+        summary = try clip(arena, summary);
+        if (status == .blocked and summary.len == 0) return .{ .text = "report{}: status \"blocked\" needs the reason in summary=\"...\": what stops you and what you need.", .failed = true };
+        var lists: [2][]const []const u8 = undefined;
+        for ([_]?std.json.Value{ args.issues, args.not_checked }, [_][]const u8{ "issues", "not_checked" }, 0..) |given, name, k| {
+            switch (try result_texts(arena, given, name)) {
+                .items => |items| lists[k] = items,
+                .why => |why| return refused(arena, "{s} Form: {s}", .{ why, REPORT_FORM }),
+            }
+        }
+        if (status == .pass) {
+            if (checks.items.len == 0) return .{ .text = "report{}: this run changed files, so a pass needs its checks: checks={{cmd=\"./test.sh\", exit=0}, ...}, one per command you ran, with the exit you read (\"./test.sh exit 0\" works too). Without checks, report status=\"issues\" and list what you did not check in not_checked.", .failed = true };
+            for (checks.items) |check| if (check.exit != 0)
+                return refused(arena, "report{{}}: check {f} exited {d}, so this is not a pass: fix it and run it again, or report status=\"issues\" with the failure in issues.", .{ std.json.fmt(check.cmd, .{}), check.exit });
+        }
+        const line = try result_line(arena, status, summary, checks.items, lists[0].len);
+        const reply = request(coordination, arena, .{ .kind = .report, .status = status }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return refused(arena, "report{{}}: the host did not take the result ({t}); call done{{}} again.", .{err}),
+        };
+        if (!reply.ok) return refused(arena, "report{{}}: the host did not take the result: {s}", .{reply.@"error"});
+        return .{ .text = line, .details_json = try std.json.Stringify.valueAlloc(arena, .{
+            .status = @tagName(status),
+            .summary = summary,
+            .checks = checks.items,
+            .issues = lists[0],
+            .not_checked = lists[1],
+            .line = line,
+            .text = line,
+        }, .{}) };
+    }
+
+    fn refused(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!catalog_module.Result {
+        return .{ .text = try std.fmt.allocPrint(arena, format, args), .failed = true };
+    }
+
+    /// `text` cut to RESULT_TEXT_MAX bytes at a UTF-8 boundary, with "..." at the cut.
+    fn clip(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+        if (text.len <= RESULT_TEXT_MAX) return text;
+        var end: usize = RESULT_TEXT_MAX - 3;
+        while (end > 0 and (text[end] & 0xc0) == 0x80) end -= 1;
+        return std.fmt.allocPrint(arena, "{s}...", .{text[0..end]});
+    }
+
+    /// checks as agents write them: a list of {cmd, exit} (command= and name= for cmd, code=
+    /// and exit_code= for exit, pass=true for exit 0; n= alone names criterion n), a list of
+    /// texts ("./test.sh exit 0"), or one text of them split at ";" and line ends. A text with
+    /// no readable exit is no check: it goes to `notes`. Returns why the shape is refused.
+    fn result_checks(arena: Allocator, given: std.json.Value, checks: *std.ArrayList(ResultCheck), notes: *std.ArrayList([]const u8)) Allocator.Error!?[]const u8 {
+        const items = switch (given) {
+            .null => return null,
+            .string => |text| {
+                var parts = std.mem.tokenizeAny(u8, text, ";\n");
+                while (parts.next()) |part| try check_text(arena, part, checks, notes);
+                return null;
+            },
+            .array => |list| list.items,
+            .object => |object| if (object.count() == 0) return null else return "report{}: checks is a list, as checks={...}.",
+            else => return "report{}: checks is a list, as checks={...}.",
+        };
+        if (items.len > RESULT_LIST_MAX) return try std.fmt.allocPrint(arena, "report{{}}: checks has {d} items; at most {d}.", .{ items.len, RESULT_LIST_MAX });
+        for (items, 1..) |item, k| {
+            const object = switch (item) {
+                .string => |text| {
+                    try check_text(arena, text, checks, notes);
+                    continue;
+                },
+                .object => |object| object,
+                else => return try std.fmt.allocPrint(arena, "report{{}}: check {d} has no cmd: each check is {{cmd=\"./test.sh\", exit=0}} or \"./test.sh exit 0\".", .{k}),
+            };
+            var cmd: []const u8 = "";
+            for ([_][]const u8{ "cmd", "command", "name", "note" }) |key| {
+                if (cmd.len > 0) break;
+                if (object.get(key)) |v| if (v == .string) {
+                    cmd = std.mem.trim(u8, v.string, " \t\r\n");
+                };
+            }
+            if (cmd.len == 0) if (object.get("n")) |n| switch (n) {
+                .integer => |i| cmd = try std.fmt.allocPrint(arena, "criterion {d}", .{i}),
+                .float => |f| cmd = try std.fmt.allocPrint(arena, "criterion {d}", .{f}),
+                else => {},
+            };
+            if (cmd.len == 0) return try std.fmt.allocPrint(arena, "report{{}}: check {d} has no cmd: each check is {{cmd=\"./test.sh\", exit=0}} or \"./test.sh exit 0\".", .{k});
+            const exit: i64 = exit: {
+                if (object.get("exit") orelse object.get("code") orelse object.get("exit_code")) |x| switch (x) {
+                    .integer => |i| break :exit i,
+                    .float => |f| {
+                        if (f == @trunc(f) and @abs(f) < 1e15) break :exit @intFromFloat(f);
+                        return try std.fmt.allocPrint(arena, "report{{}}: check {f}: exit {d} is not a whole number.", .{ std.json.fmt(cmd, .{}), f });
+                    },
+                    else => {},
+                };
+                // pass=true is exit 0, pass=false exit 1.
+                if (object.get("pass")) |pass| if (pass == .bool) break :exit if (pass.bool) 0 else 1;
+                return try std.fmt.allocPrint(arena, "report{{}}: check {f} has no exit: give the exit status you read, as {{cmd={f}, exit=0}}.", .{ std.json.fmt(cmd, .{}), std.json.fmt(cmd, .{}) });
+            };
+            try checks.append(arena, .{ .cmd = try clip(arena, cmd), .exit = exit });
+        }
+        return null;
+    }
+
+    /// One check as text: "./test.sh exit 0", "./test.sh: exit 0 (no leaks)", "build.sh 0",
+    /// "./test.sh". The exit is the number after exit (exit=, exit:, exited), else a lone 0,
+    /// else 1 when the text says fail, else 0; a text that says the check did not run is a note.
+    fn check_text(arena: Allocator, raw: []const u8, checks: *std.ArrayList(ResultCheck), notes: *std.ArrayList([]const u8)) Allocator.Error!void {
+        var text = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.mem.endsWith(u8, text, ".")) text = text[0 .. text.len - 1];
+        if (text.len == 0) return;
+        const low = std.ascii.lowerString(try arena.alloc(u8, text.len), text);
+        const exit: ?i64 = exit: {
+            for ([_][]const u8{ "exited", "exit" }) |key| {
+                const at = std.mem.find(u8, low, key) orelse continue;
+                var i = at + key.len;
+                while (i < low.len and (low[i] == ' ' or low[i] == '=' or low[i] == ':')) i += 1;
+                var j = i;
+                while (j < low.len and std.ascii.isDigit(low[j])) j += 1;
+                if (j > i) break :exit std.fmt.parseInt(i64, low[i..j], 10) catch std.math.maxInt(i64);
+            }
+            var words = std.mem.tokenizeAny(u8, low, " :,()=");
+            while (words.next()) |w| if (std.mem.eql(u8, w, "0")) break :exit 0;
+            if (std.mem.find(u8, low, "fail") != null) break :exit 1;
+            for ([_][]const u8{ "not run", "did not", "skipped", "not checked", "todo" }) |no| if (std.mem.find(u8, low, no) != null) break :exit null;
+            break :exit 0;
+        };
+        if (exit) |code| try checks.append(arena, .{ .cmd = try clip(arena, text), .exit = code }) else try notes.append(arena, text);
+    }
+
+    const Texts = union(enum) { items: []const []const u8, why: []const u8 };
+
+    /// issues and not_checked: a list of texts (one text is a list of one).
+    fn result_texts(arena: Allocator, given: ?std.json.Value, name: []const u8) Allocator.Error!Texts {
+        const value = given orelse return .{ .items = &.{} };
+        const items = switch (value) {
+            .null => return .{ .items = &.{} },
+            .string => |text| {
+                const trimmed = std.mem.trim(u8, text, " \t\r\n");
+                if (trimmed.len == 0) return .{ .items = &.{} };
+                const one = try arena.alloc([]const u8, 1);
+                one[0] = try clip(arena, trimmed);
+                return .{ .items = one };
+            },
+            .array => |list| list.items,
+            .object => |object| if (object.count() == 0) return .{ .items = &.{} } else return .{ .why = try std.fmt.allocPrint(arena, "report{{}}: {s} is a list, as {s}={{...}}.", .{ name, name }) },
+            else => return .{ .why = try std.fmt.allocPrint(arena, "report{{}}: {s} is a list, as {s}={{...}}.", .{ name, name }) },
+        };
+        if (items.len > RESULT_LIST_MAX) return .{ .why = try std.fmt.allocPrint(arena, "report{{}}: {s} has {d} items; at most {d}.", .{ name, items.len, RESULT_LIST_MAX }) };
+        var out: std.ArrayList([]const u8) = .empty;
+        for (items) |item| {
+            if (item != .string) return .{ .why = try std.fmt.allocPrint(arena, "report{{}}: {s} holds texts, as {s}={{\"...\"}}.", .{ name, name }) };
+            const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
+            if (trimmed.len > 0) try out.append(arena, try clip(arena, trimmed));
+        }
+        return .{ .items = out.items };
+    }
+
+    /// The one line of a result: "pass · 1 check ok", "issues · 2 checks, 1 failed · 1 issue",
+    /// "blocked · the reason".
+    fn result_line(arena: Allocator, status: run_module.Report, summary: []const u8, checks: []const ResultCheck, issues: usize) Allocator.Error![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        var failed_count: usize = 0;
+        for (checks) |check| failed_count += @intFromBool(check.exit != 0);
+        const plural = if (checks.len == 1) "" else "s";
+        w.writeAll(@tagName(status)) catch return error.OutOfMemory;
+        if (checks.len > 0) {
+            if (failed_count == 0) w.print(" · {d} check{s} ok", .{ checks.len, plural }) catch return error.OutOfMemory else w.print(" · {d} check{s}, {d} failed", .{ checks.len, plural, failed_count }) catch return error.OutOfMemory;
+        } else if (status != .blocked) w.writeAll(" · no checks") catch return error.OutOfMemory;
+        if (issues > 0) w.print(" · {d} issue{s}", .{ issues, if (issues == 1) "" else "s" }) catch return error.OutOfMemory;
+        if (status == .blocked and summary.len > 0) {
+            var first = summary[0 .. std.mem.findScalar(u8, summary, '\n') orelse summary.len];
+            if (first.len > 120) {
+                var end: usize = 117;
+                while (end > 0 and (first[end] & 0xc0) == 0x80) end -= 1;
+                first = try std.fmt.allocPrint(arena, "{s}...", .{first[0..end]});
+            }
+            w.print(" · {s}", .{first}) catch return error.OutOfMemory;
+        }
+        return out.written();
     }
 
     const RunState = struct { id: []const u8, state: []const u8, text: []const u8 };

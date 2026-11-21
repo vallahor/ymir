@@ -2314,6 +2314,53 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     try testing.expectEqual(@as(i64, 1), statement.column_int(0));
 }
 
+test "runner process: done{} in a worker's codemode call checks the result as report{} does and sends its status to the host; main reports nothing" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    // No host serves the requests here: the report request row is written, then the wait ends.
+    rig.coordination.reply_timeout_ms = 100;
+    const db = rig.coordination.db;
+
+    const SCRIPT =
+        \\local _, a = pcall(done, {status='finished', summary='x'})
+        \\local _, b = pcall(done, {status='pass', summary='x'})
+        \\local _, c = pcall(done, {status='done', checks={{cmd='make test', exit=2}}})
+        \\local _, d = pcall(done, {status='blocked'})
+        \\local _, e = pcall(done, {status='issues', checks={{cmd='make'}}})
+        \\local _, f = pcall(done, {status='OK', summary='built', checks='zig build exit 0; tests skipped'})
+        \\return table.concat({tostring(a), tostring(b), tostring(c), tostring(d), tostring(e), tostring(f)}, '|')
+    ;
+    const output = try rig.run(SCRIPT);
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expect(!output.failed);
+    const FORM = "report{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", checks={{cmd=\"./test.sh\", exit=0}, ...} or {\"./test.sh exit 0\", ...}, issues={\"...\"}, not_checked={\"...\"}}";
+    // A status word agents write (OK) is a pass; a text check with an exit is a check, one that
+    // did not run is a note. The pass goes to the host as a report request.
+    try testing.expectEqualStrings("[string \"codemode\"]:1: report{}: status \"finished\" is not one of \"pass\", \"issues\" or \"blocked\". Form: " ++ FORM ++
+        "|[string \"codemode\"]:2: report{}: this run changed files, so a pass needs its checks: checks={{cmd=\"./test.sh\", exit=0}, ...}, one per command you ran, with the exit you read (\"./test.sh exit 0\" works too). Without checks, report status=\"issues\" and list what you did not check in not_checked." ++
+        "|[string \"codemode\"]:3: report{}: check \"make test\" exited 2, so this is not a pass: fix it and run it again, or report status=\"issues\" with the failure in issues." ++
+        "|[string \"codemode\"]:4: report{}: status \"blocked\" needs the reason in summary=\"...\": what stops you and what you need." ++
+        "|[string \"codemode\"]:5: report{}: check \"make\" has no exit: give the exit status you read, as {cmd=\"make\", exit=0}. Form: " ++ FORM ++
+        "|[string \"codemode\"]:6: report{}: the host did not take the result (NoReply); call done{} again.", output.text);
+    var statement = try db.prepare("SELECT text FROM mail WHERE sender = 'yw_1' AND recipient = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, @import("../workers/requests.zig").HOST);
+    try testing.expect(try statement.step());
+    try testing.expect(std.mem.find(u8, statement.column_text(0), "\"kind\":\"report\"") != null);
+    try testing.expect(std.mem.find(u8, statement.column_text(0), "\"status\":\"pass\"") != null);
+    try testing.expect(!try statement.step());
+
+    var main: CoordinationRig = undefined;
+    try main.init(.{ .id = "yw_m", .agent = .worker });
+    defer main.deinit();
+    main.coordination.coordinator.caller.role = .main;
+    const main_output = try main.run("return select(2, pcall(done, {status='pass', checks={'make exit 0'}}))");
+    try testing.expectEqualStrings("[string \"codemode\"]:1: report{}: only a worker run reports a result; this session is not one.", main_output.text);
+}
+
 test "runner process: a codemode script with a literal denied call is refused before any statement runs, with one audit row" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;

@@ -78,10 +78,11 @@ pub const Helper = enum {
     transcript,
     claim,
     worker,
+    done,
 };
 
 /// The coordination helpers: each calls `Coordination.call`.
-pub const COORDINATION = [_]Helper{ .wait, .start, .plan, .close, .review, .msg, .query, .me, .parent, .children, .siblings, .db, .transcript, .claim, .worker };
+pub const COORDINATION = [_]Helper{ .wait, .start, .plan, .close, .review, .msg, .query, .me, .parent, .children, .siblings, .db, .transcript, .claim, .worker, .done };
 
 pub fn is_coordination(helper: Helper) bool {
     for (COORDINATION) |c| {
@@ -153,6 +154,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .transcript = .{ .fields = &.{ "id", "role", "tool", "grep", "from", "last", "limit" }, .usage = "transcript{id}", .returns = "{messages, text}" },
     .claim = .{ .fields = &.{ "paths", "priority" }, .usage = CLAIM_USAGE, .returns = "true; a busy path raises" },
     .worker = .{ .fields = &.{ "id", "cancel", "model", "effort", "brief" }, .usage = "worker{id, cancel?|model?|brief?}", .returns = "{id, state, text}" },
+    .done = .{ .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked" }, .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, not_checked?}", .returns = "{status, summary, checks, issues, not_checked, line, text}" },
 });
 
 /// The helper of a global name; null: no helper.
@@ -297,6 +299,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .transcript = null,
     .claim = null,
     .worker = null,
+    .done = null,
 });
 
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets

@@ -18,7 +18,7 @@ pub const HOST = "host";
 /// Requests one serve call takes at most.
 pub const SERVE_MAX: u32 = 64;
 
-pub const Kind = enum { start, cancel, @"resume", cleanup };
+pub const Kind = enum { start, cancel, @"resume", cleanup, report };
 
 pub const Request = struct {
     kind: Kind,
@@ -30,6 +30,8 @@ pub const Request = struct {
     text: []const u8 = "",
     /// cleanup: the decision on run `id`.
     how: ?run_module.CleanupHow = null,
+    /// report: the status the sender's done{} gave.
+    status: ?run_module.Report = null,
 };
 
 pub const Reply = struct {
@@ -91,6 +93,13 @@ fn handle(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, send
             try scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = how } });
             return .{ .ok = true, .id = request.id };
         },
+        // A run reports for itself only: the sender is the run.
+        .report => {
+            const status = request.status orelse return .{ .ok = false, .@"error" = "report needs a status: pass, issues or blocked" };
+            const index = scheduler.actor.find(sender) orelse return .{ .ok = false, .@"error" = "no such run" };
+            try scheduler.send(.{ .report = .{ .run = index, .status = status } });
+            return .{ .ok = true, .id = sender };
+        },
     }
 }
 
@@ -148,4 +157,16 @@ test "workers requests: a start request survives until served and gets a reply r
     defer refused.deinit(gpa);
     try testing.expect(std.mem.find(u8, refused.text, "no such run") != null);
     try testing.expectEqual(@as(u32, 0), try serve(&s));
+
+    // The run's done{} sets its report; a sender that is no run reports nothing.
+    const reported = try send(t.db, gpa, "yw_new", .{ .kind = .report, .status = .issues }, 3);
+    const stranger = try send(t.db, gpa, "yw_none", .{ .kind = .report, .status = .pass }, 4);
+    try testing.expectEqual(@as(u32, 2), try serve(&s));
+    try testing.expectEqual(run_module.Report.issues, s.actor.get(s.actor.find("yw_new").?).report);
+    var taken = (try db_module.reply_take(t.db, gpa, reported)).?;
+    defer taken.deinit(gpa);
+    try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_new\",\"error\":\"\"}", taken.text);
+    var unknown = (try db_module.reply_take(t.db, gpa, stranger)).?;
+    defer unknown.deinit(gpa);
+    try testing.expect(std.mem.find(u8, unknown.text, "no such run") != null);
 }

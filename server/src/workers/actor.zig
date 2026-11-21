@@ -107,6 +107,8 @@ pub const Msg = union(enum) {
     cancel: struct { run: u32 },
     /// The parent (or a person) sends a run text: a done or sleeping run starts again.
     @"resume": struct { run: u32, text: []const u8 },
+    /// The run's done{} gave its status.
+    report: struct { run: u32, status: run_module.Report },
     /// The bell rang for a new mail row to `run`.
     mail: struct { run: u32, sender: []const u8, reply_to: i64 = 0 },
     /// The end notice of `run` reached its parent (after the scheduler's hold point).
@@ -259,6 +261,12 @@ pub const Actor = struct {
                 if (run.state.terminal()) return;
                 if (run.state == .running) try out.add(.{ .kill = c.run });
                 try actor.end(c.run, .cancelled, .cancelled, "", now_ms, out);
+            },
+            .report => |r| {
+                const run = actor.get(r.run);
+                if (run.state.terminal()) return;
+                run.report = r.status;
+                try out.add(.{ .persist = r.run });
             },
             .@"resume" => |r| {
                 const run = actor.get(r.run);
