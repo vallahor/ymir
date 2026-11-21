@@ -500,8 +500,9 @@ comptime {
 
 /// Keys the shared project file may never set: they belong to the user.
 const USER_OWNED = [_][]const u8{ "env", "secrets", "secret_grants", "policy_grants", "roots_file", "net_allow" };
-/// Keys the shared project file sets only when not wider than the layers below.
-const NARROW_ONLY = [_][]const u8{ "mode", "sandbox", "sandbox_net", "sandbox_bash" };
+/// Keys the shared project file applies only narrowed: a choice when not wider than the
+/// layers below, `policy` with only its deny and ask rules.
+const Narrow = enum { mode, sandbox, sandbox_net, sandbox_bash, policy };
 
 /// The shared project file's layer as it applies. User-owned keys are dropped; `mode` and the
 /// sandbox keys apply only when not wider than the effective value below (`sandbox`: only
@@ -516,8 +517,8 @@ pub fn shared_narrow(
 ) std.mem.Allocator.Error!Values {
     var out: std.ArrayList(Member) = .empty;
     for (shared.members) |entry| {
-        const security = is_choice(&NARROW_ONLY, entry.key) or std.mem.eql(u8, entry.key, "policy");
-        if (untrusted and !security) {
+        const narrow = std.meta.stringToEnum(Narrow, entry.key);
+        if (untrusted and narrow == null) {
             try ignored.append(arena, try std.fmt.allocPrint(arena, "{s}: the working tree is not trusted", .{entry.key}));
             continue;
         }
@@ -525,32 +526,35 @@ pub fn shared_narrow(
             try ignored.append(arena, try std.fmt.allocPrint(arena, "{s}: the shared project file may not set it", .{entry.key}));
             continue;
         }
-        if (is_choice(&NARROW_ONLY, entry.key)) {
-            const base = try merge(arena, below, entry.key);
-            if (!not_wider(entry.key, entry.value, base.value orelse "")) {
-                try ignored.append(arena, try std.fmt.allocPrint(arena, "{s} {s}: the shared project file only narrows it", .{ entry.key, entry.value }));
+        if (narrow) |key| switch (key) {
+            .policy => {
+                try out.append(arena, .{ .key = entry.key, .value = try policy_narrow(arena, entry.value, ignored) });
                 continue;
-            }
-        }
-        if (std.mem.eql(u8, entry.key, "policy")) {
-            try out.append(arena, .{ .key = entry.key, .value = try policy_narrow(arena, entry.value, ignored) });
-            continue;
-        }
+            },
+            .mode, .sandbox, .sandbox_net, .sandbox_bash => {
+                const base = try merge(arena, below, entry.key);
+                if (!not_wider(key, entry.value, base.value orelse "")) {
+                    try ignored.append(arena, try std.fmt.allocPrint(arena, "{s} {s}: the shared project file only narrows it", .{ entry.key, entry.value }));
+                    continue;
+                }
+            },
+        };
         try out.append(arena, entry);
     }
     return .{ .members = try out.toOwnedSlice(arena) };
 }
 
 /// `value` is as strict as `base` or stricter. Each order goes from the strictest.
-fn not_wider(key: []const u8, value: []const u8, base: []const u8) bool {
+fn not_wider(key: Narrow, value: []const u8, base: []const u8) bool {
     const v = plain_string(value) orelse return false;
-    if (std.mem.eql(u8, key, "sandbox")) return std.mem.eql(u8, v, "on");
-    const order: []const []const u8 = if (std.mem.eql(u8, key, "mode"))
-        &table.MODES
-    else if (std.mem.eql(u8, key, "sandbox_net"))
-        &table.SANDBOX_NET_VALUES
-    else
-        &table.SANDBOX_BASH_VALUES;
+    const order: []const []const u8 = switch (key) {
+        .sandbox => return std.mem.eql(u8, v, "on"),
+        .mode => &table.MODES,
+        .sandbox_net => &table.SANDBOX_NET_VALUES,
+        .sandbox_bash => &table.SANDBOX_BASH_VALUES,
+        // The policy narrows by its rules, not by an order.
+        .policy => unreachable,
+    };
     const b = plain_string(base) orelse "";
     var value_at: usize = order.len;
     var base_at: usize = order.len;

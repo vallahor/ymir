@@ -134,8 +134,8 @@ fn number(digits: []const u8) ?i64 {
 test "check_items: items, sources, symbols and the lines that are no item" {
     const text =
         \\odin src/a: 2 errors, 0 warnings
-        \\src/a.odin:12:5: [in proc foo: proc(x: int) -> (y: [2]int)] error: bad thing
-        \\src/a.odin:13: [in proc bar] warning: other
+        \\src/a.zig:12:5: [in proc foo: proc(x: int) -> (y: [2]int)] error: bad thing
+        \\src/a.zig:13: [in proc bar] warning: other
         \\lsp ruff: 1 errors, 0 warnings
         \\b.py:3:1: error: E1
         \\c.py:x: error: no

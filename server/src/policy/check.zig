@@ -121,6 +121,10 @@ const ToolClass = enum {
     consult,
 };
 
+/// The `action` words of a worker or consultant call that the check tells apart; another
+/// word starts one.
+const SpawnVerb = enum { start, cancel };
+
 const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     .{ "ask_user", .free },       .{ "skill", .free },         .{ "db_query", .free },         .{ "lesson_store", .free },
     .{ "lesson", .free },         .{ "lessons", .free },       .{ "claim", .free },            .{ "store", .free },
@@ -210,7 +214,7 @@ pub fn actions_of(arena: std.mem.Allocator, policy: *const Policy, call: Call, r
         },
         .spawn, .consult => {
             const verb = string_member(&document, "action") orelse "start";
-            if (std.mem.eql(u8, verb, "cancel") or string_member(&document, "cancel") != null) {
+            if (std.meta.stringToEnum(SpawnVerb, verb) == .cancel or string_member(&document, "cancel") != null) {
                 const id = string_member(&document, "id") orelse string_member(&document, "cancel") orelse "*";
                 try out.append(arena, .{ .kind = .signal, .target = id });
                 return .{ .actions = out.items };

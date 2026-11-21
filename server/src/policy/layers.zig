@@ -9,6 +9,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const action = @import("action.zig");
 const rules = @import("rules.zig");
+const Program = @import("bash.zig").Program;
 const Document = @import("../wire/document.zig").Document;
 const Index = @import("../wire/document.zig").Index;
 
@@ -297,7 +298,7 @@ pub fn read_only_why(subject: Action) ?[]const u8 {
         .exec => {
             var words = std.mem.tokenizeScalar(u8, subject.target, ' ');
             const program = basename(words.next() orelse return null);
-            if (std.mem.eql(u8, program, "git")) {
+            if (Program.of(program) == .git) {
                 if (READ_ONLY_GIT_SET.has(words.next() orelse "")) return null;
                 return "this mode runs only read-only git commands";
             }

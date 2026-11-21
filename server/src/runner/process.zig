@@ -411,7 +411,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             .instructions = try instructions_of(arena, io, launch),
         },
         .policy_block = try policy_section.text(arena, &gate.policy, section_on),
-        .keepwarm = !std.mem.eql(u8, init.environ_map.get("YMIR_KEEPWARM") orelse "1", "0"),
+        .keepwarm = std.meta.stringToEnum(EnvSwitch, init.environ_map.get("YMIR_KEEPWARM") orelse "1") != .@"0",
     });
     defer models.deinit();
     models.registry = &plugins.registry;
@@ -606,6 +606,12 @@ const ModelConfig = struct {
     secret: []const u8,
 };
 
+/// The words of an on/off environment switch (`YMIR_KEEPWARM`); another word is on.
+const EnvSwitch = enum { @"0", @"1" };
+
+/// The providers the runner makes itself, with no descriptor.
+const OwnProvider = enum { fake };
+
 /// The model of `full` (`provider/model`) with the published plugin set `entries`. The
 /// provider `fake` is the fake provider at `YMIR_PROVIDER_FAKE_URL`. Null: no usable model (the
 /// fake agent answers). The model and the URL live in `arena`.
@@ -614,14 +620,16 @@ fn model_of(arena: std.mem.Allocator, full: []const u8, env: *const std.process.
     const provider = full[0..slash];
     const model = try arena.dupe(u8, full[slash + 1 ..]);
     if (provider.len == 0 or model.len == 0) return null;
-    if (std.mem.eql(u8, provider, "fake")) {
-        const url = env.get("YMIR_PROVIDER_FAKE_URL") orelse return null;
-        return .{
-            .descriptor = .{ .id = "fake", .base_url = try arena.dupe(u8, url), .auth = .bearer, .wire = .chat },
-            .model = model,
-            .secret = "fake",
-        };
-    }
+    if (std.meta.stringToEnum(OwnProvider, provider)) |own| switch (own) {
+        .fake => {
+            const url = env.get("YMIR_PROVIDER_FAKE_URL") orelse return null;
+            return .{
+                .descriptor = .{ .id = "fake", .base_url = try arena.dupe(u8, url), .auth = .bearer, .wire = .chat },
+                .model = model,
+                .secret = "fake",
+            };
+        },
+    };
     // A provider plugin comes first: the registry let it win a built-in id only by override.
     if (plugin_provider_of(entries, provider)) |found| return plugin_model_of(arena, found, model, env);
     const found = descriptor_module.find(provider) orelse return null;

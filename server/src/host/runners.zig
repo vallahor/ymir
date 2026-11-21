@@ -17,6 +17,7 @@ const Host = host.Host;
 const Ref = host.Ref;
 const Fd = host.Fd;
 const Member = host.Member;
+const EventType = @import("../wire/protocol.zig").EventType;
 const members_module = host.members_module;
 const frame = host.frame;
 const process = host.process;
@@ -242,7 +243,7 @@ const RunnerNote = enum { @"runner/ready", @"runner/failed", event };
 fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     const entry = &h.runners[slot];
     if (std.mem.startsWith(u8, line, host.EVENT_PREFIX)) {
-        if (std.mem.find(u8, line, "\"type\":\"request.resolved\"") != null) ask_resolved(h, entry.session, line);
+        if (event_line_type(h, line) == .@"request.resolved") ask_resolved(h, entry.session, line);
         const seq = event_seq(line[host.EVENT_PREFIX.len..]);
         if (seq >= 0) entry.observed = @max(entry.observed, seq);
         host.fan_out(h, entry.session, line, seq);
@@ -277,9 +278,7 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     if (note == .event) {
         const params = host.object_members(list, "params", &params_buffer);
         const seq = host.int_member(params, "seq") orelse -1;
-        if (host.string_member(h, params, "type")) |kind| {
-            if (std.mem.eql(u8, kind, "request.resolved")) ask_resolved(h, entry.session, line);
-        }
+        if (event_type(h, params) == .@"request.resolved") ask_resolved(h, entry.session, line);
         if (seq >= 0) entry.observed = @max(entry.observed, seq);
         host.fan_out(h, entry.session, line, seq);
         return;
@@ -287,6 +286,22 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     const id_member = members_module.find(list, "id") orelse return;
     const params_value = if (members_module.find(list, "params")) |params| params.value else "null";
     ask(h, slot, id_member.value, method, params_value);
+}
+
+/// The type of an event's params; null: no type, or one the protocol does not know.
+fn event_type(h: *Host, params: []const Member) ?EventType {
+    const kind = host.string_member(h, params, "type") orelse return null;
+    return std.meta.stringToEnum(EventType, kind);
+}
+
+/// The type of an event line; null when the line does not parse. The text lives in the host
+/// arena, which this resets.
+fn event_line_type(h: *Host, line: []const u8) ?EventType {
+    _ = h.arena.reset(.retain_capacity);
+    var list_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const list = members_module.members(line, &list_buffer) catch return null;
+    var params_buffer: [host.MEMBERS_MAX]Member = undefined;
+    return event_type(h, host.object_members(list, "params", &params_buffer));
 }
 
 /// The seq at the start of an event's params; -1 for a non-durable event.

@@ -6,6 +6,7 @@
 //! difference, then copy the file over the golden in `testdata/`.
 
 const std = @import("std");
+const metric = @import("../metric.zig");
 const testing = std.testing;
 const types = @import("types.zig");
 const descriptor = @import("descriptor.zig");
@@ -722,7 +723,7 @@ test "providers bench: the body of a long session builds in under 13 ms at p50" 
         }
         std.mem.sort(u64, &times, {}, std.sort.asc(u64));
         const p50 = times[BUILD_RUNS / 2];
-        std.debug.print("body build {s}: {d} bytes, p50 {d} us, max {d} us\n", .{
+        try metric.line("body build {s}: {d} bytes, p50 {d} us, max {d} us\n", .{
             id, bytes, p50 / std.time.ns_per_us, times[BUILD_RUNS - 1] / std.time.ns_per_us,
         });
         try testing.expect(p50 <= BUILD_NS_P50_MAX);
@@ -1118,7 +1119,7 @@ test "providers transport: a cancel during the connect returns at once and the d
     const wait_start = std.Io.Timestamp.now(io, .awake);
     try detached.await(io);
     const wait_ns: u64 = @intCast(@max(0, wait_start.untilNow(io, .awake).toNanoseconds()));
-    std.debug.print("connect cancel: call {d} ms, cancel {d} ms, detached task {d} ms\n", .{
+    try metric.line("connect cancel: call {d} ms, cancel {d} ms, detached task {d} ms\n", .{
         call_ns / std.time.ns_per_ms, cancel_ns / std.time.ns_per_ms, wait_ns / std.time.ns_per_ms,
     });
     try testing.expect(wait_ns >= (CONNECT_TIMEOUT_MS_TEST / 2) * std.time.ns_per_ms);
