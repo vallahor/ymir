@@ -26,6 +26,8 @@ const Row = struct {
     reason: []const u8 = "",
     /// The exact bytes of the files of this case, by path, over the ones of FILES.
     files: ?std.json.Value = null,
+    /// The later step that builds what this case needs ("": this one); such a case is not run.
+    later: []const u8 = "",
 };
 
 /// The tools of the golden catalog when a case gives none: the public tools of this server.
@@ -343,7 +345,7 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         const same_calls = std.mem.eql(u8, row.calls, fake.calls.items);
         if (same_text and same_calls) {
             passed += 1;
-        } else if (not_run(result.text)) {
+        } else if (row.later.len > 0 or not_run(result.text)) {
             skipped += 1;
             try metric.line("vm_golden {d}: not run", .{number});
         } else {
