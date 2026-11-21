@@ -1939,6 +1939,9 @@ fn lua_headless(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     return lua_runner(ev, args, f, .headless);
 }
 
+/// The fields of tests{} and headless{} besides the list; names and its aliases are of tests{}.
+const RunnerField = enum { names, filter, only, run, seconds, expect };
+
 fn lua_runner(ev: *Eval, args: []const Value, f: FuncId, kind: checks_config.Kind) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const list_key = switch (kind) {
@@ -1967,15 +1970,22 @@ fn lua_runner(ev: *Eval, args: []const Value, f: FuncId, kind: checks_config.Kin
             const k = try text_of(ev, next.k);
             if (std.mem.eql(u8, k, list_key)) {
                 try strings_into(ev, &items, next.v);
-            } else if (kind == .tests and std.mem.eql(u8, k, "names")) {
-                has_names = true;
-                try strings_into(ev, &names, next.v);
-            } else if (kind == .tests and (std.mem.eql(u8, k, "filter") or std.mem.eql(u8, k, "only") or std.mem.eql(u8, k, "run"))) {
-                alias = next.v;
-            } else if (std.mem.eql(u8, k, "seconds")) {
-                seconds = next.v;
-            } else if (!std.mem.eql(u8, k, "expect")) {
+                continue;
+            }
+            const field = std.meta.stringToEnum(RunnerField, k) orelse
                 return c.failf("{s}: unknown field {s}; fields: {s}", .{ c.name(), k, FIELD_TEXT.get(c.helper) });
+            switch (field) {
+                .names => {
+                    if (kind != .tests) return c.failf("{s}: unknown field {s}; fields: {s}", .{ c.name(), k, FIELD_TEXT.get(c.helper) });
+                    has_names = true;
+                    try strings_into(ev, &names, next.v);
+                },
+                .filter, .only, .run => {
+                    if (kind != .tests) return c.failf("{s}: unknown field {s}; fields: {s}", .{ c.name(), k, FIELD_TEXT.get(c.helper) });
+                    alias = next.v;
+                },
+                .seconds => seconds = next.v,
+                .expect => {},
             }
         }
         if (!has_names and alias.kind != .nil) try strings_into(ev, &names, alias);
@@ -2061,9 +2071,9 @@ fn runner_report(c: Call, kind: checks_config.Kind, r: *const checks_config.Runn
     var report = try lua_parsers.parse(arena, c.context.checks.parsers, format_name, output, .{ .io = c.context.checks.io, .outer = ev.host });
     if (timed_out) report.timed_out = true;
     if (exit_code != 0 and report.failed == 0 and report.failures.len == 0) {
-        const cause: []const u8 = if (!timed_out) "" else if (std.mem.eql(u8, state, "timed_out"))
+        const cause: []const u8 = if (!timed_out) "" else if (run_state(state) == .timed_out)
             test_report.TIMED_OUT
-        else if (std.mem.eql(u8, state, "interrupted"))
+        else if (run_state(state) == .interrupted)
             test_report.INTERRUPTED
         else
             last_line_of(try text_of(ev, try get_field(ev, b, "text")));
@@ -2309,6 +2319,13 @@ fn gate_script(arena: Allocator, list: []const GateStep) Allocator.Error![]const
     return out.items;
 }
 
+/// The `state` words of a bash or gate result that the helpers read.
+const RunState = enum { running, ended, timed_out, interrupted };
+
+fn run_state(text: []const u8) ?RunState {
+    return std.meta.stringToEnum(RunState, text);
+}
+
 /// gate{job=ID, wait=N}: the job's state now (waiting up to N s, in calls of at most
 /// GATE_BG_WAIT_MAX s); the steps{} result once it ended, else the steps so far.
 fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep) LuaFailure![]const Value {
@@ -2316,7 +2333,7 @@ fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep) LuaFailure![]
     var left = wait;
     var b = try gate_poll(c, id, left);
     left -= GATE_BG_WAIT_MAX;
-    while (std.mem.eql(u8, try text_of(ev, try get_field(ev, b, "state")), "running") and left > 0) {
+    while (run_state(try text_of(ev, try get_field(ev, b, "state"))) == .running and left > 0) {
         b = try gate_poll(c, id, left);
         left -= GATE_BG_WAIT_MAX;
     }
@@ -2343,7 +2360,7 @@ fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep) LuaFailure![]
     try put(ev, out, "steps", value.table_value(rows));
     const not_run = try new_list(ev);
     try put(ev, out, "not_run", value.table_value(not_run));
-    if (std.mem.eql(u8, state, "running")) {
+    if (run_state(state) == .running) {
         var text: std.ArrayList(u8) = .empty;
         try text.print(ev.arena, "gate: running (job {s}, {s}; {d} of {d} steps started", .{ id_text, try ms_text(ev.arena, try get_field(ev, b, "ms")), count, list.len });
         if (count > 0) try text.print(ev.arena, ", now {s}", .{try tostring(ev, get(ev, at(ev, rows, count).u.t, "name"))});
@@ -2360,7 +2377,7 @@ fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep) LuaFailure![]
         try put_text(ev, out, "text", text.items);
         return lib.ret1(ev, text_result(ev, out));
     }
-    const ended = std.mem.eql(u8, state, "ended");
+    const ended = run_state(state) == .ended;
     if (!ended and failed == null) {
         failed = if (count > 0) try text_of(ev, get(ev, at(ev, rows, count).u.t, "name")) else "gate";
     }
@@ -2481,10 +2498,10 @@ fn gate_row(c: Call, s: GateCur, lines_of_step: []const []const u8, spill: Value
     try put(ev, row, "ok", bool_value(end != null and end.?.rc == 0));
     try put(ev, row, "exit", value.int_value(if (end) |e| e.rc else -1));
     if (end) |e| try put(ev, row, "ms", value.int_value(e.seconds * std.time.ms_per_s));
-    try put(ev, row, "timed_out", bool_value(end == null and std.mem.eql(u8, state, "timed_out")));
+    try put(ev, row, "timed_out", bool_value(end == null and run_state(state) == .timed_out));
     try put(ev, row, "spill", spill);
     try put_text(ev, row, "tail", try last_lines(ev.arena, text, STEP_TAIL_LINES));
-    if (end == null and std.mem.eql(u8, state, "running")) try put(ev, row, "running", value.TRUE);
+    if (end == null and run_state(state) == .running) try put(ev, row, "running", value.TRUE);
     const kind = runner orelse return row;
     const e = end orelse return row;
     const r = c.context.checks.runner(s.kind) orelse return row;
@@ -2633,7 +2650,7 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
                 try put_text(ev, row, "error", why);
                 try put_text(ev, row, "tail", why);
             } else {
-                const timed_out = std.mem.eql(u8, state, "timed_out");
+                const timed_out = run_state(state) == .timed_out;
                 try put(ev, row, "ok", try get_field(ev, r, "ok"));
                 try put(ev, row, "exit", either(exit, value.int_value(-1)));
                 try put(ev, row, "ms", try get_field(ev, r, "ms"));

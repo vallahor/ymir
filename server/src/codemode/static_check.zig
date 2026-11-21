@@ -25,24 +25,52 @@ pub fn check_from(arena: Allocator, tree: *const Ast, first: u32, tool_names: []
     const kinds = tree.nodes.items(.kind);
     const lines = tree.nodes.items(.line);
     for (kinds[first..], first..) |kind, index| {
-        const problem = switch (kind) {
-            .index => try unknown_tool(arena, tree, @intCast(index), tool_names),
-            .call => try unknown_field(arena, tree, @intCast(index)),
+        const found = switch (kind) {
+            .index => unknown_tool(tree, @intCast(index), tool_names),
+            .call => unknown_field(tree, @intCast(index)),
             else => continue,
         };
-        const message = problem orelse continue;
+        const problem = found orelse continue;
         count += 1;
         if (count > PROBLEMS_SHOWN) continue;
         if (text.items.len > 0) try text.append(arena, '\n');
-        try text.print(arena, "[string \"codemode\"]:{d}: {s}", .{ lines[index], message });
+        try text.print(arena, "[string \"codemode\"]:{d}: ", .{lines[index]});
+        try describe(arena, &text, problem, tool_names);
     }
     if (count == 0) return null;
     if (count > PROBLEMS_SHOWN) try text.print(arena, "\n{d} more problems", .{count - PROBLEMS_SHOWN});
     return text.items;
 }
 
+/// One problem of the tree.
+const Problem = union(enum) {
+    /// `tools.NAME`: the name.
+    unknown_tool: []const u8,
+    unknown_field: struct { helper: helpers.Helper, field: []const u8, fields: []const []const u8 },
+};
+
+/// The text of `problem`, after its line prefix.
+fn describe(arena: Allocator, text: *std.ArrayList(u8), problem: Problem, tool_names: []const []const u8) Allocator.Error!void {
+    switch (problem) {
+        .unknown_tool => |name| {
+            try text.print(arena, "tools.{s} is no tool (field '{s}'); the tools: ", .{ name, name });
+            for (tool_names, 0..) |known, i| {
+                if (i > 0) try text.appendSlice(arena, ", ");
+                try text.appendSlice(arena, known);
+            }
+        },
+        .unknown_field => |unknown| {
+            try text.print(arena, "{s}: unknown field {s}; fields: ", .{ @tagName(unknown.helper), unknown.field });
+            for (unknown.fields, 0..) |field, i| {
+                if (i > 0) try text.appendSlice(arena, ", ");
+                try text.appendSlice(arena, field);
+            }
+        },
+    }
+}
+
 /// `tools.NAME` where NAME is no tool of the catalog.
-fn unknown_tool(arena: Allocator, tree: *const Ast, id: u32, tool_names: []const []const u8) Allocator.Error!?[]const u8 {
+fn unknown_tool(tree: *const Ast, id: u32, tool_names: []const []const u8) ?Problem {
     const node = tree.nodes.get(id);
     assert(node.kind == .index);
     if (node.v == 0) return null;
@@ -54,17 +82,12 @@ fn unknown_tool(arena: Allocator, tree: *const Ast, id: u32, tool_names: []const
     }
     // tools.NAME of a helper is the helper.
     if (helpers.helper_of(name) != null) return null;
-    var list: std.ArrayList(u8) = .empty;
-    for (tool_names, 0..) |known, i| {
-        if (i > 0) try list.appendSlice(arena, ", ");
-        try list.appendSlice(arena, known);
-    }
-    return try std.fmt.allocPrint(arena, "tools.{s} is no tool (field '{s}'); the tools: {s}", .{ name, name, list.items });
+    return .{ .unknown_tool = name };
 }
 
 /// `helper{...}` of a helper with named fields, where a literal key of the table is no field
 /// and no typo of one (`expect` is a field of every call). The run takes or names a typo.
-fn unknown_field(arena: Allocator, tree: *const Ast, id: u32) Allocator.Error!?[]const u8 {
+fn unknown_field(tree: *const Ast, id: u32) ?Problem {
     const node = tree.nodes.get(id);
     assert(node.kind == .call);
     const callee = tree.nodes.get(node.a);
@@ -83,7 +106,7 @@ fn unknown_field(arena: Allocator, tree: *const Ast, id: u32) Allocator.Error!?[
         if (helpers.is_field(helper, field) or helpers.is_alias(helper, field)) continue;
         if (helpers.is_coordination(helper) and tool_fields.is_option(field)) continue;
         if (tool_fields.typo_of(field, fields, &.{}, true).len > 0) continue;
-        return try std.fmt.allocPrint(arena, "{s}: unknown field {s}; fields: {s}", .{ @tagName(helper), field, try std.mem.join(arena, ", ", fields) });
+        return .{ .unknown_field = .{ .helper = helper, .field = field, .fields = fields } };
     }
     return null;
 }

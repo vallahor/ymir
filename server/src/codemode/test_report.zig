@@ -166,6 +166,21 @@ pub fn parse(arena: Allocator, format: Format, text: []const u8) Allocator.Error
 /// The bytes a TAP failure's excerpt grows to.
 const TAP_EXCERPT_MAX: usize = 1200;
 
+/// The keys of a TAP failure's YAML block that the parse reads.
+const TapField = enum { message, @"error", file, line, at, location };
+
+/// The JUnit elements that the parse reads.
+const JunitElement = enum { testcase, skipped, failure, @"error" };
+
+/// The named XML entities.
+const XML_ENTITIES = std.StaticStringMap(u8).initComptime(.{
+    .{ "lt", '<' },
+    .{ "gt", '>' },
+    .{ "amp", '&' },
+    .{ "quot", '"' },
+    .{ "apos", '\'' },
+});
+
 /// TAP 13/14: `ok` and `not ok` test points, `# SKIP` and `# TODO` directives, a failure's
 /// YAML block (message or error, file, line, at or location) and `# path:line` comments.
 pub fn parse_tap(arena: Allocator, text: []const u8) Allocator.Error!Report {
@@ -203,21 +218,21 @@ pub fn parse_tap(arena: Allocator, text: []const u8) Allocator.Error!Report {
             const colon = std.mem.findScalar(u8, t, ':');
             const key = t[0 .. colon orelse t.len];
             const val = std.mem.trim(u8, std.mem.trim(u8, if (colon) |c| t[c + 1 ..] else "", WHITESPACE), "'\"");
-            const is_message = std.mem.eql(u8, key, "message") or std.mem.eql(u8, key, "error");
+            const field = std.meta.stringToEnum(TapField, key);
+            const is_message = field == .message or field == .@"error";
             if (std.mem.startsWith(u8, val, "|") or std.mem.startsWith(u8, val, ">")) {
                 block, block_message = .{ indent, is_message };
                 continue;
             }
-            if (is_message) {
-                f.message = val;
-            } else if (std.mem.eql(u8, key, "file")) {
-                f.path = val;
-            } else if (std.mem.eql(u8, key, "line")) {
-                f.line = std.fmt.parseInt(u32, val, 10) catch 0;
-            } else if (std.mem.eql(u8, key, "at") or std.mem.eql(u8, key, "location")) {
-                const place = try std.fmt.allocPrint(arena, "{s}: x", .{trim_prefix(val, "file://")});
-                if (parse_line(place)) |d| f.path, f.line = .{ d.path, d.line };
-            }
+            if (field) |known| switch (known) {
+                .message, .@"error" => f.message = val,
+                .file => f.path = val,
+                .line => f.line = std.fmt.parseInt(u32, val, 10) catch 0,
+                .at, .location => {
+                    const place = try std.fmt.allocPrint(arena, "{s}: x", .{trim_prefix(val, "file://")});
+                    if (parse_line(place)) |d| f.path, f.line = .{ d.path, d.line };
+                },
+            };
             continue;
         }
         if (std.mem.eql(u8, t, "---")) {
@@ -413,16 +428,17 @@ const Junit = struct {
     }
 
     fn open(j: *Junit, depth: usize, name: []const u8, attributes: []const Attribute) Allocator.Error!void {
+        const element = std.meta.stringToEnum(JunitElement, name);
         if (j.case_depth == 0) {
-            if (!std.mem.eql(u8, name, "testcase")) return;
+            if (element != .testcase) return;
             j.case_depth, j.case_attributes, j.bad, j.skipped = .{ depth, attributes, false, false };
             return;
         }
         // The first failure or error ends the reading of a testcase's children.
         if (depth != j.case_depth + 1 or j.bad) return;
-        if (std.mem.eql(u8, name, "skipped")) {
+        if (element == .skipped) {
             j.skipped = true;
-        } else if (std.mem.eql(u8, name, "failure") or std.mem.eql(u8, name, "error")) {
+        } else if (element == .failure or element == .@"error") {
             j.bad = true;
             j.failure_depth = depth;
             j.body = .empty;
@@ -454,7 +470,7 @@ const Junit = struct {
             if (j.failures.items.len < FAILURES_MAX) try j.failures.append(j.arena, f);
             return;
         }
-        if (j.case_depth > 0 and depth == j.case_depth and std.mem.eql(u8, name, "testcase")) {
+        if (j.case_depth > 0 and depth == j.case_depth and std.meta.stringToEnum(JunitElement, name) == .testcase) {
             j.case_depth = 0;
             if (j.skipped) {
                 j.report.skipped +|= 1;
@@ -506,8 +522,7 @@ fn decode_into(arena: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocat
             return;
         };
         const entity = s[amp + 1 .. semi];
-        const named: ?u8 = if (std.mem.eql(u8, entity, "lt")) '<' else if (std.mem.eql(u8, entity, "gt")) '>' else if (std.mem.eql(u8, entity, "amp")) '&' else if (std.mem.eql(u8, entity, "quot")) '"' else if (std.mem.eql(u8, entity, "apos")) '\'' else null;
-        if (named) |c| {
+        if (XML_ENTITIES.get(entity)) |c| {
             try out.append(arena, c);
             i = semi + 1;
             continue;

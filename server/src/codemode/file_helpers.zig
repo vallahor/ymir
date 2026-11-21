@@ -101,10 +101,17 @@ pub fn comment_of(arena: Allocator, table: *const languages.Table, path: []const
         if (std.mem.find(u8, exts, quoted) == null) continue;
         var comment: Comment = .{ .known = true };
         if (entry.get("comment")) |text| {
-            comment.line = std.json.parseFromSliceLeaky([]const u8, arena, text, .{}) catch "";
+            // A value of another type names no token.
+            comment.line = std.json.parseFromSliceLeaky([]const u8, arena, text, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => "",
+            };
         }
         if (entry.get("block")) |text| {
-            const block = std.json.parseFromSliceLeaky([]const []const u8, arena, text, .{}) catch &.{};
+            const block = std.json.parseFromSliceLeaky([]const []const u8, arena, text, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => &.{},
+            };
             for (block[0..@min(block.len, 3)], 0..) |token, i| comment.block[i] = token;
         }
         return comment;
