@@ -27,7 +27,11 @@ pub const Call = struct {
     args_json: []const u8,
     text: []const u8,
     is_error: bool,
+    /// The calls a script made (codemode).
+    nested: []const Nested = &.{},
 };
+
+pub const Nested = @import("../codemode/catalog.zig").Nested;
 
 /// The notes that need data outside the agent. Each gives "" when it has none.
 pub const Sources = struct {

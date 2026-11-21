@@ -73,6 +73,8 @@ const description = @import("../codemode/description.zig");
 const Coordination = @import("coordination.zig").Coordination;
 const oracle_seed = @import("oracle_seed.zig");
 const worker_tools = @import("../workers/tools.zig");
+const planner = @import("../workers/planner.zig");
+const focus = @import("../agent/focus.zig");
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend ymir|claude-code|fake] [--cwd DIR] [--state DIR]\n";
 pub const WORKER_USAGE = "usage: ymir-server --run --worker --session RUN --cwd DIR --session-db FILE [--model M]\n";
@@ -218,6 +220,48 @@ fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun)
         try mail.write_prompt(&text.writer);
     }
     return text.written();
+}
+
+/// The focus role of a run's agent kind: a consultant answers one question and has none.
+fn focus_role_of(agent: anytype) focus.Role {
+    return switch (agent) {
+        .worker => .worker,
+        .reviewer => .reviewer,
+        .consultant => .off,
+    };
+}
+
+/// The focus state of a worker: the paths its task names, then its resume text's, and the
+/// anchor of the latest. A first prompt's anchor is its plan step when it has one.
+fn worker_focus(gpa: std.mem.Allocator, arena: std.mem.Allocator, run_row: WorkerRun, planner_db: ?planner.Db, now_ms: i64) !focus.Focus {
+    var state: focus.Focus = .init(gpa, focus_role_of(run_row.agent), now_ms);
+    errdefer state.deinit();
+    try state.brief(run_row.task);
+    if (run_row.resume_text.len > 0) {
+        try state.brief(run_row.resume_text);
+        try state.set_anchor(try focus.anchor_of(arena, run_row.resume_text, null));
+    } else {
+        try state.set_anchor(try focus.anchor_of(arena, run_row.task, try step_anchor(arena, planner_db, run_row)));
+    }
+    return state;
+}
+
+/// The plan step of a run as an anchor; null: no step, or its plan cannot be read.
+fn step_anchor(arena: std.mem.Allocator, planner_db: ?planner.Db, run_row: WorkerRun) std.mem.Allocator.Error!?focus.StepAnchor {
+    const db = planner_db orelse return null;
+    if (run_row.plan == 0 or run_row.step == 0) return null;
+    const plan = (planner.load(db, arena, run_row.plan) catch |err| switch (err) {
+        error.OutOfMemory => |oom| return oom,
+        else => |other| {
+            std.log.warn("focus: the plan of the step was not read: {t}", .{other});
+            return null;
+        },
+    }) orelse return null;
+    if (run_row.step > plan.steps.len) return null;
+    const step = plan.steps[run_row.step - 1];
+    const accept = try arena.alloc([]const u8, step.criteria.len);
+    for (accept, step.criteria) |*text, criterion| text.* = criterion.text;
+    return .{ .plan = run_row.plan, .step = run_row.step, .title = step.title, .accept = accept };
 }
 
 /// A worker's prompt; its first one is its start notice, with the `<start_evidence>` of its
@@ -541,13 +585,17 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     models.set_gate(gate.agent_gate());
     // The project's own hints join the results (`.ymir/notes.json` of the launch folder), the
     // lesson a failure matches (the project's lessons, when its project.db is open) and, with
-    // coordination, the status changes of the agent's workers.
+    // coordination, the status changes of the agent's workers; a worker's focus note.
     var note_sources: NoteSources = .{
         .project_hints = .{ .io = io, .root = launch },
         .lesson_hints = .init(gpa, io, system_clock.clock(), if (coordinated) coordination.db else null, root),
     };
     defer note_sources.deinit();
     if (coordinated) note_sources.workers = .init(gpa, system_clock.clock(), coordination.db, coordination.planner_db, coordination.coordinator.caller.id);
+    if (worker_run) |run_row| if (focus_role_of(run_row.agent) != .off) {
+        const state = try worker_focus(gpa, arena, run_row, if (coordinated) coordination.planner_db else null, system_clock.clock().wall_ms());
+        note_sources.focus = .{ .state = state, .clock = system_clock.clock(), .io = io, .cwd = launch };
+    };
     models.notes = note_sources.sources();
     // The model at the start; the runner gives the model in force again before each turn.
     const start_model = parsed.model orelse start_model: {
@@ -2184,6 +2232,23 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     try testing.expect(std.mem.find(u8, output, "summary: 3 definitions in a.zig (7 lines, zig)\nshown: all\n") != null);
     // lsp: the fake language server answers the hover.
     try testing.expect(std.mem.find(u8, output, "fake hover at 0:3") != null);
+}
+
+test "runner process: a worker's focus anchor is its task's first line, after a resume the resume text's; a consultant has none" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var first = try worker_focus(testing.allocator, arena, .{ .id = "yw_1", .task = "Fix src/a.zig.\nDetails." }, null, 0);
+    defer first.deinit();
+    try testing.expectEqual(focus.Role.worker, first.role);
+    try testing.expectEqualStrings("Fix src/a.zig.", first.anchor);
+    var resumed = try worker_focus(testing.allocator, arena, .{ .id = "yw_1", .agent = .reviewer, .task = "Fix src/a.zig.", .resume_text = "Now also lib/b.zig." }, null, 0);
+    defer resumed.deinit();
+    try testing.expectEqual(focus.Role.reviewer, resumed.role);
+    try testing.expectEqualStrings("Now also lib/b.zig.", resumed.anchor);
+    try testing.expectEqual(2, resumed.tokens.items.len);
+    try testing.expectEqual(focus.Role.off, focus_role_of(@as(WorkerRun, .{ .id = "yw_2", .agent = .consultant }).agent));
 }
 
 test "runner process: a worker's first prompt carries the start evidence; its first search gets no second block" {

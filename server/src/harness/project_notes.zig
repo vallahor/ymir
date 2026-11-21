@@ -23,18 +23,8 @@ pub const Hint = struct {
 /// JSON object or no `hints` array: none. An entry without a hint, without a match or a
 /// command, or with a tool or command that is not a string is skipped.
 pub fn load(arena: Allocator, io: std.Io, root: []const u8) Allocator.Error![]const Hint {
-    if (root.len == 0) return &.{};
-    const path = try std.fs.path.join(arena, &.{ root, FILE });
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(BYTES_MAX)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return &.{},
-    };
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return &.{},
-    };
-    if (value != .object) return &.{};
-    const list = value.object.get("hints") orelse return &.{};
+    const object = try read_object(arena, io, root) orelse return &.{};
+    const list = object.get("hints") orelse return &.{};
     if (list != .array) return &.{};
     var out: std.ArrayList(Hint) = .empty;
     for (list.array.items) |item| {
@@ -47,6 +37,34 @@ pub fn load(arena: Allocator, io: std.Io, root: []const u8) Allocator.Error![]co
         try out.append(arena, .{ .match = match, .hint = text, .tool = tool, .command = command });
     }
     return out.items;
+}
+
+/// The `focus` path prefixes of `<root>/.ymir/notes.json`, in `arena`: files that every task
+/// of the project may read (a guide, a shared header). An entry that is not a string is skipped.
+pub fn load_focus(arena: Allocator, io: std.Io, root: []const u8) Allocator.Error![]const []const u8 {
+    const object = try read_object(arena, io, root) orelse return &.{};
+    const list = object.get("focus") orelse return &.{};
+    if (list != .array) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (list.array.items) |item| {
+        if (item == .string and item.string.len > 0) try out.append(arena, item.string);
+    }
+    return out.items;
+}
+
+/// The JSON object of `<root>/.ymir/notes.json`; null: no root, no file or not an object.
+fn read_object(arena: Allocator, io: std.Io, root: []const u8) Allocator.Error!?std.json.ObjectMap {
+    if (root.len == 0) return null;
+    const path = try std.fs.path.join(arena, &.{ root, FILE });
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(BYTES_MAX)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return if (value == .object) value.object else null;
 }
 
 /// A string field: "" when absent, null when it is not a string.
@@ -147,6 +165,23 @@ test "project notes: the hints of .ymir/notes.json; a bad entry is skipped" {
     try testing.expectEqualStrings("db", hints[0].tool);
     try testing.expectEqualStrings("./test.sh", hints[1].command);
     try testing.expectEqualStrings("use tests{}", hints[1].hint);
+    try testing.expectEqual(@as(usize, 0), (try load_focus(arena, testing.io, root)).len);
+}
+
+test "project notes: the focus prefixes of .ymir/notes.json; an entry that is not a string is skipped" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try testing.expectEqual(@as(usize, 0), (try load_focus(arena, testing.io, root)).len);
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = FILE, .data = "{\"focus\":[\"docs/guide.md\",3,\"\",\"src/common/\"]}" });
+    const focus = try load_focus(arena, testing.io, root);
+    try testing.expectEqual(@as(usize, 2), focus.len);
+    try testing.expectEqualStrings("docs/guide.md", focus[0]);
+    try testing.expectEqualStrings("src/common/", focus[1]);
 }
 
 test "project notes: hints_for joins the lines of the hints that apply" {

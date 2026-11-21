@@ -99,6 +99,7 @@ pub const agent = struct {
     pub const payload = @import("agent/payload.zig");
     pub const secret_mask = @import("agent/secret_mask.zig");
     pub const notes = @import("agent/notes.zig");
+    pub const focus = @import("agent/focus.zig");
     pub const notice = @import("agent/notice.zig");
     pub const file_undo = @import("agent/file_undo.zig");
     pub const snapshot_store = @import("agent/snapshot_store.zig");
@@ -263,6 +264,7 @@ test {
     _ = agent.payload;
     _ = agent.secret_mask;
     _ = agent.notes;
+    _ = agent.focus;
     _ = agent.notice;
     _ = agent.file_undo;
     _ = agent.snapshot_store;

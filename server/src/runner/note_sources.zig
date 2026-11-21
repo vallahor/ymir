@@ -1,5 +1,6 @@
-//! The note sources of a runner's agent: the project hints of the launch folder and the lesson
-//! hint of the project's lessons. The other slots give none.
+//! The note sources of a runner's agent: the project hints of the launch folder, the lesson
+//! hint of the project's lessons, the status of its workers (with coordination) and the focus
+//! note of a worker or a reviewer. The navigation slot gives none.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -9,6 +10,15 @@ const lesson_hints = @import("../lessons/hints.zig");
 const status_push = @import("../workers/status_push.zig");
 const sqlite = @import("../store/sqlite.zig");
 const Clock = @import("../clock.zig").Clock;
+const focus_module = @import("../agent/focus.zig");
+
+/// The focus state of a worker or a reviewer, and the run's folder its paths are relative to.
+pub const Focus = struct {
+    state: focus_module.Focus,
+    clock: Clock,
+    io: std.Io,
+    cwd: []const u8,
+};
 
 /// The workers' rows of an agent with coordination: project.db, planner.db and its push state.
 pub const Workers = struct {
@@ -29,6 +39,8 @@ pub const NoteSources = struct {
     lesson_hints: lesson_hints.Hints,
     /// Null: no coordination, so no workers.
     workers: ?Workers = null,
+    /// Null: a session or a consultant, which gets no focus note.
+    focus: ?Focus = null,
 
     const VTABLE: notes.Sources.VTable = .{
         .nav = notes.Sources.none.vtable.nav,
@@ -36,12 +48,13 @@ pub const NoteSources = struct {
         .project = project,
         .live_children = live_children,
         .status = status,
-        .focus = notes.Sources.none.vtable.focus,
+        .focus = focus_note,
     };
 
     pub fn deinit(note_sources: *NoteSources) void {
         note_sources.lesson_hints.deinit();
         if (note_sources.workers) |*workers| workers.push.deinit();
+        if (note_sources.focus) |*focus| focus.state.deinit();
     }
 
     pub fn sources(note_sources: *NoteSources) notes.Sources {
@@ -70,6 +83,12 @@ pub const NoteSources = struct {
             std.log.warn("notes: the workers were not counted: {t}", .{err});
             return 0;
         };
+    }
+
+    fn focus_note(context: *anyopaque, arena: Allocator, calls: []const notes.Call) Allocator.Error![]const u8 {
+        const focus = if (from(context).focus) |*focus| focus else return "";
+        const always = try project_notes.load_focus(arena, focus.io, focus.cwd);
+        return focus.state.note(arena, focus.cwd, calls, always, focus.clock.wall_ms());
     }
 
     /// A failed read pushes no line; the next push compares with the last one that worked.
@@ -115,6 +134,33 @@ test "note sources: with workers the sleep hint counts the live children and the
     try testing.expectEqualStrings("[ymir status] yw_1: sleeping", try sources.vtable.status(sources.context, arena));
 }
 
+test "note sources: a worker's focus state gives the focus note of a batch; without one none" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    // The project keeps docs/ on every task: its reads are not outside the task.
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = project_notes.FILE, .data = "{\"focus\":[\"docs/\"]}" });
+    var clock: FakeClock = .{ .wall = 10_000 };
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = cwd },
+        .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, cwd),
+        .focus = .{ .state = .init(testing.allocator, .worker, clock.wall), .clock = clock.clock(), .io = testing.io, .cwd = cwd },
+    };
+    defer note_sources.deinit();
+    try note_sources.focus.?.state.set_anchor("Fix a.zig.");
+    const sources = note_sources.sources();
+    const docs: notes.Call = .{ .name = "grep", .args_json = "{\"path\":\"docs/x.md\"}", .text = "", .is_error = false };
+    const other: notes.Call = .{ .name = "grep", .args_json = "{\"path\":\"src/b.zig\"}", .text = "", .is_error = false };
+    for (0..focus_module.NOTE_GAP) |_| try testing.expectEqualStrings("", try sources.vtable.focus(sources.context, arena, &.{docs}));
+    var line: []const u8 = "";
+    for (0..24) |_| line = try sources.vtable.focus(sources.context, arena, &.{other});
+    try testing.expectEqualStrings("[ymir focus] 24 reads outside the files your task names since your last edit, test or commit; task: Fix a.zig.", line);
+}
+
 test "note sources: without coordination no worker counts and no status line" {
     var clock: FakeClock = .{ .wall = 10_000 };
     var note_sources: NoteSources = .{
@@ -125,4 +171,5 @@ test "note sources: without coordination no worker counts and no status line" {
     const sources = note_sources.sources();
     try testing.expectEqual(0, sources.vtable.live_children(sources.context));
     try testing.expectEqualStrings("", try sources.vtable.status(sources.context, testing.allocator));
+    try testing.expectEqualStrings("", try sources.vtable.focus(sources.context, testing.allocator, &.{}));
 }

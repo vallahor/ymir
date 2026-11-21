@@ -1,0 +1,638 @@
+//! Focus: the drift signals of a worker or a reviewer, read from its tool calls. Each batch
+//! counts rounds without progress (an edit, a check, a test, a commit), reads outside the files
+//! its task names, rereads of the same range and uses outside the project. A signal that
+//! passes its limit gives one "[ymir focus]" line on the batch's last result, at most one line
+//! per NOTE_GAP rounds; the first line also names the task's anchor.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const notes = @import("notes.zig");
+
+/// Bytes of the anchor at most.
+pub const ANCHOR_MAX: usize = 300;
+/// Rounds between two notes; also the second level of idle above its first.
+pub const NOTE_GAP: u32 = 10;
+/// The idle limit of a worker before its first edit, check, test or commit call.
+pub const FIRST_CHECK: u32 = 12;
+/// Read ranges kept (rereads).
+pub const READS_MAX: u32 = 4096;
+/// Paths, folders and own /tmp folders kept, each.
+pub const PATHS_MAX: u32 = 256;
+/// A longer gap between two rounds is a wait, not work: idle time adds at most this.
+pub const GAP_MS_MAX: i64 = 5 * 60_000;
+/// A path token of the task has at least this many bytes.
+const TOKEN_MIN: usize = 4;
+
+/// Always on the task: the agent guide.
+const ALWAYS = [_][]const u8{"AGENTS.md"};
+/// Words of a task that make outside uses its work.
+const EXTERNAL_ASKS = [_][]const u8{ "/tmp", "http", "clone", "web", "upstream" };
+/// Parts of a shell command that build, test or commit.
+const PROGRESS_WORDS = [_][]const u8{ ".sh", "zig build", "zig test", "odin check", "odin test", "odin build", "odin run", "cargo build", "cargo test", "go build", "go test", "npm test", "pytest", "git commit" };
+/// Parts of a shell command that fetch from outside.
+const EXTERNAL_WORDS = [_][]const u8{ "curl ", "wget " };
+/// Folders of the system's own temporary files: never outside.
+const SCRATCH_PREFIXES = [_][]const u8{ "/tmp/ymir", "/var/folders/", "/private/var/folders/" };
+/// Home folders: a path in one that is not in the project is outside.
+const HOME_PREFIXES = [_][]const u8{ "/Users/", "/home/" };
+
+pub const Role = enum { off, worker, reviewer };
+pub const Signal = enum { idle, off_brief, reread, external };
+
+/// The calls a round reads; another name counts as nothing, unless it is a web call.
+const CallKind = enum { edit, write, check, tests, headless, replace_all, edit_files, bash, read, grep, find, ls, fetch, codemode };
+
+/// The first level of `signal` for `role`; 0: not watched.
+fn limit(role: Role, signal: Signal) u32 {
+    return switch (role) {
+        .off => 0,
+        .worker => switch (signal) {
+            .idle => 30,
+            .off_brief => 24,
+            .reread => 4,
+            .external => 2,
+        },
+        .reviewer => switch (signal) {
+            .idle => 40,
+            .off_brief => 24,
+            .reread => 4,
+            .external => 2,
+        },
+    };
+}
+
+/// Idle also needs active time without progress, so many quick rounds do not cross.
+fn idle_ms_min(level: u2) i64 {
+    return switch (level) {
+        0 => 0,
+        1 => 4 * 60_000,
+        2, 3 => 8 * 60_000,
+    };
+}
+
+/// A signal that crossed a level in a round.
+pub const Cross = struct { signal: Signal, level: u2, count: u32, active_ms: i64 };
+
+/// A plan step's anchor: its title and its criteria.
+pub const StepAnchor = struct { plan: i64, step: u32, title: []const u8, accept: []const []const u8 = &.{} };
+
+/// The anchor of a task: its plan step's title and criteria, else the task's first line that
+/// is not blank. At most ANCHOR_MAX bytes.
+pub fn anchor_of(arena: Allocator, task: []const u8, step: ?StepAnchor) Allocator.Error![]const u8 {
+    var text: []const u8 = "";
+    if (step) |anchor| {
+        text = try arena.print("Plan P{d} step {d}: {s}", .{ anchor.plan, anchor.step, anchor.title });
+        if (anchor.accept.len > 0) text = try arena.print("{s} (accept: {s})", .{ text, try std.mem.join(arena, "; ", anchor.accept) });
+    } else {
+        var lines = std.mem.splitScalar(u8, task, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len > 0) {
+                text = trimmed;
+                break;
+            }
+        }
+    }
+    return clip_utf8(text, ANCHOR_MAX);
+}
+
+/// The longest head of `text` within `max` bytes that does not split a UTF-8 sequence.
+fn clip_utf8(text: []const u8, max: usize) []const u8 {
+    if (text.len <= max) return text;
+    var n = max;
+    while (n > 0 and text[n] & 0xC0 == 0x80) n -= 1;
+    return text[0..n];
+}
+
+/// "12 s", "4 min", "1 h 5 min", "2 d".
+fn age_text(arena: Allocator, seconds: i64) Allocator.Error![]const u8 {
+    const s = @max(seconds, 0);
+    if (s < 60) return arena.print("{d} s", .{s});
+    if (s < 3600) return arena.print("{d} min", .{@divFloor(s, 60)});
+    if (s < 86400) return arena.print("{d} h {d} min", .{ @divFloor(s, 3600), @divFloor(@mod(s, 3600), 60) });
+    return arena.print("{d} d", .{@divFloor(s, 86400)});
+}
+
+fn signal_text(arena: Allocator, cross: Cross) Allocator.Error![]const u8 {
+    return switch (cross.signal) {
+        .idle => arena.print("{d} tool rounds and {s} active without a detected edit, check, test or commit call", .{ cross.count, try age_text(arena, @divFloor(cross.active_ms, 1000)) }),
+        .off_brief => arena.print("{d} reads outside the files your task names since your last edit, test or commit", .{cross.count}),
+        .reread => arena.print("{d} rereads of ranges you already read", .{cross.count}),
+        .external => arena.print("{d} uses outside this project (other repositories, /tmp clones, the web)", .{cross.count}),
+    };
+}
+
+/// Advice for idle and rereads; read-only work must not invent edits to reset the count.
+fn next_action(role: Role, signal: Signal) []const u8 {
+    switch (signal) {
+        .idle, .reread => {},
+        .off_brief, .external => return "",
+    }
+    return switch (role) {
+        .reviewer => "Use the evidence already collected to produce a bounded finding or name the specific missing fact for one targeted lookup. Read-only work stays read-only.",
+        .worker, .off => "Choose one small deliverable and its check now. Use the evidence already collected to implement/test it, or name the specific missing fact for one targeted lookup. For read-only work, produce a bounded finding or concrete blocker. Do not edit just to reset this heuristic.",
+    };
+}
+
+fn is_token_byte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.' or c == '/';
+}
+
+/// A file name ends in "." and letters.
+fn has_extension(path: []const u8) bool {
+    const dot = std.mem.findScalarLast(u8, path, '.') orelse return false;
+    if (dot == path.len - 1) return false;
+    for (path[dot + 1 ..]) |c| {
+        if (!std.ascii.isAlphabetic(c)) return false;
+    }
+    return true;
+}
+
+fn dir_of(path: []const u8) []const u8 {
+    const slash = std.mem.findScalarLast(u8, path, '/') orelse return "";
+    return path[0..slash];
+}
+
+fn contains_ignore_case(text: []const u8, word: []const u8) bool {
+    if (word.len > text.len) return false;
+    for (0..text.len - word.len + 1) |start| {
+        if (std.ascii.eqlIgnoreCase(text[start..][0..word.len], word)) return true;
+    }
+    return false;
+}
+
+/// The /tmp/<name> folder of a path; "" when it is not in /tmp.
+fn tmp_top(path: []const u8) []const u8 {
+    const s = if (std.mem.startsWith(u8, path, "/private")) path["/private".len..] else path;
+    if (!std.mem.startsWith(u8, s, "/tmp/")) return "";
+    const rest = s["/tmp/".len..];
+    const end = std.mem.findAny(u8, rest, "/ \"';)") orelse rest.len;
+    if (end == 0) return "";
+    return s[0 .. "/tmp/".len + end];
+}
+
+/// `path` relative to `cwd` when it is in it.
+fn relative(cwd: []const u8, path: []const u8) []const u8 {
+    const s = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
+    if (cwd.len > 0 and s.len > cwd.len and std.mem.startsWith(u8, s, cwd) and s[cwd.len] == '/') return s[cwd.len + 1 ..];
+    return s;
+}
+
+const Read = struct { path: []const u8, key: []const u8 };
+
+/// One round's facts; the strings live in the batch's arena.
+const Round = struct {
+    progress: bool = false,
+    external: u32 = 0,
+    reads: std.ArrayList(Read) = .empty,
+};
+
+const Args = struct {
+    value: ?std.json.ObjectMap,
+
+    fn parse(arena: Allocator, args_json: []const u8) Allocator.Error!Args {
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .value = null },
+        };
+        return .{ .value = if (value == .object) value.object else null };
+    }
+
+    fn string(args: Args, key: []const u8) []const u8 {
+        const object = args.value orelse return "";
+        const value = object.get(key) orelse return "";
+        return if (value == .string) value.string else "";
+    }
+
+    /// An integer field as text; "-": none.
+    fn number(args: Args, arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
+        const object = args.value orelse return "-";
+        const value = object.get(key) orelse return "-";
+        return if (value == .integer) arena.print("{d}", .{value.integer}) else "-";
+    }
+};
+
+/// The focus state of one agent. Its strings are owned by `gpa`.
+pub const Focus = struct {
+    gpa: Allocator,
+    role: Role,
+    /// The task's anchor; "" none.
+    anchor: []const u8 = "",
+    /// The task asks for /tmp, the web, a clone or upstream: outside uses are its work.
+    asks_external: bool = false,
+    /// The paths and file names the task names.
+    tokens: std.ArrayList([]const u8) = .empty,
+    /// Their folders, then the folders of the files the agent edited.
+    dirs: std.ArrayList([]const u8) = .empty,
+    /// The /tmp/<name> folders the agent made itself (its scratch, not an outside use).
+    own_tmp: std.ArrayList([]const u8) = .empty,
+    /// "path offset limit" of each read since that file's last edit.
+    reads: std.StringHashMapUnmanaged(void) = .empty,
+    count: std.EnumArray(Signal, u32) = .initFill(0),
+    level: std.EnumArray(Signal, u2) = .initFill(0),
+    round: u32 = 0,
+    /// The round of the last note; 0: none.
+    noted_round: u32 = 0,
+    /// Wall ms of the last round.
+    last_ms: i64,
+    /// Active time since the last progress.
+    idle_ms: i64 = 0,
+    progress_seen: bool = false,
+    /// A note named the task: the next notes do not repeat it.
+    task_noted: bool = false,
+
+    pub fn init(gpa: Allocator, role: Role, now_ms: i64) Focus {
+        return .{ .gpa = gpa, .role = role, .last_ms = now_ms };
+    }
+
+    pub fn deinit(focus: *Focus) void {
+        focus.gpa.free(focus.anchor);
+        for ([_]*std.ArrayList([]const u8){ &focus.tokens, &focus.dirs, &focus.own_tmp }) |list| {
+            for (list.items) |item| focus.gpa.free(item);
+            list.deinit(focus.gpa);
+        }
+        var keys = focus.reads.keyIterator();
+        while (keys.next()) |key| focus.gpa.free(key.*);
+        focus.reads.deinit(focus.gpa);
+        focus.* = undefined;
+    }
+
+    pub fn set_anchor(focus: *Focus, anchor: []const u8) Allocator.Error!void {
+        const copy = try focus.gpa.dupe(u8, clip_utf8(anchor, ANCHOR_MAX));
+        focus.gpa.free(focus.anchor);
+        focus.anchor = copy;
+    }
+
+    /// Reads a task text: the paths it names and whether it asks for outside sources.
+    pub fn brief(focus: *Focus, text: []const u8) Allocator.Error!void {
+        var index: usize = 0;
+        while (index < text.len) {
+            while (index < text.len and !is_token_byte(text[index])) index += 1;
+            var end = index;
+            while (end < text.len and is_token_byte(text[end])) end += 1;
+            var token = text[index..end];
+            index = end;
+            if (std.mem.startsWith(u8, token, "./")) token = token[2..];
+            token = std.mem.trimEnd(u8, token, ".,:;");
+            const has_slash = std.mem.findScalar(u8, token, '/') != null;
+            if (token.len < TOKEN_MIN or !(has_slash or has_extension(token))) continue;
+            try add_path(focus.gpa, &focus.tokens, token);
+            if (has_slash) try add_path(focus.gpa, &focus.dirs, if (has_extension(token)) dir_of(token) else std.mem.trimEnd(u8, token, "/"));
+        }
+        for (EXTERNAL_ASKS) |word| {
+            if (contains_ignore_case(text, word)) focus.asks_external = true;
+        }
+    }
+
+    /// The note of a batch: "" when no signal crossed a level, the last note is less than
+    /// NOTE_GAP rounds ago or the role is off. `always`: path prefixes the project keeps on
+    /// every task; `cwd` the run's folder.
+    pub fn note(focus: *Focus, arena: Allocator, cwd: []const u8, calls: []const notes.Call, always: []const []const u8, now_ms: i64) Allocator.Error![]const u8 {
+        if (focus.role == .off) return "";
+        const crossed = try focus.step(arena, cwd, calls, always, now_ms);
+        if (crossed.len == 0) return "";
+        const due = focus.noted_round == 0 or focus.round - focus.noted_round >= NOTE_GAP;
+        if (!due) return "";
+        const cross = crossed[0];
+        focus.noted_round = focus.round;
+        const task = if (focus.anchor.len > 0 and !focus.task_noted) try arena.print("; task: {s}", .{focus.anchor}) else "";
+        if (task.len > 0) focus.task_noted = true;
+        const next = next_action(focus.role, cross.signal);
+        const advice = if (next.len > 0) try arena.print(". {s}", .{next}) else "";
+        return arena.print("[ymir focus] {s}{s}{s}", .{ try signal_text(arena, cross), task, advice });
+    }
+
+    /// One round of calls: the signals that crossed a level, in `arena`.
+    fn step(focus: *Focus, arena: Allocator, cwd: []const u8, calls: []const notes.Call, always: []const []const u8, now_ms: i64) Allocator.Error![]const Cross {
+        var round: Round = .{};
+        for (calls) |call| {
+            try focus.round_call(arena, &round, cwd, call.name, call.args_json);
+            for (call.nested) |nested| try focus.round_call(arena, &round, cwd, nested.name, nested.args_json);
+        }
+        focus.round += 1;
+        const gap = std.math.clamp(now_ms - focus.last_ms, 0, GAP_MS_MAX);
+        focus.last_ms = now_ms;
+        for (round.reads.items) |read| {
+            if (!focus.on_brief(read.path, always)) focus.count.getPtr(.off_brief).* += 1;
+            if (read.key.len == 0) continue;
+            if (focus.reads.contains(read.key)) {
+                focus.count.getPtr(.reread).* += 1;
+            } else if (focus.reads.count() < READS_MAX) {
+                const key = try focus.gpa.dupe(u8, read.key);
+                focus.reads.put(focus.gpa, key, {}) catch |err| {
+                    focus.gpa.free(key);
+                    return err;
+                };
+            }
+        }
+        if (!focus.asks_external) focus.count.getPtr(.external).* += round.external;
+        if (round.progress) {
+            focus.progress_seen = true;
+            focus.count.set(.idle, 0);
+            focus.count.set(.off_brief, 0);
+            focus.level.set(.idle, 0);
+            focus.level.set(.off_brief, 0);
+            focus.idle_ms = 0;
+        } else {
+            focus.count.getPtr(.idle).* += 1;
+            focus.idle_ms += gap;
+        }
+        var out: std.ArrayList(Cross) = .empty;
+        for (std.enums.values(Signal)) |signal| {
+            var first = limit(focus.role, signal);
+            if (signal == .idle and focus.role == .worker and !focus.progress_seen) first = FIRST_CHECK;
+            if (first == 0) continue;
+            const second = if (signal == .idle) first + NOTE_GAP else 2 * first;
+            const n = focus.count.get(signal);
+            var level: u2 = if (n >= second) 2 else if (n >= first) 1 else 0;
+            if (signal == .idle) {
+                const by_time: u2 = if (focus.idle_ms >= idle_ms_min(2)) 2 else if (focus.idle_ms >= idle_ms_min(1)) 1 else 0;
+                level = @min(level, by_time);
+            }
+            if (level > focus.level.get(signal)) {
+                focus.level.set(signal, level);
+                try out.append(arena, .{ .signal = signal, .level = level, .count = n, .active_ms = if (signal == .idle) focus.idle_ms else 0 });
+            }
+        }
+        return out.items;
+    }
+
+    fn round_call(focus: *Focus, arena: Allocator, round: *Round, cwd: []const u8, name: []const u8, args_json: []const u8) Allocator.Error!void {
+        const kind = std.meta.stringToEnum(CallKind, name) orelse {
+            if (std.mem.find(u8, name, "web") != null) round.external += 1;
+            return;
+        };
+        switch (kind) {
+            .codemode => {},
+            .check, .tests, .headless, .replace_all, .edit_files => round.progress = true,
+            .fetch => round.external += 1,
+            .edit, .write => try focus.round_edit(arena, round, cwd, (try Args.parse(arena, args_json)).string("path")),
+            .bash => try focus.round_command(round, (try Args.parse(arena, args_json)).string("command")),
+            .read => {
+                const args = try Args.parse(arena, args_json);
+                const key = try arena.print("{s} {s}", .{ try args.number(arena, "offset"), try args.number(arena, "limit") });
+                try focus.round_read(arena, round, cwd, args.string("path"), key);
+            },
+            .grep, .find, .ls => try focus.round_read(arena, round, cwd, (try Args.parse(arena, args_json)).string("path"), ""),
+        }
+    }
+
+    fn round_read(focus: *Focus, arena: Allocator, round: *Round, cwd: []const u8, path: []const u8, range: []const u8) Allocator.Error!void {
+        if (path.len == 0) return;
+        if (focus.external(cwd, path)) {
+            round.external += 1;
+            return;
+        }
+        const rel = relative(cwd, path);
+        const key = if (range.len > 0) try arena.print("{s} {s}", .{ rel, range }) else "";
+        try round.reads.append(arena, .{ .path = rel, .key = key });
+    }
+
+    /// An edit is progress; its file's reads start again and its folder joins the task.
+    fn round_edit(focus: *Focus, arena: Allocator, round: *Round, cwd: []const u8, path: []const u8) Allocator.Error!void {
+        round.progress = true;
+        if (path.len == 0) return;
+        const rel = relative(cwd, path);
+        try add_path(focus.gpa, &focus.dirs, dir_of(rel));
+        var drop: std.ArrayList([]const u8) = .empty;
+        var keys = focus.reads.keyIterator();
+        while (keys.next()) |key| {
+            if (std.mem.startsWith(u8, key.*, rel)) try drop.append(arena, key.*);
+        }
+        for (drop.items) |key| {
+            _ = focus.reads.remove(key);
+            focus.gpa.free(key);
+        }
+    }
+
+    /// A build, test or commit is progress; a fetch or a clone is an outside use; a /tmp folder
+    /// the command makes (a redirect or `-out:` into it, mkdir, a worktree) is the agent's own.
+    fn round_command(focus: *Focus, round: *Round, command: []const u8) Allocator.Error!void {
+        for (PROGRESS_WORDS) |word| {
+            if (std.mem.find(u8, command, word) != null) round.progress = true;
+        }
+        var outside = false;
+        for (EXTERNAL_WORDS) |word| {
+            if (std.mem.find(u8, command, word) != null) outside = true;
+        }
+        if (std.mem.find(u8, command, "git clone") != null and std.mem.find(u8, command, "--local") == null) outside = true;
+        if (outside) round.external += 1;
+        const makes = std.mem.find(u8, command, "mkdir") != null or std.mem.find(u8, command, "worktree add") != null;
+        var at: usize = 0;
+        while (std.mem.findPos(u8, command, at, "/tmp/")) |index| {
+            at = index + "/tmp/".len;
+            var before = index;
+            while (before > 0 and command[before - 1] == ' ') before -= 1;
+            const marked = before > 0 and (command[before - 1] == '>' or command[before - 1] == ':');
+            if (!makes and !marked) continue;
+            const start = if (index >= "/private".len and std.mem.eql(u8, command[index - "/private".len .. index], "/private")) index - "/private".len else index;
+            const top = tmp_top(command[start..]);
+            if (top.len > 0) try add_path(focus.gpa, &focus.own_tmp, top);
+        }
+    }
+
+    fn on_brief(focus: *const Focus, path: []const u8, always: []const []const u8) bool {
+        for (ALWAYS) |prefix| {
+            if (std.mem.startsWith(u8, path, prefix)) return true;
+        }
+        for (always) |prefix| {
+            if (std.mem.startsWith(u8, path, prefix)) return true;
+        }
+        for (focus.tokens.items) |token| {
+            if (std.mem.find(u8, path, token) != null) return true;
+        }
+        const dir = dir_of(path);
+        for (focus.dirs.items) |known| {
+            if (std.mem.eql(u8, dir, known)) return true;
+            if (dir.len > known.len and std.mem.startsWith(u8, dir, known) and dir[known.len] == '/') return true;
+        }
+        return false;
+    }
+
+    /// Outside the project: another repository in a home folder, a /tmp folder the agent did
+    /// not make. A worktree's repository is not outside.
+    fn external(focus: *const Focus, cwd: []const u8, path: []const u8) bool {
+        for (SCRATCH_PREFIXES) |prefix| {
+            if (std.mem.startsWith(u8, path, prefix)) return false;
+        }
+        const top = tmp_top(path);
+        if (top.len > 0) {
+            for (focus.own_tmp.items) |own| {
+                if (std.mem.eql(u8, own, top)) return false;
+            }
+            return true;
+        }
+        const in_home = for (HOME_PREFIXES) |prefix| {
+            if (std.mem.startsWith(u8, path, prefix)) break true;
+        } else false;
+        if (!in_home) return false;
+        const root = if (std.mem.find(u8, cwd, "/.ymir/")) |index| (if (index > 0) cwd[0..index] else cwd) else cwd;
+        return root.len == 0 or !std.mem.startsWith(u8, path, root);
+    }
+};
+
+/// Adds a copy of `path` once; past PATHS_MAX nothing is added.
+fn add_path(gpa: Allocator, list: *std.ArrayList([]const u8), path: []const u8) Allocator.Error!void {
+    if (path.len == 0 or list.items.len >= PATHS_MAX) return;
+    for (list.items) |item| {
+        if (std.mem.eql(u8, item, path)) return;
+    }
+    try list.ensureUnusedCapacity(gpa, 1);
+    list.appendAssumeCapacity(try gpa.dupe(u8, path));
+}
+
+// ---- tests --------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+const CWD = "/Users/dev/project";
+const MIN: i64 = 60_000;
+
+fn test_call(name: []const u8, args_json: []const u8) notes.Call {
+    return .{ .name = name, .args_json = args_json, .text = "", .is_error = false };
+}
+
+const Fixture = struct {
+    arena_state: std.heap.ArenaAllocator,
+    focus: Focus,
+    now_ms: i64 = 1_000_000,
+
+    fn init(role: Role, task: []const u8) !Fixture {
+        var fixture: Fixture = .{ .arena_state = .init(testing.allocator), .focus = .init(testing.allocator, role, 1_000_000) };
+        errdefer fixture.deinit();
+        try fixture.focus.brief(task);
+        try fixture.focus.set_anchor(try anchor_of(fixture.arena_state.allocator(), task, null));
+        return fixture;
+    }
+
+    fn deinit(fixture: *Fixture) void {
+        fixture.focus.deinit();
+        fixture.arena_state.deinit();
+    }
+
+    /// One round of `calls`, `gap_ms` after the last.
+    fn round(fixture: *Fixture, calls: []const notes.Call, gap_ms: i64) ![]const u8 {
+        fixture.now_ms += gap_ms;
+        return fixture.focus.note(fixture.arena_state.allocator(), CWD, calls, &.{}, fixture.now_ms);
+    }
+};
+
+test "focus: reads outside the task's files give one note with the task at the limit; its files do not count" {
+    var t = try Fixture.init(.worker, "Fix the parser in src/parse/lexer.zig.\nMore text.");
+    defer t.deinit();
+    // The task's file, its folder, the agent guide: on the task.
+    for ([_][]const u8{ "{\"path\":\"src/parse/lexer.zig\"}", "{\"path\":\"src/parse/token.zig\"}", "{\"path\":\"AGENTS.md\"}" }) |args| {
+        try testing.expectEqualStrings("", try t.round(&.{test_call("read", args)}, 0));
+    }
+    for (0..23) |_| try testing.expectEqualStrings("", try t.round(&.{test_call("grep", "{\"path\":\"src/other\"}")}, 0));
+    try testing.expectEqualStrings(
+        "[ymir focus] 24 reads outside the files your task names since your last edit, test or commit; task: Fix the parser in src/parse/lexer.zig.",
+        try t.round(&.{test_call("grep", "{\"path\":\"src/other\"}")}, 0),
+    );
+}
+
+test "focus: an edit, a check, a build or a commit resets the reads outside the task" {
+    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    defer t.deinit();
+    const resets = [_]notes.Call{
+        test_call("edit", "{\"path\":\"src/a.zig\"}"),
+        test_call("check", "{}"),
+        test_call("bash", "{\"command\":\"zig build test\"}"),
+        test_call("bash", "{\"command\":\"git commit -m x\"}"),
+        .{ .name = "codemode", .args_json = "{}", .text = "", .is_error = false, .nested = &.{.{ .name = "tests", .args_json = "{}" }} },
+    };
+    for (resets) |reset| {
+        for (0..23) |_| _ = try t.round(&.{test_call("ls", "{\"path\":\"lib\"}")}, 0);
+        try testing.expectEqualStrings("", try t.round(&.{reset}, 0));
+        try testing.expectEqual(0, t.focus.count.get(.off_brief));
+    }
+}
+
+test "focus: a second note waits NOTE_GAP rounds and does not name the task again" {
+    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    defer t.deinit();
+    const read_b: notes.Call = test_call("read", "{\"path\":\"lib/b.zig\",\"offset\":1,\"limit\":9}");
+    _ = try t.round(&.{read_b}, 0);
+    for (0..3) |_| _ = try t.round(&.{read_b}, 0);
+    try testing.expect(std.mem.startsWith(u8, try t.round(&.{read_b}, 0), "[ymir focus] 4 rereads of ranges you already read; task: Fix src/a.zig.. Choose one small deliverable"));
+    // Off the task passes 24 reads 19 rounds later: the gap has passed, the task is not repeated.
+    var line: []const u8 = "";
+    var rounds: u32 = 0;
+    while (line.len == 0 and rounds < 40) : (rounds += 1) line = try t.round(&.{test_call("grep", "{\"path\":\"lib\"}")}, 0);
+    try testing.expectEqualStrings("[ymir focus] 24 reads outside the files your task names since your last edit, test or commit", line);
+    try testing.expectEqual(19, rounds);
+    // The second level of rereads crosses within the gap: no line.
+    for (0..4) |_| try testing.expectEqualStrings("", try t.round(&.{read_b}, 0));
+    try testing.expectEqual(2, t.focus.level.get(.reread));
+}
+
+test "focus: an edit of a file starts its reads again" {
+    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    defer t.deinit();
+    const read_a: notes.Call = test_call("read", "{\"path\":\"" ++ CWD ++ "/src/a.zig\",\"offset\":1}");
+    _ = try t.round(&.{read_a}, 0);
+    _ = try t.round(&.{test_call("write", "{\"path\":\"src/a.zig\"}")}, 0);
+    _ = try t.round(&.{read_a}, 0);
+    try testing.expectEqual(0, t.focus.count.get(.reread));
+    _ = try t.round(&.{read_a}, 0);
+    try testing.expectEqual(1, t.focus.count.get(.reread));
+}
+
+test "focus: uses outside the project count; the agent's own /tmp folder and a task that asks for them do not" {
+    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    defer t.deinit();
+    // Its own scratch folder, the worktree's repository, the system's temporary files.
+    _ = try t.round(&.{test_call("bash", "{\"command\":\"mkdir -p /tmp/mine && ls\"}")}, 0);
+    _ = try t.round(&.{test_call("read", "{\"path\":\"/tmp/mine/out.txt\"}")}, 0);
+    _ = try t.round(&.{test_call("read", "{\"path\":\"/var/folders/x/y.txt\"}")}, 0);
+    try testing.expectEqual(0, t.focus.count.get(.external));
+    try testing.expectEqualStrings("", try t.round(&.{test_call("read", "{\"path\":\"/Users/dev/other/x.zig\"}")}, 0));
+    try testing.expectEqualStrings(
+        "[ymir focus] 2 uses outside this project (other repositories, /tmp clones, the web); task: Fix src/a.zig.",
+        try t.round(&.{test_call("bash", "{\"command\":\"curl https://example.com\"}")}, 0),
+    );
+    var asks = try Fixture.init(.worker, "Compare with the upstream repository.");
+    defer asks.deinit();
+    _ = try asks.round(&.{ test_call("web_fetch", "{}"), test_call("read", "{\"path\":\"/tmp/clone/x\"}") }, 0);
+    try testing.expectEqual(0, asks.focus.count.get(.external));
+}
+
+test "focus: idle needs rounds and active time; a worker before its first check has the lower limit" {
+    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    defer t.deinit();
+    const look: notes.Call = test_call("grep", "{\"path\":\"src/a.zig\"}");
+    // Many quick rounds are not idle.
+    for (0..FIRST_CHECK) |_| try testing.expectEqualStrings("", try t.round(&.{look}, 1000));
+    // A long gap is a wait: it adds GAP_MS_MAX, and the active time passes its limit.
+    try testing.expect(std.mem.startsWith(u8, try t.round(&.{look}, 60 * MIN), "[ymir focus] 13 tool rounds and 5 min active without a detected edit, check, test or commit call; task: Fix src/a.zig.. Choose one"));
+    try testing.expectEqual(GAP_MS_MAX + FIRST_CHECK * 1000, t.focus.idle_ms);
+    // After progress, a worker has the role's limit.
+    _ = try t.round(&.{test_call("check", "{}")}, 0);
+    for (0..FIRST_CHECK + 1) |_| _ = try t.round(&.{look}, MIN);
+    try testing.expectEqual(0, t.focus.level.get(.idle));
+}
+
+test "focus: a reviewer gets the read-only advice; an agent with focus off gets no note" {
+    var reviewer = try Fixture.init(.reviewer, "Review src/a.zig.");
+    defer reviewer.deinit();
+    const read_b: notes.Call = test_call("read", "{\"path\":\"src/a.zig\",\"offset\":1,\"limit\":9}");
+    for (0..4) |_| _ = try reviewer.round(&.{read_b}, 0);
+    try testing.expect(std.mem.endsWith(u8, try reviewer.round(&.{read_b}, 0), "Read-only work stays read-only."));
+    var off = try Fixture.init(.off, "Fix src/a.zig.");
+    defer off.deinit();
+    for (0..8) |_| try testing.expectEqualStrings("", try off.round(&.{read_b}, 0));
+}
+
+test "focus: the anchor is the plan step with its criteria, else the task's first line, cut at ANCHOR_MAX" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("Plan P3 step 2: Parse (accept: tests pass; no leaks)", try anchor_of(arena, "task", .{ .plan = 3, .step = 2, .title = "Parse", .accept = &.{ "tests pass", "no leaks" } }));
+    try testing.expectEqualStrings("Plan P3 step 2: Parse", try anchor_of(arena, "task", .{ .plan = 3, .step = 2, .title = "Parse" }));
+    try testing.expectEqualStrings("First line.", try anchor_of(arena, "\n  \n  First line.  \nSecond.", null));
+    var long: [400]u8 = undefined;
+    for (0..200) |index| long[2 * index ..][0..2].* = "\xc3\xa9".*;
+    const anchor = try anchor_of(arena, &long, null);
+    try testing.expectEqual(ANCHOR_MAX, anchor.len);
+    try testing.expect(std.unicode.utf8ValidateSlice(anchor));
+}

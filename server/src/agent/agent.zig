@@ -1163,6 +1163,7 @@ pub const Native = struct {
             .args_json = slot.call.args_json,
             .text = text,
             .is_error = slot.result.is_error,
+            .nested = slot.result.nested,
         };
         const end_lines = try native.batch_lines(arena, note_calls[0..count_calls], guide_line);
         // A result holds text in the form of a ymir notice: the notice heads of the batch's
