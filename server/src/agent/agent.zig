@@ -110,6 +110,17 @@ const Item = struct {
         item.* = undefined;
     }
 
+    /// An item of `kind` with a copy of each text in `texts`, in field order `a` to `e`. A
+    /// failed copy frees the copies made before it.
+    fn copy(gpa: Allocator, kind: Kind, texts: []const []const u8) error{OutOfMemory}!Item {
+        var item: Item = .{ .kind = kind };
+        const fields = [_]*[]u8{ &item.a, &item.b, &item.c, &item.d, &item.e };
+        assert(texts.len <= fields.len);
+        errdefer for (fields) |field| gpa.free(field.*);
+        for (texts, 0..) |text, index| fields[index].* = try gpa.dupe(u8, text);
+        return item;
+    }
+
     fn output(item: *const Item) seam.Output {
         return switch (item.kind) {
             .message_start => .message_start,
@@ -710,15 +721,9 @@ pub const Native = struct {
                     native.waiting_call = &.{};
                     native.unlock();
                 }
-                try native.push(.{
-                    .kind = .approval,
-                    .a = try native.gpa.dupe(u8, approval.call_id),
-                    .b = try native.gpa.dupe(u8, approval.what),
-                    .c = try native.gpa.dupe(u8, approval.tool),
-                    .d = try native.gpa.dupe(u8, approval.policy),
-                    .e = try native.gpa.dupe(u8, approval.asked),
-                    .audit = approval.audit_id,
-                });
+                var item = try Item.copy(native.gpa, .approval, &.{ approval.call_id, approval.what, approval.tool, approval.policy, approval.asked });
+                item.audit = approval.audit_id;
+                try native.push(item);
                 native.wake.call();
                 native.answer_event.waitUncancelable(native.io);
                 if (native.stopped()) return false;
@@ -763,31 +768,22 @@ pub const Native = struct {
     }
 
     fn push_tool_start(native: *Native, slot: *const Slot) TurnError!void {
-        try native.push(.{
-            .kind = .tool_start,
-            .a = try native.gpa.dupe(u8, slot.call.id),
-            .b = try native.gpa.dupe(u8, slot.call.name),
-            .c = try native.gpa.dupe(u8, slot.call.args_json),
-        });
+        try native.push(try Item.copy(native.gpa, .tool_start, &.{ slot.call.id, slot.call.name, slot.call.args_json }));
         native.wake.call();
     }
 
     fn push_tool_end(native: *Native, slot: *const Slot) TurnError!void {
-        try native.push(.{
-            .kind = .tool_end,
-            .a = try native.gpa.dupe(u8, slot.call.id),
-            .b = try native.gpa.dupe(u8, slot.result.text),
-            .flag = slot.result.is_error,
-        });
+        var item = try Item.copy(native.gpa, .tool_end, &.{ slot.call.id, slot.result.text });
+        item.flag = slot.result.is_error;
+        try native.push(item);
         native.wake.call();
     }
 
     // The queue
 
     fn push_text(native: *Native, kind: Kind, text: []const u8) error{ OutOfMemory, QueueFull }!void {
-        const copy = try native.gpa.dupe(u8, text);
-        errdefer native.gpa.free(copy);
-        try native.push(.{ .kind = kind, .a = copy });
+        // push takes the copy, also when it fails.
+        try native.push(.{ .kind = kind, .a = try native.gpa.dupe(u8, text) });
         native.wake.call();
     }
 
@@ -964,3 +960,15 @@ const Collect = struct {
         return out.items;
     }
 };
+
+fn copy_approval(gpa: Allocator) !void {
+    var item = try Item.copy(gpa, .approval, &.{ "c1", "out.txt", "write", "The global policy asks: ask file.write *", "file.write out.txt\x00" });
+    defer item.free(gpa);
+    const approval = item.output().approval;
+    try std.testing.expectEqualStrings("out.txt", approval.what);
+    try std.testing.expectEqualStrings("file.write out.txt\x00", approval.asked);
+}
+
+test "agent core: an approval item copies its five texts and frees them when a copy fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, copy_approval, .{});
+}
