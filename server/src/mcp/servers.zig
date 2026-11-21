@@ -217,7 +217,7 @@ pub const Servers = struct {
             switch (entry.transport) {
                 .stdio => entry.line.deinit(),
                 .http => {
-                    entry.web.close(CLOSE_TIMEOUT_MS) catch {};
+                    entry.web.close(CLOSE_TIMEOUT_MS) catch |err| std.log.debug("mcp: close {s}: {t}", .{ entry.id, err });
                     entry.web.deinit();
                 },
             }
