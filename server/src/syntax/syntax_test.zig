@@ -327,6 +327,22 @@ test "syntax store: a download with a bad sha256 is refused and nothing is insta
     try testing.expect(!try fixture.exists(arena, &.{ "json", try std.mem.concat(arena, u8, &.{ rev, ".tmp" }) }));
 }
 
+test "syntax store: a cut download is refused; the grammar is not available" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const parser = @embedFile("testdata/json/src/parser.c");
+    var network: FakeNetwork = .{ .parser_override = parser[0 .. parser.len / 2] };
+    defer network.deinit();
+    var compiler: FakeCompiler = .{ .mode = .failing };
+    var fixture: StoreFixture = undefined;
+    try fixture.init(arena, network.network(), compiler.compiler());
+    defer fixture.deinit();
+    try testing.expectEqual(@as(?grammars.Grammar, null), fixture.store.download_grammar(.json));
+    try testing.expectEqual(@as(u32, 0), compiler.runs);
+    try testing.expect(!fixture.store.has_installed("json"));
+}
+
 test "syntax store: a failed compile leaves no version folder; the compile writes only <rev>.tmp" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
