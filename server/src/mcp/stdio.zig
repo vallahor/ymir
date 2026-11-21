@@ -273,9 +273,11 @@ pub const LineChannel = struct {
             }
             if (line.pending.items.len > line.message_bytes) return error.Limit;
             if (line.closed) return error.Closed;
-            if (stop.load(.acquire)) return error.Interrupted;
+            // The deadline comes before the stop: at the startup deadline the start of the
+            // servers also sets the stop, and a thread that wakes late must read a timeout.
             const wait = line.wait_ms(deadline_ns);
             if (wait == 0) return error.Timeout;
+            if (stop.load(.acquire)) return error.Interrupted;
             var poll_fd = [1]std.c.pollfd{.{ .fd = line.fd, .events = std.c.POLL.IN, .revents = 0 }};
             if (std.c.poll(&poll_fd, 1, wait) <= 0) continue;
             try line.pending.ensureUnusedCapacity(line.gpa, READ_CHUNK);
