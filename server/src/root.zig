@@ -14,6 +14,7 @@ pub const lessons = struct {
     pub const store = @import("lessons/store.zig");
     pub const match = @import("lessons/match.zig");
     pub const calls = @import("lessons/calls.zig");
+    pub const hints = @import("lessons/hints.zig");
 };
 /// server.db: the server's own global kv, answer log and model prices.
 pub const server_db = @import("store/server_db.zig");
@@ -129,6 +130,7 @@ test {
     _ = lessons.store;
     _ = lessons.match;
     _ = lessons.calls;
+    _ = lessons.hints;
     _ = server_db;
     _ = spend.prices;
     _ = wire.scan;
