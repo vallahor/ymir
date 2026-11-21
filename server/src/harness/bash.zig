@@ -243,7 +243,7 @@ fn status(arena: std.mem.Allocator, shells: *Procs, id: procs_module.SlotId, num
     if (structured) {
         details = try json(arena, .{
             .job = try std.fmt.allocPrint(arena, "{d}", .{number}),
-            .state = state,
+            .state = if (state) |s| JOB_STATE_WORDS.get(s) else "running",
             .exit = if (exit) |code| @as(i64, code) else -1,
             .ms = peek.ms,
             .spill = if (peek.spill.len > 0) peek.spill else null,
