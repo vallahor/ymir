@@ -287,9 +287,8 @@ test "workers tools: msg to an ended child resumes it; to a running one it is ma
     // Running: plain mail.
     const sent = try rig.go(script);
     try testing.expect(std.mem.startsWith(u8, sent.text, "message ") and std.mem.find(u8, sent.text, " queued to ") != null);
-    // Its turn and its nudged turn end: done.
+    // Its turn ends (its task asks for no report{}, so no nudge): done.
     try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .done = "a" } } });
-    try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .done = "b" } } });
     try testing.expectEqual(run_module.State.done, rig.scheduler.actor.get(0).state);
     const resumed = try rig.go(script);
     try testing.expect(!resumed.failed);

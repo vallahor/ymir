@@ -15,6 +15,7 @@ const EndCause = run_module.EndCause;
 const WaitKind = run_module.WaitKind;
 const Cleanup = run_module.Cleanup;
 const CleanupWhy = run_module.CleanupWhy;
+const report_expected = @import("status.zig").report_expected;
 
 /// The most runs one actor keeps: every loop over the table stops here.
 pub const RUNS_MAX: u32 = 4096;
@@ -387,7 +388,8 @@ pub const Actor = struct {
         switch (turn) {
             .done => |text| {
                 try run.set(actor.gpa, "result", Run.first_line(text));
-                if (actor.config.nudge_report and run.report == .none and !run.nudged and run.agent == .worker) {
+                // Only a run that should end with report{} gets the nudge (04 §2.4, Odin nudge_due).
+                if (actor.config.nudge_report and run.report == .none and !run.nudged and run.cleanup == .none and report_expected(run)) {
                     run.nudged = true;
                     try run.set(actor.gpa, "resume_text", NUDGE_TEXT);
                     run.resume_task = false;
@@ -829,7 +831,13 @@ test "workers actor: a tree limit replaces the global and session limits for its
 test "workers actor: a turn without report is sent back once" {
     var f = Fixture.init(.{});
     defer f.deinit();
+    // A task that does not ask for report{} ends with its turn.
+    const plain = try f.admit("yw_p", "sup:s1", .{});
+    try f.send(.{ .turn_ended = .{ .run = plain, .end = .{ .done = "x" } } });
+    try testing.expectEqual(State.done, f.state(plain));
+    try testing.expect(!f.has(.{ .nudge_notice = plain }));
     const a = try f.admit("yw_a", "sup:s1", .{});
+    try f.actor.get(a).set(testing.allocator, "task", "end with report{}");
     try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .done = "x" } } });
     try testing.expectEqual(State.running, f.state(a));
     try testing.expect(f.has(.{ .spawn = a }));

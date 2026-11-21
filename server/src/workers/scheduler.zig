@@ -653,6 +653,7 @@ test "workers scheduler: a turn without report tells the parent its last text, t
     var run = try new_run("yw_w", "sup:s1", false);
     run.report = .none;
     try run.set(testing.allocator, "name", "wa");
+    try run.set(testing.allocator, "task", "work, then report{}");
     const w = try s.start(run);
     try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .done = "REPORT ALPHA\n" } } });
     {
