@@ -51,8 +51,6 @@ const Gap = enum {
     failure_hint,
     /// The texts of the harness tools in codemode (read, grep, edit, write, bash).
     tool_text,
-    /// Outlines, symbols and enclosing names of `.odin` files: the server has no Odin grammar.
-    odin_grammar,
     /// Bytes that are not UTF-8 become U+FFFD.
     utf8,
 };
@@ -60,20 +58,16 @@ const Gap = enum {
 /// The cases that wait for a gap: a listed case that fails counts as "later", a listed case that
 /// passes fails the test, so the list only shrinks.
 const LATER = std.StaticStringMap(Gap).initComptime(.{
-    .{ "read_range", .odin_grammar },
-    .{ "read_past_end", .tool_text },
-    .{ "read_long_line", .tool_text },
-    .{ "read_outline", .odin_grammar },
-    .{ "read_outline_folder", .odin_grammar },
-    .{ "read_symbol", .odin_grammar },
-    .{ "read_missing", .tool_text },
-    .{ "grep_default", .odin_grammar },
+    .{ "read_range", .tool_text },
+    .{ "read_symbol", .tool_text },
+    .{ "read_missing", .trace },
+    .{ "grep_default", .tool_text },
     .{ "grep_text_search", .tool_text },
     .{ "grep_none", .tool_text },
     .{ "grep_literal_hint", .tool_text },
     .{ "grep_plain", .tool_text },
-    .{ "grep_context", .odin_grammar },
-    .{ "grep_definition", .odin_grammar },
+    .{ "grep_context", .tool_text },
+    .{ "grep_definition", .tool_text },
     .{ "bash", .trace },
     .{ "bash_exit", .tool_text },
     .{ "edit", .tool_text },
@@ -82,7 +76,7 @@ const LATER = std.StaticStringMap(Gap).initComptime(.{
     .{ "syntax_error", .failure_hint },
     .{ "script_error", .failure_hint },
     .{ "unknown_global", .failure_hint },
-    .{ "tool_error", .tool_text },
+    .{ "tool_error", .trace },
     .{ "expect_fail", .trace },
     .{ "bash_secret", .trace },
 });

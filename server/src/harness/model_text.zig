@@ -182,7 +182,7 @@ pub fn ls(w: *Writer, scratch: std.mem.Allocator, entries: []const Entry, total:
     for (entries) |entry| try (if (entry.folder) &folders else &files).append(scratch, entry.name);
     if (folders.items.len > 0) try inline_array(w, "dirs", folders.items);
     if (files.items.len > 0) try inline_array(w, "files", files.items);
-    if (entries.len == 0) try w.writeAll("empty folder\n");
+    if (entries.len == 0) try w.writeAll("(empty)");
 }
 
 pub const Clean = struct {

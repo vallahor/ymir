@@ -13,6 +13,7 @@ const rules = @import("../policy/rules.zig");
 const read_defs = @import("read_defs.zig");
 const finder_module = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
+const missing_path = @import("missing.zig");
 
 const Result = catalog.Result;
 
@@ -168,6 +169,15 @@ pub fn file_error(arena: std.mem.Allocator, path: []const u8, err: FileError) er
     };
 }
 
+/// The failure of a file tool that opens `full`: "cannot VERB PATH: WORD", with the nearest
+/// folder that exists when the path does not.
+fn open_error(arena: std.mem.Allocator, context: *const Context, comptime verb: []const u8, full: []const u8, err: FileError) error{OutOfMemory}!Result {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    const shown_path = display(context, full);
+    const near = if (err == error.FileNotFound) try missing_path.hint(arena, context, full) else "";
+    return fail(arena, "cannot " ++ verb ++ " {s}: {s}{s}", .{ shown_path, missing_path.word(err), near });
+}
+
 pub fn load(arena: std.mem.Allocator, context: *const Context, full: []const u8, max: usize) LoadError![]u8 {
     return Io.Dir.cwd().readFileAlloc(context.io, full, arena, .limited(max + 1));
 }
@@ -200,7 +210,8 @@ pub fn read(arena: std.mem.Allocator, context: *const Context, args: Args, struc
     const raw = args.boolean("raw");
     const bytes = load(arena, context, full, if (raw) RAW_BYTES_MAX else FILE_BYTES_MAX) catch |err| switch (err) {
         error.StreamTooLong, error.FileTooBig => return if (raw) raw_too_big(arena, context, full, shown_path) else file_error(arena, shown_path, err),
-        else => return file_error(arena, shown_path, err),
+        error.IsDir => return fail(arena, "{s} is a folder, not a file: list it with ls{{path=...}} or find{{pattern=\"dir/**/*.ext\"}}", .{shown_path}),
+        else => return open_error(arena, context, "read", full, err),
     };
     if (try is_binary(arena, bytes)) return fail(arena, "{s} is a binary file ({d} bytes)", .{ shown_path, bytes.len });
     if (raw) {
@@ -221,33 +232,51 @@ pub fn read(arena: std.mem.Allocator, context: *const Context, args: Args, struc
         rest = if (end < rest.len) rest[end + 1 ..] else rest[rest.len..];
     }
     const total: u32 = @intCast(all.items.len);
+    if (total == 0) return .{ .text = try std.fmt.allocPrint(arena, "({s} is empty)", .{shown_path}) };
     const offset_arg = args.int("offset") orelse 1;
-    const first: u32 = if (offset_arg < 1) 1 else @intCast(@min(offset_arg, @as(i64, LINES_MAX)));
-    if (first > total and total > 0) return fail(arena, "{s}: offset {d} is past the end ({d} lines)", .{ shown_path, first, total });
+    const offset: u32 = if (offset_arg < 1) 1 else @intCast(@min(offset_arg, @as(i64, LINES_MAX)));
     const limit = count_arg(args, "limit", READ_LINES_MAX, READ_LINES_MAX);
+    // Past the end: the last page, said once (a retry with a smaller offset costs a round trip).
+    const clamped = offset > total;
+    const first: u32 = if (clamped) (total -| limit) + 1 else offset;
 
     var shown: std.ArrayList([]const u8) = .empty;
     var text_bytes: usize = 0;
+    var long_lines: u32 = 0;
+    var cut = false;
     var index: u32 = first - 1;
-    while (index < total and shown.items.len < limit) : (index += 1) {
+    while (index < total and shown.items.len < limit and !cut) : (index += 1) {
         var line = all.items[index];
         if (line.len > LINE_BYTES_MAX) {
-            line = try std.fmt.allocPrint(arena, "{s}... [line cut: {d} bytes]", .{ utf8_prefix(line, LINE_BYTES_MAX), line.len });
+            const kept = utf8_prefix(line, LINE_BYTES_MAX);
+            line = try std.fmt.allocPrint(arena, "{s}… [line cut: {d} of {d} bytes shown]", .{ kept, kept.len, line.len });
+            long_lines += 1;
         }
-        if (shown.items.len > 0 and text_bytes + line.len > READ_TEXT_MAX) break;
-        text_bytes += line.len;
+        // A row's bytes as the text numbers it: the line and about 8 bytes of number and tab.
+        text_bytes += line.len + 8;
         try shown.append(arena, line);
+        cut = text_bytes > READ_TEXT_MAX;
     }
     var out: Io.Writer.Allocating = .init(arena);
-    model_text.read(&out.writer, shown_path, first, total, shown.items) catch return error.OutOfMemory;
+    const writer = &out.writer;
     const last = first + @as(u32, @intCast(shown.items.len)) -| 1;
-    if (index < total) out.writer.print("next: offset={d}\n", .{index + 1}) catch return error.OutOfMemory;
+    write_page(writer, shown_path, offset, clamped, first, total, shown.items, long_lines, cut and last < total) catch return error.OutOfMemory;
     var details: []const u8 = "";
     if (structured) {
         const lines = all.items[first - 1 .. first - 1 + shown.items.len];
         details = try json(arena, .{ .path = shown_path, .first = first, .last = last, .total = total, .lines = lines });
     }
     return .{ .text = out.written(), .details_json = details };
+}
+
+/// A read page: the clamp line of an offset past the end, the lines, the long line note and the
+/// cut note of a page over READ_TEXT_MAX.
+fn write_page(w: *Io.Writer, shown_path: []const u8, offset: u32, clamped: bool, first: u32, total: u32, lines: []const []const u8, long_lines: u32, cut: bool) Io.Writer.Error!void {
+    if (clamped) try w.print("[offset {d} clamped: the file has {d} lines; its last lines follow]\n", .{ offset, total });
+    try model_text.read(w, shown_path, first, total, lines);
+    if (long_lines > 0) try w.print("[{d} long lines cut at {d} bytes; codemode read_all(path) gives the exact bytes]\n", .{ long_lines, LINE_BYTES_MAX });
+    const last = first + @as(u32, @intCast(lines.len)) -| 1;
+    if (cut) try w.print("[output cut at {d} bytes; read on with offset={d}]\n", .{ READ_TEXT_MAX, last + 1 });
 }
 
 /// The longest prefix of `text` within `max` bytes that ends on a UTF-8 boundary.
@@ -628,7 +657,7 @@ pub fn ls(arena: std.mem.Allocator, context: *const Context, args: Args, structu
     const shown_path = display(context, full);
     var dir = Io.Dir.cwd().openDir(context.io, full, .{ .iterate = true }) catch |err| switch (err) {
         error.NotDir => return fail(arena, "{s} is a file: use read", .{shown_path}),
-        else => return file_error(arena, shown_path, err),
+        else => return open_error(arena, context, "list", full, err),
     };
     defer dir.close(context.io);
     var entries: std.ArrayList(model_text.Entry) = .empty;
@@ -698,10 +727,17 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
     try testing.expectEqualStrings("path: a.txt\nlines: 1-3 of 3\ntext[3\t]{line\ttext:raw}:\n  1\tone\n  2\ttwo\n  3\tthree\n", all.text);
     try testing.expectEqualStrings("{\"path\":\"a.txt\",\"first\":1,\"last\":3,\"total\":3,\"lines\":[\"one\",\"two\",\"three\"]}", all.details_json);
     const page = try fixture.call(read, "{\"path\":\"a.txt\",\"offset\":2,\"limit\":1}", false);
-    try testing.expectEqualStrings("path: a.txt\nlines: 2-2 of 3\ntext[1\t]{line\ttext:raw}:\n  2\ttwo\nnext: offset=3\n", page.text);
-    const past = try fixture.call(read, "{\"path\":\"a.txt\",\"offset\":9}", false);
-    try testing.expect(past.failed);
-    try testing.expectEqualStrings("a.txt: offset 9 is past the end (3 lines)", past.text);
+    try testing.expectEqualStrings("path: a.txt\nlines: 2-2 of 3\ntext[1\t]{line\ttext:raw}:\n  2\ttwo\n", page.text);
+    const past = try fixture.call(read, "{\"path\":\"a.txt\",\"offset\":9,\"limit\":2}", false);
+    try testing.expect(!past.failed);
+    try testing.expectEqualStrings("[offset 9 clamped: the file has 3 lines; its last lines follow]\npath: a.txt\nlines: 2-3 of 3\ntext[2\t]{line\ttext:raw}:\n  2\ttwo\n  3\tthree\n", past.text);
+    try fixture.put("empty.txt", "");
+    try testing.expectEqualStrings("(empty.txt is empty)", (try fixture.call(read, "{\"path\":\"empty.txt\"}", false)).text);
+    const long = try fixture.arena_state.allocator().alloc(u8, LINE_BYTES_MAX + 5);
+    @memset(long, 'y');
+    try fixture.put("long.txt", long);
+    const cut_line = try fixture.call(read, "{\"path\":\"long.txt\"}", false);
+    try testing.expect(std.mem.endsWith(u8, cut_line.text, "y… [line cut: 2000 of 2005 bytes shown]\n[1 long lines cut at 2000 bytes; codemode read_all(path) gives the exact bytes]\n"));
     const raw = try fixture.call(read, "{\"path\":\"a.txt\",\"raw\":true}", true);
     try testing.expectEqualStrings("{\"path\":\"a.txt\",\"content\":\"one\\r\\ntwo\\nthree\\n\"}", raw.details_json);
     try fixture.put("b.bin", "a\x00b");
@@ -714,8 +750,14 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
     const over = try fixture.call(read, "{\"path\":\"big.txt\",\"raw\":true}", true);
     try testing.expect(over.failed);
     try testing.expectEqualStrings("big.txt is 8388609 bytes, over the 8388608 of read_all, nothing read: stream it with for l, n in lines(path) do ... end (any size), or page it with tools.read{path=..., offset=N, limit=M}", over.text);
-    const missing = try fixture.call(read, "{\"path\":\"none.txt\"}", false);
-    try testing.expectEqualStrings("none.txt: no such file", missing.text);
+    const gone = try fixture.call(read, "{\"path\":\"qqqq.txt\"}", false);
+    try testing.expect(gone.failed);
+    try testing.expectEqualStrings("cannot read qqqq.txt: Not_Exist\nNearest folder that exists: .. It has: a.txt, b.bin, big.txt, empty.txt, long.txt.", gone.text);
+    try fixture.put("src/parser.zig", "");
+    const near = try fixture.call(read, "{\"path\":\"src/parsr.zig\"}", false);
+    try testing.expectEqualStrings("cannot read src/parsr.zig: Not_Exist\nNearest folder that exists: src. Close names there: parser.zig.", near.text);
+    const folder = try fixture.call(read, "{\"path\":\"src\"}", false);
+    try testing.expectEqualStrings("src is a folder, not a file: list it with ls{path=...} or find{pattern=\"dir/**/*.ext\"}", folder.text);
 }
 
 test "harness files: write makes folders, edit needs one match" {
