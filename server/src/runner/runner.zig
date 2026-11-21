@@ -2015,7 +2015,11 @@ pub const Runner = struct {
         _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
         const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
         if (runner.turn.items.len > 0) return runner.reply_kind(message.id, .conflict, "a plugin reload waits for an idle point: a turn runs");
-        if (try host.reload(arena)) |why| return runner.reply_kind(message.id, .invalid_params, why);
+        var refused: plugin_host.Diagnostics = .{};
+        host.reload(arena, &refused) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |refusal| return runner.reply_kind(message.id, .invalid_params, try plugin_host.describe(arena, refusal, refused)),
+        };
         try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try host.inspect(arena) } });
     }
 

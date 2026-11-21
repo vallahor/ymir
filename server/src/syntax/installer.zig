@@ -37,12 +37,27 @@ const NOTE_BYTES_MAX: u32 = 300;
 /// The store index: the current and the previous version of each installed id.
 pub const INDEX_FILE = "index.json";
 
+/// A download or a compile that failed. The one-line reason goes in `ToolDiagnostics.line`.
+pub const ToolError = error{
+    /// The session's network refuses the host.
+    Refused,
+    /// The process did not start or could not run.
+    NotRun,
+    /// The process ended with a failure, a signal, a crash or a timeout.
+    Failed,
+};
+pub const ToolCallError = ToolError || Allocator.Error;
+
+pub const ToolDiagnostics = struct {
+    /// The one-line reason of the failure.
+    line: []const u8 = "",
+};
+
 /// The network: one URL into one file.
 pub const Network = struct {
     context: *anyopaque,
-    /// Writes the bytes of `url` (at most `bytes_max`) into `path`; null: written, else the
-    /// one-line reason it failed.
-    fetch: *const fn (context: *anyopaque, arena: Allocator, url: []const u8, path: []const u8, bytes_max: u32) Allocator.Error!?[]const u8,
+    /// Writes the bytes of `url` (at most `bytes_max`) into `path`.
+    fetch: *const fn (context: *anyopaque, arena: Allocator, url: []const u8, path: []const u8, bytes_max: u32, diagnostics: ?*ToolDiagnostics) ToolCallError!void,
 };
 
 /// The compiler side: whether a program is on the PATH, and one command run to its end.
@@ -52,11 +67,74 @@ pub const Compiler = struct {
 
     pub const VTable = struct {
         found: *const fn (context: *anyopaque, arena: Allocator, program: []const u8) Allocator.Error!bool,
-        /// Null: the command ended with exit 0; else the reason it failed. `writable` is the
-        /// one folder the compile may write; the output is in it.
-        run: *const fn (context: *anyopaque, arena: Allocator, argv: []const []const u8, writable: []const u8) Allocator.Error!?[]const u8,
+        /// Runs the command; it must end with exit 0. `writable` is the one folder the compile
+        /// may write; the output is in it.
+        run: *const fn (context: *anyopaque, arena: Allocator, argv: []const []const u8, writable: []const u8, diagnostics: ?*ToolDiagnostics) ToolCallError!void,
     };
 };
+
+/// Why a grammar did not install or load. The detail is in `Diagnostics`; `describe` gives
+/// the line.
+pub const InstallError = error{
+    /// A user grammar has no library and no src/parser.c.
+    NoSource,
+    /// A user grammar has no outline query, and ymir has none for its id.
+    NoOutlineQuery,
+    CreateFailed,
+    DownloadFailed,
+    ReadFailed,
+    HashMismatch,
+    WriteFailed,
+    NoCompiler,
+    CompileFailed,
+    LoadFailed,
+    /// The library does not export `tree_sitter_<grammar>`.
+    NoSymbol,
+    /// The language's ABI version is outside the range this tree-sitter reads.
+    AbiOutside,
+    /// The outline query does not compile against the built parser.
+    QueryFailed,
+    MoveFailed,
+};
+const LoadError = InstallError || Allocator.Error;
+
+pub const Diagnostics = struct {
+    /// The path, file, library name, compiler names or program the failure names.
+    subject: []const u8 = "",
+    /// The error name, the query error kind, the missing symbol, or the line of the network
+    /// or the compiler.
+    cause: []const u8 = "",
+    /// The ABI version, or the byte of a query error.
+    number: u32 = 0,
+};
+
+/// The one-line reason of an install failure.
+pub fn describe(arena: Allocator, err: InstallError, diagnostics: Diagnostics) Allocator.Error![]const u8 {
+    const subject = diagnostics.subject;
+    const cause = diagnostics.cause;
+    switch (err) {
+        error.NoSource => return std.fmt.allocPrint(arena, "local/ has no {s} and no src/parser.c", .{subject}),
+        error.NoOutlineQuery => return "no outline query: add local/queries/outline.scm",
+        error.CreateFailed => return std.fmt.allocPrint(arena, "cannot create {s}: {s}", .{ subject, cause }),
+        error.DownloadFailed => return std.fmt.allocPrint(arena, "download of {s} failed: {s}", .{ subject, cause }),
+        error.ReadFailed => return std.fmt.allocPrint(arena, "cannot read the download of {s}: {s}", .{ subject, cause }),
+        error.HashMismatch => return std.fmt.allocPrint(arena, "{s} does not match its sha256; it is not installed", .{subject}),
+        error.WriteFailed => return std.fmt.allocPrint(arena, "cannot write {s}: {s}", .{ subject, cause }),
+        error.NoCompiler => return std.fmt.allocPrint(arena, "no C compiler found ({s}); install one to read these files with the grammar", .{subject}),
+        error.CompileFailed => return std.fmt.allocPrint(arena, "compile with {s} failed: {s}", .{ subject, cause }),
+        error.LoadFailed => return std.fmt.allocPrint(arena, "cannot load {s}: {s}", .{ subject, cause }),
+        error.NoSymbol => return std.fmt.allocPrint(arena, "{s} has no {s}", .{ subject, cause }),
+        error.AbiOutside => return std.fmt.allocPrint(arena, "ABI {d} is outside {d} to {d}", .{ diagnostics.number, ts.LANGUAGE_VERSION_MIN, ts.LANGUAGE_VERSION_MAX }),
+        error.QueryFailed => return std.fmt.allocPrint(arena, "queries/outline.scm does not compile with the built parser ({s} error at byte {d}); it is not installed", .{ cause, diagnostics.number }),
+        error.MoveFailed => return std.fmt.allocPrint(arena, "cannot move {s}: {s}", .{ subject, cause }),
+    }
+}
+
+/// Records the detail of a failure and gives its error.
+fn failure(diagnostics: *Diagnostics, subject: []const u8, cause: []const u8, err: InstallError) InstallError {
+    diagnostics.* = .{ .subject = subject, .cause = cause };
+    return err;
+}
 
 /// A C compiler the store may use, in the order it looks for them.
 const Toolchain = struct { program: []const u8, prefix: []const []const u8 };
@@ -245,7 +323,10 @@ pub const Store = struct {
             if (grammars.known_of_id(slot.id)) |known| {
                 if (grammars.outline_of(known).len > 0) return true;
             }
-            const query_path = std.fs.path.join(scratch, &.{ store.root, slot.id, "local", "queries", "outline.scm" }) catch return false;
+            // A path longer than the buffer names no file the store made.
+            const query_path = std.fs.path.join(scratch, &.{ store.root, slot.id, "local", "queries", "outline.scm" }) catch |err| switch (err) {
+                error.OutOfMemory => return false,
+            };
             return store.exists(query_path);
         }
         const known = grammars.known_of_extension(extension) orelse return false;
@@ -255,7 +336,9 @@ pub const Store = struct {
         };
         const entry = grammars.DOWNLOADS.get(download);
         if (entry.outline.len == 0) return false;
-        const library_path = std.fs.path.join(scratch, &.{ store.root, @tagName(download), entry.rev, library_name(store.os) }) catch return false;
+        const library_path = std.fs.path.join(scratch, &.{ store.root, @tagName(download), entry.rev, library_name(store.os) }) catch |err| switch (err) {
+            error.OutOfMemory => return false,
+        };
         return store.exists(library_path);
     }
 
@@ -322,18 +405,29 @@ pub const Store = struct {
             } else if (!store.library_present(scratch.allocator(), slot)) {
                 // Nothing downloads or compiles: no process starts and no folder is made.
                 slot.state = .missing;
-                slot.note = missing_line(store.arena.allocator(), slot.id) catch null;
+                // With no memory for the note the grammar is still missing.
+                slot.note = missing_line(store.arena.allocator(), slot.id) catch |err| switch (err) {
+                    error.OutOfMemory => null,
+                };
                 return null;
             }
         }
-        const failure = (if (slot.user) store.load_user(scratch.allocator(), slot) else store.install(scratch.allocator(), slot)) catch |err| switch (err) {
-            error.OutOfMemory => "out of memory",
-        };
-        if (failure) |reason| {
+        var diagnostics: Diagnostics = .{};
+        const loaded = if (slot.user) store.load_user(scratch.allocator(), slot, &diagnostics) else store.install(scratch.allocator(), slot, &diagnostics);
+        loaded catch |err| {
             slot.state = .failed;
-            slot.note = note_line(store.arena.allocator(), slot.id, reason) catch null;
+            const reason = switch (err) {
+                error.OutOfMemory => "out of memory",
+                else => |refusal| describe(scratch.allocator(), refusal, diagnostics) catch |describe_err| switch (describe_err) {
+                    error.OutOfMemory => "out of memory",
+                },
+            };
+            // With no memory for the note the grammar still failed.
+            slot.note = note_line(store.arena.allocator(), slot.id, reason) catch |note_err| switch (note_err) {
+                error.OutOfMemory => null,
+            };
             return null;
-        }
+        };
         slot.state = .ready;
         return .{ .name = slot.id, .language = slot.language.?, .outline = slot.outline };
     }
@@ -341,7 +435,10 @@ pub const Store = struct {
     /// The library of a pinned grammar's current version is in the store.
     fn library_present(store: *Store, scratch: Allocator, slot: *const Slot) bool {
         const entry = grammars.DOWNLOADS.get(slot.download.?);
-        const path = std.fs.path.join(scratch, &.{ store.root, slot.id, entry.rev, library_name(store.os) }) catch return false;
+        // With no memory the library counts as absent: the grammar stays missing.
+        const path = std.fs.path.join(scratch, &.{ store.root, slot.id, entry.rev, library_name(store.os) }) catch |err| switch (err) {
+            error.OutOfMemory => return false,
+        };
         return store.exists(path);
     }
 
@@ -393,23 +490,23 @@ pub const Store = struct {
 
     /// A user grammar: `local/grammar.<so|dylib|dll>`, else `local/src/parser.c` compiled there
     /// (no hash). Its outline query: `local/queries/outline.scm`, else ymir's for the id.
-    fn load_user(store: *Store, scratch: Allocator, slot: *Slot) Allocator.Error!?[]const u8 {
+    fn load_user(store: *Store, scratch: Allocator, slot: *Slot, diagnostics: *Diagnostics) LoadError!void {
         const local = try std.fs.path.join(scratch, &.{ store.root, slot.id, "local" });
         const library_path = try std.fs.path.join(scratch, &.{ local, library_name(store.os) });
         if (!store.exists(library_path)) {
             const source = try std.fs.path.join(scratch, &.{ local, "src" });
             if (!store.exists(try std.fs.path.join(scratch, &.{ source, "parser.c" }))) {
-                return try std.fmt.allocPrint(scratch, "local/ has no {s} and no src/parser.c", .{library_name(store.os)});
+                return failure(diagnostics, library_name(store.os), "", error.NoSource);
             }
-            if (try store.compile(scratch, source, library_path, local)) |reason| return reason;
+            try store.compile(scratch, source, library_path, local, diagnostics);
         }
         const query_path = try std.fs.path.join(scratch, &.{ local, "queries", "outline.scm" });
         const arena = store.arena.allocator();
         slot.outline = Io.Dir.cwd().readFileAlloc(store.io, query_path, arena, .limited(SMALL_BYTES_MAX)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => if (grammars.known_of_id(slot.id)) |known| grammars.outline_of(known) else return "no outline query: add local/queries/outline.scm",
+            else => if (grammars.known_of_id(slot.id)) |known| grammars.outline_of(known) else return error.NoOutlineQuery,
         };
-        return store.open(scratch, slot, library_path);
+        return store.open(scratch, slot, library_path, diagnostics);
     }
 
     /// A pinned grammar: `<root>/<id>/<rev>/` holds its files and its library. A missing library
@@ -419,70 +516,70 @@ pub const Store = struct {
     /// checked against the built parser; 5. `<rev>.tmp` is renamed to `<rev>`, the store index
     /// is updated and old versions are pruned. A failed step leaves no `<rev>` folder and no
     /// `.download` or `.tmp` folder, so a later install starts clean.
-    fn install(store: *Store, scratch: Allocator, slot: *Slot) Allocator.Error!?[]const u8 {
+    fn install(store: *Store, scratch: Allocator, slot: *Slot, diagnostics: *Diagnostics) LoadError!void {
         const entry = grammars.DOWNLOADS.get(slot.download.?);
         slot.outline = entry.outline;
         const folder = try std.fs.path.join(scratch, &.{ store.root, slot.id, entry.rev });
         const library_path = try std.fs.path.join(scratch, &.{ folder, library_name(store.os) });
-        if (store.exists(library_path)) return store.open(scratch, slot, library_path);
+        if (store.exists(library_path)) return store.open(scratch, slot, library_path, diagnostics);
 
         const cwd = Io.Dir.cwd();
         const download = try std.mem.concat(scratch, u8, &.{ folder, ".download" });
         const temporary = try std.mem.concat(scratch, u8, &.{ folder, ".tmp" });
-        cwd.deleteTree(store.io, download) catch {};
-        cwd.deleteTree(store.io, temporary) catch {};
-        defer cwd.deleteTree(store.io, download) catch {};
-        defer cwd.deleteTree(store.io, temporary) catch {};
+        store.remove_tree(download);
+        store.remove_tree(temporary);
+        defer store.remove_tree(download);
+        defer store.remove_tree(temporary);
         // 1. Fetch.
         for (entry.files) |file| {
             const url = try std.fmt.allocPrint(scratch, "https://raw.githubusercontent.com/{s}/{s}/{s}", .{ entry.repo, entry.rev, file.path });
             const path = try std.fs.path.join(scratch, &.{ download, file.path });
             if (std.fs.path.dirname(path)) |parent| cwd.createDirPath(store.io, parent) catch |err|
-                return try std.fmt.allocPrint(scratch, "cannot create {s}: {t}", .{ parent, err });
-            if (try store.network.fetch(store.network.context, scratch, url, path, FILE_BYTES_MAX)) |reason| {
-                return try std.fmt.allocPrint(scratch, "download of {s} failed: {s}", .{ file.path, reason });
-            }
+                return failure(diagnostics, parent, @errorName(err), error.CreateFailed);
+            var tool: ToolDiagnostics = .{};
+            store.network.fetch(store.network.context, scratch, url, path, FILE_BYTES_MAX, &tool) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Refused, error.NotRun, error.Failed => return failure(diagnostics, file.path, tool.line, error.DownloadFailed),
+            };
         }
         // 2. Check the sha256 of each file.
         for (entry.files) |file| {
             const from = try std.fs.path.join(scratch, &.{ download, file.path });
             const data = cwd.readFileAlloc(store.io, from, scratch, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return try std.fmt.allocPrint(scratch, "cannot read the download of {s}: {t}", .{ file.path, err }),
+                else => return failure(diagnostics, file.path, @errorName(err), error.ReadFailed),
             };
-            if (!sha256_matches(data, file.sha256)) {
-                return try std.fmt.allocPrint(scratch, "{s} does not match its sha256; it is not installed", .{file.path});
-            }
+            if (!sha256_matches(data, file.sha256)) return failure(diagnostics, file.path, "", error.HashMismatch);
             const path = try std.fs.path.join(scratch, &.{ temporary, file.path });
-            store.write(path, data) catch |err| return try std.fmt.allocPrint(scratch, "cannot write {s}: {t}", .{ path, err });
+            store.write(path, data) catch |err| return failure(diagnostics, path, @errorName(err), error.WriteFailed);
         }
         // 3. Compile.
         const source = try std.fs.path.join(scratch, &.{ temporary, "src" });
         const temporary_library = try std.fs.path.join(scratch, &.{ temporary, library_name(store.os) });
-        if (try store.compile(scratch, source, temporary_library, temporary)) |reason| return reason;
+        try store.compile(scratch, source, temporary_library, temporary, diagnostics);
         // 4. Check the outline query against the built parser.
-        if (try store.open(scratch, slot, temporary_library)) |reason| return reason;
-        const query = try query_failure(scratch, slot.language.?, entry.outline);
+        try store.open(scratch, slot, temporary_library, diagnostics);
+        const query = check_query(slot.language.?, entry.outline, diagnostics);
         slot.library.?.close();
         slot.library = null;
         slot.language = null;
-        if (query) |reason| return reason;
+        try query;
         // 5. Rename, index, prune.
-        cwd.deleteTree(store.io, folder) catch {};
+        store.remove_tree(folder);
         Io.Dir.rename(cwd, temporary, cwd, folder, store.io) catch |err|
-            return try std.fmt.allocPrint(scratch, "cannot move {s}: {t}", .{ temporary, err });
+            return failure(diagnostics, temporary, @errorName(err), error.MoveFailed);
         var previous: []const u8 = "";
-        if (try store.index_update(scratch, slot.id, entry.rev, &previous)) |reason| return reason;
+        try store.index_update(scratch, slot.id, entry.rev, &previous, diagnostics);
         store.prune(scratch, slot.id, entry.rev, previous);
-        return store.open(scratch, slot, library_path);
+        return store.open(scratch, slot, library_path, diagnostics);
     }
 
     const IndexEntry = struct { version: []const u8, previous: []const u8 = "" };
     const Index = struct { langs: std.json.ArrayHashMap(IndexEntry) = .{} };
 
     /// Sets `id`'s version in `<root>/index.json` (written to a temporary file, then renamed);
-    /// `previous` gets the version it keeps as the previous one ("" none). Null: written.
-    fn index_update(store: *Store, scratch: Allocator, id: []const u8, version: []const u8, previous: *[]const u8) Allocator.Error!?[]const u8 {
+    /// `previous` gets the version it keeps as the previous one ("" none).
+    fn index_update(store: *Store, scratch: Allocator, id: []const u8, version: []const u8, previous: *[]const u8, diagnostics: *Diagnostics) LoadError!void {
         const cwd = Io.Dir.cwd();
         const path = try std.fs.path.join(scratch, &.{ store.root, INDEX_FILE });
         var index: Index = .{};
@@ -501,10 +598,9 @@ pub const Store = struct {
         try index.langs.map.put(scratch, id, .{ .version = version, .previous = previous.* });
         const text = try std.json.Stringify.valueAlloc(scratch, index, .{ .whitespace = .indent_2 });
         const temporary = try std.mem.concat(scratch, u8, &.{ path, ".tmp" });
-        store.write(temporary, text) catch |err| return try std.fmt.allocPrint(scratch, "cannot write {s}: {t}", .{ temporary, err });
+        store.write(temporary, text) catch |err| return failure(diagnostics, temporary, @errorName(err), error.WriteFailed);
         Io.Dir.rename(cwd, temporary, cwd, path, store.io) catch |err|
-            return try std.fmt.allocPrint(scratch, "cannot move {s}: {t}", .{ temporary, err });
-        return null;
+            return failure(diagnostics, temporary, @errorName(err), error.MoveFailed);
     }
 
     /// Removes the folders of `id` other than `keep`, `previous` and the user's `local`
@@ -522,17 +618,19 @@ pub const Store = struct {
             if (previous.len > 0 and std.mem.eql(u8, name, previous)) continue;
             names.append(scratch, scratch.dupe(u8, name) catch return) catch return;
         }
-        for (names.items) |name| dir.deleteTree(store.io, name) catch {};
+        for (names.items) |name| {
+            dir.deleteTree(store.io, name) catch |err| std.log.debug("grammar store: remove {s}: {t}", .{ name, err });
+        }
     }
 
     /// Compiles `source/parser.c` (and `source/scanner.c` when it is there) into a shared
     /// library with the first compiler found; the compile may write only `writable`.
-    fn compile(store: *Store, scratch: Allocator, source: []const u8, output: []const u8, writable: []const u8) Allocator.Error!?[]const u8 {
+    fn compile(store: *Store, scratch: Allocator, source: []const u8, output: []const u8, writable: []const u8, diagnostics: *Diagnostics) LoadError!void {
         const toolchain = for (toolchains(store.os)) |candidate| {
             if (try store.compiler.vtable.found(store.compiler.context, scratch, candidate.program)) break candidate;
         } else {
             const names = if (store.os == .windows) "zig cc, clang" else "zig cc, clang, cc";
-            return try std.fmt.allocPrint(scratch, "no C compiler found ({s}); install one to read these files with the grammar", .{names});
+            return failure(diagnostics, names, "", error.NoCompiler);
         };
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(scratch, toolchain.prefix);
@@ -542,31 +640,39 @@ pub const Store = struct {
         try argv.append(scratch, try std.fs.path.join(scratch, &.{ source, "parser.c" }));
         const scanner = try std.fs.path.join(scratch, &.{ source, "scanner.c" });
         if (store.exists(scanner)) try argv.append(scratch, scanner);
-        const failure = try store.compiler.vtable.run(store.compiler.context, scratch, argv.items, writable) orelse return null;
-        return try std.fmt.allocPrint(scratch, "compile with {s} failed: {s}", .{ toolchain.program, failure });
+        var tool: ToolDiagnostics = .{};
+        store.compiler.vtable.run(store.compiler.context, scratch, argv.items, writable, &tool) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Refused, error.NotRun, error.Failed => return failure(diagnostics, toolchain.program, tool.line, error.CompileFailed),
+        };
     }
 
     /// Loads the library and checks its language's ABI.
-    fn open(store: *Store, scratch: Allocator, slot: *Slot, path: []const u8) Allocator.Error!?[]const u8 {
+    fn open(store: *Store, scratch: Allocator, slot: *Slot, path: []const u8, diagnostics: *Diagnostics) LoadError!void {
         var library = Library.open(scratch, path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return try std.fmt.allocPrint(scratch, "cannot load {s}: {t}", .{ path, err }),
+            else => return failure(diagnostics, path, @errorName(err), error.LoadFailed),
         };
         const symbol = try std.fmt.allocPrintSentinel(scratch, "tree_sitter_{s}", .{slot.grammar}, 0);
         const language_fn = library.lookup(LanguageFn, symbol) orelse {
             library.close();
-            return try std.fmt.allocPrint(scratch, "{s} has no {s}", .{ path, symbol });
+            return failure(diagnostics, path, symbol, error.NoSymbol);
         };
         const language = language_fn();
         const version = ts.ts_language_abi_version(language);
         if (version < ts.LANGUAGE_VERSION_MIN or version > ts.LANGUAGE_VERSION_MAX) {
             library.close();
-            return try std.fmt.allocPrint(scratch, "ABI {d} is outside {d} to {d}", .{ version, ts.LANGUAGE_VERSION_MIN, ts.LANGUAGE_VERSION_MAX });
+            diagnostics.* = .{ .number = version };
+            return error.AbiOutside;
         }
         _ = store;
         slot.library = library;
         slot.language = language;
-        return null;
+    }
+
+    /// A cleanup: a folder that stays is logged, and a later install removes it first.
+    fn remove_tree(store: *Store, path: []const u8) void {
+        Io.Dir.cwd().deleteTree(store.io, path) catch |err| std.log.debug("grammar store: remove {s}: {t}", .{ path, err });
     }
 
     fn exists(store: *Store, path: []const u8) bool {
@@ -587,16 +693,16 @@ fn has_extension(extensions: []const []const u8, extension: []const u8) bool {
     return false;
 }
 
-/// Null when the outline query compiles against `language`; else the reason.
-pub fn query_failure(scratch: Allocator, language: *const ts.Language, outline: []const u8) Allocator.Error!?[]const u8 {
+/// Checks that the outline query compiles against `language`. A failure puts the query error
+/// kind and its byte in `diagnostics`.
+pub fn check_query(language: *const ts.Language, outline: []const u8, diagnostics: ?*Diagnostics) error{QueryFailed}!void {
     var offset: u32 = 0;
     var kind: ts.QueryError = .none;
     const query = ts.ts_query_new(language, outline.ptr, @intCast(outline.len), &offset, &kind) orelse {
-        const name = std.enums.tagName(ts.QueryError, kind) orelse "unknown";
-        return try std.fmt.allocPrint(scratch, "queries/outline.scm does not compile with the built parser ({s} error at byte {d}); it is not installed", .{ name, offset });
+        if (diagnostics) |detail| detail.* = .{ .cause = std.enums.tagName(ts.QueryError, kind) orelse "unknown", .number = offset };
+        return error.QueryFailed;
     };
     ts.ts_query_delete(query);
-    return null;
 }
 
 pub fn sha256_matches(data: []const u8, expected_hex: []const u8) bool {

@@ -34,6 +34,7 @@
 
 ## Build and test
 
+- Run the `zig build` steps from the repo root: `build.zig` is there, not in `server/`.
 - While you work: `zig build check` (type check, no binary: the fastest), or `zig build` when you need the binary.
   Debug is the default mode because it compiles fastest.
 - When a change is done: its tests once, `zig build test -Dfilter=NAME`.

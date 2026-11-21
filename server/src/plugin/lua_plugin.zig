@@ -69,8 +69,9 @@ pub const LuaPlugin = struct {
     mem_limit: usize = MEM_LIMIT,
     calls_max: u32 = CALLS_MAX,
 
-    /// Parses the entry and refuses a removed global. Null when loaded; else the reason in
-    /// `scratch`, and nothing stays to free. The plugin must not move after a load.
+    /// Parses the entry and refuses a removed global. On a refusal nothing stays to free, and
+    /// `diagnostics` gets the detail (texts in `scratch` and `entry`). The plugin must not move
+    /// after a load.
     pub fn load(
         plugin: *LuaPlugin,
         gpa: Allocator,
@@ -79,8 +80,9 @@ pub const LuaPlugin = struct {
         source: []const u8,
         config: []const u8,
         harness: ?Harness,
-    ) Allocator.Error!?[]const u8 {
-        if (source.len > SOURCE_BYTES_MAX) return try std.fmt.allocPrint(scratch, "{s}: the entry is over 1 MiB", .{entry});
+        diagnostics: ?*Diagnostics,
+    ) (LoadError || Allocator.Error)!void {
+        if (source.len > SOURCE_BYTES_MAX) return refuse(diagnostics, .{ .entry = entry }, error.EntryTooLarge);
         const owned_source = try gpa.dupe(u8, source);
         errdefer gpa.free(owned_source);
         const chunk = try std.fmt.allocPrint(gpa, "@{s}", .{entry});
@@ -90,27 +92,20 @@ pub const LuaPlugin = struct {
         plugin.* = .{ .gpa = gpa, .source = owned_source, .chunk = chunk, .config = owned_config, .parser = undefined, .kept = undefined, .harness = harness };
         plugin.parser.init(gpa);
         errdefer plugin.parser.deinit();
-        const refused: ?[]const u8 = if (!try plugin.parser.parse(owned_source, .{ .chunk = chunk })) why: {
-            const message = plugin.parser.err().message;
-            break :why try std.fmt.allocPrint(scratch, "{s}", .{if (message.len > 0) message else "the entry does not parse"});
-        } else if (try removed_call(scratch, &plugin.parser.ast, entry)) |why|
-            why
-        else if (plugin.parser.ast.nodes.len > ast_module.NODES_MAX)
-            try std.fmt.allocPrint(scratch, "{s}: the entry is over {d} syntax nodes", .{ entry, ast_module.NODES_MAX })
-        else
-            null;
-        if (refused) |why| {
-            plugin.parser.deinit();
-            plugin.free_texts();
-            return why;
+        if (!try plugin.parser.parse(owned_source, .{ .chunk = chunk })) {
+            const message = try scratch.dupe(u8, plugin.parser.err().message);
+            return refuse(diagnostics, .{ .entry = entry, .message = message }, error.EntryParse);
         }
+        if (try removed_call(scratch, &plugin.parser.ast)) |removed| {
+            return refuse(diagnostics, .{ .entry = entry, .removed = removed }, error.RemovedGlobal);
+        }
+        if (plugin.parser.ast.nodes.len > ast_module.NODES_MAX) return refuse(diagnostics, .{ .entry = entry }, error.NodesMax);
         const idle: lua_host.Host = .{ .ctx = plugin, .vtable = &IDLE_VTABLE };
         plugin.kept.init(gpa, idle, plugin.parser.ast, plugin.chunk, setup) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // The libraries and the `ymir` table neither throw nor write.
             error.LuaError, error.WriteFailed => unreachable,
         };
-        return null;
     }
 
     pub fn deinit(plugin: *LuaPlugin) void {
@@ -155,9 +150,44 @@ pub const LuaPlugin = struct {
     }
 };
 
-/// The first use of a removed global as "<entry>:LINE: io.open is not available to a plugin:
-/// HINT", or null. A field of the global names the call (`io.open`, `package.loadlib`).
-pub fn removed_call(arena: Allocator, tree: *const ast_module.Ast, entry: []const u8) Allocator.Error!?[]const u8 {
+/// Why an entry is refused at load.
+pub const LoadError = error{ EntryTooLarge, EntryParse, RemovedGlobal, NodesMax };
+
+/// The first use of a removed global: its line, its call and the global.
+pub const RemovedCall = struct {
+    line: i32 = 0,
+    call: []const u8 = "",
+    global: Removed = .io,
+};
+
+/// The detail of a refused entry.
+pub const Diagnostics = struct {
+    entry: []const u8 = "",
+    /// The parser's message; empty when it gave none.
+    message: []const u8 = "",
+    removed: RemovedCall = .{},
+};
+
+/// The refusal line of `err`, in `arena`: a removed global is
+/// "<entry>:LINE: io.open is not available to a plugin: HINT".
+pub fn describe(arena: Allocator, err: LoadError, diagnostics: Diagnostics) Allocator.Error![]const u8 {
+    const d = diagnostics;
+    return switch (err) {
+        error.EntryTooLarge => std.fmt.allocPrint(arena, "{s}: the entry is over 1 MiB", .{d.entry}),
+        error.EntryParse => if (d.message.len > 0) d.message else "the entry does not parse",
+        error.RemovedGlobal => std.fmt.allocPrint(arena, "{s}:{d}: {s} is not available to a plugin: {s}", .{ d.entry, d.removed.line, d.removed.call, HINTS.get(d.removed.global) }),
+        error.NodesMax => std.fmt.allocPrint(arena, "{s}: the entry is over {d} syntax nodes", .{ d.entry, ast_module.NODES_MAX }),
+    };
+}
+
+fn refuse(diagnostics: ?*Diagnostics, detail: Diagnostics, err: LoadError) LoadError {
+    if (diagnostics) |out| out.* = detail;
+    return err;
+}
+
+/// The first use of a removed global, or null. A field of the global names the call
+/// (`io.open`, `package.loadlib`).
+pub fn removed_call(arena: Allocator, tree: *const ast_module.Ast) Allocator.Error!?RemovedCall {
     const kinds = tree.nodes.items(.kind);
     const lines = tree.nodes.items(.line);
     const names = tree.nodes.items(.name);
@@ -187,7 +217,7 @@ pub fn removed_call(arena: Allocator, tree: *const ast_module.Ast, entry: []cons
         best_call = @tagName(global);
     }
     if (best_call.len == 0) return null;
-    return try std.fmt.allocPrint(arena, "{s}:{d}: {s} is not available to a plugin: {s}", .{ entry, best_line, best_call, HINTS.get(best) });
+    return .{ .line = best_line, .call = best_call, .global = best };
 }
 
 /// One invoke's state, the `lib_ctx` of its run.
@@ -411,9 +441,13 @@ const testing = std.testing;
 
 fn load_refusal(scratch: Allocator, source: []const u8) !?[]const u8 {
     var plugin: LuaPlugin = undefined;
-    const why = try plugin.load(testing.allocator, scratch, "plugin.lua", source, "{}", null);
-    if (why == null) plugin.deinit();
-    return why;
+    var refused: Diagnostics = .{};
+    plugin.load(testing.allocator, scratch, "plugin.lua", source, "{}", null, &refused) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |refusal| return try describe(scratch, refusal, refused),
+    };
+    plugin.deinit();
+    return null;
 }
 
 fn expect_refusal(expected: []const u8, source: []const u8) !void {
@@ -455,10 +489,7 @@ test "lua plugin: a local named io is no refusal" {
 
 fn invoke_test(arena: Allocator, source: []const u8, config: []const u8, harness: ?Harness, operation: []const u8, input: []const u8) !Outcome {
     var plugin: LuaPlugin = undefined;
-    if (try plugin.load(testing.allocator, arena, "plugin.lua", source, config, harness)) |why| {
-        std.debug.print("{s}\n", .{why});
-        return error.TestUnexpectedResult;
-    }
+    try plugin.load(testing.allocator, arena, "plugin.lua", source, config, harness, null);
     defer plugin.deinit();
     return plugin.invoke(arena, operation, input);
 }
@@ -483,7 +514,7 @@ test "lua plugin: a plugin keeps no state between calls" {
     defer arena.deinit();
     var plugin: LuaPlugin = undefined;
     const source = "count = (count or 0) + 1\nreturn function() return tostring(count) end";
-    try testing.expectEqual(@as(?[]const u8, null), try plugin.load(testing.allocator, arena.allocator(), "plugin.lua", source, "{}", null));
+    try plugin.load(testing.allocator, arena.allocator(), "plugin.lua", source, "{}", null, null);
     defer plugin.deinit();
     _ = try plugin.invoke(arena.allocator(), "register", "{}");
     try testing.expectEqualStrings("1", (try plugin.invoke(arena.allocator(), "register", "{}")).text);
@@ -492,7 +523,7 @@ test "lua plugin: a plugin keeps no state between calls" {
 /// Two calls of one loaded plugin: the second call's text.
 fn second_call(arena: Allocator, source: []const u8) ![]const u8 {
     var plugin: LuaPlugin = undefined;
-    try testing.expectEqual(@as(?[]const u8, null), try plugin.load(testing.allocator, arena, "plugin.lua", source, "{}", null));
+    try plugin.load(testing.allocator, arena, "plugin.lua", source, "{}", null, null);
     defer plugin.deinit();
     const first = try plugin.invoke(arena, "register", "{}");
     try testing.expect(!first.is_error);
@@ -518,7 +549,7 @@ test "lua plugin: the random state starts the same at each call" {
     defer arena.deinit();
     var plugin: LuaPlugin = undefined;
     const source = "return function() return tostring(math.random(1, 1000000)) end";
-    try testing.expectEqual(@as(?[]const u8, null), try plugin.load(testing.allocator, arena.allocator(), "plugin.lua", source, "{}", null));
+    try plugin.load(testing.allocator, arena.allocator(), "plugin.lua", source, "{}", null, null);
     defer plugin.deinit();
     const first = try plugin.invoke(arena.allocator(), "register", "{}");
     try testing.expectEqualStrings(first.text, (try plugin.invoke(arena.allocator(), "register", "{}")).text);

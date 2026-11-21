@@ -283,10 +283,16 @@ fn flush_images(w: *Writer, count: *u32, request: *const Request, pending: *std.
 
 // Stream events
 
-fn stop_of(reason: []const u8) types.StopReason {
-    if (std.mem.eql(u8, reason, "tool_calls") or std.mem.eql(u8, reason, "function_call")) return .tool_use;
-    if (std.mem.eql(u8, reason, "length")) return .length;
-    return .end_turn;
+/// The finish reasons that the stream reads; another reason ends the turn.
+const FinishReason = enum { tool_calls, function_call, length, content_filter };
+
+fn stop_of(reason: ?FinishReason) types.StopReason {
+    const known = reason orelse return .end_turn;
+    return switch (known) {
+        .tool_calls, .function_call => .tool_use,
+        .length => .length,
+        .content_filter => .end_turn,
+    };
 }
 
 /// One SSE frame's data into events. `[DONE]` ends the stream.
@@ -338,12 +344,13 @@ fn choice(state: *stream.State, doc: *const document.Document, at: document.Inde
     }
     const reason = stream.string(doc, stream.get(doc, at, "finish_reason"));
     if (reason.len == 0) return;
-    if (std.mem.eql(u8, reason, "content_filter")) {
+    const known = std.meta.stringToEnum(FinishReason, reason);
+    if (known == .content_filter) {
         return state.fail(.fatal, "content_filter: the provider stopped the answer (content flagged by its safety filters)");
     }
     try state.tool_end_all();
     // The usage chunk comes after the finish reason: the stop waits for it.
-    state.pending_stop = stop_of(reason);
+    state.pending_stop = stop_of(known);
 }
 
 /// `[DONE]` or the end of the bytes: the stop that waited for the usage.

@@ -102,7 +102,7 @@ fn system_lookup(context: ?*anyopaque, io: std.Io, host: []const u8, port: u16, 
     // The lookup closes the queue when it returns; it runs next to this reader, so a host with
     // more results than the queue holds never blocks it.
     var lookup = io.async(HostName.lookup, .{ name, io, &queue, .{ .port = port } });
-    defer lookup.cancel(io) catch {};
+    defer lookup.cancel(io) catch |err| std.log.debug("transport: lookup: {t}", .{err});
     out.len = 0;
     // Each pass takes one result; the lookup ends and closes the queue.
     while (queue.getOne(io)) |result| switch (result) {
@@ -149,7 +149,7 @@ pub const Lookups = struct {
     const Resolved = union(enum) {
         addresses: Addresses,
         cancelled,
-        failed: anyerror,
+        failed: ResolveFailure,
     };
 
     /// The addresses of `host`. Joins the host's lookup in flight, or starts one. A cancel ends
@@ -664,10 +664,16 @@ const Target = struct {
     }
 };
 
+/// Why a lookup failed: the resolver, or no free slot for the lookup.
+const ResolveFailure = LookupError || error{TooManyLookups};
+
+/// Why a connect failed: the lookup, the connect or the connect timeout.
+pub const ConnectFailure = ResolveFailure || std.http.Client.RequestError || error{Timeout};
+
 pub const Connected = union(enum) {
     connection: *std.http.Client.Connection,
     cancelled,
-    failed: anyerror,
+    failed: ConnectFailure,
 };
 
 /// Connects for one attempt. A cancel ends the wait at once and leaves the connect task to
@@ -860,7 +866,11 @@ fn cancel_early(sink: Sink, outcome: *Outcome) Attempt {
     return .done;
 }
 
-fn transport_failure(arena: std.mem.Allocator, step: []const u8, err: anyerror) std.mem.Allocator.Error!Attempt {
+/// `err` is the error of the step: each step has its own std error set.
+/// The errors of one attempt's connect, send, head and body.
+const TransportError = ConnectFailure || std.Io.Writer.Error || std.http.Client.Request.ReceiveHeadError || std.http.Client.Connection.ReadError || std.http.Reader.BodyError;
+
+fn transport_failure(arena: std.mem.Allocator, step: []const u8, err: TransportError) std.mem.Allocator.Error!Attempt {
     return .{ .failure = .{
         .class = .retryable,
         .message = try std.fmt.allocPrint(arena, "transport failure ({s}): {t}", .{ step, err }),
@@ -908,7 +918,7 @@ test "transport: calls to a host whose lookup stalls share one lookup and start 
     var futures: [STALL_CALLS]std.Io.Future(Error!Connected) = undefined;
     var started: u32 = 0;
     defer for (futures[0..started]) |*future| {
-        _ = future.cancel(io) catch {};
+        if (future.cancel(io)) |_| {} else |err| std.log.debug("transport test: connect: {t}", .{err});
     };
     for (&futures, &aborts) |*future, *abort| {
         future.* = try io.concurrent(connect, .{ &client, &detached, &lookups, STALL_URL, abort, CONNECT_TIMEOUT_MS });
@@ -944,7 +954,7 @@ test "transport: calls to a host whose lookup stalls share one lookup and start 
     stall.release.set(io);
     for (futures[1..]) |*future| {
         const result = try future.await(io);
-        try testing.expectEqual(@as(anyerror, error.UnknownHostName), result.failed);
+        try testing.expectEqual(@as(ConnectFailure, error.UnknownHostName), result.failed);
     }
     try detached.await(io);
     try testing.expectEqual(@as(u32, 1), stall.calls.load(.acquire));

@@ -800,6 +800,29 @@ pub fn file_defs(scratch: Allocator, finder: Finder, full: []const u8, data: []c
     return .{ .entries = try entries_of(scratch, "", defs, 0), .lines = try line_finder.split_lines(scratch, data) };
 }
 
+/// The largest file whose references refs reads.
+pub const REFS_FILE_BYTES_MAX: u64 = 4 << 20;
+
+/// Why refs cannot read the references of a file with a parse.
+pub const RefsSkip = enum { no_grammar, too_large, unreadable, binary, parse_refused };
+
+/// Why refs skips the file `full`; null: a grammar reads it and its parse succeeds. The checks
+/// in order: a grammar, the size, the read, a NUL in the first bytes, the parse.
+pub fn refs_skip(scratch: Allocator, context: *const files.Context, finder: Finder, full: []const u8) Allocator.Error!?RefsSkip {
+    if (finder.language(full) == null) return .no_grammar;
+    const stat = Io.Dir.cwd().statFile(context.io, full, .{}) catch return .unreadable;
+    if (stat.size > REFS_FILE_BYTES_MAX) return .too_large;
+    const data = files.load(scratch, context, full, REFS_FILE_BYTES_MAX) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .unreadable,
+    };
+    // The file grew after its stat.
+    if (data.len > REFS_FILE_BYTES_MAX) return .too_large;
+    if (files.has_nul(data)) return .binary;
+    if (!finder.parses(full, data)) return .parse_refused;
+    return null;
+}
+
 /// A grep row's enclosing definition, its texts in `arena`.
 pub const Enclosing = struct { name: []const u8, kind: DefKind, first: u32, last: u32, signature: []const u8 };
 
@@ -1030,4 +1053,102 @@ test "read defs: grep expand=definition lists 20 matches outside every definitio
     try testing.expect(std.mem.endsWith(u8, result.text, "src/m.zig:23:// mark\n[2 more]\n"));
     // JSON: an outside array next to items.
     try testing.expect(std.mem.find(u8, result.details_json, "\"outside\":[\"src/m.zig:4:// mark\",") != null);
+}
+
+/// A finder that knows the language of every file but whose parse always fails.
+const RefusingFinder = struct {
+    var state: u8 = 0;
+
+    fn finder() Finder {
+        return .{ .context = &state, .vtable = &.{ .defs = defs, .refs = refs, .language = language, .parses = parses } };
+    }
+
+    fn defs(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) Allocator.Error!?[]const Def {
+        return null;
+    }
+
+    fn refs(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8) Allocator.Error!?[]const finder_module.Ref {
+        return null;
+    }
+
+    fn language(_: *anyopaque, _: []const u8) ?[]const u8 {
+        return "zig";
+    }
+
+    fn parses(_: *anyopaque, _: []const u8, _: []const u8) bool {
+        return false;
+    }
+};
+
+fn skip_of(fixture: *Fixture, finder: Finder, path: []const u8) !?RefsSkip {
+    const arena = fixture.arena_state.allocator();
+    return refs_skip(arena, &fixture.context, finder, try std.fs.path.join(arena, &.{ fixture.context.root, path }));
+}
+
+test "read defs: refs_skip is null for a file a grammar parses" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try testing.expectEqual(null, try skip_of(&fixture, fixture.context.finder.?, "src/a.zig"));
+    // A NUL after the first 8192 bytes is not a binary file.
+    const late = try fixture.arena_state.allocator().alloc(u8, files.BINARY_PROBE + 1);
+    @memset(late, ' ');
+    late[files.BINARY_PROBE] = 0;
+    try fixture.put("late.zig", late);
+    try testing.expectEqual(null, try skip_of(&fixture, fixture.context.finder.?, "late.zig"));
+}
+
+test "read defs: refs_skip of a file with no grammar" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("notes.txt", "run\n");
+    try testing.expectEqual(RefsSkip.no_grammar, (try skip_of(&fixture, fixture.context.finder.?, "notes.txt")).?);
+}
+
+test "read defs: refs_skip of a file over 4 MiB" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const big = try fixture.arena_state.allocator().alloc(u8, REFS_FILE_BYTES_MAX + 1);
+    @memset(big, 'a');
+    try fixture.put("big.zig", big);
+    try testing.expectEqual(RefsSkip.too_large, (try skip_of(&fixture, fixture.context.finder.?, "big.zig")).?);
+    // A file of exactly 4 MiB is read: its NUL is the next check.
+    big[0] = 0;
+    try fixture.put("limit.zig", big[0..REFS_FILE_BYTES_MAX]);
+    try testing.expectEqual(RefsSkip.binary, (try skip_of(&fixture, fixture.context.finder.?, "limit.zig")).?);
+}
+
+test "read defs: refs_skip of a file that cannot be read" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try testing.expectEqual(RefsSkip.unreadable, (try skip_of(&fixture, fixture.context.finder.?, "src/missing.zig")).?);
+    try fixture.tmp.dir.createDirPath(testing.io, "folder.zig");
+    try testing.expectEqual(RefsSkip.unreadable, (try skip_of(&fixture, fixture.context.finder.?, "folder.zig")).?);
+}
+
+test "read defs: refs_skip of a file with a NUL in its first 8192 bytes" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("bin.zig", "const a = 1;\x00");
+    try testing.expectEqual(RefsSkip.binary, (try skip_of(&fixture, fixture.context.finder.?, "bin.zig")).?);
+}
+
+test "read defs: refs_skip of a file the parser refuses" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try testing.expectEqual(RefsSkip.parse_refused, (try skip_of(&fixture, RefusingFinder.finder(), "src/a.zig")).?);
+}
+
+test "read defs: grep expand=definition names the matched files refs cannot parse" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("src/notes.txt", "run here\n");
+    const result = try fixture.call(files.grep, "{\"pattern\":\"run\",\"path\":\"src\",\"expand\":\"definition\"}", true);
+    try testing.expect(std.mem.find(u8, result.details_json, "\"unparsed\":[\"src/notes.txt\"]") != null);
 }

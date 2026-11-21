@@ -452,8 +452,10 @@ fn class_match(pattern: []const u8, c: u8) ?usize {
     return null;
 }
 
+const CopyError = Io.Dir.CreateDirPathError || Io.Dir.StatFileError || Io.Dir.CopyFileError || Io.Dir.OpenError || std.mem.Allocator.Error || error{TooManyEntries};
+
 /// Copies a file, or a folder with all it holds, to `target`, which does not exist yet.
-fn copy_path(io: Io, scratch: std.mem.Allocator, source: []const u8, target: []const u8) anyerror!void {
+fn copy_path(io: Io, scratch: std.mem.Allocator, source: []const u8, target: []const u8) CopyError!void {
     const cwd = Io.Dir.cwd();
     if (std.fs.path.dirname(target)) |folder| try cwd.createDirPath(io, folder);
     const stat = try cwd.statFile(io, source, .{});

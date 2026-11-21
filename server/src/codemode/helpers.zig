@@ -1313,6 +1313,10 @@ const WHERE_GREP_LIMIT: i64 = 2000;
 const REFS_TEXT_MAX: usize = 100;
 /// Files the refs summary names.
 const REFS_FILES_SHOWN: usize = 10;
+/// Files the refs head names as not searched.
+const REFS_SKIPPED_SHOWN: usize = 5;
+/// Rows of one file refs keeps at most.
+const REFS_MAX: u32 = @import("../scout/finder.zig").REFS_MAX;
 /// Bytes of one refs row text.
 const REFS_TEXT_BYTES: usize = 160;
 /// Definitions where lists by default.
@@ -1398,6 +1402,26 @@ fn hit_defs(ev: *Eval, found: Value) LuaFailure!std.StringHashMapUnmanaged(HitDe
     return defs;
 }
 
+/// The strings of a Lua list; another value gives none.
+fn strings_of(ev: *Eval, list: Value) LuaFailure![]const []const u8 {
+    if (list.kind != .table) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    const count = value.raw_len(&ev.o, list.u.t);
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const item = at(ev, list.u.t, i);
+        if (item.kind == .string) try out.append(ev.arena, try text_of(ev, item));
+    }
+    return out.items;
+}
+
+fn contains_text(list: []const []const u8, text: []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, item, text)) return true;
+    }
+    return false;
+}
+
 fn hit_key(arena: Allocator, path: []const u8, line: i64) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "{s}\x00{d}", .{ path, line });
 }
@@ -1459,14 +1483,37 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const plain = try code_grep(c, pattern_value, false, path, NIL, REFS_GREP_LIMIT, false);
     const hits = try code_hits(ev, plain);
     var defs: std.StringHashMapUnmanaged(HitDef) = .empty;
-    if (hits.len > 0) defs = try hit_defs(ev, try code_grep(c, pattern_value, false, path, NIL, REFS_GREP_LIMIT, true));
-    const partial = value.truthy(try get_field(ev, plain, "truncated"));
+    var unparsed: []const []const u8 = &.{};
+    if (hits.len > 0) {
+        const expanded = try code_grep(c, pattern_value, false, path, NIL, REFS_GREP_LIMIT, true);
+        defs = try hit_defs(ev, expanded);
+        unparsed = try strings_of(ev, try get_field(ev, expanded, "unparsed"));
+    }
+    var partial = value.truthy(try get_field(ev, plain, "truncated"));
 
     const items = try new_list(ev);
+    // The files with a row and the files whose references cannot be read, in hit order.
     var files: std.ArrayList(RefsFile) = .empty;
+    var skipped: std.ArrayList([]const u8) = .empty;
     var rows: std.ArrayList(u8) = .empty;
+    var row_count: usize = 0;
     var definition: ?usize = null;
-    for (hits, 0..) |hit, index| {
+    for (hits, 0..) |hit, hit_index| {
+        if (contains_text(skipped.items, hit.path)) continue;
+        const file = for (files.items) |*file| {
+            if (std.mem.eql(u8, file.path, hit.path)) break file;
+        } else blk: {
+            if (contains_text(unparsed, hit.path)) {
+                try skipped.append(ev.arena, hit.path);
+                continue;
+            }
+            try files.append(ev.arena, .{ .path = hit.path });
+            break :blk &files.items[files.items.len - 1];
+        };
+        if (file.total == REFS_MAX) {
+            partial = true;
+            continue;
+        }
         const def = defs.get(try hit_key(ev.arena, hit.path, hit.line));
         const after_start: usize = @intCast(@min(@max(hit.col - 1, 0) + @as(i64, @intCast(name.len)), @as(i64, @intCast(hit.text.len))));
         const after = std.mem.trimStart(u8, hit.text[after_start..], " \t");
@@ -1476,7 +1523,8 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
             "call"
         else
             "use";
-        if (definition == null and kind[0] == 'd') definition = index;
+        if (definition == null and kind[0] == 'd') definition = hit_index;
+        // A definition row is at the line where its definition starts: it has no symbol.
         const symbol: []const u8 = if (def != null and kind[0] != 'd') def.?.name else "";
         const text = cut_text(std.mem.trim(u8, hit.text, " \t"), REFS_TEXT_BYTES);
         const item = try new_table(ev);
@@ -1486,29 +1534,32 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         try put_text(ev, item, "kind", kind);
         if (symbol.len > 0) try put_text(ev, item, "symbol", symbol);
         try put_text(ev, item, "text", text);
-        try set_at(ev, items, @intCast(index + 1), value.table_value(item));
-        const file = for (files.items) |*file| {
-            if (std.mem.eql(u8, file.path, hit.path)) break file;
-        } else blk: {
-            try files.append(ev.arena, .{ .path = hit.path });
-            break :blk &files.items[files.items.len - 1];
-        };
+        try set_at(ev, items, @intCast(row_count + 1), value.table_value(item));
         file.total += 1;
         switch (kind[0]) {
             'd' => file.definition += 1,
             'c' => file.call += 1,
             else => file.use += 1,
         }
-        if (index == REFS_TEXT_MAX) {
-            try rows.print(ev.arena, "\n… {d} more (structured=true or path= narrows)", .{hits.len - index});
-        } else if (index < REFS_TEXT_MAX) {
+        if (row_count < REFS_TEXT_MAX) {
             try rows.print(ev.arena, "\n{s}:{d}:{d} {s}", .{ hit.path, hit.line, hit.col, kind });
             if (symbol.len > 0) try rows.print(ev.arena, " in {s}", .{symbol});
             try rows.print(ev.arena, ": {s}", .{text});
         }
+        row_count += 1;
     }
+    if (row_count > REFS_TEXT_MAX) try rows.print(ev.arena, "\n… {d} more (structured=true or path= narrows)", .{row_count - REFS_TEXT_MAX});
+    if (skipped.items.len > 0) partial = true;
     var text: std.ArrayList(u8) = .empty;
-    try text.print(ev.arena, "refs of {s} (tree-sitter, by name): {d} in {d} of {d} files", .{ name, hits.len, files.items.len, files.items.len });
+    try text.print(ev.arena, "refs of {s} (tree-sitter, by name): {d} in {d} of {d} files", .{ name, row_count, files.items.len, files.items.len + skipped.items.len });
+    if (skipped.items.len > 0) {
+        try text.appendSlice(ev.arena, "; reference scan unavailable, not searched: ");
+        for (skipped.items[0..@min(skipped.items.len, REFS_SKIPPED_SHOWN)], 0..) |skipped_path, index| {
+            if (index > 0) try text.appendSlice(ev.arena, ", ");
+            try text.appendSlice(ev.arena, skipped_path);
+        }
+        if (skipped.items.len > REFS_SKIPPED_SHOWN) try text.appendSlice(ev.arena, " …");
+    }
     if (partial) try text.appendSlice(ev.arena, "; partial search, not proof of absent references; use a configured LSP for semantic navigation");
     try text.appendSlice(ev.arena, rows.items);
     var source: []const u8 = "tree-sitter";
@@ -1521,7 +1572,7 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     }
     std.mem.sort(RefsFile, files.items, {}, refs_file_less);
     var summary: std.ArrayList(u8) = .empty;
-    try summary.print(ev.arena, "{d} references of {s} in {d} files ({s})", .{ hits.len, name, files.items.len, source });
+    try summary.print(ev.arena, "{d} references of {s} in {d} files ({s})", .{ row_count, name, files.items.len, source });
     const by_file = try new_list(ev);
     for (files.items, 0..) |file, index| {
         if (index < REFS_FILES_SHOWN) {
@@ -1541,8 +1592,9 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     try put_text(ev, out, "text", text.items);
     try put(ev, out, "items", value.table_value(items));
     try put(ev, out, "files", value.int_value(@intCast(files.items.len)));
-    // The word grep searches every file: none is skipped.
-    try put(ev, out, "skipped", value.table_value(try new_list(ev)));
+    const skipped_list = try new_list(ev);
+    for (skipped.items, 1..) |skipped_path, index| try set_at(ev, skipped_list, @intCast(index), try value.str_copy(&ev.o, ev.arena, skipped_path));
+    try put(ev, out, "skipped", value.table_value(skipped_list));
     try put(ev, out, "partial", if (partial) value.TRUE else value.FALSE);
     try put_text(ev, out, "source", source);
     try put(ev, out, "by_file", value.table_value(by_file));
@@ -1942,6 +1994,9 @@ fn lua_headless(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     return lua_runner(ev, args, f, .headless);
 }
 
+/// The fields of tests{} and headless{} besides the list; names and its aliases are of tests{}.
+const RunnerField = enum { names, filter, only, run, seconds, expect };
+
 fn lua_runner(ev: *Eval, args: []const Value, f: FuncId, kind: checks_config.Kind) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const list_key = switch (kind) {
@@ -1970,15 +2025,22 @@ fn lua_runner(ev: *Eval, args: []const Value, f: FuncId, kind: checks_config.Kin
             const k = try text_of(ev, next.k);
             if (std.mem.eql(u8, k, list_key)) {
                 try strings_into(ev, &items, next.v);
-            } else if (kind == .tests and std.mem.eql(u8, k, "names")) {
-                has_names = true;
-                try strings_into(ev, &names, next.v);
-            } else if (kind == .tests and (std.mem.eql(u8, k, "filter") or std.mem.eql(u8, k, "only") or std.mem.eql(u8, k, "run"))) {
-                alias = next.v;
-            } else if (std.mem.eql(u8, k, "seconds")) {
-                seconds = next.v;
-            } else if (!std.mem.eql(u8, k, "expect")) {
+                continue;
+            }
+            const field = std.meta.stringToEnum(RunnerField, k) orelse
                 return c.failf("{s}: unknown field {s}; fields: {s}", .{ c.name(), k, FIELD_TEXT.get(c.helper) });
+            switch (field) {
+                .names => {
+                    if (kind != .tests) return c.failf("{s}: unknown field {s}; fields: {s}", .{ c.name(), k, FIELD_TEXT.get(c.helper) });
+                    has_names = true;
+                    try strings_into(ev, &names, next.v);
+                },
+                .filter, .only, .run => {
+                    if (kind != .tests) return c.failf("{s}: unknown field {s}; fields: {s}", .{ c.name(), k, FIELD_TEXT.get(c.helper) });
+                    alias = next.v;
+                },
+                .seconds => seconds = next.v,
+                .expect => {},
             }
         }
         if (!has_names and alias.kind != .nil) try strings_into(ev, &names, alias);
@@ -2064,9 +2126,9 @@ fn runner_report(c: Call, kind: checks_config.Kind, r: *const checks_config.Runn
     var report = try lua_parsers.parse(arena, c.context.checks.parsers, format_name, output, .{ .io = c.context.checks.io, .outer = ev.host });
     if (timed_out) report.timed_out = true;
     if (exit_code != 0 and report.failed == 0 and report.failures.len == 0) {
-        const cause: []const u8 = if (!timed_out) "" else if (std.mem.eql(u8, state, "timed_out"))
+        const cause: []const u8 = if (!timed_out) "" else if (run_state(state) == .timed_out)
             test_report.TIMED_OUT
-        else if (std.mem.eql(u8, state, "interrupted"))
+        else if (run_state(state) == .interrupted)
             test_report.INTERRUPTED
         else
             last_line_of(try text_of(ev, try get_field(ev, b, "text")));
@@ -2338,6 +2400,13 @@ fn gate_script(arena: Allocator, list: []const GateStep, log_dir: []const u8) Al
     return out.items;
 }
 
+/// The `state` words of a bash or gate result that the helpers read.
+const RunState = enum { running, ended, timed_out, interrupted };
+
+fn run_state(text: []const u8) ?RunState {
+    return std.meta.stringToEnum(RunState, text);
+}
+
 /// gate{job=ID, wait=N}: the job's state now (waiting up to N s, in calls of at most
 /// GATE_BG_WAIT_MAX s); the steps{} result once it ended, else the steps so far.
 fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep) LuaFailure![]const Value {
@@ -2345,7 +2414,7 @@ fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep) LuaFailure![]
     var left = wait;
     var b = try gate_poll(c, id, left);
     left -= GATE_BG_WAIT_MAX;
-    while (std.mem.eql(u8, try text_of(ev, try get_field(ev, b, "state")), "running") and left > 0) {
+    while (run_state(try text_of(ev, try get_field(ev, b, "state"))) == .running and left > 0) {
         b = try gate_poll(c, id, left);
         left -= GATE_BG_WAIT_MAX;
     }
@@ -2374,7 +2443,7 @@ fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep) LuaFailure![]
     try put(ev, out, "steps", value.table_value(rows));
     const not_run = try new_list(ev);
     try put(ev, out, "not_run", value.table_value(not_run));
-    if (std.mem.eql(u8, state, "running")) {
+    if (run_state(state) == .running) {
         var text: std.ArrayList(u8) = .empty;
         try text.print(ev.arena, "gate: running (job {s}, {s}; {d} of {d} steps started", .{ id_text, try ms_text(ev.arena, try get_field(ev, b, "ms")), count, list.len });
         if (count > 0) try text.print(ev.arena, ", now {s}", .{try tostring(ev, get(ev, at(ev, rows, count).u.t, "name"))});
@@ -2391,7 +2460,7 @@ fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep) LuaFailure![]
         try put_text(ev, out, "text", text.items);
         return lib.ret1(ev, text_result(ev, out));
     }
-    const ended = std.mem.eql(u8, state, "ended");
+    const ended = run_state(state) == .ended;
     if (!ended and failed == null) {
         failed = if (count > 0) try text_of(ev, get(ev, at(ev, rows, count).u.t, "name")) else "gate";
     }
@@ -2514,10 +2583,10 @@ fn gate_row(c: Call, s: GateCur, lines_of_step: []const []const u8, spill: Value
     try put(ev, row, "ok", bool_value(end != null and end.?.rc == 0));
     try put(ev, row, "exit", value.int_value(if (end) |e| e.rc else -1));
     if (end) |e| try put(ev, row, "ms", value.int_value(e.seconds * std.time.ms_per_s));
-    try put(ev, row, "timed_out", bool_value(end == null and std.mem.eql(u8, state, "timed_out")));
+    try put(ev, row, "timed_out", bool_value(end == null and run_state(state) == .timed_out));
     try put(ev, row, "spill", spill);
     try put_text(ev, row, "tail", try last_lines(ev.arena, text, STEP_TAIL_LINES));
-    if (end == null and std.mem.eql(u8, state, "running")) try put(ev, row, "running", value.TRUE);
+    if (end == null and run_state(state) == .running) try put(ev, row, "running", value.TRUE);
     const kind = runner orelse return row;
     const e = end orelse return row;
     const r = c.context.checks.runner(s.kind) orelse return row;
@@ -2667,7 +2736,7 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
                 try put_text(ev, row, "error", why);
                 try put_text(ev, row, "tail", why);
             } else {
-                const timed_out = std.mem.eql(u8, state, "timed_out");
+                const timed_out = run_state(state) == .timed_out;
                 try put(ev, row, "ok", try get_field(ev, r, "ok"));
                 try put(ev, row, "exit", either(exit, value.int_value(-1)));
                 try put(ev, row, "ms", try get_field(ev, r, "ms"));
