@@ -162,9 +162,11 @@ turn(prompt):
 One hook runs before and one after each write batch and each bash call, and one runs at the end of the turn
 (`server/src/agent/tools.zig:Hooks`). File undo and secret masking attach to these hooks, so the loop does not change
 for them. File undo (`server/src/agent/file_undo.zig:Undo`) takes a snapshot of the main session's work tree before
-the first batch of a turn that may write, and after each such batch, into the store under
-`<root>/.ymir/local/snapshots` (`server/src/agent/snapshot_store.zig:Store`). A worker and an oracle take none, and
-`YMIR_SNAPSHOTS=0` turns it off. A failed snapshot does not stop the turn: the first failure is logged.
+and after each batch of a turn that may write, into the store under `<root>/.ymir/local/snapshots`
+(`server/src/agent/snapshot_store.zig:Store`). A worker and an oracle take none, and `YMIR_SNAPSHOTS=0` turns it off.
+A failed snapshot does not stop the turn: the first failure is logged. A file that changed between two batches, or in
+a batch while a background job ran, is uncertain: `files/undo` puts the turn's other files back and leaves it, unless
+the request names it (`docs/wire.md`).
 
 Each call meets the policy gate before it runs. A denied call does not run: its result is the reason. An ask sends
 an approval request to the runner and waits for the answer. The results go back to the model in call order, whatever

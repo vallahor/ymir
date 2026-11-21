@@ -52,6 +52,7 @@ const checks_config = @import("../codemode/checks_config.zig");
 const procs_module = @import("../harness/procs.zig");
 const bash_tool = @import("../harness/bash.zig");
 const Spill = @import("../harness/spill.zig").Spill;
+const file_undo = @import("../agent/file_undo.zig");
 
 pub const Agent = agent_module.Agent;
 const claude_module = @import("claude.zig");
@@ -97,6 +98,16 @@ const MODE_COMMAND = "/ymir-mode ";
 /// A `turn/start` text that starts with this and is not a command of the runner is a client's
 /// own command for its agent (as `/ymir-workers {…}`): no prompt. The reply has item "".
 const CLIENT_COMMAND = "/ymir-";
+/// `/ymir-undo [force] [redo] [FILE...]` as a `turn/start` text is served as `files/undo`.
+/// The reply has item "".
+const UNDO_COMMAND = "/ymir-undo";
+/// The most file names one undo takes.
+const UNDO_FILES_MAX = 1000;
+/// `files/history`: the entries of a reply without a limit, and the most of one.
+const HISTORY_LIMIT_DEFAULT = 20;
+const HISTORY_LIMIT_MAX = 100;
+/// The code of the note an undo writes to the log.
+const UNDO_NOTE_CODE = "file_undo";
 /// `/ymir-skill {"name","path"}` (the client's skills menu): the skill's text goes to the agent
 /// as a hidden text of its next request; no turn and no user item. The reply has item "".
 const SKILL_COMMAND = "/ymir-skill ";
@@ -127,6 +138,14 @@ fn start_env_host_owned(name: []const u8) bool {
         if (std.mem.eql(u8, name, owned)) return true;
     }
     return false;
+}
+
+/// The words after `/ymir-undo` of a `turn/start` text; null: another text.
+fn undo_words(text: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, text, UNDO_COMMAND)) return null;
+    const rest = text[UNDO_COMMAND.len..];
+    if (rest.len == 0) return rest;
+    return if (std.ascii.isWhitespace(rest[0])) rest else null;
 }
 
 pub const OpenError = error{
@@ -184,6 +203,9 @@ pub const Options = struct {
     /// The policy check of the user's shell lines, the one of the agent's bash; none: each
     /// line runs.
     gate: agent_module.Gate = .none,
+    /// The agent's file undo (`files/history`, `files/undo`); it outlives the runner. Null:
+    /// the session takes no snapshots.
+    undo: ?*file_undo.Undo = null,
 };
 
 /// `command` run in `folder` first: the line ends with 126 when the folder is gone.
@@ -336,6 +358,7 @@ pub const Runner = struct {
     limit: ?limit_module.Hook,
     shells: ?*procs_module.Procs,
     gate: agent_module.Gate,
+    undo: ?*file_undo.Undo,
     /// The user's shell line that waits for its card or runs; null: none.
     user_command: ?UserCommand = null,
     /// The user's ended shell lines that the next turn's prompt starts with; at most
@@ -460,6 +483,7 @@ pub const Runner = struct {
             .limit = options.limit,
             .shells = options.shells,
             .gate = options.gate,
+            .undo = options.undo,
             .clock = options.clock,
             .out = out,
             .agent = options.agent,
@@ -1627,6 +1651,8 @@ pub const Runner = struct {
             .@"x-ymir/plugin/command" => runner.plugin_command(arena, message),
             .@"model/list" => runner.model_list(arena, message),
             .@"commands/list" => runner.commands_list(arena, message),
+            .@"files/history" => runner.files_history(arena, message),
+            .@"files/undo" => runner.files_undo(arena, message, caller),
             .@"x-ymir/payload" => runner.payload(arena, message),
             else => runner.reply_unsupported(message.id, message.method, "not served by the fake agent"),
         };
@@ -1644,6 +1670,13 @@ pub const Runner = struct {
 
     fn reply_kind(runner: *Runner, id: codec.Raw, kind: errors.ErrorKind, text: []const u8) !void {
         return runner.reply_error(id, errors.rpc_error(kind, text));
+    }
+
+    /// An `invalid_params` error of the member `path`.
+    fn reply_path(runner: *Runner, id: codec.Raw, path: []const u8, text: []const u8) !void {
+        var rpc_error = errors.rpc_error(.invalid_params, text);
+        rpc_error.data.?.path = path;
+        return runner.reply_error(id, rpc_error);
     }
 
     fn reply_unsupported(runner: *Runner, id: codec.Raw, method: []const u8, text: []const u8) !void {
@@ -1849,6 +1882,7 @@ pub const Runner = struct {
     fn turn_start(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
         const params = try runner.params_of(protocol.TurnStartParams, arena, message) orelse return;
         if (params.input.text.len == 0) return runner.reply_kind(message.id, .invalid_params, "input.text: empty");
+        if (undo_words(params.input.text)) |words| return runner.undo_command(arena, message, caller, words);
         if (std.mem.startsWith(u8, params.input.text, MODE_COMMAND)) {
             const word = std.mem.trim(u8, params.input.text[MODE_COMMAND.len..], " \t\r\n");
             return runner.mode_command(arena, message, caller, word);
@@ -1895,6 +1929,125 @@ pub const Runner = struct {
             .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
             .seq => |seq| return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq }),
         }
+    }
+
+    // File undo
+
+    /// `files/history`: the session's turns that wrote and its undos, newest first.
+    fn files_history(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const params = try runner.params_of(protocol.FilesHistoryParams, arena, message) orelse return;
+        const asked = params.limit orelse HISTORY_LIMIT_DEFAULT;
+        if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
+        const limit: u32 = @intCast(@min(asked, HISTORY_LIMIT_MAX));
+        const off: protocol.FilesHistoryResult = .{ .on = false, .entries = &.{} };
+        const undo = runner.undo orelse return runner.reply(message.id, off);
+        const entries = switch (try undo.history(arena, limit)) {
+            .off => return runner.reply(message.id, off),
+            .failed => |reason| return runner.reply_kind(message.id, .internal, try std.fmt.allocPrint(arena, "File history not read: {s}", .{reason})),
+            .entries => |entries| entries,
+        };
+        const out = try arena.alloc(protocol.HistoryEntry, entries.len);
+        for (entries, out) |entry, *to| {
+            const entry_files = try arena.alloc(protocol.HistoryFile, entry.files.len);
+            for (entry.files, entry_files) |file, *file_to| file_to.* = .{
+                .path = file.path,
+                .change = switch (file.status) {
+                    .added => .A,
+                    .modified => .M,
+                    .deleted => .D,
+                },
+                .uncertain = file.uncertain,
+            };
+            to.* = .{
+                .id = try std.fmt.allocPrint(arena, "{d}", .{entry.group_ns}),
+                .kind = switch (entry.kind) {
+                    .turn => .turn,
+                    .undo => .undo,
+                },
+                .at = @intCast(entry.group_ns / std.time.ns_per_ms),
+                .files = entry_files,
+            };
+        }
+        try runner.reply(message.id, protocol.FilesHistoryResult{ .on = true, .entries = out });
+    }
+
+    /// `files/undo`: the newest turn's files go back (see `file_undo.Undo.undo_files`).
+    fn files_undo(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+        const params = try runner.params_of(protocol.FilesUndoParams, arena, message) orelse return;
+        if (params.files.len > UNDO_FILES_MAX) return runner.reply_path(message.id, "files", std.fmt.comptimePrint("files: at most {d}", .{UNDO_FILES_MAX}));
+        const request: file_undo.Request = .{ .redo = params.redo, .force = params.force, .files = params.files };
+        return runner.run_undo(arena, message.id, request, .files_undo, caller.author);
+    }
+
+    /// `/ymir-undo [force] [redo] [FILE...]`: `files/undo` with the reply of a `turn/start`.
+    fn undo_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller, words: []const u8) !void {
+        var request: file_undo.Request = .{};
+        var names: std.ArrayList([]const u8) = .empty;
+        var tokens = std.mem.tokenizeAny(u8, words, " \t\r\n");
+        while (tokens.next()) |word| {
+            if (std.mem.eql(u8, word, "force")) {
+                request.force = true;
+            } else if (std.mem.eql(u8, word, "redo")) {
+                request.redo = true;
+            } else {
+                if (names.items.len >= UNDO_FILES_MAX) return runner.reply_path(message.id, "files", std.fmt.comptimePrint("files: at most {d}", .{UNDO_FILES_MAX}));
+                try names.append(arena, word);
+            }
+        }
+        request.files = names.items;
+        return runner.run_undo(arena, message.id, request, .turn_start, caller.author);
+    }
+
+    const UndoReply = enum { files_undo, turn_start };
+
+    /// Runs an undo between turns; its report goes to the log as a note. An error restores
+    /// nothing.
+    fn run_undo(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, request: file_undo.Request, reply_as: UndoReply, author: protocol.Author) !void {
+        if (runner.busy() or runner.user_command != null) {
+            var rpc_error = errors.rpc_error(.conflict, "a turn is running; undo after it ends");
+            rpc_error.data.?.reason = .busy;
+            return runner.reply_error(id, rpc_error);
+        }
+        const outcome: file_undo.Outcome = if (runner.undo) |undo| try undo.undo_files(arena, request) else .off;
+        const done = switch (outcome) {
+            .done => |done| done,
+            .off => {
+                var rpc_error = errors.rpc_error(.unsupported, try outcome.refusal(arena));
+                rpc_error.data.?.capability = "file_undo";
+                return runner.reply_error(id, rpc_error);
+            },
+            .no_turn, .no_undo => return runner.reply_kind(id, .not_found, try outcome.refusal(arena)),
+            .redo_with_files, .not_uncertain => return runner.reply_path(id, "files", try outcome.refusal(arena)),
+            .changed_outside => |conflict| {
+                var rpc_error = errors.rpc_error(.conflict, try outcome.refusal(arena));
+                rpc_error.data.?.reason = .changed_outside;
+                rpc_error.data.?.files = conflict.files;
+                return runner.reply_error(id, rpc_error);
+            },
+            .failed => return runner.reply_kind(id, .internal, try outcome.refusal(arena)),
+        };
+        const seq = try runner.publish_undo_note(done.text, author);
+        switch (reply_as) {
+            .files_undo => try runner.reply(id, protocol.FilesUndoResult{ .restored = done.restored, .left = done.left, .text = done.text, .seq = seq }),
+            .turn_start => try runner.reply(id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq }),
+        }
+    }
+
+    /// An undo's report as a completed `notice` item outside any turn: other clients see it.
+    fn publish_undo_note(runner: *Runner, text: []const u8, author: protocol.Author) !i64 {
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const id = runner.new_id(&id_buffer, "i");
+        var time_buffer: [24]u8 = undefined;
+        const Item = protocol.ItemOf(protocol.NoticeData);
+        const item: Item = .{
+            .id = id,
+            .kind = .notice,
+            .author = author,
+            .status = .completed,
+            .at = runner.now_text(&time_buffer),
+            .data = .{ .level = .info, .text = text, .code = UNDO_NOTE_CODE },
+        };
+        return runner.publish(.@"item.completed", null, id, author, item, item);
     }
 
     /// `/ymir-skill` and `/ymir-skill-off`: the hidden text goes to the agent, idle or busy. A

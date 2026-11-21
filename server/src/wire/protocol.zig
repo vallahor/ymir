@@ -862,6 +862,57 @@ pub const PolicyLogResult = struct {
     pub const omit_empty = .{"events"};
 };
 
+pub const FilesHistoryParams = struct {
+    session: []const u8,
+    /// Default 20, at most 100.
+    limit: ?i64 = null,
+};
+
+/// How a turn or an undo changed a file: added, modified, deleted.
+pub const FileChange = enum { A, M, D };
+
+pub const HistoryFile = struct {
+    path: []const u8,
+    change: FileChange,
+    /// A background job or a change outside ymir mixed in.
+    uncertain: bool,
+};
+
+pub const HistoryEntryKind = enum { turn, undo };
+
+/// A group of file snapshots: a turn that wrote, or an undo.
+pub const HistoryEntry = struct {
+    /// The group's time in ns, as a string.
+    id: []const u8,
+    kind: HistoryEntryKind,
+    /// ms.
+    at: i64,
+    files: []const HistoryFile,
+};
+
+pub const FilesHistoryResult = struct {
+    /// False: the session takes no snapshots.
+    on: bool,
+    /// Newest first.
+    entries: []const HistoryEntry,
+};
+
+pub const FilesUndoParams = struct {
+    session: []const u8,
+    redo: bool = false,
+    files: []const []const u8 = &.{},
+    force: bool = false,
+    client_request_id: ?[]const u8 = null,
+    pub const omit_empty = .{"files"};
+};
+
+pub const FilesUndoResult = struct {
+    restored: []const []const u8,
+    left: []const []const u8,
+    text: []const u8,
+    seq: i64,
+};
+
 pub const ItemsParams = struct {
     session: []const u8,
     before: ?[]const u8 = null,
@@ -1339,6 +1390,8 @@ pub const method_types = [_]MethodTypes{
     types("command/interrupt", CommandInterruptParams, SeqResult),
     types("model/list", SessionParams, ModelListResult),
     types("commands/list", SessionParams, CommandsListResult),
+    types("files/history", FilesHistoryParams, FilesHistoryResult),
+    types("files/undo", FilesUndoParams, FilesUndoResult),
     types("skills/set", SkillsSetParams, SeqResult),
     types("context/compact", MutateParams, ItemResult),
     types("context/fold", MutateParams, ItemResult),

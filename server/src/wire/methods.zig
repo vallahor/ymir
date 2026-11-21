@@ -77,6 +77,8 @@ pub const table = [_]Method{
     entry("command/interrupt", .drive, .client, mutating, .runner),
     entry("model/list", .view, .client, .{}, .runner),
     entry("commands/list", .view, .client, .{}, .runner),
+    entry("files/history", .view, .client, .{}, .runner),
+    entry("files/undo", .drive, .client, mutating, .runner),
     entry("skills/set", .admin, .client, mutating, .none),
     entry("context/compact", .drive, .client, mutating, .runner),
     entry("context/fold", .drive, .client, mutating, .none),
@@ -180,7 +182,7 @@ comptime {
 
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    try testing.expectEqual(@as(usize, 71), table.len);
+    try testing.expectEqual(@as(usize, 73), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -192,7 +194,15 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.none, get(find("session/items").?).served);
     try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
-    try testing.expectEqual(@as(usize, 33), advertised.len);
+    try testing.expectEqual(@as(usize, 35), advertised.len);
+    const undo = get(find("files/undo").?);
+    try testing.expectEqual(Level.drive, undo.level);
+    try testing.expect(undo.flags.mutating);
+    try testing.expectEqual(Served.runner, undo.served);
+    const history = get(find("files/history").?);
+    try testing.expectEqual(Level.view, history.level);
+    try testing.expect(!history.flags.mutating);
+    try testing.expectEqual(Served.runner, history.served);
     try testing.expectEqualStrings("initialize", advertised[0]);
     for (advertised) |name| {
         try testing.expect(!std.mem.eql(u8, name, "initialized"));
