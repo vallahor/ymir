@@ -667,9 +667,79 @@ fn model_of(arena: std.mem.Allocator, full: []const u8, env: *const std.process.
     };
     // A provider plugin comes first: the registry let it win a built-in id only by override.
     if (plugin_provider_of(entries, provider)) |found| return plugin_model_of(arena, found, model, env);
-    const found = descriptor_module.find(provider) orelse return null;
-    const secret = if (found.key_env.len > 0) env.get(found.key_env) orelse "" else "";
-    return .{ .descriptor = found.*, .model = model, .secret = secret };
+    if (descriptor_module.find(provider)) |found| {
+        const secret = if (found.key_env.len > 0) env.get(found.key_env) orelse "" else "";
+        return .{ .descriptor = found.*, .model = model, .secret = secret };
+    }
+    // A custom provider of the environment speaks the chat wire.
+    const url = env.get(try custom_var(arena, provider, "URL")) orelse return null;
+    const key_env = try custom_var(arena, provider, "KEY");
+    const secret = env.get(key_env) orelse "";
+    return .{
+        .descriptor = .{
+            .id = try arena.dupe(u8, provider),
+            .base_url = try arena.dupe(u8, url),
+            .auth = if (secret.len > 0) .bearer else .none,
+            .wire = .chat,
+            .key_env = if (secret.len > 0) key_env else "",
+        },
+        .model = model,
+        .secret = secret,
+    };
+}
+
+/// The environment of a custom provider: `YMIR_PROVIDER_<NAME>_URL`, `_KEY` and `_MODELS` (a
+/// comma list). NAME is the provider id in capitals; a byte that is not a letter or a digit
+/// is `_`.
+const CUSTOM_PREFIX = "YMIR_PROVIDER_";
+
+fn custom_var(arena: std.mem.Allocator, provider: []const u8, part: []const u8) error{OutOfMemory}![]const u8 {
+    const name = try arena.alloc(u8, CUSTOM_PREFIX.len + provider.len + 1 + part.len);
+    @memcpy(name[0..CUSTOM_PREFIX.len], CUSTOM_PREFIX);
+    for (provider, name[CUSTOM_PREFIX.len..][0..provider.len]) |c, *out| out.* = switch (c) {
+        'a'...'z' => std.ascii.toUpper(c),
+        'A'...'Z', '0'...'9' => c,
+        else => '_',
+    };
+    name[CUSTOM_PREFIX.len + provider.len] = '_';
+    @memcpy(name[CUSTOM_PREFIX.len + provider.len + 1 ..], part);
+    return name;
+}
+
+/// The models that the custom providers of `env` list (`_MODELS`), sorted by provider and id.
+fn custom_models(arena: std.mem.Allocator, env: *const std.process.Environ.Map) error{OutOfMemory}![]const agent_module.Model {
+    var list: std.ArrayList(agent_module.Model) = .empty;
+    var iterator = env.iterator();
+    while (iterator.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (!std.mem.startsWith(u8, key, CUSTOM_PREFIX) or !std.mem.endsWith(u8, key, "_URL")) continue;
+        if (key.len <= CUSTOM_PREFIX.len + "_URL".len) continue;
+        const provider = try std.ascii.allocLowerString(arena, key[CUSTOM_PREFIX.len .. key.len - "_URL".len]);
+        const ids = env.get(try custom_var(arena, provider, "MODELS")) orelse continue;
+        var parts = std.mem.splitScalar(u8, ids, ',');
+        while (parts.next()) |part| {
+            const id = std.mem.trim(u8, part, " ");
+            if (id.len > 0) try list.append(arena, .{ .provider = provider, .id = id, .name = id });
+        }
+    }
+    std.mem.sort(agent_module.Model, list.items, {}, struct {
+        fn less(_: void, a: agent_module.Model, b: agent_module.Model) bool {
+            const order = std.mem.order(u8, a.provider, b.provider);
+            return order == .lt or (order == .eq and std.mem.order(u8, a.id, b.id) == .lt);
+        }
+    }.less);
+    return list.items;
+}
+
+/// `full` (`provider/model`) can run: a custom provider with a model list runs its listed
+/// models; another provider runs any model when its endpoint and key are there.
+fn model_usable(arena: std.mem.Allocator, full: []const u8, env: *const std.process.Environ.Map, entries: []const plugin.registry.Entry) error{OutOfMemory}!bool {
+    const slash = std.mem.findScalar(u8, full, '/') orelse return false;
+    if (env.get(try custom_var(arena, full[0..slash], "MODELS")) != null) {
+        return agent_module.listed(try custom_models(arena, env), full);
+    }
+    const config = try model_of(arena, full, env, entries) orelse return false;
+    return config.descriptor.key_env.len == 0 or config.secret.len > 0;
 }
 
 /// The environment variable of a Claude login token (`claude setup-token`): a
@@ -941,6 +1011,8 @@ const Models = struct {
         .answer = vt_answer,
         .stats = vt_stats,
         .select_model = vt_select_model,
+        .models = vt_models,
+        .usable = vt_usable,
     };
 
     fn from(context: *anyopaque) *Models {
@@ -973,6 +1045,16 @@ const Models = struct {
 
     fn vt_select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
         return from(context).select(model);
+    }
+
+    fn vt_models(context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const agent_module.Model {
+        return custom_models(arena, from(context).env);
+    }
+
+    fn vt_usable(context: *anyopaque, arena: std.mem.Allocator, model: []const u8) error{OutOfMemory}!bool {
+        const models = from(context);
+        const entries: []const plugin.registry.Entry = if (models.registry) |registry| registry.entries else &.{};
+        return model_usable(arena, model, models.env, entries);
     }
 };
 
@@ -1483,6 +1565,48 @@ test "runner process: the model in force picks the agent and its provider model"
     // A model that is not usable here: the fake agent answers.
     try agent.select_model("nowhere/x");
     try testing.expectEqualStrings("", agent.stats().provider);
+}
+
+test "runner process: a custom provider of the environment: its models, the usable models and its chat descriptor" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("YMIR_PROVIDER_FAKE_URL", "http://127.0.0.1:9/v1");
+    try env.put("YMIR_PROVIDER_FAKE_MODELS", "m2, m");
+    try env.put("YMIR_PROVIDER_MY_LOCAL_URL", "http://127.0.0.1:8/v1");
+    try env.put("YMIR_PROVIDER_MY_LOCAL_KEY", "k");
+    try env.put("YMIR_PROVIDER_OPEN_URL", "http://127.0.0.1:7/v1");
+
+    // Only a provider with a model list lists models, sorted.
+    const list = try custom_models(arena, &env);
+    try testing.expectEqual(@as(usize, 2), list.len);
+    try testing.expectEqualStrings("fake", list[0].provider);
+    try testing.expectEqualStrings("m", list[0].id);
+    try testing.expectEqualStrings("m2", list[1].id);
+    // A provider with a list runs its listed models only.
+    try testing.expect(try model_usable(arena, "fake/m", &env, &.{}));
+    try testing.expect(!try model_usable(arena, "fake/nope", &env, &.{}));
+    // A provider with no list runs any model at its endpoint.
+    try testing.expect(try model_usable(arena, "my-local/x", &env, &.{}));
+    try testing.expect(try model_usable(arena, "open/y", &env, &.{}));
+    // No endpoint, or a built-in provider with no key: not usable.
+    try testing.expect(!try model_usable(arena, "gone/x", &env, &.{}));
+    try testing.expect(!try model_usable(arena, "anthropic/claude", &env, &.{}));
+    try testing.expect(!try model_usable(arena, "nomodel", &env, &.{}));
+
+    const keyed = (try model_of(arena, "my-local/x", &env, &.{})).?;
+    try testing.expectEqualStrings("my-local", keyed.descriptor.id);
+    try testing.expectEqualStrings("http://127.0.0.1:8/v1", keyed.descriptor.base_url);
+    try testing.expectEqual(descriptor_module.Auth.bearer, keyed.descriptor.auth);
+    try testing.expectEqual(descriptor_module.Wire.chat, keyed.descriptor.wire);
+    try testing.expectEqualStrings("k", keyed.secret);
+    const open = (try model_of(arena, "open/y", &env, &.{})).?;
+    try testing.expectEqual(descriptor_module.Auth.none, open.descriptor.auth);
+    try testing.expectEqualStrings("", open.secret);
+    try testing.expect(try model_of(arena, "gone/x", &env, &.{}) == null);
 }
 
 /// Models with no model in force over the published plugin set `registry`.

@@ -172,6 +172,14 @@ pub const Gate = struct {
     }
 };
 
+/// A model that the agent can run, as `model/list` shows it.
+pub const Model = struct {
+    provider: []const u8,
+    id: []const u8,
+    name: []const u8 = "",
+    context_window: i64 = 0,
+};
+
 pub const Agent = struct {
     context: *anyopaque,
     vtable: *const VTable,
@@ -193,6 +201,10 @@ pub const Agent = struct {
         /// when none is set. The runner calls it before each `prompt`; null: the agent keeps
         /// its own model.
         select_model: ?*const fn (context: *anyopaque, model: []const u8) error{OutOfMemory}!void = null,
+        /// The models that the agent lists, in `arena`; null: none.
+        models: ?*const fn (context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const Model = null,
+        /// The agent can run `model` (`provider/id`); null: only a listed model.
+        usable: ?*const fn (context: *anyopaque, arena: std.mem.Allocator, model: []const u8) error{OutOfMemory}!bool = null,
     };
 
     pub fn prompt(agent: Agent, text: []const u8) error{OutOfMemory}!void {
@@ -223,7 +235,26 @@ pub const Agent = struct {
         const select_fn = agent.vtable.select_model orelse return;
         return select_fn(agent.context, model);
     }
+
+    pub fn models(agent: Agent, arena: std.mem.Allocator) error{OutOfMemory}![]const Model {
+        const models_fn = agent.vtable.models orelse return &.{};
+        return models_fn(agent.context, arena);
+    }
+
+    pub fn usable(agent: Agent, arena: std.mem.Allocator, model: []const u8) error{OutOfMemory}!bool {
+        if (agent.vtable.usable) |usable_fn| return usable_fn(agent.context, arena, model);
+        return listed(try agent.models(arena), model);
+    }
 };
+
+/// `model` (`provider/id`) is one of `list`.
+pub fn listed(list: []const Model, model: []const u8) bool {
+    const slash = std.mem.findScalar(u8, model, '/') orelse return false;
+    for (list) |entry| {
+        if (std.mem.eql(u8, entry.provider, model[0..slash]) and std.mem.eql(u8, entry.id, model[slash + 1 ..])) return true;
+    }
+    return false;
+}
 
 /// An agent with no model: each user text gets one reply message, "fake reply: <text>", sent
 /// in one delta. With a scripted `tool`, each prompt first makes that call through `gate`: the

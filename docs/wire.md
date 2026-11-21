@@ -91,7 +91,7 @@ ones too (a local drive client is the session's user). A method under the client
 
 "Served" says who answers today. "host": the host. "runner": the session's runner. "unsupported": the method gets
 `unsupported` with `data.capability` set to the method. A runner method that the fake agent does not serve
-(`command/*`, `model/list`, `commands/list`, `context/compact` and the runner's `x-ymir/*` methods) also gets
+(`command/*`, `context/compact` and the runner's `x-ymir/*` methods) also gets
 `unsupported`. A name that is not in the table gets `method_not_found`. Mutating methods take an optional
 `client_request_id` and reply with the `seq` of their event.
 
@@ -331,6 +331,7 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 | `x-ymir/skills` | snapshot | the skill state before the first item of a cut snapshot: `name`, `off`, `drop` |
 | `x-ymir/work_dir` | `session/read` settings | the session's working folder |
 | `x-ymir/project_root` | `session/read` settings | the session's project root |
+| `x-ymir/start` | `settings/write` key, scope `session` | the client's start settings `{env?, model?, thinking?, fallback?}`, write only and kept in memory (no file, no event). When the agent cannot run `model` (or the model that it runs) and it can run `fallback`, the session runs `fallback` and gets a warning `notice` item. A session with no `model` setting keeps the model as its own (one `settings.updated`). The runner does not apply `env` and `thinking` yet. Another `x-ymir/` key gets `setting_scope` |
 | `x-ymir/error` | agent message item data | why an agent message failed |
 | `x-ymir/custom` | item kind | an item of an extension |
 | `x-ymir/pty.output`, `x-ymir/oracle` | event types | terminal output and oracle progress |

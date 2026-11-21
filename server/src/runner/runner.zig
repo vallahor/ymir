@@ -76,6 +76,9 @@ const GRANTS_KEY = "policy_grants";
 /// A `turn/start` text that starts with this is no prompt: it writes the session's security
 /// mode (the client's mode chip). The reply has item "".
 const MODE_COMMAND = "/ymir-mode ";
+/// The session key of the client's start settings, `{env?, model?, thinking?, fallback?}`:
+/// write only, kept in memory.
+pub const START_KEY = "x-ymir/start";
 
 pub const OpenError = error{
     /// project.db could not be opened.
@@ -1183,6 +1186,8 @@ pub const Runner = struct {
             .@"x-ymir/plugin/inspect" => runner.plugin_inspect(arena, message),
             .@"x-ymir/plugin/reload" => runner.plugin_reload(arena, message),
             .@"x-ymir/plugin/command" => runner.plugin_command(arena, message),
+            .@"model/list" => runner.model_list(arena, message),
+            .@"commands/list" => runner.commands_list(arena, message),
             else => runner.reply_unsupported(message.id, message.method, "not served by the fake agent"),
         };
     }
@@ -1787,6 +1792,9 @@ pub const Runner = struct {
         } else {
             return runner.reply_kind(message.id, .invalid_params, "values (or key and value): the settings to write");
         }
+        if (pairs.items.len == 1 and std.mem.eql(u8, pairs.items[0].key, START_KEY)) {
+            return runner.start_write(arena, message, params.scope, pairs.items[0].value, caller.author);
+        }
         const layer = write_layer(params.scope);
         for (pairs.items) |*pair| {
             if (pair.value) |text| {
@@ -1818,6 +1826,93 @@ pub const Runner = struct {
             .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
             .seq => |seq| return runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = seq }),
         }
+    }
+
+    const StartValue = struct {
+        model: ?[]const u8 = null,
+        fallback: ?[]const u8 = null,
+    };
+
+    /// x-ymir/start: the client's start settings. `fallback` runs, with a warning notice, when
+    /// the agent cannot run `model` (or the model it runs). A session with no `model` setting
+    /// keeps the model as its own. The value stays in no file and no event: `env` can hold
+    /// credentials. This runner does not apply `env` and `thinking`.
+    fn start_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, scope: protocol.WriteScope, text: ?[]const u8, author: protocol.Author) !void {
+        const bad = "value: the session's start settings (an object, scope session)";
+        if (scope != .session) return runner.reply_kind(message.id, .invalid_params, bad);
+        const start = std.json.parseFromSliceLeaky(StartValue, arena, text orelse "null", .{ .ignore_unknown_fields = true }) catch {
+            return runner.reply_kind(message.id, .invalid_params, bad);
+        };
+        var model = start.model orelse "";
+        const fallback = start.fallback orelse "";
+        const current = if (model.len > 0) model else current: {
+            const of = runner.agent.stats();
+            if (of.provider.len == 0 or of.model.len == 0) break :current "";
+            break :current try std.fmt.allocPrint(arena, "{s}/{s}", .{ of.provider, of.model });
+        };
+        if (fallback.len > 0 and !std.mem.eql(u8, fallback, current) and
+            !try runner.agent.usable(arena, current) and try runner.agent.usable(arena, fallback))
+        {
+            try runner.publish_warning(try std.fmt.allocPrint(arena, "{s} is not available here: this session runs {s}", .{ current, fallback }));
+            model = fallback;
+        }
+        const slash = std.mem.findScalar(u8, model, '/') orelse 0;
+        if (slash > 0 and runner.settings.stack.get(.session).get("model") == null) {
+            var value: std.Io.Writer.Allocating = .init(arena);
+            try codec.write_string(&value.writer, model);
+            const pairs = [_]files.Pair{.{ .key = "model", .value = value.written() }};
+            switch (try runner.store_settings(arena, .session, &pairs, author)) {
+                .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
+                .seq => {},
+            }
+        }
+        runner.settings_rev += 1;
+        try runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = runner.writer.last_seq });
+    }
+
+    /// A warning notice item, in the running turn when one runs.
+    fn publish_warning(runner: *Runner, text: []const u8) !void {
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const id = runner.new_id(&id_buffer, "i");
+        var time_buffer: [24]u8 = undefined;
+        const Item = protocol.ItemOf(protocol.NoticeData);
+        const item: Item = .{
+            .id = id,
+            .turn = runner.turn.items,
+            .kind = .notice,
+            .status = .completed,
+            .at = runner.now_text(&time_buffer),
+            .data = .{ .level = .warning, .text = text },
+        };
+        _ = try runner.publish(.@"item.completed", runner.turn_or_null(), id, null, item, item);
+    }
+
+    /// model/list: the models that the agent lists, and the model that it runs.
+    fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        var models: std.ArrayList(protocol.ModelInfo) = .empty;
+        for (try runner.agent.models(arena)) |model| {
+            try models.append(arena, .{ .provider = model.provider, .id = model.id, .name = model.name, .context_window = model.context_window });
+        }
+        const of = runner.agent.stats();
+        if (of.provider.len > 0 and of.model.len > 0) {
+            const listed = for (models.items) |model| {
+                if (std.mem.eql(u8, model.provider, of.provider) and std.mem.eql(u8, model.id, of.model)) break true;
+            } else false;
+            if (!listed) try models.append(arena, .{ .provider = of.provider, .id = of.model, .name = of.model, .context_window = @intCast(of.context_window) });
+        }
+        try runner.reply(message.id, protocol.ModelListResult{ .models = models.items });
+    }
+
+    /// commands/list: the runner's own commands. This runner has no skills.
+    fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        const commands = [_]protocol.CommandInfo{.{
+            .name = MODE_COMMAND[1 .. MODE_COMMAND.len - 1],
+            .description = "Set the session's security mode: read-only, ask, auto or full",
+            .source = "extension",
+        }};
+        try runner.reply(message.id, protocol.CommandsListResult{ .commands = &commands });
     }
 
     const Stored = union(enum) {
