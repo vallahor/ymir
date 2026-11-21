@@ -35,6 +35,7 @@ const trace_module = @import("trace.zig");
 const failure_module = @import("failure.zig");
 const hint_module = @import("hint.zig");
 const name_check = @import("name_check.zig");
+const slip = @import("slip.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -324,6 +325,8 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
             return refused;
         }
         runner.failure_head = "syntax error: the statements before it ran";
+        const hint = try slip.hint(arena, source);
+        if (hint.len > 0) runner.err = try std.fmt.allocPrint(arena, "{s}\nhint: {s}", .{ body, hint });
     } else if (s.end.end == .failed) {
         var parser: Parser = undefined;
         parser.init(arena);
@@ -1112,7 +1115,9 @@ fn syntax_text(arena: Allocator, text: []const u8, source: []const u8, message: 
     }
     var w: std.ArrayList(u8) = .empty;
     try w.appendSlice(arena, text);
-    const hint = try hint_module.hint_for(arena, source, message, try tool_names(arena, catalog));
+    // A slip hint is proven by the fixed script; the other rules read the message and the text.
+    var hint = try slip.hint(arena, source);
+    if (hint.len == 0) hint = try hint_module.hint_for(arena, source, message, try tool_names(arena, catalog));
     if (hint.len > 0) try w.print(arena, "\nhint: {s}", .{hint});
     try w.appendSlice(arena, try hint_module.error_excerpt(arena, source, open, line));
     return w.items;
