@@ -53,6 +53,10 @@ pub const Tools = struct {
         /// Runs one call. `stop` turns true on a cancel: a long call ends with INTERRUPTED.
         /// Reads may run on several threads at once.
         run: *const fn (context: *anyopaque, arena: std.mem.Allocator, call: Call, stop: *const std.atomic.Value(bool)) Result,
+        /// One delta of a call's arguments while the answer streams (`call.args_json` is the
+        /// delta). Null: the tool waits for the end. The deltas of one answer come before
+        /// any `run` of its calls.
+        stream: ?*const fn (context: *anyopaque, call: Call) void = null,
     };
 
     pub fn schemas(tools: Tools) []const types.ToolSchema {
@@ -65,6 +69,10 @@ pub const Tools = struct {
 
     pub fn run(tools: Tools, arena: std.mem.Allocator, call: Call, stop: *const std.atomic.Value(bool)) Result {
         return tools.vtable.run(tools.context, arena, call, stop);
+    }
+
+    pub fn stream(tools: Tools, call: Call) void {
+        if (tools.vtable.stream) |stream_fn| stream_fn(tools.context, call);
     }
 
     /// No tools: the request sends none, and a call the model makes anyway gets an error.
@@ -85,6 +93,10 @@ fn none_lane(_: *anyopaque, _: catalog.Kind) Lane {
 fn none_run(_: *anyopaque, _: std.mem.Allocator, _: Call, _: *const std.atomic.Value(bool)) Result {
     return .{ .text = "no such tool", .is_error = true };
 }
+
+/// The codemode tool (codemode/agent_tool.zig): the agent registers `codemode{code}` through
+/// `codemode.AgentTool.tools`, which gives its schema, its lane (bash) and its run.
+pub const codemode = @import("../codemode/agent_tool.zig");
 
 /// The points where later layers (file undo, secret masking) attach. Each gets the calls of
 /// its batch; none changes the order.

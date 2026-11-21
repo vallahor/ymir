@@ -4,8 +4,8 @@ This page explains the model of `ymir-server` for contributors and for authors o
 algorithm is told in words, then in short pseudo-code, with the source file that implements it. The wire itself
 (methods, events, errors) is in [wire.md](wire.md).
 
-This version has the chapters on the architecture, on sessions and events, on the turn loop, on the payload and the
-prompt cache, on policy, and on storage. The chapters on codemode and search, the sandbox, and workers and the
+This version has the chapters on the architecture, on sessions and events, on the turn loop, on codemode and search,
+on the payload and the prompt cache, on policy, and on storage. The chapters on the sandbox, and on workers and the
 planner come with the code they describe.
 
 ## 1. Architecture
@@ -200,6 +200,103 @@ streams). `session/stats` returns `context_window` and `cost_accounting`
 
 The turn tests run the agent against the fake provider: `server/src/agent/agent_test.zig`
 "agent core: the tool loop runs the call, sends its result and ends with the text".
+
+## 4. Codemode and search
+
+**Codemode.** The model sends one Lua 5.4 script in one tool call, `codemode` (`server/src/codemode/agent_tool.zig:AgentTool`).
+The script calls the native tools as `tools.NAME{...}` and returns one result. The script runs on the server's own Lua
+evaluator (`server/src/lua/engine.zig`). Codemode reaches tools only through a tool catalog passed in
+(`server/src/codemode/catalog.zig:Catalog`): `list` gives the tools, `start` starts one call and `wait` gives its
+result. The harness gives the real catalog; the tests give a fake one.
+
+**One parse tree.** A run (`server/src/codemode/codemode.zig:run`) parses the source once. The same tree serves four
+steps:
+
+1. The source limit: a source over 1 MiB (`server/src/codemode/codemode.zig:SOURCE_MAX`) runs nothing.
+2. The syntax gate: a syntax error runs nothing. The result starts with `[syntax error: no code ran]`.
+3. The static check (`server/src/codemode/static_check.zig:check`): a call to a tool that the catalog does not
+   have runs nothing. At most 8 problems are shown (`server/src/codemode/static_check.zig:PROBLEMS_SHOWN`).
+4. The pre-run check of the policy (`server/src/policy/prerun.zig`): a call with literal arguments that the policy
+   refuses stops the script before its first call.
+
+Then the evaluator runs that same tree. Each call also meets the policy gate when it runs; a refused call is a failed
+call.
+
+```text
+run(source):
+  if source.len > SOURCE_MAX: refuse
+  tree = parse(source)                  # one tree for every step
+  if syntax error: refuse "no code ran"
+  if static problem: refuse
+  if pre-run check refuses a call: refuse
+  evaluate(tree)                        # each tools.X call: gate, catalog.start, catalog.wait
+  return prints + returned value + "already ran" list
+```
+
+**Outcomes.** Each call takes `expect="ok"` (the default), `"fail"` or `"any"`
+(`server/src/codemode/codemode.zig:Expect`). Codemode takes `expect` and `always` out of the arguments; the tool never gets them.
+
+- A plain call that fails under `"ok"` raises its text as a Lua error. `pcall` catches it.
+- A structured call (`tools.X(args, {structured=true})`) returns a table with `ok=false`. When the script does not
+  read an outcome field of that table (`ok`, `exit`, `failures` and the others of
+  `server/src/codemode/codemode.zig:OUTCOME_FIELDS`) before its next call with an effect, the run stops before that
+  call. Reads still run.
+- With `"fail"` or `"any"`, a failed call gives its text or its table as its value.
+
+A failed run ends with the calls that already ran, so the model does not repeat their effects. Past 8 calls the list
+counts the calls per tool and shows the last 8 (`server/src/codemode/codemode.zig:RAN_MAX`).
+
+**Streaming.** The provider sends the arguments of a call in deltas. The agent gives each delta to the tools
+(`server/src/agent/tools.zig:Tools`, `stream`) before the call runs. Codemode decodes the `code` string of the
+arguments as it arrives (`server/src/codemode/stream.zig:Decoder`). At each new line it parses the text so far, and
+starts the read calls whose arguments are literals, through the policy gate (`server/src/codemode/stream.zig:Stream`).
+Calls with an effect wait: the script runs once, at the end of the arguments, under the pre-run check. When the run
+reaches a read that started early with the same arguments, it takes that result. This holds only while no call with an
+effect has run; a read after a write runs again. Limits: 32 early reads
+(`server/src/codemode/stream.zig:PREFETCH_MAX`), 64 parses and 64 KiB of source. A script that does not parse at its
+end names the reads that ran early. The client sees the call once: the agent sends no event for the deltas, and the
+call's item starts when the call runs.
+
+**File helpers.** Two helpers edit many files in one call (`server/src/codemode/file_helpers.zig`):
+
+- `replace_all` replaces a literal or a regex in the files of a glob or a list. `kinds` keeps only the matches in
+  code, comments or strings (`server/src/codemode/file_helpers.zig:Kind`), so a rename can skip strings and comments.
+  `expect` names the count of matches; `dry=true` writes nothing.
+- `edit_files` applies ordered steps to the files of a glob. A step is one of `find` (with `with`), `insert` (with
+  `after` or `before`, `last`, `unless`) or `delete`.
+
+Both read and write through the catalog, so the policy applies to each file. `read_all(path)` gives the bytes of a
+file.
+
+**Scout.** `tools.scout` reads the project once and runs 1 to 8 queries over at most 4 roots
+(`server/src/scout/query.zig:QUERIES_MAX`, `server/src/scout/query.zig:ROOTS_MAX`). The ops are orient, files, symbols,
+body, occurrences, references and definition (`server/src/scout/packet.zig:Op`). A query can take the hits of an
+earlier query with `from`. The result packet holds at most 24 KiB (`server/src/scout/query.zig:PACKET_BYTES_MAX`);
+the hits past their share page with a continuation call that the model can run.
+
+The definitions and references come from a finder interface (`server/src/scout/finder.zig:Finder`). The finder today
+is a line-based scanner per language (`server/src/scout/line_finder.zig`). A finder that reads a syntax tree can take
+its place behind the same interface.
+
+The text result has one line per query (`id (op): status`), then its rows: tables of hits under their path, tables of
+definitions, and bodies as numbered source (`server/src/scout/render.zig`). The first line is the evidence line, with
+the recall id. The store keeps the 16 newest results of a session for 2 hours (`server/src/scout/store.zig:RESULTS_MAX`,
+`server/src/scout/store.zig:TTL_MS`). The id carries a tag of its session, so another session cannot recall it.
+`tools.scout{recall=id}` prints the stored text again, with its age and whether its files changed since.
+`server/src/scout/tool.zig:ScoutCatalog` adds the scout tool to a catalog, so a script calls it like any other tool.
+
+**Tooling notice.** The system prompt can list the code tooling that covers the project's file types
+(`server/src/codemode/tooling.zig:section`). A probe passed in says which tool covers a language. The block goes after
+the pin, as the policy block does. When it changes mid-session, the agent keeps the sent prefix and adds one user
+message, `[ymir tooling] The code tooling changed; this list replaces the one in the system prompt.`, which the runner
+stores as a session item (`server/src/agent/agent.zig:Native`, `set_tooling_block`). The server has no tree-sitter
+grammar and no language server yet, so the block is empty today.
+
+The tests: `server/src/codemode/codemode_test.zig` "codemode: an unread structured failure stops the next call with an effect; reads still run",
+`server/src/codemode/codemode_test.zig` "codemode stream: reads start while the arguments stream; effects wait; a read after a write runs again",
+`server/src/codemode/file_helpers_test.zig` "file helpers: replace_all kinds keep code, comment or string matches",
+`server/src/scout/scout_test.zig` "scout tool: a result starts with its recall id; recall checks the session and the files" and
+`server/src/agent/agent_test.zig` "agent core: a tooling change sends one notice and keeps the prefix".
 
 ## 5. Payload and prompt cache
 

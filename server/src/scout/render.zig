@@ -1,0 +1,633 @@
+//! The readable scout text: one line per query (`id (op): status`), then its rows. A group of
+//! one-line hits is a table under its quoted path (`"path"[n]{line,text:raw}:`), a group of
+//! definitions without bodies is a table of identities (`{lines,kind,name}`), and a body is
+//! fenced source with each line numbered (`12: text`), so a row can be cited without a read.
+//! Metadata stays on one line: a label with a control byte, a quote or a backslash is quoted.
+//! Rendering reads no file.
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+const JsonValue = std.json.Value;
+const packet_module = @import("packet.zig");
+const query_module = @import("query.zig");
+
+const Packet = packet_module.Packet;
+const QueryResult = packet_module.QueryResult;
+const Group = packet_module.Group;
+const Symbol = packet_module.Symbol;
+const Range = packet_module.Range;
+const Op = packet_module.Op;
+
+/// A label for one line: quoted when it has a control byte, a quote, a backslash or U+2028/9.
+pub fn label(w: *Writer, text: []const u8) Writer.Error!void {
+    var plain = std.mem.find(u8, text, "\u{2028}") == null and std.mem.find(u8, text, "\u{2029}") == null;
+    for (text) |c| {
+        if (c < ' ' or c == 0x7f or c == '"' or c == '\\') plain = false;
+    }
+    if (plain) return w.writeAll(text);
+    try key(w, text);
+}
+
+/// A primitive cell with the comma delimiter: quoted when it is empty, has outer blanks, holds
+/// a delimiter, a quote, a bracket or a control byte, starts with `-`, or reads as a number, a
+/// boolean or null.
+pub fn cell(w: *Writer, text: []const u8) Writer.Error!void {
+    if (!needs_quotes(text)) return w.writeAll(text);
+    try key(w, text);
+}
+
+fn needs_quotes(text: []const u8) bool {
+    if (text.len == 0) return true;
+    if (text[0] == ' ' or text[text.len - 1] == ' ' or text[0] == '-') return true;
+    for (text) |c| {
+        if (c < 0x20 or c == 0x7f) return true;
+        switch (c) {
+            ',', ':', '"', '\\', '[', ']', '{', '}' => return true,
+            else => {},
+        }
+    }
+    for ([_][]const u8{ "true", "false", "null" }) |word| {
+        if (std.mem.eql(u8, text, word)) return true;
+    }
+    _ = std.fmt.parseFloat(f64, text) catch return false;
+    return true;
+}
+
+/// A quoted key: "..." with \\ \" \n \r \t escaped, other control bytes as \u00XX.
+pub fn key(w: *Writer, text: []const u8) Writer.Error!void {
+    try w.writeByte('"');
+    for (text) |c| {
+        switch (c) {
+            '\\' => try w.writeAll("\\\\"),
+            '"' => try w.writeAll("\\\""),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => if (c < 0x20 or c == 0x7f) try w.print("\\u{x:0>4}", .{c}) else try w.writeByte(c),
+        }
+    }
+    try w.writeByte('"');
+}
+
+/// A rawtail value: one line, the outer blanks trimmed, line breaks as " / ".
+pub fn raw(w: *Writer, text: []const u8) Writer.Error!void {
+    var rest = std.mem.trim(u8, text, " \t\r\n");
+    while (rest.len > 0) {
+        const at = std.mem.findAny(u8, rest, "\r\n") orelse return w.writeAll(rest);
+        try w.writeAll(rest[0..at]);
+        var next = at + 1;
+        if (rest[at] == '\r' and next < rest.len and rest[next] == '\n') next += 1;
+        rest = rest[next..];
+        if (rest.len > 0) try w.writeAll(" / ");
+    }
+}
+
+/// A Lua string literal: Lua escapes only, control bytes and U+2028/9 as decimal escapes, so a
+/// call stays on one line and runs as printed.
+pub fn lua_string(w: *Writer, text: []const u8) Writer.Error!void {
+    try w.writeByte('"');
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == '"' or c == '\\') {
+            try w.writeByte('\\');
+            try w.writeByte(c);
+        } else if (c == '\n') {
+            try w.writeAll("\\n");
+        } else if (c == '\r') {
+            try w.writeAll("\\r");
+        } else if (c == '\t') {
+            try w.writeAll("\\t");
+        } else if (c < ' ' or c == 127) {
+            try w.print("\\{d:0>3}", .{c});
+        } else if (std.mem.startsWith(u8, text[i..], "\u{2028}") or std.mem.startsWith(u8, text[i..], "\u{2029}")) {
+            try w.print("\\{d:0>3}\\{d:0>3}\\{d:0>3}", .{ text[i], text[i + 1], text[i + 2] });
+            i += 2;
+        } else {
+            try w.writeByte(c);
+        }
+    }
+    try w.writeByte('"');
+}
+
+/// The depth a Lua table constructor of a request goes to at most.
+const LUA_DEPTH_MAX: u32 = 16;
+
+fn less(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// A JSON value as a Lua table constructor, object keys sorted.
+pub fn lua_value(w: *Writer, arena: Allocator, v: JsonValue, depth: u32) (Writer.Error || Allocator.Error)!void {
+    if (depth >= LUA_DEPTH_MAX) return w.writeAll("nil");
+    switch (v) {
+        .object => |o| {
+            const keys = try arena.dupe([]const u8, o.keys());
+            std.mem.sort([]const u8, keys, {}, less);
+            try w.writeByte('{');
+            for (keys, 0..) |k, i| {
+                if (i > 0) try w.writeByte(',');
+                var identifier = k.len > 0 and !std.ascii.isDigit(k[0]);
+                for (k) |c| identifier = identifier and (c == '_' or std.ascii.isAlphanumeric(c));
+                if (identifier) {
+                    try w.print("{s}=", .{k});
+                } else {
+                    try w.writeByte('[');
+                    try lua_string(w, k);
+                    try w.writeAll("]=");
+                }
+                try lua_value(w, arena, o.get(k).?, depth + 1);
+            }
+            try w.writeByte('}');
+        },
+        .array => |a| {
+            try w.writeByte('{');
+            for (a.items, 0..) |item, i| {
+                if (i > 0) try w.writeByte(',');
+                try lua_value(w, arena, item, depth + 1);
+            }
+            try w.writeByte('}');
+        },
+        .string => |s| try lua_string(w, s),
+        .integer => |n| try w.print("{d}", .{n}),
+        .float => |f| try w.print("{d}", .{f}),
+        .number_string => |s| try w.writeAll(s),
+        .bool => |b| try w.writeAll(if (b) "true" else "false"),
+        .null => try w.writeAll("nil"),
+    }
+}
+
+fn get(v: JsonValue, name: []const u8) ?JsonValue {
+    return switch (v) {
+        .object => |o| o.get(name),
+        else => null,
+    };
+}
+
+fn string_of(v: ?JsonValue) []const u8 {
+    const x = v orelse return "";
+    return switch (x) {
+        .string => |s| s,
+        else => "",
+    };
+}
+
+/// The query with `id` and the queries it depends on through `from`, in request order. `paged`
+/// gets `offset`; `drop_scope` drops each query's path and offset.
+fn chain(arena: Allocator, request: JsonValue, id: []const u8, paged: []const u8, offset: u32, drop_scope: bool) Allocator.Error!JsonValue {
+    var out = std.json.Array.init(arena);
+    const all = get(request, "queries") orelse return .{ .array = out };
+    if (all != .array) return .{ .array = out };
+    const items = all.array.items;
+    const needed = try arena.alloc(bool, items.len);
+    @memset(needed, false);
+    var index = items.len;
+    var wanted = id;
+    // From names an earlier query: one pass from the end finds every dependency.
+    while (index > 0) {
+        index -= 1;
+        if (!std.mem.eql(u8, string_of(get(items[index], "id")), wanted)) continue;
+        needed[index] = true;
+        wanted = string_of(get(items[index], "from"));
+        if (wanted.len == 0) break;
+    }
+    for (items, needed) |item, need| {
+        if (!need or item != .object) continue;
+        var own: std.json.ObjectMap = .empty;
+        var it = item.object.iterator();
+        while (it.next()) |entry| {
+            if (drop_scope and (std.mem.eql(u8, entry.key_ptr.*, "path") or std.mem.eql(u8, entry.key_ptr.*, "offset"))) continue;
+            try own.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+        }
+        if (paged.len > 0 and std.mem.eql(u8, string_of(get(item, "id")), paged)) {
+            try own.put(arena, "offset", .{ .integer = offset });
+        }
+        try out.append(.{ .object = own });
+    }
+    return .{ .array = out };
+}
+
+/// The request as a runnable call with query `id` at `offset`; json and watch dropped, view only
+/// when full.
+fn continuation(w: *Writer, arena: Allocator, request: JsonValue, id: []const u8, offset: u32) (Writer.Error || Allocator.Error)!void {
+    var call: std.json.ObjectMap = .empty;
+    if (request == .object) {
+        var it = request.object.iterator();
+        while (it.next()) |entry| {
+            const k = entry.key_ptr.*;
+            if (std.meta.stringToEnum(query_module.Control, k)) |control| switch (control) {
+                .json, .watch => continue,
+                .view => if (query_module.VIEWS.get(string_of(entry.value_ptr.*)) != .full) continue,
+                .path, .paths, .queries => {},
+            };
+            try call.put(arena, k, entry.value_ptr.*);
+        }
+    }
+    try call.put(arena, "queries", try chain(arena, request, id, id, offset, false));
+    try w.writeAll("tools.scout");
+    try lua_value(w, arena, .{ .object = call }, 0);
+}
+
+/// The narrower call a stop line prints: the query and its dependencies under the part of its
+/// scope with the most hits, else the largest unread part.
+fn narrow(w: *Writer, arena: Allocator, request: JsonValue, q: *const QueryResult) (Writer.Error || Allocator.Error)!void {
+    var part = q.focus;
+    if (q.unsearched.items.len > 0 and !std.mem.eql(u8, q.unsearched.items[0].path, "…")) {
+        var unread = false;
+        for (q.unsearched.items) |u| unread = unread or std.mem.eql(u8, u.path, part);
+        if (!unread) part = q.unsearched.items[0].path;
+    }
+    var spec: ?JsonValue = null;
+    if (get(request, "queries")) |all| {
+        if (all == .array) for (all.array.items) |item| {
+            if (std.mem.eql(u8, string_of(get(item, "id")), q.id)) spec = item;
+        };
+    }
+    if (part.len == 0 or spec == null) {
+        try w.writeAll("rerun query ");
+        try label(w, q.id);
+        return w.writeAll(" with a narrower path");
+    }
+    var scope = string_of(get(spec.?, "path"));
+    if (scope.len == 0) scope = string_of(get(request, "path"));
+    if (scope.len > 0 and std.mem.eql(u8, std.mem.trimEnd(u8, scope, "/"), part)) {
+        try w.writeAll("no narrower scope than ");
+        try label(w, part);
+        try w.writeAll("; read known line ranges with tools.read{path=");
+        try lua_string(w, part);
+        return w.writeAll(",offset=N,limit=M}");
+    }
+    var call: std.json.ObjectMap = .empty;
+    try call.put(arena, "path", .{ .string = part });
+    if (query_module.VIEWS.get(string_of(get(request, "view"))) == .full) try call.put(arena, "view", .{ .string = "full" });
+    try call.put(arena, "queries", try chain(arena, request, q.id, "", 0, true));
+    try w.writeAll("tools.scout");
+    try lua_value(w, arena, .{ .object = call }, 0);
+}
+
+fn symbol_key(arena: Allocator, s: Symbol) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}:{s}:{d}:{d}", .{ s.path, s.name, s.first, s.last });
+}
+
+/// A range is a symbol's body when it starts at the symbol and ends with it (or carries its
+/// name: cut).
+fn body_of(s: Symbol, r: Range) bool {
+    return std.mem.eql(u8, r.path, s.path) and r.first == s.first and (r.last == s.last or std.mem.eql(u8, r.name, s.name));
+}
+
+const Rows = enum { none, identities, hits };
+
+fn rows_of(g: *const Group, bodies: *const std.StringHashMapUnmanaged(Range), arena: Allocator) Allocator.Error!Rows {
+    if (g.symbols.items.len > 0) {
+        if (g.ranges.items.len > 0) return .none;
+        for (g.symbols.items) |s| {
+            if (!std.mem.eql(u8, s.path, g.path)) return .none;
+            if (bodies.contains(try symbol_key(arena, s))) return .none;
+        }
+        return .identities;
+    }
+    if (g.ranges.items.len == 0) return .none;
+    for (g.ranges.items) |r| {
+        const line = std.mem.trimEnd(u8, r.text, "\n");
+        if (r.name.len > 0 or r.first != r.last or line.len == 0 or std.mem.findScalar(u8, line, '\n') != null) return .none;
+        if (!std.mem.eql(u8, r.path, g.path)) return .none;
+    }
+    return .hits;
+}
+
+fn lines_label(w: *Writer, first: u32, last: u32) Writer.Error!void {
+    if (first == last) return w.print(":{d}", .{first});
+    try w.print(":{d}-{d}", .{ first, last });
+}
+
+/// The folder, ending in "/", that holds every group of a query; "" for one group or none.
+fn common_dir(arena: Allocator, groups: []const Group) Allocator.Error![]const u8 {
+    if (groups.len < 2) return "";
+    var common: []const u8 = "";
+    for (groups, 0..) |g, i| {
+        const p = if (g.kind == .directory) try std.fmt.allocPrint(arena, "{s}/", .{g.path}) else g.path;
+        if (i == 0) {
+            common = p;
+            continue;
+        }
+        var n: usize = 0;
+        while (n < common.len and n < p.len and common[n] == p[n]) n += 1;
+        common = common[0..n];
+    }
+    const cut = std.mem.findScalarLast(u8, common, '/') orelse return "";
+    return common[0 .. cut + 1];
+}
+
+/// Source text as it is, fenced (a longer fence when the text holds one), each line numbered.
+fn source_text(w: *Writer, arena: Allocator, text: []const u8, pad: []const u8, first: u32) (Writer.Error || Allocator.Error)!void {
+    if (text.len == 0) return w.print("{s}  Text omitted.\n", .{pad});
+    var fence: []const u8 = "```";
+    var round: u32 = 0;
+    while (std.mem.find(u8, text, fence) != null and round < 64) : (round += 1) {
+        fence = try std.fmt.allocPrint(arena, "{s}`", .{fence});
+    }
+    try w.print("{s}\n", .{fence});
+    var number = first;
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\n"), '\n');
+    while (it.next()) |line| : (number += 1) {
+        try w.print("{d}: {s}\n", .{ number, line });
+    }
+    try w.print("{s}\n", .{fence});
+}
+
+fn incomplete(q: *const QueryResult) bool {
+    return q.partial and q.incomplete;
+}
+
+/// The packet as the text a model reads.
+pub fn render(arena: Allocator, packet: *const Packet, request: JsonValue) (Writer.Error || Allocator.Error)![]const u8 {
+    var out: Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    var bodies: std.StringHashMapUnmanaged(Range) = .empty;
+    for (packet.queries.items) |q| for (q.groups.items) |g| for (g.symbols.items) |s| for (g.ranges.items) |r| {
+        if (r.text.len > 0 and body_of(s, r)) try bodies.put(arena, try symbol_key(arena, s), r);
+    };
+    var shown_bodies: std.StringHashMapUnmanaged(void) = .empty;
+    var any_partial_query = false;
+    for (packet.queries.items) |q| any_partial_query = any_partial_query or q.partial;
+    if (packet.partial and !any_partial_query) try w.writeAll("Partial coverage; evidence may be omitted.\n");
+    var ops: std.EnumSet(Op) = .empty;
+    for (packet.queries.items) |*q| {
+        if (incomplete(q) and !q.stop.any()) ops.insert(q.op);
+    }
+    if (ops.count() > 0) {
+        try w.writeAll("Partial: incomplete ");
+        var it = ops.iterator();
+        var first = true;
+        while (it.next()) |op| {
+            if (!first) try w.writeByte('/');
+            first = false;
+            try w.writeAll(@tagName(op));
+        }
+        try w.writeAll(" scan; narrow path and rerun. Missing results do not prove absence.\n");
+    }
+    for (packet.queries.items) |*q| try render_query(w, arena, q, request, packet, &bodies, &shown_bodies);
+    if (packet.partial and packet.queries.items.len == 0) try w.writeAll("Inconclusive: partial coverage; no returned evidence does not prove absence.\n");
+    return out.written();
+}
+
+fn render_query(
+    w: *Writer,
+    arena: Allocator,
+    q: *const QueryResult,
+    request: JsonValue,
+    packet: *const Packet,
+    bodies: *const std.StringHashMapUnmanaged(Range),
+    shown_bodies: *std.StringHashMapUnmanaged(void),
+) (Writer.Error || Allocator.Error)!void {
+    // Groups whose every symbol body was shown above are skipped.
+    var groups: std.ArrayList(Group) = .empty;
+    for (q.groups.items) |g| {
+        if (g.symbols.items.len == 0) {
+            try groups.append(arena, g);
+            continue;
+        }
+        var visible = false;
+        for (g.symbols.items) |s| visible = visible or !shown_bodies.contains(try symbol_key(arena, s));
+        for (g.ranges.items) |r| {
+            var matched = false;
+            for (g.symbols.items) |s| matched = matched or body_of(s, r);
+            visible = visible or !matched;
+        }
+        if (visible) try groups.append(arena, g);
+    }
+    const op = @tagName(q.op);
+    try label(w, q.id);
+    try w.print(" ({s}): ", .{op});
+    try w.writeAll(@tagName(q.status));
+    const noted = incomplete(q);
+    if (q.partial) try w.writeAll("; partial");
+    if (noted and q.status == .no_match and !q.stop.any()) try w.writeAll("; inconclusive");
+    if (q.op == .occurrences and q.hits > 0) {
+        var shown: u32 = 0;
+        for (q.groups.items) |g| shown += @intCast(g.ranges.items.len);
+        try w.print("; {d} {s}{s} in {d} {s}", .{ q.hits, if (q.hits == 1) "hit" else "hits", if (q.partial) " so far" else "", q.hit_files, if (q.hit_files == 1) "file" else "files" });
+        if (shown > 0 and shown < q.hits) {
+            const last = if (q.more) q.next else q.hits;
+            try w.print(", shown {d}-{d}", .{ last - shown + 1, last });
+        }
+        if (q.tests.items.len > 0) {
+            var n: u32 = 0;
+            for (q.tests.items) |f| n += f.hits;
+            try w.print("; +{d} in test files", .{n});
+        }
+    }
+    if (q.groups.items.len > 0 and groups.items.len == 0) try w.writeAll("; shown above");
+    try w.writeByte('\n');
+    if (q.stop.any()) {
+        try w.writeAll("  Stopped: ");
+        try w.writeAll(try q.stop.text(arena));
+        try w.print("; {d} files searched{s}.", .{ q.searched, if (q.status == .no_match) "; no match here does not establish absence" else "; unlisted matches may exist" });
+        for (q.unsearched.items, 0..) |u, i| {
+            var shown = std.mem.trimEnd(u8, u.path, "/");
+            const base = shown[(std.mem.findScalarLast(u8, shown, '/') orelse 0)..];
+            if (!std.mem.eql(u8, shown, "…") and std.mem.findScalar(u8, base, '.') == null) shown = try std.fmt.allocPrint(arena, "{s}/", .{shown});
+            try w.writeAll(if (i == 0) " Not searched: " else ", ");
+            try label(w, shown);
+            try w.print(" ({d}{s})", .{ u.files, if (i > 0) "" else if (u.files == 1) " file" else " files" });
+        }
+        if (q.unsearched.items.len > 0) try w.writeByte('.');
+        try w.writeAll(" Next: ");
+        try narrow(w, arena, request, q);
+        try w.writeByte('\n');
+    } else if (q.status == .no_match and q.searched > 0) {
+        try w.print("  Complete: {d} files searched.\n", .{q.searched});
+    }
+    if (q.note != .none) {
+        try w.writeAll("  Note: ");
+        try w.writeAll(q.note.message());
+        try w.writeAll(".\n");
+    }
+    const ok = q.status == .ok or q.status == .no_match;
+    if (!noted and (q.partial or !ok)) {
+        try w.writeAll("  ");
+        try w.writeAll(q.coverage.message());
+        try w.writeByte('\n');
+    }
+    if (q.seed) |s| {
+        try w.print("  Uses of {s} ", .{@tagName(s.kind)});
+        try label(w, s.name);
+        try w.writeAll(" (");
+        try label(w, s.path);
+        try lines_label(w, s.first, s.last);
+        try w.writeAll(").\n");
+    }
+    if (!noted and !q.stop.any() and q.status == .no_match and (q.partial or packet.partial)) {
+        try w.writeAll("  Inconclusive: partial coverage; no returned matches does not prove absence.\n");
+    }
+    if (q.status == .ambiguous) try w.writeAll("  Ambiguous: select an exact path, name and first line; bodies omitted.\n");
+    if (q.more) {
+        try w.writeAll("  Continuation: ");
+        try continuation(w, arena, request, q.id, q.next);
+        try w.writeByte('\n');
+    }
+    const tabular = try arena.alloc(Rows, groups.items.len);
+    var any_tab = false;
+    for (groups.items, tabular) |*g, *t| {
+        t.* = try rows_of(g, bodies, arena);
+        any_tab = any_tab or t.* != .none;
+    }
+    const dir = if (any_tab) "" else try common_dir(arena, groups.items);
+    var file_pad: []const u8 = "  ";
+    if (dir.len > 0) {
+        try w.writeAll("  ");
+        try label(w, dir);
+        try w.writeByte('\n');
+        file_pad = "    ";
+    }
+    const pad = try std.fmt.allocPrint(arena, "{s}  ", .{file_pad});
+    var last_fields: []const u8 = "";
+    var omitted: u32 = 0;
+    var hint: ?Symbol = null;
+    for (groups.items, tabular) |g, rows| {
+        switch (rows) {
+            .hits => {
+                var with_def = false;
+                for (g.ranges.items) |r| with_def = with_def or r.def.len > 0;
+                const fields: []const u8 = if (with_def) "{line,enclosing,text:raw}" else "{line,text:raw}";
+                try w.writeAll("  ");
+                try key(w, g.path);
+                try w.print("[{d}]{s}:\n", .{ g.ranges.items.len, if (std.mem.eql(u8, fields, last_fields)) "" else fields });
+                last_fields = fields;
+                var above: []const u8 = "";
+                for (g.ranges.items) |r| {
+                    try w.print("    {d},", .{r.first});
+                    if (with_def) {
+                        // An enclosing name the row above has is left empty.
+                        if (r.def.len == 0 or !std.mem.eql(u8, r.def, above)) try cell(w, r.def);
+                        try w.writeByte(',');
+                    }
+                    above = r.def;
+                    try raw(w, r.text);
+                    try w.writeByte('\n');
+                }
+                continue;
+            },
+            .identities => {
+                for (g.symbols.items) |s| {
+                    if (omitted == 0) hint = s;
+                    omitted += 1;
+                }
+                const fields = "{lines,kind,name}";
+                try w.writeAll("  ");
+                try key(w, g.path);
+                try w.print("[{d}]{s}:\n", .{ g.symbols.items.len, if (std.mem.eql(u8, fields, last_fields)) "" else fields });
+                last_fields = fields;
+                for (g.symbols.items) |s| {
+                    try w.print("    {d}-{d},", .{ s.first, s.last });
+                    try w.writeAll(@tagName(s.kind));
+                    try w.writeByte(',');
+                    try cell(w, s.name);
+                    try w.writeByte('\n');
+                }
+                continue;
+            },
+            .none => {},
+        }
+        last_fields = "";
+        var rest: []const u8 = if (std.mem.startsWith(u8, g.path, dir)) g.path[dir.len..] else g.path;
+        if (dir.len > 0 and std.mem.eql(u8, g.path, std.mem.trimEnd(u8, dir, "/"))) {
+            if (g.symbols.items.len + g.ranges.items.len == 0) continue;
+            rest = ".";
+        }
+        try w.writeAll(file_pad);
+        try label(w, rest);
+        try w.writeByte('\n');
+        for (g.symbols.items) |s| {
+            const k = try symbol_key(arena, s);
+            if (shown_bodies.contains(k)) continue;
+            try w.writeAll(pad);
+            try w.writeAll(@tagName(s.kind));
+            try w.writeByte(' ');
+            try label(w, s.name);
+            try lines_label(w, s.first, s.last);
+            if (!std.mem.eql(u8, s.path, g.path)) {
+                try w.writeAll(" [");
+                try label(w, s.path);
+                try w.writeByte(']');
+            }
+            try w.writeByte('\n');
+            if (bodies.get(k)) |r| {
+                try shown_bodies.put(arena, k, {});
+                if (r.last != s.last) try w.print("{s}  Body truncated at line {d}.\n", .{ pad, r.last });
+                try source_text(w, arena, r.text, pad, r.first);
+                continue;
+            }
+            var found = false;
+            for (g.ranges.items) |r| {
+                if (!body_of(s, r)) continue;
+                try source_text(w, arena, r.text, pad, r.first);
+                found = true;
+            }
+            if (!found) {
+                if (omitted == 0) hint = s;
+                omitted += 1;
+            }
+        }
+        for (g.ranges.items) |r| {
+            var matched = false;
+            for (g.symbols.items) |s| matched = matched or body_of(s, r);
+            if (matched) continue;
+            var at_path: []const u8 = "";
+            if (!std.mem.eql(u8, r.path, g.path)) at_path = try std.fmt.allocPrint(arena, " [{s}]", .{r.path});
+            const line = std.mem.trimEnd(u8, r.text, "\n");
+            if (r.name.len == 0 and r.first == r.last and line.len > 0 and std.mem.findScalar(u8, line, '\n') == null) {
+                // One line: its number, then the line as it is.
+                try w.print("{s}{d}", .{ pad, r.first });
+                if (r.def.len > 0) {
+                    try w.writeAll(" [in ");
+                    try label(w, r.def);
+                    try w.writeByte(']');
+                }
+                try w.print("{s}: {s}\n", .{ at_path, line });
+                continue;
+            }
+            try w.writeAll(pad);
+            if (r.name.len > 0) {
+                try label(w, r.name);
+                try w.writeByte(' ');
+            }
+            try lines_label(w, r.first, r.last);
+            try w.print("{s}\n", .{at_path});
+            try source_text(w, arena, r.text, pad, r.first);
+        }
+    }
+    // One line says how to get a body the compact view left out.
+    const names_body = q.op == .symbols or q.op == .body or q.op == .definition;
+    if (omitted > 0 and q.status != .ambiguous and names_body) {
+        const s = hint.?;
+        try w.writeAll("  body: tools.scout{path=");
+        try lua_string(w, s.path);
+        try w.writeAll(",queries={{id=\"b\",op=\"body\",symbol=");
+        try lua_string(w, s.name);
+        try w.writeAll("}},view=\"full\"}\n");
+    }
+    if (q.rest.items.len > 0) {
+        try w.writeAll("  rest by file:");
+        var listed: u32 = 0;
+        for (q.rest.items, 0..) |f, i| {
+            try w.writeAll(if (i == 0) " " else ", ");
+            try label(w, f.path);
+            try w.print(" {d}", .{f.hits});
+            listed += f.hits;
+        }
+        const last = if (q.more) q.next else q.hits;
+        if (q.hits - last > listed or (q.groups.items.len == 0 and q.hit_files > q.rest.items.len)) try w.writeAll(", …");
+        try w.writeByte('\n');
+    }
+    if (q.tests.items.len > 0) {
+        try w.writeAll("  test files (rows hidden; path= one to see them):");
+        for (q.tests.items, 0..) |f, i| {
+            try w.writeAll(if (i == 0) " " else ", ");
+            try label(w, f.path);
+            try w.print(" {d}", .{f.hits});
+        }
+        try w.writeByte('\n');
+    }
+}

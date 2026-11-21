@@ -1,0 +1,150 @@
+//! The codemode tool as the agent sees it: one tool, `codemode{code}`, that runs a Lua script
+//! over the tool catalog. Each nested call passes the agent's policy gate before it starts; a
+//! script cannot ask the user, so a call the policy asks about is refused with the question.
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const types = @import("../providers/types.zig");
+const agent_tools = @import("../agent/tools.zig");
+const seam = @import("../runner/agent.zig");
+const codemode = @import("codemode.zig");
+const catalog_module = @import("catalog.zig");
+const stream_module = @import("stream.zig");
+const harness_catalog = @import("../harness/catalog.zig");
+
+pub const NAME = "codemode";
+
+pub const DESCRIPTION =
+    \\Runs one Lua 5.4 script that composes the native tools. Native permissions and validation still apply; completed effects are not rolled back.
+    \\Calls: tools.NAME{field=value} returns text. tools.NAME(args,{structured=true}) returns a table of the tool's fields plus text. expect="ok" (default) raises on a failure; expect="fail" or "any" returns it. A failure the script does not read (r.ok, r.exit and the other outcome fields) stops the run before the next call with an effect; reads still run.
+    \\Output: text(v) and print(v) emit; return v ends with v. Syntax errors and unknown tools run no code.
+;
+
+pub const SCHEMA =
+    \\{"type":"object","properties":{"code":{"type":"string","description":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brackets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]}
+;
+
+/// The text of a call whose arguments are not `{code}`.
+pub const ARGS_ERROR = "codemode takes one argument: code, the Lua source as a string";
+
+pub const OUT_OF_MEMORY = "codemode ran out of memory; no more calls ran";
+
+/// Calls whose arguments stream at once at most; past it the oldest stream ends.
+pub const STREAMS_MAX: u32 = 8;
+/// The longest call id a stream keeps.
+const CALL_ID_MAX: u32 = 128;
+
+/// The codemode tool over `catalog`, gated by `gate`. Lives as long as the agent uses it;
+/// `deinit` ends the streams whose call never ran.
+pub const AgentTool = struct {
+    gpa: Allocator,
+    catalog: catalog_module.Catalog,
+    gate: seam.Gate = .none,
+    prerun: ?codemode.Prerun = null,
+    /// The calls whose arguments stream. The agent sends the deltas of one answer before it
+    /// runs the answer's calls, on one thread at a time: no lock.
+    streams: [STREAMS_MAX]Streaming = @splat(.{}),
+    /// Orders the streams: the oldest ends first when all are in use.
+    serial: u32 = 0,
+
+    const Streaming = struct {
+        stream: ?*stream_module.Stream = null,
+        id: [CALL_ID_MAX]u8 = undefined,
+        id_len: u32 = 0,
+        serial: u32 = 0,
+    };
+
+    const SCHEMAS = [_]types.ToolSchema{.{ .name = NAME, .description = DESCRIPTION, .schema = SCHEMA }};
+    const VTABLE: agent_tools.Tools.VTable = .{ .schemas = schemas, .lane = lane, .run = run, .stream = stream };
+
+    pub fn tools(tool: *AgentTool) agent_tools.Tools {
+        return .{ .context = tool, .vtable = &VTABLE };
+    }
+
+    pub fn deinit(tool: *AgentTool) void {
+        for (&tool.streams) |*slot| tool.end_stream(slot);
+    }
+
+    fn end_stream(_: *AgentTool, slot: *Streaming) void {
+        if (slot.stream) |s| s.destroy();
+        slot.* = .{};
+    }
+
+    fn find_stream(tool: *AgentTool, id: []const u8) ?*Streaming {
+        for (&tool.streams) |*slot| {
+            if (slot.stream != null and std.mem.eql(u8, slot.id[0..slot.id_len], id)) return slot;
+        }
+        return null;
+    }
+
+    /// A delta of a codemode call's arguments: reads of the script start early (stream.zig).
+    fn stream(context: *anyopaque, call: agent_tools.Call) void {
+        const tool: *AgentTool = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, call.name, NAME) or call.id.len > CALL_ID_MAX) return;
+        const slot = tool.find_stream(call.id) orelse tool.open_stream(call.id) orelse return;
+        // No memory for the early reads: the call still runs whole at its end.
+        slot.stream.?.feed(call.args_json) catch tool.end_stream(slot);
+    }
+
+    fn open_stream(tool: *AgentTool, id: []const u8) ?*Streaming {
+        var pick = &tool.streams[0];
+        for (&tool.streams) |*slot| {
+            if (slot.stream == null) {
+                pick = slot;
+                break;
+            }
+            if (slot.serial < pick.serial) pick = slot;
+        }
+        tool.end_stream(pick);
+        const gate: ?codemode.Gate = .{ .context = tool, .check = gate_check };
+        pick.stream = stream_module.Stream.create(tool.gpa, tool.catalog, gate) catch return null;
+        @memcpy(pick.id[0..id.len], id);
+        pick.id_len = @intCast(id.len);
+        tool.serial += 1;
+        pick.serial = tool.serial;
+        return pick;
+    }
+
+    fn schemas(_: *anyopaque) []const types.ToolSchema {
+        return &SCHEMAS;
+    }
+
+    /// A script may write and run commands: it runs alone, in call order. The agent gives
+    /// "codemode", a name outside the harness catalog, the bash lane without this call.
+    fn lane(_: *anyopaque, _: harness_catalog.Kind) agent_tools.Lane {
+        return .bash;
+    }
+
+    fn run(context: *anyopaque, arena: Allocator, call: agent_tools.Call, stop: *const std.atomic.Value(bool)) agent_tools.Result {
+        const tool: *AgentTool = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, call.name, NAME)) return .{ .text = "no such tool", .is_error = true };
+        const args = std.json.parseFromSliceLeaky(struct { code: []const u8 }, arena, call.args_json, .{}) catch |e| switch (e) {
+            error.OutOfMemory => return .{ .text = OUT_OF_MEMORY, .is_error = true },
+            else => return .{ .text = ARGS_ERROR, .is_error = true },
+        };
+        const streamed = tool.find_stream(call.id);
+        defer if (streamed) |slot| tool.end_stream(slot);
+        const result = codemode.run(tool.gpa, arena, tool.catalog, args.code, .{
+            .stop = stop,
+            .prerun = tool.prerun,
+            .gate = .{ .context = tool, .check = gate_check },
+            .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
+        }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
+        return .{ .text = result.text, .is_error = result.failed };
+    }
+
+    /// The agent's gate for one nested call: "" allows it.
+    fn gate_check(context: *anyopaque, arena: Allocator, name: []const u8, args_json: []const u8) Allocator.Error![]const u8 {
+        const tool: *AgentTool = @ptrCast(@alignCast(context));
+        return switch (tool.gate.check(.{ .id = "", .name = name, .args = args_json })) {
+            .allow => "",
+            // The texts of a check live until the next check: copy them.
+            .deny => |text| try arena.dupe(u8, text),
+            .ask => |approval| try std.fmt.allocPrint(arena, "Blocked: the policy asks before {s} {s}, and a script cannot ask; make this call directly.", .{ name, approval.what }),
+        };
+    }
+};
+
+comptime {
+    assert(std.mem.eql(u8, AgentTool.SCHEMAS[0].name, NAME));
+}
