@@ -338,9 +338,10 @@ fn keep_out(runner: *Runner, kind: lua_host.Kind, raw: []const u8) Allocator.Err
     // once. The error stays raw until the report: a tool's error is compared whole.
     const text = if (kind == .err) raw else try support_json.valid_utf8(runner.arena, raw) orelse raw;
     switch (kind) {
+        // Printed values join with one newline; a value's own final newline stays.
         .text => {
+            if (runner.texts.items.len > 0) try runner.texts.append(runner.arena, '\n');
             try runner.texts.appendSlice(runner.arena, text);
-            try runner.texts.append(runner.arena, '\n');
         },
         .console => {
             try runner.console.appendSlice(runner.arena, text);
@@ -1027,7 +1028,7 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     const code_bytes = source.len;
     const arena = runner.arena;
     var w: std.ArrayList(u8) = .empty;
-    const texts = std.mem.trimEnd(u8, runner.texts.items, "\n");
+    const texts = runner.texts.items;
     const console = std.mem.trimEnd(u8, runner.console.items, "\n");
     try part(&w, arena, "", texts);
     try part(&w, arena, "console", console);
