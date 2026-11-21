@@ -36,6 +36,7 @@ const policy_section = @import("../policy/section.zig");
 const tooling = @import("../codemode/tooling.zig");
 const transcript = @import("transcript.zig");
 const prices = @import("../spend/prices.zig");
+const payload_module = @import("payload.zig");
 
 const History = history_module.History;
 const Tools = tools_module.Tools;
@@ -134,7 +135,7 @@ const Item = struct {
             .delta => .{ .delta = item.a },
             .message_end => .{ .message_end = item.a },
             .tool_start => .{ .tool_start = .{ .call_id = item.a, .name = item.b, .args = item.c } },
-            .tool_end => .{ .tool_end = .{ .call_id = item.a, .output = item.b, .is_error = item.flag } },
+            .tool_end => .{ .tool_end = .{ .call_id = item.a, .output = item.b, .is_error = item.flag, .details = item.c } },
             .approval => .{ .approval = .{ .call_id = item.a, .what = item.b, .tool = item.c, .policy = item.d, .asked = item.e, .audit_id = item.audit } },
             .failure => .{ .failure = item.a },
             .done => .done,
@@ -173,6 +174,8 @@ pub const Native = struct {
     pin_loaded: bool = false,
     /// A fold or a rewind changed the history since the last request.
     rewritten: bool = false,
+    /// Why the last prefix was fresh; null: the pin went out as it was.
+    pin_why: ?prompt.Why = null,
     last_request_ms: ?i64 = null,
     /// The newest log row that this process wrote (task thread), and the one of the last
     /// request: the capture an oracle seed names. Read from the runner's thread.
@@ -206,6 +209,9 @@ pub const Native = struct {
     queue: std.ArrayList(Item) = .empty,
     steers: std.ArrayList([]u8) = .empty,
     totals: seam.Stats = .{},
+    /// The breakdown of the last request (`x-ymir/payload`); its texts live in `payload_arena`.
+    payload: payload_module.Last = .{},
+    payload_arena: std.heap.ArenaAllocator,
     waiting_approval: bool = false,
     /// The id of the call whose ask waits (empty: none), owned by `gpa`: only an answer to
     /// this call lets the turn go on.
@@ -232,6 +238,7 @@ pub const Native = struct {
             .client = .{ .allocator = gpa, .io = io },
             .history = .init(gpa),
             .guide = .init(gpa),
+            .payload_arena = .init(gpa),
         };
         native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
         native.totals.model = config.model;
@@ -256,6 +263,7 @@ pub const Native = struct {
         native.policy_sent.deinit(native.gpa);
         native.policy_known.deinit(native.gpa);
         native.tooling.deinit(native.gpa);
+        native.payload_arena.deinit();
         native.* = undefined;
     }
 
@@ -271,7 +279,22 @@ pub const Native = struct {
         .answer = vt_answer,
         .stats = vt_stats,
         .capture = vt_capture,
+        .payload = vt_payload,
+        .notice = vt_notice,
     };
+
+    fn vt_notice(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return from(context).notice(text);
+    }
+
+    fn vt_payload(context: *anyopaque, arena: Allocator) error{OutOfMemory}![]const u8 {
+        const native = from(context);
+        native.lock();
+        defer native.unlock();
+        var out: Writer.Allocating = .init(arena);
+        payload_module.write(&out.writer, native.payload) catch return error.OutOfMemory;
+        return out.written();
+    }
 
     fn vt_capture(context: *anyopaque) i64 {
         return from(context).capture_row.load(.acquire);
@@ -750,7 +773,8 @@ pub const Native = struct {
         };
         const since: ?i64 = if (native.last_request_ms) |last| native.clock.wall_ms() - last else null;
         const held: ?*const prompt.Pin = if (native.pin) |*pin| pin else null;
-        const adopts = prompt.decide(held, fresh, .{ .rewritten = native.rewritten, .since_last_ms = since }) != null;
+        native.pin_why = prompt.decide(held, fresh, .{ .rewritten = native.rewritten, .since_last_ms = since });
+        const adopts = native.pin_why != null;
         if (adopts or !native.policy_pinned) {
             // The fresh block goes out with a fresh prefix; the model knows it from then on.
             const now = try native.policy_current(arena);
@@ -816,6 +840,7 @@ pub const Native = struct {
         try native.policy_notice(arena);
         try native.tooling_notice(arena);
         const sent = try native.request_of(arena, pin);
+        try native.keep_payload(arena, &sent);
         var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
         const outcome = transport.call(&native.client, &native.detached, &native.lookups, native.gpa, &sent, native.config.descriptor, native.config.credential, &native.abort_call, collect.sink(), native.options(.normal));
         native.last_request_ms = native.clock.wall_ms();
@@ -848,6 +873,28 @@ pub const Native = struct {
         return collect.call_count;
     }
 
+    /// Keeps the breakdown of `sent` for `x-ymir/payload`.
+    fn keep_payload(native: *Native, arena: Allocator, sent: *const types.Request) error{OutOfMemory}!void {
+        const list = try payload_module.segments(arena, sent);
+        native.lock();
+        defer native.unlock();
+        _ = native.payload_arena.reset(.retain_capacity);
+        const owned = native.payload_arena.allocator();
+        const copy = try owned.alloc(payload_module.Segment, list.len);
+        for (list, copy) |segment, *out| {
+            out.* = segment;
+            out.name = try owned.dupe(u8, segment.name);
+        }
+        native.payload = .{
+            .known = true,
+            .why = if (native.pin_why) |why| @tagName(why) else "keep",
+            .pinned = native.pin_why == null,
+            .estimate = payload_module.estimate(list),
+            .usage = native.payload.usage,
+            .segments = copy,
+        };
+    }
+
     fn count(native: *Native, usage: ?types.Usage) error{}!void {
         const got = usage orelse return;
         // Outside the lock: the pricer reads server.db. The model changes only between turns.
@@ -859,6 +906,7 @@ pub const Native = struct {
         }) else null;
         native.lock();
         defer native.unlock();
+        native.payload.usage = got;
         const t = &native.totals;
         t.input += @intCast(got.input);
         t.output += @intCast(got.output);
@@ -1074,7 +1122,7 @@ pub const Native = struct {
     }
 
     fn push_tool_end(native: *Native, slot: *const Slot) TurnError!void {
-        var item = try Item.copy(native.gpa, .tool_end, &.{ slot.call.id, slot.result.text });
+        var item = try Item.copy(native.gpa, .tool_end, &.{ slot.call.id, slot.result.text, slot.result.details });
         item.flag = slot.result.is_error;
         try native.push(item);
         native.wake.call();

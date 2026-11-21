@@ -119,6 +119,10 @@ pub fn runner_for(h: *Host, index: u32, session: []const u8, backend: ?host.Back
     } else return null;
     const entry = &h.runners[slot];
     const gen = host.next_gen(entry.gen);
+    // The session's coordination tools need the project's workers: project.db, made here when
+    // it is missing, and the scheduler that serves its request rows. The runner opens its
+    // coordination only when project.db exists, so this comes before the start.
+    _ = host.workers.open(h, index, true);
     const session_copy = h.gpa.dupe(u8, session) catch return null;
     const reader = frame.LineReader.init(h.gpa, frame.MESSAGE_BYTES_MAX) catch {
         h.gpa.free(session_copy);

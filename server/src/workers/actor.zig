@@ -146,6 +146,9 @@ pub const Effect = union(enum) {
     /// The run reached an end: the scheduler may hold the notice, then tells the parent
     /// and sends `told` back.
     end_notice: u32,
+    /// The run's turn ended without `report{}` and it got the nudge: tell the parent now,
+    /// with its last text (its end notice follows after the nudged turn).
+    nudge_notice: u32,
     /// Ask the parent to approve the run's cleanup (its `cleanup_why` says what waits).
     cleanup_ask: u32,
     /// Publish a usage event with the run's and its tree's totals (and its last call).
@@ -365,6 +368,7 @@ pub const Actor = struct {
                     run.resume_task = false;
                     actor.requeue(index);
                     try out.add(.{ .persist = index });
+                    try out.add(.{ .nudge_notice = index });
                     return;
                 }
                 try actor.end(index, .done, .done, "", now_ms, out);
@@ -760,6 +764,7 @@ test "workers actor: a turn without report is sent back once" {
     try testing.expectEqual(State.running, f.state(a));
     try testing.expect(f.has(.{ .spawn = a }));
     try testing.expectEqualStrings(NUDGE_TEXT, f.actor.get(a).resume_text);
+    try testing.expect(f.has(.{ .nudge_notice = a }));
     try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .done = "x" } } });
     try testing.expectEqual(State.done, f.state(a));
 }

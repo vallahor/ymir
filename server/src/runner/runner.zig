@@ -91,6 +91,12 @@ const MODE_COMMAND = "/ymir-mode ";
 /// A `turn/start` text that starts with this and is not a command of the runner is a client's
 /// own command for its agent (as `/ymir-workers {…}`): no prompt. The reply has item "".
 const CLIENT_COMMAND = "/ymir-";
+/// `/ymir-skill {"name","path"}` (the client's skills menu): the skill's text goes to the agent
+/// as a hidden text of its next request; no turn and no user item. The reply has item "".
+const SKILL_COMMAND = "/ymir-skill ";
+/// `/ymir-skill-off {"name","path"}`: a hidden text that tells the model to stop using the skill.
+const SKILL_OFF_COMMAND = "/ymir-skill-off ";
+const SKILL_OFF_TEXT = "Stop using the {s} skill: disregard its instructions from now on, unless it is loaded again.";
 /// The session key of the client's start settings, `{env?, model?, thinking?, fallback?}`:
 /// write only, kept in memory.
 pub const START_KEY = "x-ymir/start";
@@ -273,6 +279,8 @@ pub const Runner = struct {
     oracle_checked_ms: i64 = 0,
     /// The last check saw an oracle that handles main's calls.
     oracle_open: bool = false,
+    /// The wall ms of the last mail watch (0: none yet).
+    mail_checked_ms: i64 = 0,
     /// An oracle session: main's session id; empty: not an oracle. Owned by `gpa`.
     oracle_source: []u8 = &.{},
     /// An oracle session: its `oracleImport` as JSON. Owned by `gpa`.
@@ -684,6 +692,33 @@ pub const Runner = struct {
         try runner.begin_turn(user_id, text.written(), .steer, LOCAL_AUTHOR);
     }
 
+    /// Main's mail watch, at most once per `ORACLE_CHECK_MS`: an idle main takes the mail for
+    /// `sup:<session>` into a new turn. Busy, its mail waits (a call may go to an oracle);
+    /// while an oracle handles main's calls, they stay its. A failed read changes nothing.
+    pub fn mail_watch(runner: *Runner) !void {
+        if (runner.oracle_source.len > 0 or runner.busy() or runner.oracle_open) return;
+        const now = runner.clock.wall_ms();
+        if (runner.mail_checked_ms != 0 and now - runner.mail_checked_ms < ORACLE_CHECK_MS) return;
+        runner.mail_checked_ms = now;
+        var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+        const recipient = recipient_of(&recipient_buffer, runner.session_id);
+        const mails = worker_db.mail_take(runner.project_db, runner.gpa, recipient, ORACLE_CALLS_MAX) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        defer worker_db.Mail.free_all(runner.gpa, mails);
+        if (mails.len == 0) return;
+        var text: std.Io.Writer.Allocating = .init(runner.gpa);
+        defer text.deinit();
+        for (mails, 0..) |*mail, index| {
+            if (index > 0) text.writer.writeAll("\n\n") catch return error.OutOfMemory;
+            mail.write_prompt(&text.writer) catch return error.OutOfMemory;
+        }
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const user_id = runner.new_id(&id_buffer, "u");
+        try runner.begin_turn(user_id, text.written(), .steer, LOCAL_AUTHOR);
+    }
+
     /// The running turn has output to pull: call `step`. An open approval waits for its answer.
     pub fn wants_step(runner: *const Runner) bool {
         return runner.busy() and runner.approval_request.items.len == 0 and !runner.agent_waiting;
@@ -866,7 +901,7 @@ pub const Runner = struct {
         _ = try runner.publish(event_type, runner.turn.items, runner.message_id.items, null, item, item);
     }
 
-    fn publish_tool_item(runner: *Runner, comptime event_type: protocol.EventType, tool: *const OpenTool, status: protocol.ItemStatus, output: []const u8, error_text: ?[]const u8) !void {
+    fn publish_tool_item(runner: *Runner, comptime event_type: protocol.EventType, tool: *const OpenTool, status: protocol.ItemStatus, output: []const u8, error_text: ?[]const u8, details: []const u8) !void {
         var time_buffer: [24]u8 = undefined;
         const Item = protocol.ItemOf(protocol.ToolCallData);
         const item: Item = .{
@@ -879,6 +914,7 @@ pub const Runner = struct {
                 .tool = tool.name,
                 .args = .{ .json = if (tool.args.len > 0) tool.args else "{}" },
                 .output = output,
+                .result = .{ .json = details },
                 .@"error" = error_text,
                 .@"x-ymir/call_id" = tool.call_id,
             },
@@ -897,7 +933,7 @@ pub const Runner = struct {
         tool.name = try gpa.dupe(u8, start.name);
         tool.args = try gpa.dupe(u8, start.args);
         try runner.open_tools.append(gpa, tool);
-        try runner.publish_tool_item(.@"item.started", &runner.open_tools.items[runner.open_tools.items.len - 1], .running, "", null);
+        try runner.publish_tool_item(.@"item.started", &runner.open_tools.items[runner.open_tools.items.len - 1], .running, "", null, "");
     }
 
     fn tool_ended(runner: *Runner, end: agent_module.ToolEnd) !void {
@@ -906,7 +942,7 @@ pub const Runner = struct {
             var taken = runner.open_tools.orderedRemove(index);
             defer taken.free(runner.gpa);
             const status: protocol.ItemStatus = if (end.is_error) .failed else .completed;
-            return runner.publish_tool_item(.@"item.completed", &taken, status, end.output, if (end.is_error) end.output else null);
+            return runner.publish_tool_item(.@"item.completed", &taken, status, end.output, if (end.is_error) end.output else null, end.details);
         }
     }
 
@@ -915,7 +951,7 @@ pub const Runner = struct {
         while (runner.open_tools.items.len > 0) {
             var taken = runner.open_tools.orderedRemove(0);
             defer taken.free(runner.gpa);
-            try runner.publish_tool_item(.@"item.completed", &taken, .failed, "", TOOL_INTERRUPTED);
+            try runner.publish_tool_item(.@"item.completed", &taken, .failed, "", TOOL_INTERRUPTED, "");
         }
     }
 
@@ -1372,6 +1408,7 @@ pub const Runner = struct {
             .@"x-ymir/plugin/command" => runner.plugin_command(arena, message),
             .@"model/list" => runner.model_list(arena, message),
             .@"commands/list" => runner.commands_list(arena, message),
+            .@"x-ymir/payload" => runner.payload(arena, message),
             else => runner.reply_unsupported(message.id, message.method, "not served by the fake agent"),
         };
     }
@@ -1534,6 +1571,12 @@ pub const Runner = struct {
         });
     }
 
+    /// What the last request sent, by segment (the app's Payload list).
+    fn payload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.XParams, arena, message) orelse return;
+        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try runner.agent.payload(arena) } });
+    }
+
     fn session_stats(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
         try runner.reply(message.id, runner.stats());
@@ -1563,6 +1606,12 @@ pub const Runner = struct {
         if (std.mem.startsWith(u8, params.input.text, MODE_COMMAND)) {
             const word = std.mem.trim(u8, params.input.text[MODE_COMMAND.len..], " \t\r\n");
             return runner.mode_command(arena, message, caller, word);
+        }
+        if (std.mem.startsWith(u8, params.input.text, SKILL_COMMAND)) {
+            return runner.skill_command(arena, message, false, params.input.text[SKILL_COMMAND.len..]);
+        }
+        if (std.mem.startsWith(u8, params.input.text, SKILL_OFF_COMMAND)) {
+            return runner.skill_command(arena, message, true, params.input.text[SKILL_OFF_COMMAND.len..]);
         }
         if (std.mem.startsWith(u8, params.input.text, CLIENT_COMMAND)) {
             return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
@@ -1599,6 +1648,24 @@ pub const Runner = struct {
             .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
             .seq => |seq| return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq }),
         }
+    }
+
+    /// `/ymir-skill` and `/ymir-skill-off`: the hidden text goes to the agent, idle or busy.
+    fn skill_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, off: bool, value: []const u8) !void {
+        const Skill = struct { name: []const u8 = "", path: []const u8 = "" };
+        const skill = codec.decode(Skill, arena, value, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return runner.reply_kind(message.id, .invalid_params, "the skill command takes {\"name\",\"path\"}"),
+        };
+        if (skill.name.len == 0) return runner.reply_kind(message.id, .invalid_params, "no skill name");
+        const text = if (off) try std.fmt.allocPrint(arena, SKILL_OFF_TEXT, .{skill.name}) else load: {
+            const file = std.Io.Dir.cwd().readFileAlloc(runner.io, skill.path, arena, .limited(skills_module.FILE_BYTES_MAX)) catch {
+                return runner.reply_kind(message.id, .invalid_params, try std.fmt.allocPrint(arena, "cannot read the skill {s}", .{skill.name}));
+            };
+            break :load try skills_module.load_text(arena, skill.name, skill.path, file);
+        };
+        try runner.agent.notice(text);
+        try runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
     }
 
     fn turn_interrupt(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {

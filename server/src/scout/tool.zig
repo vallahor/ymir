@@ -202,7 +202,7 @@ fn write_evidence(w: *std.Io.Writer, arena: Allocator, short: []const u8, scope:
 /// Calls in flight in a scout catalog at most; codemode waits for each call before the next.
 const PENDING_MAX: u32 = 8;
 /// Scout call ids carry this bit; the inner catalog's ids never do.
-const SCOUT_BIT: u32 = 1 << 31;
+pub const SCOUT_BIT: u32 = 1 << 31;
 
 /// A tool catalog plus the scout tool. A scout call runs when it starts; its result waits in a
 /// slot until it is waited for.

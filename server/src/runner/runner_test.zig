@@ -330,6 +330,8 @@ test "runner: a method that the runner does not serve answers unsupported" {
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/subscribe\",\"params\":{\"session\":\"s_1\"}}");
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"no/such\",\"params\":{}}");
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/stats\",\"params\":{\"session\":\"s_1\"}}");
+    // The fake agent sends no request: the payload says that none went out.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"x-ymir/payload\",\"params\":{\"session\":\"s_1\"}}");
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
     var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, lines, "\n"), '\n');
@@ -341,6 +343,8 @@ test "runner: a method that the runner does not serve answers unsupported" {
     try testing.expect(std.mem.indexOf(u8, second, "-32601") != null);
     const third = it.next().?;
     try testing.expect(std.mem.indexOf(u8, third, "\"id\":7,\"result\":{") != null);
+    const fourth = it.next().?;
+    try testing.expect(std.mem.indexOf(u8, fourth, "\"id\":8,\"result\":{\"value\":{\"known\":false,") != null);
     try testing.expect(it.next() == null);
 }
 
@@ -1098,12 +1102,19 @@ const ListAgent = struct {
     list: []const agent_seam.Model,
     /// The model that the agent is set to run; empty: the model of its stats.
     selected: []const u8 = "",
+    /// The hidden texts that the agent took, one after the other; null: it drops them.
+    notices: ?*std.ArrayList(u8) = null,
 
     fn agent(list_agent: *ListAgent) Agent {
         return .{ .context = list_agent, .vtable = &vtable };
     }
 
-    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats, .select_model = select_model, .models = models, .selected = selected_model };
+    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats, .select_model = select_model, .models = models, .selected = selected_model, .notice = notice };
+
+    fn notice(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        const notices = of(context).notices orelse return;
+        try notices.appendSlice(testing.allocator, text);
+    }
 
     fn of(context: *anyopaque) *ListAgent {
         return @ptrCast(@alignCast(context));
@@ -1171,6 +1182,40 @@ test "runner: model/list lists the agent's models; commands/list lists the mode 
     const skill = try std.fmt.allocPrint(testing.allocator, "\"skills\":[{{\"name\":\"probe-skill\",\"description\":\"a probe skill\",\"path\":\"{s}/.ymir/skills/probe-skill/SKILL.md\",\"on\":true}}]", .{fixture.root});
     defer testing.allocator.free(skill);
     try testing.expectEqual(@as(usize, 1), count(commands, skill));
+}
+
+test "runner: /ymir-skill gives the agent the skill's text and /ymir-skill-off a stop text; no turn; an unreadable skill is refused" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, "skills/probe-skill");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "skills/probe-skill/SKILL.md", .data = "---\nname: probe-skill\n---\nPROBE SKILL BODY\n" });
+    var notices: std.ArrayList(u8) = .empty;
+    defer notices.deinit(testing.allocator);
+    var list_agent: ListAgent = .{ .fake = &fixture.fake, .list = &LIST, .notices = &notices };
+    var options = fixture.options(fixture.root, null);
+    options.agent = list_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    const load = try std.fmt.allocPrint(testing.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"/ymir-skill {{\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"{s}/skills/probe-skill/SKILL.md\\\"}}\"}}}}}}", .{fixture.root});
+    defer testing.allocator.free(load);
+    const loaded = try send(fixture, &runner, load);
+    defer testing.allocator.free(loaded);
+    try testing.expectEqual(@as(usize, 1), count(loaded, "\"id\":1,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 0), count(loaded, "\"type\":"));
+    try testing.expect(!runner.busy());
+    try testing.expectEqual(@as(usize, 1), count(notices.items, "<skill name=\"probe-skill\""));
+    try testing.expectEqual(@as(usize, 1), count(notices.items, "\n\nPROBE SKILL BODY\n</skill>"));
+
+    const off = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-skill-off {\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"\\\"}\"}}}");
+    defer testing.allocator.free(off);
+    try testing.expectEqual(@as(usize, 1), count(off, "\"id\":2,\"result\":{\"item\":\"\""));
+    try testing.expectEqual(@as(usize, 1), count(notices.items, "Stop using the probe-skill skill"));
+
+    const missing = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-skill {\\\"name\\\":\\\"gone\\\",\\\"path\\\":\\\"/no/such/SKILL.md\\\"}\"}}}");
+    defer testing.allocator.free(missing);
+    try testing.expectEqual(@as(usize, 1), count(missing, "cannot read the skill gone"));
+    try testing.expect(!runner.busy());
 }
 
 test "runner: x-ymir/start runs the fallback with a warning when the model cannot run; the session keeps it; the value is in no file and no event" {
@@ -1375,6 +1420,48 @@ test "runner: the plugin methods of a runner with no plugins are unsupported" {
     const reply = try fixture.take();
     defer testing.allocator.free(reply);
     try testing.expect(count(reply, "this runner has no plugins") == 1);
+}
+
+test "runner mail: an idle main takes its mail into a turn; a busy main leaves it" {
+    const worker_db = @import("../workers/db.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var main = try fixture.open();
+    defer main.close();
+    // Idle with no mail: no turn.
+    try main.mail_watch();
+    try testing.expect(!main.busy());
+    // Mail for a worker or another session is not main's.
+    _ = try worker_db.mail_send(main.project_db, .{ .sender = "ymir", .recipient = "yw_a", .text = "not main's" }, T0);
+    _ = try worker_db.mail_send(main.project_db, .{ .sender = "ymir", .recipient = "sup:s_2", .text = "not main's" }, T0);
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expect(!main.busy());
+    // Busy: the mail waits.
+    try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
+    const notice = try worker_db.mail_send(main.project_db, .{ .sender = "ymir", .recipient = "sup:s_1", .text = "[ymir_worker completed] wa" }, T0);
+    const call = try worker_db.mail_send(main.project_db, .{ .sender = "yw_a", .recipient = "sup:s_1", .text = "which db?", .call = true }, T0);
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expectEqual(@as(u32, 2), try worker_db.mail_unread(main.project_db, "sup:s_1"));
+    try run_turn(&main);
+    try testing.expect(!main.busy());
+    fixture.out.clearRetainingCapacity();
+    // Idle: one turn with both rows, in id order; the call says how to answer.
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expect(main.busy());
+    try testing.expectEqual(@as(u32, 0), try worker_db.mail_unread(main.project_db, "sup:s_1"));
+    var buffer: [128]u8 = undefined;
+    const notice_head = try std.fmt.bufPrint(&buffer, "#{d} from ymir:\\n[ymir_worker completed] wa", .{notice});
+    try testing.expect(count(fixture.out.written(), notice_head) > 0);
+    const call_head = try std.fmt.bufPrint(&buffer, "#{d} from yw_a (a call: answer with msg reply id {d}):\\nwhich db?", .{ call, call });
+    try testing.expect(count(fixture.out.written(), call_head) > 0);
+    try run_turn(&main);
+    // Taken mail is not taken twice.
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expect(!main.busy());
 }
 
 test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; main ends the cycle" {
