@@ -203,8 +203,9 @@ pub const Native = struct {
 };
 
 comptime {
-    // The index is 16 bytes, 24 in safe builds (its pointer stability lock).
-    assert(@sizeOf(Table) == 120 + @sizeOf(KeyIndex));
+    // The 3 lists are 24 bytes each and the index 16; safe builds add a lock to each (32, 24).
+    // The other fields take 24 bytes.
+    assert(@sizeOf(Table) == 3 * @sizeOf(std.ArrayListUnmanaged(Value)) + @sizeOf(KeyIndex) + 24);
     assert(@sizeOf(Func) == 32);
     assert(@sizeOf(Native) == 48);
 }
