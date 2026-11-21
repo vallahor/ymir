@@ -13,6 +13,8 @@ const FakeClock = @import("../clock.zig").FakeClock;
 const SystemClock = @import("../clock.zig").SystemClock;
 const build_options = @import("build_options");
 const plugin_descriptor = @import("../plugin/descriptor.zig");
+const plugin_registry = @import("../plugin/registry.zig");
+const plugin_host = @import("../plugin/host.zig");
 
 const SKIP = builtin.os.tag == .windows;
 const STEPS_MAX = 4000;
@@ -55,10 +57,10 @@ const Fixture = struct {
     }
 
     fn open(fixture: *Fixture, backend: claude_module.Backend) !Runner {
-        return fixture.open_agent(fixture.claude.agent(), backend);
+        return fixture.open_agent(fixture.claude.agent(), backend, null);
     }
 
-    fn open_agent(fixture: *Fixture, agent: agent_module.Agent, backend: claude_module.Backend) !Runner {
+    fn open_agent(fixture: *Fixture, agent: agent_module.Agent, backend: claude_module.Backend, plugins: ?*plugin_host.Host) !Runner {
         return Runner.open(testing.allocator, testing.io, &fixture.out.writer, .{
             .root = fixture.root,
             .session = "s_1",
@@ -68,6 +70,7 @@ const Fixture = struct {
             .clock = fixture.clock.clock(),
             .lock_wait_ms = 0,
             .backend = backend,
+            .plugins = plugins,
         });
     }
 
@@ -152,7 +155,7 @@ test "runner claude: backend: a turn runs in the claude child and ends with its 
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
     defer fixture.deinit();
-    var runner = try fixture.open(.claude_code);
+    var runner = try fixture.open(.@"claude-code");
     defer runner.close();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try run_turn(&runner);
@@ -166,7 +169,7 @@ test "runner claude: missing: no claude on PATH fails the turn with the install 
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", "claude");
     defer fixture.deinit();
-    var runner = try fixture.open(.claude_code);
+    var runner = try fixture.open(.@"claude-code");
     defer runner.close();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try run_turn(&runner);
@@ -178,7 +181,7 @@ test "runner claude: backend unknown: a name that is not a backend is an error" 
 }
 
 test "runner claude: backend names: the empty name is ymir, claude-code is Claude Code" {
-    try testing.expect(try claude_module.backend_of("") == .ymir and try claude_module.backend_of("claude-code") == .claude_code);
+    try testing.expect(try claude_module.backend_of("") == .ymir and try claude_module.backend_of("claude-code") == .@"claude-code");
 }
 
 test "runner claude: backend kept: a session keeps the backend of its first open" {
@@ -187,12 +190,12 @@ test "runner claude: backend kept: a session keeps the backend of its first open
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
     defer fixture.deinit();
     {
-        var runner = try fixture.open(.claude_code);
+        var runner = try fixture.open(.@"claude-code");
         runner.close();
     }
     var runner = try fixture.open(.ymir);
     defer runner.close();
-    try testing.expectEqual(claude_module.Backend.claude_code, runner.backend);
+    try testing.expectEqual(claude_module.Backend.@"claude-code", runner.backend);
 }
 
 test "runner claude: steer cancel: the steer reaches Claude and the interrupt ends the turn interrupted" {
@@ -200,7 +203,7 @@ test "runner claude: steer cancel: the steer reaches Claude and the interrupt en
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=slow", null);
     defer fixture.deinit();
-    var runner = try fixture.open(.claude_code);
+    var runner = try fixture.open(.@"claude-code");
     defer runner.close();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"work slowly\"}}}");
     try run_until(&runner, &fixture, "WORKING_1");
@@ -218,7 +221,7 @@ test "runner claude: crash steer: Claude's end interrupts the turn and a new Cla
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=slow", null);
     defer fixture.deinit();
-    var runner = try fixture.open(.claude_code);
+    var runner = try fixture.open(.@"claude-code");
     defer runner.close();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"work slowly\"}}}");
     try run_until(&runner, &fixture, "WORKING_1");
@@ -321,12 +324,28 @@ test "runner claude: lever bypass on: without an ask the full mode is bypassPerm
     try testing.expect(count(argv, "--allow-dangerously-skip-permissions") == 1 and count(argv, "--permission-mode bypassPermissions") == 1);
 }
 
-/// A turn of "hi" in a claude-code session whose enabled provider plugins are `providers`.
-fn route_turn(fixture: *Fixture, fake: *agent_module.FakeAgent, providers: []const plugin_descriptor.Provider) !void {
-    var backend_agent: claude_module.BackendAgent = .{ .native = fake.agent(), .claude = fixture.claude.agent(), .route = claude_module.route_of(providers) };
-    var runner = try fixture.open_agent(backend_agent.agent(), .claude_code);
+/// Fails the test with `why` when a setup step is refused.
+fn setup(why: ?[]const u8) !void {
+    const text = why orelse return;
+    std.debug.print("setup refused: {s}\n", .{text});
+    return error.TestUnexpectedResult;
+}
+
+/// Publishes one plugin with the one provider `provider`.
+fn publish_provider(registry: *plugin_registry.Registry, provider: plugin_descriptor.Provider) !void {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const descriptors = [_]plugin_descriptor.Descriptor{.{ .provider = provider }};
+    try setup(try registry.publish(scratch.allocator(), &.{.{ .plugin = "route", .descriptors = &descriptors }}));
+}
+
+/// A turn of "hi" in a claude-code session whose published plugin set is `registry`.
+fn route_turn(fixture: *Fixture, fake: *agent_module.FakeAgent, registry: *const plugin_registry.Registry) !void {
+    var backend_agent: claude_module.BackendAgent = .{ .native = fake.agent(), .claude = &fixture.claude, .registry = registry };
+    var runner = try fixture.open_agent(backend_agent.agent(), .@"claude-code", null);
     defer runner.close();
     backend_agent.backend = runner.backend;
+    try backend_agent.refresh();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try run_turn(&runner);
 }
@@ -338,11 +357,10 @@ test "runner claude: route native: a claude-subscription provider plugin runs th
     defer fixture.deinit();
     var fake: agent_module.FakeAgent = .init(testing.allocator);
     defer fake.deinit();
-    const providers = [_]plugin_descriptor.Provider{
-        .{ .id = "plain", .wire = .anthropic, .base = "https://x" },
-        .{ .id = "claude-native", .wire = .anthropic, .base = "https://api.anthropic.com", .credential_strategy = .claude_subscription },
-    };
-    try route_turn(&fixture, &fake, &providers);
+    var registry: plugin_registry.Registry = .init(testing.allocator, &.{});
+    defer registry.deinit();
+    try publish_provider(&registry, .{ .id = "claude-native", .wire = .anthropic, .base = "https://api.anthropic.com", .credential_strategy = .@"claude-subscription" });
+    try route_turn(&fixture, &fake, &registry);
     const lines = fixture.out.written();
     try testing.expect(count(lines, "\"text\":\"fake reply: hi\"") >= 1 and count(lines, "fake claude") == 0 and !fixture.claude.live);
 }
@@ -354,8 +372,175 @@ test "runner claude: route child: without a claude-subscription provider plugin 
     defer fixture.deinit();
     var fake: agent_module.FakeAgent = .init(testing.allocator);
     defer fake.deinit();
-    const providers = [_]plugin_descriptor.Provider{.{ .id = "plain", .wire = .anthropic, .base = "https://x" }};
-    try route_turn(&fixture, &fake, &providers);
+    var registry: plugin_registry.Registry = .init(testing.allocator, &.{});
+    defer registry.deinit();
+    try publish_provider(&registry, .{ .id = "plain", .wire = .anthropic, .base = "https://x" });
+    try route_turn(&fixture, &fake, &registry);
     const lines = fixture.out.written();
     try testing.expect(count(lines, "\"text\":\"fake claude: hi\"") >= 1 and count(lines, "fake reply") == 0);
+}
+
+const ROUTE_MANIFEST = "{\"id\":\"claude-route\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
+/// A provider plugin with the claude-subscription strategy.
+const ROUTE_ENTRY =
+    \\return function(operation, input)
+    \\  if operation == "register" then
+    \\    return ymir.json.encode(ymir.json.array({
+    \\      {kind = "provider", id = "claude-native", wire = "anthropic", base = "https://api.anthropic.com", credential_strategy = "claude-subscription"}}))
+    \\  end
+    \\  error("no operation " .. operation)
+    \\end
+;
+
+test "runner claude: route reload: a plugin reload that enables a claude-subscription provider moves the next turn to ymir's agent" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try fixture.tmp.dir.createDirPath(testing.io, "source");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = ROUTE_MANIFEST });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = ROUTE_ENTRY });
+    var host: plugin_host.Host = try .init(testing.allocator, testing.io, .{
+        .plugins_dir = try std.fs.path.join(arena, &.{ fixture.root, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ fixture.root, "plugins.db" }),
+        .root = fixture.root,
+    });
+    defer host.deinit();
+    try setup(try host.install(arena, try std.fs.path.join(arena, &.{ fixture.root, "source" })));
+    try setup(try host.set(arena, "claude-route", .trust));
+    try setup(try host.set(arena, "claude-route", .enable));
+    var fake: agent_module.FakeAgent = .init(testing.allocator);
+    defer fake.deinit();
+    var backend_agent: claude_module.BackendAgent = .{ .native = fake.agent(), .claude = &fixture.claude, .registry = &host.registry };
+    var runner = try fixture.open_agent(backend_agent.agent(), .@"claude-code", &host);
+    defer runner.close();
+    backend_agent.backend = runner.backend;
+    try backend_agent.refresh();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try run_turn(&runner);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/plugin/reload\",\"params\":{\"session\":\"s_1\"}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"again\"}}}");
+    try run_turn(&runner);
+    const lines = fixture.out.written();
+    // Before the reload Claude answers; after it ymir's agent does, and the child is gone.
+    try testing.expect(count(lines, "\"generation\":1,") == 1);
+    try testing.expect(count(lines, "\"text\":\"fake claude: hi\"") >= 1 and count(lines, "\"text\":\"fake reply: again\"") >= 1 and !fixture.claude.live);
+}
+
+/// The fake's starts so far: the lines of its `starts.txt`.
+fn starts(fixture: *Fixture) usize {
+    var buffer: [4096]u8 = undefined;
+    const text = fixture.tmp.dir.readFile(testing.io, "starts.txt", &buffer) catch "";
+    return count(text, "start\n");
+}
+
+test "runner claude: open: the child starts at the session's open, and the first prompt goes to it" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var fake: agent_module.FakeAgent = .init(testing.allocator);
+    defer fake.deinit();
+    var backend_agent: claude_module.BackendAgent = .{ .native = fake.agent(), .claude = &fixture.claude };
+    var runner = try fixture.open_agent(backend_agent.agent(), .@"claude-code", null);
+    defer runner.close();
+    backend_agent.backend = runner.backend;
+    try backend_agent.refresh();
+    try testing.expect(fixture.claude.live);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try run_turn(&runner);
+    try testing.expect(count(fixture.out.written(), "\"text\":\"fake claude: hi\"") >= 1);
+    try testing.expectEqual(@as(usize, 1), starts(&fixture));
+}
+
+test "runner claude: open missing: a start failure at the open fails the first prompt with its text" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", "claude");
+    defer fixture.deinit();
+    try fixture.claude.open();
+    try testing.expect(!fixture.claude.live);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings(claude_module.MISSING_TEXT, try agent_turn(&fixture.claude, arena_state.allocator(), "hi"));
+}
+
+test "runner claude: cancel: the interrupt request ends Claude's turn and the same child takes the next prompt" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=slow", null);
+    defer fixture.deinit();
+    var runner = try fixture.open(.@"claude-code");
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"work slowly\"}}}");
+    try run_until(&runner, &fixture, "WORKING_1");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/interrupt\",\"params\":{\"session\":\"s_1\"}}");
+    try testing.expect(fixture.claude.live);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"quick again\"}}}");
+    try run_turn(&runner);
+    const lines = fixture.out.written();
+    // The interrupted turn's error result is dropped: the next turn gets its own reply.
+    try testing.expectEqual(@as(usize, 1), count(lines, "{\"status\":\"interrupted\""));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"data\":{\"text\":\"fake claude: quick again\"}"));
+    try testing.expectEqual(@as(usize, 0), count(lines, "error_during_execution"));
+    try testing.expectEqual(@as(usize, 1), starts(&fixture));
+}
+
+test "runner claude: cancel wait: a child that does not end its turn within the wait is ended, and a new child takes the next prompt" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=slow", null);
+    defer fixture.deinit();
+    fixture.claude.config.interrupt_wait_ms = 200;
+    var runner = try fixture.open(.@"claude-code");
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"work slowly\"}}}");
+    try run_until(&runner, &fixture, "WORKING_1");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"DEAF now\"},\"mode\":\"steer\"}}");
+    try run_until_steer(&runner, &fixture, "DEAF now");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/interrupt\",\"params\":{\"session\":\"s_1\"}}");
+    try testing.expect(fixture.claude.live);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"quick again\"}}}");
+    try run_turn(&runner);
+    try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"data\":{\"text\":\"fake claude: quick again\"}"));
+    try testing.expectEqual(@as(usize, 2), starts(&fixture));
+}
+
+test "runner claude: crash warnings: each steer the ended child did not answer gets one warning" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=slow", null);
+    defer fixture.deinit();
+    var runner = try fixture.open(.@"claude-code");
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"work slowly\"}}}");
+    try run_until(&runner, &fixture, "WORKING_1");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"first steer\"},\"mode\":\"steer\"}}");
+    try run_until_steer(&runner, &fixture, "first steer");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"DIE steer\"},\"mode\":\"steer\"}}");
+    try run_turn(&runner);
+    const lines = fixture.out.written();
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"status_line\":\"Claude Code ended before it read this message; send it again: first steer\""));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"status_line\":\"Claude Code ended before it read this message; send it again: DIE steer\""));
+    try testing.expectEqual(@as(usize, 2), count(lines, "send it again"));
+    try testing.expectEqual(@as(usize, 1), count(lines, "{\"status\":\"interrupted\""));
+}
+
+test "runner claude: answered steers: a steer whose result came keeps no warning" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const agent = fixture.claude.agent();
+    try agent.prompt("hi");
+    try agent.steer("more");
+    try testing.expectEqual(@as(u32, 1), fixture.claude.steer_count);
+    // The fake answers the prompt, then the steer: the turn ends after both results.
+    try testing.expectEqualStrings("fake claude: hifake claude: more", try agent_rest(agent, arena_state.allocator()));
+    try testing.expectEqual(@as(u32, 0), fixture.claude.steer_count);
 }

@@ -8,8 +8,11 @@
 //!   deny or an allow answers at once, an ask opens the user's card;
 //! - the child starts under the shells' sandbox profile, with the network on and Claude's own
 //!   config trees writable.
-//! Claude's session id is kept (the `SessionKeep` seam) and given back with `--resume` to the
-//! next child: a crash or an abort ends the child, and the next prompt starts a new one.
+//! The child starts at the session's open; a start failure is kept, and the first prompt fails
+//! with it. Claude's session id is kept (the `SessionKeep` seam) and given back with
+//! `--resume` to the next child: a crash ends the child, and the next prompt starts a new one.
+//! A cancel sends Claude's interrupt control request; only a child that does not end its turn
+//! within `interrupt_wait_ms` is ended.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -21,37 +24,24 @@ const lsp_config = @import("../lsp/config.zig");
 const policy_layers = @import("../policy/layers.zig");
 const Clock = @import("../clock.zig").Clock;
 const claude_settings = @import("claude_settings.zig");
-const plugin_descriptor = @import("../plugin/descriptor.zig");
+const plugin_registry = @import("../plugin/registry.zig");
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = stdio.Fd;
 
-/// The agent backends of a session (`--backend`, session/create's `backend`).
+/// The agent backends of a session (`--backend`, session/create's `backend`); the tags are
+/// the wire names.
 pub const Backend = enum {
     ymir,
     /// The agent with no model, for tests.
     fake,
-    claude_code,
+    @"claude-code",
 };
 
-/// The backend names at the wire edge; the empty name is the default, ymir.
-const BACKEND_NAMES = std.StaticStringMap(Backend).initComptime(.{
-    .{ "", .ymir },
-    .{ "ymir", .ymir },
-    .{ "fake", .fake },
-    .{ "claude-code", .claude_code },
-});
-
+/// The backend of a wire name; the empty name is the default, ymir.
 pub fn backend_of(text: []const u8) error{Backend}!Backend {
-    return BACKEND_NAMES.get(text) orelse error.Backend;
-}
-
-pub fn backend_name(backend: Backend) []const u8 {
-    return switch (backend) {
-        .ymir => "ymir",
-        .fake => "fake",
-        .claude_code => "claude-code",
-    };
+    if (text.len == 0) return .ymir;
+    return std.meta.stringToEnum(Backend, text) orelse error.Backend;
 }
 
 /// The provider name the backend reports in its stats.
@@ -64,6 +54,15 @@ const ENDED_TEXT = "Claude Code ended before the turn was done";
 const WRITE_FAILED_TEXT = "Claude Code did not take the input: its stdin is closed";
 const LINE_LIMIT_TEXT = "Claude Code sent a line over the size limit";
 const USER_DENIED_TEXT = "the user denied it";
+const INTERRUPTED_TEXT = "the turn was interrupted";
+/// The warning of each steer the child had on its stdin and did not answer when it ended.
+const STEER_LOST_TEXT = "Claude Code ended before it read this message; send it again: ";
+/// The bytes of a steer's text that its warning keeps.
+const STEER_TEXT_BYTES_MAX: u16 = 4096;
+/// The unanswered steers of one turn that get a warning; an older one goes first.
+const STEERS_MAX: u32 = 256;
+/// A cancel waits at most this long for Claude to end its turn, then ends the child.
+pub const INTERRUPT_WAIT_MS: u32 = 2000;
 /// The settings file, beside the session's session.db.
 pub const SETTINGS_FILE = "claude-settings.json";
 /// The longest line from Claude.
@@ -114,12 +113,14 @@ pub fn claude_argv(buffer: *[ARGV_MAX][]const u8, exe: []const u8, settings: []c
 /// `claude-subscription` credential strategy) or `child` (the `claude` CLI).
 pub const Route = enum { native, child };
 
-/// The route of a claude-code session with the enabled provider plugins `providers`.
-pub fn route_of(providers: []const plugin_descriptor.Provider) Route {
-    for (providers) |provider| {
-        const strategy = provider.credential_strategy orelse continue;
+/// The route of a claude-code session with the published plugin set `entries`: native when an
+/// enabled provider plugin has the `claude-subscription` strategy.
+pub fn route_of(entries: []const plugin_registry.Entry) Route {
+    for (entries) |entry| {
+        if (entry.descriptor != .provider) continue;
+        const strategy = entry.descriptor.provider.credential_strategy orelse continue;
         switch (strategy) {
-            .claude_subscription => return .native,
+            .@"claude-subscription" => return .native,
         }
     }
     return .child;
@@ -132,51 +133,81 @@ pub const BackendAgent = struct {
     backend: Backend = .ymir,
     route: Route = .child,
     native: agent_module.Agent,
-    claude: agent_module.Agent,
+    claude: *ClaudeAgent,
+    /// The published plugin set; null: no plugins, so the child route.
+    registry: ?*const plugin_registry.Registry = null,
+    /// The registry generation of `route`; null: not settled yet.
+    generation: ?u32 = null,
 
     pub fn agent(backend_agent: *BackendAgent) agent_module.Agent {
         return .{ .context = backend_agent, .vtable = &vtable };
     }
 
+    /// Settles the route on the published plugin set: at the session's open, and at each turn
+    /// start, where a plugin reload may have published a new generation. The runner reloads
+    /// at an idle point on its own thread, so no turn runs here. On the child route of a
+    /// claude-code session the child starts here; on the native route the idle child ends.
+    pub fn refresh(backend_agent: *BackendAgent) error{OutOfMemory}!void {
+        if (backend_agent.registry) |registry| {
+            if (backend_agent.generation != registry.generation) {
+                backend_agent.generation = registry.generation;
+                backend_agent.route = route_of(registry.entries);
+            }
+        }
+        switch (backend_agent.backend) {
+            .ymir, .fake => {},
+            .@"claude-code" => switch (backend_agent.route) {
+                .native => backend_agent.claude.close(),
+                .child => try backend_agent.claude.open(),
+            },
+        }
+    }
+
     const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model };
 
-    fn current(context: *anyopaque) agent_module.Agent {
-        const backend_agent: *BackendAgent = @ptrCast(@alignCast(context));
+    fn from(context: *anyopaque) *BackendAgent {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn current(backend_agent: *BackendAgent) agent_module.Agent {
         return switch (backend_agent.backend) {
             .ymir, .fake => backend_agent.native,
-            .claude_code => switch (backend_agent.route) {
+            .@"claude-code" => switch (backend_agent.route) {
                 .native => backend_agent.native,
-                .child => backend_agent.claude,
+                .child => backend_agent.claude.agent(),
             },
         };
     }
 
     fn forward_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return current(context).prompt(text);
+        return from(context).current().prompt(text);
     }
 
     fn forward_steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return current(context).steer(text);
+        return from(context).current().steer(text);
     }
 
     fn forward_abort(context: *anyopaque) bool {
-        return current(context).abort();
+        return from(context).current().abort();
     }
 
     fn forward_next(context: *anyopaque) ?Output {
-        return current(context).next();
+        return from(context).current().next();
     }
 
     fn forward_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
-        current(context).answer(call_id, allow);
+        from(context).current().answer(call_id, allow);
     }
 
     fn forward_stats(context: *anyopaque) agent_module.Stats {
-        return current(context).stats();
+        return from(context).current().stats();
     }
 
+    /// The runner gives the model at the start of each turn: the route settles first.
     fn forward_select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
-        return current(context).select_model(model);
+        const backend_agent = from(context);
+        try backend_agent.current().select_model(model);
+        return backend_agent.refresh();
     }
 };
 
@@ -205,6 +236,8 @@ pub const Config = struct {
     settings_path: []const u8 = "",
     /// The sandbox of the child; null: no sandbox.
     sandbox: ?stdio.Sandbox = null,
+    /// How long a cancel waits for Claude to end its turn.
+    interrupt_wait_ms: u32 = INTERRUPT_WAIT_MS,
 };
 
 /// The line types of Claude's stream-json output that the backend reads; others are skipped.
@@ -228,6 +261,10 @@ pub const ClaudeAgent = struct {
     session_id: std.ArrayList(u8) = .empty,
     host: stdio.Host = undefined,
     live: bool = false,
+    /// The failure text of the start at `open`, kept for the first prompt; null: none.
+    start_failure: ?[]const u8 = null,
+    /// When a cancel's wait for the end of Claude's turn runs out; null: no cancel waits.
+    interrupt_deadline_ms: ?i64 = null,
     fd: Fd = -1,
     /// Bytes read past the last whole line.
     pending: std.ArrayList(u8) = .empty,
@@ -235,6 +272,12 @@ pub const ClaudeAgent = struct {
     running: bool = false,
     /// User messages sent in this turn whose result has not come.
     outstanding: u32 = 0,
+    /// The steers of this turn that Claude did not answer yet, oldest first: each is a u16
+    /// length (little endian) and its text.
+    steers: std.ArrayList(u8) = .empty,
+    steer_count: u32 = 0,
+    /// Claude answered the prompt of this turn: the next result answers the oldest steer.
+    prompt_answered: bool = false,
     message_open: bool = false,
     /// Outputs of the last read, handed out in order; their texts live in `arena`.
     outputs: std.ArrayList(Output) = .empty,
@@ -255,6 +298,7 @@ pub const ClaudeAgent = struct {
         claude.model.deinit(claude.gpa);
         claude.session_id.deinit(claude.gpa);
         claude.pending.deinit(claude.gpa);
+        claude.steers.deinit(claude.gpa);
         claude.outputs.deinit(claude.gpa);
         claude.ask_request.deinit(claude.gpa);
         claude.ask_call.deinit(claude.gpa);
@@ -291,6 +335,19 @@ pub const ClaudeAgent = struct {
         claude.send(line) catch {};
     }
 
+    /// Starts the child when none runs and no start failure waits for a prompt. A start that
+    /// fails is kept: the next prompt fails with its text.
+    pub fn open(claude: *ClaudeAgent) error{OutOfMemory}!void {
+        if (claude.live or claude.start_failure != null) return;
+        claude.start_failure = try claude.start_child();
+    }
+
+    /// Ends the child when no turn runs: the session moved to the native route.
+    pub fn close(claude: *ClaudeAgent) void {
+        if (claude.running) return;
+        claude.stop_child();
+    }
+
     const vtable: agent_module.Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats, .select_model = select_model };
 
     fn from(context: *anyopaque) *ClaudeAgent {
@@ -303,8 +360,17 @@ pub const ClaudeAgent = struct {
         // Claude's, so Claude keeps its own.
         const prefix = PROVIDER ++ "/";
         const id = if (std.mem.startsWith(u8, model, prefix)) model[prefix.len..] else "";
+        if (std.mem.eql(u8, id, claude.model.items)) return;
         claude.model.clearRetainingCapacity();
         try claude.model.appendSlice(claude.gpa, id);
+        // The child started at the open: it takes the new model now. A write that fails
+        // shows at the next turn. Claude's own default model has no name, so an empty id
+        // waits for the next child.
+        if (!claude.live or id.len == 0) return;
+        var line: std.Io.Writer.Allocating = .init(claude.gpa);
+        defer line.deinit();
+        line.writer.print("{{\"type\":\"control_request\",\"request_id\":\"ymir-model-{d}\",\"request\":{{\"subtype\":\"set_model\",\"model\":{f}}}}}", .{ claude.clock.wall_ms(), std.json.fmt(id, .{}) }) catch return error.OutOfMemory;
+        claude.send(line.written()) catch {};
     }
 
     fn stats(context: *anyopaque) agent_module.Stats {
@@ -317,10 +383,20 @@ pub const ClaudeAgent = struct {
         assert(!claude.running);
         claude.running = true;
         claude.outstanding = 0;
+        claude.clear_steers();
         claude.message_open = false;
         claude.clear_outputs();
+        try claude.finish_interrupt();
+        if (claude.live) {
+            // A child that ended while idle: a new one takes the prompt.
+            try claude.read_available();
+            if (claude.closed) claude.stop_child();
+        }
         if (!claude.live) {
-            if (try claude.start_child()) |failure| return claude.fail(failure);
+            const kept = claude.start_failure;
+            claude.start_failure = null;
+            const failure = if (kept) |why| why else try claude.start_child();
+            if (failure) |why| return claude.fail(why);
         }
         try claude.send_user(text);
     }
@@ -329,17 +405,131 @@ pub const ClaudeAgent = struct {
         const claude = from(context);
         if (!claude.running or !claude.live) return;
         try claude.send_user(text);
+        if (claude.live) try claude.keep_steer(text);
     }
 
-    /// Ends the child: Claude has no turn to keep. The next prompt resumes its session in a
-    /// new child.
+    /// Keeps the start of a steer's text for its warning if the child ends first.
+    fn keep_steer(claude: *ClaudeAgent, text: []const u8) error{OutOfMemory}!void {
+        if (claude.steer_count == STEERS_MAX) claude.drop_steer();
+        const kept: u16 = @intCast(@min(text.len, STEER_TEXT_BYTES_MAX));
+        try claude.steers.ensureUnusedCapacity(claude.gpa, 2 + kept);
+        var length: [2]u8 = undefined;
+        std.mem.writeInt(u16, &length, kept, .little);
+        claude.steers.appendSliceAssumeCapacity(&length);
+        claude.steers.appendSliceAssumeCapacity(text[0..kept]);
+        claude.steer_count += 1;
+    }
+
+    /// The oldest kept steer's text; it stays kept.
+    fn first_steer(claude: *ClaudeAgent) []const u8 {
+        assert(claude.steer_count > 0);
+        const length = std.mem.readInt(u16, claude.steers.items[0..2], .little);
+        return claude.steers.items[2 .. 2 + length];
+    }
+
+    fn drop_steer(claude: *ClaudeAgent) void {
+        if (claude.steer_count == 0) return;
+        const size = 2 + claude.first_steer().len;
+        const rest = claude.steers.items.len - size;
+        std.mem.copyForwards(u8, claude.steers.items[0..rest], claude.steers.items[size..]);
+        claude.steers.shrinkRetainingCapacity(rest);
+        claude.steer_count -= 1;
+    }
+
+    fn clear_steers(claude: *ClaudeAgent) void {
+        claude.steers.clearRetainingCapacity();
+        claude.steer_count = 0;
+        claude.prompt_answered = false;
+    }
+
+    /// The child ended in the turn: one warning for each steer it did not answer, as a new
+    /// child does not have them.
+    fn warn_steers(claude: *ClaudeAgent) error{OutOfMemory}!void {
+        const arena = claude.arena.allocator();
+        while (claude.steer_count > 0) {
+            claude.push(.{ .warning = try std.mem.concat(arena, u8, &.{ STEER_LOST_TEXT, claude.first_steer() }) });
+            claude.drop_steer();
+        }
+    }
+
+    /// Sends Claude's interrupt control request: Claude ends its turn, and the child stays for
+    /// the next prompt, which drops the rest of the interrupted turn first. A failed write
+    /// ends the child.
     fn abort(context: *anyopaque) bool {
         const claude = from(context);
         if (!claude.running) return false;
-        claude.stop_child();
         claude.running = false;
         claude.clear_outputs();
+        claude.clear_ask();
+        claude.clear_steers();
+        if (!claude.live) return true;
+        var buffer: [160]u8 = undefined;
+        const line = std.fmt.bufPrint(&buffer, "{{\"type\":\"control_request\",\"request_id\":\"ymir-interrupt-{d}\",\"request\":{{\"subtype\":\"interrupt\"}}}}", .{claude.clock.wall_ms()}) catch unreachable;
+        claude.send(line) catch {
+            claude.stop_child();
+            return true;
+        };
+        claude.interrupt_deadline_ms = claude.clock.wall_ms() + claude.config.interrupt_wait_ms;
         return true;
+    }
+
+    /// Drops the rest of the interrupted turn, up to Claude's result line. Waits at most until
+    /// the cancel's deadline, then ends the child: the next prompt starts a new one.
+    fn finish_interrupt(claude: *ClaudeAgent) error{OutOfMemory}!void {
+        const deadline = claude.interrupt_deadline_ms orelse return;
+        const waits_max = claude.config.interrupt_wait_ms / @as(u32, @intCast(POLL_MS)) + 1;
+        var waits: u32 = 0;
+        while (waits <= waits_max) : (waits += 1) {
+            if (try claude.drop_interrupted()) {
+                claude.interrupt_deadline_ms = null;
+                return;
+            }
+            if (IS_WINDOWS or !claude.live or claude.clock.wall_ms() >= deadline) break;
+            var poll_fd = [1]std.c.pollfd{.{ .fd = claude.fd, .events = std.c.POLL.IN, .revents = 0 }};
+            _ = std.c.poll(&poll_fd, 1, POLL_MS);
+        }
+        claude.stop_child();
+    }
+
+    /// Reads what Claude sent and drops the lines of the interrupted turn. True: its result
+    /// line came. The end of the stream ends the child.
+    fn drop_interrupted(claude: *ClaudeAgent) error{OutOfMemory}!bool {
+        try claude.read_available();
+        var lines: u32 = 0;
+        while (lines < LINES_PER_PULL_MAX) : (lines += 1) {
+            const arena = claude.arena.allocator();
+            const line = try claude.take_line(arena) orelse break;
+            if (try claude.drop_line(arena, line)) return true;
+        }
+        if (claude.pending.items.len > LINE_BYTES_MAX or (lines == 0 and claude.closed)) claude.stop_child();
+        return false;
+    }
+
+    /// One line of an interrupted turn: the session id is kept, a permission prompt is
+    /// denied, the rest is dropped. True: Claude's result line, the end of the turn.
+    fn drop_line(claude: *ClaudeAgent, arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!bool {
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        const object = object_of(value) orelse return false;
+        const line_type = std.meta.stringToEnum(LineType, string_of(object.get("type")) orelse return false) orelse return false;
+        switch (line_type) {
+            .system => try claude.keep_session(string_of(object.get("session_id")) orelse return false),
+            .result => return true,
+            .control_request => {
+                const request_id = string_of(object.get("request_id")) orelse return false;
+                try claude.send_permission(request_id, .deny, "{}", INTERRUPTED_TEXT);
+            },
+            .assistant, .user, .stream_event => {},
+        }
+        return false;
+    }
+
+    fn clear_ask(claude: *ClaudeAgent) void {
+        claude.ask_request.clearRetainingCapacity();
+        claude.ask_call.clearRetainingCapacity();
+        claude.ask_input.clearRetainingCapacity();
     }
 
     fn answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
@@ -347,9 +537,7 @@ pub const ClaudeAgent = struct {
         if (!std.mem.eql(u8, call_id, claude.ask_call.items)) return;
         const behavior: Behavior = if (allow) .allow else .deny;
         claude.send_permission(claude.ask_request.items, behavior, claude.ask_input.items, USER_DENIED_TEXT) catch {};
-        claude.ask_request.clearRetainingCapacity();
-        claude.ask_call.clearRetainingCapacity();
-        claude.ask_input.clearRetainingCapacity();
+        claude.clear_ask();
     }
 
     fn next(context: *anyopaque) ?Output {
@@ -398,12 +586,8 @@ pub const ClaudeAgent = struct {
         try claude.read_available();
         var lines: u32 = 0;
         while (lines < LINES_PER_PULL_MAX) : (lines += 1) {
-            const end = std.mem.findScalar(u8, claude.pending.items, '\n') orelse break;
             const arena = claude.arena.allocator();
-            const line = try arena.dupe(u8, std.mem.trimEnd(u8, claude.pending.items[0..end], "\r"));
-            const rest = claude.pending.items.len - end - 1;
-            std.mem.copyForwards(u8, claude.pending.items[0..rest], claude.pending.items[end + 1 ..]);
-            claude.pending.shrinkRetainingCapacity(rest);
+            const line = try claude.take_line(arena) orelse break;
             try claude.handle_line(arena, line);
             if (!claude.running) return;
         }
@@ -413,8 +597,21 @@ pub const ClaudeAgent = struct {
         }
         if (lines == 0 and claude.closed) {
             claude.stop_child();
-            if (claude.running) try claude.outputs.append(claude.gpa, .{ .ended = ENDED_TEXT });
+            if (claude.running) {
+                try claude.warn_steers();
+                try claude.outputs.append(claude.gpa, .{ .ended = ENDED_TEXT });
+            }
         }
+    }
+
+    /// The first whole line read, copied to `arena` and taken out; null: none yet.
+    fn take_line(claude: *ClaudeAgent, arena: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+        const end = std.mem.findScalar(u8, claude.pending.items, '\n') orelse return null;
+        const line = try arena.dupe(u8, std.mem.trimEnd(u8, claude.pending.items[0..end], "\r"));
+        const rest = claude.pending.items.len - end - 1;
+        std.mem.copyForwards(u8, claude.pending.items[0..rest], claude.pending.items[end + 1 ..]);
+        claude.pending.shrinkRetainingCapacity(rest);
+        return line;
     }
 
     fn read_available(claude: *ClaudeAgent) error{OutOfMemory}!void {
@@ -463,6 +660,8 @@ pub const ClaudeAgent = struct {
             .user => try claude.tool_results(arena, object),
             .result => {
                 claude.outstanding -|= 1;
+                // Claude answers in order: the prompt first, then each steer.
+                if (claude.prompt_answered) claude.drop_steer() else claude.prompt_answered = true;
                 if (object.get("is_error")) |flag| if (flag == .bool and flag.bool) {
                     const text = string_of(object.get("result")) orelse string_of(object.get("subtype")) orelse "Claude Code failed";
                     claude.push(.{ .failure = text });
@@ -643,6 +842,7 @@ pub const ClaudeAgent = struct {
         claude.fd = -1;
         claude.closed = true;
         claude.message_open = false;
+        claude.interrupt_deadline_ms = null;
     }
 };
 

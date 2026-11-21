@@ -414,17 +414,16 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .keepwarm = !std.mem.eql(u8, init.environ_map.get("YMIR_KEEPWARM") orelse "1", "0"),
     });
     defer models.deinit();
+    models.registry = &plugins.registry;
     models.tools = session_catalog.tools();
     models.set_gate(gate.agent_gate());
     // The model at the start; the runner gives the model in force again before each turn.
-    if (parsed.model) |model| {
-        try models.select(model);
-    } else {
+    const start_model = parsed.model orelse start_model: {
         const value = try settings_layers.merge(arena, &loaded.stack, "model");
-        const text = if (value.value) |json| settings_layers.plain_string(json) orelse "" else "";
-        try models.select(text);
-    }
-    // The Claude Code backend: its child starts at the first prompt of a claude-code session,
+        break :start_model if (value.value) |json| settings_layers.plain_string(json) orelse "" else "";
+    };
+    try models.select(start_model);
+    // The Claude Code backend: on the child route its child starts at the session's open,
     // under the shells' sandbox with the network on and Claude's own trees writable.
     const claude_own = try claude_settings.own_trees(arena, folders.home, init.environ_map.get("CLAUDE_CONFIG_DIR") orelse "");
     var claude_profile: ?profile_module.Profile = if (session_tools.profiles[0]) |profile| claude_settings.sandbox_profile(profile, claude_own) else null;
@@ -440,9 +439,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     });
     defer claude_agent.deinit();
     claude_agent.gate = gate.agent_gate();
-    // The runner loads no provider plugins yet, so no claude-subscription provider is enabled:
-    // a claude-code session runs the claude child.
-    var backend_agent: claude_module.BackendAgent = .{ .native = models.agent(), .claude = claude_agent.agent(), .route = claude_module.route_of(&.{}) };
+    // A claude-code session runs on ymir's agent when an enabled provider plugin has the
+    // claude-subscription strategy, else in the claude child. A plugin reload settles the
+    // route again at the next turn.
+    var backend_agent: claude_module.BackendAgent = .{ .native = models.agent(), .claude = &claude_agent, .registry = &plugins.registry };
     var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on };
     // A worker's session events go to its session.db only; its stdout has the end line.
     var discard_buffer: [256]u8 = undefined;
@@ -473,13 +473,15 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     gate.db = runner.writer.db;
     backend_agent.backend = runner.backend;
     var claude_session: ClaudeSession = .{ .db = runner.writer.db, .clock = system_clock.clock() };
-    if (runner.backend == .claude_code and backend_agent.route == .child) {
+    if (runner.backend == .@"claude-code") {
         if (claude_session.load(arena)) |id| try claude_agent.set_session(id);
         claude_agent.keep = claude_session.keep();
         claude_agent.set_settings(try claude_settings.build(gpa, &gate.policy));
         claude_agent.set_mode(gate.policy.mode);
+        try claude_agent.agent().select_model(start_model);
         policy_feed.claude = &claude_agent;
     }
+    try backend_agent.refresh();
     session_catalog.set_table(&runner.languages);
     {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
@@ -604,10 +606,10 @@ const ModelConfig = struct {
     secret: []const u8,
 };
 
-/// The model of `full` (`provider/model`). The provider `fake` is the fake provider at
-/// `YMIR_PROVIDER_FAKE_URL`. Null: no usable model (the fake agent answers). The model and the
-/// URL live in `arena`.
-fn model_of(arena: std.mem.Allocator, full: []const u8, env: *const std.process.Environ.Map) error{OutOfMemory}!?ModelConfig {
+/// The model of `full` (`provider/model`) with the published plugin set `entries`. The
+/// provider `fake` is the fake provider at `YMIR_PROVIDER_FAKE_URL`. Null: no usable model (the
+/// fake agent answers). The model and the URL live in `arena`.
+fn model_of(arena: std.mem.Allocator, full: []const u8, env: *const std.process.Environ.Map, entries: []const plugin.registry.Entry) error{OutOfMemory}!?ModelConfig {
     const slash = std.mem.findScalar(u8, full, '/') orelse return null;
     const provider = full[0..slash];
     const model = try arena.dupe(u8, full[slash + 1 ..]);
@@ -620,9 +622,77 @@ fn model_of(arena: std.mem.Allocator, full: []const u8, env: *const std.process.
             .secret = "fake",
         };
     }
+    // A provider plugin comes first: the registry let it win a built-in id only by override.
+    if (plugin_provider_of(entries, provider)) |found| return plugin_model_of(arena, found, model, env);
     const found = descriptor_module.find(provider) orelse return null;
     const secret = if (found.key_env.len > 0) env.get(found.key_env) orelse "" else "";
     return .{ .descriptor = found.*, .model = model, .secret = secret };
+}
+
+/// The environment variable of a Claude login token (`claude setup-token`): a
+/// claude-subscription provider with no `credential_env` reads its credential there.
+const CLAUDE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
+
+/// The published provider plugin `id`. `claude-code` names the first claude-subscription
+/// provider: the native route of a claude-code session.
+fn plugin_provider_of(entries: []const plugin.registry.Entry, id: []const u8) ?plugin.descriptor.Provider {
+    var subscription: ?plugin.descriptor.Provider = null;
+    for (entries) |entry| {
+        if (entry.descriptor != .provider) continue;
+        const provider = entry.descriptor.provider;
+        if (std.mem.eql(u8, provider.id, id)) return provider;
+        const strategy = provider.credential_strategy orelse continue;
+        switch (strategy) {
+            .@"claude-subscription" => if (subscription == null) {
+                subscription = provider;
+            },
+        }
+    }
+    if (std.mem.eql(u8, id, claude_module.PROVIDER)) return subscription;
+    return null;
+}
+
+/// The native agent's model of provider plugin `provider`; null: a wire the native agent does
+/// not speak yet. The texts live in `arena`.
+fn plugin_model_of(arena: std.mem.Allocator, provider: plugin.descriptor.Provider, model: []const u8, env: *const std.process.Environ.Map) error{OutOfMemory}!?ModelConfig {
+    const wire: descriptor_module.Wire = switch (provider.wire) {
+        .anthropic => .anthropic,
+        .responses => .responses,
+        .openai => .chat,
+        // The custom wire runs through the plugin's callbacks: the native agent has no
+        // transport for it yet.
+        .custom => return null,
+    };
+    var key_env = provider.credential_env;
+    var auth: descriptor_module.Auth = .none;
+    if (key_env.len > 0) auth = switch (wire) {
+        .anthropic => .api_key_header,
+        .responses, .chat, .custom => .bearer,
+    };
+    if (provider.credential_strategy) |strategy| switch (strategy) {
+        .@"claude-subscription" => {
+            auth = .subscription;
+            if (key_env.len == 0) key_env = CLAUDE_TOKEN_ENV;
+        },
+    };
+    // The Anthropic wire keeps the flags of the built-in Anthropic provider: thinking in the
+    // history and explicit cache marks.
+    const flags: descriptor_module.Flags = switch (wire) {
+        .anthropic => descriptor_module.find("anthropic").?.flags,
+        .responses, .chat, .custom => .{},
+    };
+    return .{
+        .descriptor = .{
+            .id = try arena.dupe(u8, provider.id),
+            .base_url = try arena.dupe(u8, provider.base),
+            .auth = auth,
+            .wire = wire,
+            .key_env = try arena.dupe(u8, key_env),
+            .flags = flags,
+        },
+        .model = model,
+        .secret = if (key_env.len > 0) env.get(key_env) orelse "" else "",
+    };
 }
 
 /// The runner's policy seam: each new set of settings builds the gate's policy and its block
@@ -691,6 +761,11 @@ const Models = struct {
     wake: agent_module.Wake = .none,
     pins: native_module.PinStore = .none,
     log: transcript.Log = .none,
+    /// The published plugin set: its providers name models too. The runner reloads it on its
+    /// own thread, the one that selects.
+    registry: ?*const plugin.registry.Registry = null,
+    /// The registry generation of `selected`; a new one selects again.
+    generation: u32 = 0,
 
     fn init(gpa: std.mem.Allocator, io: std.Io, clock: Clock, env: *const std.process.Environ.Map, fake_only: bool, base: native_module.Config) Models {
         return .{ .gpa = gpa, .io = io, .clock = clock, .env = env, .fake_only = fake_only, .base = base, .fake = .init(gpa), .model_arena = .init(gpa) };
@@ -763,12 +838,20 @@ const Models = struct {
     /// is idle.
     fn select(models: *Models, setting: []const u8) error{OutOfMemory}!void {
         if (models.fake_only) return;
+        if (models.registry) |registry| {
+            // A plugin reload published a new set: the same setting may name another provider.
+            if (models.generation != registry.generation) {
+                models.generation = registry.generation;
+                models.selected.clearRetainingCapacity();
+            }
+        }
         const full = if (setting.len > 0) setting else models.env.get("YMIR_MODEL") orelse "";
         if (std.mem.eql(u8, full, models.selected.items)) return;
         try models.selected.ensureTotalCapacity(models.gpa, full.len);
         var next_arena: std.heap.ArenaAllocator = .init(models.gpa);
         errdefer next_arena.deinit();
-        const found = try model_of(next_arena.allocator(), full, models.env);
+        const entries: []const plugin.registry.Entry = if (models.registry) |registry| registry.entries else &.{};
+        const found = try model_of(next_arena.allocator(), full, models.env, entries);
         errdefer comptime unreachable;
         models.selected.clearRetainingCapacity();
         models.selected.appendSliceAssumeCapacity(full);
@@ -1324,6 +1407,68 @@ test "runner process: the model in force picks the agent and its provider model"
     // A model that is not usable here: the fake agent answers.
     try agent.select_model("nowhere/x");
     try testing.expectEqualStrings("", agent.stats().provider);
+}
+
+/// Models with no model in force over the published plugin set `registry`.
+fn plugin_models(env: *const std.process.Environ.Map, clock: *@import("../clock.zig").FakeClock, registry: *const plugin.registry.Registry) Models {
+    var models: Models = .init(std.testing.allocator, std.testing.io, clock.clock(), env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = "/p", .date = "2026-01-01" },
+        .keepwarm = false,
+    });
+    models.registry = registry;
+    return models;
+}
+
+/// Publishes one plugin with the one provider `provider`.
+fn publish_provider(registry: *plugin.registry.Registry, provider: plugin.descriptor.Provider) !void {
+    var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer scratch.deinit();
+    const descriptors = [_]plugin.descriptor.Descriptor{.{ .provider = provider }};
+    const refused = try registry.publish(scratch.allocator(), &.{.{ .plugin = "demo", .descriptors = &descriptors }});
+    try std.testing.expectEqual(@as(?[]const u8, null), refused);
+}
+
+test "runner process: a provider plugin's model runs on the native agent from the reload that publishes it" {
+    const testing = std.testing;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var registry: plugin.registry.Registry = .init(testing.allocator, &.{});
+    defer registry.deinit();
+    var models = plugin_models(&env, &clock, &registry);
+    defer models.deinit();
+    const agent = models.agent();
+    // No provider is "local" yet: the fake agent answers.
+    try agent.select_model("local/m1");
+    try testing.expectEqualStrings("", agent.stats().provider);
+    // The same setting after the publish: the native agent runs the plugin's provider.
+    try publish_provider(&registry, .{ .id = "local", .wire = .openai, .base = "http://127.0.0.1:9/v1" });
+    try agent.select_model("local/m1");
+    try testing.expectEqualStrings("local", agent.stats().provider);
+    try testing.expectEqual(descriptor_module.Wire.chat, models.descriptors[models.slot].wire);
+}
+
+test "runner process: claude-code/<model> takes the claude-subscription provider plugin with the Claude token" {
+    const testing = std.testing;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put(CLAUDE_TOKEN_ENV, "token-1");
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var registry: plugin.registry.Registry = .init(testing.allocator, &.{});
+    defer registry.deinit();
+    try publish_provider(&registry, .{ .id = "claude-native", .wire = .anthropic, .base = "https://api.anthropic.com/v1", .credential_strategy = .@"claude-subscription" });
+    var models = plugin_models(&env, &clock, &registry);
+    defer models.deinit();
+    try models.agent().select_model("claude-code/opus");
+    const descriptor = models.descriptors[models.slot];
+    try testing.expectEqualStrings("claude-native", descriptor.id);
+    try testing.expectEqual(descriptor_module.Auth.subscription, descriptor.auth);
+    try testing.expectEqualStrings(CLAUDE_TOKEN_ENV, descriptor.key_env);
+    try testing.expectEqualStrings("token-1", models.native.config.credential.secret);
+    try testing.expectEqualStrings("opus", models.agent().stats().model);
 }
 
 /// Serves `count` HTTP requests with `ok`.
