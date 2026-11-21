@@ -211,7 +211,7 @@ pub const Coordination = struct {
         coordination.ring_of(to);
         coordination.ring_of(requests.HOST);
         const Queued = struct { id: i64, state: []const u8 };
-        const queued = std.json.parseFromSliceLeaky(Queued, arena, result.details_json, .{}) catch return result;
+        const queued = std.json.parseFromSliceLeaky(Queued, arena, result.details_json, .{ .ignore_unknown_fields = true }) catch return result;
         return .{ .text = result.text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = queued.id, .state = queued.state, .text = result.text }, .{}) };
     }
 
@@ -278,7 +278,7 @@ pub const Coordination = struct {
         const result = try coordination.forward(arena, .start, .{ .task = task, .step = args.step, .of = args.of, .scout = args.scout, .scout_skip = args.scout_skip, .name = args.name, .model = args.model, .worktree = args.worktree, .lessons = args.lessons });
         if (result.failed) return result;
         const Started = struct { run: []const u8 };
-        const started = std.json.parseFromSliceLeaky(Started, arena, result.details_json, .{}) catch return result;
+        const started = std.json.parseFromSliceLeaky(Started, arena, result.details_json, .{ .ignore_unknown_fields = true }) catch return result;
         return with_text(arena, result, .{ .run = started.run, .text = result.text });
     }
 

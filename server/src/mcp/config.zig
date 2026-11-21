@@ -85,7 +85,8 @@ pub const Server = struct {
 pub fn parse(arena: std.mem.Allocator, id: []const u8, text: []const u8, environ: []const []const u8) Error!Server {
     if (id.len == 0 or id.len > ID_BYTES_MAX) return error.Config;
     if (text.len > CONFIG_BYTES_MAX) return error.Limit;
-    const stored = std.json.parseFromSliceLeaky(Stored, arena, text, .{}) catch |err| switch (err) {
+    // A config stored by a newer or older build still reads: an unknown member is ignored.
+    const stored = std.json.parseFromSliceLeaky(Stored, arena, text, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Config,
     };
@@ -188,11 +189,13 @@ test "mcp config: stored configs resolve at the boundary" {
     try testing.expectEqualStrings("Authorization", http.headers[0].name);
     try testing.expectEqualStrings("s3cret", http.headers[0].value);
     try testing.expectEqualStrings("X-API-Key", http.headers[1].name);
+    // A config with a member this build does not know still reads.
+    const newer = try parse(arena, "files", "{\"transport\":\"stdio\",\"command\":\"srv\",\"timeout_ms\":5000}", &ENVIRON);
+    try testing.expectEqualStrings("srv", newer.argv[0]);
     // Each bad config is refused.
     for ([_][]const u8{
         "{\"transport\":\"pipe\",\"command\":\"x\"}",
         "{\"transport\":\"stdio\"}",
-        "{\"transport\":\"stdio\",\"command\":\"x\",\"secret\":\"y\"}",
         "{\"transport\":\"stdio\",\"command\":\"x\",\"env\":{\"1K\":\"PATH\"}}",
         "{\"transport\":\"stdio\",\"command\":\"x\",\"url\":\"http://a\"}",
         "{\"transport\":\"http\",\"url\":\"file:///etc/passwd\"}",
