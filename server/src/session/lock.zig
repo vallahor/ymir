@@ -128,22 +128,59 @@ const posix_part = struct {
         const fd = c.open(name.ptr, flags, @as(c.mode_t, 0o600));
         if (fd < 0) return error.Busy;
         errdefer _ = c.close(fd);
-        var opened: c.Stat = undefined;
-        if (c.fstat(fd, &opened) != 0) return error.Busy;
+        const opened = fd_id(fd) orelse return error.Busy;
         if (opened.mode & c.S.IFMT != c.S.IFREG) return error.Busy;
         if (opened.uid != c.geteuid()) return error.Busy;
         if (opened.nlink != 1) return error.Busy;
         if (opened.mode & 0o077 != 0) return error.Busy;
         if (c.flock(fd, LOCK_EX | LOCK_NB) != 0) return error.Busy;
         // The name must still lead to the locked file (no swap between open and flock).
-        var entry: c.Stat = undefined;
-        if (c.fstatat(c.AT.FDCWD, name.ptr, &entry, c.AT.SYMLINK_NOFOLLOW) != 0 or
-            entry.dev != opened.dev or entry.ino != opened.ino)
-        {
+        const entry = name_id(name) orelse {
+            _ = c.flock(fd, LOCK_UN);
+            return error.Busy;
+        };
+        if (entry.dev != opened.dev or entry.ino != opened.ino) {
             _ = c.flock(fd, LOCK_UN);
             return error.Busy;
         }
         return fd;
+    }
+
+    /// The fields of a file's status that the lock checks.
+    const FileId = struct { mode: u32, uid: u32, nlink: u64, dev: u64, ino: u64 };
+    const IS_LINUX = @import("builtin").os.tag == .linux;
+
+    /// Linux C libraries expose `statx`; the other systems `fstat` and `fstatat`.
+    fn statx_id(dirfd: c.fd_t, name: [*:0]const u8, flags: u32) ?FileId {
+        const linux = std.os.linux;
+        var status: linux.Statx = undefined;
+        const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .NLINK = true, .UID = true, .INO = true };
+        if (c.statx(dirfd, name, flags, mask, &status) != 0) return null;
+        return .{
+            .mode = status.mode,
+            .uid = status.uid,
+            .nlink = status.nlink,
+            .dev = (@as(u64, status.dev_major) << 32) | status.dev_minor,
+            .ino = status.ino,
+        };
+    }
+
+    fn stat_id(status: c.Stat) FileId {
+        return .{ .mode = @intCast(status.mode), .uid = status.uid, .nlink = @intCast(status.nlink), .dev = @bitCast(@as(i64, @intCast(status.dev))), .ino = @intCast(status.ino) };
+    }
+
+    fn fd_id(fd: c.fd_t) ?FileId {
+        if (IS_LINUX) return statx_id(fd, "", std.os.linux.AT.EMPTY_PATH);
+        var status: c.Stat = undefined;
+        if (c.fstat(fd, &status) != 0) return null;
+        return stat_id(status);
+    }
+
+    fn name_id(name: [:0]const u8) ?FileId {
+        if (IS_LINUX) return statx_id(c.AT.FDCWD, name.ptr, std.os.linux.AT.SYMLINK_NOFOLLOW);
+        var status: c.Stat = undefined;
+        if (c.fstatat(c.AT.FDCWD, name.ptr, &status, c.AT.SYMLINK_NOFOLLOW) != 0) return null;
+        return stat_id(status);
     }
 
     fn release(fd: c.fd_t) void {
