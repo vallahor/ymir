@@ -31,7 +31,7 @@ const PROBLEMS_MAX = FIELDS_MAX + 8;
 const BEHAVIOR = [_][]const u8{ "oldText", "newText", "path", "paths", "command", "edits", "content", "pattern", "action", "text", "query", "task", "kind", "verdict", "id", "ids", "step", "to", "timeout", "seconds", "limit", "name", "model" };
 
 /// The tools whose intent is fixed before the field check.
-const Intent = enum { worker, msg, plan, claim };
+pub const Intent = enum { worker, msg, plan, claim };
 
 /// The call options every tool takes besides its schema fields.
 const CallOption = enum { expect, always };
@@ -213,7 +213,7 @@ fn check_fields(
 }
 
 /// The enum values of field k, as "a, b"; "" when it has none.
-fn choices_of(arena: Allocator, schema: helpers.SchemaFields, k: []const u8) Allocator.Error![]const u8 {
+pub fn choices_of(arena: Allocator, schema: helpers.SchemaFields, k: []const u8) Allocator.Error![]const u8 {
     const property = schema.properties.get(k) orelse return "";
     if (property != .object) return "";
     const values = property.object.get("enum") orelse return "";

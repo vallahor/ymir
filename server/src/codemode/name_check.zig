@@ -80,11 +80,11 @@ fn is_tool(name: []const u8, tool_names: []const []const u8) bool {
 
 /// What a script's own code makes: the globals it assigns, its `tools.NAME` entries (as
 /// "tools.NAME"), and whether it makes globals at run time.
-const Defined = struct {
+pub const Defined = struct {
     assigned: std.StringHashMapUnmanaged(void) = .empty,
     runtime_names: bool = false,
 
-    fn has(defined: *const Defined, name: []const u8) bool {
+    pub fn has(defined: *const Defined, name: []const u8) bool {
         return defined.assigned.contains(name);
     }
 };
@@ -108,7 +108,7 @@ pub fn check(arena: Allocator, tree: *const Ast, objects: *const value.Objects, 
     return null;
 }
 
-fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
+pub fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
     var defined: Defined = .{};
     const kinds = tree.nodes.items(.kind);
     for (kinds, 0..) |kind, index| {
@@ -133,7 +133,7 @@ fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
 }
 
 /// The nodes under the arguments of a pcall or xpcall call, function bodies included.
-fn protected_of(arena: Allocator, tree: *const Ast) Allocator.Error![]bool {
+pub fn protected_of(arena: Allocator, tree: *const Ast) Allocator.Error![]bool {
     const count = tree.nodes.len;
     const protected = try arena.alloc(bool, count);
     @memset(protected, false);
@@ -172,7 +172,7 @@ const Reach = struct {
 };
 
 /// NAME in `tools.NAME` (a constant key on the global tools), else null.
-fn tools_field(tree: *const Ast, id: NodeId) ?[]const u8 {
+pub fn tools_field(tree: *const Ast, id: NodeId) ?[]const u8 {
     const node = tree.nodes.get(id);
     if (node.kind != .index or node.v == 0) return null;
     const table = tree.nodes.get(node.a);

@@ -324,7 +324,7 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, script: []const u
 /// The checks and the run of a script that parses.
 fn run_parsed(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u8, parser: *const Parser, options: Options) Allocator.Error!Result {
     const tools = catalog.list();
-    if (try static_check.check(arena, &parser.ast)) |problems| {
+    if (try static_check.check(arena, &parser.ast, tools)) |problems| {
         return read_ahead(arena, try refusal(arena, "script error: no code ran", problems, source.len), options.prefetched);
     }
     if (options.prerun) |check| {
@@ -432,7 +432,7 @@ fn stream_check(context: *anyopaque, batch: engine.StreamGate.Batch) value.Error
 
 fn stream_verdict(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!engine.StreamGate.Verdict {
     const arena = s.runner.arena;
-    if (try static_check.check_from(arena, batch.tree, batch.first_node)) |problems| {
+    if (try static_check.check_from(arena, batch.tree, batch.first_node, s.runner.tools)) |problems| {
         s.runner.failure_head = "script error: these statements did not run";
         return .{ .stop = problems };
     }
