@@ -1,0 +1,138 @@
+//! Requests to the scheduler from another process (a runner, a client): a request is a call
+//! mail row to `HOST`, the answer is a reply row. The bell only wakes the reader; the rows
+//! survive a restart of either side. Delivery is not an answer: the caller waits for the
+//! reply row, never for the delivered flag.
+
+const std = @import("std");
+const run_module = @import("run.zig");
+const db_module = @import("db.zig");
+const bell_module = @import("bell.zig");
+const scheduler_module = @import("scheduler.zig");
+
+const Run = run_module.Run;
+const Db = db_module.Db;
+
+/// The recipient of every request row.
+pub const HOST = "host";
+/// Requests one serve call takes at most.
+pub const SERVE_MAX: u32 = 64;
+
+pub const Kind = enum { start, cancel, @"resume" };
+
+pub const Request = struct {
+    kind: Kind,
+    /// start: the run to admit (its id is set).
+    run: ?Run = null,
+    /// cancel, resume: the run id.
+    id: []const u8 = "",
+    /// resume: the text.
+    text: []const u8 = "",
+};
+
+pub const Reply = struct {
+    ok: bool,
+    id: []const u8 = "",
+    @"error": []const u8 = "",
+};
+
+/// Writes a request row and returns its call id; ring `HOST` after this returns.
+pub fn send(db: Db, gpa: std.mem.Allocator, sender: []const u8, request: Request, now_ms: i64) db_module.Error!i64 {
+    const text = try std.json.Stringify.valueAlloc(gpa, request, .{});
+    defer gpa.free(text);
+    return db_module.mail_send(db, .{ .sender = sender, .recipient = HOST, .text = text, .call = true }, now_ms);
+}
+
+/// Takes the open requests and answers each with a reply row. Returns how many it served.
+pub fn serve(scheduler: *scheduler_module.Scheduler) scheduler_module.Scheduler.Error!u32 {
+    const gpa = scheduler.gpa;
+    const mails = try db_module.mail_take(scheduler.db, gpa, HOST, SERVE_MAX);
+    defer db_module.Mail.free_all(gpa, mails);
+    for (mails) |mail| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const reply = try handle(scheduler, arena.allocator(), mail.text);
+        const text = try std.json.Stringify.valueAlloc(arena.allocator(), reply, .{});
+        _ = try db_module.mail_send(scheduler.db, .{ .sender = HOST, .recipient = mail.sender, .text = text, .reply_to = mail.id }, scheduler.clock.wall_ms());
+        if (scheduler.options.ring) |r| r.ring_fn(r.context, mail.sender);
+    }
+    return @intCast(mails.len);
+}
+
+fn handle(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, text: []const u8) scheduler_module.Scheduler.Error!Reply {
+    const request = std.json.parseFromSliceLeaky(Request, arena, text, .{ .ignore_unknown_fields = true }) catch
+        return .{ .ok = false, .@"error" = "bad request" };
+    switch (request.kind) {
+        .start => {
+            const run = request.run orelse return .{ .ok = false, .@"error" = "start needs a run" };
+            if (run.id.len == 0) return .{ .ok = false, .@"error" = "start needs a run id" };
+            if (scheduler.actor.find(run.id) != null) return .{ .ok = false, .@"error" = "run id in use" };
+            const owned = try run.clone(scheduler.gpa);
+            _ = try scheduler.start(owned);
+            return .{ .ok = true, .id = run.id };
+        },
+        .cancel, .@"resume" => {
+            const index = scheduler.actor.find(request.id) orelse return .{ .ok = false, .@"error" = "no such run" };
+            if (request.kind == .cancel)
+                try scheduler.send(.{ .cancel = .{ .run = index } })
+            else
+                try scheduler.send(.{ .@"resume" = .{ .run = index, .text = request.text } });
+            return .{ .ok = true, .id = request.id };
+        },
+    }
+}
+
+const ReplyWait = struct {
+    db: Db,
+    gpa: std.mem.Allocator,
+    call_id: i64,
+
+    fn found(wait: *const ReplyWait) anyerror!?db_module.Mail {
+        return db_module.reply_take(wait.db, wait.gpa, wait.call_id);
+    }
+};
+
+/// Waits under the bell for the reply to call `call_id`; null after `timeout_ms`.
+pub fn await_reply(db: Db, gpa: std.mem.Allocator, io: std.Io, bell: *bell_module.Bell, call_id: i64, timeout_ms: i64) anyerror!?db_module.Mail {
+    const wait: ReplyWait = .{ .db = db, .gpa = gpa, .call_id = call_id };
+    return bell_module.await_row(db_module.Mail, io, bell, timeout_ms, &wait, ReplyWait.found);
+}
+
+const testing = std.testing;
+const clock_module = @import("../clock.zig");
+
+const NoRunners = struct {
+    fn spawn(_: *anyopaque, _: *const Run) void {}
+    fn kill(_: *anyopaque, _: *const Run) void {}
+    fn begin(_: *anyopaque, _: u32, _: *const Run) void {}
+};
+
+test "workers requests: a start request survives until served and gets a reply row" {
+    const gpa = testing.allocator;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var context: u8 = 0;
+    var run: Run = .{};
+    defer run.deinit(gpa);
+    try run.set(gpa, "id", "yw_new");
+    try run.set(gpa, "parent", "yw_p");
+    try run.set(gpa, "task", "do");
+    const call = try send(t.db, gpa, "yw_p", .{ .kind = .start, .run = run }, 1);
+    const bad = try send(t.db, gpa, "yw_p", .{ .kind = .cancel, .id = "yw_none" }, 2);
+    // Nothing answers until the scheduler serves: a delivered request is not an answer.
+    try testing.expectEqual(@as(?db_module.Mail, null), try db_module.reply_take(t.db, gpa, call));
+    var s: scheduler_module.Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+    });
+    defer s.deinit();
+    try testing.expectEqual(@as(u32, 2), try serve(&s));
+    try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_new").?).state);
+    var reply = (try db_module.reply_take(t.db, gpa, call)).?;
+    defer reply.deinit(gpa);
+    try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_new\",\"error\":\"\"}", reply.text);
+    var refused = (try db_module.reply_take(t.db, gpa, bad)).?;
+    defer refused.deinit(gpa);
+    try testing.expect(std.mem.find(u8, refused.text, "no such run") != null);
+    try testing.expectEqual(@as(u32, 0), try serve(&s));
+}

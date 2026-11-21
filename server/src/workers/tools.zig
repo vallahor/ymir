@@ -1,0 +1,423 @@
+//! The coordination tools (start, worker_start, plan, close, review, msg, wait, query),
+//! bound into codemode through its catalog seam. `CoordCatalog` adds them to an inner
+//! catalog; a call runs when it starts and its result waits in a slot.
+//!
+//! `start{}`, `worker_start{}` and `plan{}` steps take the same `policy` field: the policy
+//! text becomes the run's worker-chain layer, joined to the caller's own chain, so a child
+//! is never wider than its parent.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const catalog_module = @import("../codemode/catalog.zig");
+const clock_module = @import("../clock.zig");
+const run_module = @import("run.zig");
+const db_module = @import("db.zig");
+const planner = @import("planner.zig");
+const requests = @import("requests.zig");
+
+const Catalog = catalog_module.Catalog;
+const Tool = catalog_module.Tool;
+const Result = catalog_module.Result;
+const CallId = catalog_module.CallId;
+const Run = run_module.Run;
+
+pub const Name = enum { start, worker_start, plan, close, review, msg, wait, query };
+
+const START_FIELDS = [_][]const u8{ "task", "name", "step", "of", "policy", "model", "worktree", "group", "scout", "scout_skip", "lessons" };
+
+pub const TOOLS = [_]Tool{
+    .{ .name = "start", .description = "Start a worker run. Without a step it needs a name.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &START_FIELDS },
+    .{ .name = "worker_start", .description = "Start a worker run (the agent tool form of start).", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &START_FIELDS },
+    .{ .name = "plan", .description = "Create a plan, change a step, or show the plan.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "title", "summary", "steps", "step", "state", "brief" } },
+    .{ .name = "close", .description = "Close a step with one check per criterion.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "step", "checks" } },
+    .{ .name = "review", .description = "Write a review verdict on a step.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "verdict", "text", "step" } },
+    .{ .name = "msg", .description = "Send mail, a call or a reply.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "to", "text", "call", "reply", "urgent" } },
+    .{ .name = "wait", .description = "End the turn and wait for workers or mail.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "ids", "mail", "seconds" } },
+    .{ .name = "query", .description = "Read runs, mail or plans.", .schema_json = "{\"type\":\"object\"}", .effect = .read, .fields = &.{ "from", "limit" } },
+};
+
+/// Sends a request to the scheduler and returns its reply: in the host process directly,
+/// in a runner process through request rows (`requests.zig`).
+pub const Control = struct {
+    context: *anyopaque,
+    request_fn: *const fn (context: *anyopaque, arena: Allocator, request: requests.Request) anyerror!requests.Reply,
+
+    fn request(control: Control, arena: Allocator, req: requests.Request) anyerror!requests.Reply {
+        return control.request_fn(control.context, arena, req);
+    }
+};
+
+/// Who calls the tools.
+pub const Caller = struct {
+    /// The caller's run id, or `sup:<session>` for a session.
+    id: []const u8,
+    session: []const u8,
+    cwd: []const u8,
+    /// The caller's own worker chain (JSON policy text); empty: none.
+    policy: []const u8 = "",
+    /// The plan the caller owns or works on; 0: none.
+    plan: i64 = 0,
+};
+
+pub const Coordinator = struct {
+    db: db_module.Db,
+    planner_db: db_module.Db,
+    control: Control,
+    clock: clock_module.Clock,
+    caller: Caller,
+    /// Seeds run ids: a run id is a hash of this, the time and a counter.
+    seed: u64,
+    counter: u64 = 0,
+    ring: ?*const fn (who: []const u8) void = null,
+    /// The text of the last refusal, in the arena of that call.
+    last_refusal: []const u8 = "",
+
+    /// Runs one tool call; the texts go in `arena`.
+    pub fn call(coordinator: *Coordinator, arena: Allocator, name: Name, args_json: []const u8) Allocator.Error!Result {
+        return coordinator.dispatch(arena, name, args_json) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Refused => .{ .text = coordinator.last_refusal, .failed = true },
+            error.UnknownField, error.MissingField, error.UnexpectedToken, error.InvalidCharacter, error.Overflow, error.InvalidNumber, error.InvalidEnumTag, error.SyntaxError, error.UnexpectedEndOfInput, error.DuplicateField, error.LengthMismatch => .{ .text = try std.fmt.allocPrint(arena, "{s} refused: bad arguments ({t})", .{ @tagName(name), err }), .failed = true },
+            else => .{ .text = try std.fmt.allocPrint(arena, "{s} failed: {t}", .{ @tagName(name), err }), .failed = true },
+        };
+    }
+
+    fn refuse(coordinator: *Coordinator, arena: Allocator, comptime format: []const u8, args: anytype) anyerror {
+        coordinator.last_refusal = try std.fmt.allocPrint(arena, format, args);
+        return error.Refused;
+    }
+
+    fn dispatch(coordinator: *Coordinator, arena: Allocator, name: Name, args_json: []const u8) anyerror!Result {
+        return switch (name) {
+            .start, .worker_start => coordinator.start(arena, try parse(StartArgs, arena, args_json)),
+            .plan => coordinator.plan(arena, try parse(PlanArgs, arena, args_json)),
+            .close => coordinator.close(arena, try parse(CloseArgs, arena, args_json)),
+            .review => coordinator.review(arena, try parse(ReviewArgs, arena, args_json)),
+            .msg => coordinator.msg(arena, try parse(MsgArgs, arena, args_json)),
+            .wait => coordinator.wait(arena, try parse(WaitArgs, arena, args_json)),
+            .query => coordinator.query(arena, try parse(QueryArgs, arena, args_json)),
+        };
+    }
+
+    const StartArgs = struct {
+        task: []const u8,
+        name: []const u8 = "",
+        step: u32 = 0,
+        of: []const u8 = "",
+        policy: ?std.json.Value = null,
+        model: []const u8 = "",
+        worktree: bool = false,
+        group: []const u8 = "",
+        scout: ?std.json.Value = null,
+        scout_skip: []const u8 = "",
+        lessons: []const u8 = "",
+    };
+
+    fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
+        coordinator.counter += 1;
+        var hasher: std.hash.Wyhash = .init(coordinator.seed);
+        hasher.update(std.mem.asBytes(&coordinator.counter));
+        const now = coordinator.clock.wall_ms();
+        hasher.update(std.mem.asBytes(&now));
+        hasher.update(coordinator.caller.id);
+        return run_module.new_id(buffer, hasher.final());
+    }
+
+    fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) anyerror!Result {
+        if (std.mem.trim(u8, args.task, " \t\r\n").len == 0) return coordinator.refuse(arena, "start needs a task", .{});
+        if (args.step == 0 and args.name.len == 0)
+            return coordinator.refuse(arena, "start{{}} without a step needs a name: start{{task=..., name=\"...\"}}", .{});
+        const policy_text = if (args.policy) |value| try std.json.Stringify.valueAlloc(arena, value, .{}) else "";
+        const chain = try chain_policy(arena, coordinator.caller.policy, policy_text);
+        var buffer: [19]u8 = undefined;
+        const id = coordinator.new_id(&buffer);
+        const run: Run = .{
+            .id = id,
+            .parent = coordinator.caller.id,
+            .name = args.name,
+            .cwd = coordinator.caller.cwd,
+            .task = args.task,
+            .lessons = args.lessons,
+            .model = args.model,
+            .policy = chain,
+            .worktree = args.worktree,
+            .group = args.group,
+            .of = args.of,
+            .agent = if (args.of.len != 0) .reviewer else .worker,
+            .plan = if (args.step != 0) coordinator.caller.plan else 0,
+            .step = args.step,
+            .created_ms = coordinator.clock.wall_ms(),
+        };
+        const reply = try coordinator.control.request(arena, .{ .kind = .start, .run = run });
+        if (!reply.ok) return coordinator.refuse(arena, "start refused: {s}", .{reply.@"error"});
+        if (args.step != 0 and coordinator.caller.plan != 0) {
+            _ = try planner.set_step(coordinator.planner_db, arena, coordinator.caller.plan, args.step, .{ .who = id }, coordinator.clock.wall_ms());
+        }
+        return .{
+            .text = try std.fmt.allocPrint(arena, "started {s}{s}{s}", .{ id, if (args.name.len != 0) " as " else "", args.name }),
+            .details_json = try std.fmt.allocPrint(arena, "{{\"run\":\"{s}\"}}", .{id}),
+        };
+    }
+
+    const StepArg = struct {
+        title: []const u8,
+        summary: []const u8 = "",
+        accept: []const []const u8 = &.{},
+        needs: []const u32 = &.{},
+        task: []const u8 = "",
+        name: []const u8 = "",
+        policy: ?std.json.Value = null,
+    };
+
+    const PlanArgs = struct {
+        title: []const u8 = "",
+        summary: []const u8 = "",
+        steps: []const StepArg = &.{},
+        step: u32 = 0,
+        state: []const u8 = "",
+        brief: []const u8 = "",
+    };
+
+    fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) anyerror!Result {
+        const now = coordinator.clock.wall_ms();
+        if (args.steps.len != 0) {
+            const steps = try arena.alloc(planner.StepIn, args.steps.len);
+            for (args.steps, steps) |in, *out| out.* = .{ .title = in.title, .summary = in.summary, .accept = in.accept, .needs = in.needs };
+            const id = switch (try planner.create(coordinator.planner_db, coordinator.caller.cwd, coordinator.caller.session, args.title, args.summary, steps, now)) {
+                .ok => |id| id,
+                .refused => |why| return coordinator.refuse(arena, "plan refused: {t}", .{why}),
+            };
+            coordinator.caller.plan = id;
+            var started: std.ArrayList(u8) = .empty;
+            // The first step starts now when it has a task; the others start when they are active.
+            const first = args.steps[0];
+            if (first.task.len != 0 and first.needs.len == 0) {
+                const result = try coordinator.start(arena, .{ .task = first.task, .name = first.name, .step = 1, .policy = first.policy });
+                try started.appendSlice(arena, "; ");
+                try started.appendSlice(arena, result.text);
+            }
+            return .{ .text = try std.fmt.allocPrint(arena, "created P{d} with {d} steps{s}", .{ id, steps.len, started.items }) };
+        }
+        const id = coordinator.caller.plan;
+        if (id == 0) return coordinator.refuse(arena, "no plan: plan{{title=..., steps={{...}}}} creates one", .{});
+        if (args.step != 0) {
+            const state: ?planner.StepState = if (args.state.len == 0) null else std.meta.stringToEnum(planner.StepState, args.state) orelse
+                return coordinator.refuse(arena, "unknown state {s}: todo, active, done, skipped, blocked", .{args.state});
+            return switch (try planner.set_step(coordinator.planner_db, arena, id, args.step, .{ .state = state, .brief = args.brief, .checker = coordinator.caller.id, .owner = true }, now)) {
+                .ok => |changed| .{ .text = try std.fmt.allocPrint(arena, "P{d} step {d}: {t}{s}", .{ id, args.step, changed.state, if (changed.plan_ended) "; the plan ended" else "" }) },
+                .refused => |why| coordinator.refuse(arena, "step {d} refused: {t}", .{ args.step, why }),
+            };
+        }
+        const loaded = (try planner.load(coordinator.planner_db, arena, id)) orelse return coordinator.refuse(arena, "P{d} ended or does not exist", .{id});
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.print("P{d} \"{s}\" ({t})\n", .{ id, loaded.title, loaded.state });
+        for (loaded.steps) |step| {
+            var passed: u32 = 0;
+            for (step.criteria) |criterion| passed += @intFromBool(criterion.pass orelse false);
+            try out.writer.print("  {d} {s} [{t}] {s} {d}/{d} criteria passed\n", .{ step.n, step.title, step.state, step.who, passed, step.criteria.len });
+        }
+        return .{ .text = out.written() };
+    }
+
+    const CheckArg = struct { n: u32, pass: bool, note: []const u8 = "" };
+    const CloseArgs = struct { step: u32, checks: []const CheckArg = &.{} };
+
+    fn close(coordinator: *Coordinator, arena: Allocator, args: CloseArgs) anyerror!Result {
+        const id = coordinator.caller.plan;
+        if (id == 0) return coordinator.refuse(arena, "close needs a plan", .{});
+        const checks = try arena.alloc(planner.Check, args.checks.len);
+        for (args.checks, checks) |in, *out| out.* = .{ .k = in.n, .pass = in.pass, .note = in.note };
+        return switch (try planner.set_step(coordinator.planner_db, arena, id, args.step, .{ .state = .done, .checks = checks, .checker = coordinator.caller.id, .owner = true }, coordinator.clock.wall_ms())) {
+            .ok => |changed| .{ .text = try std.fmt.allocPrint(arena, "P{d} step {d} closed{s}", .{ id, args.step, if (changed.plan_ended) "; the plan ended" else "" }) },
+            .refused => |why| coordinator.refuse(arena, "close refused: {t}", .{why}),
+        };
+    }
+
+    const ReviewArgs = struct { verdict: []const u8, text: []const u8, step: u32 = 0 };
+
+    fn review(coordinator: *Coordinator, arena: Allocator, args: ReviewArgs) anyerror!Result {
+        const verdict = std.meta.stringToEnum(planner.Verdict, args.verdict) orelse
+            return coordinator.refuse(arena, "verdict is approve or changes", .{});
+        if (verdict == .none) return coordinator.refuse(arena, "verdict is approve or changes", .{});
+        const id = coordinator.caller.plan;
+        if (id == 0 or args.step == 0) return coordinator.refuse(arena, "review needs a plan step", .{});
+        return switch (try planner.add_entry(coordinator.planner_db, id, args.step, .review, verdict, args.text, coordinator.caller.id, coordinator.clock.wall_ms())) {
+            .ok => .{ .text = try std.fmt.allocPrint(arena, "review of step {d}: {t}", .{ args.step, verdict }) },
+            .refused => |why| coordinator.refuse(arena, "review refused: {t}", .{why}),
+        };
+    }
+
+    const MsgArgs = struct { to: []const u8 = "", text: []const u8, call: bool = false, reply: i64 = 0, urgent: bool = false };
+
+    fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) anyerror!Result {
+        var to = args.to;
+        if (args.reply != 0) {
+            to = (try reply_sender(coordinator.db, arena, args.reply)) orelse return coordinator.refuse(arena, "no call {d}", .{args.reply});
+        }
+        if (to.len == 0) return coordinator.refuse(arena, "msg needs to= or reply=", .{});
+        const id = try db_module.mail_send(coordinator.db, .{ .sender = coordinator.caller.id, .recipient = to, .text = args.text, .call = args.call, .reply_to = args.reply, .urgent = args.urgent }, coordinator.clock.wall_ms());
+        if (coordinator.ring) |ring| ring(to);
+        const kind: db_module.MailKind = if (args.reply != 0) .reply else if (args.call) .call else .message;
+        return .{
+            .text = try std.fmt.allocPrint(arena, "{t} {d} queued to {s}", .{ kind, id, to }),
+            .details_json = try std.fmt.allocPrint(arena, "{{\"id\":{d},\"state\":\"queued\"}}", .{id}),
+        };
+    }
+
+    const WaitArgs = struct { ids: []const []const u8 = &.{}, mail: bool = false, seconds: i64 = 0 };
+
+    /// Ends the turn in a wait: the runner reads `details_json` and ends with it; the run
+    /// sleeps without a process.
+    fn wait(coordinator: *Coordinator, arena: Allocator, args: WaitArgs) anyerror!Result {
+        const kind: run_module.WaitKind = if (args.mail) .message else if (args.ids.len == 1) .worker else if (args.seconds > 0 and args.ids.len == 0) .timer else .children;
+        const arg = if (kind == .worker) args.ids[0] else "";
+        const until = if (args.seconds > 0) coordinator.clock.wall_ms() + args.seconds * 1000 else 0;
+        return .{
+            .text = try std.fmt.allocPrint(arena, "waiting: {t}", .{kind}),
+            .details_json = try std.json.Stringify.valueAlloc(arena, .{ .wait = .{ .kind = kind, .arg = arg, .until_ms = until } }, .{}),
+        };
+    }
+
+    const From = enum { runs, mail, plans };
+    const QueryArgs = struct { from: []const u8, limit: u32 = 20 };
+
+    fn query(coordinator: *Coordinator, arena: Allocator, args: QueryArgs) anyerror!Result {
+        const from = std.meta.stringToEnum(From, args.from) orelse return coordinator.refuse(arena, "from is runs, mail or plans", .{});
+        const limit = @min(args.limit, 200);
+        var out: std.Io.Writer.Allocating = .init(arena);
+        var count: u32 = 0;
+        switch (from) {
+            .runs => {
+                var statement = try coordinator.db.prepare("SELECT id, name, state, parent FROM run WHERE parent = ?1 OR id = ?1 ORDER BY created DESC LIMIT ?2");
+                defer statement.finalize();
+                try statement.bind_text(1, coordinator.caller.id);
+                try statement.bind_int(2, limit);
+                while (try statement.step()) : (count += 1) try out.writer.print("{s} {s} {s} parent={s}\n", .{ statement.column_text(0), statement.column_text(1), statement.column_text(2), statement.column_text(3) });
+            },
+            .mail => {
+                var statement = try coordinator.db.prepare("SELECT id, sender, recipient, read, text FROM mail WHERE sender = ?1 OR recipient = ?1 ORDER BY id DESC LIMIT ?2");
+                defer statement.finalize();
+                try statement.bind_text(1, coordinator.caller.id);
+                try statement.bind_int(2, limit);
+                while (try statement.step()) : (count += 1) try out.writer.print("{d} {s} -> {s} read={d}: {s}\n", .{ statement.column_int(0), statement.column_text(1), statement.column_text(2), statement.column_int(3), statement.column_text(4) });
+            },
+            .plans => {
+                var statement = try coordinator.planner_db.prepare("SELECT id, title, state FROM plan WHERE cwd = ?1 ORDER BY id DESC LIMIT ?2");
+                defer statement.finalize();
+                try statement.bind_text(1, coordinator.caller.cwd);
+                try statement.bind_int(2, limit);
+                while (try statement.step()) : (count += 1) try out.writer.print("P{d} {s} state={d}\n", .{ statement.column_int(0), statement.column_text(1), statement.column_int(2) });
+            },
+        }
+        try out.writer.print("{d} rows", .{count});
+        return .{ .text = out.written() };
+    }
+};
+
+fn reply_sender(db: db_module.Db, arena: Allocator, call_id: i64) anyerror!?[]const u8 {
+    var statement = try db.prepare("SELECT sender FROM mail WHERE id = ?1 AND call = 1");
+    defer statement.finalize();
+    try statement.bind_int(1, call_id);
+    if (!try statement.step()) return null;
+    return try arena.dupe(u8, statement.column_text(0));
+}
+
+fn parse(comptime T: type, arena: Allocator, args_json: []const u8) anyerror!T {
+    const text = if (args_json.len == 0) "{}" else args_json;
+    return std.json.parseFromSliceLeaky(T, arena, text, .{ .ignore_unknown_fields = false, .allocate = .alloc_always });
+}
+
+/// Joins two worker-chain policies: the rules of both, so the result is never wider
+/// than either. Each text is `{"rules":[...]}` or empty.
+pub fn chain_policy(arena: Allocator, parent: []const u8, own: []const u8) anyerror![]const u8 {
+    if (own.len == 0) return parent;
+    if (parent.len == 0) return own;
+    const Layer = struct { rules: []const std.json.Value = &.{} };
+    const a = try std.json.parseFromSliceLeaky(Layer, arena, parent, .{ .ignore_unknown_fields = true });
+    const b = try std.json.parseFromSliceLeaky(Layer, arena, own, .{ .ignore_unknown_fields = true });
+    const rules = try arena.alloc(std.json.Value, a.rules.len + b.rules.len);
+    @memcpy(rules[0..a.rules.len], a.rules);
+    @memcpy(rules[a.rules.len..], b.rules);
+    return std.json.Stringify.valueAlloc(arena, Layer{ .rules = rules }, .{});
+}
+
+/// Calls in flight in a coordination catalog at most; codemode waits for each call.
+const PENDING_MAX: u32 = 8;
+/// Coordination call ids carry this bit; the inner catalog's ids never do.
+const COORD_BIT: u32 = 1 << 30;
+
+/// A tool catalog plus the coordination tools.
+pub const CoordCatalog = struct {
+    gpa: Allocator,
+    inner: Catalog,
+    coordinator: *Coordinator,
+    tools: []const Tool,
+    slots: [PENDING_MAX]Slot,
+
+    const Slot = struct {
+        used: bool = false,
+        memory: std.heap.ArenaAllocator,
+        result: Result = .{ .text = "" },
+    };
+
+    const VTABLE: Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
+
+    pub fn init(gpa: Allocator, inner: Catalog, coordinator: *Coordinator) Allocator.Error!CoordCatalog {
+        const inner_tools = inner.list();
+        const all = try gpa.alloc(Tool, inner_tools.len + TOOLS.len);
+        @memcpy(all[0..inner_tools.len], inner_tools);
+        @memcpy(all[inner_tools.len..], &TOOLS);
+        var out: CoordCatalog = .{ .gpa = gpa, .inner = inner, .coordinator = coordinator, .tools = all, .slots = undefined };
+        for (&out.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
+        return out;
+    }
+
+    pub fn deinit(coord: *CoordCatalog) void {
+        for (&coord.slots) |*slot| slot.memory.deinit();
+        coord.gpa.free(coord.tools);
+        coord.* = undefined;
+    }
+
+    pub fn catalog(coord: *CoordCatalog) Catalog {
+        return .{ .context = coord, .vtable = &VTABLE };
+    }
+
+    fn list(context: *anyopaque) []const Tool {
+        const coord: *CoordCatalog = @ptrCast(@alignCast(context));
+        return coord.tools;
+    }
+
+    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+        const coord: *CoordCatalog = @ptrCast(@alignCast(context));
+        const tool = std.meta.stringToEnum(Name, name) orelse {
+            const id = try coord.inner.start(name, args_json, structured, stop);
+            std.debug.assert(@backingInt(id) & COORD_BIT == 0);
+            return id;
+        };
+        for (&coord.slots, 0..) |*slot, index| {
+            if (slot.used) continue;
+            _ = slot.memory.reset(.retain_capacity);
+            slot.result = if (stop.load(.acquire))
+                .{ .text = "interrupted", .failed = true }
+            else
+                try coord.coordinator.call(slot.memory.allocator(), tool, args_json);
+            slot.used = true;
+            return @fromBackingInt(COORD_BIT | @as(u32, @intCast(index)));
+        }
+        return error.OutOfMemory;
+    }
+
+    fn wait(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Result {
+        const coord: *CoordCatalog = @ptrCast(@alignCast(context));
+        const raw: u32 = @backingInt(id);
+        if (raw & COORD_BIT == 0) return coord.inner.wait(id, arena);
+        const slot = &coord.slots[raw & ~COORD_BIT];
+        std.debug.assert(slot.used);
+        slot.used = false;
+        return .{
+            .text = try arena.dupe(u8, slot.result.text),
+            .details_json = try arena.dupe(u8, slot.result.details_json),
+            .failed = slot.result.failed,
+        };
+    }
+};
