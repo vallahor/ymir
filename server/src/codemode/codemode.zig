@@ -585,7 +585,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    try helpers.setup(ev, table, runner.tools, read_file, runner.catalog_global, runner.options.checks, runner.options.log_dir);
+    try helpers.setup(ev, table, runner.tools, read_file, runner.catalog_global, runner.options.checks, runner.options.log_dir, runner.options.coordination, runner.options.stop);
     if (runner.trace != null) try trace_helpers(ev, table);
 }
 

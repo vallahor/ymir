@@ -640,21 +640,49 @@ test "codemode helpers: git and git_data run git through bash" {
     });
 }
 
-test "codemode helpers: search, lessons and lesson check their fields; their store is not here yet" {
+test "codemode helpers: search, lessons and lesson check their fields; with no coordination they are not available" {
     try expect_cases(&.{
-        .{ .source = "return select(2, pcall(search, 'q'))", .text = "search: not available in this server yet (no search index)", .calls = "" },
-        .{ .source = "return select(2, pcall(search, {qeury='x'}))", .text = "search: not available in this server yet (no search index)" },
+        .{ .source = "return select(2, pcall(search, 'q'))", .text = "search: not available in this server yet", .calls = "" },
+        .{ .source = "return select(2, pcall(search, {qeury='x'}))", .text = "search: not available in this server yet" },
         .{ .source = "return select(2, pcall(search, {}))", .text = "search: query is required (q= and text= work too); fields: query, q, text, in, limit, k, n" },
         .{ .source = "return select(2, pcall(search, {text='', limit=2}))", .text = "search: query is required (q= and text= work too); fields: query, q, text, in, limit, k, n" },
         .{ .source = "return select(2, pcall(search, {query='x', zz=1}))", .text = "search: unknown field zz; fields: query, q, text, in, limit, k, n" },
-        .{ .source = "return select(2, pcall(lessons, 'about'))", .text = "lessons: not available in this server yet (no lesson store)", .calls = "" },
-        .{ .source = "return select(2, pcall(lessons, 7))", .text = "lessons: not available in this server yet (no lesson store)" },
+        .{ .source = "return select(2, pcall(lessons, 'about'))", .text = "lessons: not available in this server yet", .calls = "" },
+        .{ .source = "return select(2, pcall(lessons, 7))", .text = "lessons: not available in this server yet" },
         .{ .source = "return select(2, pcall(lessons, {about='x', zzz=1}))", .text = "lessons: unknown field zzz; fields: about, query, q, text, file, path, symbol, since, topic, limit, id, full, items" },
         .{ .source = "return select(2, pcall(lesson, {fix={1, {}}}))", .text = "invalid value (table) at index 2 in table for 'concat'" },
-        .{ .source = "return select(2, pcall(lesson, {topic='t', rule={'a', 2}}))", .text = "lesson: not available in this server yet (no lesson store)", .calls = "" },
-        .{ .source = "return select(2, pcall(lesson))", .text = "lesson: not available in this server yet (no lesson store)" },
+        .{ .source = "return select(2, pcall(lesson, {topic='t', rule={'a', 2}}))", .text = "lesson: not available in this server yet", .calls = "" },
+        .{ .source = "return select(2, pcall(lesson))", .text = "lesson: not available in this server yet" },
         .{ .source = "return select(2, pcall(lesson, 'x'))", .text = "lesson{...}: give a table with fields id, topic, title, symptom, problem, cause, fix, rule, cites, files, paths, body, verified" },
     });
+}
+
+test "codemode helpers: search, lessons and lesson send their shaped arguments through the coordination interface" {
+    const Want = struct { source: []const u8, text: []const u8, seen: []const u8 };
+    const cases = [_]Want{
+        // search: q= is query, k= limit, in= a string is a list of one; the details are the result
+        .{ .source = "return search{q='x', ['in']='lessons', k=3}.state", .text = "queued", .seen = "search {\"in\":[\"lessons\"],\"limit\":3,\"query\":\"x\"}" },
+        .{ .source = "return search('q').id", .text = "3", .seen = "search {\"query\":\"q\"}" },
+        // lessons: a string is about, a number id; path= is file, a number since= days
+        .{ .source = "return lessons('w')", .text = "sent", .seen = "lessons {\"about\":\"w\"}" },
+        .{ .source = "return lessons{path='a', since=3, q='w'}", .text = "sent", .seen = "lessons {\"about\":\"w\",\"file\":\"a\",\"since\":\"3d\"}" },
+        .{ .source = "return lessons{id=2, full=true, about='x'}", .text = "sent", .seen = "lessons {\"full\":true,\"id\":2}" },
+        // lessons{items=true}: the items of the details
+        .{ .source = "return tostring(lessons{about='x', items=true})", .text = "nil", .seen = "lessons {\"about\":\"x\"}" },
+        // lesson: problem= is symptom, a rule= list its lines, files= a string is a list of one
+        .{ .source = "return lesson{topic='t', problem='p', rule={'a', 2}, files='f'}", .text = "sent", .seen = "lesson {\"cites\":[\"f\"],\"fix\":\"a\\n2\",\"symptom\":\"p\",\"topic\":\"t\"}" },
+    };
+    for (cases) |c| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var stop: std.atomic.Value(bool) = .init(false);
+        var desk: Desk = .{ .arena = arena };
+        var fake: Fake = .{ .arena = arena };
+        const result = try codemode.run(testing.allocator, arena, fake.catalog(), c.source, .{ .stop = &stop, .coordination = desk.coordination() });
+        try testing.expectEqualStrings(c.text, result.text);
+        try testing.expectEqualStrings(c.seen, desk.seen);
+    }
 }
 
 test "codemode helpers: claim sends its paths through the coordination interface" {
