@@ -1629,6 +1629,71 @@ test "runner: a shell line's output keeps the bash tool's cap" {
     try testing.expect(completed.len < 2 * cap.CAP + 4096);
 }
 
+test "runner: a !! shell line runs with no policy check, has x-ymir/bypass and writes a user_bypass row" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .ask);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    // In ask mode `touch` asks; with bypass it runs at once.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"command/exec\",\"params\":{\"session\":\"s_1\",\"command\":\"touch made.txt; exit 3\",\"x-ymir/bypass\":true,\"author\":{\"id\":\"u_a\",\"name\":\"A\",\"via\":\"local\"}}}");
+    try testing.expect(runner.command_runs());
+    try wait_command(&runner);
+    const ran = try fixture.take();
+    defer testing.allocator.free(ran);
+    try testing.expectEqual(@as(usize, 0), count(ran, "\"type\":\"request.opened\""));
+    try testing.expectEqual(@as(usize, 2), count(ran, "\"x-ymir/bypass\":true"));
+    try testing.expectEqual(@as(usize, 1), count(ran, "\"status\":\"failed\""));
+    try testing.expectEqual(@as(usize, 1), count(ran, "\"exit\":3,\"x-ymir/bypass\":true"));
+    try fixture.tmp.dir.access(testing.io, "made.txt", .{});
+    // A plain line has no bypass member.
+    const plain = try exec(fixture, &runner, 2, "true");
+    defer testing.allocator.free(plain);
+    try testing.expectEqual(@as(usize, 0), count(plain, "x-ymir/bypass"));
+    try respond(&runner, 3, "deny");
+
+    const path = try fixture.db_path();
+    defer testing.allocator.free(path);
+    var db = try @import("../store/sqlite.zig").Db.open(path, .read_only);
+    defer db.close();
+    var statement = try db.prepare("SELECT command, author, via, exit FROM user_bypass");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqualStrings("touch made.txt; exit 3", statement.column_text(0));
+    try testing.expectEqualStrings("u_a", statement.column_text(1));
+    try testing.expectEqualStrings("local", statement.column_text(2));
+    try testing.expectEqual(@as(i64, 3), statement.column_int(3));
+    // The plain line wrote no row.
+    try testing.expect(!try statement.step());
+}
+
+test "runner: a !! shell line from a shared client gets forbidden; nothing runs" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .full);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"command/exec\",\"params\":{\"session\":\"s_1\",\"command\":\"touch made.txt\",\"x-ymir/bypass\":true,\"author\":{\"id\":\"u_b\",\"name\":\"B\",\"via\":\"link:l_1\"}}}");
+    const refused = try fixture.take();
+    defer testing.allocator.free(refused);
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":1,\"error\":{\"code\":-32003"));
+    try testing.expectEqual(@as(usize, 0), count(refused, "\"type\":\"item.started\""));
+    try testing.expect(!runner.command_runs());
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
+}
+
 test "runner: x-ymir/start with no model: the fallback runs when the agent cannot run the model that it is set to run" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

@@ -108,6 +108,13 @@ ends the item failed. The output streams as `item.delta` and the item keeps the 
 cap. While a turn runs, `command/exec` and `command/interrupt` get `conflict`; a prompt that comes while a line runs
 waits in the queue.
 
+A `!!cmd` line (`x-ymir/bypass` true) runs as a plain child of the server with the server's environment: no hard
+locks, no policy check, no sandbox and no proxy, as in the user's own terminal. Only a local client (author `via`
+`local`) may send it; another client gets `forbidden`, because a share must not give an unsandboxed shell on the
+host. Its item data has `x-ymir/bypass: true`. Each one writes a row in the session's `user_bypass` table: the time,
+the item, the command (masked as in the audit log), the author, its `via` and the exit code (null when the command
+did not exit by itself). There is no setting that turns `!!` off.
+
 ## The audit log
 
 Every deny and every ask writes one row in the session's `policy_event` table: the time, the tool, the action, the
