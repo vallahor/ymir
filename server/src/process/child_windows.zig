@@ -289,7 +289,7 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     child.os.reaped = false;
 
     // The job is set while the child is suspended, so its own children start inside it.
-    const job_failure: ?StartFailure = make_job(child, info.hProcess);
+    const job_failure: ?StartFailure = make_job(child, info.hProcess, options.limits);
     if (job_failure) |failure| {
         _ = win32.TerminateProcess(info.hProcess, KILL_EXIT_CODE);
         _ = win32.CloseHandle(info.hThread);
@@ -310,12 +310,25 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     return null;
 }
 
-fn make_job(child: *Child, process: win32.HANDLE) ?StartFailure {
+fn make_job(child: *Child, process: win32.HANDLE, bounds: child_module.Limits) ?StartFailure {
     const job = win32.CreateJobObjectW(null, null) orelse return last_failure();
     child.os.job = job;
     var limits: win32.JOBOBJECT_EXTENDED_LIMIT_INFORMATION = .{};
     limits.BasicLimitInformation.LimitFlags = win32.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
         win32.JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    if (bounds.cpu_seconds != 0) {
+        // 100 ns units.
+        limits.BasicLimitInformation.PerJobUserTimeLimit = @as(i64, bounds.cpu_seconds) * 10_000_000;
+        limits.BasicLimitInformation.LimitFlags |= win32.JOB_OBJECT_LIMIT_JOB_TIME;
+    }
+    if (bounds.processes != 0) {
+        limits.BasicLimitInformation.ActiveProcessLimit = bounds.processes;
+        limits.BasicLimitInformation.LimitFlags |= win32.JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    }
+    if (bounds.memory_bytes != 0) {
+        limits.JobMemoryLimit = std.math.cast(usize, bounds.memory_bytes) orelse std.math.maxInt(usize);
+        limits.BasicLimitInformation.LimitFlags |= win32.JOB_OBJECT_LIMIT_JOB_MEMORY;
+    }
     if (win32.SetInformationJobObject(job, win32.JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, &limits, @sizeOf(win32.JOBOBJECT_EXTENDED_LIMIT_INFORMATION)) == 0) {
         return last_failure();
     }

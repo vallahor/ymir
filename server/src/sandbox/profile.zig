@@ -1,0 +1,533 @@
+//! The sandbox profile: what a sandboxed process may write, read and reach. Every path in a
+//! profile is a real path (links resolved): the kernel matches the real path, so a root under
+//! `/var/folders/...` would deny nothing on macOS, where the kernel sees `/private/var/...`.
+//!
+//! A profile borrows its slices; `build` fills one from the session's roots and the policy's
+//! denials into an arena that the caller owns.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const builtin = @import("builtin");
+const paths = @import("../platform/paths.zig");
+const process = @import("../process/root.zig");
+
+pub const Limits = process.child.Limits;
+
+/// The network of a sandboxed process, from closed to open: `off` (none), `localhost` (only
+/// local addresses), `allowlist` (only the proxy, which allows the listed hosts), `on` (open).
+pub const NetMode = enum {
+    off,
+    localhost,
+    allowlist,
+    on,
+
+    pub fn parse(text: []const u8) ?NetMode {
+        return std.meta.stringToEnum(NetMode, text);
+    }
+};
+
+/// An ordered rule on a tree under the write roots: a later rule wins.
+pub const Rule = struct {
+    path: []const u8,
+    write: bool,
+};
+
+/// A tree that a `deny file.write` (`read` false) or `deny file.read` (`read` true: no read and
+/// no write) rule denies. `why` names the rule and its layer for the refusal's hint line.
+pub const Deny = struct {
+    path: []const u8,
+    read: bool,
+    why: []const u8,
+};
+
+/// A path no process may read or write: a tree, or one file.
+pub const Hide = struct {
+    path: []const u8,
+    tree: bool,
+};
+
+pub const Net = struct {
+    mode: NetMode = .allowlist,
+    /// The proxy's ports on 127.0.0.1; 0 when the proxy did not start.
+    http_port: u16 = 0,
+    socks_port: u16 = 0,
+    /// The shell's own proxy token: it names the shell to the proxy.
+    token: []const u8 = "",
+
+    /// The mode the process gets: an allowlist without a proxy is the closed `localhost`.
+    pub fn effective(net: Net) NetMode {
+        if (net.mode == .allowlist and (net.http_port == 0 or net.socks_port == 0)) return .localhost;
+        return net.mode;
+    }
+};
+
+pub const Profile = struct {
+    /// The writable trees: the workspace, the session's temp folder, the shared temp folders
+    /// and the tool caches.
+    write_roots: []const []const u8 = &.{},
+    /// Read-only trees under the write roots (git hooks and config) and writable ones again.
+    write_rules: []const Rule = &.{},
+    hide: []const Hide = &.{},
+    deny: []const Deny = &.{},
+    /// The sandboxed program's own trees: writable with their `name.*` siblings, never hidden.
+    own: []const []const u8 = &.{},
+    /// Unix sockets no process may connect to (the ssh agent signs as the user).
+    sockets_deny: []const []const u8 = &.{},
+    /// Folders and links on the way to a hidden, denied or read-only path: a move of one of
+    /// them would take the path out from under its rule (Seatbelt rules follow the path).
+    guarded: []const []const u8 = &.{},
+    net: Net = .{},
+    limits: Limits = .{},
+    /// The environment keys the process gets; null: every key the caller passes.
+    env_allow: ?[]const []const u8 = null,
+
+    /// A hash of every field: the shell pool keeps shells of one profile apart.
+    pub fn key(profile: *const Profile) u64 {
+        var hasher: std.hash.Wyhash = .init(0x79_6d_69_72);
+        hash_list(&hasher, profile.write_roots);
+        for (profile.write_rules) |rule| {
+            hash_text(&hasher, rule.path);
+            hasher.update(&.{@intFromBool(rule.write)});
+        }
+        hasher.update("|");
+        for (profile.hide) |hide| {
+            hash_text(&hasher, hide.path);
+            hasher.update(&.{@intFromBool(hide.tree)});
+        }
+        hasher.update("|");
+        for (profile.deny) |deny| {
+            hash_text(&hasher, deny.path);
+            hasher.update(&.{@intFromBool(deny.read)});
+        }
+        hasher.update("|");
+        hash_list(&hasher, profile.own);
+        hash_list(&hasher, profile.sockets_deny);
+        hash_list(&hasher, profile.guarded);
+        hasher.update(&.{@backingInt(profile.net.effective())});
+        hasher.update(std.mem.asBytes(&profile.net.http_port));
+        hasher.update(std.mem.asBytes(&profile.net.socks_port));
+        hash_text(&hasher, profile.net.token);
+        hasher.update(std.mem.asBytes(&profile.limits.file_size_bytes));
+        hasher.update(std.mem.asBytes(&profile.limits.cpu_seconds));
+        hasher.update(std.mem.asBytes(&profile.limits.processes));
+        hasher.update(std.mem.asBytes(&profile.limits.memory_bytes));
+        if (profile.env_allow) |keys| hash_list(&hasher, keys) else hasher.update("*");
+        return hasher.final();
+    }
+
+    /// True when `path` is in a write root (or an own tree) and no later read-only rule or
+    /// denial takes it back.
+    pub fn writable(profile: *const Profile, path: []const u8) bool {
+        var result = false;
+        for (profile.write_roots) |root| {
+            if (in_tree(path, root)) result = true;
+        }
+        for (profile.own) |root| {
+            if (in_tree(path, root)) result = true;
+        }
+        for (profile.write_rules) |rule| {
+            if (in_tree(path, rule.path)) result = rule.write;
+        }
+        for (profile.deny) |deny| {
+            if (in_tree(path, deny.path)) result = false;
+        }
+        return result;
+    }
+};
+
+fn hash_text(hasher: *std.hash.Wyhash, text: []const u8) void {
+    hasher.update(text);
+    hasher.update(&.{0});
+}
+
+fn hash_list(hasher: *std.hash.Wyhash, items: []const []const u8) void {
+    for (items) |item| hash_text(hasher, item);
+    hasher.update("|");
+}
+
+const SEPARATOR = std.fs.path.sep;
+
+/// True when `path` is `tree` or inside it (both real, absolute paths).
+pub fn in_tree(path: []const u8, tree: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, tree)) return false;
+    if (path.len == tree.len) return true;
+    if (tree.len > 0 and tree[tree.len - 1] == SEPARATOR) return true;
+    return path[tree.len] == SEPARATOR or path[tree.len] == '/';
+}
+
+/// The tree an absolute path glob of a deny rule names exactly, or null. Seatbelt and bwrap
+/// deny trees, not globs: a literal path that is not a folder, or `<literal>/**`. Any other
+/// glob (`**/.env`, `src/*.key`, `a/*/b/**`) would deny a wider tree than the rule says, so it
+/// stays with the code check. A literal folder names the folder only, not what is in it.
+pub fn glob_tree(glob: []const u8, folder: bool) ?[]const u8 {
+    if (!std.fs.path.isAbsolute(glob)) return null;
+    const suffix = "/**";
+    const literal = if (std.mem.endsWith(u8, glob, suffix)) glob[0 .. glob.len - suffix.len] else glob;
+    if (literal.len == 0 or std.mem.eql(u8, literal, "/")) return null;
+    if (std.mem.findAny(u8, literal, "*?[{|") != null) return null;
+    if (literal.len == glob.len and folder) return null;
+    return literal;
+}
+
+/// A deny rule of the policy, its pattern already expanded (`~`, named sets) to an absolute
+/// glob. The policy module gives these; the profile keeps the ones that name a tree.
+pub const DenyPattern = struct {
+    pattern: []const u8,
+    read: bool,
+    why: []const u8,
+};
+
+/// What `build` needs: the session's trees and the policy's lists. Paths may be links or
+/// missing; `build` resolves them.
+pub const Inputs = struct {
+    /// The writable trees of the session (the workspace and its private temp folder).
+    write: []const []const u8,
+    /// The user's home folder (tool caches, the guard stops below it); empty: none.
+    home: []const u8 = "",
+    /// The system temp folder (writable for compilers and tools); empty: none.
+    temp: []const u8 = "",
+    /// Read-only trees under the write roots past the git ones (ymir's state in a project).
+    rules: []const Rule = &.{},
+    /// The floor's paths (`@ymir_state`, `@secrets`) and other trees to hide.
+    hide: []const Hide = &.{},
+    deny: []const DenyPattern = &.{},
+    own: []const []const u8 = &.{},
+    sockets_deny: []const []const u8 = &.{},
+    net: Net = .{},
+    limits: Limits = .{},
+    env_allow: ?[]const []const u8 = null,
+};
+
+/// Home-relative trees that development tools write their caches to.
+pub const CACHE_TREES = [_][]const u8{ ".cache", "Library/Caches", ".npm", ".cargo", "go/pkg" };
+
+/// The most entries of one list in a profile. Seatbelt's compile time grows fast with the
+/// rule count (about 6 ms for an empty profile, +2.5 ms at 80 hidden paths), so the lists stay
+/// short; the code check covers what does not fit.
+pub const LIST_MAX = 128;
+/// The most folders above one path that the guard walks.
+const DEPTH_MAX = 64;
+/// The most linked worktrees whose `config.worktree` stays read-only.
+const WORKTREES_MAX = 64;
+
+pub const BuildError = error{ OutOfMemory, TooManyEntries };
+
+/// A profile from the session's trees and the policy: every path resolved, the shared temp
+/// folders and caches added, git's hooks and config kept read-only inside a writable `.git`,
+/// the deny rules that name a tree lowered to denials, and the guarded folders computed.
+pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Profile {
+    var write: std.ArrayList([]const u8) = .empty;
+    var rules: std.ArrayList(Rule) = .empty;
+    for (inputs.write) |root| {
+        const real = real_path_lenient(arena, io, root) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotAbsolute => continue,
+        };
+        try append_unique(arena, &write, real);
+        try git_rules(arena, io, real, &rules);
+    }
+    if (inputs.temp.len > 0) {
+        if (real_path_lenient(arena, io, inputs.temp)) |temp| {
+            try append_unique(arena, &write, temp);
+            // macOS: the per-user folder above T/ holds C/ (clang and swift caches).
+            if (builtin.os.tag == .macos) {
+                if (std.fs.path.dirname(temp)) |parent| try append_unique(arena, &write, parent);
+            }
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotAbsolute => {},
+        }
+    }
+    if (builtin.os.tag != .windows) {
+        if (exists(io, "/tmp")) try append_unique(arena, &write, try real_path_lenient_abs(arena, io, "/tmp"));
+    }
+    var home: []const u8 = "";
+    if (inputs.home.len > 0) {
+        home = real_path_lenient(arena, io, inputs.home) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotAbsolute => "",
+        };
+        if (home.len > 0) {
+            for (CACHE_TREES) |tree| {
+                const path = try std.fs.path.join(arena, &.{ home, tree });
+                if (exists(io, path)) try append_unique(arena, &write, try real_path_lenient_abs(arena, io, path));
+            }
+        }
+    }
+    for (inputs.rules) |rule| {
+        try rules.append(arena, .{ .path = try real_path_lenient_abs(arena, io, rule.path), .write = rule.write });
+    }
+
+    var hide: std.ArrayList(Hide) = .empty;
+    for (inputs.hide) |item| {
+        const real = try real_path_lenient_abs(arena, io, item.path);
+        if (is_own(inputs.own, real)) continue;
+        try hide.append(arena, .{ .path = real, .tree = item.tree });
+    }
+    var deny: std.ArrayList(Deny) = .empty;
+    for (inputs.deny) |item| {
+        const folder = is_folder(io, item.pattern);
+        const tree = glob_tree(item.pattern, folder) orelse continue;
+        try deny.append(arena, .{ .path = try real_path_lenient_abs(arena, io, tree), .read = item.read, .why = item.why });
+    }
+    var own: std.ArrayList([]const u8) = .empty;
+    for (inputs.own) |tree| try own.append(arena, try real_path_lenient_abs(arena, io, tree));
+    var sockets: std.ArrayList([]const u8) = .empty;
+    for (inputs.sockets_deny) |socket| try sockets.append(arena, try real_path_lenient_abs(arena, io, socket));
+
+    if (write.items.len > LIST_MAX or rules.items.len > LIST_MAX or hide.items.len > LIST_MAX or
+        deny.items.len > LIST_MAX or own.items.len > LIST_MAX or sockets.items.len > LIST_MAX)
+    {
+        return error.TooManyEntries;
+    }
+
+    var profile: Profile = .{
+        .write_roots = write.items,
+        .write_rules = rules.items,
+        .hide = hide.items,
+        .deny = deny.items,
+        .own = own.items,
+        .sockets_deny = sockets.items,
+        .net = inputs.net,
+        .limits = inputs.limits,
+        .env_allow = inputs.env_allow,
+    };
+    var raw: std.ArrayList([]const u8) = .empty;
+    for (inputs.hide) |item| try raw.append(arena, item.path);
+    for (inputs.rules) |rule| {
+        if (!rule.write) try raw.append(arena, rule.path);
+    }
+    profile.guarded = try guarded_folders(arena, io, &profile, raw.items, home);
+    return profile;
+}
+
+/// Inside a writable `.git` folder: the hooks folder, `config`, `config.worktree` and each
+/// linked worktree's `config.worktree` stay read-only. Git runs hooks and config commands
+/// later, outside the sandbox, and neither shows in a diff. Tracked hook folders (`.husky`)
+/// stay writable: they show in the diff.
+fn git_rules(arena: std.mem.Allocator, io: std.Io, root: []const u8, rules: *std.ArrayList(Rule)) BuildError!void {
+    const git = try std.fs.path.join(arena, &.{ root, ".git" });
+    if (!is_folder(io, git)) return;
+    for ([_][]const u8{ "hooks", "config", "config.worktree" }) |name| {
+        try rules.append(arena, .{ .path = try std.fs.path.join(arena, &.{ git, name }), .write = false });
+    }
+    const worktrees = try std.fs.path.join(arena, &.{ git, "worktrees" });
+    var dir = std.Io.Dir.cwd().openDir(io, worktrees, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var iterator = dir.iterate();
+    var count: u32 = 0;
+    while (count < WORKTREES_MAX) : (count += 1) {
+        const entry = (iterator.next(io) catch return) orelse return;
+        if (entry.kind != .directory) continue;
+        try rules.append(arena, .{
+            .path = try std.fs.path.join(arena, &.{ worktrees, entry.name, "config.worktree" }),
+            .write = false,
+        });
+    }
+}
+
+fn is_own(own: []const []const u8, path: []const u8) bool {
+    for (own) |tree| {
+        if (in_tree(path, tree)) return true;
+    }
+    return false;
+}
+
+fn append_unique(arena: std.mem.Allocator, list: *std.ArrayList([]const u8), item: []const u8) BuildError!void {
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, item)) return;
+    }
+    try list.append(arena, item);
+}
+
+/// The folders above each guarded path (hidden, denied, read-only), below the home folder or
+/// the root, and the links on the way to each path as given (a link's real parent joined with
+/// its own name). A move of any of them would move the path away from its rule.
+fn guarded_folders(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    profile: *const Profile,
+    given: []const []const u8,
+    home: []const u8,
+) BuildError![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var targets: std.ArrayList([]const u8) = .empty;
+    for (profile.hide) |item| try targets.append(arena, item.path);
+    for (profile.write_rules) |rule| {
+        if (!rule.write) try targets.append(arena, rule.path);
+    }
+    for (profile.deny) |item| try targets.append(arena, item.path);
+    for (targets.items) |target| {
+        var folder = std.fs.path.dirname(target);
+        var depth: u32 = 0;
+        while (folder) |current| : (depth += 1) {
+            if (depth >= DEPTH_MAX) break;
+            if (current.len <= 1) break;
+            if (home.len > 0 and (std.mem.eql(u8, current, home) or in_tree(home, current))) break;
+            if (contains(out.items, current)) break;
+            try out.append(arena, current);
+            folder = std.fs.path.dirname(current);
+        }
+    }
+    for (given) |path| {
+        if (!std.fs.path.isAbsolute(path)) continue;
+        var current: ?[]const u8 = path;
+        var depth: u32 = 0;
+        while (current) |at| : (depth += 1) {
+            if (depth >= DEPTH_MAX or at.len <= 1) break;
+            if (is_link(io, at)) {
+                const parent = std.fs.path.dirname(at) orelse break;
+                const real_parent = try real_path_lenient_abs(arena, io, parent);
+                const link = try std.fs.path.join(arena, &.{ real_parent, std.fs.path.basename(at) });
+                if (!contains(out.items, link)) try out.append(arena, link);
+            }
+            current = std.fs.path.dirname(at);
+        }
+    }
+    if (out.items.len > LIST_MAX * 4) return error.TooManyEntries;
+    return out.items;
+}
+
+fn contains(items: []const []const u8, item: []const u8) bool {
+    for (items) |existing| {
+        if (std.mem.eql(u8, existing, item)) return true;
+    }
+    return false;
+}
+
+fn exists(io: std.Io, path: []const u8) bool {
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return true;
+}
+
+fn is_folder(io: std.Io, path: []const u8) bool {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return stat.kind == .directory;
+}
+
+fn is_link(io: std.Io, path: []const u8) bool {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    return stat.kind == .sym_link;
+}
+
+/// The real path of `path`, also when its last parts do not exist yet: the longest existing
+/// prefix is resolved and the rest is joined to it, so a rule on a missing tree still holds
+/// when the tree appears.
+pub fn real_path_lenient(arena: std.mem.Allocator, io: std.Io, path: []const u8) error{ OutOfMemory, NotAbsolute }![]const u8 {
+    if (!std.fs.path.isAbsolute(path)) return error.NotAbsolute;
+    var head: []const u8 = path;
+    var depth: u32 = 0;
+    while (depth < DEPTH_MAX) : (depth += 1) {
+        if (paths.real_path(arena, io, head)) |real| {
+            const rest = std.mem.trimStart(u8, path[head.len..], "/\\");
+            if (rest.len == 0) return real;
+            return std.fs.path.join(arena, &.{ real, rest });
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+        head = std.fs.path.dirname(head) orelse break;
+    }
+    return arena.dupe(u8, path);
+}
+
+fn real_path_lenient_abs(arena: std.mem.Allocator, io: std.Io, path: []const u8) BuildError![]const u8 {
+    return real_path_lenient(arena, io, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // A relative path stays as given: it matches nothing, and the code check holds.
+        error.NotAbsolute => return arena.dupe(u8, path),
+    };
+}
+
+const testing = std.testing;
+
+test "sandbox profile: a deny glob becomes a tree only when the tree is the rule" {
+    try testing.expectEqualStrings("/p/locked", glob_tree("/p/locked/**", false).?);
+    try testing.expectEqualStrings("/p/key.pem", glob_tree("/p/key.pem", false).?);
+    // A literal folder names the folder only.
+    try testing.expectEqual(@as(?[]const u8, null), glob_tree("/p/dir", true));
+    try testing.expectEqualStrings("/p/dir", glob_tree("/p/dir/**", true).?);
+    try testing.expectEqual(@as(?[]const u8, null), glob_tree("/p/**/.env", false));
+    try testing.expectEqual(@as(?[]const u8, null), glob_tree("/p/src/*.key", false));
+    try testing.expectEqual(@as(?[]const u8, null), glob_tree("/p/a/*/b/**", false));
+    try testing.expectEqual(@as(?[]const u8, null), glob_tree("relative/**", false));
+    try testing.expectEqual(@as(?[]const u8, null), glob_tree("/**", false));
+}
+
+test "sandbox profile: the key tells profiles apart" {
+    const a: Profile = .{ .write_roots = &.{"/w"}, .net = .{ .mode = .off } };
+    var b = a;
+    try testing.expectEqual(a.key(), b.key());
+    b.net.mode = .on;
+    try testing.expect(a.key() != b.key());
+    const c: Profile = .{ .write_roots = &.{ "/w", "/x" }, .net = .{ .mode = .off } };
+    const d: Profile = .{ .write_roots = &.{"/w/x"}, .net = .{ .mode = .off } };
+    try testing.expect(c.key() != d.key());
+    // An allowlist without the proxy is closed: the same shell as `localhost`.
+    const e: Profile = .{ .net = .{ .mode = .allowlist } };
+    const f: Profile = .{ .net = .{ .mode = .localhost } };
+    try testing.expectEqual(e.key(), f.key());
+}
+
+test "sandbox profile: writable follows the roots, the rules in order and the denials" {
+    const profile: Profile = .{
+        .write_roots = &.{"/p"},
+        .write_rules = &.{ .{ .path = "/p/.ymir/local", .write = false }, .{ .path = "/p/.ymir/local/worktrees", .write = true } },
+        .deny = &.{.{ .path = "/p/locked", .read = false, .why = "r" }},
+    };
+    try testing.expect(profile.writable("/p/a"));
+    try testing.expect(!profile.writable("/q/a"));
+    try testing.expect(!profile.writable("/pq"));
+    try testing.expect(!profile.writable("/p/.ymir/local/x"));
+    try testing.expect(profile.writable("/p/.ymir/local/worktrees/w/x"));
+    try testing.expect(!profile.writable("/p/locked/a"));
+}
+
+test "sandbox profile: build resolves roots, adds git rules, lowers denials and guards parents" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    try tmp.dir.createDirPath(io, "root/.git/hooks");
+    try tmp.dir.createDirPath(io, "root/.git/worktrees/w1");
+    try tmp.dir.createDirPath(io, "lreal/.hidden");
+    try tmp.dir.symLink(io, "lreal", "lsub", .{ .is_directory = true });
+    const hidden = try std.fs.path.join(arena, &.{ base, "lsub/.hidden" });
+    const locked = try std.fs.path.join(arena, &.{ root, "locked/**" });
+    const wide = try std.fs.path.join(arena, &.{ root, "**/.env" });
+    const profile = try build(arena, io, .{
+        .write = &.{root},
+        .hide = &.{.{ .path = hidden, .tree = true }},
+        .deny = &.{
+            .{ .pattern = locked, .read = false, .why = "the project policy rule \"deny file.write locked/**\"" },
+            .{ .pattern = wide, .read = true, .why = "wide" },
+        },
+    });
+    const real_root = try paths.real_path(arena, io, root);
+    try testing.expectEqualStrings(real_root, profile.write_roots[0]);
+    try testing.expect(contains(profile.write_roots, try paths.real_path(arena, io, "/tmp")));
+    var hooks = false;
+    var worktree_config = false;
+    for (profile.write_rules) |rule| {
+        if (std.mem.endsWith(u8, rule.path, ".git/hooks") and !rule.write) hooks = true;
+        if (std.mem.endsWith(u8, rule.path, "worktrees/w1/config.worktree") and !rule.write) worktree_config = true;
+    }
+    try testing.expect(hooks);
+    try testing.expect(worktree_config);
+    // The wide glob stays with the code check; the tree glob becomes a denial (missing tree).
+    try testing.expectEqual(@as(usize, 1), profile.deny.len);
+    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ real_root, "locked" }), profile.deny[0].path);
+    // The hidden path is stored by its real spelling.
+    const real_base = try paths.real_path(arena, io, base);
+    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ real_base, "lreal/.hidden" }), profile.hide[0].path);
+    // Guarded: the folder above the hidden path, the link on its way, the folder above .git/hooks.
+    try testing.expect(contains(profile.guarded, try std.fs.path.join(arena, &.{ real_base, "lreal" })));
+    try testing.expect(contains(profile.guarded, try std.fs.path.join(arena, &.{ real_base, "lsub" })));
+    try testing.expect(contains(profile.guarded, try std.fs.path.join(arena, &.{ real_root, ".git" })));
+    try testing.expect(contains(profile.guarded, real_root));
+}

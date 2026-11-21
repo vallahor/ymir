@@ -99,7 +99,7 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     const devnull = c.open("/dev/null", .{ .CLOEXEC = true });
     if (devnull < 0) return failure_from_errno(errno_now());
     defer fd_module.close(devnull);
-    if (options.stdio) |stdio| return start_with_stdio(child, path, argv, envp, cwd, stdio.in_out, stdio.err orelse devnull);
+    if (options.stdio) |stdio| return start_with_stdio(child, path, argv, envp, cwd, stdio.in_out, stdio.err orelse devnull, options.limits);
     const input: c.fd_t = if (options.stdin.len > 0) (input_pipe(options.stdin) orelse return system_failure()) else devnull;
     defer if (input != devnull) fd_module.close(input);
     const out = fd_module.pipe_cloexec() catch return failure_from_errno(errno_now());
@@ -114,7 +114,7 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     };
 
     const pid = c.fork();
-    if (pid == 0) exec_in_child(path, argv, envp, cwd, input, out[1], err_pipe[1], report[1]);
+    if (pid == 0) exec_in_child(path, argv, envp, cwd, input, out[1], err_pipe[1], report[1], options.limits);
     fd_module.close(out[1]);
     fd_module.close(err_pipe[1]);
     fd_module.close(report[1]);
@@ -214,10 +214,11 @@ fn start_with_stdio(
     cwd: ?[*:0]const u8,
     in_out: c.fd_t,
     err_fd: c.fd_t,
+    limits: child_module.Limits,
 ) ?StartFailure {
     const report = fd_module.pipe_cloexec() catch return failure_from_errno(errno_now());
     const pid = c.fork();
-    if (pid == 0) exec_in_child(path, argv, envp, cwd, in_out, in_out, err_fd, report[1]);
+    if (pid == 0) exec_in_child(path, argv, envp, cwd, in_out, in_out, err_fd, report[1], limits);
     fd_module.close(report[1]);
     if (pid < 0) {
         const code = errno_now();
@@ -258,9 +259,14 @@ fn exec_in_child(
     stdout_fd: c.fd_t,
     stderr_fd: c.fd_t,
     report_fd: c.fd_t,
+    limits: child_module.Limits,
 ) noreturn {
     // A new session: own process group, no controlling terminal.
     _ = c.setsid();
+    if (limits.file_size_bytes != 0) set_limit(.FSIZE, limits.file_size_bytes, report_fd);
+    if (limits.cpu_seconds != 0) set_limit(.CPU, limits.cpu_seconds, report_fd);
+    if (limits.processes != 0) set_limit(.NPROC, limits.processes, report_fd);
+    if (limits.memory_bytes != 0) set_limit(c.rlimit_resource.AS, limits.memory_bytes, report_fd);
     if (c.dup2(stdin_fd, 0) < 0) report_and_exit(report_fd);
     if (c.dup2(stdout_fd, 1) < 0) report_and_exit(report_fd);
     if (c.dup2(stderr_fd, 2) < 0) report_and_exit(report_fd);
@@ -278,6 +284,13 @@ fn exec_in_child(
     _ = c.sigprocmask(c.SIG.SETMASK, &empty, null);
     _ = c.execve(path, argv, envp);
     report_and_exit(report_fd);
+}
+
+/// Sets the soft and hard bound of one resource; a refused bound fails the start, so a child
+/// never runs without the bound it was given.
+fn set_limit(resource: c.rlimit_resource, value: u64, report_fd: c.fd_t) void {
+    const bound: c.rlimit = .{ .cur = value, .max = value };
+    if (c.setrlimit(resource, &bound) < 0) report_and_exit(report_fd);
 }
 
 fn report_and_exit(report_fd: c.fd_t) noreturn {
