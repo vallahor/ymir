@@ -7,6 +7,7 @@
 //! - `fs`: whole-file reads and writes, folders.
 //! - `path`: path text (join, dir, base, ext).
 //! - `proc.run`: an argv process run, never through a shell, that returns how the program ended.
+//! - `sqlite.read`: the rows of one statement on a database file opened read-only.
 //! - `env.get`: the environment.
 //! - `time`: wall and monotonic clocks, sleep.
 //! - `arg`: the script's path at index 0 and its arguments from 1.
@@ -21,6 +22,7 @@ const lib = @import("lib.zig");
 const cm_io = @import("support/io.zig");
 const child = @import("../process/child.zig");
 const clock = @import("../clock.zig");
+const sqlite = @import("../store/sqlite.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -37,6 +39,10 @@ pub const PROC_OUTPUT_MAX: u32 = 16 << 20;
 pub const LIST_MAX: usize = 1 << 20;
 /// The most parts path.join takes.
 pub const JOIN_MAX: usize = 256;
+/// The most rows sqlite.read returns.
+pub const SQLITE_ROWS_MAX: u32 = 1 << 20;
+/// The most column bytes sqlite.read returns in all.
+pub const SQLITE_BYTES_MAX: u64 = 64 << 20;
 
 /// What the script library needs from the process. It is `Eval.lib_ctx` during the run.
 pub const Context = struct {
@@ -74,6 +80,7 @@ pub fn setup(ev: *Eval) Error!void {
     });
     try value.raw_set_str(&ev.o, ev.arena, p, "sep", try value.str_copy(&ev.o, ev.arena, if (builtin.os.tag == .windows) "\\" else "/"));
     _ = try add_table(ev, "proc", &.{.{ "run", proc_run }});
+    _ = try add_table(ev, "sqlite", &.{.{ "read", sqlite_read }});
     _ = try add_table(ev, "env", &.{.{ "get", env_get }});
     _ = try add_table(ev, "time", &.{ .{ "now", time_now }, .{ "clock", time_clock }, .{ "sleep", time_sleep } });
 }
@@ -262,7 +269,10 @@ fn path_ext(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 
 /// proc.run(argv [, options]): runs argv[1] with the other items as its arguments, never through
 /// a shell, with the script's environment. options: cwd (a folder), timeout (seconds; the
-/// program and its process group or job are killed after it).
+/// program and its process group or job are killed after it), stdin (text the program reads,
+/// then the end of the stream; at most `child.STDIN_MAX` bytes; else the null device), env (a
+/// table of NAME = value added to the script's environment; a name that is there already gets
+/// the new value).
 /// Returns a table: started (false when the program could not start), ok (it exited with 0),
 /// exit (the exit code), signal (the POSIX signal that ended it), crash (the Windows exception
 /// code that ended it), timed_out, stdout, stderr, truncated (an output was over
@@ -283,8 +293,17 @@ fn proc_run(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     }
     var cwd: ?[]const u8 = null;
     var timeout_ns: ?u64 = null;
+    var stdin: []const u8 = "";
+    var extra: []const [2][]const u8 = &.{};
     const opts = lib.arg(args, 1);
     if (opts.kind == .table) {
+        const i = value.raw_get_str(&ev.o, opts.u.t, "stdin");
+        if (i.kind == .string) {
+            stdin = try ev.arena.dupe(u8, value.as_str(&ev.o, i));
+            if (stdin.len > child.STDIN_MAX) return lib.arg_error(ev, 1, "run", try std.fmt.allocPrint(ev.arena, "stdin is over {d} bytes", .{child.STDIN_MAX}));
+        } else if (i.kind != .nil) return lib.arg_error(ev, 1, "run", "stdin is not a string");
+        const e = value.raw_get_str(&ev.o, opts.u.t, "env");
+        if (e.kind == .table) extra = try env_extra(ev, e.u.t) else if (e.kind != .nil) return lib.arg_error(ev, 1, "run", "env is not a table");
         const c = value.raw_get_str(&ev.o, opts.u.t, "cwd");
         if (c.kind == .string) cwd = try ev.arena.dupe(u8, value.as_str(&ev.o, c)) else if (c.kind != .nil) return lib.arg_error(ev, 1, "run", "cwd is not a string");
         const s = value.raw_get_str(&ev.o, opts.u.t, "timeout");
@@ -297,15 +316,20 @@ fn proc_run(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const c = ctx_of(ev);
     const names = c.env.keys();
     const values = c.env.values();
-    if (names.len > child.ENV_MAX) return eval.throw_at_caller(ev, "run: the environment has too many variables");
-    const env = try ev.arena.alloc([]const u8, names.len);
-    for (env, names, values) |*e, k, v| e.* = try std.fmt.allocPrint(ev.arena, "{s}={s}", .{ k, v });
+    var env: std.ArrayList([]const u8) = .empty;
+    for (names, values) |k, v| {
+        if (env_has(extra, k)) continue;
+        try env.append(ev.arena, try std.fmt.allocPrint(ev.arena, "{s}={s}", .{ k, v }));
+    }
+    for (extra) |kv| try env.append(ev.arena, try std.fmt.allocPrint(ev.arena, "{s}={s}", .{ kv[0], kv[1] }));
+    if (env.items.len > child.ENV_MAX) return eval.throw_at_caller(ev, "run: the environment has too many variables");
 
     var system: clock.SystemClock = .init(c.io);
     var out = child.run(c.gpa, c.io, system.clock(), .{
         .argv = argv,
-        .env = env,
+        .env = env.items,
         .cwd = cwd,
+        .stdin = stdin,
         .capture_max = PROC_OUTPUT_MAX,
     }, timeout_ns) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -344,6 +368,90 @@ fn proc_run(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     if (out.timed_out) why = "the timeout passed; the program was killed";
     if (why) |w| try set(ev, r, "error", try str(ev, w));
     return lib.ret1(ev, value.table_value(r));
+}
+
+/// The NAME = value pairs of proc.run's env option. A name is a non-empty string without
+/// "=" or a zero byte; a value is a string or a number.
+fn env_extra(ev: *Eval, t: TableId) Error![]const [2][]const u8 {
+    var pairs: std.ArrayList([2][]const u8) = .empty;
+    var key = NIL;
+    while (true) {
+        const n = value.table_next(&ev.o, t, key) orelse return lib.arg_error(ev, 1, "run", "env changed during the call");
+        if (n.k.kind == .nil) break;
+        if (pairs.items.len >= child.ENV_MAX) return lib.arg_error(ev, 1, "run", "env has too many variables");
+        key = n.k;
+        if (n.k.kind != .string) return lib.arg_error(ev, 1, "run", "an env name is not a string");
+        const name = try ev.arena.dupe(u8, value.as_str(&ev.o, n.k));
+        if (name.len == 0 or std.mem.findAny(u8, name, "=\x00") != null) {
+            return lib.arg_error(ev, 1, "run", try std.fmt.allocPrint(ev.arena, "env name \"{s}\" is empty or holds \"=\" or a zero byte", .{name}));
+        }
+        var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+        const text = switch (n.v.kind) {
+            .string, .int, .float => try ev.arena.dupe(u8, value.basic_tostring(&ev.o, &buf, n.v)),
+            else => return lib.arg_error(ev, 1, "run", try std.fmt.allocPrint(ev.arena, "env {s} is a {s}, not a string", .{ name, value.type_name(n.v) })),
+        };
+        try pairs.append(ev.arena, .{ name, text });
+    }
+    return pairs.items;
+}
+
+/// True when `name` is one of the pairs; Windows names ignore case.
+fn env_has(pairs: []const [2][]const u8, name: []const u8) bool {
+    for (pairs) |kv| {
+        const same = if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(kv[0], name) else std.mem.eql(u8, kv[0], name);
+        if (same) return true;
+    }
+    return false;
+}
+
+// ---- sqlite ----
+
+/// sqlite.read(file, sql): runs the first statement of sql on the database file, opened
+/// read-only. Returns the rows (each an array of the column values: integer, number, string
+/// for text and blobs, nil for NULL) and the column names; or nil and a message. At most
+/// `SQLITE_ROWS_MAX` rows and `SQLITE_BYTES_MAX` column bytes.
+fn sqlite_read(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const file = try check_text(ev, args, 0, "read");
+    const sql = try check_text(ev, args, 1, "read");
+    const file_z = try ev.arena.dupeSentinel(u8, file, 0);
+    var db = sqlite.Db.open(file_z, .read_only) catch |e| return fail(ev, file, e);
+    defer db.close();
+    var statement = db.prepare(sql) catch |e| return sqlite_fail(ev, file, e, db.error_message());
+    defer statement.finalize();
+    const columns = statement.column_count();
+    const names = try value.new_table(&ev.o, ev.arena, columns, .none);
+    for (0..columns) |j| try value.raw_set(&ev.o, ev.arena, names, value.int_value(@intCast(j + 1)), try str(ev, statement.column_name(@intCast(j))));
+    const rows = try value.new_table(&ev.o, ev.arena, 0, .none);
+    var count: u32 = 0;
+    var bytes: u64 = 0;
+    while (statement.step() catch |e| return sqlite_fail(ev, file, e, db.error_message())) {
+        if (count >= SQLITE_ROWS_MAX) return eval.throw_at_caller(ev, "sqlite.read: the result has too many rows");
+        count += 1;
+        const row = try value.new_table(&ev.o, ev.arena, columns, .none);
+        for (0..columns) |j| {
+            const index: u32 = @intCast(j);
+            const v: Value = switch (statement.column_type(index)) {
+                .integer => value.int_value(statement.column_int(index)),
+                .float => value.float_value(statement.column_float(index)),
+                .text, .blob => blk: {
+                    const data = if (statement.column_type(index) == .text) statement.column_text(index) else statement.column_blob(index);
+                    bytes += data.len;
+                    if (bytes > SQLITE_BYTES_MAX) return eval.throw_at_caller(ev, "sqlite.read: the result has too many bytes");
+                    break :blk try str(ev, data);
+                },
+                .null => NIL,
+            };
+            if (v.kind != .nil) try value.raw_set(&ev.o, ev.arena, row, value.int_value(@intCast(j + 1)), v);
+        }
+        try value.raw_set(&ev.o, ev.arena, rows, value.int_value(count), value.table_value(row));
+    }
+    return lib.ret2(ev, value.table_value(rows), value.table_value(names));
+}
+
+/// nil and "file: SQLite's message (the error name)".
+fn sqlite_fail(ev: *Eval, file: []const u8, e: sqlite.Error, message: []const u8) Error![]const Value {
+    const msg = try std.fmt.allocPrint(ev.arena, "{s}: {s} ({s})", .{ file, message, @errorName(e) });
+    return lib.ret2(ev, NIL, try str(ev, msg));
 }
 
 // ---- env ----

@@ -325,6 +325,9 @@ fn ipairs_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 fn ipairs_fn_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = args;
     const state = ev.o.funcs.items(.vals)[@backingInt(f)];
+    // The step stands for the loop's own call of the function: called from Lua, error(msg, 2)
+    // in the function gets the position of the loop line.
+    ev.lua_call = ev.builtin_lua;
     const r = try eval.call_function(ev, state[0].u.func, &.{});
     const v = if (r.len > 0) r[0] else NIL;
     if (v.kind == .nil) return ret1(ev, NIL);

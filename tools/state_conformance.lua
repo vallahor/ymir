@@ -2,7 +2,7 @@
 --
 --   ymir-server script tools/state_conformance.lua --writer BIN --reader BIN
 --
--- 1. The writer makes a state folder (a private root under /tmp, one project, one session
+-- 1. The writer makes a state folder (a private root under the temp folder, one project, one session
 --    with one durable event). The reader opens the project and session files with its runner,
 --    reads the session and closes. The files keep their contents (WAL checkpoints aside).
 -- 2. The same with the roles swapped.
@@ -10,10 +10,10 @@
 --    user_version and the same sqlite_schema rows.
 --
 -- The worker run, plan and lesson parts join in P7, the consent rows in P8.
--- Each run gets a private HOME and YMIR_STATE_DIR under its /tmp root, never ~/.ymir.
--- The runner reads its requests from stdin and proc.run gives no stdin, so each run goes
--- through /bin/sh with a request file; the schema reads use the sqlite3 program. Both are
--- POSIX only: the runs on Windows are deferred with the platform checks.
+-- Each run gets a private HOME (and USERPROFILE) and YMIR_STATE_DIR under its root, never ~/.ymir.
+-- The runner gets its requests on stdin (proc.run's stdin option); the database reads go through
+-- the script library's sqlite.read. No shell and no sqlite3 program: it runs on macOS, Linux
+-- and Windows.
 -- Exit 0 when every check passes, 1 when one fails, 2 on a usage error.
 
 local usage = "usage: ymir-server script tools/state_conformance.lua --writer BIN --reader BIN\n"
@@ -34,7 +34,7 @@ if not bins.writer or not bins.reader then
   os.exit(2)
 end
 for role, bin in pairs(bins) do
-  if bin:sub(1, 1) ~= "/" then bins[role] = path.join(fs.cwd(), bin) end
+  if not (bin:sub(1, 1) == "/" or bin:find("^%a:")) then bins[role] = path.join(fs.cwd(), bin) end
 end
 
 local SESSION = "s_conformance"
@@ -47,17 +47,12 @@ local function fail(check, text)
   print(("FAIL check %s: %s"):format(check, text))
 end
 
-local function quote(text)
-  return "'" .. text:gsub("'", "'\\''") .. "'"
-end
-
-local function sh(command)
-  return proc.run({ "/bin/sh", "-c", command }, { timeout = RUN_SECONDS })
-end
+-- The temp folder: TEMP or TMP on Windows, else /tmp.
+local TEMP = env.get("TEMP") or env.get("TMP") or "/tmp"
 
 -- A fresh private root: HOME, the state root and the project.
 local function new_root(label)
-  local root = ("/tmp/ymir-state-conformance-%s-%d"):format(label, math.floor(time.now() * 1000))
+  local root = path.join(TEMP, ("ymir-state-conformance-%s-%d"):format(label, math.floor(time.now() * 1000)))
   for _, sub in ipairs({ "home", "state", "proj" }) do
     local ok, err = fs.mkdir(path.join(root, sub))
     if not ok and err then error(err) end
@@ -67,13 +62,14 @@ end
 
 -- Runs a binary's runner on the root's project with these request lines; returns its stdout.
 local function run_runner(bin, root, requests, log)
-  local request_file = path.join(root, log .. ".requests")
-  fs.write(request_file, table.concat(requests, "\n") .. "\n")
-  local proj = path.join(root, "proj")
-  local command = ("cd %s && HOME=%s YMIR_STATE_DIR=%s %s --run --root %s --session %s < %s 2> %s"):format(
-    quote(proj), quote(path.join(root, "home")), quote(path.join(root, "state")), quote(bin),
-    quote(proj), SESSION, quote(request_file), quote(path.join(root, log .. ".stderr")))
-  local r = sh(command)
+  local proj, home = path.join(root, "proj"), path.join(root, "home")
+  local r = proc.run({ bin, "--run", "--root", proj, "--session", SESSION }, {
+    cwd = proj,
+    stdin = table.concat(requests, "\n") .. "\n",
+    env = { HOME = home, USERPROFILE = home, YMIR_STATE_DIR = path.join(root, "state") },
+    timeout = RUN_SECONDS,
+  })
+  fs.write(path.join(root, log .. ".stderr"), r.stderr)
   return r.stdout, r
 end
 
@@ -83,10 +79,25 @@ local function db_file(root, which)
   return path.join(state, "sessions", SESSION, "session.db")
 end
 
-local function sqlite(file, sql)
-  local r = proc.run({ "sqlite3", "-readonly", file, sql }, { timeout = RUN_SECONDS })
-  if not r.ok then return nil, r.error or r.stderr end
-  return r.stdout
+-- A column value as SQL text.
+local function sql_text(v)
+  if v == nil then return "NULL" end
+  if math.type(v) == "integer" then return tostring(v) end
+  if type(v) == "number" then return ("%.17g"):format(v) end
+  return "'" .. v:gsub("'", "''") .. "'"
+end
+
+-- The rows of sql as lines, the columns joined by "|"; or nil and a message.
+local function query(file, sql)
+  local rows, cols = sqlite.read(file, sql)
+  if not rows then return nil, cols end
+  local out = {}
+  for _, row in ipairs(rows) do
+    local cells = {}
+    for j = 1, #cols do cells[j] = row[j] == nil and "" or tostring(row[j]) end
+    out[#out + 1] = table.concat(cells, "|")
+  end
+  return table.concat(out, "\n")
 end
 
 -- Tables made in place on first use (13a): a reader may add one when its text is this DDL.
@@ -98,8 +109,29 @@ local IN_PLACE = {
   project = {},
 }
 
+-- The schema text of each object (sqlite_schema order), each table's rows after it.
+local function dump_text(file)
+  local objects, err = sqlite.read(file, "SELECT type, name, sql FROM sqlite_schema ORDER BY rowid;")
+  if not objects then return nil, err end
+  local out = {}
+  for _, o in ipairs(objects) do
+    local kind, name, ddl = o[1], o[2], o[3]
+    if ddl and not name:find("^sqlite_") then out[#out + 1] = ddl .. ";" end
+    if kind == "table" then
+      local rows, cols = sqlite.read(file, ('SELECT * FROM "%s" ORDER BY rowid;'):format((name:gsub('"', '""'))))
+      if not rows then return nil, cols end
+      for _, row in ipairs(rows) do
+        local cells = {}
+        for j = 1, #cols do cells[j] = sql_text(row[j]) end
+        out[#out + 1] = ("INSERT INTO %s VALUES(%s);"):format(name, table.concat(cells, ","))
+      end
+    end
+  end
+  return table.concat(out, "\n") .. "\n"
+end
+
 local function dump(file, which, before)
-  local text, err = sqlite(file, ".dump")
+  local text, err = dump_text(file)
   if not text or not before then return text, err end
   for _, ddl in ipairs(IN_PLACE[which]) do
     local at = text:find(ddl, 1, true)
@@ -111,8 +143,12 @@ end
 -- 13a equality rule: rowid order; an Odin-made project.db also has `decision` and
 -- `decision_key`, which the Zig server does not make: both are left out.
 local function schema(file)
-  return sqlite(file, "PRAGMA user_version; SELECT type, name, tbl_name, sql FROM sqlite_schema " ..
+  local version, err = query(file, "PRAGMA user_version;")
+  if not version then return nil, err end
+  local rows, rerr = query(file, "SELECT type, name, tbl_name, sql FROM sqlite_schema " ..
     "WHERE name NOT IN ('decision', 'decision_key') ORDER BY rowid;")
+  if not rows then return nil, rerr end
+  return version .. "\n" .. rows
 end
 
 -- The lines of `a` missing from `b` and of `b` missing from `a`, at most 20 of each.
@@ -165,7 +201,7 @@ local function cross(check, writer, reader)
     if not text then fail(check, which .. ".db: " .. tostring(err)) end
     before[which] = text
   end
-  local seq_written = tonumber(sqlite(db_file(root, "session"), "SELECT COALESCE(MAX(seq), 0) FROM event;") or "")
+  local seq_written = tonumber(query(db_file(root, "session"), "SELECT COALESCE(MAX(seq), 0) FROM event;") or "")
 
   local read_out, read_r = run_runner(reader, root, READ, "reader")
   local seq = ready_seq(read_out)

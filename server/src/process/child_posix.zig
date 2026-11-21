@@ -1,5 +1,5 @@
 //! POSIX part of the child process wrapper: fork and execve, a new session (which is also a
-//! new process group, with no controlling terminal), pipes for stdout and stderr, and a
+//! new process group, with no controlling terminal), pipes for stdin, stdout and stderr, and a
 //! close-on-exec pipe that carries the errno of a failed execve back to the parent.
 
 const std = @import("std");
@@ -100,6 +100,8 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     if (devnull < 0) return failure_from_errno(errno_now());
     defer fd_module.close(devnull);
     if (options.stdio) |stdio| return start_with_stdio(child, path, argv, envp, cwd, stdio.in_out, stdio.err orelse devnull);
+    const input: c.fd_t = if (options.stdin.len > 0) (input_pipe(options.stdin) orelse return system_failure()) else devnull;
+    defer if (input != devnull) fd_module.close(input);
     const out = fd_module.pipe_cloexec() catch return failure_from_errno(errno_now());
     const err_pipe = fd_module.pipe_cloexec() catch {
         fd_module.close_pair(out);
@@ -112,7 +114,7 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     };
 
     const pid = c.fork();
-    if (pid == 0) exec_in_child(path, argv, envp, cwd, devnull, out[1], err_pipe[1], report[1]);
+    if (pid == 0) exec_in_child(path, argv, envp, cwd, input, out[1], err_pipe[1], report[1]);
     fd_module.close(out[1]);
     fd_module.close(err_pipe[1]);
     fd_module.close(report[1]);
@@ -154,6 +156,35 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
         return system_failure();
     }
     return null;
+}
+
+/// A pipe that already holds `bytes` and whose write end is closed: the read end, or null.
+/// The bytes fit in the pipe buffer (`child.STDIN_MAX`), so the non-blocking write takes them
+/// all at once; a short write fails the start instead of waiting.
+fn input_pipe(bytes: []const u8) ?c.fd_t {
+    std.debug.assert(bytes.len <= child_module.STDIN_MAX);
+    const fds = fd_module.pipe_cloexec() catch return null;
+    defer fd_module.close(fds[1]);
+    fd_module.set_nonblock(fds[1]) catch {
+        fd_module.close(fds[0]);
+        return null;
+    };
+    var written: usize = 0;
+    var attempts: u32 = 0;
+    while (written < bytes.len and attempts < 64) : (attempts += 1) {
+        const n = c.write(fds[1], bytes[written..].ptr, bytes.len - written);
+        if (n > 0) {
+            written += @intCast(n);
+            continue;
+        }
+        if (n < 0 and errno_now() == .INTR) continue;
+        break;
+    }
+    if (written < bytes.len) {
+        fd_module.close(fds[0]);
+        return null;
+    }
+    return fds[0];
 }
 
 /// Reads the errno of a failed execve from the report pipe; null when the execve succeeded.
