@@ -1268,6 +1268,24 @@ test "runner: /ymir-skill gives the agent the skill's text and /ymir-skill-off a
     try testing.expectEqual(@as(usize, 1), count(off, "\"id\":2,\"result\":{\"item\":\"\""));
     try testing.expectEqual(@as(usize, 1), count(notices.items, "Stop using the probe-skill skill"));
 
+    // As on the Odin server: an off of a skill taken out adds nothing; a load of a skill taken
+    // out adds a short text, as its text is still in the context; a load of an active skill
+    // adds nothing.
+    const notices_before = notices.items.len;
+    const again_off = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-skill-off {\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"\\\"}\"}}}");
+    defer testing.allocator.free(again_off);
+    try testing.expectEqual(@as(usize, 1), count(again_off, "\"id\":4,\"result\":{\"item\":\"\""));
+    try testing.expectEqual(notices_before, notices.items.len);
+    const reload = try send(fixture, &runner, load);
+    defer testing.allocator.free(reload);
+    try testing.expectEqual(@as(usize, 1), count(notices.items, "Use the probe-skill skill again: its instructions above apply again."));
+    try testing.expectEqual(@as(usize, 1), count(notices.items, "PROBE SKILL BODY"));
+    const notices_active = notices.items.len;
+    const active = try send(fixture, &runner, load);
+    defer testing.allocator.free(active);
+    try testing.expectEqual(@as(usize, 1), count(active, "\"id\":1,\"result\":{\"item\":\"\""));
+    try testing.expectEqual(notices_active, notices.items.len);
+
     const missing = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-skill {\\\"name\\\":\\\"gone\\\",\\\"path\\\":\\\"/no/such/SKILL.md\\\"}\"}}}");
     defer testing.allocator.free(missing);
     try testing.expectEqual(@as(usize, 1), count(missing, "cannot read the skill gone"));

@@ -100,6 +100,10 @@ const SKILL_COMMAND = "/ymir-skill ";
 /// `/ymir-skill-off {"name","path"}`: a hidden text that tells the model to stop using the skill.
 const SKILL_OFF_COMMAND = "/ymir-skill-off ";
 const SKILL_OFF_TEXT = "Stop using the {s} skill: disregard its instructions from now on, unless it is loaded again.";
+const SKILL_AGAIN_TEXT = "Use the {s} skill again: its instructions above apply again.";
+/// A skill's place in the agent's context: `active` is in use; `pending` was taken out with a
+/// stop text, but its text is still in the context. A skill with no state is not in it.
+const SkillState = enum { active, pending };
 /// The session key of the client's start settings, `{env?, model?, thinking?, fallback?}`:
 /// write only, kept in memory.
 pub const START_KEY = "x-ymir/start";
@@ -288,6 +292,8 @@ pub const Runner = struct {
     plugins: ?*plugin_host.Host,
     limit: ?limit_module.Hook,
     shells: ?*procs_module.Procs,
+    /// The skills that `/ymir-skill` put in the context; the names are owned.
+    skill_states: std.StringHashMapUnmanaged(SkillState) = .empty,
     /// The agent's totals at the last usage report.
     calls_seen: agent_module.Stats = .{},
     /// The model calls of the last usage report, and the reports so far (a worker runner sends
@@ -604,6 +610,9 @@ pub const Runner = struct {
         runner.message_id.deinit(runner.gpa);
         runner.message_text.deinit(runner.gpa);
         runner.last_text.deinit(runner.gpa);
+        var skill_names = runner.skill_states.keyIterator();
+        while (skill_names.next()) |name| runner.gpa.free(name.*);
+        runner.skill_states.deinit(runner.gpa);
         runner.settings_arena.deinit();
         runner.settings_set_arena.deinit();
         runner.languages_arena.deinit();
@@ -1718,7 +1727,9 @@ pub const Runner = struct {
         }
     }
 
-    /// `/ymir-skill` and `/ymir-skill-off`: the hidden text goes to the agent, idle or busy.
+    /// `/ymir-skill` and `/ymir-skill-off`: the hidden text goes to the agent, idle or busy. A
+    /// skill already active adds nothing; a skill taken out adds only a short text when it is
+    /// loaded again (its text is still in the context); an off of a skill not active adds nothing.
     fn skill_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, off: bool, value: []const u8) !void {
         const Skill = struct { name: []const u8 = "", path: []const u8 = "" };
         const skill = codec.decode(Skill, arena, value, null) catch |err| switch (err) {
@@ -1726,13 +1737,24 @@ pub const Runner = struct {
             else => return runner.reply_kind(message.id, .invalid_params, "the skill command takes {\"name\",\"path\"}"),
         };
         if (skill.name.len == 0) return runner.reply_kind(message.id, .invalid_params, "no skill name");
-        const text = if (off) try std.fmt.allocPrint(arena, SKILL_OFF_TEXT, .{skill.name}) else load: {
+        const state = runner.skill_states.get(skill.name);
+        const unchanged = if (off) state != .active else state == .active;
+        if (unchanged) return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
+        const text = if (off) try std.fmt.allocPrint(arena, SKILL_OFF_TEXT, .{skill.name}) else if (state == .pending) try std.fmt.allocPrint(arena, SKILL_AGAIN_TEXT, .{skill.name}) else load: {
             const file = std.Io.Dir.cwd().readFileAlloc(runner.io, skill.path, arena, .limited(skills_module.FILE_BYTES_MAX)) catch {
                 return runner.reply_kind(message.id, .invalid_params, try std.fmt.allocPrint(arena, "cannot read the skill {s}", .{skill.name}));
             };
             break :load try skills_module.load_text(arena, skill.name, skill.path, file);
         };
         try runner.agent.notice(text);
+        const entry = try runner.skill_states.getOrPut(runner.gpa, skill.name);
+        if (!entry.found_existing) {
+            entry.key_ptr.* = runner.gpa.dupe(u8, skill.name) catch |err| {
+                runner.skill_states.removeByPtr(entry.key_ptr);
+                return err;
+            };
+        }
+        entry.value_ptr.* = if (off) .pending else .active;
         try runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
     }
 
