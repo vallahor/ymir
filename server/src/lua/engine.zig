@@ -104,6 +104,9 @@ pub const Options = struct {
     /// Takes the chunk's returned values instead of the `result` output (a plugin's entry
     /// returns its dispatch function, which the embedder calls in the same run).
     on_return: ?*const fn (ev: *Eval, results: []const Value) Error!void = null,
+    /// The check after the setup, before the chunk runs: a text ends the run as its error
+    /// (codemode's name check against the globals the setup made).
+    check: ?*const fn (ev: *Eval, tree: *const ast.Ast) Error!?[]const u8 = null,
 };
 
 /// Runs `source` as one chunk. Text, console lines and the returned value go to the host as
@@ -145,6 +148,9 @@ fn run_tree_in(arena: Allocator, h: host.Host, tree: ast.Ast, options: Options) 
     defer @import("coroutine.zig").shutdown(&ev);
     try lib.setup(&ev);
     if (options.setup) |setup| try setup(&ev);
+    if (options.check) |check| {
+        if (try check(&ev, &tree)) |message| return fail(h, message);
+    }
     ev.main = try chunk_func(&ev, tree, options.chunk);
     return run_main(&ev, options.on_return);
 }
@@ -224,6 +230,8 @@ pub const StreamGate = struct {
     pub const Batch = struct {
         /// The parse so far.
         tree: *const ast.Ast,
+        /// The run's evaluator, for the call: the globals the setup made.
+        ev: *const Eval,
         /// The statements not run yet were parsed into the nodes from this one.
         first_node: u32,
         /// No statement comes after these.
@@ -303,7 +311,7 @@ fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, options: Options, ga
         const last = step == .done;
         // After a `return` ran, the rest is parsed for its syntax only.
         if (returned == null) {
-            const batch: StreamGate.Batch = .{ .tree = &p.ast, .first_node = first_node, .last = last };
+            const batch: StreamGate.Batch = .{ .tree = &p.ast, .ev = ev, .first_node = first_node, .last = last };
             const verdict: StreamGate.Verdict = if (gate) |g| try g.check(g.context, batch) else .run;
             switch (verdict) {
                 .hold => assert(!last),

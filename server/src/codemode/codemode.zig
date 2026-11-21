@@ -34,6 +34,7 @@ const tool_fields = @import("tool_fields.zig");
 const trace_module = @import("trace.zig");
 const failure_module = @import("failure.zig");
 const hint_module = @import("hint.zig");
+const name_check = @import("name_check.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -195,7 +196,7 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
     }
     var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source), .trace = trace_of(options), .statements = try failure_module.statements(arena, &parser.ast, catalog) };
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
-    const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner }) catch |e| switch (e) {
+    const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner, .check = check_names }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
         error.WriteFailed => return error.OutOfMemory,
@@ -204,6 +205,12 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
     };
     if (runner.write_failed) return error.OutOfMemory;
     return report(&runner, end, source);
+}
+
+/// The name check of a whole script after the setup: its problem, then the note that no code ran.
+fn check_names(ev: *Eval, tree: *const @import("../lua/ast.zig").Ast) value.Error!?[]const u8 {
+    const problem = try name_check.check(ev.arena, tree, &ev.o, ev.globals) orelse return null;
+    return try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE });
 }
 
 fn trace_of(options: Options) ?trace_module.Trace {
@@ -236,6 +243,8 @@ pub const Streamed = struct {
     names: []const []const u8,
     /// The statements not run yet wait for the end of the source.
     held: bool = false,
+    /// A batch of statements was let run: the run may have effects.
+    ran: bool = false,
 };
 
 /// Runs a script whose text grows while it runs (engine.zig `run_streamed`): each complete
@@ -261,13 +270,27 @@ pub fn stream_run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: lu
     if (s.end.end == .done and options.stop.load(.acquire)) s.end.end = .stopped;
 }
 
-/// The checks of a streamed batch: the static check of its nodes, then the hold.
+/// The checks of a streamed batch: the static check of its nodes, the name check of the
+/// statements so far, then the hold.
 fn stream_check(context: *anyopaque, batch: engine.StreamGate.Batch) value.Error!engine.StreamGate.Verdict {
     const s: *Streamed = @ptrCast(@alignCast(context));
+    const verdict = try stream_verdict(s, batch);
+    if (verdict == .run) s.ran = true;
+    return verdict;
+}
+
+fn stream_verdict(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!engine.StreamGate.Verdict {
     const arena = s.runner.arena;
     if (try static_check.check_from(arena, batch.tree, batch.first_node, s.names)) |problems| {
         s.runner.failure_head = "script error: these statements did not run";
         return .{ .stop = problems };
+    }
+    // A later statement may define a name the check misses: the batch waits for the end.
+    if (try name_check.check(arena, batch.tree, &batch.ev.o, batch.ev.globals)) |problem| {
+        if (!batch.last) return .hold;
+        if (!s.ran) return .{ .stop = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE }) };
+        s.runner.failure_head = "script error: these statements did not run";
+        return .{ .stop = problem };
     }
     if (!s.held) {
         const hold = s.hold orelse return .run;

@@ -153,6 +153,7 @@ test {
     _ = @import("codemode/trace.zig");
     _ = @import("codemode/failure.zig");
     _ = @import("codemode/hint.zig");
+    _ = @import("codemode/name_check.zig");
     _ = @import("codemode/agent_tool.zig");
     _ = @import("codemode/file_helpers_test.zig");
     _ = @import("codemode/stream.zig");
