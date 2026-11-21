@@ -455,6 +455,13 @@ run sleeps. When the wait ends, the scheduler starts a new runner from the run's
 holds no process. After a host restart, a run that was running is queued again with the cause `host_restart`
 (`server/src/workers/scheduler.zig:Scheduler`); a sleeping run stays asleep without a process.
 
+**A run row and the scheduler agree.** A run change whose row write does not reach `project.db` stays in memory,
+marked unsaved, with one log line; each tick writes the row again. A live row (`queued`, `running`, `sleeping`) that
+no scheduler entry holds is adopted at the tree check interval (`ADOPT_CHECK_MS`, 30 s), and before a cancel or a
+resume would answer "no such run" (`server/src/workers/scheduler.zig:Scheduler`). A running one has no process: it
+dies with the cause `crash` and the error "no scheduler held it (its record was lost); its agent is gone", and its
+parent gets the end notice. A queued or sleeping one goes on. Each adoption writes an `adopted` event.
+
 A runner is `<binary> --run --worker --session ID --cwd DIR --session-db <root>/.ymir/local/runs/ID/session.db`,
 started in the run's folder (its worktree, if it has one). Its first prompt is the task. A woken run's prompt says
 why it woke (`[ymir wake] ...`: a message, an answer, a timer, a worker or the children ended), then its unread mail,

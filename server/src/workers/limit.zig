@@ -22,8 +22,8 @@ pub const Decision = enum(u8) { @"continue", hold, stop, refuse };
 
 pub const RequestKind = enum { run_start, worker_start, usage };
 
-/// The `kind` of the audit rows in project.db's `event` table.
-pub const EventKind = enum { limit };
+/// The `kind` of the rows in project.db's `event` table; the audit rows are `limit`.
+pub const EventKind = @import("db.zig").EventKind;
 
 /// The most limit descriptors one route asks.
 pub const TARGETS_MAX: u32 = registry_module.PLUGINS_MAX;

@@ -174,6 +174,9 @@ pub const Entry = struct {
     preparing: bool = false,
     /// The last model call the runner reported.
     last_call: run_module.Usage = .{},
+    /// The last row write of the run did not reach project.db: the scheduler writes the row
+    /// again on a later tick. Entries never leave the table, so the change waits here.
+    unsaved: bool = false,
 };
 
 pub const Effects = struct {
