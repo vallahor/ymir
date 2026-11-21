@@ -464,7 +464,7 @@ fn parse(ev: *Eval, s: Value, len: u32, integers: bool) (Error || ParseError)!un
 }
 
 /// json_decode_text: the value of the first len bytes of string s, or the error text.
-fn decode_text(ev: *Eval, s: Value, len: u32) Error!union(enum) { ok: Value, err: []const u8 } {
+pub fn decode_text(ev: *Eval, s: Value, len: u32) Error!union(enum) { ok: Value, err: []const u8 } {
     if (len > TEXT_MAX) return .{ .err = "value exceeds 1 MiB" };
     if (cm_json.preflight(value.as_str(&ev.o, s)[0..len])) |msg| return .{ .err = msg };
     const r = parse(ev, s, len, true) catch |e| switch (e) {

@@ -131,9 +131,9 @@ test "codemode: a syntax error, an unknown tool and a long source run no call" {
     try testing.expect(std.mem.find(u8, r.result.details_json, "\"error_line\":2") != null);
     try r.go("tools.write{path='a'}\ntools.reed{path='a'}", r.opts());
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error: no code ran]\n[string \"codemode\"]:2: tools.reed is no tool"));
-    // async and await are plain names: an undefined await fails when it runs.
-    try r.go("local h = 1\nawait(h)", r.opts());
-    try testing.expect(std.mem.find(u8, r.result.text, "attempt to call a nil value (global 'await')") != null);
+    // async and await are plain names: await is the helper that gives its value.
+    try r.go("local h = 1\nreturn await(h)", r.opts());
+    try testing.expectEqualStrings("1", r.result.text);
     const long = try r.arena.allocator().alloc(u8, codemode.SOURCE_MAX + 1);
     @memset(long, ' ');
     try r.go(long, r.opts());
