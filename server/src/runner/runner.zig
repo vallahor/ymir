@@ -39,6 +39,8 @@ const GRANTS_MAX = @import("../policy/check.zig").GRANTS_MAX;
 const plugin_host = @import("../plugin/host.zig");
 
 pub const Agent = agent_module.Agent;
+const claude_module = @import("claude.zig");
+pub const Backend = claude_module.Backend;
 pub const Queue = queue_module.Queue;
 pub const QUEUE_MAX = queue_module.QUEUE_MAX;
 
@@ -53,6 +55,9 @@ pub const SESSION_ID_BYTES_MAX = 128;
 /// JSON strings. Without a work row the session works in its project root.
 pub const WORK_DIR_KEY = "x-ymir/work_dir";
 pub const PROJECT_ROOT_KEY = "x-ymir/project_root";
+/// session.db settings row of the session's agent backend, a JSON string: the first open stores
+/// it, later opens keep it.
+pub const BACKEND_KEY = "x-ymir/backend";
 /// The author of what the runner does on its own (and of requests without a host author).
 pub const LOCAL_AUTHOR: protocol.Author = .{ .id = "local", .name = "", .via = "local" };
 const ID_BYTES = 48;
@@ -105,6 +110,9 @@ pub const Options = struct {
     /// The plugins of the session's working tree; it outlives the runner. Null: the plugin
     /// methods are unsupported.
     plugins: ?*plugin_host.Host = null,
+    /// The backend that session/create named; null: none (ymir). A session keeps the backend of
+    /// its first open.
+    backend: ?Backend = null,
 };
 
 /// A valid session id: 1 to 128 of `[A-Za-z0-9_-]`.
@@ -188,6 +196,8 @@ pub const Runner = struct {
     /// The running turn's id; empty when idle.
     turn: std.ArrayList(u8) = .empty,
     turns: i64 = 0,
+    /// The session's agent backend, settled at open.
+    backend: Backend = .ymir,
     /// The open agent message: its id (empty: none) and its text so far.
     message_id: std.ArrayList(u8) = .empty,
     message_text: std.ArrayList(u8) = .empty,
@@ -302,6 +312,7 @@ pub const Runner = struct {
         }
         runner.work = try runner.settle_folders(options.launch_folder);
         errdefer gpa.free(runner.work);
+        runner.backend = try runner.settle_backend(options.backend);
         runner.turns = runner.count_turns() catch return error.Session;
         runner.end_stale_turn() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -394,6 +405,20 @@ pub const Runner = struct {
         runner.store_setting_row(arena, WORK_DIR_KEY, work) catch return error.Session;
         runner.store_setting_row(arena, PROJECT_ROOT_KEY, runner.root) catch return error.Session;
         return runner.gpa.dupe(u8, work);
+    }
+
+    /// The session's backend: the stored one; at the first open the given one (else ymir) is
+    /// stored. A stored name that this build does not know is an error.
+    fn settle_backend(runner: *Runner, given: ?Backend) OpenError!Backend {
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        if (runner.setting_row(arena, BACKEND_KEY) catch return error.Session) |text| {
+            return claude_module.backend_of(layers.plain_string(text) orelse return error.Backend);
+        }
+        const backend = given orelse .ymir;
+        runner.store_setting_row(arena, BACKEND_KEY, claude_module.backend_name(backend)) catch return error.Session;
+        return backend;
     }
 
     fn setting_row(runner: *Runner, arena: std.mem.Allocator, key: []const u8) !?[]const u8 {
@@ -789,7 +814,7 @@ pub const Runner = struct {
             .tool_start => |start| try runner.tool_started(start),
             .tool_end => |end| try runner.tool_ended(end),
             .notice => |text| try runner.publish_notice_item(text),
-            .failure => |text| {
+            .failure, .ended => |text| {
                 runner.last_text.clearRetainingCapacity();
                 try runner.last_text.appendSlice(runner.gpa, text);
                 if (runner.message_id.items.len == 0) {
@@ -802,7 +827,7 @@ pub const Runner = struct {
                 runner.message_id.clearRetainingCapacity();
                 runner.message_text.clearRetainingCapacity();
                 try runner.publish_run_ended();
-                try runner.end_turn(.failed, true);
+                try runner.end_turn(if (output == .ended) .interrupted else .failed, true);
             },
         }
     }

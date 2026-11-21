@@ -9,7 +9,7 @@ const USAGE =
     \\       ymir-server provider-check FILE [--model M]
     \\       ymir-server plugin-check DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]]
     \\       ymir-server plugin install|trust|enable|disable|config|inspect [ARG...] [--root DIR] [--state DIR]
-    \\       ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]
+    \\       ymir-server --run --root DIR --session ID [--backend ymir|claude-code|fake] [--cwd DIR] [--state DIR]
     \\       ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
     \\       ymir-server net-relay --socket PATH --listen HTTP_PORT,SOCKS_PORT -- COMMAND [ARG...]
     \\

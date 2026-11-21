@@ -1,0 +1,361 @@
+//! Tests of the Claude Code backend with the fake `claude` (server/tests/claude/fake_claude.zig):
+//! a turn through the runner, the missing program, a cancel and a crash, the backend names, the
+//! policy levers and the session id that the next child resumes.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const testing = std.testing;
+const claude_module = @import("claude.zig");
+const ClaudeAgent = claude_module.ClaudeAgent;
+const agent_module = @import("agent.zig");
+const Runner = @import("runner.zig").Runner;
+const FakeClock = @import("../clock.zig").FakeClock;
+const SystemClock = @import("../clock.zig").SystemClock;
+const build_options = @import("build_options");
+const plugin_descriptor = @import("../plugin/descriptor.zig");
+
+const SKIP = builtin.os.tag == .windows;
+const STEPS_MAX = 4000;
+const STEP_SLEEP_MS = 5;
+
+const Fixture = struct {
+    tmp: testing.TmpDir,
+    root: [:0]u8,
+    exe: [:0]u8,
+    clock: SystemClock,
+    env: [1][]const u8,
+    claude: ClaudeAgent,
+    out: std.Io.Writer.Allocating,
+
+    /// `mode`: the fake's FAKE_CLAUDE_MODE; `exe`: null: the fake.
+    fn init(fixture: *Fixture, mode: []const u8, exe: ?[]const u8) !void {
+        fixture.tmp = testing.tmpDir(.{});
+        errdefer fixture.tmp.cleanup();
+        fixture.root = try fixture.tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+        errdefer testing.allocator.free(fixture.root);
+        fixture.exe = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, build_options.fake_claude, testing.allocator);
+        errdefer testing.allocator.free(fixture.exe);
+        fixture.clock = .init(testing.io);
+        fixture.env = .{mode};
+        fixture.claude = .init(testing.allocator, testing.io, fixture.clock.clock(), .{
+            .exe = exe orelse fixture.exe,
+            .env = &fixture.env,
+            .path_env = "",
+            .cwd = fixture.root,
+        });
+        fixture.out = .init(testing.allocator);
+    }
+
+    fn deinit(fixture: *Fixture) void {
+        fixture.out.deinit();
+        fixture.claude.deinit();
+        testing.allocator.free(fixture.exe);
+        testing.allocator.free(fixture.root);
+        fixture.tmp.cleanup();
+    }
+
+    fn open(fixture: *Fixture, backend: claude_module.Backend) !Runner {
+        return fixture.open_agent(fixture.claude.agent(), backend);
+    }
+
+    fn open_agent(fixture: *Fixture, agent: agent_module.Agent, backend: claude_module.Backend) !Runner {
+        return Runner.open(testing.allocator, testing.io, &fixture.out.writer, .{
+            .root = fixture.root,
+            .session = "s_1",
+            .launch_folder = fixture.root,
+            .settings_files = .{},
+            .agent = agent,
+            .clock = fixture.clock.clock(),
+            .lock_wait_ms = 0,
+            .backend = backend,
+        });
+    }
+
+    fn settings_path(fixture: *Fixture) ![]u8 {
+        return std.fs.path.join(testing.allocator, &.{ fixture.root, claude_module.SETTINGS_FILE });
+    }
+};
+
+fn wait_step() !void {
+    try testing.io.sleep(.fromMilliseconds(STEP_SLEEP_MS), .awake);
+}
+
+/// Moves the runner's turn to its end; the agent's lines come as the fake writes them.
+fn run_turn(runner: *Runner) !void {
+    var steps: u32 = 0;
+    while (runner.busy()) : (steps += 1) {
+        if (steps >= STEPS_MAX) return error.TestUnexpectedResult;
+        if (runner.waits_for_agent()) {
+            try wait_step();
+            runner.agent_woke();
+        } else if (runner.wants_step()) try runner.step();
+    }
+}
+
+/// The agent's turn of `text` to its end: the texts of its ended messages, else its failure.
+fn agent_turn(claude: *ClaudeAgent, arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const agent = claude.agent();
+    try agent.prompt(text);
+    return agent_rest(agent, arena);
+}
+
+fn agent_rest(agent: agent_module.Agent, arena: std.mem.Allocator) ![]const u8 {
+    var texts: std.ArrayList(u8) = .empty;
+    var steps: u32 = 0;
+    while (steps < STEPS_MAX) : (steps += 1) {
+        const output = agent.next() orelse return texts.items;
+        switch (output) {
+            .message_end => |message| try texts.appendSlice(arena, message),
+            .failure => |failure| return arena.dupe(u8, failure),
+            .approval => |approval| return std.fmt.allocPrint(arena, "approval {s}", .{approval.call_id}),
+            .done => return texts.items,
+            .pending => try wait_step(),
+            else => {},
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// Moves the runner's turn until `needle` is in its output.
+fn run_until(runner: *Runner, fixture: *Fixture, needle: []const u8) !void {
+    var steps: u32 = 0;
+    while (count(fixture.out.written(), needle) == 0) : (steps += 1) {
+        if (steps >= STEPS_MAX) return error.TestUnexpectedResult;
+        if (runner.waits_for_agent()) {
+            try wait_step();
+            runner.agent_woke();
+        } else if (runner.wants_step()) try runner.step() else try wait_step();
+    }
+}
+
+/// Moves the runner's turn until the fake's `steers.txt` holds `text`.
+fn run_until_steer(runner: *Runner, fixture: *Fixture, text: []const u8) !void {
+    var steps: u32 = 0;
+    while (steps < STEPS_MAX) : (steps += 1) {
+        var buffer: [4096]u8 = undefined;
+        const steers = fixture.tmp.dir.readFile(testing.io, "steers.txt", &buffer) catch "";
+        if (count(steers, text) > 0) return;
+        if (runner.waits_for_agent()) {
+            try wait_step();
+            runner.agent_woke();
+        } else if (runner.wants_step()) try runner.step() else try wait_step();
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn count(text: []const u8, needle: []const u8) usize {
+    return std.mem.count(u8, text, needle);
+}
+
+test "runner claude: backend: a turn runs in the claude child and ends with its reply" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var runner = try fixture.open(.claude_code);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try run_turn(&runner);
+    const lines = fixture.out.written();
+    // The agent message completes with Claude's text, then the turn completes.
+    try testing.expect(count(lines, "\"kind\":\"agent_message\",\"status\":\"completed\"") == 1 and count(lines, "\"data\":{\"text\":\"fake claude: hi\"}") == 1 and count(lines, "\"status\":\"completed\",\"usage\"") == 1);
+}
+
+test "runner claude: missing: no claude on PATH fails the turn with the install text" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", "claude");
+    defer fixture.deinit();
+    var runner = try fixture.open(.claude_code);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try run_turn(&runner);
+    try testing.expect(count(fixture.out.written(), "Claude Code (claude) is not on PATH") >= 1);
+}
+
+test "runner claude: backend unknown: a name that is not a backend is an error" {
+    try testing.expectError(error.Backend, claude_module.backend_of("foo"));
+}
+
+test "runner claude: backend names: the empty name is ymir, claude-code is Claude Code" {
+    try testing.expect(try claude_module.backend_of("") == .ymir and try claude_module.backend_of("claude-code") == .claude_code);
+}
+
+test "runner claude: backend kept: a session keeps the backend of its first open" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    {
+        var runner = try fixture.open(.claude_code);
+        runner.close();
+    }
+    var runner = try fixture.open(.ymir);
+    defer runner.close();
+    try testing.expectEqual(claude_module.Backend.claude_code, runner.backend);
+}
+
+test "runner claude: steer cancel: the steer reaches Claude and the interrupt ends the turn interrupted" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=slow", null);
+    defer fixture.deinit();
+    var runner = try fixture.open(.claude_code);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"work slowly\"}}}");
+    try run_until(&runner, &fixture, "WORKING_1");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"use the old parser\"},\"mode\":\"steer\"}}");
+    try run_until_steer(&runner, &fixture, "use the old parser");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/interrupt\",\"params\":{\"session\":\"s_1\"}}");
+    const lines = fixture.out.written();
+    // Each of the two user items (the prompt, the steer) starts and completes; the turn ends
+    // interrupted with no running agent.
+    try testing.expect(count(lines, "\"kind\":\"user_message\"") == 4 and count(lines, "{\"status\":\"interrupted\"") == 1 and !runner.busy());
+}
+
+test "runner claude: crash steer: Claude's end interrupts the turn and a new Claude takes the next prompt" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=slow", null);
+    defer fixture.deinit();
+    var runner = try fixture.open(.claude_code);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"work slowly\"}}}");
+    try run_until(&runner, &fixture, "WORKING_1");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"DIE steer\"},\"mode\":\"steer\"}}");
+    try run_turn(&runner);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"quick again\"}}}");
+    try run_turn(&runner);
+    const lines = fixture.out.written();
+    // The first turn ends interrupted with the end text; the next one completes in a new child.
+    try testing.expect(count(lines, "{\"status\":\"interrupted\"") == 1 and count(lines, "Claude Code ended before the turn was done") >= 1 and count(lines, "\"data\":{\"text\":\"fake claude: quick again\"}") == 1);
+}
+
+/// The policy check of the lever tests: `rm ` is denied, `push` asks, the rest is allowed.
+const TestGate = struct {
+    fn check(_: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
+        if (!std.mem.eql(u8, call.name, "bash")) return .{ .deny = "not the bash tool" };
+        if (std.mem.find(u8, call.args, "rm ") != null) return .{ .deny = "rm is denied" };
+        if (std.mem.find(u8, call.args, "push") != null) return .{ .ask = .{ .call_id = call.id, .tool = call.name, .what = call.args } };
+        return .allow;
+    }
+
+    const gate: agent_module.Gate = .{ .check_fn = check };
+};
+
+test "runner claude: lever check deny: can_use_tool gets the policy check's deny and its text" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=tool", null);
+    defer fixture.deinit();
+    fixture.claude.gate = TestGate.gate;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings("tool deny: rm is denied", try agent_turn(&fixture.claude, arena_state.allocator(), "rm -rf build"));
+}
+
+test "runner claude: lever check allow: can_use_tool gets the policy check's allow" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=tool", null);
+    defer fixture.deinit();
+    fixture.claude.gate = TestGate.gate;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings("tool allow: ", try agent_turn(&fixture.claude, arena_state.allocator(), "ls"));
+}
+
+test "runner claude: lever check ask: an ask becomes an approval and the user's answer goes to Claude" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=tool", null);
+    defer fixture.deinit();
+    fixture.claude.gate = TestGate.gate;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const asked = try agent_turn(&fixture.claude, arena, "git push");
+    fixture.claude.agent().answer("toolu_1", true);
+    const rest = try agent_rest(fixture.claude.agent(), arena);
+    try testing.expectEqualStrings("approval toolu_1 | tool allow: ", try std.mem.concat(arena, u8, &.{ asked, " | ", rest }));
+}
+
+test "runner claude: lever settings: the child gets ymir's settings file with --settings" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=settings", null);
+    defer fixture.deinit();
+    const path = try fixture.settings_path();
+    defer testing.allocator.free(path);
+    fixture.claude.config.settings_path = path;
+    const text = "{\"permissions\":{\"deny\":[\"Bash(sudo:*)\"],\"ask\":[]}}\n";
+    fixture.claude.set_settings(.{ .text = try testing.allocator.dupe(u8, text), .bypass_off = false });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings(text, try agent_turn(&fixture.claude, arena_state.allocator(), "hi"));
+}
+
+test "runner claude: lever bypass off: with an ask the full mode is Claude's auto mode, without the skip flag" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=args", null);
+    defer fixture.deinit();
+    const text = "{\"permissions\":{\"deny\":[],\"ask\":[\"Bash(git push:*)\"],\"disableBypassPermissionsMode\":\"disable\"}}\n";
+    fixture.claude.set_settings(.{ .text = try testing.allocator.dupe(u8, text), .bypass_off = true });
+    fixture.claude.set_mode(.full);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const argv = try agent_turn(&fixture.claude, arena_state.allocator(), "hi");
+    try testing.expect(count(argv, "--allow-dangerously-skip-permissions") == 0 and count(argv, "--permission-mode auto") == 1);
+}
+
+test "runner claude: lever bypass on: without an ask the full mode is bypassPermissions" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=args", null);
+    defer fixture.deinit();
+    fixture.claude.set_mode(.full);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const argv = try agent_turn(&fixture.claude, arena_state.allocator(), "hi");
+    try testing.expect(count(argv, "--allow-dangerously-skip-permissions") == 1 and count(argv, "--permission-mode bypassPermissions") == 1);
+}
+
+/// A turn of "hi" in a claude-code session whose enabled provider plugins are `providers`.
+fn route_turn(fixture: *Fixture, fake: *agent_module.FakeAgent, providers: []const plugin_descriptor.Provider) !void {
+    var backend_agent: claude_module.BackendAgent = .{ .native = fake.agent(), .claude = fixture.claude.agent(), .route = claude_module.route_of(providers) };
+    var runner = try fixture.open_agent(backend_agent.agent(), .claude_code);
+    defer runner.close();
+    backend_agent.backend = runner.backend;
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try run_turn(&runner);
+}
+
+test "runner claude: route native: a claude-subscription provider plugin runs the session on ymir's agent" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var fake: agent_module.FakeAgent = .init(testing.allocator);
+    defer fake.deinit();
+    const providers = [_]plugin_descriptor.Provider{
+        .{ .id = "plain", .wire = .anthropic, .base = "https://x" },
+        .{ .id = "claude-native", .wire = .anthropic, .base = "https://api.anthropic.com", .credential_strategy = .claude_subscription },
+    };
+    try route_turn(&fixture, &fake, &providers);
+    const lines = fixture.out.written();
+    try testing.expect(count(lines, "\"text\":\"fake reply: hi\"") >= 1 and count(lines, "fake claude") == 0 and !fixture.claude.live);
+}
+
+test "runner claude: route child: without a claude-subscription provider plugin the claude child runs" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var fake: agent_module.FakeAgent = .init(testing.allocator);
+    defer fake.deinit();
+    const providers = [_]plugin_descriptor.Provider{.{ .id = "plain", .wire = .anthropic, .base = "https://x" }};
+    try route_turn(&fixture, &fake, &providers);
+    const lines = fixture.out.written();
+    try testing.expect(count(lines, "\"text\":\"fake claude: hi\"") >= 1 and count(lines, "fake reply") == 0);
+}
