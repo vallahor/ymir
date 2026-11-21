@@ -142,7 +142,6 @@ test "json5: escaped line breaks" {
 
 test "json5: raw characters in strings" {
     try expect_same("\"a\tb\"", "\"a\\tb\"");
-    try expect_same("\"\xff\"", "\"\\uFFFD\"");
     try expect_same("\"a\u{2028}b\"", "\"a\u{2028}b\"");
 }
 
@@ -203,6 +202,64 @@ test "json5: errors" {
     try expect_error(error.InvalidString, "\"abc");
     try expect_error(error.InvalidString, "'abc\\");
     try expect_error(error.InvalidString, "{'a\nb':1}");
+}
+
+test "json5: invalid UTF-8 is refused, with its place" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var diagnostics: json5.Diagnostics = .{};
+    // In a string.
+    try testing.expectError(error.InvalidUtf8, json5.parse(arena.allocator(), "{a:\n 'x\xff'}", .{}, &diagnostics));
+    try testing.expectEqual(@as(u32, 2), diagnostics.line);
+    try testing.expectEqual(@as(u32, 4), diagnostics.column);
+    // In a comment, a cut sequence at the end, and an encoded surrogate half.
+    try expect_error(error.InvalidUtf8, "// \xc3\n1");
+    try expect_error(error.InvalidUtf8, "'\xe2\x80'");
+    try expect_error(error.InvalidUtf8, "'\xed\xa0\x80'");
+}
+
+// The JSON5 1.0.0 cases of the 2026-11-21 compiler update notes: one assertion per case.
+
+test "json5: README cases that read" {
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(testing.allocator);
+    for (0..250) |_| try many.appendSlice(testing.allocator, "/* c */// c\n");
+    try many.append(testing.allocator, '1');
+    // 500 comments in a row.
+    try expect_same(many.items, "1");
+    // Identifier member names.
+    try expect_same("{name: 1, _x$9: 2}", "{\"name\":1,\"_x$9\":2}");
+    // Single- and double-quoted strings with a line continuation and a \x escape.
+    try expect_same("'a\\\nb\\x41'", "\"abA\"");
+    try expect_same("\"a\\\nb\\x41\"", "\"abA\"");
+    // Numbers.
+    try expect_same("+1", "1");
+    try expect_same(".5", "0.5");
+    try expect_same("1.", "1.0");
+    try expect_same("1.e5", "1.0e5");
+    try expect_same("0x1f", "31");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expect(std.math.isPositiveInf((try json5.parse(arena.allocator(), "Infinity", .{}, null)).float));
+    try testing.expect(std.math.isNegativeInf((try json5.parse(arena.allocator(), "-Infinity", .{}, null)).float));
+    try testing.expect(std.math.isNan((try json5.parse(arena.allocator(), "NaN", .{}, null)).float));
+    try testing.expect(std.math.isNan((try json5.parse(arena.allocator(), "-NaN", .{}, null)).float));
+    // One trailing comma in an object and in an array.
+    try expect_same("{a: 1,}", "{\"a\":1}");
+    try expect_same("[1,]", "[1]");
+}
+
+test "json5: README cases that are refused" {
+    try expect_error(error.InvalidNumber, "[1e]");
+    try expect_error(error.InvalidNumber, "[01]");
+    try expect_error(error.InvalidString, "[\"\\uZZZZ\"]");
+    try expect_error(error.InvalidString, "\"abc");
+    try expect_error(error.UnexpectedToken, "[1] 2");
+    var deep: [2 * 129]u8 = undefined;
+    @memset(deep[0..129], '[');
+    @memset(deep[129..], ']');
+    try expect_error(error.TooDeep, &deep);
+    try expect_error(error.InvalidUtf8, "[\"\xff\"]");
 }
 
 test "json5: the depth limit" {

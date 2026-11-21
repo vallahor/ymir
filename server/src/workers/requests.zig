@@ -54,6 +54,12 @@ pub const Reply = struct {
     @"error": []const u8 = "",
 };
 
+/// The reply of a reply row's text. A stored row follows the rule of a stored file: an unknown
+/// member, from a newer or older build, is ignored. Strings can point into `text`.
+pub fn parse_reply(arena: std.mem.Allocator, text: []const u8) std.json.ParseError(std.json.Scanner)!Reply {
+    return std.json.parseFromSliceLeaky(Reply, arena, text, .{ .ignore_unknown_fields = true });
+}
+
 /// Writes a request row and returns its call id; ring `HOST` after this returns.
 pub fn send(db: Db, gpa: std.mem.Allocator, sender: []const u8, request: Request, now_ms: i64) db_module.Error!i64 {
     const text = try std.json.Stringify.valueAlloc(gpa, request, .{});
@@ -170,6 +176,14 @@ const NoRunners = struct {
     fn kill(_: *anyopaque, _: *const Run) void {}
     fn begin(_: *anyopaque, _: u32, _: *const Run) void {}
 };
+
+test "workers requests: a reply row with an unknown member still reads" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const reply = try parse_reply(arena.allocator(), "{\"ok\":true,\"id\":\"yw_1\",\"error\":\"\",\"later\":1}");
+    try testing.expect(reply.ok);
+    try testing.expectEqualStrings("yw_1", reply.id);
+}
 
 test "workers requests: a start request survives until served and gets a reply row" {
     const gpa = testing.allocator;

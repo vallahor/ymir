@@ -210,9 +210,19 @@ pub const Coordination = struct {
         const to = if (args.reply != 0) result.text[(std.mem.findLast(u8, result.text, " ") orelse 0) + 1 ..] else args.to;
         coordination.ring_of(to);
         coordination.ring_of(requests.HOST);
-        const Queued = struct { id: i64, state: []const u8 };
-        const queued = std.json.parseFromSliceLeaky(Queued, arena, result.details_json, .{}) catch return result;
+        const queued = read_details(Queued, arena, result.details_json) orelse return result;
         return .{ .text = result.text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = queued.id, .state = queued.state, .text = result.text }, .{}) };
+    }
+
+    /// The details of a queued msg{}.
+    const Queued = struct { id: i64, state: []const u8 };
+    /// The details of a started run.
+    const Started = struct { run: []const u8 };
+
+    /// The details of a coordinator result as `T`; null when they do not read. They come from a
+    /// stored row, which follows the rule of a stored file: an unknown member is ignored.
+    fn read_details(comptime T: type, arena: Allocator, details_json: []const u8) ?T {
+        return std.json.parseFromSliceLeaky(T, arena, details_json, .{ .ignore_unknown_fields = true }) catch null;
     }
 
     /// A helper's arguments; the field check ran in codemode, so a field this helper does not
@@ -277,8 +287,7 @@ pub const Coordination = struct {
         if (args.step != 0) coordination.use_plan(args.plan) catch |err| return failed(arena, "start", err);
         const result = try coordination.forward(arena, .start, .{ .task = task, .step = args.step, .of = args.of, .scout = args.scout, .scout_skip = args.scout_skip, .name = args.name, .model = args.model, .worktree = args.worktree, .lessons = args.lessons });
         if (result.failed) return result;
-        const Started = struct { run: []const u8 };
-        const started = std.json.parseFromSliceLeaky(Started, arena, result.details_json, .{}) catch return result;
+        const started = read_details(Started, arena, result.details_json) orelse return result;
         return with_text(arena, result, .{ .run = started.run, .text = result.text });
     }
 
@@ -1072,7 +1081,7 @@ pub const Coordination = struct {
         var reply = (try requests.await_reply(coordination.db, arena, coordination.io, &coordination.bell, call, coordination.reply_timeout_ms)) orelse
             return error.NoReply;
         defer reply.deinit(arena);
-        return std.json.parseFromSliceLeaky(requests.Reply, arena, try arena.dupe(u8, reply.text), .{});
+        return requests.parse_reply(arena, try arena.dupe(u8, reply.text));
     }
 };
 
@@ -1201,6 +1210,21 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     try testing.expectEqualStrings("sup:s_1", run.parent);
     try testing.expect(std.mem.find(u8, run.policy, "exec rm *") != null);
     try testing.expect(std.mem.find(u8, run.policy, "exec git push *") != null);
+}
+
+test "runner coordination: msg details with an unknown member still read" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const queued = Coordination.read_details(Coordination.Queued, arena.allocator(), "{\"id\":7,\"state\":\"queued\",\"later\":true}").?;
+    try testing.expectEqual(@as(i64, 7), queued.id);
+    try testing.expectEqualStrings("queued", queued.state);
+}
+
+test "runner coordination: start details with an unknown member still read" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const started = Coordination.read_details(Coordination.Started, arena.allocator(), "{\"run\":\"yw_1\",\"later\":true}").?;
+    try testing.expectEqualStrings("yw_1", started.run);
 }
 
 test "runner coordination: a stop ends wait{} at once" {

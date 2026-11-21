@@ -10,7 +10,7 @@
 //! hexadecimal integers; a leading or a trailing decimal point; a plus sign; `Infinity` and `NaN`
 //! with an optional sign; the JSON5 white space (vertical tab, form feed, U+00A0, U+1680,
 //! U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000, U+FEFF). In a string, a raw control
-//! character other than CR and LF is kept, and a byte that is not UTF-8 reads as U+FFFD.
+//! character other than CR and LF is kept. A text that is not valid UTF-8 is `InvalidUtf8`.
 //!
 //! Numbers follow std.json: a decimal integer outside i64 is a `number_string`, a hexadecimal
 //! one is `NumberOutOfRange`, and `-0` is a float. A text over `bytes_max` is `TooLarge`.
@@ -51,6 +51,8 @@ pub const Error = error{
     /// A hexadecimal integer outside i64.
     NumberOutOfRange,
     InvalidString,
+    /// A byte sequence that is not UTF-8, in a string, a comment or anywhere else.
+    InvalidUtf8,
 };
 
 /// Where the error is: 1-based line and byte column. `key`: the key of a `DuplicateKey`.
@@ -73,6 +75,7 @@ pub fn describe(err: Error) []const u8 {
         error.InvalidNumber => "not a valid number",
         error.NumberOutOfRange => "a number out of range",
         error.InvalidString => "not a valid string",
+        error.InvalidUtf8 => "not valid UTF-8",
     };
 }
 
@@ -83,6 +86,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8, options: Options, diagn
     assert(options.depth_max >= 1);
     assert(options.bytes_max <= BYTES_MAX_LIMIT);
     if (text.len > options.bytes_max) return error.TooLarge;
+    if (first_invalid_utf8(text)) |at| return fail(diagnostics, text, at, error.InvalidUtf8);
     const stack = try arena.alloc(Frame, options.depth_max);
     var depth: u32 = 0;
     var token = next_token(text, 0);
@@ -480,30 +484,19 @@ fn hex_value(digits: []const u8) u21 {
 
 const REPLACEMENT = "\u{fffd}";
 
-/// The bytes of a string's content (between its quotes) that `string_end` found valid.
+/// The bytes of a string's content (between its quotes) that `string_end` found valid; the
+/// text is valid UTF-8.
 fn decode_string(arena: std.mem.Allocator, inner: []const u8) Error![]const u8 {
-    if (std.mem.findScalar(u8, inner, '\\') == null and std.unicode.utf8ValidateSlice(inner)) {
-        return arena.dupe(u8, inner);
-    }
+    if (std.mem.findScalar(u8, inner, '\\') == null) return arena.dupe(u8, inner);
     var out: std.ArrayList(u8) = try .initCapacity(arena, inner.len + 4);
     var at: usize = 0;
     // Each pass moves `at` forward by at least one byte.
     while (at < inner.len) {
-        const byte = inner[at];
-        if (byte == '\\') {
+        if (inner[at] == '\\') {
             at = try decode_escape(arena, &out, inner, at);
-        } else if (byte < 0x80) {
-            try out.append(arena, byte);
-            at += 1;
         } else {
-            const width = utf8_width(inner[at..]);
-            if (width == 0) {
-                try out.appendSlice(arena, REPLACEMENT);
-                at += 1;
-            } else {
-                try out.appendSlice(arena, inner[at .. at + width]);
-                at += width;
-            }
+            try out.append(arena, inner[at]);
+            at += 1;
         }
     }
     return out.items;
@@ -568,12 +561,19 @@ fn append_code_point(arena: std.mem.Allocator, out: *std.ArrayList(u8), code: u2
     try out.appendSlice(arena, buffer[0..width]);
 }
 
-/// The width of the UTF-8 sequence at the start of `bytes`; 0 when it is not valid.
-fn utf8_width(bytes: []const u8) u32 {
-    const width = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return 0;
-    if (width > bytes.len) return 0;
-    _ = std.unicode.utf8Decode(bytes[0..width]) catch return 0;
-    return width;
+/// The offset of the first byte of `text` that does not start a valid UTF-8 sequence; null when
+/// the whole text is valid.
+fn first_invalid_utf8(text: []const u8) ?u32 {
+    if (std.unicode.utf8ValidateSlice(text)) return null;
+    var at: u32 = 0;
+    // Each pass moves `at` forward by at least one byte.
+    while (at < text.len) {
+        const width = std.unicode.utf8ByteSequenceLength(text[at]) catch return at;
+        if (at + width > text.len) return at;
+        _ = std.unicode.utf8Decode(text[at .. at + width]) catch return at;
+        at += width;
+    }
+    unreachable;
 }
 
 /// `Infinity` or `NaN` with an optional sign.
