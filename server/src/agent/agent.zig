@@ -228,6 +228,9 @@ pub const Native = struct {
     /// The last fold's id (0: none).
     fold_id: u64 = 0,
     folds: u32 = 0,
+    /// The nested calls of each codemode result by call id (keys owned by `gpa`), at most
+    /// fold.CALLS_KEPT_MAX: the fold's codemode digest reads them.
+    script_calls: fold.Calls = .empty,
 
     // Shared with the task thread: under `mutex`.
     mutex: std.Io.Mutex = .init,
@@ -286,6 +289,9 @@ pub const Native = struct {
         if (native.pin) |*pin| pin.deinit();
         native.guide.deinit();
         native.history.deinit();
+        var keys = native.script_calls.keyIterator();
+        while (keys.next()) |key| native.gpa.free(key.*);
+        native.script_calls.deinit(native.gpa);
         native.message_rows.deinit(native.gpa);
         native.policy_sent.deinit(native.gpa);
         native.policy_known.deinit(native.gpa);
@@ -990,11 +996,25 @@ pub const Native = struct {
         var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        // The previous note's codemode digest leaves the summary input; its items fill the free
+        // slots of the new digest.
+        var span = messages[0..keep];
+        var prev: fold.Digest = .{};
+        if (span[0].blocks.len == 1 and span[0].blocks[0] == .text and std.mem.startsWith(u8, span[0].blocks[0].text, fold.NOTE_PREFIX)) {
+            const cut = try fold.codemode_cut(arena, span[0].blocks[0].text);
+            prev = cut.prev;
+            const copy = try arena.dupe(types.Message, span);
+            const first = try arena.alloc(types.Block, 1);
+            first[0] = .{ .text = cut.rest };
+            copy[0] = .{ .role = span[0].role, .blocks = first };
+            span = copy;
+        }
+        const digest = try fold.codemode_digest(arena, span, &native.script_calls, prev);
         var rendered: Writer.Allocating = .init(arena);
-        fold.render(&rendered.writer, messages[0..keep], true) catch return error.OutOfMemory;
-        var span = rendered.written();
-        if (span.len > fold.RENDER_BYTES_MAX) span = span[span.len - fold.RENDER_BYTES_MAX ..];
-        const ask = try std.mem.concat(arena, u8, &.{ span, "\n\n", fold.SUMMARY_PROMPT });
+        fold.render(&rendered.writer, span, true) catch return error.OutOfMemory;
+        var span_text = rendered.written();
+        if (span_text.len > fold.RENDER_BYTES_MAX) span_text = span_text[span_text.len - fold.RENDER_BYTES_MAX ..];
+        const ask = try std.mem.concat(arena, u8, &.{ span_text, "\n\n", fold.SUMMARY_PROMPT });
         const pin = try native.prefix(arena);
         const one = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = ask }} }};
         const sent: types.Request = .{
@@ -1013,7 +1033,14 @@ pub const Native = struct {
         // A failed summary keeps the history: the next request tries again.
         if (!ok or collect.failure != null or collect.text.items.len == 0 or native.stopped()) return;
         native.fold_id = fold.fold_id(rendered.written());
-        const note = try std.mem.concat(arena, u8, &.{ fold.NOTE_PREFIX, collect.text.items });
+        // A block that the summary wrote anyway goes; the digest built here goes last.
+        const kept = (try fold.codemode_cut(arena, collect.text.items)).rest;
+        const note = try std.mem.concat(arena, u8, &.{ fold.NOTE_PREFIX, kept, if (digest.len > 0) "\n\n" else "", digest });
+        // The folded calls leave the history: their counts are in the digest now.
+        for (span) |message| for (message.blocks) |block| {
+            if (block != .tool_call) continue;
+            if (native.script_calls.fetchRemove(block.tool_call.id)) |entry| native.gpa.free(entry.key);
+        };
         try native.history.fold(note, keep);
         try native.save_fold(keep);
         native.folds += 1;
@@ -1084,6 +1111,12 @@ pub const Native = struct {
         var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        for (slots[0..count_calls]) |slot| {
+            if (slot.result.nested.len == 0 or native.script_calls.contains(slot.call.id)) continue;
+            if (native.script_calls.count() >= fold.CALLS_KEPT_MAX) break;
+            try native.script_calls.ensureUnusedCapacity(native.gpa, 1);
+            native.script_calls.putAssumeCapacityNoClobber(try native.gpa.dupe(u8, slot.call.id), @intCast(slot.result.nested.len));
+        }
         var guide_calls: [CALLS_MAX]guide_module.Call = undefined;
         for (slots[0..count_calls], 0..) |slot, index| {
             const nested = try arena.alloc(guide_module.Call, slot.result.nested.len);

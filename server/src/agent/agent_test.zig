@@ -23,6 +23,7 @@ const native_module = @import("agent.zig");
 const seam = @import("../runner/agent.zig");
 const types = @import("../providers/types.zig");
 const fake = @import("../providers/fake.zig");
+const fold = @import("fold.zig");
 const Descriptor = @import("../providers/descriptor.zig").Descriptor;
 const FakeClock = @import("../clock.zig").FakeClock;
 const tools_module = @import("tools.zig");
@@ -147,6 +148,12 @@ const TestTools = struct {
     /// The result details of each call.
     details: []const u8 = "",
 
+    const NESTED = [_]tools_module.Nested{
+        .{ .name = "read", .args_json = "{}", .text = "", .failed = false },
+        .{ .name = "read", .args_json = "{}", .text = "", .failed = false },
+        .{ .name = "grep", .args_json = "{}", .text = "", .failed = false },
+    };
+
     const SCHEMAS = [_]types.ToolSchema{
         .{ .name = "bash", .description = "Run a shell command.", .schema = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}" },
         .{ .name = "read", .description = "Read a file.", .schema = "{\"type\":\"object\"}" },
@@ -187,7 +194,9 @@ const TestTools = struct {
         }
         t.runs.appendSlice(testing.allocator, call.name) catch {};
         t.runs.append(testing.allocator, ' ') catch {};
-        return .{ .text = std.fmt.allocPrint(arena, "ran {s}", .{call.args_json}) catch "ran", .details = t.details };
+        // A script with 3 nested calls.
+        const nested: []const tools_module.Nested = if (std.mem.eql(u8, call.name, "codemode")) &NESTED else &.{};
+        return .{ .text = std.fmt.allocPrint(arena, "ran {s}", .{call.args_json}) catch "ran", .details = t.details, .nested = nested };
     }
 
     fn before_writes(context: *anyopaque, _: []const tools_module.Call) void {
@@ -745,6 +754,35 @@ test "agent core: a new agent after a policy change sends the block and no notic
     try testing.expect(std.mem.find(u8, head_of(body), "exec curl *") != null);
     try testing.expect(std.mem.find(u8, body, "[ymir policy]") == null);
     try testing.expect(std.mem.find(u8, out.written(), "notice ") == null);
+}
+
+test "agent core: a fold note ends with the codemode digest, not a block the summary wrote" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "first()", .tool_name = "codemode", .tool_arg = "code" } },
+        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "the summary\n\n[codemode] your scripts before this fold:\n- 99 calls:\n  bogus()" } },
+        .{ .script = .{ .text = "second" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("one");
+    try pull(&h.native, &out, null);
+    try h.native.agent().prompt("two");
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(@as(u32, 1), h.native.folds);
+    const note = h.native.history.items()[0].blocks[0].text;
+    try testing.expect(std.mem.endsWith(u8, note, "the summary\n\n" ++ fold.CODEMODE_HEAD ++ "\n- 3 calls:\n  first()"));
+    try testing.expect(std.mem.find(u8, note, "bogus") == null);
+    // The folded call's count left with it.
+    try testing.expectEqual(@as(u32, 0), h.native.script_calls.count());
+    try h.finish();
 }
 
 test "agent core: a fold after a policy change sends the new block and no notice" {
