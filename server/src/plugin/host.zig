@@ -331,7 +331,11 @@ pub const Host = struct {
             batches[loaded - 1] = .{ .plugin = item.id, .descriptors = descriptors };
         }
         assert(loaded == count);
-        if (try host.registry.publish(scratch, batches)) |why| return why;
+        var refused: registry_module.Diagnostics = .{};
+        host.registry.publish(scratch, batches, &refused) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |refusal| return try registry_module.describe(scratch, refusal, refused),
+        };
         published = true;
         unload(host.gpa, host.active);
         host.active = next;

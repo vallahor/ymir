@@ -1799,8 +1799,7 @@ fn publish_provider(registry: *plugin.registry.Registry, provider: plugin.descri
     var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer scratch.deinit();
     const descriptors = [_]plugin.descriptor.Descriptor{.{ .provider = provider }};
-    const refused = try registry.publish(scratch.allocator(), &.{.{ .plugin = "demo", .descriptors = &descriptors }});
-    try std.testing.expectEqual(@as(?[]const u8, null), refused);
+    try registry.publish(scratch.allocator(), &.{.{ .plugin = "demo", .descriptors = &descriptors }}, null);
 }
 
 test "runner process: a provider plugin's model runs on the native agent from the reload that publishes it" {

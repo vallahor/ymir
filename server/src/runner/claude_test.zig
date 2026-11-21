@@ -351,7 +351,7 @@ fn publish_provider(registry: *plugin_registry.Registry, provider: plugin_descri
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const descriptors = [_]plugin_descriptor.Descriptor{.{ .provider = provider }};
-    try setup(try registry.publish(scratch.allocator(), &.{.{ .plugin = "route", .descriptors = &descriptors }}));
+    try registry.publish(scratch.allocator(), &.{.{ .plugin = "route", .descriptors = &descriptors }}, null);
 }
 
 /// A turn of "hi" in a claude-code session whose published plugin set is `registry`.

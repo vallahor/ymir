@@ -113,7 +113,11 @@ pub fn check(
     for (providers_descriptor.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
     var registry: registry_module.Registry = .init(gpa, built_in);
     defer registry.deinit();
-    if (try registry.publish(scratch, &.{.{ .plugin = manifest.id, .descriptors = descriptors }})) |why| return why;
+    var refused: registry_module.Diagnostics = .{};
+    registry.publish(scratch, &.{.{ .plugin = manifest.id, .descriptors = descriptors }}, &refused) catch |publish_error| switch (publish_error) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |refusal| return try registry_module.describe(scratch, refusal, refused),
+    };
     try out.writeAll("publish: ok\n");
     const operation = options.operation orelse return null;
     const outcome = try package.as_plugin().invoke(scratch, operation, options.input);

@@ -128,7 +128,10 @@ const Rig = struct {
             batches[i] = .{ .plugin = package.manifest.id, .descriptors = descriptors };
             named[i] = .{ .id = package.manifest.id, .plugin = plugin };
         }
-        if (try rig.registry.publish(arena, batches[0..rig.count])) |_| return error.PluginRefused;
+        rig.registry.publish(arena, batches[0..rig.count], null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.PluginRefused,
+        };
         rig.route.targets = try limit_module.targets_of(arena, rig.registry.entries, named[0..rig.count]);
     }
 
