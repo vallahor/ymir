@@ -4,6 +4,7 @@
 //! `Coordination.catalog` puts the tools on top of the session's own catalog for codemode.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const catalog_module = @import("../codemode/catalog.zig");
 const helpers_module = @import("../codemode/helpers.zig");
@@ -243,7 +244,8 @@ pub const Coordination = struct {
         return std.json.parseFromSliceLeaky(T, arena, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     }
 
-    fn bad_args(arena: Allocator, helper: helpers_module.Helper, err: anyerror) Allocator.Error!catalog_module.Result {
+    fn bad_args(arena: Allocator, helper: helpers_module.Helper, err: anytype) Allocator.Error!catalog_module.Result {
+        comptime assert(@typeInfo(@TypeOf(err)) == .error_set);
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .text = try std.fmt.allocPrint(arena, "{t} refused: bad arguments ({t}); {s}", .{ helper, err, helpers_module.SPECS.get(helper).usage }), .failed = true };
     }
@@ -1078,7 +1080,8 @@ pub const Coordination = struct {
         for (ports) |port| coordination.bell.ring(coordination.io, port);
     }
 
-    fn failed(arena: Allocator, name: []const u8, err: anyerror) Allocator.Error!catalog_module.Result {
+    fn failed(arena: Allocator, name: []const u8, err: anytype) Allocator.Error!catalog_module.Result {
+        comptime assert(@typeInfo(@TypeOf(err)) == .error_set);
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .text = try std.fmt.allocPrint(arena, "{s} failed: {t}", .{ name, err }), .failed = true };
     }
@@ -1092,7 +1095,8 @@ pub const Coordination = struct {
         return std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, cwd, "/"), rest });
     }
 
-    fn claim_failed(arena: Allocator, err: anyerror) Allocator.Error!catalog_module.Result {
+    fn claim_failed(arena: Allocator, err: anytype) Allocator.Error!catalog_module.Result {
+        comptime assert(@typeInfo(@TypeOf(err)) == .error_set);
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.TooManyClaims) return .{ .text = try std.fmt.allocPrint(arena, "claim refused: the project has {d} claims (holds and wants), the most it keeps; release claims you are done with", .{bus_module.CLAIMS_MAX}), .failed = true };
         if (err == error.PatternTooLong) return .{ .text = try std.fmt.allocPrint(arena, "claim refused: a path longer than {d} bytes", .{bus_module.PATTERN_BYTES_MAX}), .failed = true };
@@ -1187,11 +1191,11 @@ const TestHost = struct {
     fn serve(host: *TestHost) void {
         var round: u32 = 0;
         while (round < 20_000 and !host.stop.load(.acquire)) : (round += 1) {
-            _ = requests.serve(&host.scheduler) catch {};
+            if (requests.serve(&host.scheduler)) |_| {} else |err| std.log.debug("test host: serve: {t}", .{err});
             if (host.answer.len > 0) {
                 for (host.scheduler.actor.entries.items, 0..) |entry, index| {
                     if (entry.run.agent != .consultant or entry.run.state != .running) continue;
-                    host.scheduler.send(.{ .turn_ended = .{ .run = @intCast(index), .end = .{ .done = host.answer } } }) catch {};
+                    host.scheduler.send(.{ .turn_ended = .{ .run = @intCast(index), .end = .{ .done = host.answer } } }) catch |err| std.log.debug("test host: send: {t}", .{err});
                 }
             }
             _ = host.bell.wait(testing.io, 1);

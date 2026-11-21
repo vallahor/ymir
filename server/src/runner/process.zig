@@ -1937,7 +1937,7 @@ test "runner process: a session's bash call runs in the sandbox and its network 
     var provider = try fake.Server.init(io, 0, &replies);
     defer provider.deinit(io, gpa);
     var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
-    defer serving_provider.cancel(io) catch {};
+    defer serving_provider.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
     var url_buffer: [64]u8 = undefined;
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
@@ -2053,7 +2053,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     var provider = try fake.Server.init(io, 0, &replies);
     defer provider.deinit(io, gpa);
     var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
-    defer serving_provider.cancel(io) catch {};
+    defer serving_provider.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
     var url_buffer: [64]u8 = undefined;
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
@@ -2192,7 +2192,7 @@ const CoordinationRig = struct {
         var provider = try fake.Server.init(io, 0, &replies);
         defer provider.deinit(io, gpa);
         var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
-        defer serving_provider.cancel(io) catch {};
+        defer serving_provider.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
         var url_buffer: [64]u8 = undefined;
         var env: std.process.Environ.Map = .init(gpa);
         defer env.deinit();
@@ -2619,7 +2619,7 @@ test "runner process: a codemode script with a literal denied call is refused be
     var provider = try fake.Server.init(io, 0, &replies);
     defer provider.deinit(io, gpa);
     var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
-    defer serving_provider.cancel(io) catch {};
+    defer serving_provider.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
     var url_buffer: [64]u8 = undefined;
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
