@@ -27,6 +27,7 @@ const prerun_module = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
 const static_check = @import("static_check.zig");
 const file_helpers = @import("file_helpers.zig");
+const helpers = @import("helpers.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -90,6 +91,8 @@ pub const Options = struct {
     prefetched: []Prefetched = &.{},
     mem_limit: usize = MEM_LIMIT,
     calls_max: u32 = CALLS_MAX,
+    /// The run, plan and mail helpers; null: each raises "not available in this server yet".
+    coordination: ?helpers.Coordination = null,
 };
 
 /// A call that ended, for the "already ran" list.
@@ -130,6 +133,8 @@ const Runner = struct {
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
+    /// The details of the last call ("" without details); null before any call. outcome() reads it.
+    last_details: ?[]const u8 = null,
 };
 
 /// Runs one script. The result's text and details live in `arena`; nothing else outlives the
@@ -248,6 +253,15 @@ fn setup(ev: *Eval) LuaFailure!void {
     try lib.set_fn(ev, ev.globals, "replace_all", lua_replace_all);
     try lib.set_fn(ev, ev.globals, "lsp", lua_lsp);
     try lib.set_fn(ev, ev.globals, "edit_files", lua_edit_files);
+    try lib.set_fn(ev, ev.globals, "outcome", lua_outcome);
+    for (helpers.COORDINATION) |helper| {
+        const f = try lib.builtin(ev, @tagName(helper), lua_coordination);
+        const vals = try ev.arena.alloc(Value, 1);
+        vals[0] = value.int_value(@backingInt(helper));
+        ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
+        try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
+    }
+    try helpers.setup(ev, table, runner.tools, read_file);
 }
 
 /// How one call was asked for.
@@ -295,6 +309,7 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     }
     try eval.check_stop(ev, 0);
     const result = try call_catalog(ev, runner, name, args_json, structured);
+    runner.last_details = try runner.arena.dupe(u8, result.details_json);
     try runner.calls.append(runner.arena, .{
         .name = try runner.arena.dupe(u8, name),
         .what = try call_what(runner.arena, args_json),
@@ -357,12 +372,21 @@ const Link = struct {
     }
 };
 
+/// The exact bytes of a file for the helpers, as read_all reads them.
+fn read_file(ev: *Eval, path: []const u8) LuaFailure!file_helpers.Read {
+    var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
+    return Link.read(&link, ev.arena, path);
+}
+
 /// read_all(path): the file's exact bytes, never cut.
 fn lua_read_all(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     _ = f;
     const p = lib.arg(args, 0);
-    if (p.kind != .string or p.n == 0) return eval.throw_at_caller(ev, "read_all(path): a path string is required");
+    if (p.kind != .string or p.n == 0) return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "read_all({s}): a path string is required", .{helpers.path_shown(ev, p)}));
     const path = value.as_str(&ev.o, p);
+    if (std.mem.startsWith(u8, path, "[exit ")) {
+        return eval.throw_at_caller(ev, try helpers.exit_line_text(ev.arena, path));
+    }
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     const read = try Link.read(&link, ev.arena, path);
     if (read.binary) return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "read_all({s}): is a binary file", .{path}));
@@ -411,6 +435,35 @@ fn file_helper(ev: *Eval, args: []const Value, helper: *const fn (Allocator, fil
     return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, outcome.details_json)));
 }
 
+/// outcome(): the details of the last call as a table, json.null when it had none, nil before
+/// any call. outcome(r): the outcome field of table r.
+fn lua_outcome(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    const given = lib.arg(args, 0);
+    if (given.kind == .table) return lib.ret1(ev, value.raw_get_str(&ev.o, given.u.t, "outcome"));
+    const details = runner_of(ev).last_details orelse return lib.ret1(ev, NIL);
+    if (details.len == 0) return lib.ret1(ev, value.table_value(ev.json_null));
+    return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, details)));
+}
+
+/// A coordination helper (plan, msg, ...): its argument table as JSON to the Coordination
+/// interface; its error raises, its details are a table, else its text.
+fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const helper: helpers.Helper = @fromBackingInt(@intCast(ev.o.funcs.items(.vals)[@backingInt(f)][0].u.i));
+    const name = @tagName(helper);
+    const link = runner.options.coordination orelse {
+        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "{s}: not available in this server yet", .{name}));
+    };
+    const fields = lib.arg(args, 0);
+    const args_json = if (fields.kind == .nil) "{}" else try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, fields, 0)}));
+    const result = try link.call(link.context, ev.arena, helper, args_json);
+    runner.last_details = try runner.arena.dupe(u8, result.details_json);
+    if (result.failed) return eval.throw_at_caller(ev, result.text);
+    if (result.details_json.len > 0) return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json)));
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+}
+
 /// expect="ok"|"fail"|"any" of a table.
 fn read_expect(ev: *Eval, name: []const u8, t: TableId, form: *CallForm) LuaFailure!void {
     const e = value.raw_get_str(&ev.o, t, "expect");
@@ -439,13 +492,34 @@ fn call_args(ev: *Eval, name: []const u8, fields: Value, form: *CallForm) LuaFai
         }
         const k = value.as_str(&ev.o, next.k);
         if (std.meta.stringToEnum(Option, k) != null) continue;
-        try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
+        try value.raw_set(&ev.o, ev.arena, copy, next.k, try args_value(ev, next.v, 0));
         count += 1;
     }
     if (count == 0) return "{}";
     const text = try json.encode(ev, &.{value.table_value(copy)});
     assert(text.len > 0 and text[0] == '{');
     return ev.arena.dupe(u8, text);
+}
+
+/// The JSON form of an argument: an empty table with no JSON kind is an empty list ([]), as in
+/// steps={{title="s", accept={}}}. Tables are copied, so the script's tables do not change.
+fn args_value(ev: *Eval, v: Value, depth: u32) LuaFailure!Value {
+    if (v.kind != .table or v.u.t == ev.json_null or depth >= ARGS_DEPTH_MAX) return v;
+    const t = v.u.t;
+    const kind = ev.o.tables.items(.meta)[@backingInt(t)];
+    if (kind == .text) return v;
+    const copy = try value.new_table(&ev.o, ev.arena, 0, kind);
+    var key = NIL;
+    var count: u32 = 0;
+    // A table has fewer than 2^32 keys: the loop ends at its last one.
+    while (value.table_next(&ev.o, t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        try value.raw_set(&ev.o, ev.arena, copy, next.k, try args_value(ev, next.v, depth + 1));
+        count += 1;
+    }
+    if (count == 0 and kind == .none) ev.o.tables.items(.meta)[@backingInt(copy)] = .array;
+    return value.table_value(copy);
 }
 
 /// The gate, then the catalog's start and wait. A refusal or an unknown tool is a failed result.
