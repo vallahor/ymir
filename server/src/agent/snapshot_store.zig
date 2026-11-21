@@ -52,9 +52,12 @@ const REF_PREFIX = "refs/ymir/";
 /// The parts of a snapshot ref: refs, ymir, key, group ns, kind.
 const REF_PARTS = 5;
 
-/// What a snapshot ref keeps: the state before the first batch of a turn that may write, or
-/// the state after its last such batch.
-pub const Kind = enum { before, after };
+/// What a snapshot ref keeps. A turn's group: the state before its first batch that may write
+/// (`before`), the state after its last such batch (`after`) and the blob of its files
+/// (`files`). An undo's group: the state before the undo and after it (`undo_before`,
+/// `undo_after`) and the refs of the turn it undid (`turn_before`, `turn_after`,
+/// `turn_files`), which a redo makes a turn again.
+pub const Kind = enum { before, after, files, undo_before, undo_after, turn_before, turn_after, turn_files };
 
 pub const Error = error{
     OutOfMemory,
@@ -79,6 +82,7 @@ pub const Snapshot = struct {
     key: []const u8,
     group_ns: u64,
     kind: Kind,
+    /// A tree id; a blob id for `files` and `turn_files`.
     tree: TreeId,
 };
 
@@ -98,6 +102,21 @@ pub const Change = struct {
 pub const Restored = struct {
     restored: []const []const u8,
     conflicts: []const []const u8,
+};
+
+/// A path to put back: it takes its content from tree `base`; `added` (base does not have it)
+/// removes it.
+pub const Back = struct {
+    path: []const u8,
+    base: TreeId,
+    status: Change.Status,
+};
+
+/// What a restore of single paths did, and the work tree's state before it.
+pub const RestoredEach = struct {
+    restored: []const []const u8,
+    conflicts: []const []const u8,
+    now: TreeId,
 };
 
 pub const Store = struct {
@@ -285,13 +304,27 @@ pub const Store = struct {
         const now = try store.take(arena);
         const until = last orelse now;
         const changes = try store.diff(arena, base, until);
-        if (!force and !std.mem.eql(u8, &until, &now)) {
-            const moved = try store.diff(arena, until, now);
+        const backs = try arena.alloc(Back, changes.len);
+        for (changes, backs) |change, *back| back.* = .{ .path = change.path, .base = base, .status = change.status };
+        return store.put_back(arena, backs, until, now, force);
+    }
+
+    /// Puts each path of `backs` back to its own base. Unless `force`, a path that changed
+    /// from `last` (the agent's last state; null: now) to now stops all of it: `conflicts`.
+    pub fn restore_each(store: *Store, arena: Allocator, backs: []const Back, last: ?TreeId, force: bool) Error!RestoredEach {
+        const now = try store.take(arena);
+        const done = try store.put_back(arena, backs, last orelse now, now, force);
+        return .{ .restored = done.restored, .conflicts = done.conflicts, .now = now };
+    }
+
+    fn put_back(store: *Store, arena: Allocator, backs: []const Back, last: TreeId, now: TreeId, force: bool) Error!Restored {
+        if (!force and !std.mem.eql(u8, &last, &now)) {
+            const moved = try store.diff(arena, last, now);
             var outside: std.StringHashMapUnmanaged(void) = .empty;
             for (moved) |change| try outside.put(arena, change.path, {});
             var conflicts: std.ArrayList([]const u8) = .empty;
-            for (changes) |change| {
-                if (outside.contains(change.path)) try conflicts.append(arena, change.path);
+            for (backs) |back| {
+                if (outside.contains(back.path)) try conflicts.append(arena, back.path);
             }
             if (conflicts.items.len > 0) {
                 std.mem.sort([]const u8, conflicts.items, {}, path_less);
@@ -299,27 +332,62 @@ pub const Store = struct {
             }
         }
         var restored: std.ArrayList([]const u8) = .empty;
-        var back: std.ArrayList(u8) = .empty;
-        for (changes) |change| {
-            try restored.append(arena, change.path);
-            switch (change.status) {
+        // One checkout per base: the bases in first-seen order, each with its paths.
+        var bases: std.ArrayList(TreeId) = .empty;
+        var lists: std.ArrayList(std.ArrayList(u8)) = .empty;
+        for (backs) |back| {
+            try restored.append(arena, back.path);
+            switch (back.status) {
                 .added => {
-                    const full = try std.fs.path.join(arena, &.{ store.root, change.path });
+                    const full = try std.fs.path.join(arena, &.{ store.root, back.path });
                     Io.Dir.cwd().deleteFile(store.io, full) catch |err| switch (err) {
                         error.FileNotFound => {},
-                        else => return store.fail(error.FileSystem, "cannot remove {s}: {t}", .{ change.path, err }),
+                        else => return store.fail(error.FileSystem, "cannot remove {s}: {t}", .{ back.path, err }),
                     };
                 },
-                .deleted, .modified => try append_path(arena, &back, change.path),
+                .deleted, .modified => {
+                    const slot = for (bases.items, 0..) |base, index| {
+                        if (std.mem.eql(u8, &base, &back.base)) break index;
+                    } else fresh: {
+                        try bases.append(arena, back.base);
+                        try lists.append(arena, .empty);
+                        break :fresh bases.items.len - 1;
+                    };
+                    try append_path(arena, &lists.items[slot], back.path);
+                },
             }
         }
-        if (back.items.len > 0) {
-            try store.write_input(back.items);
+        for (bases.items, lists.items) |base, paths| {
+            try store.write_input(paths.items);
             const spec = try std.fmt.allocPrint(arena, "--pathspec-from-file={s}", .{store.input});
             _ = try store.run_ok(arena, &.{ "checkout", &base, spec, "--pathspec-file-nul" }, null);
         }
         std.mem.sort([]const u8, restored.items, {}, path_less);
         return .{ .restored = restored.items, .conflicts = &.{} };
+    }
+
+    /// Keeps `data` as a blob object of the store: its id (a ref must keep it).
+    pub fn blob_write(store: *Store, scratch: Allocator, data: []const u8) Error!TreeId {
+        try store.ensure(scratch);
+        try store.write_input(data);
+        const out = try store.run_ok(scratch, &.{ "hash-object", "-w", "--stdin" }, store.input);
+        return store.tree_of(out);
+    }
+
+    /// The bytes of blob `id`.
+    pub fn blob_read(store: *Store, arena: Allocator, id: TreeId) Error![]u8 {
+        return store.run_ok(arena, &.{ "cat-file", "blob", &id }, null);
+    }
+
+    /// Drops the refs of `snapshots` (of this key).
+    pub fn drop(store: *Store, scratch: Allocator, snapshots: []const Snapshot) Error!void {
+        if (snapshots.len == 0) return;
+        var lines: std.ArrayList(u8) = .empty;
+        for (snapshots) |snapshot| {
+            try lines.print(scratch, "delete " ++ REF_PREFIX ++ "{s}/{d}/{t}\n", .{ store.key, snapshot.group_ns, snapshot.kind });
+        }
+        try store.write_input(lines.items);
+        _ = try store.run_ok(scratch, &.{ "update-ref", "--stdin" }, store.input);
     }
 
     /// Drops the groups older than `keep_age_ns` before `now_ns`, then the oldest half of the
@@ -414,9 +482,9 @@ pub const Store = struct {
 
     fn tree_of(store: *Store, text: []const u8) Error!TreeId {
         const id = std.mem.trim(u8, text, " \t\r\n");
-        if (id.len != TREE_HEX) return store.fail(error.GitFailed, "git write-tree: not a tree id: {s}", .{id});
+        if (id.len != TREE_HEX) return store.fail(error.GitFailed, "git: not an object id: {s}", .{id});
         for (id) |c| {
-            if (!std.ascii.isHex(c)) return store.fail(error.GitFailed, "git write-tree: not a tree id: {s}", .{id});
+            if (!std.ascii.isHex(c)) return store.fail(error.GitFailed, "git: not an object id: {s}", .{id});
         }
         return id[0..TREE_HEX].*;
     }
@@ -875,4 +943,72 @@ test "snapshot store: a key keeps A-Z a-z 0-9 - _, cuts at the bound, and an emp
     const cut = try key_of(testing.allocator, &long);
     defer testing.allocator.free(cut);
     try testing.expectEqual(KEY_BYTES_MAX, cut.len);
+}
+
+test "snapshot store: a blob goes in and comes back; a files ref keeps it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var store = try f.store("s_1", .{});
+    defer store.deinit();
+    const id = try store.blob_write(f.arena(), "ymir-files 1\x00x\x00");
+    try testing.expectEqualStrings("ymir-files 1\x00x\x00", try store.blob_read(f.arena(), id));
+    try store.pin(f.arena(), 3, .files, id);
+    try store.pin(f.arena(), 4, .undo_before, try store.take(f.arena()));
+    const listed = try store.list(f.arena(), .own);
+    try testing.expectEqual(2, listed.len);
+    try testing.expectEqual(Kind.files, listed[0].kind);
+    try testing.expectEqualSlices(u8, &id, &listed[0].tree);
+    try testing.expectEqual(Kind.undo_before, listed[1].kind);
+}
+
+test "snapshot store: restore_each puts each path back to its own base and stops on a change outside" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.put("a.txt", "a1\n");
+    try f.put("b.txt", "b1\n");
+    var store = try f.store("s_1", .{});
+    defer store.deinit();
+    const first = try store.take(f.arena());
+    try f.put("a.txt", "a2\n");
+    const second = try store.take(f.arena());
+    try f.put("b.txt", "b2\n");
+    try f.put("c.txt", "c\n");
+    const last = try store.take(f.arena());
+    // a.txt to its first state, b.txt to the second one (its first), c.txt removed.
+    const backs = [_]Back{
+        .{ .path = "a.txt", .base = first, .status = .modified },
+        .{ .path = "b.txt", .base = second, .status = .modified },
+        .{ .path = "c.txt", .base = second, .status = .added },
+    };
+    try f.put("b.txt", "outside\n");
+    const stopped = try store.restore_each(f.arena(), &backs, last, false);
+    try expect_paths(&.{"b.txt"}, stopped.conflicts);
+    try testing.expectEqual(0, stopped.restored.len);
+    try testing.expectEqualStrings("a2\n", try f.get("a.txt"));
+    const forced = try store.restore_each(f.arena(), &backs, last, true);
+    try expect_paths(&.{ "a.txt", "b.txt", "c.txt" }, forced.restored);
+    try testing.expectEqualSlices(u8, &stopped.now, &forced.now);
+    try testing.expectEqualStrings("a1\n", try f.get("a.txt"));
+    try testing.expectEqualStrings("b1\n", try f.get("b.txt"));
+    try testing.expect(!f.exists("c.txt"));
+}
+
+test "snapshot store: drop removes the named refs of the key only" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.put("a.txt", "a\n");
+    var store = try f.store("s_1", .{});
+    defer store.deinit();
+    const tree = try store.take(f.arena());
+    try store.pin(f.arena(), 1, .before, tree);
+    try store.pin(f.arena(), 1, .after, tree);
+    try store.pin(f.arena(), 2, .before, tree);
+    const listed = try store.list(f.arena(), .own);
+    try store.drop(f.arena(), listed[0..2]);
+    const left = try store.list(f.arena(), .own);
+    try testing.expectEqual(1, left.len);
+    try testing.expectEqual(2, left[0].group_ns);
 }
