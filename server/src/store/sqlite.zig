@@ -49,6 +49,7 @@ const c = struct {
         error_message: ?*?[*:0]u8,
     ) c_int;
     extern fn sqlite3_changes64(db: *sqlite3) i64;
+    extern fn sqlite3_get_autocommit(db: *sqlite3) c_int;
     extern fn sqlite3_last_insert_rowid(db: *sqlite3) i64;
     extern fn sqlite3_prepare_v2(
         db: *sqlite3,
@@ -245,15 +246,21 @@ pub const Db = struct {
     pub fn commit(db: Db) Error!void {
         defer db.unlock();
         db.exec("COMMIT") catch |err| {
-            db.exec("ROLLBACK") catch {};
+            db.rollback_open();
             return err;
         };
     }
 
     pub fn rollback(db: Db) void {
         defer db.unlock();
-        // A failed statement may already have ended the transaction; nothing is left then.
-        db.exec("ROLLBACK") catch {};
+        db.rollback_open();
+    }
+
+    /// Rolls back the open transaction. A failed statement may already have ended it;
+    /// nothing is left to roll back then.
+    fn rollback_open(db: Db) void {
+        if (c.sqlite3_get_autocommit(db.handle) != 0) return;
+        db.exec("ROLLBACK") catch |err| std.log.warn("sqlite: the rollback failed: {t}", .{err});
     }
 
     pub fn set_user_version(db: Db, version: u32) Error!void {
