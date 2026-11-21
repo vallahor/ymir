@@ -396,7 +396,12 @@ test "codemode helpers: where groups the hits by their definitions, bodies when 
 test "codemode helpers: fmt, signature and contract" {
     try expect_cases(&.{
         .{ .source = "return fmt('%d-%s', 1, 'a')", .text = "1-a" },
-        .{ .source = "return signature('pick')", .text = helpers.PICK_USAGE ++ " -> {items, shown, text, total?, truncated}" },
+        .{ .source = "return signature('pick')", .text = helpers.PICK_USAGE ++ " -> {items, shown, total?, truncated, path?, text}" },
+        .{ .source = "return signature('replace_all')", .text = "replace_all{find, with, glob or paths, regex?, expect?, dry?, kinds?} -> {total, files, written, text}" },
+        .{ .source = "return signature('edit_files')", .text = "edit_files{paths or glob, steps, expect?, dry?} -> {total, files, missing, written, text}" },
+        .{ .source = "return signature('check')", .text = "check{paths={\"src/a.zig\"}} -> ok:boolean, text:string, items" },
+        .{ .source = "return signature('tests')", .text = "tests{packages?, names?, seconds?} -> {ok, passed, failed, failures, leaks, log, text, ...}" },
+        .{ .source = "return signature('headless')", .text = "headless{scripts?, seconds?} -> {ok, results, failures, log, text, ...}" },
         .{ .source = "return signature('read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
         .{ .source = "return signature('tools.read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
         .{ .source = "return select(2, pcall(signature, 5))", .text = "unknown tool: 5; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
@@ -642,6 +647,9 @@ test "codemode helpers: git and git_data run git through bash" {
         .{ .source = "return git{blame={path='a', from=2, to=4}}", .text = "built", .calls = "bash {\"command\":\"git blame -L 2,4 -- 'a' | head -n 400\"}\n" },
         .{ .source = "return select(2, pcall(git, {blame={}}))", .text = "git: blame={path, from?, to?} needs a path", .calls = "" },
         .{ .source = "return select(2, pcall(git, {log=-1}))", .text = "git: log is a whole number", .calls = "" },
+        .{ .source = "return select(2, pcall(git, {show='HEAD:a', log=2}))", .text = "git: show takes only from=, symbols= and dir= (got log)", .calls = "" },
+        .{ .source = "return select(2, pcall(git, {blame={path='a'}, rev='x'}))", .text = "git: blame takes no other field (got rev)", .calls = "" },
+        .{ .source = "return select(2, pcall(git, {audit=true, rev='x'}))", .text = "git: audit takes base= or nothing (the worktree), not rev=", .calls = "" },
         .{ .source = "return select(2, pcall(git, {names={'f'}}))", .text = "git: names= is not available in this server yet", .calls = "" },
         .{ .source = "return select(2, pcall(git, 'x'))", .text = "git{...}: give a table with fields base, rev, range, show, from, dir, paths, names, hunks, log, files, context, blame, audit, symbols", .calls = "" },
         // a failed git raises its output

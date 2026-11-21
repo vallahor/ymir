@@ -113,7 +113,7 @@ pub const CLAIM_USAGE = "claim{paths={\"src/a.odin\"}}";
 pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured result, a list of item tables or one record";
 
 pub const SPECS = std.EnumArray(Helper, Spec).init(.{
-    .pick = .{ .fields = null, .usage = PICK_USAGE, .returns = "{items, shown, text, total?, truncated}" },
+    .pick = .{ .fields = null, .usage = PICK_USAGE, .returns = "{items, shown, total?, truncated, path?, text}" },
     .lines = .{ .fields = null, .usage = "lines(path or text): for line, n in lines(p) do ... end", .returns = "an iterator of (line, n)" },
     .read_lines = .{ .fields = &.{ "path", "lines" }, .usage = "read_lines{path=\"src/a.c\", lines={12, \"40-45\"}}", .returns = "{path, items={{line, text}}, total, missing, text}" },
     .around = .{ .fields = &.{ "path", "pattern", "before", "after", "max" }, .usage = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}", .returns = "the lines around each match as text" },
@@ -127,16 +127,16 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .fmt = .{ .fields = null, .usage = "fmt(format, ...)", .returns = "string.format of the values" },
     .signature = .{ .fields = null, .usage = "signature(name): a tool or helper name", .returns = "its call form as text" },
     .contract = .{ .fields = null, .usage = "contract(name): a tool or helper name", .returns = "{name, fields, required, usage, returns}" },
-    .replace_all = .{ .fields = null, .usage = "replace_all{find, with, glob or paths, regex?, expect?, dry?, kinds?}", .returns = "{files, changes, text}" },
-    .edit_files = .{ .fields = null, .usage = "edit_files{paths or glob, steps, expect?, dry?}", .returns = "{files, changes, text}" },
-    .check = .{ .fields = &.{"paths"}, .usage = "check{paths={\"src/a.zig\"}}", .returns = "ok, text, items" },
-    .tests = .{ .fields = &.{ "packages", "names", "seconds" }, .usage = "tests{packages?, names?, seconds?}", .returns = "{ok, passed, failed, failures, log, text}" },
+    .replace_all = .{ .fields = null, .usage = "replace_all{find, with, glob or paths, regex?, expect?, dry?, kinds?}", .returns = "{total, files, written, text}" },
+    .edit_files = .{ .fields = null, .usage = "edit_files{paths or glob, steps, expect?, dry?}", .returns = "{total, files, missing, written, text}" },
+    .check = .{ .fields = &.{"paths"}, .usage = "check{paths={\"src/a.zig\"}}", .returns = "ok:boolean, text:string, items" },
+    .tests = .{ .fields = &.{ "packages", "names", "seconds" }, .usage = "tests{packages?, names?, seconds?}", .returns = "{ok, passed, failed, failures, leaks, log, text, ...}" },
     .gate = .{ .fields = &.{ "seconds", "wait", "job" }, .usage = "gate{seconds?, wait?, job?}", .returns = "{ok, job, state, failed?, not_run, steps, text}" },
     .steps = .{ .fields = null, .usage = "steps{{\"build\", \"make\"}, {\"test\", \"make test\", seconds=600}, \"make lint\", seconds=N}", .returns = "{ok, failed?, not_run, steps={{name, command, ok, exit, tail}}, text}" },
     .tail = .{ .fields = &.{ "path", "n", "match", "regex" }, .usage = "tail{path=\"run.log\", n=30, match=\"ERROR\"}", .returns = "{items={{line, text}}, text, total?}" },
     .wait_for = .{ .fields = &.{ "path", "command", "pid", "match", "seconds", "every", "regex", "job", "fail", "progress", "idle_seconds", "max_seconds" }, .usage = "wait_for{path=\"/tmp/run.log\", match=\"EXIT\"}", .returns = "{found, line?, reason, seconds, tail, text}" },
     .procs = .{ .fields = &.{ "match", "regex" }, .usage = "procs{match=\"X\"}", .returns = "{items={{pid, ppid, etime, rss_kb, command}}, text}" },
-    .headless = .{ .fields = &.{ "scripts", "seconds" }, .usage = "headless{scripts?, seconds?}", .returns = "{ok, passed, failed, failures, log, text}" },
+    .headless = .{ .fields = &.{ "scripts", "seconds" }, .usage = "headless{scripts?, seconds?}", .returns = "{ok, results, failures, log, text, ...}" },
     .stacks = .{ .fields = &.{"pid"}, .usage = "stacks{pid=N}", .returns = "the stack of a running process this agent started, as text" },
     .git = .{ .fields = &GIT_FIELDS, .usage = "git{base?, rev?, range?, paths?, names?, log?, show=\"REV:PATH\", blame={path,from?,to?}}", .returns = "the git output as text" },
     .git_data = .{ .fields = &GIT_FIELDS, .usage = "git_data{the fields of git}", .returns = "{text, command}" },
@@ -3459,11 +3459,29 @@ fn git_count(c: Call, t: TableId, field: []const u8, default: i64) LuaFailure!i6
     };
 }
 
+/// Refuses a git call with a field outside `allowed`: show= and blame= read one file and take
+/// no field of the other forms.
+fn git_alone(c: Call, t: TableId, allowed: []const []const u8, what: []const u8) LuaFailure!void {
+    var key = NIL;
+    // A table has fewer than 2^32 keys: the loop ends at its last one.
+    while (value.table_next(&c.ev.o, t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.k.kind != .string) continue;
+        const name = value.as_str(&c.ev.o, next.k);
+        if (contains(allowed, name)) continue;
+        return c.failf("{s}: {s} (got {s})", .{ c.name(), what, name });
+    }
+}
+
 /// The shell command of a git call: show of a file, blame, one commit, a range, the work since
 /// the fork point from base, or the uncommitted work; each read-only and bounded.
 fn git_command(c: Call, t: TableId) LuaFailure![]const u8 {
     const ev = c.ev;
     const arena = ev.arena;
+    if (get(ev, t, "show").kind == .string) try git_alone(c, t, &.{ "show", "from", "dir", "symbols" }, "show takes only from=, symbols= and dir=");
+    if (get(ev, t, "blame").kind != .nil) try git_alone(c, t, &.{ "blame", "dir" }, "blame takes no other field");
+    if (value.truthy(get(ev, t, "audit")) and get(ev, t, "rev").kind != .nil) return c.failf("{s}: audit takes base= or nothing (the worktree), not rev=", .{c.name()});
     for ([_][]const u8{ "names", "files", "audit", "symbols" }) |field| {
         if (value.truthy(get(ev, t, field))) return c.failf("{s}: {s}= is not available in this server yet", .{ c.name(), field });
     }
