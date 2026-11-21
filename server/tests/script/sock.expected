@@ -1,0 +1,5 @@
+missing nil sock_none.sock: NotFound
+long nil NameTooLong
+no path false sock.lua:6: bad argument #1 to 'connect' (string expected, got no value)
+type function
+--exit 0

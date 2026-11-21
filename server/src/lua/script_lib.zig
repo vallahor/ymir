@@ -10,6 +10,8 @@
 //! - `sqlite.read`: the rows of one statement on a database file opened read-only.
 //! - `env.get`: the environment.
 //! - `time`: wall and monotonic clocks, sleep.
+//! - `sock.connect`: a line connection to a local socket (a Unix socket on POSIX, a named pipe
+//!   on Windows), for example the host's (loop/line_socket.zig).
 //! - `arg`: the script's path at index 0 and its arguments from 1.
 //! `json` and `re` come with the base libraries.
 const std = @import("std");
@@ -23,6 +25,7 @@ const cm_io = @import("support/io.zig");
 const child = @import("../process/child.zig");
 const clock = @import("../clock.zig");
 const sqlite = @import("../store/sqlite.zig");
+const line_socket = @import("../loop/line_socket.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -43,6 +46,12 @@ pub const JOIN_MAX: usize = 256;
 pub const SQLITE_ROWS_MAX: u32 = 1 << 20;
 /// The most column bytes sqlite.read returns in all.
 pub const SQLITE_BYTES_MAX: u64 = 64 << 20;
+/// The most sock connections open at once.
+pub const SOCKETS_MAX: usize = 64;
+/// The longest line a sock connection sends or receives, without its newline.
+pub const SOCK_LINE_MAX: u32 = line_socket.LINE_BYTES_MAX;
+/// The longest wait of one recv, in milliseconds.
+pub const SOCK_TIMEOUT_MS_MAX: u32 = line_socket.TIMEOUT_MS_MAX;
 
 /// What the script library needs from the process. It is `Eval.lib_ctx` during the run.
 pub const Context = struct {
@@ -51,7 +60,22 @@ pub const Context = struct {
     env: *const std.process.Environ.Map,
     /// The script's path, then its arguments.
     args: []const []const u8,
+    /// The sock connections: a connection's table and its socket, null once closed. A closed
+    /// slot is used again.
+    sockets: [SOCKETS_MAX]SocketSlot = undefined,
+    sockets_len: usize = 0,
+
+    /// Closes the connections the script left open.
+    pub fn deinit(ctx: *Context) void {
+        for (ctx.sockets[0..ctx.sockets_len]) |*slot| {
+            if (slot.socket) |*socket| socket.close(ctx.gpa);
+            slot.socket = null;
+        }
+        ctx.sockets_len = 0;
+    }
 };
+
+pub const SocketSlot = struct { table: TableId, socket: ?line_socket.LineSocket };
 
 fn ctx_of(ev: *Eval) *Context {
     return @ptrCast(@alignCast(ev.lib_ctx.?));
@@ -83,6 +107,7 @@ pub fn setup(ev: *Eval) Error!void {
     _ = try add_table(ev, "sqlite", &.{.{ "read", sqlite_read }});
     _ = try add_table(ev, "env", &.{.{ "get", env_get }});
     _ = try add_table(ev, "time", &.{ .{ "now", time_now }, .{ "clock", time_clock }, .{ "sleep", time_sleep } });
+    _ = try add_table(ev, "sock", &.{.{ "connect", sock_connect }});
 }
 
 fn add_table(ev: *Eval, name: []const u8, fns: []const struct { []const u8, value.Builtin }) Error!TableId {
@@ -488,4 +513,186 @@ fn time_sleep(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     if (!(secs >= 0) or secs > 86400) return lib.arg_error(ev, 0, "sleep", "seconds out of range (0 to 86400)");
     ctx_of(ev).io.sleep(.fromNanoseconds(@intFromFloat(secs * 1e9)), .awake) catch return eval.throw_at_caller(ev, "time.sleep: canceled");
     return lib.ret1(ev, NIL);
+}
+
+// ---- sock ----
+
+/// sock.connect(path): a connection to the socket at path (on Windows a pipe name,
+/// `\\.\pipe\...`), or nil and a message. The connection has `send(line)`, `recv(timeout_ms)`
+/// and `close()`. At most `SOCKETS_MAX` connections are open at once.
+fn sock_connect(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const path = try check_text(ev, args, 0, "connect");
+    const c = ctx_of(ev);
+    var slot_index: ?usize = null;
+    for (c.sockets[0..c.sockets_len], 0..) |slot, i| {
+        if (slot.socket == null) {
+            slot_index = i;
+            break;
+        }
+    }
+    if (slot_index == null and c.sockets_len >= SOCKETS_MAX) {
+        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "sock.connect: {d} connections are open; close one first", .{SOCKETS_MAX}));
+    }
+    const socket = line_socket.LineSocket.connect(path) catch |e| return fail(ev, path, e);
+    const t = try value.new_table(&ev.o, ev.arena, 0, .none);
+    errdefer {
+        var s = socket;
+        s.close(c.gpa);
+    }
+    try lib.set_fn(ev, t, "send", sock_send);
+    try lib.set_fn(ev, t, "recv", sock_recv);
+    try lib.set_fn(ev, t, "close", sock_close);
+    const i = slot_index orelse blk: {
+        c.sockets_len += 1;
+        break :blk c.sockets_len - 1;
+    };
+    c.sockets[i] = .{ .table = t, .socket = socket };
+    return lib.ret1(ev, value.table_value(t));
+}
+
+/// The open socket of argument i (a method's self).
+fn socket_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!*line_socket.LineSocket {
+    const v = lib.arg(args, i);
+    if (v.kind == .table) {
+        const c = ctx_of(ev);
+        for (c.sockets[0..c.sockets_len]) |*slot| {
+            if (slot.table != v.u.t) continue;
+            if (slot.socket) |*socket| return socket;
+            return eval.throw_at_caller(ev, "attempt to use a closed connection");
+        }
+    }
+    return lib.type_error(ev, args, i, name, "connection");
+}
+
+/// conn:send(line): sends line and a newline; true, or nil and a message. The line holds no
+/// newline and is at most `SOCK_LINE_MAX` bytes.
+fn sock_send(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const socket = try socket_arg(ev, args, 0, "send");
+    const line = try check_text(ev, args, 1, "send");
+    if (std.mem.findScalar(u8, line, '\n') != null) return lib.arg_error(ev, 1, "send", "the line holds a newline");
+    if (line.len > SOCK_LINE_MAX) return lib.arg_error(ev, 1, "send", try std.fmt.allocPrint(ev.arena, "the line is over {d} bytes", .{SOCK_LINE_MAX}));
+    const c = ctx_of(ev);
+    socket.send(c.gpa, c.io, line) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return lib.ret2(ev, NIL, try str(ev, sock_error_text(e))),
+    };
+    return lib.ret1(ev, value.TRUE);
+}
+
+/// conn:recv(timeout_ms): the next line without its newline; nil and "timeout" when no whole
+/// line came in time, nil and "closed" at the end, nil and a message on an error. timeout_ms is
+/// 0 to `SOCK_TIMEOUT_MS_MAX`.
+fn sock_recv(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const socket = try socket_arg(ev, args, 0, "recv");
+    const v = lib.arg(args, 1);
+    const ms = number(ev, v) orelse return lib.type_error(ev, args, 1, "recv", "number");
+    if (!(ms >= 0) or ms > SOCK_TIMEOUT_MS_MAX) {
+        return lib.arg_error(ev, 1, "recv", try std.fmt.allocPrint(ev.arena, "timeout out of range (0 to {d} ms)", .{SOCK_TIMEOUT_MS_MAX}));
+    }
+    const c = ctx_of(ev);
+    const line = socket.recv(c.gpa, c.io, @intFromFloat(ms)) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return lib.ret2(ev, NIL, try str(ev, sock_error_text(e))),
+    };
+    if (line) |l| return lib.ret1(ev, try str(ev, l));
+    return lib.ret2(ev, NIL, try str(ev, if (socket.ended) "closed" else "timeout"));
+}
+
+/// conn:close(): closes the connection; true. A second close fails.
+fn sock_close(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const socket = try socket_arg(ev, args, 0, "close");
+    const c = ctx_of(ev);
+    socket.close(c.gpa);
+    for (c.sockets[0..c.sockets_len]) |*slot| {
+        if (slot.table == args[0].u.t) slot.socket = null;
+    }
+    return lib.ret1(ev, value.TRUE);
+}
+
+fn sock_error_text(e: line_socket.Error) []const u8 {
+    return switch (e) {
+        error.LineTooLong => "the line is too long",
+        error.Timeout => "timeout",
+        error.Closed => "closed",
+        error.IoFailed => "the socket failed",
+        error.OutOfMemory => "out of memory",
+    };
+}
+
+const testing = std.testing;
+
+fn echo_peer(listener: line_socket.Handle) void {
+    const fd_module = @import("../loop/fd.zig");
+    var poll_fd = [1]std.c.pollfd{.{ .fd = listener, .events = std.c.POLL.IN, .revents = 0 }};
+    if (std.c.poll(&poll_fd, 1, 5000) != 1) return;
+    const peer = (@import("../loop/unix_socket.zig").accept(listener) catch return) orelse return;
+    defer fd_module.close(peer);
+    var buffer: [256]u8 = undefined;
+    var len: usize = 0;
+    var rounds: u32 = 0;
+    // Reads one line, then sends it back twice and closes.
+    while (rounds < 5000 and std.mem.findScalar(u8, buffer[0..len], '\n') == null and len < buffer.len) : (rounds += 1) {
+        poll_fd[0] = .{ .fd = peer, .events = std.c.POLL.IN, .revents = 0 };
+        _ = std.c.poll(&poll_fd, 1, 1);
+        const n = std.c.read(peer, buffer[len..].ptr, buffer.len - len);
+        if (n > 0) len += @intCast(n);
+    }
+    _ = std.c.write(peer, buffer[0..len].ptr, len);
+    _ = std.c.write(peer, buffer[0..len].ptr, len);
+}
+
+test "script library: sock sends and receives lines, times out, ends and closes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var path_buffer: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "/tmp/ysl_{x:0>8}.sock", .{std.mem.readInt(u32, &random, .little)});
+    const unix_socket = @import("../loop/unix_socket.zig");
+    const listener = try unix_socket.listen(path);
+    defer {
+        @import("../loop/fd.zig").close(listener);
+        Io.Dir.cwd().deleteFile(io, path) catch {};
+    }
+    const thread = try std.Thread.spawn(.{}, echo_peer, .{listener});
+    defer thread.join();
+
+    const source = try std.fmt.allocPrint(gpa,
+        \\local c = assert(sock.connect("{s}"))
+        \\print("send", c:send("hello"))
+        \\print("one", c:recv(5000))
+        \\print("two", c:recv(5000))
+        \\print("end", c:recv(5000))
+        \\print("newline", pcall(c.send, c, "a\nb"))
+        \\print("range", pcall(c.recv, c, -1))
+        \\print("close", c:close())
+        \\print("closed", pcall(c.recv, c, 0))
+        \\print("missing", sock.connect("/tmp/ymir-no-such.sock"))
+        \\local left = assert(sock.connect("{s}"))
+    , .{ path, path });
+    defer gpa.free(source);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var ctx: Context = .{ .gpa = gpa, .io = io, .env = &env, .args = &.{"t.lua"} };
+    defer ctx.deinit();
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    var w: @import("host.zig").WriterHost = .{ .text = &out.writer, .console = &err.writer, .err = &err.writer };
+    const end = try @import("engine.zig").run(gpa, w.host(), source, .{ .chunk = "@t.lua", .setup = setup, .lib_ctx = &ctx });
+    try testing.expectEqualStrings("", err.written());
+    try testing.expectEqual(@import("engine.zig").End.done, end);
+    try testing.expectEqualStrings("send true\n" ++
+        "one hello\n" ++
+        "two hello\n" ++
+        "end nil closed\n" ++
+        "newline false t.lua:6: bad argument #2 to 'send' (the line holds a newline)\n" ++
+        "range false t.lua:7: bad argument #2 to 'recv' (timeout out of range (0 to 3600000 ms))\n" ++
+        "close true\n" ++
+        "closed false t.lua:9: attempt to use a closed connection\n" ++
+        "missing nil /tmp/ymir-no-such.sock: NotFound\n", out.written());
+    // The connection the script left open is closed by deinit.
+    try testing.expectEqual(@as(usize, 1), ctx.sockets_len);
 }

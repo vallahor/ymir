@@ -52,6 +52,7 @@ A script has the base libraries of the evaluator (`string`, `table`, `math`, `ut
 | `time.now()` | the wall clock in seconds since 1970, with a fraction |
 | `time.clock()` | a monotonic clock in seconds, for durations |
 | `time.sleep(seconds)` | waits (0 to 86400 seconds) |
+| `sock.connect(path)` | a line connection to a local socket: a Unix socket file on macOS and Linux, a pipe name (`\\.\pipe\...`) on Windows; or nil and a message. `c:send(line)` sends the line and a newline: true, or nil and a message. `c:recv(timeout_ms)` returns the next line without its newline, or nil and `"timeout"` or `"closed"`. `c:close()` closes it. A line has no newline and at most 4 MiB; a timeout is 0 to 3600000 ms; at most 64 connections are open at once |
 | `json.encode(v)`, `json.decode(text)` | JSON text of a value, and the value of a JSON text |
 | `re.find`, `re.match`, `re.gmatch`, `re.gsub` | regular expressions, with the arguments of the `string` functions |
 | `io`, `os` | Lua's libraries on the real file system; `io.popen` and `os.execute` are absent |

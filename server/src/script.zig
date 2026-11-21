@@ -37,6 +37,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, er
     const chunk = try std.fmt.allocPrint(gpa, "@{s}", .{path});
     defer gpa.free(chunk);
     var ctx: script_lib.Context = .{ .gpa = gpa, .io = init.io, .env = init.environ_map, .args = args };
+    defer ctx.deinit();
     var w: host.WriterHost = .{ .text = out, .console = err, .err = err };
     const end = try engine.run(gpa, w.host(), source, .{ .chunk = chunk, .setup = script_lib.setup, .lib_ctx = &ctx });
     return switch (end) {
