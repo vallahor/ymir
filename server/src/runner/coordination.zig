@@ -105,6 +105,7 @@ pub const Coordination = struct {
             .plan => coordination.plan(arena, args_json),
             .close => coordination.close(arena, args_json),
             .review => coordination.review(arena, args_json),
+            .wait => coordination.wait_helper(arena, args_json),
             else => .{ .text = try std.fmt.allocPrint(arena, "{t}: not available in this server yet", .{helper}), .failed = true },
         };
     }
@@ -353,6 +354,119 @@ pub const Coordination = struct {
         if (result.failed) return result;
         if (approve) result.text = try std.fmt.allocPrint(arena, "{s}\nApprove records the verdict; it does not close the step: its owner closes it with close{{step={d}}}.", .{ result.text, args.step });
         return with_text(arena, result, .{ .verdict = args.verdict, .text = result.text });
+    }
+
+    /// How long wait{} waits by default, per run or for mail.
+    const WAIT_DEFAULT_MS: i64 = 30_000;
+    /// The longest one bell wait of wait{}: then the rows are read again.
+    const WAIT_SLICE_MS: i64 = 500;
+
+    const WaitArgs = struct { ids: ?std.json.Value = null, mail: bool = false, seconds: ?f64 = null, timeout: ?f64 = null, call: i64 = 0 };
+
+    /// wait{ids, seconds?}: waits for each run (id or name) to end, `seconds` each (30 by
+    /// default), and gives {[id]={id, state, status, text}}. Mail that comes while it waits
+    /// ends the wait: `notice` says so and the later runs get their state without a wait.
+    /// wait{mail=true, seconds?, call?} or no ids: the first mail (or the reply to call
+    /// `call`), taken; when none comes in time, its outcome is timeout: nil and the text.
+    fn wait_helper(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
+        const args = parse_args(WaitArgs, arena, args_json) catch |err| return bad_args(arena, .wait, err);
+        const seconds = args.seconds orelse args.timeout;
+        const wait_ms: i64 = if (seconds) |s| @intFromFloat(@max(0, @min(s, 24 * 3600)) * 1000) else WAIT_DEFAULT_MS;
+        const ids: []const std.json.Value = if (args.ids) |given| switch (given) {
+            .array => |list| list.items,
+            .string => &.{given},
+            else => return .{ .text = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}", .failed = true },
+        } else &.{};
+        if (args.mail or ids.len == 0) return coordination.wait_mail(arena, args.call, wait_ms) catch |err| failed(arena, "wait", err);
+        var out: std.Io.Writer.Allocating = .init(arena);
+        var text: std.Io.Writer.Allocating = .init(arena);
+        var notice: []const u8 = "";
+        out.writer.writeByte('{') catch return error.OutOfMemory;
+        for (ids, 0..) |item, index| {
+            const id = switch (item) {
+                .string => |s| s,
+                else => return .{ .text = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}", .failed = true },
+            };
+            const ended = coordination.wait_run(arena, id, if (notice.len == 0) wait_ms else 0, &notice) catch |err| return failed(arena, "wait", err);
+            if (index > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
+            std.json.Stringify.value(id, .{}, &out.writer) catch return error.OutOfMemory;
+            out.writer.writeByte(':') catch return error.OutOfMemory;
+            std.json.Stringify.value(.{ .id = ended.id, .state = ended.state, .status = ended.state, .text = ended.text }, .{}, &out.writer) catch return error.OutOfMemory;
+            text.writer.print("{s} {s}{s}{s}\n", .{ ended.id, ended.state, if (ended.text.len > 0) ": " else "", ended.text }) catch return error.OutOfMemory;
+        }
+        if (notice.len > 0) {
+            out.writer.writeAll(",\"notice\":") catch return error.OutOfMemory;
+            std.json.Stringify.value(notice, .{}, &out.writer) catch return error.OutOfMemory;
+            text.writer.writeAll(notice) catch return error.OutOfMemory;
+        }
+        out.writer.writeByte('}') catch return error.OutOfMemory;
+        return .{ .text = text.written(), .details_json = out.written() };
+    }
+
+    const RunState = struct { id: []const u8, state: []const u8, text: []const u8 };
+
+    /// Waits up to `wait_ms` for run `name` (an id, or the name of the caller's child) to
+    /// end; mail for the caller sets `notice` and ends the wait.
+    fn wait_run(coordination: *Coordination, arena: Allocator, name: []const u8, wait_ms: i64, notice: *[]const u8) !RunState {
+        const deadline = coordination.clock.wall_ms() + wait_ms;
+        while (true) {
+            const found = try coordination.run_state(arena, name);
+            const state = std.meta.stringToEnum(run_module.State, found.state);
+            if (found.state.len == 0 or (state != null and state.?.terminal())) return found;
+            const unread = try db_module.mail_unread(coordination.db, coordination.coordinator.caller.id);
+            if (unread > 0) {
+                notice.* = try std.fmt.allocPrint(arena, "{d} mail came while you waited: read it with wait{{mail=true}}", .{unread});
+                return found;
+            }
+            const left = deadline - coordination.clock.wall_ms();
+            if (left <= 0) return found;
+            _ = coordination.bell.wait(coordination.io, @min(left, WAIT_SLICE_MS));
+        }
+    }
+
+    /// Run `name` (an id, or the name of the caller's child): its id, state and the first
+    /// line of its answer; state "" when no run has that id or name.
+    fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !RunState {
+        var statement = try coordination.db.prepare("SELECT id, state, answer FROM run WHERE id = ?1 OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
+        defer statement.finalize();
+        try statement.bind_text(1, name);
+        try statement.bind_text(2, coordination.coordinator.caller.id);
+        if (!try statement.step()) return .{ .id = name, .state = "", .text = "no such run" };
+        const answer = statement.column_text(2);
+        return .{
+            .id = try arena.dupe(u8, statement.column_text(0)),
+            .state = try arena.dupe(u8, statement.column_text(1)),
+            .text = try arena.dupe(u8, answer[0 .. std.mem.findScalar(u8, answer, '\n') orelse answer.len]),
+        };
+    }
+
+    /// The first mail of the caller (or the reply to call `call`) within `wait_ms`, taken.
+    fn wait_mail(coordination: *Coordination, arena: Allocator, call: i64, wait_ms: i64) !catalog_module.Result {
+        const gpa = coordination.gpa;
+        const deadline = coordination.clock.wall_ms() + wait_ms;
+        while (true) {
+            var mail: ?db_module.Mail = null;
+            if (call != 0) {
+                mail = try db_module.reply_take(coordination.db, gpa, call);
+            } else {
+                const mails = try db_module.mail_take(coordination.db, gpa, coordination.coordinator.caller.id, 1);
+                defer gpa.free(mails);
+                if (mails.len > 0) mail = mails[0];
+            }
+            if (mail) |*got| {
+                defer got.deinit(gpa);
+                var text: std.Io.Writer.Allocating = .init(arena);
+                got.write_prompt(&text.writer) catch return error.OutOfMemory;
+                return .{ .text = text.written() };
+            }
+            const left = deadline - coordination.clock.wall_ms();
+            if (left <= 0) break;
+            _ = coordination.bell.wait(coordination.io, @min(left, WAIT_SLICE_MS));
+        }
+        return .{
+            .text = try std.fmt.allocPrint(arena, "No mail after {d} s.", .{@divTrunc(wait_ms, 1000)}),
+            .details_json = "{\"outcome\":\"timeout\"}",
+        };
     }
 
     /// Points the coordinator at plan `given`; without one, a caller with no plan yet takes

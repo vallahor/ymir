@@ -2220,6 +2220,35 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
     try testing.expectEqualStrings("[string \"codemode\"]:1: start refused: a reviewer starts no workers; it reviews and reports", refused.text);
 }
 
+test "runner process: wait{} in a worker's codemode call gives an ended child's state, ends a run wait on mail and takes the mail" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const db = rig.coordination.db;
+    try worker_db.run_put(db, gpa, &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running }, "s_1", null);
+    try worker_db.run_put(db, gpa, &.{ .id = "yw_c1", .parent = "yw_1", .state = .done }, "s_1", "all good\nmore");
+    try worker_db.run_put(db, gpa, &.{ .id = "yw_c2", .parent = "yw_1", .name = "fixer", .state = .running }, "s_1", null);
+    _ = try worker_db.mail_send(db, .{ .sender = "sup:s_1", .recipient = "yw_1", .text = "stop" }, 1);
+
+    const SCRIPT =
+        \\local a = wait{ids={'yw_c1'}}
+        \\local b = wait{ids={'fixer'}, seconds=5}
+        \\local m = wait{mail=true}
+        \\local n, why = wait{mail=true, seconds=0}
+        \\return a.yw_c1.state .. ' ' .. a.yw_c1.text .. '|' .. b.fixer.id .. ' ' .. b.fixer.state .. ' ' .. b.notice .. '|' .. m .. '|' .. tostring(n) .. ' ' .. why
+    ;
+    const output = try rig.run(SCRIPT);
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expect(!output.failed);
+    // An ended child answers at once with the first line of its answer. A live child, named:
+    // the unread mail ends the wait at once. wait{mail=true} takes the mail; then no mail
+    // comes: nil and the text.
+    try testing.expectEqualStrings("done all good|yw_c2 running 1 mail came while you waited: read it with wait{mail=true}|#1 from sup:s_1:\nstop|nil No mail after 0 s.", output.text);
+}
+
 test "runner process: a codemode script with a literal denied call is refused before any statement runs, with one audit row" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
