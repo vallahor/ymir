@@ -1,0 +1,79 @@
+//! Tests of the Claude Code backend's settings lever and sandbox profile.
+
+const std = @import("std");
+const testing = std.testing;
+const claude_settings = @import("claude_settings.zig");
+const policy_layers = @import("../policy/layers.zig");
+const Policy = policy_layers.Policy;
+const Profile = @import("../sandbox/profile.zig").Profile;
+
+const ROOTS: policy_layers.Roots = .{ .home = "/h", .project = "/p", .workspace = "/p", .tmp = "/t" };
+
+/// The settings of a policy with `global` and `session` layer texts.
+fn settings_of(global: ?[]const u8, session: ?[]const u8) !claude_settings.Settings {
+    var policy = try Policy.load(testing.allocator, &.{ global, null, null, session }, ROOTS);
+    defer policy.deinit();
+    return claude_settings.build(testing.allocator, &policy);
+}
+
+/// True when the settings' `list` ("deny" or "ask") holds `entry`.
+fn has(settings: claude_settings.Settings, list: []const u8, entry: []const u8) !bool {
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, settings.text, .{});
+    defer parsed.deinit();
+    const items = parsed.value.object.get("permissions").?.object.get(list).?.array.items;
+    for (items) |item| {
+        if (std.mem.eql(u8, item.string, entry)) return true;
+    }
+    return false;
+}
+
+test "claude settings: floor: the secrets, ymir's state and sudo are denied with no rule" {
+    var settings = try settings_of(null, null);
+    defer settings.deinit(testing.allocator);
+    try testing.expect(try has(settings, "deny", "Read(//h/.ssh/**)") and try has(settings, "deny", "Edit(//h/.ymir/**)") and try has(settings, "deny", "Bash(sudo:*)"));
+}
+
+test "claude settings: deny rule: an exec deny with a final star is a Bash prefix entry" {
+    var settings = try settings_of("{\"rules\":[{\"deny\":\"exec git push *\"}]}", null);
+    defer settings.deinit(testing.allocator);
+    try testing.expect(try has(settings, "deny", "Bash(git push:*)"));
+}
+
+test "claude settings: ask rule: an ask entry disables the bypass mode" {
+    var settings = try settings_of(null, "{\"rules\":[{\"ask\":\"file.read /p/secret/**\"}]}");
+    defer settings.deinit(testing.allocator);
+    try testing.expect(try has(settings, "ask", "Read(//p/secret/**)") and settings.bypass_off and std.mem.find(u8, settings.text, "\"disableBypassPermissionsMode\":\"disable\"") != null);
+}
+
+test "claude settings: no ask: the bypass mode stays" {
+    var settings = try settings_of("{\"rules\":[{\"deny\":\"exec git push *\"}]}", null);
+    defer settings.deinit(testing.allocator);
+    try testing.expect(!settings.bypass_off and std.mem.find(u8, settings.text, "disableBypassPermissionsMode") == null);
+}
+
+test "claude settings: overridden: a global deny that a session allow can undo is left to the check" {
+    var settings = try settings_of("{\"rules\":[{\"deny\":\"exec curl *\"}]}", "{\"rules\":[{\"allow\":\"exec curl example.com\"}]}");
+    defer settings.deinit(testing.allocator);
+    try testing.expect(!try has(settings, "deny", "Bash(curl:*)"));
+}
+
+test "claude settings: bash entries: alternatives give one entry each, a glob word gives none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var alternatives: std.ArrayList([]const u8) = .empty;
+    try claude_settings.bash_entries(arena, "git push|pull *", &alternatives);
+    var globbed: std.ArrayList([]const u8) = .empty;
+    try claude_settings.bash_entries(arena, "rm* *", &globbed);
+    const joined = try std.mem.join(arena, " ", alternatives.items);
+    try testing.expect(std.mem.eql(u8, "Bash(git push:*) Bash(git pull:*)", joined) and globbed.items.len == 0);
+}
+
+test "claude settings: sandbox profile: the network is on and Claude's own trees are writable" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const own = try claude_settings.own_trees(arena_state.allocator(), "/h", "");
+    const base: Profile = .{ .write_roots = &.{"/p"} };
+    const profile = claude_settings.sandbox_profile(base, own);
+    try testing.expect(profile.net.effective() == .on and profile.writable("/h/.claude/settings.json") and profile.writable("/h/.claude.json") and profile.writable("/p/a") and !profile.writable("/h/b"));
+}

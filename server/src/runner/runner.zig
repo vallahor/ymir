@@ -36,8 +36,11 @@ const agent_module = @import("agent.zig");
 const folders_module = @import("folders.zig");
 const audit = @import("../policy/audit.zig");
 const GRANTS_MAX = @import("../policy/check.zig").GRANTS_MAX;
+const plugin_host = @import("../plugin/host.zig");
 
 pub const Agent = agent_module.Agent;
+const claude_module = @import("claude.zig");
+pub const Backend = claude_module.Backend;
 pub const Queue = queue_module.Queue;
 pub const QUEUE_MAX = queue_module.QUEUE_MAX;
 
@@ -52,6 +55,9 @@ pub const SESSION_ID_BYTES_MAX = 128;
 /// JSON strings. Without a work row the session works in its project root.
 pub const WORK_DIR_KEY = "x-ymir/work_dir";
 pub const PROJECT_ROOT_KEY = "x-ymir/project_root";
+/// session.db settings row of the session's agent backend, a JSON string: the first open stores
+/// it, later opens keep it.
+pub const BACKEND_KEY = "x-ymir/backend";
 /// The author of what the runner does on its own (and of requests without a host author).
 pub const LOCAL_AUTHOR: protocol.Author = .{ .id = "local", .name = "", .via = "local" };
 const ID_BYTES = 48;
@@ -101,6 +107,12 @@ pub const Options = struct {
     /// session.db in another place than the session folder (a worker run's); null: the
     /// session folder's.
     db_path: ?[]const u8 = null,
+    /// The plugins of the session's working tree; it outlives the runner. Null: the plugin
+    /// methods are unsupported.
+    plugins: ?*plugin_host.Host = null,
+    /// The backend that session/create named; null: none (ymir). A session keeps the backend of
+    /// its first open.
+    backend: ?Backend = null,
 };
 
 /// A valid session id: 1 to 128 of `[A-Za-z0-9_-]`.
@@ -184,6 +196,8 @@ pub const Runner = struct {
     /// The running turn's id; empty when idle.
     turn: std.ArrayList(u8) = .empty,
     turns: i64 = 0,
+    /// The session's agent backend, settled at open.
+    backend: Backend = .ymir,
     /// The open agent message: its id (empty: none) and its text so far.
     message_id: std.ArrayList(u8) = .empty,
     message_text: std.ArrayList(u8) = .empty,
@@ -213,6 +227,7 @@ pub const Runner = struct {
     /// How the last turn ended and the agent's last text in it (a worker's answer).
     last_status: protocol.TurnStatus = .running,
     last_text: std.ArrayList(u8) = .empty,
+    plugins: ?*plugin_host.Host,
 
     /// A tool item that runs: its item id and what its events repeat. Owned by `gpa`.
     const OpenTool = struct {
@@ -260,6 +275,7 @@ pub const Runner = struct {
         var runner: Runner = .{
             .gpa = gpa,
             .io = io,
+            .plugins = options.plugins,
             .clock = options.clock,
             .out = out,
             .agent = options.agent,
@@ -296,6 +312,7 @@ pub const Runner = struct {
         }
         runner.work = try runner.settle_folders(options.launch_folder);
         errdefer gpa.free(runner.work);
+        runner.backend = try runner.settle_backend(options.backend);
         runner.turns = runner.count_turns() catch return error.Session;
         runner.end_stale_turn() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -388,6 +405,20 @@ pub const Runner = struct {
         runner.store_setting_row(arena, WORK_DIR_KEY, work) catch return error.Session;
         runner.store_setting_row(arena, PROJECT_ROOT_KEY, runner.root) catch return error.Session;
         return runner.gpa.dupe(u8, work);
+    }
+
+    /// The session's backend: the stored one; at the first open the given one (else ymir) is
+    /// stored. A stored name that this build does not know is an error.
+    fn settle_backend(runner: *Runner, given: ?Backend) OpenError!Backend {
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        if (runner.setting_row(arena, BACKEND_KEY) catch return error.Session) |text| {
+            return claude_module.backend_of(layers.plain_string(text) orelse return error.Backend);
+        }
+        const backend = given orelse .ymir;
+        runner.store_setting_row(arena, BACKEND_KEY, claude_module.backend_name(backend)) catch return error.Session;
+        return backend;
     }
 
     fn setting_row(runner: *Runner, arena: std.mem.Allocator, key: []const u8) !?[]const u8 {
@@ -783,7 +814,7 @@ pub const Runner = struct {
             .tool_start => |start| try runner.tool_started(start),
             .tool_end => |end| try runner.tool_ended(end),
             .notice => |text| try runner.publish_notice_item(text),
-            .failure => |text| {
+            .failure, .ended => |text| {
                 runner.last_text.clearRetainingCapacity();
                 try runner.last_text.appendSlice(runner.gpa, text);
                 if (runner.message_id.items.len == 0) {
@@ -796,7 +827,7 @@ pub const Runner = struct {
                 runner.message_id.clearRetainingCapacity();
                 runner.message_text.clearRetainingCapacity();
                 try runner.publish_run_ended();
-                try runner.end_turn(.failed, true);
+                try runner.end_turn(if (output == .ended) .interrupted else .failed, true);
             },
         }
     }
@@ -1056,6 +1087,9 @@ pub const Runner = struct {
             .@"settings/read" => runner.settings_read(arena, message),
             .@"settings/write" => runner.settings_write(arena, message, caller),
             .@"x-ymir/settings/reload" => runner.settings_reload(arena, message),
+            .@"x-ymir/plugin/inspect" => runner.plugin_inspect(arena, message),
+            .@"x-ymir/plugin/reload" => runner.plugin_reload(arena, message),
+            .@"x-ymir/plugin/command" => runner.plugin_command(arena, message),
             else => runner.reply_unsupported(message.id, message.method, "not served by the fake agent"),
         };
     }
@@ -1462,6 +1496,36 @@ pub const Runner = struct {
             }
         }
         return true;
+    }
+
+    /// x-ymir/plugin/inspect: the installed plugins, their consent and the published set.
+    /// Runs no plugin code.
+    fn plugin_inspect(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
+        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try host.inspect(arena) } });
+    }
+
+    /// x-ymir/plugin/reload: loads, registers and publishes the plugins again, at an idle point
+    /// only. A failed reload keeps the old set and names why.
+    fn plugin_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
+        if (runner.turn.items.len > 0) return runner.reply_kind(message.id, .conflict, "a plugin reload waits for an idle point: a turn runs");
+        if (try host.reload(arena)) |why| return runner.reply_kind(message.id, .invalid_params, why);
+        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try host.inspect(arena) } });
+    }
+
+    /// x-ymir/plugin/command: runs `command.<id>` of the plugin with `args` (default `{}`); its
+    /// JSON text is the value.
+    fn plugin_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const params = try runner.params_of(protocol.PluginCommandParams, arena, message) orelse return;
+        const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
+        const args = if (params.args.json.len == 0) "{}" else params.args.json;
+        const outcome = try host.command(arena, params.plugin, params.command, args);
+        if (outcome.is_error) return runner.reply_kind(message.id, .internal, outcome.text);
+        if (!try std.json.validate(arena, outcome.text)) return runner.reply_kind(message.id, .internal, "the command result is not JSON");
+        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = outcome.text } });
     }
 
     /// x-ymir/settings/reload: reads and checks every layer first. A file that does not parse

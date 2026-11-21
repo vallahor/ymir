@@ -14,6 +14,9 @@ const builtin = @import("builtin");
 const runner_module = @import("runner.zig");
 const Runner = runner_module.Runner;
 const agent_module = @import("agent.zig");
+const claude_module = @import("claude.zig");
+const claude_settings = @import("claude_settings.zig");
+const Backend = claude_module.Backend;
 const FakeAgent = agent_module.FakeAgent;
 const native_module = @import("../agent/agent.zig");
 const prompt = @import("../agent/prompt.zig");
@@ -47,6 +50,7 @@ const policy_action = @import("../policy/action.zig");
 const mcp = @import("../mcp/root.zig");
 const store = @import("../store/store.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
+const plugin = @import("../plugin/root.zig");
 const codec = @import("../wire/codec.zig");
 const worker_db = @import("../workers/db.zig");
 const worker_wire = @import("../workers/wire.zig");
@@ -54,7 +58,7 @@ const WorkerRun = @import("../workers/run.zig").Run;
 const Coordination = @import("coordination.zig").Coordination;
 const worker_tools = @import("../workers/tools.zig");
 
-pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]\n";
+pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend ymir|claude-code|fake] [--cwd DIR] [--state DIR]\n";
 pub const WORKER_USAGE = "usage: ymir-server --run --worker --session RUN --cwd DIR --session-db FILE [--model M]\n";
 /// The worker runner's project state folder (`<root>/.ymir/local`), set by the host.
 pub const WORKERS_DIR_ENV = "YMIR_WORKERS_DIR";
@@ -72,9 +76,9 @@ const WORKER_MAIL_MAX: u32 = 32;
 const READ_BYTES = 64 << 10;
 /// Bytes the Windows reader thread may hold before the loop takes them.
 const PENDING_BYTES_MAX = 2 * frame.MESSAGE_BYTES_MAX;
-/// `ymir`: the native agent (the default when the host passes no backend); `fake`: the agent
-/// with no model.
-const Backend = enum { ymir, fake };
+/// session.db settings row of Claude Code's session id, a JSON string: the next claude child
+/// resumes it.
+const CLAUDE_SESSION_KEY = "x-ymir/claude_session";
 /// The grammar store's folder in the global state root (13-state-layout).
 const GRAMMARS_FOLDER = "grammars";
 /// The instruction files of the system tail, looked for in the launch folder.
@@ -272,10 +276,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     else
         null;
     const session_db: ?[]const u8 = if (parsed.session_db) |path| paths.absolute(arena, os, current, path) catch return fail.send(out, session_id, "the worker runner did not open: Session") else null;
-    const backend: Backend = if (parsed.backend) |text|
-        std.meta.stringToEnum(Backend, text) orelse return fail.send(out, session_id, runner_module.open_error_text(&message_buffer, session_id, error.Backend, 0))
-    else
-        .ymir;
+    // "ymir" (the default), "claude-code", or "fake": the agent with no model. Another name
+    // ends the runner before session.db is made.
+    const backend: ?Backend = if (parsed.backend) |text| claude_module.backend_of(text) catch {
+        _ = try fail.send(out, session_id, runner_module.open_error_text(&message_buffer, session_id, error.Backend, 0));
+        return 2;
+    } else null;
 
     const folders = paths.native_folders(arena, init.environ_map) catch return fail.send(out, session_id, "the session runner did not open: no home folder");
     var layout = paths.state_layout(gpa, os, folders, paths.state_override(parsed.state, init.environ_map), current) catch return fail.send(out, session_id, "the session runner did not open: no state folder");
@@ -345,6 +351,20 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     };
     var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), if (mcp_servers) |servers| try servers.listed(arena) else &.{});
     for (mcp_set.refused) |line| std.log.warn("mcp: a tool is left out: {s}", .{line});
+    // The plugins the user trusted and enabled for this root. They outlive the catalog and
+    // the runner, which call them.
+    const built_in = try arena.alloc([]const u8, descriptor_module.BUILT_IN.len);
+    for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
+    var service_http: plugin.service.HttpTransport = .init(gpa, io);
+    defer service_http.deinit();
+    var plugins: plugin.host.Host = try .init(gpa, io, .{
+        .plugins_dir = try layout.file(arena, os, plugin.host.PLUGINS_FOLDER),
+        .store_path = try layout.file(arena, os, plugin.consent.STORE_FILE),
+        .root = root,
+        .built_in_providers = built_in,
+        .services = .{ .transport = service_http.transport(), .credentials = .of_environ(init.environ_map) },
+    });
+    defer plugins.deinit();
     // The coordination tools; they outlive the session's catalog, which points at them.
     var coordination: Coordination = undefined;
     const coordinated = open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, launch, session_id, worker_run);
@@ -367,11 +387,17 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .guard = session_tools.guard,
         .profile = if (session_tools.profiles[0]) |*profile| profile else null,
         .session = session_id,
+        .plugins = &plugins,
         .coordination = if (coordinated) &coordination else null,
         .stream_mode = try settings_layers.codemode_stream(arena, &loaded.stack, init.environ_map.get("YMIR_CODEMODE_STREAM")),
         .policy = &gate,
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_catalog.deinit();
+    {
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        if (try plugins.reload(scratch.allocator())) |why| std.log.warn("plugins: no plugin loads: {s}", .{why});
+    }
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
     const wants_fake = backend == .fake;
@@ -398,6 +424,25 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         const text = if (value.value) |json| settings_layers.plain_string(json) orelse "" else "";
         try models.select(text);
     }
+    // The Claude Code backend: its child starts at the first prompt of a claude-code session,
+    // under the shells' sandbox with the network on and Claude's own trees writable.
+    const claude_own = try claude_settings.own_trees(arena, folders.home, init.environ_map.get("CLAUDE_CONFIG_DIR") orelse "");
+    var claude_profile: ?profile_module.Profile = if (session_tools.profiles[0]) |profile| claude_settings.sandbox_profile(profile, claude_own) else null;
+    var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
+        .env = shell_env,
+        .path_env = init.environ_map.get("PATH") orelse "",
+        .cwd = launch,
+        .settings_path = try std.fs.path.join(arena, &.{ session_folder, claude_module.SETTINGS_FILE }),
+        .sandbox = .{
+            .guard = &session_tools.guard,
+            .profile = if (claude_profile) |*profile| profile else null,
+        },
+    });
+    defer claude_agent.deinit();
+    claude_agent.gate = gate.agent_gate();
+    // The runner loads no provider plugins yet, so no claude-subscription provider is enabled:
+    // a claude-code session runs the claude child.
+    var backend_agent: claude_module.BackendAgent = .{ .native = models.agent(), .claude = claude_agent.agent(), .route = claude_module.route_of(&.{}) };
     var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on };
     // A worker's session events go to its session.db only; its stdout has the end line.
     var discard_buffer: [256]u8 = undefined;
@@ -408,11 +453,13 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .session = session_id,
         .launch_folder = launch,
         .settings_files = settings_files,
-        .agent = models.agent(),
+        .agent = backend_agent.agent(),
         .clock = system_clock.clock(),
         .grants = gate.grant_sink(),
         .policy = policy_feed.sink(),
         .db_path = session_db,
+        .plugins = &plugins,
+        .backend = backend,
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {
@@ -424,6 +471,15 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     };
     defer runner.close();
     gate.db = runner.writer.db;
+    backend_agent.backend = runner.backend;
+    var claude_session: ClaudeSession = .{ .db = runner.writer.db, .clock = system_clock.clock() };
+    if (runner.backend == .claude_code and backend_agent.route == .child) {
+        if (claude_session.load(arena)) |id| try claude_agent.set_session(id);
+        claude_agent.keep = claude_session.keep();
+        claude_agent.set_settings(try claude_settings.build(gpa, &gate.policy));
+        claude_agent.set_mode(gate.policy.mode);
+        policy_feed.claude = &claude_agent;
+    }
     session_catalog.set_table(&runner.languages);
     {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
@@ -565,6 +621,8 @@ const PolicyFeed = struct {
     gate: *policy_gate.PolicyGate,
     models: *Models,
     section_on: bool,
+    /// The Claude Code agent of a claude-code session: it gets the new settings and mode too.
+    claude: ?*claude_module.ClaudeAgent = null,
 
     fn sink(feed: *PolicyFeed) agent_module.PolicySink {
         return .{ .context = feed, .swap_fn = swap };
@@ -575,9 +633,16 @@ const PolicyFeed = struct {
         var next = try feed.gate.build(stack, mode_written);
         errdefer next.deinit();
         const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
+        errdefer feed.models.gpa.free(block);
+        const settings: ?claude_settings.Settings = if (feed.claude != null) try claude_settings.build(feed.models.gpa, &next) else null;
         errdefer comptime unreachable;
+        const mode = next.mode;
         feed.gate.put(next, mode_written);
         feed.models.set_policy_block(block);
+        if (feed.claude) |claude| {
+            claude.set_settings(settings.?);
+            claude.set_mode(mode);
+        }
     }
 };
 
@@ -970,6 +1035,41 @@ fn instructions_of(arena: std.mem.Allocator, io: std.Io, folder: []const u8) ![]
     }
     return list.items;
 }
+
+/// Claude Code's session id in the session's settings rows.
+const ClaudeSession = struct {
+    db: sqlite.Db,
+    clock: Clock,
+
+    fn keep(claude_session: *ClaudeSession) claude_module.SessionKeep {
+        return .{ .context = claude_session, .keep_fn = store_id };
+    }
+
+    /// The stored id; null: none.
+    fn load(claude_session: *ClaudeSession, arena: std.mem.Allocator) ?[]const u8 {
+        var statement = claude_session.db.prepare("SELECT value FROM setting WHERE key = ?") catch return null;
+        defer statement.finalize();
+        statement.bind_text(1, CLAUDE_SESSION_KEY) catch return null;
+        const row = statement.step() catch return null;
+        if (!row) return null;
+        const text = arena.dupe(u8, statement.column_text(0)) catch return null;
+        return settings_layers.plain_string(text);
+    }
+
+    /// Best effort: a lost id costs Claude's history in the next child.
+    fn store_id(context: ?*anyopaque, id: []const u8) void {
+        const claude_session: *ClaudeSession = @ptrCast(@alignCast(context.?));
+        var buffer: [512]u8 = undefined;
+        var text: std.Io.Writer = .fixed(&buffer);
+        codec.write_string(&text, id) catch return;
+        var statement = claude_session.db.prepare("INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)") catch return;
+        defer statement.finalize();
+        statement.bind_text(1, CLAUDE_SESSION_KEY) catch return;
+        statement.bind_text(2, text.buffered()) catch return;
+        statement.bind_int(3, claude_session.clock.wall_ms()) catch return;
+        _ = statement.step() catch {};
+    }
+};
 
 /// The pin record in the session database's kv table.
 const PinKv = struct {

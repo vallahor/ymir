@@ -58,7 +58,9 @@ header cannot differ.
 ## Lua plugins
 
 The entry chunk returns its dispatch function `function(operation, input, config)`. `input` and `config` are JSON
-text; the function returns JSON text. Each call runs the chunk in a fresh run: no state lives between calls.
+text; the function returns JSON text. The plugin keeps one evaluator for its life: the libraries and the code of the
+entry are set up once, and each call starts from a copy of that state (`server/src/lua/kept.zig`), so no state lives
+between calls.
 
 The chunk gets the pure libraries of the evaluator (`string`, `table`, `math`, `utf8`, `json`, `re`) and the
 `ymir` table:
@@ -82,7 +84,16 @@ limit of 64 MiB and at most 256 harness calls.
    symbolic link in a path is refused (`server/src/plugin/package.zig:path_refusal`). On Windows, packages do not
    load yet: the server refuses them.
 2. **Install, trust and enable.** A package runs only after the user trusts and enables it for the working tree.
-   Opening a repository never runs its plugin files.
+   Opening a repository never runs its plugin files (`server/src/plugin/host.zig`).
+   - `ymir-server plugin install DIR` copies the manifest, the entry and the modules to `<state>/plugins/<id>/`. It
+     runs no plugin code and enables nothing. A second install of one id is refused.
+   - `ymir-server plugin trust ID`, then `ymir-server plugin enable ID`, for the working tree of `--root DIR` (default:
+     the current folder). Trust names the installed content: a change of the manifest, the entry or a module drops
+     it, and enable needs the trust of the current content.
+   - `ymir-server plugin disable ID` stops the plugin's calls at once; `ymir-server plugin config ID JSON` sets the
+     configuration object each call gets; `ymir-server plugin inspect` lists the packages and their consent.
+   - The consent lives in the user's `<state>/plugins.db`, one row per working-tree root and plugin id. A linked
+     worktree needs its own consent; files in a repository cannot grant it.
 3. **Load.** The server reads the manifest, checks the paths, then parses the Lua entry or opens the library and
    negotiates the version (`server/src/plugin/package.zig:Package`).
 4. **Registration.** The server calls `register` with the input `{}`. Registration only describes: it does no I/O,
@@ -149,10 +160,28 @@ without one of them. Counts are nonnegative integers. `examples/plugins/custom_w
 The descriptor: `{"kind":"tool","id","description","input_schema"}`. `input_schema` is the text of a JSON Schema
 object, inside a JSON string.
 
-1. The model or codemode calls `plugin__<plugin>__<id>` with arguments.
+1. A codemode script calls `tools.plugin__<plugin>__<id>{...}` (`server/src/runner/session_catalog.zig:PluginCatalog`).
+   The model's own tool list does not have plugin tools yet.
 2. The policy check decides on the action `mcp <plugin>/<id>` with the final arguments: allow, ask or deny.
 3. On allow, `tool.<id>` gets the final arguments as its input.
 4. Its JSON text is the tool result. A failure is an error. An `is_error` member in the result is plain data.
+
+A service tool adds `"service_version":1`, `"base"` and `"key_env"` to the descriptor (`server/src/plugin/service.zig`).
+`base` is one HTTP(S) origin: a scheme, a host and an optional port number, with no user, path, query or fragment. `key_env` is the
+name of the environment variable that holds a bearer credential; the plugin never sees the credential.
+
+1. After the policy check, `tool.<id>` gets the final arguments and returns a request envelope:
+   `{"kind":"http","requests":[{"method","path","body?","headers?":[{"name","value"}]}],"timeout_ms"}`.
+2. The server checks the whole envelope before it sends anything: 1 to 16 requests; `GET`, `POST`, `PUT`, `PATCH` or
+   `DELETE`; a `path` that starts with one `/`, with no encoded slash, backslash or dot before the query and no encoded
+   NUL, CR or LF; at most 32 headers, none that the server owns (`Authorization`, `Cookie`, `Host`, `Connection`,
+   `Content-Length`, `Proxy-*` and the like); `timeout_ms` 1 to 60000 (default 10000).
+3. The server adds `Authorization: Bearer <credential>` and sends the requests to the origin in order. It follows no
+   redirect and uses no proxy. A transport failure, a timeout or a body over 1 MiB stops the operation; requests sent
+   before it are not undone and are never sent again.
+4. `tool.<id>.response` gets `{"responses":[{"status","body"}]}` in request order and returns the tool result.
+
+Only a tool call sends requests: a command call or the plugin check never does. `"kind":"websocket"` is refused.
 
 ### Context
 

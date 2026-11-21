@@ -8,14 +8,15 @@ const USAGE =
     \\       ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--delay MS] [--replay FILE]...
     \\       ymir-server provider-check FILE [--model M]
     \\       ymir-server plugin-check DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]]
-    \\       ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]
+    \\       ymir-server plugin install|trust|enable|disable|config|inspect [ARG...] [--root DIR] [--state DIR]
+    \\       ymir-server --run --root DIR --session ID [--backend ymir|claude-code|fake] [--cwd DIR] [--state DIR]
     \\       ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
     \\       ymir-server net-relay --socket PATH --listen HTTP_PORT,SOCKS_PORT -- COMMAND [ARG...]
     \\
 ;
 
 /// The first argument: a subcommand or a mode flag.
-const Command = enum { script, @"fake-provider", @"provider-check", @"plugin-check", @"--run", @"--host", @"net-relay", @"--version" };
+const Command = enum { script, @"fake-provider", @"provider-check", @"plugin-check", plugin, @"--run", @"--host", @"net-relay", @"--version" };
 
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
@@ -42,6 +43,7 @@ pub fn main(init: std.process.Init) !u8 {
         .@"fake-provider" => return providers.fake_provider(init, rest, out, err),
         .@"provider-check" => return providers.provider_check(init, rest, out, err),
         .@"plugin-check" => return ymir_server.plugin.check.run(init, rest, out, err),
+        .plugin => return ymir_server.plugin.cli.run(init, rest, out, err),
         .@"--run" => return ymir_server.runner.process.run(init, rest, out, err),
         .@"--host" => {
             // The host runs on the event loop, which has no Windows code yet.
