@@ -206,6 +206,9 @@ pub const Options = struct {
     /// The agent's file undo (`files/history`, `files/undo`); it outlives the runner. Null:
     /// the session takes no snapshots.
     undo: ?*file_undo.Undo = null,
+    /// The global state folder: an oracle's seed file goes in its `oracle` folder. Empty: no
+    /// seed file, so a main session asks for no oracle.
+    state_root: []const u8 = "",
 };
 
 /// `command` run in `folder` first: the line ends with 126 when the folder is gone.
@@ -300,6 +303,8 @@ pub const Runner = struct {
     root: []u8,
     work: []u8,
     home: []u8,
+    /// `Options.state_root`.
+    state_root: []u8,
     /// The project id from `<root>/.ymir/local/project.json`; empty when the project has none.
     project_id: []u8,
     settings_files: files.Files,
@@ -473,6 +478,8 @@ pub const Runner = struct {
         errdefer gpa.free(session_id);
         const root = try gpa.dupe(u8, options.root);
         errdefer gpa.free(root);
+        const state_root = try gpa.dupe(u8, options.state_root);
+        errdefer gpa.free(state_root);
         const project_id = try read_project_id(gpa, io, options.root);
         errdefer gpa.free(project_id);
 
@@ -493,6 +500,7 @@ pub const Runner = struct {
             .project_db = project_db,
             .session_id = session_id,
             .root = root,
+            .state_root = state_root,
             .work = &.{},
             .home = &.{},
             .project_id = project_id,
@@ -752,6 +760,7 @@ pub const Runner = struct {
         runner.languages_arena.deinit();
         runner.gpa.free(runner.session_id);
         runner.gpa.free(runner.root);
+        runner.gpa.free(runner.state_root);
         runner.gpa.free(runner.work);
         runner.gpa.free(runner.home);
         runner.gpa.free(runner.project_id);
@@ -804,19 +813,19 @@ pub const Runner = struct {
             .none => return,
             .ask => {
                 const generation = runner.oracle_cycle.generation + 1;
-                // The seed is a new id of the capture of the last provider request: the host
-                // gets the capture row in its note, the clients get the id in the event. No
-                // request yet: no oracle; the cycle waits ORACLE_AGAIN_MS.
+                // The seed is the path of a new seed file of the capture of the last provider
+                // request: the host gets it with the capture row in its note, the clients get
+                // it in the event. No request yet or no file: no oracle; the cycle waits
+                // ORACLE_AGAIN_MS.
                 const row = runner.agent.capture();
-                if (row > 0) {
-                    var random: [16]u8 = undefined;
-                    runner.io.random(&random);
-                    const seed = oracle_seed.capture_id(random);
-                    try oracle_seed.write_note(runner.out, .{ .seed = &seed, .generation = generation, .row = row });
+                var seed_buffer: [oracle_seed.SEED_PATH_BYTES_MAX]u8 = undefined;
+                const seed_file: ?[]const u8 = if (row > 0) try runner.oracle_seed_file(&seed_buffer, generation, row) else null;
+                if (seed_file) |seed| {
+                    try oracle_seed.write_note(runner.out, .{ .seed = seed, .generation = generation, .row = row });
                     _ = try runner.publish(.@"x-ymir/oracle", null, null, null, protocol.XOracleData{
                         .end = false,
                         .session = runner.session_id,
-                        .seed = &seed,
+                        .seed = seed,
                         .generation = generation,
                         .asking = input.asking,
                         .calls = waiting.ids,
@@ -838,6 +847,34 @@ pub const Runner = struct {
             },
         }
         runner.oracle_cycle = oracle_module.apply(runner.oracle_cycle, decision, now);
+    }
+
+    /// Writes the seed file of capture row `row` for the ask of `generation`, with a new
+    /// capture id. Returns its path in `buffer`; null: no state folder, or the history or the
+    /// file failed (logged).
+    fn oracle_seed_file(runner: *Runner, buffer: *[oracle_seed.SEED_PATH_BYTES_MAX]u8, generation: u32, row: i64) error{OutOfMemory}!?[]const u8 {
+        assert(row > 0);
+        if (runner.state_root.len == 0) return null;
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const rows = oracle_seed.capture_rows(arena, runner.writer.db, row, runner.clock.wall_ms()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |rest| {
+                std.log.warn("oracle: the capture of row {d} was not read: {t}", .{ row, rest });
+                return null;
+            },
+        };
+        // The capture id and the folder's name: two version 4 UUIDs.
+        var random: [32]u8 = undefined;
+        runner.io.random(&random);
+        const id = oracle_seed.capture_id(random[0..16].*);
+        var text: std.Io.Writer.Allocating = .init(arena);
+        oracle_seed.encode_seed(&text, .{ .source = runner.session_id, .generation = generation, .id = &id, .cache_key = runner.session_id }, rows) catch return error.OutOfMemory;
+        return oracle_seed.write_seed_file(runner.io, buffer, runner.state_root, oracle_seed.capture_id(random[16..32].*), text.written()) catch |err| {
+            std.log.warn("oracle: the seed file was not written: {t}", .{err});
+            return null;
+        };
     }
 
     /// An idle oracle takes the calls that wait for main (only calls, only while it is their

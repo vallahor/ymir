@@ -80,9 +80,11 @@ pub const Runner = struct {
     /// that its end cancelled: an ask at or below either is dropped.
     oracle_asked: u32 = 0,
     oracle_cancelled: u32 = 0,
-    /// The capture of the asked generation while it is current: its id, the one seed that
-    /// session/fork side oracle takes, and its row in main's history (0: no current capture).
-    oracle_seed: oracle_seed.Id = undefined,
+    /// The capture of the asked generation while it is current: the path of its seed file,
+    /// the one seed that session/fork side oracle takes, and its row in main's history (0: no
+    /// current capture).
+    oracle_seed: [oracle_seed.SEED_PATH_BYTES_MAX]u8 = undefined,
+    oracle_seed_len: u16 = 0,
     oracle_row: i64 = 0,
     /// The oracle session whose runner the host started for this main, and its generation:
     /// the end of that generation stops it.
@@ -329,7 +331,7 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
 /// is dropped.
 fn oracle_note(h: *Host, slot: u32, params: []const Member) void {
     const seed = host.string_member(h, params, "seed") orelse return;
-    if (!oracle_seed.valid_id(seed)) return;
+    if (seed.len == 0 or seed.len > oracle_seed.SEED_PATH_BYTES_MAX) return;
     const generation_value = host.int_member(params, "generation") orelse return;
     if (generation_value < 1 or generation_value > std.math.maxInt(u32)) return;
     const generation: u32 = @intCast(generation_value);
@@ -338,7 +340,8 @@ fn oracle_note(h: *Host, slot: u32, params: []const Member) void {
     const entry = &h.runners[slot];
     if (generation <= entry.oracle_asked or generation <= entry.oracle_cancelled) return;
     entry.oracle_asked = generation;
-    @memcpy(&entry.oracle_seed, seed);
+    @memcpy(entry.oracle_seed[0..seed.len], seed);
+    entry.oracle_seed_len = @intCast(seed.len);
     entry.oracle_row = row;
 }
 
@@ -374,7 +377,7 @@ fn oracle_event(h: *Host, slot: u32, line: []const u8) void {
 pub fn oracle_capture(h: *Host, main: []const u8, seed: []const u8) ?oracle_seed.Capture {
     const slot = runner_of(h, main) orelse return null;
     const entry = &h.runners[slot];
-    if (entry.oracle_row == 0 or !std.mem.eql(u8, &entry.oracle_seed, seed)) return null;
+    if (entry.oracle_row == 0 or !std.mem.eql(u8, entry.oracle_seed[0..entry.oracle_seed_len], seed)) return null;
     if (!oracle_wanted(h, main, entry.oracle_asked)) return null;
     return .{ .generation = entry.oracle_asked, .row = entry.oracle_row };
 }

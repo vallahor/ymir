@@ -1,17 +1,27 @@
 //! The seed of an oracle: the capture of main's last provider request. Main's agent keeps
 //! the capture in memory as the newest `agent_message` row of that request (its history is
-//! the rows up to it, after the last fold: the request as it was built, stubs included). At
-//! an ask, main's runner gives the capture a new id (a version 4 UUID), sends the host the
-//! note `runner/oracle {seed, generation, row}` and then publishes `x-ymir/oracle` with the id
-//! as `seed`. The host keeps main's newest capture in memory; no file holds a seed.
-//! `session/fork {side: oracle, seed: id}` takes that capture and writes its messages as the
-//! oracle's `agent_message` rows and the setting row `x-ymir/oracle`, in one transaction. The
-//! oracle's runner reads the setting and its own rows; it never reads the seed again.
+//! the rows up to it, after the last fold: the request as it was built, stubs included).
+//!
+//! At an ask, main's runner gives the capture a new id (a version 4 UUID) and writes the seed
+//! file that the app reads: `<state root>/oracle/.oracle-<uuid>/context.jsonl`, its folder
+//! 0700 and the file 0600. The app starts an oracle only from a seed file that exists, and
+//! removes the file and its folder after the oracle's import. The file has a `session` line
+//! with the capture id, one `message` line per message of the capture and an `oracleSeedEnd`
+//! line with the count and a checksum. The runner then sends the host the note
+//! `runner/oracle {seed, generation, row}` and publishes `x-ymir/oracle`; `seed` is the path
+//! of the seed file in both.
+//!
+//! The host keeps main's newest capture (its seed path and row) in memory and never reads the
+//! file. `session/fork {side: oracle, seed: path}` takes that capture and writes its messages
+//! as the oracle's `agent_message` rows and the setting row `x-ymir/oracle`, in one
+//! transaction. The oracle's runner reads the setting and its own rows; it never reads the
+//! seed again.
 //!
 //! A consultant with `context=full` is seeded the same way from its caller's whole history
 //! (`write_context`): its runner reads the rows as its own history.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const sqlite = @import("../store/sqlite.zig");
 const codec = @import("../wire/codec.zig");
@@ -23,6 +33,21 @@ pub const SETTING_KEY = "x-ymir/oracle";
 /// The bytes of a capture id: the text of a UUID.
 pub const ID_BYTES = 36;
 pub const Id = [ID_BYTES]u8;
+/// The most bytes of a seed file's path.
+pub const SEED_PATH_BYTES_MAX = 1024;
+/// The seed folders are in this folder of the state root.
+pub const FOLDER = "oracle";
+/// A seed folder's name is this prefix and a UUID.
+pub const FOLDER_PREFIX = ".oracle-";
+/// The seed file in its folder.
+pub const FILE = "context.jsonl";
+/// The file is written under this name and then renamed: the app never sees a part.
+const PENDING_FILE = "pending";
+/// The version of the seed file's lines.
+pub const SEED_VERSION = 1;
+/// Only the user reads a seed: it holds main's history.
+const FOLDER_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
+const FILE_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
 
 /// A capture of main's history: the generation of the oracle cycle and the newest row of the
 /// last request.
@@ -71,7 +96,8 @@ pub fn valid_id(text: []const u8) bool {
 /// it; the clients get `x-ymir/oracle`.
 pub const NOTE_METHOD = "runner/oracle";
 
-/// The params of the note: the capture id, the generation of the ask and the capture row.
+/// The params of the note: the path of the seed file, the generation of the ask and the
+/// capture row.
 pub const Note = struct {
     seed: []const u8,
     generation: u32,
@@ -80,7 +106,7 @@ pub const Note = struct {
 
 /// Writes the note of `note`, with its LF.
 pub fn write_note(w: *std.Io.Writer, note: Note) codec.EncodeError!void {
-    std.debug.assert(valid_id(note.seed));
+    std.debug.assert(note.seed.len > 0 and note.seed.len <= SEED_PATH_BYTES_MAX);
     try w.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"" ++ NOTE_METHOD ++ "\",\"params\":");
     try codec.encode(w, note);
     try w.writeAll("}\n");
@@ -93,7 +119,83 @@ pub const WriteError = sqlite.Error || error{ OutOfMemory, BadRow, TooLarge };
 /// an answer's `ctx_window` is main's. Rows after the capture are not in it.
 pub fn write(arena: Allocator, main_db: sqlite.Db, oracle_db: sqlite.Db, row: i64, now_ms: i64) WriteError!u32 {
     const history = try history_of(arena, main_db, row);
-    return insert_messages(arena, oracle_db, history.messages, history.window, now_ms);
+    return insert_rows(oracle_db, try rows_of_messages(arena, history.messages, now_ms), history.window, now_ms);
+}
+
+/// The rows of capture row `row` of main's history (`main_db`), the ones that `write` stores:
+/// one message JSON each, `timestamp` = `at_ms`.
+pub fn capture_rows(arena: Allocator, main_db: sqlite.Db, row: i64, at_ms: i64) WriteError![]const Row {
+    const history = try history_of(arena, main_db, row);
+    return rows_of_messages(arena, history.messages, at_ms);
+}
+
+/// The first line of a seed file.
+pub const Header = struct {
+    /// Main's session id.
+    source: []const u8,
+    generation: u32,
+    /// The capture id.
+    id: []const u8,
+    /// The prompt cache key of main's requests.
+    cache_key: []const u8,
+};
+
+/// Writes the seed file's text into `out` (empty): the `session` line, a `message` line per
+/// row and the `oracleSeedEnd` line with the count and the FNV-1a 64 hash of all the bytes
+/// before it, in 16 hex digits.
+pub fn encode_seed(out: *std.Io.Writer.Allocating, header: Header, rows: []const Row) std.Io.Writer.Error!void {
+    std.debug.assert(out.written().len == 0);
+    std.debug.assert(valid_id(header.id));
+    const w = &out.writer;
+    try w.writeAll("{\"type\":\"session\",\"oracleSeedVersion\":" ++ std.fmt.comptimePrint("{d}", .{SEED_VERSION}) ++ ",\"source\":");
+    try codec.write_string(w, header.source);
+    try w.print(",\"generation\":{d},\"id\":", .{header.generation});
+    try codec.write_string(w, header.id);
+    try w.writeAll(",\"cacheKey\":");
+    try codec.write_string(w, header.cache_key);
+    try w.writeAll("}\n");
+    for (rows) |row| {
+        try w.writeAll("{\"type\":\"message\",\"message\":");
+        try w.writeAll(row.data);
+        try w.writeAll("}\n");
+    }
+    const checksum = std.hash.Fnv1a_64.hash(out.written());
+    try w.print("{{\"type\":\"oracleSeedEnd\",\"count\":{d},\"checksum\":\"{x:0>16}\"}}\n", .{ rows.len, checksum });
+}
+
+pub const SeedFileError = error{ TooLong, Unwritable };
+
+/// Writes `bytes` as a new seed file `<state_root>/oracle/.oracle-<folder_id>/context.jsonl`:
+/// the folder 0700, the file 0600, written as `pending` and then renamed. Returns the path,
+/// in `buffer`. After a failure no part of the folder stays.
+pub fn write_seed_file(io: std.Io, buffer: *[SEED_PATH_BYTES_MAX]u8, state_root: []const u8, folder_id: Id, bytes: []const u8) SeedFileError![]const u8 {
+    std.debug.assert(state_root.len > 0);
+    const separator = std.fs.path.sep;
+    const path = std.fmt.bufPrint(buffer, "{s}{c}" ++ FOLDER ++ "{c}" ++ FOLDER_PREFIX ++ "{s}{c}" ++ FILE, .{ state_root, separator, separator, &folder_id, separator }) catch return error.TooLong;
+    const folder = std.fs.path.dirname(path).?;
+    var pending_buffer: [SEED_PATH_BYTES_MAX]u8 = undefined;
+    const pending = std.fmt.bufPrint(&pending_buffer, "{s}{c}" ++ PENDING_FILE, .{ folder, separator }) catch return error.TooLong;
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(io, std.fs.path.dirname(folder).?) catch return error.Unwritable;
+    cwd.createDir(io, folder, FOLDER_PERMISSIONS) catch return error.Unwritable;
+    errdefer remove_part(io, folder, .folder);
+    const file = cwd.createFile(io, pending, .{ .exclusive = true, .permissions = FILE_PERMISSIONS }) catch return error.Unwritable;
+    errdefer remove_part(io, pending, .file);
+    {
+        defer file.close(io);
+        file.writeStreamingAll(io, bytes) catch return error.Unwritable;
+    }
+    std.Io.Dir.rename(cwd, pending, cwd, path, io) catch return error.Unwritable;
+    return path;
+}
+
+/// Removes a part of a seed folder that a failed write left; a failure is logged.
+fn remove_part(io: std.Io, path: []const u8, kind: enum { file, folder }) void {
+    const cwd = std.Io.Dir.cwd();
+    switch (kind) {
+        .file => cwd.deleteFile(io, path) catch |err| std.log.warn("oracle seed: {s} stays: {t}", .{ path, err }),
+        .folder => cwd.deleteDir(io, path) catch |err| std.log.warn("oracle seed: {s} stays: {t}", .{ path, err }),
+    }
 }
 
 /// Writes the caller's whole history (`caller_db`) as the `agent_message` rows of a
@@ -102,7 +204,8 @@ pub fn write(arena: Allocator, main_db: sqlite.Db, oracle_db: sqlite.Db, row: i6
 /// history stays paired.
 pub fn write_context(arena: Allocator, caller_db: sqlite.Db, consultant_db: sqlite.Db, now_ms: i64) WriteError!u32 {
     const history = try history_of(arena, caller_db, std.math.maxInt(i64));
-    return insert_messages(arena, consultant_db, history.messages[0..paired_end(history.messages)], history.window, now_ms);
+    const rows = try rows_of_messages(arena, history.messages[0..paired_end(history.messages)], now_ms);
+    return insert_rows(consultant_db, rows, history.window, now_ms);
 }
 
 /// The end of the paired history: before the last assistant message when one of its tool
@@ -158,28 +261,37 @@ fn history_of(arena: Allocator, main_db: sqlite.Db, row: i64) WriteError!History
     return .{ .messages = (try loader.finish()).messages, .window = window };
 }
 
-/// Writes `messages` as rows of `target_db`: `at` = `now_ms`, an answer's `ctx_window` is `window`.
-fn insert_messages(arena: Allocator, target_db: sqlite.Db, messages: []const Message, window: i64, now_ms: i64) WriteError!u32 {
-    var statement = try target_db.prepare("INSERT INTO agent_message (at, data, ctx_window) VALUES (?1, ?2, ?3)");
-    defer statement.finalize();
-    var count: u32 = 0;
+/// A row of a seed: one message JSON, and whether it is an answer.
+pub const Row = struct { data: []const u8, answer: bool };
+
+/// The rows of `messages`, in `arena`, `timestamp` = `at_ms`.
+fn rows_of_messages(arena: Allocator, messages: []const Message, at_ms: i64) error{OutOfMemory}![]const Row {
+    var rows: std.ArrayList(Row) = .empty;
     for (messages, 0..) |message, index| {
         const apart = message.role == .user and index > 0 and messages[index - 1].role == .user;
         const calls: ?Message = if (index > 0 and messages[index - 1].role == .assistant) messages[index - 1] else null;
-        const rows = try transcript.rows_of(arena, message, calls, .{ .apart = apart }, now_ms);
-        for (rows) |data| {
-            try statement.bind_int(1, now_ms);
-            try statement.bind_text(2, data);
-            try statement.bind_int(3, if (message.role == .assistant) window else 0);
-            _ = try statement.step();
-            statement.reset();
-            count += 1;
+        for (try transcript.rows_of(arena, message, calls, .{ .apart = apart }, at_ms)) |data| {
+            try rows.append(arena, .{ .data = data, .answer = message.role == .assistant });
         }
     }
-    return count;
+    return rows.items;
 }
 
-/// The setting value: `{"seed":<capture id>,"source":<main session id>,"generation":N}`.
+/// Writes `rows` into `target_db`: `at` = `now_ms`, an answer's `ctx_window` is `window`.
+fn insert_rows(target_db: sqlite.Db, rows: []const Row, window: i64, now_ms: i64) WriteError!u32 {
+    var statement = try target_db.prepare("INSERT INTO agent_message (at, data, ctx_window) VALUES (?1, ?2, ?3)");
+    defer statement.finalize();
+    for (rows) |row| {
+        try statement.bind_int(1, now_ms);
+        try statement.bind_text(2, row.data);
+        try statement.bind_int(3, if (row.answer) window else 0);
+        _ = try statement.step();
+        statement.reset();
+    }
+    return @intCast(rows.len);
+}
+
+/// The setting value: `{"seed":<seed file path>,"source":<main session id>,"generation":N}`.
 pub fn write_setting(w: *std.Io.Writer, seed: []const u8, source: []const u8, generation: u32) std.Io.Writer.Error!void {
     try w.writeAll("{\"seed\":");
     try codec.write_string(w, seed);
@@ -195,7 +307,7 @@ pub const Import = struct {
     @"error": []const u8 = "",
     generation: i64 = 0,
     ok: bool = false,
-    /// The capture id.
+    /// The path of the seed file.
     seed: []const u8 = "",
     /// Main's session id.
     source: []const u8 = "",
@@ -268,12 +380,73 @@ test "oracle seed: a capture id is the text of a version 4 UUID" {
     try testing.expect(!valid_id("ffffffff0ffff-4fff-bfff-ffffffffffff"));
 }
 
-test "oracle seed: the note tells the host the capture id, the generation and the row" {
+test "oracle seed: the note tells the host the seed file's path, the generation and the row" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    const seed = capture_id(@splat(0));
-    try write_note(&out.writer, .{ .seed = &seed, .generation = 2, .row = 7 });
-    try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"runner/oracle\",\"params\":{\"seed\":\"00000000-0000-4000-8000-000000000000\",\"generation\":2,\"row\":7}}\n", out.written());
+    try write_note(&out.writer, .{ .seed = "/s/oracle/.oracle-1/context.jsonl", .generation = 2, .row = 7 });
+    try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"runner/oracle\",\"params\":{\"seed\":\"/s/oracle/.oracle-1/context.jsonl\",\"generation\":2,\"row\":7}}\n", out.written());
+}
+
+test "oracle seed: the seed file's lines are the session line, one line per message and the end with the count and checksum" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var main = try memory_db();
+    defer main.close();
+    _ = try append(arena, main, .user, "which db?", 0);
+    const row = try append(arena, main, .assistant, "project.db", 200_000);
+    _ = try append(arena, main, .user, "after the capture", 0);
+    const rows = try capture_rows(arena, main, row, 5);
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    const id = capture_id(@splat(0));
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try encode_seed(&out, .{ .source = "s_main", .generation = 3, .id = &id, .cache_key = "s_main" }, rows);
+    var lines = std.mem.splitScalar(u8, out.written(), '\n');
+    // The session line: the version, main's id, the generation, the capture id, the cache key.
+    try testing.expectEqualStrings("{\"type\":\"session\",\"oracleSeedVersion\":1,\"source\":\"s_main\",\"generation\":3,\"id\":\"00000000-0000-4000-8000-000000000000\",\"cacheKey\":\"s_main\"}", lines.next().?);
+    // One message line per row of the capture, in order; the row after the capture is not in it.
+    const first = lines.next().?;
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{{\"type\":\"message\",\"message\":{s}}}", .{rows[0].data}), first);
+    try testing.expect(std.mem.find(u8, first, "which db?") != null);
+    try testing.expect(std.mem.find(u8, lines.next().?, "project.db") != null);
+    // The end: the count and the FNV-1a 64 hash of all the bytes before the end line.
+    const end = lines.next().?;
+    const before = out.written()[0 .. out.written().len - end.len - 1];
+    const expected = try std.fmt.allocPrint(arena, "{{\"type\":\"oracleSeedEnd\",\"count\":2,\"checksum\":\"{x:0>16}\"}}", .{std.hash.Fnv1a_64.hash(before)});
+    try testing.expectEqualStrings(expected, end);
+    // The file ends with a newline.
+    try testing.expectEqualStrings("", lines.next().?);
+    try testing.expectEqual(@as(?[]const u8, null), lines.next());
+}
+
+test "oracle seed: the seed file is <state root>/oracle/.oracle-<uuid>/context.jsonl, the folder 0700 and the file 0600" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [SEED_PATH_BYTES_MAX]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const folder_id = comptime capture_id(@splat(0x11));
+    var path_buffer: [SEED_PATH_BYTES_MAX]u8 = undefined;
+    const path = try write_seed_file(testing.io, &path_buffer, root, folder_id, "seed text\n");
+    const expected = try std.fs.path.join(testing.allocator, &.{ root, "oracle", ".oracle-" ++ folder_id, "context.jsonl" });
+    defer testing.allocator.free(expected);
+    try testing.expectEqualStrings(expected, path);
+    var text_buffer: [32]u8 = undefined;
+    const relative = "oracle/.oracle-" ++ folder_id;
+    try testing.expectEqualStrings("seed text\n", try tmp.dir.readFile(testing.io, relative ++ "/context.jsonl", &text_buffer));
+    // Only the renamed file is in the folder: no part named pending.
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, relative ++ "/pending", .{}));
+    if (builtin.os.tag != .windows) {
+        const folder_stat = try tmp.dir.statFile(testing.io, relative, .{});
+        try testing.expectEqual(@as(std.posix.mode_t, 0o700), folder_stat.permissions.toMode() & 0o777);
+        const file_stat = try tmp.dir.statFile(testing.io, relative ++ "/context.jsonl", .{});
+        try testing.expectEqual(@as(std.posix.mode_t, 0o600), file_stat.permissions.toMode() & 0o777);
+    }
+    // The same folder again: the write fails and leaves the first file.
+    try testing.expectError(error.Unwritable, write_seed_file(testing.io, &path_buffer, root, folder_id, "other\n"));
+    try testing.expectEqualStrings("seed text\n", try tmp.dir.readFile(testing.io, relative ++ "/context.jsonl", &text_buffer));
+    // A path over the limit is refused before any write.
+    const long_root: [SEED_PATH_BYTES_MAX]u8 = @splat('a');
+    try testing.expectError(error.TooLong, write_seed_file(testing.io, &path_buffer, &long_root, folder_id, "x"));
 }
 
 test "oracle seed: the oracle's rows are the messages up to the capture row, with main's window" {

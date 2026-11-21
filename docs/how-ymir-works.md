@@ -551,13 +551,17 @@ decision is pure and reads the time through the clock (`server/src/workers/oracl
 1. A call to `sup:<main>` that waited 30 s (`ORACLE_AFTER_MS`) while main is busy starts a cycle, at most one at a
    time and not sooner than 60 s (`ORACLE_AGAIN_MS`) after the last ask. Main publishes `x-ymir/oracle`
    `{end: false, session, seed, generation, asking, calls}`; `generation` counts the cycles. No server serves a
-   method `x-ymir/oracle`. The seed is the path of a seed file that names the capture of main's last provider
-   request: the agent keeps the newest history row that the request sent in memory
-   (`server/src/agent/agent.zig:Native.request`); the file `<main's session folder>/oracle-<generation>/seed` holds
-   the id `<main>#<generation>@<row>` (`server/src/runner/oracle_seed.zig:write_seed_file`). The app starts an oracle
-   only from a seed file that exists, and removes the file and its folder after the oracle's import.
+   method `x-ymir/oracle`. The seed is the path of a seed file of the capture of main's last provider request: the
+   agent keeps the newest history row that the request sent in memory
+   (`server/src/agent/agent.zig:Native.request`). The file `<state root>/oracle/.oracle-<uuid>/context.jsonl` (folder
+   0700, file 0600) has a `session` line with the capture id (a UUID), one `message` line per message of the capture
+   and an `oracleSeedEnd` line with the count and an FNV-1a 64 checksum
+   (`server/src/runner/oracle_seed.zig:write_seed_file`). Before the event, main's runner sends the host the note
+   `runner/oracle {seed, generation, row}`; the host keeps the capture in memory and never reads the file. The app
+   starts an oracle only from a seed file that exists, and removes the file and its folder after the oracle's import.
+   A host restart loses the capture: a fork of an older seed gets `invalid_params`, and the next ask makes a new one.
 2. The app calls `session/fork {session: <main>, side: "oracle", seed}`. The host takes only main's current
-   seed and reads the capture id from its file; another seed, a repeated, lower or ended generation, or a second fork of one generation gets
+   seed; another seed, a repeated, lower or ended generation, or a second fork of one seed gets
    `invalid_params` (`server/src/host/runners.zig:oracle_capture`). In one transaction the fork writes the
    capture's messages as the `agent_message` rows of session `o_...` and the setting row `x-ymir/oracle`
    `{seed, source, generation}` (`server/src/host/work.zig:fork_write`); then the host starts its runner. The

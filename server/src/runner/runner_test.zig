@@ -2166,11 +2166,14 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     const metric = @import("../metric.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
-    var main = try fixture.open();
+    const state_root = try std.fs.path.join(gpa, &.{ fixture.root, "state" });
+    defer gpa.free(state_root);
+    var main_options = fixture.options(fixture.root, null);
+    main_options.state_root = state_root;
+    var main = try Runner.open(gpa, testing.io, &fixture.out.writer, main_options);
     defer main.close();
     const schema = @import("../store/schema.zig");
     const oracle_seed = @import("oracle_seed.zig");
-    const paths = @import("../platform/paths.zig");
     // Main's history: its last request sent these rows (the capture); a later row is not in it.
     {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -2217,20 +2220,33 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     try testing.expectEqualStrings("s_1", asked.params.data.session);
     try testing.expectEqual(@as(i64, 1), asked.params.data.generation);
     try testing.expectEqualSlices(i64, &.{call}, asked.params.data.calls);
-    // The seed is the capture's id, a UUID; the note gives the host the same id with the
-    // generation and the capture row.
-    try testing.expect(oracle_seed.valid_id(asked.params.data.seed));
+    // The seed is the path of a new seed file in the state root's oracle folder; the note
+    // gives the host the same path with the generation and the capture row.
+    const seed_folder = std.fs.path.dirname(asked.params.data.seed).?;
+    try testing.expectEqualStrings("context.jsonl", std.fs.path.basename(asked.params.data.seed));
+    try testing.expect(std.mem.startsWith(u8, std.fs.path.basename(seed_folder), ".oracle-"));
+    try testing.expect(oracle_seed.valid_id(std.fs.path.basename(seed_folder)[".oracle-".len..]));
+    const oracle_folder = try std.fs.path.join(gpa, &.{ state_root, "oracle" });
+    defer gpa.free(oracle_folder);
+    try testing.expectEqualStrings(oracle_folder, std.fs.path.dirname(seed_folder).?);
     try testing.expectEqualStrings("runner/oracle", note.method);
     try testing.expectEqualStrings(asked.params.data.seed, note.params.seed);
     try testing.expectEqual(@as(u32, 1), note.params.generation);
     try testing.expectEqual(fixture.fake.capture_row, note.params.row);
-    // No file holds the seed: main's session folder has no seed folder.
+    // The file holds the capture: main's id, the generation and a capture id, then the
+    // capture's message (not the later row), then the end.
     {
-        const folder = try paths.run_file(gpa, .native, fixture.root, .session, "s_1");
-        defer gpa.free(folder);
-        const old_seed = try std.fs.path.join(gpa, &.{ folder, "oracle-1" });
-        defer gpa.free(old_seed);
-        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, old_seed, .{}));
+        const seed_text = try std.Io.Dir.cwd().readFileAlloc(testing.io, asked.params.data.seed, arena, .limited(1 << 16));
+        var seed_lines = std.mem.splitScalar(u8, seed_text, '\n');
+        const Session = struct { type: []const u8, oracleSeedVersion: i64, source: []const u8, generation: i64, id: []const u8, cacheKey: []const u8 };
+        const head = try std.json.parseFromSliceLeaky(Session, arena, seed_lines.next().?, .{});
+        try testing.expectEqualStrings("session", head.type);
+        try testing.expectEqualStrings("s_1", head.source);
+        try testing.expectEqual(@as(i64, 1), head.generation);
+        try testing.expect(oracle_seed.valid_id(head.id));
+        try testing.expect(std.mem.find(u8, seed_lines.next().?, "use project.db for the runs") != null);
+        try testing.expect(std.mem.startsWith(u8, seed_lines.next().?, "{\"type\":\"oracleSeedEnd\",\"count\":1,"));
+        try testing.expect(std.mem.find(u8, seed_text, "after the request") == null);
     }
     fixture.out.clearRetainingCapacity();
     // No second ask while the first waits for its oracle.

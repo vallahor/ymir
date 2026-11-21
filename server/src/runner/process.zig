@@ -582,6 +582,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .shells = session_tools.harness.shells(),
         .gate = gate.user_gate(),
         .undo = &undo,
+        .state_root = layout.root,
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {

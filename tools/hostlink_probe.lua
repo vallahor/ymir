@@ -721,8 +721,9 @@ end
 
 -- oracle: a call waits on a busy main. Host 1 runs a first worker, so project.db is there when main's runner opens.
 -- Host 2 streams slowly, so main's turn runs on; a call from the worker to main waits. After 30 s main publishes
--- x-ymir/oracle {end false}; the probe acts as the app and calls session/fork {side oracle, seed}; the host forks
--- the oracle, which becomes the handler of main's calls and takes the call. An interrupt makes main idle: main
+-- x-ymir/oracle {end false}; its seed is the path of a seed file that exists. The probe acts as the app: it calls
+-- session/fork {side oracle, seed}; the host forks the oracle, whose oracleImport names the same seed, which becomes
+-- the handler of main's calls and takes the call. The probe then removes the seed folder, as the app does. An interrupt makes main idle: main
 -- publishes {end true}, the call is main's again (no handler, unread), and the host stops the oracle's runner at once: no process of the oracle session stays.
 local function case_oracle(home, project)
   local fake, url = fake_start({ "--text", "DONE" })
@@ -750,7 +751,10 @@ local function case_oracle(home, project)
   local started = time.now()
   local ask = inserted.ok and c:wait(function(e) return e.type == "x-ymir/oracle" and e.data["end"] == false end, 45000)
   local ask_s = time.now() - started
-  local forked = ask and c:call("session/fork", { session = session, side = "oracle", seed = ask.data.seed, root = project })
+  local seed = ask and ask.data.seed
+  local seed_text = type(seed) == "string" and fs.read(seed)
+  local seed_head = type(seed_text) == "string" and seed_text:match("^[^\n]*") or nil
+  local forked = ask and c:call("session/fork", { session = session, side = "oracle", seed = seed, root = project })
   local handler
   local deadline = time.now() + WAIT_MS / 1000
   while ask and time.now() < deadline do
@@ -759,6 +763,14 @@ local function case_oracle(home, project)
     if handler and handler:find("^o_") then break end
     time.sleep(0.05)
   end
+  local import
+  if forked and forked.session then
+    local read = c:call("session/read", { session = forked.session, root = project })
+    for _, setting in ipairs(read and read.settings or {}) do
+      if setting.key == "x-ymir/state" then import = setting.value.oracleImport end
+    end
+  end
+  if seed_head then fs.remove_tree(path.dir(seed)) end
   local ended
   local oracle_before, oracle_left = 0, 0
   if ask then
@@ -784,6 +796,12 @@ local function case_oracle(home, project)
   if not inserted.ok then return "sqlite3: " .. tostring(inserted.error) end
   if not ask then return "no x-ymir/oracle ask: " .. c:text():sub(-600) end
   if ask.data.generation ~= 1 then return "the ask: " .. json.encode(ask.data) end
+  if not seed:find("[/\\]oracle[/\\]%.oracle%-%x+%-%x+%-4%x+%-%x+%-%x+[/\\]context%.jsonl$") then
+    return "the seed is not the path of a seed file: " .. tostring(seed)
+  end
+  local head = ('{"type":"session","oracleSeedVersion":1,"source":"%s","generation":1,"id":"'):format(session)
+  if not (seed_head and seed_head:find(head, 1, true)) then return "the seed file's first line: " .. tostring(seed_head) end
+  if not (import and import.ok and import.seed == seed) then return "the oracle's oracleImport: " .. json.encode(import) end
   if not (forked and forked.session and forked.session == handler) then
     return "the fork " .. json.encode(forked) .. " is not the handler " .. tostring(handler)
   end

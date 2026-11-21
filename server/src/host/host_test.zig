@@ -504,7 +504,7 @@ fn expect_seed_refused(client: *LineIn, comptime id: []const u8) !void {
     try testing.expect(std.mem.find(u8, line, "seed: not the current capture") != null);
 }
 
-test "host oracle: the app forks main's current capture by its id; a stale, repeated or cancelled seed is refused; an end stops the oracle's runner" {
+test "host oracle: the app forks main's current capture by its seed file's path; a stale, repeated or cancelled seed is refused; an end stops the oracle's runner" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -545,11 +545,11 @@ test "host oracle: the app forks main's current capture by its id; a stale, repe
             for (rows) |row| try testing.expect(message_log.log().append_fn.?(&message_log, 1, row, 0) != null);
         }
     }
-    // The capture ids main's runner makes: generation 1 of row 1 and of row 2, generation 2
-    // of row 1.
-    const seed_1_1 = "11111111-1111-4111-8111-111111111111";
-    const seed_1_2 = "12121212-1212-4212-8212-121212121212";
-    const seed_2_1 = "21212121-2121-4121-8121-212121212121";
+    // The seed files main's runner writes: generation 1 of row 1 and of row 2, generation 2
+    // of row 1. The host never reads them.
+    const seed_1_1 = "/state/oracle/.oracle-11111111-1111-4111-8111-111111111111/context.jsonl";
+    const seed_1_2 = "/state/oracle/.oracle-12121212-1212-4212-8212-121212121212/context.jsonl";
+    const seed_2_1 = "/state/oracle/.oracle-21212121-2121-4121-8121-212121212121/context.jsonl";
     var line_buffer: [2048]u8 = undefined;
     var resolved = try project.resolve(gpa, io, root, true);
     defer resolved.deinit(gpa);
@@ -672,7 +672,7 @@ test "host oracle: the app forks main's current capture by its id; a stale, repe
         try testing.expect(!try rows.step());
     }
 
-    // A second fork of the same seed: its oracle already started.
+    // A second fork of the same seed is invalid_params: its oracle already started.
     try client.send(try oracle_fork(&line_buffer, 13, seed_1_1));
     try expect_seed_refused(&client, "13");
 
