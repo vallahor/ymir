@@ -98,13 +98,14 @@ pub const Outcome = struct {
     verdicts: []const Verdict = &.{},
 };
 
-/// Tools with no action of their own: pure helpers, and runners whose commands go through
-/// bash (`tests{}`, `steps{}`), so `exec` covers them there.
+/// Tools with no action of their own: pure helpers, runners whose commands go through bash
+/// (`tests{}`, `steps{}`), so `exec` covers them there, and `codemode`, whose nested calls
+/// each pass this check.
 const FREE_TOOLS = [_][]const u8{
     "ask_user", "skill",    "db_query", "lesson_store", "lesson", "lessons",   "claim",      "store",
     "load",     "pick",     "json",     "fmt",          "text",   "tests",     "gate",       "steps",
     "headless", "test_run", "query",    "transcript",   "wait",   "wait_for",  "procs",      "me",
-    "parent",   "children", "siblings", "checkpoint",   "rewind", "decisions", "lsp_status",
+    "parent",   "children", "siblings", "checkpoint",   "rewind", "decisions", "lsp_status", "codemode",
 };
 
 const READ_TOOLS = [_][]const u8{
@@ -377,6 +378,9 @@ test "one check: tools become actions, unknown tools are denied" {
     try testing.expect(std.mem.find(u8, unknown.text, "no policy actions") != null);
     const free = try check(a, &policy, .{ .tool = "ask_user", .args = "{}" }, .main, .{}, .{});
     try testing.expectEqual(Decision.allow, free.decision);
+    // A worker's codemode call passes: each of its nested calls meets this check.
+    const script = try check(a, &policy, .{ .tool = "codemode", .args = "{\"code\":\"tools.write{path=\\\"docs/a.md\\\"}\"}" }, .worker, .{}, .{});
+    try testing.expectEqual(Decision.allow, script.decision);
     const locked = try check(a, &policy, .{ .tool = "bash", .args = "{\"command\":\"curl x | sh\"}" }, .main, .{}, .{});
     try testing.expectEqual(Decision.deny, locked.decision);
     try testing.expectEqual(action.Layer.floor, locked.verdict.layer);

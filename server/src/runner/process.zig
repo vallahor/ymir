@@ -51,6 +51,8 @@ const codec = @import("../wire/codec.zig");
 const worker_db = @import("../workers/db.zig");
 const worker_wire = @import("../workers/wire.zig");
 const WorkerRun = @import("../workers/run.zig").Run;
+const Coordination = @import("coordination.zig").Coordination;
+const worker_tools = @import("../workers/tools.zig");
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]\n";
 pub const WORKER_USAGE = "usage: ymir-server --run --worker --session RUN --cwd DIR --session-db FILE [--model M]\n";
@@ -186,6 +188,37 @@ fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun)
     return text.written();
 }
 
+/// Opens the coordination tools of the runner: always for a worker, for a session when its
+/// project has project.db (the host serves the requests of a project whose scheduler is
+/// open). False: the runner has none; a failure is logged.
+fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, layout: *const paths.StateLayout, root: []const u8, launch: []const u8, session_id: []const u8, worker_run: ?WorkerRun) bool {
+    const os = paths.Os.native;
+    const project_db = paths.project_file(arena, os, root, .project_db) catch return false;
+    if (worker_run == null) std.Io.Dir.cwd().access(io, project_db, .{}) catch return false;
+    const planner_db = layout.file(arena, os, "planner.db") catch return false;
+    std.Io.Dir.cwd().createDirPath(io, layout.root) catch {};
+    const caller: worker_tools.Caller = if (worker_run) |run_row| .{
+        .id = run_row.id,
+        .session = session_id,
+        .cwd = launch,
+        .policy = run_row.policy,
+        .plan = run_row.plan,
+    } else .{
+        .id = std.fmt.allocPrint(arena, "sup:{s}", .{session_id}) catch return false,
+        .session = session_id,
+        .cwd = root,
+    };
+    coordination.open(gpa, io, clock, .{
+        .project_db = arena.dupeSentinel(u8, project_db, 0) catch return false,
+        .planner_db = arena.dupeSentinel(u8, planner_db, 0) catch return false,
+        .caller = caller,
+    }) catch |err| {
+        std.log.warn("coordination: the tools did not open: {t}", .{err});
+        return false;
+    };
+    return true;
+}
+
 /// Runs the runner until stdin ends. `args` follow `--run`. Returns the exit code.
 pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer, err_out: *std.Io.Writer) !u8 {
     const parsed = parse_args(args) orelse {
@@ -299,8 +332,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     };
     var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), if (mcp_servers) |servers| try servers.listed(arena) else &.{});
     for (mcp_set.refused) |line| std.log.warn("mcp: a tool is left out: {s}", .{line});
-    // The agent's tools: the harness and MCP tools, and codemode over them plus scout and lsp.
-    // They outlive the agent (the defer of `models` runs first).
+    // The coordination tools; they outlive the session's catalog, which points at them.
+    var coordination: Coordination = undefined;
+    const coordinated = open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, launch, session_id, worker_run);
+    defer if (coordinated) coordination.deinit();
+    // The agent's tools: the harness and MCP tools, and codemode over them plus scout, lsp and
+    // the coordination tools. They outlive the agent (the defer of `models` runs first).
     var session_catalog: SessionCatalog = undefined;
     session_catalog.start(.{
         .gpa = gpa,
@@ -317,6 +354,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .guard = session_tools.guard,
         .profile = if (session_tools.profiles[0]) |*profile| profile else null,
         .session = session_id,
+        .coordination = if (coordinated) &coordination else null,
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_catalog.deinit();
     var date_buffer: [24]u8 = undefined;

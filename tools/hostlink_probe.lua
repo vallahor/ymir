@@ -5,7 +5,7 @@
 -- BIN is the ymir-server binary under test. Each case starts `BIN fake-provider`, then a host with a private HOME
 -- and `--state` root under /tmp, connects to its socket and drives sessions with the wire methods. Nothing of the
 -- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan workers pin policy restart cleanup
--- (default: all). The other probe
+-- consult parentstart startpolicy (default: all). The other probe
 -- cases need more workers (parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
 -- fallback, sidebar, endtrash, btw, fork, oracle, two, codemode, engine, order, stream); the script prints them as
 -- skipped. Prints `ok CASE` or `FAIL CASE: why`; exit 0 when every case passed, 1 when one failed, 2 on a usage error.
@@ -21,7 +21,8 @@ if path.sep == "\\" then
   os.exit(0)
 end
 
-local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin", "policy", "restart", "cleanup", "consult" }
+local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin", "policy", "restart", "cleanup", "consult",
+  "parentstart", "startpolicy" }
 local SKIPPED = {
   parallel = "needs workers (P7)",
   claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
@@ -419,6 +420,116 @@ local function case_consult(home, project)
   if tostring(read) ~= "1" then return "the consultant's end notice is not read history: " .. tostring(read) end
 end
 
+-- The codemode script of the fake model in the start cases. A run that a session started (its own row has
+-- `parent=sup:`) calls tools.start`start`; its child runs `child`. So the child starts no grandchild.
+local function parent_script(start, child)
+  return ('local q = tools.query{from="runs"}\n' ..
+    'if tostring(q):find("parent=sup:", 1, true) then return tools.start%s end\n%s'):format(start, child)
+end
+
+-- A fake provider whose first answer calls codemode with `script`, then says DONE.
+local function fake_codemode(script)
+  return fake_start({ "--tool", script, "--tool-name", "codemode", "--tool-arg", "code", "--text", "DONE" })
+end
+
+-- The first child run of `parent`: its id once its row exists (nil after WAIT_MS).
+local function child_of(project, parent)
+  local deadline = time.now() + WAIT_MS / 1000
+  while time.now() < deadline do
+    local rows = project_rows(project, ("SELECT id FROM run WHERE parent = '%s'"):format(parent))
+    if rows and rows[1] then return rows[1][1] end
+    time.sleep(0.05)
+  end
+end
+
+-- The text of the first mail to `recipient` that names `run` (nil after WAIT_MS).
+local function mail_about(project, recipient, run)
+  local deadline = time.now() + WAIT_MS / 1000
+  while time.now() < deadline do
+    local rows = project_rows(project, ("SELECT text FROM mail WHERE recipient = '%s' AND text LIKE '%%%s%%'")
+      :format(recipient, run))
+    if rows and rows[1] then return rows[1][1] end
+    time.sleep(0.05)
+  end
+end
+
+-- The .dump of the session.db of run `run` (empty when it has none).
+local function session_dump(project, run)
+  local found = proc.run({ "find", path.join(project, ".ymir"), "-path", "*" .. run .. "*", "-name", "session.db" })
+  local dumped = proc.run({ "sqlite3", (found.stdout or ""):match("[^\n]+") or "none", ".dump" })
+  return dumped.stdout or ""
+end
+
+-- The tool results in a session.db dump, for a failure's reason.
+local function tool_lines(dump)
+  local lines = {}
+  for line in dump:gmatch("[^\n]+") do
+    if line:find("item.completed", 1, true) and line:find("tool_call", 1, true) and #lines < 4 then
+      lines[#lines + 1] = line:sub(-600)
+    end
+  end
+  return table.concat(lines, "\n")
+end
+
+-- parentstart: a parent start{}s a worker. A worker from workers/start (the parent runner) calls start{} in
+-- codemode; the host starts the child with the worker as its parent, the child's turn ends done, and the
+-- parent gets the child's end notice.
+local function case_parentstart(home, project)
+  local fake, url = fake_codemode(parent_script('{task="say DONE", name="kid"}', 'return "child"'))
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local parent = c:call("workers/start", { session = session, task = "start a child" }).session
+  local parent_state, parent_data = run_end(project, parent)
+  local child = child_of(project, parent)
+  local state, data, notice
+  if child then
+    state, data = run_end(project, child)
+    notice = mail_about(project, parent, child)
+  end
+  local parent_dump = session_dump(project, parent)
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if parent_state ~= "done" then return "the parent is " .. tostring(parent_state) .. ": " .. tostring(parent_data) end
+  if not child then return "the parent started no child: " .. tool_lines(parent_dump) end
+  if state ~= "done" then return "the child is " .. tostring(state) .. ": " .. tostring(data) end
+  if not tostring(data):find('"name":"kid"', 1, true) then return "the child's row: " .. tostring(data) end
+  if not notice or not notice:find("[ymir_worker completed]", 1, true) then
+    return "the parent's end notice of the child: " .. tostring(notice)
+  end
+end
+
+-- startpolicy: a start{policy=...} worker refuses. The parent runner start{}s a child with the policy
+-- `deny exec rm *`; the fake model asks the child for `rm -f victim.txt` in codemode, and the file stays.
+local function case_startpolicy(home, project)
+  local victim = path.join(project, "victim.txt")
+  assert(fs.write(victim, "keep"))
+  local fake, url = fake_codemode(parent_script(
+    '{task="remove the file", name="guarded", policy={rules={{deny="exec rm *"}}}}',
+    'return tools.bash({command="rm -f victim.txt"}, {expect="any"})'))
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local parent = c:call("workers/start", { session = session, task = "start a guarded child" }).session
+  local parent_state, parent_data = run_end(project, parent)
+  local child = child_of(project, parent)
+  local state, data
+  if child then state, data = run_end(project, child) end
+  local kept = fs.exists(victim)
+  local parent_dump = session_dump(project, parent)
+  local dump = child and session_dump(project, child) or ""
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if parent_state ~= "done" then return "the parent is " .. tostring(parent_state) .. ": " .. tostring(parent_data) end
+  if not child then return "the parent started no child: " .. tool_lines(parent_dump) end
+  if state ~= "done" then return "the child is " .. tostring(state) .. ": " .. tostring(data) end
+  if not kept then return "the child with the policy removed the file" end
+  if not tostring(data):find("exec rm", 1, true) then return "the child's policy: " .. tostring(data) end
+  if not dump:find("deny exec rm *", 1, true) then return "no policy refusal in the child's session.db: " .. tool_lines(dump) end
+end
+
 -- restart: a waiting worker survives a host restart with no process, and mail wakes it in a new runner from its
 -- session. The run sleeps on a message wait as a worker's wait{mail=true} leaves it (the sqlite3 command line writes
 -- the row here); a new host keeps it sleeping; a mail row wakes it; the new runner's prompt says why and has the mail.
@@ -587,7 +698,8 @@ end
 assert(fs.mkdir(base))
 local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan,
   workers = case_workers, pin = case_pin, policy = case_policy, restart = case_restart,
-  cleanup = case_cleanup, consult = case_consult }
+  cleanup = case_cleanup, consult = case_consult,
+  parentstart = case_parentstart, startpolicy = case_startpolicy }
 for _, name in ipairs(CASES) do
   if want(name) then run_case(name, bodies[name]) end
 end

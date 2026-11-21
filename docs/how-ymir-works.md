@@ -516,7 +516,9 @@ When a step ends, the next one becomes active; when every step ended, the plan's
 
 **Coordination tools.** `start`, `worker_start`, `plan`, `close`, `review`, `msg`, `wait`, `consult` and `query`
 are codemode tools (`server/src/workers/tools.zig:CoordCatalog`). A runner puts them on top of its own catalog with
-`Coordination.catalog` (`server/src/runner/coordination.zig`). `start{}` without a step needs a `name`. `start{}`,
+`Coordination.catalog` (`server/src/runner/coordination.zig`); the session's catalog takes it as an input
+(`server/src/runner/session_catalog.zig:Inputs`). A worker runner always has them; a session runner has them when its
+project has project.db. The `codemode` call itself has no policy action: each nested call meets the policy. `start{}` without a step needs a `name`. `start{}`,
 `worker_start{}` and each `plan{}` step take the same `policy` field: it becomes the run's worker-chain layer, joined
 with its parent's chain, so a child is never wider than its parent (see [6. Policy](#6-policy)).
 
