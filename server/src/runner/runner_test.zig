@@ -1208,15 +1208,21 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     defer fixture.deinit();
     var main = try fixture.open();
     defer main.close();
-    // Main's history: the seed of the oracle.
+    const schema = @import("../store/schema.zig");
+    // Main's history: its last request sent these rows (the capture); a later row is not in it.
     {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         var refusal: store.Refusal = .{};
-        try store.ensure(main.writer.db, @import("../store/schema.zig").in_place.agent_message, &refusal);
+        try store.ensure(main.writer.db, schema.in_place.agent_message, &refusal);
         var message_log: MessageLog = .{ .db = main.writer.db };
-        const rows = try transcript.rows_of(arena_state.allocator(), .{ .role = .user, .blocks = &.{.{ .text = "use project.db for the runs" }} }, null, .{}, 1);
-        for (rows) |row| try testing.expect(message_log.log().append_fn.?(&message_log, T0, row, 0) != null);
+        for ([_][]const u8{ "use project.db for the runs", "after the request" }, 0..) |text, index| {
+            const rows = try transcript.rows_of(arena_state.allocator(), .{ .role = .user, .blocks = &.{.{ .text = text }} }, null, .{ .apart = index > 0 }, 1);
+            for (rows) |row| {
+                const n = message_log.log().append_fn.?(&message_log, T0, row, 0) orelse return error.NotStored;
+                if (index == 0) fixture.fake.capture_row = n;
+            }
+        }
     }
     // A turn runs: main is busy (the test does not step it).
     try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
@@ -1244,14 +1250,18 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     try testing.expectEqualStrings("s_1", asked.params.data.session);
     try testing.expectEqual(@as(i64, 1), asked.params.data.generation);
     try testing.expectEqualSlices(i64, &.{call}, asked.params.data.calls);
+    // The seed is the id of the capture, not the messages.
+    var seed_buffer: [32]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&seed_buffer, "s_1#1@{d}", .{fixture.fake.capture_row}), asked.params.data.seed);
     fixture.out.clearRetainingCapacity();
     // No second ask while the first waits for its oracle.
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.oracle_check();
     try testing.expectEqual(@as(usize, 0), count(fixture.out.written(), "x-ymir/oracle"));
 
-    // The fork: an empty session with the seed row, as session/fork side oracle writes it.
+    // The fork, as session/fork side oracle writes it: the capture's rows and the setting row.
     {
+        const oracle_seed = @import("oracle_seed.zig");
         const path = try session.db_path(gpa, fixture.root, "o_1");
         defer gpa.free(path);
         var writer = try session.Writer.open(gpa, testing.io, path, "o_1", T0);
@@ -1259,12 +1269,17 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
         var refusal: store.Refusal = .{};
         var db = try store.open(.session, path, .read_write, &refusal);
         defer db.close();
+        try store.ensure(db, schema.in_place.agent_message, &refusal);
+        try db.begin_immediate();
+        const capture = oracle_seed.capture_of(asked.params.data.seed, "s_1").?;
+        try testing.expectEqual(@as(u32, 1), try oracle_seed.write(arena, main.writer.db, db, capture.row, T0));
         var value: std.Io.Writer.Allocating = .init(arena);
-        try std.json.Stringify.value(.{ .seed = asked.params.data.seed, .source = "s_1" }, .{}, &value.writer);
+        try oracle_seed.write_setting(&value.writer, asked.params.data.seed, "s_1", 1);
         var insert = try db.prepare("INSERT INTO setting (key, value, at) VALUES ('x-ymir/oracle', ?1, 1)");
         defer insert.finalize();
         try insert.bind_text(1, value.written());
         _ = try insert.step();
+        try db.commit();
     }
     var oracle_fake: FakeAgent = .init(gpa);
     defer oracle_fake.deinit();
@@ -1277,9 +1292,10 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     defer oracle.close();
     const forked_ns = mark.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds;
     try metric.line("[metric] oracle from the 30 s mark (fake clock): ask {d:.3} us, oracle open with its handler row {d:.3} us", .{ @as(f64, @floatFromInt(asked_ns)) / 1000.0, @as(f64, @floatFromInt(forked_ns)) / 1000.0 });
-    // The oracle imported main's history and handles main's calls.
+    // The oracle reads its setting and its own rows, and handles main's calls.
     try testing.expect(std.mem.find(u8, oracle.oracle_import, "\"ok\":true") != null);
     try testing.expect(std.mem.find(u8, oracle.oracle_import, "\"source\":\"s_1\"") != null);
+    try testing.expect(std.mem.find(u8, oracle.oracle_import, "\"generation\":1") != null);
     try testing.expectEqualStrings("s_1", oracle.oracle_source);
     {
         var statement = try oracle.writer.db.prepare("SELECT count(*) FROM agent_message");

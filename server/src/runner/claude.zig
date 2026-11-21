@@ -163,7 +163,7 @@ pub const BackendAgent = struct {
         }
     }
 
-    const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model };
+    const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model, .capture = forward_capture };
 
     fn from(context: *anyopaque) *BackendAgent {
         return @ptrCast(@alignCast(context));
@@ -201,6 +201,10 @@ pub const BackendAgent = struct {
 
     fn forward_stats(context: *anyopaque) agent_module.Stats {
         return from(context).current().stats();
+    }
+
+    fn forward_capture(context: *anyopaque) i64 {
+        return from(context).current().capture();
     }
 
     /// The runner gives the model at the start of each turn: the route settles first.

@@ -20,6 +20,8 @@ const frame = host.frame;
 const session_module = host.session_module;
 const store = @import("../store/store.zig");
 const sqlite = @import("../store/sqlite.zig");
+const schema = @import("../store/schema.zig");
+const oracle_seed = @import("../runner/oracle_seed.zig");
 const paths = host.paths;
 
 pub const SNAPSHOT_JOBS = 8;
@@ -85,9 +87,7 @@ pub const ForkJob = struct {
     to: [:0]const u8 = "",
     now_ms: i64 = 0,
     ok: bool = false,
-    /// The host's own fork (an oracle that main asked for): no client waits for a reply.
-    internal: bool = false,
-    /// The oracle generation of an internal fork.
+    /// The oracle generation of the seed of an oracle fork.
     generation: u32 = 0,
 };
 
@@ -395,8 +395,8 @@ fn publish(h: *Host, job: *SnapshotJob) void {
 // Forks.
 
 /// session/fork {session, root?, side?, seed?, cwd?}: a new session from the history of
-/// `session` (fork, btw) or an empty one with the seed (oracle), written off the loop before
-/// its runner starts. `before_item` "" is the whole history, as no `before_item`; another
+/// `session` (fork, btw), or for side oracle one whose history is the capture that `seed`
+/// names (main's current one), written off the loop before its runner starts. `before_item` "" is the whole history, as no `before_item`; another
 /// value and `through_turn` are not served yet.
 pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []const Member, known: ?u32) void {
     const side_name = host.string_member(h, params, "side") orelse "";
@@ -427,6 +427,10 @@ pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []co
         return;
     };
     const index = known orelse from_index;
+    const generation: u32 = if (side == .oracle) runners.oracle_capture(h, parent, seed) orelse {
+        host.reply_error(h, ref, id, .invalid_params, "seed: not the current capture of the session");
+        return;
+    } else 0;
     fork_submit(h, ref, id, .{
         .parent = parent,
         .side = side,
@@ -434,16 +438,8 @@ pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []co
         .index = index,
         .from_index = from_index,
         .cwd = host.work_dir(h, params, h.projects.items[index].root),
+        .generation = generation,
     });
-}
-
-/// `x-ymir/oracle {end: false}` of a main session's runner: the host forks the oracle (side
-/// oracle, with the seed) and starts its runner. The oracle takes main's calls itself; no
-/// client gets a reply. A failure leaves the calls with main, which asks again later.
-pub fn fork_oracle(h: *Host, parent: []const u8, seed: []const u8, generation: u32) void {
-    if (seed.len == 0) return;
-    const index = host.session_project(h, parent, &.{}, null) orelse return;
-    fork_submit(h, null, "", .{ .parent = parent, .side = .oracle, .seed = seed, .index = index, .from_index = index, .cwd = "", .generation = generation });
 }
 
 const ForkOrder = struct {
@@ -457,8 +453,8 @@ const ForkOrder = struct {
     generation: u32 = 0,
 };
 
-/// Starts the fork job of `order`. `ref` null: the host's own fork, with no reply.
-fn fork_submit(h: *Host, ref: ?Ref, id: []const u8, order: ForkOrder) void {
+/// Starts the fork job of `order`.
+fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
     const side = order.side;
     const seed = order.seed;
     const parent = order.parent;
@@ -466,7 +462,7 @@ fn fork_submit(h: *Host, ref: ?Ref, id: []const u8, order: ForkOrder) void {
     const job = for (&h.forks) |*entry| {
         if (entry.state == .free) break entry;
     } else {
-        if (ref) |client| overloaded(h, client, id, "fork executor is full");
+        overloaded(h, ref, id, "fork executor is full");
         return;
     };
     var session_buffer: [18]u8 = undefined;
@@ -504,8 +500,7 @@ fn fork_submit(h: *Host, ref: ?Ref, id: []const u8, order: ForkOrder) void {
         .pending = true,
         .gpa = h.gpa,
         .io = h.io,
-        .client = ref orelse .{ .slot = 0, .gen = 0 },
-        .internal = ref == null,
+        .client = ref,
         .generation = order.generation,
         .project = index,
         .side = side,
@@ -524,7 +519,7 @@ fn fork_submit(h: *Host, ref: ?Ref, id: []const u8, order: ForkOrder) void {
     h.pool.submit(.{ .run = fork_run, .context = job, .token = host.token(.fork_job, job_slot, 0, 0) }) catch {
         h.gpa.free(job.buffer);
         job.* = .{};
-        if (ref) |client| overloaded(h, client, id, "fork executor is full");
+        overloaded(h, ref, id, "fork executor is full");
     };
 }
 
@@ -533,22 +528,25 @@ fn fork_done(h: *Host, job: *ForkJob) void {
         h.gpa.free(job.buffer);
         job.* = .{};
     }
-    const live = !h.stopping and (job.internal or h.client(job.client) != null);
-
-    const replies = live and !job.internal;
+    const live = !h.stopping and h.client(job.client) != null;
     if (!job.ok) {
-        if (replies) host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
+        if (live) host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
         return;
     }
-    const wanted = !job.internal or runners.oracle_wanted(h, job.parent, job.generation);
-    if (!live or !wanted or runners.runner_for(h, job.project, job.session, null, job.cwd) == null) {
+    // An end or a newer ask while the oracle was written: its generation is stale.
+    if (job.side == .oracle and !runners.oracle_wanted(h, job.parent, job.generation)) {
+        std.Io.Dir.cwd().deleteTree(h.io, job.dir) catch {};
+        if (live) host.reply_error(h, job.client, job.id, .invalid_params, "seed: not the current capture of the session");
+        return;
+    }
+    if (!live or runners.runner_for(h, job.project, job.session, null, job.cwd) == null) {
         // No id went out: nobody can open it.
         std.Io.Dir.cwd().deleteTree(h.io, job.dir) catch {};
-        if (replies) host.reply_error(h, job.client, job.id, .internal, "the session runner did not start");
+        if (live) host.reply_error(h, job.client, job.id, .internal, "the session runner did not start");
         return;
     }
-    if (job.internal) runners.oracle_started(h, job.parent, job.session, job.generation);
-    if (replies) host.reply_session(h, job.client, job.id, job.session);
+    if (job.side == .oracle) runners.oracle_started(h, job.parent, job.session, job.generation);
+    host.reply_session(h, job.client, job.id, job.session);
 }
 
 /// Runs on a pool thread: touches only the job and the files.
@@ -560,7 +558,9 @@ fn fork_run(context: *anyopaque) void {
 
 /// The new session.db: a consistent copy of the parent's (VACUUM INTO, safe while the parent's
 /// runner writes) with the child's meta (parent, fork_seq = the last event copied) and no
-/// queued prompts, inbox or peers of the parent; for an oracle an empty one with the seed.
+/// queued prompts, inbox or peers of the parent. An oracle's is a new one: the messages of
+/// the seed's capture as its `agent_message` rows, main's backend row and the setting row
+/// `x-ymir/oracle {seed, source, generation}`, in one transaction.
 fn fork_write(job: *ForkJob) !bool {
     const cwd = std.Io.Dir.cwd();
     cwd.access(job.io, job.from, .{}) catch return false;
@@ -579,6 +579,7 @@ fn fork_write(job: *ForkJob) !bool {
     var refusal: store.Refusal = .{};
     var db = try store.open(.session, job.to, .read_write, &refusal);
     defer db.close();
+    if (job.side == .oracle) try store.ensure(db, schema.in_place.agent_message, &refusal);
     try db.begin_immediate();
     errdefer db.rollback();
     {
@@ -610,13 +611,13 @@ fn fork_write(job: *ForkJob) !bool {
             try insert.bind_int(2, backend.column_int(1));
             _ = try insert.step();
         }
+        const capture = oracle_seed.capture_of(job.seed, job.parent) orelse return false;
+        var arena_state: std.heap.ArenaAllocator = .init(job.gpa);
+        defer arena_state.deinit();
+        _ = try oracle_seed.write(arena_state.allocator(), source, db, capture.row, job.now_ms);
         var value: std.Io.Writer.Allocating = .init(job.gpa);
         defer value.deinit();
-        try value.writer.writeAll("{\"seed\":");
-        try host.quote(&value.writer, job.seed);
-        try value.writer.writeAll(",\"source\":");
-        try host.quote(&value.writer, job.parent);
-        try value.writer.writeByte('}');
+        try oracle_seed.write_setting(&value.writer, job.seed, job.parent, job.generation);
         var insert = try db.prepare("INSERT OR REPLACE INTO setting (key, value, at) VALUES (?, ?, ?)");
         defer insert.finalize();
         try insert.bind_text(1, "x-ymir/oracle");
