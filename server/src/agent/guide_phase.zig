@@ -69,7 +69,32 @@ pub const Op = struct {
     loc: []const u8 = "",
     /// A change's file, relative to the working folder; empty when unknown.
     path: []const u8 = "",
+    /// It may change files without an edit (a shell command, a script): the place of a change
+    /// the tree print finds.
+    shell: bool = false,
+    /// The verification as Lua (check{...}, tests{...}); empty when it is not one.
+    call: []const u8 = "",
+    /// A tests{} run's report (JSON).
+    report: []const u8 = "",
+    /// A failure's locations in the file of `loc`, one path:line per line.
+    locs: []const u8 = "",
 };
+
+/// The last operation's signal: it picks the composite.
+pub const Signal = enum {
+    none,
+    /// The last operation changed a file.
+    edit,
+    /// A verification failed.
+    fail,
+    /// The same verification failed again after a fix, in the same file at another line.
+    fail_again,
+    /// A compile check passed.
+    compile_pass,
+};
+
+/// The composites' signal keys remembered: past it no composite shows.
+pub const SHOWN_MAX = 256;
 
 /// The tools whose calls change the phase.
 const Tool = enum { edit, write, bash, check };
@@ -98,6 +123,18 @@ pub const State = struct {
     all_verified: bool = false,
     /// The line the last batch got: the same line is not sent again.
     last_line: []u8 = &.{},
+    /// The composites' inputs: the last operation's signal, the last verification as Lua, the
+    /// last failed tests{} report, the last tests{} call, a tests{} run since the first change,
+    /// a change in the last batch, the signal keys already shown and the last failure's
+    /// locations in its file.
+    signal: Signal = .none,
+    verify_call: []u8 = &.{},
+    report: []u8 = &.{},
+    tests_call: []u8 = &.{},
+    tested: bool = false,
+    batch_edit: bool = false,
+    shown: std.ArrayList([]u8) = .empty,
+    fail_locs: []u8 = &.{},
 
     pub fn init(gpa: Allocator) State {
         return .{ .gpa = gpa };
@@ -105,13 +142,15 @@ pub const State = struct {
 
     pub fn deinit(state: *State) void {
         const gpa = state.gpa;
-        for ([_][]u8{ state.done_call, state.done_key, state.fail_key, state.fail_loc, state.last_line }) |text| gpa.free(text);
+        for ([_][]u8{ state.done_call, state.done_key, state.fail_key, state.fail_loc, state.last_line, state.verify_call, state.report, state.tests_call, state.fail_locs }) |text| gpa.free(text);
         for (state.changed.items) |path| gpa.free(path);
         state.changed.deinit(gpa);
+        for (state.shown.items) |key| gpa.free(key);
+        state.shown.deinit(gpa);
         state.* = undefined;
     }
 
-    fn set(state: *State, slot: *[]u8, text: []const u8) error{OutOfMemory}!void {
+    pub fn set(state: *State, slot: *[]u8, text: []const u8) error{OutOfMemory}!void {
         if (eql(slot.*, text)) return;
         const copy = try state.gpa.dupe(u8, text);
         state.gpa.free(slot.*);
@@ -150,18 +189,29 @@ pub const State = struct {
                     errdefer state.gpa.free(copy);
                     try state.changed.append(state.gpa, copy);
                 }
+                state.signal = .edit;
             },
             .verify => {
                 // Before the first change a failing baseline is data, not a fix loop.
                 if (!state.mutated) return;
+                if (op.declared) state.tested = true;
+                try state.set(&state.verify_call, op.call);
+                try state.set(&state.report, if (op.failed) op.report else "");
+                if (op.declared and std.mem.startsWith(u8, op.call, "tests{")) try state.set(&state.tests_call, op.call);
                 if (op.failed) {
                     const hard = eql(state.fail_key, op.key) and state.fixed and eql(state.fail_loc, op.loc);
+                    // The same failure after a fix in the same file at another line: the
+                    // first fix did not hold.
+                    const again = !hard and eql(state.fail_key, op.key) and state.fixed and op.loc.len > 0 and state.fail_loc.len > 0 and eql(loc_file(op.loc), loc_file(state.fail_loc));
+                    state.signal = if (again) .fail_again else .fail;
                     try state.set(&state.fail_key, op.key);
                     try state.set(&state.fail_loc, op.loc);
+                    try state.set(&state.fail_locs, op.locs);
                     state.fixed = false;
                     state.phase = if (hard) .hard else .failed;
                     return;
                 }
+                state.signal = if (op.compile) .compile_pass else .none;
                 const cleared = eql(state.fail_key, op.key);
                 if (cleared) try state.set(&state.fail_key, "");
                 const covered = state.declared and op.declared and state.covers(op.scope);
@@ -203,29 +253,43 @@ pub const State = struct {
     }
 
     /// The line of the current phase with this session's values, without the guide prefix.
-    pub fn line(state: *const State, arena: Allocator) error{OutOfMemory}![]const u8 {
+    /// `composite`: a filled snippet in place of the line's "Next ..." part (empty: none).
+    pub fn line(state: *const State, arena: Allocator, composite: []const u8) error{OutOfMemory}![]const u8 {
         var out: Writer.Allocating = .init(arena);
-        state.write_line(&out.writer) catch return error.OutOfMemory;
+        state.write_line(&out.writer, composite) catch return error.OutOfMemory;
         return out.written();
     }
 
-    fn write_line(state: *const State, w: *Writer) Writer.Error!void {
-        const verify = if (state.done_call.len > 0) state.done_call else if (state.declared) "tests{<the tests that cover the changed files>}" else "steps{{\"tests\", \"<the project's test command>\"}}";
+    /// The verification without a done call: tests{} with a declared runner, else a steps{}
+    /// run of the project's own test command (tests{} has no runner without .ymir/checks.json).
+    pub fn tests_default(state: *const State) []const u8 {
+        return if (state.declared) "tests{<the tests that cover the changed files>}" else "steps{{\"tests\", \"<the project's test command>\"}}";
+    }
+
+    /// The Failed line's head: "The verification failed[ at LOC] after the edits of FILES".
+    pub fn write_failed_head(state: *const State, w: *Writer) Writer.Error!void {
+        try w.writeAll(TEXT.get(.failed));
+        if (state.fail_loc.len > 0) try w.print(" at {s}", .{state.fail_loc});
+        try w.writeAll(" after the edits of ");
+        try state.write_files(w);
+    }
+
+    fn write_line(state: *const State, w: *Writer, composite: []const u8) Writer.Error!void {
+        const verify = if (state.done_call.len > 0) state.done_call else state.tests_default();
         const read = if (state.changed.items.len > 0) state.changed.items[0] else "<the failing file>";
         switch (state.phase) {
             .none, .explore, .hard => try w.writeAll(TEXT.get(state.phase)),
             .changed => {
                 try w.writeAll(TEXT.get(.changed));
                 try state.write_files(w);
+                if (composite.len > 0) return w.print(". {s}\n{s}{s}.", .{ composite, WHY, WHY_EXPECT });
                 try w.print(". Next, one call that verifies and reads a failure in the same script:\nlocal r = {s}\nif not r.ok then text(r); text(tools.read{{path=", .{verify});
                 try quote(w, read);
                 try w.print(", offset=<first failing line - 5>, limit=11}}) end\n{s}{s}.", .{ WHY, WHY_EXPECT });
             },
             .failed => {
-                try w.writeAll(TEXT.get(.failed));
-                if (state.fail_loc.len > 0) try w.print(" at {s}", .{state.fail_loc});
-                try w.writeAll(" after the edits of ");
-                try state.write_files(w);
+                try state.write_failed_head(w);
+                if (composite.len > 0) return w.print(". {s}\n{s}{s}.", .{ composite, WHY, WHY_EXPECT });
                 try w.print(". Next, one call: fix from this output, then rerun the same verification and the wider one only if it passes:\n<the fix>\nlocal r = {s}\nif not r.ok then text(r) return end\n{s}{s}.", .{ verify, WHY, WHY_EXPECT });
             },
             .checked => {
@@ -238,6 +302,7 @@ pub const State = struct {
                 try w.print("{s}{s} passed after the last edit of ", .{ TEXT.get(.done), what });
                 try state.write_files(w);
                 try w.writeAll(". Next: the steps the request still asks for, then answer; a wider run repeats a passed check and costs a round trip.");
+                if (composite.len > 0) try w.print("\n{s}", .{composite});
             },
         }
     }
@@ -285,11 +350,67 @@ pub fn op_of(arena: Allocator, cwd: []const u8, name: []const u8, args_json: []c
             const command = text_field(arena, args_json, "command");
             // A pipeline's exit is its last stage's: a pass there says nothing of the stage
             // that verifies.
-            if (!failed and pipe_hides(command)) return .{};
-            return .{ .kind = .verify, .failed = failed, .key = try std.fmt.allocPrint(arena, "bash {s}", .{command}), .text = command, .scope = try without_cwd(arena, cwd, command) };
+            if (!failed and pipe_hides(command)) return .{ .shell = true };
+            return .{ .kind = .verify, .failed = failed, .key = try std.fmt.allocPrint(arena, "bash {s}", .{command}), .text = command, .scope = try without_cwd(arena, cwd, command), .shell = true };
         },
-        .check => return .{ .kind = .verify, .failed = failed, .compile = true, .key = try std.fmt.allocPrint(arena, "check {s}", .{args_json}), .text = args_json, .scope = try without_cwd(arena, cwd, args_json) },
+        .check => return .{ .kind = .verify, .failed = failed, .compile = true, .key = try std.fmt.allocPrint(arena, "check {s}", .{args_json}), .text = args_json, .scope = try without_cwd(arena, cwd, args_json), .call = try check_call(arena, args_json) },
     }
+}
+
+/// A check call as Lua, check{paths={"src/a"}}; empty when the arguments are not JSON.
+pub fn check_call(arena: Allocator, args_json: []const u8) error{OutOfMemory}![]const u8 {
+    const value = std.json.parseFromSliceLeaky(Value, arena, args_json, .{}) catch return "";
+    var out: Writer.Allocating = .init(arena);
+    out.writer.writeAll("check") catch return error.OutOfMemory;
+    write_lua(arena, &out.writer, value, 0) catch |err| switch (err) {
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+        error.TooDeep => return "",
+    };
+    return out.written();
+}
+
+/// The nesting of a JSON value written as Lua at most.
+const LUA_DEPTH_MAX = 32;
+
+/// A JSON value as a Lua literal; object keys sorted.
+fn write_lua(arena: Allocator, w: *Writer, value: Value, depth: u32) (Writer.Error || error{ OutOfMemory, TooDeep })!void {
+    if (depth == LUA_DEPTH_MAX) return error.TooDeep;
+    switch (value) {
+        .string => |text| try quote(w, text),
+        .integer => |number| try w.print("{d}", .{number}),
+        .float => |number| try w.print("{d}", .{number}),
+        .number_string => |text| try w.writeAll(text),
+        .bool => |flag| try w.writeAll(if (flag) "true" else "false"),
+        .array => |items| {
+            try w.writeByte('{');
+            for (items.items, 0..) |item, index| {
+                if (index > 0) try w.writeAll(", ");
+                try write_lua(arena, w, item, depth + 1);
+            }
+            try w.writeByte('}');
+        },
+        .object => |object| {
+            const keys = try arena.dupe([]const u8, object.keys());
+            std.mem.sort([]const u8, keys, {}, struct {
+                fn less(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.less);
+            try w.writeByte('{');
+            for (keys, 0..) |key, index| {
+                if (index > 0) try w.writeAll(", ");
+                try w.print("{s}=", .{key});
+                try write_lua(arena, w, object.get(key).?, depth + 1);
+            }
+            try w.writeByte('}');
+        },
+        .null => try w.writeAll("nil"),
+    }
+}
+
+/// The path of a location "path:line".
+pub fn loc_file(loc: []const u8) []const u8 {
+    return loc[0 .. std.mem.findScalarLast(u8, loc, ':') orelse 0];
 }
 
 /// `text` with each "CWD/" removed.
@@ -394,20 +515,48 @@ pub fn pipe_hides(command: []const u8) bool {
 /// The first location of a failure text, "path:line", whose path is a file under `cwd` (the
 /// path relative to it); empty when it names none. A token is PATH:LINE[:COL] or PATH(LINE...
 pub fn first_location(arena: Allocator, io: std.Io, text: []const u8, cwd: []const u8) error{OutOfMemory}![]const u8 {
-    if (cwd.len == 0) return "";
+    return (try locations(arena, io, text, cwd)).loc;
+}
+
+/// The locations of a failure output a composite reads: the first one, and the distinct ones
+/// in its file, one path:line per line.
+pub const Locations = struct { loc: []const u8 = "", locs: []const u8 = "" };
+/// The locations of a failure output looked at, and the lines of the first file kept.
+pub const LOCS_SCAN = 16;
+pub const LOCS_LINES_MAX = 4;
+
+/// The first location of a failure text and the other lines it names in that file, at most
+/// `LOCS_LINES_MAX` of the first `LOCS_SCAN` locations.
+pub fn locations(arena: Allocator, io: std.Io, text: []const u8, cwd: []const u8) error{OutOfMemory}!Locations {
+    if (cwd.len == 0) return .{};
     const out = text[0 .. std.mem.find(u8, text, CONTEXT_HEAD) orelse text.len];
     const root = try std.fs.path.resolveAlloc(arena, &.{cwd});
+    var first: []const u8 = "";
+    var lines: [LOCS_LINES_MAX]u64 = undefined;
+    var line_count: usize = 0;
+    var scanned: u32 = 0;
+    var locs: Writer.Allocating = .init(arena);
     var words = std.mem.tokenizeAny(u8, out, " \t\n\r\"'`<>[]{},;|=");
     while (words.next()) |raw| {
+        if (scanned == LOCS_SCAN) break;
         const word = std.mem.trimStart(u8, raw, "(");
         const found = location_of(word) orelse continue;
         const full = try std.fs.path.resolveAlloc(arena, &.{ root, found.path });
         if (!(std.mem.startsWith(u8, full, root) and full.len > root.len + 1 and std.fs.path.isSep(full[root.len]))) continue;
         const stat = std.Io.Dir.cwd().statFile(io, full, .{}) catch continue;
         if (stat.kind != .file) continue;
-        return std.fmt.allocPrint(arena, "{s}:{d}", .{ full[root.len + 1 ..], found.line });
+        scanned += 1;
+        const path = full[root.len + 1 ..];
+        if (first.len == 0) first = path;
+        if (!eql(path, first) or line_count == LOCS_LINES_MAX) continue;
+        if (std.mem.findScalar(u64, lines[0..line_count], found.line) != null) continue;
+        lines[line_count] = found.line;
+        line_count += 1;
+        if (line_count > 1) locs.writer.writeByte('\n') catch return error.OutOfMemory;
+        locs.writer.print("{s}:{d}", .{ path, found.line }) catch return error.OutOfMemory;
     }
-    return "";
+    if (line_count == 0) return .{};
+    return .{ .loc = try std.fmt.allocPrint(arena, "{s}:{d}", .{ first, lines[0] }), .locs = locs.written() };
 }
 
 const Location = struct { path: []const u8, line: u64 };
@@ -436,7 +585,7 @@ fn contains(list: []const []u8, text: []const u8) bool {
 }
 
 /// A Lua string literal in double quotes.
-fn quote(w: *Writer, text: []const u8) Writer.Error!void {
+pub fn quote(w: *Writer, text: []const u8) Writer.Error!void {
     try w.writeByte('"');
     for (text) |c| switch (c) {
         '"' => try w.writeAll("\\\""),
@@ -564,20 +713,20 @@ test "guide phase: each phase's line names the files, the verification and the f
     var state: State = .init(testing.allocator);
     defer state.deinit();
     state.phase = .explore;
-    try testing.expectEqualStrings(TEXT.get(.explore), try state.line(arena));
+    try testing.expectEqualStrings(TEXT.get(.explore), try state.line(arena, ""));
     try state.step(arena, .{ .kind = .mutation, .path = "src/b.zig" });
-    try testing.expectEqualStrings("Changed since the last verification: src/b.zig. Next, one call that verifies and reads a failure in the same script:\nlocal r = steps{{\"tests\", \"<the project's test command>\"}}\nif not r.ok then text(r); text(tools.read{path=\"src/b.zig\", offset=<first failing line - 5>, limit=11}) end\n" ++ WHY ++ WHY_EXPECT ++ ".", try state.line(arena));
+    try testing.expectEqualStrings("Changed since the last verification: src/b.zig. Next, one call that verifies and reads a failure in the same script:\nlocal r = steps{{\"tests\", \"<the project's test command>\"}}\nif not r.ok then text(r); text(tools.read{path=\"src/b.zig\", offset=<first failing line - 5>, limit=11}) end\n" ++ WHY ++ WHY_EXPECT ++ ".", try state.line(arena, ""));
     state.declared = true;
     try state.step(arena, .{ .kind = .verify, .failed = true, .key = "k", .loc = "src/b.zig:4" });
-    try testing.expectEqualStrings("The verification failed at src/b.zig:4 after the edits of src/b.zig. Next, one call: fix from this output, then rerun the same verification and the wider one only if it passes:\n<the fix>\nlocal r = tests{<the tests that cover the changed files>}\nif not r.ok then text(r) return end\n" ++ WHY ++ WHY_EXPECT ++ ".", try state.line(arena));
+    try testing.expectEqualStrings("The verification failed at src/b.zig:4 after the edits of src/b.zig. Next, one call: fix from this output, then rerun the same verification and the wider one only if it passes:\n<the fix>\nlocal r = tests{<the tests that cover the changed files>}\nif not r.ok then text(r) return end\n" ++ WHY ++ WHY_EXPECT ++ ".", try state.line(arena, ""));
     for ([_][]const u8{ "a.zig", "c.zig", "d.zig" }) |path| try state.step(arena, .{ .kind = .mutation, .path = path });
     try state.step(arena, .{ .kind = .verify, .key = "k" });
-    try testing.expectEqualStrings("A verification passed after the last edit of src/b.zig, a.zig, c.zig and 1 more. If it covers the request, answer; else run the one that does, once.", try state.line(arena));
+    try testing.expectEqualStrings("A verification passed after the last edit of src/b.zig, a.zig, c.zig and 1 more. If it covers the request, answer; else run the one that does, once.", try state.line(arena, ""));
     try state.read_done(arena, &.{"Plan.\nDone when: `zig build test -Dfilter=b`."});
     try testing.expectEqualStrings("zig build test -Dfilter=b", state.done_call);
     try state.step(arena, .{ .kind = .mutation });
     try state.step(arena, .{ .kind = .verify, .key = "k", .text = "zig build test  -Dfilter=b" });
-    try testing.expectEqualStrings("Done: zig build test -Dfilter=b passed after the last edit of src/b.zig, a.zig, c.zig and 1 more, and files a command changed. Next: the steps the request still asks for, then answer; a wider run repeats a passed check and costs a round trip.", try state.line(arena));
+    try testing.expectEqualStrings("Done: zig build test -Dfilter=b passed after the last edit of src/b.zig, a.zig, c.zig and 1 more, and files a command changed. Next: the steps the request still asks for, then answer; a wider run repeats a passed check and costs a round trip.", try state.line(arena, ""));
 }
 
 test "guide phase: a done line names a call, never prose" {

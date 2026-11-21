@@ -1050,6 +1050,8 @@ pub const Native = struct {
             lanes[count_calls] = slots[count_calls].lane;
             count_calls += 1;
         }
+        // The tree before the batch: a change no edit explains shows after it.
+        try native.guide.begin(native.io, native.config.parts.cwd);
         const plan = tools_module.plan_of(lanes[0..count_calls]);
         var calls_buffer: [CALLS_MAX]tools_module.Call = undefined;
         for (plan.items()) |step| {
@@ -1091,13 +1093,15 @@ pub const Native = struct {
         }
         var answer: std.ArrayList([]const u8) = .empty;
         for (last.blocks) |block| if (block == .text) try answer.append(arena, block.text);
-        const context: guide_module.Context = .{ .io = native.io, .cwd = native.config.parts.cwd, .answer = answer.items };
+        const texts = try arena.alloc([]const u8, count_calls);
+        for (slots[0..count_calls], texts) |slot, *text| text.* = slot.result.text;
+        const context: guide_module.Context = .{ .io = native.io, .cwd = native.config.parts.cwd, .answer = answer.items, .results = texts };
         const guide_line = if (native.stopped()) "" else try native.guide.turn(arena, context, guide_calls[0..count_calls], false);
         var note_calls: [CALLS_MAX]notes_module.Call = undefined;
-        for (slots[0..count_calls], note_calls[0..count_calls]) |slot, *call| call.* = .{
+        for (slots[0..count_calls], note_calls[0..count_calls], texts) |slot, *call, text| call.* = .{
             .name = slot.call.name,
             .args_json = slot.call.args_json,
-            .text = slot.result.text,
+            .text = text,
             .is_error = slot.result.is_error,
         };
         const end_lines = try native.batch_lines(arena, note_calls[0..count_calls], guide_line);
@@ -1105,7 +1109,7 @@ pub const Native = struct {
         for (slots[0..count_calls], blocks, 0..) |slot, *block, index| {
             const last_lines = if (index + 1 == count_calls) end_lines else "";
             const notes = try native.result_notes(arena, note_calls[index], count_calls, slot.args_note, last_lines);
-            var text = slot.result.text;
+            var text = texts[index];
             if (notes.len > 0) text = try std.mem.concat(arena, u8, &.{ text, "\n", notes });
             const parts = try arena.alloc(types.ResultPart, 1);
             parts[0] = .{ .text = text };
