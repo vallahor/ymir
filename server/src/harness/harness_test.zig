@@ -183,13 +183,23 @@ test "harness bash: status_only needs a job, reads it and keeps it; kill=true st
     const killed = fixture.bash(
         \\{"job":"1","kill":true,"status_only":true}
     );
-    try testing.expect(std.mem.startsWith(u8, killed.text, "job 1 "));
-    try testing.expect(!std.mem.startsWith(u8, killed.text, "job 1 running"));
+    try testing.expect(std.mem.startsWith(u8, killed.text, "job 1 cancelled after "));
     // The status read did not take the job: a plain read still finds it.
     const taken = fixture.bash(
         \\{"job":"1"}
     );
     try testing.expect(std.mem.startsWith(u8, taken.text, "job 1 ended\n"));
+}
+
+test "harness bash: a job read names each end state with the model's word" {
+    const words = bash_module.JOB_STATE_WORDS;
+    try testing.expectEqualStrings("ended", words.get(.passed));
+    try testing.expectEqualStrings("ended", words.get(.failed));
+    try testing.expectEqualStrings("ended", words.get(.not_started));
+    try testing.expectEqualStrings("cancelled", words.get(.killed));
+    try testing.expectEqualStrings("timeout", words.get(.timed_out));
+    try testing.expectEqualStrings("cancelled", words.get(.interrupted));
+    try testing.expectEqualStrings("ended", words.get(.machine_error));
 }
 
 fn set_later(flag: *std.atomic.Value(bool)) void {

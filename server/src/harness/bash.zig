@@ -30,6 +30,18 @@ const KILL_WAIT_NS: u64 = 5 * std.time.ns_per_s;
 pub const NO_BASH = "no bash on this machine; use tools.pwsh";
 const KILL_REASON = "the call asked to kill the job";
 
+/// The word of each end state in a job read (bash job=ID) and its status read: the words the
+/// model reads (running, ended, timeout, cancelled). The state stays an enum inside.
+pub const JOB_STATE_WORDS = std.EnumArray(outcome.State, []const u8).init(.{
+    .passed = "ended",
+    .failed = "ended",
+    .not_started = "ended",
+    .killed = "cancelled",
+    .timed_out = "timeout",
+    .interrupted = "cancelled",
+    .machine_error = "ended",
+});
+
 /// No result counts: the bash tool reports an end, not a test run.
 const NO_COUNTS: outcome.Parser = .{ .parse_fn = no_counts };
 
@@ -104,7 +116,7 @@ fn ended(arena: std.mem.Allocator, spill: *Spill, finished: procs_module.Finishe
         const job_text: ?[]const u8 = if (job) |n| std.fmt.bufPrint(&job_buffer, "{d}", .{n}) catch unreachable else null;
         details = try json(arena, .{
             .exit = exit,
-            .state = @tagName(result.state),
+            .state = if (job != null) JOB_STATE_WORDS.get(result.state) else @tagName(result.state),
             .ms = finished.ms,
             .output = preview.text,
             .truncated = preview.cut,
@@ -216,7 +228,7 @@ fn status(arena: std.mem.Allocator, shells: *Procs, id: procs_module.SlotId, num
     var exit: ?u32 = null;
     if (peek.end) |end| {
         const result = try outcome.of(arena, .{ .end = end, .stop = peek.stop, .stop_reason = KILL_REASON, .machine = peek.machine, .output = peek.tail }, NO_COUNTS);
-        state = @tagName(result.state);
+        state = JOB_STATE_WORDS.get(result.state);
         if (end == .exited) exit = end.exited;
     }
     var out: std.Io.Writer.Allocating = .init(arena);

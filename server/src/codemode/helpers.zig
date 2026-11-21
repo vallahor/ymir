@@ -2355,11 +2355,12 @@ fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep) LuaFailure![]
         try put_text(ev, out, "text", text.items);
         return lib.ret1(ev, text_result(ev, out));
     }
-    const ended = std.mem.eql(u8, state, "passed") or std.mem.eql(u8, state, "failed");
+    const ended = std.mem.eql(u8, state, "ended");
     if (!ended and failed == null) {
         failed = if (count > 0) try text_of(ev, get(ev, at(ev, rows, count).u.t, "name")) else "gate";
     }
-    const ok = std.mem.eql(u8, state, "passed") and failed == null;
+    const exit_value = try get_field(ev, b, "exit");
+    const ok = ended and exit_value.kind == .int and exit_value.u.i == 0 and failed == null;
     if (!ok and failed == null) failed = "gate";
     var not_run_names: std.ArrayList([]const u8) = .empty;
     for (list) |s| {
@@ -2845,9 +2846,8 @@ const JobState = enum { running, exited, failed, timeout, cancelled };
 
 fn job_state(state: []const u8) ?JobState {
     const map = std.StaticStringMap(JobState).initComptime(.{
-        .{ "running", .running },       .{ "passed", .exited },        .{ "failed", .failed },
-        .{ "not_started", .failed },    .{ "machine_error", .failed }, .{ "timed_out", .timeout },
-        .{ "interrupted", .cancelled }, .{ "killed", .cancelled },
+        .{ "running", .running }, .{ "ended", .exited },
+        .{ "timeout", .timeout }, .{ "cancelled", .cancelled },
     });
     return map.get(state);
 }
@@ -3011,8 +3011,12 @@ fn job_status(c: Call, id: Value, wait: ?f64) LuaFailure!Value {
     return r;
 }
 
+/// An ended job with a nonzero exit failed.
 fn job_state_or_null(c: Call, job: Value) LuaFailure!?JobState {
-    return job_state(try text_of(c.ev, try get_field(c.ev, job, "state")));
+    const state = job_state(try text_of(c.ev, try get_field(c.ev, job, "state"))) orelse return null;
+    if (state != .exited) return state;
+    const exit = try get_field(c.ev, job, "exit");
+    return if (exit.kind == .int and exit.u.i != 0) .failed else .exited;
 }
 
 fn job_state_of(c: Call, job: Value) LuaFailure!JobState {

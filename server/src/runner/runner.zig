@@ -48,6 +48,7 @@ const worker_db = @import("../workers/db.zig");
 const oracle_module = @import("../workers/oracle.zig");
 const oracle_seed = @import("oracle_seed.zig");
 const skills_module = @import("skills.zig");
+const checks_config = @import("../codemode/checks_config.zig");
 
 pub const Agent = agent_module.Agent;
 const claude_module = @import("claude.zig");
@@ -122,6 +123,9 @@ pub const Options = struct {
     launch_folder: []const u8,
     /// The settings files of each layer.
     settings_files: files.Files,
+    /// The checks.json files (the user's, then the project's): a settings reload reads them
+    /// again and names each bad one in its reply. Empty: none.
+    checks_files: []const []const u8 = &.{},
     agent: Agent,
     clock: Clock,
     lock_wait_ms: u32 = LOCK_WAIT_MS,
@@ -209,6 +213,8 @@ pub const Runner = struct {
     /// The project id from `<root>/.ymir/local/project.json`; empty when the project has none.
     project_id: []u8,
     settings_files: files.Files,
+    /// Copies of `Options.checks_files`, in `settings_arena`.
+    checks_files: []const []const u8 = &.{},
     settings_arena: std.heap.ArenaAllocator,
     settings_rev: i64 = 0,
     /// The settings in force. A reload or a write builds a whole new set in a new arena and
@@ -353,6 +359,11 @@ pub const Runner = struct {
         errdefer runner.settings_set_arena.deinit();
         errdefer runner.languages_arena.deinit();
         runner.settings_files = try copy_files(runner.settings_arena.allocator(), options.settings_files);
+        {
+            const checks_files = try runner.settings_arena.allocator().alloc([]const u8, options.checks_files.len);
+            for (checks_files, options.checks_files) |*to, from| to.* = try runner.settings_arena.allocator().dupe(u8, from);
+            runner.checks_files = checks_files;
+        }
         {
             var read_arena: std.heap.ArenaAllocator = .init(gpa);
             defer read_arena.deinit();
@@ -1891,13 +1902,19 @@ pub const Runner = struct {
 
     /// x-ymir/settings/reload: reads and checks every layer first. A file that does not parse
     /// or a refused value keeps the whole set in force and names the file and the error; else
-    /// the new set replaces the old one at once.
+    /// the new set replaces the old one at once. It reads checks.json again too: a bad file
+    /// gives its line (`checks: error: PATH is not valid JSON`) in the extension member
+    /// `x-ymir/checks` of the reply, or after the refusal text.
     fn settings_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        const checks = try checks_config.load(arena, runner.io, runner.checks_files);
         switch (try runner.reload_checked(arena)) {
-            .refused => |text| return runner.reply_kind(message.id, .invalid_params, text),
+            .refused => |text| return runner.reply_kind(message.id, .invalid_params, if (checks.problems.len > 0) try std.fmt.allocPrint(arena, "{s}\n{s}", .{ text, checks.problems }) else text),
             .changed => |changed| {
-                const value = try std.fmt.allocPrint(arena, "{{\"rev\":{d},\"changed\":{}}}", .{ runner.settings_rev, changed });
+                const value = if (checks.problems.len > 0)
+                    try std.fmt.allocPrint(arena, "{{\"rev\":{d},\"changed\":{},\"x-ymir/checks\":{f}}}", .{ runner.settings_rev, changed, std.json.fmt(checks.problems, .{}) })
+                else
+                    try std.fmt.allocPrint(arena, "{{\"rev\":{d},\"changed\":{}}}", .{ runner.settings_rev, changed });
                 try runner.reply(message.id, protocol.XResult{ .value = .{ .json = value } });
             },
         }

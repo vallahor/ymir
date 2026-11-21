@@ -402,10 +402,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const coordinated = open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, launch, session_id, own_db, worker_run);
     defer if (coordinated) coordination.deinit();
     // The test runners and the gate: the user's checks.json, then the project's, key by key.
-    const checks = try checks_config.load(arena, io, &.{
+    const checks_files = [_][]const u8{
         try layout.file(arena, os, "checks.json"),
         try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" }),
-    });
+    };
+    const checks = try checks_config.load(arena, io, &checks_files);
     if (checks.problems.len > 0) std.log.warn("{s}", .{checks.problems});
     var checks_with_parsers = checks.config;
     checks_with_parsers.parsers = try test_parsers_of(arena, io, &loaded.stack, folders.home);
@@ -511,6 +512,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .session = session_id,
         .launch_folder = launch,
         .settings_files = settings_files,
+        .checks_files = &checks_files,
         .agent = backend_agent.agent(),
         .clock = system_clock.clock(),
         .grants = gate.grant_sink(),
