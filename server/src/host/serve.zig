@@ -110,10 +110,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             try err_out.print("ymir-server --host: {s}: not a project folder\n", .{root});
             return 1;
         };
-        if (project.refused_root(resolved.root, home_real, state_real) != null) {
-            try err_out.print("ymir-server --host: {s}: a project may not be the home or state folder\n", .{root});
-            return 1;
-        }
+        project.check_root(resolved.root, home_real, state_real) catch |refusal| switch (refusal) {
+            error.HomeFolder, error.StateFolder => {
+                try err_out.print("ymir-server --host: {s}: a project may not be the home or state folder\n", .{root});
+                return 1;
+            },
+        };
         try projects.append(arena, .{ .id = try arena.dupe(u8, &resolved.id), .root = resolved.root });
     }
 

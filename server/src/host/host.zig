@@ -180,7 +180,7 @@ pub const Config = struct {
     clock: Clock,
     build: []const u8,
     version: []const u8 = VERSION,
-    /// Real paths; a project there is refused (`project.refused_root`).
+    /// Real paths; a project there is refused (`project.check_root`).
     home: []const u8 = "",
     state_root: []const u8 = "",
     /// The client author's name (USER).
@@ -1102,7 +1102,9 @@ fn register_root(h: *Host, root: []const u8) ?u32 {
     const probe_state: paths.FileSystemProbe = .{ .io = h.io };
     const top = paths.project_root(h.gpa, .native, real, probe_state.probe()) catch return null;
     defer h.gpa.free(top);
-    if (project.refused_root(top, h.config.home, h.config.state_root) != null) return null;
+    project.check_root(top, h.config.home, h.config.state_root) catch |err| switch (err) {
+        error.HomeFolder, error.StateFolder => return null,
+    };
     var resolved = project.resolve(h.gpa, h.io, root, true) catch return null;
     defer resolved.deinit(h.gpa);
     for (h.projects.items, 0..) |entry, index| {
