@@ -318,3 +318,87 @@ test "policy gate: MCP tools allow, ask and deny by server and tool, each refusa
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 4), statement.column_int(0));
 }
+
+/// A gate with plugin tool rules and an audit table: `notes` allowed, `files/write` asked,
+/// `web` denied.
+const PluginGate = struct {
+    clock: FakeClock,
+    gate: PolicyGate,
+    db: sqlite.Db,
+
+    fn init(fixture: *PluginGate) !void {
+        fixture.clock = .{ .wall = 5 };
+        const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"mcp notes/*\"},{\"ask\":\"mcp files/write\"},{\"deny\":\"mcp web/*\",\"why\":\"no web tools\"}]}"}, .{ .workspace = "/p", .project = "/p" });
+        fixture.gate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
+        fixture.db = try sqlite.Db.open(":memory:", .read_write_create);
+        for (@import("../store/schema.zig").of(.run_session).objects) |object| {
+            if (std.mem.eql(u8, object.name, "policy_event")) try fixture.db.exec(object.sql);
+        }
+        fixture.gate.db = fixture.db;
+    }
+
+    fn deinit(fixture: *PluginGate) void {
+        fixture.gate.deinit();
+        fixture.db.close();
+    }
+
+    fn audit_rows(fixture: *PluginGate) !i64 {
+        var statement = try fixture.db.prepare("SELECT count(*) FROM policy_event");
+        defer statement.finalize();
+        try testing.expect(try statement.step());
+        return statement.column_int(0);
+    }
+};
+
+test "policy gate: a plugin tool allowed by its plugin rule runs" {
+    var fixture: PluginGate = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try testing.expect(fixture.gate.agent_gate().check(.{ .id = "p1", .name = "plugin__notes__list", .args = "{}" }) == .allow);
+}
+
+test "policy gate: a plugin tool asked by its rule names the action mcp plugin/tool" {
+    var fixture: PluginGate = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const asked = fixture.gate.agent_gate().check(.{ .id = "p2", .name = "plugin__files__write", .args = "{\"path\":\"a.txt\"}" });
+    try testing.expectEqualStrings("mcp files/write\x00", asked.ask.asked);
+}
+
+test "policy gate: a plugin tool denied by its rule gets the rule's reason" {
+    var fixture: PluginGate = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const denied = fixture.gate.agent_gate().check(.{ .id = "p3", .name = "plugin__web__fetch", .args = "{}" });
+    try testing.expect(std.mem.find(u8, denied.deny, "no web tools") != null);
+}
+
+test "policy gate: a plugin tool refusal writes an audit row" {
+    var fixture: PluginGate = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    _ = fixture.gate.agent_gate().check(.{ .id = "p4", .name = "plugin__web__fetch", .args = "{}" });
+    try testing.expectEqual(@as(i64, 1), try fixture.audit_rows());
+}
+
+test "policy gate: a plugin tool name without its tool is denied" {
+    var fixture: PluginGate = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try testing.expect(fixture.gate.agent_gate().check(.{ .id = "p5", .name = "plugin__notes", .args = "{}" }) == .deny);
+}
+
+test "policy gate: a plugin tool with arguments that are not an object is denied" {
+    var fixture: PluginGate = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try testing.expect(fixture.gate.agent_gate().check(.{ .id = "p6", .name = "plugin__notes__list", .args = "[1]" }) == .deny);
+}
+
+test "policy gate: a plugin tool with no rule follows the mode" {
+    var fixture: PluginGate = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.gate.policy.mode = .ask;
+    try testing.expect(fixture.gate.agent_gate().check(.{ .id = "p7", .name = "plugin__other__run", .args = "{}" }) == .ask);
+}

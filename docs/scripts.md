@@ -192,7 +192,8 @@ file works on every OS. `zig build conformance` and `zig build doc_check` run th
 | Script | What it does | Build step |
 |---|---|---|
 | `tools/conformance.lua` | runs each Lua file of `server/tests/parity` and `server/tests/script` and compares its stdout, stderr and exit code with the file's `.expected` | `zig build conformance` |
-| `tools/doc_check.lua` | checks the public docs: headings, links, code pointers, Lua blocks, forbidden words, cited tests, and that docs/wire.md lists every method, event and error kind of the wire schema | `zig build doc_check` |
+| `tools/doc_check.lua` | checks the public docs: headings, links, code pointers, Lua blocks, forbidden words, cited tests, and that docs/wire.md lists every method, event and error kind of the wire schema; it builds the C plugin example of docs/plugins.md and runs the plugin check on it | `zig build doc_check` |
+| `tools/plugin_check.lua` | checks a plugin package: load, ABI refusal, registration, publication and one call (docs/plugins.md) | none: run it on your package |
 
-Both take the binary under test as their first argument. `zig build conformance -- NAME` runs only the corpus files
+Each takes the binary under test as its first argument. `zig build conformance -- NAME` runs only the corpus files
 whose name contains NAME.

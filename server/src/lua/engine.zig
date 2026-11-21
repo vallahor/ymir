@@ -100,6 +100,9 @@ pub const Options = struct {
     setup: ?*const fn (ev: *Eval) Error!void = null,
     /// Given to `setup` as `Eval.lib_ctx`.
     lib_ctx: ?*anyopaque = null,
+    /// Takes the chunk's returned values instead of the `result` output (a plugin's entry
+    /// returns its dispatch function, which the embedder calls in the same run).
+    on_return: ?*const fn (ev: *Eval, results: []const Value) Error!void = null,
 };
 
 /// Runs `source` as one chunk. Text, console lines and the returned value go to the host as
@@ -142,7 +145,7 @@ fn run_tree_in(arena: Allocator, h: host.Host, tree: ast.Ast, options: Options) 
     try lib.setup(&ev);
     if (options.setup) |setup| try setup(&ev);
     ev.main = try chunk_func(&ev, tree, options.chunk);
-    finish_run(&ev) catch |e| switch (e) {
+    finish_run(&ev, options.on_return) catch |e| switch (e) {
         error.LuaError => {
             if (ev.exit_code) |code| return .{ .exited = code };
             const msg = if (ev.err.kind == .string) value.as_str(&ev.o, ev.err) else "Lua failed";
@@ -177,9 +180,10 @@ fn chunk_func(ev: *Eval, tree: ast.Ast, chunk: []const u8) Error!value.FuncId {
 
 /// The chunk, the end hooks of the libraries, then its first returned value shown as an output
 /// of kind `result`.
-fn finish_run(ev: *Eval) Error!void {
+fn finish_run(ev: *Eval, on_return: ?*const fn (ev: *Eval, results: []const Value) Error!void) Error!void {
     const r = try eval.exec_chunk(ev, ev.main);
     if (ev.at_end) |at_end| try at_end(ev);
+    if (on_return) |take| return take(ev, r);
     const v = if (r.len > 0) r[0] else value.NIL;
     if (v.kind == .nil) return;
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;

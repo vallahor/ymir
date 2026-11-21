@@ -34,8 +34,38 @@ pub fn build(b: *std.Build) void {
     server.addAnonymousImport("configuration_doc", .{ .root_source_file = b.path("docs/configuration.md") });
     // server_info.wire is the fnv64a hash of the wire schema text.
     server.addAnonymousImport("wire_schema", .{ .root_source_file = b.path("docs/api/schema-v1.json") });
+    // The Lua custom-wire example, loaded unchanged by the plugin tests.
+    server.addAnonymousImport("custom_wire_lua", .{ .root_source_file = b.path("examples/plugins/custom_wire_lua/plugin.lua") });
+    server.addAnonymousImport("custom_wire_lua_manifest", .{ .root_source_file = b.path("examples/plugins/custom_wire_lua/plugin.json") });
     link_sqlite(b, server, target);
     link_tree_sitter(b, server, target);
+    // The native plugin ABI: the server reads the header's own translation.
+    const plugin_header = b.addTranslateC(.{
+        .root_source_file = b.path("sdk/plugin/ymir_plugin.h"),
+        .target = target,
+        .optimize = optimize,
+    }).createModule();
+    server.addImport("ymir_plugin_h", plugin_header);
+    // The native plugin examples the plugin tests load: the custom wire in Zig and a tool in C.
+    const custom_wire_native = b.addLibrary(.{
+        .name = "custom_wire_native",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/plugins/custom_wire_native/plugin.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ymir_plugin_h", .module = plugin_header }},
+        }),
+    });
+    options.addOptionPath("custom_wire_native", custom_wire_native.getEmittedBin());
+    const hello_c = b.addLibrary(.{
+        .name = "hello_c",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    hello_c.root_module.addIncludePath(b.path("sdk/plugin"));
+    hello_c.root_module.addCSourceFile(.{ .file = b.path("examples/plugins/hello_c/plugin.c"), .flags = &.{"-std=c11"} });
+    options.addOptionPath("hello_c", hello_c.getEmittedBin());
 
     const exe = b.addExecutable(.{
         .name = "ymir-server",
@@ -61,6 +91,8 @@ pub fn build(b: *std.Build) void {
     conformance.addPassthruArgs();
     b.step("conformance", "Run the script corpus (NAME... after -- limits it)").dependOn(&conformance.step);
     const doc_check = script_step(b, exe, "tools/doc_check.lua");
+    // The doc check builds the C plugin example of docs/plugins.md with this zig.
+    doc_check.addArg(b.graph.zig_exe);
     b.step("doc_check", "Check the public docs").dependOn(&doc_check.step);
     // `zig build state_conformance -- --writer BIN --reader BIN`: no binary argument is added.
     const state_conformance = b.addRunArtifact(exe);

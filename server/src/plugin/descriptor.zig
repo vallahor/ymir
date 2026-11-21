@@ -1,0 +1,299 @@
+//! Plugin descriptors: what `register` returns, a JSON array of provider, tool, context,
+//! command and limit descriptors. Registration only describes; the server checks every
+//! descriptor here and the whole batch in registry.zig before it publishes anything.
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const sse = @import("../providers/sse.zig");
+const mcp_names = @import("../mcp/names.zig");
+
+pub const Kind = enum { provider, tool, context, command, limit };
+/// The wire of a provider descriptor. `custom` is the direct provider API: the plugin builds
+/// the request and reads the frames (custom_wire.zig).
+pub const Wire = enum { anthropic, responses, openai, custom };
+pub const Framing = sse.Framing;
+pub const ProviderHook = enum { response };
+pub const ContextHook = enum { before_request, fold };
+
+/// The most descriptors one registration returns.
+pub const DESCRIPTORS_MAX: u32 = 256;
+/// The most models of one provider descriptor.
+pub const MODELS_MAX: u32 = 256;
+/// The most bytes of a registration's JSON.
+pub const REGISTER_BYTES_MAX: u32 = 1 << 20;
+pub const ID_BYTES_MAX: u32 = 57;
+pub const TEXT_BYTES_MAX: u32 = 16 * 1024;
+
+pub const Model = struct {
+    id: []const u8,
+    name: []const u8,
+    window: u32,
+};
+
+pub const Provider = struct {
+    id: []const u8,
+    wire: Wire,
+    base: []const u8,
+    /// The one environment variable the host reads the credential from ("" for none).
+    credential_env: []const u8 = "",
+    models: []const Model = &.{},
+    hook: ?ProviderHook = null,
+    /// The custom wire's framing; the host owns HTTP and splits the frames.
+    framing: Framing = .ndjson,
+    description: []const u8 = "",
+    /// Replaces the built-in provider of the same id: the one way to win a built-in id.
+    override: bool = false,
+};
+
+pub const Tool = struct {
+    id: []const u8,
+    description: []const u8,
+    /// JSON Schema object text.
+    input_schema: []const u8,
+};
+
+pub const Context = struct {
+    id: []const u8,
+    hook: ContextHook,
+};
+
+pub const Command = struct {
+    id: []const u8,
+    description: []const u8 = "",
+};
+
+pub const Limit = struct {
+    id: []const u8,
+    description: []const u8 = "",
+};
+
+pub const Descriptor = union(Kind) {
+    provider: Provider,
+    tool: Tool,
+    context: Context,
+    command: Command,
+    limit: Limit,
+
+    pub fn id(descriptor: Descriptor) []const u8 {
+        return switch (descriptor) {
+            inline else => |payload| payload.id,
+        };
+    }
+};
+
+pub const Parsed = union(enum) {
+    descriptors: []const Descriptor,
+    refused: []const u8,
+};
+
+/// Parses `register`'s output. Strings live in `arena`.
+pub fn parse_batch(arena: Allocator, text: []const u8) Allocator.Error!Parsed {
+    if (text.len > REGISTER_BYTES_MAX) return refuse(arena, "the registration is over 1 MiB", .{});
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return refuse(arena, "the registration is not JSON", .{}),
+    };
+    if (root != .array) return refuse(arena, "the registration is not a JSON array of descriptors", .{});
+    const items = root.array.items;
+    if (items.len > DESCRIPTORS_MAX) return refuse(arena, "the registration has {d} descriptors; at most {d}", .{ items.len, DESCRIPTORS_MAX });
+    const out = try arena.alloc(Descriptor, items.len);
+    for (items, out, 0..) |item, *slot, index| {
+        switch (try parse_one(arena, item)) {
+            .descriptor => |descriptor| slot.* = descriptor,
+            .refused => |why| return refuse(arena, "descriptor {d}: {s}", .{ index + 1, why }),
+        }
+    }
+    return .{ .descriptors = out };
+}
+
+const One = union(enum) {
+    descriptor: Descriptor,
+    refused: []const u8,
+};
+
+fn refuse(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!Parsed {
+    return .{ .refused = try std.fmt.allocPrint(arena, format, args) };
+}
+
+fn one_refused(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!One {
+    return .{ .refused = try std.fmt.allocPrint(arena, format, args) };
+}
+
+fn parse_one(arena: Allocator, item: std.json.Value) Allocator.Error!One {
+    if (item != .object) return one_refused(arena, "a descriptor is a JSON object", .{});
+    const kind_value = item.object.get("kind") orelse return one_refused(arena, "the field \"kind\" is missing", .{});
+    if (kind_value != .string) return one_refused(arena, "kind is not a string", .{});
+    const kind = std.meta.stringToEnum(Kind, kind_value.string) orelse
+        return one_refused(arena, "the kind \"{s}\" is not provider, tool, context, command or limit", .{kind_value.string});
+    return switch (kind) {
+        inline else => |tag| fields_of(arena, tag, item.object),
+    };
+}
+
+/// The fields of each kind; `kind` is read already.
+fn FieldsOf(comptime kind: Kind) type {
+    return switch (kind) {
+        .provider => enum { kind, id, wire, base, credential_env, models, hook, provider_api, framing, description, override },
+        .tool => enum { kind, id, description, input_schema },
+        .context => enum { kind, id, hook },
+        .command => enum { kind, id, description },
+        .limit => enum { kind, id, description },
+    };
+}
+
+fn fields_of(arena: Allocator, comptime kind: Kind, object: std.json.ObjectMap) Allocator.Error!One {
+    const Field = FieldsOf(kind);
+    var it = object.iterator();
+    while (it.next()) |member| {
+        if (std.meta.stringToEnum(Field, member.key_ptr.*) == null) {
+            return one_refused(arena, "a {s} descriptor has no field \"{s}\"", .{ @tagName(kind), member.key_ptr.* });
+        }
+    }
+    const id = text_field(object, "id") orelse return one_refused(arena, "id is not a string", .{});
+    if (kind == .tool) {
+        mcp_names.plugin_claim(id) catch return one_refused(arena, "the tool id \"{s}\" claims the MCP name space (mcp__)", .{id});
+    }
+    if (!valid_id(id)) return one_refused(arena, "the id \"{s}\" is not 1 to 57 of A-Z a-z 0-9 _ - . without __", .{id});
+    switch (kind) {
+        .provider => return provider_of(arena, id, object),
+        .tool => {
+            const description = text_field(object, "description") orelse return one_refused(arena, "tool {s}: description is not a string", .{id});
+            const schema = text_field(object, "input_schema") orelse return one_refused(arena, "tool {s}: input_schema is not a string", .{id});
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, schema, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return one_refused(arena, "tool {s}: input_schema is not JSON object text", .{id}),
+            };
+            if (parsed != .object) return one_refused(arena, "tool {s}: input_schema is not JSON object text", .{id});
+            return .{ .descriptor = .{ .tool = .{ .id = id, .description = description, .input_schema = schema } } };
+        },
+        .context => {
+            const hook_value = object.get("hook") orelse return one_refused(arena, "context {s}: hook is missing", .{id});
+            const hook = enum_field(ContextHook, hook_value) orelse return one_refused(arena, "context {s}: hook is not \"before_request\" or \"fold\"", .{id});
+            return .{ .descriptor = .{ .context = .{ .id = id, .hook = hook } } };
+        },
+        .command => return .{ .descriptor = .{ .command = .{ .id = id, .description = text_field(object, "description") orelse "" } } },
+        .limit => return .{ .descriptor = .{ .limit = .{ .id = id, .description = text_field(object, "description") orelse "" } } },
+    }
+}
+
+fn provider_of(arena: Allocator, id: []const u8, object: std.json.ObjectMap) Allocator.Error!One {
+    const wire_value = object.get("wire") orelse return one_refused(arena, "provider {s}: wire is missing", .{id});
+    const wire = enum_field(Wire, wire_value) orelse return one_refused(arena, "provider {s}: wire is not anthropic, responses, openai or custom", .{id});
+    var provider: Provider = .{ .id = id, .wire = wire, .base = text_field(object, "base") orelse "" };
+    if (provider.base.len == 0) return one_refused(arena, "provider {s}: base is not a nonempty string", .{id});
+    provider.credential_env = text_field(object, "credential_env") orelse "";
+    provider.description = text_field(object, "description") orelse "";
+    if (object.get("override")) |v| {
+        if (v != .bool) return one_refused(arena, "provider {s}: override is not a boolean", .{id});
+        provider.override = v.bool;
+    }
+    if (object.get("hook")) |v| {
+        provider.hook = enum_field(ProviderHook, v) orelse return one_refused(arena, "provider {s}: hook is not \"response\"", .{id});
+    }
+    if (wire == .custom) {
+        const api = object.get("provider_api") orelse return one_refused(arena, "provider {s}: the custom wire needs provider_api 1", .{id});
+        if (api != .integer or api.integer != 1) return one_refused(arena, "provider {s}: provider_api is not 1", .{id});
+        if (object.get("framing")) |v| {
+            provider.framing = enum_field(Framing, v) orelse return one_refused(arena, "provider {s}: framing is not \"ndjson\" or \"sse\"", .{id});
+        }
+    }
+    if (object.get("models")) |v| {
+        if (v != .array or v.array.items.len > MODELS_MAX) return one_refused(arena, "provider {s}: models is not an array of at most 256 models", .{id});
+        const models = try arena.alloc(Model, v.array.items.len);
+        for (v.array.items, models) |item, *model| {
+            model.* = model_of(item) orelse return one_refused(arena, "provider {s}: a model is not {{id, name, window}}", .{id});
+        }
+        provider.models = models;
+    }
+    return .{ .descriptor = .{ .provider = provider } };
+}
+
+fn model_of(item: std.json.Value) ?Model {
+    if (item != .object) return null;
+    const id = text_field(item.object, "id") orelse return null;
+    const name = text_field(item.object, "name") orelse return null;
+    const window = item.object.get("window") orelse return null;
+    if (window != .integer or window.integer <= 0 or window.integer > std.math.maxInt(u32)) return null;
+    if (id.len == 0) return null;
+    return .{ .id = id, .name = name, .window = @intCast(window.integer) };
+}
+
+fn text_field(object: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = object.get(key) orelse return null;
+    if (v != .string or v.string.len > TEXT_BYTES_MAX) return null;
+    return v.string;
+}
+
+fn enum_field(comptime E: type, v: std.json.Value) ?E {
+    if (v != .string) return null;
+    return std.meta.stringToEnum(E, v.string);
+}
+
+/// 1 to 57 bytes of `A-Z a-z 0-9 _ - .`, no `__` and no `_` at an end: an id is one part of
+/// a `plugin__<plugin>__<tool>` name and of a `provider.<id>.request` operation.
+pub fn valid_id(id: []const u8) bool {
+    if (id.len == 0 or id.len > ID_BYTES_MAX) return false;
+    if (id[0] == '_' or id[id.len - 1] == '_') return false;
+    if (std.mem.find(u8, id, "__") != null) return false;
+    for (id) |byte| switch (byte) {
+        'a'...'z', 'A'...'Z', '0'...'9', '_', '-', '.' => {},
+        else => return false,
+    };
+    return true;
+}
+
+const testing = std.testing;
+
+fn parse_test(text: []const u8) !Parsed {
+    // The tests read the result before the arena goes; the strings they compare are literals.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const parsed = try parse_batch(arena_state.allocator(), text);
+    return switch (parsed) {
+        .descriptors => |list| .{ .descriptors = list[0..0] },
+        .refused => .{ .refused = "refused" },
+    };
+}
+
+test "plugin descriptor: every kind registers" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const parsed = try parse_batch(arena_state.allocator(),
+        \\[{"kind":"provider","id":"custom-wire","wire":"custom","provider_api":1,"framing":"ndjson","base":"http://127.0.0.1:1/x","models":[{"id":"m","name":"M","window":1000}]},
+        \\ {"kind":"tool","id":"echo","description":"Echo","input_schema":"{\"type\":\"object\"}"},
+        \\ {"kind":"context","id":"note","hook":"before_request"},
+        \\ {"kind":"command","id":"status"},
+        \\ {"kind":"limit","id":"spend"}]
+    );
+    const kinds = [_]Kind{ .provider, .tool, .context, .command, .limit };
+    var got: [5]Kind = undefined;
+    for (parsed.descriptors, &got) |descriptor, *kind| kind.* = descriptor;
+    try testing.expectEqualSlices(Kind, &kinds, &got);
+}
+
+test "plugin descriptor: an unknown kind is refused" {
+    try testing.expect(try parse_test("[{\"kind\":\"hook\",\"id\":\"a\"}]") == .refused);
+}
+
+test "plugin descriptor: an unknown field is refused" {
+    try testing.expect(try parse_test("[{\"kind\":\"command\",\"id\":\"a\",\"run\":true}]") == .refused);
+}
+
+test "plugin descriptor: a tool cannot claim the MCP name space" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const parsed = try parse_batch(arena_state.allocator(), "[{\"kind\":\"tool\",\"id\":\"mcp__files__read\",\"description\":\"\",\"input_schema\":\"{}\"}]");
+    try testing.expect(std.mem.find(u8, parsed.refused, "claims the MCP name space") != null);
+}
+
+test "plugin descriptor: a schema that is not object text is refused" {
+    try testing.expect(try parse_test("[{\"kind\":\"tool\",\"id\":\"a\",\"description\":\"\",\"input_schema\":\"[]\"}]") == .refused);
+}
+
+test "plugin descriptor: a custom wire needs provider_api 1" {
+    try testing.expect(try parse_test("[{\"kind\":\"provider\",\"id\":\"a\",\"wire\":\"custom\",\"base\":\"http://x\"}]") == .refused);
+}
+
+test "plugin descriptor: a registration that is not an array is refused" {
+    try testing.expect(try parse_test("{}") == .refused);
+}

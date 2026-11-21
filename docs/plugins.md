@@ -1,0 +1,327 @@
+# Plugins
+
+A plugin adds a provider, a tool, a context hook, a command or a limit to `ymir-server` without a rebuild. This page is
+for a plugin author, human or model. With this page and the header `sdk/plugin/ymir_plugin.h` you can write a plugin
+that loads and passes the plugin check.
+
+A plugin is one of two kinds:
+
+- A **Lua plugin** runs on the server's own Lua evaluator, the one that runs codemode. Its only effects are harness
+  calls, and each call goes through the policy check.
+- A **native plugin** is a shared library over the C ABI of `sdk/plugin/ymir_plugin.h`. It is trusted in-process
+  code: it is **not** sandboxed.
+
+Both kinds get the same operations with the same JSON text, so one server code path calls both
+(`server/src/plugin/invoke.zig:Plugin`).
+
+## What a plugin can add
+
+`register` returns a JSON array of descriptors. Each descriptor has a `kind` and an `id`:
+
+| Kind | What it adds | Operation the server calls |
+|---|---|---|
+| `provider` | a model provider and its models | `provider.<id>.request`, `provider.<id>.stream` |
+| `tool` | a tool in the model catalog and the codemode catalog | `tool.<id>` |
+| `context` | text before a request, or a note at a fold | `context.<id>` |
+| `command` | a server command that a client runs | `command.<id>` |
+| `limit` | a decision on usage events: continue, hold, stop or refuse | `limit.<id>` |
+
+An id has 1 to 57 bytes of `A-Z`, `a-z`, `0-9`, `_`, `-` and `.`. It holds no `__` and does not start or end with
+`_`. The parser and its rules are in
+`server/src/plugin/descriptor.zig:parse_batch`.
+
+## The C ABI
+
+The header `sdk/plugin/ymir_plugin.h` is the contract. The server reads its translation, so the server and the
+header cannot differ.
+
+- **Entry.** The library exports `const ymir_plugin_api *ymir_plugin_entry(uint32_t abi_major, uint32_t max_minor)`.
+  It only negotiates: no effects. It returns NULL when it does not support `abi_major`.
+- **Version and size.** The table starts with `struct_size`, `abi_major`, `abi_minor` and `contract_major`. The
+  server refuses the library before any other call when `struct_size` is smaller than its own `sizeof(ymir_plugin_api)`,
+  when `abi_major` is not `YMIR_PLUGIN_ABI_MAJOR`, when `abi_minor` is later than the minor it reads, when
+  `contract_major` is not `YMIR_PLUGIN_CONTRACT_MAJOR`, or when a function is NULL
+  (`server/src/plugin/native_plugin.zig:api_refusal`). A later minor only appends fields.
+- **Functions.** `create(config, &plugin_ctx)` makes your private context from the configuration (a JSON object).
+  `invoke(plugin_ctx, operation, input, config, emit, emit_ctx)` runs one operation. `destroy(plugin_ctx)` frees the
+  context. Return 0 on success.
+- **Strings.** A `ymir_plugin_string` is a UTF-8 byte span (`data`, `len`), with no NUL needed. It is borrowed: it is
+  valid only until the call that gets it returns. Copy what you keep.
+- **Emit.** `invoke` calls `emit` exactly once before it returns, also on an error (`is_error` 1). Zero or two emits
+  fail the call. The server copies the bytes at once; your storage stays yours. The output is at most 1 MiB.
+- **Errors.** A failure is an emit with `is_error` 1, or a nonzero return. No exception, panic or unwind may cross
+  the boundary.
+- **Threads.** The server calls one instance at a time: never two calls at once, never from inside `emit`. No thread
+  or callback may use a server pointer after the call returns.
+- **Unload.** The server keeps a library loaded until it ends, so a reload never unloads code in use.
+
+## Lua plugins
+
+The entry chunk returns its dispatch function `function(operation, input, config)`. `input` and `config` are JSON
+text; the function returns JSON text. Each call runs the chunk in a fresh run: no state lives between calls.
+
+The chunk gets the pure libraries of the evaluator (`string`, `table`, `math`, `utf8`, `json`, `re`) and the
+`ymir` table:
+
+| Call | Result |
+|---|---|
+| `ymir.json` | `encode`, `decode`, `array` and `null`, as `json` |
+| `ymir.provider(descriptor, request, stream)` | the dispatch function of a direct provider |
+| `ymir.call(tool, args)` | one harness tool call through the policy check: `{ok, text, details?, refused?}` |
+
+`io`, `os`, `require` and `package` are not there. A chunk that names one of them is refused at load, before any of
+its code runs, with the call and its line: `plugin.lua:3: io.open is not available to a plugin: files go through
+ymir.call with the read, write and edit tools` (`server/src/plugin/lua_plugin.zig:removed_call`). A call has a memory
+limit of 64 MiB and at most 256 harness calls.
+
+## Life cycle
+
+1. **Package.** A package is a folder with `plugin.json` at its root:
+   `{"id","version","contract":1,"experimental":true,"runtime":"lua"|"native","entry","modules","roles"}`.
+   `modules` is for Lua only. A manifest with an unknown field is refused. Every path stays inside the package; a
+   symbolic link in a path is refused (`server/src/plugin/package.zig:path_refusal`). On Windows, packages do not
+   load yet: the server refuses them.
+2. **Install, trust and enable.** A package runs only after the user trusts and enables it for the working tree.
+   Opening a repository never runs its plugin files.
+3. **Load.** The server reads the manifest, checks the paths, then parses the Lua entry or opens the library and
+   negotiates the version (`server/src/plugin/package.zig:Package`).
+4. **Registration.** The server calls `register` with the input `{}`. Registration only describes: it does no I/O,
+   and `ymir.call` throws in it. The descriptors are checked one by one.
+5. **Publication.** The server checks the batch of every plugin before it publishes anything
+   (`server/src/plugin/registry.zig:publish`). A plugin id is used by one package only. A built-in provider is
+   replaced only by a descriptor with `"override": true`. Two plugins cannot win the same provider id, and one plugin
+   cannot register the same id twice. No plugin tool may claim the MCP name space. Context hooks run in plugin id
+   order.
+6. **Calls.** The server calls the operations of the published descriptors.
+7. **Reload.** `x-ymir/plugin/reload` loads and registers every plugin again at an idle point, never inside a turn. A
+   failed reload keeps the old set: nothing is half replaced. Side effects of native code are not rolled back.
+8. **Unload.** `destroy` runs for each instance; libraries stay loaded until the server ends.
+
+## Policy
+
+- Every effect goes through the server. A Lua plugin has only `ymir.call`; that call takes the same policy check, ask,
+  deny, audit, masking and sandbox as a tool call of the model.
+- A plugin tool is the action `mcp <plugin>/<tool>`, under the same rules as an MCP tool. Its name in the catalog is
+  `plugin__<plugin>__<tool>` (`server/src/plugin/registry.zig:tool_name`). The check sees the final arguments.
+- A refused call runs nothing. The policy check writes the audit row. A refused call is neither a verification nor a
+  mutation for the guide.
+- Registration grants no permission, and a tool is not read-only by default.
+- Native code in a plugin is not confined by the policy or the sandbox: it can read process memory, do I/O, crash or
+  block the runner. Trust in a native plugin is the user's choice.
+
+The tests in `server/src/policy/gate.zig` cover the plugin tool cases, for example
+`server/src/policy/gate.zig` "policy gate: a plugin tool denied by its rule gets the rule's reason".
+
+## Operations
+
+Each operation is one `invoke` with the operation name, the input JSON text and the configuration. The result is one
+emit of JSON text.
+
+### Provider
+
+The descriptor:
+`{"kind":"provider","id","wire","base","credential_env","models":[{"id","name","window"}],"hook","provider_api","framing","description","override"}`.
+`wire` is `anthropic`, `responses`, `openai` or `custom`. With `custom`, the plugin builds the request and reads the
+frames, and the descriptor has `"provider_api":1`; the server owns HTTP, framing (`ndjson` or `sse`) and
+cancellation.
+
+The call sequence of one request on the custom wire (`server/src/plugin/custom_wire.zig`):
+
+1. `provider.<id>.request` gets the normalized request:
+   `{"version":1,"base","model","credential","system","messages","tools","max_tokens","thinking"}`. It returns
+   `{"url","headers":[{"name","value"}],"body"}`.
+2. The server sends the request and splits the response into frames.
+3. `provider.<id>.stream` gets `{"version":1,"state","frames":[TEXT...],"final"}`. `state` is `null` at the first
+   call, then the state the last call returned. `final` is true at the end of the response. It returns
+   `{"state","events":[...]}`; the state is at most 64 KiB.
+4. Event types: `text`, `thinking`, `signature` and `error` with a `delta` text; `usage` with
+   `usage: {input, output}`; `tool_start` with `index`, `id` and `name`; `tool_args` with `index` and a `delta` text;
+   `stop` with `delta` `stop`, `toolUse` or `length`.
+
+The server fails the request, with no fallback and no retry, when a callback fails or returns invalid JSON, when a
+tool starts that the request did not offer, when an event comes after `stop` or `error`, or when the response ends
+without one of them. Counts are nonnegative integers. `examples/plugins/custom_wire_lua/plugin.lua` and
+`examples/plugins/custom_wire_native/plugin.zig` are the same provider in Lua and in Zig; the tests in
+`server/src/plugin/custom_wire_test.zig` stream both through the server's runner.
+
+### Tool
+
+The descriptor: `{"kind":"tool","id","description","input_schema"}`. `input_schema` is the text of a JSON Schema
+object, inside a JSON string.
+
+1. The model or codemode calls `plugin__<plugin>__<id>` with arguments.
+2. The policy check decides on the action `mcp <plugin>/<id>` with the final arguments: allow, ask or deny.
+3. On allow, `tool.<id>` gets the final arguments as its input.
+4. Its JSON text is the tool result. A failure is an error. An `is_error` member in the result is plain data.
+
+### Context
+
+The descriptor: `{"kind":"context","id","hook"}`, with `hook` `before_request` or `fold`.
+
+- `before_request`: `context.<id>` gets `{hook, model, system, messages, message_count, fold_count}` and may return
+  `{"append_system": TEXT}`. The text goes after the cached prefix.
+- `fold`: `context.<id>` gets `{hook, model, message_count, fold_count, note, conversation}` and may return
+  `{"note": TEXT}`.
+
+All contributions together are at most 64 KiB. A failed or invalid hook fails the send.
+
+### Command
+
+The descriptor: `{"kind":"command","id","description"}`. A client sends `x-ymir/plugin/command` with `session`,
+`plugin`, `command` and `args` (default `{}`); `command.<id>` gets `args` and its JSON text comes back as `{value}`.
+`x-ymir/plugin/inspect` never runs plugin code.
+
+### Limit
+
+The descriptor: `{"kind":"limit","id","description"}`. `limit.<id>` gets a usage event, or a `run_start` or
+`worker_start` request, and returns `{"decision":"continue"|"hold"|"stop"|"refuse","reason":TEXT}`. The strictest
+decision of all limit plugins wins. A failed limit call is `continue` with an error line.
+
+## A minimal example
+
+A complete tool plugin in C. It registers the tool `greet`, which answers `{"text":"hello, NAME"}`. The same files are
+in `examples/plugins/hello_c/plugin.c` and `examples/plugins/hello_c/plugin.json`.
+
+`plugin.json`:
+
+```json plugin
+{"id":"hello-c","version":"0.1.0","contract":1,"experimental":true,"runtime":"native","entry":"plugin.so","roles":"server"}
+```
+
+`plugin.c`:
+
+```c plugin
+/* A complete native tool plugin, written from docs/plugins.md and sdk/plugin/ymir_plugin.h only.
+ * It registers one tool, `greet`, which answers {"text":"hello, NAME"}. */
+#include <string.h>
+
+#include "ymir_plugin.h"
+
+static const char REGISTRATION[] =
+    "[{\"kind\":\"tool\",\"id\":\"greet\",\"description\":\"Greets a name.\","
+    "\"input_schema\":\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"name\\\":{\\\"type\\\":\\\"string\\\"}}}\"}]";
+
+static int same(ymir_plugin_string s, const char *text) {
+  size_t n = strlen(text);
+  return s.len == n && memcmp(s.data, text, n) == 0;
+}
+
+static void emit_text(ymir_plugin_emit emit, void *emit_ctx, int32_t is_error, const char *text, size_t len) {
+  ymir_plugin_string value = {(const uint8_t *)text, (uint64_t)len};
+  emit(emit_ctx, is_error, value);
+}
+
+static int32_t hello_create(ymir_plugin_string config, void **plugin_ctx) {
+  (void)config;
+  *plugin_ctx = NULL;
+  return 0;
+}
+
+/* tool.greet gets the final arguments, e.g. {"name":"Ada"}. A real plugin parses JSON; this
+ * one copies the first string value it finds, at most 64 bytes, without escapes. */
+static int32_t greet(ymir_plugin_string input, ymir_plugin_emit emit, void *emit_ctx) {
+  char out[128];
+  const char *name = "world";
+  size_t name_len = 5;
+  const char *key = "\"name\":\"";
+  size_t key_len = strlen(key);
+  for (uint64_t i = 0; i + key_len <= input.len; i++) {
+    if (memcmp(input.data + i, key, key_len) != 0) continue;
+    const char *start = (const char *)input.data + i + key_len;
+    size_t len = 0;
+    while (i + key_len + len < input.len && start[len] != '"' && start[len] != '\\' && len < 64) len++;
+    name = start;
+    name_len = len;
+    break;
+  }
+  size_t used = 0;
+  memcpy(out, "{\"text\":\"hello, ", 16);
+  used = 16;
+  memcpy(out + used, name, name_len);
+  used += name_len;
+  memcpy(out + used, "\"}", 2);
+  used += 2;
+  emit_text(emit, emit_ctx, 0, out, used);
+  return 0;
+}
+
+static int32_t hello_invoke(void *plugin_ctx, ymir_plugin_string operation, ymir_plugin_string input,
+                            ymir_plugin_string config, ymir_plugin_emit emit, void *emit_ctx) {
+  (void)plugin_ctx;
+  (void)config;
+  if (same(operation, "register")) {
+    emit_text(emit, emit_ctx, 0, REGISTRATION, sizeof(REGISTRATION) - 1);
+    return 0;
+  }
+  if (same(operation, "tool.greet")) return greet(input, emit, emit_ctx);
+  const char *why = "hello: unsupported operation";
+  emit_text(emit, emit_ctx, 1, why, strlen(why));
+  return 1;
+}
+
+static void hello_destroy(void *plugin_ctx) { (void)plugin_ctx; }
+
+static const ymir_plugin_api API = {
+    sizeof(ymir_plugin_api), YMIR_PLUGIN_ABI_MAJOR, YMIR_PLUGIN_ABI_MINOR, YMIR_PLUGIN_CONTRACT_MAJOR,
+    hello_create,            hello_invoke,          hello_destroy,
+};
+
+YMIR_PLUGIN_EXPORT const ymir_plugin_api *ymir_plugin_entry(uint32_t abi_major, uint32_t max_minor) {
+  (void)max_minor;
+  return abi_major == YMIR_PLUGIN_ABI_MAJOR ? &API : NULL;
+}
+```
+
+Build it next to `plugin.json`, with the header's folder on the include path. Any C compiler works; `zig cc` is
+shown:
+
+| OS | Command | `entry` |
+|---|---|---|
+| macOS | `zig cc -shared -fPIC -std=c11 -I sdk/plugin -o plugin.so plugin.c` | `plugin.so` |
+| Linux | `zig cc -shared -fPIC -std=c11 -I sdk/plugin -o plugin.so plugin.c` | `plugin.so` |
+| Windows | `zig cc -shared -std=c11 -I sdk/plugin -o plugin.dll plugin.c` | `plugin.dll` |
+
+A Lua tool plugin is one file, `plugin.lua`, with `"runtime":"lua"` and `"entry":"plugin.lua"`:
+
+```lua
+return function(operation, input)
+  if operation == "register" then
+    return ymir.json.encode(ymir.json.array({
+      {kind = "tool", id = "greet", description = "Greets a name.", input_schema = "{}"}
+    }))
+  end
+  if operation == "tool.greet" then
+    return ymir.json.encode({text = "hello, " .. ymir.json.decode(input).name})
+  end
+  error("unsupported operation " .. operation)
+end
+```
+
+## How to test
+
+Run the plugin check on the package folder:
+
+```
+ymir-server script tools/plugin_check.lua BIN DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]]
+ymir-server script tools/plugin_check.lua zig-out/bin/ymir-server hello --call tool.greet --input '{"name":"Ada"}'
+```
+
+The check loads the package as the server does, checks that a native entry returns NULL for another ABI major,
+registers the plugin, publishes its descriptors beside the built-in providers, and makes the one call you ask for.
+The result of a call must be JSON text. `--repeat N` calls the operation N more times and prints the mean time of
+one call. Exit 0 when the plugin passes, 1 when it fails, 2 on a usage error. The
+steps are in `server/src/plugin/check.zig:check`; the tests are in `server/src/plugin/check.zig`, for example
+`server/src/plugin/check.zig` "plugin check: the C example loads, registers and answers its tool". The doc check
+builds the example above and runs the plugin check on it.
+
+## Checklist before publishing
+
+- `plugin.json` has every field, `"contract":1`, and no other field.
+- Every id has at most 57 bytes and holds no `__`.
+- `register` does no I/O and returns the same descriptors every time.
+- The entry returns NULL for an ABI major it was not built for.
+- `invoke` emits exactly once on every path, also on an error, and returns 0 only on success.
+- No pointer of the server is kept after a call; no thread outlives `destroy`.
+- A provider id of a built-in provider has `"override": true`, and only when you mean it.
+- A tool does not depend on being read-only: the user's policy decides each call.
+- The plugin check passes, with a `--call` for each tool.
