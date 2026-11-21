@@ -3,6 +3,11 @@
 pub const build_id: []const u8 = @import("build_options").build_id;
 pub const sqlite = @import("store/sqlite.zig");
 pub const store = @import("store/store.zig");
+/// The project search index behind search{}.
+pub const search = struct {
+    pub const index = @import("search/search.zig");
+    pub const sources = @import("search/sources.zig");
+};
 /// server.db: the server's own global kv, answer log and model prices.
 pub const server_db = @import("store/server_db.zig");
 /// Spend: model prices and the cost of a call.
@@ -111,6 +116,8 @@ pub const host = struct {
 test {
     _ = sqlite;
     _ = store;
+    _ = search.index;
+    _ = search.sources;
     _ = server_db;
     _ = spend.prices;
     _ = wire.scan;
