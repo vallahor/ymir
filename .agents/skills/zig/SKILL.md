@@ -11,6 +11,8 @@ description: Zig version, std APIs and build commands of this repository. Load i
   tests (repeatable); `-Doptimize=ReleaseFast` is for benchmarks and profiling only.
 - The self-hosted backend (`-fno-llvm`) hangs on aarch64-macos with 0.17.1: use the LLVM backend.
 - Each file that has tests is referenced from the `test` block of the library root.
+- Long lines: a trailing comma after the last item (struct literal, arguments, array) makes `zig fmt` put one
+  item per line.
 
 ## std APIs
 
