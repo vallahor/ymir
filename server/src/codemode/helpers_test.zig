@@ -461,8 +461,10 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         var fake: Fake = .{ .arena = arena };
         const source = try std.fmt.allocPrint(arena, "return select(2, pcall({s}, {{}}))", .{name});
         const result = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{ .stop = &stop });
-        // a built-in helper names the script line that called it
-        try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "[string \"codemode\"]:1: {s}: not available in this server yet", .{name}), result.text);
+        // a built-in helper names the script line that called it; the arguments are checked
+        // before the call, as Odin's coord helpers do (cm_lib control.odin: fields, then the tool)
+        const expected = if (std.mem.eql(u8, name, "claim")) helpers.CLAIM_USAGE else try std.fmt.allocPrint(arena, "{s}: not available in this server yet", .{name});
+        try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "[string \"codemode\"]:1: {s}", .{expected}), result.text);
     }
     var desk: Desk = .{ .arena = arena };
     var fake: Fake = .{ .arena = arena };
