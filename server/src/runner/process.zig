@@ -704,7 +704,7 @@ fn model_of(arena: std.mem.Allocator, full: []const u8, env: *const std.process.
 }
 
 /// The environment variable of a Claude login token (`claude setup-token`): a
-/// claude-subscription provider with no `credential_env` reads its credential there.
+/// claude-subscription provider reads its credential there; its `key_env` is not read.
 const CLAUDE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
 
 /// The published provider plugin `id`. `claude-code` names the first claude-subscription
@@ -737,7 +737,7 @@ fn plugin_model_of(arena: std.mem.Allocator, provider: plugin.descriptor.Provide
         // transport for it yet.
         .custom => return null,
     };
-    var key_env = provider.credential_env;
+    var key_env = provider.key_env;
     var auth: descriptor_module.Auth = .none;
     if (key_env.len > 0) auth = switch (wire) {
         .anthropic => .api_key_header,
@@ -746,7 +746,7 @@ fn plugin_model_of(arena: std.mem.Allocator, provider: plugin.descriptor.Provide
     if (provider.credential_strategy) |strategy| switch (strategy) {
         .@"claude-subscription" => {
             auth = .subscription;
-            if (key_env.len == 0) key_env = CLAUDE_TOKEN_ENV;
+            key_env = CLAUDE_TOKEN_ENV;
         },
     };
     // The Anthropic wire keeps the flags of the built-in Anthropic provider: thinking in the
@@ -1571,16 +1571,30 @@ test "runner process: claude-code/<model> takes the claude-subscription provider
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
     var registry: plugin.registry.Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
-    try publish_provider(&registry, .{ .id = "claude-native", .wire = .anthropic, .base = "https://api.anthropic.com/v1", .credential_strategy = .@"claude-subscription" });
+    try publish_provider(&registry, .{ .id = "claude-subscription", .wire = .anthropic, .base = "https://api.anthropic.com/v1", .key_env = "OTHER_KEY", .credential_strategy = .@"claude-subscription", .override = true });
     var models = plugin_models(&env, &clock, &registry);
     defer models.deinit();
     try models.agent().select_model("claude-code/opus");
     const descriptor = models.descriptors[models.slot];
-    try testing.expectEqualStrings("claude-native", descriptor.id);
+    try testing.expectEqualStrings("claude-subscription", descriptor.id);
     try testing.expectEqual(descriptor_module.Auth.subscription, descriptor.auth);
     try testing.expectEqualStrings(CLAUDE_TOKEN_ENV, descriptor.key_env);
     try testing.expectEqualStrings("token-1", models.native.config.credential.secret);
     try testing.expectEqualStrings("opus", models.agent().stats().model);
+}
+
+test "runner process: claude-code native route: the session's provider is claude-subscription" {
+    const testing = std.testing;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var registry: plugin.registry.Registry = .init(testing.allocator, &.{});
+    defer registry.deinit();
+    try publish_provider(&registry, .{ .id = "claude-subscription", .wire = .anthropic, .base = "https://api.anthropic.com/v1", .credential_strategy = .@"claude-subscription", .override = true });
+    var models = plugin_models(&env, &clock, &registry);
+    defer models.deinit();
+    try models.agent().select_model("claude-code/opus");
+    try testing.expectEqualStrings("claude-subscription", models.agent().stats().provider);
 }
 
 /// Serves `count` HTTP requests with `ok`.

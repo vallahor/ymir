@@ -69,6 +69,61 @@ test "claude settings: bash entries: alternatives give one entry each, a glob wo
     try testing.expect(std.mem.eql(u8, "Bash(git push:*) Bash(git pull:*)", joined) and globbed.items.len == 0);
 }
 
+test "claude settings: bash limit: an exec rule with 16 Bash entries is written" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var entries: std.ArrayList([]const u8) = .empty;
+    try claude_settings.bash_entries(arena_state.allocator(), "a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p *", &entries);
+    try testing.expectEqual(@as(usize, 16), entries.items.len);
+}
+
+test "claude settings: bash limit: an exec rule past 16 Bash entries is left out" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var entries: std.ArrayList([]const u8) = .empty;
+    try claude_settings.bash_entries(arena_state.allocator(), "a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q *", &entries);
+    try testing.expectEqual(@as(usize, 0), entries.items.len);
+}
+
+test "claude settings: rule forms: Read(//<abs glob>), Edit(//<abs glob>) and Bash(<cmd>)" {
+    var settings = try settings_of("{\"rules\":[{\"deny\":\"file.read /p/secret/**\"},{\"deny\":\"file.write /p/gen/**\"},{\"deny\":\"exec make clean\"}]}", null);
+    defer settings.deinit(testing.allocator);
+    try testing.expect(try has(settings, "deny", "Read(//p/secret/**)") and try has(settings, "deny", "Edit(//p/gen/**)") and try has(settings, "deny", "Bash(make clean)"));
+}
+
+test "claude settings: left out: a path glob with a class or braces" {
+    var settings = try settings_of("{\"rules\":[{\"deny\":\"file.read /p/[ab]/**\"},{\"deny\":\"file.read /p/{a,b}/**\"}]}", null);
+    defer settings.deinit(testing.allocator);
+    try testing.expect(!try has(settings, "deny", "Read(//p/[ab]/**)") and !try has(settings, "deny", "Read(//p/{a,b}/**)"));
+}
+
+/// The profile of Claude's own trees with `config_dir` ($CLAUDE_CONFIG_DIR, "" for none).
+fn own_profile(arena: std.mem.Allocator, config_dir: []const u8) !Profile {
+    const own = try claude_settings.own_trees(arena, "/h", config_dir);
+    return claude_settings.sandbox_profile(.{ .write_roots = &.{"/p"} }, own);
+}
+
+test "claude settings: own trees: $CLAUDE_CONFIG_DIR is writable" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const profile = try own_profile(arena_state.allocator(), "/c/claude");
+    try testing.expect(profile.writable("/c/claude/settings.json"));
+}
+
+test "claude settings: own trees: $CLAUDE_CONFIG_DIR replaces ~/.claude and ~/.claude.json" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const profile = try own_profile(arena_state.allocator(), "/c/claude");
+    try testing.expect(!profile.writable("/h/.claude/settings.json") and !profile.writable("/h/.claude.json"));
+}
+
+test "claude settings: own trees: Claude's data, state and cache folders are always writable" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const profile = try own_profile(arena_state.allocator(), "/c/claude");
+    try testing.expect(profile.writable("/h/.local/share/claude/a") and profile.writable("/h/.local/state/claude/a") and profile.writable("/h/.cache/claude/a"));
+}
+
 test "claude settings: sandbox profile: the network is on and Claude's own trees are writable" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
