@@ -418,7 +418,7 @@ fn call_args(ev: *Eval, name: []const u8, fields: Value, form: *CallForm) LuaFai
             return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "tools.{s}: the arguments are named fields, as tools.{s}{{path=\"a\"}}, not a list", .{ name, name }));
         }
         const k = value.as_str(&ev.o, next.k);
-        if (std.mem.eql(u8, k, "expect") or std.mem.eql(u8, k, "always")) continue;
+        if (std.meta.stringToEnum(Option, k) != null) continue;
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
         count += 1;
     }
@@ -476,8 +476,11 @@ fn number_of(v: std.json.Value) ?f64 {
 }
 
 fn skipped_field(key: []const u8, v: std.json.Value) bool {
-    return v == .null or std.mem.eql(u8, key, "expect") or std.mem.eql(u8, key, "always");
+    return v == .null or std.meta.stringToEnum(Option, key) != null;
 }
+
+/// The codemode fields of a call's arguments: codemode reads them; the tool never sees them.
+const Option = enum { expect, always };
 
 fn json_equal(a: std.json.Value, b: std.json.Value, depth: u32) bool {
     if (depth > ARGS_DEPTH_MAX) return false;

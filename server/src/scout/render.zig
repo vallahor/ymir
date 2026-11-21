@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const JsonValue = std.json.Value;
 const packet_module = @import("packet.zig");
+const query_module = @import("query.zig");
 
 const Packet = packet_module.Packet;
 const QueryResult = packet_module.QueryResult;
@@ -215,8 +216,11 @@ fn continuation(w: *Writer, arena: Allocator, request: JsonValue, id: []const u8
         var it = request.object.iterator();
         while (it.next()) |entry| {
             const k = entry.key_ptr.*;
-            if (std.mem.eql(u8, k, "json") or std.mem.eql(u8, k, "watch")) continue;
-            if (std.mem.eql(u8, k, "view") and !std.mem.eql(u8, string_of(entry.value_ptr.*), "full")) continue;
+            if (std.meta.stringToEnum(query_module.Control, k)) |control| switch (control) {
+                .json, .watch => continue,
+                .view => if (query_module.VIEWS.get(string_of(entry.value_ptr.*)) != .full) continue,
+                .path, .paths, .queries => {},
+            };
             try call.put(arena, k, entry.value_ptr.*);
         }
     }
@@ -256,7 +260,7 @@ fn narrow(w: *Writer, arena: Allocator, request: JsonValue, q: *const QueryResul
     }
     var call: std.json.ObjectMap = .empty;
     try call.put(arena, "path", .{ .string = part });
-    if (std.mem.eql(u8, string_of(get(request, "view")), "full")) try call.put(arena, "view", .{ .string = "full" });
+    if (query_module.VIEWS.get(string_of(get(request, "view"))) == .full) try call.put(arena, "view", .{ .string = "full" });
     try call.put(arena, "queries", try chain(arena, request, q.id, "", 0, true));
     try w.writeAll("tools.scout");
     try lua_value(w, arena, .{ .object = call }, 0);

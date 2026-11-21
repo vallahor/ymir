@@ -93,7 +93,8 @@ pub const Parsed = union(enum) {
     failure: []const u8,
 };
 
-const Control = enum { path, paths, queries, view, watch, json };
+/// The request's own fields.
+pub const Control = enum { path, paths, queries, view, watch, json };
 const Field = enum { id, op, path, symbol, pattern, text, query, from, offset, limit, target, glob };
 const TargetField = enum { path, name, first };
 
@@ -110,7 +111,7 @@ const OPS = std.StaticStringMap(Op).initComptime(.{
     .{ "definition", .definition },
 });
 
-const VIEWS = std.StaticStringMap(View).initComptime(.{
+pub const VIEWS = std.StaticStringMap(View).initComptime(.{
     .{ "compact", .compact },
     .{ "summary", .compact },
     .{ "paths", .compact },

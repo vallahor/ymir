@@ -22,6 +22,9 @@ const Store = store_module.Store;
 
 pub const NAME = "scout";
 
+/// The fields a recall takes.
+const RecallField = enum { recall, json };
+
 pub const DESCRIPTION =
     \\Reads the project once and runs 1-8 queries over at most 4 roots: tools.scout{path="src",queries={{id="h",op="occurrences",pattern="retry"},{id="b",op="body",from="h"}},view="full"}.
     \\Ops: orient files symbols body occurrences references definition; pattern is literal; from= takes an earlier query's rows. Rows cite path:line. Each result has a recall id: tools.scout{recall="s3-ab"} prints it again without a rerun.
@@ -118,8 +121,7 @@ pub const Scout = struct {
     fn recall(scout: *Scout, arena: Allocator, request: JsonValue) Allocator.Error!Result {
         var it = request.object.iterator();
         while (it.next()) |entry| {
-            const key = entry.key_ptr.*;
-            if (!std.mem.eql(u8, key, "recall") and !std.mem.eql(u8, key, "json")) return failure("recall takes only recall=<id>; rerun a query for fresh evidence");
+            if (std.meta.stringToEnum(RecallField, entry.key_ptr.*) == null) return failure("recall takes only recall=<id>; rerun a query for fresh evidence");
         }
         const short = switch (request.object.get("recall").?) {
             .string => |s| s,
