@@ -216,7 +216,7 @@ fn own_pid() i64 {
 /// cleanup: the trees are checked again at once.
 fn serve(project: *Project) void {
     const served = requests.serve(&project.scheduler) catch 0;
-    project.scheduler.check_mail() catch {};
+    project.scheduler.check_mail() catch |err| std.log.warn("workers: the mail check failed: {t}", .{err});
     if (served > 0) project.cleaner.kick();
     project.cleaner.sweep(&project.scheduler, project.scheduler.clock.wall_ms());
 }
@@ -241,7 +241,7 @@ pub fn on_bell(h: *Host) void {
 pub fn on_slice(h: *Host) void {
     for (h.workers) |*project| {
         if (!project.open) continue;
-        project.scheduler.send(.tick) catch {};
+        project.scheduler.send(.tick) catch |err| std.log.warn("workers: the tick failed: {t}", .{err});
         project.prep.retry(&project.scheduler);
         serve(project);
     }
@@ -259,7 +259,7 @@ pub fn prepared(h: *Host, index: u32, token: host.Token) void {
     if (index >= h.workers.len) return;
     const project = &h.workers[index];
     if (!project.open or !project.prep.owns(token)) return;
-    project.prep.finish(&project.scheduler, token) catch {};
+    project.prep.finish(&project.scheduler, token) catch |err| std.log.warn("workers: a prepared tree was not taken: {t}", .{err});
     start_pending(h);
 }
 
@@ -268,7 +268,8 @@ pub fn cleaned(h: *Host, index: u32, token: host.Token) void {
     if (index >= h.workers.len) return;
     const project = &h.workers[index];
     if (!project.open or !project.cleaner.owns(token)) return;
-    project.cleaner.finish(&project.scheduler, token) catch {};
+    // A lost result is checked again at a later sweep.
+    project.cleaner.finish(&project.scheduler, token) catch |err| std.log.warn("workers: a cleanup check was not taken: {t}", .{err});
 }
 
 /// Answers whether a preparation or cleanup job still runs on the pool.
@@ -391,7 +392,7 @@ fn spawn(context: *anyopaque, run: *const Run) void {
 /// A spawn that cannot even wait for its start ends at once (inside the scheduler's message).
 fn fail_now(project: *Project, run: *const Run, text: []const u8) void {
     const index = project.scheduler.actor.find(run.id) orelse return;
-    project.scheduler.send(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = text } } } }) catch {};
+    project.scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = text } } } });
 }
 
 fn kill(context: *anyopaque, run: *const Run) void {
@@ -516,13 +517,13 @@ fn finish(h: *Host, proc: *Proc) void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     if (proc.start_error.len > 0) {
-        project.scheduler.send(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = proc.start_error } } } }) catch {};
+        project.scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = proc.start_error } } } });
         return;
     }
     const child = &proc.child;
     const end = child.end.?;
     if (end == .failed_start) {
-        project.scheduler.send(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = "the worker runner did not start" } } } }) catch {};
+        project.scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = "the worker runner did not start" } } } });
         return;
     }
     const output = child.stdout.data.items;
@@ -531,7 +532,9 @@ fn finish(h: *Host, proc: *Proc) void {
         // An interrupted turn is no cause by itself: a cancel ended the run already, so
         // here the agent went away, a death.
         .interrupted => interrupted: {
-            if (line.usage.calls > 0) project.scheduler.send(.{ .usage = .{ .run = index, .call = line.usage } }) catch {};
+            if (line.usage.calls > 0) project.scheduler.send(.{ .usage = .{ .run = index, .call = line.usage } }) catch |err| {
+                std.log.warn("workers: the last usage of run {d} was not taken: {t}", .{ index, err });
+            };
             break :interrupted .{ .exited = .{ .run = index, .why = clip(line.text) } };
         },
         .failed => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = run_module.cause_of_text(line.text, .provider), .@"error" = clip(line.text) } }, .usage = line.usage } },
@@ -539,7 +542,7 @@ fn finish(h: *Host, proc: *Proc) void {
         .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = clip(text) } } } }
     else
         .{ .exited = .{ .run = index, .why = exit_why(arena, child) } };
-    project.scheduler.send(msg) catch {};
+    project.scheduler.send_end(msg);
 }
 
 /// Why a runner went away: "killed by signal N", then " · " and its last stderr line.
@@ -567,7 +570,9 @@ fn take_usage(h: *Host, proc: *Proc) void {
         run: u32,
         pub fn call(sink: @This(), usage: run_module.Usage) void {
             if (usage.calls == 0) return;
-            sink.project.scheduler.send(.{ .usage = .{ .run = sink.run, .call = usage } }) catch {};
+            sink.project.scheduler.send(.{ .usage = .{ .run = sink.run, .call = usage } }) catch |err| {
+                std.log.warn("workers: a usage line of run {d} was not taken: {t}", .{ sink.run, err });
+            };
         }
     };
     const data = &child.stdout.data;
