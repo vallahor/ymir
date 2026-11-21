@@ -180,7 +180,7 @@ pub const Config = struct {
     clock: Clock,
     build: []const u8,
     version: []const u8 = VERSION,
-    /// Real paths; a project there is refused (`project.refused_root`).
+    /// Real paths; a project there is refused (`project.check_root`).
     home: []const u8 = "",
     state_root: []const u8 = "",
     /// The client author's name (USER).
@@ -1102,7 +1102,9 @@ fn register_root(h: *Host, root: []const u8) ?u32 {
     const probe_state: paths.FileSystemProbe = .{ .io = h.io };
     const top = paths.project_root(h.gpa, .native, real, probe_state.probe()) catch return null;
     defer h.gpa.free(top);
-    if (project.refused_root(top, h.config.home, h.config.state_root) != null) return null;
+    project.check_root(top, h.config.home, h.config.state_root) catch |err| switch (err) {
+        error.HomeFolder, error.StateFolder => return null,
+    };
     var resolved = project.resolve(h.gpa, h.io, root, true) catch return null;
     defer resolved.deinit(h.gpa);
     for (h.projects.items, 0..) |entry, index| {
@@ -1150,12 +1152,43 @@ fn runner_for_request(h: *Host, session: []const u8, params: []const Member, kno
 /// params.cwd when it is a folder below root: the session's working folder; empty: the root.
 pub fn work_dir(h: *Host, params: []const Member, root: []const u8) []const u8 {
     const cwd = string_member(h, params, "cwd") orelse return "";
+    return work_folder(h.arena.allocator(), h.io, cwd, root);
+}
+
+/// The real path of `cwd` when it is an existing folder below `root` (a real path); empty
+/// otherwise. The real path has no `..` and no links, so neither leaves the root.
+fn work_folder(arena: std.mem.Allocator, io: std.Io, cwd: []const u8, root: []const u8) []const u8 {
     if (!paths.is_absolute(.native, cwd)) return "";
-    if (!paths.is_inside(.native, cwd, root) or paths.equal(.native, cwd, root)) return "";
+    // A path that does not resolve is no working folder: the root.
+    const real = paths.real_path(arena, io, cwd) catch return "";
+    if (!paths.is_inside(.native, real, root) or paths.equal(.native, real, root)) return "";
     // A path that does not open as a folder is no working folder: the root.
-    var dir = std.Io.Dir.cwd().openDir(h.io, cwd, .{}) catch return "";
-    dir.close(h.io);
-    return cwd;
+    var dir = std.Io.Dir.cwd().openDir(io, real, .{}) catch return "";
+    dir.close(io);
+    return real;
+}
+
+test "host: the working folder is the real path of a folder below the root; .. and a link out of the root are refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/a");
+    try tmp.dir.createDirPath(io, "root/b");
+    try tmp.dir.createDirPath(io, "outside");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try paths.join(arena, .native, &.{ base, "root" });
+    const b = try paths.join(arena, .native, &.{ root, "b" });
+    try std.testing.expectEqualStrings(b, work_folder(arena, io, try paths.join(arena, .native, &.{ root, "a", "..", "b" }), root));
+    try std.testing.expectEqualStrings("", work_folder(arena, io, try paths.join(arena, .native, &.{ root, "..", "outside" }), root));
+    try std.testing.expectEqualStrings("", work_folder(arena, io, root, root));
+    try std.testing.expectEqualStrings("", work_folder(arena, io, try paths.join(arena, .native, &.{ root, "missing" }), root));
+    try std.testing.expectEqualStrings("", work_folder(arena, io, "root/a", root));
+    if (builtin.os.tag == .windows) return;
+    try tmp.dir.symLink(io, try paths.join(arena, .native, &.{ base, "outside" }), "root/out", .{ .is_directory = true });
+    try std.testing.expectEqualStrings("", work_folder(arena, io, try paths.join(arena, .native, &.{ root, "out" }), root));
 }
 
 /// session/create {project | root, backend}: a new session id; its runner starts now and makes

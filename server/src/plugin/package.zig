@@ -30,8 +30,8 @@ pub const Package = struct {
     runtime: Runtime,
 
     /// Reads and loads the package in `dir`; `root` is its path (a native library opens by
-    /// path). Null when loaded; else the reason in `scratch`, and nothing stays open. The
-    /// package must not move after a load.
+    /// path). On a refusal nothing stays open, and `diagnostics` gets the detail (texts in
+    /// `scratch` and `root`). The package must not move after a load.
     pub fn load(
         package: *Package,
         gpa: Allocator,
@@ -41,36 +41,42 @@ pub const Package = struct {
         root: []const u8,
         config: []const u8,
         harness: ?lua_plugin.Harness,
-    ) Allocator.Error!?[]const u8 {
+        diagnostics: ?*Diagnostics,
+    ) (LoadError || Allocator.Error)!void {
         if (builtin.os.tag == .windows) {
             // Fails closed: the reparse-safe traversal for Windows is not built yet.
-            return "plugin packages do not load on Windows yet";
+            return error.WindowsUnsupported;
         }
         package.arena = .init(gpa);
         errdefer package.arena.deinit();
         const manifest = switch (try read_manifest(package.arena.allocator(), scratch, io, dir, root)) {
             .manifest => |read| read.manifest,
-            .refused => |why| return try refuse(package, scratch, "{s}", .{why}),
+            .refused => |why| return refuse(diagnostics, .{ .manifest = why }, error.ManifestRefused),
         };
         package.manifest = manifest;
+        // The manifest's strings go with the arena on a refusal; the detail keeps a copy.
+        const entry = try scratch.dupe(u8, manifest.entry);
         switch (manifest.runtime) {
             .lua => {
-                const source = try read_file(scratch, io, dir, manifest.entry, SOURCE_BYTES_MAX) orelse
-                    return try refuse(package, scratch, "{s}: entry {s} is not readable or over 1 MiB", .{ root, manifest.entry });
+                const source = try read_file(scratch, io, dir, entry, SOURCE_BYTES_MAX) orelse
+                    return refuse(diagnostics, .{ .root = root, .entry = entry }, error.EntryUnreadable);
                 package.runtime = .{ .lua = undefined };
-                if (try package.runtime.lua.load(gpa, scratch, manifest.entry, source, config, harness)) |why| {
-                    return try refuse(package, scratch, "{s}", .{why});
-                }
+                var refused: lua_plugin.Diagnostics = .{};
+                package.runtime.lua.load(gpa, scratch, entry, source, config, harness, &refused) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => |refusal| return refuse(diagnostics, .{ .lua = refused }, refusal),
+                };
             },
             .native => {
-                const path = try std.fs.path.join(scratch, &.{ root, manifest.entry });
+                const path = try std.fs.path.join(scratch, &.{ root, entry });
                 package.runtime = .{ .native = undefined };
-                if (try package.runtime.native.load(gpa, scratch, path, config)) |why| {
-                    return try refuse(package, scratch, "{s}", .{why});
-                }
+                var refused: native_plugin.Diagnostics = .{};
+                package.runtime.native.load(gpa, scratch, path, config, &refused) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => |refusal| return refuse(diagnostics, .{ .native = refused }, refusal),
+                };
             },
         }
-        return null;
     }
 
     pub fn deinit(package: *Package) void {
@@ -90,6 +96,36 @@ pub const Package = struct {
     }
 };
 
+/// Why a package does not load.
+pub const LoadError = error{ WindowsUnsupported, ManifestRefused, EntryUnreadable } || lua_plugin.LoadError || native_plugin.LoadError;
+
+/// The detail of a refused package.
+pub const Diagnostics = struct {
+    root: []const u8 = "",
+    entry: []const u8 = "",
+    /// The refusal line of the manifest.
+    manifest: []const u8 = "",
+    lua: lua_plugin.Diagnostics = .{},
+    native: native_plugin.Diagnostics = .{},
+};
+
+/// The refusal line of `err`, in `arena`.
+pub fn describe(arena: Allocator, err: LoadError, diagnostics: Diagnostics) Allocator.Error![]const u8 {
+    const d = diagnostics;
+    return switch (err) {
+        error.WindowsUnsupported => "plugin packages do not load on Windows yet",
+        error.ManifestRefused => d.manifest,
+        error.EntryUnreadable => std.fmt.allocPrint(arena, "{s}: entry {s} is not readable or over 1 MiB", .{ d.root, d.entry }),
+        error.EntryTooLarge, error.EntryParse, error.RemovedGlobal, error.NodesMax => |lua_error| lua_plugin.describe(arena, lua_error, d.lua),
+        else => |native_error| native_plugin.describe(arena, native_error, d.native),
+    };
+}
+
+fn refuse(diagnostics: ?*Diagnostics, detail: Diagnostics, err: LoadError) LoadError {
+    if (diagnostics) |out| out.* = detail;
+    return err;
+}
+
 /// A manifest whose paths passed, with its text; or why the package is refused.
 pub const Read = union(enum) {
     manifest: struct { text: []const u8, manifest: manifest_module.Manifest },
@@ -105,21 +141,16 @@ pub fn read_manifest(arena: Allocator, scratch: Allocator, io: std.Io, dir: std.
         .manifest => |manifest| manifest,
         .refused => |why| return .{ .refused = try std.fmt.allocPrint(scratch, "{s}: {s}", .{ root, why }) },
     };
-    if (try path_refusal(scratch, io, dir, manifest.entry)) |why| {
-        return .{ .refused = try std.fmt.allocPrint(scratch, "{s}: entry {s}: {s}", .{ root, manifest.entry, why }) };
-    }
+    var part: []const u8 = "";
+    check_path(io, dir, manifest.entry, &part) catch |err| {
+        return .{ .refused = try std.fmt.allocPrint(scratch, "{s}: entry {s}: {s}", .{ root, manifest.entry, try describe_path(scratch, err, part) }) };
+    };
     for (manifest.modules) |module| {
-        if (try path_refusal(scratch, io, dir, module)) |why| {
-            return .{ .refused = try std.fmt.allocPrint(scratch, "{s}: module {s}: {s}", .{ root, module, why }) };
-        }
+        check_path(io, dir, module, &part) catch |err| {
+            return .{ .refused = try std.fmt.allocPrint(scratch, "{s}: module {s}: {s}", .{ root, module, try describe_path(scratch, err, part) }) };
+        };
     }
     return .{ .manifest = .{ .text = text, .manifest = manifest } };
-}
-
-fn refuse(package: *Package, scratch: Allocator, comptime format: []const u8, args: anytype) Allocator.Error![]const u8 {
-    const why = try std.fmt.allocPrint(scratch, format, args);
-    package.arena.deinit();
-    return why;
 }
 
 /// The registration: `register` with the input {}, then the descriptors. A failed call or a
@@ -138,28 +169,43 @@ fn read_file(scratch: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, 
     };
 }
 
-/// Why `path` may not be read in the package: a part that escapes, a link, or no regular
-/// file at the end. Null when it may.
-fn path_refusal(scratch: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) Allocator.Error!?[]const u8 {
-    if (!manifest_module.inside_package(path)) return "the path leaves the package";
+/// Why a path of the package may not be read.
+const PathError = error{ PathLeaves, PathPartsMax, PartMissing, PartLink, PathFolder, PartNotFolder, PartNotFile };
+
+/// The refusal line of `err`; `part` is the part of the path it names.
+fn describe_path(arena: Allocator, err: PathError, part: []const u8) Allocator.Error![]const u8 {
+    return switch (err) {
+        error.PathLeaves => "the path leaves the package",
+        error.PathPartsMax => "the path has too many parts",
+        error.PartMissing => std.fmt.allocPrint(arena, "{s} does not exist", .{part}),
+        error.PartLink => std.fmt.allocPrint(arena, "{s} is a symbolic link", .{part}),
+        error.PathFolder => "the path is a folder",
+        error.PartNotFolder => std.fmt.allocPrint(arena, "{s} is not a folder", .{part}),
+        error.PartNotFile => std.fmt.allocPrint(arena, "{s} is not a regular file", .{part}),
+    };
+}
+
+/// Refuses a `path` that may not be read in the package: a part that escapes, a link, or no
+/// regular file at the end. `part` gets the part a refusal names.
+fn check_path(io: std.Io, dir: std.Io.Dir, path: []const u8, part: *[]const u8) PathError!void {
+    if (!manifest_module.inside_package(path)) return error.PathLeaves;
     var parts: u32 = 0;
     var end: usize = 0;
     while (end < path.len) {
-        if (parts == PATH_PARTS_MAX) return "the path has too many parts";
+        if (parts == PATH_PARTS_MAX) return error.PathPartsMax;
         parts += 1;
         end = if (std.mem.findScalarPos(u8, path, end, '/')) |at| at else path.len;
         const last = end == path.len;
-        const stat = dir.statFile(io, path[0..end], .{ .follow_symlinks = false }) catch
-            return try std.fmt.allocPrint(scratch, "{s} does not exist", .{path[0..end]});
+        part.* = path[0..end];
+        const stat = dir.statFile(io, path[0..end], .{ .follow_symlinks = false }) catch return error.PartMissing;
         switch (stat.kind) {
-            .sym_link => return try std.fmt.allocPrint(scratch, "{s} is a symbolic link", .{path[0..end]}),
-            .directory => if (last) return "the path is a folder",
-            .file => if (!last) return try std.fmt.allocPrint(scratch, "{s} is not a folder", .{path[0..end]}),
-            else => return try std.fmt.allocPrint(scratch, "{s} is not a regular file", .{path[0..end]}),
+            .sym_link => return error.PartLink,
+            .directory => if (last) return error.PathFolder,
+            .file => if (!last) return error.PartNotFolder,
+            else => return error.PartNotFile,
         }
         end += 1;
     }
-    return null;
 }
 
 const testing = std.testing;
@@ -178,9 +224,13 @@ fn write_package(dir: std.Io.Dir, manifest: []const u8) !void {
 
 fn load_test(scratch: Allocator, dir: std.Io.Dir) !?[]const u8 {
     var package: Package = undefined;
-    const why = try package.load(testing.allocator, scratch, testing.io, dir, ".", "{}", null);
-    if (why == null) package.deinit();
-    return why;
+    var refused: Diagnostics = .{};
+    package.load(testing.allocator, scratch, testing.io, dir, ".", "{}", null, &refused) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |refusal| return try describe(scratch, refusal, refused),
+    };
+    package.deinit();
+    return null;
 }
 
 test "plugin package: a Lua package loads" {
@@ -201,7 +251,7 @@ test "plugin package: a Lua package registers its descriptors" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var package: Package = undefined;
-    _ = try package.load(testing.allocator, arena.allocator(), testing.io, tmp.dir, ".", "{}", null);
+    try package.load(testing.allocator, arena.allocator(), testing.io, tmp.dir, ".", "{}", null, null);
     defer package.deinit();
     const parsed = try register(arena.allocator(), package.as_plugin());
     try testing.expectEqualStrings("greet", parsed.descriptors[0].tool.id);
@@ -268,7 +318,7 @@ test "plugin package: a harness call during registration fails the registration"
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var package: Package = undefined;
-    _ = try package.load(testing.allocator, arena.allocator(), testing.io, tmp.dir, ".", "{}", null);
+    try package.load(testing.allocator, arena.allocator(), testing.io, tmp.dir, ".", "{}", null, null);
     defer package.deinit();
     try testing.expect((try register(arena.allocator(), package.as_plugin())) == .refused);
 }

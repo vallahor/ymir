@@ -101,7 +101,7 @@ pub const Channel = struct {
             const io = channel_state.web.client.io;
             channel_state.abort.set(io);
             // The channel ends: the outcome of the aborted request has no reader.
-            request.await(io) catch {};
+            request.await(io) catch |err| std.log.debug("mcp http: aborted request: {t}", .{err});
         }
         const gpa = channel_state.gpa;
         gpa.free(channel_state.body);
@@ -144,7 +144,8 @@ pub const Channel = struct {
     /// nothing is sent.
     pub fn close(channel_state: *Channel, timeout_ms: u32) Error!void {
         const deadline_ns = now_ns(channel_state.web.client.io) +| @as(u64, timeout_ms) * std.time.ns_per_ms;
-        channel_state.finish(deadline_ns, null) catch {};
+        // The request in flight ends first; its outcome has no reader.
+        channel_state.finish(deadline_ns, null) catch |err| std.log.debug("mcp http: close: {t}", .{err});
         if (channel_state.session_id_len == 0) return;
         channel_state.gpa.free(channel_state.body);
         channel_state.body = &.{};
@@ -180,7 +181,10 @@ pub const Channel = struct {
         while (true) {
             const until_ns = if (stop == null) deadline_ns else @min(deadline_ns, now_ns(io) +| @as(u64, POLL_MS) * std.time.ns_per_ms);
             const until: std.Io.Timeout = .{ .deadline = .{ .raw = .fromNanoseconds(until_ns), .clock = .awake } };
-            channel_state.finished.waitTimeout(io, until) catch {};
+            // The flag and the deadline below decide; the wait only blocks.
+            channel_state.finished.waitTimeout(io, until) catch |err| switch (err) {
+                error.Timeout, error.Canceled => {},
+            };
             if (channel_state.finished.isSet()) break;
             // The deadline comes before the stop: at the startup deadline the start of the
             // servers also sets the stop, and a late pass must read a timeout.
@@ -491,7 +495,10 @@ const FakeHttp = struct {
         fake.calls += 1;
         switch (fake.mode) {
             .hang_call => {
-                _ = request.server.reader.in.discardRemaining() catch {};
+                // Reads until the client closes the connection.
+                _ = request.server.reader.in.discardRemaining() catch |err| switch (err) {
+                    error.ReadFailed => return,
+                };
                 return;
             },
             .gone_once, .gone_changed => if (fake.calls == 1) return request.respond("", .{ .status = .not_found }),

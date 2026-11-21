@@ -144,7 +144,11 @@ pub fn read_layer(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: [
     }
 }
 
-fn io_failure(arena: std.mem.Allocator, err: anyerror, path: []const u8, what: []const u8) Error![]const u8 {
+const WriteError = std.Io.Dir.CreateFileAtomicError || std.Io.File.Writer.Error || std.Io.File.Atomic.ReplaceError;
+
+const IoError = std.Io.Dir.ReadFileAllocError || WriteError;
+
+fn io_failure(arena: std.mem.Allocator, err: IoError, path: []const u8, what: []const u8) Error![]const u8 {
     if (err == error.Canceled) return error.Canceled;
     if (err == error.OutOfMemory) return error.OutOfMemory;
     return std.fmt.allocPrint(arena, "{s}: {s} ({s})", .{ path, what, @errorName(err) });
@@ -407,7 +411,7 @@ pub fn write_checked(
     return .{ .written = members.items };
 }
 
-fn write_atomic(io: std.Io, dir: std.Io.Dir, path: []const u8, content: []const u8) !void {
+fn write_atomic(io: std.Io, dir: std.Io.Dir, path: []const u8, content: []const u8) WriteError!void {
     var atomic = try dir.createFileAtomic(io, path, .{ .make_path = true, .replace = true });
     defer atomic.deinit(io);
     // One write of the whole text: the file is new, so no buffer is needed between.

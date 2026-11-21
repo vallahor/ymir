@@ -91,7 +91,7 @@ fn reasoning_item(scratch: std.mem.Allocator, signature: []const u8) std.mem.All
         else => return false,
     };
     defer doc.deinit(scratch);
-    return std.mem.eql(u8, stream.string(&doc, stream.get(&doc, .root, "type")), "reasoning");
+    return std.meta.stringToEnum(ItemKind, stream.string(&doc, stream.get(&doc, .root, "type"))) == .reasoning;
 }
 
 fn write_item(w: *Writer, scratch: std.mem.Allocator, role: types.Role, block: types.Block, count: *u32) BuildError!void {
@@ -181,89 +181,115 @@ fn write_result(w: *Writer, result: types.ToolResult) Writer.Error!void {
 
 // Stream events
 
-fn is(kind: []const u8, name: []const u8) bool {
-    return std.mem.eql(u8, kind, name);
-}
+/// The event types that the stream reads; the others are skipped.
+const EventKind = enum {
+    @"response.output_text.delta",
+    @"response.reasoning_text.delta",
+    @"response.reasoning_summary_text.delta",
+    @"response.reasoning_summary_part.added",
+    @"response.output_item.added",
+    @"response.function_call_arguments.delta",
+    @"response.function_call_arguments.done",
+    @"response.output_item.done",
+    @"response.completed",
+    @"response.incomplete",
+    @"response.failed",
+    @"error",
+};
+
+/// The output item types that the stream reads.
+const ItemKind = enum { reasoning, function_call };
 
 /// One SSE frame's data into events. A stream needs a terminal event.
 pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
     const doc = (try state.parse(frame)) orelse return;
     const root: document.Index = .root;
     if (doc.tag(root) != .object) return;
-    const kind = stream.string(&doc, stream.get(&doc, root, "type"));
-    if (is(kind, "response.output_text.delta")) {
-        try state.emit(.{ .text_delta = stream.string(&doc, stream.get(&doc, root, "delta")) });
-    } else if (is(kind, "response.reasoning_text.delta")) {
-        try state.emit(.{ .thinking_delta = stream.string(&doc, stream.get(&doc, root, "delta")) });
-    } else if (is(kind, "response.reasoning_summary_text.delta")) {
-        const delta = stream.string(&doc, stream.get(&doc, root, "delta"));
-        if (delta.len == 0) return;
-        const output = stream.integer(&doc, stream.get(&doc, root, "output_index")) orelse 0;
-        const summary = stream.integer(&doc, stream.get(&doc, root, "summary_index")) orelse 0;
-        // Summary parts join with one blank line.
-        const boundary = state.summary_pending or output != state.summary_output or summary != state.summary_index;
-        if (state.has_summary and boundary) try state.emit(.{ .thinking_delta = "\n\n" });
-        try state.emit(.{ .thinking_delta = delta });
-        state.has_summary = true;
-        state.summary_pending = false;
-        state.summary_output = output;
-        state.summary_index = summary;
-    } else if (is(kind, "response.reasoning_summary_part.added")) {
-        state.summary_pending = true;
-    } else if (is(kind, "response.output_item.added")) {
-        const item = stream.get(&doc, root, "item");
-        const item_kind = stream.string(&doc, stream.get(&doc, item, "type"));
-        if (is(item_kind, "reasoning")) {
-            state.summary_pending = true;
-            try state.emit(.thinking_start);
-        } else if (is(item_kind, "function_call")) {
-            try tool_item(state, &doc, item, false);
-        }
-    } else if (is(kind, "response.function_call_arguments.delta")) {
-        const index = stream.small_index(&doc, stream.get(&doc, root, "output_index")) orelse return;
-        try state.tool_args(index, stream.string(&doc, stream.get(&doc, root, "delta")));
-    } else if (is(kind, "response.function_call_arguments.done")) {
-        const index = stream.small_index(&doc, stream.get(&doc, root, "output_index")) orelse return;
-        const arguments = stream.get(&doc, root, "arguments");
-        if (stream.is_string(&doc, arguments)) try state.tool_end(index, stream.string(&doc, arguments));
-    } else if (is(kind, "response.output_item.done")) {
-        const item = stream.get(&doc, root, "item");
-        const item_kind = stream.string(&doc, stream.get(&doc, item, "type"));
-        if (is(item_kind, "function_call")) {
-            try tool_item(state, &doc, item, true);
-        } else if (is(item_kind, "reasoning") and stream.string(&doc, stream.get(&doc, item, "encrypted_content")).len > 0) {
-            // The item as its bytes came: it goes back byte for byte.
-            var list: [32]members.Member = undefined;
-            const found = members.members(frame, &list) catch return;
-            const raw = members.find(found, "item") orelse return;
-            try state.emit(.{ .signature = try state.arena().dupe(u8, raw.value) });
-        }
-    } else if (is(kind, "response.completed") or is(kind, "response.incomplete")) {
-        const response = stream.get(&doc, root, "response");
-        const status = stream.string(&doc, stream.get(&doc, response, "status"));
-        if (is(status, "failed") or is(status, "cancelled")) {
-            const message = stream.string(&doc, stream.get(&doc, stream.get(&doc, response, "error"), "message"));
-            return state.fail(.fatal, if (message.len > 0) message else "the response did not complete");
-        }
-        state.usage = usage_of(&doc, stream.get(&doc, response, "usage"));
-        try state.emit(.{ .usage = state.usage });
-        if (is(kind, "response.incomplete")) {
-            const reason = stream.string(&doc, stream.get(&doc, stream.get(&doc, response, "incomplete_details"), "reason"));
-            if (is(reason, "max_output_tokens")) {
-                try state.tool_end_all();
-                return state.emit(.{ .stop = .length });
+    const kind = std.meta.stringToEnum(EventKind, stream.string(&doc, stream.get(&doc, root, "type"))) orelse return;
+    switch (kind) {
+        .@"response.output_text.delta" => {
+            try state.emit(.{ .text_delta = stream.string(&doc, stream.get(&doc, root, "delta")) });
+        },
+        .@"response.reasoning_text.delta" => {
+            try state.emit(.{ .thinking_delta = stream.string(&doc, stream.get(&doc, root, "delta")) });
+        },
+        .@"response.reasoning_summary_text.delta" => {
+            const delta = stream.string(&doc, stream.get(&doc, root, "delta"));
+            if (delta.len == 0) return;
+            const output = stream.integer(&doc, stream.get(&doc, root, "output_index")) orelse 0;
+            const summary = stream.integer(&doc, stream.get(&doc, root, "summary_index")) orelse 0;
+            // Summary parts join with one blank line.
+            const boundary = state.summary_pending or output != state.summary_output or summary != state.summary_index;
+            if (state.has_summary and boundary) try state.emit(.{ .thinking_delta = "\n\n" });
+            try state.emit(.{ .thinking_delta = delta });
+            state.has_summary = true;
+            state.summary_pending = false;
+            state.summary_output = output;
+            state.summary_index = summary;
+        },
+        .@"response.reasoning_summary_part.added" => state.summary_pending = true,
+        .@"response.output_item.added" => {
+            const item = stream.get(&doc, root, "item");
+            const item_kind = std.meta.stringToEnum(ItemKind, stream.string(&doc, stream.get(&doc, item, "type"))) orelse return;
+            switch (item_kind) {
+                .reasoning => {
+                    state.summary_pending = true;
+                    try state.emit(.thinking_start);
+                },
+                .function_call => try tool_item(state, &doc, item, false),
             }
-            return state.fail(.fatal, try state.print("the response is incomplete: {s}", .{reason}));
-        }
-        try state.tool_end_all();
-        try state.emit(.{ .stop = if (state.has_tools()) .tool_use else .end_turn });
-    } else if (is(kind, "response.failed") or is(kind, "error")) {
-        var failure = stream.get(&doc, root, "error");
-        if (failure == null) failure = stream.get(&doc, stream.get(&doc, root, "response"), "error");
-        const message = stream.string(&doc, stream.get(&doc, failure, "message"));
-        const code = stream.string(&doc, stream.get(&doc, failure, "code"));
-        const retryable = std.mem.find(u8, code, "rate_limit") != null or std.mem.find(u8, code, "server_error") != null;
-        try state.fail(if (retryable) .retryable else .fatal, if (message.len > 0) message else "the response failed");
+        },
+        .@"response.function_call_arguments.delta" => {
+            const index = stream.small_index(&doc, stream.get(&doc, root, "output_index")) orelse return;
+            try state.tool_args(index, stream.string(&doc, stream.get(&doc, root, "delta")));
+        },
+        .@"response.function_call_arguments.done" => {
+            const index = stream.small_index(&doc, stream.get(&doc, root, "output_index")) orelse return;
+            const arguments = stream.get(&doc, root, "arguments");
+            if (stream.is_string(&doc, arguments)) try state.tool_end(index, stream.string(&doc, arguments));
+        },
+        .@"response.output_item.done" => {
+            const item = stream.get(&doc, root, "item");
+            const item_kind = std.meta.stringToEnum(ItemKind, stream.string(&doc, stream.get(&doc, item, "type"))) orelse return;
+            switch (item_kind) {
+                .function_call => try tool_item(state, &doc, item, true),
+                .reasoning => if (stream.string(&doc, stream.get(&doc, item, "encrypted_content")).len > 0) {
+                    // The item as its bytes came: it goes back byte for byte.
+                    var list: [32]members.Member = undefined;
+                    const found = members.members(frame, &list) catch return;
+                    const raw = members.find(found, "item") orelse return;
+                    try state.emit(.{ .signature = try state.arena().dupe(u8, raw.value) });
+                },
+            }
+        },
+        .@"response.completed", .@"response.incomplete" => {
+            const response = stream.get(&doc, root, "response");
+            const status = stream.string(&doc, stream.get(&doc, response, "status"));
+            if (std.meta.stringToEnum(enum { failed, cancelled }, status) != null) {
+                const message = stream.string(&doc, stream.get(&doc, stream.get(&doc, response, "error"), "message"));
+                return state.fail(.fatal, if (message.len > 0) message else "the response did not complete");
+            }
+            state.usage = usage_of(&doc, stream.get(&doc, response, "usage"));
+            try state.emit(.{ .usage = state.usage });
+            if (kind == .@"response.incomplete") {
+                const reason = stream.string(&doc, stream.get(&doc, stream.get(&doc, response, "incomplete_details"), "reason"));
+                if (std.mem.eql(u8, reason, "max_output_tokens")) {
+                    try state.tool_end_all();
+                    return state.emit(.{ .stop = .length });
+                }
+                return state.fail(.fatal, try state.print("the response is incomplete: {s}", .{reason}));
+            }
+            try state.tool_end_all();
+            try state.emit(.{ .stop = if (state.has_tools()) .tool_use else .end_turn });
+        },
+        .@"response.failed", .@"error" => {
+            var failure = stream.get(&doc, root, "error");
+            if (failure == null) failure = stream.get(&doc, stream.get(&doc, root, "response"), "error");
+            const message = stream.string(&doc, stream.get(&doc, failure, "message"));
+            const code = stream.string(&doc, stream.get(&doc, failure, "code"));
+            const retryable = std.mem.find(u8, code, "rate_limit") != null or std.mem.find(u8, code, "server_error") != null;
+            try state.fail(if (retryable) .retryable else .fatal, if (message.len > 0) message else "the response failed");
+        },
     }
 }
 

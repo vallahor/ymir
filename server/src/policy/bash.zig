@@ -322,8 +322,8 @@ fn parse_source(parser: *Parser, source: Source) Error!void {
 fn redirect_action(parser: *Parser, lexer: *Lexer, kind: Redirect, target: []const u8) Error!void {
     switch (kind) {
         .write => {
-            if (std.mem.eql(u8, target, "/dev/null") or std.mem.eql(u8, target, "/dev/stdout") or
-                std.mem.eql(u8, target, "/dev/stderr")) return;
+            // A write to a standard device is no file write.
+            if (std.meta.stringToEnum(enum { @"/dev/null", @"/dev/stdout", @"/dev/stderr" }, target) != null) return;
             try parser.add(.file_write, try resolve(parser, target));
         },
         .read => try parser.add(.file_read, try resolve(parser, target)),
@@ -417,11 +417,31 @@ pub const Program = enum {
 /// The git sub-commands whose arguments name the action.
 const GitCommand = enum { push, reset, worktree, remote, stash, branch, clean };
 
-fn word_in(word: []const u8, list: []const []const u8) bool {
-    for (list) |item| {
-        if (std.mem.eql(u8, item, word)) return true;
-    }
-    return false;
+/// The options that the parse reads: of the wrappers, git and its sub-commands, curl and wget,
+/// rm.
+const Option = enum {
+    @"-S",
+    @"--split-string",
+    @"-C",
+    @"-u",
+    @"-s",
+    @"-k",
+    @"-n",
+    @"-c",
+    @"-f",
+    @"-d",
+    @"-D",
+    @"--delete",
+    @"--hard",
+    @"-o",
+    @"-O",
+    @"--output",
+    @"--output-document",
+    @"--recursive",
+};
+
+fn option_of(word: []const u8) ?Option {
+    return std.meta.stringToEnum(Option, word);
 }
 
 fn basename(word: []const u8) []const u8 {
@@ -471,15 +491,16 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
                 break;
             }
             at += 1;
-            if (wrapper == .env and (std.mem.eql(u8, option, "-S") or std.mem.eql(u8, option, "--split-string"))) {
+            const known = option_of(option);
+            if (wrapper == .env and (known == .@"-S" or known == .@"--split-string")) {
                 if (at < words.len) try parser.push_source(words[at], depth + 1);
                 return .env;
             }
             const takes_value = switch (wrapper) {
-                .env => std.mem.eql(u8, option, "-C") or std.mem.eql(u8, option, "-u"),
-                .timeout => std.mem.eql(u8, option, "-s") or std.mem.eql(u8, option, "-k"),
+                .env => known == .@"-C" or known == .@"-u",
+                .timeout => known == .@"-s" or known == .@"-k",
                 .xargs => option.len == 2 and std.mem.findScalar(u8, "IndLPsa", option[1]) != null,
-                .nice => std.mem.eql(u8, option, "-n"),
+                .nice => known == .@"-n",
                 else => false,
             };
             if (takes_value and at < words.len) at += 1;
@@ -502,7 +523,7 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
     };
     switch (program) {
         .sh, .bash, .zsh, .dash, .ksh => {
-            if (args.len >= 2 and std.mem.eql(u8, args[0], "-c")) {
+            if (args.len >= 2 and option_of(args[0]) == .@"-c") {
                 try parser.push_source(args[1], depth + 1);
             } else if (args.len == 0 or args[0][0] == '-') {
                 // A shell that reads its script from a pipe.
@@ -528,7 +549,8 @@ fn git_action(parser: *Parser, args: []const []const u8) Error!void {
     while (at < args.len and args[at].len > 0 and args[at][0] == '-') {
         const option = args[at];
         at += 1;
-        if ((std.mem.eql(u8, option, "-C") or std.mem.eql(u8, option, "-c")) and at < args.len) at += 1;
+        const known = option_of(option);
+        if ((known == .@"-C" or known == .@"-c") and at < args.len) at += 1;
     }
     if (at >= args.len) return;
     const sub = args[at];
@@ -536,21 +558,23 @@ fn git_action(parser: *Parser, args: []const []const u8) Error!void {
     var flag: []const u8 = "";
     if (std.meta.stringToEnum(GitCommand, sub)) |git_command| switch (git_command) {
         .push => for (rest) |arg| {
-            if (std.mem.eql(u8, arg, "-f") or std.mem.startsWith(u8, arg, "--force") or
+            const known = option_of(arg);
+            if (known == .@"-f" or std.mem.startsWith(u8, arg, "--force") or
                 (arg.len > 1 and arg[0] == '+'))
             {
                 flag = "force";
             }
-            if (std.mem.eql(u8, arg, "--delete") or std.mem.eql(u8, arg, "-d")) flag = "delete";
+            if (known == .@"--delete" or known == .@"-d") flag = "delete";
         },
-        .reset => if (word_in("--hard", rest)) {
-            flag = "hard";
+        .reset => for (rest) |arg| {
+            if (option_of(arg) == .@"--hard") flag = "hard";
         },
         .worktree, .remote, .stash => if (rest.len > 0) {
             flag = rest[0];
         },
         .branch => for (rest) |arg| {
-            if (std.mem.eql(u8, arg, "-d") or std.mem.eql(u8, arg, "-D") or std.mem.eql(u8, arg, "--delete")) flag = "delete";
+            const known = option_of(arg);
+            if (known == .@"-d" or known == .@"-D" or known == .@"--delete") flag = "delete";
         },
         .clean => for (rest) |arg| {
             if (arg.len > 1 and arg[0] == '-' and arg[1] != '-' and std.mem.findScalar(u8, arg, 'f') != null) flag = "force";
@@ -570,9 +594,9 @@ fn file_actions(parser: *Parser, program: ?Program, args: []const []const u8) Er
             skip_next = false;
             continue;
         }
+        const known = option_of(arg);
         if ((program == .curl or program == .wget) and
-            (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output") or std.mem.eql(u8, arg, "-O") or
-                std.mem.eql(u8, arg, "--output-document")))
+            (known == .@"-o" or known == .@"--output" or known == .@"-O" or known == .@"--output-document"))
         {
             if (i + 1 < args.len) try writes.append(parser.arena, args[i + 1]);
             skip_next = true;
@@ -628,7 +652,7 @@ fn file_actions(parser: *Parser, program: ?Program, args: []const []const u8) Er
 fn rm_lock(parser: *Parser, args: []const []const u8, items: []const []const u8) Error!void {
     var recursive = false;
     for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--recursive")) recursive = true;
+        if (option_of(arg) == .@"--recursive") recursive = true;
         if (arg.len > 1 and arg[0] == '-' and arg[1] != '-' and std.mem.findAny(u8, arg, "rR") != null) recursive = true;
     }
     if (!recursive) return;

@@ -116,13 +116,16 @@ const Tokenizer = struct {
     read_offset: usize = 0,
     last_kind: TokenKind = .invalid,
     held: ?Token = null,
-    /// error_state: sticky until scan reports it.
-    failed: bool = false,
+    /// The rune after a token is read when the next token starts: a bad rune there makes the
+    /// next token invalid, not the one before it.
+    advance_pending: bool = false,
     paren_depth: i32 = 0,
 };
 
-fn advance_rune(t: *Tokenizer) void {
-    if (t.failed) return;
+/// A NUL, a bad UTF-8 sequence or a BOM past the start: the scan gives an invalid token.
+const ScanError = error{BadRune};
+
+fn advance_rune(t: *Tokenizer) ScanError!void {
     if (t.read_offset < t.src.len) {
         t.offset = t.read_offset;
         var r: i32 = t.src[t.read_offset];
@@ -140,7 +143,7 @@ fn advance_rune(t: *Tokenizer) void {
         }
         t.read_offset += w;
         t.ch = r;
-        t.failed = bad;
+        if (bad) return error.BadRune;
     } else {
         t.offset = t.src.len;
         t.ch = -1;
@@ -152,51 +155,50 @@ fn peek_byte(t: *const Tokenizer, offset: usize) u8 {
     return 0;
 }
 
-fn scan_class(t: *Tokenizer) ?[]const u8 {
+fn scan_class(t: *Tokenizer) ScanError!?[]const u8 {
     const start = t.read_offset;
     // bounded: each pass reads a rune or returns
     while (true) {
-        advance_rune(t);
-        if (t.ch == -1 or t.failed) return null;
+        try advance_rune(t);
+        if (t.ch == -1) return null;
         if (t.ch == '\\') {
-            advance_rune(t);
+            try advance_rune(t);
             continue;
         }
         if (t.ch == ']') return t.src[start..t.offset];
     }
 }
 
-/// A bad rune sets the error state; this loop stops on it.
-fn scan_repeat(t: *Tokenizer) ?[]const u8 {
+/// A bad rune returns its error; this loop stops on it.
+fn scan_repeat(t: *Tokenizer) ScanError!?[]const u8 {
     const start = t.read_offset;
     while (true) {
-        advance_rune(t);
-        if (t.ch == -1 or t.failed) return null;
+        try advance_rune(t);
+        if (t.ch == -1) return null;
         if (t.ch == '}') return t.src[start..t.offset];
     }
 }
 
-fn scan_lazy(t: *Tokenizer) bool {
+fn scan_lazy(t: *Tokenizer) ScanError!bool {
     if (peek_byte(t, 0) == '?') {
-        advance_rune(t);
+        try advance_rune(t);
         return true;
     }
     return false;
 }
 
-fn scan_comment(t: *Tokenizer) void {
+fn scan_comment(t: *Tokenizer) ScanError!void {
     while (true) {
-        advance_rune(t);
-        if (t.failed) return; // a bad rune ends the reads
+        try advance_rune(t); // a bad rune ends the reads
         switch (t.ch) {
             -1 => return,
             '\n' => {
-                advance_rune(t);
+                try advance_rune(t);
                 return;
             },
             '\r' => {
-                advance_rune(t);
-                if (t.ch == '\n') advance_rune(t);
+                try advance_rune(t);
+                if (t.ch == '\n') try advance_rune(t);
                 return;
             },
             else => {},
@@ -204,27 +206,29 @@ fn scan_comment(t: *Tokenizer) void {
     }
 }
 
-fn scan_non_capture_group(t: *Tokenizer) bool {
+fn scan_non_capture_group(t: *Tokenizer) ScanError!bool {
     if (peek_byte(t, 0) == '?' and peek_byte(t, 1) == ':') {
-        advance_rune(t);
-        advance_rune(t);
+        try advance_rune(t);
+        try advance_rune(t);
         return true;
     }
     return false;
 }
 
 fn scan(t: *Tokenizer) Token {
-    const token = scan_token(t);
+    const token = scan_token(t) catch |err| switch (err) {
+        error.BadRune => Token{ .kind = .invalid, .pos = t.offset },
+    };
     t.last_kind = token.kind;
     return token;
 }
 
-fn scan_token(t: *Tokenizer) Token {
-    var pos = t.offset;
-    if (t.failed) {
-        t.failed = false;
-        return .{ .kind = .invalid, .pos = pos };
+fn scan_token(t: *Tokenizer) ScanError!Token {
+    if (t.advance_pending) {
+        t.advance_pending = false;
+        try advance_rune(t);
     }
+    var pos = t.offset;
     if (t.held) |h| {
         t.held = null;
         return h;
@@ -236,7 +240,7 @@ fn scan_token(t: *Tokenizer) Token {
         switch (t.ch) {
             -1 => return .{ .kind = .eof, .pos = pos },
             '\\' => {
-                advance_rune(t);
+                try advance_rune(t);
                 if (t.ch == -1) return .{ .kind = .eof, .pos = pos };
                 pos = t.offset;
                 switch (t.ch) {
@@ -290,23 +294,23 @@ fn scan_token(t: *Tokenizer) Token {
             },
             '.' => kind = .wildcard,
             '|' => kind = .alternate,
-            '*' => kind = if (scan_lazy(t)) .repeat_zero_lazy else .repeat_zero,
-            '+' => kind = if (scan_lazy(t)) .repeat_one_lazy else .repeat_one,
-            '?' => kind = if (scan_lazy(t)) .optional_lazy else .optional,
-            '[' => if (scan_class(t)) |text| {
+            '*' => kind = if (try scan_lazy(t)) .repeat_zero_lazy else .repeat_zero,
+            '+' => kind = if (try scan_lazy(t)) .repeat_one_lazy else .repeat_one,
+            '?' => kind = if (try scan_lazy(t)) .optional_lazy else .optional,
+            '[' => if (try scan_class(t)) |text| {
                 kind = .rune_class;
                 lit = text;
             } else {
                 kind = .eof;
             },
-            '{' => if (scan_repeat(t)) |text| {
+            '{' => if (try scan_repeat(t)) |text| {
                 kind = .repeat_n;
                 lit = text;
             } else {
                 kind = .eof;
             },
             '(' => {
-                kind = if (scan_non_capture_group(t)) .open_paren_non_capture else .open_paren;
+                kind = if (try scan_non_capture_group(t)) .open_paren_non_capture else .open_paren;
                 t.paren_depth += 1;
             },
             ')' => {
@@ -319,14 +323,14 @@ fn scan_token(t: *Tokenizer) Token {
                 if (t.ignore_whitespace) {
                     switch (t.ch) {
                         ' ', '\r', '\n', '\t', 0x0c => {
-                            advance_rune(t);
+                            try advance_rune(t);
                             continue;
                         },
                         else => {},
                     }
                 }
                 if (t.ch == '#' and t.paren_depth == 0) {
-                    scan_comment(t);
+                    try scan_comment(t);
                     continue;
                 }
                 kind = .rune;
@@ -335,11 +339,7 @@ fn scan_token(t: *Tokenizer) Token {
         }
         break;
     }
-    if (t.failed) {
-        t.failed = false;
-        return .{ .kind = .invalid, .pos = pos };
-    }
-    advance_rune(t);
+    t.advance_pending = true;
     // where Concatenate tokens go
     switch (kind) {
         .close_paren, .alternate, .optional, .optional_lazy, .repeat_zero, .repeat_zero_lazy, .repeat_one, .repeat_one_lazy, .repeat_n => {},
@@ -756,8 +756,7 @@ fn parse(b: *Builder, str: []const u8) ParseError!u32 {
     if (str.len == 0) return add(b, .{ .tag = .group });
     // about a node per pattern byte: no growth of the node arrays on the way
     try b.nodes.ensureTotalCapacity(b.arena, str.len + 8);
-    b.t = .{ .ignore_whitespace = b.flags.ignore_whitespace, .src = str };
-    advance_rune(&b.t);
+    b.t = .{ .ignore_whitespace = b.flags.ignore_whitespace, .src = str, .advance_pending = true };
     b.cur = scan(&b.t);
     if (b.cur.kind == .invalid) return error.BadRegex;
     return parse_expression(b, 0);

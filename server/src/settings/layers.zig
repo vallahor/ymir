@@ -201,44 +201,67 @@ fn valid_languages(document: *const Document) bool {
     return true;
 }
 
+/// The fields of a language entry.
+const LanguageField = enum {
+    id,
+    lsp_id,
+    grammar,
+    comment,
+    icon,
+    remove,
+    extensions,
+    files,
+    markers,
+    block,
+    interpreters,
+    tools,
+    test_files,
+    skills,
+    lint,
+    lsp,
+    @"test",
+    test_commands,
+    check_commands,
+};
+
 fn valid_language_field(document: *const Document, name: []const u8, value: Index) bool {
+    const field = std.meta.stringToEnum(LanguageField, name) orelse return false;
     const tag = document.tag(value);
-    if (tag == .null) return !std.mem.eql(u8, name, "id") and !std.mem.eql(u8, name, "remove");
-    const strings = [_][]const u8{ "id", "lsp_id", "grammar", "comment", "icon" };
-    const word_lists = [_][]const u8{ "extensions", "files", "markers", "block", "interpreters", "tools", "test_files", "skills" };
-    if (is_choice(&strings, name)) return tag == .string and document.string(value).len > 0;
-    if (std.mem.eql(u8, name, "remove")) return tag == .true or tag == .false;
-    if (is_choice(&word_lists, name)) {
-        if (!is_word_list(document, value)) return false;
-        if (!std.mem.eql(u8, name, "extensions")) return true;
-        for (0..document.len(value)) |position| {
-            const text = document.string(document.element(value, @intCast(position)));
-            if (text[0] != '.') return false;
-        }
-        return true;
+    if (tag == .null) return field != .id and field != .remove;
+    switch (field) {
+        .id, .lsp_id, .grammar, .comment, .icon => return tag == .string and document.string(value).len > 0,
+        .remove => return tag == .true or tag == .false,
+        .files, .markers, .block, .interpreters, .tools, .test_files, .skills => return is_word_list(document, value),
+        .extensions => {
+            if (!is_word_list(document, value)) return false;
+            for (0..document.len(value)) |position| {
+                const text = document.string(document.element(value, @intCast(position)));
+                if (text[0] != '.') return false;
+            }
+            return true;
+        },
+        .lint, .lsp => {
+            if (tag != .object) return false;
+            const id = document.find(value, "id") orelse return false;
+            return document.tag(id) == .string and document.string(id).len > 0;
+        },
+        .@"test" => return is_command(document, value),
+        .test_commands => {
+            if (tag != .array) return false;
+            for (0..document.len(value)) |position| {
+                if (!is_command(document, document.element(value, @intCast(position)))) return false;
+            }
+            return true;
+        },
+        .check_commands => {
+            if (tag != .array) return false;
+            for (0..document.len(value)) |position| {
+                const argv = document.element(value, @intCast(position));
+                if (!is_word_list(document, argv) or document.len(argv) == 0) return false;
+            }
+            return true;
+        },
     }
-    if (std.mem.eql(u8, name, "lint") or std.mem.eql(u8, name, "lsp")) {
-        if (tag != .object) return false;
-        const id = document.find(value, "id") orelse return false;
-        return document.tag(id) == .string and document.string(id).len > 0;
-    }
-    if (std.mem.eql(u8, name, "test")) return is_command(document, value);
-    if (std.mem.eql(u8, name, "test_commands")) {
-        if (tag != .array) return false;
-        for (0..document.len(value)) |position| {
-            if (!is_command(document, document.element(value, @intCast(position)))) return false;
-        }
-        return true;
-    }
-    if (std.mem.eql(u8, name, "check_commands")) {
-        if (tag != .array) return false;
-        for (0..document.len(value)) |position| {
-            const argv = document.element(value, @intCast(position));
-            if (!is_word_list(document, argv) or document.len(argv) == 0) return false;
-        }
-        return true;
-    }
-    return false;
 }
 
 /// An array of non-empty strings.
@@ -257,12 +280,14 @@ fn is_command(document: *const Document, value: Index) bool {
     var has_run = false;
     for (0..document.len(value)) |position| {
         const entry = document.member(value, @intCast(position));
-        if (std.mem.eql(u8, entry.name, "run")) {
-            if (!is_word_list(document, entry.value) or document.len(entry.value) == 0) return false;
-            has_run = true;
-        } else if (std.mem.eql(u8, entry.name, "format")) {
-            if (document.tag(entry.value) != .string) return false;
-        } else return false;
+        const field = std.meta.stringToEnum(enum { run, format }, entry.name) orelse return false;
+        switch (field) {
+            .run => {
+                if (!is_word_list(document, entry.value) or document.len(entry.value) == 0) return false;
+                has_run = true;
+            },
+            .format => if (document.tag(entry.value) != .string) return false,
+        }
     }
     return has_run;
 }
@@ -466,8 +491,7 @@ pub fn grants_of(arena: std.mem.Allocator, stack: *const Stack, key: []const u8)
 /// first; else the model's row of the effective `tools_mode_models`; else `tools_mode`.
 pub fn tools_codemode(gpa: std.mem.Allocator, stack: *const Stack, model: []const u8, env_value: ?[]const u8) std.mem.Allocator.Error!bool {
     if (env_value) |value| {
-        if (std.mem.eql(u8, value, "codemode")) return true;
-        if (std.mem.eql(u8, value, "all")) return false;
+        if (std.meta.stringToEnum(ToolsMode, value)) |mode| return mode == .codemode;
     }
     const rows = try merge(gpa, stack, "tools_mode_models");
     if (rows.value) |text| {
@@ -476,10 +500,19 @@ pub fn tools_codemode(gpa: std.mem.Allocator, stack: *const Stack, model: []cons
             else => unreachable, // merge gives only valid values
         };
         defer document.deinit(gpa);
-        if (document.find(.root, model)) |row| return std.mem.eql(u8, document.string(row), "codemode");
+        if (document.find(.root, model)) |row| return std.meta.stringToEnum(ToolsMode, document.string(row)) == .codemode;
     }
     const mode = try merge(gpa, stack, "tools_mode");
-    return std.mem.eql(u8, plain_string(mode.value.?).?, "codemode");
+    // merge gives only one of the table's choices, and they are the mode's tags.
+    return std.meta.stringToEnum(ToolsMode, plain_string(mode.value.?).?).? == .codemode;
+}
+
+/// The values of `tools_mode` and of the rows of `tools_mode_models`.
+const ToolsMode = enum { all, codemode };
+
+comptime {
+    assert(table.TOOLS_MODES.len == std.enums.values(ToolsMode).len);
+    for (table.TOOLS_MODES) |text| assert(std.meta.stringToEnum(ToolsMode, text) != null);
 }
 
 /// One name of the test_parsers setting: Lua source, or (`file`) the path of a .lua file that
@@ -528,8 +561,15 @@ fn names_lua_file(text: []const u8) bool {
 /// The `auto_download` setting: true when it is on.
 pub fn auto_download(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!bool {
     const merged = try merge(gpa, stack, "auto_download");
-    // merge gives only one of the table's choices.
-    return std.mem.eql(u8, plain_string(merged.value.?).?, "on");
+    // merge gives only one of the table's choices, and they are the tags.
+    return std.meta.stringToEnum(OnOff, plain_string(merged.value.?).?).? == .on;
+}
+
+/// The values of the on/off choices (`auto_download`, `sandbox`).
+const OnOff = enum { on, off };
+
+comptime {
+    for (table.ON_OFF ++ table.OFF_ON ++ table.SANDBOX_VALUES) |text| assert(std.meta.stringToEnum(OnOff, text) != null);
 }
 
 /// The `codemode_stream` setting as the stream's mode. `env_value` (YMIR_CODEMODE_STREAM)
@@ -598,7 +638,7 @@ pub fn shared_narrow(
 fn not_wider(key: table.Key, value: []const u8, base: []const u8) bool {
     const v = plain_string(value) orelse return false;
     const order: []const []const u8 = switch (key) {
-        .sandbox => return std.mem.eql(u8, v, "on"),
+        .sandbox => return std.meta.stringToEnum(OnOff, v) == .on,
         .mode => &table.MODES,
         .sandbox_net => &table.SANDBOX_NET_VALUES,
         .sandbox_bash => &table.SANDBOX_BASH_VALUES,
@@ -625,7 +665,7 @@ fn policy_narrow(arena: std.mem.Allocator, text: []const u8, ignored: *std.Array
     if (!valid_document(&document, table.find("policy").?)) return text;
     for (0..document.len(.root)) |position| {
         const name = document.member(.root, @intCast(position)).name;
-        if (std.mem.eql(u8, name, "rules")) continue;
+        if (std.meta.stringToEnum(enum { rules }, name) != null) continue;
         try ignored.append(arena, try std.fmt.allocPrint(arena, "policy.{s}: the shared project file gives only deny and ask rules", .{name}));
     }
     var out: std.Io.Writer.Allocating = .init(arena);

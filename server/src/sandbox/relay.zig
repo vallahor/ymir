@@ -35,26 +35,31 @@ pub const Args = struct {
     command: []const []const u8,
 };
 
+/// The options of `net-relay`; `--` starts the command.
+const Option = enum { @"--", @"--socket", @"--listen" };
+
 /// The arguments after `net-relay`; null: not the usage.
 pub fn parse(args: []const []const u8) ?Args {
     var socket: ?[]const u8 = null;
     var ports: ?[2]u16 = null;
     var index: usize = 0;
     while (index < args.len) : (index += 2) {
-        const arg = args[index];
-        if (std.mem.eql(u8, arg, "--")) {
+        const option = std.meta.stringToEnum(Option, args[index]) orelse return null;
+        if (option == .@"--") {
             const command = args[index + 1 ..];
             if (command.len == 0 or command.len > COMMAND_WORDS_MAX) return null;
             return .{ .socket = socket orelse return null, .ports = ports orelse return null, .command = command };
         }
         if (index + 1 >= args.len) return null;
         const value = args[index + 1];
-        if (std.mem.eql(u8, arg, "--socket")) {
-            if (value.len == 0) return null;
-            socket = value;
-        } else if (std.mem.eql(u8, arg, "--listen")) {
-            ports = parse_ports(value) orelse return null;
-        } else return null;
+        switch (option) {
+            .@"--" => unreachable,
+            .@"--socket" => {
+                if (value.len == 0) return null;
+                socket = value;
+            },
+            .@"--listen" => ports = parse_ports(value) orelse return null,
+        }
     }
     return null;
 }
@@ -290,7 +295,7 @@ test "sandbox relay: both ports forward to the proxy socket" {
     var fake_proxy = try address.listen(io, .{});
     defer fake_proxy.deinit(io);
     // The test owns the file; a failed removal leaves only a stale name in /tmp.
-    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch |err| std.log.debug("relay test: remove {s}: {t}", .{ path, err });
     var serving = try io.concurrent(tag_serve, .{ &fake_proxy, io, 2 });
     defer serving.cancel(io);
 

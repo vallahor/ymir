@@ -45,46 +45,110 @@ pub const Result = struct {
 
 const MAX_INT = std.math.maxInt(isize);
 
-/// The request's result in res, or an error text for the script.
-pub fn run(gpa: Allocator, req: Request, res: *Result) Allocator.Error!?[]const u8 {
+/// A failed call; `describe` gives the script its text.
+pub const Error = match.PatternError || regex.ExecError || error{
+    BadRequest,
+    CountNotInteger,
+    InitNotInteger,
+    EmptyLiteral,
+    BadResult,
+    BadPercent,
+    InvalidReplacementIndex,
+    ResultTooLarge,
+};
+
+/// The capture index of `InvalidCaptureIndex` and `InvalidReplacementIndex`.
+pub const Diagnostics = match.Diagnostics;
+
+const CAPTURE_INDEX_TEXTS = [_][]const u8{
+    "invalid capture index %0", "invalid capture index %1", "invalid capture index %2",
+    "invalid capture index %3", "invalid capture index %4", "invalid capture index %5",
+    "invalid capture index %6", "invalid capture index %7", "invalid capture index %8",
+    "invalid capture index %9",
+};
+
+const REPLACEMENT_INDEX_TEXTS = [_][]const u8{
+    "invalid capture index %0 in replacement string", "invalid capture index %1 in replacement string",
+    "invalid capture index %2 in replacement string", "invalid capture index %3 in replacement string",
+    "invalid capture index %4 in replacement string", "invalid capture index %5 in replacement string",
+    "invalid capture index %6 in replacement string", "invalid capture index %7 in replacement string",
+    "invalid capture index %8 in replacement string", "invalid capture index %9 in replacement string",
+};
+
+const BAD_PERCENT = "invalid use of '%' in replacement string (%% is a %)";
+
+const BAD_REGEX_TEXT = "bad regex: check ( ) [ ] { } and escapes; RE2-like syntax: \\d \\w \\s \\b, (?:...), (?i) at the start, *? +?; no backreferences, lookaround or \\x escapes; at most 9 groups";
+
+/// The script's text of a failed call.
+pub fn describe(err: Error, diagnostics: Diagnostics) []const u8 {
+    return switch (err) {
+        error.BadRequest => "invalid regex request",
+        error.CountNotInteger => "n must be an integer",
+        error.InitNotInteger => "init must be an integer",
+        error.EmptyLiteral => "the text to find is empty",
+        error.BadResult => "invalid regex result",
+        error.BadPercent => BAD_PERCENT,
+        error.InvalidReplacementIndex => REPLACEMENT_INDEX_TEXTS[diagnostics.capture_index orelse 0],
+        error.ResultTooLarge => "gsub result over 16 MiB",
+        error.StepLimit => "pattern too complex (step limit): narrow the pattern or match per line",
+        error.EndsWithPercent => "malformed pattern (ends with '%')",
+        error.MissingBracket => "malformed pattern (missing ']')",
+        error.MissingBalanceArguments => "malformed pattern (missing arguments to '%b')",
+        error.TooManyCaptures => "too many captures",
+        error.InvalidPatternCapture => "invalid pattern capture",
+        error.InvalidCaptureIndex => if (diagnostics.capture_index) |index| CAPTURE_INDEX_TEXTS[index] else "invalid capture index",
+        error.TooComplex => "pattern too complex",
+        error.MissingFrontierBracket => "missing '[' after '%f' in pattern",
+        error.MatchLimit => "match limit: over 10000 matches; match per line (for l in string.lines(s)) or narrow the pattern",
+        error.UnfinishedCapture => "unfinished capture",
+        error.PatternTooLong => "pattern limit (4096 bytes)",
+        error.InitPastEnd => "init is past the end of the string",
+        error.UnknownFlag => "unknown flag: flags are i (ignore case), m (^ and $ at each line) and x (ignore spaces)",
+        error.PosixClass => "POSIX classes such as [[:alpha:]] are not supported: use [A-Za-z], \\d, \\w or \\s",
+        error.NestTooDeep => "pattern nests groups too deep (64)",
+        error.ProgramTooBig => "pattern too large once compiled (repeat counts multiply it)",
+        error.BadRegex => BAD_REGEX_TEXT,
+        error.SubjectTooLarge => "regex subject too large for this pattern: match per line (for l in string.lines(s)), or simplify the pattern",
+        error.MemoryLimit => "regex memory limit: match per line (for l in string.lines(s)), or use fewer groups ((?:...) does not capture)",
+        error.WorkLimit => "regex work limit for one call: match per line (for l in string.lines(s)), or simplify the pattern",
+        error.RegexMatchLimit => "regex match limit: over 10000 matches; match per line (for l in string.lines(s)) or narrow the pattern",
+        error.IntsLimit => "regex match limit (too many matches x groups in one call)",
+    };
+}
+
+/// The request's result in res. A failure fills diagnostics for `describe`.
+pub fn run(gpa: Allocator, req: Request, res: *Result, diagnostics: ?*Diagnostics) (Error || Allocator.Error)!void {
     const s = req.s;
-    if (req.lua and req.flags.len > 0) return "invalid regex request";
+    if (req.lua and req.flags.len > 0) return error.BadRequest;
     res.more = -1;
     switch (req.op) {
         'f' => {
-            const ia = init_arg(req.init, s.len);
-            if (ia.err) |e| return e;
+            const ia = try init_arg(req.init, s.len);
             res.groups = 1;
             if (!ia.past) {
-                const r = if (req.lua)
-                    try match.text_match_scan(gpa, s, req.pattern, .find, ia.off, 1, false, &res.ints, -1)
+                res.groups = if (req.lua)
+                    try match.text_match_scan(gpa, s, req.pattern, .find, ia.off, 1, false, &res.ints, -1, diagnostics)
                 else
                     try regex.exec(gpa, s, req.pattern, req.flags, ia.off, 1, &res.ints, false, regex.INTS_MAX, -1);
-                res.groups = r.groups;
-                if (r.err) |e| return e;
             }
-            return null;
         },
         'g', 'G' => {
-            var want = count_arg(req.n) orelse return "n must be an integer";
+            var want = count_arg(req.n) orelse return error.CountNotInteger;
             want = @min(want, regex.MATCHES_MAX);
             var from: isize = 0;
             var last: isize = -1;
             if (req.init.len > 0) {
                 // string.gmatch(s, p, init) (Lua 5.4), or the next batch
-                const ia = init_arg(req.init, s.len);
-                if (ia.err) |e| return e;
+                const ia = try init_arg(req.init, s.len);
                 from = ia.off;
                 if (ia.past) want = 0;
             }
             if (req.last.len > 0) {
-                const v = int_arg(req.last) orelse return "invalid regex request";
-                if (v < -1 or v > s.len) return "invalid regex request";
+                const v = int_arg(req.last) orelse return error.BadRequest;
+                if (v < -1 or v > s.len) return error.BadRequest;
                 last = v;
             }
-            const r = try scan(gpa, s, req.pattern, req.flags, req.lua, false, if (req.op == 'g') .gmatch else .gsub, from, last, want, &res.ints);
-            res.groups = r.groups;
-            if (r.err) |e| return e;
+            res.groups = try scan(gpa, s, req.pattern, req.flags, req.lua, false, if (req.op == 'g') .gmatch else .gsub, from, last, want, &res.ints, diagnostics);
             const per = 2 * res.groups;
             var more = want > 0 and res.ints.items.len / per == want;
             if (res.ints.items.len > regex.INTS_MAX) { // whole matches that fit, the rest in the next batch
@@ -92,60 +156,55 @@ pub fn run(gpa: Allocator, req: Request, res: *Result) Allocator.Error!?[]const 
                 more = true;
             }
             res.more = if (more) 1 else 0;
-            return null;
         },
-        's', 'l' => return replace(gpa, req, req.op == 'l', res),
-        else => return "invalid regex request",
+        's', 'l' => try replace(gpa, req, req.op == 'l', res, diagnostics),
+        else => return error.BadRequest,
     }
 }
 
 /// One batch of matches: at most max_n from byte from (0-based), after a match of the same scan
-/// that ended at last (-1: none). literal: pattern is plain text.
-fn scan(gpa: Allocator, s: []const u8, pattern: []const u8, flags: []const u8, lua: bool, literal: bool, mode: match.Scan, from: isize, last: isize, max_n: usize, ints: *std.ArrayList(i64)) Allocator.Error!match.Scanned {
+/// that ended at last (-1: none). literal: pattern is plain text. Returns the groups per match.
+fn scan(gpa: Allocator, s: []const u8, pattern: []const u8, flags: []const u8, lua: bool, literal: bool, mode: match.Scan, from: isize, last: isize, max_n: usize, ints: *std.ArrayList(i64), diagnostics: ?*Diagnostics) (Error || Allocator.Error)!usize {
     if (literal) {
-        if (pattern.len == 0) return .{ .groups = 1, .err = "the text to find is empty" };
+        if (pattern.len == 0) return error.EmptyLiteral;
         var pos: usize = @intCast(from);
         while (ints.items.len / 2 < max_n) {
             const i = std.mem.find(u8, s[pos..], pattern) orelse break;
             try ints.appendSlice(gpa, &.{ @intCast(pos + i), @intCast(pos + i + pattern.len) });
             pos += i + pattern.len;
         }
-        return .{ .groups = 1 };
+        return 1;
     }
-    if (max_n == 0) return .{ .groups = 1 };
-    if (lua) return match.text_match_scan(gpa, s, pattern, mode, from, max_n, false, ints, last);
+    if (max_n == 0) return 1;
+    if (lua) return match.text_match_scan(gpa, s, pattern, mode, from, max_n, false, ints, last, diagnostics);
     return regex.exec(gpa, s, pattern, flags, from, max_n, ints, false, std.math.maxInt(usize), last);
 }
 
 /// gsub with a replacement string, or a literal replace: every match up to n. Past one batch of
 /// matches, two passes: the first sizes the result batch by batch, the second writes it.
-fn replace(gpa: Allocator, req: Request, literal: bool, res: *Result) Allocator.Error!?[]const u8 {
+fn replace(gpa: Allocator, req: Request, literal: bool, res: *Result, diagnostics: ?*Diagnostics) (Error || Allocator.Error)!void {
     const s = req.s;
     const ints = &res.ints;
     var limit: usize = std.math.maxInt(usize);
     if (req.n.len > 0) {
-        const v = int_arg(req.n) orelse return "n must be an integer";
+        const v = int_arg(req.n) orelse return error.CountNotInteger;
         limit = @intCast(@max(v, 0));
     }
-    const r = try scan(gpa, s, req.pattern, req.flags, req.lua, literal, .gsub, 0, -1, @min(limit, regex.MATCHES_MAX), ints);
-    if (r.err) |e| return e;
-    const groups = r.groups;
+    const groups = try scan(gpa, s, req.pattern, req.flags, req.lua, literal, .gsub, 0, -1, @min(limit, regex.MATCHES_MAX), ints, diagnostics);
     const per = 2 * groups;
     var count = ints.items.len / per;
     const first: i64 = if (count > 0) ints.items[0] else -1;
     var out: []u8 = undefined;
     if (count < regex.MATCHES_MAX or count == limit) {
-        const sub = try substitute(gpa, s, req.repl, ints.items, groups, literal, req.lua);
-        if (sub.err) |e| return e;
-        out = sub.out;
+        out = try substitute(gpa, s, req.repl, ints.items, groups, literal, req.lua, diagnostics);
     } else {
-        if (repl_check(req.repl, ints.items, groups, literal, req.lua)) |e| return e;
+        try repl_check(req.repl, ints.items, groups, literal, req.lua, diagnostics);
         var b: std.ArrayList(u8) = .empty;
         errdefer b.deinit(gpa);
         var size: usize = 0;
         for ([_]bool{ false, true }) |write| {
             if (write) {
-                if (size > regex.RESULT_MAX) return "gsub result over 16 MiB";
+                if (size > regex.RESULT_MAX) return error.ResultTooLarge;
                 try b.ensureTotalCapacityPrecise(gpa, size);
             }
             var pos: usize = 0;
@@ -156,8 +215,7 @@ fn replace(gpa: Allocator, req: Request, literal: bool, res: *Result) Allocator.
                 if (total > 0 or write) { // the first pass has its first batch already
                     ints.clearRetainingCapacity();
                     const ip: isize = @intCast(pos);
-                    const x = try scan(gpa, s, req.pattern, req.flags, req.lua, literal, .gsub, ip, if (total > 0) ip else -1, @min(limit - total, regex.MATCHES_MAX), ints);
-                    if (x.err) |e| return e;
+                    _ = try scan(gpa, s, req.pattern, req.flags, req.lua, literal, .gsub, ip, if (total > 0) ip else -1, @min(limit - total, regex.MATCHES_MAX), ints, diagnostics);
                 }
                 const k = ints.items.len / per;
                 const pass = repl_pass(if (write) &b else null, s, req.repl, ints.items, k, groups, literal, pos);
@@ -176,7 +234,6 @@ fn replace(gpa: Allocator, req: Request, literal: bool, res: *Result) Allocator.
     res.out = out;
     res.count = count;
     res.first = first;
-    return null;
 }
 
 /// A script number as text ("3", "-1", "2.0") to an integer.
@@ -187,12 +244,12 @@ fn int_arg(text: []const u8) ?isize {
     return @intFromFloat(std.math.clamp(x, -1e15, 1e15));
 }
 
-const InitArg = struct { off: isize = 0, past: bool = false, err: ?[]const u8 = null };
+const InitArg = struct { off: isize = 0, past: bool = false };
 
 /// init (1-based, negative from the end, "" = 1) to a 0-based offset; past: beyond the end.
-pub fn init_arg(text: []const u8, n: usize) InitArg {
+pub fn init_arg(text: []const u8, n: usize) error{InitNotInteger}!InitArg {
     if (text.len == 0) return .{};
-    var v = int_arg(text) orelse return .{ .err = "init must be an integer" };
+    var v = int_arg(text) orelse return error.InitNotInteger;
     const len: isize = @intCast(n);
     if (v < 0) {
         v = @max(len + v + 1, 1);
@@ -208,36 +265,28 @@ fn count_arg(text: []const u8) ?usize {
     return @intCast(@max(v, 0));
 }
 
-const CAPTURE_INDEX_TEXTS = [_][]const u8{
-    "invalid capture index %0 in replacement string", "invalid capture index %1 in replacement string",
-    "invalid capture index %2 in replacement string", "invalid capture index %3 in replacement string",
-    "invalid capture index %4 in replacement string", "invalid capture index %5 in replacement string",
-    "invalid capture index %6 in replacement string", "invalid capture index %7 in replacement string",
-    "invalid capture index %8 in replacement string", "invalid capture index %9 in replacement string",
-};
-
-const BAD_PERCENT = "invalid use of '%' in replacement string (%% is a %)";
-
 /// The replacement's check, once: %0-%9 (whole match, captures) and %%; ints: the first
 /// batch's matches. lua: string.gsub (stock Lua checks the replacement only at a match).
-fn repl_check(repl: []const u8, ints: []const i64, groups: usize, raw: bool, lua: bool) ?[]const u8 {
-    if (groups < 1 or ints.len % (2 * groups) != 0) return "invalid regex result";
+fn repl_check(repl: []const u8, ints: []const i64, groups: usize, raw: bool, lua: bool, diagnostics: ?*Diagnostics) error{ BadResult, BadPercent, InvalidReplacementIndex, UnfinishedCapture }!void {
+    if (groups < 1 or ints.len % (2 * groups) != 0) return error.BadResult;
     const matches = ints.len / (2 * groups);
-    if (raw or (lua and matches == 0)) return null;
+    if (raw or (lua and matches == 0)) return;
     var i: usize = 0;
     while (i < repl.len) : (i += 1) {
         if (repl[i] != '%') continue;
         i += 1;
-        if (i == repl.len) return BAD_PERCENT;
+        if (i == repl.len) return error.BadPercent;
         const d = repl[i];
         if (d == '%') continue;
-        if (d < '0' or d > '9') return BAD_PERCENT;
-        const g: usize = d - '0';
-        if (g >= groups and !(groups == 1 and g == 1)) return CAPTURE_INDEX_TEXTS[g];
+        if (d < '0' or d > '9') return error.BadPercent;
+        const g: u8 = d - '0';
+        if (g >= groups and !(groups == 1 and g == 1)) {
+            if (diagnostics) |x| x.capture_index = g;
+            return error.InvalidReplacementIndex;
+        }
         // the first match's spans; re.gsub checks the replacement with no match too
-        if (g > 0 and groups > 1 and matches > 0 and ints[2 * g + 1] == -3) return "unfinished capture";
+        if (g > 0 and groups > 1 and matches > 0 and ints[2 * g + 1] == -3) return error.UnfinishedCapture;
     }
-    return null;
 }
 
 const Pass = struct { size: usize, next: usize };
@@ -282,21 +331,19 @@ fn part(s: []const u8, ints: []const i64, base: usize, g: usize, groups: usize, 
     return s[@intCast(a)..@intCast(b)];
 }
 
-const Substituted = struct { out: []u8 = &.{}, err: ?[]const u8 = null };
-
 /// s with each match (ints: groups pairs per match) replaced: raw, or with %0-%9 and %%.
-fn substitute(gpa: Allocator, s: []const u8, repl: []const u8, ints: []const i64, groups: usize, raw: bool, lua: bool) Allocator.Error!Substituted {
-    if (repl_check(repl, ints, groups, raw, lua)) |e| return .{ .err = e };
+fn substitute(gpa: Allocator, s: []const u8, repl: []const u8, ints: []const i64, groups: usize, raw: bool, lua: bool, diagnostics: ?*Diagnostics) (Error || Allocator.Error)![]u8 {
+    try repl_check(repl, ints, groups, raw, lua, diagnostics);
     const matches = ints.len / (2 * groups);
     const sized = repl_pass(null, s, repl, ints, matches, groups, raw, 0);
     const size = sized.size + s.len - sized.next;
-    if (size > regex.RESULT_MAX) return .{ .err = "gsub result over 16 MiB" };
+    if (size > regex.RESULT_MAX) return error.ResultTooLarge;
     var b: std.ArrayList(u8) = try .initCapacity(gpa, size);
     errdefer b.deinit(gpa);
     const pass = repl_pass(&b, s, repl, ints, matches, groups, raw, 0);
     b.appendSliceAssumeCapacity(s[pass.next..]);
     assert(b.items.len == size);
-    return .{ .out = try b.toOwnedSlice(gpa) };
+    return b.toOwnedSlice(gpa);
 }
 
 const testing = std.testing;
@@ -313,15 +360,16 @@ test "gsub requests replace with captures, counts and limits" {
     for (cases) |c| {
         var res: Result = .{};
         defer res.deinit(testing.allocator);
-        const e = try run(testing.allocator, .{ .op = 's', .lua = true, .pattern = c.p, .repl = c.r, .s = c.s, .n = c.n }, &res);
-        try testing.expect(e == null);
+        try run(testing.allocator, .{ .op = 's', .lua = true, .pattern = c.p, .repl = c.r, .s = c.s, .n = c.n }, &res, null);
         try testing.expectEqualStrings(c.out, res.out);
         try testing.expectEqual(c.count, res.count);
     }
     var res: Result = .{};
     defer res.deinit(testing.allocator);
-    const e = try run(testing.allocator, .{ .op = 's', .lua = true, .pattern = "b", .repl = "%2", .s = "abc" }, &res);
-    try testing.expectEqualStrings("invalid capture index %2 in replacement string", e.?);
+    var diagnostics: Diagnostics = .{};
+    const failed = run(testing.allocator, .{ .op = 's', .lua = true, .pattern = "b", .repl = "%2", .s = "abc" }, &res, &diagnostics);
+    try testing.expectError(error.InvalidReplacementIndex, failed);
+    try testing.expectEqualStrings("invalid capture index %2 in replacement string", describe(error.InvalidReplacementIndex, diagnostics));
 }
 
 test "a gsub past one batch runs in two passes" {
@@ -331,8 +379,7 @@ test "a gsub past one batch runs in two passes" {
     @memset(s, 'a');
     var res: Result = .{};
     defer res.deinit(testing.allocator);
-    const e = try run(testing.allocator, .{ .op = 's', .lua = true, .pattern = "a", .repl = "bb", .s = s }, &res);
-    try testing.expect(e == null);
+    try run(testing.allocator, .{ .op = 's', .lua = true, .pattern = "a", .repl = "bb", .s = s }, &res, null);
     try testing.expectEqual(s.len, res.count);
     try testing.expectEqual(2 * s.len, res.out.len);
 }

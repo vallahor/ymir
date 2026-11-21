@@ -3,7 +3,7 @@
 //! semantics: bytes, C-locale ASCII classes, sets, %b, %f, back references, position captures.
 //! Two bounds on the work: a step count capped at `STEPS_MAX` (Lua patterns backtrack) and the
 //! recursion depth `CALLS_MAX`. No stop poll (deadline, cancel) runs inside a match. An error sets `err`; every function then fails at once, so
-//! the match unwinds.
+//! the match unwinds. regex/call.zig `describe` gives the text of each error.
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -18,6 +18,24 @@ const CAP_POSITION: isize = -2;
 /// No match (C's NULL).
 const NO: isize = -1;
 
+/// A pattern that cannot be matched, or a limit of the match.
+pub const PatternError = error{
+    StepLimit,
+    EndsWithPercent,
+    MissingBracket,
+    MissingBalanceArguments,
+    TooManyCaptures,
+    InvalidPatternCapture,
+    InvalidCaptureIndex,
+    TooComplex,
+    MissingFrontierBracket,
+    MatchLimit,
+    UnfinishedCapture,
+};
+
+/// The detail of a failed call: the capture index of `InvalidCaptureIndex` (null: not 0-9).
+pub const Diagnostics = struct { capture_index: ?u8 = null };
+
 pub const MatchState = struct {
     /// The subject and the pattern: input slices that live for the call (skill rule 4).
     src: []const u8,
@@ -27,12 +45,14 @@ pub const MatchState = struct {
     capture: [CAPTURES_MAX]struct { init: isize, len: isize } = undefined,
     steps: u64 = 0,
     steps_limit: u64 = STEPS_MAX,
-    err: ?[]const u8 = null,
+    /// The first failure: the recursive match returns `NO` up to the scan, which returns it.
+    err: ?PatternError = null,
+    capture_index: ?u8 = null,
 };
 
-fn fail(ms: *MatchState, msg: []const u8) isize {
+fn fail(ms: *MatchState, err: PatternError) isize {
     @branchHint(.cold);
-    if (ms.err == null) ms.err = msg;
+    if (ms.err == null) ms.err = err;
     return NO;
 }
 
@@ -40,7 +60,7 @@ fn step(ms: *MatchState) bool {
     ms.steps += 1;
     if (ms.steps > ms.steps_limit) {
         @branchHint(.cold);
-        _ = fail(ms, "pattern too complex (step limit): narrow the pattern or match per line");
+        _ = fail(ms, error.StepLimit);
         return false;
     }
     return ms.err == null;
@@ -60,14 +80,14 @@ fn class_end(ms: *MatchState, p_in: isize) isize {
     const c = ms.pat[@intCast(p)];
     p += 1;
     if (c == '%') {
-        if (p >= len_of(ms.pat)) return fail(ms, "malformed pattern (ends with '%')");
+        if (p >= len_of(ms.pat)) return fail(ms, error.EndsWithPercent);
         return p + 1;
     }
     if (c == '[') {
         if (at(ms.pat, p) == '^') p += 1;
         // look for a ']'; bounded by the pattern's length
         while (true) {
-            if (p >= len_of(ms.pat)) return fail(ms, "malformed pattern (missing ']')");
+            if (p >= len_of(ms.pat)) return fail(ms, error.MissingBracket);
             const x = ms.pat[@intCast(p)];
             p += 1;
             if (x == '%' and p < len_of(ms.pat)) p += 1; // skip escapes (e.g. '%]')
@@ -135,7 +155,7 @@ fn single_match(ms: *const MatchState, s: isize, p: isize, ep: isize) bool {
 }
 
 fn match_balance(ms: *MatchState, s: isize, p: isize) isize {
-    if (p >= len_of(ms.pat) - 1) return fail(ms, "malformed pattern (missing arguments to '%b')");
+    if (p >= len_of(ms.pat) - 1) return fail(ms, error.MissingBalanceArguments);
     if (s >= len_of(ms.src) or ms.src[@intCast(s)] != ms.pat[@intCast(p)]) return NO;
     const b = ms.pat[@intCast(p)];
     const e = ms.pat[@intCast(p + 1)];
@@ -179,7 +199,7 @@ fn min_expand(ms: *MatchState, s_in: isize, p: isize, ep: isize) isize {
 }
 
 fn start_capture(ms: *MatchState, s: isize, p: isize, what: isize) isize {
-    if (ms.level >= CAPTURES_MAX) return fail(ms, "too many captures");
+    if (ms.level >= CAPTURES_MAX) return fail(ms, error.TooManyCaptures);
     ms.capture[ms.level] = .{ .init = s, .len = what };
     ms.level += 1;
     const res = match(ms, s, p);
@@ -197,29 +217,18 @@ fn end_capture(ms: *MatchState, s: isize, p: isize) isize {
             break;
         }
     }
-    const k = l orelse return fail(ms, "invalid pattern capture");
+    const k = l orelse return fail(ms, error.InvalidPatternCapture);
     ms.capture[k].len = s - ms.capture[k].init; // close it
     const res = match(ms, s, p);
     if (res == NO) ms.capture[k].len = CAP_UNFINISHED; // undo the close
     return res;
 }
 
-const CAPTURE_INDEX_TEXTS = [_][]const u8{
-    "invalid capture index %0", "invalid capture index %1", "invalid capture index %2",
-    "invalid capture index %3", "invalid capture index %4", "invalid capture index %5",
-    "invalid capture index %6", "invalid capture index %7", "invalid capture index %8",
-    "invalid capture index %9",
-};
-
-fn capture_index_error(i: isize) []const u8 {
-    if (i >= 0 and i < CAPTURE_INDEX_TEXTS.len) return CAPTURE_INDEX_TEXTS[@intCast(i)];
-    return "invalid capture index";
-}
-
 fn check_capture(ms: *MatchState, d: u8) isize {
     const l: isize = @as(isize, d) - '1';
     if (l < 0 or l >= ms.level or ms.capture[@intCast(l)].len == CAP_UNFINISHED) {
-        return fail(ms, capture_index_error(l + 1));
+        if (ms.err == null) ms.capture_index = if (l + 1 >= 0 and l + 1 <= 9) @intCast(l + 1) else null;
+        return fail(ms, error.InvalidCaptureIndex);
     }
     return l;
 }
@@ -238,7 +247,7 @@ fn match_capture(ms: *MatchState, s: isize, d: u8) isize {
 /// bounded by `CALLS_MAX`.
 fn match(ms: *MatchState, s_in: isize, p_in: isize) isize {
     if (!step(ms)) return NO;
-    if (ms.depth >= CALLS_MAX) return fail(ms, "pattern too complex");
+    if (ms.depth >= CALLS_MAX) return fail(ms, error.TooComplex);
     ms.depth += 1;
     defer ms.depth -= 1;
     var s = s_in;
@@ -262,7 +271,7 @@ fn match(ms: *MatchState, s_in: isize, p_in: isize) isize {
                 },
                 'f' => {
                     p += 2;
-                    if (at(ms.pat, p) != '[') return fail(ms, "missing '[' after '%f' in pattern");
+                    if (at(ms.pat, p) != '[') return fail(ms, error.MissingFrontierBracket);
                     const ep = class_end(ms, p);
                     if (ep == NO) return NO;
                     const previous = if (s > 0) at(ms.src, s - 1) else 0;
@@ -320,14 +329,6 @@ pub const Scan = enum {
     gsub, // the matches gsub replaces ('^' anchors)
 };
 
-/// The result of a scan: the pairs per match, or an error for the script.
-pub const Scanned = struct {
-    groups: usize,
-    err: ?[]const u8 = null,
-};
-
-pub const MATCH_LIMIT_TEXT = "match limit: over 10000 matches; match per line (for l in string.lines(s)) or narrow the pattern";
-
 fn push(gpa: Allocator, ms: *const MatchState, s: isize, e: isize, out: *std.ArrayList(i64)) Allocator.Error!void {
     try out.ensureUnusedCapacity(gpa, 2 + 2 * ms.level);
     out.appendSliceAssumeCapacity(&.{ s, e });
@@ -344,8 +345,9 @@ fn push(gpa: Allocator, ms: *const MatchState, s: isize, e: isize, out: *std.Arr
 /// each capture span (0-based; a position capture is (init, -2); in gsub an unfinished one is
 /// (init, -3), an error only where the replacement uses it, as stock). At most max_n matches;
 /// strict: one more is an error. last: where the previous match of the same scan ended (-1:
-/// none), so a scan that goes on from there refuses an empty match at it. null: ms.err is set.
-fn pattern_scan(gpa: Allocator, ms: *MatchState, mode: Scan, init: isize, max_n: usize, strict: bool, out: *std.ArrayList(i64), last_in: isize) Allocator.Error!?usize {
+/// none), so a scan that goes on from there refuses an empty match at it. Returns the groups
+/// per match.
+fn pattern_scan(gpa: Allocator, ms: *MatchState, mode: Scan, init: isize, max_n: usize, strict: bool, out: *std.ArrayList(i64), last_in: isize) (Allocator.Error || PatternError)!usize {
     const pat = ms.pat;
     var anchor = false;
     if (mode != .gmatch and pat.len > 0 and pat[0] == '^') {
@@ -362,20 +364,14 @@ fn pattern_scan(gpa: Allocator, ms: *MatchState, mode: Scan, init: isize, max_n:
         ms.level = 0;
         ms.depth = 0;
         const e = match(ms, src, 0);
-        if (ms.err != null) return null;
+        if (ms.err) |err| return err;
         if (e != NO and (mode == .find or e != last)) {
-            if (count == max_n) {
-                _ = fail(ms, MATCH_LIMIT_TEXT);
-                return null;
-            }
+            if (count == max_n) return error.MatchLimit;
             count += 1;
             groups = ms.level + 1;
             if (mode != .gsub) {
                 for (ms.capture[0..ms.level]) |c| {
-                    if (c.len == CAP_UNFINISHED) {
-                        _ = fail(ms, "unfinished capture");
-                        return null;
-                    }
+                    if (c.len == CAP_UNFINISHED) return error.UnfinishedCapture;
                 }
             }
             try push(gpa, ms, src, e, out);
@@ -390,13 +386,15 @@ fn pattern_scan(gpa: Allocator, ms: *MatchState, mode: Scan, init: isize, max_n:
     return groups;
 }
 
-/// String.find/match/gmatch/gsub on s from byte init (0-based).
-pub fn text_match_scan(gpa: Allocator, s: []const u8, p: []const u8, mode: Scan, init: isize, max_n: usize, strict: bool, out: *std.ArrayList(i64), last: isize) Allocator.Error!Scanned {
+/// String.find/match/gmatch/gsub on s from byte init (0-based). Returns the groups per match
+/// (the pairs per match in out).
+pub fn text_match_scan(gpa: Allocator, s: []const u8, p: []const u8, mode: Scan, init: isize, max_n: usize, strict: bool, out: *std.ArrayList(i64), last: isize, diagnostics: ?*Diagnostics) (Allocator.Error || PatternError)!usize {
     assert(init >= 0 and init <= s.len);
     var ms: MatchState = .{ .src = s, .pat = p };
-    const g = try pattern_scan(gpa, &ms, mode, init, max_n, strict, out, last) orelse
-        return .{ .groups = 1, .err = ms.err };
-    return .{ .groups = g };
+    return pattern_scan(gpa, &ms, mode, init, max_n, strict, out, last) catch |err| {
+        if (diagnostics) |d| d.capture_index = ms.capture_index;
+        return err;
+    };
 }
 
 const testing = std.testing;
@@ -404,8 +402,7 @@ const testing = std.testing;
 fn expect_find(s: []const u8, p: []const u8, want: []const i64) !void {
     var out: std.ArrayList(i64) = .empty;
     defer out.deinit(testing.allocator);
-    const r = try text_match_scan(testing.allocator, s, p, .find, 0, 1, false, &out, -1);
-    try testing.expect(r.err == null);
+    _ = try text_match_scan(testing.allocator, s, p, .find, 0, 1, false, &out, -1, null);
     try testing.expectEqualSlices(i64, want, out.items);
 }
 
@@ -420,22 +417,22 @@ test "the matcher finds spans and captures as lstrlib" {
 }
 
 test "the matcher reports pattern errors and limits" {
-    // Goal: the error texts; method: malformed patterns and a low step limit.
+    // Goal: the errors; method: malformed patterns and a low step limit.
     var out: std.ArrayList(i64) = .empty;
     defer out.deinit(testing.allocator);
-    const cases = [_]struct { p: []const u8, e: []const u8 }{
-        .{ .p = "[a", .e = "malformed pattern (missing ']')" },
-        .{ .p = "%", .e = "malformed pattern (ends with '%')" },
-        .{ .p = "x)", .e = "invalid pattern capture" },
-        .{ .p = "(x", .e = "unfinished capture" },
-        .{ .p = "%1", .e = "invalid capture index %1" },
-        .{ .p = "%f", .e = "missing '[' after '%f' in pattern" },
+    const cases = [_]struct { p: []const u8, e: PatternError }{
+        .{ .p = "[a", .e = error.MissingBracket },
+        .{ .p = "%", .e = error.EndsWithPercent },
+        .{ .p = "x)", .e = error.InvalidPatternCapture },
+        .{ .p = "(x", .e = error.UnfinishedCapture },
+        .{ .p = "%1", .e = error.InvalidCaptureIndex },
+        .{ .p = "%f", .e = error.MissingFrontierBracket },
     };
     for (cases) |c| {
-        const r = try text_match_scan(testing.allocator, "x", c.p, .find, 0, 1, false, &out, -1);
-        try testing.expectEqualStrings(c.e, r.err.?);
+        var diagnostics: Diagnostics = .{};
+        try testing.expectError(c.e, text_match_scan(testing.allocator, "x", c.p, .find, 0, 1, false, &out, -1, &diagnostics));
+        if (c.e == error.InvalidCaptureIndex) try testing.expectEqual(@as(?u8, 1), diagnostics.capture_index);
     }
     var ms: MatchState = .{ .src = "aaaaaaaaaaaaaaaaaaaa", .pat = "a-a-a-a-b", .steps_limit = 1000 };
-    try testing.expect(try pattern_scan(testing.allocator, &ms, .find, 0, 1, false, &out, -1) == null);
-    try testing.expectEqualStrings("pattern too complex (step limit): narrow the pattern or match per line", ms.err.?);
+    try testing.expectError(error.StepLimit, pattern_scan(testing.allocator, &ms, .find, 0, 1, false, &out, -1));
 }

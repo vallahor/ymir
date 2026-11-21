@@ -101,7 +101,9 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     if (devnull < 0) return failure_from_errno(errno_now());
     defer fd_module.close(devnull);
     if (options.stdio) |stdio| return start_with_stdio(child, path, argv, envp, cwd, stdio.in_out, stdio.err orelse devnull, options.limits);
-    const input: c.fd_t = if (options.stdin.len > 0) (input_pipe(options.stdin) orelse return system_failure()) else devnull;
+    const input: c.fd_t = if (options.stdin.len > 0) (input_pipe(options.stdin) catch |err| switch (err) {
+        error.SystemResources => return system_failure(),
+    }) else devnull;
     defer if (input != devnull) fd_module.close(input);
     const out = fd_module.pipe_cloexec() catch return failure_from_errno(errno_now());
     const err_pipe = fd_module.pipe_cloexec() catch {
@@ -159,17 +161,15 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     return null;
 }
 
-/// A pipe that already holds `bytes` and whose write end is closed: the read end, or null.
+/// A pipe that already holds `bytes` and whose write end is closed: the read end.
 /// The bytes fit in the pipe buffer (`child.STDIN_MAX`), so the non-blocking write takes them
 /// all at once; a short write fails the start instead of waiting.
-fn input_pipe(bytes: []const u8) ?c.fd_t {
+fn input_pipe(bytes: []const u8) error{SystemResources}!c.fd_t {
     std.debug.assert(bytes.len <= child_module.STDIN_MAX);
-    const fds = fd_module.pipe_cloexec() catch return null;
+    const fds = try fd_module.pipe_cloexec();
     defer fd_module.close(fds[1]);
-    fd_module.set_nonblock(fds[1]) catch {
-        fd_module.close(fds[0]);
-        return null;
-    };
+    errdefer fd_module.close(fds[0]);
+    try fd_module.set_nonblock(fds[1]);
     var written: usize = 0;
     var attempts: u32 = 0;
     while (written < bytes.len and attempts < 64) : (attempts += 1) {
@@ -181,10 +181,7 @@ fn input_pipe(bytes: []const u8) ?c.fd_t {
         if (n < 0 and errno_now() == .INTR) continue;
         break;
     }
-    if (written < bytes.len) {
-        fd_module.close(fds[0]);
-        return null;
-    }
+    if (written < bytes.len) return error.SystemResources;
     return fds[0];
 }
 

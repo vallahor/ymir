@@ -134,12 +134,17 @@ pub const SystemProbe = struct {
             .lsp => {
                 defer _ = system.scratch.reset(.retain_capacity);
                 const arena = system.scratch.allocator();
-                const resolved = lsp_config.of_path(arena, system.table, sample) catch return false;
+                // No memory for the probe: the tool counts as missing.
+                const resolved = lsp_config.of_path(arena, system.table, sample) catch |err| switch (err) {
+                    error.OutOfMemory => return false,
+                };
                 const config = switch (resolved) {
                     .config => |config| config,
                     .missing => return false,
                 };
-                const found = lsp_config.find_program(arena, system.io, system.path_env, config.command[0]) catch return false;
+                const found = lsp_config.find_program(arena, system.io, system.path_env, config.command[0]) catch |err| switch (err) {
+                    error.OutOfMemory => return false,
+                };
                 return found != null;
             },
         };

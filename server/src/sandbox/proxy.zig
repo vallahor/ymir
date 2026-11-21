@@ -268,10 +268,14 @@ fn serve_connection(proxy: *Proxy, io: Io, client: Stream, listener: Listener) v
         .socks => .socks,
         .unix => if ((reader.interface.peekByte() catch return) == SOCKS_VERSION) .socks else .http,
     };
-    const upstream = switch (kind) {
+    const opened = switch (kind) {
         .http => http_open(proxy, io, &reader.interface, &writer.interface),
         .socks => socks_open(proxy, io, &reader.interface, &writer.interface),
-    } orelse return;
+    };
+    // The client got its reply, or its connection failed: the connection ends.
+    const upstream = opened catch |err| switch (err) {
+        error.ReadFailed, error.EndOfStream, error.StreamTooLong, error.WriteFailed, error.Refused => return,
+    };
     defer upstream.close(io);
     relay(io, &reader.interface, &writer.interface, client, upstream);
 }
@@ -288,7 +292,8 @@ pub fn relay(io: Io, client_reader: *Io.Reader, client_writer: *Io.Writer, clien
     switch (end) {
         // The client finished sending: the upstream may still answer.
         .ended => {
-            upstream.shutdown(io, .send) catch {}; // The upstream may have closed already.
+            // The upstream may have closed already.
+            upstream.shutdown(io, .send) catch |err| std.log.debug("sandbox proxy: upstream shutdown: {t}", .{err});
             back.await(io);
         },
         .failed => back.cancel(io),
@@ -299,7 +304,8 @@ fn pump_back(io: Io, upstream: Stream, client_writer: *Io.Writer, client: Stream
     var buffer: [BUFFER_SIZE]u8 = undefined;
     var up_reader = upstream.reader(io, &buffer);
     _ = pump(&up_reader.interface, client_writer);
-    client.shutdown(io, .send) catch {}; // The client may have closed already.
+    // The client may have closed already.
+    client.shutdown(io, .send) catch |err| std.log.debug("sandbox proxy: client shutdown: {t}", .{err});
 }
 
 fn pump(reader: *Io.Reader, writer: *Io.Writer) PumpEnd {
@@ -368,29 +374,35 @@ fn http_reply(writer: *Io.Writer, status: []const u8, extra: []const u8, body: [
 fn http_refuse(writer: *Io.Writer, host: []const u8, port: u16, reason: net.Reason) void {
     var body_buffer: [1024]u8 = undefined;
     var body: Io.Writer = .fixed(&body_buffer);
-    net.write_refusal(&body, host, port, reason) catch {}; // A long name is cut; the status still refuses.
+    net.write_refusal(&body, host, port, reason) catch |err| switch (err) {
+        error.WriteFailed => {}, // A long name is cut; the status still refuses.
+    };
     http_reply(writer, "403 Forbidden", "", body.buffered());
 }
 
+/// Why a client's request opened no upstream: its connection failed, or it got a refusal or
+/// an error reply (`Refused`).
+const OpenError = Io.Reader.DelimiterError || Io.Writer.Error || error{Refused};
+
 /// Reads one HTTP request head; returns the upstream stream with the request sent (plain
-/// HTTP) or the tunnel open (CONNECT), or null when the client got a refusal or an error.
-fn http_open(proxy: *Proxy, io: Io, reader: *Io.Reader, writer: *Io.Writer) ?Stream {
+/// HTTP) or the tunnel open (CONNECT).
+fn http_open(proxy: *Proxy, io: Io, reader: *Io.Reader, writer: *Io.Writer) OpenError!Stream {
     var first_buffer: [LINE_MAX]u8 = undefined;
-    const first_line = trim_line(reader.takeDelimiterInclusive('\n') catch return null);
-    if (first_line.len > first_buffer.len) return null;
+    const first_line = trim_line(try reader.takeDelimiterInclusive('\n'));
+    if (first_line.len > first_buffer.len) return error.Refused;
     @memcpy(first_buffer[0..first_line.len], first_line);
     const first = first_buffer[0..first_line.len];
     var parts = std.mem.splitScalar(u8, first, ' ');
-    const method = parts.next() orelse return null;
-    const target = parts.next() orelse return null;
-    const version = parts.next() orelse return null;
+    const method = parts.next() orelse return error.Refused;
+    const target = parts.next() orelse return error.Refused;
+    const version = parts.next() orelse return error.Refused;
 
     var head_buffer: [HEAD_MAX]u8 = undefined;
     var head: Io.Writer = .fixed(&head_buffer);
     var shell: ?u32 = null;
     var lines: u32 = 0;
     while (lines < HEAD_LINES_MAX) : (lines += 1) {
-        const line = trim_line(reader.takeDelimiterInclusive('\n') catch return null);
+        const line = trim_line(try reader.takeDelimiterInclusive('\n'));
         if (line.len == 0) break;
         const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon], " ");
@@ -405,15 +417,15 @@ fn http_open(proxy: *Proxy, io: Io, reader: *Io.Reader, writer: *Io.Writer) ?Str
             std.ascii.eqlIgnoreCase(name, "keep-alive")) continue;
         head.print("{s}\r\n", .{line}) catch {
             http_reply(writer, "431 Request Header Fields Too Large", "", "");
-            return null;
+            return error.Refused;
         };
     } else {
         http_reply(writer, "431 Request Header Fields Too Large", "", "");
-        return null;
+        return error.Refused;
     }
     const slot = shell orelse {
         http_reply(writer, "407 Proxy Authentication Required", "Proxy-Authenticate: Basic realm=\"ymir\"\r\n", "");
-        return null;
+        return error.Refused;
     };
 
     const connect = std.mem.eql(u8, method, "CONNECT");
@@ -423,7 +435,7 @@ fn http_open(proxy: *Proxy, io: Io, reader: *Io.Reader, writer: *Io.Writer) ?Str
         const scheme = "http://";
         if (target.len <= scheme.len or !std.ascii.eqlIgnoreCase(target[0..scheme.len], scheme)) {
             http_reply(writer, "400 Bad Request", "", "ymir proxy: only CONNECT and http:// requests.\n");
-            return null;
+            return error.Refused;
         }
         const rest = target[scheme.len..];
         const slash = std.mem.findScalar(u8, rest, '/') orelse rest.len;
@@ -432,11 +444,11 @@ fn http_open(proxy: *Proxy, io: Io, reader: *Io.Reader, writer: *Io.Writer) ?Str
     }
     const authority = split_authority(authority_text) orelse {
         http_reply(writer, "400 Bad Request", "", "");
-        return null;
+        return error.Refused;
     };
     const port = authority.port orelse if (connect) {
         http_reply(writer, "400 Bad Request", "", "");
-        return null;
+        return error.Refused;
     } else 80;
 
     const opened = open_upstream(proxy, io, .{ .shell = slot, .host = authority.host, .port = port });
@@ -444,35 +456,24 @@ fn http_open(proxy: *Proxy, io: Io, reader: *Io.Reader, writer: *Io.Writer) ?Str
         .stream => |stream| stream,
         .refused => |reason| {
             http_refuse(writer, authority.host, port, reason);
-            return null;
+            return error.Refused;
         },
         .failed => {
             http_reply(writer, "502 Bad Gateway", "", "ymir proxy: the host could not be reached.\n");
-            return null;
+            return error.Refused;
         },
     };
+    errdefer upstream.close(io);
     if (connect) {
-        writer.writeAll("HTTP/1.1 200 Connection established\r\n\r\n") catch {
-            upstream.close(io);
-            return null;
-        };
-        writer.flush() catch {
-            upstream.close(io);
-            return null;
-        };
+        try writer.writeAll("HTTP/1.1 200 Connection established\r\n\r\n");
+        try writer.flush();
         return upstream;
     }
     var up_buffer: [BUFFER_SIZE]u8 = undefined;
     var up_writer = upstream.writer(io, &up_buffer);
     const w = &up_writer.interface;
-    w.print("{s} {s} {s}\r\n{s}Connection: close\r\n\r\n", .{ method, path, version, head.buffered() }) catch {
-        upstream.close(io);
-        return null;
-    };
-    w.flush() catch {
-        upstream.close(io);
-        return null;
-    };
+    try w.print("{s} {s} {s}\r\n{s}Connection: close\r\n\r\n", .{ method, path, version, head.buffered() });
+    try w.flush();
     return upstream;
 }
 
@@ -483,59 +484,64 @@ const SOCKS_REFUSED = 5;
 const SOCKS_COMMAND_UNSUPPORTED = 7;
 const SOCKS_ADDRESS_UNSUPPORTED = 8;
 
-fn socks_reply(writer: *Io.Writer, code: u8) bool {
-    writer.writeAll(&.{ 5, code, 0, 1, 0, 0, 0, 0, 0, 0 }) catch return false;
-    writer.flush() catch return false;
-    return true;
+fn socks_reply(writer: *Io.Writer, code: u8) Io.Writer.Error!void {
+    try writer.writeAll(&.{ 5, code, 0, 1, 0, 0, 0, 0, 0, 0 });
+    try writer.flush();
+}
+
+/// Sends a refusal reply; the request opens nothing.
+fn socks_refuse(writer: *Io.Writer, code: u8) OpenError {
+    try socks_reply(writer, code);
+    return error.Refused;
 }
 
 /// The SOCKS5 handshake (RFC 1928) with the user and password method (RFC 1929): the
 /// password is the shell's token. Only CONNECT.
-fn socks_open(proxy: *Proxy, io: Io, reader: *Io.Reader, writer: *Io.Writer) ?Stream {
-    const version = reader.takeByte() catch return null;
-    if (version != SOCKS_VERSION) return null;
-    const count = reader.takeByte() catch return null;
-    const methods = reader.take(count) catch return null;
+fn socks_open(proxy: *Proxy, io: Io, reader: *Io.Reader, writer: *Io.Writer) OpenError!Stream {
+    const version = try reader.takeByte();
+    if (version != SOCKS_VERSION) return error.Refused;
+    const count = try reader.takeByte();
+    const methods = try reader.take(count);
     if (std.mem.findScalar(u8, methods, 2) == null) {
-        writer.writeAll(&.{ 5, 0xff }) catch return null;
-        writer.flush() catch return null;
-        return null;
+        try writer.writeAll(&.{ 5, 0xff });
+        try writer.flush();
+        return error.Refused;
     }
-    writer.writeAll(&.{ 5, 2 }) catch return null;
-    writer.flush() catch return null;
-    const sub_version = reader.takeByte() catch return null;
-    if (sub_version != 1) return null;
-    const user_len = reader.takeByte() catch return null;
-    reader.discardAll(user_len) catch return null;
-    const password_len = reader.takeByte() catch return null;
-    const password = reader.take(password_len) catch return null;
+    try writer.writeAll(&.{ 5, 2 });
+    try writer.flush();
+    const sub_version = try reader.takeByte();
+    if (sub_version != 1) return error.Refused;
+    const user_len = try reader.takeByte();
+    try reader.discardAll(user_len);
+    const password_len = try reader.takeByte();
+    const password = try reader.take(password_len);
     const slot = proxy.shell_of(io, password) orelse {
-        writer.writeAll(&.{ 1, 1 }) catch return null;
-        writer.flush() catch return null;
-        return null;
+        try writer.writeAll(&.{ 1, 1 });
+        try writer.flush();
+        return error.Refused;
     };
-    writer.writeAll(&.{ 1, 0 }) catch return null;
-    writer.flush() catch return null;
+    try writer.writeAll(&.{ 1, 0 });
+    try writer.flush();
 
-    const request = reader.take(4) catch return null;
+    const request = try reader.take(4);
     const command = request[1];
     const address_type = request[3];
-    if (request[0] != 5) return null;
+    if (request[0] != 5) return error.Refused;
     var host_buffer: [net.HOST_MAX]u8 = undefined;
     const host: []const u8 = switch (address_type) {
         1 => blk: {
-            const b = reader.take(4) catch return null;
+            const b = try reader.take(4);
             break :blk std.fmt.bufPrint(&host_buffer, "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] }) catch unreachable;
         },
         3 => blk: {
-            const len = reader.takeByte() catch return null;
-            if (len == 0) return null;
-            const name = reader.take(len) catch return null;
+            const len = try reader.takeByte();
+            if (len == 0) return error.Refused;
+            const name = try reader.take(len);
             @memcpy(host_buffer[0..len], name);
             break :blk host_buffer[0..len];
         },
         4 => blk: {
-            const b = reader.take(16) catch return null;
+            const b = try reader.take(16);
             var w: Io.Writer = .fixed(&host_buffer);
             for (0..8) |group| {
                 if (group > 0) w.writeByte(':') catch unreachable;
@@ -543,37 +549,20 @@ fn socks_open(proxy: *Proxy, io: Io, reader: *Io.Reader, writer: *Io.Writer) ?St
             }
             break :blk w.buffered();
         },
-        else => {
-            _ = socks_reply(writer, SOCKS_ADDRESS_UNSUPPORTED);
-            return null;
-        },
+        else => return socks_refuse(writer, SOCKS_ADDRESS_UNSUPPORTED),
     };
-    const port_bytes = reader.take(2) catch return null;
+    const port_bytes = try reader.take(2);
     const port = std.mem.readInt(u16, port_bytes[0..2], .big);
-    if (command != 1) {
-        _ = socks_reply(writer, SOCKS_COMMAND_UNSUPPORTED);
-        return null;
-    }
-    if (port == 0) {
-        _ = socks_reply(writer, SOCKS_FAILURE);
-        return null;
-    }
+    if (command != 1) return socks_refuse(writer, SOCKS_COMMAND_UNSUPPORTED);
+    if (port == 0) return socks_refuse(writer, SOCKS_FAILURE);
     switch (open_upstream(proxy, io, .{ .shell = slot, .host = host, .port = port })) {
         .stream => |stream| {
-            if (!socks_reply(writer, SOCKS_SUCCEEDED)) {
-                stream.close(io);
-                return null;
-            }
+            errdefer stream.close(io);
+            try socks_reply(writer, SOCKS_SUCCEEDED);
             return stream;
         },
-        .refused => {
-            _ = socks_reply(writer, SOCKS_NOT_ALLOWED);
-            return null;
-        },
-        .failed => {
-            _ = socks_reply(writer, SOCKS_REFUSED);
-            return null;
-        },
+        .refused => return socks_refuse(writer, SOCKS_NOT_ALLOWED),
+        .failed => return socks_refuse(writer, SOCKS_REFUSED),
     }
 }
 
@@ -783,7 +772,7 @@ test "sandbox proxy: the Unix socket serves HTTP and SOCKS5 by the first byte" {
     const path = socket_path(io, &path_buffer);
     try proxy.listen_unix(io, path);
     // The test owns the file; a failed removal leaves only a stale name in /tmp.
-    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch |err| std.log.debug("proxy test: remove {s}: {t}", .{ path, err });
     try proxy.start(io);
     const shell = try proxy.add_token(io);
     const address = try Io.net.UnixAddress.init(path);

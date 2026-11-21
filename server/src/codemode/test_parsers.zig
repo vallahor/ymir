@@ -357,7 +357,7 @@ pub fn parse_pytest(arena: Allocator, text: []const u8) Allocator.Error!Report {
             try pytest_close(arena, &tests, current, &locations);
             current = null;
             if (s[0] == '=') {
-                in_failures = std.mem.eql(u8, title, "FAILURES") or std.mem.eql(u8, title, "ERRORS");
+                in_failures = std.meta.stringToEnum(enum { FAILURES, ERRORS }, title) != null;
                 // "1 failed, 2 passed in 0.03s"
                 pytest_counts(&r, title);
             } else if (in_failures) {

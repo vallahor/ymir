@@ -227,8 +227,8 @@ pub const Policy = struct {
                 return .{ .decision = .ask, .layer = .mode, .rule = "mode ask", .why = "the ask mode asks before this action" };
             },
             .read_only => {
-                const why = read_only_why(subject) orelse return .{ .decision = .allow, .layer = .mode };
-                return .{ .decision = .deny, .layer = .mode, .rule = "mode read-only", .why = why };
+                const denial = read_only_denial(subject) orelse return .{ .decision = .allow, .layer = .mode };
+                return .{ .decision = .deny, .layer = .mode, .rule = "mode read-only", .why = denial.why() };
             },
         };
     }
@@ -258,8 +258,8 @@ pub const Policy = struct {
             },
             .reviewer, .consultant => {
                 if (subject.kind == .spawn) return .{ .decision = .deny, .layer = .role, .rule = "role reviewer", .why = "a reviewer or a consultant starts no agents" };
-                const why = read_only_why(subject) orelse return allow;
-                return .{ .decision = .deny, .layer = .role, .rule = "role reviewer", .why = why };
+                const denial = read_only_denial(subject) orelse return allow;
+                return .{ .decision = .deny, .layer = .role, .rule = "role reviewer", .why = denial.why() };
             },
         }
     }
@@ -278,38 +278,89 @@ pub const Policy = struct {
     }
 };
 
+/// Why the read-only mode or a reviewer role denies an action.
+pub const ReadOnlyDenial = enum {
+    file_write,
+    net,
+    mcp,
+    spawn,
+    git,
+    program,
+
+    /// The text of the verdict.
+    pub fn why(denial: ReadOnlyDenial) []const u8 {
+        return switch (denial) {
+            .file_write => "this mode does not write files",
+            .net => "this mode opens no network connection",
+            .mcp => "this mode runs no MCP tool",
+            .spawn => "this mode starts only consultants",
+            .git => "this mode runs only read-only git commands",
+            .program => "this mode runs only read-only programs",
+        };
+    }
+};
+
 /// Why the read-only mode or a reviewer role denies `subject`; null: it only reads.
-pub fn read_only_why(subject: Action) ?[]const u8 {
+pub fn read_only_denial(subject: Action) ?ReadOnlyDenial {
     switch (subject.kind) {
         .file_read, .msg, .plan, .secret, .signal => return null,
-        .file_write => return "this mode does not write files",
-        .net => return "this mode opens no network connection",
-        .mcp => return "this mode runs no MCP tool",
+        .file_write => return .file_write,
+        .net => return .net,
+        .mcp => return .mcp,
         .spawn => {
             if (rules.words_match("consultant", subject.target)) return null;
-            return "this mode starts only consultants";
+            return .spawn;
         },
         .git => {
             var words = std.mem.tokenizeScalar(u8, subject.target, ' ');
             const sub = words.next() orelse return null;
             if (READ_ONLY_GIT_SET.has(sub)) return null;
-            return "this mode runs only read-only git commands";
+            return .git;
         },
         .exec => {
             var words = std.mem.tokenizeScalar(u8, subject.target, ' ');
             const program = basename(words.next() orelse return null);
             if (Program.of(program) == .git) {
                 if (READ_ONLY_GIT_SET.has(words.next() orelse "")) return null;
-                return "this mode runs only read-only git commands";
+                return .git;
             }
             if (READ_ONLY_PROGRAM_SET.has(program)) return null;
-            return "this mode runs only read-only programs";
+            return .program;
         },
     }
 }
 
 const READ_ONLY_PROGRAM_SET = action.word_set(&READ_ONLY_PROGRAMS);
 const READ_ONLY_GIT_SET = action.word_set(&READ_ONLY_GIT);
+
+/// A layer's policy that does not parse.
+const ParseError = std.mem.Allocator.Error || error{
+    TooLong,
+    NotJson,
+    NotObject,
+    RulesNotArray,
+    TooManyRules,
+    RuleNotObject,
+    DecisionNotString,
+    NoDecision,
+    UnparsableRule,
+};
+
+/// The rule text of `UnparsableRule`.
+const ParseDiagnostics = struct { rule: []const u8 = "" };
+
+fn parse_failure_text(err: error{ TooLong, NotJson, NotObject, RulesNotArray, TooManyRules, RuleNotObject, DecisionNotString, NoDecision }) []const u8 {
+    return switch (err) {
+        error.TooLong => "the policy is too long",
+        error.NotJson => "not JSON",
+        error.NotObject => "not a policy object",
+        error.RulesNotArray => "rules is not an array",
+        error.TooManyRules => "too many rules",
+        error.RuleNotObject => "a rule is not an object",
+        error.DecisionNotString => "a rule's decision is not a string",
+        error.NoDecision => "a rule without deny, ask or allow",
+    };
+}
 
 /// `/bin/rm` is `rm`.
 pub fn basename(word: []const u8) []const u8 {
@@ -438,8 +489,13 @@ const Builder = struct {
 
     fn layer(builder: *Builder, layer_id: Layer, text: []const u8) std.mem.Allocator.Error!void {
         const start: u32 = @intCast(builder.rules.items.len);
-        const failure = try builder.parse(layer_id, text);
-        if (failure) |why| {
+        var diagnostics: ParseDiagnostics = .{};
+        if (builder.parse(layer_id, text, &diagnostics)) |_| {} else |err| {
+            const why = switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.UnparsableRule => try std.fmt.allocPrint(builder.arena, "unparsable rule: {s}", .{diagnostics.rule}),
+                else => |e| parse_failure_text(e),
+            };
             builder.rules.shrinkRetainingCapacity(start);
             builder.closed.insert(layer_id);
             const message = try std.fmt.allocPrint(builder.arena, "{s}: {s}", .{ action.layer_name(layer_id), why });
@@ -453,46 +509,47 @@ const Builder = struct {
         builder.finish(layer_id, start);
     }
 
-    /// Reads one layer's policy object; the text of the first failure, or null.
-    fn parse(builder: *Builder, layer_id: Layer, text: []const u8) std.mem.Allocator.Error!?[]const u8 {
-        if (text.len > POLICY_BYTES_MAX) return "the policy is too long";
+    /// Reads one layer's policy object; its first failure is an error.
+    fn parse(builder: *Builder, layer_id: Layer, text: []const u8, diagnostics: *ParseDiagnostics) ParseError!void {
+        if (text.len > POLICY_BYTES_MAX) return error.TooLong;
         var document = Document.parse(builder.arena, text) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return "not JSON",
+            else => return error.NotJson,
         };
         const root: Index = @fromBackingInt(0);
-        if (document.tag(root) != .object) return "not a policy object";
+        if (document.tag(root) != .object) return error.NotObject;
         if (document.find(root, "ask_timeout_s")) |value| {
             if (document.tag(value) == .integer and document.integer(value) > 0) {
                 builder.ask_timeout_s = @intCast(@min(document.integer(value), 24 * 3600));
             }
         }
-        const list = document.find(root, "rules") orelse return null;
-        if (document.tag(list) != .array) return "rules is not an array";
+        const list = document.find(root, "rules") orelse return;
+        if (document.tag(list) != .array) return error.RulesNotArray;
         const count = document.len(list);
-        if (count > LAYER_RULES_MAX) return "too many rules";
+        if (count > LAYER_RULES_MAX) return error.TooManyRules;
         for (0..count) |position| {
             const entry = document.element(list, @intCast(position));
-            if (document.tag(entry) != .object) return "a rule is not an object";
+            if (document.tag(entry) != .object) return error.RuleNotObject;
             var decision: Decision = undefined;
             var rule_text: ?[]const u8 = null;
             for ([_]Decision{ .deny, .ask, .allow }) |candidate| {
                 const value = document.find(entry, action.DECISION_WORDS.get(candidate)) orelse continue;
-                if (document.tag(value) != .string) return "a rule's decision is not a string";
+                if (document.tag(value) != .string) return error.DecisionNotString;
                 decision = candidate;
                 rule_text = document.string(value);
                 break;
             }
-            const written = rule_text orelse return "a rule without deny, ask or allow";
-            const target = rules.parse_target(written) orelse
-                return try std.fmt.allocPrint(builder.arena, "unparsable rule: {s}", .{written});
+            const written = rule_text orelse return error.NoDecision;
+            const target = rules.parse_target(written) orelse {
+                diagnostics.rule = written;
+                return error.UnparsableRule;
+            };
             var why: []const u8 = "";
             if (document.find(entry, "why")) |value| {
                 if (document.tag(value) == .string) why = document.string(value);
             }
             try builder.add(layer_id, decision, target, why);
         }
-        return null;
     }
 
     fn add(builder: *Builder, layer_id: Layer, decision: Decision, target: rules.Target, why: []const u8) std.mem.Allocator.Error!void {
@@ -562,7 +619,7 @@ const Builder = struct {
             if (set == .secrets) rule.env_files = true;
             return;
         }
-        if (std.mem.eql(u8, pattern, "**") or std.mem.eql(u8, pattern, "*")) {
+        if (std.meta.stringToEnum(enum { @"**", @"*" }, pattern) != null) {
             try builder.add_glob("**");
             return;
         }
