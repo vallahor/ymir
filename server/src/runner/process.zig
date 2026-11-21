@@ -350,8 +350,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // The session's tools: every shell in the OS sandbox, its network through the proxy. It
     // outlives the agent (its defer runs after the one of `models`).
     const shell_env = try env_of(arena, init.environ_map);
-    var sandbox_guard = guard_module.detect(gpa, io, system_clock.clock(), .native());
-    try guard_module.add_ps(&sandbox_guard, arena, gpa, io, system_clock.clock(), folders.home);
+    var sandbox_guard = guard_module.detect(gpa, io, .native());
+    try guard_module.add_ps(&sandbox_guard, arena, gpa, io, folders.home);
     var session_tools: SessionTools = undefined;
     session_tools.start(gpa, io, system_clock.clock(), arena, .{
         .root = if (worker_run != null) launch else root,
@@ -1846,7 +1846,7 @@ test "runner process: a session's bash call runs in the sandbox and its network 
     const gpa = testing.allocator;
     const fake = @import("../providers/fake.zig");
     var system_clock: SystemClock = .init(io);
-    const sandbox_guard = guard_module.detect(gpa, io, system_clock.clock(), .seatbelt);
+    const sandbox_guard = guard_module.detect(gpa, io, .seatbelt);
     if (!sandbox_guard.available) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();

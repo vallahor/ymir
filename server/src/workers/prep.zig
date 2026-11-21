@@ -28,6 +28,8 @@ pub const JOB_MEMORY = 256 * 1024;
 /// The captured stderr of git; the first line is the error.
 pub const OUTPUT_MAX = 4096;
 pub const ERROR_MAX = 300;
+/// The time one `git` child may take, for the whole run; a hung git then frees its pool thread.
+pub const GIT_TIMEOUT_MS = 10 * std.time.ms_per_min;
 pub const TREES_DIR = ".ymir/local/worktrees";
 /// The repository's copy list, relative to the project root.
 pub const INCLUDE_FILE = ".ymir/worktree-include";
@@ -179,6 +181,12 @@ pub const Prep = struct {
     }
 };
 
+/// One deadline for a whole `git` run: std's run then bounds every read by the same time.
+pub fn git_deadline(io: Io) Io.Timeout {
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(GIT_TIMEOUT_MS), .clock = .awake } };
+    return timeout.toDeadline(io);
+}
+
 /// `<state_root>/projects/<project folder>/worktree-include`; empty when `state_root` is.
 /// The project folder is `--<root>--` with the leading separators dropped and each `/`, `\`
 /// and `:` made `-`, the folder name of the project in the state root.
@@ -208,6 +216,7 @@ fn run_job(context: *anyopaque) void {
         .argv = &.{ "git", "-C", job.root, "worktree", "add", "-b", job.branch, job.path, "HEAD" },
         .stdout_limit = .limited(OUTPUT_MAX),
         .stderr_limit = .limited(OUTPUT_MAX),
+        .timeout = git_deadline(job.io),
     }) catch |err| {
         job.@"error" = std.fmt.bufPrint(&job.error_buffer, "git did not run: {t}", .{err}) catch "git did not run";
         return;

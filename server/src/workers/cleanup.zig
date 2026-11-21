@@ -106,6 +106,7 @@ fn git(io: Io, memory: []u8, root: []const u8, args: []const []const u8) !struct
         .argv = argv[0 .. 3 + args.len],
         .stdout_limit = .limited(OUTPUT_MAX),
         .stderr_limit = .limited(OUTPUT_MAX),
+        .timeout = prep_module.git_deadline(io),
     });
     return .{ .ok = result.term.success(), .stdout = result.stdout, .stderr = result.stderr };
 }
