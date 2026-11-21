@@ -1,0 +1,697 @@
+//! The worker scheduler as an actor: `receive` takes one `Msg`, changes the run table in
+//! memory and lists the `Effect`s that the scheduler must run. It does no I/O, reads no
+//! clock and calls nothing outside; the time comes in the message. The scheduler
+//! (`scheduler.zig`) runs the effects and feeds their outcomes back as messages.
+//!
+//! Runs are kept by index in `Actor.entries` and never move while the actor lives, so
+//! messages and effects carry an index, not an id or a pointer.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const run_module = @import("run.zig");
+const Run = run_module.Run;
+const State = run_module.State;
+const EndCause = run_module.EndCause;
+const WaitKind = run_module.WaitKind;
+
+/// The most runs one actor keeps: every loop over the table stops here.
+pub const RUNS_MAX: u32 = 4096;
+/// The most effects one message makes.
+pub const EFFECTS_MAX: u32 = 512;
+/// The deepest parent chain walked (session lookup, cancel of a tree).
+pub const DEPTH_MAX: u32 = 32;
+/// The parent prefix of a run that a session started.
+pub const SESSION_PREFIX = "sup:";
+
+/// The notice text a run gets when its turn ended without `report{}`.
+pub const NUDGE_TEXT = "Your turn ended without report{}. Send report{status, summary} now.";
+
+/// A tree's own limit: runs at once under session `root`, in place of the global and
+/// session limits (limits.zig).
+pub const TreeSlots = struct { root: []const u8, max: u32 };
+
+pub const Config = struct {
+    /// Runs that hold a process at the same time, over all sessions.
+    slots_max: u32 = 8,
+    /// Runs one session's tree runs at the same time.
+    session_slots_max: u32 = 4,
+    /// Host retries per transient end cause (the provider client has its own policy).
+    retry_max: u8 = 2,
+    /// Automatic restarts of a transient run in `restart_window_ms`.
+    restart_max: u32 = 3,
+    restart_window_ms: i64 = 10 * 60 * 1000,
+    /// A turn that ends without `report{}` is sent back once.
+    nudge_report: bool = true,
+    /// The tree limits that hold; the slice belongs to the caller and lives until the next
+    /// change.
+    trees: []const TreeSlots = &.{},
+};
+
+/// How a runner's turn ended.
+pub const TurnEnd = union(enum) {
+    /// The agent ended its turn; the payload is its last text.
+    done: []const u8,
+    failed: struct { cause: EndCause, @"error": []const u8 = "" },
+    /// The turn ended in a wait: the process ends, the run sleeps.
+    wait: struct { kind: WaitKind, arg: []const u8 = "", until_ms: i64 = 0 },
+};
+
+pub const Msg = union(enum) {
+    /// A start request. The actor takes the run; its strings must be owned by the actor's
+    /// allocator.
+    admit: Run,
+    /// The worktree preparation of a run ended (off the request path).
+    prepared: struct { run: u32, ok: bool, path: []const u8 = "", branch: []const u8 = "", @"error": []const u8 = "" },
+    turn_ended: struct { run: u32, end: TurnEnd },
+    /// The runner process went away before its turn ended.
+    exited: struct { run: u32 },
+    cancel: struct { run: u32 },
+    /// The parent (or a person) sends a run text: a done or sleeping run starts again.
+    @"resume": struct { run: u32, text: []const u8 },
+    /// The bell rang for a new mail row to `run`.
+    mail: struct { run: u32, sender: []const u8, reply_to: i64 = 0 },
+    /// The end notice of `run` reached its parent (after the scheduler's hold point).
+    told: struct { run: u32 },
+    /// The time passed: timers and wait timeouts end.
+    tick,
+};
+
+pub const Effect = union(enum) {
+    /// Write the run row.
+    persist: u32,
+    /// Prepare the run's worktree on a thread; `prepared` comes back.
+    prepare: u32,
+    /// Start a runner from the run's session.
+    spawn: u32,
+    /// End the run's runner process.
+    kill: u32,
+    /// The run reached an end: the scheduler may hold the notice, then tells the parent
+    /// and sends `told` back.
+    end_notice: u32,
+};
+
+pub const Entry = struct {
+    run: Run,
+    preparing: bool = false,
+};
+
+pub const Effects = struct {
+    items: [EFFECTS_MAX]Effect = undefined,
+    len: u32 = 0,
+
+    pub fn slice(effects: *const Effects) []const Effect {
+        return effects.items[0..effects.len];
+    }
+
+    fn add(effects: *Effects, effect: Effect) error{EffectsFull}!void {
+        // One row write per message is enough: drop a repeated persist.
+        if (effect == .persist) {
+            for (effects.items[0..effects.len]) |seen| {
+                if (seen == .persist and seen.persist == effect.persist) return;
+            }
+        }
+        if (effects.len == EFFECTS_MAX) return error.EffectsFull;
+        effects.items[effects.len] = effect;
+        effects.len += 1;
+    }
+};
+
+pub const Error = error{ OutOfMemory, EffectsFull, RunsFull };
+
+pub const Actor = struct {
+    gpa: std.mem.Allocator,
+    config: Config,
+    entries: std.ArrayList(Entry) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator, config: Config) Actor {
+        return .{ .gpa = gpa, .config = config };
+    }
+
+    pub fn deinit(actor: *Actor) void {
+        for (actor.entries.items) |*entry| entry.run.deinit(actor.gpa);
+        actor.entries.deinit(actor.gpa);
+        actor.* = undefined;
+    }
+
+    pub fn find(actor: *const Actor, id: []const u8) ?u32 {
+        for (actor.entries.items, 0..) |entry, index| {
+            if (std.mem.eql(u8, entry.run.id, id)) return @intCast(index);
+        }
+        return null;
+    }
+
+    pub fn get(actor: *Actor, index: u32) *Run {
+        return &actor.entries.items[index].run;
+    }
+
+    /// Takes one message at wall time `now_ms` and appends its effects to `out`.
+    pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
+        switch (msg) {
+            .admit => |run| {
+                if (actor.entries.items.len >= RUNS_MAX) {
+                    var dropped = run;
+                    dropped.deinit(actor.gpa);
+                    return error.RunsFull;
+                }
+                var owned = run;
+                owned.state = .queued;
+                if (owned.created_ms == 0) owned.created_ms = now_ms;
+                actor.entries.append(actor.gpa, .{ .run = owned }) catch |err| {
+                    owned.deinit(actor.gpa);
+                    return err;
+                };
+                try out.add(.{ .persist = @intCast(actor.entries.items.len - 1) });
+            },
+            .prepared => |p| {
+                const entry = &actor.entries.items[p.run];
+                entry.preparing = false;
+                if (entry.run.state != .queued) return;
+                if (p.ok) {
+                    try entry.run.set(actor.gpa, "wt_path", p.path);
+                    try entry.run.set(actor.gpa, "wt_branch", p.branch);
+                    try out.add(.{ .persist = p.run });
+                } else {
+                    try actor.end(p.run, .failed, .start, p.@"error", now_ms, out);
+                }
+            },
+            .turn_ended => |t| try actor.turn_ended(t.run, t.end, now_ms, out),
+            .exited => |e| {
+                const run = actor.get(e.run);
+                if (run.state != .running) return;
+                try actor.died(e.run, now_ms, out);
+            },
+            .cancel => |c| {
+                const run = actor.get(c.run);
+                if (run.state.terminal()) return;
+                if (run.state == .running) try out.add(.{ .kill = c.run });
+                try actor.end(c.run, .cancelled, .cancelled, "", now_ms, out);
+            },
+            .@"resume" => |r| {
+                const run = actor.get(r.run);
+                switch (run.state) {
+                    .done, .sleeping => {
+                        try run.set(actor.gpa, "resume_text", r.text);
+                        run.resume_task = true;
+                        run.wait_kind = .none;
+                        run.told = false;
+                        actor.requeue(r.run);
+                        try out.add(.{ .persist = r.run });
+                    },
+                    .queued, .running, .failed, .cancelled, .died => {},
+                }
+            },
+            .mail => |m| {
+                const run = actor.get(m.run);
+                if (run.state != .sleeping) return;
+                const wakes = switch (run.wait_kind) {
+                    .message => run.wait_arg.len == 0 or std.mem.eql(u8, run.wait_arg, m.sender),
+                    .reply => m.reply_to != 0 and m.reply_to == (std.fmt.parseInt(i64, run.wait_arg, 10) catch -1),
+                    .none, .worker, .children, .timer, .paused => false,
+                };
+                if (wakes) try actor.wake(m.run, out);
+            },
+            .told => |t| {
+                const run = actor.get(t.run);
+                run.told = true;
+                try out.add(.{ .persist = t.run });
+                try actor.wake_parent(t.run, out);
+            },
+            .tick => {
+                for (actor.entries.items, 0..) |entry, index| {
+                    const run = &entry.run;
+                    if (run.state != .sleeping or run.wait_until == 0 or run.wait_until > now_ms) continue;
+                    if (run.wait_kind == .paused) continue;
+                    try actor.wake(@intCast(index), out);
+                }
+            },
+        }
+        try actor.fill_slots(now_ms, out);
+    }
+
+    fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effects) Error!void {
+        const run = actor.get(index);
+        if (run.state != .running) return;
+        run.turns += 1;
+        switch (turn) {
+            .done => |text| {
+                try run.set(actor.gpa, "result", Run.first_line(text));
+                if (actor.config.nudge_report and run.report == .none and !run.nudged and run.agent == .worker) {
+                    run.nudged = true;
+                    try run.set(actor.gpa, "resume_text", NUDGE_TEXT);
+                    run.resume_task = false;
+                    actor.requeue(index);
+                    try out.add(.{ .persist = index });
+                    return;
+                }
+                try actor.end(index, .done, .done, "", now_ms, out);
+            },
+            .failed => |f| {
+                const slot = &run.retries[@backingInt(f.cause)];
+                if (transient(f.cause) and slot.* < actor.config.retry_max) {
+                    slot.* += 1;
+                    run.cause = f.cause;
+                    try run.set(actor.gpa, "error", f.@"error");
+                    actor.requeue(index);
+                    try out.add(.{ .persist = index });
+                    return;
+                }
+                try actor.end(index, .failed, f.cause, f.@"error", now_ms, out);
+            },
+            .wait => |w| {
+                run.state = .sleeping;
+                run.wait_kind = w.kind;
+                try run.set(actor.gpa, "wait_arg", w.arg);
+                run.wait_until = w.until_ms;
+                try out.add(.{ .persist = index });
+                // A wait for something that already happened ends at once.
+                if (w.kind == .children and actor.live_children(index) == 0) try actor.wake(index, out);
+                if (w.kind == .worker) {
+                    if (actor.find(w.arg)) |other| {
+                        const target = actor.get(other);
+                        if (target.state.terminal() and target.told) try actor.wake(index, out);
+                    }
+                }
+            },
+        }
+    }
+
+    fn died(actor: *Actor, index: u32, now_ms: i64, out: *Effects) Error!void {
+        const run = actor.get(index);
+        if (run.restart == .transient) {
+            if (now_ms - run.window_at > actor.config.restart_window_ms) {
+                run.window_at = now_ms;
+                run.window_n = 0;
+            }
+            if (run.window_n < actor.config.restart_max) {
+                run.window_n += 1;
+                run.restarts += 1;
+                run.cause = .crash;
+                actor.requeue(index);
+                try out.add(.{ .persist = index });
+                return;
+            }
+        }
+        try actor.end(index, .died, .crash, "", now_ms, out);
+    }
+
+    /// A transient cause is retried by the host; the others end the run.
+    pub fn transient(cause: EndCause) bool {
+        return switch (cause) {
+            .connection, .overload, .host_restart => true,
+            .none, .done, .login, .context_limit, .start, .tool, .crash, .cancelled, .provider, .quota, .other => false,
+        };
+    }
+
+    fn requeue(actor: *Actor, index: u32) void {
+        const run = actor.get(index);
+        run.state = .queued;
+        run.wait_kind = .none;
+        run.wait_until = 0;
+    }
+
+    fn wake(actor: *Actor, index: u32, out: *Effects) Error!void {
+        actor.requeue(index);
+        try out.add(.{ .persist = index });
+    }
+
+    /// Ends a run: its state, cause, end time, the end notice, and what the end does to
+    /// its group and its children.
+    fn end(actor: *Actor, index: u32, state: State, cause: EndCause, message: []const u8, now_ms: i64, out: *Effects) Error!void {
+        assert(state.terminal());
+        const run = actor.get(index);
+        run.previous_ended_ms = run.ended_ms;
+        run.state = state;
+        run.cause = cause;
+        run.ended_ms = now_ms;
+        run.wait_kind = .none;
+        run.told = false;
+        if (message.len != 0) try run.set(actor.gpa, "error", message);
+        try out.add(.{ .persist = index });
+        try out.add(.{ .end_notice = index });
+        if (state == .done) return;
+        try actor.group_fallout(index, now_ms, out);
+        // A child of an ended run has nobody to report to.
+        var cancelled: u32 = 0;
+        while (cancelled < RUNS_MAX) : (cancelled += 1) {
+            const child = actor.first_live_child(index) orelse break;
+            if (actor.get(child).state == .running) try out.add(.{ .kill = child });
+            try actor.end(child, .cancelled, .cancelled, "parent ended", now_ms, out);
+        }
+    }
+
+    /// The members of the ended run's group that its strategy cancels: all live ones
+    /// (one_for_all) or those started after it (rest_for_one, by created_ms, then id).
+    fn group_fallout(actor: *Actor, index: u32, now_ms: i64, out: *Effects) Error!void {
+        const ended = actor.get(index).*;
+        if (ended.group.len == 0) return;
+        for (0..actor.entries.items.len) |i| {
+            if (i == index) continue;
+            const member = actor.get(@intCast(i));
+            if (!member.state.live()) continue;
+            if (!std.mem.eql(u8, member.group, ended.group) or !std.mem.eql(u8, member.parent, ended.parent)) continue;
+            const hit = switch (ended.strategy) {
+                .one_for_all => true,
+                .rest_for_one => member.created_ms > ended.created_ms or
+                    (member.created_ms == ended.created_ms and std.mem.order(u8, member.id, ended.id) == .gt),
+            };
+            if (!hit) continue;
+            if (member.state == .running) try out.add(.{ .kill = @intCast(i) });
+            try actor.end(@intCast(i), .cancelled, .cancelled, "group member ended", now_ms, out);
+        }
+    }
+
+    fn first_live_child(actor: *Actor, index: u32) ?u32 {
+        const id = actor.get(index).id;
+        for (actor.entries.items, 0..) |entry, i| {
+            if (entry.run.state.live() and std.mem.eql(u8, entry.run.parent, id)) return @intCast(i);
+        }
+        return null;
+    }
+
+    pub fn live_children(actor: *Actor, index: u32) u32 {
+        const id = actor.get(index).id;
+        var count: u32 = 0;
+        for (actor.entries.items) |entry| {
+            if (entry.run.state.live() and std.mem.eql(u8, entry.run.parent, id)) count += 1;
+        }
+        return count;
+    }
+
+    /// The parent hears the end: a parent that waits for this worker, or for its children
+    /// when none is live, wakes.
+    fn wake_parent(actor: *Actor, index: u32, out: *Effects) Error!void {
+        const run = actor.get(index);
+        const parent = actor.find(run.parent) orelse return;
+        const waiting = actor.get(parent);
+        if (waiting.state != .sleeping) return;
+        const wakes = switch (waiting.wait_kind) {
+            .worker => std.mem.eql(u8, waiting.wait_arg, run.id),
+            .children => actor.live_children(parent) == 0,
+            .none, .message, .reply, .timer, .paused => false,
+        };
+        if (wakes) try actor.wake(parent, out);
+    }
+
+    /// The session at the root of a run's tree: the text after `sup:`, or "" when unknown.
+    pub fn session_of(actor: *Actor, index: u32) []const u8 {
+        var current = index;
+        var depth: u32 = 0;
+        while (depth < DEPTH_MAX) : (depth += 1) {
+            const parent = actor.get(current).parent;
+            if (std.mem.startsWith(u8, parent, SESSION_PREFIX)) return parent[SESSION_PREFIX.len..];
+            current = actor.find(parent) orelse return "";
+        }
+        return "";
+    }
+
+    fn tree_max(actor: *const Actor, session: []const u8) ?u32 {
+        for (actor.config.trees) |tree| {
+            if (std.mem.eql(u8, tree.root, session)) return tree.max;
+        }
+        return null;
+    }
+
+    fn running_in(actor: *Actor, session: []const u8) u32 {
+        var count: u32 = 0;
+        for (0..actor.entries.items.len) |i| {
+            if (actor.get(@intCast(i)).state != .running) continue;
+            if (std.mem.eql(u8, actor.session_of(@intCast(i)), session)) count += 1;
+        }
+        return count;
+    }
+
+    /// Queued runs take free slots in creation order. A run that needs a worktree is
+    /// prepared first, off the request path; it holds no slot while git works.
+    fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
+        var running: u32 = 0;
+        for (actor.entries.items) |entry| {
+            if (entry.run.state == .running) running += 1;
+        }
+        for (actor.entries.items, 0..) |*entry, i| {
+            const index: u32 = @intCast(i);
+            const run = &entry.run;
+            if (run.state != .queued or entry.preparing) continue;
+            if (run.worktree and run.wt_path.len == 0) {
+                entry.preparing = true;
+                try out.add(.{ .prepare = index });
+                continue;
+            }
+            const session = actor.session_of(index);
+            const held: run_module.Held = if (actor.tree_max(session)) |max|
+                (if (actor.running_in(session) >= max) .tree else .none)
+            else if (running >= actor.config.slots_max)
+                .global
+            else if (actor.running_in(session) >= actor.config.session_slots_max)
+                .session
+            else
+                .none;
+            if (held != .none) {
+                if (run.held != held) {
+                    run.held = held;
+                    try out.add(.{ .persist = index });
+                }
+                continue;
+            }
+            run.held = .none;
+            run.state = .running;
+            run.started_ms = now_ms;
+            run.attempts += 1;
+            running += 1;
+            try out.add(.{ .persist = index });
+            try out.add(.{ .spawn = index });
+        }
+    }
+};
+
+const testing = std.testing;
+
+const Fixture = struct {
+    actor: Actor,
+    out: Effects = .{},
+    now_ms: i64 = 1_000,
+
+    fn init(config: Config) Fixture {
+        return .{ .actor = .init(testing.allocator, config) };
+    }
+
+    fn deinit(fixture: *Fixture) void {
+        fixture.actor.deinit();
+    }
+
+    fn admit(fixture: *Fixture, id: []const u8, parent: []const u8, fields: struct { worktree: bool = false, group: []const u8 = "", strategy: run_module.Strategy = .one_for_all, restart: run_module.Restart = .transient }) !u32 {
+        var run: Run = .{ .worktree = fields.worktree, .strategy = fields.strategy, .restart = fields.restart };
+        errdefer run.deinit(testing.allocator);
+        try run.set(testing.allocator, "id", id);
+        try run.set(testing.allocator, "parent", parent);
+        try run.set(testing.allocator, "group", fields.group);
+        run.created_ms = fixture.now_ms;
+        fixture.now_ms += 1;
+        try fixture.send(.{ .admit = run });
+        return fixture.actor.find(id).?;
+    }
+
+    fn send(fixture: *Fixture, msg: Msg) !void {
+        fixture.out = .{};
+        try fixture.actor.receive(msg, fixture.now_ms, &fixture.out);
+    }
+
+    fn has(fixture: *const Fixture, effect: Effect) bool {
+        for (fixture.out.slice()) |seen| {
+            if (std.meta.eql(seen, effect)) return true;
+        }
+        return false;
+    }
+
+    fn state(fixture: *Fixture, index: u32) State {
+        return fixture.actor.get(index).state;
+    }
+};
+
+test "workers actor: a request is admitted, spawned, and its end told" {
+    var f = Fixture.init(.{});
+    defer f.deinit();
+    const a = try f.admit("yw_a", "sup:s1", .{});
+    try testing.expect(f.has(.{ .spawn = a }));
+    try testing.expectEqual(State.running, f.state(a));
+    f.actor.get(a).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .done = "## All done\nrest" } } });
+    try testing.expectEqual(State.done, f.state(a));
+    try testing.expect(f.has(.{ .end_notice = a }));
+    try testing.expectEqualStrings("All done", f.actor.get(a).result);
+    try testing.expect(!f.actor.get(a).told);
+    try f.send(.{ .told = .{ .run = a } });
+    try testing.expect(f.actor.get(a).told);
+}
+
+test "workers actor: a tree limit replaces the global and session limits for its tree" {
+    const trees = [_]TreeSlots{.{ .root = "s1", .max = 3 }};
+    var f = Fixture.init(.{ .slots_max = 1, .session_slots_max = 1, .trees = &trees });
+    defer f.deinit();
+    const other = try f.admit("yw_o", "sup:s2", .{});
+    try testing.expectEqual(State.running, f.state(other));
+    // s1's tree runs 3 at once although the global limit is full.
+    var ids: [4]u32 = undefined;
+    for (&ids, [_][]const u8{ "yw_1", "yw_2", "yw_3", "yw_4" }) |*index, id| index.* = try f.admit(id, "sup:s1", .{});
+    for (ids[0..3]) |index| try testing.expectEqual(State.running, f.state(index));
+    try testing.expectEqual(State.queued, f.state(ids[3]));
+    try testing.expectEqual(run_module.Held.tree, f.actor.get(ids[3]).held);
+    // s2 is still held by the global limit.
+    const second = try f.admit("yw_p", "sup:s2", .{});
+    try testing.expectEqual(run_module.Held.global, f.actor.get(second).held);
+}
+
+test "workers actor: a turn without report is sent back once" {
+    var f = Fixture.init(.{});
+    defer f.deinit();
+    const a = try f.admit("yw_a", "sup:s1", .{});
+    try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .done = "x" } } });
+    try testing.expectEqual(State.running, f.state(a));
+    try testing.expect(f.has(.{ .spawn = a }));
+    try testing.expectEqualStrings(NUDGE_TEXT, f.actor.get(a).resume_text);
+    try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .done = "x" } } });
+    try testing.expectEqual(State.done, f.state(a));
+}
+
+test "workers actor: slots hold queued runs, global and per session" {
+    var f = Fixture.init(.{ .slots_max = 2, .session_slots_max = 1 });
+    defer f.deinit();
+    const a = try f.admit("yw_a", "sup:s1", .{});
+    const b = try f.admit("yw_b", "sup:s1", .{});
+    try testing.expectEqual(State.queued, f.state(b));
+    try testing.expectEqual(run_module.Held.session, f.actor.get(b).held);
+    const c = try f.admit("yw_c", "sup:s2", .{});
+    try testing.expectEqual(State.running, f.state(c));
+    const d = try f.admit("yw_d", "sup:s3", .{});
+    try testing.expectEqual(run_module.Held.global, f.actor.get(d).held);
+    try f.send(.{ .cancel = .{ .run = a } });
+    try testing.expect(f.has(.{ .kill = a }));
+    try testing.expect(f.has(.{ .spawn = b }));
+    try testing.expectEqual(State.running, f.state(b));
+    try testing.expectEqual(State.queued, f.state(d));
+}
+
+test "workers actor: a worktree is prepared before the run takes a slot" {
+    var f = Fixture.init(.{});
+    defer f.deinit();
+    const a = try f.admit("yw_a", "sup:s1", .{ .worktree = true });
+    try testing.expect(f.has(.{ .prepare = a }));
+    try testing.expect(!f.has(.{ .spawn = a }));
+    try f.send(.tick);
+    try testing.expect(!f.has(.{ .prepare = a }));
+    try f.send(.{ .prepared = .{ .run = a, .ok = true, .path = "/w/yw_a", .branch = "ymir/yw_a" } });
+    try testing.expect(f.has(.{ .spawn = a }));
+    try testing.expectEqualStrings("/w/yw_a", f.actor.get(a).wt_path);
+    const b = try f.admit("yw_b", "sup:s1", .{ .worktree = true });
+    try f.send(.{ .prepared = .{ .run = b, .ok = false, .@"error" = "git failed" } });
+    try testing.expectEqual(State.failed, f.state(b));
+    try testing.expectEqual(EndCause.start, f.actor.get(b).cause);
+}
+
+test "workers actor: sleep has no process and each wait kind wakes" {
+    var f = Fixture.init(.{});
+    defer f.deinit();
+    const p = try f.admit("yw_p", "sup:s1", .{});
+    const c = try f.admit("yw_c", "yw_p", .{});
+    // message from one sender
+    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .message, .arg = "yw_c" } } } });
+    try testing.expectEqual(State.sleeping, f.state(p));
+    try f.send(.{ .mail = .{ .run = p, .sender = "yw_x" } });
+    try testing.expectEqual(State.sleeping, f.state(p));
+    try f.send(.{ .mail = .{ .run = p, .sender = "yw_c" } });
+    try testing.expect(f.has(.{ .spawn = p }));
+    // reply to call 42
+    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .reply, .arg = "42" } } } });
+    try f.send(.{ .mail = .{ .run = p, .sender = "yw_c", .reply_to = 41 } });
+    try testing.expectEqual(State.sleeping, f.state(p));
+    try f.send(.{ .mail = .{ .run = p, .sender = "yw_c", .reply_to = 42 } });
+    try testing.expectEqual(State.running, f.state(p));
+    // timer
+    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .timer, .until_ms = f.now_ms + 50 } } } });
+    try f.send(.tick);
+    try testing.expectEqual(State.sleeping, f.state(p));
+    f.now_ms += 50;
+    try f.send(.tick);
+    try testing.expectEqual(State.running, f.state(p));
+    // worker: wakes only when the end is told, not when it happens
+    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
+    f.actor.get(c).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "ok" } } });
+    try testing.expectEqual(State.sleeping, f.state(p));
+    try f.send(.{ .told = .{ .run = c } });
+    try testing.expectEqual(State.running, f.state(p));
+    // children: none live, wakes at once
+    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .children } } } });
+    try testing.expectEqual(State.running, f.state(p));
+    // paused: a tick never wakes it, only a resume
+    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .paused, .until_ms = 1 } } } });
+    try f.send(.tick);
+    try testing.expectEqual(State.sleeping, f.state(p));
+    try f.send(.{ .@"resume" = .{ .run = p, .text = "go on" } });
+    try testing.expectEqual(State.running, f.state(p));
+    try testing.expect(f.actor.get(p).resume_task);
+}
+
+test "workers actor: transient causes retry, others end the run" {
+    var f = Fixture.init(.{ .retry_max = 2 });
+    defer f.deinit();
+    const a = try f.admit("yw_a", "sup:s1", .{});
+    for (0..2) |_| {
+        try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .failed = .{ .cause = .overload } } } });
+        try testing.expectEqual(State.running, f.state(a));
+    }
+    try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .failed = .{ .cause = .overload, .@"error" = "HTTP 529" } } } });
+    try testing.expectEqual(State.failed, f.state(a));
+    const b = try f.admit("yw_b", "sup:s1", .{});
+    try f.send(.{ .turn_ended = .{ .run = b, .end = .{ .failed = .{ .cause = .quota, .@"error" = "HTTP 429: usage limit" } } } });
+    try testing.expectEqual(State.failed, f.state(b));
+    try testing.expectEqual(EndCause.quota, f.actor.get(b).cause);
+    try testing.expectEqualStrings("HTTP 429: usage limit", f.actor.get(b).@"error");
+}
+
+test "workers actor: a dead agent is resumed within its restart window" {
+    var f = Fixture.init(.{ .restart_max = 2, .restart_window_ms = 1000 });
+    defer f.deinit();
+    const a = try f.admit("yw_a", "sup:s1", .{});
+    try f.send(.{ .exited = .{ .run = a } });
+    try f.send(.{ .exited = .{ .run = a } });
+    try testing.expectEqual(State.running, f.state(a));
+    try f.send(.{ .exited = .{ .run = a } });
+    try testing.expectEqual(State.died, f.state(a));
+    const b = try f.admit("yw_b", "sup:s1", .{ .restart = .temporary });
+    try f.send(.{ .exited = .{ .run = b } });
+    try testing.expectEqual(State.died, f.state(b));
+    try testing.expect(f.has(.{ .end_notice = b }));
+}
+
+test "workers actor: tree links and group strategies" {
+    var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
+    defer f.deinit();
+    const p = try f.admit("yw_p", "sup:s1", .{});
+    const c1 = try f.admit("yw_c1", "yw_p", .{});
+    const g = try f.admit("yw_g", "yw_c1", .{});
+    try testing.expectEqualStrings("s1", f.actor.session_of(g));
+    try f.send(.{ .cancel = .{ .run = p } });
+    try testing.expectEqual(State.cancelled, f.state(c1));
+    try testing.expectEqual(State.cancelled, f.state(g));
+    try testing.expect(f.has(.{ .kill = g }));
+
+    const q = try f.admit("yw_q", "sup:s1", .{});
+    _ = q;
+    const r1 = try f.admit("yw_r1", "yw_q", .{ .group = "g", .strategy = .rest_for_one });
+    const r2 = try f.admit("yw_r2", "yw_q", .{ .group = "g", .strategy = .rest_for_one });
+    const r3 = try f.admit("yw_r3", "yw_q", .{ .group = "g", .strategy = .rest_for_one });
+    try f.send(.{ .turn_ended = .{ .run = r2, .end = .{ .failed = .{ .cause = .tool } } } });
+    try testing.expectEqual(State.running, f.state(r1));
+    try testing.expectEqual(State.cancelled, f.state(r3));
+
+    const s1 = try f.admit("yw_s1", "yw_q", .{ .group = "h" });
+    const s2 = try f.admit("yw_s2", "yw_q", .{ .group = "h" });
+    f.actor.get(s1).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = s1, .end = .{ .done = "ok" } } });
+    try testing.expectEqual(State.running, f.state(s2));
+    const s3 = try f.admit("yw_s3", "yw_q", .{ .group = "h" });
+    try f.send(.{ .exited = .{ .run = s3 } });
+    try testing.expectEqual(State.running, f.state(s2));
+    try f.send(.{ .turn_ended = .{ .run = s3, .end = .{ .failed = .{ .cause = .login } } } });
+    try testing.expectEqual(State.cancelled, f.state(s2));
+}

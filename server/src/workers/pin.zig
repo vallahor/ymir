@@ -1,0 +1,175 @@
+//! The pinned worker binary. A worker runs the host's own build, never a newer file at the
+//! same path: the build renames a new binary over the old path, so a worker that starts or
+//! resumes after a rebuild would else run the new build under the old host.
+//!
+//! The pin is `<workers dir>/bin/<build id>/<binary name>`: a hard link of the host's
+//! binary, or a copy when the link fails (another volume). The folder is made as
+//! `<build id>.tmp-<tag>` and renamed into place, so a folder that exists is complete and is
+//! reused. Any failure is an error; the caller writes one stderr line and runs the
+//! unpinned path. Session runners are not pinned.
+
+const std = @import("std");
+const Io = std.Io;
+const File = Io.File;
+
+/// The longest pin path.
+pub const PATH_MAX = 1024;
+/// The most `bin` entries that one prune removes.
+pub const PRUNE_MAX = 64;
+/// The build id of a build made without `-Dbuild_id`.
+pub const DEV_ID = "dev";
+
+pub const Error = error{ NameTooLong, PinFailed };
+
+/// The build id of the pin: `configured`, or for a dev build `dev-<size hex>-<mtime ns
+/// hex>` of the binary, so two dev builds never share a pin.
+pub fn build_id(buffer: []u8, configured: []const u8, stat: File.Stat) Error![]const u8 {
+    if (configured.len != 0 and !std.mem.eql(u8, configured, DEV_ID)) return configured;
+    const mtime: u128 = @intCast(@max(0, stat.mtime.nanoseconds));
+    return std.fmt.bufPrint(buffer, "{s}-{x}-{x}", .{ DEV_ID, stat.size, mtime }) catch error.NameTooLong;
+}
+
+/// Pins `exe` into `workers_dir` under `id` and returns the pinned path (in `buffer`).
+/// `tag` makes the temporary folder name unique to this caller (a pid or a seed).
+pub fn pin(io: Io, buffer: []u8, workers_dir: []const u8, exe: []const u8, id: []const u8, tag: u64) Error![]const u8 {
+    const cwd = Io.Dir.cwd();
+    const sep = std.fs.path.sep_str;
+    const base = std.fs.path.basename(exe);
+    const final = std.fmt.bufPrint(buffer, "{s}" ++ sep ++ "bin" ++ sep ++ "{s}" ++ sep ++ "{s}", .{ workers_dir, id, base }) catch return error.NameTooLong;
+    if (cwd.statFile(io, final, .{})) |_| return final else |_| {}
+
+    var dir_buffer: [PATH_MAX]u8 = undefined;
+    const dir = std.fmt.bufPrint(&dir_buffer, "{s}" ++ sep ++ "bin" ++ sep ++ "{s}", .{ workers_dir, id }) catch return error.NameTooLong;
+    var tmp_buffer: [PATH_MAX]u8 = undefined;
+    const tmp = std.fmt.bufPrint(&tmp_buffer, "{s}.tmp-{x}", .{ dir, tag }) catch return error.NameTooLong;
+    var file_buffer: [PATH_MAX]u8 = undefined;
+    const tmp_file = std.fmt.bufPrint(&file_buffer, "{s}" ++ sep ++ "{s}", .{ tmp, base }) catch return error.NameTooLong;
+
+    cwd.deleteTree(io, tmp) catch {};
+    cwd.createDirPath(io, tmp) catch return error.PinFailed;
+    errdefer cwd.deleteTree(io, tmp) catch {};
+    cwd.hardLink(exe, cwd, tmp_file, io, .{}) catch {
+        cwd.copyFile(exe, cwd, tmp_file, io, .{}) catch return error.PinFailed;
+    };
+    cwd.rename(tmp, cwd, dir, io) catch {
+        // Another host made the same pin first: its folder is complete.
+        if (cwd.statFile(io, final, .{})) |_| {
+            cwd.deleteTree(io, tmp) catch {};
+            return final;
+        } else |_| return error.PinFailed;
+    };
+    return final;
+}
+
+/// Removes every entry of `<workers dir>/bin` except `keep` (a build id). Call it only when
+/// no other live scheduler uses the workers dir. A running worker keeps its open file.
+/// Returns the count removed.
+pub fn prune(io: Io, workers_dir: []const u8, keep: []const u8) u32 {
+    var path_buffer: [PATH_MAX]u8 = undefined;
+    const bin = std.fmt.bufPrint(&path_buffer, "{s}" ++ std.fs.path.sep_str ++ "bin", .{workers_dir}) catch return 0;
+    var folder = Io.Dir.cwd().openDir(io, bin, .{ .iterate = true }) catch return 0;
+    defer folder.close(io);
+    // Names first, then removal: a folder does not change under its own iterator.
+    var names: [PRUNE_MAX][std.fs.max_name_bytes]u8 = undefined;
+    var lengths: [PRUNE_MAX]usize = undefined;
+    var count: usize = 0;
+    var iterator = folder.iterate();
+    while (count < PRUNE_MAX) {
+        const entry = (iterator.next(io) catch break) orelse break;
+        if (std.mem.eql(u8, entry.name, keep)) continue;
+        if (entry.name.len > std.fs.max_name_bytes) continue;
+        @memcpy(names[count][0..entry.name.len], entry.name);
+        lengths[count] = entry.name.len;
+        count += 1;
+    }
+    var removed: u32 = 0;
+    for (names[0..count], lengths[0..count]) |*name, length| {
+        folder.deleteTree(io, name[0..length]) catch continue;
+        removed += 1;
+    }
+    return removed;
+}
+
+const testing = std.testing;
+
+fn tmp_path(buffer: []u8, tmp: *const testing.TmpDir) []const u8 {
+    return std.fmt.bufPrint(buffer, ".zig-cache" ++ std.fs.path.sep_str ++ "tmp" ++ std.fs.path.sep_str ++ "{s}", .{&tmp.sub_path}) catch unreachable;
+}
+
+test "workers pin: the pin is the host's own binary, made once and reused; prune keeps it" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [PATH_MAX]u8 = undefined;
+    const root = tmp_path(&root_buffer, &tmp);
+    const exe = try std.process.executablePathAlloc(io, testing.allocator);
+    defer testing.allocator.free(exe);
+    const source = try Io.Dir.cwd().statFile(io, exe, .{});
+
+    var id_buffer: [128]u8 = undefined;
+    const id = try build_id(&id_buffer, DEV_ID, source);
+    try testing.expect(std.mem.startsWith(u8, id, "dev-"));
+    try testing.expectEqualStrings("b42", try build_id(&id_buffer, "b42", source));
+
+    var buffer: [PATH_MAX]u8 = undefined;
+    const pinned = try pin(io, &buffer, root, exe, id, 1);
+    try testing.expect(std.mem.endsWith(u8, pinned, std.fs.path.basename(exe)));
+    const stat = try Io.Dir.cwd().statFile(io, pinned, .{});
+    try testing.expectEqual(source.size, stat.size);
+    // Same volume: a hard link, not a copy.
+    if (@import("builtin").os.tag != .windows) try testing.expect(stat.nlink >= 2);
+
+    // The folder exists, so a second pin reuses it and leaves no temporary folder.
+    var again_buffer: [PATH_MAX]u8 = undefined;
+    try testing.expectEqualStrings(pinned, try pin(io, &again_buffer, root, exe, id, 2));
+    var leftover_buffer: [PATH_MAX]u8 = undefined;
+    const leftover = try std.fmt.bufPrint(&leftover_buffer, "{s}/bin/{s}.tmp-2", .{ root, id });
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, leftover, .{}));
+
+    try tmp.dir.createDirPath(io, "bin/old-build");
+    try testing.expectEqual(@as(u32, 1), prune(io, root, id));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "bin/old-build", .{}));
+    _ = try Io.Dir.cwd().statFile(io, pinned, .{});
+}
+
+test "workers pin: on another volume the pin is a copy (RAM disk)" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const exe = try std.process.executablePathAlloc(io, gpa);
+    defer gpa.free(exe);
+    const source = try Io.Dir.cwd().statFile(io, exe, .{});
+    // Room for the binary twice, in 512-byte sectors.
+    var sectors_buffer: [64]u8 = undefined;
+    const sectors = try std.fmt.bufPrint(&sectors_buffer, "ram://{d}", .{source.size / 256 + 16384});
+    const attach = std.process.run(gpa, io, .{ .argv = &.{ "hdiutil", "attach", "-nomount", sectors } }) catch return error.SkipZigTest;
+    defer gpa.free(attach.stdout);
+    defer gpa.free(attach.stderr);
+    if (!attach.term.success()) return error.SkipZigTest;
+    const device = std.mem.trim(u8, attach.stdout, " \t\r\n");
+    defer {
+        const detach = std.process.run(gpa, io, .{ .argv = &.{ "hdiutil", "detach", device, "-force" } }) catch null;
+        if (detach) |d| {
+            gpa.free(d.stdout);
+            gpa.free(d.stderr);
+        }
+    }
+    var name_buffer: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buffer, "ymirpin{x}", .{source.mtime.nanoseconds & 0xffffff});
+    const erase = try std.process.run(gpa, io, .{ .argv = &.{ "diskutil", "erasevolume", "HFS+", name, device } });
+    defer gpa.free(erase.stdout);
+    defer gpa.free(erase.stderr);
+    try testing.expect(erase.term.success());
+    var root_buffer: [PATH_MAX]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buffer, "/Volumes/{s}/workers", .{name});
+
+    var buffer: [PATH_MAX]u8 = undefined;
+    const pinned = try pin(io, &buffer, root, exe, "b1", 1);
+    const stat = try Io.Dir.cwd().statFile(io, pinned, .{});
+    try testing.expectEqual(source.size, stat.size);
+    try testing.expectEqual(@as(File.NLink, 1), stat.nlink);
+    // The copy runs: the pinned test binary lists its tests.
+    const listed = try std.process.run(gpa, io, .{ .argv = &.{ pinned, "--help" } });
+    gpa.free(listed.stdout);
+    gpa.free(listed.stderr);
+}

@@ -49,7 +49,7 @@ local docs = {
   -- The chapters written so far; later phases add theirs.
   {
     path = "docs/how-ymir-works.md",
-    headings = { "1. Architecture", "2. Sessions and events", "3. The turn loop", "4. Codemode and search", "5. Payload and prompt cache", "6. Policy", "8. Storage" },
+    headings = { "1. Architecture", "2. Sessions and events", "3. The turn loop", "4. Codemode and search", "5. Payload and prompt cache", "6. Policy", "7. Workers and the planner", "8. Storage" },
   },
   {
     path = "docs/security.md",

@@ -1,0 +1,585 @@
+//! Plans in planner.db: a plan is a title and at most `PLAN_STEPS_MAX` numbered steps, each
+//! with acceptance criteria, links (needs, uses), entries (task, report, review, fix) and
+//! decisions. This module is the only writer. The store enforces acceptance: a step is
+//! done only when every criterion is checked and passed, and only another agent or the
+//! plan's owner may check it. A plan whose steps all ended is deleted at once; `plan_seq`
+//! keeps ids unique, so an old id never names a new plan.
+
+const std = @import("std");
+const sqlite = @import("../store/sqlite.zig");
+
+pub const Db = sqlite.Db;
+pub const Error = sqlite.Error || error{OutOfMemory};
+
+pub const PLAN_STEPS_MAX: u32 = 8;
+pub const CRITERIA_MAX: u32 = 8;
+pub const CRITERION_BYTES_MAX: usize = 240;
+pub const BRIEF_BYTES_MAX: usize = 500;
+pub const NOTE_BYTES_MAX: usize = 500;
+pub const DECISION_WHAT_MAX: usize = 200;
+pub const DECISION_TEXT_MAX: usize = 500;
+pub const ENTRY_BYTES_MAX: usize = 65536;
+
+/// Stored as its integer; the column CHECKs keep the range.
+pub const StepState = enum(u8) { todo, active, done, skipped, blocked };
+pub const PlanState = enum(u8) { open, done, dropped };
+pub const LinkKind = enum(u8) { needs, uses };
+pub const EntryKind = enum(u8) { task, report, review, fix };
+pub const Verdict = enum(u8) { none, approve, changes };
+
+fn ended(state: StepState) bool {
+    return switch (state) {
+        .done, .skipped => true,
+        .todo, .active, .blocked => false,
+    };
+}
+
+pub const StepIn = struct {
+    title: []const u8,
+    summary: []const u8 = "",
+    who: []const u8 = "",
+    accept: []const []const u8 = &.{},
+    /// Steps (1-based) this one needs ended first.
+    needs: []const u32 = &.{},
+};
+
+pub const Criterion = struct {
+    text: []const u8,
+    /// null: not checked yet.
+    pass: ?bool,
+    note: []const u8,
+};
+
+pub const Step = struct {
+    n: u32,
+    title: []const u8,
+    state: StepState,
+    who: []const u8,
+    brief: []const u8,
+    criteria: []Criterion,
+    needs: []u32,
+};
+
+/// A plan read with every step. Its memory is the arena given to `load`.
+pub const Plan = struct {
+    id: i64,
+    session: []const u8,
+    title: []const u8,
+    state: PlanState,
+    steps: []Step,
+
+    /// The steps that `n` needs and that have not ended, as a bit set of step numbers.
+    pub fn waits_for(plan: *const Plan, n: u32) u32 {
+        var set: u32 = 0;
+        for (plan.steps[n - 1].needs) |b| {
+            if (!ended(plan.steps[b - 1].state)) set |= @as(u32, 1) << @intCast(b);
+        }
+        return set;
+    }
+};
+
+/// Why a planner write was refused: shown to the agent as text by the tool layer.
+pub const Refusal = enum {
+    no_plan,
+    not_open,
+    no_step,
+    no_title,
+    too_many_steps,
+    bad_criterion,
+    too_many_criteria,
+    bad_link,
+    needs_first,
+    unchecked,
+    failed,
+    checker_not_allowed,
+    bad_text,
+    no_decision,
+};
+
+pub fn Result(comptime T: type) type {
+    return union(enum) { ok: T, refused: Refusal };
+}
+
+/// Plan ids are integers; ids stay unique after deletes through `plan_seq`.
+pub fn create(db: Db, cwd: []const u8, session: []const u8, title: []const u8, summary: []const u8, steps: []const StepIn, now_ms: i64) Error!Result(i64) {
+    const clean_title = std.mem.trim(u8, title, " \t\r\n");
+    if (clean_title.len == 0) return .{ .refused = .no_title };
+    if (steps.len == 0 or steps.len > PLAN_STEPS_MAX) return .{ .refused = .too_many_steps };
+    for (steps, 1..) |step, n| {
+        if (std.mem.trim(u8, step.title, " \t").len == 0) return .{ .refused = .no_title };
+        if (step.accept.len > CRITERIA_MAX) return .{ .refused = .too_many_criteria };
+        for (step.accept) |text| if (!one_line(text, CRITERION_BYTES_MAX)) return .{ .refused = .bad_criterion };
+        for (step.needs) |b| if (b < 1 or b > steps.len or b == n) return .{ .refused = .bad_link };
+    }
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    // The session's open plans with no work started are replaced.
+    {
+        var statement = try db.prepare(
+            \\DELETE FROM plan WHERE cwd = ?1 AND session = ?2 AND state = 0 AND NOT (
+            \\ EXISTS(SELECT 1 FROM entry e WHERE e.plan = plan.id) OR EXISTS(SELECT 1 FROM step s WHERE s.plan = plan.id AND
+            \\ (s.who NOT IN ('', 'main') OR s.state > 1 OR (s.state = 1 AND s.n > 1) OR s.updated > plan.created OR s.brief <> '' OR s.notes <> '')))
+        );
+        defer statement.finalize();
+        try statement.bind_text(1, cwd);
+        try statement.bind_text(2, session);
+        _ = try statement.step();
+        try exec_plan(db, "DELETE FROM step WHERE plan NOT IN (SELECT id FROM plan)", 0);
+        try exec_plan(db, "DELETE FROM link WHERE plan NOT IN (SELECT id FROM plan)", 0);
+    }
+    var insert = try db.prepare(
+        \\INSERT INTO plan (id, cwd, session, title, summary, created, updated) VALUES
+        \\ (max(coalesce((SELECT last FROM plan_seq), 0), coalesce((SELECT max(id) FROM plan), 0)) + 1, ?1, ?2, ?3, ?4, ?5, ?5)
+    );
+    defer insert.finalize();
+    try insert.bind_text(1, cwd);
+    try insert.bind_text(2, session);
+    try insert.bind_text(3, clean_title);
+    try insert.bind_text(4, std.mem.trim(u8, summary, " \t\r\n"));
+    try insert.bind_int(5, now_ms);
+    _ = try insert.step();
+    const id = db.last_insert_rowid();
+    try exec_plan(db, "INSERT INTO plan_seq (k, last) VALUES (0, ?1) ON CONFLICT(k) DO UPDATE SET last = excluded.last", id);
+    var step_insert = try db.prepare("INSERT INTO step (plan, n, title, summary, state, who, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)");
+    defer step_insert.finalize();
+    var criterion_insert = try db.prepare("INSERT INTO criterion (plan, n, k, text) VALUES (?1, ?2, ?3, ?4)");
+    defer criterion_insert.finalize();
+    var link_insert = try db.prepare("INSERT OR IGNORE INTO link (plan, a, b, kind) VALUES (?1, ?2, ?3, 0)");
+    defer link_insert.finalize();
+    for (steps, 1..) |step, n| {
+        const first = n == 1 and step.needs.len == 0;
+        try step_insert.bind_int(1, id);
+        try step_insert.bind_int(2, @intCast(n));
+        try step_insert.bind_text(3, std.mem.trim(u8, step.title, " \t"));
+        try step_insert.bind_text(4, step.summary);
+        try step_insert.bind_int(5, @backingInt(if (first) StepState.active else StepState.todo));
+        try step_insert.bind_text(6, step.who);
+        try step_insert.bind_int(7, now_ms);
+        _ = try step_insert.step();
+        step_insert.reset();
+        for (step.accept, 1..) |text, k| {
+            try criterion_insert.bind_int(1, id);
+            try criterion_insert.bind_int(2, @intCast(n));
+            try criterion_insert.bind_int(3, @intCast(k));
+            try criterion_insert.bind_text(4, text);
+            _ = try criterion_insert.step();
+            criterion_insert.reset();
+        }
+        for (step.needs) |b| {
+            try link_insert.bind_int(1, id);
+            try link_insert.bind_int(2, @intCast(n));
+            try link_insert.bind_int(3, b);
+            _ = try link_insert.step();
+            link_insert.reset();
+        }
+    }
+    try db.commit();
+    committed = true;
+    return .{ .ok = id };
+}
+
+fn exec_plan(db: Db, sql: []const u8, id: i64) Error!void {
+    var statement = try db.prepare(sql);
+    defer statement.finalize();
+    if (std.mem.find(u8, sql, "?1") != null) try statement.bind_int(1, id);
+    _ = try statement.step();
+}
+
+fn one_line(text: []const u8, max: usize) bool {
+    return text.len > 0 and text.len <= max and std.mem.findAny(u8, text, "\r\n") == null;
+}
+
+/// Reads plan `id` with its steps, criteria and needs into `arena`; null when there is none.
+pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
+    var plan: Plan = undefined;
+    {
+        var statement = try db.prepare("SELECT session, title, state FROM plan WHERE id = ?1");
+        defer statement.finalize();
+        try statement.bind_int(1, id);
+        if (!try statement.step()) return null;
+        plan = .{
+            .id = id,
+            .session = try arena.dupe(u8, statement.column_text(0)),
+            .title = try arena.dupe(u8, statement.column_text(1)),
+            .state = std.enums.fromInt(PlanState, statement.column_int(2)) orelse return error.Mismatch,
+            .steps = &.{},
+        };
+    }
+    var steps: std.ArrayList(Step) = .empty;
+    {
+        var statement = try db.prepare("SELECT n, title, state, who, brief FROM step WHERE plan = ?1 ORDER BY n LIMIT ?2");
+        defer statement.finalize();
+        try statement.bind_int(1, id);
+        try statement.bind_int(2, PLAN_STEPS_MAX);
+        while (try statement.step()) {
+            try steps.append(arena, .{
+                .n = @intCast(statement.column_int(0)),
+                .title = try arena.dupe(u8, statement.column_text(1)),
+                .state = std.enums.fromInt(StepState, statement.column_int(2)) orelse return error.Mismatch,
+                .who = try arena.dupe(u8, statement.column_text(3)),
+                .brief = try arena.dupe(u8, statement.column_text(4)),
+                .criteria = &.{},
+                .needs = &.{},
+            });
+        }
+    }
+    for (steps.items) |*step| {
+        var criteria: std.ArrayList(Criterion) = .empty;
+        var statement = try db.prepare("SELECT text, pass, note FROM criterion WHERE plan = ?1 AND n = ?2 ORDER BY k LIMIT ?3");
+        defer statement.finalize();
+        try statement.bind_int(1, id);
+        try statement.bind_int(2, step.n);
+        try statement.bind_int(3, CRITERIA_MAX);
+        while (try statement.step()) {
+            try criteria.append(arena, .{
+                .text = try arena.dupe(u8, statement.column_text(0)),
+                .pass = if (statement.column_type(1) == .null) null else statement.column_int(1) != 0,
+                .note = try arena.dupe(u8, statement.column_text(2)),
+            });
+        }
+        step.criteria = criteria.items;
+        var needs: std.ArrayList(u32) = .empty;
+        var links = try db.prepare("SELECT b FROM link WHERE plan = ?1 AND a = ?2 AND kind = 0 ORDER BY b LIMIT ?3");
+        defer links.finalize();
+        try links.bind_int(1, id);
+        try links.bind_int(2, step.n);
+        try links.bind_int(3, PLAN_STEPS_MAX);
+        while (try links.step()) {
+            const b: u32 = @intCast(links.column_int(0));
+            if (b >= 1 and b <= steps.items.len) try needs.append(arena, b);
+        }
+        step.needs = needs.items;
+    }
+    plan.steps = steps.items;
+    return plan;
+}
+
+pub const Check = struct { k: u32, pass: bool, note: []const u8 = "" };
+
+pub const StepUpdate = struct {
+    state: ?StepState = null,
+    brief: []const u8 = "",
+    who: []const u8 = "",
+    checks: []const Check = &.{},
+    /// Who checks the criteria: a run id or `main`; empty: nobody.
+    checker: []const u8 = "",
+    /// The checker is the plan's own session, which may check any step.
+    owner: bool = false,
+};
+
+pub const Changed = struct {
+    state: StepState,
+    /// The step made active because this one ended and nothing else was active; 0: none.
+    next_active: u32 = 0,
+    /// Every step ended: the plan was deleted.
+    plan_ended: bool = false,
+};
+
+/// Changes one step: its state, brief, owner and criterion checks. The acceptance gate:
+/// done needs every criterion checked and passed; a step's own worker may not check it.
+/// Active and done need the step's needs ended. When a step ends and nothing is active,
+/// the first todo step that can start becomes active; when every step ended, the plan is
+/// deleted.
+pub fn set_step(db: Db, gpa: std.mem.Allocator, id: i64, n: u32, update: StepUpdate, now_ms: i64) Error!Result(Changed) {
+    if (update.brief.len > BRIEF_BYTES_MAX) return .{ .refused = .bad_text };
+    for (update.checks) |check| if (check.note.len > NOTE_BYTES_MAX) return .{ .refused = .bad_text };
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    const plan = (try load(db, arena, id)) orelse return .{ .refused = .no_plan };
+    if (plan.state != .open) return .{ .refused = .not_open };
+    if (n < 1 or n > plan.steps.len) return .{ .refused = .no_step };
+    const step = &plan.steps[n - 1];
+    const next = update.state orelse step.state;
+    if ((next == .active or next == .done) and plan.waits_for(n) != 0) return .{ .refused = .needs_first };
+    if (update.checks.len > 0) {
+        if (update.checker.len == 0 or (std.mem.eql(u8, update.checker, step.who) and !update.owner))
+            return .{ .refused = .checker_not_allowed };
+    }
+    for (update.checks) |check| {
+        if (check.k < 1 or check.k > step.criteria.len) return .{ .refused = .bad_criterion };
+        step.criteria[check.k - 1].pass = check.pass;
+        step.criteria[check.k - 1].note = check.note;
+    }
+    if (next == .done) {
+        for (step.criteria) |criterion| {
+            const pass = criterion.pass orelse return .{ .refused = .unchecked };
+            if (!pass) return .{ .refused = .failed };
+        }
+    }
+    {
+        var statement = try db.prepare(
+            \\UPDATE step SET state = ?1, brief = CASE WHEN ?2 = '' THEN brief ELSE ?2 END,
+            \\ who = CASE WHEN ?3 = '' THEN who ELSE ?3 END, updated = ?4 WHERE plan = ?5 AND n = ?6
+        );
+        defer statement.finalize();
+        try statement.bind_int(1, @backingInt(next));
+        try statement.bind_text(2, update.brief);
+        try statement.bind_text(3, update.who);
+        try statement.bind_int(4, now_ms);
+        try statement.bind_int(5, id);
+        try statement.bind_int(6, n);
+        _ = try statement.step();
+    }
+    if (update.checks.len > 0) {
+        var statement = try db.prepare("UPDATE criterion SET pass = ?1, note = ?2 WHERE plan = ?3 AND n = ?4 AND k = ?5");
+        defer statement.finalize();
+        for (update.checks) |check| {
+            try statement.bind_int(1, @intFromBool(check.pass));
+            try statement.bind_text(2, check.note);
+            try statement.bind_int(3, id);
+            try statement.bind_int(4, n);
+            try statement.bind_int(5, check.k);
+            _ = try statement.step();
+            statement.reset();
+        }
+    }
+    step.state = next;
+    var changed: Changed = .{ .state = next };
+    if (ended(next)) {
+        var have_active = false;
+        for (plan.steps) |other| have_active = have_active or other.state == .active;
+        if (!have_active) {
+            for (plan.steps) |*other| {
+                if (other.state != .todo or plan.waits_for(other.n) != 0) continue;
+                other.state = .active;
+                changed.next_active = other.n;
+                var statement = try db.prepare("UPDATE step SET state = 1, updated = ?1 WHERE plan = ?2 AND n = ?3");
+                defer statement.finalize();
+                try statement.bind_int(1, now_ms);
+                try statement.bind_int(2, id);
+                try statement.bind_int(3, other.n);
+                _ = try statement.step();
+                break;
+            }
+        }
+    }
+    var all_ended = true;
+    for (plan.steps) |other| all_ended = all_ended and ended(other.state);
+    if (all_ended) {
+        try delete_rows(db, id);
+        changed.plan_ended = true;
+    } else {
+        try exec_plan(db, "UPDATE plan SET updated = max(updated, 0) WHERE id = ?1", id);
+    }
+    try db.commit();
+    committed = true;
+    return .{ .ok = changed };
+}
+
+/// Deletes a plan and every row of it (the triggers take criteria, entries, decisions).
+fn delete_rows(db: Db, id: i64) Error!void {
+    try exec_plan(db, "DELETE FROM step WHERE plan = ?1", id);
+    try exec_plan(db, "DELETE FROM link WHERE plan = ?1", id);
+    try exec_plan(db, "DELETE FROM plan WHERE id = ?1", id);
+}
+
+/// Drops an open plan: it is deleted at once.
+pub fn drop(db: Db, id: i64) Error!Result(void) {
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    var statement = try db.prepare("SELECT state FROM plan WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    if (!try statement.step()) return .{ .refused = .no_plan };
+    try delete_rows(db, id);
+    try db.commit();
+    committed = true;
+    return .{ .ok = {} };
+}
+
+/// Adds an entry to step `n`. A review carries a verdict; other kinds carry none.
+pub fn add_entry(db: Db, id: i64, n: u32, kind: EntryKind, verdict: Verdict, body: []const u8, author: []const u8, now_ms: i64) Error!Result(i64) {
+    if (body.len == 0 or body.len > ENTRY_BYTES_MAX) return .{ .refused = .bad_text };
+    const verdict_ok = switch (kind) {
+        .review => verdict != .none,
+        .task, .report, .fix => verdict == .none,
+    };
+    if (!verdict_ok) return .{ .refused = .bad_text };
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    if (try step_count(db, id)) |count| {
+        if (n < 1 or n > count) return .{ .refused = .no_step };
+    } else return .{ .refused = .no_plan };
+    var statement = try db.prepare("INSERT INTO entry (plan, n, kind, verdict, body, author, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    try statement.bind_int(2, n);
+    try statement.bind_int(3, @backingInt(kind));
+    try statement.bind_int(4, @backingInt(verdict));
+    try statement.bind_text(5, body);
+    try statement.bind_text(6, author);
+    try statement.bind_int(7, now_ms);
+    _ = try statement.step();
+    const entry_id = db.last_insert_rowid();
+    try db.commit();
+    committed = true;
+    return .{ .ok = entry_id };
+}
+
+/// The step count of an open plan; null when there is no open plan `id`.
+fn step_count(db: Db, id: i64) Error!?u32 {
+    var statement = try db.prepare("SELECT (SELECT count(*) FROM step WHERE plan = ?1) FROM plan WHERE id = ?1 AND state = 0");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    if (!try statement.step()) return null;
+    return @intCast(statement.column_int(0));
+}
+
+/// The latest review verdict of step `n`; none when no review was written.
+pub fn last_verdict(db: Db, id: i64, n: u32) Error!Verdict {
+    var statement = try db.prepare("SELECT verdict FROM entry WHERE plan = ?1 AND n = ?2 AND kind = 2 ORDER BY id DESC LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    try statement.bind_int(2, n);
+    if (!try statement.step()) return .none;
+    return std.enums.fromInt(Verdict, statement.column_int(0)) orelse error.Mismatch;
+}
+
+pub const DecisionIn = struct {
+    /// 0: the plan, not one step.
+    n: u32 = 0,
+    what: []const u8,
+    why: []const u8,
+    evidence: []const u8,
+    result: []const u8 = "",
+    author: []const u8,
+};
+
+/// Records a decision on an open plan: what (one line), why, a pointer to its evidence.
+pub fn decide(db: Db, id: i64, decision: DecisionIn, now_ms: i64) Error!Result(i64) {
+    if (!one_line(decision.what, DECISION_WHAT_MAX) or !one_line(decision.why, DECISION_TEXT_MAX) or
+        !one_line(decision.evidence, DECISION_TEXT_MAX)) return .{ .refused = .bad_text };
+    if (decision.result.len != 0 and !one_line(decision.result, DECISION_TEXT_MAX)) return .{ .refused = .bad_text };
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    const count = (try step_count(db, id)) orelse return .{ .refused = .no_plan };
+    if (decision.n > count) return .{ .refused = .no_step };
+    var statement = try db.prepare("INSERT INTO decision (plan, n, what, why, evidence, result, author, created, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    try statement.bind_int(2, decision.n);
+    try statement.bind_text(3, decision.what);
+    try statement.bind_text(4, decision.why);
+    try statement.bind_text(5, decision.evidence);
+    try statement.bind_text(6, decision.result);
+    try statement.bind_text(7, decision.author);
+    try statement.bind_int(8, now_ms);
+    _ = try statement.step();
+    const decision_id = db.last_insert_rowid();
+    try db.commit();
+    committed = true;
+    return .{ .ok = decision_id };
+}
+
+/// Sets the result of a decision ("kept", "reverted in <sha>"); empty clears it.
+pub fn decision_result(db: Db, id: i64, decision_id: i64, result: []const u8, now_ms: i64) Error!Result(void) {
+    if (result.len != 0 and !one_line(result, DECISION_TEXT_MAX)) return .{ .refused = .bad_text };
+    var statement = try db.prepare("UPDATE decision SET result = ?1, updated = max(updated + 1, ?2) WHERE id = ?3 AND plan = ?4");
+    defer statement.finalize();
+    try statement.bind_text(1, result);
+    try statement.bind_int(2, now_ms);
+    try statement.bind_int(3, decision_id);
+    try statement.bind_int(4, id);
+    _ = try statement.step();
+    if (db.changes() == 0) return .{ .refused = .no_decision };
+    return .{ .ok = {} };
+}
+
+const testing = std.testing;
+const store = @import("../store/store.zig");
+
+const TestPlanner = struct {
+    tmp: testing.TmpDir,
+    db: Db,
+
+    fn init() !TestPlanner {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var buffer: [256]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+        var refusal: store.Refusal = .{};
+        return .{ .tmp = tmp, .db = try store.open(.planner, path, .read_write, &refusal) };
+    }
+
+    fn deinit(t: *TestPlanner) void {
+        t.db.close();
+        t.tmp.cleanup();
+    }
+};
+
+test "workers planner: create activates the first step; a plan without work is replaced" {
+    var t = try TestPlanner.init();
+    defer t.deinit();
+    const first = (try create(t.db, "/p", "s1", "First", "", &.{.{ .title = "a" }}, 10)).ok;
+    const second = (try create(t.db, "/p", "s1", "Second", "", &.{ .{ .title = "a" }, .{ .title = "b", .needs = &.{1} } }, 10)).ok;
+    try testing.expect(second > first);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(@as(?Plan, null), try load(t.db, arena.allocator(), first));
+    const plan = (try load(t.db, arena.allocator(), second)).?;
+    try testing.expectEqual(StepState.active, plan.steps[0].state);
+    try testing.expectEqual(StepState.todo, plan.steps[1].state);
+    try testing.expectEqualSlices(u32, &.{1}, plan.steps[1].needs);
+    try testing.expectEqual(Refusal.too_many_steps, (try create(t.db, "/p", "s1", "x", "", &@as([9]StepIn, @splat(.{ .title = "a" })), 10)).refused);
+    try testing.expectEqual(Refusal.bad_link, (try create(t.db, "/p", "s1", "x", "", &.{.{ .title = "a", .needs = &.{1} }}, 10)).refused);
+    try testing.expectEqual(Refusal.bad_criterion, (try create(t.db, "/p", "s1", "x", "", &.{.{ .title = "a", .accept = &.{"two\nlines"} }}, 10)).refused);
+}
+
+test "workers planner: acceptance gate, checker rule, next step, and the plan ends" {
+    var t = try TestPlanner.init();
+    defer t.deinit();
+    const gpa = testing.allocator;
+    const id = (try create(t.db, "/p", "s1", "Plan", "", &.{
+        .{ .title = "build", .who = "yw_w", .accept = &.{ "tests pass", "docs written" } },
+        .{ .title = "ship", .needs = &.{1} },
+    }, 10)).ok;
+    try testing.expectEqual(Refusal.needs_first, (try set_step(t.db, gpa, id, 2, .{ .state = .active }, 11)).refused);
+    try testing.expectEqual(Refusal.unchecked, (try set_step(t.db, gpa, id, 1, .{ .state = .done }, 11)).refused);
+    // The step's own worker may not check it.
+    try testing.expectEqual(Refusal.checker_not_allowed, (try set_step(t.db, gpa, id, 1, .{ .checks = &.{.{ .k = 1, .pass = true }}, .checker = "yw_w" }, 11)).refused);
+    try testing.expectEqual(Refusal.checker_not_allowed, (try set_step(t.db, gpa, id, 1, .{ .checks = &.{.{ .k = 1, .pass = true }} }, 11)).refused);
+    try testing.expectEqual(Refusal.bad_criterion, (try set_step(t.db, gpa, id, 1, .{ .checks = &.{.{ .k = 3, .pass = true }}, .checker = "yw_r" }, 11)).refused);
+    // A failed check keeps the step open; the refusal is not written.
+    try testing.expectEqual(Refusal.failed, (try set_step(t.db, gpa, id, 1, .{ .state = .done, .checks = &.{ .{ .k = 1, .pass = true }, .{ .k = 2, .pass = false, .note = "missing" } }, .checker = "yw_r" }, 11)).refused);
+    _ = (try set_step(t.db, gpa, id, 1, .{ .checks = &.{.{ .k = 1, .pass = true }}, .checker = "yw_r" }, 12)).ok;
+    // The owner may check its own step.
+    const changed = (try set_step(t.db, gpa, id, 1, .{ .state = .done, .checks = &.{.{ .k = 2, .pass = true }}, .checker = "yw_w", .owner = true }, 13)).ok;
+    try testing.expectEqual(@as(u32, 2), changed.next_active);
+    try testing.expect(!changed.plan_ended);
+    const last = (try set_step(t.db, gpa, id, 2, .{ .state = .done }, 14)).ok;
+    try testing.expect(last.plan_ended);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try testing.expectEqual(@as(?Plan, null), try load(t.db, arena.allocator(), id));
+    try testing.expectEqual(Refusal.no_plan, (try set_step(t.db, gpa, id, 1, .{}, 15)).refused);
+    // Ids are never reused after a delete.
+    const again = (try create(t.db, "/p", "s1", "Next", "", &.{.{ .title = "a" }}, 16)).ok;
+    try testing.expect(again > id);
+}
+
+test "workers planner: reviews carry a verdict; decisions are one line with evidence" {
+    var t = try TestPlanner.init();
+    defer t.deinit();
+    const id = (try create(t.db, "/p", "s1", "Plan", "", &.{.{ .title = "a" }}, 10)).ok;
+    try testing.expectEqual(Verdict.none, try last_verdict(t.db, id, 1));
+    try testing.expectEqual(Refusal.bad_text, (try add_entry(t.db, id, 1, .review, .none, "ok", "yw_r", 11)).refused);
+    try testing.expectEqual(Refusal.bad_text, (try add_entry(t.db, id, 1, .report, .approve, "ok", "yw_w", 11)).refused);
+    try testing.expectEqual(Refusal.no_step, (try add_entry(t.db, id, 2, .report, .none, "ok", "yw_w", 11)).refused);
+    _ = (try add_entry(t.db, id, 1, .review, .changes, "fix x", "yw_r", 11)).ok;
+    _ = (try add_entry(t.db, id, 1, .review, .approve, "good", "yw_r", 12)).ok;
+    try testing.expectEqual(Verdict.approve, try last_verdict(t.db, id, 1));
+    try testing.expectEqual(Refusal.bad_text, (try decide(t.db, id, .{ .what = "a\nb", .why = "w", .evidence = "e", .author = "m" }, 13)).refused);
+    const decision_id = (try decide(t.db, id, .{ .n = 1, .what = "use UDP bell", .why = "no polling", .evidence = "bell.zig", .author = "main" }, 13)).ok;
+    _ = (try decision_result(t.db, id, decision_id, "kept", 14)).ok;
+    try testing.expectEqual(Refusal.no_decision, (try decision_result(t.db, id, decision_id + 9, "kept", 14)).refused);
+    _ = (try drop(t.db, id)).ok;
+    try testing.expectEqual(Refusal.no_plan, (try decide(t.db, id, .{ .what = "a", .why = "w", .evidence = "e", .author = "m" }, 15)).refused);
+}

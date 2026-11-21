@@ -1,0 +1,337 @@
+//! A worker run: its durable row, the closed sets it uses, and the one place where they turn
+//! into text and back. The scheduler is the only writer of a run.
+//!
+//! Every closed set here is an enum. Text enters through `Run.decode` (the `data` column of
+//! the `run` row, JSON with the tag names) or `parse` (a request field); an unknown name is an
+//! error at that edge, never a stored string. Text leaves through `@tagName`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const provider_types = @import("../providers/types.zig");
+
+pub const State = enum {
+    /// Waits for a slot.
+    queued,
+    running,
+    /// Its turn ended in a wait: no process; the scheduler wakes it when the wait ends.
+    sleeping,
+    /// The agent ended its turn: the answer is kept.
+    done,
+    /// The agent refused the prompt or could not start.
+    failed,
+    /// A request or a link ended it.
+    cancelled,
+    /// The agent went away before it ended its turn.
+    died,
+
+    pub fn terminal(state: State) bool {
+        return switch (state) {
+            .done, .failed, .cancelled, .died => true,
+            .queued, .running, .sleeping => false,
+        };
+    }
+
+    pub fn live(state: State) bool {
+        return !state.terminal();
+    }
+};
+
+/// Why the last turn of a run ended.
+pub const EndCause = enum {
+    none,
+    done,
+    /// The provider's login is missing or expired.
+    login,
+    /// The connection to the provider dropped or timed out.
+    connection,
+    /// The provider is overloaded or limits the rate.
+    overload,
+    context_limit,
+    /// The agent could not start: its binary, its worktree.
+    start,
+    tool,
+    /// The agent process went away.
+    crash,
+    cancelled,
+    /// The host that ran it stopped.
+    host_restart,
+    provider,
+    /// A usage limit of the provider's plan or account: not resumed before it resets.
+    quota,
+    other,
+};
+
+pub const END_CAUSE_COUNT = @typeInfo(EndCause).@"enum".field_names.len;
+
+/// The end cause of a provider failure that reached the host (the provider client retried
+/// it first). A 429 is the provider's own refusal: it ends the call with `quota` and its
+/// message, which the end notice and the run row carry to clients; the host does not retry
+/// it. Quota percentages never stop a run: only this refusal does.
+pub fn cause_of_failure(failure: provider_types.Failure) EndCause {
+    if (std.mem.startsWith(u8, failure.message, "HTTP 429")) return .quota;
+    return switch (failure.class) {
+        .auth_renew => .login,
+        .retryable => .overload,
+        .fatal => .provider,
+    };
+}
+
+test "workers run: a provider 429 is the quota cause; other failures keep their class" {
+    try std.testing.expectEqual(EndCause.quota, cause_of_failure(.{ .class = .retryable, .message = "HTTP 429: slow down" }));
+    try std.testing.expectEqual(EndCause.overload, cause_of_failure(.{ .class = .retryable, .message = "HTTP 529: Overloaded" }));
+    try std.testing.expectEqual(EndCause.login, cause_of_failure(.{ .class = .auth_renew, .message = "HTTP 401" }));
+    try std.testing.expectEqual(EndCause.provider, cause_of_failure(.{ .class = .fatal, .message = "HTTP 400: bad" }));
+}
+
+/// What a sleeping run waits for.
+pub const WaitKind = enum {
+    none,
+    message,
+    reply,
+    worker,
+    children,
+    timer,
+    /// The app quit with "stop and save": only a resume wakes it.
+    paused,
+};
+
+/// What happens after a death.
+pub const Restart = enum {
+    /// Resumed, at most `Supervisor.restart_max` times in a window.
+    transient,
+    /// Never resumed: its parent hears that it died.
+    temporary,
+};
+
+/// What an abnormal end of one member does to its group.
+pub const Strategy = enum {
+    /// The other live members are cancelled.
+    one_for_all,
+    /// The members started after it are cancelled.
+    rest_for_one,
+};
+
+/// The limit that keeps a queued run waiting.
+pub const Held = enum { none, global, session, tree };
+
+/// The cleanup of what a run made (its worktree and branch).
+pub const Cleanup = enum {
+    none,
+    /// Its branch is not in the base yet.
+    waiting,
+    /// Its parent approved the removal.
+    approved,
+    /// It was asked to fix what blocks the removal.
+    asked,
+    /// A person must decide (a dirty tree, a branch that is not merged).
+    needs_you,
+    done,
+    deleted,
+};
+
+/// What a running worker does now.
+pub const Activity = enum { unknown, requesting, thinking, writing, tool, retry, waiting };
+
+/// The agent kind of a run.
+pub const Agent = enum { worker, reviewer, consultant };
+
+/// The status a run's `report{}` gave in its current attempt.
+pub const Report = enum { none, pass, issues, blocked };
+
+/// One table lookup from a request or row field to an enum; unknown text is an error.
+pub fn parse(comptime E: type, text: []const u8) error{UnknownName}!E {
+    return std.meta.stringToEnum(E, text) orelse error.UnknownName;
+}
+
+/// The longest lessons query of a start.
+pub const LESSONS_MAX = 512;
+/// The longest one-line result kept on the row.
+pub const RESULT_MAX = 300;
+
+/// A run row. String fields are owned by the allocator given to `deinit`, `set` and `clone`.
+pub const Run = struct {
+    id: []const u8 = "",
+    /// The run id of its parent, or `sup:<session>` when a session started it.
+    parent: []const u8 = "",
+    /// The registered name; empty: none. Names resolve while the run lives.
+    name: []const u8 = "",
+    cwd: []const u8 = "",
+    task: []const u8 = "",
+    lessons: []const u8 = "",
+    agent: Agent = .worker,
+    model: []const u8 = "",
+    /// The worker-chain policy layer (JSON policy text); empty: none. A child gets its
+    /// parent's chain and its own: the chain only narrows.
+    policy: []const u8 = "",
+    /// The security mode of its agent; empty: auto.
+    security: []const u8 = "",
+    worktree: bool = false,
+    wt_path: []const u8 = "",
+    wt_branch: []const u8 = "",
+    wt_base: []const u8 = "",
+    state: State = .queued,
+    activity: Activity = .unknown,
+    /// Running, it waits for a claim another run holds.
+    lock_wait: bool = false,
+    /// Its turn ended without a report and the host asked once for it.
+    nudged: bool = false,
+    stalled: bool = false,
+    retry_n: u32 = 0,
+    retry_of: u32 = 0,
+    created_ms: i64 = 0,
+    started_ms: i64 = 0,
+    ended_ms: i64 = 0,
+    previous_ended_ms: i64 = 0,
+    heard_ms: i64 = 0,
+    input: i64 = 0,
+    output: i64 = 0,
+    cache_read: i64 = 0,
+    cache_write: i64 = 0,
+    /// Provider-reported USD: data only, never a limit.
+    cost: f64 = 0,
+    attempts: u32 = 0,
+    restarts: u32 = 0,
+    turns: u32 = 0,
+    result: []const u8 = "",
+    @"error": []const u8 = "",
+    /// The text the next start sends instead of the task; empty: the task.
+    resume_text: []const u8 = "",
+    /// `resume_text` holds the supervisor's text (a resume, a steer), not a scheduler notice.
+    resume_task: bool = false,
+    /// Its claims' priority; waiting adds one level per `bus.AGE_MS`.
+    priority: i32 = 0,
+    /// Its end was told and its claims released.
+    released: bool = false,
+    restart: Restart = .transient,
+    wait_kind: WaitKind = .none,
+    /// The sender, the call's mail id, the worker id.
+    wait_arg: []const u8 = "",
+    /// A timer's end or the wait's timeout; 0: none.
+    wait_until: i64 = 0,
+    window_at: i64 = 0,
+    window_n: u32 = 0,
+    /// Workers of one task under one parent; empty: none.
+    group: []const u8 = "",
+    strategy: Strategy = .one_for_all,
+    cleanup: Cleanup = .none,
+    cleanup_why: []const u8 = "",
+    cleanup_asks: u32 = 0,
+    held: Held = .none,
+    held_max: u32 = 0,
+    held_extra: u32 = 0,
+    /// The run this one reviews (a reviewer's target id); empty: none.
+    of: []const u8 = "",
+    plan: i64 = 0,
+    step: u32 = 0,
+    cause: EndCause = .none,
+    /// Automatic retries spent per cause.
+    retries: [END_CAUSE_COUNT]u8 = @splat(0),
+    /// The report{} status of the current attempt.
+    report: Report = .none,
+    /// The end notice was sent to the parent (or held and then sent).
+    told: bool = false,
+
+    const INFO = @typeInfo(Run).@"struct";
+
+    /// Frees every owned string.
+    pub fn deinit(run: *Run, gpa: std.mem.Allocator) void {
+        inline for (INFO.field_names, INFO.field_types) |name, Field| {
+            if (Field == []const u8) gpa.free(@field(run, name));
+        }
+        run.* = undefined;
+    }
+
+    /// A copy whose strings are owned by `gpa`.
+    pub fn clone(run: *const Run, gpa: std.mem.Allocator) error{OutOfMemory}!Run {
+        var out = run.*;
+        inline for (INFO.field_names, INFO.field_types) |name, Field| {
+            if (Field == []const u8) @field(out, name) = "";
+        }
+        errdefer out.deinit(gpa);
+        inline for (INFO.field_names, INFO.field_types) |name, Field| {
+            if (Field == []const u8) @field(out, name) = try gpa.dupe(u8, @field(run, name));
+        }
+        return out;
+    }
+
+    /// Replaces one owned string field.
+    pub fn set(run: *Run, gpa: std.mem.Allocator, comptime field: []const u8, value: []const u8) error{OutOfMemory}!void {
+        const copy = try gpa.dupe(u8, value);
+        gpa.free(@field(run, field));
+        @field(run, field) = copy;
+    }
+
+    /// The `data` column: JSON with the enum tag names. Owned by `gpa`.
+    pub fn encode(run: *const Run, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
+        return std.json.Stringify.valueAlloc(gpa, run.*, .{});
+    }
+
+    /// The run of a `data` column. An unknown enum name or a bad shape is an error; fields
+    /// this build does not know are skipped.
+    pub fn decode(gpa: std.mem.Allocator, data: []const u8) error{ OutOfMemory, BadRow }!Run {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const parsed = std.json.parseFromSliceLeaky(Run, arena.allocator(), data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.BadRow,
+        };
+        return parsed.clone(gpa);
+    }
+
+    /// The first non-empty line of `text`, at most `RESULT_MAX` bytes cut at a character.
+    pub fn first_line(text: []const u8) []const u8 {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var count: u32 = 0;
+        while (lines.next()) |raw| : (count += 1) {
+            if (count >= 10_000) break;
+            const line = std.mem.trimStart(u8, std.mem.trim(u8, raw, " \t\r"), "#*> ");
+            if (line.len == 0) continue;
+            if (line.len <= RESULT_MAX) return line;
+            var cut: usize = RESULT_MAX;
+            while (cut > 0 and line[cut] & 0xC0 == 0x80) cut -= 1;
+            return line[0..cut];
+        }
+        return "";
+    }
+};
+
+/// A run id: `yw_` and 16 hex digits.
+pub fn new_id(buffer: *[19]u8, random: u64) []const u8 {
+    return std.fmt.bufPrint(buffer, "yw_{x:0>16}", .{random}) catch unreachable;
+}
+
+const testing = std.testing;
+
+test "workers run: the row round trips with enum names, an unknown name is refused" {
+    const gpa = testing.allocator;
+    var run: Run = .{};
+    try run.set(gpa, "id", "yw_1");
+    try run.set(gpa, "task", "do it");
+    run.state = .sleeping;
+    run.wait_kind = .reply;
+    run.cause = .overload;
+    run.retries[@backingInt(EndCause.overload)] = 1;
+    defer run.deinit(gpa);
+    const data = try run.encode(gpa);
+    defer gpa.free(data);
+    try testing.expect(std.mem.find(u8, data, "\"state\":\"sleeping\"") != null);
+    try testing.expect(std.mem.find(u8, data, "\"wait_kind\":\"reply\"") != null);
+    var back = try Run.decode(gpa, data);
+    defer back.deinit(gpa);
+    try testing.expectEqual(State.sleeping, back.state);
+    try testing.expectEqual(WaitKind.reply, back.wait_kind);
+    try testing.expectEqualStrings("do it", back.task);
+    try testing.expectEqual(@as(u8, 1), back.retries[@backingInt(EndCause.overload)]);
+    try testing.expectError(error.BadRow, Run.decode(gpa, "{\"state\":\"asleep\"}"));
+    try testing.expectError(error.UnknownName, parse(State, "asleep"));
+    try testing.expectEqual(Strategy.rest_for_one, try parse(Strategy, "rest_for_one"));
+}
+
+test "workers run: first line skips marks and blank lines, and cuts at a character" {
+    try testing.expectEqualStrings("Result here", Run.first_line("\n\n## Result here\nmore"));
+    var long: [400]u8 = undefined;
+    for (0..200) |i| @memcpy(long[i * 2 ..][0..2], "\xc3\xa9");
+    const cut = Run.first_line(&long);
+    try testing.expect(cut.len <= RESULT_MAX);
+    try testing.expect(std.unicode.utf8ValidateSlice(cut));
+}

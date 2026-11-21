@@ -402,6 +402,76 @@ in commands are masked first.
 (`server/src/policy/section.zig:write`). A change during the session reaches the model as one notice. The rules,
 the floor and the user's choices are in [security.md](security.md#policy).
 
+# 7. Workers and the planner
+
+A worker is a run of the agent that another agent started. Each project has one scheduler in the host
+(`server/src/workers/scheduler.zig:Scheduler`). The decisions are in a pure actor (`server/src/workers/actor.zig:Actor`):
+it takes one message (`admit`, `prepared`, `turn_ended`, `exited`, `cancel`, `resume`, `mail`, `told`, `tick`) and
+returns effects (`persist`, `prepare`, `spawn`, `kill`, `end_notice`). The scheduler only runs the effects, so the
+actor tests need no process, no store and no clock.
+
+**SQLite is the message channel.** Requests, replies and mail are rows of `project.db`
+(`server/src/workers/db.zig:mail_send`). A row is the message; a bell ring on a local UDP socket only says "look
+again" (`server/src/workers/bell.zig:Bell`). Every reader waits the same way: it reads, waits for the bell or a short
+slice, and reads again (`server/src/workers/bell.zig:await_row`). Rows survive a restart of any process. A mail row
+that was read is delivered, not answered: a call ends only with its reply row.
+
+**Runs.** A start request writes the run `queued` before the reply goes. A queued run takes a slot when the limits
+allow it. When its turn ends in a wait (`message`, `reply`, `worker`, `children`, `timer`), its process ends and the
+run sleeps. When the wait ends, the scheduler starts a new runner from the run's own session, so a waiting worker
+holds no process. After a host restart, a run that was running is queued again with the cause `host_restart`
+(`server/src/workers/scheduler.zig:Scheduler`).
+
+| Cause | What the host does |
+|---|---|
+| `connection`, `overload`, `host_restart` | starts the run again, at most twice per cause |
+| `quota` (a provider 429) | ends the run; the error text goes to the parent and to clients |
+| any other | ends the run |
+
+A provider 429 is the provider's own refusal: the run ends with the cause `quota` and the provider's message
+(`server/src/workers/run.zig:cause_of_failure`). Usage, spend and quota windows are data only: no quota percentage
+stops, holds or asks to confirm a start.
+
+**End notice.** When a run ends, its parent gets one mail row: `[ymir end] <id> <state>: <result>`. A session's
+own workers report to `supervisor`. The scheduler has one hold point for this notice (`NoticeHook`): a hook can hold
+it, and the parent hears nothing until the scheduler releases it.
+
+**Worktrees.** A run that asks for a worktree gets `<root>/.ymir/local/worktrees/<id>` on the branch `ymir/<id>`.
+`git worktree add` runs on a pool thread (`server/src/workers/prep.zig:Prep`): the run stays queued and holds no
+slot, and the start reply does not wait for git. Cleanup removes a tree only after its run ended and its branch is
+merged into the base. A dirty tree waits for a person. Git never forces, and the removal is verified before the run
+is saved (`server/src/workers/cleanup.zig:remove`).
+
+**The pinned binary.** A worker runs the host's own build: `<workers dir>/bin/<build id>/<binary>`, a hard link of
+the host's binary, or a copy on another volume (`server/src/workers/pin.zig:pin`). A rebuild that replaces the binary
+does not change the workers of a running host.
+
+**Limits.** Three scopes set how many runs go at once (`server/src/workers/limits.zig:trees_step`): `global` and
+`session` come from the settings, and a tree limit replaces both for one session's tree until the tree or its plan
+ends. These are slot counts only; the core has no cost, token or time budget.
+
+**Claims.** A run claims folders before it writes there. Two claims overlap when one folder holds the other; the
+second run gets `held` with the owner's id (`server/src/workers/db.zig:claim_take`).
+
+**Status.** Clients see a phase (`queued`, `running`, `idle`, `blocked`, `done`, `failed`) and a reason in it,
+computed from the run row and the host's facts (`server/src/workers/status.zig:status_of`).
+
+**Plans and acceptance.** Plans live in `STATE/planner.db` (`server/src/workers/planner.zig:set_step`). A plan has
+up to 8 steps; each step has acceptance criteria. The store enforces the rules, not the model:
+
+| Change | Refused when |
+|---|---|
+| a step becomes active | a step it needs is not done (`needs_first`) |
+| a step is closed | a criterion has no check (`unchecked`) or a check failed (`failed`) |
+| a step is closed by its own worker | the checker is not the plan's owner (`checker_not_allowed`) |
+
+When a step ends, the next one becomes active; when every step ended, the plan's rows go.
+
+**Coordination tools.** `start`, `worker_start`, `plan`, `close`, `review`, `msg`, `wait` and `query` are codemode
+tools (`server/src/workers/tools.zig:CoordCatalog`). `start{}` without a step needs a `name`. `start{}`,
+`worker_start{}` and each `plan{}` step take the same `policy` field: it becomes the run's worker-chain layer, joined
+with its parent's chain, so a child is never wider than its parent (see [6. Policy](#6-policy)).
+
 ## 8. Storage
 
 All state is in SQLite files. Each kind has one schema at one version; there is no upgrade path. A file at another

@@ -1,0 +1,403 @@
+//! The scheduler runs what the actor decides. It feeds one message at a time to
+//! `Actor.receive` and runs each effect: it writes the run row, starts and ends runners,
+//! starts worktree preparation off the request path, and tells a parent that a run ended.
+//!
+//! The end notice has one hold point, here and not in the agent: `NoticeHook` may hold a
+//! notice (a risk review reads the run first); the parent hears nothing until `release`.
+//! A waiting run has no process: when its wait ends, the actor queues it and the scheduler
+//! starts a new runner from the run's session.
+//!
+//! Every outside effect goes through an interface given to `init`, so tests pass fakes.
+
+const std = @import("std");
+const clock_module = @import("../clock.zig");
+const run_module = @import("run.zig");
+const actor_module = @import("actor.zig");
+const db_module = @import("db.zig");
+
+const Actor = actor_module.Actor;
+const Msg = actor_module.Msg;
+const Effect = actor_module.Effect;
+const Effects = actor_module.Effects;
+const Run = run_module.Run;
+const Db = db_module.Db;
+
+/// Starts and ends runner processes.
+pub const Runners = struct {
+    context: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// Starts a runner for `run` from its session (`resume_text` or the task is its
+        /// prompt). A start that fails is reported later as `exited` or a failed turn.
+        spawn: *const fn (context: *anyopaque, run: *const Run) void,
+        kill: *const fn (context: *anyopaque, run: *const Run) void,
+    };
+
+    fn spawn(runners: Runners, run: *const Run) void {
+        runners.vtable.spawn(runners.context, run);
+    }
+
+    fn kill(runners: Runners, run: *const Run) void {
+        runners.vtable.kill(runners.context, run);
+    }
+};
+
+/// Prepares a worktree off the request path; the outcome comes back later as `prepared`.
+pub const Preparer = struct {
+    context: *anyopaque,
+    begin_fn: *const fn (context: *anyopaque, index: u32, run: *const Run) void,
+
+    fn begin(preparer: Preparer, index: u32, run: *const Run) void {
+        preparer.begin_fn(preparer.context, index, run);
+    }
+};
+
+/// The hold point of the end notice.
+pub const NoticeHook = struct {
+    pub const Decision = enum { send, hold };
+
+    context: *anyopaque,
+    decide_fn: *const fn (context: *anyopaque, run: *const Run) Decision,
+
+    fn decide(hook: NoticeHook, run: *const Run) Decision {
+        return hook.decide_fn(hook.context, run);
+    }
+
+    /// No hook: every notice goes at once.
+    pub const none: ?NoticeHook = null;
+};
+
+/// Wakes the readers of `who` after a row for them was committed (the bell).
+pub const Ring = struct {
+    context: *anyopaque,
+    ring_fn: *const fn (context: *anyopaque, who: []const u8) void,
+
+    fn ring(r: Ring, who: []const u8) void {
+        r.ring_fn(r.context, who);
+    }
+};
+
+pub const Options = struct {
+    config: actor_module.Config = .{},
+    runners: Runners,
+    preparer: Preparer,
+    notice: ?NoticeHook = null,
+    ring: ?Ring = null,
+};
+
+/// The text of the end notice the parent reads.
+pub const NOTICE_PREFIX = "[ymir end] ";
+
+pub const Scheduler = struct {
+    gpa: std.mem.Allocator,
+    actor: Actor,
+    db: Db,
+    clock: clock_module.Clock,
+    options: Options,
+    /// Runs whose end notice the hook holds.
+    held: std.ArrayList(u32) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator, db: Db, clock: clock_module.Clock, options: Options) Scheduler {
+        return .{ .gpa = gpa, .actor = .init(gpa, options.config), .db = db, .clock = clock, .options = options };
+    }
+
+    pub fn deinit(scheduler: *Scheduler) void {
+        scheduler.actor.deinit();
+        scheduler.held.deinit(scheduler.gpa);
+        scheduler.* = undefined;
+    }
+
+    pub const Error = actor_module.Error || db_module.Error;
+
+    /// Takes one message and runs its effects; effects may feed more messages (a told
+    /// notice), which run before this returns.
+    pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
+        var effects: Effects = .{};
+        try scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects);
+        for (effects.slice()) |effect| try scheduler.run_effect(effect);
+    }
+
+    /// Admits a start request: the run is written queued before the reply goes.
+    pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
+        try scheduler.send(.{ .admit = run });
+        return @intCast(scheduler.actor.entries.items.len - 1);
+    }
+
+    fn run_effect(scheduler: *Scheduler, effect: Effect) Error!void {
+        switch (effect) {
+            .persist => |index| try scheduler.persist(index),
+            .prepare => |index| scheduler.options.preparer.begin(index, scheduler.actor.get(index)),
+            .spawn => |index| scheduler.options.runners.spawn(scheduler.actor.get(index)),
+            .kill => |index| scheduler.options.runners.kill(scheduler.actor.get(index)),
+            .end_notice => |index| {
+                const decision: NoticeHook.Decision = if (scheduler.options.notice) |hook| hook.decide(scheduler.actor.get(index)) else .send;
+                switch (decision) {
+                    .send => try scheduler.tell(index),
+                    .hold => try scheduler.held.append(scheduler.gpa, index),
+                }
+            },
+        }
+    }
+
+    fn persist(scheduler: *Scheduler, index: u32) Error!void {
+        const run = scheduler.actor.get(index);
+        try db_module.run_put(scheduler.db, scheduler.gpa, run, scheduler.actor.session_of(index), null);
+    }
+
+    /// Sends the end notice of `index` to its parent as mail, rings the parent, and feeds
+    /// `told` back to the actor.
+    fn tell(scheduler: *Scheduler, index: u32) Error!void {
+        const run = scheduler.actor.get(index);
+        const recipient = if (std.mem.startsWith(u8, run.parent, actor_module.SESSION_PREFIX)) "supervisor" else run.parent;
+        // The result line, else the error, else the end cause.
+        const detail = if (run.result.len != 0) run.result else if (run.@"error".len != 0) run.@"error" else @tagName(run.cause);
+        const text = try std.fmt.allocPrint(scheduler.gpa, "{s}{s} {s}: {s}", .{ NOTICE_PREFIX, run.id, @tagName(run.state), detail });
+        defer scheduler.gpa.free(text);
+        _ = try db_module.mail_send(scheduler.db, .{ .sender = run.id, .recipient = recipient, .text = text }, scheduler.clock.wall_ms());
+        if (scheduler.options.ring) |r| r.ring(run.parent);
+        try scheduler.send(.{ .told = .{ .run = index } });
+    }
+
+    /// Sends a notice the hook held. False when it is not held.
+    pub fn release(scheduler: *Scheduler, index: u32) Error!bool {
+        for (scheduler.held.items, 0..) |held, i| {
+            if (held != index) continue;
+            _ = scheduler.held.orderedRemove(i);
+            try scheduler.tell(index);
+            return true;
+        }
+        return false;
+    }
+
+    /// After a bell ring (or a slice): each sleeping run whose mail wait has a row wakes.
+    pub fn check_mail(scheduler: *Scheduler) Error!void {
+        var buffer: [256]u8 = undefined;
+        for (0..scheduler.actor.entries.items.len) |i| {
+            const index: u32 = @intCast(i);
+            const run = scheduler.actor.get(index);
+            if (run.state != .sleeping) continue;
+            const reply_to: i64 = switch (run.wait_kind) {
+                .message => 0,
+                .reply => std.fmt.parseInt(i64, run.wait_arg, 10) catch continue,
+                .none, .worker, .children, .timer, .paused => continue,
+            };
+            const sender_filter = if (run.wait_kind == .message) run.wait_arg else "";
+            const sender = (try db_module.mail_pending(scheduler.db, &buffer, run.id, sender_filter, reply_to)) orelse continue;
+            try scheduler.send(.{ .mail = .{ .run = index, .sender = sender, .reply_to = reply_to } });
+        }
+    }
+
+    /// Loads the live runs after a restart. A run that was running lost its process with
+    /// the old host: it is queued again with the cause `host_restart`. Sleeping runs keep
+    /// sleeping (they have no process); queued runs take slots again.
+    pub fn recover(scheduler: *Scheduler) Error!u32 {
+        const runs = try db_module.run_load(scheduler.db, scheduler.gpa, true);
+        defer scheduler.gpa.free(runs);
+        var taken: usize = 0;
+        errdefer for (runs[taken..]) |*run| run.deinit(scheduler.gpa);
+        var effects: Effects = .{};
+        for (runs) |run| {
+            var moved = run;
+            if (moved.state == .running) {
+                moved.state = .queued;
+                moved.cause = .host_restart;
+            }
+            try scheduler.actor.entries.append(scheduler.gpa, .{ .run = moved });
+            taken += 1;
+        }
+        try scheduler.actor.receive(.tick, scheduler.clock.wall_ms(), &effects);
+        for (effects.slice()) |effect| try scheduler.run_effect(effect);
+        return @intCast(runs.len);
+    }
+};
+
+const testing = std.testing;
+
+const FakeRunners = struct {
+    spawned: std.ArrayList([]const u8) = .empty,
+    killed: std.ArrayList([]const u8) = .empty,
+
+    fn runners(fake: *FakeRunners) Runners {
+        return .{ .context = fake, .vtable = &.{ .spawn = spawn, .kill = kill } };
+    }
+
+    fn spawn(context: *anyopaque, run: *const Run) void {
+        const fake: *FakeRunners = @ptrCast(@alignCast(context));
+        fake.spawned.append(testing.allocator, testing.allocator.dupe(u8, run.id) catch unreachable) catch unreachable;
+    }
+
+    fn kill(context: *anyopaque, run: *const Run) void {
+        const fake: *FakeRunners = @ptrCast(@alignCast(context));
+        fake.killed.append(testing.allocator, testing.allocator.dupe(u8, run.id) catch unreachable) catch unreachable;
+    }
+
+    fn deinit(fake: *FakeRunners) void {
+        for (fake.spawned.items) |id| testing.allocator.free(id);
+        for (fake.killed.items) |id| testing.allocator.free(id);
+        fake.spawned.deinit(testing.allocator);
+        fake.killed.deinit(testing.allocator);
+    }
+};
+
+const FakePreparer = struct {
+    begun: std.ArrayList(u32) = .empty,
+
+    fn preparer(fake: *FakePreparer) Preparer {
+        return .{ .context = fake, .begin_fn = begin };
+    }
+
+    fn begin(context: *anyopaque, index: u32, _: *const Run) void {
+        const fake: *FakePreparer = @ptrCast(@alignCast(context));
+        fake.begun.append(testing.allocator, index) catch unreachable;
+    }
+};
+
+const HoldAll = struct {
+    fn decide(_: *anyopaque, _: *const Run) NoticeHook.Decision {
+        return .hold;
+    }
+};
+
+const Rig = struct {
+    t: db_module.TestDb,
+    fake_clock: clock_module.FakeClock = .{ .wall = 1_000 },
+    runners: FakeRunners = .{},
+    preparer: FakePreparer = .{},
+
+    fn init() !Rig {
+        return .{ .t = try db_module.TestDb.init() };
+    }
+
+    fn deinit(rig: *Rig) void {
+        rig.runners.deinit();
+        rig.preparer.begun.deinit(testing.allocator);
+        rig.t.deinit();
+    }
+
+    fn scheduler(rig: *Rig, notice: ?NoticeHook) Scheduler {
+        return .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+            .runners = rig.runners.runners(),
+            .preparer = rig.preparer.preparer(),
+            .notice = notice,
+        });
+    }
+};
+
+fn new_run(id: []const u8, parent: []const u8, worktree: bool) !Run {
+    var run: Run = .{ .worktree = worktree, .report = .pass };
+    errdefer run.deinit(testing.allocator);
+    try run.set(testing.allocator, "id", id);
+    try run.set(testing.allocator, "parent", parent);
+    try run.set(testing.allocator, "task", "work");
+    return run;
+}
+
+test "workers scheduler: runs a request; the end notice is mail to the parent" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const p = try s.start(try new_run("yw_p", "sup:s1", false));
+    const c = try s.start(try new_run("yw_c", "yw_p", false));
+    try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
+    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "child result" } } });
+    // The parent heard the end: its wait ended and a new runner started from its session.
+    try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
+    try testing.expectEqualStrings("yw_p", rig.runners.spawned.items[2]);
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "yw_p", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expectEqualStrings("[ymir end] yw_c done: child result", mails[0].text);
+}
+
+test "workers scheduler: a provider 429 ends the run with an error the parent sees; no quota gate" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    // A start needs no confirm at any quota percentage: quota is data only.
+    const w = try s.start(try new_run("yw_w", "sup:s1", false));
+    try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
+    const failure: @import("../providers/types.zig").Failure = .{ .class = .retryable, .message = "HTTP 429: usage limit reached" };
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{ .cause = run_module.cause_of_failure(failure), .@"error" = failure.message } } } });
+    const run = s.actor.get(w);
+    try testing.expectEqual(run_module.State.failed, run.state);
+    try testing.expectEqual(run_module.EndCause.quota, run.cause);
+    // Not retried by the host: one spawn only.
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "supervisor", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expectEqualStrings("[ymir end] yw_w failed: HTTP 429: usage limit reached", mails[0].text);
+    // The run row keeps the error for every client that reads it.
+    const rows = try db_module.run_load(rig.t.db, testing.allocator, false);
+    defer {
+        for (rows) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(rows);
+    }
+    try testing.expectEqualStrings("HTTP 429: usage limit reached", rows[0].@"error");
+}
+
+test "workers scheduler: the hook holds an end notice until release" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var hold_context: u8 = 0;
+    var s = rig.scheduler(.{ .context = &hold_context, .decide_fn = HoldAll.decide });
+    defer s.deinit();
+    const p = try s.start(try new_run("yw_p", "sup:s1", false));
+    const c = try s.start(try new_run("yw_c", "yw_p", false));
+    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .children } } } });
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "x" } } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(p).state);
+    try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "yw_p"));
+    try testing.expect(try s.release(c));
+    try testing.expect(!try s.release(c));
+    try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
+    try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "yw_p"));
+}
+
+test "workers scheduler: a mail row wakes a sleeping run; worktrees are prepared first" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const a = try s.start(try new_run("yw_a", "sup:s1", false));
+    try s.send(.{ .turn_ended = .{ .run = a, .end = .{ .wait = .{ .kind = .message } } } });
+    try s.check_mail();
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(a).state);
+    _ = try db_module.mail_send(rig.t.db, .{ .sender = "main", .recipient = "yw_a", .text = "go" }, 5);
+    try s.check_mail();
+    try testing.expectEqual(run_module.State.running, s.actor.get(a).state);
+    const w = try s.start(try new_run("yw_w", "sup:s1", true));
+    try testing.expectEqualSlices(u32, &.{w}, rig.preparer.begun.items);
+    try testing.expectEqual(run_module.State.queued, s.actor.get(w).state);
+    try s.send(.{ .prepared = .{ .run = w, .ok = true, .path = "/wt", .branch = "ymir/yw_w" } });
+    try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
+}
+
+test "workers scheduler: cancel and reload after a restart" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    {
+        var s = rig.scheduler(NoticeHook.none);
+        defer s.deinit();
+        const a = try s.start(try new_run("yw_a", "sup:s1", false));
+        const b = try s.start(try new_run("yw_b", "sup:s1", false));
+        const c = try s.start(try new_run("yw_c", "sup:s1", false));
+        try s.send(.{ .cancel = .{ .run = a } });
+        try testing.expectEqualStrings("yw_a", rig.runners.killed.items[0]);
+        try s.send(.{ .turn_ended = .{ .run = b, .end = .{ .wait = .{ .kind = .timer, .until_ms = 99_999 } } } });
+        _ = c;
+    }
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    try testing.expectEqual(@as(u32, 2), try s.recover());
+    const b = s.actor.find("yw_b").?;
+    const c = s.actor.find("yw_c").?;
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(b).state);
+    try testing.expectEqual(run_module.State.running, s.actor.get(c).state);
+    try testing.expectEqual(run_module.EndCause.host_restart, s.actor.get(c).cause);
+    try testing.expectEqual(@as(?u32, null), s.actor.find("yw_a"));
+}
