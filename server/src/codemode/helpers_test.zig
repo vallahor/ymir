@@ -38,8 +38,20 @@ const RULES = [_]Rule{
     .{ .name = "read", .has = "\"region\":90", .text = "a.zig:90 is outside every definition", .failed = true },
     .{ .name = "read", .has = "\"path\":\"src\"", .text = "summary: 2 definitions in 2 files under src", .details = "{\"path\":\"src\",\"items\":[{\"path\":\"src/a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0},{\"path\":\"src/b.zig\",\"name\":\"beta\",\"kind\":\"function\",\"first\":1,\"last\":3,\"depth\":0}]}" },
     .{ .name = "read", .has = "\"outline\":true", .text = "summary: 3 definitions in a.zig (7 lines, zig)", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"S\",\"kind\":\"struct\",\"first\":1,\"last\":3,\"depth\":0},{\"path\":\"a.zig\",\"name\":\"go\",\"kind\":\"method\",\"first\":2,\"last\":2,\"depth\":1},{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
-    .{ .name = "grep", .has = "\\\\bS\\\\.go\\\\b", .text = "a.zig:6: S.go();  [in alpha 5-7: fn alpha() void {]", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"S.go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}}]}" },
-    .{ .name = "grep", .has = "\"literal\":true", .text = "3 hits", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"go\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}},{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}},{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"truncated\":false}" },
+    // refs{name='go'}: the word grep, then the same grep with expand=definition.
+    .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"signature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    S.go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"signature\":\"fn alpha() void\"}}],\"outside\":[\"b.zig:1:const x = go;\"],\"truncated\":false}" },
+    .{ .name = "grep", .has = "\"limit\":5000", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\"},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    S.go();\"},{\"path\":\"b.zig\",\"line\":1,\"col\":11,\"text\":\"const x = go;\"}],\"truncated\":false}" },
+    // where{text='four', max=2}: four definitions, one hit each.
+    .{ .name = "grep", .has = "definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"four\"", .details = "{\"items\":[" ++
+        "{\"path\":\"a.zig\",\"line\":2,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f1\",\"kind\":\"function\",\"first\":1,\"last\":2,\"signature\":\"fn f1() void\"}}," ++
+        "{\"path\":\"a.zig\",\"line\":4,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f2\",\"kind\":\"function\",\"first\":3,\"last\":4,\"signature\":\"fn f2() void\"}}," ++
+        "{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f3\",\"kind\":\"function\",\"first\":5,\"last\":6,\"signature\":\"fn f3() void\"}}," ++
+        "{\"path\":\"a.zig\",\"line\":8,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f4\",\"kind\":\"function\",\"first\":7,\"last\":8,\"signature\":\"fn f4() void\"}}],\"outside\":[]}" },
+    .{ .name = "grep", .has = "\"pattern\":\"four\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":5,\"text\":\"    four\"},{\"path\":\"a.zig\",\"line\":4,\"col\":5,\"text\":\"    four\"},{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    four\"},{\"path\":\"a.zig\",\"line\":8,\"col\":5,\"text\":\"    four\"}]}" },
+    // where{text='go'}: two hits in alpha, one outside.
+    .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":2000", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"signature\":\"fn alpha() void\"}},{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"signature\":\"fn alpha() void\"}}],\"outside\":[\"b.zig:1:go\"],\"truncated\":false}" },
+    .{ .name = "grep", .has = "\"limit\":2000", .text = "3 hits", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    go();\"},{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\"},{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"truncated\":false}" },
+    .{ .name = "read", .has = "\"limit\":3,\"offset\":5", .details = "{\"path\":\"a.zig\",\"first\":5,\"last\":7,\"total\":7,\"lines\":[\"fn alpha() void {\",\"    go();\",\"go\"]}" },
     .{ .name = "check", .has = "a.zig", .text = "1 error", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":1}]}", .failed = true },
     .{ .name = "bash", .has = "-ge 1 ]", .text = "__TIMEOUT__ 1\nlog a", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "__FOUND__", .text = "__FOUND__ 2\n__LINE__ 7:ready now\nlog a\nlog b", .details = "{\"exit\":0}" },
@@ -214,19 +226,36 @@ test "codemode helpers: outline lists the definitions and keeps the kinds asked 
     });
 }
 
-test "codemode helpers: refs finds the name as a word with the definition of each use" {
+test "codemode helpers: refs lists each use with its kind and definition, and sums them per file" {
     try expect_cases(&.{
-        .{ .source = "local r = refs{name='S.go', path='src'} return tostring(r)..' | '..r.items[1].def.name", .text = "a.zig:6: S.go();  [in alpha 5-7: fn alpha() void {] | alpha", .calls = "grep {\"expand\":\"definition\",\"path\":\"src\",\"pattern\":\"\\\\bS\\\\.go\\\\b\"}\n" },
+        .{
+            .source = "local r = refs{name='go', path='src'} return tostring(r)",
+            // The head; rows path:line:col kind[ in Def]: text; a use on its definition's line is
+            // the definition, a ( after the name a call.
+            .text = "refs of go (tree-sitter, by name): 3 in 2 of 2 files\na.zig:2:8 definition: fn go() u32 {\na.zig:6:7 call in alpha: S.go();\nb.zig:1:11 use: const x = go;",
+            .calls = "grep {\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bgo\\\\b\"}\ngrep {\"expand\":\"definition\",\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bgo\\\\b\"}\n",
+        },
+        // The summary: per file, most first; the source is tree-sitter with no language server.
+        .{ .source = "return refs{name='go', path='src'}.summary", .text = "3 references of go in 2 files (tree-sitter): a.zig 2 (1 def, 1 call, 0 use); b.zig 1 (0 def, 0 call, 1 use)" },
+        .{ .source = "local r = refs{name='go', path='src'} return r.source..' '..r.items[2].symbol..' '..r.by_file[1].path", .text = "tree-sitter alpha a.zig" },
+        .{ .source = "return select(2, pcall(refs, {name='S.go'}))", .text = "refs{name=\"parse_args\", path=\"src\"}: name is one identifier" },
         .{ .source = "return select(2, pcall(refs, {path='src'}))", .text = "refs: name is required; fields: name, path" },
     });
 }
 
-test "codemode helpers: where lists each definition that holds the text once" {
+test "codemode helpers: where groups the hits by their definitions, bodies when few" {
     try expect_cases(&.{
         .{
-            .source = "local r = where{text='go', path='.', max=5} return tostring(r)..'|'..#r.items..' '..r.items[1].kind",
-            .text = "summary: 1 definition holds \"go\" (3 matches)\nnote: 1 match is outside every definition\n\"a.zig\"[1]{lines,kind,name}:\n  5-7,function,alpha\n|1 function",
-            .calls = "grep {\"expand\":\"definition\",\"limit\":5,\"literal\":true,\"path\":\".\",\"pattern\":\"go\"}\n",
+            // The head, one row per definition with its hit lines, its body (3 definitions or
+            // fewer), then the hits outside every definition.
+            .source = "local r = where{text='go', path='.'} return tostring(r)..'|'..#r.items..' '..r.items[1].kind..' '..#r.outside",
+            .text = "where \"go\": 3 hits in 1 definition (tree-sitter), 1 outside any\nalpha (function) a.zig:5-7\n  hits at line 6, 7\n     5\tfn alpha() void {\n     6\t    go();\n     7\tgo\noutside any definition:\nb.zig:1: go|1 function 1",
+            .calls = "grep {\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"go\"}\ngrep {\"expand\":\"definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"go\"}\nread {\"limit\":3,\"offset\":5,\"path\":\"a.zig\"}\n",
+        },
+        // More than 3 definitions: the signature and the hit lines, no body; max= cuts the list.
+        .{
+            .source = "return tostring(where{text='four', max=2})",
+            .text = "where \"four\": 4 hits in 4 definitions (tree-sitter)\nf1 (function) a.zig:1-2\n  fn f1() void\n  2: four\nf2 (function) a.zig:3-4\n  fn f2() void\n  4: four\n… 2 more definitions (max= or path= narrows; structured=true gives all)",
         },
         .{ .source = "return tostring(where{text='none'})", .text = "No matches" },
         .{ .source = "return select(2, pcall(where, {text=''}))", .text = "where: text is a string; where{text=\"no such file\", path=\"src\"}" },

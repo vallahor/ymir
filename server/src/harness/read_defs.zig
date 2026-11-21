@@ -801,7 +801,7 @@ pub fn file_defs(scratch: Allocator, finder: Finder, full: []const u8, data: []c
 }
 
 /// A grep row's enclosing definition, its texts in `arena`.
-pub const Enclosing = struct { name: []const u8, kind: DefKind, first: u32, last: u32 };
+pub const Enclosing = struct { name: []const u8, kind: DefKind, first: u32, last: u32, signature: []const u8 };
 
 pub const Expanded = struct { suffix: []const u8, def: Enclosing };
 
@@ -817,7 +817,7 @@ pub fn enclosing(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?E
         try std.fmt.allocPrint(arena, "  [in {s} {d}-{d}: {s}]", .{ qualified, entry.first, entry.last, text })
     else
         try std.fmt.allocPrint(arena, "  [in {s} {d}-{d}]", .{ qualified, entry.first, entry.last });
-    return .{ .suffix = suffix, .def = .{ .name = qualified, .kind = entry.kind, .first = entry.first, .last = entry.last } };
+    return .{ .suffix = suffix, .def = .{ .name = qualified, .kind = entry.kind, .first = entry.first, .last = entry.last, .signature = try arena.dupe(u8, text) } };
 }
 
 const testing = std.testing;
@@ -1009,7 +1009,7 @@ test "read defs: grep expand=definition ends each row with its enclosing definit
         \\  2,_ = run(2);  [in caller 1-3: fn caller() void]
         \\
     , result.text);
-    try testing.expect(std.mem.find(u8, result.details_json, "\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":8,\"last\":10}") != null);
+    try testing.expect(std.mem.find(u8, result.details_json, "\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":8,\"last\":10,\"signature\":\"fn go() u32\"}") != null);
 }
 
 test "read defs: grep expand=definition lists 20 matches outside every definition, then the count of the rest" {

@@ -96,8 +96,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .around = .{ .fields = &.{ "path", "pattern", "before", "after", "max" }, .usage = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}", .returns = "the lines around each match as text" },
     .region = .{ .fields = &.{ "path", "line" }, .usage = "region{path=\"src/a.odin\", line=120}", .returns = "the definition around the line" },
     .outline = .{ .fields = &.{ "path", "kinds" }, .usage = "outline{path=\"src/a.odin\"}", .returns = "the definitions of the file" },
-    .refs = .{ .fields = &.{ "name", "path" }, .usage = "refs{name=\"old_name\", path=\"src\"}", .returns = "the uses with their definitions" },
-    .where = .{ .fields = &.{ "text", "path", "glob", "max" }, .usage = "where{text=\"no such file\", path=\"src\"}", .returns = "the definitions that hold the text" },
+    .refs = .{ .fields = &.{ "name", "path" }, .usage = "refs{name=\"old_name\", path=\"src\"}", .returns = "{items, text, source, by_file, summary}" },
+    .where = .{ .fields = &.{ "text", "path", "glob", "max" }, .usage = "where{text=\"no such file\", path=\"src\"}", .returns = "{items, outside, text}" },
     .read_all = .{ .fields = null, .usage = "read_all(path)", .returns = "the file's exact bytes" },
     .read_json = .{ .fields = null, .usage = "read_json(path)", .returns = "the file's JSON value" },
     .jsonl = .{ .fields = null, .usage = "jsonl(path): for v in jsonl(p) do ... end", .returns = "an iterator of the JSON value of each line that is not blank" },
@@ -1038,8 +1038,6 @@ fn lua_around(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
 
 /// The kinds outline{kinds} takes at most.
 const KINDS_MAX = @typeInfo(DefKind).@"enum".field_names.len;
-/// The definitions where{} shows at most (one per grep match at most).
-const WHERE_DEFS_MAX: u32 = 1000;
 
 /// The named arguments of a code structure helper; a value that is no table raises its usage.
 fn structure_args(c: Call, given: Value) LuaFailure!TableId {
@@ -1163,98 +1161,400 @@ const KIND_TEXT = blk: {
     break :blk text;
 };
 
-/// refs{name, path}: each use of the name as a word, with the definition that holds it (grep
-/// expand=definition).
+/// The prelude's grep limits of refs and where.
+const REFS_GREP_LIMIT: i64 = 5000;
+const WHERE_GREP_LIMIT: i64 = 2000;
+/// Uses refs lists in its text; structured=true gives all.
+const REFS_TEXT_MAX: usize = 100;
+/// Files the refs summary names.
+const REFS_FILES_SHOWN: usize = 10;
+/// Bytes of one refs row text.
+const REFS_TEXT_BYTES: usize = 160;
+/// Definitions where lists by default.
+const WHERE_DEFS_DEFAULT: usize = 20;
+/// At most this many definitions: where shows their bodies too.
+const WHERE_BODIES_MAX: usize = 3;
+/// Lines of one where body.
+const WHERE_BODY_LINES: i64 = 80;
+/// Hit lines where lists per definition.
+const WHERE_LINES_MAX: usize = 5;
+/// Hit lines outside every definition where lists.
+const WHERE_OUTSIDE_MAX: usize = 20;
+
+const REFS_NAME_ERROR = "refs{name=\"parse_args\", path=\"src\"}: name is one identifier";
+
+/// One grep hit of a code structure helper.
+const CodeHit = struct { path: []const u8, line: i64, col: i64, text: []const u8 };
+/// The definition around a hit, from grep's expand=definition.
+const HitDef = struct { name: []const u8, kind: []const u8, first: i64, last: i64, signature: []const u8 };
+
+/// One structured grep of refs or where; a failed grep raises its text.
+fn code_grep(c: Call, pattern: Value, literal: bool, path: Value, glob: Value, limit: i64, expand: bool) LuaFailure!Value {
+    const ev = c.ev;
+    const grep_args = try new_table(ev);
+    try put(ev, grep_args, "pattern", pattern);
+    if (literal) try put(ev, grep_args, "literal", value.TRUE);
+    if (path.kind == .nil) try put_text(ev, grep_args, "path", ".") else try put(ev, grep_args, "path", path);
+    try put(ev, grep_args, "glob", glob);
+    try put(ev, grep_args, "limit", value.int_value(limit));
+    if (expand) try put_text(ev, grep_args, "expand", "definition");
+    const found = try c.call_tool("grep", value.table_value(grep_args), true);
+    if (!value.truthy(try get_field(ev, found, "ok"))) return c.failf("{s}: {s}", .{ c.name(), try tostring(ev, try get_field(ev, found, "text")) });
+    return found;
+}
+
+fn int_field(ev: *Eval, t: TableId, key: []const u8) i64 {
+    const v = get(ev, t, key);
+    return if (v.kind == .int) v.u.i else 0;
+}
+
+/// The hits of a grep answer, in its order.
+fn code_hits(ev: *Eval, found: Value) LuaFailure![]const CodeHit {
+    const items = try get_field(ev, found, "items");
+    if (items.kind != .table) return &.{};
+    var hits: std.ArrayList(CodeHit) = .empty;
+    const count = value.raw_len(&ev.o, items.u.t);
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const item = at(ev, items.u.t, i);
+        if (!is_table(ev, item)) continue;
+        try hits.append(ev.arena, .{
+            .path = try text_of(ev, get(ev, item.u.t, "path")),
+            .line = int_field(ev, item.u.t, "line"),
+            .col = int_field(ev, item.u.t, "col"),
+            .text = try text_of(ev, get(ev, item.u.t, "text")),
+        });
+    }
+    return hits.items;
+}
+
+/// The definitions of an expand=definition grep answer, by "path\x00line".
+fn hit_defs(ev: *Eval, found: Value) LuaFailure!std.StringHashMapUnmanaged(HitDef) {
+    var defs: std.StringHashMapUnmanaged(HitDef) = .empty;
+    const items = try get_field(ev, found, "items");
+    if (items.kind != .table) return defs;
+    const count = value.raw_len(&ev.o, items.u.t);
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const item = at(ev, items.u.t, i);
+        if (!is_table(ev, item)) continue;
+        const def = get(ev, item.u.t, "def");
+        if (!is_table(ev, def)) continue;
+        const key = try hit_key(ev.arena, try text_of(ev, get(ev, item.u.t, "path")), int_field(ev, item.u.t, "line"));
+        try defs.put(ev.arena, key, .{
+            .name = try text_of(ev, get(ev, def.u.t, "name")),
+            .kind = try text_of(ev, get(ev, def.u.t, "kind")),
+            .first = int_field(ev, def.u.t, "first"),
+            .last = int_field(ev, def.u.t, "last"),
+            .signature = try text_of(ev, get(ev, def.u.t, "signature")),
+        });
+    }
+    return defs;
+}
+
+fn hit_key(arena: Allocator, path: []const u8, line: i64) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}\x00{d}", .{ path, line });
+}
+
+/// The last part of a qualified name (`go` of `S.go`).
+fn last_part(name: []const u8) []const u8 {
+    const dot = std.mem.findScalarLast(u8, name, '.') orelse return name;
+    return name[dot + 1 ..];
+}
+
+/// The text up to `bytes`, cut at a UTF-8 character start.
+fn cut_text(text: []const u8, bytes: usize) []const u8 {
+    if (text.len <= bytes) return text;
+    var end = bytes;
+    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
+    return text[0..end];
+}
+
+/// The extension of a path (its last dot and the word after it), or "".
+fn path_extension(path: []const u8) []const u8 {
+    const dot = std.mem.findScalarLast(u8, path, '.') orelse return "";
+    if (dot == path.len - 1) return "";
+    for (path[dot + 1 ..]) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return "";
+    }
+    return path[dot..];
+}
+
+const RefsFile = struct { path: []const u8, total: u32 = 0, definition: u32 = 0, call: u32 = 0, use: u32 = 0 };
+
+fn refs_file_less(_: void, a: RefsFile, b: RefsFile) bool {
+    if (a.total != b.total) return a.total > b.total;
+    return std.mem.order(u8, a.path, b.path) == .lt;
+}
+
+/// refs{name, path}: the uses of one identifier, by name: a word grep finds them, and grep's
+/// expand=definition gives the definition around each. A use on its definition's first line is
+/// the definition, a use an opening parenthesis follows is a call, any other a use. When a
+/// definition is found, every hit file has its extension and a language server answers the lsp
+/// tool, the server's answer is the text and the source is lsp.
 fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try structure_args(c, lib.arg(args, 0));
     const name = try text_of(ev, try text_field(c, t, "name"));
+    for (name) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '$') return c.fail(REFS_NAME_ERROR);
+    }
     var pattern: std.ArrayList(u8) = .empty;
     try pattern.appendSlice(ev.arena, "\\b");
     for (name) |ch| {
-        if (std.mem.findScalar(u8, "\\.+*?()|[]{}^$", ch) != null) try pattern.append(ev.arena, '\\');
+        if (ch == '$') try pattern.append(ev.arena, '\\');
         try pattern.append(ev.arena, ch);
     }
     try pattern.appendSlice(ev.arena, "\\b");
-    const grep_args = try new_table(ev);
-    try put_text(ev, grep_args, "pattern", pattern.items);
-    try put(ev, grep_args, "path", get(ev, t, "path"));
-    try put_text(ev, grep_args, "expand", "definition");
-    return structure_answer(c, try c.call_tool("grep", value.table_value(grep_args), true));
+    const pattern_value = try value.str_copy(&ev.o, ev.arena, pattern.items);
+    const path = get(ev, t, "path");
+    const plain = try code_grep(c, pattern_value, false, path, NIL, REFS_GREP_LIMIT, false);
+    const hits = try code_hits(ev, plain);
+    var defs: std.StringHashMapUnmanaged(HitDef) = .empty;
+    if (hits.len > 0) defs = try hit_defs(ev, try code_grep(c, pattern_value, false, path, NIL, REFS_GREP_LIMIT, true));
+    const partial = value.truthy(try get_field(ev, plain, "truncated"));
+
+    const items = try new_list(ev);
+    var files: std.ArrayList(RefsFile) = .empty;
+    var rows: std.ArrayList(u8) = .empty;
+    var definition: ?usize = null;
+    for (hits, 0..) |hit, index| {
+        const def = defs.get(try hit_key(ev.arena, hit.path, hit.line));
+        const after_start: usize = @intCast(@min(@max(hit.col - 1, 0) + @as(i64, @intCast(name.len)), @as(i64, @intCast(hit.text.len))));
+        const after = std.mem.trimStart(u8, hit.text[after_start..], " \t");
+        const kind: []const u8 = if (def != null and def.?.first == hit.line and std.mem.eql(u8, last_part(def.?.name), name))
+            "definition"
+        else if (std.mem.startsWith(u8, after, "("))
+            "call"
+        else
+            "use";
+        if (definition == null and kind[0] == 'd') definition = index;
+        const symbol: []const u8 = if (def != null and kind[0] != 'd') def.?.name else "";
+        const text = cut_text(std.mem.trim(u8, hit.text, " \t"), REFS_TEXT_BYTES);
+        const item = try new_table(ev);
+        try put_text(ev, item, "path", hit.path);
+        try put(ev, item, "line", value.int_value(hit.line));
+        try put(ev, item, "col", value.int_value(hit.col));
+        try put_text(ev, item, "kind", kind);
+        if (symbol.len > 0) try put_text(ev, item, "symbol", symbol);
+        try put_text(ev, item, "text", text);
+        try set_at(ev, items, @intCast(index + 1), value.table_value(item));
+        const file = for (files.items) |*file| {
+            if (std.mem.eql(u8, file.path, hit.path)) break file;
+        } else blk: {
+            try files.append(ev.arena, .{ .path = hit.path });
+            break :blk &files.items[files.items.len - 1];
+        };
+        file.total += 1;
+        switch (kind[0]) {
+            'd' => file.definition += 1,
+            'c' => file.call += 1,
+            else => file.use += 1,
+        }
+        if (index == REFS_TEXT_MAX) {
+            try rows.print(ev.arena, "\n… {d} more (structured=true or path= narrows)", .{hits.len - index});
+        } else if (index < REFS_TEXT_MAX) {
+            try rows.print(ev.arena, "\n{s}:{d}:{d} {s}", .{ hit.path, hit.line, hit.col, kind });
+            if (symbol.len > 0) try rows.print(ev.arena, " in {s}", .{symbol});
+            try rows.print(ev.arena, ": {s}", .{text});
+        }
+    }
+    var text: std.ArrayList(u8) = .empty;
+    try text.print(ev.arena, "refs of {s} (tree-sitter, by name): {d} in {d} of {d} files", .{ name, hits.len, files.items.len, files.items.len });
+    if (partial) try text.appendSlice(ev.arena, "; partial search, not proof of absent references; use a configured LSP for semantic navigation");
+    try text.appendSlice(ev.arena, rows.items);
+    var source: []const u8 = "tree-sitter";
+    if (definition) |index| {
+        if (try lsp_references(c, hits, hits[index], name)) |lsp_text| {
+            text.clearRetainingCapacity();
+            try text.appendSlice(ev.arena, lsp_text);
+            source = "lsp";
+        }
+    }
+    std.mem.sort(RefsFile, files.items, {}, refs_file_less);
+    var summary: std.ArrayList(u8) = .empty;
+    try summary.print(ev.arena, "{d} references of {s} in {d} files ({s})", .{ hits.len, name, files.items.len, source });
+    const by_file = try new_list(ev);
+    for (files.items, 0..) |file, index| {
+        if (index < REFS_FILES_SHOWN) {
+            try summary.appendSlice(ev.arena, if (index == 0) ": " else "; ");
+            try summary.print(ev.arena, "{s} {d} ({d} def, {d} call, {d} use)", .{ file.path, file.total, file.definition, file.call, file.use });
+        }
+        const row = try new_table(ev);
+        try put_text(ev, row, "path", file.path);
+        try put(ev, row, "total", value.int_value(file.total));
+        try put(ev, row, "definition", value.int_value(file.definition));
+        try put(ev, row, "call", value.int_value(file.call));
+        try put(ev, row, "use", value.int_value(file.use));
+        try set_at(ev, by_file, @intCast(index + 1), value.table_value(row));
+    }
+    if (files.items.len > REFS_FILES_SHOWN) try summary.print(ev.arena, "; {d} more files", .{files.items.len - REFS_FILES_SHOWN});
+    const out = try new_table(ev);
+    try put_text(ev, out, "text", text.items);
+    try put(ev, out, "items", value.table_value(items));
+    try put(ev, out, "files", value.int_value(@intCast(files.items.len)));
+    try put(ev, out, "partial", if (partial) value.TRUE else value.FALSE);
+    try put_text(ev, out, "source", source);
+    try put(ev, out, "by_file", value.table_value(by_file));
+    try put_text(ev, out, "summary", summary.items);
+    return lib.ret1(ev, text_result(ev, out));
 }
 
-const Holder = struct { path: []const u8, name: []const u8, kind: []const u8, first: i64, last: i64 };
+/// The lsp tool's references of the definition when every hit file has its extension and a
+/// language server answers; null otherwise.
+fn lsp_references(c: Call, hits: []const CodeHit, definition: CodeHit, name: []const u8) LuaFailure!?[]const u8 {
+    const ev = c.ev;
+    if (!c.has_tool("lsp")) return null;
+    const extension = path_extension(definition.path);
+    if (extension.len == 0) return null;
+    for (hits) |hit| {
+        if (!std.mem.eql(u8, path_extension(hit.path), extension)) return null;
+    }
+    const lsp_args = try new_table(ev);
+    try put_text(ev, lsp_args, "action", "references");
+    try put_text(ev, lsp_args, "path", definition.path);
+    try put(ev, lsp_args, "line", value.int_value(definition.line));
+    try put_text(ev, lsp_args, "symbol", name);
+    const answer = try c.call_tool("lsp", value.table_value(lsp_args), true);
+    if (!value.truthy(try get_field(ev, answer, "ok"))) return null;
+    if (!std.mem.eql(u8, try text_of(ev, try get_field(ev, answer, "source")), "server")) return null;
+    return try text_of(ev, try get_field(ev, answer, "text"));
+}
 
-/// where{text, path, glob, max}: the definitions that hold the text (a literal grep with
-/// expand=definition), one row each, grouped by file.
+const WhereDef = struct {
+    path: []const u8,
+    def: HitDef,
+    lines: std.ArrayList(i64) = .empty,
+    texts: std.ArrayList([]const u8) = .empty,
+};
+
+/// where{text, path, glob, max}: the hits of a literal text grouped by the definition around
+/// each (grep's expand=definition), the bodies when there are few definitions, then the hits
+/// outside every definition. max: the definitions listed (20 by default).
 fn lua_where(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try structure_args(c, lib.arg(args, 0));
     const needle = try text_field(c, t, "text");
-    const grep_args = try new_table(ev);
-    try put(ev, grep_args, "pattern", needle);
-    try put(ev, grep_args, "literal", value.TRUE);
-    try put(ev, grep_args, "path", get(ev, t, "path"));
-    try put(ev, grep_args, "glob", get(ev, t, "glob"));
-    try put(ev, grep_args, "limit", get(ev, t, "max"));
-    try put_text(ev, grep_args, "expand", "definition");
-    const found = try c.call_tool("grep", value.table_value(grep_args), true);
-    if (!value.truthy(try get_field(ev, found, "ok"))) return c.failf("where: {s}", .{try tostring(ev, try get_field(ev, found, "text"))});
-    const hits = try get_field(ev, found, "items");
-    const count: i64 = if (hits.kind == .table) value.raw_len(&ev.o, hits.u.t) else 0;
-    if (count == 0) return answer_of(c, try get_field(ev, found, "text"), value.table_value(try new_list(ev)));
-    var holders: std.ArrayList(Holder) = .empty;
-    var outside: u32 = 0;
-    var i: i64 = 1;
-    while (i <= count and holders.items.len < WHERE_DEFS_MAX) : (i += 1) {
-        const hit = at(ev, hits.u.t, i);
-        if (!is_table(ev, hit)) continue;
-        const def = get(ev, hit.u.t, "def");
-        if (!is_table(ev, def)) {
-            outside += 1;
+    const max_value = get(ev, t, "max");
+    const limit: usize = if (max_value.kind == .int and max_value.u.i > 0) @intCast(max_value.u.i) else WHERE_DEFS_DEFAULT;
+    const path = get(ev, t, "path");
+    const glob = get(ev, t, "glob");
+    const plain = try code_grep(c, needle, true, path, glob, WHERE_GREP_LIMIT, false);
+    const hits = try code_hits(ev, plain);
+    if (hits.len == 0) {
+        const out = try new_table(ev);
+        try put(ev, out, "text", try get_field(ev, plain, "text"));
+        try put(ev, out, "items", value.table_value(try new_list(ev)));
+        try put(ev, out, "outside", value.table_value(try new_list(ev)));
+        return lib.ret1(ev, text_result(ev, out));
+    }
+    const defs = try hit_defs(ev, try code_grep(c, needle, true, path, glob, WHERE_GREP_LIMIT, true));
+    var groups: std.ArrayList(WhereDef) = .empty;
+    var outside: std.ArrayList(CodeHit) = .empty;
+    for (hits) |hit| {
+        const text = std.mem.trim(u8, hit.text, " \t");
+        const def = defs.get(try hit_key(ev.arena, hit.path, hit.line)) orelse {
+            try outside.append(ev.arena, .{ .path = hit.path, .line = hit.line, .col = hit.col, .text = text });
+            continue;
+        };
+        const group = for (groups.items) |*group| {
+            if (group.def.first == def.first and group.def.last == def.last and std.mem.eql(u8, group.def.name, def.name) and std.mem.eql(u8, group.path, hit.path)) break group;
+        } else blk: {
+            try groups.append(ev.arena, .{ .path = hit.path, .def = def });
+            break :blk &groups.items[groups.items.len - 1];
+        };
+        try group.lines.append(ev.arena, hit.line);
+        try group.texts.append(ev.arena, text);
+    }
+    var out_text: std.ArrayList(u8) = .empty;
+    const w = &out_text;
+    const needle_text = try text_of(ev, needle);
+    try w.print(ev.arena, "where {f}: {d} {s} in {d} {s} (tree-sitter)", .{
+        std.json.fmt(needle_text, .{}), hits.len, if (hits.len == 1) "hit" else "hits", groups.items.len, if (groups.items.len == 1) "definition" else "definitions",
+    });
+    if (outside.items.len > 0) try w.print(ev.arena, ", {d} outside any", .{outside.items.len});
+    try w.append(ev.arena, '\n');
+    const bodies = groups.items.len <= WHERE_BODIES_MAX;
+    for (groups.items, 0..) |group, index| {
+        if (index == limit) {
+            try w.print(ev.arena, "… {d} more definitions (max= or path= narrows; structured=true gives all)\n", .{groups.items.len - index});
+            break;
+        }
+        try w.print(ev.arena, "{s} ({s}) {s}:{d}-{d}\n", .{ group.def.name, group.def.kind, group.path, group.def.first, group.def.last });
+        if (bodies) {
+            try w.appendSlice(ev.arena, "  hits at line ");
+            for (group.lines.items, 0..) |line, at_index| try w.print(ev.arena, "{s}{d}", .{ if (at_index > 0) ", " else "", line });
+            try w.append(ev.arena, '\n');
+            try where_body(c, w, group);
             continue;
         }
-        const first = get(ev, def.u.t, "first");
-        const last = get(ev, def.u.t, "last");
-        if (first.kind != .int or last.kind != .int) continue;
-        const holder: Holder = .{
-            .path = try text_of(ev, get(ev, hit.u.t, "path")),
-            .name = try text_of(ev, get(ev, def.u.t, "name")),
-            .kind = try text_of(ev, get(ev, def.u.t, "kind")),
-            .first = first.u.i,
-            .last = last.u.i,
-        };
-        const seen = for (holders.items) |h| {
-            if (h.first == holder.first and h.last == holder.last and std.mem.eql(u8, h.path, holder.path)) break true;
-        } else false;
-        if (!seen) try holders.append(ev.arena, holder);
+        try w.print(ev.arena, "  {s}\n", .{group.def.signature});
+        for (group.lines.items, group.texts.items, 0..) |line, text, at_index| {
+            if (at_index == WHERE_LINES_MAX) {
+                try w.print(ev.arena, "  … {d} more hits\n", .{group.lines.items.len - at_index});
+                break;
+            }
+            try w.print(ev.arena, "  {d}: {s}\n", .{ line, text });
+        }
     }
-    var text: std.ArrayList(u8) = .empty;
-    const shown_text = try text_of(ev, needle);
-    try text.print(ev.arena, "summary: {d} {s} \"{s}\" ({d} {s})\n", .{
-        holders.items.len, if (holders.items.len == 1) "definition holds" else "definitions hold", shown_text, count, if (count == 1) "match" else "matches",
-    });
-    if (outside > 0) try text.print(ev.arena, "note: {d} {s} outside every definition\n", .{ outside, if (outside == 1) "match is" else "matches are" });
-    if (value.truthy(try get_field(ev, found, "truncated"))) try text.appendSlice(ev.arena, "note: more matches than shown; a higher max finds more definitions\n");
+    if (outside.items.len > 0) try w.appendSlice(ev.arena, "outside any definition:\n");
+    for (outside.items, 0..) |hit, index| {
+        if (index == WHERE_OUTSIDE_MAX) {
+            try w.print(ev.arena, "… {d} more\n", .{outside.items.len - index});
+            break;
+        }
+        try w.print(ev.arena, "{s}:{d}: {s}\n", .{ hit.path, hit.line, hit.text });
+    }
     const items = try new_list(ev);
-    var start: usize = 0;
-    while (start < holders.items.len) {
-        var end = start + 1;
-        while (end < holders.items.len and std.mem.eql(u8, holders.items[end].path, holders.items[start].path)) end += 1;
-        try text.print(ev.arena, "\"{s}\"[{d}]{{lines,kind,name}}:\n", .{ holders.items[start].path, end - start });
-        for (holders.items[start..end]) |h| try text.print(ev.arena, "  {d}-{d},{s},{s}\n", .{ h.first, h.last, h.kind, h.name });
-        start = end;
-    }
-    for (holders.items, 1..) |h, n| {
+    for (groups.items, 1..) |group, n| {
         const item = try new_table(ev);
-        try put_text(ev, item, "path", h.path);
-        try put_text(ev, item, "name", h.name);
-        try put_text(ev, item, "kind", h.kind);
-        try put(ev, item, "first", value.int_value(h.first));
-        try put(ev, item, "last", value.int_value(h.last));
+        try put_text(ev, item, "path", group.path);
+        try put_text(ev, item, "name", group.def.name);
+        try put_text(ev, item, "kind", group.def.kind);
+        try put(ev, item, "first", value.int_value(group.def.first));
+        try put(ev, item, "last", value.int_value(group.def.last));
+        try put_text(ev, item, "signature", group.def.signature);
+        const lines = try new_list(ev);
+        for (group.lines.items, 1..) |line, k| try set_at(ev, lines, @intCast(k), value.int_value(line));
+        try put(ev, item, "lines", value.table_value(lines));
         try set_at(ev, items, @intCast(n), value.table_value(item));
     }
-    return answer_of(c, try value.str_copy(&ev.o, ev.arena, text.items), value.table_value(items));
+    const outside_list = try new_list(ev);
+    for (outside.items, 1..) |hit, n| {
+        const item = try new_table(ev);
+        try put_text(ev, item, "path", hit.path);
+        try put(ev, item, "line", value.int_value(hit.line));
+        try put_text(ev, item, "text", hit.text);
+        try set_at(ev, outside_list, @intCast(n), value.table_value(item));
+    }
+    const out = try new_table(ev);
+    try put_text(ev, out, "text", std.mem.trimEnd(u8, out_text.items, "\n"));
+    try put(ev, out, "items", value.table_value(items));
+    try put(ev, out, "outside", value.table_value(outside_list));
+    return lib.ret1(ev, text_result(ev, out));
+}
+
+/// The numbered lines of one where definition, WHERE_BODY_LINES at most, from one read.
+fn where_body(c: Call, w: *std.ArrayList(u8), group: WhereDef) LuaFailure!void {
+    const ev = c.ev;
+    const count = @min(group.def.last - group.def.first + 1, WHERE_BODY_LINES);
+    if (count < 1) return;
+    const read_args = try new_table(ev);
+    try put_text(ev, read_args, "path", group.path);
+    try put(ev, read_args, "offset", value.int_value(group.def.first));
+    try put(ev, read_args, "limit", value.int_value(count));
+    const found = try c.call_tool("read", value.table_value(read_args), true);
+    if (!value.truthy(try get_field(ev, found, "ok"))) return;
+    const lines = try get_field(ev, found, "lines");
+    if (lines.kind != .table) return;
+    const total = value.raw_len(&ev.o, lines.u.t);
+    var i: i64 = 1;
+    while (i <= total) : (i += 1) {
+        const line: u64 = @intCast(@max(group.def.first + i - 1, 0));
+        try w.print(ev.arena, "{d:>6}\t{s}\n", .{ line, try text_of(ev, at(ev, lines.u.t, i)) });
+    }
+    const end = group.def.first + total - 1;
+    if (end < group.def.last) try w.print(ev.arena, "  [{d} more lines: read{{path={f}, offset={d}}}]\n", .{ group.def.last - end, std.json.fmt(group.path, .{}), end + 1 });
 }
 
 /// The tool or helper a name means.
