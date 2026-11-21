@@ -1054,7 +1054,7 @@ pub const Runner = struct {
             .run_total = total,
             .tree_total = total,
         };
-        _ = try runner.publish(.usage, runner.turn_or_null(), null, null, data, null);
+        _ = try runner.publish(.@"x-ymir/usage", runner.turn_or_null(), null, null, data, null);
         const hook = runner.limit orelse return;
         var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
         defer arena_state.deinit();

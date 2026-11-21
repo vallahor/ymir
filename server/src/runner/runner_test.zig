@@ -175,7 +175,7 @@ test "runner: each model call publishes one usage event; a limit stop ends the t
     {
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
-        try testing.expectEqual(@as(usize, 2), count(lines, "\"type\":\"usage\""));
+        try testing.expectEqual(@as(usize, 2), count(lines, "\"type\":\"x-ymir/usage\""));
         try testing.expectEqual(@as(usize, 2), count(lines, "\"run\":\"sup:s_1\",\"session\":\"s_1\""));
         try testing.expectEqual(@as(usize, 2), count(lines, "\"point\":\"call\",\"call\":{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls\":1}"));
         try testing.expectEqual(@as(usize, 1), count(lines, "\"run_total\":{\"input\":20,\"output\":4,"));
@@ -183,7 +183,7 @@ test "runner: each model call publishes one usage event; a limit stop ends the t
         // turn.completed carries the usage of the turn's two calls.
         try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\":{\"input\":20,\"output\":4,\"cache_read\":0,\"cache_write\":0,"));
         // The last call is reported before its turn ends.
-        try testing.expect(std.mem.lastIndexOf(u8, lines, "\"type\":\"usage\"").? < std.mem.find(u8, lines, "\"type\":\"turn.completed\"").?);
+        try testing.expect(std.mem.lastIndexOf(u8, lines, "\"type\":\"x-ymir/usage\"").? < std.mem.find(u8, lines, "\"type\":\"turn.completed\"").?);
     }
     try testing.expectEqual(@as(u32, 2), limit.asked);
     try testing.expect(limit.usage_only);
@@ -195,7 +195,7 @@ test "runner: each model call publishes one usage event; a limit stop ends the t
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
         // The stop comes after the first call: the answer's call never runs.
-        try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"usage\""));
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"x-ymir/usage\""));
         try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"interrupted\",\"usage\""));
         // The usage of this turn only: its one call, not the session's total.
         try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"interrupted\",\"usage\":{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5}"));

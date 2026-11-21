@@ -121,6 +121,12 @@ fn sleep_ms(ms: c_int) void {
     _ = c.poll(undefined, 0, ms);
 }
 
+test "host: the wire id is the app's wire id" {
+    // The schema file stays byte-equal to the app's until the extensions join it; the id
+    // changes once then, with this test.
+    try testing.expectEqualStrings("604a29dd20369bf7", &host.wire_id());
+}
+
 test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

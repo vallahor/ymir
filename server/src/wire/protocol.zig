@@ -68,10 +68,11 @@ pub const EventType = enum {
     @"presence.updated",
     @"status.updated",
     @"stats.updated",
-    usage,
     resync,
     @"x-ymir/pty.output",
     @"x-ymir/oracle",
+    /// Not in the schema file: the wire id stays the app's until the extensions join the schema.
+    @"x-ymir/usage",
 
     /// A durable event has a seq and is stored in the session log.
     pub fn durable(event_type: EventType) bool {
@@ -93,10 +94,10 @@ pub const EventType = enum {
             .@"presence.updated",
             .@"status.updated",
             .@"stats.updated",
-            .usage,
             .resync,
             .@"x-ymir/pty.output",
             .@"x-ymir/oracle",
+            .@"x-ymir/usage",
             => false,
         };
     }
@@ -595,10 +596,10 @@ pub fn EventData(comptime event_type: EventType) type {
         .@"presence.updated" => []const Presence,
         .@"status.updated" => StatusUpdatedData,
         .@"stats.updated" => StatsUpdatedData,
-        .usage => UsageData,
         .resync => ResyncData,
         .@"x-ymir/pty.output" => PtyOutputData,
         .@"x-ymir/oracle" => XOracleData,
+        .@"x-ymir/usage" => UsageData,
     };
 }
 
