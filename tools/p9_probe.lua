@@ -60,6 +60,81 @@ local CHANGES = {
   },
 }
 
+-- workers, btw, oracle: the fake provider's rules call the agent tools `worker`, `consult` and `msg`. No server
+-- offers them as agent tools now (the Odin server neither): the coordination calls are codemode helpers. Each rule
+-- becomes a codemode call of the same helper.
+local COORDINATION = "workers, btw, oracle: the fake provider's rules call the agent tools worker, consult and msg. "
+  .. "No server offers them as agent tools (the Odin server neither); they are codemode calls: start and msg are "
+  .. "helpers, consult is tools.consult. The change makes each rule a codemode call of the same action (a start with a "
+  .. "scout_skip, which the Odin server needs), and the "
+  .. "checks follow: the named btw worker, and the oracle's reply id (the Zig server keeps the host's request rows "
+  .. "in the mail table, so the call is mail 3 there and mail 1 on the Odin server)."
+for _, rule in ipairs({
+  { [=[Q7START${TAB}worker${TAB}{"action":"start","task":"WTASKA: answer with one line"}]=],
+    [=[Q7START${TAB}codemode${TAB}{"code":"text(start{name='wa',scout_skip='probe rule',task='WTASKA: answer with one line'})"}]=] },
+  { [=[Q7RESUME${TAB}worker${TAB}{"action":"resume","id":"{{ID}}","text":"WRESUMEB: one more line"}]=],
+    [=[Q7RESUME${TAB}codemode${TAB}{"code":"text(msg{to='{{ID}}',text='WRESUMEB: one more line'})"}]=] },
+  { [=[Q7CONSULT${TAB}consult${TAB}{"question":"CQUESTIONC: is it fine?"}]=],
+    [=[Q7CONSULT${TAB}codemode${TAB}{"code":"text(tools.consult{question='CQUESTIONC: is it fine?'})"}]=] },
+  { [=[BTWSTART${TAB}worker${TAB}{"action":"start","task":"WBTWTASK: answer with one line"}]=],
+    [=[BTWSTART${TAB}codemode${TAB}{"code":"text(start{name='wb',scout_skip='probe rule',task='WBTWTASK: answer with one line'})"}]=] },
+  { [=[answer its workers${TAB}msg${TAB}{"action":"reply","id":1,"text":"ORANSWER blue"}]=],
+    [=[answer its workers${TAB}codemode${TAB}{"code":"if not pcall(msg,{reply=3,text='ORANSWER blue'}) then msg{reply=1,text='ORANSWER blue'} end"}]=] },
+  { [=[ORSTART${TAB}worker${TAB}{"action":"start","task":"WORTASK: ask main one question"}]=],
+    [=[ORSTART${TAB}codemode${TAB}{"code":"local r=start{name='wo',scout_skip='probe rule',task='WORTASK: ask main one question'} text('Started '..r.run)"}]=] },
+  { [=[WORTASK${TAB}msg${TAB}{"action":"call","to":"supervisor","text":"ORQUESTION: which color?"}]=],
+    [=[WORTASK${TAB}codemode${TAB}{"code":"text(msg{call=true,to='supervisor',text='ORQUESTION: which color?'})"}]=] },
+}) do
+  CHANGES[#CHANGES + 1] = { file = "hostlink_probe.sh", why = COORDINATION, old = rule[1], new = rule[2] }
+end
+-- The checks that follow from the codemode rules above.
+for _, check in ipairs({
+  -- start{} without a step needs a name (the worker tool started an unnamed worker): the list shows that name.
+  { [=[grep -q "\"Unnamed worker\"" "$W/btw.out"]=], [=[grep -q "\"wb\"" "$W/btw.out"]=] },
+  -- The Zig server keeps the host's request rows (the start and its reply) in the mail table: the worker's call is
+  -- mail 3 there, mail 1 on the Odin server. The oracle rule replies to 3, else to 1.
+  { [=[FROM mail WHERE reply_to = 1 AND]=], [=[FROM mail WHERE reply_to IN (1, 3) AND]=] },
+}) do
+  CHANGES[#CHANGES + 1] = { file = "hostlink_probe.sh", why = COORDINATION, old = check[1], new = check[2] }
+end
+CHANGES[#CHANGES + 1] = {
+  file = "hostlink_probe.sh",
+  why = "parity: the script runs /ymir-run and waits for \"Continuation: Disabled\", then checks x-ymir/continuation "
+    .. "on the wire. Continuations are out of the Zig server (C50, Odin 8d0b0f409), so the wait times out and stops "
+    .. "the rest of the case. The change drops that step and its check; the other parity steps run as they are.",
+  old = [=[echo == continuation
+type "/ymir-run"
+key enter
+wait "Continuation: Disabled" 10000
+]=],
+  new = [=[echo == continuation
+]=],
+}
+CHANGES[#CHANGES + 1] = {
+  file = "hostlink_probe.sh",
+  why = "parity: the check that goes with the dropped continuation step.",
+  old = [=[	chk "continuation on the wire" 'grep -q "x-ymir/continuation" "$T"'
+]=],
+  new = "",
+}
+CHANGES[#CHANGES + 1] = {
+  file = "hostlink_probe.sh",
+  why = "parity: the check \"start settings in no file but the trace\" greps every file under the home, binaries "
+    .. "too (grep -a). The host pins its runner binary in <project>/.ymir/local/bin/<build id>/, and that binary holds "
+    .. "the text x-ymir/start, so the check finds it (the Odin baseline fails the same check). The change "
+    .. "leaves the bin folders out of that grep.",
+  old = [=[grep -rlaE "x-ymir/start|\"YMIR_SECURITY\":" "$H"]=],
+  new = [=[grep -rlaE --exclude-dir=bin "x-ymir/start|\"YMIR_SECURITY\":" "$H"]=],
+}
+CHANGES[#CHANGES + 1] = {
+  file = "hostlink_probe.sh",
+  why = "workers: the check reads project.db with sqlite3 right after host_stop, which kills the host and its "
+    .. "runners without a wait. sqlite3 has no busy timeout, so a lock of a runner that still ends gives no rows. The "
+    .. "change gives that read a 5 s busy timeout.",
+  old = [=[sqlite3 "$P/.ymir/local/project.db" "SELECT COUNT(*) FROM run WHERE supervisor <> ]=],
+  new = [=[sqlite3 -cmd ".timeout 5000" "$P/.ymir/local/project.db" "SELECT COUNT(*) FROM run WHERE supervisor <> ]=],
+}
+
 local function count(text, old)
   local n, at = 0, 1
   while true do
@@ -82,14 +157,15 @@ for _, name in ipairs(assert(fs.list(odin))) do
 end
 run({ "ln", "-s", build, path.join(root, "build") })
 
-local changed = {}
+local changed, printed = {}, {}
 for _, c in ipairs(CHANGES) do
   local text = changed[c.file] or assert(fs.read(path.join(odin, "tools", c.file)))
   local n = count(text, c.old)
   if n ~= 1 then fail(("%s: the old text is there %d times, not once (%s)"):format(c.file, n, c.old)) end
   local i, j = text:find(c.old, 1, true)
   changed[c.file] = text:sub(1, i - 1) .. c.new .. text:sub(j + 1)
-  print(("change tools/%s: %s"):format(c.file, c.why))
+  if not printed[c.why] then print(("change tools/%s: %s"):format(c.file, c.why)) end
+  printed[c.why] = true
 end
 for _, name in ipairs(assert(fs.list(path.join(odin, "tools")))) do
   local to = path.join(root, "tools", name)
