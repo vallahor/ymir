@@ -1,0 +1,954 @@
+//! The host side of the session runners: one runner per active session, on one end of a
+//! socket pair. The host forwards client requests under ids of its own, routes the replies
+//! back, fans the runner's events out raw, and passes the runner's requests (asks) to the
+//! drive clients of its session: the first answer wins, a later one gets conflict.
+//!
+//! Life cycle: started -> (backlog until runner/ready) -> ready -> gone. A runner that is not
+//! ready after the ready timeout is killed. A ready runner idle for the idle limit is ended.
+//! When the socket ends the runner is gone: its waiting requests fail, its subscribers get
+//! `status.updated` (with `x-ymir/exit` when it ended by itself) and its process is reaped,
+//! killed with its group after the reap grace.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const c = std.c;
+const host = @import("host.zig");
+const Host = host.Host;
+const Ref = host.Ref;
+const Fd = host.Fd;
+const Member = host.Member;
+const members_module = host.members_module;
+const frame = host.frame;
+const process = host.process;
+const work = @import("work.zig");
+const records = @import("records.zig");
+const session_module = host.session_module;
+const fd_module = host.fd_module;
+const TimerId = @import("../loop/timers.zig").TimerId;
+
+pub const READY_TIMEOUT_NS: u64 = 60 * std.time.ns_per_s;
+pub const IDLE_EXIT_NS: u64 = 10 * std.time.ns_per_min;
+pub const REAP_GRACE_NS: u64 = 5 * std.time.ns_per_s;
+/// How long a gone runner's exit may take to arrive before its status goes out without it.
+pub const EXIT_WAIT_NS: u64 = 200 * std.time.ns_per_ms;
+/// Client messages kept while a runner starts; past it a request gets overloaded.
+pub const BACKLOG_MAX: u32 = 1024;
+pub const BACKLOG_BYTES_MAX: u32 = 2 * frame.OUTPUT_BYTES_MAX;
+/// Bytes queued for one runner; past it a request gets overloaded.
+pub const RUNNER_OUT_BYTES: u32 = 2 * frame.OUTPUT_BYTES_MAX;
+
+const READS_PER_EVENT = 16;
+const WRITES_PER_FLUSH = 64;
+
+pub const PART_READY: u4 = 0;
+pub const PART_EXIT_WAIT: u4 = 1;
+pub const PART_REAP: u4 = 2;
+
+pub const State = enum { free, live, ending };
+
+pub const Backlog = struct { client: Ref, line: []u8 };
+
+pub const Runner = struct {
+    state: State = .free,
+    gen: u32 = 0,
+    fd: Fd = -1,
+    session: []u8 = &.{},
+    project: u32 = 0,
+    reader: frame.LineReader = undefined,
+    outbox: frame.Outbox = undefined,
+    write_watched: bool = false,
+    ready: bool = false,
+    /// The greatest durable seq received; fences deltas a snapshot covered.
+    observed: i64 = 0,
+    started_ns: u64 = 0,
+    /// The last request or answer sent to it.
+    active_ns: u64 = 0,
+    /// runner/failed's message: why it ends instead of becoming ready.
+    failed: []u8 = &.{},
+    backlog: std.ArrayList(Backlog) = .empty,
+    backlog_bytes: usize = 0,
+    has_process: bool = false,
+    child: process.Child = undefined,
+    ready_timer: ?TimerId = null,
+    exit_timer: ?TimerId = null,
+    reap_timer: ?TimerId = null,
+    /// A gone runner's status line waits for its exit: the why text.
+    pending_why: []u8 = &.{},
+};
+
+pub fn runner_of(h: *Host, session: []const u8) ?u32 {
+    for (h.runners, 0..) |*entry, slot| {
+        if (entry.state == .live and std.mem.eql(u8, entry.session, session)) return @intCast(slot);
+    }
+    return null;
+}
+
+pub fn runner_ref(h: *Host, slot: u32) Ref {
+    return .{ .slot = slot, .gen = h.runners[slot].gen };
+}
+
+pub fn live_runner(h: *Host, ref: Ref) ?*Runner {
+    if (ref.slot >= h.runners.len) return null;
+    const entry = &h.runners[ref.slot];
+    if (entry.state != .live or entry.gen != ref.gen) return null;
+    return entry;
+}
+
+/// The runner of `session` in project `index`: the live one, else a new one. Null: it did not
+/// start. `backend` and `cwd`: a new session's.
+pub fn runner_for(h: *Host, index: u32, session: []const u8, backend: []const u8, cwd: []const u8) ?u32 {
+    if (runner_of(h, session)) |slot| return slot;
+    if (h.stopping) return null;
+    const slot = for (h.runners, 0..) |*entry, position| {
+        if (entry.state == .free) break @as(u32, @intCast(position));
+    } else return null;
+    const entry = &h.runners[slot];
+    const gen = host.next_gen(entry.gen);
+    const session_copy = h.gpa.dupe(u8, session) catch return null;
+    const reader = frame.LineReader.init(h.gpa, frame.MESSAGE_BYTES_MAX) catch {
+        h.gpa.free(session_copy);
+        return null;
+    };
+    entry.* = .{ .gen = gen };
+    const started = h.config.starter.vtable.start(h.config.starter.context, .{
+        .gpa = h.gpa,
+        .loop = h.loop,
+        .root = h.projects.items[index].root,
+        .session = session,
+        .backend = backend,
+        .cwd = cwd,
+        .child = &entry.child,
+        .token_base = host.token(.runner_child, slot, gen, 0),
+    }) orelse {
+        var unused = reader;
+        unused.deinit(h.gpa);
+        h.gpa.free(session_copy);
+        return null;
+    };
+    const now = h.loop.now_ns();
+    // Field by field: `child` holds the started process and must not move.
+    entry.state = .live;
+    entry.fd = started.fd;
+    entry.session = session_copy;
+    entry.project = index;
+    entry.reader = reader;
+    entry.outbox = .init(RUNNER_OUT_BYTES);
+    entry.started_ns = now;
+    entry.active_ns = now;
+    entry.has_process = started.process;
+    if (started.process) records.add(h.io, h.config.records_dir, @intCast(entry.child.os.pid));
+    h.loop.watch_fd(started.fd, .{ .read = true }, host.token(.runner_fd, slot, gen, 0)) catch {
+        gone(h, slot, "the session runner did not start", false);
+        return null;
+    };
+    entry.ready_timer = h.loop.timer_after(h.config.ready_timeout_ns, host.token(.runner_timer, slot, gen, PART_READY)) catch null;
+    work.snapshot_invalidate(h, session, null);
+    return slot;
+}
+
+pub fn on_fd(h: *Host, slot: u32, gen: u32, ev: host.Event) void {
+    if (slot >= h.runners.len) return;
+    const entry = &h.runners[slot];
+    if (entry.state != .live or entry.gen != gen) return;
+    switch (ev.kind) {
+        .readable => readable(h, slot),
+        .writable => flush(h, slot),
+        else => {},
+    }
+}
+
+fn readable(h: *Host, slot: u32) void {
+    const ref = runner_ref(h, slot);
+    var reads: u32 = 0;
+    while (reads < READS_PER_EVENT) : (reads += 1) {
+        const entry = &h.runners[slot];
+        const space = entry.reader.writable();
+        const count = c.read(entry.fd, space.ptr, space.len);
+        if (count < 0) {
+            switch (c.errno(count)) {
+                .AGAIN => break,
+                .INTR => continue,
+                else => {
+                    gone(h, slot, "the session runner exited", true);
+                    return;
+                },
+            }
+        }
+        if (count == 0) {
+            gone(h, slot, "the session runner exited", true);
+            return;
+        }
+        entry.reader.commit(@intCast(count));
+        var lines: u32 = 0;
+        while (lines <= frame.MESSAGE_BYTES_MAX) : (lines += 1) {
+            const next = h.runners[slot].reader.next();
+            switch (next.status) {
+                .more => break,
+                // The runner is trusted; an oversized line is dropped.
+                .too_long => continue,
+                .line => {
+                    runner_line(h, slot, next.line);
+                    // The line may have ended the runner: its buffers are gone.
+                    if (live_runner(h, ref) == null) return;
+                },
+            }
+        }
+    }
+    flush(h, slot);
+}
+
+/// Sends what the runner's outbox holds; the rest waits for writable.
+pub fn flush(h: *Host, slot: u32) void {
+    const entry = &h.runners[slot];
+    if (entry.state != .live) return;
+    var writes: u32 = 0;
+    while (entry.outbox.pending_bytes() > 0 and writes < WRITES_PER_FLUSH) : (writes += 1) {
+        const pending = entry.outbox.pending();
+        const count = c.write(entry.fd, pending.ptr, pending.len);
+        if (count < 0) {
+            switch (c.errno(count)) {
+                .AGAIN => break,
+                .INTR => continue,
+                // The read side sees the end too; one report.
+                else => return,
+            }
+        }
+        entry.outbox.consume(@intCast(count));
+    }
+    const want_write = entry.outbox.pending_bytes() > 0;
+    if (want_write != entry.write_watched) {
+        h.loop.watch_fd(entry.fd, .{ .read = true, .write = want_write }, host.token(.runner_fd, slot, entry.gen, 0)) catch return;
+        entry.write_watched = want_write;
+    }
+}
+
+/// Queues one line for the runner. False: its queue is full.
+fn send(h: *Host, slot: u32, line: []const u8) bool {
+    const entry = &h.runners[slot];
+    entry.active_ns = h.loop.now_ns();
+    entry.outbox.push(h.gpa, line) catch return false;
+    flush(h, slot);
+    return true;
+}
+
+/// One line of the runner: an event, runner/ready, runner/failed, a reply to a forwarded
+/// request, or a request for the clients.
+fn runner_line(h: *Host, slot: u32, line: []const u8) void {
+    const entry = &h.runners[slot];
+    if (std.mem.startsWith(u8, line, host.EVENT_PREFIX)) {
+        if (std.mem.find(u8, line, "\"type\":\"request.resolved\"") != null) ask_resolved(h, entry.session, line);
+        const seq = event_seq(line[host.EVENT_PREFIX.len..]);
+        if (seq >= 0) entry.observed = @max(entry.observed, seq);
+        host.fan_out(h, entry.session, line, seq);
+        return;
+    }
+    _ = h.arena.reset(.retain_capacity);
+    var list_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const list = members_module.members(line, &list_buffer) catch return;
+    const method = host.string_member(h, list, "method") orelse {
+        const n = host.int_member(list, "id") orelse return;
+        if (n < 0) return;
+        reply_call(h, @intCast(n), list);
+        return;
+    };
+    var params_buffer: [host.MEMBERS_MAX]Member = undefined;
+    if (std.mem.eql(u8, method, "runner/ready")) {
+        if (!entry.ready) runner_ready(h, slot);
+        return;
+    }
+    if (std.mem.eql(u8, method, "runner/failed")) {
+        if (entry.ready) return;
+        // The open failed (another process writes the session): the waiting requests and
+        // the subscribers get this message when the runner ends.
+        const params = host.object_members(list, "params", &params_buffer);
+        if (host.string_member(h, params, "message")) |message| {
+            if (entry.failed.len == 0) entry.failed = h.gpa.dupe(u8, message) catch &.{};
+        }
+        return;
+    }
+    if (std.mem.eql(u8, method, "event")) {
+        const params = host.object_members(list, "params", &params_buffer);
+        const seq = host.int_member(params, "seq") orelse -1;
+        if (host.string_member(h, params, "type")) |kind| {
+            if (std.mem.eql(u8, kind, "request.resolved")) ask_resolved(h, entry.session, line);
+        }
+        if (seq >= 0) entry.observed = @max(entry.observed, seq);
+        host.fan_out(h, entry.session, line, seq);
+        return;
+    }
+    const id_member = members_module.find(list, "id") orelse return;
+    const params_value = if (members_module.find(list, "params")) |params| params.value else "null";
+    ask(h, slot, id_member.value, method, params_value);
+}
+
+/// The seq at the start of an event's params; -1 for a non-durable event.
+pub fn event_seq(params: []const u8) i64 {
+    const key = "{\"seq\":";
+    if (!std.mem.startsWith(u8, params, key)) return -1;
+    const rest = params[key.len..];
+    var end: usize = 0;
+    while (end < rest.len and end < 20 and rest[end] >= '0' and rest[end] <= '9') end += 1;
+    return std.fmt.parseInt(i64, rest[0..end], 10) catch -1;
+}
+
+fn runner_ready(h: *Host, slot: u32) void {
+    const entry = &h.runners[slot];
+    entry.ready = true;
+    if (entry.ready_timer) |timer| {
+        _ = h.loop.timer_cancel(timer) catch {};
+        entry.ready_timer = null;
+    }
+    work.on_runner_ready(h, slot);
+    var backlog = entry.backlog;
+    entry.backlog = .empty;
+    entry.backlog_bytes = 0;
+    defer backlog.deinit(h.gpa);
+    for (backlog.items) |item| {
+        defer h.gpa.free(item.line);
+        if (h.client(item.client) != null) host.handle(h, item.client, item.line);
+    }
+}
+
+/// Keeps a client message until the runner is ready.
+pub fn backlog_add(h: *Host, slot: u32, ref: Ref, line: []const u8) void {
+    const entry = &h.runners[slot];
+    if (entry.backlog.items.len >= BACKLOG_MAX or entry.backlog_bytes + line.len > BACKLOG_BYTES_MAX) {
+        reply_overloaded_line(h, ref, line, "the session runner is starting; try again");
+        return;
+    }
+    const copy = h.gpa.dupe(u8, line) catch return;
+    entry.backlog.append(h.gpa, .{ .client = ref, .line = copy }) catch {
+        h.gpa.free(copy);
+        return;
+    };
+    entry.backlog_bytes += line.len;
+}
+
+fn reply_overloaded_line(h: *Host, ref: Ref, line: []const u8, message: []const u8) void {
+    var list_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const list = members_module.members(line, &list_buffer) catch return;
+    const id = members_module.find(list, "id") orelse return;
+    host.reply_overloaded(h, ref, id.value, message);
+}
+
+/// The author of a client's request as a JSON object: the runner trusts it, so the host sets it.
+fn write_tail(h: *Host, w: *std.Io.Writer, level: host.Level) std.Io.Writer.Error!void {
+    try w.writeAll("\"author\":");
+    try host.write_author(h, w);
+    try w.print(",\"level\":\"{s}\"}}}}", .{@tagName(level)});
+}
+
+/// Forwards a client request to the runner under a host id: its params as they came without a
+/// client's author and level, then the host's. A mutation with a client_request_id already
+/// answered gets that answer again.
+pub fn forward(h: *Host, ref: Ref, slot: u32, id: []const u8, method: []const u8, params: []const Member) void {
+    const entry = &h.runners[slot];
+    const client_entry = h.client(ref) orelse return;
+    var retry: []u8 = &.{};
+    if (host.string_member(h, params, "client_request_id")) |crid| {
+        retry = std.mem.concat(h.gpa, u8, &.{ entry.session, "\n", crid }) catch return;
+        if (h.retries.get(retry)) |first| {
+            h.gpa.free(retry);
+            host.reply_raw(h, ref, id, "result", first);
+            return;
+        }
+    }
+    if (h.calls.count() >= host.CALLS_MAX) {
+        h.gpa.free(retry);
+        host.reply_overloaded(h, ref, id, "too many requests in flight");
+        return;
+    }
+    h.next_call += 1;
+    const n = h.next_call;
+    const w = h.begin();
+    (struct {
+        fn build(host_ptr: *Host, out: *std.Io.Writer, number: u64, name: []const u8, list: []const Member, level: host.Level) std.Io.Writer.Error!void {
+            try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":", .{number});
+            try host.quote(out, name);
+            try out.writeAll(",\"params\":{");
+            if (try members_module.write_members(out, list, &.{ "author", "level" })) try out.writeByte(',');
+            try write_tail(host_ptr, out, level);
+        }
+    }).build(h, w, n, method, params, client_entry.level) catch {
+        h.gpa.free(retry);
+        return;
+    };
+    if (h.written().len > frame.MESSAGE_BYTES_MAX) {
+        h.gpa.free(retry);
+        host.reply_error(h, ref, id, .invalid_request, "message too large");
+        return;
+    }
+    const id_copy = h.gpa.dupe(u8, id) catch {
+        h.gpa.free(retry);
+        return;
+    };
+    h.calls.put(h.gpa, n, .{ .client = ref, .runner = runner_ref(h, slot), .id = id_copy, .retry = retry }) catch {
+        h.gpa.free(id_copy);
+        h.gpa.free(retry);
+        return;
+    };
+    if (!send(h, slot, h.written())) {
+        if (h.calls.fetchRemove(n)) |removed| host.call_free(h, removed.value);
+        host.reply_overloaded(h, ref, id, "the session runner is busy");
+    }
+}
+
+/// The runner's reply to a forwarded request, to the client that sent it, as it came.
+fn reply_call(h: *Host, n: u64, list: []const Member) void {
+    const removed = h.calls.fetchRemove(n) orelse return;
+    const call = removed.value;
+    defer host.call_free(h, call);
+    var kind: []const u8 = "result";
+    var value: []const u8 = "null";
+    if (members_module.find(list, "error")) |failure| {
+        kind = "error";
+        value = failure.value;
+    } else {
+        if (members_module.find(list, "result")) |result| value = result.value;
+        if (call.retry.len > 0 and !h.retries.contains(call.retry) and h.retries.count() < host.RETRIES_MAX) {
+            keep_retry(h, call.retry, value);
+        }
+    }
+    host.reply_raw(h, call.client, call.id, kind, value);
+}
+
+fn keep_retry(h: *Host, key: []const u8, value: []const u8) void {
+    const key_copy = h.gpa.dupe(u8, key) catch return;
+    const value_copy = h.gpa.dupe(u8, value) catch {
+        h.gpa.free(key_copy);
+        return;
+    };
+    h.retries.put(h.gpa, key_copy, value_copy) catch {
+        h.gpa.free(key_copy);
+        h.gpa.free(value_copy);
+    };
+}
+
+fn ask_close(h: *Host, entry: *host.Ask) void {
+    entry.resolved = true;
+    h.gpa.free(entry.line);
+    entry.line = &.{};
+    entry.sent.clearAndFree(h.gpa);
+}
+
+fn ask_send(h: *Host, client_slot: u32, entry: *host.Ask) void {
+    const ref = h.client_ref(client_slot);
+    for (entry.sent.items) |sent| {
+        if (sent.slot == ref.slot and sent.gen == ref.gen) return;
+    }
+    entry.sent.append(h.gpa, ref) catch return;
+    host.push_line(h, ref, entry.line);
+}
+
+/// Drops resolved asks once the table is full, so it stays bounded.
+fn asks_prune(h: *Host) void {
+    if (h.asks.count() < host.ASKS_MAX) return;
+    var dropped: std.ArrayList(u64) = .empty;
+    defer dropped.deinit(h.gpa);
+    var iterator = h.asks.iterator();
+    while (iterator.next()) |item| {
+        if (item.value_ptr.resolved) dropped.append(h.gpa, item.key_ptr.*) catch break;
+    }
+    for (dropped.items) |key| {
+        if (h.asks.fetchRemove(key)) |removed| {
+            var value = removed.value;
+            host.ask_free(h, &value);
+        }
+    }
+}
+
+/// A request of the runner: to every drive subscriber of its session, under a host id.
+fn ask(h: *Host, slot: u32, id: []const u8, method: []const u8, params: []const u8) void {
+    asks_prune(h);
+    if (h.asks.count() >= host.ASKS_MAX) return;
+    const session = h.runners[slot].session;
+    h.next_ask += 1;
+    const key = h.next_ask;
+    const w = h.begin();
+    (struct {
+        fn build(out: *std.Io.Writer, number: u64, name: []const u8, value: []const u8) std.Io.Writer.Error!void {
+            try out.print("{{\"jsonrpc\":\"2.0\",\"id\":\"h{d}\",\"method\":", .{number});
+            try host.quote(out, name);
+            try out.print(",\"params\":{s}}}", .{value});
+        }
+    }).build(w, key, method, params) catch return;
+    const line = h.gpa.dupe(u8, h.written()) catch return;
+    const session_copy = h.gpa.dupe(u8, session) catch {
+        h.gpa.free(line);
+        return;
+    };
+    const id_copy = h.gpa.dupe(u8, id) catch {
+        h.gpa.free(line);
+        h.gpa.free(session_copy);
+        return;
+    };
+    h.asks.put(h.gpa, key, .{ .session = session_copy, .id = id_copy, .line = line }) catch {
+        h.gpa.free(line);
+        h.gpa.free(session_copy);
+        h.gpa.free(id_copy);
+        return;
+    };
+    const entry = h.asks.getPtr(key).?;
+    for (h.clients, 0..) |*client_entry, client_slot| {
+        if (!client_entry.live or @backingInt(client_entry.level) < @backingInt(host.Level.drive)) continue;
+        if (host.find_sub(h, @intCast(client_slot), session) == null) continue;
+        ask_send(h, @intCast(client_slot), entry);
+    }
+}
+
+/// A drive client that subscribes gets the session's open requests: the client that had them
+/// may have left, and another must be able to answer.
+pub fn open_asks(h: *Host, client_slot: u32, session: []const u8) void {
+    const client_entry = &h.clients[client_slot];
+    if (@backingInt(client_entry.level) < @backingInt(host.Level.drive)) return;
+    if (host.find_sub(h, client_slot, session) == null) return;
+    var iterator = h.asks.valueIterator();
+    while (iterator.next()) |entry| {
+        if (!entry.resolved and std.mem.eql(u8, entry.session, session)) ask_send(h, client_slot, entry);
+    }
+}
+
+/// request.resolved from the runner: the request is not open any more; a late reply gets
+/// conflict.
+fn ask_resolved(h: *Host, session: []const u8, line: []const u8) void {
+    var list_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const list = members_module.members(line, &list_buffer) catch return;
+    var params_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const params = host.object_members(list, "params", &params_buffer);
+    var data_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const data = host.object_members(params, "data", &data_buffer);
+    const request = members_module.find(data, "request") orelse return;
+    var iterator = h.asks.valueIterator();
+    while (iterator.next()) |entry| {
+        if (entry.resolved or !std.mem.eql(u8, entry.session, session)) continue;
+        if (!std.mem.eql(u8, entry.id, request.value)) continue;
+        ask_close(h, entry);
+    }
+}
+
+/// A client's reply to an ask: the first goes to the runner, a later one gets conflict. The
+/// answer passes as it came, with the host's author in its result.
+pub fn answer(h: *Host, ref: Ref, key: []const u8, list: []const Member) void {
+    if (key.len < 2 or key[0] != 'h') return;
+    const n = std.fmt.parseInt(u64, key[1..], 10) catch return;
+    const entry = h.asks.getPtr(n) orelse return;
+    const client_entry = h.client(ref) orelse return;
+    var id_buffer: [32]u8 = undefined;
+    const id_text = std.fmt.bufPrint(&id_buffer, "\"h{d}\"", .{n}) catch return;
+    if (@backingInt(client_entry.level) < @backingInt(host.Level.drive)) {
+        host.reply_error(h, ref, id_text, .forbidden, "this client may only read the session");
+        return;
+    }
+    if (entry.resolved) {
+        host.reply_error(h, ref, id_text, .conflict, "the request is resolved");
+        return;
+    }
+    ask_close(h, entry);
+    const slot = runner_of(h, entry.session) orelse return;
+    const w = h.begin();
+    (struct {
+        fn build(host_ptr: *Host, out: *std.Io.Writer, runner_id: []const u8, items: []const Member) std.Io.Writer.Error!void {
+            if (members_module.find(items, "error")) |failure| {
+                try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{s}}}", .{ runner_id, failure.value });
+                return;
+            }
+            try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{", .{runner_id});
+            var result_buffer: [host.MEMBERS_MAX]Member = undefined;
+            const result = host.object_members(items, "result", &result_buffer);
+            if (try members_module.write_members(out, result, &.{"author"})) try out.writeByte(',');
+            try out.writeAll("\"author\":");
+            try host.write_author(host_ptr, out);
+            try out.writeAll("}}");
+        }
+    }).build(h, w, entry.id, list) catch return;
+    _ = send(h, slot, h.written());
+}
+
+/// Why session/close keeps the runner; null: idle. `closer`: the client that closes it; null
+/// (the idle check): every subscribed client counts.
+pub fn busy(h: *Host, closer: ?Ref, slot: u32) ?[]const u8 {
+    const entry = &h.runners[slot];
+    if (!entry.ready) return "the session is starting";
+    const ref = runner_ref(h, slot);
+    var calls = h.calls.valueIterator();
+    while (calls.next()) |call| {
+        if (call.runner.slot == ref.slot and call.runner.gen == ref.gen) return "the session is answering a request";
+    }
+    var asks = h.asks.valueIterator();
+    while (asks.next()) |item| {
+        if (!item.resolved and std.mem.eql(u8, item.session, entry.session)) return "the session waits for an answer";
+    }
+    for (h.clients, 0..) |*client_entry, client_slot| {
+        if (!client_entry.live) continue;
+        if (closer) |closing| {
+            if (closing.slot == client_slot) continue;
+        }
+        if (host.find_sub(h, @intCast(client_slot), entry.session) != null) return "the session is open in another window";
+    }
+    const db_path = session_module.db_path(h.gpa, h.projects.items[entry.project].root, entry.session) catch return "the session store cannot be read";
+    defer h.gpa.free(db_path);
+    const running = session_module.last_turn_running(db_path) catch return "the session store cannot be read";
+    if (running) return "a turn runs in the session";
+    return null;
+}
+
+/// The runner ended (EOF, a socket error, close, idle, the ready timeout or the host's stop).
+/// Its waiting requests and calls fail with why, its asks close, its subscribers get
+/// status.updated (not durable) and its process is reaped. `exited`: it ended by itself, so
+/// the event says how in x-ymir/exit ({code, signal}; {} when not known).
+pub fn gone(h: *Host, slot: u32, why_default: []const u8, exited: bool) void {
+    const entry = &h.runners[slot];
+    if (entry.state != .live) return;
+    const report = !h.stopping;
+    const why_text = if (entry.failed.len > 0) entry.failed else why_default;
+    const why = h.gpa.dupe(u8, why_text) catch why_default;
+    const why_owned = why.ptr != why_default.ptr;
+    defer if (why_owned) h.gpa.free(why);
+    const session = entry.session;
+    const ref = runner_ref(h, slot);
+
+    work.snapshot_invalidate(h, session, if (report) why else null);
+    var backlog = entry.backlog;
+    entry.backlog = .empty;
+    defer {
+        for (backlog.items) |item| h.gpa.free(item.line);
+        backlog.deinit(h.gpa);
+    }
+    // The socket goes first: the runner reads EOF and ends in order.
+    h.loop.unwatch_fd(entry.fd) catch {};
+    fd_module.close(entry.fd);
+    entry.fd = -1;
+    entry.reader.deinit(h.gpa);
+    entry.outbox.deinit(h.gpa);
+    h.gpa.free(entry.failed);
+    entry.failed = &.{};
+    cancel_timer(h, &entry.ready_timer);
+    entry.state = .ending;
+
+    if (report) {
+        for (backlog.items) |item| {
+            if (h.client(item.client) == null) continue;
+            var list_buffer: [host.MEMBERS_MAX]Member = undefined;
+            const list = members_module.members(item.line, &list_buffer) catch continue;
+            const id = members_module.find(list, "id") orelse continue;
+            host.reply_error(h, item.client, id.value, .internal, why);
+        }
+    }
+    var failed_calls: std.ArrayList(u64) = .empty;
+    defer failed_calls.deinit(h.gpa);
+    var calls = h.calls.iterator();
+    while (calls.next()) |item| {
+        if (item.value_ptr.runner.slot == ref.slot and item.value_ptr.runner.gen == ref.gen) {
+            failed_calls.append(h.gpa, item.key_ptr.*) catch break;
+        }
+    }
+    for (failed_calls.items) |n| {
+        const removed = h.calls.fetchRemove(n) orelse continue;
+        if (report) host.reply_error(h, removed.value.client, removed.value.id, .internal, why);
+        host.call_free(h, removed.value);
+    }
+    var asks = h.asks.valueIterator();
+    while (asks.next()) |item| {
+        if (!item.resolved and std.mem.eql(u8, item.session, session)) ask_close(h, item);
+    }
+
+    if (report) {
+        if (exited and entry.has_process and entry.child.end == null) {
+            // The exit arrives on the loop: the status waits for it, at most EXIT_WAIT_NS.
+            entry.pending_why = h.gpa.dupe(u8, why) catch &.{};
+            entry.exit_timer = h.loop.timer_after(EXIT_WAIT_NS, host.token(.runner_timer, slot, entry.gen, PART_EXIT_WAIT)) catch null;
+            if (entry.pending_why.len == 0 or entry.exit_timer == null) {
+                send_status(h, slot, why, exit_of(h, slot, true));
+                h.gpa.free(entry.pending_why);
+                entry.pending_why = &.{};
+            }
+        } else {
+            send_status(h, slot, why, if (exited) exit_of(h, slot, true) else null);
+        }
+    }
+    if (entry.has_process and entry.child.end == null) {
+        entry.reap_timer = h.loop.timer_after(h.config.reap_grace_ns, host.token(.runner_timer, slot, entry.gen, PART_REAP)) catch null;
+        if (entry.reap_timer == null) entry.child.kill();
+    }
+    maybe_free(h, slot);
+}
+
+const ExitText = struct { buffer: [64]u8 = undefined, len: usize = 0 };
+
+/// The `,"x-ymir/exit":...` member of a gone runner's status.
+fn exit_of(h: *Host, slot: u32, known_wanted: bool) ExitText {
+    var out: ExitText = .{};
+    const entry = &h.runners[slot];
+    var code: i64 = 0;
+    var signal: i64 = 0;
+    var known = false;
+    if (known_wanted) {
+        if (entry.has_process) {
+            if (entry.child.end) |end| switch (end) {
+                .exited => |value| {
+                    code = value;
+                    known = true;
+                },
+                .signaled => |value| {
+                    signal = value;
+                    known = true;
+                },
+                .crashed => |value| {
+                    code = value;
+                    known = true;
+                },
+                .failed_start => {},
+            };
+        } else if (h.config.starter.vtable.exit) |exit_fn| {
+            if (exit_fn(h.config.starter.context, entry.session)) |value| {
+                code = value.code;
+                signal = value.signal;
+                known = true;
+            }
+        }
+    }
+    const text = if (known)
+        std.fmt.bufPrint(&out.buffer, ",\"x-ymir/exit\":{{\"code\":{d},\"signal\":{d}}}", .{ code, signal }) catch ""
+    else
+        std.fmt.bufPrint(&out.buffer, ",\"x-ymir/exit\":{{}}", .{}) catch "";
+    out.len = text.len;
+    return out;
+}
+
+fn send_status(h: *Host, slot: u32, why: []const u8, exit: ?ExitText) void {
+    const session = h.runners[slot].session;
+    const exit_text: []const u8 = if (exit) |*value| value.buffer[0..value.len] else "";
+    const w = h.begin();
+    (struct {
+        fn build(host_ptr: *Host, out: *std.Io.Writer, name: []const u8, text: []const u8, extra: []const u8) std.Io.Writer.Error!void {
+            try out.writeAll(host.EVENT_PREFIX ++ "{\"session\":");
+            try host.quote(out, name);
+            try out.writeAll(",\"type\":\"status.updated\",\"at\":");
+            try host.write_at(host_ptr, out);
+            try out.writeAll(",\"data\":{\"busy\":false,\"status_line\":");
+            try host.quote(out, text);
+            try out.print("{s}}}}}}}", .{extra});
+        }
+    }).build(h, w, session, why, exit_text) catch return;
+    const line = h.gpa.dupe(u8, h.written()) catch return;
+    defer h.gpa.free(line);
+    host.fan_out(h, session, line, -1);
+}
+
+fn cancel_timer(h: *Host, timer: *?TimerId) void {
+    if (timer.*) |id| {
+        _ = h.loop.timer_cancel(id) catch {};
+        timer.* = null;
+    }
+}
+
+/// Frees an ending slot once its process is reaped and its status went out.
+fn maybe_free(h: *Host, slot: u32) void {
+    const entry = &h.runners[slot];
+    if (entry.state != .ending) return;
+    if (entry.pending_why.len > 0) return;
+    if (entry.has_process) {
+        if (!entry.child.done()) return;
+        records.drop(h.io, h.config.records_dir, @intCast(entry.child.os.pid));
+        entry.child.deinit();
+    }
+    cancel_timer(h, &entry.exit_timer);
+    cancel_timer(h, &entry.reap_timer);
+    h.gpa.free(entry.session);
+    const gen = entry.gen;
+    entry.* = .{ .gen = gen };
+}
+
+pub fn on_child(h: *Host, slot: u32, gen: u32, ev: host.Event) void {
+    if (slot >= h.runners.len) return;
+    const entry = &h.runners[slot];
+    if (entry.state == .free or entry.gen != gen or !entry.has_process) return;
+    if (!entry.child.owns(ev.token)) return;
+    entry.child.handle(ev);
+    if (!entry.child.done() or entry.state != .ending) return;
+    if (entry.pending_why.len > 0) {
+        const why = entry.pending_why;
+        entry.pending_why = &.{};
+        defer h.gpa.free(why);
+        send_status(h, slot, why, exit_of(h, slot, true));
+    }
+    maybe_free(h, slot);
+}
+
+pub fn on_timer(h: *Host, slot: u32, gen: u32, part: u4) void {
+    if (slot >= h.runners.len) return;
+    const entry = &h.runners[slot];
+    if (entry.state == .free or entry.gen != gen) return;
+    switch (part) {
+        PART_READY => {
+            entry.ready_timer = null;
+            if (entry.state != .live or entry.ready) return;
+            if (entry.has_process) entry.child.kill();
+            var text_buffer: [96]u8 = undefined;
+            var duration_buffer: [32]u8 = undefined;
+            const text = std.fmt.bufPrint(&text_buffer, "the session runner did not start in {s}", .{duration(&duration_buffer, h.config.ready_timeout_ns)}) catch "the session runner did not start";
+            gone(h, slot, text, false);
+        },
+        PART_EXIT_WAIT => {
+            entry.exit_timer = null;
+            if (entry.pending_why.len == 0) return;
+            const why = entry.pending_why;
+            entry.pending_why = &.{};
+            defer h.gpa.free(why);
+            send_status(h, slot, why, exit_of(h, slot, true));
+            maybe_free(h, slot);
+        },
+        PART_REAP => {
+            entry.reap_timer = null;
+            if (entry.has_process) entry.child.kill();
+        },
+        else => {},
+    }
+}
+
+/// A duration in the Go duration form: "1m0s", "5s", "200ms".
+fn duration(buffer: []u8, ns: u64) []const u8 {
+    const ms = ns / std.time.ns_per_ms;
+    if (ms < 1000) return std.fmt.bufPrint(buffer, "{d}ms", .{ms}) catch "";
+    const seconds = ns / std.time.ns_per_s;
+    if (seconds < 60) return std.fmt.bufPrint(buffer, "{d}s", .{seconds}) catch "";
+    const minutes = seconds / 60;
+    if (minutes < 60) return std.fmt.bufPrint(buffer, "{d}m{d}s", .{ minutes, seconds % 60 }) catch "";
+    return std.fmt.bufPrint(buffer, "{d}h{d}m{d}s", .{ minutes / 60, minutes % 60, seconds % 60 }) catch "";
+}
+
+pub fn arm_idle_check(h: *Host) void {
+    const period = std.math.clamp(h.config.idle_exit_ns / 4, host.IDLE_CHECK_MIN_NS, host.IDLE_CHECK_MAX_NS);
+    _ = h.loop.timer_after(period, host.token(.idle_check, 0, 0, 0)) catch {};
+}
+
+/// Ends the runners idle for the idle limit: ready, nothing sent to them for that long, no
+/// client subscribed, no call or ask in flight and no turn running. Events of the runner are
+/// no activity. The next request for the session starts a new runner.
+pub fn on_idle_check(h: *Host) void {
+    const now = h.loop.now_ns();
+    for (h.runners, 0..) |*entry, slot| {
+        if (entry.state != .live or !entry.ready) continue;
+        if (now -| entry.active_ns < h.config.idle_exit_ns) continue;
+        if (busy(h, null, @intCast(slot)) != null) {
+            // Busy: the idle time counts again from now, so the checks run once per limit.
+            entry.active_ns = now;
+            continue;
+        }
+        gone(h, @intCast(slot), "the session runner slept", false);
+    }
+    arm_idle_check(h);
+}
+
+pub fn any_process(h: *Host) bool {
+    for (h.runners) |*entry| {
+        if (entry.state != .free and entry.has_process and !entry.child.done()) return true;
+    }
+    return false;
+}
+
+/// Shutdown: every slot is freed; a process still running is killed and reaped.
+pub fn release_all(h: *Host) void {
+    for (h.runners, 0..) |*entry, slot| {
+        if (entry.state == .free) continue;
+        if (entry.state == .live) gone(h, @intCast(slot), "the host stopped", false);
+        if (entry.state == .free) continue;
+        h.gpa.free(entry.pending_why);
+        entry.pending_why = &.{};
+        if (entry.has_process) {
+            records.drop(h.io, h.config.records_dir, @intCast(entry.child.os.pid));
+            entry.child.deinit();
+            entry.has_process = false;
+        }
+        maybe_free(h, @intCast(slot));
+    }
+}
+
+// The production starter: `<exe> --run --root R --session S [--backend B] [--cwd C]
+// [--state DIR]` in its own session, with stdin and stdout on one end of a socket pair and
+// stderr on `<log_dir>/runner-<id>.log`.
+
+pub const ProcessStarter = struct {
+    exe: []const u8,
+    env: []const []const u8,
+    log_dir: []const u8,
+    state: []const u8 = "",
+
+    pub fn starter(self: *ProcessStarter) host.Starter {
+        return .{ .context = self, .vtable = &.{ .start = start } };
+    }
+
+    fn start(context: *anyopaque, request: host.StartRequest) ?host.Started {
+        const self: *ProcessStarter = @ptrCast(@alignCast(context));
+        if (builtin.os.tag == .windows) return null;
+        var argv_buffer: [16][]const u8 = undefined;
+        var argc: usize = 0;
+        for ([_][]const u8{ self.exe, "--run", "--root", request.root, "--session", request.session }) |arg| {
+            argv_buffer[argc] = arg;
+            argc += 1;
+        }
+        // "ymir" is the runner's own default backend.
+        if (request.backend.len > 0 and !std.mem.eql(u8, request.backend, "ymir")) {
+            argv_buffer[argc] = "--backend";
+            argv_buffer[argc + 1] = request.backend;
+            argc += 2;
+        }
+        if (request.cwd.len > 0) {
+            argv_buffer[argc] = "--cwd";
+            argv_buffer[argc + 1] = request.cwd;
+            argc += 2;
+        }
+        if (self.state.len > 0) {
+            argv_buffer[argc] = "--state";
+            argv_buffer[argc + 1] = self.state;
+            argc += 2;
+        }
+        const pair = socket_pair() orelse return null;
+        const log_fd = open_log(self.log_dir, request.session);
+        defer if (log_fd >= 0) fd_module.close(log_fd);
+        request.child.start(request.gpa, request.loop, .{
+            .argv = argv_buffer[0..argc],
+            .env = self.env,
+            .cwd = request.root,
+            .stdio = .{ .in_out = pair[1], .err = if (log_fd >= 0) log_fd else null },
+        }, request.token_base);
+        fd_module.close(pair[1]);
+        if (request.child.end != null) {
+            fd_module.close(pair[0]);
+            request.child.deinit();
+            return null;
+        }
+        return .{ .fd = pair[0], .process = true };
+    }
+};
+
+/// A Unix socket pair: [0] the host's end (non-blocking, close-on-exec), [1] the child's.
+pub fn socket_pair() ?[2]Fd {
+    var pair: [2]Fd = undefined;
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return null;
+    fd_module.set_cloexec(pair[0]) catch {
+        fd_module.close(pair[0]);
+        fd_module.close(pair[1]);
+        return null;
+    };
+    fd_module.set_cloexec(pair[1]) catch {};
+    fd_module.set_nonblock(pair[0]) catch {
+        fd_module.close(pair[0]);
+        fd_module.close(pair[1]);
+        return null;
+    };
+    if (builtin.os.tag.isDarwin()) {
+        const SO_NOSIGPIPE: c_int = 0x1022;
+        const on: c_int = 1;
+        _ = c.setsockopt(pair[0], c.SOL.SOCKET, SO_NOSIGPIPE, std.mem.asBytes(&on), @sizeOf(c_int));
+    }
+    return pair;
+}
+
+fn open_log(dir: []const u8, session: []const u8) Fd {
+    if (dir.len == 0) return -1;
+    var buffer: [std.fs.max_path_bytes:0]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&buffer, "{s}/runner-{s}.log", .{ dir, session }, 0) catch return -1;
+    const fd = c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+    return if (fd < 0) -1 else fd;
+}

@@ -1,0 +1,159 @@
+//! `ymir-server --host [--listen unix:DIR] [--project ROOT]... [--state DIR]`: the host
+//! process. It prints `ready unix:DIR/server.sock` when the socket listens, and stops cleanly
+//! (exit 0) on SIGTERM or SIGINT. Without `--listen` the socket folder is `STATE/run/host`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const host = @import("host.zig");
+const runners = @import("runners.zig");
+const paths = @import("../platform/paths.zig");
+const project = @import("../platform/project.zig");
+const SystemClock = @import("../clock.zig").SystemClock;
+
+pub const USAGE = "usage: ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]\n";
+const IDLE_ENV = "YMIR_HOST_RUNNER_IDLE_S";
+const OUT_LIMIT_ENV = "YMIR_HOST_OUT_LIMIT";
+const ENV_MAX = 4096;
+
+const ReadyContext = struct { out: *std.Io.Writer };
+
+fn on_ready(context: ?*anyopaque, socket_path: []const u8) void {
+    const ready: *ReadyContext = @ptrCast(@alignCast(context.?));
+    ready.out.print("ready unix:{s}\n", .{socket_path}) catch {};
+    ready.out.flush() catch {};
+}
+
+fn on_signal(_: std.posix.SIG) callconv(.c) void {
+    host.request_stop();
+}
+
+fn install_signals() void {
+    if (builtin.os.tag == .windows) return;
+    var action: std.posix.Sigaction = .{
+        .handler = .{ .handler = on_signal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.TERM, &action, null);
+    std.posix.sigaction(.INT, &action, null);
+    action.handler = .{ .handler = std.posix.SIG.IGN };
+    std.posix.sigaction(.PIPE, &action, null);
+}
+
+/// Runs the host until a stop signal. `args` follow `--host`. Returns the exit code.
+pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer, err_out: *std.Io.Writer) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const os = paths.Os.native;
+    var listen: ?[]const u8 = null;
+    var state: ?[]const u8 = null;
+    var roots: std.ArrayList([]const u8) = .empty;
+    var index: usize = 0;
+    while (index < args.len) : (index += 2) {
+        if (index + 1 >= args.len) {
+            try err_out.writeAll(USAGE);
+            return 2;
+        }
+        const name = args[index];
+        const value = args[index + 1];
+        if (std.mem.eql(u8, name, "--listen")) {
+            if (!std.mem.startsWith(u8, value, "unix:") or value.len == "unix:".len) {
+                try err_out.writeAll("ymir-server --host: --listen takes unix:DIR\n");
+                return 2;
+            }
+            listen = value["unix:".len..];
+        } else if (std.mem.eql(u8, name, "--project")) {
+            if (roots.items.len >= host.PROJECTS_MAX) {
+                try err_out.writeAll("ymir-server --host: too many projects\n");
+                return 2;
+            }
+            try roots.append(arena, value);
+        } else if (std.mem.eql(u8, name, "--state")) {
+            state = value;
+        } else {
+            try err_out.writeAll(USAGE);
+            return 2;
+        }
+    }
+
+    const current = paths.real_path(arena, io, ".") catch {
+        try err_out.writeAll("ymir-server --host: no working folder\n");
+        return 1;
+    };
+    const folders = paths.native_folders(arena, init.environ_map) catch {
+        try err_out.writeAll("ymir-server --host: no home folder\n");
+        return 1;
+    };
+    var layout = paths.state_layout(gpa, os, folders, paths.state_override(state, init.environ_map), current) catch {
+        try err_out.writeAll("ymir-server --host: no state folder\n");
+        return 1;
+    };
+    defer layout.deinit(gpa);
+    const listen_dir = if (listen) |dir| try paths.absolute(arena, os, current, dir) else try paths.join(arena, os, &.{ layout.root, "run", "host" });
+    const records_dir = try paths.join(arena, os, &.{ listen_dir, "procs" });
+    const home_real = paths.real_path(arena, io, folders.home) catch folders.home;
+    const state_real = paths.real_path(arena, io, layout.root) catch layout.root;
+
+    var projects: std.ArrayList(host.ProjectRoot) = .empty;
+    for (roots.items) |root| {
+        const resolved = project.resolve(arena, io, root, true) catch {
+            try err_out.print("ymir-server --host: {s}: not a project folder\n", .{root});
+            return 1;
+        };
+        if (project.refused_root(resolved.root, home_real, state_real) != null) {
+            try err_out.print("ymir-server --host: {s}: a project may not be the home or state folder\n", .{root});
+            return 1;
+        }
+        try projects.append(arena, .{ .id = try arena.dupe(u8, &resolved.id), .root = resolved.root });
+    }
+
+    const exe = std.process.executablePathAlloc(io, arena) catch {
+        try err_out.writeAll("ymir-server --host: cannot find its own executable\n");
+        return 1;
+    };
+    var env: std.ArrayList([]const u8) = .empty;
+    var iterator = init.environ_map.iterator();
+    while (iterator.next()) |entry| {
+        if (env.items.len >= ENV_MAX) break;
+        try env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
+    }
+    var starter: runners.ProcessStarter = .{
+        .exe = exe,
+        .env = env.items,
+        .log_dir = listen_dir,
+        .state = if (paths.state_override(state, init.environ_map) != null) layout.root else "",
+    };
+
+    var idle_ns: u64 = runners.IDLE_EXIT_NS;
+    if (init.environ_map.get(IDLE_ENV)) |text| {
+        if (std.fmt.parseInt(u32, text, 10)) |seconds| {
+            if (seconds > 0) idle_ns = @as(u64, seconds) * std.time.ns_per_s;
+        } else |_| {}
+    }
+    var out_limit: u32 = host.frame.OUTPUT_BYTES_MAX;
+    if (init.environ_map.get(OUT_LIMIT_ENV)) |text| {
+        if (std.fmt.parseInt(u32, text, 10)) |bytes| {
+            if (bytes > 0) out_limit = bytes;
+        } else |_| {}
+    }
+
+    install_signals();
+    var system_clock: SystemClock = .init(io);
+    var ready: ReadyContext = .{ .out = out };
+    return host.run(gpa, io, .{
+        .listen_dir = listen_dir,
+        .projects = projects.items,
+        .starter = starter.starter(),
+        .clock = system_clock.clock(),
+        .build = @import("build_options").build_id,
+        .home = home_real,
+        .state_root = state_real,
+        .user = init.environ_map.get("USER") orelse "local",
+        .out_limit = out_limit,
+        .idle_exit_ns = idle_ns,
+        .records_dir = records_dir,
+        .ready = on_ready,
+        .ready_context = &ready,
+    });
+}

@@ -1,0 +1,243 @@
+//! An end-to-end test of the host: a client on the real socket and a stub runner on a socket
+//! pair. It covers the handshake, unknown methods, subscribe, forwarding, an ask with its
+//! conflict, and raw event fan-out.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const testing = std.testing;
+const c = std.c;
+const host = @import("host.zig");
+const session_module = @import("../session/session.zig");
+const paths = @import("../platform/paths.zig");
+const unix_socket = @import("../loop/root.zig").unix_socket;
+const SystemClock = @import("../clock.zig").SystemClock;
+
+const WAIT_MS: c_int = 5000;
+const LINES_MAX = 32;
+const SESSION = "s_1";
+
+/// The test's end of a socket: reads whole lines with a deadline.
+const LineIn = struct {
+    fd: c.fd_t,
+    buffer: [1 << 16]u8 = undefined,
+    start: usize = 0,
+    len: usize = 0,
+    line: [1 << 16]u8 = undefined,
+
+    fn next(in: *LineIn) ![]const u8 {
+        var rounds: u32 = 0;
+        while (rounds < 1000) : (rounds += 1) {
+            if (std.mem.findScalar(u8, in.buffer[in.start..in.len], '\n')) |end| {
+                const text = in.buffer[in.start .. in.start + end];
+                @memcpy(in.line[0..text.len], text);
+                in.start += end + 1;
+                return in.line[0..text.len];
+            }
+            if (in.start > 0) {
+                std.mem.copyForwards(u8, &in.buffer, in.buffer[in.start..in.len]);
+                in.len -= in.start;
+                in.start = 0;
+            }
+            var poll_fd = [1]c.pollfd{.{ .fd = in.fd, .events = c.POLL.IN, .revents = 0 }};
+            if (c.poll(&poll_fd, 1, WAIT_MS) <= 0) return error.Timeout;
+            const n = c.read(in.fd, in.buffer[in.len..].ptr, in.buffer.len - in.len);
+            if (n <= 0) return error.Closed;
+            in.len += @intCast(n);
+        }
+        return error.Timeout;
+    }
+
+    /// The next line that contains `needle`; other lines (presence, events) are skipped.
+    fn expect(in: *LineIn, needle: []const u8) ![]const u8 {
+        for (0..LINES_MAX) |_| {
+            const text = try in.next();
+            if (std.mem.find(u8, text, needle) != null) return text;
+        }
+        return error.NotFound;
+    }
+
+    fn send(in: *LineIn, text: []const u8) !void {
+        var done: usize = 0;
+        while (done < text.len) {
+            const n = c.write(in.fd, text[done..].ptr, text.len - done);
+            if (n <= 0) {
+                var poll_fd = [1]c.pollfd{.{ .fd = in.fd, .events = c.POLL.OUT, .revents = 0 }};
+                if (c.poll(&poll_fd, 1, WAIT_MS) <= 0) return error.Timeout;
+                continue;
+            }
+            done += @intCast(n);
+        }
+    }
+};
+
+/// Starts no process: the runner is the test's end of a socket pair, ready at once.
+const StubStarter = struct {
+    runner_fd: std.atomic.Value(c.fd_t) = .init(-1),
+    starts: std.atomic.Value(u32) = .init(0),
+
+    const vtable: host.Starter.VTable = .{ .start = start };
+
+    fn starter(self: *StubStarter) host.Starter {
+        return .{ .context = self, .vtable = &vtable };
+    }
+
+    fn start(context: *anyopaque, request: host.StartRequest) ?host.Started {
+        const self: *StubStarter = @ptrCast(@alignCast(context));
+        var pair: [2]c.fd_t = undefined;
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return null;
+        host.fd_module.set_nonblock(pair[0]) catch return null;
+        host.fd_module.set_cloexec(pair[0]) catch return null;
+        const ready = "{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":{\"session\":\"s_1\",\"last_seq\":0}}\n";
+        _ = c.write(pair[1], ready, ready.len);
+        _ = request;
+        self.runner_fd.store(pair[1], .release);
+        _ = self.starts.fetchAdd(1, .acq_rel);
+        return .{ .fd = pair[0], .process = false };
+    }
+};
+
+const Ready = struct {
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn on_ready(context: ?*anyopaque, socket_path: []const u8) void {
+        _ = socket_path;
+        const self: *Ready = @ptrCast(@alignCast(context.?));
+        self.done.store(true, .release);
+    }
+};
+
+fn run_host(config: host.Config, code: *u8) void {
+    code.* = host.run(testing.allocator, testing.io, config);
+}
+
+fn sleep_ms(ms: c_int) void {
+    _ = c.poll(undefined, 0, ms);
+}
+
+test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // A short root: a Unix socket path holds about 100 bytes.
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yh_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const root = try paths.real_path(gpa, io, base);
+    defer gpa.free(root);
+    const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
+    defer gpa.free(listen_dir);
+
+    // The session file exists, as the runner would have made it.
+    {
+        const db = try session_module.db_path(gpa, root, SESSION);
+        defer gpa.free(db);
+        var writer = try session_module.Writer.open(gpa, io, db, SESSION, 1);
+        writer.close();
+    }
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = "p_test", .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+
+    // Before initialize: not_initialized.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}\n");
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32002,\"message\":\"send initialize and initialized first\",\"data\":{\"kind\":\"not_initialized\"}}}",
+        try client.next(),
+    );
+
+    // initialize: the wire id of the schema and the build id.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n");
+    const init_reply = try client.next();
+    const wire = host.wire_id();
+    var wire_buffer: [32]u8 = undefined;
+    try testing.expect(std.mem.find(u8, init_reply, try std.fmt.bufPrint(&wire_buffer, "\"wire\":\"{s}\"", .{&wire})) != null);
+    try testing.expect(std.mem.find(u8, init_reply, "\"build\":\"test\"") != null);
+    try testing.expect(std.mem.startsWith(u8, init_reply, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocol_version\":1,"));
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+
+    // A method the API does not name.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope/never\"}\n");
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"nope/never\",\"data\":{\"kind\":\"method_not_found\"}}}",
+        try client.next(),
+    );
+
+    // Subscribe reads session.db and starts no runner.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/subscribe\",\"params\":{\"session\":\"s_1\",\"after_seq\":0,\"snapshot\":\"none\"}}\n");
+    const subscribed = try client.expect("\"id\":4,");
+    try testing.expect(std.mem.find(u8, subscribed, "\"result\"") != null);
+    try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
+
+    // A runner method: the runner starts and gets the request under a host id.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}\n");
+    for (0..500) |_| {
+        if (stub.runner_fd.load(.acquire) >= 0) break;
+        sleep_ms(10);
+    }
+    var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
+    try testing.expect(runner.fd >= 0);
+    defer host.fd_module.close(runner.fd);
+    const forwarded = try runner.expect("\"method\":\"session/read\"");
+    const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
+    var id_end = id_start;
+    while (id_end < forwarded.len and forwarded[id_end] >= '0' and forwarded[id_end] <= '9') id_end += 1;
+    var reply_buffer: [128]u8 = undefined;
+    try runner.send(try std.fmt.bufPrint(&reply_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"ok\":1}}}}\n", .{forwarded[id_start..id_end]}));
+    const answered = try client.expect("\"id\":5,");
+    try testing.expect(std.mem.find(u8, answered, "\"result\":{\"ok\":1}") != null);
+
+    // An ask: the subscriber gets it under "h1"; the first answer reaches the runner with the
+    // host's author; a second answer gets conflict.
+    try runner.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"request/approval\",\"params\":{\"session\":\"s_1\",\"request\":\"rq\"}}\n");
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":\"h1\",\"method\":\"request/approval\",\"params\":{\"session\":\"s_1\",\"request\":\"rq\"}}",
+        try client.expect("request/approval"),
+    );
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":\"h1\",\"result\":{\"decision\":\"allow\"}}\n");
+    const to_runner = try runner.expect("\"id\":7,");
+    try testing.expect(std.mem.startsWith(u8, to_runner, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"decision\":\"allow\",\"author\":"));
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":\"h1\",\"result\":{\"decision\":\"deny\"}}\n");
+    const late = try client.expect("\"id\":\"h1\"");
+    try testing.expect(std.mem.find(u8, late, "\"kind\":\"conflict\"") != null);
+
+    // An event line reaches the subscriber byte for byte.
+    const event = host.EVENT_PREFIX ++ "{\"seq\":1,\"type\":\"note\",\"session\":\"s_1\",\"data\":{}}}";
+    try runner.send(event ++ "\n");
+    try testing.expectEqualStrings(event, try client.expect("\"type\":\"note\""));
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+}
