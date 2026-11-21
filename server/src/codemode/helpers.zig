@@ -13,6 +13,7 @@ const meta = @import("../lua/meta.zig");
 const json = @import("../lua/json.zig");
 const catalog_module = @import("catalog.zig");
 const file_helpers = @import("file_helpers.zig");
+const check_items = @import("check_items.zig");
 const DefKind = @import("../scout/finder.zig").DefKind;
 
 const Eval = eval.Eval;
@@ -1367,7 +1368,14 @@ fn paths_table(ev: *Eval, paths: Value) LuaFailure!Value {
     return value.table_value(t);
 }
 
-/// check{paths} or check(path) or check{path, ...}: ok, text, items of the check tool.
+/// The outcome a check tool's details name (`outcome`); codemode admits clean and diagnostics as
+/// answered outcomes.
+const CheckOutcome = enum { unknown, clean, diagnostics, failed, cancelled, timeout };
+
+/// check{paths} or check(path) or check{path, ...}: ok, text, items of the check tool. ok: the
+/// outcome is clean, or no check covers the files ("no check for: ") and the outcome is not
+/// diagnostics. items: the details' items, else the diagnostic lines of the text. A tool error
+/// is the text with ok false: diagnostics and failed checks do not raise.
 fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     try c.tool_for();
@@ -1378,6 +1386,9 @@ fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         t = try paths_table(ev, value.table_value(list));
     } else if (is_table(ev, t) and at(ev, t.u.t, 1).kind != .nil and get(ev, t.u.t, "paths").kind == .nil) {
         t = try paths_table(ev, t);
+    } else if (is_table(ev, t) and at(ev, t.u.t, 1).kind != .nil) {
+        const why = "check: every argument needs a name, as in {path=\"a\", offset=10}; a value without name= was given";
+        return lib.ret3(ev, value.FALSE, try value.str_copy(&ev.o, ev.arena, why), value.table_value(try new_list(ev)));
     }
     if (t.kind != .nil) {
         const named = try c.named(t);
@@ -1389,11 +1400,37 @@ fn lua_check(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         }
     }
     const r = try c.call_tool("check", t, true);
-    const ok = try get_field(ev, r, "ok");
+    const answered = value.truthy(try get_field(ev, r, "ok"));
     const text = try get_field(ev, r, "text");
+    const report = try text_of(ev, text);
+    const said = try get_field(ev, r, "outcome");
+    const outcome = if (said.kind == .string) std.meta.stringToEnum(CheckOutcome, value.as_str(&ev.o, said)) else null;
+    const uncovered = std.mem.startsWith(u8, report, "no check for: ") and outcome != .diagnostics and std.mem.find(u8, report, "; not a clean result)") == null;
+    const ok = answered and (outcome == .clean or uncovered);
     var items = try get_field(ev, r, "items");
-    if (!value.truthy(items)) items = value.table_value(try new_list(ev));
-    return lib.ret3(ev, ok, text, items);
+    if (!is_table(ev, items)) items = try check_items_value(ev, try check_items.parse(ev.arena, report));
+    return lib.ret3(ev, value.bool_value(ok), text, items);
+}
+
+/// The items of a check report as a list of tables.
+fn check_items_value(ev: *Eval, items: []const check_items.Item) LuaFailure!Value {
+    const list = try new_list(ev);
+    for (items, 1..) |it, i| {
+        const row = try new_table(ev);
+        try put_text(ev, row, "path", it.path);
+        if (it.line) |n| try put(ev, row, "line", value.int_value(n));
+        if (it.col) |n| try put(ev, row, "col", value.int_value(n));
+        try put_text(ev, row, "severity", it.severity);
+        try put_text(ev, row, "message", it.message);
+        if (it.symbol) |s| {
+            try put_text(ev, row, "symbol", s);
+            try put_text(ev, row, "symbol_kind", it.symbol_kind);
+        }
+        if (it.signature) |s| try put_text(ev, row, "signature", s);
+        if (it.source.len > 0) try put_text(ev, row, "source", it.source);
+        try set_at(ev, list, @intCast(i), value.table_value(row));
+    }
+    return value.table_value(list);
 }
 
 /// tests, gate and headless: the structured result of the tool of the same name.
