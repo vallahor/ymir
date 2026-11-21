@@ -743,7 +743,7 @@ pub const Runner = struct {
     /// The mode's card: the call runs once or not.
     const APPROVAL_DECISIONS = [_]protocol.ApprovalDecision{ .once, .deny };
     /// A policy rule's card: a select of these options, each with its decision.
-    const POLICY_OPTIONS = [_][]const u8{ "Allow once", "Allow for this session", "Allow for this project", "Deny" };
+    const POLICY_OPTIONS = [_][]const u8{ "Allow once", "Allow for this session", "Always in this project", "Deny" };
     const POLICY_DECISIONS = [_]protocol.ApprovalDecision{ .once, .session, .project, .deny };
     comptime {
         assert(POLICY_OPTIONS.len == POLICY_DECISIONS.len);

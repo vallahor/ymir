@@ -427,7 +427,8 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     defer testing.allocator.free(granted);
     try testing.expectEqual(@as(usize, 1), count(granted, "\"method\":\"request/dialog\""));
     try testing.expectEqual(@as(usize, 0), count(granted, "\"method\":\"request/approval\""));
-    try testing.expectEqual(@as(usize, 2), count(granted, "\"kind\":\"select\",\"title\":\"Allow bash?\\n\\ngit push\\n\\nThe global policy asks: ask exec git push *\",\"options\":[\"Allow once\",\"Allow for this session\",\"Allow for this project\",\"Deny\"]"));
+    // The answer is matched by its label: the four labels are exact, in this order.
+    try testing.expectEqual(@as(usize, 2), count(granted, "\"kind\":\"select\",\"title\":\"Allow bash?\\n\\ngit push\\n\\nThe global policy asks: ask exec git push *\",\"options\":[\"Allow once\",\"Allow for this session\",\"Always in this project\",\"Deny\"]"));
     try testing.expectEqual(@as(usize, 1), count(granted, "\"decision\":{\"value\":\"Allow for this session\"}"));
     try testing.expect(count(granted, "fake tool ran: bash") >= 1);
     try testing.expectEqual(@as(usize, 1), count(granted, "\"type\":\"settings.updated\""));
