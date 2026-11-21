@@ -1,0 +1,815 @@
+//! Secret masking of tool results. Known key shapes and known values become `[secret: KIND]`
+//! before a result reaches the provider, the session and the event log, and one line at the end
+//! says how many. A shape needs its prefix (or a secret's name before `=` or `:`) at a word start
+//! and a value with letters and digits, so git hashes, UUIDs, base64 blobs and long ids stay as
+//! they are. Only the value is replaced: a name, `=`, a quote or `Bearer ` before it stays.
+//!
+//! Live output uses `stream`: the tail that may still grow into a secret is held back (its start
+//! is `cut`), and the bytes before `from` are look-behind only.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+/// A known value shorter than this is not added: it would mask common words.
+pub const KNOWN_MIN: usize = 8;
+/// The most known values (with their base64 forms); more are not added.
+pub const KNOWN_MAX: usize = 4096;
+/// A live tail held past this many bytes goes as it is (a PEM block's size).
+pub const STREAM_HOLD_MAX: usize = 16 << 10;
+/// Bytes per 4 base64 characters: the offsets a value may have inside a longer encoded text.
+const BASE64_GROUP: usize = 3;
+/// The value characters after a secret's name, besides the key characters.
+const ASSIGNED_EXTRA = "+/=.~!@#$%^&*";
+/// The fewest value characters after a secret's name.
+const ASSIGNED_MIN: usize = 12;
+/// The token characters after `Bearer `, besides the key characters.
+const BEARER_EXTRA = "._~+/=";
+/// The fewest token characters after `Bearer `.
+const BEARER_MIN: usize = 20;
+/// The fewest key characters of each JWT part.
+const JWT_PART_MIN: usize = 10;
+/// The length of an AWS access key id with its prefix.
+const AWS_LEN: usize = 20;
+const DASHES = "-----";
+const PEM_BEGIN = DASHES ++ "BEGIN ";
+const PEM_END = DASHES ++ "END ";
+const PEM_PRIVATE = "PRIVATE KEY" ++ DASHES;
+
+/// The kinds of the shapes; a known value names its own kind.
+pub const Kind = enum {
+    anthropic_key,
+    openai_key,
+    xai_key,
+    groq_key,
+    google_key,
+    github_token,
+    gitlab_token,
+    slack_token,
+    aws_access_key,
+    jwt,
+    bearer_token,
+    private_key,
+    password,
+    secret,
+    token,
+    api_key,
+    access_key,
+    secret_key,
+    aws_secret,
+};
+
+const Prefix = struct {
+    prefix: []const u8,
+    kind: Kind,
+    /// The fewest key characters after the prefix.
+    min: u8,
+};
+
+/// The first prefix in this order that matches decides; when its run fails, there is no secret
+/// at that byte (`sk-ant-` comes before `sk-`).
+const PREFIXES = [_]Prefix{
+    .{ .prefix = "sk-ant-", .kind = .anthropic_key, .min = 20 },
+    .{ .prefix = "sk-", .kind = .openai_key, .min = 20 },
+    .{ .prefix = "xai-", .kind = .xai_key, .min = 20 },
+    .{ .prefix = "gsk_", .kind = .groq_key, .min = 20 },
+    .{ .prefix = "AIza", .kind = .google_key, .min = 30 },
+    .{ .prefix = "ghp_", .kind = .github_token, .min = 20 },
+    .{ .prefix = "gho_", .kind = .github_token, .min = 20 },
+    .{ .prefix = "ghu_", .kind = .github_token, .min = 20 },
+    .{ .prefix = "ghs_", .kind = .github_token, .min = 20 },
+    .{ .prefix = "ghr_", .kind = .github_token, .min = 20 },
+    .{ .prefix = "github_pat_", .kind = .github_token, .min = 20 },
+    .{ .prefix = "glpat-", .kind = .gitlab_token, .min = 20 },
+    .{ .prefix = "xoxb-", .kind = .slack_token, .min = 10 },
+    .{ .prefix = "xoxp-", .kind = .slack_token, .min = 10 },
+    .{ .prefix = "xoxa-", .kind = .slack_token, .min = 10 },
+    .{ .prefix = "xoxr-", .kind = .slack_token, .min = 10 },
+    .{ .prefix = "xoxs-", .kind = .slack_token, .min = 10 },
+    .{ .prefix = "xapp-", .kind = .slack_token, .min = 10 },
+};
+
+/// The bytes a prefix of `PREFIXES` starts with.
+const PREFIX_FIRST: [256]bool = first: {
+    var first: [256]bool = @splat(false);
+    for (PREFIXES) |p| first[p.prefix[0]] = true;
+    break :first first;
+};
+
+const Name = struct {
+    /// The last word of a secret's name, in lower case with `_` for `-`.
+    suffix: []const u8,
+    kind: Kind,
+};
+
+/// The names of secrets: a name that ends in one of these words.
+const NAMES = [_]Name{
+    .{ .suffix = "password", .kind = .password },
+    .{ .suffix = "passwd", .kind = .password },
+    .{ .suffix = "secret", .kind = .secret },
+    .{ .suffix = "token", .kind = .token },
+    .{ .suffix = "api_key", .kind = .api_key },
+    .{ .suffix = "apikey", .kind = .api_key },
+    .{ .suffix = "access_key", .kind = .access_key },
+    .{ .suffix = "secret_key", .kind = .secret_key },
+    .{ .suffix = "private_key", .kind = .private_key },
+};
+
+/// How a live tail after a prefix may still grow.
+const Rule = enum { run, jwt, aws };
+const Open = struct { prefix: []const u8, rule: Rule };
+
+/// The other shape starts a live tail may hold.
+const OPEN_OTHERS = [_]Open{
+    .{ .prefix = "eyJ", .rule = .jwt },
+    .{ .prefix = "AKIA", .rule = .aws },
+    .{ .prefix = "ASIA", .rule = .aws },
+    .{ .prefix = "Bearer ", .rule = .run },
+    .{ .prefix = "bearer ", .rule = .run },
+    .{ .prefix = PEM_BEGIN, .rule = .run },
+};
+
+/// The variable names whose values are secret (any case).
+const ENV_WORDS = [_][]const u8{ "TOKEN", "SECRET", "KEY", "PASSWORD" };
+
+/// Values ymir knows to be secret (env keys and their base64 forms), masked wherever they are,
+/// the longest first. The texts are owned by the gpa of `add`.
+pub const Known = struct {
+    items: std.ArrayList(Value) = .empty,
+    /// The bytes a value starts with.
+    first: [256]bool = @splat(false),
+
+    pub const Value = struct { value: []const u8, kind: []const u8 };
+
+    pub fn deinit(known: *Known, gpa: Allocator) void {
+        for (known.items.items) |item| {
+            gpa.free(item.value);
+            gpa.free(item.kind);
+        }
+        known.items.deinit(gpa);
+        known.* = undefined;
+    }
+
+    /// Adds `value` under `kind`, and its base64 forms (standard and URL-safe) at the 3 byte
+    /// offsets it may have inside a longer encoded text under `<kind>_base64`. A short or repeated
+    /// value is skipped. Call `sort` after the last add.
+    pub fn add(known: *Known, gpa: Allocator, value: []const u8, kind: []const u8) Allocator.Error!void {
+        if (!try known.add_one(gpa, value, kind)) return;
+        const kind_base64 = try std.mem.concat(gpa, u8, &.{ kind, "_base64" });
+        defer gpa.free(kind_base64);
+        const data = try gpa.alloc(u8, BASE64_GROUP - 1 + value.len);
+        defer gpa.free(data);
+        const encoder = std.base64.standard.Encoder;
+        const encoded = try gpa.alloc(u8, encoder.calcSize(data.len));
+        defer gpa.free(encoded);
+        for (0..BASE64_GROUP) |shift| {
+            const shifted = data[0 .. shift + value.len];
+            @memset(shifted[0..shift], 0);
+            @memcpy(shifted[shift..], value);
+            _ = encoder.encode(encoded, shifted);
+            // Only the characters the value alone decides, not the ones it shares with the
+            // bytes around it.
+            const form = encoded[@divFloor(shift * 8 + 5, 6)..@divFloor((shift + value.len) * 8, 6)];
+            _ = try known.add_one(gpa, form, kind_base64);
+            for (form) |*c| c.* = switch (c.*) {
+                '+' => '-',
+                '/' => '_',
+                else => c.*,
+            };
+            _ = try known.add_one(gpa, form, kind_base64);
+        }
+    }
+
+    /// Adds one value; false when it is short, repeated or past `KNOWN_MAX`.
+    fn add_one(known: *Known, gpa: Allocator, value: []const u8, kind: []const u8) Allocator.Error!bool {
+        if (value.len < KNOWN_MIN) return false;
+        if (known.items.items.len >= KNOWN_MAX) return false;
+        for (known.items.items) |item| if (std.mem.eql(u8, item.value, value)) return false;
+        const owned_value = try gpa.dupe(u8, value);
+        errdefer gpa.free(owned_value);
+        const owned_kind = try gpa.dupe(u8, kind);
+        errdefer gpa.free(owned_kind);
+        try known.items.append(gpa, .{ .value = owned_value, .kind = owned_kind });
+        known.first[value[0]] = true;
+        return true;
+    }
+
+    /// The longest first, so a value inside a longer one does not cut it.
+    pub fn sort(known: *Known) void {
+        std.mem.sort(Value, known.items.items, {}, longer);
+    }
+
+    fn longer(_: void, a: Value, b: Value) bool {
+        return a.value.len > b.value.len;
+    }
+
+    /// The values of the variables whose name holds TOKEN, SECRET, KEY or PASSWORD (any case),
+    /// when the value is worth masking; the kind is the name in lower case. Sorted.
+    pub fn of_environ(gpa: Allocator, map: *const std.process.Environ.Map) Allocator.Error!Known {
+        var known: Known = .{};
+        errdefer known.deinit(gpa);
+        for (map.keys(), map.values()) |name, value| {
+            if (!env_name(name) or !known_value(value)) continue;
+            const kind = try std.ascii.allocLowerString(gpa, name);
+            defer gpa.free(kind);
+            try known.add(gpa, value, kind);
+        }
+        known.sort();
+        return known;
+    }
+};
+
+/// TOKEN, SECRET, KEY or PASSWORD in a variable's name, in any case.
+fn env_name(name: []const u8) bool {
+    for (ENV_WORDS) |word| if (std.ascii.findIgnoreCase(name, word) != null) return true;
+    return false;
+}
+
+/// A value worth masking: 8 or more bytes on one line, not a path and not only digits.
+fn known_value(value: []const u8) bool {
+    if (value.len < KNOWN_MIN) return false;
+    if (std.mem.findAny(u8, value, " \t\r\n") != null) return false;
+    if (value[0] == '/' or value[0] == '~' or value[0] == '.') return false;
+    for (value) |c| if (!std.ascii.isDigit(c)) return true;
+    return false;
+}
+
+pub const Masked = struct {
+    /// The masked text with its count line, or the input itself (not a copy) when `count` is 0.
+    text: []const u8,
+    count: u32,
+};
+
+/// `text` with each secret masked and the count line, in `arena`.
+pub fn mask(arena: Allocator, text: []const u8, known: ?*const Known) Allocator.Error!Masked {
+    var out: std.ArrayList(u8) = .empty;
+    const scanned = try scan(arena, &out, text, 0, known, false);
+    assert(scanned.cut == text.len);
+    if (scanned.count == 0) return .{ .text = text, .count = 0 };
+    try out.print(arena, "\n[ymir: {d} secret{s} masked]", .{ scanned.count, if (scanned.count == 1) "" else "s" });
+    return .{ .text = out.items, .count = scanned.count };
+}
+
+pub const Streamed = struct {
+    /// `text[from..cut]` masked, without a count line.
+    text: []const u8,
+    /// Where the held tail starts (`text.len` when final or none).
+    cut: usize,
+};
+
+/// A live chunk: `text[0..from]` was sent already and is look-behind only. Not `final`: a tail
+/// that may still grow into a secret is held (it starts at `cut`).
+pub fn stream(arena: Allocator, text: []const u8, from: usize, known: ?*const Known, final: bool) Allocator.Error!Streamed {
+    assert(from <= text.len);
+    var out: std.ArrayList(u8) = .empty;
+    const scanned = try scan(arena, &out, text, from, known, !final);
+    if (final) assert(scanned.cut == text.len);
+    if (scanned.count == 0) return .{ .text = text[from..scanned.cut], .cut = scanned.cut };
+    return .{ .text = out.items, .cut = scanned.cut };
+}
+
+const Match = struct { start: usize, end: usize, kind: []const u8 };
+const Scanned = struct { count: u32, cut: usize };
+
+/// Masks `s[from..]` into `out` (written only from the first secret on). `hold`: a secret that
+/// reaches the end, or a tail that may start one, is not written; `cut` is where it starts.
+fn scan(arena: Allocator, out: *std.ArrayList(u8), s: []const u8, from: usize, known: ?*const Known, hold: bool) Allocator.Error!Scanned {
+    var cut = if (hold) open_from(s, from, known) else s.len;
+    const t = s[0..cut];
+    var last = from;
+    var count: u32 = 0;
+    var i: usize = 0;
+    while (i < t.len) {
+        const found = find(t, i, known) orelse {
+            i += 1;
+            continue;
+        };
+        assert(found.end > i);
+        i = found.end;
+        if (found.end <= from) continue;
+        if (hold and found.end == t.len and s.len - found.start <= STREAM_HOLD_MAX) {
+            // It may go on in the next chunk.
+            cut = @max(found.start, from);
+            break;
+        }
+        const start = @max(found.start, last);
+        count += 1;
+        try out.appendSlice(arena, t[last..start]);
+        try out.print(arena, "[secret: {s}]", .{found.kind});
+        last = found.end;
+    }
+    if (count > 0) try out.appendSlice(arena, s[last..cut]);
+    return .{ .count = count, .cut = cut };
+}
+
+/// The known values first (the longest first), then the shapes.
+fn find(s: []const u8, i: usize, known: ?*const Known) ?Match {
+    if (known) |k| if (k.first[s[i]]) for (k.items.items) |item| {
+        if (std.mem.startsWith(u8, s[i..], item.value)) return .{ .start = i, .end = i + item.value.len, .kind = item.kind };
+    };
+    if (s[i] == '=' or s[i] == ':') return assigned(s, i);
+    return shape_at(s, i);
+}
+
+/// The span of a shape that starts at `s[i]` (`Bearer ` before it stays); null when none.
+fn shape_at(s: []const u8, i: usize) ?Match {
+    const rest = s[i..];
+    switch (s[i]) {
+        '-' => {
+            if (!std.mem.startsWith(u8, rest, PEM_BEGIN)) return null;
+            const line = if (std.mem.findScalar(u8, rest, '\n')) |eol| rest[0..eol] else rest;
+            if (std.mem.find(u8, line, PEM_PRIVATE) == null) return null;
+            const whole: Match = .{ .start = i, .end = s.len, .kind = @tagName(Kind.private_key) };
+            const end_at = std.mem.find(u8, rest, PEM_END) orelse return whole;
+            const close = std.mem.find(u8, rest[end_at + PEM_END.len ..], DASHES) orelse return whole;
+            return .{ .start = i, .end = i + end_at + PEM_END.len + close + DASHES.len, .kind = @tagName(Kind.private_key) };
+        },
+        'b', 'B' => {
+            if (rest.len <= "Bearer ".len or !word_start(s, i)) return null;
+            if (!std.mem.eql(u8, rest[0..7], "Bearer ") and !std.mem.eql(u8, rest[0..7], "bearer ")) return null;
+            const run = key_run(s, i + 7, BEARER_EXTRA);
+            if (run.mixed and run.end - i - 7 >= BEARER_MIN) return .{ .start = i + 7, .end = run.end, .kind = @tagName(Kind.bearer_token) };
+            return null;
+        },
+        'e' => {
+            if (!std.mem.startsWith(u8, rest, "eyJ") or !word_start(s, i)) return null;
+            const end = jwt_end(s, i) orelse return null;
+            return .{ .start = i, .end = end, .kind = @tagName(Kind.jwt) };
+        },
+        'A' => if ((std.mem.startsWith(u8, rest, "AKIA") or std.mem.startsWith(u8, rest, "ASIA")) and word_start(s, i)) {
+            var e = i + 4;
+            while (e < s.len and aws_char(s[e])) e += 1;
+            if (e - i == AWS_LEN and (e == s.len or !key_char(s[e]))) return .{ .start = i, .end = e, .kind = @tagName(Kind.aws_access_key) };
+        },
+        else => {},
+    }
+    if (!PREFIX_FIRST[s[i]] or !word_start(s, i)) return null;
+    for (PREFIXES) |p| {
+        if (!std.mem.startsWith(u8, rest, p.prefix)) continue;
+        const run = key_run(s, i + p.prefix.len, "");
+        if (run.mixed and run.end - i - p.prefix.len >= p.min) return .{ .start = i, .end = run.end, .kind = @tagName(p.kind) };
+        return null;
+    }
+    return null;
+}
+
+/// `password=...`, `"api_key": "..."`, `accessToken := ...`: the value after a secret's name and
+/// the sign at `i`, when it is a literal of 12 or more characters with letters and digits (not a
+/// call or an index). A known shape in the value is named by its own rule.
+fn assigned(s: []const u8, i: usize) ?Match {
+    const at = assigned_value(s, i) orelse return null;
+    const run = key_run(s, at.value, ASSIGNED_EXTRA);
+    if (!run.mixed or run.end - at.value < ASSIGNED_MIN) return null;
+    if (at.quote != 0 and (run.end >= s.len or s[run.end] != at.quote)) return null;
+    if (at.quote == 0 and run.end < s.len and (s[run.end] == '(' or s[run.end] == '[' or s[run.end] == '{')) return null;
+    if (key_char(s[at.value]) and shape_at(s, at.value) != null) return null;
+    return .{ .start = at.value, .end = run.end, .kind = @tagName(at.kind) };
+}
+
+const Assigned = struct { value: usize, quote: u8, kind: Kind };
+
+/// The value's start after the `=` or `:` at `i` and its quote, when a secret's name is before
+/// the sign. Null after `==`, `=>` or `:=>`, and at the `=` of `:=` (its `:` decides).
+fn assigned_value(s: []const u8, i: usize) ?Assigned {
+    assert(s[i] == '=' or s[i] == ':');
+    var v = i + 1;
+    if (s[i] == ':' and v < s.len and s[v] == '=') v += 1;
+    if (v < s.len and (s[v] == '=' or s[v] == '>')) return null;
+    if (s[i] == '=' and i > 0 and s[i - 1] == ':') return null;
+    var k = i;
+    while (k > 0 and s[k - 1] == ' ') k -= 1;
+    if (k > 0 and (s[k - 1] == '"' or s[k - 1] == '\'')) k -= 1;
+    const name_end = k;
+    while (k > 0 and key_char(s[k - 1])) k -= 1;
+    const kind = name_kind(s[k..name_end]) orelse return null;
+    while (v < s.len and s[v] == ' ') v += 1;
+    var quote: u8 = 0;
+    if (v < s.len and (s[v] == '"' or s[v] == '\'')) {
+        quote = s[v];
+        v += 1;
+    }
+    return .{ .value = v, .quote = quote, .kind = kind };
+}
+
+/// The kind for a secret's name (case and `-`/`_` ignored): its last word, as a word of its own,
+/// or `aws_secret` when the name holds `aws`.
+fn name_kind(name: []const u8) ?Kind {
+    for (NAMES) |n| {
+        if (name.len < n.suffix.len) continue;
+        const at = name.len - n.suffix.len;
+        const same = for (n.suffix, name[at..]) |want, c| {
+            if (fold(c) != want) break false;
+        } else true;
+        if (!same) continue;
+        // A word of its own: "db_password", "x-api-key", "accessToken"; not "nexttoken".
+        if (at > 0 and name[at - 1] != '_' and name[at - 1] != '-' and !std.ascii.isUpper(name[at])) continue;
+        if (name.len >= 3) for (0..name.len - 2) |j| {
+            if (fold(name[j]) == 'a' and fold(name[j + 1]) == 'w' and fold(name[j + 2]) == 's') return .aws_secret;
+        };
+        return n.kind;
+    }
+    return null;
+}
+
+fn fold(c: u8) u8 {
+    return if (c == '-') '_' else std.ascii.toLower(c);
+}
+
+/// header.payload.signature, each 10 or more key characters; the end, or null.
+fn jwt_end(s: []const u8, i: usize) ?usize {
+    var e = i;
+    for (0..3) |part| {
+        if (part > 0) {
+            if (e >= s.len or s[e] != '.') return null;
+            e += 1;
+        }
+        const from = e;
+        while (e < s.len and key_char(s[e])) e += 1;
+        if (e - from < JWT_PART_MIN) return null;
+    }
+    return e;
+}
+
+fn key_char(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+}
+
+fn aws_char(c: u8) bool {
+    return std.ascii.isUpper(c) or std.ascii.isDigit(c);
+}
+
+fn space_byte(c: u8) bool {
+    return c == ' ' or c == '\n' or c == '\t' or c == '\r';
+}
+
+/// Not inside a word, a path or a base64 run.
+fn word_start(s: []const u8, i: usize) bool {
+    if (i == 0) return true;
+    const c = s[i - 1];
+    return !key_char(c) and c != '+' and c != '/' and c != '.';
+}
+
+const Run = struct { end: usize, mixed: bool };
+
+/// The end of the key characters (and `extra`) from `j`; mixed: letters and digits both.
+fn key_run(s: []const u8, j: usize, extra: []const u8) Run {
+    var digit = false;
+    var letter = false;
+    var end = j;
+    while (end < s.len and (key_char(s[end]) or std.mem.findScalar(u8, extra, s[end]) != null)) : (end += 1) {
+        digit = digit or std.ascii.isDigit(s[end]);
+        letter = letter or std.ascii.isAlphabetic(s[end]);
+    }
+    return .{ .end = end, .mixed = digit and letter };
+}
+
+/// Where the tail of a live chunk that may still become a secret starts (`s.len`: none). Only
+/// the last token can grow (the shapes hold no white space but `Bearer ` and PEM), so the scan
+/// is short.
+fn open_from(s: []const u8, from: usize, known: ?*const Known) usize {
+    const n = s.len;
+    const lo = @max(from, n -| STREAM_HOLD_MAX);
+    var cut = n;
+    // A PEM header whose line has not ended.
+    var line_start = lo;
+    if (std.mem.findScalarLast(u8, s[lo..], '\n')) |nl| line_start = lo + nl + 1;
+    if (std.mem.find(u8, s[line_start..], PEM_BEGIN)) |k| cut = line_start + k;
+    var t = n;
+    while (t > lo and !space_byte(s[t - 1])) t -= 1;
+    if (t < n and t < cut) {
+        // A value after "Bearer " or after a secret's name and spaces.
+        if (t >= 7) {
+            const b = t - 7;
+            const bearer = std.mem.eql(u8, s[b..t], "Bearer ") or std.mem.eql(u8, s[b..t], "bearer ");
+            if (bearer and word_start(s, b) and key_run(s, t, BEARER_EXTRA).end == n) return t;
+        }
+        if (t > 0) {
+            var k = t - 1;
+            while (k > 0 and s[k] == ' ') k -= 1;
+            if (k < t - 1 and (s[k] == '=' or s[k] == ':') and assigned_open(s, k)) return t;
+        }
+        for (t..@min(n, cut)) |i| if (open_at(s, i, known)) return i;
+    }
+    return cut;
+}
+
+/// `s[i..]` (one token to the end) may be the start of a secret.
+fn open_at(s: []const u8, i: usize, known: ?*const Known) bool {
+    const rest = s[i..];
+    if (known) |k| if (k.first[rest[0]]) for (k.items.items) |item| {
+        if (item.value.len > rest.len and std.mem.startsWith(u8, item.value, rest)) return true;
+    };
+    if ((s[i] == '=' or s[i] == ':') and assigned_open(s, i)) return true;
+    if (!word_start(s, i)) return false;
+    for (PREFIXES) |p| if (prefix_open(s, i, p.prefix, .run)) return true;
+    for (OPEN_OTHERS) |p| if (prefix_open(s, i, p.prefix, p.rule)) return true;
+    return false;
+}
+
+/// `s[i..]` is a start of `prefix`, or `prefix` and the characters its rule takes, to the end.
+fn prefix_open(s: []const u8, i: usize, prefix: []const u8, rule: Rule) bool {
+    const rest = s[i..];
+    if (rest.len <= prefix.len) return std.mem.startsWith(u8, prefix, rest);
+    if (!std.mem.startsWith(u8, rest, prefix)) return false;
+    var j = i + prefix.len;
+    switch (rule) {
+        .jwt => {
+            while (j < s.len and (key_char(s[j]) or s[j] == '.')) j += 1;
+        },
+        .aws => {
+            while (j < s.len and aws_char(s[j])) j += 1;
+        },
+        .run => j = key_run(s, j, "").end,
+    }
+    return j == s.len;
+}
+
+/// A secret's name and a sign at `i`, and a value that started and runs to the end.
+fn assigned_open(s: []const u8, i: usize) bool {
+    const at = assigned_value(s, i) orelse return false;
+    if (at.value >= s.len) return false;
+    return key_run(s, at.value, ASSIGNED_EXTRA).end == s.len;
+}
+
+// Tests. The secrets in them are built from parts, so no source line holds a whole one.
+
+const testing = std.testing;
+
+/// `prefix` and `n` mixed key characters.
+fn sample(buffer: []u8, prefix: []const u8, n: usize) []const u8 {
+    const pattern = "ab12";
+    @memcpy(buffer[0..prefix.len], prefix);
+    for (buffer[prefix.len..][0..n], 0..) |*c, i| c.* = pattern[i % pattern.len];
+    return buffer[0 .. prefix.len + n];
+}
+
+fn expect_masked(want: []const u8, text: []const u8, known: ?*const Known) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const got = try mask(arena_state.allocator(), text, known);
+    try testing.expectEqualStrings(want, got.text);
+}
+
+fn expect_same(text: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const got = try mask(arena_state.allocator(), text, null);
+    try testing.expectEqual(0, got.count);
+    try testing.expectEqualStrings(text, got.text);
+}
+
+const ONE = "\n[ymir: 1 secret masked]";
+
+test "secret mask: a text with no secret is the same bytes, not a copy" {
+    const text = "commit 3f2a9c1e4b7d8a6f0e5c2b1a9d8c7e6f5a4b3c2d, id 123e4567-e89b-12d3-a456-426614174000";
+    const got = try mask(testing.allocator, text, null);
+    try testing.expectEqual(0, got.count);
+    try testing.expectEqual(text.ptr, got.text.ptr);
+    try testing.expectEqual(text.len, got.text.len);
+}
+
+test "secret mask: the count line says 1 secret or N secrets" {
+    var a: [64]u8 = undefined;
+    var b: [64]u8 = undefined;
+    const one = sample(&a, "ghp" ++ "_", 20);
+    const two = sample(&b, "glpat" ++ "-", 20);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const single = try mask(arena, one, null);
+    try testing.expectEqual(1, single.count);
+    try testing.expectEqualStrings("[secret: github_token]\n[ymir: 1 secret masked]", single.text);
+    const pair = try mask(arena, try std.mem.concat(arena, u8, &.{ one, " and ", two }), null);
+    try testing.expectEqual(2, pair.count);
+    try testing.expectEqualStrings("[secret: github_token] and [secret: gitlab_token]\n[ymir: 2 secrets masked]", pair.text);
+}
+
+test "secret mask: each prefix masks a mixed run of its MIN length and not one byte less" {
+    const Case = struct { prefix: []const u8, kind: []const u8, min: usize };
+    const cases = [_]Case{
+        .{ .prefix = "sk-" ++ "ant-", .kind = "anthropic_key", .min = 20 },
+        .{ .prefix = "sk" ++ "-", .kind = "openai_key", .min = 20 },
+        .{ .prefix = "xai" ++ "-", .kind = "xai_key", .min = 20 },
+        .{ .prefix = "gsk" ++ "_", .kind = "groq_key", .min = 20 },
+        .{ .prefix = "AI" ++ "za", .kind = "google_key", .min = 30 },
+        .{ .prefix = "ghp" ++ "_", .kind = "github_token", .min = 20 },
+        .{ .prefix = "gho" ++ "_", .kind = "github_token", .min = 20 },
+        .{ .prefix = "ghu" ++ "_", .kind = "github_token", .min = 20 },
+        .{ .prefix = "ghs" ++ "_", .kind = "github_token", .min = 20 },
+        .{ .prefix = "ghr" ++ "_", .kind = "github_token", .min = 20 },
+        .{ .prefix = "github" ++ "_pat_", .kind = "github_token", .min = 20 },
+        .{ .prefix = "glpat" ++ "-", .kind = "gitlab_token", .min = 20 },
+        .{ .prefix = "xoxb" ++ "-", .kind = "slack_token", .min = 10 },
+        .{ .prefix = "xoxp" ++ "-", .kind = "slack_token", .min = 10 },
+        .{ .prefix = "xoxa" ++ "-", .kind = "slack_token", .min = 10 },
+        .{ .prefix = "xoxr" ++ "-", .kind = "slack_token", .min = 10 },
+        .{ .prefix = "xoxs" ++ "-", .kind = "slack_token", .min = 10 },
+        .{ .prefix = "xapp" ++ "-", .kind = "slack_token", .min = 10 },
+    };
+    var buffer: [64]u8 = undefined;
+    var want_buffer: [96]u8 = undefined;
+    for (cases) |case| {
+        const at_min = sample(&buffer, case.prefix, case.min);
+        const want = try std.mem.print(&want_buffer, "key [secret: {s}] end" ++ ONE, .{case.kind});
+        var text_buffer: [96]u8 = undefined;
+        try expect_masked(want, try std.mem.print(&text_buffer, "key {s} end", .{at_min}), null);
+        try expect_same(sample(&buffer, case.prefix, case.min - 1));
+    }
+}
+
+test "secret mask: a prefix run without letters and digits both, or a failed sk-ant- run, is no secret" {
+    try expect_same("sk" ++ "-abcdefghijklmnopqrstuvwxyz");
+    try expect_same("ghp" ++ "_01234567890123456789");
+    // The first prefix that matches decides: a short sk-ant- run is not an openai key.
+    var buffer: [64]u8 = undefined;
+    try expect_same(sample(&buffer, "sk-" ++ "ant-", 19));
+}
+
+test "secret mask: a prefix inside a word, a path or a base64 run is no secret" {
+    var buffer: [64]u8 = undefined;
+    const token = sample(&buffer, "ghp" ++ "_", 24);
+    var text_buffer: [96]u8 = undefined;
+    for ([_][]const u8{ "x", "_", "-", "/", ".", "+", "9" }) |before| {
+        try expect_same(try std.mem.print(&text_buffer, "{s}{s}", .{ before, token }));
+    }
+    for ([_][]const u8{ " ", "(", "\"", "=" }) |before| {
+        const text = try std.mem.print(&text_buffer, "{s}{s}", .{ before, token });
+        var want_buffer: [96]u8 = undefined;
+        try expect_masked(try std.mem.print(&want_buffer, "{s}[secret: github_token]" ++ ONE, .{before}), text, null);
+    }
+}
+
+test "secret mask: AWS access key ids have 20 bytes of A-Z0-9 and no key character after" {
+    try expect_masked("id [secret: aws_access_key]," ++ ONE, "id AK" ++ "IAABCDEFGH01234567,", null);
+    try expect_masked("[secret: aws_access_key]" ++ ONE, "AS" ++ "IAABCDEFGH01234567", null);
+    try expect_same("AK" ++ "IAABCDEFGH0123456");
+    try expect_same("AK" ++ "IAABCDEFGH012345678");
+    try expect_same("AK" ++ "IAABCDEFGH01234567a");
+    try expect_same("AK" ++ "IAABCDEFGH01234567_");
+    try expect_same("AK" ++ "IAabcdefgh01234567");
+    try expect_same("xAK" ++ "IAABCDEFGH01234567");
+}
+
+test "secret mask: a JWT has three parts of 10 or more key characters" {
+    const head = "ey" ++ "JhbGciOiJI";
+    try expect_masked("t=[secret: jwt] ok" ++ ONE, "t=" ++ head ++ ".eyJzdWIiOi.SflKxwRJSM ok", null);
+    try expect_same(head ++ ".eyJzdWIiO.SflKxwRJSM");
+    try expect_same(head ++ ".eyJzdWIiOi");
+    try expect_same("x" ++ head ++ ".eyJzdWIiOi.SflKxwRJSM");
+}
+
+test "secret mask: Bearer takes a mixed run of 20 or more bytes and keeps the word" {
+    const run = "abc.def_ghi~jk+l/m=1";
+    try expect_masked("Authorization: Bearer [secret: bearer_token]" ++ ONE, "Authorization: Bearer " ++ run, null);
+    try expect_masked("bearer [secret: bearer_token]" ++ ONE, "bearer " ++ run, null);
+    try expect_same("Bearer " ++ run[1..]);
+    try expect_same("Bearer abcdefghijklmnopqrstuvwxyz");
+    try expect_same("xBearer " ++ run);
+}
+
+test "secret mask: a private key block goes to its END line or to the end of the text" {
+    const begin = PEM_BEGIN ++ "RSA " ++ PEM_PRIVATE;
+    const end = PEM_END ++ "RSA " ++ PEM_PRIVATE;
+    try expect_masked("a\n[secret: private_key]\nb" ++ ONE, "a\n" ++ begin ++ "\nMIIEow\nAAKC\n" ++ end ++ "\nb", null);
+    try expect_masked("a\n[secret: private_key]" ++ ONE, "a\n" ++ begin ++ "\nMIIEow\n", null);
+    try expect_same(PEM_BEGIN ++ "CERTIFICATE" ++ DASHES ++ "\nMIIEow\n" ++ PEM_END ++ "CERTIFICATE" ++ DASHES);
+}
+
+test "secret mask: the value after a secret's name and a sign" {
+    const value = "abc123def456";
+    try expect_masked("password=[secret: password]" ++ ONE, "password=" ++ value, null);
+    try expect_masked("\"api_key\": \"[secret: api_key]\"" ++ ONE, "\"api_key\": \"" ++ value ++ "\"", null);
+    try expect_masked("accessToken := [secret: token]" ++ ONE, "accessToken := " ++ value, null);
+    try expect_masked("db_password: [secret: password]" ++ ONE, "db_password: " ++ value, null);
+    try expect_masked("x-api-key: [secret: api_key]" ++ ONE, "x-api-key: " ++ value, null);
+    try expect_masked("DB_PASSWD=[secret: password]" ++ ONE, "DB_PASSWD=" ++ value, null);
+    try expect_masked("apikey='[secret: api_key]'" ++ ONE, "apikey='" ++ value ++ "'", null);
+    try expect_masked("client_secret=[secret: secret]" ++ ONE, "client_secret=" ++ value, null);
+    try expect_masked("ACCESS_KEY=[secret: access_key]" ++ ONE, "ACCESS_KEY=" ++ value, null);
+    try expect_masked("SECRET_KEY=[secret: secret_key]" ++ ONE, "SECRET_KEY=" ++ value, null);
+    try expect_masked("private_key=[secret: private_key]" ++ ONE, "private_key=" ++ value, null);
+    try expect_masked("AWS_SECRET_ACCESS_KEY=[secret: aws_secret]" ++ ONE, "AWS_SECRET_ACCESS_KEY=" ++ value, null);
+    try expect_masked("password=[secret: password]" ++ ONE, "password=p@ss!w0rd#2024", null);
+    // MIN: 12 value bytes; 11 is not enough.
+    try expect_same("password=" ++ value[1..]);
+    // Not a word of its own, letters only, not a literal, comparisons and arrows.
+    try expect_same("nexttoken=" ++ value);
+    try expect_same("password=abcdefghijklmnop");
+    try expect_same("token=" ++ value ++ "(x)");
+    try expect_same("token=" ++ value ++ "[0]");
+    try expect_same("token==" ++ value);
+    try expect_same("token=>" ++ value);
+    try expect_same("token:=>" ++ value);
+    try expect_same("\"token\": \"" ++ value ++ "'");
+    try expect_same("\"token\": \"" ++ value);
+    try expect_same("user=" ++ value);
+}
+
+test "secret mask: a value that is itself a shape is named by the shape" {
+    var buffer: [64]u8 = undefined;
+    var text_buffer: [96]u8 = undefined;
+    const text = try std.mem.print(&text_buffer, "token={s}", .{sample(&buffer, "ghp" ++ "_", 20)});
+    try expect_masked("token=[secret: github_token]" ++ ONE, text, null);
+}
+
+test "secret mask: known values match exactly at any offset, the longest first" {
+    const gpa = testing.allocator;
+    var known: Known = .{};
+    defer known.deinit(gpa);
+    try known.add(gpa, "hunter2xyz", "my_key");
+    try known.add(gpa, "hunter2xyz99", "long_key");
+    try known.add(gpa, "short7x", "short_key");
+    known.sort();
+    for (known.items.items) |item| try testing.expect(item.value.len >= KNOWN_MIN);
+    try expect_masked("a[secret: long_key]b [secret: my_key]" ++ "\n[ymir: 2 secrets masked]", "ahunter2xyz99b hunter2xyz", &known);
+    try expect_same("short7x");
+    try expect_masked("short7x [secret: my_key]" ++ ONE, "short7x hunter2xyz", &known);
+}
+
+test "secret mask: a known value's base64 forms are masked inside a longer encoded text" {
+    const gpa = testing.allocator;
+    var known: Known = .{};
+    defer known.deinit(gpa);
+    try known.add(gpa, "hunter2xyz", "my_key");
+    known.sort();
+    const encoder = std.base64.standard.Encoder;
+    for ([_][]const u8{ "", "a", "ab" }) |before| {
+        var plain_buffer: [32]u8 = undefined;
+        const plain = try std.mem.print(&plain_buffer, "{s}hunter2xyz tail", .{before});
+        var encoded_buffer: [64]u8 = undefined;
+        const encoded = encoder.encode(&encoded_buffer, plain);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const got = try mask(arena_state.allocator(), encoded, &known);
+        try testing.expectEqual(1, got.count);
+        try testing.expect(std.mem.find(u8, got.text, "[secret: my_key_base64]") != null);
+    }
+}
+
+test "secret mask: the environment gives the values of secret names worth masking" {
+    const gpa = testing.allocator;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("GITHUB_TOKEN", "tok3nvalue99");
+    try env.put("my_password", "pa55word!!");
+    try env.put("API_KEY", "12345678901");
+    try env.put("SECRET_DIR", "/home/x/secret");
+    try env.put("SPACED_KEY", "two words here");
+    try env.put("SHORT_KEY", "a1b2c3d");
+    try env.put("PATH", "abcdef123456");
+    var known: Known = try .of_environ(gpa, &env);
+    defer known.deinit(gpa);
+    try expect_masked("[secret: github_token] [secret: my_password]" ++ "\n[ymir: 2 secrets masked]", "tok3nvalue99 pa55word!!", &known);
+    try expect_masked("12345678901 /home/x/secret two words here a1b2c3d abcdef123456", "12345678901 /home/x/secret two words here a1b2c3d abcdef123456", &known);
+}
+
+test "secret mask: a live tail that may grow into a secret is held into the next chunk" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first = "key sk-" ++ "ant-api03";
+    const part = try stream(arena, first, 0, null, false);
+    try testing.expectEqualStrings("key ", part.text);
+    try testing.expectEqual(4, part.cut);
+    // The next chunk: the held tail and the new bytes, the sent bytes as look-behind.
+    const joined = first ++ "ab12ab12ab12ab12 done";
+    const next = try stream(arena, joined, part.cut, null, false);
+    try testing.expectEqualStrings("[secret: anthropic_key] done", next.text);
+    try testing.expectEqual(joined.len, next.cut);
+}
+
+test "secret mask: a secret's name in one chunk masks the value in the next" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first = "x password=";
+    const part = try stream(arena, first, 0, null, false);
+    try testing.expectEqualStrings(first, part.text);
+    const joined = first ++ "abc123def456";
+    const held = try stream(arena, joined, first.len, null, false);
+    try testing.expectEqualStrings("", held.text);
+    try testing.expectEqual(first.len, held.cut);
+    const final = try stream(arena, joined, first.len, null, true);
+    try testing.expectEqualStrings("[secret: password]", final.text);
+    try testing.expectEqual(joined.len, final.cut);
+}
+
+test "secret mask: a known value's start is held; a tail past the hold limit goes" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var known: Known = .{};
+    defer known.deinit(gpa);
+    try known.add(gpa, "hunter2xyz", "my_key");
+    known.sort();
+    const part = try stream(arena, "pw hunter", 0, &known, false);
+    try testing.expectEqualStrings("pw ", part.text);
+    try testing.expectEqual(3, part.cut);
+    // A token that may still grow, but longer than the hold limit, is masked now.
+    const long = try arena.alloc(u8, "ghp_".len + STREAM_HOLD_MAX + 16);
+    _ = sample(long, "ghp" ++ "_", long.len - 4);
+    const big = try stream(arena, long, 0, null, false);
+    try testing.expectEqualStrings("[secret: github_token]", big.text);
+    try testing.expectEqual(long.len, big.cut);
+}

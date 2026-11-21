@@ -80,6 +80,7 @@ pub const agent = struct {
     pub const transcript = @import("agent/transcript.zig");
     pub const agent = @import("agent/agent.zig");
     pub const payload = @import("agent/payload.zig");
+    pub const secret_mask = @import("agent/secret_mask.zig");
 };
 
 /// The host: client connections, routing to the session runners, fan-out and subscribe reads.
@@ -216,6 +217,7 @@ test {
     _ = agent.transcript;
     _ = agent.agent;
     _ = agent.payload;
+    _ = agent.secret_mask;
     _ = @import("agent/agent_test.zig");
     _ = @import("runner/runner_test.zig");
     _ = @import("runner/codemode_text_golden_test.zig");

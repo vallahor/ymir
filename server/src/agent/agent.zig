@@ -37,6 +37,7 @@ const tooling = @import("../codemode/tooling.zig");
 const transcript = @import("transcript.zig");
 const prices = @import("../spend/prices.zig");
 const payload_module = @import("payload.zig");
+const secret_mask = @import("secret_mask.zig");
 
 const History = history_module.History;
 const Tools = tools_module.Tools;
@@ -53,6 +54,8 @@ pub const QUEUE_MAX: u32 = 65_536;
 pub const WINDOW_DEFAULT: u64 = 200_000;
 /// The model's answer to a summary call has at most this many tokens.
 pub const SUMMARY_OUTPUT_MAX: u32 = 8192;
+/// A result whose secret masking ran out of memory: its text is not shown.
+pub const MASK_OUT_OF_MEMORY = "the result is not shown: its secret masking ran out of memory";
 
 /// The tool payload ceilings in estimated tokens: the request's tool schemas never grow past
 /// them. Main without the outcome pieces (worker and none share it), and main with the
@@ -94,6 +97,8 @@ pub const Config = struct {
     keepwarm: bool = true,
     /// Prices a call whose provider reports no cost (server.db's model_price).
     pricer: prices.Pricer = .none,
+    /// The values ymir knows to be secret: masked in each tool result with the key shapes.
+    secrets: ?*const secret_mask.Known = null,
 };
 
 const Kind = enum { message_start, delta, message_end, tool_start, tool_end, approval, failure, done, notice };
@@ -1104,6 +1109,7 @@ pub const Native = struct {
         try native.push_tool_start(slot);
         if (try native.admit(slot)) {
             slot.result = native.tools.run(slot.arena.allocator(), slot.call, &native.stop);
+            try native.mask(slot);
         }
         try native.push_tool_end(slot);
     }
@@ -1134,6 +1140,16 @@ pub const Native = struct {
 
     fn run_read(native: *Native, slot: *Slot) void {
         slot.result = native.tools.run(slot.arena.allocator(), slot.call, &native.stop);
+        native.mask(slot) catch {
+            slot.result = .{ .text = MASK_OUT_OF_MEMORY, .is_error = true };
+        };
+    }
+
+    /// Masks the secrets in a result before its end event, the history and the session see it;
+    /// the masked text ends with its count line, so the notes of the batch come after it.
+    fn mask(native: *Native, slot: *Slot) error{OutOfMemory}!void {
+        const masked = try secret_mask.mask(slot.arena.allocator(), slot.result.text, native.config.secrets);
+        slot.result.text = masked.text;
     }
 
     fn push_tool_start(native: *Native, slot: *const Slot) TurnError!void {

@@ -21,6 +21,7 @@ const FakeAgent = agent_module.FakeAgent;
 const native_module = @import("../agent/agent.zig");
 const prompt = @import("../agent/prompt.zig");
 const transcript = @import("../agent/transcript.zig");
+const secret_mask = @import("../agent/secret_mask.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
 const sqlite = @import("../store/sqlite.zig");
 const MessageLog = @import("message_log.zig").MessageLog;
@@ -471,6 +472,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
     const wants_fake = backend == .fake;
+    // The environment's secret values, masked in each tool result of the native agent.
+    var secrets: secret_mask.Known = try .of_environ(gpa, init.environ_map);
+    defer secrets.deinit(gpa);
     var models: Models = .init(gpa, io, system_clock.clock(), init.environ_map, wants_fake, .{
         .descriptor = undefined,
         .model = "",
@@ -483,6 +487,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .policy_block = try policy_section.text(arena, &gate.policy, section_on),
         .keepwarm = std.meta.stringToEnum(EnvSwitch, init.environ_map.get("YMIR_KEEPWARM") orelse "1") != .@"0",
         .pricer = if (price_db != null) db_pricer.pricer() else .none,
+        .secrets = &secrets,
     });
     defer models.deinit();
     models.registry = &plugins.registry;
