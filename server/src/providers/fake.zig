@@ -17,6 +17,8 @@ pub const Script = struct {
     tool: []const u8 = "",
     tool_name: []const u8 = "bash",
     tool_arg: []const u8 = "command",
+    /// Not empty: the whole arguments JSON of the call, in place of `{tool_arg: tool}`.
+    tool_args: []const u8 = "",
     /// The answer's cost in US$ in the usage (as OpenRouter reports it).
     cost: ?f64 = null,
     prompt_tokens: u32 = 100,
@@ -34,12 +36,13 @@ pub const TOOL_NAME_MAX: u32 = 64;
 pub fn write_script(w: *Writer, script: Script, has_tool_result: bool) Writer.Error!void {
     assert(script.deltas <= DELTAS_MAX);
     assert(script.tool.len <= TOOL_BYTES_MAX);
+    assert(script.tool_args.len <= TOOL_BYTES_MAX);
     assert(script.tool_name.len <= TOOL_NAME_MAX and script.tool_arg.len <= TOOL_NAME_MAX);
     try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
         "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
     var completion: u32 = 0;
     var finish: []const u8 = "stop";
-    if (script.tool.len > 0 and !has_tool_result) {
+    if ((script.tool.len > 0 or script.tool_args.len > 0) and !has_tool_result) {
         try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
             "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_fake_1\",\"type\":\"function\"," ++
             "\"function\":{\"name\":");
@@ -53,9 +56,10 @@ pub fn write_script(w: *Writer, script: Script, has_tool_result: bool) Writer.Er
         args.writeByte(':') catch unreachable;
         codec.write_string(&args, script.tool) catch unreachable;
         args.writeByte('}') catch unreachable;
+        const args_json = if (script.tool_args.len > 0) script.tool_args else args.buffered();
         try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
             "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":");
-        try codec.write_string(w, args.buffered());
+        try codec.write_string(w, args_json);
         try w.writeAll("}}]},\"finish_reason\":null}]}\n\n");
         completion = 12;
         finish = "tool_calls";

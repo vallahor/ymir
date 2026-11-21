@@ -26,8 +26,11 @@ pub const SCHEMA =
     \\{"type":"object","properties":{"code":{"type":"string","description":"Lua 5.4 code. Write regex, backslashes and multi-line text in long brackets: [=[usage\\.input]=]. If the text has ]=], use [==[ and ]==]."}},"required":["code"]}
 ;
 
-/// The text of a call whose arguments are not `{code}`.
+/// The text of a call whose arguments are not `{code}` (with an optional `language` of "lua").
 pub const ARGS_ERROR = "codemode takes one argument: code, the Lua source as a string";
+
+/// The script languages of a call: Lua only.
+const Language = enum { lua };
 
 pub const OUT_OF_MEMORY = "codemode ran out of memory; no more calls ran";
 
@@ -143,7 +146,8 @@ pub const AgentTool = struct {
     fn run(context: *anyopaque, arena: Allocator, call: agent_tools.Call, stop: *const std.atomic.Value(bool)) agent_tools.Result {
         const tool: *AgentTool = @ptrCast(@alignCast(context));
         if (!std.mem.eql(u8, call.name, NAME)) return .{ .text = "no such tool", .is_error = true };
-        const args = std.json.parseFromSliceLeaky(struct { code: []const u8 }, arena, call.args_json, .{}) catch |e| switch (e) {
+        const Args = struct { code: []const u8, language: Language = .lua };
+        const args = std.json.parseFromSliceLeaky(Args, arena, call.args_json, .{}) catch |e| switch (e) {
             error.OutOfMemory => return .{ .text = OUT_OF_MEMORY, .is_error = true },
             else => return .{ .text = ARGS_ERROR, .is_error = true },
         };
