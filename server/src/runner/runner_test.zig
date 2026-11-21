@@ -280,7 +280,7 @@ fn approval_runner(fixture: *Fixture, gate: *policy_gate.PolicyGate) !Runner {
 fn ask_gate(fixture: *Fixture) !policy_gate.PolicyGate {
     var policy = try Policy.load(testing.allocator, &.{}, .{ .project = fixture.root, .workspace = fixture.root });
     policy.mode = .ask;
-    return .init(testing.allocator, policy, .main, fixture.clock.clock());
+    return .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
 }
 
 fn answer_of(db_path: [:0]const u8) ![2][]u8 {
@@ -393,7 +393,7 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     const fixture = try Fixture.init();
     defer fixture.deinit();
     const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec git push *\"},{\"ask\":\"exec npm publish *\"},{\"deny\":\"exec rm *\"}]}"}, .{ .project = fixture.root, .workspace = fixture.root });
-    var gate: policy_gate.PolicyGate = .init(testing.allocator, policy, .main, fixture.clock.clock());
+    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
     defer gate.deinit();
     fixture.fake.gate = gate.agent_gate();
     fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"git push\"}" };
@@ -579,7 +579,7 @@ test "runner: a reload with one bad layer changes nothing; a good one changes al
     try testing.expectEqualStrings("\"c/d\"", layer_value(&runner, .session, "model").?);
 }
 
-test "runner: a turn that runs during a reload reads the old set or the new set, never a mix" {
+test "runner: a turn that runs during a hand edit and a reload reads one whole set at each read" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     const names = try settings_paths(fixture);
@@ -593,13 +593,14 @@ test "runner: a turn that runs during a reload reads the old set or the new set,
     try runner.step();
     const read = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/read\",\"params\":{\"session\":\"s_1\",\"keys\":[\"mode\",\"model\"]}}";
 
-    // The files change one after the other; the turn still reads the old set.
+    // One file changes: the next read sees it with the other file as it is.
     try put(fixture, "local.json", "{\"mode\":\"full\"}");
     fixture.out.clearRetainingCapacity();
     try runner.handle_line(read);
     const between = try fixture.take();
     defer testing.allocator.free(between);
-    try testing.expect(count(between, "\"ask\"") >= 1);
+    try testing.expectEqual(@as(usize, 0), count(between, "\"ask\""));
+    try testing.expect(count(between, "\"full\"") >= 1);
     try testing.expect(count(between, "\"a/b\"") >= 1);
     try put(fixture, "session.json", "{\"model\":\"c/d\"}");
 
@@ -615,4 +616,152 @@ test "runner: a turn that runs during a reload reads the old set or the new set,
     try testing.expect(count(after, "\"c/d\"") >= 1);
     try run_turn(&runner);
     try testing.expect(!runner.busy());
+}
+
+const READ_MODE = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/read\",\"params\":{\"session\":\"s_1\",\"keys\":[\"mode\"]}}";
+
+/// Sends `line` and returns the output it gave; the caller frees it.
+fn send(fixture: *Fixture, runner: *Runner, line: []const u8) ![]u8 {
+    fixture.out.clearRetainingCapacity();
+    try runner.handle_line(line);
+    return fixture.take();
+}
+
+test "runner: a hand edit with a new mtime or size is seen by the next settings/read without a reload" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    try put(fixture, "local.json", "{\"mode\":\"ask\"}");
+    var runner = try open_with_files(fixture, names[0], names[1]);
+    defer runner.close();
+
+    // A new size.
+    try put(fixture, "local.json", "{\"mode\":\"full\"}");
+    const sized = try send(fixture, &runner, READ_MODE);
+    defer testing.allocator.free(sized);
+    try testing.expect(count(sized, "\"value\":\"full\"") >= 1);
+    try testing.expectEqual(@as(i64, 1), runner.settings_rev);
+
+    // The same size with a new modification time.
+    try put(fixture, "local.json", "{\"mode\":\"auto\"}");
+    try fixture.tmp.dir.setTimestamps(testing.io, "local.json", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
+    const timed = try send(fixture, &runner, READ_MODE);
+    defer testing.allocator.free(timed);
+    try testing.expect(count(timed, "\"value\":\"auto\"") >= 1);
+    try testing.expectEqualStrings("\"auto\"", layer_value(&runner, .project, "mode").?);
+    try testing.expectEqual(@as(i64, 2), runner.settings_rev);
+}
+
+test "runner: a bad hand edit keeps the old set and names the file and the error once" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    try put(fixture, "local.json", "{\"mode\":\"ask\"}");
+    var runner = try open_with_files(fixture, names[0], names[1]);
+    defer runner.close();
+
+    try put(fixture, "local.json", "{\"mode\":\n");
+    const bad = try send(fixture, &runner, READ_MODE);
+    defer testing.allocator.free(bad);
+    try testing.expect(count(bad, "\"value\":\"ask\"") >= 1);
+    try testing.expect(count(bad, "\"type\":\"status.updated\"") == 1);
+    try testing.expect(count(bad, "settings not reloaded, the settings in force stay: ") == 1);
+    try testing.expect(count(bad, "local.json:2: ") == 1);
+    try testing.expectEqualStrings("\"ask\"", layer_value(&runner, .project, "mode").?);
+    try testing.expectEqual(@as(i64, 0), runner.settings_rev);
+
+    // The same bad file: the error is not repeated.
+    const again = try send(fixture, &runner, READ_MODE);
+    defer testing.allocator.free(again);
+    try testing.expectEqual(@as(usize, 0), count(again, "status.updated"));
+    try testing.expect(count(again, "\"value\":\"ask\"") >= 1);
+
+    // The file is fixed: the next read sees it.
+    try put(fixture, "local.json", "{\"mode\":\"full\"}");
+    const fixed = try send(fixture, &runner, READ_MODE);
+    defer testing.allocator.free(fixed);
+    try testing.expect(count(fixed, "\"value\":\"full\"") >= 1);
+}
+
+fn write_tool(gate: *policy_gate.PolicyGate, path: []const u8) !bool {
+    var buffer: [512]u8 = undefined;
+    const args = try std.fmt.bufPrint(&buffer, "{{\"path\":\"{s}\",\"content\":\"\"}}", .{path});
+    return gate.agent_gate().check(.{ .id = "c1", .name = "write", .args = args }) == .deny;
+}
+
+test "runner: a reload that changes a policy rule changes the next decision; a bad reload keeps the old policy" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const docs = try std.fmt.allocPrint(arena, "{s}/docs/a.md", .{fixture.root});
+    const src = try std.fmt.allocPrint(arena, "{s}/src/a.zig", .{fixture.root});
+    const deny_of = struct {
+        fn file(a: std.mem.Allocator, root: []const u8, folder: []const u8) ![]u8 {
+            return std.fmt.allocPrint(a, "{{\"policy\":{{\"rules\":[{{\"deny\":\"file.write {s}/{s}/**\"}}]}}}}", .{ root, folder });
+        }
+    };
+    try put(fixture, "local.json", try deny_of.file(arena, fixture.root, "docs"));
+    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{}, .{}), .main, fixture.clock.clock());
+    defer gate.deinit();
+    gate.roots = .{ .project = fixture.root, .workspace = fixture.root };
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .local = names[0], .session = names[1] };
+    options.policy = gate.policy_sink();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    try gate.swap_settings(&runner.settings.stack);
+    try testing.expect(try write_tool(&gate, docs));
+    try testing.expect(!try write_tool(&gate, src));
+
+    // The rule moves to another folder: the next decision follows it.
+    try put(fixture, "local.json", try deny_of.file(arena, fixture.root, "src"));
+    const good = try send(fixture, &runner, RELOAD);
+    defer testing.allocator.free(good);
+    try testing.expect(count(good, "\"changed\":true") == 1);
+    try testing.expect(!try write_tool(&gate, docs));
+    try testing.expect(try write_tool(&gate, src));
+
+    // A bad file: the reload fails and the policy stays.
+    try put(fixture, "local.json", "{\"policy\":\n");
+    const bad = try send(fixture, &runner, RELOAD);
+    defer testing.allocator.free(bad);
+    try testing.expect(count(bad, "\"id\":9,\"error\":") == 1);
+    try testing.expect(!try write_tool(&gate, docs));
+    try testing.expect(try write_tool(&gate, src));
+}
+
+test "runner: a settings/write of model changes the model of the next turn" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    var runner = try open_with_files(fixture, names[0], names[1]);
+    defer runner.close();
+    const turn = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}";
+
+    const first = try send(fixture, &runner, turn);
+    testing.allocator.free(first);
+    try run_turn(&runner);
+    try testing.expectEqualStrings("", fixture.fake.model.items);
+
+    const written = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"model\",\"value\":\"a/b\"}}");
+    defer testing.allocator.free(written);
+    try testing.expect(count(written, "\"id\":4,\"result\"") == 1);
+    const second = try send(fixture, &runner, turn);
+    testing.allocator.free(second);
+    try run_turn(&runner);
+    try testing.expectEqualStrings("a/b", fixture.fake.model.items);
+
+    const rewritten = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"model\",\"value\":\"c/d\"}}");
+    defer testing.allocator.free(rewritten);
+    const third = try send(fixture, &runner, turn);
+    testing.allocator.free(third);
+    try run_turn(&runner);
+    try testing.expectEqualStrings("c/d", fixture.fake.model.items);
 }

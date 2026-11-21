@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const settings_layers = @import("../settings/layers.zig");
 
 pub const Output = union(enum) {
     /// An agent message starts.
@@ -104,6 +105,21 @@ pub const GrantSink = struct {
     }
 };
 
+/// Where the runner sends each new set of settings in force: the policy check builds its
+/// policy from it, in the same step as the swap. `none` keeps the policy as it is.
+pub const PolicySink = struct {
+    context: ?*anyopaque = null,
+    swap_fn: ?*const fn (context: ?*anyopaque, stack: *const settings_layers.Stack) error{OutOfMemory}!void = null,
+
+    pub const none: PolicySink = .{};
+
+    /// Builds the policy of `stack` and puts it in force; on failure the old policy stays.
+    pub fn swap(sink: PolicySink, stack: *const settings_layers.Stack) error{OutOfMemory}!void {
+        const swap_fn = sink.swap_fn orelse return;
+        return swap_fn(sink.context, stack);
+    }
+};
+
 /// A tool call as the model makes it.
 pub const ToolCall = struct {
     id: []const u8,
@@ -150,6 +166,10 @@ pub const Agent = struct {
         answer: *const fn (context: *anyopaque, call_id: []const u8, allow: bool) void,
         /// The model, the window and the token counts so far.
         stats: *const fn (context: *anyopaque) Stats,
+        /// The model of the next turn: the `model` setting in force as `provider/id`, empty
+        /// when none is set. The runner calls it before each `prompt`; null: the agent keeps
+        /// its own model.
+        select_model: ?*const fn (context: *anyopaque, model: []const u8) error{OutOfMemory}!void = null,
     };
 
     pub fn prompt(agent: Agent, text: []const u8) error{OutOfMemory}!void {
@@ -175,6 +195,11 @@ pub const Agent = struct {
     pub fn stats(agent: Agent) Stats {
         return agent.vtable.stats(agent.context);
     }
+
+    pub fn select_model(agent: Agent, model: []const u8) error{OutOfMemory}!void {
+        const select_fn = agent.vtable.select_model orelse return;
+        return select_fn(agent.context, model);
+    }
 };
 
 /// An agent with no model: each user text gets one reply message, "fake reply: <text>", sent
@@ -190,6 +215,8 @@ pub const FakeAgent = struct {
     offset: usize = 0,
     /// Steer texts not answered yet, oldest first.
     steers: std.ArrayList([]u8) = .empty,
+    /// The model the runner gave for the last turn; it changes no reply.
+    model: std.ArrayList(u8) = .empty,
 
     pub const REPLY_PREFIX = "fake reply: ";
     pub const RAN_PREFIX = "fake tool ran: ";
@@ -208,6 +235,7 @@ pub const FakeAgent = struct {
         fake.clear_steers();
         fake.steers.deinit(fake.gpa);
         fake.reply.deinit(fake.gpa);
+        fake.model.deinit(fake.gpa);
         fake.* = undefined;
     }
 
@@ -215,7 +243,13 @@ pub const FakeAgent = struct {
         return .{ .context = fake, .vtable = &vtable };
     }
 
-    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats };
+    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats, .select_model = select_model };
+
+    fn select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
+        const fake = from(context);
+        fake.model.clearRetainingCapacity();
+        try fake.model.appendSlice(fake.gpa, model);
+    }
 
     fn stats(_: *anyopaque) Stats {
         return .{};

@@ -28,6 +28,7 @@ const loop_module = @import("../loop/loop.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const policy_gate = @import("../policy/gate.zig");
 const settings_layers = @import("../settings/layers.zig");
+const Clock = @import("../clock.zig").Clock;
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]\n";
 const IS_WINDOWS = builtin.os.tag == .windows;
@@ -122,45 +123,45 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const loaded = files.load(arena, io, std.Io.Dir.cwd(), settings_files, false) catch return fail.send(out, session_id, "the session runner did not open: the settings did not load");
     const tmp = paths.temp_folder(arena, os, init.environ_map, folders) catch return fail.send(out, session_id, "the session runner did not open: no temporary folder");
     const roots: policy_gate.Roots = .{ .home = folders.home, .project = root, .workspace = root, .tmp = tmp };
-    const policy = try policy_gate.load_settings(gpa, &loaded.stack, roots, init.environ_map.get("YMIR_SECURITY"), .main);
-    var gate: policy_gate.PolicyGate = .init(gpa, policy, .main, system_clock.clock());
+    const mode_override = init.environ_map.get("YMIR_SECURITY");
+    const policy = try policy_gate.load_settings(gpa, &loaded.stack, roots, mode_override, .main);
+    var gate: policy_gate.PolicyGate = .init(gpa, io, policy, .main, system_clock.clock());
     defer gate.deinit();
+    gate.roots = roots;
+    gate.mode_override = mode_override;
     // The grants of earlier session and project answers hold from the start.
     for (try settings_layers.grants_of(arena, &loaded.stack, "policy_grants")) |entry| try gate.grant(entry);
-    var fake: FakeAgent = .init(gpa);
-    defer fake.deinit();
-    fake.gate = gate.agent_gate();
-    // The native agent runs when the session has a model: `YMIR_MODEL` as `provider/model`.
+    var date_buffer: [24]u8 = undefined;
     const wants_fake = if (parsed.backend) |backend| std.mem.eql(u8, backend, "fake") else false;
-    var model_config = if (wants_fake) null else model_of(arena, init.environ_map);
-    var native: native_module.Native = undefined;
-    if (model_config) |*config| {
-        var date_buffer: [24]u8 = undefined;
-        const policy_block = try policy_section.text(arena, &gate.policy, policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION")));
-        native = .init(gpa, io, system_clock.clock(), .{
-            .descriptor = &config.descriptor,
-            .credential = .{ .secret = config.secret },
-            .model = config.model,
-            .session = session_id,
-            .parts = .{
-                .cwd = launch,
-                .date = (try arena.dupe(u8, session.rfc3339_ms(&date_buffer, system_clock.clock().wall_ms())))[0..10],
-                .instructions = try instructions_of(arena, io, launch),
-            },
-            .policy_block = policy_block,
-            .keepwarm = !std.mem.eql(u8, init.environ_map.get("YMIR_KEEPWARM") orelse "1", "0"),
-        });
-        native.gate = gate.agent_gate();
+    var models: Models = .init(gpa, io, system_clock.clock(), init.environ_map, wants_fake, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = session_id,
+        .parts = .{
+            .cwd = launch,
+            .date = (try arena.dupe(u8, session.rfc3339_ms(&date_buffer, system_clock.clock().wall_ms())))[0..10],
+            .instructions = try instructions_of(arena, io, launch),
+        },
+        .policy_block = try policy_section.text(arena, &gate.policy, policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"))),
+        .keepwarm = !std.mem.eql(u8, init.environ_map.get("YMIR_KEEPWARM") orelse "1", "0"),
+    });
+    defer models.deinit();
+    models.set_gate(gate.agent_gate());
+    // The model at the start; the runner gives the model in force again before each turn.
+    {
+        const value = try settings_layers.merge(arena, &loaded.stack, "model");
+        const text = if (value.value) |json| settings_layers.plain_string(json) orelse "" else "";
+        try models.select(text);
     }
-    defer if (model_config != null) native.deinit();
     var runner = Runner.open(gpa, io, out, .{
         .root = root,
         .session = session_id,
         .launch_folder = launch,
         .settings_files = settings_files,
-        .agent = if (model_config != null) native.agent() else fake.agent(),
+        .agent = models.agent(),
         .clock = system_clock.clock(),
         .grants = gate.grant_sink(),
+        .policy = gate.policy_sink(),
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {
@@ -173,7 +174,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     defer runner.close();
     gate.db = runner.writer.db;
     var pin_kv: PinKv = .{ .db = runner.writer.db };
-    if (model_config != null) native.pins = pin_kv.store();
+    models.set_pins(pin_kv.store());
     try runner.write_ready();
     try out.flush();
 
@@ -184,20 +185,20 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     var input: Input = .{ .io = io, .loop = &loop };
     defer input.deinit(gpa);
     try input.start(gpa);
-    if (model_config != null) native.wake = .{ .context = &loop, .function = wake_loop };
+    models.set_wake(.{ .context = &loop, .function = wake_loop });
     // Before the loop goes: the agent's thread may still post to it.
-    defer if (model_config != null) native.halt();
+    defer models.halt();
 
     var events: [EVENTS_MAX]loop_module.Event = undefined;
     var ended = false;
     // Runs until the host closes stdin; each pass waits on the loop or moves the turn one step.
     while (!ended) {
         var timeout: ?u64 = if (runner.wants_step()) 0 else if (runner.waits_for_agent()) AGENT_POLL_NS else null;
-        if (timeout == null and model_config != null and !runner.busy()) {
-            if (native.keepwarm_due_ms()) |due| {
+        if (timeout == null and !runner.busy()) {
+            if (models.active()) |native| if (native.keepwarm_due_ms()) |due| {
                 const wait_ms = @max(due - system_clock.clock().wall_ms(), 0);
                 timeout = @as(u64, @intCast(wait_ms)) * std.time.ns_per_ms;
-            }
+            };
         }
         for (try loop.wait(&events, timeout)) |ready| {
             if (ready.token != STDIN_TOKEN) continue;
@@ -206,7 +207,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         }
         // A wake or the poll timeout: pull again; an empty pull waits again.
         runner.agent_woke();
-        if (model_config != null and !runner.busy()) _ = native.keepwarm_fire(system_clock.clock().wall_ms());
+        if (!runner.busy()) {
+            if (models.active()) |native| _ = native.keepwarm_fire(system_clock.clock().wall_ms());
+        }
         if (runner.wants_step()) runner.step() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             // The runner already sent the failure as an error status.
@@ -229,18 +232,18 @@ const ModelConfig = struct {
     secret: []const u8,
 };
 
-/// The session's model from the environment: `YMIR_MODEL=provider/model`. The provider `fake`
-/// is the fake provider at `YMIR_PROVIDER_FAKE_URL`. Null: no model (the fake agent answers).
-fn model_of(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ?ModelConfig {
-    const full = env.get("YMIR_MODEL") orelse return null;
+/// The model of `full` (`provider/model`). The provider `fake` is the fake provider at
+/// `YMIR_PROVIDER_FAKE_URL`. Null: no usable model (the fake agent answers). The model and the
+/// URL live in `arena`.
+fn model_of(arena: std.mem.Allocator, full: []const u8, env: *const std.process.Environ.Map) error{OutOfMemory}!?ModelConfig {
     const slash = std.mem.findScalar(u8, full, '/') orelse return null;
     const provider = full[0..slash];
-    const model = full[slash + 1 ..];
+    const model = try arena.dupe(u8, full[slash + 1 ..]);
     if (provider.len == 0 or model.len == 0) return null;
     if (std.mem.eql(u8, provider, "fake")) {
         const url = env.get("YMIR_PROVIDER_FAKE_URL") orelse return null;
         return .{
-            .descriptor = .{ .id = "fake", .base_url = arena.dupe(u8, url) catch return null, .auth = .bearer, .wire = .chat },
+            .descriptor = .{ .id = "fake", .base_url = try arena.dupe(u8, url), .auth = .bearer, .wire = .chat },
             .model = model,
             .secret = "fake",
         };
@@ -249,6 +252,166 @@ fn model_of(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ?Mode
     const secret = if (found.key_env.len > 0) env.get(found.key_env) orelse "" else "";
     return .{ .descriptor = found.*, .model = model, .secret = secret };
 }
+
+/// The session's agent: the native agent with the model in force, or the fake agent when no
+/// model is usable. The `model` setting names the model; when it is not set, `YMIR_MODEL`
+/// does. The runner gives the model before each turn. The native agent starts at the first
+/// usable model and keeps its history when the model changes.
+const Models = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    clock: Clock,
+    env: *const std.process.Environ.Map,
+    /// `--backend fake`: the fake agent answers with any model set.
+    fake_only: bool,
+    /// The native agent's config without its model.
+    base: native_module.Config,
+    fake: FakeAgent,
+    native: native_module.Native = undefined,
+    native_ready: bool = false,
+    use_native: bool = false,
+    /// The descriptor in force and the one of the next change: the agent's thread may read the
+    /// one in force until `set_model` ends it.
+    descriptors: [2]descriptor_module.Descriptor = undefined,
+    slot: u1 = 0,
+    /// The model and URL texts of the model in force.
+    model_arena: std.heap.ArenaAllocator,
+    /// The model text in force (`provider/model`); empty: none.
+    selected: std.ArrayList(u8) = .empty,
+    gate: agent_module.Gate = .none,
+    wake: agent_module.Wake = .none,
+    pins: native_module.PinStore = .none,
+
+    fn init(gpa: std.mem.Allocator, io: std.Io, clock: Clock, env: *const std.process.Environ.Map, fake_only: bool, base: native_module.Config) Models {
+        return .{ .gpa = gpa, .io = io, .clock = clock, .env = env, .fake_only = fake_only, .base = base, .fake = .init(gpa), .model_arena = .init(gpa) };
+    }
+
+    fn deinit(models: *Models) void {
+        if (models.native_ready) models.native.deinit();
+        models.fake.deinit();
+        models.model_arena.deinit();
+        models.selected.deinit(models.gpa);
+        models.* = undefined;
+    }
+
+    fn set_gate(models: *Models, gate: agent_module.Gate) void {
+        models.gate = gate;
+        models.fake.gate = gate;
+        if (models.native_ready) models.native.gate = gate;
+    }
+
+    fn set_wake(models: *Models, wake: agent_module.Wake) void {
+        models.wake = wake;
+        if (models.native_ready) models.native.wake = wake;
+    }
+
+    fn set_pins(models: *Models, pins: native_module.PinStore) void {
+        models.pins = pins;
+        if (models.native_ready) models.native.pins = pins;
+    }
+
+    /// Stops the native agent's thread; after this it calls no wake.
+    fn halt(models: *Models) void {
+        models.wake = .none;
+        if (models.native_ready) models.native.halt();
+    }
+
+    /// The native agent when it answers the turns; null: the fake agent does.
+    fn active(models: *Models) ?*native_module.Native {
+        if (!models.use_native) return null;
+        return &models.native;
+    }
+
+    fn current(models: *Models) agent_module.Agent {
+        return if (models.use_native) models.native.agent() else models.fake.agent();
+    }
+
+    /// Puts the model of `setting` in force (`provider/model`; empty: `YMIR_MODEL`). The agent
+    /// is idle.
+    fn select(models: *Models, setting: []const u8) error{OutOfMemory}!void {
+        if (models.fake_only) return;
+        const full = if (setting.len > 0) setting else models.env.get("YMIR_MODEL") orelse "";
+        if (std.mem.eql(u8, full, models.selected.items)) return;
+        try models.selected.ensureTotalCapacity(models.gpa, full.len);
+        var next_arena: std.heap.ArenaAllocator = .init(models.gpa);
+        errdefer next_arena.deinit();
+        const found = try model_of(next_arena.allocator(), full, models.env);
+        errdefer comptime unreachable;
+        models.selected.clearRetainingCapacity();
+        models.selected.appendSliceAssumeCapacity(full);
+        const config = found orelse {
+            models.use_native = false;
+            next_arena.deinit();
+            return;
+        };
+        const slot: u1 = if (models.native_ready) models.slot +% 1 else 0;
+        models.descriptors[slot] = config.descriptor;
+        const credential: @FieldType(native_module.Config, "credential") = .{ .secret = config.secret };
+        if (models.native_ready) {
+            models.native.set_model(&models.descriptors[slot], credential, config.model);
+        } else {
+            var native_config = models.base;
+            native_config.descriptor = &models.descriptors[slot];
+            native_config.credential = credential;
+            native_config.model = config.model;
+            models.native = .init(models.gpa, models.io, models.clock, native_config);
+            models.native.gate = models.gate;
+            models.native.wake = models.wake;
+            models.native.pins = models.pins;
+            models.native_ready = true;
+        }
+        models.slot = slot;
+        models.model_arena.deinit();
+        models.model_arena = next_arena;
+        models.use_native = true;
+    }
+
+    fn agent(models: *Models) agent_module.Agent {
+        return .{ .context = models, .vtable = &vtable };
+    }
+
+    const vtable: agent_module.Agent.VTable = .{
+        .prompt = vt_prompt,
+        .steer = vt_steer,
+        .abort = vt_abort,
+        .next = vt_next,
+        .answer = vt_answer,
+        .stats = vt_stats,
+        .select_model = vt_select_model,
+    };
+
+    fn from(context: *anyopaque) *Models {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn vt_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return from(context).current().prompt(text);
+    }
+
+    fn vt_steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return from(context).current().steer(text);
+    }
+
+    fn vt_abort(context: *anyopaque) bool {
+        return from(context).current().abort();
+    }
+
+    fn vt_next(context: *anyopaque) ?agent_module.Output {
+        return from(context).current().next();
+    }
+
+    fn vt_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
+        from(context).current().answer(call_id, allow);
+    }
+
+    fn vt_stats(context: *anyopaque) agent_module.Stats {
+        return from(context).current().stats();
+    }
+
+    fn vt_select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
+        return from(context).select(model);
+    }
+};
 
 /// The instruction files of the launch folder, in `INSTRUCTION_FILES` order.
 fn instructions_of(arena: std.mem.Allocator, io: std.Io, folder: []const u8) ![]const prompt.Instruction {
@@ -400,4 +563,40 @@ test "runner process: arguments" {
     try testing.expect(parse_args(&.{ "--root", "/r" }) == null);
     try testing.expect(parse_args(&.{ "--root", "/r", "--session" }) == null);
     try testing.expect(parse_args(&.{ "--root", "/r", "--session", "s", "--what", "x" }) == null);
+}
+
+test "runner process: the model in force picks the agent and its provider model" {
+    const testing = std.testing;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("YMIR_PROVIDER_FAKE_URL", "http://127.0.0.1:9/v1");
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var models: Models = .init(testing.allocator, testing.io, clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = "/p", .date = "2026-01-01" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    const agent = models.agent();
+    // No model: the fake agent answers.
+    try agent.select_model("");
+    try testing.expectEqualStrings("", agent.stats().provider);
+    try agent.select_model("fake/m1");
+    try testing.expectEqualStrings("fake", agent.stats().provider);
+    try testing.expectEqualStrings("m1", agent.stats().model);
+    // A new model for the next turn: the same native agent takes it.
+    try agent.select_model("fake/m2");
+    try testing.expectEqualStrings("m2", agent.stats().model);
+    // No setting: YMIR_MODEL gives the model.
+    try env.put("YMIR_MODEL", "fake/m3");
+    try agent.select_model("");
+    try testing.expectEqualStrings("m3", agent.stats().model);
+    // The setting comes before YMIR_MODEL.
+    try agent.select_model("fake/m4");
+    try testing.expectEqualStrings("m4", agent.stats().model);
+    // A model that is not usable here: the fake agent answers.
+    try agent.select_model("nowhere/x");
+    try testing.expectEqualStrings("", agent.stats().provider);
 }

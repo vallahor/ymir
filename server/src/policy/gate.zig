@@ -20,7 +20,15 @@ pub const Roots = action.Roots;
 pub const OUT_OF_MEMORY_TEXT = "Blocked: the policy check ran out of memory, so the call is refused.";
 
 pub const PolicyGate = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    /// Held by a check (the agent's thread), a grant and a swap of the policy (the runner's
+    /// thread).
+    mutex: std.Io.Mutex = .init,
     policy: Policy,
+    /// The roots and the mode override that `swap_settings` builds a new policy with.
+    roots: Roots = .{},
+    mode_override: ?[]const u8 = null,
     session: check_module.Session,
     clock: Clock,
     /// The session database for the audit rows; null: no audit.
@@ -37,8 +45,8 @@ pub const PolicyGate = struct {
     arena: std.heap.ArenaAllocator,
 
     /// Takes `policy`; `deinit` frees it.
-    pub fn init(gpa: std.mem.Allocator, policy: Policy, session: check_module.Session, clock: Clock) PolicyGate {
-        return .{ .policy = policy, .session = session, .clock = clock, .grant_arena = .init(gpa), .arena = .init(gpa) };
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, policy: Policy, session: check_module.Session, clock: Clock) PolicyGate {
+        return .{ .gpa = gpa, .io = io, .policy = policy, .session = session, .clock = clock, .grant_arena = .init(gpa), .arena = .init(gpa) };
     }
 
     pub fn deinit(gate: *PolicyGate) void {
@@ -55,6 +63,8 @@ pub const PolicyGate = struct {
     /// Adds one grant for the next checks. At `GRANTS_MAX` the grant is not kept: the action
     /// keeps asking, the safe side.
     pub fn grant(gate: *PolicyGate, entry: []const u8) std.mem.Allocator.Error!void {
+        gate.mutex.lockUncancelable(gate.io);
+        defer gate.mutex.unlock(gate.io);
         for (gate.granted.items) |item| {
             if (std.mem.eql(u8, item, entry)) return;
         }
@@ -74,6 +84,26 @@ pub const PolicyGate = struct {
         return gate.grant(entry);
     }
 
+    /// The seam the runner gives each new set of settings in force to.
+    pub fn policy_sink(gate: *PolicyGate) agent_module.PolicySink {
+        return .{ .context = gate, .swap_fn = swap_entry };
+    }
+
+    fn swap_entry(context: ?*anyopaque, stack: *const settings_layers.Stack) std.mem.Allocator.Error!void {
+        const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+        return gate.swap_settings(stack);
+    }
+
+    /// Builds the policy of `stack` first, then puts it in force at once: the next check meets
+    /// the new policy. Out of memory keeps the old one.
+    pub fn swap_settings(gate: *PolicyGate, stack: *const settings_layers.Stack) std.mem.Allocator.Error!void {
+        var next = try load_settings(gate.gpa, stack, gate.roots, gate.mode_override, gate.policy.role);
+        gate.mutex.lockUncancelable(gate.io);
+        std.mem.swap(Policy, &gate.policy, &next);
+        gate.mutex.unlock(gate.io);
+        next.deinit();
+    }
+
     fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
         const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
         return gate.decide(call) catch .{ .deny = OUT_OF_MEMORY_TEXT };
@@ -81,6 +111,8 @@ pub const PolicyGate = struct {
 
     /// The decision on one call; the texts are valid until the next call.
     pub fn decide(gate: *PolicyGate, tool_call: agent_module.ToolCall) std.mem.Allocator.Error!agent_module.GateResult {
+        gate.mutex.lockUncancelable(gate.io);
+        defer gate.mutex.unlock(gate.io);
         _ = gate.arena.reset(.retain_capacity);
         const arena = gate.arena.allocator();
         const call: check_module.Call = .{ .tool = tool_call.name, .args = tool_call.args, .id = tool_call.id };
@@ -152,7 +184,7 @@ const FakeClock = @import("../clock.zig").FakeClock;
 test "policy gate: allow, deny and ask, each refusal audited" {
     var clock: FakeClock = .{ .wall = 5 };
     const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec git push *\"},{\"deny\":\"file.write /p/docs/**\"}]}"}, .{ .workspace = "/p", .project = "/p" });
-    var gate: PolicyGate = .init(testing.allocator, policy, .main, clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
     defer gate.deinit();
     var db = try sqlite.Db.open(":memory:", .read_write_create);
     defer db.close();
@@ -176,7 +208,7 @@ test "policy gate: allow, deny and ask, each refusal audited" {
 test "policy gate: a worker's ask is a deny" {
     var clock: FakeClock = .{ .wall = 5 };
     const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec git push *\",\"why\":\"the parent merges\"}]}"}, .{ .workspace = "/p" });
-    var gate: PolicyGate = .init(testing.allocator, policy, .worker, clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .worker, clock.clock());
     defer gate.deinit();
     const result = gate.agent_gate().check(.{ .id = "c1", .name = "bash", .args = "{\"command\":\"git push\"}" });
     try testing.expect(std.mem.find(u8, result.deny, "the parent merges") != null);

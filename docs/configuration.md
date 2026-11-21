@@ -37,14 +37,20 @@ Keys that start with `x-ymir/` belong to the server: `settings/write` refuses th
 
 ## Reload
 
-A session reads every layer's file when it starts. It then works with that set until a reload
-(`/reload_settings`, the wire method `x-ymir/settings/reload`) or its own `settings/write`. An
-edit of a file by hand takes effect at the next reload.
+A session reads every layer's file when it starts. ymir reads the files again when a file's
+modification time or size changes: it checks them when a turn starts and on `settings/read`, so
+an edit by hand takes effect there with no reload. A reload (`/reload_settings`, the wire method
+`x-ymir/settings/reload`) reads them at once. When an edit by hand is not valid, the old set
+stays and a `status.updated` warning names each bad file and its error.
 
 A reload is atomic. ymir first reads and checks every layer. When a file is not valid JSON, or a
 value is refused, the reload fails: the error names each file and its error, and all the old
 settings stay in force. When every file is good, all the layers change at once. A turn that
 runs during the reload sees the old set or the new set, never a mix.
+
+The policy check follows the set in force: each new set builds its policy in the same step.
+Each turn runs the `model` in force; when no layer sets `model`, the environment variable
+`YMIR_MODEL` gives it.
 
 `settings/write` changes one layer the same way: the new set replaces the old one whole. It
 reads the file again only when the file's modification time or size changed since the last

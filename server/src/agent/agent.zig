@@ -308,6 +308,21 @@ pub const Native = struct {
         native.wake = .none;
     }
 
+    /// The model of the next request; the history stays. A keepwarm ping that runs ends first.
+    /// `descriptor` and `model` must live until the next change.
+    pub fn set_model(native: *Native, descriptor: *const Descriptor, credential: adapter.Credential, model: []const u8) void {
+        assert(!native.running);
+        _ = native.end_task();
+        native.config.descriptor = descriptor;
+        native.config.credential = credential;
+        native.config.model = model;
+        native.keepwarm.enabled = native.config.keepwarm and descriptor.flags.keepwarm;
+        native.lock();
+        defer native.unlock();
+        native.totals.model = model;
+        native.totals.provider = descriptor.id;
+    }
+
     /// A mid-session change for the model (a setting, a policy change): it goes into the next
     /// request as a text after the pin, never into the cached head.
     pub fn notice(native: *Native, text: []const u8) error{OutOfMemory}!void {

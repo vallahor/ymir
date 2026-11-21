@@ -91,6 +91,8 @@ pub const Options = struct {
     lock_wait_ms: u32 = LOCK_WAIT_MS,
     /// Where session and project answers go (the policy gate); none: they allow the call only.
     grants: agent_module.GrantSink = .none,
+    /// Where each new set of settings in force goes (the policy gate); none: the policy stays.
+    policy: agent_module.PolicySink = .none,
 };
 
 /// A valid session id: 1 to 128 of `[A-Za-z0-9_-]`.
@@ -147,6 +149,7 @@ pub const Runner = struct {
     out: *std.Io.Writer,
     agent: Agent,
     grants: agent_module.GrantSink,
+    policy: agent_module.PolicySink,
     writer: session.Writer,
     project_db: store.Db,
     session_id: []u8,
@@ -161,6 +164,9 @@ pub const Runner = struct {
     /// swaps it in, so every reader (a turn too) sees the old set or the new one, never a mix.
     settings: files.Loaded,
     settings_set_arena: std.heap.ArenaAllocator,
+    /// The file stamps of the last hand edit that a check refused: the same files are not read
+    /// again until one changes. Null: none.
+    refused_stamps: ?files.Stamps = null,
     /// The language table of `settings`, built from the layers on every load. It is built again
     /// only when the layers' `languages` values change: `languages_texts` holds them.
     languages: languages.Table = .{},
@@ -244,6 +250,7 @@ pub const Runner = struct {
             .out = out,
             .agent = options.agent,
             .grants = options.grants,
+            .policy = options.policy,
             .writer = writer,
             .project_db = project_db,
             .session_id = session_id,
@@ -269,7 +276,9 @@ pub const Runner = struct {
                 error.Canceled => return error.Session,
             };
             // The first set: a bad file or value is named by the set and refused per value.
-            runner.settings = try runner.build_settings(&runner.settings_set_arena, &raw, true);
+            var built = try runner.build_settings(&runner.settings_set_arena, &raw, true);
+            runner.commit_languages(&built);
+            runner.settings = built.loaded;
         }
         runner.work = try runner.settle_folders(options.launch_folder);
         errdefer gpa.free(runner.work);
@@ -639,6 +648,11 @@ pub const Runner = struct {
 
     fn begin_turn(runner: *Runner, user_id: []const u8, text: []const u8, mode: protocol.TurnMode, author: protocol.Author) !void {
         assert(!runner.busy());
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        // The turn runs with the files as they are now and the model of that set.
+        try runner.refresh_settings(arena_state.allocator());
+        try runner.agent.select_model(try runner.model_in_force(arena_state.allocator()));
         var id_buffer: [ID_BYTES]u8 = undefined;
         const turn_id = runner.new_id(&id_buffer, "t");
         try runner.turn.appendSlice(runner.gpa, turn_id);
@@ -654,8 +668,6 @@ pub const Runner = struct {
         }, null);
         runner.turns += 1;
         try runner.publish_busy();
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
         _ = try runner.publish_queue(arena_state.allocator());
         try runner.publish_user_item(user_id, text, mode, author);
         try runner.agent.prompt(text);
@@ -1206,26 +1218,42 @@ pub const Runner = struct {
         return .{ .json = text orelse "" };
     }
 
-    /// Builds the set of `raw` in `set_arena` (reset first) with its language table: a new
-    /// table only when the `languages` values changed (or `first`).
-    fn build_settings(runner: *Runner, set_arena: *std.heap.ArenaAllocator, raw: *const files.Raw, first: bool) !files.Loaded {
+    /// A set built and not yet in force.
+    const Built = struct {
+        loaded: files.Loaded,
+        /// The new language table in its own arena; null: the table in force stays.
+        languages_next: ?LanguagesNext = null,
+    };
+
+    const LanguagesNext = struct {
+        arena: std.heap.ArenaAllocator,
+        table: languages.Table,
+        texts: languages.Texts,
+    };
+
+    /// Builds the set of `raw` in `set_arena` with its language table: a new table only when
+    /// the `languages` values changed (or `first`). Nothing is in force yet.
+    fn build_settings(runner: *Runner, set_arena: *std.heap.ArenaAllocator, raw: *const files.Raw, first: bool) !Built {
         const arena = set_arena.allocator();
         const loaded = try files.build(arena, try raw.copy(arena), runner.settings_files, false);
         const texts = try languages.texts_of(arena, &loaded.stack);
-        if (first or !same_texts(&texts, &runner.languages_texts)) {
-            var next: std.heap.ArenaAllocator = .init(runner.gpa);
-            errdefer next.deinit();
-            const languages_arena = next.allocator();
-            var kept: languages.Texts = .{ .len = texts.len };
-            for (texts.slice(), 0..) |text, index| kept.items[index] = try languages_arena.dupe(u8, text);
-            const table_of = try languages.merge(languages_arena, kept.slice());
-            errdefer comptime unreachable;
-            runner.languages_arena.deinit();
-            runner.languages_arena = next;
-            runner.languages = table_of;
-            runner.languages_texts = kept;
-        }
-        return loaded;
+        if (!first and same_texts(&texts, &runner.languages_texts)) return .{ .loaded = loaded };
+        var next: std.heap.ArenaAllocator = .init(runner.gpa);
+        errdefer next.deinit();
+        const languages_arena = next.allocator();
+        var kept: languages.Texts = .{ .len = texts.len };
+        for (texts.slice(), 0..) |text, index| kept.items[index] = try languages_arena.dupe(u8, text);
+        const table_of = try languages.merge(languages_arena, kept.slice());
+        return .{ .loaded = loaded, .languages_next = .{ .arena = next, .table = table_of, .texts = kept } };
+    }
+
+    fn commit_languages(runner: *Runner, built: *Built) void {
+        const next = built.languages_next orelse return;
+        runner.languages_arena.deinit();
+        runner.languages_arena = next.arena;
+        runner.languages = next.table;
+        runner.languages_texts = next.texts;
+        built.languages_next = null;
     }
 
     fn same_texts(a: *const languages.Texts, b: *const languages.Texts) bool {
@@ -1236,15 +1264,19 @@ pub const Runner = struct {
         return true;
     }
 
-    /// Builds the set of `raw` in a new arena and swaps it in whole.
+    /// Builds the set of `raw` in a new arena and swaps it in whole, with the policy of the
+    /// new set: a failure before the swap keeps the old set and the old policy.
     fn install_settings(runner: *Runner, raw: *const files.Raw) !void {
         var next: std.heap.ArenaAllocator = .init(runner.gpa);
         errdefer next.deinit();
-        const loaded = try runner.build_settings(&next, raw, false);
+        var built = try runner.build_settings(&next, raw, false);
+        errdefer if (built.languages_next) |*languages_next| languages_next.arena.deinit();
+        try runner.policy.swap(&built.loaded.stack);
         errdefer comptime unreachable;
+        runner.commit_languages(&built);
         runner.settings_set_arena.deinit();
         runner.settings_set_arena = next;
-        runner.settings = loaded;
+        runner.settings = built.loaded;
     }
 
     /// The file of `layer` now holds `members`: the set in force takes them, with no file read.
@@ -1288,6 +1320,25 @@ pub const Runner = struct {
     /// the new set replaces the old one at once.
     fn settings_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        switch (try runner.reload_checked(arena)) {
+            .refused => |text| return runner.reply_kind(message.id, .invalid_params, text),
+            .changed => |changed| {
+                const value = try std.fmt.allocPrint(arena, "{{\"rev\":{d},\"changed\":{}}}", .{ runner.settings_rev, changed });
+                try runner.reply(message.id, protocol.XResult{ .value = .{ .json = value } });
+            },
+        }
+    }
+
+    const Reloaded = union(enum) {
+        /// The text that names each bad file and its error; the set in force stays.
+        refused: []const u8,
+        /// The new set is in force; true: it differs from the old one.
+        changed: bool,
+    };
+
+    /// Reads and checks every layer, then puts the new set in force at once, or keeps the
+    /// whole set in force when a file does not parse or a value is refused.
+    fn reload_checked(runner: *Runner, arena: std.mem.Allocator) !Reloaded {
         const raw = try files.read_all(arena, runner.io, std.Io.Dir.cwd(), runner.settings_files);
         const checked = try files.build(arena, raw, runner.settings_files, false);
         if (checked.bad.len > 0) {
@@ -1297,17 +1348,46 @@ pub const Runner = struct {
                 if (index > 0) try text.writer.writeAll("; ");
                 try text.writer.writeAll(item);
             }
-            return runner.reply_kind(message.id, .invalid_params, text.written());
+            runner.refused_stamps = raw.stamps;
+            return .{ .refused = text.written() };
         }
         const changed = !same_raw(&raw, &runner.settings.raw);
         try runner.install_settings(&raw);
+        runner.refused_stamps = null;
         if (changed) runner.settings_rev += 1;
-        const value = try std.fmt.allocPrint(arena, "{{\"rev\":{d},\"changed\":{}}}", .{ runner.settings_rev, changed });
-        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = value } });
+        return .{ .changed = changed };
+    }
+
+    /// A hand edit: when a file's modification time or size moved since the set in force was
+    /// read, the checked reload runs. A refused edit keeps the set in force and names each bad
+    /// file and its error once, in a `status.updated` warning.
+    fn refresh_settings(runner: *Runner, arena: std.mem.Allocator) !void {
+        const now = try files.stamps_of(runner.io, std.Io.Dir.cwd(), runner.settings_files);
+        if (files.stamps_equal(&now, &runner.settings.raw.stamps)) return;
+        if (runner.refused_stamps) |*refused| {
+            if (files.stamps_equal(&now, refused)) return;
+        }
+        switch (try runner.reload_checked(arena)) {
+            .changed => {},
+            .refused => |text| _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{
+                .busy = runner.busy(),
+                .status_line = text,
+                .@"x-ymir/status_key" = "settings",
+                .@"x-ymir/level" = .warning,
+            }, null),
+        }
+    }
+
+    /// The `model` setting in force as `provider/id`; empty when none is set.
+    fn model_in_force(runner: *Runner, arena: std.mem.Allocator) ![]const u8 {
+        const value = try layers.merge(arena, &runner.settings.stack, "model");
+        const text = value.value orelse return "";
+        return layers.plain_string(text) orelse "";
     }
 
     fn settings_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         const params = try runner.params_of(protocol.SettingsReadParams, arena, message) orelse return;
+        try runner.refresh_settings(arena);
         const loaded = &runner.settings;
         var out: std.ArrayList(protocol.SettingValue) = .empty;
         if (params.scope) |scope| {
