@@ -274,7 +274,9 @@ test "codemode agent tool: one schema under the payload ceiling, the bash lane, 
     try testing.expectEqual(@as(usize, 1), tools.schemas().len);
     try testing.expectEqualStrings("codemode", tools.schemas()[0].name);
     try testing.expect(@import("../agent/agent.zig").tool_payload(tools.schemas()) <= @import("../agent/agent.zig").TOOL_PAYLOAD_CEILING);
-    try testing.expectEqual(agent_tools.Lane.bash, tools.lane("codemode"));
+    // "codemode" is no harness kind: the agent gives it the bash lane.
+    try testing.expectEqual(@as(?@import("../harness/catalog.zig").Kind, null), @import("../harness/catalog.zig").kind_of(agent_tool.NAME));
+    try testing.expectEqual(agent_tools.Lane.bash, tools.lane(.bash));
     const arena = r.arena.allocator();
     var result = tools.run(arena, .{ .id = "c1", .name = "codemode", .args_json = "{\"source\":\"x\"}" }, &r.stop);
     try testing.expect(result.is_error);

@@ -10,6 +10,7 @@ const seam = @import("../runner/agent.zig");
 const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const stream_module = @import("stream.zig");
+const harness_catalog = @import("../harness/catalog.zig");
 
 pub const NAME = "codemode";
 
@@ -108,8 +109,9 @@ pub const AgentTool = struct {
         return &SCHEMAS;
     }
 
-    /// A script may write and run commands: it runs alone, in call order.
-    fn lane(_: *anyopaque, _: []const u8) agent_tools.Lane {
+    /// A script may write and run commands: it runs alone, in call order. The agent gives
+    /// "codemode", a name outside the harness catalog, the bash lane without this call.
+    fn lane(_: *anyopaque, _: harness_catalog.Kind) agent_tools.Lane {
         return .bash;
     }
 
