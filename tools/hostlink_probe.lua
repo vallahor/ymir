@@ -4,8 +4,8 @@
 --
 -- BIN is the ymir-server binary under test. Each case starts `BIN fake-provider`, then a host with a private HOME
 -- and `--state` root under /tmp, connects to its socket and drives sessions with the wire methods. Nothing of the
--- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan (default: all). The other probe cases need
--- workers (workers, parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
+-- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan workers (default: all). The other probe
+-- cases need more workers (parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
 -- fallback, sidebar, endtrash, btw, fork, oracle, two, codemode, engine, order, stream); the script prints them as
 -- skipped. Prints `ok CASE` or `FAIL CASE: why`; exit 0 when every case passed, 1 when one failed, 2 on a usage error.
 
@@ -20,9 +20,9 @@ if path.sep == "\\" then
   os.exit(0)
 end
 
-local CASES = { "turn", "stop", "reopen", "approve", "orphan" }
+local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers" }
 local SKIPPED = {
-  workers = "needs workers (P7)", parallel = "needs workers (P7)",
+  parallel = "needs workers (P7)",
   claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
   sidebar = "needs a client", endtrash = "needs a client", btw = "needs a client", fork = "needs a client",
   oracle = "needs workers (P7)", two = "needs a client", codemode = "needs the tool runtime",
@@ -261,6 +261,46 @@ local function case_approve(home, project)
   if not c:text():find("DONE", 1, true) then return "no DONE in the events" end
 end
 
+-- The rows of `sql` in project.db of `project` (nil while it does not exist).
+local function project_rows(project, sql)
+  local rows = sqlite.read(path.join(project, ".ymir", "local", "project.db"), sql)
+  return rows
+end
+
+-- workers: workers/start admits a run of the session at once; the host starts its runner (`--run --worker`) off
+-- the request path, the runner's turn gets the fake provider's text, and the session gets the end notice as mail.
+local function case_workers(home, project)
+  local fake, url = fake_start({ "--text", "WORKED" })
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local started = time.now()
+  local run = c:call("workers/start", { session = session, task = "say WORKED" }).session
+  local reply_ms = (time.now() - started) * 1000
+  local state, data, mail
+  local deadline = time.now() + WAIT_MS / 1000
+  while time.now() < deadline do
+    local rows = project_rows(project, ("SELECT state, data FROM run WHERE id = '%s'"):format(run))
+    state = rows and rows[1] and rows[1][1]
+    data = rows and rows[1] and rows[1][2]
+    -- A run that a session started tells the session's supervisor.
+    local mails = project_rows(project, "SELECT text FROM mail WHERE recipient = 'supervisor'")
+    mail = mails and mails[1] and mails[1][1]
+    if mail then break end
+    time.sleep(0.05)
+  end
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if type(run) ~= "string" or not run:find("^yw_") then return "workers/start: no run id: " .. tostring(run) end
+  if state ~= "done" then return "the run is " .. tostring(state) .. ", not done: " .. tostring(data) end
+  if not mail then return "no end notice to the supervisor; the run: " .. tostring(data) end
+  if not mail:find("[ymir_worker completed]", 1, true) or not mail:find("WORKED", 1, true) then
+    return "end notice: " .. mail
+  end
+  print(("workers: workers/start reply %.1f ms; the worker's turn and its end notice through the host"):format(reply_ms))
+end
+
 -- The ymir-server processes (host and runners) whose command line names `state`.
 local function processes_of(state)
   local r = proc.run({ "pgrep", "-f", state })
@@ -301,7 +341,8 @@ local function case_orphan(home, project)
 end
 
 assert(fs.mkdir(base))
-local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan }
+local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan,
+  workers = case_workers }
 for _, name in ipairs(CASES) do
   if want(name) then run_case(name, bodies[name]) end
 end

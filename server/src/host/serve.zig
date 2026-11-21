@@ -168,5 +168,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .records_dir = records_dir,
         .ready = on_ready,
         .ready_context = &ready,
+        .worker_exe = exe,
+        .worker_env = env.items,
     });
 }

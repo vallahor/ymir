@@ -29,6 +29,8 @@ pub const PolicyGate = struct {
     /// The roots and the mode override that `swap_settings` builds a new policy with.
     roots: Roots = .{},
     mode_override: ?[]const u8 = null,
+    /// The worker chain's policy text that `swap_settings` keeps; null: none.
+    chain: ?[]const u8 = null,
     session: check_module.Session,
     clock: Clock,
     /// The session database for the audit rows; null: no audit.
@@ -104,7 +106,7 @@ pub const PolicyGate = struct {
     /// changes. The caller owns it. `mode_written`: the `mode` setting comes before the
     /// override.
     pub fn build(gate: *PolicyGate, stack: *const settings_layers.Stack, mode_written: bool) std.mem.Allocator.Error!Policy {
-        return load_settings(gate.gpa, stack, gate.roots, if (mode_written) null else gate.mode_override, gate.policy.role);
+        return load_settings(gate.gpa, stack, gate.roots, if (mode_written) null else gate.mode_override, gate.policy.role, gate.chain);
     }
 
     /// Puts `policy` in force at once and frees the old one. `mode_written`: the override of
@@ -186,16 +188,20 @@ pub fn what_of(arena: std.mem.Allocator, args: []const u8) std.mem.Allocator.Err
     return args;
 }
 
-/// The policy of a settings stack: each layer's `policy` text, the mode (`mode_override`
-/// first, then the `mode` setting; default auto) and the role.
+/// The policy of a settings stack: each layer's `policy` text, the worker chain's `chain`
+/// (null: none), the mode (`mode_override` first, then the `mode` setting; default auto) and
+/// the role.
 pub fn load_settings(
     gpa: std.mem.Allocator,
     stack: *const settings_layers.Stack,
     roots: action.Roots,
     mode_override: ?[]const u8,
     role: layers.Role,
+    chain: ?[]const u8,
 ) std.mem.Allocator.Error!Policy {
     var texts: [action.TEXT_LAYERS.len]?[]const u8 = @splat(null);
+    comptime std.debug.assert(action.TEXT_LAYERS[4] == .worker_chain);
+    texts[4] = chain;
     const merged = settings_layers.policy_merge(stack);
     for (merged.slice()) |item| {
         const index: usize = switch (item.from) {

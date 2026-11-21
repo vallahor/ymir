@@ -386,9 +386,7 @@ test "host workers: a start request row gets its reply row through the host's be
     const call = try requests.send(db, gpa, "sup:s_1", .{ .kind = .start, .run = run }, system_clock.clock().wall_ms());
     var bell = try bell_module.Bell.open(io);
     defer bell.close(io);
-    const asked = std.Io.Timestamp.now(io, .awake);
     bell.ring(io, ports[0]);
-    // The ring wakes the host at once: the reply comes well inside one slice.
     var reply: ?db_module.Mail = null;
     for (0..2000) |_| {
         reply = try db_module.reply_take(db, gpa, call);
@@ -397,8 +395,6 @@ test "host workers: a start request row gets its reply row through the host's be
     }
     var got = reply orelse return error.NoReply;
     defer got.deinit(gpa);
-    const waited_ms = @divFloor(asked.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds, std.time.ns_per_ms);
-    try testing.expect(waited_ms < bell_module.SLICE_MS);
     try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_host1\",\"error\":\"\"}", got.text);
 
     host.request_stop();

@@ -16,6 +16,10 @@ const requests = @import("../workers/requests.zig");
 const prep_module = @import("../workers/prep.zig");
 const bell_module = @import("../workers/bell.zig");
 const run_module = @import("../workers/run.zig");
+const actor_module = @import("../workers/actor.zig");
+const wire = @import("../workers/wire.zig");
+const child_module = @import("../process/child.zig");
+const paths = @import("../platform/paths.zig");
 
 const Scheduler = scheduler_module.Scheduler;
 const Run = run_module.Run;
@@ -25,6 +29,35 @@ const RINGS_PER_EVENT = 64;
 /// Bell ports one ring reaches at most.
 const BELL_PORTS_MAX = 16;
 const SLICE_NS: u64 = @as(u64, @intCast(bell_module.SLICE_MS)) * std.time.ns_per_ms;
+/// Worker runner processes at once over all projects: each project's run slots.
+pub const PROCS_MAX: u32 = host.PROJECTS_MAX * (actor_module.Config{}).slots_max;
+/// The stdout a worker runner may write (its end line has the agent's last text).
+const STDOUT_MAX: u32 = 256 * 1024;
+const STDERR_MAX: u32 = 16 * 1024;
+/// A killed worker runner gets this long to stop before the kill.
+const STOP_GRACE_NS: u64 = 2 * std.time.ns_per_s;
+/// Passes of `start_pending` per call; the rest waits for the next slice.
+const START_PASSES = 4;
+const RUN_ID_MAX = host.SESSION_ID_MAX;
+/// The error text kept of a runner's output.
+const ERROR_MAX = run_module.RESULT_MAX;
+
+/// One worker runner process. `pending`: the scheduler asked for it; it starts after the
+/// scheduler's message (a start inside the message would read a row not yet written).
+pub const Proc = struct {
+    state: enum { free, pending, running, ended } = .free,
+    gen: u32 = 0,
+    project: u32 = 0,
+    run_id: [RUN_ID_MAX]u8 = undefined,
+    run_id_len: u32 = 0,
+    child: child_module.Child = undefined,
+    /// The start failed before a process; the text says why.
+    start_error: []const u8 = "",
+
+    fn id(proc: *const Proc) []const u8 {
+        return proc.run_id[0..proc.run_id_len];
+    }
+};
 
 /// The workers of one project. It must not move while open: the scheduler's seams point at it.
 pub const Project = struct {
@@ -48,7 +81,9 @@ pub fn start(h: *Host) void {
 }
 
 /// Closes every open project and the bell. Call it after the pool has no preparation left.
+/// A running worker runner is killed: its run is resumed by the next host.
 pub fn stop(h: *Host) void {
+    for (h.worker_procs) |*proc| proc_free(proc);
     for (h.workers) |*project| close(h, project);
     if (h.bell) |*bell| {
         h.loop.unwatch_fd(bell.socket.handle) catch {};
@@ -90,6 +125,7 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
     if (h.bell) |*bell| db_module.bell_put(db, bell.port(), requests.HOST, own_pid()) catch {};
     _ = project.scheduler.recover() catch {};
     serve(project);
+    start_pending(h);
     return true;
 }
 
@@ -125,6 +161,7 @@ pub fn on_bell(h: *Host) void {
     for (h.workers) |*project| {
         if (project.open) serve(project);
     }
+    start_pending(h);
 }
 
 /// The slice: timers and wait timeouts end, waiting preparations start, and the rows are
@@ -136,6 +173,7 @@ pub fn on_slice(h: *Host) void {
         project.prep.retry(&project.scheduler);
         serve(project);
     }
+    start_pending(h);
     arm_slice(h);
 }
 
@@ -150,6 +188,7 @@ pub fn prepared(h: *Host, index: u32, token: host.Token) void {
     const project = &h.workers[index];
     if (!project.open or !project.prep.owns(token)) return;
     project.prep.finish(&project.scheduler, token) catch {};
+    start_pending(h);
 }
 
 /// Answers whether a preparation job still runs on the pool.
@@ -159,6 +198,41 @@ pub fn any_preparing(h: *const Host) bool {
         for (project.prep.jobs) |job| if (job.used) return true;
     }
     return false;
+}
+
+/// The project of `session`: the one of its live runner, else the one whose state has its folder.
+pub fn project_of_session(h: *Host, session: []const u8) ?u32 {
+    if (host.runners.runner_of(h, session)) |slot| return h.runners[slot].project;
+    for (h.projects.items, 0..) |entry, index| {
+        const folder = paths.run_file(h.gpa, .native, entry.root, .session, session) catch continue;
+        defer h.gpa.free(folder);
+        std.Io.Dir.cwd().access(h.io, folder, .{}) catch continue;
+        return @intCast(index);
+    }
+    return null;
+}
+
+/// Admits a run that session `session` starts with `task` in project `index`. The run id goes
+/// in `buffer`; null: the project has no workers or the run was not admitted.
+pub fn start_run(h: *Host, index: u32, session: []const u8, task: []const u8, plan: i64, step: u32, buffer: *[19]u8) ?[]const u8 {
+    if (!open(h, index, true)) return null;
+    const project = &h.workers[index];
+    var bytes: [8]u8 = undefined;
+    h.io.random(&bytes);
+    const run_id = std.fmt.bufPrint(buffer, "yw_{x:0>16}", .{std.mem.readInt(u64, &bytes, .little)}) catch unreachable;
+    var run: Run = .{ .plan = plan, .step = step };
+    // The scheduler takes the run; before that, it is freed here.
+    var taken = false;
+    defer if (!taken) run.deinit(h.gpa);
+    const parent = std.fmt.allocPrint(h.gpa, "sup:{s}", .{session}) catch return null;
+    run.parent = parent;
+    run.set(h.gpa, "id", run_id) catch return null;
+    run.set(h.gpa, "task", task) catch return null;
+    run.set(h.gpa, "cwd", h.projects.items[index].root) catch return null;
+    taken = true;
+    _ = project.scheduler.start(run) catch return null;
+    start_pending(h);
+    return run_id;
 }
 
 fn ring(context: *anyopaque, who: []const u8) void {
@@ -174,12 +248,163 @@ fn ring(context: *anyopaque, who: []const u8) void {
 
 fn spawn(context: *anyopaque, run: *const Run) void {
     const project: *Project = @ptrCast(@alignCast(context));
+    const h = project.h;
+    if (run.id.len > RUN_ID_MAX) return fail_now(project, run, "the run id is too long");
+    for (h.worker_procs) |*proc| {
+        if (proc.state != .free) continue;
+        proc.* = .{ .state = .pending, .gen = host.next_gen(proc.gen), .project = project.index };
+        @memcpy(proc.run_id[0..run.id.len], run.id);
+        proc.run_id_len = @intCast(run.id.len);
+        return;
+    }
+    fail_now(project, run, "the host has no free worker process slot");
+}
+
+/// A spawn that cannot even wait for its start ends at once (inside the scheduler's message).
+fn fail_now(project: *Project, run: *const Run, text: []const u8) void {
     const index = project.scheduler.actor.find(run.id) orelse return;
-    // The worker runner process comes with the runner's worker mode; until then a start fails.
-    project.scheduler.send(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = "this host starts no worker runner yet" } } } }) catch {};
+    project.scheduler.send(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = text } } } }) catch {};
 }
 
 fn kill(context: *anyopaque, run: *const Run) void {
-    _ = context;
-    _ = run;
+    const project: *Project = @ptrCast(@alignCast(context));
+    for (project.h.worker_procs) |*proc| {
+        if (proc.state == .free or proc.project != project.index or !std.mem.eql(u8, proc.id(), run.id)) continue;
+        switch (proc.state) {
+            // Not started: nothing runs, and the actor already ended the run.
+            .pending => proc.state = .free,
+            .running => proc.child.cancel(STOP_GRACE_NS),
+            .ended, .free => {},
+        }
+    }
+}
+
+fn proc_free(proc: *Proc) void {
+    if (proc.state == .running or proc.state == .ended) {
+        if (proc.start_error.len == 0) proc.child.deinit();
+    }
+    proc.state = .free;
+    proc.start_error = "";
+}
+
+/// Starts the asked worker runners, then ends the ones whose start failed.
+fn start_pending(h: *Host) void {
+    var pass: u32 = 0;
+    while (pass < START_PASSES) : (pass += 1) {
+        var any = false;
+        for (h.worker_procs, 0..) |*proc, slot| {
+            switch (proc.state) {
+                .pending => {
+                    proc_start(h, proc, @intCast(slot));
+                    any = true;
+                },
+                .ended => {
+                    finish(h, proc);
+                    any = true;
+                },
+                .free, .running => {},
+            }
+        }
+        if (!any) return;
+    }
+}
+
+fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
+    const project = &h.workers[proc.project];
+    if (!project.open) {
+        proc.state = .free;
+        return;
+    }
+    const index = project.scheduler.actor.find(proc.id()) orelse {
+        proc.state = .free;
+        return;
+    };
+    const run = project.scheduler.actor.get(index);
+    if (h.config.worker_exe.len == 0) {
+        proc.start_error = "this host has no worker runner binary";
+        proc.state = .ended;
+        return;
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
+    defer arena_state.deinit();
+    const options = start_options(arena_state.allocator(), h, project, run) catch {
+        proc.start_error = "the worker runner's folder or arguments could not be made";
+        proc.state = .ended;
+        return;
+    };
+    proc.child.start(h.gpa, h.loop, options, host.token(.worker_child, slot, proc.gen, 0));
+    proc.state = if (proc.child.end != null) .ended else .running;
+}
+
+/// `<exe> --run --worker --session RUN --cwd DIR --session-db FILE [--model M]`, with
+/// `YMIR_WORKER` and `YMIR_WORKERS_DIR` added to the host's worker environment.
+fn start_options(arena: std.mem.Allocator, h: *Host, project: *Project, run: *const Run) !child_module.Options {
+    const root = h.projects.items[project.index].root;
+    const run_folder = try paths.run_file(arena, .native, root, .run, run.id);
+    try std.Io.Dir.cwd().createDirPath(h.io, run_folder);
+    const session_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
+    const cwd = if (run.worktree and run.wt_path.len > 0) run.wt_path else if (run.cwd.len > 0) run.cwd else root;
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ h.config.worker_exe, "--run", "--worker", "--session", run.id, "--cwd", cwd, "--session-db", session_db });
+    if (run.model.len > 0) try argv.appendSlice(arena, &.{ "--model", run.model });
+    var env: std.ArrayList([]const u8) = .empty;
+    for (h.config.worker_env) |entry| {
+        if (std.mem.startsWith(u8, entry, "YMIR_WORKER=") or std.mem.startsWith(u8, entry, "YMIR_WORKERS_DIR=")) continue;
+        try env.append(arena, entry);
+    }
+    try env.append(arena, try std.fmt.allocPrint(arena, "YMIR_WORKER={s}", .{run.id}));
+    const state = try paths.project_file(arena, .native, root, .state);
+    try env.append(arena, try std.fmt.allocPrint(arena, "YMIR_WORKERS_DIR={s}", .{state}));
+    return .{
+        .argv = argv.items,
+        .env = env.items,
+        .cwd = cwd,
+        .capture_max = STDOUT_MAX,
+        .stderr_capture_max = STDERR_MAX,
+    };
+}
+
+pub fn on_child(h: *Host, slot: u32, gen: u32, ev: host.Event) void {
+    if (slot >= h.worker_procs.len) return;
+    const proc = &h.worker_procs[slot];
+    if (proc.state != .running or proc.gen != gen or !proc.child.owns(ev.token)) return;
+    proc.child.handle(ev);
+    if (!proc.child.done()) return;
+    finish(h, proc);
+    start_pending(h);
+}
+
+/// The runner ended: its end line (or its failure) goes to the scheduler, and the slot is free.
+fn finish(h: *Host, proc: *Proc) void {
+    defer proc_free(proc);
+    const project = &h.workers[proc.project];
+    if (!project.open) return;
+    const index = project.scheduler.actor.find(proc.id()) orelse return;
+    var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (proc.start_error.len > 0) {
+        project.scheduler.send(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = proc.start_error } } } }) catch {};
+        return;
+    }
+    const child = &proc.child;
+    const end = child.end.?;
+    if (end == .failed_start) {
+        project.scheduler.send(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = "the worker runner did not start" } } } }) catch {};
+        return;
+    }
+    const output = child.stdout.data.items;
+    const msg: actor_module.Msg = if (wire.find_end(arena, output)) |line| switch (line.status) {
+        .completed => .{ .turn_ended = .{ .run = index, .end = .{ .done = line.text } } },
+        .interrupted => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .cancelled, .@"error" = clip(line.text) } } } },
+        .failed => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .provider, .@"error" = clip(line.text) } } } },
+    } else if (wire.find_failed(arena, output)) |text|
+        .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = clip(text) } } } }
+    else
+        .{ .exited = .{ .run = index } };
+    project.scheduler.send(msg) catch {};
+}
+
+fn clip(text: []const u8) []const u8 {
+    return text[0..@min(text.len, ERROR_MAX)];
 }

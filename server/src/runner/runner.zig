@@ -98,6 +98,9 @@ pub const Options = struct {
     grants: agent_module.GrantSink = .none,
     /// Where each new set of settings in force goes (the policy gate); none: the policy stays.
     policy: agent_module.PolicySink = .none,
+    /// session.db in another place than the session folder (a worker run's); null: the
+    /// session folder's.
+    db_path: ?[]const u8 = null,
 };
 
 /// A valid session id: 1 to 128 of `[A-Za-z0-9_-]`.
@@ -207,6 +210,9 @@ pub const Runner = struct {
     agent_waiting: bool = false,
     /// The tool calls that started and have not ended, in start order.
     open_tools: std.ArrayList(OpenTool) = .empty,
+    /// How the last turn ended and the agent's last text in it (a worker's answer).
+    last_status: protocol.TurnStatus = .running,
+    last_text: std.ArrayList(u8) = .empty,
 
     /// A tool item that runs: its item id and what its events repeat. Owned by `gpa`.
     const OpenTool = struct {
@@ -233,7 +239,7 @@ pub const Runner = struct {
     pub fn open(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options: Options) OpenError!Runner {
         assert(valid_session_id(options.session));
         const now_ms = options.clock.wall_ms();
-        const db_path = session.db_path(gpa, options.root, options.session) catch |err| switch (err) {
+        const db_path = if (options.db_path) |path| try gpa.dupeSentinel(u8, path, 0) else session.db_path(gpa, options.root, options.session) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Session,
         };
@@ -440,6 +446,7 @@ pub const Runner = struct {
         runner.turn.deinit(runner.gpa);
         runner.message_id.deinit(runner.gpa);
         runner.message_text.deinit(runner.gpa);
+        runner.last_text.deinit(runner.gpa);
         runner.settings_arena.deinit();
         runner.settings_set_arena.deinit();
         runner.languages_arena.deinit();
@@ -713,6 +720,7 @@ pub const Runner = struct {
         const turn = id_buffer[0..runner.turn.items.len];
         @memcpy(turn, runner.turn.items);
         runner.turn.clearRetainingCapacity();
+        runner.last_status = status;
         _ = try runner.publish(.@"turn.completed", turn, null, null, protocol.TurnCompletedData{ .status = status, .usage = zero_usage }, null);
         try runner.publish_busy();
         if (!drain) return;
@@ -758,6 +766,8 @@ pub const Runner = struct {
                 }, null);
             },
             .message_end => |text| {
+                runner.last_text.clearRetainingCapacity();
+                try runner.last_text.appendSlice(runner.gpa, text);
                 runner.message_text.clearRetainingCapacity();
                 try runner.message_text.appendSlice(runner.gpa, text);
                 try runner.publish_agent_item(.@"item.completed", .completed);
@@ -774,6 +784,8 @@ pub const Runner = struct {
             .tool_end => |end| try runner.tool_ended(end),
             .notice => |text| try runner.publish_notice_item(text),
             .failure => |text| {
+                runner.last_text.clearRetainingCapacity();
+                try runner.last_text.appendSlice(runner.gpa, text);
                 if (runner.message_id.items.len == 0) {
                     var id_buffer: [ID_BYTES]u8 = undefined;
                     try runner.message_id.appendSlice(runner.gpa, runner.new_id(&id_buffer, "a"));
