@@ -864,7 +864,7 @@ pub fn call_function(ev: *Eval, f: FuncId, args: []const Value) Error![]const Va
     }
     ev.ret = &.{};
     if (code_ir.lowered()) {
-        const r = run_ir(ev, code_ir) catch |e| {
+        const r = run_ir(ev, code_ir, 0, false) catch |e| {
             @branchHint(.cold);
             if (e == error.LuaError and ev.msgh.items.len > 0) try xpcall.msgh_raise(ev);
             return e;
@@ -1556,7 +1556,10 @@ pub fn exec_chunk(ev: *Eval, f: FuncId) Error![]const Value {
     const list = eval_ast.kids(c, eval_ast.field(c, p.body, .list));
     const lines = c.nodes.items(.line);
     const nslots: u32 = @intCast(p.nslots);
-    try push_frame(ev, .{ .func = f, .nslots = nslots, .line = 0 }, &.{});
+    const pid = ev.o.funcs.items(.proto)[fi];
+    const code_ir: ir.Fn = if (pid < c.fns.len) c.fns[pid] else .{};
+    const nregs = if (code_ir.lowered()) code_ir.nregs else nslots;
+    try push_frame(ev, .{ .func = f, .nslots = nregs, .line = 0 }, &.{});
     defer pop_frame(ev);
     const start = ev.resume_from;
     const given = ev.resume_slots;
@@ -1566,7 +1569,11 @@ pub fn exec_chunk(ev: *Eval, f: FuncId) Error![]const Value {
     assert(start <= list.len);
     @memcpy(ev.cs.slots.items[ev.cs.base..][0..given.len], given);
     // The run's end closes the <close> values left, with the error when it failed.
-    const r = chunk_from(ev, list, lines, start, ev.cs.tbc.items.len) catch |e| {
+    const run = if (code_ir.lowered())
+        chunk_ir(ev, code_ir, start)
+    else
+        chunk_from(ev, list, lines, start, ev.cs.tbc.items.len);
+    const r = run catch |e| {
         // Only the main frame is left after an error: its slots are the chunk's locals.
         if (ev.keep and e == error.LuaError and ev.cs.frames.len == 1) {
             ev.kept_slots = try ev.arena.dupe(Value, ev.cs.slots.items[ev.cs.base..][0..nslots]);
@@ -1575,6 +1582,13 @@ pub fn exec_chunk(ev: *Eval, f: FuncId) Error![]const Value {
         return close.tbc_end(ev, &.{}, true);
     };
     return close.tbc_end(ev, r orelse &.{}, false);
+}
+
+/// The lowered main chunk from its statement `start`: its returned values.
+fn chunk_ir(ev: *Eval, f: ir.Fn, start: usize) Error!?[]const Value {
+    const out = try run_ir(ev, f, f.top_pcs[start], true);
+    // the values may be above the value stack's top: the run's end calls Lua again
+    return try ev.arena.dupe(Value, out);
 }
 
 /// The main chunk's statements from `start`: its returned values, or null at the end of `list`.
@@ -1665,9 +1679,9 @@ inline fn site_at(lines: []const i32, datas: []const ast.Data, src: NodeId) Site
     return .{ .line = lines[src], .a = datas[src].lhs };
 }
 
-/// Runs the running frame's function from its IR: its returned values, valid until the next
-/// push of the value stack.
-fn run_ir(ev: *Eval, f: ir.Fn) Error![]const Value {
+/// Runs the running frame's function from its IR at `start`: its returned values, valid until
+/// the next push of the value stack. `chunk`: the main chunk's run (`exec_chunk`).
+fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error![]const Value {
     const cs = &ev.cs;
     const entry_vtop = cs.vtop;
     defer cs.vtop = entry_vtop;
@@ -1675,7 +1689,7 @@ fn run_ir(ev: *Eval, f: ir.Fn) Error![]const Value {
     const nodes = ev.cur().nodes;
     const lines = nodes.items(.line);
     const datas = nodes.items(.data);
-    var pc: u32 = 0;
+    var pc: u32 = start;
     // Bounded by the script: each backward jump ticks (loop, for_loop, the calls).
     while (true) {
         assert(pc < f.tags.len);
@@ -1741,6 +1755,7 @@ fn run_ir(ev: *Eval, f: ir.Fn) Error![]const Value {
                 if (c != 0) {
                     // the `<close>` values of the blocks it leaves, innermost first
                     for (f.extra[c + 1 ..][0..f.extra[c]]) |m| {
+                        if (chunk and m == f.chunk_mark) continue;
                         const base: usize = @intCast(regs_of(ev)[m].u.i);
                         if (cs.tbc.items.len > base) _ = try close.tbc_leave(ev, base, .ret);
                     }
@@ -1792,11 +1807,18 @@ fn run_ir(ev: *Eval, f: ir.Fn) Error![]const Value {
             .set_env => try set_index(ev, r[a], eval_ast.name_value(ev.cur(), datas[src].rhs), r[b], site_at(lines, datas, src)),
             .tick => try tick(ev, lines[src]),
             .mark => r[a] = value.int_value(@intCast(cs.tbc.items.len)),
-            .close => {
-                const base: usize = @intCast(r[a].u.i);
+            .close => if (!chunk or a != f.chunk_mark) {
+                // A resumed chunk starts past the marks of its earlier labels; its `<close>`
+                // list starts empty, so such a mark is 0.
+                const base: usize = if (r[a].kind == .int) @intCast(r[a].u.i) else 0;
                 if (cs.tbc.items.len > base) _ = try close.tbc_leave(ev, base, .normal);
             },
             .line => cs.line = lines[src],
+            .top => if (chunk) {
+                ev.stmt_index = a;
+                ev.stmt_line = @intCast(@max(lines[src], 0));
+                if (ev.on_stmt) |on_stmt| try on_stmt(ev);
+            },
         }
     }
 }

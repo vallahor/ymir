@@ -113,6 +113,9 @@ pub const Tag = enum(u8) {
     close,
     /// The running line is the line of the statement src.
     line,
+    /// The main chunk's statement a (src) starts: in chunk mode (`exec_chunk`) the evaluator
+    /// sets its index and line and calls `on_stmt`; a loaded chunk's call skips it.
+    top,
 };
 
 pub const Inst = struct {
@@ -143,6 +146,11 @@ pub const Fn = struct {
     extra: []const u32 = &.{},
     /// The frame size: the locals, then the temporaries.
     nregs: u32 = 0,
+    /// The main chunk's: the pc of each top statement's `top`, then the pc of the block's end.
+    top_pcs: []const u32 = &.{},
+    /// The main block's own mark register (it declares `<close>` locals), else OPEN. Chunk mode
+    /// leaves its values to the run's end (close.zig `tbc_end`), as the tree walk does.
+    chunk_mark: u32 = OPEN,
 
     pub fn lowered(f: *const Fn) bool {
         return f.tags.len > 0;
@@ -154,14 +162,13 @@ const INSTS_MAX = 8 * ast.NODES_MAX;
 
 const Fail = error{ OutOfMemory, Unsupported };
 
-/// The IR of each proto of `c` but the main one; a proto with a construct the lowering does
-/// not take yet has none.
+/// The IR of each proto of `c`; a proto with a construct the lowering does not take has none.
 pub fn lower_all(arena: Allocator, c: *const Code) Allocator.Error![]const Fn {
     const protos = c.tree.protos.items;
     const fns = try arena.alloc(Fn, protos.len);
     @memset(fns, .{});
     for (fns, 0..) |*f, i| {
-        if (i == 0 or i == c.tree.main) continue;
+        if (i == 0) continue; // proto 0 is none
         f.* = lower_proto(arena, c, @intCast(i)) catch |e| switch (e) {
             error.Unsupported => .{},
             error.OutOfMemory => return error.OutOfMemory,
@@ -173,7 +180,14 @@ pub fn lower_all(arena: Allocator, c: *const Code) Allocator.Error![]const Fn {
 fn lower_proto(arena: Allocator, c: *const Code, pid: ast.ProtoId) Fail!Fn {
     const p = eval_ast.proto_of(c, pid);
     const nslots: u32 = @intCast(p.nslots);
-    var l: Lower = .{ .arena = arena, .c = c, .nslots = nslots, .top = nslots, .max = nslots };
+    var l: Lower = .{
+        .arena = arena,
+        .c = c,
+        .nslots = nslots,
+        .top = nslots,
+        .max = nslots,
+        .chunk = pid == c.tree.main,
+    };
     try l.extra.append(arena, 0); // c = 0: no marks
     try l.block(p.body);
     _ = try l.emit(.ret, 0, 0, 0, p.body);
@@ -187,6 +201,8 @@ fn lower_proto(arena: Allocator, c: *const Code, pid: ast.ProtoId) Fail!Fn {
         .consts = l.consts.items,
         .extra = l.extra.items,
         .nregs = l.max,
+        .top_pcs = l.top_pcs.items,
+        .chunk_mark = l.chunk_mark,
     };
 }
 
@@ -211,6 +227,10 @@ const Lower = struct {
     scopes: std.ArrayList(Scope) = .empty,
     labels: std.ArrayList(Label) = .empty,
     gotos: std.ArrayList(Label) = .empty,
+    /// The main proto: its block's statements get `top` instructions.
+    chunk: bool = false,
+    top_pcs: std.ArrayList(u32) = .empty,
+    chunk_mark: u32 = OPEN,
 
     fn emit(l: *Lower, tag: Tag, a: u32, b: u32, c: u32, src: NodeId) Fail!u32 {
         const pc: u32 = @intCast(l.insts.len);
@@ -474,9 +494,19 @@ const Lower = struct {
             mark = m;
         }
         const scope: u32 = @intCast(l.scopes.items.len);
+        const top_level = l.chunk and scope == 0;
+        if (top_level) {
+            if (mark) |m| l.chunk_mark = m;
+            try l.top_pcs.ensureTotalCapacity(l.arena, list.len + 1);
+        }
         try l.scopes.append(l.arena, .{ .list = list, .marks_len = @intCast(l.marks.items.len) });
         const labels_len = l.labels.items.len;
-        for (list) |s| {
+        for (list, 0..) |s, i| {
+            l.scopes.items[scope].stmt = s;
+            if (top_level) {
+                l.top_pcs.appendAssumeCapacity(l.here());
+                _ = try l.emit(.top, @intCast(i), 0, 0, s);
+            }
             if (l.kind(s) != .label) {
                 try l.stmt(s);
                 continue;
@@ -498,6 +528,7 @@ const Lower = struct {
             }
             l.gotos.shrinkRetainingCapacity(kept);
         }
+        if (top_level) l.top_pcs.appendAssumeCapacity(l.here());
         for (l.gotos.items) |g| assert(g.scope < scope); // the parser checked every label
         l.labels.shrinkRetainingCapacity(labels_len);
         _ = l.scopes.pop();
@@ -537,7 +568,8 @@ const Lower = struct {
         }
         const scope: u32 = @intCast(si);
         try l.close_marks(l.scopes.items[si].marks_len, id);
-        _ = try l.emit(.tick, 0, 0, 0, id);
+        // the tick takes the line of the label block's statement that holds the goto
+        _ = try l.emit(.tick, 0, 0, 0, l.scopes.items[si].stmt);
         for (l.labels.items) |label| {
             if (label.scope != scope or label.name != name) continue;
             _ = try l.emit(.close, label.mark, 0, 0, id);
@@ -835,6 +867,8 @@ const Scope = struct {
     list: []const NodeId,
     /// The marks of the enclosing blocks and loops, and the block's own one.
     marks_len: u32,
+    /// The statement of `list` that is lowered now.
+    stmt: NodeId = 0,
 };
 
 /// A label lowered in a scope (pc: its mark), or a goto waiting for one (pc: its jump).
@@ -886,7 +920,11 @@ test "lua ir: the functions of a chunk are lowered, the main chunk is not" {
     for (c.fns, 0..) |f, i| {
         if (!f.lowered()) continue;
         lowered += 1;
-        try std.testing.expect(i != c.tree.main);
+        // the main chunk's statements and its end have a pc each; the other protos have none
+        const body = c.tree.protos.items[i].body;
+        const tops: usize = if (i == c.tree.main) eval_ast.kids(&c, eval_ast.field(&c, body, .list)).len + 1 else 0;
+        try std.testing.expectEqual(tops, f.top_pcs.len);
+        for (f.top_pcs) |pc| try std.testing.expect(pc < f.tags.len);
         try std.testing.expectEqual(Tag.ret, f.tags[f.tags.len - 1]);
         try std.testing.expect(f.nregs >= c.tree.protos.items[i].nslots);
         // every jump stays in the function
@@ -900,5 +938,5 @@ test "lua ir: the functions of a chunk are lowered, the main chunk is not" {
             if (target) |x| try std.testing.expect(x <= f.tags.len);
         }
     }
-    try std.testing.expectEqual(@as(u32, 2), lowered);
+    try std.testing.expectEqual(@as(u32, 3), lowered);
 }
