@@ -239,6 +239,9 @@ test "codemode helpers: refs lists each use with its kind and definition, and su
         .{ .source = "return refs{name='go', path='src'}.summary", .text = "3 references of go in 2 files (tree-sitter): a.zig 2 (1 def, 1 call, 0 use); b.zig 1 (0 def, 0 call, 1 use)" },
         .{ .source = "local r = refs{name='go', path='src'} return r.source..' '..r.items[2].symbol..' '..r.by_file[1].path", .text = "tree-sitter alpha a.zig" },
         .{ .source = "return select(2, pcall(refs, {name='S.go'}))", .text = "refs{name=\"parse_args\", path=\"src\"}: name is one identifier" },
+        .{ .source = "return select(2, pcall(refs, {name=''}))", .text = "refs{name=\"parse_args\", path=\"src\"}: name is one identifier" },
+        // The structured fields: the files searched, none skipped, a complete search.
+        .{ .source = "local r = refs{name='go', path='src'} return r.files..' '..#r.skipped..' '..tostring(r.partial)", .text = "2 0 false" },
         .{ .source = "return select(2, pcall(refs, {path='src'}))", .text = "refs: name is required; fields: name, path" },
     });
 }
@@ -258,7 +261,7 @@ test "codemode helpers: where groups the hits by their definitions, bodies when 
             .text = "where \"four\": 4 hits in 4 definitions (tree-sitter)\nf1 (function) a.zig:1-2\n  fn f1() void\n  2: four\nf2 (function) a.zig:3-4\n  fn f2() void\n  4: four\n… 2 more definitions (max= or path= narrows; structured=true gives all)",
         },
         .{ .source = "return tostring(where{text='none'})", .text = "No matches" },
-        .{ .source = "return select(2, pcall(where, {text=''}))", .text = "where: text is a string; where{text=\"no such file\", path=\"src\"}" },
+        .{ .source = "return select(2, pcall(where, {text=''}))", .text = "where{text=\"no such file\", path=\"src\"}: text is the literal text to find" },
     });
 }
 

@@ -1182,6 +1182,7 @@ const WHERE_LINES_MAX: usize = 5;
 const WHERE_OUTSIDE_MAX: usize = 20;
 
 const REFS_NAME_ERROR = "refs{name=\"parse_args\", path=\"src\"}: name is one identifier";
+const WHERE_TEXT_ERROR = "where{text=\"no such file\", path=\"src\"}: text is the literal text to find";
 
 /// One grep hit of a code structure helper.
 const CodeHit = struct { path: []const u8, line: i64, col: i64, text: []const u8 };
@@ -1295,7 +1296,9 @@ fn refs_file_less(_: void, a: RefsFile, b: RefsFile) bool {
 fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try structure_args(c, lib.arg(args, 0));
-    const name = try text_of(ev, try text_field(c, t, "name"));
+    const name_value = try c.required(t, "name");
+    if (name_value.kind != .string or name_value.n == 0) return c.fail(REFS_NAME_ERROR);
+    const name = try text_of(ev, name_value);
     for (name) |ch| {
         if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '$') return c.fail(REFS_NAME_ERROR);
     }
@@ -1393,6 +1396,8 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     try put_text(ev, out, "text", text.items);
     try put(ev, out, "items", value.table_value(items));
     try put(ev, out, "files", value.int_value(@intCast(files.items.len)));
+    // The word grep searches every file: none is skipped.
+    try put(ev, out, "skipped", value.table_value(try new_list(ev)));
     try put(ev, out, "partial", if (partial) value.TRUE else value.FALSE);
     try put_text(ev, out, "source", source);
     try put(ev, out, "by_file", value.table_value(by_file));
@@ -1434,7 +1439,8 @@ const WhereDef = struct {
 fn lua_where(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try structure_args(c, lib.arg(args, 0));
-    const needle = try text_field(c, t, "text");
+    const needle = try c.required(t, "text");
+    if (needle.kind != .string or needle.n == 0) return c.fail(WHERE_TEXT_ERROR);
     const max_value = get(ev, t, "max");
     const limit: usize = if (max_value.kind == .int and max_value.u.i > 0) @intCast(max_value.u.i) else WHERE_DEFS_DEFAULT;
     const path = get(ev, t, "path");
