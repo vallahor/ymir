@@ -35,6 +35,15 @@ pub const PolicyGate = struct {
     grant_arena: std.heap.ArenaAllocator,
     /// The texts of the last check.
     arena: std.heap.ArenaAllocator,
+    /// The index in `MODES` of a mode set since the last check (`MODE_NONE`: none). The
+    /// runner's thread sets it; the check, on the agent's thread, takes it.
+    pending_mode: std.atomic.Value(u8) = .init(MODE_NONE),
+
+    const MODES = std.enums.values(layers.Mode);
+    const MODE_NONE: u8 = std.math.maxInt(u8);
+    comptime {
+        assert(MODES.len < MODE_NONE);
+    }
 
     /// Takes `policy`; `deinit` frees it.
     pub fn init(gpa: std.mem.Allocator, policy: Policy, session: check_module.Session, clock: Clock) PolicyGate {
@@ -69,6 +78,20 @@ pub const PolicyGate = struct {
         return .{ .context = gate, .grant_fn = grant_entry };
     }
 
+    /// The seam the runner gives a changed `mode` setting to.
+    pub fn mode_sink(gate: *PolicyGate) agent_module.ModeSink {
+        return .{ .context = gate, .set_fn = set_mode };
+    }
+
+    /// A word that is not a mode changes nothing.
+    fn set_mode(context: ?*anyopaque, word: []const u8) void {
+        const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+        const mode = layers.Mode.parse(word) orelse return;
+        for (MODES, 0..) |item, index| {
+            if (item == mode) gate.pending_mode.store(@intCast(index), .release);
+        }
+    }
+
     fn grant_entry(context: ?*anyopaque, entry: []const u8) std.mem.Allocator.Error!void {
         const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
         return gate.grant(entry);
@@ -82,6 +105,8 @@ pub const PolicyGate = struct {
     /// The decision on one call; the texts are valid until the next call.
     pub fn decide(gate: *PolicyGate, tool_call: agent_module.ToolCall) std.mem.Allocator.Error!agent_module.GateResult {
         _ = gate.arena.reset(.retain_capacity);
+        const pending = gate.pending_mode.swap(MODE_NONE, .acq_rel);
+        if (pending != MODE_NONE) gate.policy.mode = MODES[pending];
         const arena = gate.arena.allocator();
         const call: check_module.Call = .{ .tool = tool_call.name, .args = tool_call.args, .id = tool_call.id };
         const list: check_module.GrantList = .{ .items = gate.granted.items };
@@ -96,7 +121,7 @@ pub const PolicyGate = struct {
             if (verdict.decision != .ask) continue;
             try asked.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ action.kind_word(item.kind), item.target }));
         }
-        return .{ .ask = .{ .call_id = tool_call.id, .question = outcome.text, .audit_id = audit_id, .asked = asked.items } };
+        return .{ .ask = .{ .call_id = tool_call.id, .tool = tool_call.name, .question = outcome.text, .audit_id = audit_id, .asked = asked.items } };
     }
 
     /// Best effort: a failed insert loses the row and nothing else.

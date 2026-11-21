@@ -82,6 +82,8 @@ pub const Wake = struct {
 
 pub const Approval = struct {
     call_id: []const u8,
+    /// The tool's name: the card's title asks for it (empty: no name).
+    tool: []const u8 = "",
     /// What runs, and the rule that asks.
     question: []const u8,
     /// The audit row of the ask (0: none): the runner records the answer there.
@@ -101,6 +103,20 @@ pub const GrantSink = struct {
     pub fn grant(sink: GrantSink, entry: []const u8) error{OutOfMemory}!void {
         const grant_fn = sink.grant_fn orelse return;
         return grant_fn(sink.context, entry);
+    }
+};
+
+/// Where a changed security mode goes (the policy check): the word of the `mode` setting,
+/// for the next calls. `none` drops it, so the mode of the runner's start holds.
+pub const ModeSink = struct {
+    context: ?*anyopaque = null,
+    set_fn: ?*const fn (context: ?*anyopaque, word: []const u8) void = null,
+
+    pub const none: ModeSink = .{};
+
+    pub fn set(sink: ModeSink, word: []const u8) void {
+        const set_fn = sink.set_fn orelse return;
+        set_fn(sink.context, word);
     }
 };
 

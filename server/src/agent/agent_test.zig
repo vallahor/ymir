@@ -266,6 +266,49 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
     try h.finish();
 }
 
+test "agent core: an answer to another call id leaves the ask open" {
+    const Gate = struct {
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            return .{ .ask = .{ .call_id = call.id, .question = "run bash?" } };
+        }
+    };
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "a" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.gate = .{ .context = null, .check_fn = Gate.check };
+    const agent = h.native.agent();
+    try agent.prompt("one");
+    var call_id: [64]u8 = undefined;
+    var call_id_len: usize = 0;
+    var waited: u32 = 0;
+    while (call_id_len == 0) : (waited += 1) {
+        if (waited >= 10_000) return error.Timeout;
+        const output = agent.next() orelse return error.TestUnexpectedResult;
+        switch (output) {
+            .approval => |approval| {
+                call_id_len = approval.call_id.len;
+                @memcpy(call_id[0..call_id_len], approval.call_id);
+            },
+            else => try testing.io.sleep(.fromMilliseconds(1), .awake),
+        }
+    }
+    agent.answer("not-this-call", true);
+    try testing.io.sleep(.fromMilliseconds(50), .awake);
+    try testing.expectEqual(@as(?seam.Output, .pending), agent.next());
+    try testing.expectEqualStrings("", t.runs.items);
+    agent.answer(call_id[0..call_id_len], true);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("result ran {\"command\":\"ls\"}\nstart\ndelta a\nend a\ndone\n", out.written());
+    try testing.expectEqualStrings("bash ", t.runs.items);
+    try h.finish();
+}
+
 test "agent core: a fold summarizes the span before the newest step" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },

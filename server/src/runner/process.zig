@@ -161,6 +161,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .agent = if (model_config != null) native.agent() else fake.agent(),
         .clock = system_clock.clock(),
         .grants = gate.grant_sink(),
+        .mode = gate.mode_sink(),
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {

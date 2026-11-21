@@ -113,7 +113,7 @@ const Item = struct {
             .message_end => .{ .message_end = item.a },
             .tool_start => .{ .tool_start = .{ .call_id = item.a, .name = item.b, .args = item.c } },
             .tool_end => .{ .tool_end = .{ .call_id = item.a, .output = item.b, .is_error = item.flag } },
-            .approval => .{ .approval = .{ .call_id = item.a, .question = item.b, .audit_id = item.audit } },
+            .approval => .{ .approval = .{ .call_id = item.a, .question = item.b, .tool = item.c, .audit_id = item.audit } },
             .failure => .{ .failure = item.a },
             .done => .done,
         };
@@ -156,6 +156,9 @@ pub const Native = struct {
     steers: std.ArrayList([]u8) = .empty,
     totals: seam.Stats = .{},
     waiting_approval: bool = false,
+    /// The id of the call whose ask waits (empty: none), owned by `gpa`: only an answer to
+    /// this call lets the turn go on.
+    waiting_call: []u8 = &.{},
     // Owned by the runner's thread.
     current: ?Item = null,
     /// The runner's view: a turn runs until `done` or `failure` was pulled, or an abort.
@@ -287,9 +290,12 @@ pub const Native = struct {
 
     fn vt_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
         const native = from(context);
-        _ = call_id;
-        native.answer_allow = allow;
-        native.answer_event.set(native.io);
+        native.lock();
+        const waits = native.waiting_approval and std.mem.eql(u8, native.waiting_call, call_id);
+        if (waits) native.answer_allow = allow;
+        native.unlock();
+        // An answer to another call (a stale or a wrong one) changes nothing.
+        if (waits) native.answer_event.set(native.io);
     }
 
     fn vt_stats(context: *anyopaque) seam.Stats {
@@ -687,21 +693,28 @@ pub const Native = struct {
                 return false;
             },
             .ask => |approval| {
+                const waiting_call = try native.gpa.dupe(u8, slot.call.id);
                 native.answer_event.reset();
                 native.lock();
                 native.waiting_approval = true;
+                native.waiting_call = waiting_call;
                 native.unlock();
+                defer {
+                    native.lock();
+                    native.waiting_approval = false;
+                    native.gpa.free(native.waiting_call);
+                    native.waiting_call = &.{};
+                    native.unlock();
+                }
                 try native.push(.{
                     .kind = .approval,
                     .a = try native.gpa.dupe(u8, approval.call_id),
                     .b = try native.gpa.dupe(u8, approval.question),
+                    .c = try native.gpa.dupe(u8, approval.tool),
                     .audit = approval.audit_id,
                 });
                 native.wake.call();
                 native.answer_event.waitUncancelable(native.io);
-                native.lock();
-                native.waiting_approval = false;
-                native.unlock();
                 if (native.stopped()) return false;
                 if (native.answer_allow) return true;
                 slot.result = .{ .text = seam.FakeAgent.USER_DENIED, .is_error = true };

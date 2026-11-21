@@ -448,6 +448,69 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     try testing.expectEqual(@as(usize, 0), count(refused, "git push"));
 }
 
+test "runner: /ymir-mode writes the session mode, starts no turn and makes the next call ask" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const policy = try Policy.load(testing.allocator, &.{}, .{ .project = fixture.root, .workspace = fixture.root });
+    var gate: policy_gate.PolicyGate = .init(testing.allocator, policy, .main, fixture.clock.clock());
+    defer gate.deinit();
+    const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "session.json" });
+    defer testing.allocator.free(session_file);
+    fixture.fake.tool = .{ .id = "c1", .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}" };
+    fixture.fake.gate = gate.agent_gate();
+    var options = fixture.options(fixture.root, null);
+    options.settings_files.session = session_file;
+    options.mode = gate.mode_sink();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    // Auto: the write runs without a card.
+    try start_turn(&runner, 1);
+    const auto = try fixture.take();
+    defer testing.allocator.free(auto);
+    try testing.expectEqual(@as(usize, 0), count(auto, "\"type\":\"request.opened\""));
+    try testing.expect(count(auto, "fake tool ran: write") >= 1);
+
+    // An unknown mode: an error, nothing written.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode lax\"}}}");
+    const bad = try fixture.take();
+    defer testing.allocator.free(bad);
+    try testing.expectEqual(@as(usize, 1), count(bad, "\"id\":2,\"error\":"));
+    try testing.expectEqual(@as(usize, 1), count(bad, "unknown security mode"));
+    try testing.expectEqual(@as(usize, 0), count(bad, "\"type\":"));
+
+    // ask: a session write with item "", no turn and no user item.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode ask\"}}}");
+    try testing.expect(!runner.busy());
+    const set = try fixture.take();
+    defer testing.allocator.free(set);
+    try testing.expectEqual(@as(usize, 1), count(set, "\"id\":3,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 1), count(set, "\"type\":\"settings.updated\""));
+    try testing.expectEqual(@as(usize, 0), count(set, "\"type\":\"turn.started\""));
+    try testing.expectEqual(@as(usize, 0), count(set, "user_message"));
+    const stored = try std.Io.Dir.cwd().readFileAlloc(testing.io, session_file, testing.allocator, .limited(4096));
+    defer testing.allocator.free(stored);
+    try testing.expect(std.mem.find(u8, stored, "\"mode\"") != null);
+    try testing.expect(std.mem.find(u8, stored, "\"ask\"") != null);
+
+    // The same write again changes no file and still holds.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode ask\"}}}");
+    const again = try fixture.take();
+    defer testing.allocator.free(again);
+    try testing.expectEqual(@as(usize, 1), count(again, "\"id\":4,\"result\":{\"item\":\"\""));
+    try testing.expectEqual(@as(usize, 0), count(again, "\"type\":\"settings.updated\""));
+
+    // The next write asks.
+    try start_turn(&runner, 5);
+    const card = try fixture.take();
+    defer testing.allocator.free(card);
+    try testing.expectEqual(@as(usize, 1), count(card, "\"type\":\"request.opened\""));
+    try testing.expectEqual(@as(usize, 2), count(card, "\"title\":\"Allow write?\""));
+    try respond(&runner, 6, "once");
+    try run_turn(&runner);
+    try testing.expect(!runner.busy());
+}
+
 test "runner: session_start picks the working folder; session/read reports it and the root" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
