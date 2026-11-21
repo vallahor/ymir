@@ -208,6 +208,7 @@ test {
     _ = agent.agent;
     _ = @import("agent/agent_test.zig");
     _ = @import("runner/runner_test.zig");
+    _ = @import("runner/claude.zig");
     _ = @import("runner/claude_test.zig");
     _ = @import("runner/claude_settings_test.zig");
 }

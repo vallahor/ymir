@@ -39,7 +39,8 @@ pub const Output = union(enum) {
     /// The agent's own message in the user role (a policy change): it is in the agent's
     /// history, and the runner stores it as a session item. Valid until the next call.
     notice: []const u8,
-    /// A warning for the user; the turn goes on. Valid until the next call.
+    /// A warning for the user: a `notice` item with code `notify`; the turn goes on. Valid
+    /// until the next call.
     warning: []const u8,
 };
 
@@ -208,6 +209,9 @@ pub const Agent = struct {
         /// The model that the agent is set to run (`provider/id`), also one that it cannot
         /// run; empty: none. Null: the model of `stats`.
         selected: ?*const fn (context: *anyopaque) []const u8 = null,
+        /// The capture of the last provider request: the newest history row it sent (0:
+        /// none). Null: the agent has no such rows, so it has no oracle seed.
+        capture: ?*const fn (context: *anyopaque) i64 = null,
     };
 
     pub fn prompt(agent: Agent, text: []const u8) error{OutOfMemory}!void {
@@ -260,6 +264,11 @@ pub const Agent = struct {
         if (of.provider.len == 0 or of.model.len == 0) return "";
         return std.fmt.allocPrint(arena, "{s}/{s}", .{ of.provider, of.model });
     }
+
+    pub fn capture(agent: Agent) i64 {
+        const capture_fn = agent.vtable.capture orelse return 0;
+        return capture_fn(agent.context);
+    }
 };
 
 /// `model` (`provider/id`) is one of `list`.
@@ -290,6 +299,8 @@ pub const FakeAgent = struct {
     /// one call and each message end is one more.
     call: ?Stats = null,
     totals: Stats = .{},
+    /// The capture row that the agent reports (0: none); the fake agent writes no history rows.
+    capture_row: i64 = 0,
 
     pub const REPLY_PREFIX = "fake reply: ";
     pub const RAN_PREFIX = "fake tool ran: ";
@@ -316,7 +327,12 @@ pub const FakeAgent = struct {
         return .{ .context = fake, .vtable = &vtable };
     }
 
-    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats, .select_model = select_model };
+    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats, .select_model = select_model, .capture = capture };
+
+    fn capture(context: *anyopaque) i64 {
+        const fake: *FakeAgent = @ptrCast(@alignCast(context));
+        return fake.capture_row;
+    }
 
     fn select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
         const fake = from(context);
