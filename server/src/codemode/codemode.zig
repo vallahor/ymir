@@ -246,6 +246,8 @@ const Runner = struct {
     calls: std.ArrayList(Call) = .empty,
     /// The calls for the agent's guide, in run order.
     nested: std.ArrayList(catalog_module.Nested) = .empty,
+    /// The bytes of the arguments and texts `nested` keeps (nested_record).
+    nested_bytes: usize = 0,
     /// The gate refused the last call.
     gate_refused: bool = false,
     /// The tool whose error ended the run, and that error.
@@ -833,14 +835,56 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
         .path = try call_path(runner.arena, args_json),
     });
     const searched = std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "scout");
-    try runner.nested.append(runner.arena, .{
-        .name = owned_name,
-        .args_json = try runner.arena.dupe(u8, args_json),
-        .text = if (result.failed or searched) try runner.arena.dupe(u8, result.text) else "",
-        .failed = result.failed,
+    try nested_record(runner, owned_name, args_json, if (result.failed or searched) result.text else "", result.failed);
+    return result;
+}
+
+/// The JSON bytes of one argument field the guide's record keeps past JOB_BYTES.
+const NESTED_FIELD_MAX: usize = 1024;
+/// The bytes of a call's text the guide's record keeps past JOB_BYTES.
+const NESTED_TEXT_HEAD: usize = 4096;
+
+/// Adds a call to the guide's record. Its arguments and text are kept whole while the record
+/// holds less than JOB_BYTES; past it the call keeps the argument fields of at most
+/// NESTED_FIELD_MAX bytes and the head of its text, so a loop of large writes does not grow the
+/// record with each one.
+fn nested_record(runner: *Runner, name: []const u8, args_json: []const u8, text: []const u8, failed: bool) Allocator.Error!void {
+    const arena = runner.arena;
+    var args = args_json;
+    var kept_text = text;
+    if (runner.nested_bytes + args.len + text.len > JOB_BYTES) {
+        args = try short_fields(arena, args_json);
+        if (kept_text.len > NESTED_TEXT_HEAD) {
+            var end = NESTED_TEXT_HEAD;
+            // A UTF-8 continuation byte is no place to cut.
+            while (end > 0 and kept_text[end] & 0xC0 == 0x80) end -= 1;
+            kept_text = kept_text[0..end];
+        }
+    }
+    runner.nested_bytes += args.len + kept_text.len;
+    try runner.nested.append(arena, .{
+        .name = name,
+        .args_json = try arena.dupe(u8, args),
+        .text = try arena.dupe(u8, kept_text),
+        .failed = failed,
         .refused = runner.gate_refused,
     });
-    return result;
+}
+
+/// The fields of a JSON object whose values have at most NESTED_FIELD_MAX bytes of JSON.
+fn short_fields(arena: Allocator, args_json: []const u8) Allocator.Error![]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "{}",
+    };
+    if (parsed != .object) return "{}";
+    var short: std.json.ObjectMap = .empty;
+    var it = parsed.object.iterator();
+    while (it.next()) |field| {
+        const field_json = try std.json.Stringify.valueAlloc(arena, field.value_ptr.*, .{});
+        if (field_json.len <= NESTED_FIELD_MAX) try short.put(arena, field.key_ptr.*, field.value_ptr.*);
+    }
+    return std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = short }, .{});
 }
 
 // ---- the file helpers

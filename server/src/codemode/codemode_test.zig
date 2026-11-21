@@ -189,6 +189,22 @@ test "codemode executed: a top-level goto shows each run of a statement, the lab
     , try executed_of(&r));
 }
 
+test "codemode: past 16 MiB the guide's record keeps a call's short fields only" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local s = string.rep('x', 1000000)
+        \\for i = 1, 20 do tools.write{path='f'..i, content=s} end
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    const nested = r.result.nested;
+    try testing.expectEqual(20, nested.len);
+    // 16 calls of 1 MB fit in 16 MiB, the 17th does not.
+    try testing.expect(nested[15].args_json.len > 1000000);
+    try testing.expectEqualStrings("{\"path\":\"f17\"}", nested[16].args_json);
+    try testing.expectEqualStrings("{\"path\":\"f20\"}", nested[19].args_json);
+}
+
 test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool raises the discovery text" {
     const Want = struct { source: []const u8, text: []const u8 };
     const cases = [_]Want{
