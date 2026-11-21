@@ -306,9 +306,7 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
         return read_ahead(arena, try syntax_refusal(arena, source, body, catalog), options.prefetched);
     }
     const tools = catalog.list();
-    const names = try arena.alloc([]const u8, tools.len);
-    for (tools, names) |tool, *name| name.* = tool.name;
-    if (try static_check.check(arena, &parser.ast, names)) |problems| {
+    if (try static_check.check(arena, &parser.ast)) |problems| {
         return read_ahead(arena, try refusal(arena, "script error: no code ran", problems, source.len), options.prefetched);
     }
     if (options.prerun) |check| {
@@ -331,7 +329,10 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
 
 /// The name check of a whole script after the setup: its problem, then the note that no code ran.
 fn check_names(ev: *Eval, tree: *const @import("../lua/ast.zig").Ast) value.Error!?[]const u8 {
-    const problem = try name_check.check(ev.arena, tree, &ev.o, ev.globals) orelse return null;
+    const runner = runner_of(ev);
+    const names = try ev.arena.alloc([]const u8, runner.tools.len);
+    for (runner.tools, names) |tool, *name| name.* = tool.name;
+    const problem = try name_check.check(ev.arena, tree, &ev.o, ev.globals, names) orelse return null;
     return try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE });
 }
 
@@ -403,12 +404,12 @@ fn stream_check(context: *anyopaque, batch: engine.StreamGate.Batch) value.Error
 
 fn stream_verdict(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!engine.StreamGate.Verdict {
     const arena = s.runner.arena;
-    if (try static_check.check_from(arena, batch.tree, batch.first_node, s.names)) |problems| {
+    if (try static_check.check_from(arena, batch.tree, batch.first_node)) |problems| {
         s.runner.failure_head = "script error: these statements did not run";
         return .{ .stop = problems };
     }
     // A later statement may define a name the check misses: the batch waits for the end.
-    if (try name_check.check(arena, batch.tree, &batch.ev.o, batch.ev.globals)) |problem| {
+    if (try name_check.check(arena, batch.tree, &batch.ev.o, batch.ev.globals, s.names)) |problem| {
         if (!batch.last) return .hold;
         if (!s.ran) return .{ .stop = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE }) };
         s.runner.failure_head = "script error: these statements did not run";
@@ -566,6 +567,9 @@ fn setup(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
     const table = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__index", try lib.builtin(ev, "__index", tools_alias));
+    ev.o.tables.items(.mt)[@backingInt(table)] = mt;
     for (runner.tools, 0..) |tool, index| {
         const f = try lib.builtin(ev, tool.name, tool_call);
         const vals = try ev.arena.alloc(Value, 1);
@@ -587,6 +591,21 @@ fn setup(ev: *Eval) LuaFailure!void {
     }
     try helpers.setup(ev, table, runner.tools, read_file, runner.catalog_global, runner.options.checks, runner.options.log_dir);
     if (runner.trace != null) try trace_helpers(ev, table);
+}
+
+/// __index of `tools`: `tools.mcp__ymir__NAME` and `tools.ymir__NAME` give the tool NAME of
+/// the catalog; any other missing name, and a prefixed helper, give nil.
+fn tools_alias(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    const t = lib.arg(args, 0);
+    const k = lib.arg(args, 1);
+    assert(t.kind == .table);
+    if (k.kind != .string) return lib.ret1(ev, NIL);
+    const base = name_check.unprefixed(value.as_str(&ev.o, k)) orelse return lib.ret1(ev, NIL);
+    for (runner_of(ev).tools) |tool| {
+        if (std.mem.eql(u8, tool.name, base)) return lib.ret1(ev, value.raw_get_str(&ev.o, t.u.t, base));
+    }
+    return lib.ret1(ev, NIL);
 }
 
 /// With a trace, each helper with effects is bound through `lua_traced`: its call is a call of
@@ -676,7 +695,7 @@ fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     }
     const args_json = try call_args(ev, tool.name, fields, &form, dropped);
     if (tool.nested_refusal) |why| {
-        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "tools.{s}: {s}", .{ tool.name, why }));
+        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "{s}: {s}", .{ tool.name, why }));
     }
     const result = try nested_call(ev, runner, tool.name, args_json, form.structured, tool.effect, form.expect);
     return give_result(ev, runner, tool.name, result, form);

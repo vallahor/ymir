@@ -368,7 +368,6 @@ fn not_run(text: []const u8) bool {
         "not available in this server yet",
         "attempt to call a nil value (global '",
         "bad argument #1 to 'pcall' (function expected, got nil)",
-        "is no tool (field '",
     };
     for (MISSING) |m| {
         if (has(text, m)) return true;

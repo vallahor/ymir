@@ -190,12 +190,64 @@ test "codemode: a syntax error, an unknown tool and a long source run no call" {
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[syntax error: no code ran]\n[string \"codemode\"]:2:"));
     try testing.expect(std.mem.find(u8, r.result.details_json, "\"error_line\":2") != null);
     try r.go("tools.write{path='a'}\ntools.reed{path='a'}", r.opts());
-    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error: no code ran]\n[string \"codemode\"]:2: tools.reed is no tool"));
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n[string \"codemode\"]:2: attempt to call a nil value (field 'reed')\nno code ran: the check before the run found it\n"));
     const long = try r.arena.allocator().alloc(u8, codemode.SOURCE_MAX + 1);
     @memset(long, ' ');
     try r.go(long, r.opts());
     try testing.expectEqualStrings("[syntax error: no code ran]\nsource exceeds 1 MiB; split the script into more runs", r.result.text);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+}
+
+test "codemode: the name check refuses a call of tools.NAME of no tool and a bad literal re pattern" {
+    var r: Run = .init();
+    defer r.deinit();
+    const note = "\nno code ran: the check before the run found it";
+    // tools.NAME of no tool, helper or alias.
+    try r.go("print(1)\ntools.nope{}", r.opts());
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n[string \"codemode\"]:2: attempt to call a nil value (field 'nope')" ++ note));
+    // A prefixed alias of a helper is no alias.
+    try r.go("tools.mcp__ymir__pick({}, 'a')", r.opts());
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n[string \"codemode\"]:1: attempt to call a nil value (field 'mcp__ymir__pick')" ++ note));
+    // A read of tools.NAME of no tool is nil and runs.
+    try r.go("return type(tools.nope)", r.opts());
+    try testing.expectEqualStrings("nil", r.result.text);
+    // A script's own entry, a helper and an alias of a tool pass.
+    try r.go("tools.mine = function() return 'm' end\nreturn tools.mine()", r.opts());
+    try testing.expectEqualStrings("m", r.result.text);
+    try r.go("local picked = tools.pick({}, 'a')\nreturn type(picked)", r.opts());
+    try testing.expect(!r.result.failed);
+    // A call under pcall is not checked.
+    try r.go("return tostring(pcall(function() return tools.nope() end))", r.opts());
+    try testing.expect(!r.result.failed);
+    // A literal pattern the regex engine refuses, and a literal flag it does not know.
+    try r.go("print(1)\nre.find('ab', '(a')", r.opts());
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n[string \"codemode\"]:2: re.find: \"(a\": bad regex:"));
+    try testing.expect(std.mem.find(u8, r.result.text, note) != null);
+    try r.go("re.gsub('ab', 'a', 'b', nil, 'q')", r.opts());
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n[string \"codemode\"]:1: re.gsub: \"a\": unknown flag: flags are i (ignore case)"));
+    try r.go("for w in re.gmatch('ab', '[a', 'i') do end", r.opts());
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n[string \"codemode\"]:1: re.gmatch: \"[a\": bad regex:"));
+    // A good pattern, a computed pattern and computed flags run.
+    try r.go("local p = '(a'\nreturn tostring(re.find('ab', 'a', 1, 'i')) .. ' ' .. tostring(pcall(re.find, 'ab', p))", r.opts());
+    try testing.expectEqualStrings("1 false", r.result.text);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+}
+
+test "codemode: tools.mcp__ymir__NAME and tools.ymir__NAME give the tool NAME" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("return tostring(tools.mcp__ymir__read == tools.read) .. ' ' .. tostring(tools.ymir__read == tools.read)", r.opts());
+    try testing.expectEqualStrings("true true", r.result.text);
+    // The prefix never gives a helper, and a prefixed name of no tool is nil.
+    try r.go("return type(tools.ymir__pick) .. ' ' .. type(tools.mcp__ymir__nope) .. ' ' .. type(tools.pick)", r.opts());
+    try testing.expectEqualStrings("nil nil function", r.result.text);
+    // The alias calls the tool.
+    try r.go("tools.mcp__ymir__read{path='a'}", r.opts());
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings("read {\"path\":\"a\"}", r.fake.calls.items[0]);
+    // A tool that is no nested call raises its reason without a position.
+    try r.go("return select(2, pcall(tools.ymir__plan, {}))", r.opts());
+    try testing.expectEqualStrings("plan: plan is a direct call only", r.result.text);
 }
 
 test "codemode: await is an unknown name" {
@@ -325,7 +377,7 @@ test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
     try testing.expectEqualStrings("[stopped]\ncancelled", r.result.text);
     r.stop.store(false, .release);
     try r.go("tools.plan{title='x'}", r.opts());
-    try testing.expect(std.mem.find(u8, r.result.text, "tools.plan: plan is a direct call only") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "\nplan: plan is a direct call only") != null);
     try r.go("tools.read('a')", r.opts());
     try testing.expect(std.mem.find(u8, r.result.text, "tools.read: the arguments are a table of named fields") != null);
     try r.go("tools.read{'a'}", r.opts());
@@ -744,7 +796,8 @@ test "codemode streamed run: a write runs before the rest arrives; an unknown to
         \\one
         \\
         \\[script error: these statements did not run]
-        \\[string "codemode"]:3: tools.nope is no tool (field 'nope'); the tools: read, write, bash, find, plan
+        \\[string "codemode"]:3: attempt to call a nil value (field 'nope')
+        \\hint: there is no tool "nope"; the closest is the helper done: call done{...} without tools.
         \\>    3 | tools.nope{}
         \\summary: the script failed at line 3 after 1 call; 1 ok; 0 not run
         \\calls[1]{n,status,tool,arg:raw}:
