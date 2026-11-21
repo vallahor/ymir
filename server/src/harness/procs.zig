@@ -32,6 +32,7 @@ const Proxy = proxy_module.Proxy;
 const fd_module = @import("../loop/fd.zig");
 const outcome = @import("outcome.zig");
 const cap = @import("cap.zig");
+const secret_mask = @import("../agent/secret_mask.zig");
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = if (IS_WINDOWS) i32 else std.c.fd_t;
@@ -134,6 +135,8 @@ const Output = struct {
     spill_file: ?Io.File = null,
     spill_path: std.ArrayList(u8) = .empty,
     spill_written: u64 = 0,
+    /// The spill file gets the output with its secrets masked, also one split between reads.
+    mask: secret_mask.FileMask = .{},
     machine: outcome.Machine = .none,
 
     fn append(output: *Output, procs: *Procs, bytes: []const u8) void {
@@ -172,9 +175,25 @@ const Output = struct {
     }
 
     fn spill(output: *Output, procs: *Procs, bytes: []const u8) void {
+        output.spill_masked(procs, bytes, false);
+    }
+
+    /// Writes `bytes` masked; `final`: the held tail too, at the end of the output.
+    fn spill_masked(output: *Output, procs: *Procs, bytes: []const u8, final: bool) void {
         const file = output.spill_file orelse return;
         const room = SPILL_MAX -| output.spill_written;
-        const keep = bytes[0..@intCast(@min(room, bytes.len))];
+        if (room == 0) return;
+        var scratch: std.heap.ArenaAllocator = .init(procs.gpa);
+        defer scratch.deinit();
+        const masked = output.mask.feed(procs.gpa, scratch.allocator(), bytes, procs.secrets, final) catch |err| switch (err) {
+            // Unmasked bytes must not reach the file: it ends here, like a failed write.
+            error.OutOfMemory => {
+                file.close(procs.io);
+                output.spill_file = null;
+                return;
+            },
+        };
+        const keep = masked[0..@intCast(@min(room, masked.len))];
         if (keep.len == 0) return;
         file.writeStreamingAll(procs.io, keep) catch |err| {
             if (err == error.NoSpaceLeft) output.machine = .disk_full;
@@ -185,6 +204,12 @@ const Output = struct {
         output.spill_written += keep.len;
     }
 
+    /// The end of the output: the held tail goes to the spill file, then the file closes.
+    fn finish(output: *Output, procs: *Procs) void {
+        output.spill_masked(procs, "", true);
+        output.close(procs.io);
+    }
+
     fn close(output: *Output, io: Io) void {
         if (output.spill_file) |file| file.close(io);
         output.spill_file = null;
@@ -192,6 +217,7 @@ const Output = struct {
 
     fn deinit(output: *Output, gpa: std.mem.Allocator, io: Io) void {
         output.close(io);
+        output.mask.deinit(gpa);
         output.head.deinit(gpa);
         output.tail.deinit(gpa);
         output.spill_path.deinit(gpa);
@@ -323,6 +349,9 @@ pub const Options = struct {
     spill_dir: []const u8,
     /// A number in the spill file names that keeps runs apart.
     spill_run: u64 = 0,
+    /// The secret values masked in each spill file besides the shapes; null: the shapes only.
+    /// Must outlive the thread.
+    secrets: ?*const secret_mask.Known = null,
     /// The bash program.
     bash: []const u8,
     /// The missing sandbox capabilities the user accepted.
@@ -351,6 +380,7 @@ pub const Procs = struct {
     spill_dir: []const u8,
     spill_run: u64,
     spill_number: u64 = 0,
+    secrets: ?*const secret_mask.Known,
     bash: []const u8,
     accepted: Capabilities,
     self_exe: []const u8,
@@ -381,6 +411,7 @@ pub const Procs = struct {
             .env_memory = .init(options.gpa),
             .spill_dir = options.spill_dir,
             .spill_run = options.spill_run,
+            .secrets = options.secrets,
             .bash = options.bash,
             .accepted = options.accepted,
             .self_exe = options.self_exe,
@@ -1000,7 +1031,7 @@ pub const Procs = struct {
             slot.output.append(procs, slot.child.stderr.data.items);
             slot.output.total += slot.child.stderr.total - slot.child.stderr.data.items.len;
         }
-        slot.output.close(procs.io);
+        slot.output.finish(procs);
         slot.ended_ns = procs.clock.monotonic_ns();
         slot.phase = .ended;
         procs.mutex.unlock(procs.io);

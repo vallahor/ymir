@@ -4,6 +4,7 @@ const testing = std.testing;
 const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const prerun_module = @import("../policy/prerun.zig");
+const secret_mask = @import("../agent/secret_mask.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -406,6 +407,32 @@ test "codemode agent tool: a result over 2000 lines keeps its head and end; the 
     defer bare.deinit();
     const cut = bare.tools().run(arena, .{ .id = "c2", .name = "codemode", .args_json = args }, &r.stop);
     try testing.expect(std.mem.find(u8, cut.text, "\nline 500\n[… 9,501 bytes cut (lines 501–1500)]\nline 1501\n") != null);
+}
+
+test "codemode agent tool: the spill file of a cut result holds the whole text with its secrets masked" {
+    var r: Run = .init();
+    defer r.deinit();
+    const arena = r.arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var known: secret_mask.Known = .{};
+    defer known.deinit(testing.allocator);
+    try known.add(testing.allocator, "hunter2" ++ "xyz", "my_key");
+    known.sort();
+    const log_dir = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(testing.io, ".", arena), "spill" });
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .mode = .off, .log_dir = log_dir, .secrets = &known };
+    defer tool.deinit();
+    // The parts keep a whole token out of the source.
+    const args = "{\"code\":\"print('ghp' .. '_ab12ab12ab12ab12ab12 hunter2' .. 'xyz') for i = 1, 3000 do print('line ' .. i) end\"}";
+    const result = tool.tools().run(arena, .{ .id = "c1", .name = "codemode", .args_json = args }, &r.stop);
+    try testing.expect(!result.is_error);
+    const head = "; whole output: ";
+    const at = std.mem.find(u8, result.text, head) orelse return error.NoCutLine;
+    const rest = result.text[at + head.len ..];
+    const path = rest[0 .. std.mem.find(u8, rest, " — read/grep it]") orelse return error.NoCutLine];
+    const whole = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, arena, .limited(1 << 20));
+    try testing.expect(std.mem.startsWith(u8, whole, "[secret: github_token] [secret: my_key]\nline 1\n"));
+    try testing.expect(std.mem.endsWith(u8, whole, "\nline 3000"));
 }
 
 test "codemode: replace_all finds, reads raw and writes through the catalog; read_all gives the bytes" {

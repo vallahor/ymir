@@ -47,7 +47,7 @@ pub const Harness = struct {
         harness.* = .{
             .gpa = options.gpa,
             .context = .{ .io = options.io, .root = options.root },
-            .spill = .{ .io = options.io, .dir = options.spill_dir, .run = options.spill_run },
+            .spill = .{ .io = options.io, .dir = options.spill_dir, .run = options.spill_run, .secrets = options.secrets },
         };
         if (options.bash.len > 0) {
             try harness.procs.start(options);

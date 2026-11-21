@@ -33,6 +33,7 @@ const transcript = @import("transcript.zig");
 const server_db = @import("../store/server_db.zig");
 const prices = @import("../spend/prices.zig");
 const tooling = @import("../codemode/tooling.zig");
+const notes = @import("notes.zig");
 
 const Native = native_module.Native;
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
@@ -264,6 +265,101 @@ test "agent core: the tool's result details go out with its end" {
     try h.native.agent().prompt("list the files");
     try pull(&h.native, &out, null);
     try testing.expect(std.mem.find(u8, out.written(), "result ran {\"command\":\"ls\"} details {\"engine\":\"native\",\"calls\":0}\n") != null);
+    try h.finish();
+}
+
+test "agent core: a result's details and nested call texts are masked, the details stay JSON" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The parts keep a whole token out of the source.
+    const token = "ghp" ++ "_ab12ab12ab12ab12ab12";
+    const nested = [_]tools_module.Nested{
+        .{ .name = "grep", .args_json = "{}", .text = "a.txt:1: " ++ token },
+        .{ .name = "read", .args_json = "{}" },
+    };
+    const result = try native_module.mask_result(arena, .{
+        .text = "out " ++ token,
+        .details = "{\"tail\":\"x " ++ token ++ "\",\"exit\":0}",
+        .nested = &nested,
+    }, null);
+    try testing.expect(std.mem.startsWith(u8, result.text, "out [secret: github_token]"));
+    try testing.expectEqualStrings("{\"tail\":\"x [secret: github_token]\",\"exit\":0}", result.details);
+    try testing.expectEqualStrings("a.txt:1: [secret: github_token]", result.nested[0].text);
+    try testing.expectEqualStrings("", result.nested[1].text);
+    // The caller's nested calls stay as they were.
+    try testing.expectEqualStrings("a.txt:1: " ++ token, nested[0].text);
+}
+
+/// Note sources that each give one line, so the order test sees every note.
+const TestSources = struct {
+    fn sources() notes.Sources {
+        return .{ .context = @ptrCast(@constCast(&VTABLE)), .vtable = &VTABLE };
+    }
+
+    const VTABLE: notes.Sources.VTable = .{ .nav = nav, .lesson = lesson, .project = project, .live_children = live_children, .status = status, .focus = focus };
+
+    fn nav(_: *anyopaque, _: std.mem.Allocator, _: notes.Call) std.mem.Allocator.Error![]const u8 {
+        return "hint: nav line";
+    }
+    fn lesson(_: *anyopaque, _: std.mem.Allocator, _: notes.Call) std.mem.Allocator.Error![]const u8 {
+        return "lesson 1 (2026-11-20): a lesson · lessons{id=1}";
+    }
+    fn project(_: *anyopaque, _: std.mem.Allocator, _: notes.Call) std.mem.Allocator.Error![]const u8 {
+        return "hint: project line";
+    }
+    fn live_children(_: *anyopaque) u32 {
+        return 2;
+    }
+    fn status(_: *anyopaque, _: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
+        return "[ymir status] w1: sleeping";
+    }
+    fn focus(_: *anyopaque, _: std.mem.Allocator, _: []const notes.Call) std.mem.Allocator.Error![]const u8 {
+        return "[ymir focus] focus line";
+    }
+};
+
+test "agent core: the notes after a batch come in their order, the last result's lines last" {
+    // A check, then a bash call with a key given twice: the second result gets every note. A
+    // script answers a request with a tool result in it with text: the second call is recorded.
+    var second: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer second.deinit();
+    try fake.write_script(&second.writer, .{ .tool_name = "bash", .tool_args = "{\"command\":\"ls\",\"command\":\"sleep 10; zig build test\"}" }, false);
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool_name = "check", .tool_args = "{\"paths\":[]}" } },
+        .{ .recorded = second.written() },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.notes = TestSources.sources();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("run the tests");
+    try pull(&h.native, &out, null);
+    const messages = h.native.history.items();
+    try testing.expectEqual(@as(usize, 6), messages.len);
+    const text = messages[4].blocks[0].tool_result.parts[0].text;
+    const want =
+        \\ran {"command":"sleep 10; zig build test"}
+        \\note: the arguments gave the key "command" more than once with different values; the last non-empty value was used.
+        \\hint: next time in one codemode script: local ok,o=check{paths={p}}; text(ok and tools.bash{command="<test>"} or o)
+        \\hint: nav line
+        \\lesson 1 (2026-11-20): a lesson · lessons{id=1}
+        \\hint: project line
+        \\hint: 2 of your workers run. Their ends and messages come as mail and their changes as [ymir status] lines in tool results: do other work, or end your turn, instead of sleep polls.
+        \\[ymir status] w1: sleeping
+        \\[ymir focus] focus line
+        \\[ymir guide] 
+    ;
+    try testing.expectEqualStrings(want, text[0..@min(text.len, want.len)]);
+    // The first call has no argument note, no chain before it and no sleep.
+    const first = messages[2].blocks[0].tool_result.parts[0].text;
+    try testing.expect(std.mem.startsWith(u8, first, "ran {\"paths\":[]}\nhint: nav line\nlesson 1 (2026-11-20): a lesson · lessons{id=1}\nhint: project line\n[ymir status] w1: sleeping\n[ymir focus] focus line\n[ymir guide] "));
     try h.finish();
 }
 

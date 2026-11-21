@@ -17,6 +17,7 @@ const proxy_module = @import("../sandbox/proxy.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const FakeClock = @import("../clock.zig").FakeClock;
 const paths = @import("../platform/paths.zig");
+const secret_mask = @import("../agent/secret_mask.zig");
 
 const WAIT_NS = 20 * std.time.ns_per_s;
 const BASH = "/bin/bash";
@@ -31,11 +32,13 @@ const Fixture = struct {
     env: []const []const u8,
     system: SystemClock,
     procs: Procs,
+    secrets: ?*const secret_mask.Known,
     no_stop: std.atomic.Value(bool) = .init(false),
 
     fn init(fixture: *Fixture) !void {
         const io = testing.io;
         fixture.system = .init(io);
+        fixture.secrets = null;
         fixture.tmp = testing.tmpDir(.{});
         errdefer fixture.tmp.cleanup();
         fixture.arena_state = .init(testing.allocator);
@@ -61,6 +64,7 @@ const Fixture = struct {
             .root = fixture.root,
             .env = fixture.env,
             .spill_dir = fixture.spill,
+            .secrets = fixture.secrets,
             .bash = BASH,
         });
     }
@@ -207,6 +211,29 @@ test "harness procs: a long output goes to a spill file with its tail in memory"
     defer testing.allocator.free(spilled);
     try testing.expectEqual(result.total, spilled.len);
     try testing.expect(std.mem.startsWith(u8, spilled, "1\n2\n3\n"));
+}
+
+test "harness procs: the spill file holds the output with its secrets masked, one split between reads too" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var known: secret_mask.Known = .{};
+    defer known.deinit(testing.allocator);
+    try known.add(testing.allocator, "hunter2" ++ "xyz", "my_key");
+    known.sort();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    fixture.secrets = &known;
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+
+    // The first secrets go to the head, then to the file when it opens; the last token comes
+    // in two writes after the head is full.
+    const result = try fixture.run(.{ .command = "printf 'hunter2''xyz ghp''_ab12ab12ab12ab12ab12\\n'; seq 1 40000; printf 'ghp'; sleep 0.2; printf '_ab12ab12ab12ab12ab12 end\\n'" });
+    try testing.expect(result.end.success());
+    try testing.expect(result.spill.len > 0);
+    const spilled = try Io.Dir.cwd().readFileAlloc(testing.io, result.spill, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(spilled);
+    try testing.expect(std.mem.startsWith(u8, spilled, "[secret: my_key] [secret: github_token]\n1\n2\n"));
+    try testing.expect(std.mem.endsWith(u8, spilled, "40000\n[secret: github_token] end\n"));
 }
 
 test "harness procs: a background job runs in its own group and can be ended" {

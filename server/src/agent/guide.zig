@@ -12,6 +12,8 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Value = std.json.Value;
 const phase_module = @import("guide_phase.zig");
+const composite_module = @import("guide_composite.zig");
+const tree_print = @import("tree_print.zig");
 
 pub const Kind = enum {
     /// A grep whose matches lie in at most 3 definitions of at most 2 files: read them by name.
@@ -108,6 +110,11 @@ pub const Context = struct {
     plan: i64 = 0,
     /// The text blocks of the answer that made the batch: its "Done when:" line.
     answer: []const []const u8 = &.{},
+    /// The codemode has mark{} and revert(m): the C1 and C4 composites use them.
+    revert: bool = false,
+    /// The batch's result texts, one per call: a failed check that stopped a kept run gets
+    /// the C1 fix in its resume line here.
+    results: [][]const u8 = &.{},
 };
 
 /// The session state of the hints.
@@ -134,6 +141,9 @@ pub const Guide = struct {
     rw_files: std.ArrayList([]u8) = .empty,
     /// The phase line's state.
     phase: phase_module.State,
+    /// The tree after the last batch: a change no edit explains is a change a command made.
+    /// Null until the first batch (`begin`) or without a working folder.
+    print: ?tree_print.Print = null,
 
     pub fn init(gpa: Allocator) Guide {
         return .{ .gpa = gpa, .phase = .init(gpa) };
@@ -164,15 +174,29 @@ pub const Guide = struct {
         return true;
     }
 
+    /// Before the first batch: the tree it starts from. Later batches start from the print
+    /// `turn` takes after each one.
+    pub fn begin(guide: *Guide, io: std.Io, cwd: []const u8) error{OutOfMemory}!void {
+        if (guide.print != null or cwd.len == 0) return;
+        guide.print = try tree_print.of(guide.gpa, io, cwd, .{});
+    }
+
     /// The guide text of one batch, each line with `PREFIX`: a hint line, or else the phase line
     /// when it differs from the last one sent; then the Edits line. A script's nested calls count
     /// as calls of the batch. Empty: none. The text lives in `arena`.
     pub fn turn(guide: *Guide, arena: Allocator, context: Context, calls: []const Call, explored: bool) error{OutOfMemory}![]const u8 {
         const state = &guide.phase;
         try state.read_done(arena, context.answer);
-        const ops = try ops_of(arena, context, calls);
+        var ops = try ops_of(arena, context, calls);
+        if (guide.print) |before| {
+            try guide.shell_change(&ops, arena, context, before);
+            // The next batch's baseline, this batch's changes in it.
+            guide.print = try tree_print.of(guide.gpa, context.io, context.cwd, .{});
+        }
         state.declared = declared(context);
-        for (ops) |op| try state.step(arena, op);
+        state.batch_edit = false;
+        for (ops.items) |op| state.batch_edit = state.batch_edit or op.kind == .mutation;
+        for (ops.items) |op| try state.step(arena, op);
         if (!state.mutated) state.phase = .explore;
         if (state.mutated) guide.mutated = true;
         guide.failed = state.phase == .failed or state.phase == .hard;
@@ -190,7 +214,19 @@ pub const Guide = struct {
         }
         const pair = try guide.lines(arena, context, ran_buffer[0..ran_count], explored);
         if (pair.hint.len > 0) return join(arena, pair.hint, pair.edits);
-        const line = try std.fmt.allocPrint(arena, "{s}{s}", .{ PREFIX, try state.line(arena) });
+        const options: composite_module.Options = .{ .io = context.io, .cwd = context.cwd, .revert = context.revert };
+        var line: []const u8 = undefined;
+        if (state.phase == .failed and try composite_module.c1_resume(state, arena, options, context.results)) {
+            // The failed check stopped a kept run: its resume line holds the C1 fix; the head alone here.
+            var head: Writer.Allocating = .init(arena);
+            head.writer.writeAll(PREFIX) catch return error.OutOfMemory;
+            state.write_failed_head(&head.writer) catch return error.OutOfMemory;
+            head.writer.writeByte('.') catch return error.OutOfMemory;
+            line = head.written();
+        } else {
+            const composite = try composite_module.composite(state, arena, options);
+            line = try std.fmt.allocPrint(arena, "{s}{s}", .{ PREFIX, try state.line(arena, composite) });
+        }
         // The line the last result ended with is still in the context: not again.
         if (eql(line, state.last_line)) return pair.edits;
         try guide.set(&state.last_line, line);
@@ -210,6 +246,25 @@ pub const Guide = struct {
         }
         const pair = try guide.lines(arena, context, ran_buffer[0..ran_count], explored);
         return join(arena, pair.hint, pair.edits);
+    }
+
+    /// A file change no edit explains. In git it is a change a command made: after the last
+    /// call that may make one. Outside git a build's outputs change the files too: before the
+    /// first such call, so a run that passes still verifies.
+    fn shell_change(guide: *Guide, ops: *std.ArrayList(phase_module.Op), arena: Allocator, context: Context, before: tree_print.Print) error{OutOfMemory}!void {
+        var mutated = false;
+        var first_shell: ?usize = null;
+        var last_shell: ?usize = null;
+        for (ops.items, 0..) |op, index| {
+            if (op.kind == .mutation) mutated = true;
+            if (!op.shell) continue;
+            if (first_shell == null) first_shell = index;
+            last_shell = index;
+        }
+        const last = last_shell orelse return;
+        if (mutated or !try tree_print.changed(guide.gpa, context.io, context.cwd, before)) return;
+        const at = if (before.git) last + 1 else first_shell.?;
+        try ops.insert(arena, at, .{ .kind = .mutation });
     }
 
     const Lines = struct { hint: []const u8, edits: []const u8 };
@@ -613,7 +668,7 @@ pub const Guide = struct {
 /// The phase ops of a batch, in run order. A script is one op that changes nothing it names
 /// itself, then one op per nested call; a script that failed with no nested call before it is a
 /// failed verification.
-fn ops_of(arena: Allocator, context: Context, calls: []const Call) error{OutOfMemory}![]const phase_module.Op {
+fn ops_of(arena: Allocator, context: Context, calls: []const Call) error{OutOfMemory}!std.ArrayList(phase_module.Op) {
     var ops: std.ArrayList(phase_module.Op) = .empty;
     for (calls) |call| {
         // A refused call ran nothing: neither a verification nor a change.
@@ -621,11 +676,13 @@ fn ops_of(arena: Allocator, context: Context, calls: []const Call) error{OutOfMe
             try ops.append(arena, .{});
             continue;
         }
-        const loc = if (call.failed) try phase_module.first_location(arena, context.io, call.text, context.cwd) else "";
+        const found: phase_module.Locations = if (call.failed) try phase_module.locations(arena, context.io, call.text, context.cwd) else .{};
+        const loc = found.loc;
         if (tool_of(call) == .codemode) {
             const args = parse(arena, call.args);
             const code = if (args) |value| text_of(value, "code") else "";
-            try ops.append(arena, .{});
+            // A script can change files through a call the guide does not see.
+            try ops.append(arena, .{ .shell = true });
             for (call.nested) |nested| {
                 if (nested.refused) {
                     try ops.append(arena, .{});
@@ -633,7 +690,11 @@ fn ops_of(arena: Allocator, context: Context, calls: []const Call) error{OutOfMe
                 }
                 var op = try phase_module.op_of(arena, context.cwd, nested.name, nested.args, nested.failed);
                 if (op.kind == .verify) op.text = code;
-                if (op.failed) op.loc = if (loc.len > 0) loc else try phase_module.first_location(arena, context.io, nested.text, context.cwd);
+                if (op.failed) {
+                    const own: phase_module.Locations = if (loc.len > 0) found else try phase_module.locations(arena, context.io, nested.text, context.cwd);
+                    op.loc = own.loc;
+                    op.locs = own.locs;
+                }
                 try ops.append(arena, op);
             }
             if (call.failed and ops.items.len == 1) {
@@ -642,10 +703,13 @@ fn ops_of(arena: Allocator, context: Context, calls: []const Call) error{OutOfMe
             continue;
         }
         var op = try phase_module.op_of(arena, context.cwd, call.name, call.args, call.failed);
-        if (op.failed) op.loc = loc;
+        if (op.failed) {
+            op.loc = loc;
+            op.locs = found.locs;
+        }
         try ops.append(arena, op);
     }
-    return ops.items;
+    return ops;
 }
 
 /// The project declares its checks: .ymir/checks.json is in the working folder.
@@ -1377,4 +1441,67 @@ test "guide: a hint replaces the phase line; a refused nested call is no change"
 test "guide: test_file knows test names and folders" {
     for ([_][]const u8{ "a_test.zig", "test_a.py", "x/a.test.ts", "a.spec.js", "tests/a.zig", "src/__tests__/a.js" }) |path| try testing.expect(test_file(path));
     for ([_][]const u8{ "a.zig", "src/latest.zig", "contest/a.zig" }) |path| try testing.expect(!test_file(path));
+}
+
+fn test_git(io: std.Io, cwd: []const u8, args: []const []const u8) !void {
+    var argv: [16][]const u8 = undefined;
+    const head = [_][]const u8{ "git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false" };
+    @memcpy(argv[0..head.len], &head);
+    @memcpy(argv[head.len..][0..args.len], args);
+    const result = try std.process.run(testing.allocator, io, .{ .argv = argv[0 .. head.len + args.len] });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    if (!result.term.success()) return error.GitFailed;
+}
+
+test "guide: a file a shell command changed is a change; the same tree again is none" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one" });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+    test_git(io, cwd, &.{ "init", "-q" }) catch return error.SkipZigTest;
+    try test_git(io, cwd, &.{ "add", "-A" });
+    try test_git(io, cwd, &.{ "commit", "-q", "-m", "a" });
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    const context: Context = .{ .io = io, .cwd = cwd };
+    try guide.begin(io, cwd);
+    // The command wrote b.txt: a change after it, with no known file.
+    const make = [_]Call{.{ .name = "bash", .args = "{\"command\":\"make\"}" }};
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "out" });
+    const changed = try guide.turn(arena.allocator(), context, &make, false);
+    try testing.expect(std.mem.startsWith(u8, changed, PREFIX ++ "Changed since the last verification: files a command changed. Next,"));
+    // The same command leaves the tree as it was: it verifies the change.
+    const checked = try guide.turn(arena.allocator(), context, &make, false);
+    try testing.expectEqualStrings(PREFIX ++ "A verification passed after the last edit of files a command changed. If it covers the request, answer; else run the one that does, once.", checked);
+    // A commit changes no file.
+    try test_git(io, cwd, &.{ "add", "-A" });
+    try test_git(io, cwd, &.{ "commit", "-q", "-m", "b" });
+    _ = try guide.turn(arena.allocator(), context, &make, false);
+    try testing.expectEqual(phase_module.Phase.checked, guide.phase.phase);
+}
+
+test "guide: a failed check that stopped a kept run keeps the line's head; the resume line gets C1" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "const a = 1;\nconst b = x;\n" });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    const edit = [_]Call{.{ .name = "edit", .args = "{\"path\":\"src/a.zig\"}" }};
+    _ = try guide.turn(arena.allocator(), .{ .io = io, .cwd = cwd }, &edit, false);
+    const stop = "src/a.zig:2:1: error: x\nresume: run r1 kept (s2's outcome stopped it before s3). If a fix lets s3 run unchanged: one call resume{run=\"r1\", code=[[...]]} runs your code, then s3 with the kept locals; s1-s2 do not run again and their effects stay. Repeat s2 in the code when it checks the fix.";
+    const check = [_]Call{.{ .name = "check", .args = "{\"paths\":[\"src\"]}", .text = stop, .failed = true }};
+    var texts = [_][]const u8{stop};
+    const line = try guide.turn(arena.allocator(), .{ .io = io, .cwd = cwd, .revert = true, .results = &texts }, &check, false);
+    try testing.expectEqualStrings(PREFIX ++ "The verification failed at src/a.zig:2 after the edits of src/a.zig.", line);
+    try testing.expect(std.mem.find(u8, texts[0], "the failed check at s2 stopped it before s3") != null);
+    try testing.expect(std.mem.endsWith(u8, texts[0], "\nresume{run=\"r1\", code=[[do\nlocal m = mark{}\ntools.edit{path=\"src/a.zig\", oldText=[=[const b = x;]=], newText=[=[<the fix>]=]}\nlocal ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); text(tools.read{path=\"src/a.zig\", offset=1, limit=11}); revert(m); return end\nend]]}"));
 }

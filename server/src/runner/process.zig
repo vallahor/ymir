@@ -361,6 +361,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const shell_env = try env_of(arena, init.environ_map);
     var sandbox_guard = guard_module.detect(gpa, io, .native());
     try guard_module.add_ps(&sandbox_guard, arena, gpa, io, folders.home);
+    // The environment's secret values, masked in each tool result of the native agent and in
+    // each spill file. They outlive the tools and the agent.
+    var secrets: secret_mask.Known = try .of_environ(gpa, init.environ_map);
+    defer secrets.deinit(gpa);
     var session_tools: SessionTools = undefined;
     session_tools.start(gpa, io, system_clock.clock(), arena, .{
         .root = if (worker_run != null) launch else root,
@@ -371,6 +375,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .stack = &loaded.stack,
         .spill_dir = try spill_module.session_folder(arena, try spill_module.root_of(arena, io, tmp), session_id),
         .spill_run = @intCast(@max(system_clock.clock().wall_ms(), 0)),
+        .secrets = &secrets,
         .guard = sandbox_guard,
         .bash = try procs_module.find_bash(arena, io, shell_env) orelse "",
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
@@ -476,9 +481,6 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
     const wants_fake = backend == .fake;
-    // The environment's secret values, masked in each tool result of the native agent.
-    var secrets: secret_mask.Known = try .of_environ(gpa, init.environ_map);
-    defer secrets.deinit(gpa);
     var models: Models = .init(gpa, io, system_clock.clock(), init.environ_map, wants_fake, .{
         .descriptor = undefined,
         .model = "",
@@ -1290,6 +1292,8 @@ const SessionTools = struct {
         stack: *const settings_layers.Stack,
         spill_dir: []const u8,
         spill_run: u64,
+        /// The secret values masked in each spill file; null: the shapes only.
+        secrets: ?*const secret_mask.Known = null,
         guard: guard_module.Guard,
         /// Empty: no bash on this machine (the bash tool says so).
         bash: []const u8,
@@ -1345,6 +1349,7 @@ const SessionTools = struct {
             .env = inputs.env,
             .spill_dir = inputs.spill_dir,
             .spill_run = inputs.spill_run,
+            .secrets = inputs.secrets,
             .bash = inputs.bash,
         });
     }

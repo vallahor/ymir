@@ -78,10 +78,13 @@ pub const agent = struct {
     pub const keepwarm = @import("agent/keepwarm.zig");
     pub const guide = @import("agent/guide.zig");
     pub const guide_phase = @import("agent/guide_phase.zig");
+    pub const guide_composite = @import("agent/guide_composite.zig");
+    pub const tree_print = @import("agent/tree_print.zig");
     pub const transcript = @import("agent/transcript.zig");
     pub const agent = @import("agent/agent.zig");
     pub const payload = @import("agent/payload.zig");
     pub const secret_mask = @import("agent/secret_mask.zig");
+    pub const notes = @import("agent/notes.zig");
     pub const file_undo = @import("agent/file_undo.zig");
 };
 
@@ -224,10 +227,13 @@ test {
     _ = agent.keepwarm;
     _ = agent.guide;
     _ = agent.guide_phase;
+    _ = agent.guide_composite;
+    _ = agent.tree_print;
     _ = agent.transcript;
     _ = agent.agent;
     _ = agent.payload;
     _ = agent.secret_mask;
+    _ = agent.notes;
     _ = agent.file_undo;
     _ = @import("agent/agent_test.zig");
     _ = @import("runner/runner_test.zig");
