@@ -737,3 +737,227 @@ test "codemode hint: the excerpt quotes the open line, then the error line, cut 
     try testing.expectEqual("\n>    1 | ".len + EXCERPT_LINE_MAX - 1 + "…".len, cut.len);
     try testing.expect(std.mem.endsWith(u8, cut, "é…"));
 }
+
+const KNOWN = [_][]const u8{
+    "read",
+    "lsp",
+};
+
+/// The hint must be `want`, byte for byte.
+fn expect_hint(code: []const u8, msg: []const u8, known: []const []const u8, want: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings(want, try hint_for(arena_state.allocator(), code, msg, known));
+}
+
+test "codemode hint: an unknown git field" {
+    try expect_hint("text(git{stat=true})", "git: unknown field stat", &.{},
+        \\git{} includes a diff stat; git{hunks=true, paths={"src/a.c"}} adds scoped patches. Use rev="HEAD" for one commit or range="A..B" for a range. stat/diff/patch/staged are not fields; index-only changes require tools.bash{command="git diff --cached"}.
+    );
+}
+
+test "codemode hint: one ref for a range, or show with log" {
+    const want =
+        \\git{paths={"src/a.c"}, hunks=true} is the uncommitted change against HEAD; rev="HEAD" is one commit; range="A..B" takes two refs; log=N is its own call (git{log=3}); show="REV:PATH" reads a file at a commit.
+    ;
+    try expect_hint("text(git{range=\"HEAD\"})", "range \"HEAD\": give A..B or A...B", &.{}, want);
+    try expect_hint("text(git{log={max=1},show=\":a\"})", "git: show takes only from=, symbols= and dir= (got log)", &.{}, want);
+}
+
+test "codemode hint: a plan field that is not supported" {
+    try expect_hint("plan{title='a', steps={{description='x'}}}", "plan.steps[1]: description is not a supported field", &.{},
+        \\signature("plan") lists action-specific fields. A create step is {title="..." (required), summary?="...", accept?={"..."} (a list)}, not description/acceptance/check/verify; updating step=N uses brief, not summary. No owner field: use who where supported. Entries do not close steps; use step_done for completion.
+    );
+}
+
+test "codemode hint: the plan's unchecked criterion" {
+    try expect_hint("text(step_done{step=1,plan=1})", "plan: criterion 1 is unchecked.", &.{}, "the step has accept criteria: close it with a check for each, step_done{step=N, checks={{n=1, pass=true, note=\"sh check.sh exit 0\"}}} (n is the criterion's number).");
+}
+
+test "codemode hint: .lines of a text result" {
+    try expect_hint("for l in string.lines(r.lines) do end", "bad argument #1 to 'lines' (string.lines: a string is required)", &.{}, "a text result's .lines is the string method (for l in r:lines() do); line data takes a plain structured read: tools.read({path=..., offset=N, limit=M}, {structured=true}).lines (with symbol= its items give first and last).");
+}
+
+test "codemode hint: ! of other languages" {
+    try expect_hint("if !x then end", "[string \"codemode\"]:1: unexpected symbol near '!'", &.{}, "Lua has no !: write not x, and a ~= b for a != b.");
+}
+
+test "codemode hint: a method without its call" {
+    try expect_hint("text(s:trim)", "[string \"codemode\"]:1: function arguments expected near ')'", &.{}, "a method takes its call: s:trim(), not s:trim (s.trim is the function, to test that it exists).");
+}
+
+test "codemode hint: if with do" {
+    try expect_hint("if a do end", "[string \"codemode\"]:1: 'then' expected near 'do'", &.{}, "Lua's if takes then: if c then ... end (do goes with while and for).");
+}
+
+test "codemode hint: a one-bracket multi-line string" {
+    try expect_hint("x = [\nabc\n]", "[string \"codemode\"]:1: unexpected symbol near '['", &.{}, "a multi-line string opens with two brackets and closes with the same level: [=[ ... ]=].");
+}
+
+test "codemode hint: an invalid long string delimiter" {
+    try expect_hint("x = [= a ]=", "[string \"codemode\"]:1: invalid long string delimiter near '[='", &.{}, "a long string opens with [, the =s, then [ again: [=[ ... ]=] (not [= ... ]=); its close has the same number of =s.");
+}
+
+test "codemode hint: a bracket left open names its line" {
+    try expect_hint("tools.edit{path=p,\nlocal x = 1", "[string \"codemode\"]:2: unexpected symbol near 'local'", &.{}, "the { that opens at line 1 (tools.edit{) is not closed before the error: close it with } (as in tools.edit{path=p, oldText=[=[a]=], newText=[=[b]=]}).");
+}
+
+test "codemode hint: a field of a call's result as a statement" {
+    try expect_hint("text(f(x)).text", "[string \"codemode\"]:1: syntax error near '.'", &.{}, "line 1: a field of a call's result alone is no statement: put the field inside the call, text(f(x).text), not text(f(x)).text.");
+}
+
+test "codemode hint: a compound assignment" {
+    try expect_hint("x = 1\nx += 1", "[string \"codemode\"]:2: syntax error near '+'", &.{}, "Lua has no +=: write x = x + y.");
+}
+
+test "codemode hint: an unfinished long string names its line and closer" {
+    try expect_hint("local s = [=[\nabc]==]\n", "[string \"codemode\"]:3: unfinished long string (starting at line 1) near '<eof>'", &.{}, "line 2: ]==] does not close the [=[ string of line 1: close it with ]=] (the same number of = on both sides).");
+    try expect_hint("local s = [==[\nabc\n", "[string \"codemode\"]:3: unfinished long string (starting at line 1) near '<eof>'", &.{}, "line 1 opens a [==[ long string that no ]==] closes, so the code ends inside it: end its text with ]==] (if the text holds ]==], use one more = on both sides).");
+}
+
+test "codemode hint: a pattern that ends in ] meets the first ]]" {
+    try expect_hint("x = s:find([[a]]])", "[string \"codemode\"]:1: ')' expected near ']'", &.{}, "line 1: [[...]] ends at the first ]]. If the final ] belongs to the pattern, use [=[...]=] so it stays inside the string.");
+}
+
+test "codemode hint: a long string closed early by its own bracket" {
+    try expect_hint("t = {a=[[x]] b=1}", "[string \"codemode\"]:1: '}' expected near 'b'", &.{}, "a long string ends at the first closing bracket of its own level (]]), so text that holds that bracket needs a higher level, one more = on both sides: [=[ ... ]=]. Check the commas between table fields too.");
+}
+
+test "codemode hint: a line that closes its long string more often than it opens one" {
+    try expect_hint("x = [[%]]+)]]", "[string \"codemode\"]:1: unexpected symbol near ']'", &.{}, "line 1: the long string ends at its first ]], which its own text holds: use [=[ ... ]=].");
+}
+
+test "codemode hint: one local for several names" {
+    try expect_hint("local a = 1, b = 2", "[string \"codemode\"]:1: unexpected symbol near '='", &.{}, "line 1: one local takes the names, then the values: local a, b = x, y (or one local per line).");
+}
+
+test "codemode hint: a join alone" {
+    try expect_hint("text(a) .. \"b\"", "[string \"codemode\"]:1: unexpected symbol near '..'", &.{}, "a join alone is no statement: put the whole expression in the call, text(a .. b), or in a local, local s = a .. b.");
+}
+
+test "codemode hint: one ) too many" {
+    try expect_hint("text(f(x)))", "[string \"codemode\"]:1: unexpected symbol near ')'", &.{}, "line 1 has 1 ')' more than '(': drop the extra ')' (each call closes once).");
+}
+
+test "codemode hint: JSON of a list with named keys" {
+    try expect_hint("store('k', {1, a = 2})", "json.encode: object keys must be strings", &.{}, "a table for JSON (json.encode, store, tool arguments) is a list {a, b} or named keys {k = v}, not both: put the list under a name ({items = {a, b}, k = v}) or make number keys text (t[tostring(n)]).");
+}
+
+test "codemode hint: a sparse JSON list" {
+    try expect_hint("store('k', {[3] = 1})", "store: sparse JSON array", &.{}, "a list for JSON has no holes (no nil between t[1] and t[#t]): fill it in order, or use text keys (t[tostring(i)]) for keys such as t[i + 10].");
+}
+
+test "codemode hint: an index of string.lines" {
+    try expect_hint("local it = string.lines(s)\ntext(it[1])", "[string \"codemode\"]:2: attempt to index a function value (local 'it')", &.{}, "string.lines(s) is an iterator, not a table, so it cannot be indexed. First line: local root; for l in string.lines(r) do root = l; break end.");
+}
+
+test "codemode hint: the length of an iterator" {
+    try expect_hint("", "[string \"codemode\"]:3: attempt to get length of a function value (local 'rows')", &.{}, "jsonl, lines, string.lines and gmatch return an iterator (a function), not a table: collect it first (local t = {}; for v in jsonl(p) do t[#t + 1] = v end), then #t and t[i] work.");
+}
+
+test "codemode hint: the tool call limit" {
+    try expect_hint("for _,f in ipairs(files) do read_all(f) end", "tool call limit (65536)", &.{}, "a script has a tool call limit: do many files in one call (tools.grep over a folder, replace_all{find=..., with=..., glob=...}, one tools.bash with a loop), or split the list over scripts with store(key, value) and load(key).");
+}
+
+test "codemode hint: a return before more statements" {
+    try expect_hint("return x\ntext(y)", "[string \"codemode\"]:2: '<eof>' expected near 'text'", &.{}, "return must be the last statement of its block: emit a value with text(v) and go on, or move the return to the end of the script.");
+}
+
+test "codemode hint: code pasted into a quoted string" {
+    try expect_hint("x = \"a\\nb", "[string \"codemode\"]:1: unfinished string near '\"a\\nb'", &.{}, "text that holds quotes, backslashes or several lines (code for oldText, newText or content) goes in long brackets, not in quotes: newText=[=[...]=] keeps it as it is, with real line breaks and no escapes.");
+}
+
+test "codemode hint: an unquoted format string in the shell" {
+    try expect_hint("tools.bash{command='git log --format=%h|%s'}", "[exit 127 · 3 ms]\nsh: %s: command not found", &.{}, "the shell split an unquoted format string: quote it, as in --format='%h %s' (| ; & and spaces end a word).");
+}
+
+test "codemode hint: a script call written as a shell command" {
+    try expect_hint("tools.bash{command='worker'}", "[exit 127 · 2 ms]\nsh: worker: command not found", &.{}, "worker is a script call, not a shell command: write it in Lua (tools.worker{...} or the helper).");
+}
+
+test "codemode hint: the facts line of bash text read as a path" {
+    try expect_hint("for l in string.lines(tools.bash{command=\"ls\"}) do read_all(l) end", "[string \"codemode\"]:40: read_all([exit 0 · 15 ms]): cannot read /tmp/w/[exit 0 · 15 ms]: Not_Exist", &.{}, "that path is the \"[exit 0 · N ms]\" line that ends tools.bash text: list files with tools.find{pattern=\"dir/*.ext\"} (one path per line) or skip lines that start with \"[exit\".");
+}
+
+test "codemode hint: a failed command names its log or the non-zero exit" {
+    try expect_hint("tools.bash{command='make > build/x.log 2>&1'}", "[exit 2 · 5 ms]\n(no output)", &.{}, "the command sent its output to a file, so the error shows none: read why it failed with tail{path=\"build/x.log\", n=30} (or tail{path=..., match=\"error\"}).");
+    try expect_hint("tools.bash{command='false'}", "[exit 1 · 4 ms]\nboom", &.{}, "a non-zero exit is an error: end the command with || true, or use local ok, out = pcall(tools.bash, {command=...}).");
+}
+
+test "codemode hint: io, os and require" {
+    try expect_hint("x = io.open('a')", "[string \"codemode\"]:1: attempt to index a nil value (global 'io')", &.{}, "io, os and require do not exist: use tools.read, tools.write or tools.bash.");
+}
+
+test "codemode hint: lines or items of a text result" {
+    try expect_hint("text(tools.read{path='a'}.lines[1])", "[string \"codemode\"]:1: attempt to index a function value (field 'lines')", &.{}, "tools.read and tools.grep return text by default; pass {structured=true} as the second argument. Plain read has lines of strings, not {line,text} objects; symbol/outline/region read has items, no top-level lines/text; symbols or kinds+body add item.text. Grep has items and truncated.");
+}
+
+test "codemode hint: a misspelt tool names the closest tool or helper" {
+    try expect_hint("tools.raed{path='a'}", "[string \"codemode\"]:1: attempt to call a nil value (field 'raed')", &KNOWN, "there is no tool \"raed\"; the closest is read: signature(\"read\") shows its arguments.");
+    try expect_hint("tools.replace_al{}", "[string \"codemode\"]:1: attempt to call a nil value (field 'replace_al')", &KNOWN, "there is no tool \"replace_al\"; the closest is the helper replace_all: call replace_all{...} without tools.");
+    try expect_hint("tools.lsp_references{}", "[string \"codemode\"]:1: attempt to call a nil value (field 'lsp_references')", &KNOWN,
+        \\there is no tool "lsp_references"; use tools.lsp{action="references", path="src/file.odin", symbol="name"}. Discover the source file first; path must not be a folder.
+    );
+    try expect_hint("tools.zzzzzzzz{}", "[string \"codemode\"]:1: attempt to call a nil value (field 'zzzzzzzz')", &KNOWN, "there is no tool \"zzzzzzzz\": ALL_TOOLS lists the tools, signature(name) shows a call's fields.");
+}
+
+test "codemode hint: string functions of other languages" {
+    try expect_hint("s:startswith('a')", "[string \"codemode\"]:1: attempt to call a nil value (method 'startswith')", &KNOWN, "Lua has no startswith: s:sub(1, #p) == p, or s:find(p, 1, true) == 1.");
+    try expect_hint("string.split(s)", "[string \"codemode\"]:1: attempt to call a nil value (field 'split')", &KNOWN, "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or string.lines(s) for lines.");
+}
+
+test "codemode hint: a for-in loop over a table" {
+    try expect_hint("for x in list do end", "[string \"codemode\"]:1: attempt to call a table value (for iterator 'for iterator')", &.{}, "a for-in loop takes an iterator, not a table: for _, v in ipairs(list) do (a list) or for k, v in pairs(t) do (keys).");
+}
+
+test "codemode hint: a field of check's boolean" {
+    try expect_hint("local r = check{paths={'a'}}\ntext(r.text)", "[string \"codemode\"]:2: attempt to index a boolean value (local 'r')", &.{}, "check{...} returns ok, report, items: local ok, report, items = check{...}; text(report); text(items). report is text, not a table; tests{...} returns one table with ok, text, failures and leaks.");
+}
+
+test "codemode hint: two names for string.lines" {
+    try expect_hint("for i, l in string.lines(s) do text(l .. 'x') end", "[string \"codemode\"]:1: attempt to concatenate a nil value (local 'l')", &.{}, "string.lines(s) gives one value per line: for l in string.lines(s) do ... end (count lines with your own n = n + 1).");
+}
+
+test "codemode hint: a boolean joined to text" {
+    try expect_hint("local ok = check{paths={'a'}}\ntext('x: ' .. ok)", "[string \"codemode\"]:2: attempt to concatenate a boolean value (local 'ok')", &.{}, "a boolean cannot join text: tostring(v) does; a call that returns ok first (local ok, out = check{...}, pcall) gives the text second.");
+}
+
+fn global_msg(comptime name: []const u8) []const u8 {
+    return "[string \"codemode\"]:1: attempt to call a nil value (global '" ++ name ++ "')";
+}
+
+test "codemode hint: an unknown global that is a tool" {
+    try expect_hint("read{path='a'}", global_msg("read"), &KNOWN, "read is a tool, not a helper: call tools.read{...}.");
+}
+
+test "codemode hint: an unknown global of other languages" {
+    try expect_hint("append(t, 1)", global_msg("append"), &KNOWN, "Lua has no append: table.insert(t, v) or t[#t + 1] = v.");
+    try expect_hint("push(t, 1)", global_msg("push"), &KNOWN, "Lua has no append: table.insert(t, v) or t[#t + 1] = v.");
+    try expect_hint("len(t)", global_msg("len"), &KNOWN, "Lua has no len: #t gives the length of a list or a string.");
+    try expect_hint("join(t, ',')", global_msg("join"), &KNOWN, "Lua has no join: table.concat(list, sep).");
+    try expect_hint("split(s)", global_msg("split"), &KNOWN, "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or string.lines(s) for lines.");
+}
+
+test "codemode hint: an unknown global names at most 3 near names, helpers before tools at each distance" {
+    const known = [_][]const u8{
+        "tail3",
+        "tail4",
+        "tail22x",
+    };
+    // Distance 1: the helper tail, then the tools; the third name ends the list.
+    try expect_hint("tail2{}", global_msg("tail2"), &known, "there is no tail2; the closest: tail, tools.tail3, tools.tail4. signature(name) shows a call's fields.");
+    // A tool at distance 1 comes before a helper at distance 2.
+    try expect_hint("tail22{}", global_msg("tail22"), &known, "there is no tail22; the closest: tools.tail22x, tail, tools.tail3. signature(name) shows a call's fields.");
+}
+
+test "codemode hint: an unknown global with no near name lists the helpers" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const want = try std.fmt.allocPrint(arena, "there is no zzzzzzzzzz: the helpers are {s}; tools.NAME{{...}} calls a tool (ALL_TOOLS lists them).", .{try std.mem.join(arena, ", ", &HELPERS)});
+    try expect_hint("zzzzzzzzzz()", global_msg("zzzzzzzzzz"), &KNOWN, want);
+}
+
+test "codemode hint: no rule gives none" {
+    try expect_hint("error('x')", "[string \"codemode\"]:1: x", &.{}, "");
+}
