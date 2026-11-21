@@ -1,5 +1,5 @@
 //! The harness: the file tools, the bash tool and the process thread behind one tool catalog.
-//! A catalog call runs on its own thread; `wait` joins it and frees its slot.
+//! A catalog call runs as an Io task (`io.async`); `wait` awaits it and frees its slot.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -21,13 +21,13 @@ const OUT_OF_MEMORY = "the tool ran out of memory";
 
 const Call = struct {
     used: bool = false,
-    thread: ?std.Thread = null,
+    /// The running call; its result is the tool result. Null while the slot is free.
+    future: ?Io.Future(Result) = null,
     arena: std.heap.ArenaAllocator = undefined,
     kind: catalog.Kind = .read,
     args_json: []const u8 = "",
     structured: bool = false,
     stop: *const std.atomic.Value(bool) = undefined,
-    result: Result = .{ .text = "" },
 };
 
 pub const Harness = struct {
@@ -121,21 +121,20 @@ pub const Harness = struct {
         call.kind = kind;
         call.structured = structured;
         call.stop = stop;
-        call.thread = null;
+        call.future = null;
         call.args_json = call.arena.allocator().dupe(u8, args_json) catch {
             call.arena.deinit();
             harness.free_call(index);
             return error.OutOfMemory;
         };
-        call.thread = std.Thread.spawn(.{}, run_call, .{ harness, index }) catch null;
-        // No thread: the call runs here.
-        if (call.thread == null) run_call(harness, index);
+        // With no free thread the Io runs the call here.
+        call.future = harness.context.io.async(run_call, .{ harness, index });
         return @fromBackingInt(@intCast(index));
     }
 
-    fn run_call(harness: *Harness, index: usize) void {
+    fn run_call(harness: *Harness, index: usize) Result {
         const call = &harness.calls[index];
-        call.result = harness.run(call.arena.allocator(), call.kind, call.args_json, call.structured, call.stop);
+        return harness.run(call.arena.allocator(), call.kind, call.args_json, call.structured, call.stop);
     }
 
     fn wait(context: *anyopaque, id: catalog.CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result {
@@ -143,16 +142,16 @@ pub const Harness = struct {
         const index: usize = @backingInt(id);
         const call = &harness.calls[index];
         assert(call.used);
-        if (call.thread) |thread| thread.join();
-        call.thread = null;
+        const result = call.future.?.await(harness.context.io);
+        call.future = null;
         defer {
             call.arena.deinit();
             harness.free_call(index);
         }
         return .{
-            .text = try arena.dupe(u8, call.result.text),
-            .details_json = try arena.dupe(u8, call.result.details_json),
-            .failed = call.result.failed,
+            .text = try arena.dupe(u8, result.text),
+            .details_json = try arena.dupe(u8, result.details_json),
+            .failed = result.failed,
         };
     }
 
