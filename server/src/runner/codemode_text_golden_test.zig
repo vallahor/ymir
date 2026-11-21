@@ -60,7 +60,6 @@ const Gap = enum {
 /// The cases that wait for a gap: a listed case that fails counts as "later", a listed case that
 /// passes fails the test, so the list only shrinks.
 const LATER = std.StaticStringMap(Gap).initComptime(.{
-    .{ "text_non_utf8", .utf8 },
     .{ "read_page", .tool_text },
     .{ "read_range", .odin_grammar },
     .{ "read_past_end", .tool_text },
@@ -90,7 +89,6 @@ const LATER = std.StaticStringMap(Gap).initComptime(.{
     .{ "tool_error", .tool_text },
     .{ "expect_fail", .trace },
     .{ "bash_secret", .trace },
-    .{ "big_output", .tool_text },
 });
 
 fn git(io: std.Io, cwd: []const u8, args: []const []const u8) !void {

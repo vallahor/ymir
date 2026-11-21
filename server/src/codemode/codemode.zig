@@ -23,6 +23,7 @@ const value = @import("../lua/value.zig");
 const eval = @import("../lua/eval.zig");
 const lib = @import("../lua/lib.zig");
 const json = @import("../lua/json.zig");
+const support_json = @import("../lua/support/json.zig");
 const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
@@ -332,7 +333,10 @@ fn host_out(context: *anyopaque, kind: lua_host.Kind, text: []const u8) std.Io.W
     };
 }
 
-fn keep_out(runner: *Runner, kind: lua_host.Kind, text: []const u8) Allocator.Error!void {
+fn keep_out(runner: *Runner, kind: lua_host.Kind, raw: []const u8) Allocator.Error!void {
+    // The text goes to the model as JSON text: bytes that are not UTF-8 become U+FFFD here,
+    // once. The error stays raw until the report: a tool's error is compared whole.
+    const text = if (kind == .err) raw else try support_json.valid_utf8(runner.arena, raw) orelse raw;
     switch (kind) {
         .text => {
             try runner.texts.appendSlice(runner.arena, text);
@@ -1041,7 +1045,8 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
                 try part(&w, arena, try std.fmt.allocPrint(arena, "tool error: {s}", .{runner.failed_tool}), runner.err);
             } else {
                 line = error_line(runner.err);
-                try part(&w, arena, runner.failure_head, if (runner.err.len > 0) runner.err else "the script failed");
+                const message = try support_json.valid_utf8(arena, runner.err) orelse runner.err;
+                try part(&w, arena, runner.failure_head, if (message.len > 0) message else "the script failed");
                 const quoted = try with_excerpt(arena, "", source, line);
                 try w.appendSlice(arena, quoted);
             }
