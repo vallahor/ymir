@@ -1,7 +1,8 @@
 //! The recorded codemode golden: 60 scripts with the text and the calls the codemode
 //! evaluator must give on one fake catalog. A case that calls a helper this server does not
 //! have yet counts as not run, not as a failure. The diffs and the counts go to the metric file
-//! (metric.zig).
+//! (metric.zig). A case whose recording depends on the old evaluator's internals keeps its
+//! number and has the expected value of this server, with the reason in its `reason` field.
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -20,6 +21,8 @@ const Row = struct {
     catalog: []const u8 = "",
     text: []const u8,
     calls: []const u8,
+    /// Why the expected value differs from the recording ("": it does not).
+    reason: []const u8 = "",
 };
 
 /// The tools of the golden catalog when a case gives none.
@@ -226,24 +229,6 @@ fn not_run(text: []const u8) bool {
     return false;
 }
 
-const PRELUDE_ID = "[string \"ymir-prelude\"]:";
-
-/// The text with each prelude line number as N: the helpers' own line numbers are not part of
-/// what a script sees.
-fn without_prelude_lines(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var rest = text;
-    while (std.mem.find(u8, rest, PRELUDE_ID)) |at| {
-        try out.appendSlice(arena, rest[0 .. at + PRELUDE_ID.len]);
-        var end = at + PRELUDE_ID.len;
-        while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') end += 1;
-        try out.append(arena, 'N');
-        rest = rest[end..];
-    }
-    try out.appendSlice(arena, rest);
-    return out.items;
-}
-
 /// The bytes of a diff line: an escaped window fits a metric line.
 const DIFF_BYTES_MAX = 900;
 
@@ -279,7 +264,7 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, row.catalog) };
         var stop: std.atomic.Value(bool) = .init(false);
         const result = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, .{ .stop = &stop });
-        const same_text = std.mem.eql(u8, try without_prelude_lines(arena, row.text), try without_prelude_lines(arena, result.text));
+        const same_text = std.mem.eql(u8, row.text, result.text);
         const same_calls = std.mem.eql(u8, row.calls, fake.calls.items);
         if (same_text and same_calls) {
             passed += 1;

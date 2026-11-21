@@ -163,6 +163,13 @@ test "codemode helpers: lines, read_json and jsonl read exact bytes" {
     });
 }
 
+test "codemode helpers: a helper error names the line of the script call and the helper" {
+    try expect_cases(&.{
+        .{ .source = "local ok, e = pcall(function()\n  return lines(5)\nend) return e", .text = "[string \"codemode\"]:2: lines(number): a path string is required" },
+        .{ .source = "local x = 1\nlocal ok, e = pcall(function() local y = 2\n\n  return read_lines{path='a.txt'} end) return e", .text = "[string \"codemode\"]:4: read_lines: lines is required; fields: path, lines" },
+    });
+}
+
 test "codemode helpers: read_lines gives the numbered lines and the lines past the end" {
     try expect_cases(&.{
         .{ .source = "return read_lines{path='a.txt', lines={3, '1-2', 5}}", .text = "     1\tl1\n     2\tl2\n     3\tl3\n[past the end (3 lines): 5]", .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n" },
