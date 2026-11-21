@@ -1,0 +1,1106 @@
+//! Scout queries: one call reads the files under at most four roots once, then runs up to eight
+//! queries over them in order (orient, files, symbols, body, occurrences, references,
+//! definition). A query may take the rows of an earlier one (`from`). Every query shares the
+//! same entry, source and parse bounds, and the queries split the packet's byte budget, so a
+//! later query is not starved by an earlier one. A bound that stops a scan marks the query
+//! partial and names the bound: a missing row then does not prove absence.
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const JsonValue = std.json.Value;
+const packet_module = @import("packet.zig");
+const tree_module = @import("tree.zig");
+const finder_module = @import("finder.zig");
+const line_finder = @import("line_finder.zig");
+const store_module = @import("store.zig");
+
+const Op = packet_module.Op;
+const Packet = packet_module.Packet;
+const QueryResult = packet_module.QueryResult;
+const Group = packet_module.Group;
+const Symbol = packet_module.Symbol;
+const Range = packet_module.Range;
+const Rest = packet_module.Rest;
+const Unsearched = packet_module.Unsearched;
+const Tree = tree_module.Tree;
+const Finder = finder_module.Finder;
+const Def = finder_module.Def;
+
+pub const QUERIES_MAX: u32 = 8;
+pub const ROOTS_MAX: u32 = 4;
+/// Rows a query returns at most (its `limit`).
+pub const ROWS_MAX: u32 = 128;
+/// The default page of an occurrences or references query.
+const HITS_DEFAULT: u32 = 8;
+/// A hit line in the compact view is cut after this many bytes.
+const LINE_BYTES_MAX: u32 = 100;
+/// The enclosing name of a hit row is cut after this many bytes.
+const DEF_BYTES_MAX: u32 = 48;
+/// Per-file counts listed after a page of hits, and test files listed.
+const REST_MAX: u32 = 8;
+/// Unread parts of a scope listed by size; the rest are summed in one "…" entry.
+const UNSEARCHED_MAX: u32 = 8;
+/// An orient excerpt: the first lines of a declaration file, cut after a line past the bytes.
+const HEAD_LINES_MAX: u32 = 160;
+const EXCERPT_BYTES_MAX: u32 = 480;
+/// A file with a zero byte in its first bytes is binary: listed, never searched.
+const BINARY_PROBE_BYTES: u32 = 8000;
+/// The rendered bytes of one packet at most.
+pub const PACKET_BYTES_MAX: u32 = 24 * 1024;
+
+pub const Bounds = struct {
+    /// Directory entries a call lists at most.
+    entries_max: u32 = 20_000,
+    /// Source bytes a call loads at most.
+    source_bytes_max: u32 = 16 * 1024 * 1024,
+    /// A larger file is listed but not searched.
+    file_bytes_max: u32 = 256 * 1024,
+    /// Files a call parses for definitions at most.
+    parses_max: u32 = 64,
+    packet_bytes_max: u32 = PACKET_BYTES_MAX,
+};
+
+pub const View = enum { compact, full };
+
+pub const Target = struct {
+    path: []const u8 = "",
+    name: []const u8 = "",
+    first: u32 = 0,
+};
+
+pub const Query = struct {
+    id: []const u8,
+    op: Op,
+    path: []const u8 = "",
+    symbol: []const u8 = "",
+    pattern: []const u8 = "",
+    from: []const u8 = "",
+    target: Target = .{},
+    offset: u32 = 0,
+    limit: u32 = ROWS_MAX,
+};
+
+pub const Request = struct {
+    roots: []const []const u8,
+    queries: []const Query,
+    view: View = .compact,
+    /// The text is the JSON details, not the rows.
+    json: bool = false,
+};
+
+pub const Parsed = union(enum) {
+    request: Request,
+    failure: []const u8,
+};
+
+const Control = enum { path, paths, queries, view, watch, json };
+const Field = enum { id, op, path, symbol, pattern, text, query, from, offset, limit, target, glob };
+const TargetField = enum { path, name, first };
+
+const OPS = std.StaticStringMap(Op).initComptime(.{
+    .{ "orient", .orient },
+    .{ "files", .files },
+    .{ "symbols", .symbols },
+    .{ "body", .body },
+    .{ "occurrences", .occurrences },
+    .{ "search", .occurrences },
+    .{ "grep", .occurrences },
+    .{ "text", .occurrences },
+    .{ "references", .references },
+    .{ "definition", .definition },
+});
+
+const VIEWS = std.StaticStringMap(View).initComptime(.{
+    .{ "compact", .compact },
+    .{ "summary", .compact },
+    .{ "paths", .compact },
+    .{ "full", .full },
+});
+
+fn get(v: JsonValue, name: []const u8) ?JsonValue {
+    return switch (v) {
+        .object => |o| o.get(name),
+        else => null,
+    };
+}
+
+fn string_of(v: ?JsonValue) ?[]const u8 {
+    const x = v orelse return null;
+    return switch (x) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+/// A path relative to the project with `/` between parts and no `.` or `..` part; "." is the
+/// root. Null: the path leaves the project.
+pub fn clean_path(arena: Allocator, raw: []const u8) Allocator.Error!?[]const u8 {
+    if (raw.len > 0 and (raw[0] == '/' or raw[0] == '\\')) return null;
+    if (raw.len > 1 and raw[1] == ':') return null;
+    var parts: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, raw, '/');
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) return null;
+        try parts.append(arena, part);
+    }
+    if (parts.items.len == 0) return ".";
+    return try std.mem.join(arena, "/", parts.items);
+}
+
+/// `path` is `scope` or inside it.
+fn under(path: []const u8, scope: []const u8) bool {
+    if (std.mem.eql(u8, scope, ".") or std.mem.eql(u8, path, scope)) return true;
+    return path.len > scope.len and std.mem.startsWith(u8, path, scope) and path[scope.len] == '/';
+}
+
+fn inside(path: []const u8, roots: []const []const u8) bool {
+    for (roots) |root| {
+        if (under(path, root)) return true;
+    }
+    return false;
+}
+
+fn join(arena: Allocator, dir: []const u8, name: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.eql(u8, dir, ".")) return arena.dupe(u8, name);
+    return std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, name });
+}
+
+/// The request of a scout call, checked: every error is a message a model can act on.
+pub fn parse(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
+    if (v != .object) return .{ .failure = "scout arguments must be an object" };
+    var request: Request = .{ .roots = &.{}, .queries = &.{} };
+    var it = v.object.iterator();
+    while (it.next()) |entry| {
+        const control = std.meta.stringToEnum(Control, entry.key_ptr.*) orelse
+            return .{ .failure = try std.fmt.allocPrint(arena, "unknown scout control: {s}", .{entry.key_ptr.*}) };
+        const x = entry.value_ptr.*;
+        switch (control) {
+            .path, .paths, .queries => {},
+            .view => request.view = VIEWS.get(string_of(x) orelse "") orelse
+                return .{ .failure = "view must be \"compact\" (identities; \"summary\" and \"paths\" are aliases) or \"full\" (bodies); narrow the listing with path or paths" },
+            .watch, .json => {
+                if (x != .bool) return .{ .failure = "watch/json must be boolean" };
+                if (control == .watch and x.bool) return .{ .failure = "scout watch=true is unsupported" };
+                if (control == .json) request.json = x.bool;
+            },
+        }
+    }
+    const roots = switch (try parse_roots(arena, v)) {
+        .request => |r| r.roots,
+        .failure => |f| return .{ .failure = f },
+    };
+    request.roots = roots;
+    const all = get(v, "queries") orelse return .{ .failure = "queries must contain 1..8 objects" };
+    if (all != .array or all.array.items.len == 0 or all.array.items.len > QUERIES_MAX) return .{ .failure = "queries must contain 1..8 objects" };
+    const queries = try arena.alloc(Query, all.array.items.len);
+    for (all.array.items, queries, 0..) |x, *q, index| {
+        if (try parse_query(arena, x, queries[0..index], roots, q)) |failure| return .{ .failure = failure };
+    }
+    request.queries = queries;
+    return .{ .request = request };
+}
+
+fn parse_roots(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
+    const one = get(v, "path");
+    const many = get(v, "paths");
+    if (one == null and many == null) return .{ .failure = "composed scout requires explicit path or paths" };
+    if (one != null and many != null) return .{ .failure = "path and paths are mutually exclusive" };
+    var raw: std.ArrayList([]const u8) = .empty;
+    if (one) |p| {
+        try raw.append(arena, string_of(p) orelse return .{ .failure = "path must be a string" });
+    } else {
+        const list = many.?;
+        if (list != .array or list.array.items.len == 0 or list.array.items.len > ROOTS_MAX) return .{ .failure = "paths must contain 1..4 roots" };
+        for (list.array.items) |x| {
+            const p = string_of(x) orelse return .{ .failure = "paths must contain nonempty strings" };
+            if (std.mem.trim(u8, p, " \t").len == 0) return .{ .failure = "paths must contain nonempty strings" };
+            try raw.append(arena, p);
+        }
+    }
+    const roots = try arena.alloc([]const u8, raw.items.len);
+    for (raw.items, roots) |p, *root| {
+        root.* = try clean_path(arena, p) orelse return .{ .failure = "scout path must be inside the project" };
+    }
+    return .{ .request = .{ .roots = roots, .queries = &.{} } };
+}
+
+/// Fills `q` from `x`; the failure text, or null.
+fn parse_query(arena: Allocator, x: JsonValue, earlier: []const Query, roots: []const []const u8, q: *Query) Allocator.Error!?[]const u8 {
+    if (x != .object) return "query must be an object";
+    var op_name: []const u8 = "";
+    var text_given: ?[]const u8 = null;
+    var offset: ?JsonValue = null;
+    var limit: ?JsonValue = null;
+    q.* = .{ .id = "", .op = .orient };
+    var it = x.object.iterator();
+    while (it.next()) |entry| {
+        const field = std.meta.stringToEnum(Field, entry.key_ptr.*) orelse return try std.fmt.allocPrint(arena, "unknown query field: {s}; use id, op, path, symbol, pattern (text or query for occurrences), from, target, offset or limit", .{entry.key_ptr.*});
+        const y = entry.value_ptr.*;
+        switch (field) {
+            .id, .op, .path, .symbol, .pattern, .text, .query, .from => {
+                const s = string_of(y) orelse return "query string field has wrong type";
+                switch (field) {
+                    .id => q.id = s,
+                    .op => op_name = s,
+                    .path => q.path = s,
+                    .symbol => q.symbol = s,
+                    .pattern => q.pattern = s,
+                    .from => q.from = s,
+                    .text, .query => {
+                        if (text_given) |old| {
+                            if (!std.mem.eql(u8, old, s)) return "conflicting pattern, text or query; keep one literal selector, e.g. {\"id\":\"hits\",\"op\":\"occurrences\",\"pattern\":\"literal\"}";
+                        }
+                        text_given = s;
+                    },
+                    else => unreachable,
+                }
+            },
+            .offset => offset = y,
+            .limit => limit = y,
+            .target => {
+                if (y != .object) return "target must be an object";
+                var target_it = y.object.iterator();
+                while (target_it.next()) |t| {
+                    const target_field = std.meta.stringToEnum(TargetField, t.key_ptr.*) orelse return "unknown target field";
+                    switch (target_field) {
+                        .path => q.target.path = string_of(t.value_ptr.*) orelse return "target path/name must be strings",
+                        .name => q.target.name = string_of(t.value_ptr.*) orelse return "target path/name must be strings",
+                        .first => {
+                            const n = t.value_ptr.*;
+                            if (n != .integer or n.integer < 1 or n.integer > std.math.maxInt(u32)) return "target first must be positive";
+                            q.target.first = @intCast(n.integer);
+                        },
+                    }
+                }
+            },
+            .glob => return "query field \"glob\" is unsupported: narrow with path or paths; literal text goes in pattern, e.g. {\"id\":\"hits\",\"op\":\"occurrences\",\"path\":\"src/ui\",\"pattern\":\"filter\"}",
+        }
+    }
+    if (q.id.len == 0) return "query id is required";
+    q.op = OPS.get(op_name) orelse return try std.fmt.allocPrint(arena, "unknown query op \"{s}\"; supported ops: orient, files, symbols, body, occurrences (search; text/pattern literal), references, definition", .{op_name});
+    if (text_given) |t| {
+        if (q.op != .occurrences) return "text and query are only supported for search/occurrences; use {\"id\":\"hits\",\"op\":\"occurrences\",\"pattern\":\"literal\"}";
+        if (q.pattern.len > 0 and !std.mem.eql(u8, q.pattern, t)) return "conflicting pattern, text or query; keep one literal selector, e.g. {\"id\":\"hits\",\"op\":\"occurrences\",\"pattern\":\"literal\"}";
+        q.pattern = t;
+    }
+    const has_target = q.target.path.len > 0 or q.target.name.len > 0 or q.target.first > 0;
+    if (q.op == .occurrences and (q.symbol.len > 0 or (has_target and q.from.len == 0))) return "literal search does not accept symbol/target; use {\"id\":\"hits\",\"op\":\"occurrences\",\"pattern\":\"literal\"}, or symbols with symbol and a dependent body query";
+    if (q.pattern.len > 0 and q.op != .files and q.op != .occurrences) return "pattern is supported only for files and occurrences";
+    if (q.symbol.len > 0 and (q.op == .orient or q.op == .files or q.op == .occurrences)) return "symbol is not supported for this op";
+    if (q.from.len > 0 and (q.op == .orient or q.op == .files)) return "from is not supported for orient/files";
+    var prior = q.from.len == 0;
+    for (earlier) |old| {
+        if (std.mem.eql(u8, old.id, q.id)) return "duplicate query id";
+        if (std.mem.eql(u8, old.id, q.from)) prior = true;
+    }
+    if (!prior) return try std.fmt.allocPrint(arena, "from=\"{s}\" names no earlier query in this call: from takes the id of a query listed before it in the same queries; repeat an earlier result's query in this call", .{q.from});
+    const default_limit = if (q.op == .occurrences or q.op == .references) HITS_DEFAULT else ROWS_MAX;
+    q.offset = option(offset, 0, 0) orelse return "invalid query offset/limit";
+    q.limit = option(limit, default_limit, 1) orelse return "invalid query offset/limit";
+    if (q.limit > ROWS_MAX) return "invalid query offset/limit";
+    if (q.op == .occurrences and q.pattern.len == 0 and q.from.len == 0) return "occurrences requires pattern or from";
+    if ((q.op == .body or q.op == .definition or q.op == .references) and q.symbol.len == 0 and q.from.len == 0) return "operation requires symbol or from";
+    if (q.path.len > 0) {
+        q.path = try clean_path(arena, q.path) orelse return "query path must be inside the project";
+        if (!inside(q.path, roots)) return "query path exceeds explicit roots";
+    }
+    if (q.target.path.len > 0) {
+        q.target.path = try clean_path(arena, q.target.path) orelse return "target path must be inside the project";
+        if (!inside(q.target.path, roots)) return "target path exceeds explicit roots";
+    }
+    return null;
+}
+
+/// An integer option: `default` when absent, null when it is not an integer of at least `min`.
+fn option(v: ?JsonValue, default: u32, min: u32) ?u32 {
+    const x = v orelse return default;
+    const n: i64 = switch (x) {
+        .integer => |i| i,
+        .float => |f| if (@floor(f) == f and f >= 0 and f <= std.math.maxInt(u32)) @intFromFloat(f) else return null,
+        else => return null,
+    };
+    if (n < min or n > std.math.maxInt(u32)) return null;
+    return @intCast(n);
+}
+
+const Source = struct {
+    path: []const u8,
+    kind: tree_module.Kind,
+    language: ?line_finder.Language,
+    /// The root the source was found under; the source itself when the root is a file.
+    root: []const u8,
+    alone: bool,
+    data: []const u8 = "",
+    /// The data is the whole file.
+    measured: bool = false,
+    /// The file was over the file or source bound: its content is unknown.
+    source_limit: bool = false,
+    parsed: bool = false,
+    parse_skipped: bool = false,
+    /// Null: not parsed, or no definition finder for the language.
+    defs: ?[]const Def = null,
+};
+
+const Scan = struct {
+    arena: Allocator,
+    tree: Tree,
+    finder: Finder,
+    bounds: Bounds,
+    entries_left: u32,
+    source_left: u32,
+    parses: u32 = 0,
+    partial: bool = false,
+    entries_out: bool = false,
+};
+
+const Node = struct { path: []const u8, kind: tree_module.Kind };
+
+fn entry_less(_: void, a: tree_module.Entry, b: tree_module.Entry) bool {
+    return std.mem.order(u8, a.name, b.name) == .lt;
+}
+
+/// The files and folders under `root`, names sorted in each folder; hidden names (a leading
+/// `.`) are left out.
+fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
+    var nodes: std.ArrayList(Node) = .empty;
+    var stack: std.ArrayList([]const u8) = .empty;
+    try stack.append(scan.arena, root);
+    // Each folder is listed once, and every listed entry is charged to the entry bound.
+    while (stack.pop()) |dir| {
+        const entries = try scan.tree.list(scan.arena, dir);
+        const sorted = try scan.arena.dupe(tree_module.Entry, entries);
+        std.mem.sort(tree_module.Entry, sorted, {}, entry_less);
+        const start = nodes.items.len;
+        for (sorted) |entry| {
+            if (entry.name.len == 0 or entry.name[0] == '.') continue;
+            if (scan.entries_left == 0) {
+                scan.partial = true;
+                scan.entries_out = true;
+                break;
+            }
+            scan.entries_left -= 1;
+            try nodes.append(scan.arena, .{ .path = try join(scan.arena, dir, entry.name), .kind = entry.kind });
+        }
+        var index = nodes.items.len;
+        while (index > start) {
+            index -= 1;
+            if (nodes.items[index].kind == .directory) try stack.append(scan.arena, nodes.items[index].path);
+        }
+    }
+    return nodes.items;
+}
+
+const MARKERS = [_][]const u8{
+    "README.md",    "README",     "AGENTS.md", "Makefile",       "build.zig",      "build.zig.zon",
+    "package.json", "Cargo.toml", "go.mod",    "pyproject.toml", "CMakeLists.txt",
+};
+
+fn base_name(path: []const u8) []const u8 {
+    const cut = std.mem.findScalarLast(u8, path, '/') orelse return path;
+    return path[cut + 1 ..];
+}
+
+/// A file orient shows the head of: a readme, an agent guide, a build or package manifest, a
+/// shell script.
+fn declaration(path: []const u8) bool {
+    const base = base_name(path);
+    for (MARKERS) |marker| {
+        if (std.mem.eql(u8, base, marker)) return true;
+    }
+    return std.mem.endsWith(u8, base, ".sh");
+}
+
+/// Load and row order: folders and source code, then prose and data, then unknown files.
+fn tier(node: Node) u32 {
+    if (node.kind == .directory or declaration(node.path)) return 0;
+    const language = line_finder.language_of(node.path) orelse return 2;
+    return switch (language) {
+        .markdown, .json, .yaml, .toml => 1,
+        else => 0,
+    };
+}
+
+const TIERS: u32 = 3;
+
+fn needed(queries: []const Query, path: []const u8) bool {
+    for (queries) |q| {
+        if (q.from.len > 0 and q.op != .occurrences) continue;
+        if (q.path.len > 0 and !under(path, q.path)) continue;
+        switch (q.op) {
+            .orient => if (declaration(path)) return true,
+            .files => {},
+            else => return true,
+        }
+    }
+    return false;
+}
+
+fn load(scan: *Scan, source: *Source) Allocator.Error!void {
+    const bytes_max = @min(scan.bounds.file_bytes_max, scan.source_left);
+    const read = try scan.tree.read(scan.arena, source.path, bytes_max);
+    if (read.too_big) {
+        source.source_limit = true;
+        scan.partial = true;
+        return;
+    }
+    if (read.missing) return;
+    scan.source_left -= @intCast(read.data.len);
+    const probe = read.data[0..@min(read.data.len, BINARY_PROBE_BYTES)];
+    if (std.mem.findScalar(u8, probe, 0) != null) return;
+    source.data = read.data;
+    source.measured = true;
+}
+
+/// Every file and folder under the roots, once, in tier order; the files a query reads are
+/// loaded, source code first, so the source bound stops in prose and data before code.
+fn collect(scan: *Scan, roots: []const []const u8, queries: []const Query) Allocator.Error![]Source {
+    var sources: std.ArrayList(Source) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (roots) |root| {
+        const kind = scan.tree.kind(root) orelse continue;
+        if (kind == .file) {
+            if (seen.contains(root)) continue;
+            try seen.put(scan.arena, root, {});
+            var source: Source = .{ .path = root, .kind = .file, .language = line_finder.language_of(root), .root = root, .alone = true };
+            if (needed(queries, root)) try load(scan, &source);
+            try sources.append(scan.arena, source);
+            continue;
+        }
+        const nodes = try walk(scan, root);
+        for (0..TIERS) |t| {
+            for (nodes) |node| {
+                if (tier(node) != t or seen.contains(node.path)) continue;
+                try seen.put(scan.arena, node.path, {});
+                var source: Source = .{ .path = node.path, .kind = node.kind, .language = line_finder.language_of(node.path), .root = root, .alone = false };
+                if (node.kind == .file and needed(queries, node.path)) try load(scan, &source);
+                try sources.append(scan.arena, source);
+            }
+        }
+    }
+    return sources.items;
+}
+
+/// Parses a loaded source once under the shared parse bound.
+fn parse_source(scan: *Scan, source: *Source) Allocator.Error!void {
+    if (source.parsed or !source.measured) return;
+    if (scan.parses >= scan.bounds.parses_max) {
+        source.parse_skipped = true;
+        return;
+    }
+    source.parsed = true;
+    scan.parses += 1;
+    source.defs = try scan.finder.defs(scan.arena, source.path, source.data);
+}
+
+/// The part of folder `base` that holds `path`: base/<first part>, or base for a file in it.
+fn part_of(arena: Allocator, base: []const u8, path: []const u8) Allocator.Error![]const u8 {
+    var rest = path;
+    if (!std.mem.eql(u8, base, ".")) {
+        if (!(path.len > base.len and std.mem.startsWith(u8, path, base) and path[base.len] == '/')) return base;
+        rest = path[base.len + 1 ..];
+    }
+    const cut = std.mem.findScalar(u8, rest, '/') orelse return base;
+    return join(arena, base, rest[0..cut]);
+}
+
+/// The first part of a definition name: a heading's later words and a cut mark are not in the
+/// source as written.
+fn name_key(name: []const u8) []const u8 {
+    var key = name;
+    if (std.mem.findAny(u8, key, " \t")) |cut| key = key[0..cut];
+    if (std.mem.endsWith(u8, key, "…")) key = key[0 .. key.len - "…".len];
+    return key;
+}
+
+/// A line cut at a UTF-8 boundary, with a cut mark.
+fn clip(arena: Allocator, line: []const u8, bytes_max: u32) Allocator.Error![]const u8 {
+    if (line.len <= bytes_max) return line;
+    var k: usize = bytes_max;
+    while (k > 0 and (line[k] & 0xC0) == 0x80) k -= 1;
+    return std.fmt.allocPrint(arena, "{s}…", .{line[0..k]});
+}
+
+/// A test file by its path: name_test.ext, test_name.ext, name.test.ext, name.spec.ext, or a
+/// file under a tests, test, testdata or __tests__ folder.
+pub fn is_test(path: []const u8) bool {
+    const base = base_name(path);
+    if (std.mem.find(u8, base, "_test.") != null or std.mem.startsWith(u8, base, "test_")) return true;
+    if (std.mem.find(u8, base, ".test.") != null or std.mem.find(u8, base, ".spec.") != null) return true;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (it.peek() == null) break; // the base name
+        for ([_][]const u8{ "tests", "test", "testdata", "__tests__" }) |dir| {
+            if (std.mem.eql(u8, part, dir)) return true;
+        }
+    }
+    return false;
+}
+
+fn names_test(text: []const u8) bool {
+    return std.ascii.findIgnoreCase(text, "test") != null or std.ascii.findIgnoreCase(text, "spec") != null;
+}
+
+/// An occurrences query shows hits in test files as per-file counts, unless its pattern or path
+/// names a test, or no other file in its scope holds the pattern.
+fn hide_tests(q: Query, sources: []const Source) bool {
+    if (q.pattern.len == 0 or names_test(q.pattern) or names_test(q.path)) return false;
+    for (sources) |source| {
+        if (q.path.len > 0 and !under(source.path, q.path)) continue;
+        if (source.data.len > 0 and !is_test(source.path) and std.mem.find(u8, source.data, q.pattern) != null) return true;
+    }
+    return false;
+}
+
+fn find_source(sources: []const Source, path: []const u8) ?usize {
+    for (sources, 0..) |source, index| {
+        if (std.mem.eql(u8, source.path, path)) return index;
+    }
+    return null;
+}
+
+fn find_result(previous: []const QueryResult, id: []const u8) ?*const QueryResult {
+    for (previous) |*old| {
+        if (std.mem.eql(u8, old.id, id)) return old;
+    }
+    return null;
+}
+
+fn target_allows(target: Target, path: []const u8, name: []const u8, first: u32) bool {
+    if (target.path.len > 0 and !std.mem.eql(u8, target.path, path)) return false;
+    if (target.name.len > 0 and !std.mem.eql(u8, target.name, name)) return false;
+    if (target.first > 0 and target.first != first) return false;
+    return true;
+}
+
+/// The lines `first`..`last` of `data` joined by "\n", cut after the line that passes
+/// `bytes_max`; the last line kept.
+fn excerpt(arena: Allocator, data: []const u8, first: u32, last: u32, bytes_max: u32) Allocator.Error!struct { text: []const u8, last: u32 } {
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, data, '\n');
+    var number: u32 = 0;
+    var kept: u32 = first - 1;
+    while (it.next()) |raw| {
+        number += 1;
+        if (number < first) continue;
+        if (number > last or out.items.len > bytes_max) break;
+        // The empty piece after a last line end is not a line.
+        if (raw.len == 0 and it.peek() == null) break;
+        if (number > first) try out.append(arena, '\n');
+        try out.appendSlice(arena, std.mem.trimEnd(u8, raw, "\r"));
+        kept = number;
+    }
+    return .{ .text = out.items, .last = @max(kept, first) };
+}
+
+const Counts = std.StringArrayHashMapUnmanaged(u32);
+
+fn add_count(arena: Allocator, counts: *Counts, key: []const u8, n: u32) Allocator.Error!void {
+    const slot = try counts.getOrPut(arena, key);
+    if (!slot.found_existing) slot.value_ptr.* = 0;
+    slot.value_ptr.* += n;
+}
+
+fn unsearched_more(_: void, a: Unsearched, b: Unsearched) bool {
+    return a.files > b.files;
+}
+
+/// Runs one query over the sources; `previous` holds the results of the queries before it.
+fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryResult, full: bool) Allocator.Error!QueryResult {
+    const arena = scan.arena;
+    var r: QueryResult = .{ .id = q.id, .op = q.op, .partial = scan.partial };
+    var names: std.ArrayList([]const u8) = .empty;
+    var candidates: std.ArrayList(Symbol) = .empty;
+    if (q.symbol.len > 0) try names.append(arena, q.symbol);
+    var from_hits = false;
+    var parse_skipped = false;
+    if (q.from.len > 0) {
+        const old = find_result(previous, q.from).?;
+        r.partial = r.partial or old.partial;
+        if (old.op == .occurrences) {
+            // The hits' enclosing definitions are the targets.
+            from_hits = true;
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            for (old.groups.items) |g| for (g.ranges.items) |span| {
+                const index = find_source(sources, span.path) orelse continue;
+                try parse_source(scan, &sources[index]);
+                if (sources[index].parse_skipped) parse_skipped = true;
+                const d = finder_module.enclosing(sources[index].defs orelse continue, span.first) orelse continue;
+                const key = try std.fmt.allocPrint(arena, "{s}:{s}:{d}", .{ span.path, d.name, d.first });
+                if (seen.contains(key)) continue;
+                try seen.put(arena, key, {});
+                try candidates.append(arena, .{ .path = span.path, .name = d.name, .kind = d.kind, .first = d.first, .last = d.last });
+                try names.append(arena, d.name);
+            };
+        } else {
+            for (old.groups.items) |g| for (g.symbols.items) |sym| {
+                if (!target_allows(q.target, sym.path, sym.name, sym.first)) continue;
+                try candidates.append(arena, sym);
+                try names.append(arena, sym.name);
+            };
+        }
+        if (candidates.items.len == 0) {
+            r.status = .unresolved;
+            r.coverage = .unresolved;
+            if (parse_skipped) r.partial = true;
+            if (r.partial) r.stop = .{ .parses = parse_skipped, .other = !parse_skipped };
+            return r;
+        }
+    }
+    r.coverage = switch (q.op) {
+        .orient => .metadata,
+        .files => .files,
+        .occurrences => .text,
+        .body => if (full) .syntax else .body_compact,
+        .references => .references,
+        .symbols, .definition => .syntax,
+    };
+    var pattern = q.pattern;
+    if (q.op == .occurrences and pattern.len == 0) {
+        if (names.items.len != 1) {
+            r.status = .ambiguous;
+            return r;
+        }
+        pattern = names.items[0];
+    }
+    var count: u32 = 0;
+    var searched: u32 = 0;
+    var size_skipped = false;
+    var hits: Counts = .empty;
+    var unread: Counts = .empty;
+    const tests = q.op == .occurrences and hide_tests(.{ .id = q.id, .op = q.op, .path = q.path, .pattern = pattern }, sources);
+    for (sources) |*source| {
+        if (q.path.len > 0 and !under(source.path, q.path)) continue;
+        const base = if (source.alone or std.mem.eql(u8, q.path, source.path)) source.path else if (q.path.len > 0) q.path else source.root;
+        if (source.source_limit and q.op != .files and q.op != .orient) {
+            size_skipped = true;
+            try add_count(arena, &unread, try part_of(arena, base, source.path), 1);
+        }
+        switch (q.op) {
+            .orient, .files => {
+                if (q.op == .files and source.kind != .file) continue;
+                if (source.kind == .file) searched += 1;
+                if (q.op == .files and q.pattern.len > 0 and std.mem.find(u8, source.path, q.pattern) == null) continue;
+                if (count >= q.offset and count - q.offset < q.limit) {
+                    const g = try r.group(arena, source.path);
+                    g.kind = source.kind;
+                    g.language = source.language;
+                    if (q.op == .orient and source.data.len > 0 and declaration(source.path)) {
+                        const head = try excerpt(arena, source.data, 1, HEAD_LINES_MAX, EXCERPT_BYTES_MAX);
+                        try g.ranges.append(arena, .{ .path = source.path, .first = 1, .last = head.last, .text = head.text });
+                    }
+                }
+                count += 1;
+                continue;
+            },
+            .occurrences => {
+                if (source.data.len > 0) searched += 1;
+                if (source.data.len == 0 or std.mem.find(u8, source.data, pattern) == null) continue;
+                const hidden = tests and is_test(source.path);
+                const before = count;
+                var file_hits: u32 = 0;
+                var it = std.mem.splitScalar(u8, source.data, '\n');
+                var number: u32 = 0;
+                while (it.next()) |raw| {
+                    number += 1;
+                    const line = std.mem.trimEnd(u8, raw, "\r");
+                    if (std.mem.find(u8, line, pattern) == null) continue;
+                    file_hits += 1;
+                    if (hidden) continue;
+                    if (count >= q.offset and count - q.offset < q.limit) {
+                        const g = try r.group(arena, source.path);
+                        g.language = source.language;
+                        const text = if (full) line else try clip(arena, line, LINE_BYTES_MAX);
+                        try g.ranges.append(arena, .{ .path = source.path, .first = number, .last = number, .text = text });
+                    }
+                    count += 1;
+                }
+                if (hidden) {
+                    if (file_hits > 0) try r.tests.append(arena, .{ .path = source.path, .hits = file_hits });
+                    continue;
+                }
+                if (count > before) {
+                    try r.rest.append(arena, .{ .path = source.path, .hits = count - before });
+                    try add_count(arena, &hits, try part_of(arena, base, source.path), count - before);
+                }
+                continue;
+            },
+            .symbols, .body, .references, .definition => {},
+        }
+        if (source.kind != .file) continue;
+        if (q.from.len > 0) {
+            var selected = false;
+            for (candidates.items) |c| selected = selected or std.mem.eql(u8, c.path, source.path);
+            if (!selected) continue;
+        }
+        if (source.measured and names.items.len > 0) {
+            // A definition matches by exact name, so a file without the name cannot match.
+            var present = false;
+            for (names.items) |name| present = present or std.mem.find(u8, source.data, name_key(name)) != null;
+            if (!present) {
+                searched += 1;
+                continue;
+            }
+        }
+        try parse_source(scan, source);
+        if (source.parse_skipped) parse_skipped = true;
+        const defs = source.defs orelse continue;
+        searched += 1;
+        for (defs) |d| {
+            var matches = names.items.len == 0;
+            for (names.items) |name| matches = matches or std.mem.eql(u8, d.name, name);
+            if (!matches) continue;
+            if (q.from.len > 0) {
+                matches = false;
+                for (candidates.items) |c| matches = matches or (std.mem.eql(u8, c.path, source.path) and std.mem.eql(u8, c.name, d.name) and c.first == d.first);
+                if (!matches) continue;
+            }
+            if (!target_allows(q.target, source.path, d.name, d.first)) continue;
+            const paged = count >= q.offset and count - q.offset < q.limit;
+            if (q.op == .references or q.op == .definition or paged) {
+                const g = try r.group(arena, source.path);
+                g.language = source.language;
+                try g.symbols.append(arena, .{ .path = source.path, .name = d.name, .kind = d.kind, .first = d.first, .last = d.last });
+                if (q.op == .body and full) {
+                    const body = try excerpt(arena, source.data, d.first, d.last, scan.bounds.packet_bytes_max);
+                    try g.ranges.append(arena, .{ .path = source.path, .name = d.name, .first = d.first, .last = body.last, .text = body.text });
+                    if (body.last != d.last) r.partial = true;
+                }
+            }
+            try add_count(arena, &hits, try part_of(arena, base, source.path), 1);
+            count += 1;
+        }
+    }
+    var best: u32 = 0;
+    var hit_it = hits.iterator();
+    while (hit_it.next()) |entry| {
+        const n = entry.value_ptr.*;
+        if (n > best or (n == best and std.mem.order(u8, entry.key_ptr.*, r.focus) == .lt)) {
+            r.focus = entry.key_ptr.*;
+            best = n;
+        }
+    }
+    var unread_it = unread.iterator();
+    while (unread_it.next()) |entry| try r.unsearched.append(arena, .{ .path = entry.key_ptr.*, .files = entry.value_ptr.* });
+    std.mem.sort(Unsearched, r.unsearched.items, {}, unsearched_more);
+    if (r.unsearched.items.len > UNSEARCHED_MAX) {
+        var rest: Unsearched = .{ .path = "…", .files = 0 };
+        for (r.unsearched.items[UNSEARCHED_MAX..]) |u| rest.files += u.files;
+        r.unsearched.shrinkRetainingCapacity(UNSEARCHED_MAX);
+        try r.unsearched.append(arena, rest);
+    }
+    if (count == 0) r.status = .no_match;
+    if (((q.op == .body and !from_hits) or q.op == .definition or q.op == .references) and count > 1) {
+        r.status = .ambiguous;
+        for (r.groups.items) |*g| g.ranges.clearRetainingCapacity();
+    }
+    r.more = count > q.offset + q.limit;
+    if (r.more) r.next = q.offset + q.limit;
+    if (q.op == .occurrences) {
+        r.hits = count;
+        r.hit_files = @intCast(r.rest.items.len);
+    }
+    if (r.tests.items.len > REST_MAX) {
+        var more: Rest = .{ .path = "…", .hits = 0 };
+        for (r.tests.items[REST_MAX..]) |f| more.hits += f.hits;
+        r.tests.shrinkRetainingCapacity(REST_MAX);
+        try r.tests.append(arena, more);
+    }
+    if (parse_skipped) r.partial = true;
+    r.partial = r.partial or scan.partial;
+    if (r.partial) {
+        r.incomplete = true;
+        r.stop = .{ .entries = scan.entries_out, .source_size = size_skipped, .parses = parse_skipped };
+        if (!r.stop.any()) r.stop.other = true;
+    }
+    r.searched = searched;
+    if (q.op == .occurrences and count == 0 and std.mem.findAny(u8, q.pattern, "|\\[*+?^$") != null) r.note = .literal;
+    if (q.op == .references and count == 1) try references(scan, q, &r, sources, full);
+    return r;
+}
+
+/// The uses of the one definition a references query found: lines that name it, across every
+/// source, comments left out.
+fn references(scan: *Scan, q: Query, r: *QueryResult, sources: []Source, full: bool) Allocator.Error!void {
+    const arena = scan.arena;
+    var seed: ?Symbol = null;
+    for (r.groups.items) |g| for (g.symbols.items) |s| {
+        seed = s;
+    };
+    const s = seed orelse return;
+    r.seed = s;
+    r.groups.clearRetainingCapacity();
+    r.more = false;
+    r.next = 0;
+    var word = s.name;
+    if (std.mem.findLastAny(u8, word, ".:")) |cut| word = word[cut + 1 ..];
+    var count: u32 = 0;
+    for (sources) |*source| {
+        if (source.kind != .file or !source.measured) continue;
+        if (std.mem.find(u8, source.data, word) == null) continue;
+        const refs = try scan.finder.refs(arena, source.path, source.data, s.name) orelse continue;
+        var lines: []const []const u8 = &.{};
+        for (refs) |ref| {
+            if (ref.kind == .comment) continue;
+            if (count >= q.offset and count - q.offset < q.limit) {
+                if (lines.len == 0) lines = try line_finder.split_lines(arena, source.data);
+                if (ref.line == 0 or ref.line > lines.len) continue;
+                const line = lines[ref.line - 1];
+                const g = try r.group(arena, source.path);
+                g.language = source.language;
+                const text = if (full) line else try clip(arena, line, LINE_BYTES_MAX);
+                try g.ranges.append(arena, .{ .path = source.path, .first = ref.line, .last = ref.line, .text = text });
+            }
+            count += 1;
+        }
+    }
+    if (count == 0) r.status = .no_match;
+    r.hits = count;
+    r.more = count > q.offset + q.limit;
+    if (r.more) r.next = q.offset + q.limit;
+}
+
+fn digits(n: u32) u32 {
+    var d: u32 = 1;
+    var x = n;
+    while (x >= 10) : (x /= 10) d += 1;
+    return d;
+}
+
+/// The rendered bytes of one row, within a few bytes.
+fn symbol_cost(s: Symbol) u32 {
+    return @intCast(@tagName(s.kind).len + s.name.len + 60);
+}
+
+fn range_cost(r: Range) u32 {
+    const text = std.mem.trimEnd(u8, r.text, "\n");
+    // A hit row's enclosing name is added after fitting: its capped size is reserved.
+    if (r.first == r.last and r.name.len == 0 and std.mem.findScalar(u8, text, '\n') == null) return @intCast(r.text.len + DEF_BYTES_MAX + 22);
+    const lines: u32 = @intCast(std.mem.count(u8, text, "\n") + 1);
+    return @intCast(r.text.len + r.name.len + 30 + lines * (digits(r.last) + 10));
+}
+
+fn header_cost(r: *const QueryResult) u32 {
+    var used: usize = r.id.len + 120;
+    for (r.rest.items[0..@min(r.rest.items.len, REST_MAX)]) |f| used += f.path.len + 8;
+    for (r.unsearched.items) |u| used += u.path.len + 16;
+    for (r.tests.items) |f| used += f.path.len + 8;
+    used += r.focus.len + r.id.len + 200; // the stop line's runnable call
+    return @intCast(used);
+}
+
+/// Keeps the leading rows that fit in `share` and pages the rest; the first row may use all of
+/// `room`, so work done returns rows when one fits. A row is a file for orient and files, a
+/// symbol for symbols and a line for occurrences and references; other ops fit whole or not at
+/// all. Returns the bytes used.
+fn fit(arena: Allocator, r: *QueryResult, offset: u32, share: u32, room: u32) Allocator.Error!u32 {
+    var used = header_cost(r);
+    const op = r.op;
+    const by_rows = op == .symbols or op == .occurrences or op == .references;
+    const paged = by_rows or op == .orient or op == .files;
+    var cut = false;
+    var kept: u32 = 0;
+    var out: std.ArrayList(Group) = .empty;
+    groups: for (r.groups.items) |listed| {
+        var g = listed;
+        const shell_cost: u32 = @intCast(g.path.len + 6);
+        if (!by_rows) {
+            var cost = shell_cost;
+            for (g.symbols.items) |s| cost += symbol_cost(s);
+            for (g.ranges.items) |span| cost += range_cost(span);
+            const limit = if (kept > 0) share else room;
+            if (op == .body) {
+                // Several bodies in one file: the last ones past the bound go with their symbols.
+                while (g.ranges.items.len > 1 and used + cost > limit) {
+                    const span = g.ranges.pop().?;
+                    cost -= range_cost(span);
+                    var kept_symbols: std.ArrayList(Symbol) = .empty;
+                    for (g.symbols.items) |s| {
+                        if (std.mem.eql(u8, s.path, span.path) and s.first == span.first) {
+                            cost -= symbol_cost(s);
+                            continue;
+                        }
+                        try kept_symbols.append(arena, s);
+                    }
+                    g.symbols = kept_symbols;
+                    r.partial = true;
+                    r.note = .bodies_omitted;
+                }
+                // A body over the room is cut at a line end, not dropped.
+                var round: u32 = 0;
+                while (g.ranges.items.len > 0 and used + cost > room and round < 64) : (round += 1) {
+                    const span = &g.ranges.items[g.ranges.items.len - 1];
+                    const over = used + cost - room;
+                    if (span.text.len <= over + 64) break;
+                    const keep = span.text.len - over - 64;
+                    const end = std.mem.findScalarLast(u8, span.text[0..keep], '\n') orelse break;
+                    if (end == 0) break;
+                    const old = range_cost(span.*);
+                    span.text = span.text[0..end];
+                    span.last = span.first + @as(u32, @intCast(std.mem.count(u8, span.text, "\n")));
+                    cost = cost - old + range_cost(span.*);
+                    r.partial = true;
+                }
+                if (kept > 0 and used + cost > share) {
+                    r.partial = true;
+                    r.note = .bodies_omitted;
+                    break :groups;
+                }
+            }
+            if (paged and used + cost > limit) {
+                cut = true;
+                break :groups;
+            }
+            used += cost;
+            kept += 1;
+            try out.append(arena, g);
+            continue;
+        }
+        const rows = if (op == .symbols) g.symbols.items.len else g.ranges.items.len;
+        for (0..rows) |index| {
+            var cost = if (op == .symbols) symbol_cost(g.symbols.items[index]) else range_cost(g.ranges.items[index]);
+            if (index == 0) cost += shell_cost;
+            if (used + cost > (if (kept > 0) share else room)) {
+                cut = true;
+                break :groups;
+            }
+            if (index == 0) try out.append(arena, .{ .path = g.path, .kind = g.kind, .language = g.language });
+            const last = &out.items[out.items.len - 1];
+            if (op == .symbols) {
+                try last.symbols.append(arena, g.symbols.items[index]);
+            } else {
+                try last.ranges.append(arena, g.ranges.items[index]);
+            }
+            used += cost;
+            kept += 1;
+        }
+    }
+    if (cut and kept > 0) {
+        r.groups = out;
+        r.more = true;
+        r.next = offset + kept;
+        return used;
+    }
+    if (cut or used > room) {
+        r.groups = .empty;
+        r.status = .budget_exhausted;
+        r.partial = true;
+        r.more = false;
+        r.stop = .{ .output = true };
+        return @intCast(r.id.len + 120);
+    }
+    r.groups = out;
+    return used;
+}
+
+/// Turns the per-file hit counts of occurrences into the hits past the shown page, capped.
+fn rest_past(arena: Allocator, r: *QueryResult, offset: u32) Allocator.Error!void {
+    var shown: u32 = 0;
+    for (r.groups.items) |g| shown += @intCast(g.ranges.items.len);
+    const end = offset + shown;
+    var rest: std.ArrayList(Rest) = .empty;
+    var start: u32 = 0;
+    for (r.rest.items) |f| {
+        const before = end -| start;
+        if (f.hits > before and rest.items.len < REST_MAX) try rest.append(arena, .{ .path = f.path, .hits = f.hits - before });
+        start += f.hits;
+    }
+    r.rest = rest;
+}
+
+/// The enclosing definition of each shown hit line, after every query ran, within the shared
+/// parse bound: a row past the bound has no name.
+fn name_hits(scan: *Scan, packet: *Packet, sources: []Source) Allocator.Error!void {
+    for (packet.queries.items) |*result| {
+        if (result.op != .occurrences and result.op != .references) continue;
+        for (result.groups.items) |*g| {
+            const index = find_source(sources, g.path) orelse continue;
+            try parse_source(scan, &sources[index]);
+            const defs = sources[index].defs orelse continue;
+            for (g.ranges.items) |*span| {
+                const d = finder_module.enclosing(defs, span.first) orelse continue;
+                span.def = try clip(scan.arena, d.name, DEF_BYTES_MAX - "…".len);
+            }
+        }
+    }
+}
+
+pub const Outcome = union(enum) {
+    packet: Result,
+    failure: []const u8,
+};
+
+pub const Result = struct {
+    packet: Packet,
+    /// The files the rows cite, with a version of their content, at most store.FILES_MAX.
+    files: []const store_module.File,
+    /// More files were cited than `files` holds.
+    files_cut: bool,
+};
+
+/// Runs a parsed request over `tree`, reading definitions through `finder`.
+pub fn run(arena: Allocator, tree: Tree, finder: Finder, request: Request, bounds: Bounds) Allocator.Error!Outcome {
+    assert(request.roots.len > 0 and request.roots.len <= ROOTS_MAX);
+    assert(request.queries.len > 0 and request.queries.len <= QUERIES_MAX);
+    for (request.roots) |root| {
+        if (tree.kind(root) == null) return .{ .failure = try std.fmt.allocPrint(arena, "scout needs an existing non-symlink file or directory: {s}", .{root}) };
+    }
+    var scan: Scan = .{
+        .arena = arena,
+        .tree = tree,
+        .finder = finder,
+        .bounds = bounds,
+        .entries_left = bounds.entries_max,
+        .source_left = bounds.source_bytes_max,
+    };
+    // When every independent query names a path, unrelated parts of the roots are not walked.
+    var scan_roots = request.roots;
+    var targeted: std.ArrayList([]const u8) = .empty;
+    var all_targeted = true;
+    for (request.queries) |q| {
+        if (q.op == .references or q.op == .occurrences) {
+            all_targeted = false;
+            break;
+        }
+        if (q.from.len > 0) continue;
+        if (q.path.len == 0) {
+            all_targeted = false;
+            break;
+        }
+        var duplicate = false;
+        for (targeted.items) |path| duplicate = duplicate or std.mem.eql(u8, path, q.path);
+        if (!duplicate) try targeted.append(arena, q.path);
+    }
+    if (all_targeted and targeted.items.len > 0) scan_roots = targeted.items;
+    const sources = try collect(&scan, scan_roots, request.queries);
+    var packet: Packet = .{};
+    const full = request.view == .full;
+    const half = bounds.packet_bytes_max / 2;
+    var text_used: u32 = 0;
+    for (request.queries, 0..) |q, index| {
+        var result = try run_query(&scan, q, sources, packet.queries.items, full);
+        const room = half -| text_used;
+        const left: u32 = @intCast(request.queries.len - index);
+        text_used += try fit(arena, &result, q.offset, room / left, room);
+        if (q.op == .occurrences) try rest_past(arena, &result, q.offset);
+        try packet.queries.append(arena, result);
+        packet.partial = packet.partial or result.partial;
+    }
+    try name_hits(&scan, &packet, sources);
+    packet.partial = packet.partial or scan.partial;
+    var files: std.ArrayList(store_module.File) = .empty;
+    var files_cut = false;
+    for (packet.queries.items) |q| for (q.groups.items) |g| {
+        const index = find_source(sources, g.path) orelse continue;
+        if (sources[index].kind != .file) continue;
+        var listed = false;
+        for (files.items) |f| listed = listed or std.mem.eql(u8, f.path, g.path);
+        if (listed) continue;
+        if (files.items.len >= store_module.FILES_MAX) {
+            files_cut = true;
+            continue;
+        }
+        try files.append(arena, .{ .path = g.path, .version = std.hash.Fnv1a_64.hash(sources[index].data) });
+    };
+    return .{ .packet = .{ .packet = packet, .files = files.items, .files_cut = files_cut } };
+}
