@@ -79,10 +79,13 @@ pub const Helper = enum {
     claim,
     worker,
     done,
+    decide,
+    decisions,
+    ask_user,
 };
 
 /// The coordination helpers: each calls `Coordination.call`.
-pub const COORDINATION = [_]Helper{ .wait, .start, .plan, .close, .review, .msg, .query, .me, .parent, .children, .siblings, .db, .transcript, .claim, .worker, .done };
+pub const COORDINATION = [_]Helper{ .wait, .start, .plan, .close, .review, .msg, .query, .me, .parent, .children, .siblings, .db, .transcript, .claim, .worker, .done, .decide, .decisions, .ask_user };
 
 pub fn is_coordination(helper: Helper) bool {
     for (COORDINATION) |c| {
@@ -155,6 +158,9 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .claim = .{ .fields = &.{ "paths", "priority" }, .usage = CLAIM_USAGE, .returns = "true; a busy path raises" },
     .worker = .{ .fields = &.{ "id", "cancel", "model", "effort", "brief" }, .usage = "worker{id, cancel?|model?|brief?}", .returns = "{id, state, text}" },
     .done = .{ .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked" }, .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, not_checked?}", .returns = "{status, summary, checks, issues, not_checked, line, text}" },
+    .decide = .{ .fields = &.{ "what", "why", "evidence", "result", "step", "plan", "id" }, .usage = "decide{what, why, evidence, result?, step?} or decide{id, result}", .returns = "{plan, decision, text}" },
+    .decisions = .{ .fields = &.{ "query", "limit", "id", "offset" }, .usage = "decisions{query?, limit?}", .returns = "the user's earlier answers as text" },
+    .ask_user = .{ .fields = &.{"questions"}, .usage = "ask_user{questions={{question, options or kind}}}", .returns = "the user's answers as text" },
 });
 
 /// The helper of a global name; null: no helper.
@@ -300,6 +306,9 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .claim = null,
     .worker = null,
     .done = null,
+    .decide = null,
+    .decisions = null,
+    .ask_user = null,
 });
 
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets

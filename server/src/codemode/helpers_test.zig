@@ -427,7 +427,7 @@ test "codemode helpers: tools.NAME of a helper is the helper; a tool keeps its n
 }
 
 test "codemode helpers: the coordination helpers bind through the interface passed in" {
-    const names = [_][]const u8{ "wait", "start", "plan", "close", "review", "msg", "query", "me", "parent", "children", "siblings", "db", "transcript", "claim", "worker", "done" };
+    const names = [_][]const u8{ "wait", "start", "plan", "close", "review", "msg", "query", "me", "parent", "children", "siblings", "db", "transcript", "claim", "worker", "done", "decide", "decisions", "ask_user" };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

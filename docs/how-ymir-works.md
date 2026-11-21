@@ -290,8 +290,11 @@ its methods are the string functions (`r:match(p)`).
   raise "not available in this server yet" when the catalog has no such tool.
 - Flow: `await`, `outcome`. The calls of a script run in order. `outcome()` gives the details of the last call.
 - Coordination: `wait`, `start`, `plan`, `close`, `review`, `msg`, `query`, `me`, `parent`, `children`, `siblings`,
-  `db`, `transcript`. They bind through an interface passed in (`server/src/codemode/helpers.zig:Coordination`).
-  Without it each raises "NAME: not available in this server yet".
+  `db`, `transcript`, `claim`, `worker`, `done`, `decide`, `decisions`, `ask_user`. They bind through an interface
+  passed in (`server/src/codemode/helpers.zig:Coordination`). Without it each raises "NAME: not available in this
+  server yet". A runner binds it for main, a worker and an oracle (`server/src/runner/coordination.zig`), and each
+  helper refuses what the caller's role may not do. `db` and `transcript` are not built there yet. `ask_user` reads its
+  questions and then raises: the user's question card from a codemode call is not built yet.
 
 A list of a helper result encodes as `[]` also when it is empty; `json.encode({})` gives `{}`. In the arguments of a
 tool call an empty table is an empty list (`accept={}` is sent as `"accept":[]`).
