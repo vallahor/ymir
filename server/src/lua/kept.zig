@@ -96,14 +96,13 @@ fn copy(template: *const Eval, arena: Allocator) Allocator.Error!Eval {
     try ev.o.ensure_bytes(arena, template.o.bytes.items.len);
     ev.o.bytes.appendSliceAssumeCapacity(template.o.bytes.items);
     ev.o.tables = try template.o.tables.clone(arena);
-    const context = ev.o.str_context();
     const tables = ev.o.tables.slice();
-    for (tables.items(.arr), tables.items(.keys), tables.items(.vals), tables.items(.skeys), tables.items(.okeys)) |*arr, *keys, *vals, *skeys, *okeys| {
+    for (tables.items(.arr), tables.items(.keys), tables.items(.vals), tables.items(.index)) |*arr, *keys, *vals, *index| {
         arr.* = try list_copy(Value, arena, arr.items);
         keys.* = try list_copy(Value, arena, keys.items);
         vals.* = try list_copy(Value, arena, vals.items);
-        skeys.* = try skeys.cloneContext(arena, context);
-        okeys.* = try okeys.clone(arena);
+        const context: value.IndexContext = .{ .bytes = ev.o.bytes.items, .keys = keys.items };
+        index.* = try index.cloneContext(arena, context);
     }
     ev.o.funcs = try template.o.funcs.clone(arena);
     const funcs = ev.o.funcs.slice();
