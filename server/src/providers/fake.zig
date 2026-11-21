@@ -1,0 +1,215 @@
+//! The fake provider: an OpenAI-compatible endpoint on 127.0.0.1 that answers with a scripted
+//! chat stream or replays recorded streams, so tests, probes and benchmarks need no network.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const codec = @import("../wire/codec.zig");
+const net = std.Io.net;
+const Writer = std.Io.Writer;
+
+/// What a scripted answer streams.
+pub const Script = struct {
+    /// The text deltas of a text answer.
+    deltas: u32 = 1,
+    text: []const u8 = "ok",
+    /// Not empty: a request with no tool result in it gets one `bash` call of this command.
+    tool: []const u8 = "",
+    /// The answer's cost in US$ in the usage (as OpenRouter reports it).
+    cost: ?f64 = null,
+    prompt_tokens: u32 = 100,
+    cached_tokens: u32 = 0,
+};
+
+/// The most deltas of one scripted answer.
+pub const DELTAS_MAX: u32 = 100_000;
+/// The most bytes of a scripted tool command.
+pub const TOOL_BYTES_MAX: u32 = 4096;
+
+/// Writes the scripted chat stream, in the shape of OpenAI's chunks.
+pub fn write_script(w: *Writer, script: Script, has_tool_result: bool) Writer.Error!void {
+    assert(script.deltas <= DELTAS_MAX);
+    assert(script.tool.len <= TOOL_BYTES_MAX);
+    try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
+        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
+    var completion: u32 = 0;
+    var finish: []const u8 = "stop";
+    if (script.tool.len > 0 and !has_tool_result) {
+        try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
+            "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_fake_1\",\"type\":\"function\"," ++
+            "\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n");
+        // The arguments are JSON text inside a JSON string: the command is escaped twice.
+        var args_buffer: [TOOL_BYTES_MAX * 6 + 16]u8 = undefined;
+        var args: Writer = .fixed(&args_buffer);
+        args.writeAll("{\"command\":") catch unreachable;
+        codec.write_string(&args, script.tool) catch unreachable;
+        args.writeByte('}') catch unreachable;
+        try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
+            "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":");
+        try codec.write_string(w, args.buffered());
+        try w.writeAll("}}]},\"finish_reason\":null}]}\n\n");
+        completion = 12;
+        finish = "tool_calls";
+    } else {
+        for (0..script.deltas) |_| {
+            try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
+                "\"choices\":[{\"index\":0,\"delta\":{\"content\":");
+            try codec.write_string(w, script.text);
+            try w.writeAll("},\"finish_reason\":null}]}\n\n");
+            completion += 1;
+        }
+    }
+    try w.print("data: {{\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
+        "\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{finish});
+    try w.print("data: {{\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
+        "\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}," ++
+        "\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}", .{
+        script.prompt_tokens, completion, script.prompt_tokens + completion, script.cached_tokens,
+    });
+    if (script.cost) |cost| try w.print(",\"cost\":{d}", .{cost});
+    try w.writeAll("}}\n\ndata: [DONE]\n\n");
+}
+
+/// One answer of the server, in order.
+pub const Reply = union(enum) {
+    /// The scripted chat stream.
+    script: Script,
+    /// Recorded stream bytes, sent as they are.
+    recorded: []const u8,
+    /// A failure: the status and its body.
+    status: struct { code: u16, body: []const u8 },
+};
+
+/// The most bytes of a request body that the server reads.
+pub const REQUEST_BYTES_MAX: u32 = 64 * 1024 * 1024;
+
+pub const Server = struct {
+    listener: net.Server,
+    port: u16,
+    replies: []const Reply,
+    /// Sleep between frames (a model's pace, for cancel tests).
+    frame_delay_ms: u32 = 0,
+    /// Serve the replies again from the first one, until the process ends (the command line).
+    forever: bool = false,
+    /// The bodies of the requests served, in order (owned by `gpa`).
+    bodies: std.ArrayList([]u8) = .empty,
+    served: u32 = 0,
+
+    /// Listens on 127.0.0.1 (port 0: any free port).
+    pub fn init(io: std.Io, port: u16, replies: []const Reply) !Server {
+        var address = try net.IpAddress.parseIp4("127.0.0.1", port);
+        var listener = try address.listen(io, .{ .reuse_address = true });
+        errdefer listener.deinit(io);
+        const bound = listener.socket.address.getPort();
+        return .{ .listener = listener, .port = bound, .replies = replies };
+    }
+
+    pub fn deinit(server: *Server, io: std.Io, gpa: std.mem.Allocator) void {
+        for (server.bodies.items) |body| gpa.free(body);
+        server.bodies.deinit(gpa);
+        server.listener.deinit(io);
+        server.* = undefined;
+    }
+
+    pub fn url(server: *const Server, buffer: []u8) []const u8 {
+        return std.fmt.bufPrint(buffer, "http://127.0.0.1:{d}/v1", .{server.port}) catch unreachable;
+    }
+
+    /// Serves every reply once, then returns. One connection at a time; a connection serves
+    /// requests until the client closes it.
+    pub fn serve(server: *Server, io: std.Io, gpa: std.mem.Allocator) !void {
+        // Each pass serves at least one reply or ends a connection; the reply count bounds it.
+        var connections: u32 = 0;
+        while (server.more() and (server.forever or connections <= server.replies.len * 2)) : (connections += 1) {
+            const connection = try server.listener.accept(io);
+            defer connection.close(io);
+            // A client that stops reading (a cancel) ends its connection, not the server.
+            server.serve_connection(io, gpa, connection) catch |err| switch (err) {
+                error.WriteFailed => {},
+                else => |other| return other,
+            };
+        }
+    }
+
+    fn serve_connection(server: *Server, io: std.Io, gpa: std.mem.Allocator, connection: net.Stream) !void {
+        var in_buffer: [16 * 1024]u8 = undefined;
+        var out_buffer: [16 * 1024]u8 = undefined;
+        var reader = connection.reader(io, &in_buffer);
+        var writer = connection.writer(io, &out_buffer);
+        var http: std.http.Server = .init(&reader.interface, &writer.interface);
+        while (server.more()) {
+            var request = http.receiveHead() catch |err| switch (err) {
+                error.HttpConnectionClosing => return,
+                error.ReadFailed => return,
+                else => |other| return other,
+            };
+            var body_buffer: [4096]u8 = undefined;
+            const body_reader = request.readerExpectNone(&body_buffer);
+            const body = try body_reader.allocRemaining(gpa, .limited(REQUEST_BYTES_MAX));
+            const has_result = std.mem.find(u8, body, "\"role\":\"tool\"") != null;
+            // A server that runs forever keeps no bodies.
+            if (server.forever) {
+                gpa.free(body);
+            } else {
+                server.bodies.append(gpa, body) catch |err| {
+                    gpa.free(body);
+                    return err;
+                };
+            }
+            const reply = server.replies[server.served % server.replies.len];
+            server.served +%= 1;
+            try server.respond(io, gpa, &request, reply, has_result);
+        }
+    }
+
+    fn more(server: *const Server) bool {
+        return server.forever or server.served < server.replies.len;
+    }
+
+    fn respond(
+        server: *Server,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        request: *std.http.Server.Request,
+        reply: Reply,
+        has_result: bool,
+    ) !void {
+        switch (reply) {
+            .status => |status| {
+                try request.respond(status.body, .{
+                    .status = @fromBackingInt(@intCast(status.code)),
+                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                });
+            },
+            .script, .recorded => {
+                var stream_bytes: std.Io.Writer.Allocating = .init(gpa);
+                defer stream_bytes.deinit();
+                const bytes = switch (reply) {
+                    .recorded => |recorded| recorded,
+                    .script => |script| blk: {
+                        try write_script(&stream_bytes.writer, script, has_result);
+                        break :blk stream_bytes.written();
+                    },
+                    .status => unreachable,
+                };
+                var send_buffer: [4096]u8 = undefined;
+                var out = try request.respondStreaming(&send_buffer, .{ .respond_options = .{
+                    .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
+                } });
+                // One frame per write, flushed, so the client sees a stream.
+                var rest = bytes;
+                var frames: usize = 0;
+                while (rest.len > 0 and frames <= bytes.len) : (frames += 1) {
+                    const end = if (std.mem.find(u8, rest, "\n\n")) |at| at + 2 else rest.len;
+                    try out.writer.writeAll(rest[0..end]);
+                    try out.flush();
+                    rest = rest[end..];
+                    if (server.frame_delay_ms > 0 and rest.len > 0) {
+                        try io.sleep(.fromMilliseconds(server.frame_delay_ms), .awake);
+                    }
+                }
+                try out.end();
+                try request.server.out.flush();
+            },
+        }
+    }
+};

@@ -1,0 +1,12 @@
+data: {"id":"2025","created":1763700000,"object":"chat.completion.chunk","model":"glm-5.3","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"The user"}}]}
+
+data: {"id":"2025","created":1763700000,"object":"chat.completion.chunk","model":"glm-5.3","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":" wants ls."}}]}
+
+data: {"id":"2025","created":1763700000,"object":"chat.completion.chunk","model":"glm-5.3","choices":[{"index":0,"delta":{"role":"assistant","content":"Listing."}}]}
+
+data: {"id":"2025","created":1763700000,"object":"chat.completion.chunk","model":"glm-5.3","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"id":"call_-81","index":0,"type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]}}]}
+
+data: {"id":"2025","created":1763700000,"object":"chat.completion.chunk","model":"glm-5.3","choices":[{"index":0,"finish_reason":"tool_calls","delta":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":833,"completion_tokens":40,"total_tokens":873,"prompt_tokens_details":{"cached_tokens":768}}}
+
+data: [DONE]
+

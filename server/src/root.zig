@@ -30,6 +30,7 @@ pub const wire = struct {
     pub const envelope = @import("wire/envelope.zig");
 };
 pub const script = @import("script.zig");
+pub const providers = @import("providers/root.zig");
 /// session.db: the writer lock, durable appends, snapshot and replay reads.
 pub const session = @import("session/session.zig");
 /// The session runner: one writer per session, its queue, its agent and its folders.
@@ -98,6 +99,7 @@ test {
     _ = settings.layers;
     _ = settings.files;
     _ = settings.doc;
+    _ = providers;
     _ = session;
     _ = session.lock;
     _ = @import("session/session_test.zig");

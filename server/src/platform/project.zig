@@ -138,6 +138,8 @@ const testing = std.testing;
 test "project: the id is made once and read again" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    // A .git entry makes the temporary folder the project root, not the repository around it.
+    try tmp.dir.createDirPath(testing.io, ".git");
     const folder = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
     defer testing.allocator.free(folder);
     try testing.expectError(error.NoId, resolve(testing.allocator, testing.io, folder, false));

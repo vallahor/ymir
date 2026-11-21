@@ -1,0 +1,196 @@
+//! The command lines of the provider library:
+//!
+//! - `ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--delay MS]
+//!   [--replay FILE]...`: the fake provider on 127.0.0.1 until the process ends. With
+//!   `--replay` it sends the recorded streams in turn; else the scripted chat stream.
+//! - `ymir-server provider-check FILE [--model M]`: loads a descriptor from its JSON form and
+//!   runs a tool turn and a text turn of it against the fake provider. Exit 0 when both
+//!   turns give the expected events.
+
+const std = @import("std");
+const types = @import("types.zig");
+const descriptor_mod = @import("descriptor.zig");
+const adapter = @import("adapter.zig");
+const transport = @import("transport.zig");
+const fake = @import("fake.zig");
+const document = @import("../wire/document.zig");
+
+const Writer = std.Io.Writer;
+
+pub const EXIT_FAILED: u8 = 1;
+pub const EXIT_USAGE: u8 = 2;
+/// The most recorded streams of one fake provider.
+pub const REPLAYS_MAX: u32 = 64;
+pub const REPLAY_BYTES_MAX: u32 = 64 * 1024 * 1024;
+
+pub const FAKE_USAGE =
+    \\usage: ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--delay MS] [--replay FILE]...
+    \\
+;
+pub const CHECK_USAGE =
+    \\usage: ymir-server provider-check FILE [--model M]
+    \\
+;
+
+fn value_of(args: []const []const u8, at: *usize) ?[]const u8 {
+    if (at.* + 1 >= args.len) return null;
+    at.* += 1;
+    return args[at.*];
+}
+
+pub fn fake_provider(init: std.process.Init, args: []const []const u8, out: *Writer, err: *Writer) !u8 {
+    const io = init.io;
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
+    var port: u16 = 0;
+    var delay_ms: u32 = 0;
+    var script: fake.Script = .{};
+    var replies: std.ArrayList(fake.Reply) = .empty;
+    var at: usize = 0;
+    while (at < args.len) : (at += 1) {
+        const name = args[at];
+        const value = value_of(args, &at) orelse {
+            try err.writeAll(FAKE_USAGE);
+            return EXIT_USAGE;
+        };
+        const number = std.fmt.parseInt(u32, value, 10) catch null;
+        if (std.mem.eql(u8, name, "--port") and number != null and number.? <= std.math.maxInt(u16)) {
+            port = @intCast(number.?);
+        } else if (std.mem.eql(u8, name, "--delay") and number != null) {
+            delay_ms = number.?;
+        } else if (std.mem.eql(u8, name, "--deltas") and number != null and number.? <= fake.DELTAS_MAX) {
+            script.deltas = number.?;
+        } else if (std.mem.eql(u8, name, "--text")) {
+            script.text = value;
+        } else if (std.mem.eql(u8, name, "--tool") and value.len <= fake.TOOL_BYTES_MAX) {
+            script.tool = value;
+        } else if (std.mem.eql(u8, name, "--replay") and replies.items.len < REPLAYS_MAX) {
+            const bytes = std.Io.Dir.cwd().readFileAlloc(io, value, arena, .limited(REPLAY_BYTES_MAX)) catch |e| {
+                try err.print("error: cannot read {s}: {t}\n", .{ value, e });
+                return EXIT_USAGE;
+            };
+            try replies.append(arena, .{ .recorded = bytes });
+        } else {
+            try err.writeAll(FAKE_USAGE);
+            return EXIT_USAGE;
+        }
+    }
+    if (replies.items.len == 0) try replies.append(arena, .{ .script = script });
+    var server = try fake.Server.init(io, port, replies.items);
+    defer server.deinit(io, gpa);
+    server.frame_delay_ms = delay_ms;
+    server.forever = true;
+    var url_buffer: [64]u8 = undefined;
+    try out.print("listening on {s}\n", .{server.url(&url_buffer)});
+    try out.flush();
+    try server.serve(io, gpa);
+    return 0;
+}
+
+const Collector = struct {
+    out: *Writer,
+    last: ?types.Event = null,
+    write_failed: bool = false,
+
+    fn receive(context: *anyopaque, event: types.Event) void {
+        const collector: *Collector = @ptrCast(@alignCast(context));
+        collector.out.print("{f}\n", .{event}) catch {
+            collector.write_failed = true;
+        };
+        collector.last = switch (event) {
+            .stop, .@"error" => event,
+            else => collector.last,
+        };
+    }
+};
+
+fn stopped_with(collector: *const Collector, reason: types.StopReason) bool {
+    const last = collector.last orelse return false;
+    return last == .stop and last.stop == reason;
+}
+
+pub fn provider_check(init: std.process.Init, args: []const []const u8, out: *Writer, err: *Writer) !u8 {
+    const io = init.io;
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
+    if (args.len != 1 and !(args.len == 3 and std.mem.eql(u8, args[1], "--model"))) {
+        try err.writeAll(CHECK_USAGE);
+        return EXIT_USAGE;
+    }
+    const model = if (args.len == 3) args[2] else "model-under-check";
+    const text = std.Io.Dir.cwd().readFileAlloc(io, args[0], arena, .limited(descriptor_mod.JSON_BYTES_MAX + 1)) catch |e| {
+        try err.print("error: cannot read {s}: {t}\n", .{ args[0], e });
+        return EXIT_USAGE;
+    };
+    const entry = descriptor_mod.parse_json(arena, text, null) catch |e| {
+        try err.print("error: {s} is not a valid descriptor: {t}\n", .{ args[0], e });
+        return EXIT_FAILED;
+    };
+    if (entry.wire != .chat) {
+        try err.print("error: the fake provider speaks the chat wire; {s} uses {t}\n", .{ entry.id, entry.wire });
+        return EXIT_FAILED;
+    }
+    var url_buffer: [adapter.URL_BYTES_MAX]u8 = undefined;
+    try out.print("descriptor {s}: wire {t}, auth {t}, endpoint {s}\n", .{
+        entry.id, entry.wire, entry.auth, try adapter.url(&url_buffer, &entry),
+    });
+
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "done" } } };
+    var server = try fake.Server.init(io, 0, &replies);
+    defer server.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &server, io, gpa });
+    // After the await below, the cancel only returns the stored result.
+    defer if (serving.cancel(io)) |_| {} else |e| std.log.debug("fake provider: {t}", .{e});
+    var fake_url_buffer: [64]u8 = undefined;
+    const options: transport.Options = .{ .base_url = server.url(&fake_url_buffer) };
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var abort: transport.Abort = .init(false);
+    var collector: Collector = .{ .out = out };
+    const sink: transport.Sink = .{ .context = &collector, .function = Collector.receive };
+    const credential: adapter.Credential = .{ .secret = "provider-check-key" };
+
+    const tools = [_]types.ToolSchema{.{
+        .name = "bash",
+        .description = "Run a shell command.",
+        .schema = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}",
+    }};
+    const first = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = "List the files." }} }};
+    var request: types.Request = .{
+        .model = model,
+        .system = .{ .head = "You are a coding agent.\n" },
+        .messages = &first,
+        .tools = &tools,
+        .cache_key = "provider-check",
+    };
+    try out.writeAll("turn 1\n");
+    _ = try transport.call(&client, gpa, &request, &entry, credential, &abort, sink, options);
+    const tool_turn = stopped_with(&collector, .tool_use);
+
+    const second = [_]types.Message{
+        first[0],
+        .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{ .id = "call_fake_1", .name = "bash", .args_json = "{\"command\":\"ls\"}" } }} },
+        .{ .role = .user, .blocks = &.{.{ .tool_result = .{ .call_id = "call_fake_1", .parts = &.{.{ .text = "a.txt" }} } }} },
+    };
+    request.messages = &second;
+    collector.last = null;
+    try out.writeAll("turn 2\n");
+    _ = try transport.call(&client, gpa, &request, &entry, credential, &abort, sink, options);
+    const text_turn = stopped_with(&collector, .end_turn);
+    // The server's last read ends when the client closes the connection.
+    client.deinit();
+    client = .{ .allocator = gpa, .io = io };
+    try serving.await(io);
+
+    var bodies_valid = server.bodies.items.len == 2;
+    for (server.bodies.items, 1..) |body, number| {
+        _ = document.Document.parse(arena, body) catch {
+            bodies_valid = false;
+            continue;
+        };
+        try out.print("body {d}: {s}\n", .{ number, body });
+    }
+    const pass = tool_turn and text_turn and bodies_valid and !collector.write_failed;
+    try out.print("provider-check: {s}\n", .{if (pass) "pass" else "fail"});
+    return if (pass) 0 else EXIT_FAILED;
+}

@@ -1,0 +1,302 @@
+//! The OpenAI Responses wire (the reasoning models and the ChatGPT login).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const types = @import("types.zig");
+const stream = @import("stream.zig");
+const descriptor_mod = @import("descriptor.zig");
+const codec = @import("../wire/codec.zig");
+const document = @import("../wire/document.zig");
+const members = @import("../wire/members.zig");
+
+const Request = types.Request;
+const Descriptor = descriptor_mod.Descriptor;
+const Writer = std.Io.Writer;
+
+pub const INSTRUCTIONS_DEFAULT = "You are a helpful assistant.";
+
+/// The models that go on this wire on an OpenAI route.
+pub fn model_on_wire(model: []const u8) bool {
+    const prefixes = [_][]const u8{ "gpt-5", "gpt-6", "codex-", "o1", "o3", "o4" };
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, model, prefix)) return true;
+    }
+    return false;
+}
+
+pub const BuildError = Writer.Error || std.mem.Allocator.Error;
+
+pub fn build_body(w: *Writer, scratch: std.mem.Allocator, request: *const Request, descriptor: *const Descriptor) BuildError!void {
+    try w.writeAll("{\"model\":");
+    try codec.write_string(w, request.model);
+    try w.writeAll(",\"stream\":true,\"store\":false,\"instructions\":\"");
+    if (request.system.is_empty()) {
+        try w.writeAll(INSTRUCTIONS_DEFAULT);
+    } else {
+        try codec.write_string_inner(w, request.system.head);
+        try codec.write_string_inner(w, request.system.tail);
+    }
+    try w.writeAll("\",\"input\":[");
+    var count: u32 = 0;
+    for (request.messages) |message| {
+        for (message.blocks) |block| {
+            try write_item(w, scratch, message.role, block, &count);
+        }
+    }
+    try w.writeAll("],\"tools\":[");
+    for (request.tools, 0..) |tool, index| {
+        if (index > 0) try w.writeByte(',');
+        try w.writeAll("{\"type\":\"function\",\"name\":");
+        try codec.write_string(w, tool.name);
+        try w.writeAll(",\"description\":");
+        try codec.write_string(w, tool.description);
+        try w.writeAll(",\"parameters\":");
+        try w.writeAll(tool.schema);
+        try w.writeAll(",\"strict\":false}");
+    }
+    try w.writeAll("],\"tool_choice\":\"auto\",\"parallel_tool_calls\":true,\"include\":[\"reasoning.encrypted_content\"]");
+    if (request.cache_key.len > 0 and !descriptor.quirks.no_cache_key) {
+        // One session's turns reach one cache.
+        try w.writeAll(",\"prompt_cache_key\":");
+        try codec.write_string(w, request.cache_key);
+    }
+    if (!descriptor.quirks.no_max_output) {
+        if (request.max_output) |max_output| try w.print(",\"max_output_tokens\":{d}", .{max_output});
+    }
+    if (request.thinking == .adaptive) {
+        if (request.effort) |effort| {
+            try w.print(",\"reasoning\":{{\"effort\":\"{t}\",\"summary\":\"auto\"}}", .{effort});
+        } else try w.writeAll(",\"reasoning\":{\"summary\":\"auto\"}");
+    }
+    try w.writeByte('}');
+}
+
+fn separator(w: *Writer, count: *u32) Writer.Error!void {
+    if (count.* > 0) try w.writeByte(',');
+    count.* += 1;
+}
+
+fn write_data_url(w: *Writer, image: types.Image) Writer.Error!void {
+    try w.writeAll("\"data:");
+    try codec.write_string_inner(w, image.media_type);
+    try w.writeAll(";base64,");
+    try codec.write_string_inner(w, image.data);
+    try w.writeByte('"');
+}
+
+/// Whether the signature is the provider's reasoning item (an object of type `reasoning`).
+fn reasoning_item(scratch: std.mem.Allocator, signature: []const u8) std.mem.Allocator.Error!bool {
+    var doc = document.Document.parse(scratch, signature) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer doc.deinit(scratch);
+    return std.mem.eql(u8, stream.string(&doc, stream.get(&doc, .root, "type")), "reasoning");
+}
+
+fn write_item(w: *Writer, scratch: std.mem.Allocator, role: types.Role, block: types.Block, count: *u32) BuildError!void {
+    switch (block) {
+        .thinking => |thinking| {
+            // The encrypted reasoning item goes back byte for byte as it came: a re-encode
+            // would move its members. Thinking of another provider has none and is dropped.
+            if (role != .assistant or !try reasoning_item(scratch, thinking.signature)) return;
+            try separator(w, count);
+            try w.writeAll(std.mem.trim(u8, thinking.signature, " \t\r\n"));
+        },
+        .redacted_thinking => {},
+        .tool_call => |call| {
+            if (role != .assistant) return;
+            try separator(w, count);
+            try w.writeAll("{\"type\":\"function_call\",\"call_id\":");
+            try codec.write_string(w, call.id);
+            try w.writeAll(",\"name\":");
+            try codec.write_string(w, call.name);
+            try w.writeAll(",\"arguments\":");
+            try codec.write_string(w, if (call.args_json.len > 0) call.args_json else "{}");
+            try w.writeByte('}');
+        },
+        .text => |text| {
+            try separator(w, count);
+            if (role == .assistant) {
+                try w.writeAll("{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":");
+            } else try w.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":");
+            try codec.write_string(w, text);
+            try w.writeAll("}]}");
+        },
+        .image => |image| {
+            if (role != .user) return;
+            try separator(w, count);
+            try w.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":");
+            try write_data_url(w, image);
+            try w.writeAll("}]}");
+        },
+        .tool_result => |result| {
+            if (role != .user) return;
+            try separator(w, count);
+            try write_result(w, result);
+        },
+    }
+}
+
+fn write_result(w: *Writer, result: types.ToolResult) Writer.Error!void {
+    try w.writeAll("{\"type\":\"function_call_output\",\"call_id\":");
+    try codec.write_string(w, result.call_id);
+    var has_image = false;
+    var text_length: usize = 0;
+    for (result.parts) |part| {
+        switch (part) {
+            .image => has_image = true,
+            .text => |text| text_length += text.len,
+        }
+    }
+    try w.writeAll(",\"output\":");
+    if (!has_image) {
+        try w.writeByte('"');
+        for (result.parts) |part| try codec.write_string_inner(w, part.text);
+        try w.writeAll("\"}");
+        return;
+    }
+    // Images ride in the output as input_text and input_image items.
+    try w.writeAll("[{\"type\":\"input_text\",\"text\":\"");
+    for (result.parts) |part| {
+        switch (part) {
+            .text => |text| try codec.write_string_inner(w, text),
+            .image => {},
+        }
+    }
+    if (text_length == 0) try w.writeAll("(no output)");
+    try w.writeAll("\"}");
+    for (result.parts) |part| {
+        switch (part) {
+            .image => |image| {
+                try w.writeAll(",{\"type\":\"input_image\",\"image_url\":");
+                try write_data_url(w, image);
+                try w.writeByte('}');
+            },
+            .text => {},
+        }
+    }
+    try w.writeAll("]}");
+}
+
+// Stream events
+
+fn is(kind: []const u8, name: []const u8) bool {
+    return std.mem.eql(u8, kind, name);
+}
+
+/// One SSE frame's data into events. A stream needs a terminal event.
+pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
+    const doc = (try state.parse(frame)) orelse return;
+    const root: document.Index = .root;
+    if (doc.tag(root) != .object) return;
+    const kind = stream.string(&doc, stream.get(&doc, root, "type"));
+    if (is(kind, "response.output_text.delta")) {
+        try state.emit(.{ .text_delta = stream.string(&doc, stream.get(&doc, root, "delta")) });
+    } else if (is(kind, "response.reasoning_text.delta")) {
+        try state.emit(.{ .thinking_delta = stream.string(&doc, stream.get(&doc, root, "delta")) });
+    } else if (is(kind, "response.reasoning_summary_text.delta")) {
+        const delta = stream.string(&doc, stream.get(&doc, root, "delta"));
+        if (delta.len == 0) return;
+        const output = stream.integer(&doc, stream.get(&doc, root, "output_index")) orelse 0;
+        const summary = stream.integer(&doc, stream.get(&doc, root, "summary_index")) orelse 0;
+        // Summary parts join with one blank line.
+        const boundary = state.summary_pending or output != state.summary_output or summary != state.summary_index;
+        if (state.has_summary and boundary) try state.emit(.{ .thinking_delta = "\n\n" });
+        try state.emit(.{ .thinking_delta = delta });
+        state.has_summary = true;
+        state.summary_pending = false;
+        state.summary_output = output;
+        state.summary_index = summary;
+    } else if (is(kind, "response.reasoning_summary_part.added")) {
+        state.summary_pending = true;
+    } else if (is(kind, "response.output_item.added")) {
+        const item = stream.get(&doc, root, "item");
+        const item_kind = stream.string(&doc, stream.get(&doc, item, "type"));
+        if (is(item_kind, "reasoning")) {
+            state.summary_pending = true;
+            try state.emit(.thinking_start);
+        } else if (is(item_kind, "function_call")) {
+            try tool_item(state, &doc, item, false);
+        }
+    } else if (is(kind, "response.function_call_arguments.delta")) {
+        const index = stream.small_index(&doc, stream.get(&doc, root, "output_index")) orelse return;
+        try state.tool_args(index, stream.string(&doc, stream.get(&doc, root, "delta")));
+    } else if (is(kind, "response.function_call_arguments.done")) {
+        const index = stream.small_index(&doc, stream.get(&doc, root, "output_index")) orelse return;
+        const arguments = stream.get(&doc, root, "arguments");
+        if (stream.is_string(&doc, arguments)) try state.tool_end(index, stream.string(&doc, arguments));
+    } else if (is(kind, "response.output_item.done")) {
+        const item = stream.get(&doc, root, "item");
+        const item_kind = stream.string(&doc, stream.get(&doc, item, "type"));
+        if (is(item_kind, "function_call")) {
+            try tool_item(state, &doc, item, true);
+        } else if (is(item_kind, "reasoning") and stream.string(&doc, stream.get(&doc, item, "encrypted_content")).len > 0) {
+            // The item as its bytes came: it goes back byte for byte.
+            var list: [32]members.Member = undefined;
+            const found = members.members(frame, &list) catch return;
+            const raw = members.find(found, "item") orelse return;
+            try state.emit(.{ .signature = try state.arena().dupe(u8, raw.value) });
+        }
+    } else if (is(kind, "response.completed") or is(kind, "response.incomplete")) {
+        const response = stream.get(&doc, root, "response");
+        const status = stream.string(&doc, stream.get(&doc, response, "status"));
+        if (is(status, "failed") or is(status, "cancelled")) {
+            const message = stream.string(&doc, stream.get(&doc, stream.get(&doc, response, "error"), "message"));
+            return state.fail(.fatal, if (message.len > 0) message else "the response did not complete");
+        }
+        state.usage = usage_of(&doc, stream.get(&doc, response, "usage"));
+        try state.emit(.{ .usage = state.usage });
+        if (is(kind, "response.incomplete")) {
+            const reason = stream.string(&doc, stream.get(&doc, stream.get(&doc, response, "incomplete_details"), "reason"));
+            if (is(reason, "max_output_tokens")) {
+                try state.tool_end_all();
+                return state.emit(.{ .stop = .length });
+            }
+            return state.fail(.fatal, try state.print("the response is incomplete: {s}", .{reason}));
+        }
+        try state.tool_end_all();
+        try state.emit(.{ .stop = if (state.has_tools()) .tool_use else .end_turn });
+    } else if (is(kind, "response.failed") or is(kind, "error")) {
+        var failure = stream.get(&doc, root, "error");
+        if (failure == null) failure = stream.get(&doc, stream.get(&doc, root, "response"), "error");
+        const message = stream.string(&doc, stream.get(&doc, failure, "message"));
+        const code = stream.string(&doc, stream.get(&doc, failure, "code"));
+        const retryable = std.mem.find(u8, code, "rate_limit") != null or std.mem.find(u8, code, "server_error") != null;
+        try state.fail(if (retryable) .retryable else .fatal, if (message.len > 0) message else "the response failed");
+    }
+}
+
+/// A function item carries the call's identity; the arguments alone do not.
+fn tool_item(state: *stream.State, doc: *const document.Document, item: ?document.Index, final: bool) stream.Error!void {
+    const index = stream.small_index(doc, stream.get(doc, .root, "output_index")) orelse return;
+    const id = stream.string(doc, stream.get(doc, item, "call_id"));
+    const name = stream.string(doc, stream.get(doc, item, "name"));
+    if (id.len == 0 or name.len == 0) return;
+    // The done item of a call that the stream already opened only ends it.
+    if (final and state.has_tool(index)) {
+        const arguments = stream.get(doc, item, "arguments");
+        return state.tool_end(index, if (stream.is_string(doc, arguments)) stream.string(doc, arguments) else null);
+    }
+    try state.tool_start(index, id, name);
+    const arguments = stream.get(doc, item, "arguments");
+    if (!stream.is_string(doc, arguments)) return;
+    if (final) return state.tool_end(index, stream.string(doc, arguments));
+    try state.tool_args(index, stream.string(doc, arguments));
+}
+
+/// `response.completed` usage: `input_tokens` includes the cached part, so it is subtracted.
+pub fn usage_of(doc: *const document.Document, usage: ?document.Index) types.Usage {
+    var out: types.Usage = .{};
+    const cached = stream.get(doc, stream.get(doc, usage, "input_tokens_details"), "cached_tokens");
+    out.cache_read = stream.count(doc, cached);
+    out.reported.cache_read = stream.integer(doc, cached) != null;
+    const input = stream.count(doc, stream.get(doc, usage, "input_tokens"));
+    out.input = input -| out.cache_read;
+    out.reported.input = stream.integer(doc, stream.get(doc, usage, "input_tokens")) != null and
+        out.reported.cache_read and input >= out.cache_read;
+    out.output = stream.count(doc, stream.get(doc, usage, "output_tokens"));
+    out.reported.output = stream.integer(doc, stream.get(doc, usage, "output_tokens")) != null;
+    out.cost = stream.number(doc, stream.get(doc, usage, "cost"));
+    return out;
+}

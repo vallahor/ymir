@@ -4,6 +4,8 @@ const ymir_server = @import("ymir_server");
 const USAGE =
     \\usage: ymir-server [--version]
     \\       ymir-server script FILE [ARG...]
+    \\       ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--delay MS] [--replay FILE]...
+    \\       ymir-server provider-check FILE [--model M]
     \\       ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]
     \\       ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
     \\
@@ -24,6 +26,19 @@ pub fn main(init: std.process.Init) !u8 {
         const err = &stderr_file.interface;
         defer err.flush() catch {};
         return ymir_server.script.run(init, args[2..], out, err);
+    }
+    const providers = ymir_server.providers.cli;
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "fake-provider")) {
+        var stderr_buffer: [1024]u8 = undefined;
+        var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
+        defer stderr_file.interface.flush() catch {};
+        return providers.fake_provider(init, args[2..], out, &stderr_file.interface);
+    }
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "provider-check")) {
+        var stderr_buffer: [1024]u8 = undefined;
+        var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
+        defer stderr_file.interface.flush() catch {};
+        return providers.provider_check(init, args[2..], out, &stderr_file.interface);
     }
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--run")) {
         var stderr_buffer: [1024]u8 = undefined;
