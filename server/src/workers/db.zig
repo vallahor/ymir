@@ -724,6 +724,33 @@ pub fn oracle_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, oracle
     return mails.toOwnedSlice(gpa);
 }
 
+/// Sends `mail`, the reply of oracle `oracle` to call `mail.reply_to`, only while `oracle`
+/// handles that call: `oracle` is the handler of the call's recipient and the call is routed
+/// to it. The check and the send are one transaction, so a newer oracle cannot take the call
+/// between them. Returns the mail id; null: the call is routed to another handler.
+pub fn oracle_reply(db: Db, mail: Mail, oracle: []const u8, now_ms: i64) Error!?i64 {
+    std.debug.assert(mail.reply_to != 0);
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    {
+        var statement = try db.prepare(
+            \\SELECT 1 FROM mail m
+            \\ JOIN kv h ON h.key = 'oracle_handler:' || m.recipient AND h.value = ?2
+            \\ JOIN kv r ON r.key = 'route:' || m.id AND r.value = 'oracle:' || ?2
+            \\ WHERE m.id = ?1 AND m.call = 1
+        );
+        defer statement.finalize();
+        try statement.bind_int(1, mail.reply_to);
+        try statement.bind_text(2, oracle);
+        if (!try statement.step()) return null;
+    }
+    const id = try mail_send(db, mail, now_ms);
+    try db.commit();
+    committed = true;
+    return id;
+}
+
 /// The count of the calls to `recipient` that `oracle` took and nobody answered yet.
 pub fn oracle_routed_open(db: Db, recipient: []const u8, oracle: []const u8) Error!u32 {
     var route_buffer: [ORACLE_ROUTE_BYTES]u8 = undefined;
@@ -1093,4 +1120,30 @@ test "workers db: an oracle takes only waiting calls; the end routes them back t
     try testing.expectEqual(@as(usize, 1), back.len);
     try testing.expectEqual(b, back[0].id);
     try testing.expectEqualStrings("o_1", (try route_get(t.db, &buffer, a)).?.oracle);
+}
+
+test "workers db: the newest oracle owns main's calls; an older oracle's reply is refused" {
+    const gpa = testing.allocator;
+    var t = try TestDb.init();
+    defer t.deinit();
+    const main = "sup:s1";
+    const call = try mail_send(t.db, .{ .sender = "yw_a", .recipient = main, .text = "which db?", .call = true }, 10);
+    try testing.expectEqual(@as(?u32, 0), try oracle_set(t.db, main, "o_1", ""));
+    const first = try oracle_take(t.db, gpa, main, "o_1", 8);
+    defer Mail.free_all(gpa, first);
+    try testing.expectEqual(@as(usize, 1), first.len);
+    // A newer oracle takes the token: the call that the older one took is routed again.
+    try testing.expectEqual(@as(?u32, 1), try oracle_set(t.db, main, "o_2", ""));
+    var buffer: [64]u8 = undefined;
+    try testing.expectEqualStrings("o_2", (try oracle_handler(t.db, &buffer, main)).?);
+    // The older oracle's reply is refused and writes no row.
+    const reply: Mail = .{ .sender = main, .recipient = "yw_a", .text = "project.db", .reply_to = call };
+    try testing.expectEqual(@as(?i64, null), try oracle_reply(t.db, reply, "o_1", 20));
+    try testing.expectEqual(@as(u32, 0), try mail_unread(t.db, "yw_a"));
+    // The newest oracle takes the call and its reply goes out.
+    const second = try oracle_take(t.db, gpa, main, "o_2", 8);
+    defer Mail.free_all(gpa, second);
+    try testing.expectEqual(@as(usize, 1), second.len);
+    try testing.expect(try oracle_reply(t.db, reply, "o_2", 30) != null);
+    try testing.expectEqual(@as(u32, 1), try mail_unread(t.db, "yw_a"));
 }

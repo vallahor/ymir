@@ -419,7 +419,13 @@ pub const Coordinator = struct {
             return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .resumed = to, .text = text }, .{}) };
         }
         const now = coordinator.clock.wall_ms();
-        const id = try db_module.mail_send(coordinator.db, .{ .sender = coordinator.caller.id, .recipient = to, .text = args.text, .call = args.call, .reply_to = args.reply, .urgent = args.urgent }, now);
+        const mail: db_module.Mail = .{ .sender = coordinator.caller.id, .recipient = to, .text = args.text, .call = args.call, .reply_to = args.reply, .urgent = args.urgent };
+        // An oracle answers only the calls it handles: a newer oracle owns them.
+        const id = if (coordinator.caller.role == .oracle and args.reply != 0)
+            (try db_module.oracle_reply(coordinator.db, mail, coordinator.caller.session, now)) orelse
+                return coordinator.refuse(arena, "msg reply: routed to another handler", .{})
+        else
+            try db_module.mail_send(coordinator.db, mail, now);
         if (coordinator.ring) |ring| ring(to);
         // An oracle answers for main: main hears what it answered.
         if (coordinator.caller.role == .oracle) if (asked) |question| {

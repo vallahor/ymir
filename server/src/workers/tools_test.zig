@@ -201,9 +201,17 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     const oracle_plan = try rig.go("return tools.plan({title=\"P\", steps={{title=\"s\"}}}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, oracle_plan.text, "an oracle only answers") != null);
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
-    // The oracle answers a worker's call to main; main gets a notice of the answer.
+    // The oracle answers a worker's call to main that it took; main gets a notice of the
+    // answer.
+    rig.coordinator.caller.session = "o_1";
     const call = try db_module.mail_send(rig.db, .{ .sender = "yw_w", .recipient = "sup:s1", .text = "which db?", .call = true }, 1);
-    const script = try std.fmt.allocPrint(rig.arena.allocator(), "return tools.msg{{reply={d}, text=\"project.db\"}}", .{call});
+    const script = try std.fmt.allocPrint(rig.arena.allocator(), "return tools.msg({{reply={d}, text=\"project.db\"}}, {{expect=\"any\"}})", .{call});
+    // Before it handles the call: routed to another handler.
+    const early = try rig.go(script);
+    try testing.expect(std.mem.find(u8, early.text, "msg reply: routed to another handler") != null);
+    try testing.expectEqual(@as(?u32, 0), try db_module.oracle_set(rig.db, "sup:s1", "o_1", ""));
+    const taken = try db_module.oracle_take(rig.db, testing.allocator, "sup:s1", "o_1", 8);
+    db_module.Mail.free_all(testing.allocator, taken);
     const replied = try rig.go(script);
     try testing.expect(!replied.failed);
     const mails = try db_module.mail_take(rig.db, testing.allocator, "sup:s1", 10);
