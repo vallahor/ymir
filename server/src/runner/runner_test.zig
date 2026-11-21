@@ -1674,7 +1674,7 @@ test "runner: a shell line's output keeps the bash tool's cap" {
     try testing.expect(completed.len < 2 * cap.CAP + 4096);
 }
 
-test "runner: a !! shell line runs with no policy check, has x-ymir/bypass and writes a user_bypass row" {
+test "runner: a !! shell line runs with no policy check, has x-ymir/bypass and writes its user_bypass row before it starts" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -1686,9 +1686,37 @@ test "runner: a !! shell line runs with no policy check, has x-ymir/bypass and w
     defer gate.deinit();
     var runner = try shell_runner(fixture, &procs, &gate);
     defer runner.close();
+    const path = try fixture.db_path();
+    defer testing.allocator.free(path);
+    var db = try @import("../store/sqlite.zig").Db.open(path, .read_only);
+    defer db.close();
+    // A session with no !! line has no table: the file is valid without it.
+    try testing.expect(!try has_bypass_table(db));
     // In ask mode `touch` asks; with bypass it runs at once.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"command/exec\",\"params\":{\"session\":\"s_1\",\"command\":\"touch made.txt; exit 3\",\"x-ymir/bypass\":true,\"author\":{\"id\":\"u_a\",\"name\":\"A\",\"via\":\"local\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"command/exec\",\"params\":{\"session\":\"s_1\",\"command\":\"touch made.txt; sleep 0.3; exit 3\",\"x-ymir/bypass\":true,\"author\":{\"id\":\"u_a\",\"name\":\"A\",\"via\":\"local\"}}}");
     try testing.expect(runner.command_runs());
+    // The row is there while the line runs: no exit and no end yet.
+    {
+        var statement = try db.prepare("SELECT at, item, author, client, cwd, command, exit, ended_at FROM user_bypass");
+        defer statement.finalize();
+        try testing.expect(try statement.step());
+        try testing.expectEqual(T0, statement.column_int(0));
+        try testing.expectEqualStrings(runner.user_command.?.item, statement.column_text(1));
+        try testing.expectEqualStrings("u_a", statement.column_text(2));
+        try testing.expectEqualStrings("local", statement.column_text(3));
+        try testing.expectEqualStrings(fixture.root, statement.column_text(4));
+        try testing.expectEqualStrings("touch made.txt; sleep 0.3; exit 3", statement.column_text(5));
+        try testing.expectEqual(.null, statement.column_type(6));
+        try testing.expectEqual(@as(i64, 0), statement.column_int(7));
+    }
+    // The table text is the one of the DDL.
+    {
+        var statement = try db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'user_bypass'");
+        defer statement.finalize();
+        try testing.expect(try statement.step());
+        try testing.expectEqualStrings(USER_BYPASS_DDL, statement.column_text(0));
+    }
+    fixture.clock.wall += 5000;
     try wait_command(&runner);
     const ran = try fixture.take();
     defer testing.allocator.free(ran);
@@ -1697,25 +1725,147 @@ test "runner: a !! shell line runs with no policy check, has x-ymir/bypass and w
     try testing.expectEqual(@as(usize, 1), count(ran, "\"status\":\"failed\""));
     try testing.expectEqual(@as(usize, 1), count(ran, "\"exit\":3,\"x-ymir/bypass\":true"));
     try fixture.tmp.dir.access(testing.io, "made.txt", .{});
-    // A plain line has no bypass member.
+    // The end fills exit and ended_at.
+    {
+        var statement = try db.prepare("SELECT exit, ended_at FROM user_bypass");
+        defer statement.finalize();
+        try testing.expect(try statement.step());
+        try testing.expectEqual(@as(i64, 3), statement.column_int(0));
+        try testing.expectEqual(T0 + 5000, statement.column_int(1));
+        try testing.expect(!try statement.step());
+    }
+    // A plain line has no bypass member and no row.
     const plain = try exec(fixture, &runner, 2, "true");
     defer testing.allocator.free(plain);
     try testing.expectEqual(@as(usize, 0), count(plain, "x-ymir/bypass"));
     try respond(&runner, 3, "deny");
+    var rows = try db.prepare("SELECT count(*) FROM user_bypass");
+    defer rows.finalize();
+    try testing.expect(try rows.step());
+    try testing.expectEqual(@as(i64, 1), rows.column_int(0));
+}
 
-    const path = try fixture.db_path();
-    defer testing.allocator.free(path);
-    var db = try @import("../store/sqlite.zig").Db.open(path, .read_only);
-    defer db.close();
-    var statement = try db.prepare("SELECT command, author, via, exit FROM user_bypass");
+/// The `user_bypass` DDL of the state layout (session.db, made in place), without its `;`.
+const USER_BYPASS_DDL =
+    \\CREATE TABLE user_bypass (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, item TEXT NOT NULL,
+    \\ author TEXT NOT NULL, client TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL, command TEXT NOT NULL,
+    \\ exit INTEGER, ended_at INTEGER NOT NULL DEFAULT 0)
+;
+
+test "runner: the user_bypass table text is the DDL of the state layout" {
+    try testing.expectEqualStrings(USER_BYPASS_DDL, @import("../store/schema.zig").in_place.user_bypass.sql);
+}
+
+fn has_bypass_table(db: @import("../store/sqlite.zig").Db) !bool {
+    var statement = try db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'user_bypass'");
+    defer statement.finalize();
+    return statement.step();
+}
+
+/// A `!!` line of a local author.
+fn exec_bypass(fixture: *Fixture, runner: *Runner, id: u32, command: []const u8) ![]u8 {
+    var buffer: [512]u8 = undefined;
+    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"command/exec\",\"params\":{{\"session\":\"s_1\",\"command\":\"{s}\",\"x-ymir/bypass\":true,\"author\":{{\"id\":\"u_a\",\"name\":\"A\",\"via\":\"local\"}}}}}}", .{ id, command }));
+    return fixture.take();
+}
+
+test "runner: a !! shell line whose user_bypass row is not written is refused with the reason; nothing runs" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .full);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    // The table is there with its DDL, but every insert fails.
+    try runner.writer.db.exec(USER_BYPASS_DDL);
+    try runner.writer.db.exec("CREATE TRIGGER user_bypass_no BEFORE INSERT ON user_bypass BEGIN SELECT RAISE(ABORT, 'no'); END");
+    const refused = try exec_bypass(fixture, &runner, 1, "touch made.txt");
+    defer testing.allocator.free(refused);
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":1,\"error\":{\"code\":-32603"));
+    try testing.expectEqual(@as(usize, 1), count(refused, "the !! line did not run: its user_bypass audit row was not written"));
+    try testing.expectEqual(@as(usize, 0), count(refused, "\"type\":\"item.started\""));
+    try testing.expect(!runner.command_runs());
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
+}
+
+test "runner: a !! shell line's command is redacted in its user_bypass row" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .full);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    testing.allocator.free(try exec_bypass(fixture, &runner, 1, "curl -H 'Authorization: Bearer abc.def' -u sk-abcdef123456 x"));
+    try wait_command(&runner);
+    var statement = try runner.writer.db.prepare("SELECT command FROM user_bypass");
     defer statement.finalize();
     try testing.expect(try statement.step());
-    try testing.expectEqualStrings("touch made.txt; exit 3", statement.column_text(0));
-    try testing.expectEqualStrings("u_a", statement.column_text(1));
-    try testing.expectEqualStrings("local", statement.column_text(2));
-    try testing.expectEqual(@as(i64, 3), statement.column_int(3));
-    // The plain line wrote no row.
-    try testing.expect(!try statement.step());
+    try testing.expectEqualStrings("curl -H 'Authorization: Bearer ***' -u sk-*** x", statement.column_text(0));
+}
+
+test "runner: session/policy_log merges the user_bypass rows with the policy rows by time; the word user_bypass is only on the wire" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .ask);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    // A file with no user_bypass table: the policy rows only.
+    testing.allocator.free(try exec(fixture, &runner, 1, "touch a.txt"));
+    try respond(&runner, 2, "deny");
+    _ = try send_free(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/policy_log\",\"params\":{\"session\":\"s_1\"}}", "\"decision\":\"ask\"", 1);
+    fixture.clock.wall += 1000;
+    testing.allocator.free(try exec_bypass(fixture, &runner, 4, "exit 3"));
+    try wait_command(&runner);
+    fixture.clock.wall += 1000;
+    testing.allocator.free(try exec(fixture, &runner, 5, "touch b.txt"));
+    try respond(&runner, 6, "deny");
+    testing.allocator.free(try fixture.take());
+
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/policy_log\",\"params\":{\"session\":\"s_1\"}}");
+    const log = try fixture.take();
+    defer testing.allocator.free(log);
+    // Newest first: the second ask, the !! line, the first ask.
+    const second = std.mem.indexOf(u8, log, "\"at\":1767323102000").?;
+    const bypass = std.mem.indexOf(u8, log, "\"at\":1767323101000").?;
+    const first = std.mem.indexOf(u8, log, "\"at\":1767323100000").?;
+    try testing.expect(second < bypass);
+    try testing.expect(bypass < first);
+    try testing.expect(std.mem.indexOf(u8, log, "\"decision\":\"ask\"").? < bypass);
+    try testing.expect(std.mem.lastIndexOf(u8, log, "\"decision\":\"ask\"").? > bypass);
+    try testing.expectEqual(@as(usize, 2), count(log, "\"decision\":\"ask\""));
+    try testing.expectEqual(@as(usize, 1), count(log, "\"at\":1767323101000,\"run\":\"\",\"call_id\":\"c1767"));
+    try testing.expectEqual(@as(usize, 1), count(log, "\"action\":\"exit 3\",\"decision\":\"user_bypass\",\"rule\":\"\",\"layer\":\"\",\"answer\":\"\",\"answered_by\":\"\",\"answered_at\":0,\"note\":\"{\\\"author\\\":\\\"u_a\\\",\\\"exit\\\":3}\""));
+    // The limit cuts the merged list.
+    _ = try send_free(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/policy_log\",\"params\":{\"session\":\"s_1\",\"limit\":2}}", "\"decision\":", 2);
+    // The db keeps no user_bypass decision.
+    var statement = try runner.writer.db.prepare("SELECT count(*) FROM policy_event WHERE decision = 'user_bypass'");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqual(@as(i64, 0), statement.column_int(0));
+}
+
+/// Sends `line` and expects `needle` `times` in the output.
+fn send_free(fixture: *Fixture, runner: *Runner, line: []const u8, needle: []const u8, times: usize) !void {
+    try runner.handle_line(line);
+    const out = try fixture.take();
+    defer testing.allocator.free(out);
+    try testing.expectEqual(times, count(out, needle));
 }
 
 test "runner: the next turn's prompt has each ended shell line first, but not one with exclude" {
@@ -1765,6 +1915,28 @@ test "runner: a !! shell line from a shared client gets forbidden; nothing runs"
     const refused = try fixture.take();
     defer testing.allocator.free(refused);
     try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":1,\"error\":{\"code\":-32003"));
+    try testing.expectEqual(@as(usize, 0), count(refused, "\"type\":\"item.started\""));
+    try testing.expect(!runner.command_runs());
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
+}
+
+test "runner: a !! shell line with no author gets forbidden; nothing runs" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .full);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"command/exec\",\"params\":{\"session\":\"s_1\",\"command\":\"touch made.txt\",\"x-ymir/bypass\":true}}");
+    const refused = try fixture.take();
+    defer testing.allocator.free(refused);
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":1,\"error\":{\"code\":-32003"));
+    try testing.expectEqual(@as(usize, 1), count(refused, "a !! shell line needs its author"));
     try testing.expectEqual(@as(usize, 0), count(refused, "\"type\":\"item.started\""));
     try testing.expect(!runner.command_runs());
     try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));

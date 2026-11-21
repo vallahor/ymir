@@ -425,9 +425,11 @@ pub const in_place = struct {
         \\ data TEXT NOT NULL, ctx_window INTEGER NOT NULL DEFAULT 0)
     };
     /// session.db: the audit of the user's `!!` shell lines, which bypass the policy check.
+    /// Made at the first `!!` line of a session; a file without it is valid.
     pub const user_bypass: Object = .{ .name = "user_bypass", .sql =
-        \\CREATE TABLE user_bypass (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
-        \\ item TEXT NOT NULL, command TEXT NOT NULL, author TEXT NOT NULL, via TEXT NOT NULL, exit INTEGER)
+        \\CREATE TABLE user_bypass (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, item TEXT NOT NULL,
+        \\ author TEXT NOT NULL, client TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL, command TEXT NOT NULL,
+        \\ exit INTEGER, ended_at INTEGER NOT NULL DEFAULT 0)
     };
     /// project.db: worker approvals.
     pub const approval: Object = .{ .name = "approval", .sql =
