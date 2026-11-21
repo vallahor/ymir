@@ -1,0 +1,301 @@
+//! POSIX part of the child process wrapper: fork and execve, a new session (which is also a
+//! new process group, with no controlling terminal), pipes for stdout and stderr, and a
+//! close-on-exec pipe that carries the errno of a failed execve back to the parent.
+
+const std = @import("std");
+const c = std.c;
+const posix = std.posix;
+const child_module = @import("child.zig");
+const Child = child_module.Child;
+const Capture = child_module.Capture;
+const Options = child_module.Options;
+const StartFailure = child_module.StartFailure;
+const loop_module = @import("../loop/loop.zig");
+const Event = loop_module.Event;
+const fd_module = @import("../loop/fd.zig");
+
+const PATH_DEFAULT = "/usr/bin:/bin";
+const PATH_ENTRIES_MAX = 1024;
+/// Reads per readiness event, so one busy stream cannot hold the loop.
+const READS_PER_EVENT = 16;
+const READ_CHUNK = 16 * 1024;
+const X_OK: c_uint = 1;
+
+pub const State = struct {
+    pid: c.pid_t = 0,
+    stdout_fd: c.fd_t = -1,
+    stderr_fd: c.fd_t = -1,
+    watch: ?loop_module.ProcessWatch = null,
+    reaped: bool = true,
+};
+
+fn errno_now() c.E {
+    return @fromBackingInt(@as(u16, @intCast(c._errno().*)));
+}
+
+fn failure_from_errno(code: c.E) StartFailure {
+    const reason: StartFailure.Reason = switch (code) {
+        .NOENT, .NOTDIR => .not_found,
+        .ACCES, .PERM => .access_denied,
+        .NOEXEC => .not_executable,
+        .@"2BIG", .NAMETOOLONG => .bad_argument,
+        else => .system_resources,
+    };
+    return .{ .reason = reason, .code = @backingInt(code) };
+}
+
+fn system_failure() StartFailure {
+    return .{ .reason = .system_resources, .code = 0 };
+}
+
+/// The program path: argv[0] as given when it holds a slash, else the first executable
+/// match in the PATH of the child's environment. Empty PATH entries (the current folder)
+/// are skipped.
+fn resolve(arena: std.mem.Allocator, name: []const u8, env: []const []const u8) error{ OutOfMemory, NotFound }![:0]const u8 {
+    if (std.mem.findScalar(u8, name, '/') != null) return arena.dupeSentinel(u8, name, 0);
+    var path_value: []const u8 = PATH_DEFAULT;
+    for (env) |entry| {
+        if (std.mem.startsWith(u8, entry, "PATH=")) path_value = entry["PATH=".len..];
+    }
+    var entries = std.mem.splitScalar(u8, path_value, ':');
+    var count: u32 = 0;
+    while (entries.next()) |dir| : (count += 1) {
+        if (count >= PATH_ENTRIES_MAX) break;
+        if (dir.len == 0) continue;
+        const candidate = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir, name }, 0);
+        if (c.access(candidate, X_OK) == 0) return candidate;
+    }
+    return error.NotFound;
+}
+
+fn strings_z(arena: std.mem.Allocator, items: []const []const u8) error{ OutOfMemory, ZeroByte }![:null]?[*:0]const u8 {
+    const out = try arena.allocSentinel(?[*:0]const u8, items.len, null);
+    for (items, out) |item, *slot| {
+        if (std.mem.findScalar(u8, item, 0) != null) return error.ZeroByte;
+        slot.* = try arena.dupeSentinel(u8, item, 0);
+    }
+    return out;
+}
+
+pub fn start(child: *Child, options: Options) ?StartFailure {
+    var arena_state: std.heap.ArenaAllocator = .init(child.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const argv = strings_z(arena, options.argv) catch |err| return switch (err) {
+        error.ZeroByte => .{ .reason = .bad_argument, .code = 0 },
+        error.OutOfMemory => system_failure(),
+    };
+    const envp = strings_z(arena, options.env) catch |err| return switch (err) {
+        error.ZeroByte => .{ .reason = .bad_argument, .code = 0 },
+        error.OutOfMemory => system_failure(),
+    };
+    const path = resolve(arena, options.argv[0], options.env) catch |err| return switch (err) {
+        error.NotFound => failure_from_errno(.NOENT),
+        error.OutOfMemory => system_failure(),
+    };
+    const cwd: ?[*:0]const u8 = if (options.cwd) |dir| (arena.dupeSentinel(u8, dir, 0) catch return system_failure()) else null;
+
+    const devnull = c.open("/dev/null", .{ .CLOEXEC = true });
+    if (devnull < 0) return failure_from_errno(errno_now());
+    defer fd_module.close(devnull);
+    const out = fd_module.pipe_cloexec() catch return failure_from_errno(errno_now());
+    const err_pipe = fd_module.pipe_cloexec() catch {
+        fd_module.close_pair(out);
+        return failure_from_errno(errno_now());
+    };
+    const report = fd_module.pipe_cloexec() catch {
+        fd_module.close_pair(out);
+        fd_module.close_pair(err_pipe);
+        return failure_from_errno(errno_now());
+    };
+
+    const pid = c.fork();
+    if (pid == 0) exec_in_child(path, argv, envp, cwd, devnull, out[1], err_pipe[1], report[1]);
+    fd_module.close(out[1]);
+    fd_module.close(err_pipe[1]);
+    fd_module.close(report[1]);
+    if (pid < 0) {
+        const code = errno_now();
+        fd_module.close(out[0]);
+        fd_module.close(err_pipe[0]);
+        fd_module.close(report[0]);
+        return failure_from_errno(code);
+    }
+
+    // The report pipe closes at a successful execve, or carries the errno of a failed one.
+    var code_bytes: [4]u8 = undefined;
+    var got: usize = 0;
+    while (got < code_bytes.len) {
+        const n = c.read(report[0], code_bytes[got..].ptr, code_bytes.len - got);
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno_now() == .INTR) continue;
+            break;
+        }
+        got += @intCast(n);
+    }
+    fd_module.close(report[0]);
+    child.os = .{ .pid = pid, .stdout_fd = out[0], .stderr_fd = err_pipe[0], .reaped = false };
+    if (got == code_bytes.len) {
+        reap_blocking(child);
+        close_streams(child);
+        const code: u32 = @bitCast(code_bytes);
+        return failure_from_errno(@fromBackingInt(@as(u16, @intCast(code))));
+    }
+
+    child.stdout.open = true;
+    child.stderr.open = true;
+    if (register(child)) |_| {} else |_| {
+        kill_group(child);
+        reap_blocking(child);
+        close_streams(child);
+        return system_failure();
+    }
+    return null;
+}
+
+fn register(child: *Child) !void {
+    try fd_module.set_nonblock(child.os.stdout_fd);
+    try fd_module.set_nonblock(child.os.stderr_fd);
+    const base = child.token_base;
+    try child.loop.watch_fd(child.os.stdout_fd, .{ .read = true }, base + child_module.PART_STDOUT);
+    try child.loop.watch_fd(child.os.stderr_fd, .{ .read = true }, base + child_module.PART_STDERR);
+    child.os.watch = try child.loop.watch_process(child.os.pid, base + child_module.PART_EXIT);
+}
+
+/// Runs in the forked child: only async-signal-safe calls until execve.
+fn exec_in_child(
+    path: [*:0]const u8,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
+    cwd: ?[*:0]const u8,
+    stdin_fd: c.fd_t,
+    stdout_fd: c.fd_t,
+    stderr_fd: c.fd_t,
+    report_fd: c.fd_t,
+) noreturn {
+    // A new session: own process group, no controlling terminal.
+    _ = c.setsid();
+    if (c.dup2(stdin_fd, 0) < 0) report_and_exit(report_fd);
+    if (c.dup2(stdout_fd, 1) < 0) report_and_exit(report_fd);
+    if (c.dup2(stderr_fd, 2) < 0) report_and_exit(report_fd);
+    if (cwd) |dir| {
+        if (c.chdir(dir) < 0) report_and_exit(report_fd);
+    }
+    // The server may ignore SIGPIPE or block signals; the program starts with the defaults.
+    const default_action: posix.Sigaction = .{
+        .handler = .{ .handler = posix.SIG.DFL },
+        .mask = std.mem.zeroes(posix.sigset_t),
+        .flags = 0,
+    };
+    posix.sigaction(.PIPE, &default_action, null);
+    const empty = std.mem.zeroes(c.sigset_t);
+    _ = c.sigprocmask(c.SIG.SETMASK, &empty, null);
+    _ = c.execve(path, argv, envp);
+    report_and_exit(report_fd);
+}
+
+fn report_and_exit(report_fd: c.fd_t) noreturn {
+    const code: u32 = @intCast(c._errno().*);
+    const bytes: [4]u8 = @bitCast(code);
+    _ = c.write(report_fd, &bytes, bytes.len);
+    c._exit(127);
+}
+
+pub fn on_stream(child: *Child, capture: *Capture, part: u32, ev: Event) void {
+    _ = ev;
+    const fd = if (part == child_module.PART_STDOUT) child.os.stdout_fd else child.os.stderr_fd;
+    if (!capture.open) return;
+    var buffer: [READ_CHUNK]u8 = undefined;
+    var reads: u32 = 0;
+    while (reads < READS_PER_EVENT) : (reads += 1) {
+        const n = c.read(fd, &buffer, buffer.len);
+        if (n > 0) {
+            capture.append(buffer[0..@intCast(n)]);
+            continue;
+        }
+        if (n < 0) {
+            switch (errno_now()) {
+                .AGAIN => return,
+                .INTR => continue,
+                else => {},
+            }
+        }
+        // End of stream, or a read error that ends it.
+        close_stream(child, part);
+        return;
+    }
+}
+
+fn close_stream(child: *Child, part: u32) void {
+    const fd_slot = if (part == child_module.PART_STDOUT) &child.os.stdout_fd else &child.os.stderr_fd;
+    const capture = if (part == child_module.PART_STDOUT) &child.stdout else &child.stderr;
+    if (fd_slot.* >= 0) {
+        if (capture.open) child.loop.unwatch_fd(fd_slot.*) catch unreachable;
+        fd_module.close(fd_slot.*);
+        fd_slot.* = -1;
+    }
+    capture.open = false;
+}
+
+fn close_streams(child: *Child) void {
+    close_stream(child, child_module.PART_STDOUT);
+    close_stream(child, child_module.PART_STDERR);
+}
+
+pub fn on_exit(child: *Child) void {
+    if (child.os.reaped) return;
+    // The program ended; whatever it left in its group would hold the pipes open and outlive
+    // the call. The leader is not reaped yet, so the group id cannot belong to anyone else.
+    kill_group(child);
+    reap_blocking(child);
+}
+
+/// Waits for the process (it has ended or was killed) and records how it ended.
+fn reap_blocking(child: *Child) void {
+    if (child.os.reaped) return;
+    if (child.os.watch) |watch| {
+        child.loop.unwatch_process(watch) catch unreachable;
+        child.os.watch = null;
+    }
+    var status: c_int = 0;
+    var attempts: u32 = 0;
+    while (attempts < 1000) : (attempts += 1) {
+        const rc = c.waitpid(child.os.pid, &status, 0);
+        if (rc == child.os.pid) break;
+        if (rc < 0 and errno_now() == .INTR) continue;
+        // ECHILD: someone else reaped it; the end is unknown.
+        child.os.reaped = true;
+        if (child.end == null) child.end = .{ .failed_start = system_failure() };
+        return;
+    }
+    child.os.reaped = true;
+    const raw: u32 = @bitCast(status);
+    if (c.W.IFEXITED(raw)) {
+        child.end = .{ .exited = c.W.EXITSTATUS(raw) };
+    } else if (c.W.IFSIGNALED(raw)) {
+        child.end = .{ .signaled = @backingInt(c.W.TERMSIG(raw)) };
+    } else {
+        child.end = .{ .exited = raw };
+    }
+}
+
+pub fn request_stop(child: *Child) bool {
+    if (child.os.reaped) return false;
+    return c.kill(-child.os.pid, .TERM) == 0;
+}
+
+pub fn kill_group(child: *Child) void {
+    if (child.os.reaped) return;
+    // ESRCH: the group has no member left; nothing to do.
+    _ = c.kill(-child.os.pid, .KILL);
+}
+
+pub fn release(child: *Child) void {
+    if (!child.os.reaped) {
+        kill_group(child);
+        reap_blocking(child);
+    }
+    close_streams(child);
+}

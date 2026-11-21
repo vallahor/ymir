@@ -3,6 +3,9 @@
 pub const build_id: []const u8 = @import("build_options").build_id;
 pub const sqlite = @import("store/sqlite.zig");
 pub const store = @import("store/store.zig");
+pub const clock = @import("clock.zig");
+pub const loop = @import("loop/root.zig");
+pub const process = @import("process/root.zig");
 
 /// The wire: framing, the JSON codec, the raw member scanner, the writers and the tables.
 pub const wire = struct {
@@ -32,4 +35,7 @@ test {
     _ = wire.protocol;
     _ = wire.event;
     _ = @import("wire/golden_test.zig");
+    _ = clock;
+    _ = loop;
+    _ = process;
 }
