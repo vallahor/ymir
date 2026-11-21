@@ -1972,68 +1972,143 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     try testing.expect(std.mem.find(u8, output, "fake hover at 0:3") != null);
 }
 
+/// A runner's codemode call through the production path: the session catalog gets the
+/// coordination that `open_coordination` opens for the run, and a fake provider asks for one
+/// codemode call. Must not move after `init`.
+const CoordinationRig = struct {
+    tmp: std.testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    system_clock: SystemClock,
+    base: []const u8,
+    root: []const u8,
+    home: []const u8,
+    layout: paths.StateLayout,
+    session_id: []const u8,
+    coordination: Coordination,
+
+    /// The coordination of worker run `run_row`.
+    fn init(rig: *CoordinationRig, run_row: WorkerRun) !void {
+        const testing = std.testing;
+        const io = testing.io;
+        rig.tmp = testing.tmpDir(.{});
+        errdefer rig.tmp.cleanup();
+        rig.arena_state = .init(testing.allocator);
+        errdefer rig.arena_state.deinit();
+        rig.system_clock = .init(io);
+        const arena = rig.arena_state.allocator();
+        try rig.tmp.dir.createDirPath(io, "root/.ymir/local");
+        try rig.tmp.dir.createDirPath(io, "home");
+        try rig.tmp.dir.createDirPath(io, "state");
+        rig.base = try paths.real_path(arena, io, try rig.tmp.dir.realPathFileAlloc(io, ".", arena));
+        rig.root = try std.fs.path.join(arena, &.{ rig.base, "root" });
+        rig.home = try std.fs.path.join(arena, &.{ rig.base, "home" });
+        rig.layout = .{ .root = try std.fs.path.join(arena, &.{ rig.base, "state" }), .settings_file = "" };
+        rig.session_id = run_row.id;
+        if (!open_coordination(&rig.coordination, testing.allocator, io, rig.system_clock.clock(), arena, &rig.layout, rig.root, rig.root, rig.session_id, run_row)) return error.NoCoordination;
+    }
+
+    fn deinit(rig: *CoordinationRig) void {
+        rig.coordination.deinit();
+        rig.arena_state.deinit();
+        rig.tmp.cleanup();
+    }
+
+    const Output = struct { text: []const u8, failed: bool };
+
+    /// Runs `script` as the model's one codemode call; its result lives in the rig's arena.
+    fn run(rig: *CoordinationRig, script: []const u8) !Output {
+        const testing = std.testing;
+        const io = testing.io;
+        const gpa = testing.allocator;
+        const fake = @import("../providers/fake.zig");
+        const arena = rig.arena_state.allocator();
+        var stack = settings_layers.empty_stack();
+        const roots: policy_gate.Roots = .{ .home = rig.home, .project = rig.root, .workspace = rig.root, .tmp = rig.base };
+        var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .worker, null);
+        defer policy.deinit();
+        var session_tools: SessionTools = undefined;
+        try session_tools.start(gpa, io, rig.system_clock.clock(), arena, .{
+            .root = rig.root,
+            .home = rig.home,
+            .temp = rig.base,
+            .env = &.{"PATH=/usr/bin:/bin"},
+            .policy = &policy,
+            .stack = &stack,
+            .spill_dir = try std.fs.path.join(arena, &.{ rig.base, "spill" }),
+            .spill_run = 1,
+            .guard = .{ .kind = .passthrough, .available = false },
+            .bash = "",
+        });
+        defer session_tools.deinit(gpa, io);
+        var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), &.{});
+        var session_catalog: SessionCatalog = undefined;
+        try session_catalog.start(.{
+            .gpa = gpa,
+            .io = io,
+            .clock = rig.system_clock.clock(),
+            .harness = &session_tools.harness,
+            .mcp_set = &mcp_set,
+            .gate = .none,
+            .root = rig.root,
+            .grammar_root = try std.fs.path.join(arena, &.{ rig.home, ".ymir", GRAMMARS_FOLDER }),
+            .temp = rig.base,
+            .env = &.{"PATH=/usr/bin:/bin"},
+            .path_env = "/usr/bin:/bin",
+            .guard = .{ .kind = .passthrough, .available = false },
+            .profile = null,
+            .session = rig.session_id,
+            .coordination = &rig.coordination,
+        });
+        defer session_catalog.deinit();
+
+        const replies = [_]fake.Reply{ .{ .script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code", .text = "done" } }, .{ .script = .{ .text = "done" } } };
+        var provider = try fake.Server.init(io, 0, &replies);
+        defer provider.deinit(io, gpa);
+        var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+        defer serving_provider.cancel(io) catch {};
+        var url_buffer: [64]u8 = undefined;
+        var env: std.process.Environ.Map = .init(gpa);
+        defer env.deinit();
+        try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url_buffer));
+        var models: Models = .init(gpa, io, rig.system_clock.clock(), &env, false, .{
+            .descriptor = undefined,
+            .model = "",
+            .session = rig.session_id,
+            .parts = .{ .cwd = rig.root, .date = "2026-11-21" },
+            .keepwarm = false,
+        });
+        defer models.deinit();
+        models.tools = session_catalog.tools();
+        const agent = models.agent();
+        try agent.select_model("fake/m");
+        try agent.prompt("go");
+        var output: ?Output = null;
+        var waited: u32 = 0;
+        while (waited < 30_000) {
+            const next = agent.next() orelse break;
+            switch (next) {
+                .pending => {
+                    waited += 1;
+                    try io.sleep(.fromMilliseconds(1), .awake);
+                },
+                .tool_end => |end| output = .{ .text = try arena.dupe(u8, end.output), .failed = end.is_error },
+                .done, .failure => break,
+                else => {},
+            }
+        }
+        return output orelse error.NoToolEnd;
+    }
+};
+
 test "runner process: claim{} in a worker's codemode call claims through kv bus, after the field check" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
-    const io = testing.io;
-    const gpa = testing.allocator;
-    const fake = @import("../providers/fake.zig");
-    var system_clock: SystemClock = .init(io);
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "root/.ymir/local");
-    try tmp.dir.createDirPath(io, "home");
-    try tmp.dir.createDirPath(io, "state");
-    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
-    const root = try std.fs.path.join(arena, &.{ base, "root" });
-    const home = try std.fs.path.join(arena, &.{ base, "home" });
-    const layout: paths.StateLayout = .{ .root = try std.fs.path.join(arena, &.{ base, "state" }), .settings_file = "" };
-
-    // The coordination of a worker run, opened as the runner opens it.
-    var coordination: Coordination = undefined;
-    try testing.expect(open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, root, "yw_1", .{ .id = "yw_1", .agent = .worker }));
-    defer coordination.deinit();
-    var stack = settings_layers.empty_stack();
-    const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
-    var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .worker, null);
-    defer policy.deinit();
-    var session_tools: SessionTools = undefined;
-    try session_tools.start(gpa, io, system_clock.clock(), arena, .{
-        .root = root,
-        .home = home,
-        .temp = base,
-        .env = &.{"PATH=/usr/bin:/bin"},
-        .policy = &policy,
-        .stack = &stack,
-        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
-        .spill_run = 1,
-        .guard = .{ .kind = .passthrough, .available = false },
-        .bash = "",
-    });
-    defer session_tools.deinit(gpa, io);
-    var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), &.{});
-    var session_catalog: SessionCatalog = undefined;
-    try session_catalog.start(.{
-        .gpa = gpa,
-        .io = io,
-        .clock = system_clock.clock(),
-        .harness = &session_tools.harness,
-        .mcp_set = &mcp_set,
-        .gate = .none,
-        .root = root,
-        .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", GRAMMARS_FOLDER }),
-        .temp = base,
-        .env = &.{"PATH=/usr/bin:/bin"},
-        .path_env = "/usr/bin:/bin",
-        .guard = .{ .kind = .passthrough, .available = false },
-        .profile = null,
-        .session = "yw_1",
-        .coordination = &coordination,
-    });
-    defer session_catalog.deinit();
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const arena = rig.arena_state.allocator();
+    const root = rig.root;
+    const coordination = &rig.coordination;
 
     const SCRIPT =
         \\local a = tostring(claim{pths={'a'}})
@@ -2046,52 +2121,13 @@ test "runner process: claim{} in a worker's codemode call claims through kv bus,
     // Another run holds d.
     const d_pattern = try std.fmt.allocPrint(arena, "{s}/d", .{root});
     try testing.expect((try worker_db.claim_take(coordination.db, arena, "yw_2", d_pattern, 0, 1)).granted);
-    const replies = [_]fake.Reply{ .{ .script = .{ .tool = SCRIPT, .tool_name = "codemode", .tool_arg = "code", .text = "done" } }, .{ .script = .{ .text = "done" } } };
-    var provider = try fake.Server.init(io, 0, &replies);
-    defer provider.deinit(io, gpa);
-    var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
-    defer serving_provider.cancel(io) catch {};
-    var url_buffer: [64]u8 = undefined;
-    var env: std.process.Environ.Map = .init(gpa);
-    defer env.deinit();
-    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url_buffer));
-    var models: Models = .init(gpa, io, system_clock.clock(), &env, false, .{
-        .descriptor = undefined,
-        .model = "",
-        .session = "yw_1",
-        .parts = .{ .cwd = root, .date = "2026-11-21" },
-        .keepwarm = false,
-    });
-    defer models.deinit();
-    models.tools = session_catalog.tools();
-    const agent = models.agent();
-    try agent.select_model("fake/m");
-    try agent.prompt("claim a");
-    var result_text: ?[]const u8 = null;
-    var result_error = false;
-    var waited: u32 = 0;
-    while (waited < 30_000) {
-        const output = agent.next() orelse break;
-        switch (output) {
-            .pending => {
-                waited += 1;
-                try io.sleep(.fromMilliseconds(1), .awake);
-            },
-            .tool_end => |end| {
-                result_text = try arena.dupe(u8, end.output);
-                result_error = end.is_error;
-            },
-            .done, .failure => break,
-            else => {},
-        }
-    }
-    const output = result_text.?;
-    errdefer std.debug.print("codemode output:\n{s}\n", .{output});
-    try testing.expect(!result_error);
+    const output = try rig.run(SCRIPT);
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expect(!output.failed);
     // pths is a typo of paths: claim takes it. zz is no field: one error names it and the
     // fields, and b is not claimed. expect and always are call options: they are not sent.
     // d is busy: the claim raises its busy line and waits in line.
-    try testing.expectEqualStrings("true|[string \"codemode\"]:3: claim: unknown field zz; fields: paths, priority|true|[string \"codemode\"]:5: busy: d held by yw_2; a mail comes when granted", output);
+    try testing.expectEqualStrings("true|[string \"codemode\"]:3: claim: unknown field zz; fields: paths, priority|true|[string \"codemode\"]:5: busy: d held by yw_2; a mail comes when granted", output.text);
     // kv bus: yw_2 holds d, the worker holds a and c (under its cwd) and waits for d.
     var bus = try worker_db.bus_load(coordination.db, arena);
     try testing.expectEqual(@as(usize, 3), bus.holds.items.len);
@@ -2102,6 +2138,44 @@ test "runner process: claim{} in a worker's codemode call claims through kv bus,
     try testing.expectEqual(@as(usize, 1), bus.wants.items.len);
     try testing.expectEqualStrings("yw_1", bus.wants.items[0].who);
     try testing.expectEqualStrings(d_pattern, bus.wants.items[0].pattern);
+}
+
+test "runner process: msg{} in a worker's codemode call mails its parent by default, a run by to, and the caller of a call by reply" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const db = rig.coordination.db;
+    // The worker's row names its parent; yw_2 asked the worker call 1.
+    try worker_db.run_put(db, gpa, &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running }, "s_1", null);
+    const asked = try worker_db.mail_send(db, .{ .sender = "yw_2", .recipient = "yw_1", .text = "which db?", .call = true }, 1);
+
+    const SCRIPT =
+        \\local a = msg{text='hello'}
+        \\local b = msg{to='yw_9', text='why?', call=true}
+        \\local c = msg{reply=ASKED, text='project.db'}
+        \\local _, e = pcall(msg, {to='yw_9'})
+        \\return a.text .. '|' .. b.text .. '|' .. c.state .. ' ' .. c.text .. '|' .. tostring(e)
+    ;
+    const script = try std.mem.replaceOwned(u8, rig.arena_state.allocator(), SCRIPT, "ASKED", try std.fmt.allocPrint(rig.arena_state.allocator(), "{d}", .{asked}));
+    const output = try rig.run(script);
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expect(!output.failed);
+    try testing.expectEqualStrings("message 2 queued to sup:s_1|call 3 queued to yw_9|queued reply 4 queued to yw_2|[string \"codemode\"]:4: msg: text is required: msg{to=\"yw_...\", text=\"...\"}", output.text);
+    const Expected = struct { to: []const u8, text: []const u8 };
+    for ([_]Expected{ .{ .to = "sup:s_1", .text = "hello" }, .{ .to = "yw_9", .text = "why?" } }) |expected| {
+        const mails = try worker_db.mail_take(db, gpa, expected.to, 4);
+        defer worker_db.Mail.free_all(gpa, mails);
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        try testing.expectEqualStrings("yw_1", mails[0].sender);
+        try testing.expectEqualStrings(expected.text, mails[0].text);
+    }
+    var reply = (try worker_db.reply_take(db, gpa, asked)) orelse return error.NoReply;
+    defer reply.deinit(gpa);
+    try testing.expectEqualStrings("yw_2", reply.recipient);
+    try testing.expectEqualStrings("project.db", reply.text);
 }
 
 test "runner process: a codemode script with a literal denied call is refused before any statement runs, with one audit row" {

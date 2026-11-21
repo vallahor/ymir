@@ -13,6 +13,7 @@ const db_module = @import("../workers/db.zig");
 const bell_module = @import("../workers/bell.zig");
 const requests = @import("../workers/requests.zig");
 const tools = @import("../workers/tools.zig");
+const run_module = @import("../workers/run.zig");
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -98,6 +99,7 @@ pub const Coordination = struct {
         const coordination: *Coordination = @ptrCast(@alignCast(context));
         return switch (helper) {
             .claim => coordination.claim(arena, args_json),
+            .msg => coordination.msg(arena, args_json),
             else => .{ .text = try std.fmt.allocPrint(arena, "{t}: not available in this server yet", .{helper}), .failed = true },
         };
     }
@@ -139,6 +141,75 @@ pub const Coordination = struct {
             .text = text.written(),
             .details_json = try std.fmt.allocPrint(arena, "{{\"outcome\":\"{s}\",\"count\":{d}}}", .{ if (busy > 0) "busy" else "granted", busy }),
         };
+    }
+
+    const MsgArgs = struct { to: []const u8 = "", text: []const u8 = "", call: bool = false, reply: i64 = 0, urgent: bool = false };
+
+    /// msg{to?, text, call?, reply?, urgent?}: `to` defaults to the caller's parent run. A
+    /// message (not a call) to an ended child of the caller resumes the child with the text.
+    /// The recipient's bell and the host's ring, so a running recipient and a sleeping one
+    /// both see the mail. details: {id, state, text}, or {resumed, text} after a resume.
+    fn msg(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
+        var args = std.json.parseFromSliceLeaky(MsgArgs, arena, args_json, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .text = try std.fmt.allocPrint(arena, "msg refused: bad arguments ({t}); msg{{to=\"yw_...\", text=\"...\"}}", .{err}), .failed = true },
+        };
+        if (std.mem.trim(u8, args.text, " \t\r\n").len == 0) return .{ .text = "msg: text is required: msg{to=\"yw_...\", text=\"...\"}", .failed = true };
+        if (args.reply == 0) {
+            if (args.to.len == 0) args.to = (coordination.parent_of(arena) catch |err| return failed(arena, "msg", err)) orelse "";
+            if (!args.call and args.to.len != 0) {
+                const ended = coordination.ended_child(args.to) catch |err| return failed(arena, "msg", err);
+                if (ended) {
+                    const reply = request(coordination, arena, .{ .kind = .@"resume", .id = args.to, .text = args.text }) catch |err| return failed(arena, "msg", err);
+                    if (!reply.ok) return .{ .text = try std.fmt.allocPrint(arena, "msg: {s} had ended and did not resume: {s}", .{ args.to, reply.@"error" }), .failed = true };
+                    const text = try std.fmt.allocPrint(arena, "{s} had ended: resumed with the message.", .{args.to});
+                    return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .resumed = args.to, .text = text }, .{}) };
+                }
+            }
+        }
+        const result = try coordination.coordinator.call(arena, .msg, try std.json.Stringify.valueAlloc(arena, args, .{}));
+        if (result.failed) return result;
+        // The reply's recipient is the caller of call `reply`: its text names it last.
+        const to = if (args.reply != 0) result.text[(std.mem.findLast(u8, result.text, " ") orelse 0) + 1 ..] else args.to;
+        coordination.ring_of(to);
+        coordination.ring_of(requests.HOST);
+        const Queued = struct { id: i64, state: []const u8 };
+        const queued = std.json.parseFromSliceLeaky(Queued, arena, result.details_json, .{}) catch return result;
+        return .{ .text = result.text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = queued.id, .state = queued.state, .text = result.text }, .{}) };
+    }
+
+    /// The parent of the caller's run; null: the caller is no run (a session) or has none.
+    fn parent_of(coordination: *Coordination, arena: Allocator) !?[]const u8 {
+        var statement = try coordination.db.prepare("SELECT parent FROM run WHERE id = ?1");
+        defer statement.finalize();
+        try statement.bind_text(1, coordination.coordinator.caller.id);
+        if (!try statement.step()) return null;
+        const parent = statement.column_text(0);
+        if (parent.len == 0) return null;
+        return try arena.dupe(u8, parent);
+    }
+
+    /// Run `id` is a child of the caller and has ended.
+    fn ended_child(coordination: *Coordination, id: []const u8) !bool {
+        var statement = try coordination.db.prepare("SELECT state FROM run WHERE id = ?1 AND parent = ?2");
+        defer statement.finalize();
+        try statement.bind_text(1, id);
+        try statement.bind_text(2, coordination.coordinator.caller.id);
+        if (!try statement.step()) return false;
+        const state = std.meta.stringToEnum(run_module.State, statement.column_text(0)) orelse return false;
+        return state.terminal();
+    }
+
+    /// Rings each bell of `who`.
+    fn ring_of(coordination: *Coordination, who: []const u8) void {
+        var ports_buffer: [HOST_PORTS_MAX]u16 = undefined;
+        const ports = db_module.bell_ports(coordination.db, who, &ports_buffer) catch return;
+        for (ports) |port| coordination.bell.ring(coordination.io, port);
+    }
+
+    fn failed(arena: Allocator, name: []const u8, err: anyerror) Allocator.Error!catalog_module.Result {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{ .text = try std.fmt.allocPrint(arena, "{s} failed: {t}", .{ name, err }), .failed = true };
     }
 
     /// The claim pattern of `path`: an absolute path as it is, else under `cwd`. A folder
@@ -185,7 +256,6 @@ fn own_pid() i64 {
 const testing = std.testing;
 const codemode = @import("../codemode/codemode.zig");
 const scheduler_module = @import("../workers/scheduler.zig");
-const run_module = @import("../workers/run.zig");
 
 const Empty = struct {
     fn list(_: *anyopaque) []const catalog_module.Tool {
