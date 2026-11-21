@@ -99,30 +99,47 @@ pub const Outcome = struct {
     verdicts: []const Verdict = &.{},
 };
 
-/// Tools with no action of their own: pure helpers, runners whose commands go through bash
-/// (`tests{}`, `steps{}`), so `exec` covers them there, and `codemode`, whose nested calls
-/// each pass this check.
-const FREE_TOOLS = [_][]const u8{
-    "ask_user", "skill",    "db_query", "lesson_store", "lesson", "lessons",   "claim",      "store",
-    "load",     "pick",     "json",     "fmt",          "text",   "tests",     "gate",       "steps",
-    "headless", "test_run", "query",    "transcript",   "wait",   "wait_for",  "procs",      "me",
-    "parent",   "children", "siblings", "checkpoint",   "rewind", "decisions", "lsp_status", "codemode",
+/// How the check turns a call of a named tool into actions. MCP and plugin tools are an open
+/// set: they are not in `TOOL_CLASSES`.
+const ToolClass = enum {
+    /// No action of its own: pure helpers, runners whose commands go through bash (`tests{}`,
+    /// `steps{}`), so `exec` covers them there, and `codemode`, whose nested calls each pass
+    /// this check.
+    free,
+    read,
+    write,
+    bash,
+    git,
+    msg,
+    /// `plan`: the verb is the `action` argument, else `create`.
+    plan,
+    /// The other plan tools: the verb is the `action` argument, else the tool name.
+    plan_verb,
+    /// Starts or cancels a worker.
+    spawn,
+    /// Starts a consultant.
+    consult,
 };
 
-const READ_TOOLS = [_][]const u8{
-    "read", "grep", "find", "ls", "scout", "lsp", "read_lines", "outline", "region", "refs", "where", "search", "tail", "read_all",
-};
-
-const WRITE_TOOLS = [_][]const u8{ "write", "edit", "replace_all" };
-
-const PLAN_VERBS = [_][]const u8{ "plan", "close", "review", "decide", "done", "report", "step_done", "decision", "plan_create" };
-
-fn word_in(word: []const u8, list: []const []const u8) bool {
-    for (list) |item| {
-        if (std.mem.eql(u8, item, word)) return true;
-    }
-    return false;
-}
+const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
+    .{ "ask_user", .free },       .{ "skill", .free },         .{ "db_query", .free },         .{ "lesson_store", .free },
+    .{ "lesson", .free },         .{ "lessons", .free },       .{ "claim", .free },            .{ "store", .free },
+    .{ "load", .free },           .{ "pick", .free },          .{ "json", .free },             .{ "fmt", .free },
+    .{ "text", .free },           .{ "tests", .free },         .{ "gate", .free },             .{ "steps", .free },
+    .{ "headless", .free },       .{ "test_run", .free },      .{ "query", .free },            .{ "transcript", .free },
+    .{ "wait", .free },           .{ "wait_for", .free },      .{ "procs", .free },            .{ "me", .free },
+    .{ "parent", .free },         .{ "children", .free },      .{ "siblings", .free },         .{ "checkpoint", .free },
+    .{ "rewind", .free },         .{ "decisions", .free },     .{ "lsp_status", .free },       .{ "codemode", .free },
+    .{ "read", .read },           .{ "grep", .read },          .{ "find", .read },             .{ "ls", .read },
+    .{ "scout", .read },          .{ "lsp", .read },           .{ "read_lines", .read },       .{ "outline", .read },
+    .{ "region", .read },         .{ "refs", .read },          .{ "where", .read },            .{ "search", .read },
+    .{ "tail", .read },           .{ "read_all", .read },      .{ "write", .write },           .{ "edit", .write },
+    .{ "replace_all", .write },   .{ "bash", .bash },          .{ "git", .git },               .{ "git_data", .git },
+    .{ "git_state", .git },       .{ "msg", .msg },            .{ "plan", .plan },             .{ "close", .plan_verb },
+    .{ "review", .plan_verb },    .{ "decide", .plan_verb },   .{ "done", .plan_verb },        .{ "report", .plan_verb },
+    .{ "step_done", .plan_verb }, .{ "decision", .plan_verb }, .{ "plan_create", .plan_verb }, .{ "worker", .spawn },
+    .{ "start", .spawn },         .{ "worker_start", .spawn }, .{ "consult", .consult },
+});
 
 /// The actions of a call; or why the call is refused before any rule (an unknown tool,
 /// arguments that are not an object, a hard lock of the bash parse).
@@ -148,7 +165,9 @@ fn path_target(arena: std.mem.Allocator, policy: *const Policy, resolver: Resolv
 
 pub fn actions_of(arena: std.mem.Allocator, policy: *const Policy, call: Call, resolver: Resolver) Error!Actions {
     const tool = call.tool;
-    if (word_in(tool, &FREE_TOOLS)) return .{};
+    // Null: an MCP or a plugin tool, or an unknown tool.
+    const class = TOOL_CLASSES.get(tool);
+    if (class == .free) return .{};
     var document = Document.parse(arena, if (call.args.len == 0) "{}" else call.args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .refusal = .{ .rule = "arguments", .why = "the arguments are not JSON" } },
@@ -157,51 +176,52 @@ pub fn actions_of(arena: std.mem.Allocator, policy: *const Policy, call: Call, r
         return .{ .refusal = .{ .rule = "arguments", .why = "the arguments are not an object" } };
     }
     var out: std.ArrayList(Action) = .empty;
-    if (word_in(tool, &READ_TOOLS) or word_in(tool, &WRITE_TOOLS)) {
-        const kind: action.Kind = if (word_in(tool, &WRITE_TOOLS)) .file_write else .file_read;
-        const path = string_member(&document, "path") orelse ".";
-        try out.append(arena, .{ .kind = kind, .target = try path_target(arena, policy, resolver, path) });
-        return .{ .actions = out.items };
-    }
-    if (std.mem.eql(u8, tool, "bash")) {
-        const command = string_member(&document, "command") orelse return .{};
-        const parsed = try bash.parse(arena, command, .{ .cwd = policy.roots.workspace, .home = policy.roots.home });
-        if (parsed.hard_lock) |why| return .{ .actions = parsed.actions, .refusal = .{ .rule = "hard lock", .why = why } };
-        for (parsed.actions) |item| {
-            const target = if (action.is_file(item.kind)) try resolver.resolve(arena, item.target) else item.target;
-            try out.append(arena, .{ .kind = item.kind, .target = target });
-        }
-        return .{ .actions = out.items };
-    }
-    if (std.mem.eql(u8, tool, "git") or std.mem.eql(u8, tool, "git_data") or std.mem.eql(u8, tool, "git_state")) {
-        try out.append(arena, .{ .kind = .exec, .target = "git status" });
-        try out.append(arena, .{ .kind = .git, .target = "status" });
-        return .{ .actions = out.items };
-    }
-    if (std.mem.eql(u8, tool, "msg")) {
-        try out.append(arena, .{ .kind = .msg, .target = string_member(&document, "to") orelse "parent" });
-        return .{ .actions = out.items };
-    }
-    if (word_in(tool, &PLAN_VERBS)) {
-        const verb = string_member(&document, "action") orelse if (std.mem.eql(u8, tool, "plan")) "create" else tool;
-        try out.append(arena, .{ .kind = .plan, .target = verb });
-        return .{ .actions = out.items };
-    }
-    if (std.mem.eql(u8, tool, "worker") or std.mem.eql(u8, tool, "start") or std.mem.eql(u8, tool, "consult") or
-        std.mem.eql(u8, tool, "worker_start"))
-    {
-        const verb = string_member(&document, "action") orelse "start";
-        if (std.mem.eql(u8, verb, "cancel") or string_member(&document, "cancel") != null) {
-            const id = string_member(&document, "id") orelse string_member(&document, "cancel") orelse "*";
-            try out.append(arena, .{ .kind = .signal, .target = id });
+    if (class) |known| switch (known) {
+        .free => unreachable,
+        .read, .write => {
+            const kind: action.Kind = if (known == .write) .file_write else .file_read;
+            const path = string_member(&document, "path") orelse ".";
+            try out.append(arena, .{ .kind = kind, .target = try path_target(arena, policy, resolver, path) });
             return .{ .actions = out.items };
-        }
-        const kind = if (std.mem.eql(u8, tool, "consult")) "consultant" else string_member(&document, "kind") orelse "worker";
-        const model = string_member(&document, "model") orelse "default";
-        const worktree = if (string_member(&document, "worktree")) |value| value else "no";
-        try out.append(arena, .{ .kind = .spawn, .target = try std.fmt.allocPrint(arena, "{s} model={s} worktree={s}", .{ kind, model, worktree }) });
-        return .{ .actions = out.items };
-    }
+        },
+        .bash => {
+            const command = string_member(&document, "command") orelse return .{};
+            const parsed = try bash.parse(arena, command, .{ .cwd = policy.roots.workspace, .home = policy.roots.home });
+            if (parsed.hard_lock) |why| return .{ .actions = parsed.actions, .refusal = .{ .rule = "hard lock", .why = why } };
+            for (parsed.actions) |item| {
+                const target = if (action.is_file(item.kind)) try resolver.resolve(arena, item.target) else item.target;
+                try out.append(arena, .{ .kind = item.kind, .target = target });
+            }
+            return .{ .actions = out.items };
+        },
+        .git => {
+            try out.append(arena, .{ .kind = .exec, .target = "git status" });
+            try out.append(arena, .{ .kind = .git, .target = "status" });
+            return .{ .actions = out.items };
+        },
+        .msg => {
+            try out.append(arena, .{ .kind = .msg, .target = string_member(&document, "to") orelse "parent" });
+            return .{ .actions = out.items };
+        },
+        .plan, .plan_verb => {
+            const verb = string_member(&document, "action") orelse if (known == .plan) "create" else tool;
+            try out.append(arena, .{ .kind = .plan, .target = verb });
+            return .{ .actions = out.items };
+        },
+        .spawn, .consult => {
+            const verb = string_member(&document, "action") orelse "start";
+            if (std.mem.eql(u8, verb, "cancel") or string_member(&document, "cancel") != null) {
+                const id = string_member(&document, "id") orelse string_member(&document, "cancel") orelse "*";
+                try out.append(arena, .{ .kind = .signal, .target = id });
+                return .{ .actions = out.items };
+            }
+            const kind = if (known == .consult) "consultant" else string_member(&document, "kind") orelse "worker";
+            const model = string_member(&document, "model") orelse "default";
+            const worktree = if (string_member(&document, "worktree")) |value| value else "no";
+            try out.append(arena, .{ .kind = .spawn, .target = try std.fmt.allocPrint(arena, "{s} model={s} worktree={s}", .{ kind, model, worktree }) });
+            return .{ .actions = out.items };
+        },
+    };
     if (std.mem.startsWith(u8, tool, "mcp__")) {
         const rest = tool["mcp__".len..];
         const split = std.mem.find(u8, rest, "__") orelse return .{ .refusal = .{ .rule = "tool", .why = "an MCP tool name without its server" } };

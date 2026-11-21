@@ -51,10 +51,21 @@ pub fn kind_word(kind: Kind) []const u8 {
 
 /// The kind of a rule word; null: not a kind.
 pub fn kind_parse(word: []const u8) ?Kind {
-    for (std.enums.values(Kind)) |kind| {
-        if (std.mem.eql(u8, KIND_WORDS.get(kind), word)) return kind;
-    }
-    return null;
+    return KIND_BY_WORD.get(word);
+}
+
+const KIND_BY_WORD = blk: {
+    const kinds = std.enums.values(Kind);
+    var pairs: [kinds.len]struct { []const u8, Kind } = undefined;
+    for (kinds, 0..) |kind, position| pairs[position] = .{ KIND_WORDS.get(kind), kind };
+    break :blk std.StaticStringMap(Kind).initComptime(pairs);
+};
+
+/// A set of words for one lookup, built at compile time.
+pub fn word_set(comptime words: []const []const u8) std.StaticStringMap(void) {
+    var pairs: [words.len]struct { []const u8 } = undefined;
+    for (words, 0..) |word, position| pairs[position] = .{word};
+    return .initComptime(pairs);
 }
 
 /// The target of a file kind is a path; the other kinds have words.

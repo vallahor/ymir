@@ -281,28 +281,24 @@ pub fn read_only_why(subject: Action) ?[]const u8 {
         .git => {
             var words = std.mem.tokenizeScalar(u8, subject.target, ' ');
             const sub = words.next() orelse return null;
-            if (word_in(sub, &READ_ONLY_GIT)) return null;
+            if (READ_ONLY_GIT_SET.has(sub)) return null;
             return "this mode runs only read-only git commands";
         },
         .exec => {
             var words = std.mem.tokenizeScalar(u8, subject.target, ' ');
             const program = basename(words.next() orelse return null);
             if (std.mem.eql(u8, program, "git")) {
-                if (word_in(words.next() orelse "", &READ_ONLY_GIT)) return null;
+                if (READ_ONLY_GIT_SET.has(words.next() orelse "")) return null;
                 return "this mode runs only read-only git commands";
             }
-            if (word_in(program, &READ_ONLY_PROGRAMS)) return null;
+            if (READ_ONLY_PROGRAM_SET.has(program)) return null;
             return "this mode runs only read-only programs";
         },
     }
 }
 
-fn word_in(word: []const u8, list: []const []const u8) bool {
-    for (list) |item| {
-        if (std.mem.eql(u8, item, word)) return true;
-    }
-    return false;
-}
+const READ_ONLY_PROGRAM_SET = action.word_set(&READ_ONLY_PROGRAMS);
+const READ_ONLY_GIT_SET = action.word_set(&READ_ONLY_GIT);
 
 /// `/bin/rm` is `rm`.
 pub fn basename(word: []const u8) []const u8 {

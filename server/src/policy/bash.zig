@@ -281,7 +281,7 @@ fn is_break(byte: u8) bool {
 const Command = struct {
     words: std.ArrayList([]const u8) = .empty,
     /// The program of the command before this one in its pipeline.
-    piped_from: []const u8 = "",
+    piped_from: ?Program = null,
 };
 
 fn parse_source(parser: *Parser, source: Source) Error!void {
@@ -308,7 +308,7 @@ fn parse_source(parser: *Parser, source: Source) Error!void {
             .redirect => |kind| pending = kind,
             .separator => |separator| {
                 const program = try finish(parser, &command, source.depth);
-                command = .{ .piped_from = if (separator == .pipe) program else "" };
+                command = .{ .piped_from = if (separator == .pipe) program else null };
             },
             .end => {
                 _ = try finish(parser, &command, source.depth);
@@ -332,11 +332,90 @@ fn redirect_action(parser: *Parser, lexer: *Lexer, kind: Redirect, target: []con
     }
 }
 
-/// Wrappers that run the rest of their words as the command.
-const WRAPPERS = [_][]const u8{ "nohup", "time", "command", "exec", "builtin", "nice", "stdbuf", "caffeinate", "xargs", "timeout", "env" };
-const SHELLS = [_][]const u8{ "sh", "bash", "zsh", "dash", "ksh" };
-/// Programs whose plain arguments are files that they read.
-const READERS = [_][]const u8{ "cat", "head", "tail", "less", "more", "wc", "source", ".", "strings", "xxd", "od", "base64" };
+/// The programs whose words the parse reads, by base name. Another program gives its exec
+/// action and the words that look like paths.
+const Program = enum {
+    // Wrappers: they run the rest of their words as the command.
+    nohup,
+    time,
+    command,
+    exec,
+    builtin,
+    nice,
+    stdbuf,
+    caffeinate,
+    xargs,
+    timeout,
+    env,
+    // Shells.
+    sh,
+    bash,
+    zsh,
+    dash,
+    ksh,
+    eval,
+    git,
+    curl,
+    wget,
+    dd,
+    // Writers of their plain arguments.
+    tee,
+    rm,
+    touch,
+    mkdir,
+    rmdir,
+    truncate,
+    shred,
+    unlink,
+    chmod,
+    chown,
+    // Copies: they write their last plain argument.
+    cp,
+    mv,
+    install,
+    rsync,
+    ln,
+    scp,
+    sed,
+    perl,
+    sqlite3,
+    sqlite,
+    // Readers: their plain arguments are files that they read.
+    cat,
+    head,
+    tail,
+    less,
+    more,
+    wc,
+    source,
+    @".",
+    strings,
+    xxd,
+    od,
+    base64,
+
+    /// The program of a base name; null for a program the parse does not read.
+    fn of(name: []const u8) ?Program {
+        return std.meta.stringToEnum(Program, name);
+    }
+
+    fn is_wrapper(program: Program) bool {
+        return switch (program) {
+            .nohup, .time, .command, .exec, .builtin, .nice, .stdbuf, .caffeinate, .xargs, .timeout, .env => true,
+            else => false,
+        };
+    }
+
+    fn is_reader(program: Program) bool {
+        return switch (program) {
+            .cat, .head, .tail, .less, .more, .wc, .source, .@".", .strings, .xxd, .od, .base64 => true,
+            else => false,
+        };
+    }
+};
+
+/// The git sub-commands whose arguments name the action.
+const GitCommand = enum { push, reset, worktree, remote, stash, branch, clean };
 
 fn word_in(word: []const u8, list: []const []const u8) bool {
     for (list) |item| {
@@ -360,8 +439,9 @@ fn is_assignment(word: []const u8) bool {
     return !std.ascii.isDigit(word[0]);
 }
 
-/// The actions of one simple command; its program's base name, or empty.
-fn finish(parser: *Parser, command: *Command, depth: u32) Error![]const u8 {
+/// The actions of one simple command; its program, or null for no program or one the parse
+/// does not read.
+fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
     const words = command.words.items;
     var at: usize = 0;
     // Assignments and wrappers before the program.
@@ -372,61 +452,71 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error![]const u8 {
             at += 1;
             continue;
         }
-        const name = basename(word);
-        if (!word_in(name, &WRAPPERS)) break;
+        const wrapper = Program.of(basename(word)) orelse break;
+        if (!wrapper.is_wrapper()) break;
         at += 1;
         // The wrapper's options and their values.
         while (at < words.len and steps < WORDS_MAX) : (steps += 1) {
             const option = words[at];
-            if (std.mem.eql(u8, name, "env") and is_assignment(option)) {
+            if (wrapper == .env and is_assignment(option)) {
                 at += 1;
                 continue;
             }
             if (option.len == 0 or option[0] != '-') {
                 // `timeout 5 cmd`: the duration.
-                if (std.mem.eql(u8, name, "timeout") and std.ascii.isDigit(option[0])) {
+                if (wrapper == .timeout and std.ascii.isDigit(option[0])) {
                     at += 1;
                     continue;
                 }
                 break;
             }
             at += 1;
-            if (std.mem.eql(u8, name, "env") and (std.mem.eql(u8, option, "-S") or std.mem.eql(u8, option, "--split-string"))) {
+            if (wrapper == .env and (std.mem.eql(u8, option, "-S") or std.mem.eql(u8, option, "--split-string"))) {
                 if (at < words.len) try parser.push_source(words[at], depth + 1);
-                return "env";
+                return .env;
             }
-            const takes_value = (std.mem.eql(u8, name, "env") and (std.mem.eql(u8, option, "-C") or std.mem.eql(u8, option, "-u"))) or
-                (std.mem.eql(u8, name, "timeout") and (std.mem.eql(u8, option, "-s") or std.mem.eql(u8, option, "-k"))) or
-                (std.mem.eql(u8, name, "xargs") and option.len == 2 and std.mem.findScalar(u8, "IndLPsa", option[1]) != null) or
-                (std.mem.eql(u8, name, "nice") and std.mem.eql(u8, option, "-n"));
+            const takes_value = switch (wrapper) {
+                .env => std.mem.eql(u8, option, "-C") or std.mem.eql(u8, option, "-u"),
+                .timeout => std.mem.eql(u8, option, "-s") or std.mem.eql(u8, option, "-k"),
+                .xargs => option.len == 2 and std.mem.findScalar(u8, "IndLPsa", option[1]) != null,
+                .nice => std.mem.eql(u8, option, "-n"),
+                else => false,
+            };
             if (takes_value and at < words.len) at += 1;
         }
     }
-    if (at >= words.len) return "";
-    const program = basename(words[at]);
+    if (at >= words.len) return null;
+    const name = basename(words[at]);
     const args = words[at + 1 ..];
     // The exec target: the program's base name and its words.
     var target: std.ArrayList(u8) = .empty;
-    try target.appendSlice(parser.arena, program);
+    try target.appendSlice(parser.arena, name);
     for (args) |arg| {
         try target.append(parser.arena, ' ');
         try target.appendSlice(parser.arena, arg);
     }
     try parser.add(.exec, target.items);
-    if (word_in(program, &SHELLS)) {
-        if (args.len >= 2 and std.mem.eql(u8, args[0], "-c")) {
-            try parser.push_source(args[1], depth + 1);
-        } else if (args.len == 0 or args[0][0] == '-') {
-            // A shell that reads its script from a pipe.
-            if (std.mem.eql(u8, command.piped_from, "curl") or std.mem.eql(u8, command.piped_from, "wget")) {
-                parser.lock("downloads and runs a script (curl|wget ... | sh)");
+    const program = Program.of(name) orelse {
+        try file_actions(parser, null, args);
+        return null;
+    };
+    switch (program) {
+        .sh, .bash, .zsh, .dash, .ksh => {
+            if (args.len >= 2 and std.mem.eql(u8, args[0], "-c")) {
+                try parser.push_source(args[1], depth + 1);
+            } else if (args.len == 0 or args[0][0] == '-') {
+                // A shell that reads its script from a pipe.
+                if (command.piped_from == .curl or command.piped_from == .wget) {
+                    parser.lock("downloads and runs a script (curl|wget ... | sh)");
+                }
             }
-        }
+        },
+        .eval => if (args.len > 0) {
+            try parser.push_source(try std.mem.join(parser.arena, " ", args), depth + 1);
+        },
+        .git => try git_action(parser, args),
+        else => {},
     }
-    if (std.mem.eql(u8, program, "eval") and args.len > 0) {
-        try parser.push_source(try std.mem.join(parser.arena, " ", args), depth + 1);
-    }
-    if (std.mem.eql(u8, program, "git")) try git_action(parser, args);
     try file_actions(parser, program, args);
     return program;
 }
@@ -444,34 +534,34 @@ fn git_action(parser: *Parser, args: []const []const u8) Error!void {
     const sub = args[at];
     const rest = args[at + 1 ..];
     var flag: []const u8 = "";
-    if (std.mem.eql(u8, sub, "push")) {
-        for (rest) |arg| {
+    if (std.meta.stringToEnum(GitCommand, sub)) |git_command| switch (git_command) {
+        .push => for (rest) |arg| {
             if (std.mem.eql(u8, arg, "-f") or std.mem.startsWith(u8, arg, "--force") or
                 (arg.len > 1 and arg[0] == '+'))
             {
                 flag = "force";
             }
             if (std.mem.eql(u8, arg, "--delete") or std.mem.eql(u8, arg, "-d")) flag = "delete";
-        }
-    } else if (std.mem.eql(u8, sub, "reset")) {
-        if (word_in("--hard", rest)) flag = "hard";
-    } else if (std.mem.eql(u8, sub, "worktree") or std.mem.eql(u8, sub, "remote") or std.mem.eql(u8, sub, "stash")) {
-        if (rest.len > 0) flag = rest[0];
-    } else if (std.mem.eql(u8, sub, "branch")) {
-        for (rest) |arg| {
+        },
+        .reset => if (word_in("--hard", rest)) {
+            flag = "hard";
+        },
+        .worktree, .remote, .stash => if (rest.len > 0) {
+            flag = rest[0];
+        },
+        .branch => for (rest) |arg| {
             if (std.mem.eql(u8, arg, "-d") or std.mem.eql(u8, arg, "-D") or std.mem.eql(u8, arg, "--delete")) flag = "delete";
-        }
-    } else if (std.mem.eql(u8, sub, "clean")) {
-        for (rest) |arg| {
+        },
+        .clean => for (rest) |arg| {
             if (arg.len > 1 and arg[0] == '-' and arg[1] != '-' and std.mem.findScalar(u8, arg, 'f') != null) flag = "force";
-        }
-    }
+        },
+    };
     const target = if (flag.len > 0) try std.fmt.allocPrint(parser.arena, "{s}.{s}", .{ sub, flag }) else sub;
     try parser.add(.git, target);
 }
 
 /// Writer programs give `file.write`; read programs and path words give `file.read`.
-fn file_actions(parser: *Parser, program: []const u8, args: []const []const u8) Error!void {
+fn file_actions(parser: *Parser, program: ?Program, args: []const []const u8) Error!void {
     var writes: std.ArrayList([]const u8) = .empty;
     var plain: std.ArrayList([]const u8) = .empty;
     var skip_next = false;
@@ -480,7 +570,7 @@ fn file_actions(parser: *Parser, program: []const u8, args: []const []const u8) 
             skip_next = false;
             continue;
         }
-        if ((std.mem.eql(u8, program, "curl") or std.mem.eql(u8, program, "wget")) and
+        if ((program == .curl or program == .wget) and
             (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output") or std.mem.eql(u8, arg, "-O") or
                 std.mem.eql(u8, arg, "--output-document")))
         {
@@ -488,7 +578,7 @@ fn file_actions(parser: *Parser, program: []const u8, args: []const []const u8) 
             skip_next = true;
             continue;
         }
-        if (std.mem.eql(u8, program, "dd") and std.mem.startsWith(u8, arg, "of=")) {
+        if (program == .dd and std.mem.startsWith(u8, arg, "of=")) {
             try writes.append(parser.arena, arg[3..]);
             continue;
         }
@@ -496,29 +586,33 @@ fn file_actions(parser: *Parser, program: []const u8, args: []const []const u8) 
         try plain.append(parser.arena, arg);
     }
     const items = plain.items;
-    if (word_in(program, &.{ "tee", "rm", "touch", "mkdir", "rmdir", "truncate", "shred", "unlink", "chmod", "chown" })) {
-        const first: usize = if (word_in(program, &.{ "chmod", "chown" }) and items.len > 0) 1 else 0;
-        for (items[first..]) |item| try writes.append(parser.arena, item);
-    } else if (word_in(program, &.{ "cp", "mv", "install", "rsync", "ln", "scp" })) {
-        if (items.len > 0) try writes.append(parser.arena, items[items.len - 1]);
-        if (std.mem.eql(u8, program, "mv")) {
-            for (items[0..items.len -| 1]) |item| try writes.append(parser.arena, item);
-        }
-    } else if (std.mem.eql(u8, program, "sed") or std.mem.eql(u8, program, "perl")) {
-        var in_place = false;
-        for (args) |arg| {
-            if (arg.len > 1 and arg[0] == '-' and arg[1] != '-' and std.mem.findScalar(u8, arg, 'i') != null) in_place = true;
-            if (std.mem.startsWith(u8, arg, "--in-place")) in_place = true;
-        }
-        if (in_place and items.len > 1) {
-            for (items[1..]) |item| try writes.append(parser.arena, item);
-        }
-    } else if (std.mem.eql(u8, program, "sqlite3") or std.mem.eql(u8, program, "sqlite")) {
+    if (program) |known| switch (known) {
+        .tee, .rm, .touch, .mkdir, .rmdir, .truncate, .shred, .unlink, .chmod, .chown => {
+            const first: usize = if ((known == .chmod or known == .chown) and items.len > 0) 1 else 0;
+            for (items[first..]) |item| try writes.append(parser.arena, item);
+        },
+        .cp, .mv, .install, .rsync, .ln, .scp => {
+            if (items.len > 0) try writes.append(parser.arena, items[items.len - 1]);
+            if (known == .mv) {
+                for (items[0..items.len -| 1]) |item| try writes.append(parser.arena, item);
+            }
+        },
+        .sed, .perl => {
+            var in_place = false;
+            for (args) |arg| {
+                if (arg.len > 1 and arg[0] == '-' and arg[1] != '-' and std.mem.findScalar(u8, arg, 'i') != null) in_place = true;
+                if (std.mem.startsWith(u8, arg, "--in-place")) in_place = true;
+            }
+            if (in_place and items.len > 1) {
+                for (items[1..]) |item| try writes.append(parser.arena, item);
+            }
+        },
         // The database opens for writing.
-        if (items.len > 0) try writes.append(parser.arena, items[0]);
-    }
+        .sqlite3, .sqlite => if (items.len > 0) try writes.append(parser.arena, items[0]),
+        else => {},
+    };
     for (writes.items) |path| try parser.add(.file_write, try resolve(parser, path));
-    const reader = word_in(program, &READERS);
+    const reader = if (program) |known| known.is_reader() else false;
     for (items) |item| {
         if (item.len == 0) continue;
         if (!reader and !looks_like_path(item)) continue;
@@ -527,7 +621,7 @@ fn file_actions(parser: *Parser, program: []const u8, args: []const []const u8) 
             !std.mem.startsWith(u8, item, "${HOME}") and !std.mem.startsWith(u8, item, "$PWD")) continue;
         try parser.add(.file_read, try resolve(parser, item));
     }
-    if (std.mem.eql(u8, program, "rm")) try rm_lock(parser, args, items);
+    if (program == .rm) try rm_lock(parser, args, items);
 }
 
 /// `rm -r` on the project, its parent or the home is a hard lock.
