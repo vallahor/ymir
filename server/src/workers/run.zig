@@ -236,11 +236,13 @@ pub const CleanupWhy = struct {
     pub const WAITS = "cleanup waits for approval: ";
     pub const KEPT = "kept by you";
     pub const DISCARDED = "discarded by you";
+    /// A person's discard is under way: the next check removes the tree with force.
+    pub const DISCARDING = "discard: removing its worktree and branch";
 };
 
 /// A decision on a cleanup that waits: the parent approves; a person approves, keeps the
-/// tree, or has it checked again as approved.
-pub const CleanupHow = enum { approve, keep, retry };
+/// tree, has it checked again as approved, or discards it (forced removal).
+pub const CleanupHow = enum { approve, keep, retry, discard };
 
 /// The asks of a cleanup to the parent before a person decides.
 pub const CLEANUP_ASKS: u32 = 2;

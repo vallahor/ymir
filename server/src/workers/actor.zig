@@ -342,12 +342,17 @@ pub const Actor = struct {
                     .approve => run.cleanup = .approved,
                     .keep => run.cleanup = .done,
                     // The person fixed what blocks: no more asks to the parent.
-                    .retry => {
+                    .retry, .discard => {
                         run.cleanup = .approved;
                         run.cleanup_asks = @max(run.cleanup_asks, run_module.CLEANUP_ASKS);
                     },
                 }
-                try run.set(actor.gpa, "cleanup_why", if (d.how == .keep) CleanupWhy.KEPT ++ ": its worktrees and branches stay" else CleanupWhy.APPROVED);
+                const why = switch (d.how) {
+                    .keep => CleanupWhy.KEPT ++ ": its worktrees and branches stay",
+                    .discard => CleanupWhy.DISCARDING,
+                    .approve, .retry => CleanupWhy.APPROVED,
+                };
+                try run.set(actor.gpa, "cleanup_why", why);
                 try out.add(.{ .persist = d.run });
             },
             .usage => |u| try actor.add_call(u.run, u.call, out),

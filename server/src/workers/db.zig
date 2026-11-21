@@ -266,6 +266,91 @@ pub fn mail_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u
     return mails.toOwnedSlice(gpa);
 }
 
+/// A row of the `request` table: an op from a process that has no wire (the app, the command
+/// line). Strings live in the arena given to `request_rows_take`.
+pub const RequestRow = struct {
+    seq: i64,
+    op: []const u8,
+    sender: []const u8,
+    run: []const u8,
+    body: []const u8,
+    /// The `reply` key the sender reads; empty: no answer wanted.
+    reply: []const u8,
+};
+
+/// Writes one `request` row; ring `requests.HOST` after this returns.
+pub fn request_row_post(db: Db, row: RequestRow, now_ms: i64) Error!void {
+    var statement = try db.prepare("INSERT INTO request (at, op, sender, run, body, reply) VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
+    defer statement.finalize();
+    try statement.bind_int(1, now_ms);
+    try statement.bind_text(2, row.op);
+    try statement.bind_text(3, row.sender);
+    try statement.bind_text(4, row.run);
+    try statement.bind_text(5, row.body);
+    try statement.bind_text(6, row.reply);
+    _ = try statement.step();
+}
+
+/// Takes the `request` rows in order, at most `limit`, and deletes them in the same
+/// transaction: a row is served once.
+pub fn request_rows_take(db: Db, arena: std.mem.Allocator, limit: u32) Error![]RequestRow {
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    var rows: std.ArrayList(RequestRow) = .empty;
+    {
+        var statement = try db.prepare("SELECT seq, op, sender, run, body, reply FROM request ORDER BY seq LIMIT ?1");
+        defer statement.finalize();
+        try statement.bind_int(1, @min(limit, ROWS_MAX));
+        while (try statement.step()) {
+            try rows.append(arena, .{
+                .seq = statement.column_int(0),
+                .op = try arena.dupe(u8, statement.column_text(1)),
+                .sender = try arena.dupe(u8, statement.column_text(2)),
+                .run = try arena.dupe(u8, statement.column_text(3)),
+                .body = try arena.dupe(u8, statement.column_text(4)),
+                .reply = try arena.dupe(u8, statement.column_text(5)),
+            });
+        }
+    }
+    if (rows.items.len > 0) {
+        var statement = try db.prepare("DELETE FROM request WHERE seq <= ?1");
+        defer statement.finalize();
+        try statement.bind_int(1, rows.items[rows.items.len - 1].seq);
+        _ = try statement.step();
+    }
+    try db.commit();
+    committed = true;
+    return rows.items;
+}
+
+/// Writes the answer to a `request` row under its key: "ok", else why not.
+pub fn reply_row_put(db: Db, key: []const u8, body: []const u8, now_ms: i64) Error!void {
+    var statement = try db.prepare("INSERT OR REPLACE INTO reply (key, at, body) VALUES (?1, ?2, ?3)");
+    defer statement.finalize();
+    try statement.bind_text(1, key);
+    try statement.bind_int(2, now_ms);
+    try statement.bind_text(3, body);
+    _ = try statement.step();
+}
+
+/// Takes the answer under `key` (and deletes it); null: none yet.
+pub fn reply_row_take(db: Db, gpa: std.mem.Allocator, key: []const u8) Error!?[]u8 {
+    const body = body: {
+        var statement = try db.prepare("SELECT body FROM reply WHERE key = ?1");
+        defer statement.finalize();
+        try statement.bind_text(1, key);
+        if (!try statement.step()) return null;
+        break :body try gpa.dupe(u8, statement.column_text(0));
+    };
+    errdefer gpa.free(body);
+    var statement = try db.prepare("DELETE FROM reply WHERE key = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, key);
+    _ = try statement.step();
+    return body;
+}
+
 /// The count of unread rows for `recipient`, replies included: the scheduler's wake check.
 pub fn mail_unread(db: Db, recipient: []const u8) Error!u32 {
     var statement = try db.prepare("SELECT count(*) FROM mail WHERE recipient = ?1 AND read = 0");
