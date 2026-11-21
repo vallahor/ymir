@@ -320,6 +320,26 @@ test "store: a read-only open of a missing file creates nothing" {
     try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(testing.io, "missing.db", .{}));
 }
 
+test "store: a run session file opens again with its tables and no version" {
+    var dir: TestDir = .init();
+    defer dir.deinit();
+    const path = dir.path("run_session.db");
+    var refusal: Refusal = .{};
+    {
+        var db = try open(.run_session, path, .read_write, &refusal);
+        defer db.close();
+        try db.exec("INSERT INTO setting (key, value, at) VALUES ('mode', '\"auto\"', 1)");
+    }
+    var db = try open(.run_session, path, .read_write, &refusal);
+    defer db.close();
+    try testing.expectEqual(@as(u32, 0), try db.user_version());
+    try expect_schema_rows(db, schema.of(.run_session).objects);
+    var statement = try db.prepare("SELECT count(*) FROM setting");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqual(@as(i64, 1), statement.column_int(0));
+}
+
 test "store: tables made on first use keep the version and their text" {
     var dir: TestDir = .init();
     defer dir.deinit();
