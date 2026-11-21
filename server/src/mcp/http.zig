@@ -5,8 +5,8 @@
 //! later, is a protocol error. Requests after `initialize` carry the protocol version. A
 //! notification gets 202 with no body. A 404 after a session means the server ended it: the
 //! request ends `SessionGone` and the next `initialize` opens a new session. `close` ends the
-//! session with a DELETE (200, 202 or 405). A request runs on its own thread so that a stop or
-//! the deadline can abort it; the stream of one POST is read to its end.
+//! session with a DELETE (200, 202 or 405). A request runs as its own concurrent Io task so that a
+//! stop or the deadline can abort it; the stream of one POST is read to its end.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -59,12 +59,12 @@ pub const Channel = struct {
     /// What the message in flight expects back, and its method (POST, or the closing DELETE).
     kind: protocol.Outgoing = .request,
     method: std.http.Method = .POST,
-    /// The request in flight.
-    thread: ?std.Thread = null,
+    /// The request in flight; its result is the outcome of the POST.
+    request: ?std.Io.Future(Error!void) = null,
     body: []u8 = &.{},
     abort: transport.Abort = .{},
+    /// Set when the request in flight ends.
     finished: std.Io.Event = .unset,
-    outcome: Error!void = {},
     /// Messages of the last answers, owned by `gpa`; `inbox_next` is the next one to read.
     inbox: std.ArrayList([]u8) = .empty,
     inbox_next: u32 = 0,
@@ -97,9 +97,11 @@ pub const Channel = struct {
     }
 
     pub fn deinit(channel_state: *Channel) void {
-        if (channel_state.thread) |thread| {
-            channel_state.abort.set(channel_state.web.client.io);
-            thread.join();
+        if (channel_state.request) |*request| {
+            const io = channel_state.web.client.io;
+            channel_state.abort.set(io);
+            // The channel ends: the outcome of the aborted request has no reader.
+            request.await(io) catch {};
         }
         const gpa = channel_state.gpa;
         gpa.free(channel_state.body);
@@ -156,8 +158,7 @@ pub const Channel = struct {
     fn start_request(channel_state: *Channel) Error!void {
         channel_state.abort = .{};
         channel_state.finished = .unset;
-        channel_state.outcome = {};
-        channel_state.thread = std.Thread.spawn(.{}, post, .{channel_state}) catch return error.Transport;
+        channel_state.request = channel_state.web.client.io.concurrent(post, .{channel_state}) catch return error.Transport;
     }
 
     fn receive(context: *anyopaque, arena: std.mem.Allocator, deadline_ns: u64, stop: *const std.atomic.Value(bool)) Error![]const u8 {
@@ -171,12 +172,15 @@ pub const Channel = struct {
 
     /// Waits for the POST in flight; a stop or the deadline aborts it.
     fn finish(channel_state: *Channel, deadline_ns: u64, stop: ?*const std.atomic.Value(bool)) Error!void {
-        const thread = channel_state.thread orelse return;
+        var request = channel_state.request orelse return;
         const io = channel_state.web.client.io;
         var ended: ?Error = null;
-        // Each pass waits up to POLL_MS; the deadline bounds the passes.
+        // With a stop flag, each pass waits up to POLL_MS to look at it; the deadline bounds
+        // the passes. With none, one wait runs to the deadline.
         while (true) {
-            channel_state.finished.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(POLL_MS), .clock = .awake } }) catch {};
+            const until_ns = if (stop == null) deadline_ns else @min(deadline_ns, now_ns(io) +| @as(u64, POLL_MS) * std.time.ns_per_ms);
+            const until: std.Io.Timeout = .{ .deadline = .{ .raw = .fromNanoseconds(until_ns), .clock = .awake } };
+            channel_state.finished.waitTimeout(io, until) catch {};
             if (channel_state.finished.isSet()) break;
             // The deadline comes before the stop: at the startup deadline the start of the
             // servers also sets the stop, and a late pass must read a timeout.
@@ -190,15 +194,15 @@ pub const Channel = struct {
                 break;
             }
         }
-        thread.join();
-        channel_state.thread = null;
+        const outcome = request.await(io);
+        channel_state.request = null;
         if (ended) |err| return err;
-        return channel_state.outcome;
+        return outcome;
     }
 
-    fn post(channel_state: *Channel) void {
-        channel_state.outcome = channel_state.post_once();
-        channel_state.finished.set(channel_state.web.client.io);
+    fn post(channel_state: *Channel) Error!void {
+        defer channel_state.finished.set(channel_state.web.client.io);
+        return channel_state.post_once();
     }
 
     fn post_once(channel_state: *Channel) Error!void {

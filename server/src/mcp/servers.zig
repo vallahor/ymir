@@ -62,8 +62,6 @@ pub const Servers = struct {
     failed: std.atomic.Value(u32) = .init(NONE),
     /// Set by the first failure or by the caller's stop: the other starts end.
     halt: std.atomic.Value(bool) = .init(false),
-    /// The starts that ended.
-    finished: std.atomic.Value(u32) = .init(0),
 
     /// Starts every server and waits for all to be ready, or for the first failure (then
     /// nothing stays: see `failure`). `stop` ends the waits; `startup_ms` is the one
@@ -138,19 +136,19 @@ pub const Servers = struct {
             entry.client.cap_ns = until;
         }
         if (servers.failure() == null) {
-            // Each server shakes hands and lists its tools on its own thread.
-            var threads: [config.CONFIGS_MAX]?std.Thread = @splat(null);
-            for (servers.entries[0..servers.count], 0..) |_, index| {
-                threads[index] = std.Thread.spawn(.{}, ready, .{ servers, @as(u32, @intCast(index)) }) catch null;
-                if (threads[index] == null) servers.ready(@intCast(index));
+            // One watcher turns the caller's stop and the startup deadline into `halt`. When
+            // it cannot start, the requests still end at the same deadline.
+            var watcher: ?std.Io.Future(void) = io.concurrent(watch, .{ servers, stop, until }) catch null;
+            // Each server shakes hands and lists its tools as its own concurrent task; when
+            // none can start, here.
+            var group: std.Io.Group = .init;
+            for (0..servers.count) |index| {
+                group.concurrent(io, ready, .{ servers, @as(u32, @intCast(index)) }) catch servers.ready(@intCast(index));
             }
-            // Each pass waits up to POLL_MS; the startup deadline bounds the passes (the
-            // requests end at the same deadline).
-            while (servers.finished.load(.acquire) < servers.count) {
-                if (stop.load(.acquire) or clock.monotonic_ns() >= until) servers.halt.store(true, .release);
-                io.sleep(.fromMilliseconds(POLL_MS), .awake) catch {};
-            }
-            for (threads[0..servers.count]) |thread| if (thread) |t| t.join();
+            group.await(io) catch |err| switch (err) {
+                error.Canceled => io.recancel(),
+            };
+            if (watcher) |*future| future.cancel(io);
         }
         if (servers.failure() != null) {
             servers.release();
@@ -175,8 +173,19 @@ pub const Servers = struct {
         servers.halt.store(true, .release);
     }
 
+    /// Sets `halt` at the caller's stop or at `until`, then ends; a cancel ends it before.
+    /// Each pass waits up to POLL_MS; the startup deadline bounds the passes.
+    fn watch(servers: *Servers, stop: *const std.atomic.Value(bool), until: u64) void {
+        while (!servers.halt.load(.acquire)) {
+            if (stop.load(.acquire) or servers.clock.monotonic_ns() >= until) {
+                servers.halt.store(true, .release);
+                return;
+            }
+            servers.io.sleep(.fromMilliseconds(POLL_MS), .awake) catch return;
+        }
+    }
+
     fn ready(servers: *Servers, index: u32) void {
-        defer _ = servers.finished.fetchAdd(1, .acq_rel);
         const entry = &servers.entries[index];
         const arena = entry.arena.allocator();
         entry.client.handshake(arena, &servers.halt) catch |err| return servers.fail(index, protocol.error_text(err));
