@@ -53,6 +53,7 @@ pub const runner = struct {
     pub const agent = @import("runner/agent.zig");
     pub const folders = @import("runner/folders.zig");
     pub const process = @import("runner/process.zig");
+    pub const claude = @import("runner/claude.zig");
     pub const coordination = @import("runner/coordination.zig");
     pub const message_log = @import("runner/message_log.zig");
     pub const session_catalog = @import("runner/session_catalog.zig");
@@ -193,4 +194,5 @@ test {
     _ = agent.agent;
     _ = @import("agent/agent_test.zig");
     _ = @import("runner/runner_test.zig");
+    _ = @import("runner/claude_test.zig");
 }

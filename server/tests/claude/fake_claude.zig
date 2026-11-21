@@ -1,0 +1,94 @@
+//! A fake `claude` for the Claude Code backend tests: stream-json user lines on stdin,
+//! stream-json lines on stdout. For each user line it prints an init line with its session id,
+//! one text delta, the assistant message and a result. `FAKE_CLAUDE_MODE` picks the behavior:
+//! - `reply` (the default): the reply text is `fake claude: <text>`;
+//! - `args`: the reply text is the argv after the program, joined by spaces;
+//! - `settings`: the reply text is the content of the `--settings` file;
+//! - `hang`: reads the user line and answers nothing;
+//! - `crash`: exits with code 3 at the first user line;
+//! - `tool`: asks `can_use_tool` for a Bash call first (the command is the user text) and
+//!   replies with the behavior of the answer.
+const std = @import("std");
+
+const Mode = enum { reply, args, settings, hang, crash, tool };
+
+const LINES_MAX: u32 = 10_000;
+const LINE_BYTES_MAX: usize = 1 << 20;
+const SESSION_DEFAULT = "fake-session-1";
+
+pub fn main(init: std.process.Init) !u8 {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    const mode_text = init.environ_map.get("FAKE_CLAUDE_MODE") orelse "reply";
+    const mode = std.meta.stringToEnum(Mode, mode_text) orelse return 2;
+    var session_id: []const u8 = SESSION_DEFAULT;
+    var settings_path: []const u8 = "";
+    for (args, 0..) |arg, index| {
+        if (index + 1 >= args.len) break;
+        if (std.mem.eql(u8, arg, "--resume")) session_id = args[index + 1];
+        if (std.mem.eql(u8, arg, "--settings")) settings_path = args[index + 1];
+    }
+    const argv_text = try std.mem.join(arena, " ", args[1..]);
+
+    var in_buffer: [LINE_BYTES_MAX]u8 = undefined;
+    var in_file = std.Io.File.stdin().reader(io, &in_buffer);
+    const in = &in_file.interface;
+    var out_buffer: [64 * 1024]u8 = undefined;
+    var out_file = std.Io.File.stdout().writer(io, &out_buffer);
+    const out = &out_file.interface;
+    var lines: u32 = 0;
+
+    while (lines < LINES_MAX) : (lines += 1) {
+        var scratch: std.heap.ArenaAllocator = .init(init.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const line = (in.takeDelimiter('\n') catch return 1) orelse return 0;
+        const message = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}) catch return 1;
+        const kind = message.object.get("type") orelse return 1;
+        if (!std.mem.eql(u8, kind.string, "user")) continue;
+        const text = message.object.get("message").?.object.get("content").?.string;
+
+        switch (mode) {
+            .hang => continue,
+            .crash => return 3,
+            else => {},
+        }
+        try send(out, a, "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":{f}}}", .{std.json.fmt(session_id, .{})});
+        const reply = switch (mode) {
+            .reply => try std.fmt.allocPrint(a, "fake claude: {s}", .{text}),
+            .args => argv_text,
+            .settings => std.Io.Dir.cwd().readFileAlloc(io, settings_path, a, .limited(LINE_BYTES_MAX)) catch "no settings file",
+            .tool => try ask_tool(out, in, a, text),
+            .hang, .crash => unreachable,
+        };
+        try send(out, a, "{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{f}}}}},\"session_id\":{f}}}", .{ std.json.fmt(reply, .{}), std.json.fmt(session_id, .{}) });
+        try send(out, a, "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":{f}}}]}},\"session_id\":{f}}}", .{ std.json.fmt(reply, .{}), std.json.fmt(session_id, .{}) });
+        try send(out, a, "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":{f},\"session_id\":{f}}}", .{ std.json.fmt(reply, .{}), std.json.fmt(session_id, .{}) });
+    }
+    return 0;
+}
+
+/// Asks `can_use_tool` for `Bash` with `command`, then waits for the control response; the
+/// reply names its behavior and, for a deny, its message.
+fn ask_tool(out: *std.Io.Writer, in: *std.Io.Reader, a: std.mem.Allocator, command: []const u8) ![]const u8 {
+    try send(out, a, "{{\"type\":\"control_request\",\"request_id\":\"req-1\",\"request\":{{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_1\",\"input\":{{\"command\":{f}}}}}}}", .{std.json.fmt(command, .{})});
+    var lines: u32 = 0;
+    while (lines < LINES_MAX) : (lines += 1) {
+        const line = (try in.takeDelimiter('\n')) orelse return error.EndOfStream;
+        const message = try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{});
+        if (!std.mem.eql(u8, message.object.get("type").?.string, "control_response")) continue;
+        const answer = message.object.get("response").?.object.get("response").?.object;
+        const behavior = answer.get("behavior").?.string;
+        const why = if (answer.get("message")) |value| value.string else "";
+        return std.fmt.allocPrint(a, "tool {s}: {s}", .{ behavior, why });
+    }
+    return error.EndOfStream;
+}
+
+fn send(out: *std.Io.Writer, a: std.mem.Allocator, comptime format: []const u8, values: anytype) !void {
+    const line = try std.fmt.allocPrint(a, format, values);
+    try out.writeAll(line);
+    try out.writeAll("\n");
+    try out.flush();
+}

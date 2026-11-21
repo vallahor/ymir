@@ -22,6 +22,16 @@ pub fn build(b: *std.Build) void {
         }),
     });
     options.addOptionPath("fake_lsp", fake_lsp.getEmittedBin());
+    // The fake `claude` the Claude Code backend tests start (server/src/runner/claude_test.zig).
+    const fake_claude = b.addExecutable(.{
+        .name = "fake-claude",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("server/tests/claude/fake_claude.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    options.addOptionPath("fake_claude", fake_claude.getEmittedBin());
 
     const server = b.addModule("ymir_server", .{
         .root_source_file = b.path("server/src/root.zig"),
