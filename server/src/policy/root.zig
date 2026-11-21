@@ -4,6 +4,7 @@
 pub const action = @import("action.zig");
 pub const rules = @import("rules.zig");
 pub const layers = @import("layers.zig");
+pub const audit = @import("audit.zig");
 
 pub const Kind = action.Kind;
 pub const Action = action.Action;
@@ -22,5 +23,6 @@ test {
     _ = action;
     _ = rules;
     _ = layers;
+    _ = audit;
     _ = @import("policy_test.zig");
 }
