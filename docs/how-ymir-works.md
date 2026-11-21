@@ -214,10 +214,12 @@ steps:
 
 1. The source limit: a source over 1 MiB (`server/src/codemode/codemode.zig:SOURCE_MAX`) runs nothing.
 2. The syntax gate: a syntax error runs nothing. The result starts with `[syntax error: no code ran]`.
-3. The static check (`server/src/codemode/static_check.zig:check`): a call to a tool that the catalog does not
-   have runs nothing. A helper call with a literal field that the helper does not take runs nothing
-   (`server/src/codemode/static_check.zig:unknown_field`). `tools.NAME` of a helper name is that helper. At most 8
-   problems are shown (`server/src/codemode/static_check.zig:PROBLEMS_SHOWN`).
+3. The static check (`server/src/codemode/static_check.zig:check`): a helper call with a literal field that the
+   helper does not take runs nothing (`server/src/codemode/static_check.zig:helper_problem`), and so does a call of
+   a strict tool with an unknown, missing or wrongly typed literal field
+   (`server/src/codemode/static_check.zig:tool_problems`). A call to a tool that the catalog does not have runs
+   nothing: the name check after the setup finds it (`server/src/codemode/name_check.zig:check`). `tools.NAME` of
+   a helper name is that helper. At most 8 problems are shown (`server/src/codemode/static_check.zig:PROBLEMS_SHOWN`).
 4. The pre-run check of the policy (`server/src/policy/prerun.zig`): a call with literal arguments that the policy
    refuses stops the script before its first call.
 
