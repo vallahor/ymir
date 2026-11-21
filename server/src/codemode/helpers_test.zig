@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const helpers = @import("helpers.zig");
+const file_helpers = @import("file_helpers.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -29,6 +30,7 @@ const Rule = struct { name: []const u8, has: []const u8, text: []const u8 = "", 
 
 const RULES = [_]Rule{
     .{ .name = "read", .has = "\"missing\"", .text = "missing: no such file", .failed = true },
+    .{ .name = "read", .has = "\"bin.dat\"", .text = "bin.dat is a binary file (3 bytes)", .failed = true },
     .{ .name = "read", .has = "\"a.txt\"", .details = "{\"path\":\"a.txt\",\"content\":\"l1\\nl2\\r\\nl3\\n\"}" },
     .{ .name = "read", .has = "\"b.json\"", .details = "{\"path\":\"b.json\",\"content\":\"{\\\"k\\\":[1,2]}\"}" },
     .{ .name = "read", .has = "\"c.jsonl\"", .details = "{\"path\":\"c.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n[2]\\nnot json\\n\"}" },
@@ -50,6 +52,11 @@ const RULES = [_]Rule{
 };
 
 fn answer(arena: Allocator, name: []const u8, args: []const u8) Allocator.Error!Result {
+    if (std.mem.eql(u8, name, "read") and std.mem.find(u8, args, "\"big.json\"") != null) {
+        const content = try arena.alloc(u8, file_helpers.READ_WHOLE_MAX + 1);
+        @memset(content, '1');
+        return .{ .text = "", .details_json = try std.fmt.allocPrint(arena, "{{\"path\":\"big.json\",\"content\":\"{s}\"}}", .{content}) };
+    }
     for (RULES) |rule| {
         if (std.mem.eql(u8, rule.name, name) and std.mem.find(u8, args, rule.has) != null) {
             return .{ .text = rule.text, .details_json = rule.details, .failed = rule.failed };
@@ -153,7 +160,7 @@ test "codemode helpers: lines, read_json and jsonl read exact bytes" {
         .{ .source = "local t = {} for l, n in lines('a.txt') do t[#t+1] = n..'='..l end return table.concat(t, ',')", .text = "1=l1,2=l2,3=l3", .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n" },
         .{ .source = "local t = {} for l in lines('x\\ny') do t[#t+1] = l end return table.concat(t, ',')", .text = "x,y", .calls = "" },
         .{ .source = "return select(2, pcall(lines, 'missing'))", .text = "lines(missing): missing: no such file" },
-        .{ .source = "return select(2, pcall(lines, 5))", .text = "lines(number): a path string is required" },
+        .{ .source = "return select(2, pcall(lines, 5))", .text = "lines: a path string is required" },
         .{ .source = "return select(2, pcall(read_json, nil))", .text = "read_json(nil): a path string is required" },
         .{ .source = "local ok, e = pcall(function() return read_all('') end) return e", .text = "[string \"codemode\"]:1: read_all(): a path string is required" },
         .{ .source = "return json.encode(read_json('b.json'))", .text = "{\"k\":[1,2]}" },
@@ -163,9 +170,17 @@ test "codemode helpers: lines, read_json and jsonl read exact bytes" {
     });
 }
 
+test "codemode helpers: a file helper takes the exact bytes of one raw read, within its limits" {
+    try expect_cases(&.{
+        .{ .source = "return read_all('a.txt')", .text = "l1\nl2\r\nl3\n", .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n" },
+        .{ .source = "return select(2, pcall(read_json, 'big.json'))", .text = "read_json(big.json): big.json is 1048577 bytes: over the 1048576 limit of a whole read; page it with tools.read{path=..., offset=N}" },
+        .{ .source = "return select(2, pcall(read_all, 'bin.dat'))", .text = "[string \"codemode\"]:1: read_all(bin.dat): is a binary file" },
+    });
+}
+
 test "codemode helpers: a helper error names the line of the script call and the helper" {
     try expect_cases(&.{
-        .{ .source = "local ok, e = pcall(function()\n  return lines(5)\nend) return e", .text = "[string \"codemode\"]:2: lines(number): a path string is required" },
+        .{ .source = "local ok, e = pcall(function()\n  return lines(5)\nend) return e", .text = "[string \"codemode\"]:2: lines: a path string is required" },
         .{ .source = "local x = 1\nlocal ok, e = pcall(function() local y = 2\n\n  return read_lines{path='a.txt'} end) return e", .text = "[string \"codemode\"]:4: read_lines: lines is required; fields: path, lines" },
     });
 }

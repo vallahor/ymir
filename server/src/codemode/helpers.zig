@@ -91,7 +91,7 @@ pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured re
 pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .pick = .{ .fields = null, .usage = PICK_USAGE, .returns = "{items, shown, text, total?, truncated}" },
     .lines = .{ .fields = null, .usage = "lines(path or text): for line, n in lines(p) do ... end", .returns = "an iterator of (line, n)" },
-    .read_lines = .{ .fields = &.{ "path", "lines" }, .usage = "read_lines{path=\"src/a.c\", lines={12, \"40-45\"}}", .returns = "the numbered lines as text" },
+    .read_lines = .{ .fields = &.{ "path", "lines" }, .usage = "read_lines{path=\"src/a.c\", lines={12, \"40-45\"}}", .returns = "{path, items={{line, text}}, total, missing, text}" },
     .around = .{ .fields = &.{ "path", "pattern", "before", "after", "max" }, .usage = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}", .returns = "the lines around each match as text" },
     .region = .{ .fields = &.{ "path", "line" }, .usage = "region{path=\"src/a.odin\", line=120}", .returns = "the definition around the line" },
     .outline = .{ .fields = &.{ "path", "kinds" }, .usage = "outline{path=\"src/a.odin\"}", .returns = "the definitions of the file" },
@@ -449,7 +449,10 @@ const Call = struct {
     /// The exact bytes of a file; an error names the helper and the path.
     fn whole(c: Call, path_value: Value) LuaFailure![]const u8 {
         const ev = c.ev;
-        if (path_value.kind != .string or path_value.n == 0) return c.failf("{s}({s}): a path string is required", .{ c.name(), path_shown(ev, path_value) });
+        if (path_value.kind != .string or path_value.n == 0) return switch (c.helper) {
+            .lines, .jsonl => c.failf("{s}: a path string is required", .{c.name()}),
+            else => c.failf("{s}({s}): a path string is required", .{ c.name(), path_shown(ev, path_value) }),
+        };
         const path = try ev.arena.dupe(u8, value.as_str(&ev.o, path_value));
         if (std.mem.startsWith(u8, path, "[exit ")) return c.fail(try exit_line_text(ev.arena, path));
         const read = try c.context.read_file(ev, path);
@@ -494,7 +497,7 @@ fn new_list(ev: *Eval) LuaFailure!TableId {
 
 /// A result whose tostring, and whose value as the script's result, is its `text` field; its
 /// methods are the string functions, so r:match(p) reads the text.
-fn text_result(ev: *Eval, t: TableId) Value {
+pub fn text_result(ev: *Eval, t: TableId) Value {
     ev.o.tables.items(.meta)[@backingInt(t)] = .text;
     ev.o.tables.items(.mt)[@backingInt(t)] = ev.string_mt;
     return value.table_value(t);
@@ -795,6 +798,7 @@ fn lua_read_json(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     const c: Call = .of(ev, f);
     const content = try c.whole(lib.arg(args, 0));
     const path = try text_of(ev, lib.arg(args, 0));
+    if (content.len > file_helpers.READ_WHOLE_MAX) return c.failf("read_json({s}): {s}", .{ path, try file_helpers.over_whole(ev.arena, path, content.len) });
     const s = try value.str_copy(&ev.o, ev.arena, content);
     return switch (try json.decode_text(ev, s, s.n)) {
         .ok => |v| lib.ret1(ev, v),
@@ -823,7 +827,7 @@ fn lua_jsonl(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
 }
 
 /// The next JSON value of a jsonl table, nil past the last line.
-fn jsonl_pull(ev: *Eval, mt: TableId) LuaFailure!Value {
+fn jsonl_pull(ev: *Eval, mt: TableId, from_lua: bool) LuaFailure!Value {
     const content = get(ev, mt, "content");
     var it: LineIter = .{ .s = value.as_str(&ev.o, content), .pos = @intCast(get(ev, mt, "pos").u.i), .n = get(ev, mt, "n").u.i };
     // The lines of the text bound the loop.
@@ -836,7 +840,8 @@ fn jsonl_pull(ev: *Eval, mt: TableId) LuaFailure!Value {
             .ok => |v| return v,
             .err => {
                 const path = try text_of(ev, get(ev, mt, "path"));
-                return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "jsonl({s}) line {d}: JSON decode failed", .{ path, it.n }));
+                const msg = try std.fmt.allocPrint(ev.arena, "jsonl({s}) line {d}: JSON decode failed", .{ path, it.n });
+                return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
             },
         }
     }
@@ -854,16 +859,18 @@ fn jsonl_keep(ev: *Eval, t: TableId, mt: TableId, v: Value) LuaFailure!void {
 
 fn jsonl_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     _ = f;
+    const from_lua = ev.builtin_lua;
     const t = lib.arg(args, 0);
     assert(t.kind == .table);
     const mt = meta.table_mt(ev, t.u.t);
-    const v = try jsonl_pull(ev, mt);
+    const v = try jsonl_pull(ev, mt, from_lua);
     if (v.kind != .nil) try jsonl_keep(ev, t.u.t, mt, v);
     return lib.ret1(ev, v);
 }
 
 fn jsonl_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     _ = f;
+    const from_lua = ev.builtin_lua;
     const t = lib.arg(args, 0);
     const k = lib.arg(args, 1);
     assert(t.kind == .table);
@@ -871,7 +878,7 @@ fn jsonl_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
     const mt = meta.table_mt(ev, t.u.t);
     // Each pull reads a line or ends: the lines of the text bound the loop.
     while (get(ev, mt, "count").u.i < k.u.i) {
-        const v = try jsonl_pull(ev, mt);
+        const v = try jsonl_pull(ev, mt, from_lua);
         if (v.kind == .nil) return lib.ret1(ev, NIL);
         try jsonl_keep(ev, t.u.t, mt, v);
     }
@@ -898,7 +905,8 @@ fn first_less(_: void, x: [2]i64, y: [2]i64) bool {
     return x[0] < y[0];
 }
 
-/// read_lines{path, lines}: the numbered lines, then the asked lines past the end.
+/// read_lines{path, lines}: {path, items={{line, text}}, total, missing, text}; the text has
+/// the numbered lines, then the asked lines past the end.
 fn lua_read_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try c.named(lib.arg(args, 0));
@@ -935,17 +943,25 @@ fn lua_read_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
     var it: LineIter = .{ .s = try c.whole(path) };
     while (it.next()) |line| try all.append(ev.arena, line);
     const total: i64 = @intCast(all.items.len);
+    const items = try new_list(ev);
+    const missing = try new_list(ev);
     var out: std.ArrayList(u8) = .empty;
     var past: std.ArrayList(u8) = .empty;
     for (merged.items) |r| {
         var n = r[0];
         while (n <= r[1]) : (n += 1) {
             if (n <= total) {
+                const line = all.items[@intCast(n - 1)];
                 if (out.items.len > 0) try out.append(ev.arena, '\n');
-                try out.print(ev.arena, "{d:>6}\t{s}", .{ @as(u64, @intCast(n)), all.items[@intCast(n - 1)] });
+                try out.print(ev.arena, "{d:>6}\t{s}", .{ @as(u64, @intCast(n)), line });
+                const item = try new_table(ev);
+                try put(ev, item, "line", value.int_value(n));
+                try put_text(ev, item, "text", line);
+                try set_at(ev, items, @intCast(value.raw_len(&ev.o, items) + 1), value.table_value(item));
             } else {
                 if (past.items.len > 0) try past.appendSlice(ev.arena, ", ");
                 try past.print(ev.arena, "{d}", .{n});
+                try set_at(ev, missing, @intCast(value.raw_len(&ev.o, missing) + 1), value.int_value(n));
             }
         }
     }
@@ -953,7 +969,13 @@ fn lua_read_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
         if (out.items.len > 0) try out.append(ev.arena, '\n');
         try out.print(ev.arena, "[past the end ({d} lines): {s}]", .{ total, past.items });
     }
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, out.items));
+    const result = try new_table(ev);
+    try put(ev, result, "path", path);
+    try put(ev, result, "items", value.table_value(items));
+    try put(ev, result, "total", value.int_value(total));
+    try put(ev, result, "missing", value.table_value(missing));
+    try put_text(ev, result, "text", out.items);
+    return lib.ret1(ev, text_result(ev, result));
 }
 
 fn read_range(c: Call, item: Value) LuaFailure![2]i64 {

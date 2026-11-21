@@ -559,7 +559,9 @@ fn file_helper(ev: *Eval, args: []const Value, helper: *const fn (Allocator, fil
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     const outcome = try helper(ev.arena, link.files(), parsed);
     if (outcome.failed) return eval.throw_at_caller(ev, outcome.text);
-    return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, outcome.details_json)));
+    const result = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, outcome.details_json));
+    if (result.kind != .table) return lib.ret1(ev, result);
+    return lib.ret1(ev, helpers.text_result(ev, result.u.t));
 }
 
 /// outcome(): the details of the last call as a table, json.null when it had none, nil before

@@ -23,6 +23,8 @@ const Row = struct {
     calls: []const u8,
     /// Why the expected value differs from the recording ("": it does not).
     reason: []const u8 = "",
+    /// The exact bytes of the files of this case, by path, over the ones of FILES.
+    files: ?std.json.Value = null,
 };
 
 /// The tools of the golden catalog when a case gives none.
@@ -57,6 +59,7 @@ const CHECK_TEXT =
 const Fake = struct {
     arena: Allocator,
     tools: []const Tool,
+    files: ?std.json.Value = null,
     calls: std.ArrayList(u8) = .empty,
     results: std.ArrayList(Result) = .empty,
 
@@ -70,12 +73,11 @@ const Fake = struct {
     }
 
     fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
-        _ = structured;
         _ = stop;
         const fake: *Fake = @ptrCast(@alignCast(context));
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
         const number = fake.results.items.len + 1;
-        const result = try answer(fake.arena, name, args_json, number);
+        const result = try answer(fake.arena, name, args_json, number, structured, fake.files);
         const id: CallId = @fromBackingInt(@intCast(fake.results.items.len));
         try fake.results.append(fake.arena, result);
         return id;
@@ -92,10 +94,11 @@ fn has(args: []const u8, s: []const u8) bool {
     return std.mem.find(u8, args, s) != null;
 }
 
-fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize) Allocator.Error!Result {
+fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, structured: bool, files: ?std.json.Value) Allocator.Error!Result {
     const eql = std.mem.eql;
     if (eql(u8, name, "bash") and has(args, "\"fail\"")) return .{ .text = "bash failed", .failed = true };
-    if (eql(u8, name, "read") and has(args, "\"raw\":true") and has(args, "\"a.txt\"")) return page(arena, args);
+    if (eql(u8, name, "read") and has(args, "\"raw\":true")) return raw(arena, args, files);
+    if (eql(u8, name, "read") and structured and has(args, "\"a.txt\"")) return .{ .text = "a.txt: 10 lines", .details_json = "{\"path\":\"a.txt\",\"first\":1,\"last\":10,\"total\":10,\"lines\":[\"l1\",\"l2\",\"l3\",\"l4\",\"l5\",\"l6\",\"l7\",\"l8\",\"l9\",\"l10\"]}" };
     if (eql(u8, name, "bash") and has(args, "__FOUND__")) return .{ .text = "__FOUND__ 2\n__LINE__ 7:ready now\nlog a\nlog b" };
     if (eql(u8, name, "bash") and has(args, "awk 'END") and has(args, "'run.log'")) return .{ .text = "12\nalpha\nbeta" };
     if (eql(u8, name, "bash") and has(args, "grep -n") and has(args, "run.log")) return .{ .text = "4:foo one\n9:foo two" };
@@ -114,55 +117,56 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize) A
     if (eql(u8, name, "grep") and has(args, "hit")) return .{ .text = "a.odin:12:x\n7: y\n:3:z\nb:c:9:w\n99999999999999999999:q" };
     if (eql(u8, name, "check") and has(args, "none")) return .{ .text = "no check for: a.txt" };
     if (eql(u8, name, "check") and has(args, "diag")) return .{ .text = CHECK_TEXT };
-    if (eql(u8, name, "find") and has(args, "many")) return .{ .text = "summary: 10001 files in 1 folder\nshown: 1 of 10001 files (limit=10001 shows all)\n\"src/\"[1]: a.txt" };
-    if (eql(u8, name, "find") and has(args, "none")) return .{ .text = "No files" };
-    if (eql(u8, name, "find")) return .{ .text = "summary: 3 files in 1 folder\n\"src/\"[3]: a.txt,bin.dat,b.txt" };
-    if (eql(u8, name, "read") and has(args, "\"raw\":true")) {
-        if (raw(args)) |r| return r;
-    }
-    if (eql(u8, name, "read") and has(args, "bin.dat")) return .{ .text = "bin.dat is a binary file", .failed = true };
-    if (eql(u8, name, "read") and has(args, "gone")) return .{ .text = "gone.txt: no such file", .failed = true };
+    if (eql(u8, name, "find") and has(args, "many")) return .{ .text = "summary: 10001 files in 1 folder\nshown: 1 of 10001 files (limit=10001 shows all)\n\"src/\"[1]: a.txt", .details_json = if (structured) "{\"paths\":[\"src/a.txt\"],\"total\":10001,\"truncated\":true}" else "" };
+    if (eql(u8, name, "find") and has(args, "none")) return .{ .text = "No files", .details_json = if (structured) "{\"paths\":[],\"total\":0,\"truncated\":false}" else "" };
+    if (eql(u8, name, "find")) return .{ .text = "summary: 3 files in 1 folder\n\"src/\"[3]: a.txt,bin.dat,b.txt", .details_json = if (structured) "{\"paths\":[\"src/a.txt\",\"src/bin.dat\",\"src/b.txt\"],\"total\":3,\"truncated\":false}" else "" };
     if (eql(u8, name, "claim") and has(args, "busy")) return .{ .text = "busy: a.odin held by w1\nother\r\nbusy: b.odin held by w2\n" };
     if (control(name, args)) |r| return r;
+    if (eql(u8, name, "grep") and structured) return .{ .text = try std.fmt.allocPrint(arena, "grep result {d}: {s}\nline two", .{ number, args }), .details_json = "{\"items\":[],\"truncated\":false}" };
     return .{ .text = try std.fmt.allocPrint(arena, "{s} result {d}: {s}\nline two", .{ name, number, args }) };
 }
 
-/// The number after `key` in the argument text (0: none).
-fn number_after(args: []const u8, key: []const u8) usize {
-    const at = std.mem.find(u8, args, key) orelse return 0;
-    var n: usize = 0;
-    for (args[at + key.len ..]) |c| {
-        if (c < '0' or c > '9') break;
-        n = n * 10 + (c - '0');
+/// The exact bytes a raw read (`raw=true`) gives, by path.
+const FILES = [_]struct { []const u8, []const u8 }{
+    .{ "a.txt", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n" },
+    .{ "l.txt", "x\r\ny\nz" },
+    .{ "k.jsonl", "\"x\"\n\n" },
+    .{ "j.jsonl", "{\"a\":1}\n \t\r\n[2,3]\nnot json" },
+};
+
+/// The bytes of a file that no case names.
+const FILE_DEFAULT = "line two";
+
+/// The failed raw reads: a part of the path and the failure text.
+const FILES_FAILED = [_]struct { []const u8, []const u8 }{
+    .{ "bin.dat", "bin.dat is a binary file" },
+    .{ "gone", "gone.txt: no such file" },
+    .{ "e.txt", "e.txt: read failed" },
+    .{ "missing", "missing: no such file" },
+};
+
+/// A raw read: the exact bytes in details.content, a failure, or (bad.txt) an answer with no
+/// content. The files of the case come before FILES.
+fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Error!Result {
+    const Args = struct { path: []const u8 = "" };
+    const parsed = std.json.parseFromSliceLeaky(Args, arena, args, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => Args{},
+    };
+    const path = parsed.path;
+    for (FILES_FAILED) |f| {
+        if (has(path, f[0])) return .{ .text = f[1], .failed = true };
     }
-    return n;
-}
-
-/// A raw read page of a 10-line file (lines "l1".."l10"), at most 5 lines a page: the header
-/// "first 0 total byte".
-fn page(arena: Allocator, args: []const u8) Allocator.Error!Result {
-    const first = @max(number_after(args, "\"offset\":"), 1);
-    const limit = number_after(args, "\"limit\":");
-    var b: std.ArrayList(u8) = .empty;
-    try b.print(arena, "{d} 0 10 99\n", .{first});
-    var n = first;
-    while (n < @min(first + @min(limit, 5), 11)) : (n += 1) try b.print(arena, "l{d}\n", .{n});
-    return .{ .text = b.items };
-}
-
-/// Raw read pages for lines and jsonl ("first last total byte", then the lines): two pages a
-/// file, or a failure.
-fn raw(args: []const u8) ?Result {
-    if (has(args, "\"j.jsonl\"") and has(args, "\"offset\":1,")) return .{ .text = "1 3 4 20\n{\"a\":1}\n \t\r\n[2,3]" };
-    if (has(args, "\"j.jsonl\"")) return .{ .text = "4 4 4 30\nnot json" };
-    if (has(args, "\"k.jsonl\"")) return .{ .text = "1 2 2 9\n\"x\"\n\n" };
-    if (has(args, "\"l.txt\"") and has(args, "\"offset\":1,")) return .{ .text = "1 2 3 9\nx\r\ny" };
-    if (has(args, "\"l.txt\"")) return .{ .text = "3 3 3 12\nz" };
-    if (has(args, "\"e.txt\"") and has(args, "\"offset\":1,")) return .{ .text = "1 1 2 5\nq" };
-    if (has(args, "\"e.txt\"")) return .{ .text = "e.txt: read failed", .failed = true };
-    if (has(args, "\"missing\"")) return .{ .text = "missing: no such file", .failed = true };
-    if (has(args, "\"bad.txt\"")) return .{ .text = "zzz\nq" };
-    return null;
+    if (std.mem.eql(u8, path, "bad.txt")) return .{ .text = "zzz\nq" };
+    var content: []const u8 = FILE_DEFAULT;
+    for (FILES) |f| {
+        if (std.mem.eql(u8, path, f[0])) content = f[1];
+    }
+    if (files) |own| {
+        if (own.object.get(path)) |c| content = c.string;
+    }
+    const details = std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = content }, .{}) catch return error.OutOfMemory;
+    return .{ .text = content, .details_json = details };
 }
 
 /// The worker, plan and db tools as their owners answer: text, and the outcome as details.
@@ -261,7 +265,7 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const row = try std.json.parseFromSliceLeaky(Row, arena, line, .{ .ignore_unknown_fields = true });
-        var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, row.catalog) };
+        var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, row.catalog), .files = row.files };
         var stop: std.atomic.Value(bool) = .init(false);
         const result = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, .{ .stop = &stop });
         const same_text = std.mem.eql(u8, row.text, result.text);
