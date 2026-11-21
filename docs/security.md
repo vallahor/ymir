@@ -109,14 +109,14 @@ cap. While a turn runs, `command/exec` and `command/interrupt` get `conflict`; a
 waits in the queue.
 
 A `!!cmd` line (`x-ymir/bypass` true) runs as a plain child of the server with the environment of the session's
-shells: no hard locks, no policy check, no sandbox and no proxy, as in the user's own terminal. Only a local client (author `via`
-`local`) may send it; another client gets `forbidden`, because a share must not give an unsandboxed shell on the
-host. Its item data has `x-ymir/bypass: true`. Each one writes a row in the session's `user_bypass` table before the
-process starts: the time, the item, the author, the client (the author's `via`), the folder and the command (masked
-as in the audit log). No row, no run: when the insert fails, the line is refused with the reason (`internal`). The
-end sets the exit code (null when the command did not exit by itself) and the end time; a server that stops first
-leaves them empty. The table is made at the session's first `!!` line; a session file without it is valid. There is
-no setting that turns `!!` off.
+shells: no hard locks, no policy check, no sandbox and no proxy, as in the user's own terminal. Only a local client
+(author `via` `local`) may send it; another client gets `forbidden`, because a share must not give an unsandboxed
+shell on the host. Its item data has `x-ymir/bypass: true`. Each one writes a row in the session's `user_bypass`
+table before the process starts: the time, the item, the author, the client (the author's `via`), the folder and the
+command (masked as in the audit log). No row, no run: when the insert fails, the line is refused with the reason
+(`internal`). The end sets the exit code (null when the command did not exit by itself) and the end time; a server
+that stops first leaves them empty. The table is made at the session's first `!!` line; a session file without it is
+valid. There is no setting that turns `!!` off.
 
 Both kinds: the next turn's prompt starts with each ended line, its command and its text, in the user message; the
 user item keeps the user's own text. A line with `exclude` stays out. The lines wait in the runner's memory (at most
