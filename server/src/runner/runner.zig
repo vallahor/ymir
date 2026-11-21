@@ -391,7 +391,7 @@ pub const Runner = struct {
         author_name: []u8,
         author_via: []u8,
         exclude: bool,
-        /// `!!`: a plain child, no policy check.
+        /// `!!`: a plain child, no policy check; it gets a `user_bypass` audit row.
         bypass: bool,
         /// The running command; null while its card waits.
         slot: ?procs_module.SlotId = null,
@@ -2023,10 +2023,11 @@ pub const Runner = struct {
         try runner.begin_turn(entry.id, entry.text, entry.mode, entry.author);
     }
 
-    /// Ends the user's shell line: `item.completed`, then the line is gone even when the
-    /// publish failed.
+    /// Ends the user's shell line: `item.completed`, the `user_bypass` row of a `!!` line,
+    /// then the line is gone even when the publish failed.
     fn finish_command(runner: *Runner, status: protocol.ItemStatus, output: []const u8, exit: ?i64) !void {
         defer runner.drop_command();
+        if (runner.user_command.?.bypass) runner.audit_bypass(exit);
         try runner.keep_command_context(output);
         try runner.publish_command_item(.@"item.completed", status, output, exit);
     }
@@ -2046,6 +2047,25 @@ pub const Runner = struct {
         context.appendSliceAssumeCapacity(output);
         if (output.len > 0 and output[output.len - 1] != '\n') context.appendAssumeCapacity('\n');
         context.appendAssumeCapacity('\n');
+    }
+
+    /// Best effort, as every audit write: a lost row loses nothing else.
+    fn audit_bypass(runner: *Runner, exit: ?i64) void {
+        const command = &runner.user_command.?;
+        const db = runner.writer.db;
+        var refusal: store.Refusal = .{};
+        store.ensure(db, @import("../store/schema.zig").in_place.user_bypass, &refusal) catch |err| {
+            std.log.warn("runner: the user_bypass table is not there: {t}", .{err});
+            return;
+        };
+        audit.write_bypass(db, .{
+            .at_ms = runner.clock.wall_ms(),
+            .item = command.item,
+            .command = command.command,
+            .author = command.author_id,
+            .via = command.author_via,
+            .exit = exit,
+        }) catch |err| std.log.warn("runner: the user_bypass row was not written: {t}", .{err});
     }
 
     /// A user's shell line runs: the loop calls `command_poll` until it ends.
