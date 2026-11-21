@@ -1,18 +1,18 @@
 //! JSON text scanning (RFC 8259): token ends, whole-value validation and string unescaping.
-//! Every scan works on one slice and never allocates; nesting is limited to `depth_max`.
+//! Every scan works on one slice and never allocates; nesting is limited to `DEPTH_MAX`.
 
 const std = @import("std");
 const assert = std.debug.assert;
 
 /// The deepest nesting of objects and arrays that a scan accepts.
-pub const depth_max: u32 = 64;
+pub const DEPTH_MAX: u32 = 64;
 
 pub const Error = error{ SyntaxError, TooDeep };
 
 /// The JSON kind of a value, read from its first byte.
 pub const Kind = enum { object, array, string, number, true, false, null };
 
-pub fn skipWhitespace(text: []const u8, start: usize) usize {
+pub fn skip_whitespace(text: []const u8, start: usize) usize {
     var index = start;
     while (index < text.len) : (index += 1) {
         switch (text[index]) {
@@ -23,7 +23,7 @@ pub fn skipWhitespace(text: []const u8, start: usize) usize {
     return index;
 }
 
-pub fn kindOf(first: u8) ?Kind {
+pub fn kind_of(first: u8) ?Kind {
     return switch (first) {
         '{' => .object,
         '[' => .array,
@@ -44,7 +44,7 @@ pub const StringEnd = struct {
 };
 
 /// The end of the string token at `start` (its opening quote).
-pub fn stringEnd(text: []const u8, start: usize) Error!StringEnd {
+pub fn string_end(text: []const u8, start: usize) Error!StringEnd {
     assert(start < text.len);
     assert(text[start] == '"');
     var escaped = false;
@@ -75,46 +75,46 @@ pub fn stringEnd(text: []const u8, start: usize) Error!StringEnd {
 }
 
 /// The end of the number token at `start`.
-pub fn numberEnd(text: []const u8, start: usize) Error!usize {
+pub fn number_end(text: []const u8, start: usize) Error!usize {
     var index = start;
     if (index < text.len and text[index] == '-') index += 1;
     if (index >= text.len) return error.SyntaxError;
     if (text[index] == '0') {
         index += 1;
     } else if (text[index] >= '1' and text[index] <= '9') {
-        index = digitsEnd(text, index);
+        index = digits_end(text, index);
     } else return error.SyntaxError;
     if (index < text.len and text[index] == '.') {
         const fraction = index + 1;
-        index = digitsEnd(text, fraction);
+        index = digits_end(text, fraction);
         if (index == fraction) return error.SyntaxError;
     }
     if (index < text.len and (text[index] == 'e' or text[index] == 'E')) {
         index += 1;
         if (index < text.len and (text[index] == '+' or text[index] == '-')) index += 1;
         const exponent = index;
-        index = digitsEnd(text, exponent);
+        index = digits_end(text, exponent);
         if (index == exponent) return error.SyntaxError;
     }
     return index;
 }
 
-fn digitsEnd(text: []const u8, start: usize) usize {
+fn digits_end(text: []const u8, start: usize) usize {
     var index = start;
     while (index < text.len and text[index] >= '0' and text[index] <= '9') index += 1;
     return index;
 }
 
 /// The end of the literal `word` (true, false or null) at `start`.
-pub fn literalEnd(text: []const u8, start: usize, word: []const u8) Error!usize {
+pub fn literal_end(text: []const u8, start: usize, word: []const u8) Error!usize {
     if (!std.mem.startsWith(u8, text[start..], word)) return error.SyntaxError;
     return start + word.len;
 }
 
 /// The end of the JSON value that starts at `start` (its first byte, no whitespace before it).
 /// The whole value is validated.
-pub fn valueEnd(text: []const u8, start: usize) Error!usize {
-    var stack: [depth_max]Kind = undefined;
+pub fn value_end(text: []const u8, start: usize) Error!usize {
+    var stack: [DEPTH_MAX]Kind = undefined;
     var depth: u32 = 0;
     var index = start;
     // Each pass reads one value and then closes the containers that end after it. Every pass
@@ -124,34 +124,34 @@ pub fn valueEnd(text: []const u8, start: usize) Error!usize {
         if (index >= text.len) return error.SyntaxError;
         switch (text[index]) {
             '{', '[' => |open| {
-                if (depth == depth_max) return error.TooDeep;
+                if (depth == DEPTH_MAX) return error.TooDeep;
                 const kind: Kind = if (open == '{') .object else .array;
                 const close: u8 = if (open == '{') '}' else ']';
-                index = skipWhitespace(text, index + 1);
+                index = skip_whitespace(text, index + 1);
                 if (index < text.len and text[index] == close) {
                     index += 1;
                 } else {
                     stack[depth] = kind;
                     depth += 1;
-                    if (kind == .object) index = try keyEnd(text, index);
+                    if (kind == .object) index = try key_end(text, index);
                     continue;
                 }
             },
-            '"' => index = (try stringEnd(text, index)).end,
-            't' => index = try literalEnd(text, index, "true"),
-            'f' => index = try literalEnd(text, index, "false"),
-            'n' => index = try literalEnd(text, index, "null"),
-            '-', '0'...'9' => index = try numberEnd(text, index),
+            '"' => index = (try string_end(text, index)).end,
+            't' => index = try literal_end(text, index, "true"),
+            'f' => index = try literal_end(text, index, "false"),
+            'n' => index = try literal_end(text, index, "null"),
+            '-', '0'...'9' => index = try number_end(text, index),
             else => return error.SyntaxError,
         }
         while (depth > 0) {
-            index = skipWhitespace(text, index);
+            index = skip_whitespace(text, index);
             if (index >= text.len) return error.SyntaxError;
             const top = stack[depth - 1];
             const close: u8 = if (top == .object) '}' else ']';
             if (text[index] == ',') {
-                index = skipWhitespace(text, index + 1);
-                if (top == .object) index = try keyEnd(text, index);
+                index = skip_whitespace(text, index + 1);
+                if (top == .object) index = try key_end(text, index);
                 break;
             }
             if (text[index] != close) return error.SyntaxError;
@@ -163,15 +163,15 @@ pub fn valueEnd(text: []const u8, start: usize) Error!usize {
 }
 
 /// Reads `"key"` and its colon at `start`; returns the start of the member's value.
-fn keyEnd(text: []const u8, start: usize) Error!usize {
+fn key_end(text: []const u8, start: usize) Error!usize {
     if (start >= text.len or text[start] != '"') return error.SyntaxError;
-    const key = try stringEnd(text, start);
-    const colon = skipWhitespace(text, key.end);
+    const key = try string_end(text, start);
+    const colon = skip_whitespace(text, key.end);
     if (colon >= text.len or text[colon] != ':') return error.SyntaxError;
-    return skipWhitespace(text, colon + 1);
+    return skip_whitespace(text, colon + 1);
 }
 
-/// Writes the text of a string token's inside (without quotes, validated by `stringEnd`) to
+/// Writes the text of a string token's inside (without quotes, validated by `string_end`) to
 /// `out` and returns its length. `out.len >= inner.len` always suffices. A lone surrogate
 /// escape becomes U+FFFD.
 pub fn unescape(inner: []const u8, out: []u8) usize {
@@ -240,19 +240,19 @@ test "scan: value ends and errors" {
     };
     for (cases) |case| {
         if (case.end) |end| {
-            try testing.expectEqual(end, try valueEnd(case.text, 0));
+            try testing.expectEqual(end, try value_end(case.text, 0));
         } else {
-            try testing.expectError(error.SyntaxError, valueEnd(case.text, 0));
+            try testing.expectError(error.SyntaxError, value_end(case.text, 0));
         }
     }
 }
 
-test "scan: nesting stops at depth_max" {
-    var text: [depth_max * 2 + 2]u8 = undefined;
-    @memset(text[0 .. depth_max + 1], '[');
-    @memset(text[depth_max + 1 ..], ']');
-    try testing.expectError(error.TooDeep, valueEnd(&text, 0));
-    try testing.expectEqual(@as(usize, depth_max * 2), try valueEnd(text[1 .. text.len - 1], 0));
+test "scan: nesting stops at DEPTH_MAX" {
+    var text: [DEPTH_MAX * 2 + 2]u8 = undefined;
+    @memset(text[0 .. DEPTH_MAX + 1], '[');
+    @memset(text[DEPTH_MAX + 1 ..], ']');
+    try testing.expectError(error.TooDeep, value_end(&text, 0));
+    try testing.expectEqual(@as(usize, DEPTH_MAX * 2), try value_end(text[1 .. text.len - 1], 0));
 }
 
 test "scan: unescape" {

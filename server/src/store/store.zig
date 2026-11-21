@@ -54,8 +54,8 @@ pub const Refusal = struct {
 };
 
 /// How long a connection waits on another writer's lock before a call fails with Busy.
-pub const busy_timeout_ms: u31 = 3000;
-const read_only_busy_timeout_ms: u31 = 50;
+pub const BUSY_TIMEOUT_MS: u31 = 3000;
+const READ_ONLY_BUSY_TIMEOUT_MS: u31 = 50;
 
 /// Opens `path` as a database of `kind`. On a refusal, `refusal` says why.
 pub fn open(kind: Kind, path: [:0]const u8, mode: Mode, refusal: *Refusal) OpenError!Db {
@@ -63,7 +63,7 @@ pub fn open(kind: Kind, path: [:0]const u8, mode: Mode, refusal: *Refusal) OpenE
     refusal.* = .{ .known = s.version };
     var db = try Db.open(path, if (mode == .read_only) .read_only else .read_write_create);
     errdefer db.close();
-    try db.busy_timeout(if (mode == .read_only) read_only_busy_timeout_ms else busy_timeout_ms);
+    try db.busy_timeout(if (mode == .read_only) READ_ONLY_BUSY_TIMEOUT_MS else BUSY_TIMEOUT_MS);
 
     // The version first: a refused file gets no write, not even the journal mode.
     const version = try db.user_version();

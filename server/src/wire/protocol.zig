@@ -9,11 +9,11 @@ const frame = @import("frame.zig");
 pub const Raw = codec.Raw;
 pub const Level = methods.Level;
 
-pub const protocol_version: i64 = 1;
+pub const PROTOCOL_VERSION: i64 = 1;
 /// The most queued prompts of one session.
-pub const queue_max: u32 = 64;
-pub const message_bytes_max = frame.message_bytes_max;
-pub const output_bytes_max = frame.output_bytes_max;
+pub const QUEUE_MAX: u32 = 64;
+pub const MESSAGE_BYTES_MAX = frame.MESSAGE_BYTES_MAX;
+pub const OUTPUT_BYTES_MAX = frame.OUTPUT_BYTES_MAX;
 
 // Vocabularies: each tag is its wire name.
 

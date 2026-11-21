@@ -18,7 +18,7 @@ pub const Member = struct {
     escaped: bool,
 
     /// The key's bytes between the quotes.
-    pub fn keyInner(member: Member) []const u8 {
+    pub fn key_inner(member: Member) []const u8 {
         return member.key[1 .. member.key.len - 1];
     }
 };
@@ -28,9 +28,9 @@ pub const Error = scan.Error || error{ NotAnObject, TooManyMembers, TrailingData
 /// The members of the JSON object `text`, written to `out`. The text must be one object and
 /// nothing else but whitespace. More members than `out` holds is `error.TooManyMembers`.
 pub fn members(text: []const u8, out: []Member) Error![]Member {
-    var index = scan.skipWhitespace(text, 0);
+    var index = scan.skip_whitespace(text, 0);
     if (index >= text.len or text[index] != '{') return error.NotAnObject;
-    index = scan.skipWhitespace(text, index + 1);
+    index = scan.skip_whitespace(text, index + 1);
     var count: usize = 0;
     if (index < text.len and text[index] == '}') {
         index += 1;
@@ -38,48 +38,48 @@ pub fn members(text: []const u8, out: []Member) Error![]Member {
         // Each member takes at least one byte, so the text length bounds the loop.
         while (count <= text.len) {
             if (index >= text.len or text[index] != '"') return error.SyntaxError;
-            const key = try scan.stringEnd(text, index);
+            const key = try scan.string_end(text, index);
             const key_text = text[index..key.end];
-            index = scan.skipWhitespace(text, key.end);
+            index = scan.skip_whitespace(text, key.end);
             if (index >= text.len or text[index] != ':') return error.SyntaxError;
-            index = scan.skipWhitespace(text, index + 1);
+            index = scan.skip_whitespace(text, index + 1);
             if (index >= text.len) return error.SyntaxError;
-            const kind = scan.kindOf(text[index]) orelse return error.SyntaxError;
-            const end = try scan.valueEnd(text, index);
+            const kind = scan.kind_of(text[index]) orelse return error.SyntaxError;
+            const end = try scan.value_end(text, index);
             if (count == out.len) return error.TooManyMembers;
             out[count] = .{ .key = key_text, .value = text[index..end], .kind = kind, .escaped = key.escaped };
             count += 1;
-            index = scan.skipWhitespace(text, end);
+            index = scan.skip_whitespace(text, end);
             if (index >= text.len) return error.SyntaxError;
             const separator = text[index];
             index += 1;
             if (separator == '}') break;
             if (separator != ',') return error.SyntaxError;
-            index = scan.skipWhitespace(text, index);
+            index = scan.skip_whitespace(text, index);
         }
     }
-    if (scan.skipWhitespace(text, index) != text.len) return error.TrailingData;
+    if (scan.skip_whitespace(text, index) != text.len) return error.TrailingData;
     return out[0..count];
 }
 
 /// The most bytes of an escaped key that `find` compares; a longer one matches no name.
-const name_bytes_max: u32 = 256;
+const NAME_BYTES_MAX: u32 = 256;
 
 /// The last member named `name` (a repeated key keeps its last value, as a decode does).
 pub fn find(list: []const Member, name: []const u8) ?Member {
     var index = list.len;
     while (index > 0) {
         index -= 1;
-        if (nameEquals(list[index], name)) return list[index];
+        if (name_equals(list[index], name)) return list[index];
     }
     return null;
 }
 
-fn nameEquals(member: Member, name: []const u8) bool {
-    const inner = member.keyInner();
+fn name_equals(member: Member, name: []const u8) bool {
+    const inner = member.key_inner();
     if (!member.escaped) return std.mem.eql(u8, inner, name);
-    if (inner.len > name_bytes_max) return false;
-    var buffer: [name_bytes_max]u8 = undefined;
+    if (inner.len > NAME_BYTES_MAX) return false;
+    var buffer: [NAME_BYTES_MAX]u8 = undefined;
     const count = scan.unescape(inner, buffer[0..inner.len]);
     return std.mem.eql(u8, buffer[0..count], name);
 }
@@ -105,7 +105,7 @@ pub fn integer(member: Member) error{ WrongKind, OutOfRange }!i64 {
 
 /// Writes the members as object members (`"key":value`, comma separated) as they came, without
 /// the ones named in `drop`. Returns whether it wrote any.
-pub fn writeMembers(
+pub fn write_members(
     w: *std.Io.Writer,
     list: []const Member,
     drop: []const []const u8,
@@ -113,7 +113,7 @@ pub fn writeMembers(
     var wrote = false;
     for (list) |member| {
         const dropped = for (drop) |name| {
-            if (nameEquals(member, name)) break true;
+            if (name_equals(member, name)) break true;
         } else false;
         if (dropped) continue;
         if (wrote) try w.writeByte(',');
@@ -148,7 +148,7 @@ test "members: find, read and forward" {
 
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try testing.expect(try writeMembers(&out.writer, list, &.{ "method", "jsonrpc", "n" }));
+    try testing.expect(try write_members(&out.writer, list, &.{ "method", "jsonrpc", "n" }));
     try testing.expectEqualStrings(
         \\"id":7,"params":{"input":{"text":"a\nb"}}
     , out.written());

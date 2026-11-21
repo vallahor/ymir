@@ -16,24 +16,24 @@ const methods = @import("methods.zig");
 const sample = @embedFile("testdata/wire_sample.txt");
 
 /// The most lines the sample may have.
-const lines_max: u32 = 1000;
+const LINES_MAX: u32 = 1000;
 /// The most open requests the test remembers per client.
-const requests_max: u32 = 64;
+const REQUESTS_MAX: u32 = 64;
 
 const Request = struct { client: u8, id: []const u8, method: []const u8 };
 
 fn RoundTrip(comptime Data: type) type {
     return struct {
         fn event_line(w: *std.Io.Writer, arena: std.mem.Allocator, params: []const u8) !void {
-            try event.writeEvent(w, try codec.decode(protocol.EventOf(Data), arena, params, null));
+            try event.write_event(w, try codec.decode(protocol.EventOf(Data), arena, params, null));
         }
         fn result_line(w: *std.Io.Writer, arena: std.mem.Allocator, id: []const u8, result: []const u8) !void {
-            try event.writeResult(w, .{ .json = id }, try codec.decode(Data, arena, result, null));
+            try event.write_result(w, .{ .json = id }, try codec.decode(Data, arena, result, null));
         }
     };
 }
 
-fn writeEventLine(w: *std.Io.Writer, arena: std.mem.Allocator, params: []const u8) !void {
+fn write_event_line(w: *std.Io.Writer, arena: std.mem.Allocator, params: []const u8) !void {
     var list_buffer: [16]members.Member = undefined;
     const list = try members.members(params, &list_buffer);
     const type_name = try members.string(members.find(list, "type").?, arena);
@@ -63,7 +63,7 @@ fn writeEventLine(w: *std.Io.Writer, arena: std.mem.Allocator, params: []const u
     }
 }
 
-fn writeReplyLine(
+fn write_reply_line(
     w: *std.Io.Writer,
     arena: std.mem.Allocator,
     method: []const u8,
@@ -88,7 +88,7 @@ test "golden: events and replies are byte-equal to the sample" {
     defer arena_state.deinit();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var requests_buffer: [requests_max]Request = undefined;
+    var requests_buffer: [REQUESTS_MAX]Request = undefined;
     var requests: std.ArrayList(Request) = .initBuffer(&requests_buffer);
     var checked: u32 = 0;
     var events: u32 = 0;
@@ -96,7 +96,7 @@ test "golden: events and replies are byte-equal to the sample" {
     var lines = std.mem.splitScalar(u8, sample, '\n');
     while (lines.next()) |line| {
         line_number += 1;
-        try testing.expect(line_number <= lines_max);
+        try testing.expect(line_number <= LINES_MAX);
         if (line.len == 0 or line[0] == '#') continue;
         _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
@@ -115,7 +115,7 @@ test "golden: events and replies are byte-equal to the sample" {
         out.clearRetainingCapacity();
         if (members.find(list, "method")) |method| {
             try testing.expectEqualStrings("\"event\"", method.value);
-            try writeEventLine(&out.writer, arena, members.find(list, "params").?.value);
+            try write_event_line(&out.writer, arena, members.find(list, "params").?.value);
             events += 1;
         } else {
             const id = members.find(list, "id").?.value;
@@ -125,12 +125,12 @@ test "golden: events and replies are byte-equal to the sample" {
             const request = requests.swapRemove(position);
             if (members.find(list, "error")) |rpc_error| {
                 const value = try codec.decode(errors.RpcError, arena, rpc_error.value, null);
-                try testing.expectEqual(errors.ErrorKind.fromCode(value.code).?, value.data.?.kind);
-                try event.writeError(&out.writer, .{ .json = id }, value);
+                try testing.expectEqual(errors.ErrorKind.from_code(value.code).?, value.data.?.kind);
+                try event.write_error(&out.writer, .{ .json = id }, value);
             } else {
                 const method = methods.find(request.method).?;
                 try testing.expect(methods.get(method).side == .client);
-                try writeReplyLine(&out.writer, arena, request.method, id, members.find(list, "result").?.value);
+                try write_reply_line(&out.writer, arena, request.method, id, members.find(list, "result").?.value);
             }
         }
         testing.expectEqualStrings(json, out.written()) catch |err| {
@@ -148,13 +148,13 @@ test "golden: events and replies are byte-equal to the sample" {
 test "golden: the sample's error replies come from the error table" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try event.writeError(&out.writer, .{ .json = "1" }, errors.rpcError(.not_initialized, "send initialize and initialized first"));
+    try event.write_error(&out.writer, .{ .json = "1" }, errors.rpc_error(.not_initialized, "send initialize and initialized first"));
     try testing.expectEqualStrings(
         \\{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"send initialize and initialized first","data":{"kind":"not_initialized"}}}
     , out.written());
     out.clearRetainingCapacity();
     try testing.expect(methods.find("nope/never") == null);
-    try event.writeError(&out.writer, .{ .json = "3" }, errors.rpcError(.method_not_found, "nope/never"));
+    try event.write_error(&out.writer, .{ .json = "3" }, errors.rpc_error(.method_not_found, "nope/never"));
     try testing.expectEqualStrings(
         \\{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"nope/never","data":{"kind":"method_not_found"}}}
     , out.written());

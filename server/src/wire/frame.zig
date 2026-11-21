@@ -9,9 +9,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 /// The most bytes of one message line, without its line end.
-pub const message_bytes_max: u32 = 4 * 1024 * 1024;
+pub const MESSAGE_BYTES_MAX: u32 = 4 * 1024 * 1024;
 /// The most bytes queued for one receiver; past it the sender resyncs the receiver.
-pub const output_bytes_max: u32 = 8 * 1024 * 1024;
+pub const OUTPUT_BYTES_MAX: u32 = 8 * 1024 * 1024;
 
 pub const Status = enum {
     /// `line` holds a message.
@@ -44,7 +44,7 @@ pub const LineReader = struct {
 
     pub fn init(gpa: std.mem.Allocator, limit: u32) std.mem.Allocator.Error!LineReader {
         assert(limit > 0);
-        assert(limit <= message_bytes_max);
+        assert(limit <= MESSAGE_BYTES_MAX);
         return .{ .buffer = try gpa.alloc(u8, limit + 2), .limit = limit };
     }
 
@@ -139,7 +139,7 @@ pub const Outbox = struct {
     }
 
     /// Bytes queued and not sent.
-    pub fn pendingBytes(outbox: *const Outbox) u32 {
+    pub fn pending_bytes(outbox: *const Outbox) u32 {
         return @as(u32, @intCast(outbox.bytes.items.len)) - outbox.head;
     }
 
@@ -148,9 +148,9 @@ pub const Outbox = struct {
     pub fn push(outbox: *Outbox, gpa: std.mem.Allocator, message: []const u8) PushError!void {
         assert(message.len > 0);
         assert(std.mem.findScalar(u8, message, '\n') == null);
-        if (message.len > message_bytes_max) return error.MessageTooLarge;
+        if (message.len > MESSAGE_BYTES_MAX) return error.MessageTooLarge;
         const size: u32 = @intCast(message.len + 1);
-        if (size > outbox.limit - outbox.pendingBytes()) return error.OutputFull;
+        if (size > outbox.limit - outbox.pending_bytes()) return error.OutputFull;
         if (outbox.head > 0 and outbox.bytes.items.len + size > outbox.bytes.capacity) outbox.compact();
         try outbox.bytes.ensureUnusedCapacity(gpa, size);
         outbox.bytes.appendSliceAssumeCapacity(message);
@@ -164,7 +164,7 @@ pub const Outbox = struct {
 
     /// Marks `count` queued bytes as sent.
     pub fn consume(outbox: *Outbox, count: usize) void {
-        assert(count <= outbox.pendingBytes());
+        assert(count <= outbox.pending_bytes());
         outbox.head += @intCast(count);
         if (outbox.head == outbox.bytes.items.len) {
             outbox.bytes.clearRetainingCapacity();
@@ -183,7 +183,7 @@ pub const Outbox = struct {
 const testing = std.testing;
 
 /// Reads all lines of `parts` (fed in order) and joins them as `line|` or `!|` for a long line.
-fn readParts(reader: *LineReader, parts: []const []const u8, out: *std.ArrayList(u8)) !void {
+fn read_parts(reader: *LineReader, parts: []const []const u8, out: *std.ArrayList(u8)) !void {
     for (parts) |part| {
         var rest = part;
         while (true) {
@@ -221,7 +221,7 @@ test "frame: split at every offset" {
             reader.skipping = false;
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(testing.allocator);
-            try readParts(&reader, &.{ input[0..split], input[split..split_two], input[split_two..] }, &out);
+            try read_parts(&reader, &.{ input[0..split], input[split..split_two], input[split_two..] }, &out);
             try testing.expectEqualStrings(expected, out.items);
         }
     }
@@ -233,52 +233,52 @@ test "frame: byte by byte, and a line without LF waits" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
     const input = "12345678\n123456789\nab";
-    for (0..input.len) |index| try readParts(&reader, &.{input[index .. index + 1]}, &out);
+    for (0..input.len) |index| try read_parts(&reader, &.{input[index .. index + 1]}, &out);
     try testing.expectEqualStrings("12345678|!|", out.items);
-    try readParts(&reader, &.{"\n"}, &out);
+    try read_parts(&reader, &.{"\n"}, &out);
     try testing.expectEqualStrings("12345678|!|ab|", out.items);
 }
 
 test "frame: message limit" {
-    var reader: LineReader = try .init(testing.allocator, message_bytes_max);
+    var reader: LineReader = try .init(testing.allocator, MESSAGE_BYTES_MAX);
     defer reader.deinit(testing.allocator);
-    const big = try testing.allocator.alloc(u8, message_bytes_max + 2);
+    const big = try testing.allocator.alloc(u8, MESSAGE_BYTES_MAX + 2);
     defer testing.allocator.free(big);
     @memset(big, 'a');
-    big[message_bytes_max] = '\r';
-    big[message_bytes_max + 1] = '\n';
+    big[MESSAGE_BYTES_MAX] = '\r';
+    big[MESSAGE_BYTES_MAX + 1] = '\n';
     try testing.expectEqual(big.len, reader.feed(big));
     const at_limit = reader.next();
     try testing.expectEqual(Status.line, at_limit.status);
-    try testing.expectEqual(@as(usize, message_bytes_max), at_limit.line.len);
-    big[message_bytes_max] = 'a';
+    try testing.expectEqual(@as(usize, MESSAGE_BYTES_MAX), at_limit.line.len);
+    big[MESSAGE_BYTES_MAX] = 'a';
     try testing.expectEqual(big.len, reader.feed(big));
     try testing.expectEqual(Status.too_long, reader.next().status);
     try testing.expectEqual(Status.more, reader.next().status);
 }
 
 test "frame: the 8,388,608-byte output limit" {
-    try testing.expectEqual(@as(u32, 8_388_608), output_bytes_max);
-    var outbox: Outbox = .init(output_bytes_max);
+    try testing.expectEqual(@as(u32, 8_388_608), OUTPUT_BYTES_MAX);
+    var outbox: Outbox = .init(OUTPUT_BYTES_MAX);
     defer outbox.deinit(testing.allocator);
-    const too_large = try testing.allocator.alloc(u8, message_bytes_max + 1);
+    const too_large = try testing.allocator.alloc(u8, MESSAGE_BYTES_MAX + 1);
     defer testing.allocator.free(too_large);
     @memset(too_large, 'm');
     try testing.expectError(error.MessageTooLarge, outbox.push(testing.allocator, too_large));
-    try testing.expectEqual(@as(u32, 0), outbox.pendingBytes());
-    // Two messages of message_bytes_max - 1 bytes and their LFs fill the limit exactly.
-    const message = too_large[0 .. message_bytes_max - 1];
+    try testing.expectEqual(@as(u32, 0), outbox.pending_bytes());
+    // Two messages of MESSAGE_BYTES_MAX - 1 bytes and their LFs fill the limit exactly.
+    const message = too_large[0 .. MESSAGE_BYTES_MAX - 1];
     try outbox.push(testing.allocator, message);
     try outbox.push(testing.allocator, message);
-    try testing.expectEqual(output_bytes_max, outbox.pendingBytes());
+    try testing.expectEqual(OUTPUT_BYTES_MAX, outbox.pending_bytes());
     try testing.expectError(error.OutputFull, outbox.push(testing.allocator, "x"));
-    try testing.expectEqual(output_bytes_max, outbox.pendingBytes());
+    try testing.expectEqual(OUTPUT_BYTES_MAX, outbox.pending_bytes());
     outbox.consume(1);
     try testing.expectError(error.OutputFull, outbox.push(testing.allocator, "x"));
     outbox.consume(1);
     try outbox.push(testing.allocator, "x");
-    try testing.expectEqual(output_bytes_max, outbox.pendingBytes());
-    try testing.expectEqualStrings("x\n", outbox.pending()[outbox.pendingBytes() - 2 ..]);
-    outbox.consume(outbox.pendingBytes());
-    try testing.expectEqual(@as(u32, 0), outbox.pendingBytes());
+    try testing.expectEqual(OUTPUT_BYTES_MAX, outbox.pending_bytes());
+    try testing.expectEqualStrings("x\n", outbox.pending()[outbox.pending_bytes() - 2 ..]);
+    outbox.consume(outbox.pending_bytes());
+    try testing.expectEqual(@as(u32, 0), outbox.pending_bytes());
 }

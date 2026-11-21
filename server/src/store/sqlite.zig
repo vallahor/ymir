@@ -144,7 +144,7 @@ pub fn library_version() []const u8 {
 pub const OpenMode = enum { read_only, read_write, read_write_create };
 
 /// The longest statement text `prepare` accepts; SQLite takes the length as a C int.
-pub const sql_bytes_max: u32 = std.math.maxInt(i32);
+pub const SQL_BYTES_MAX: u32 = std.math.maxInt(i32);
 
 pub const Db = struct {
     /// The C handle, owned by this value until `close`.
@@ -193,7 +193,7 @@ pub const Db = struct {
 
     /// Compiles the first statement of `sql`.
     pub fn prepare(db: Db, sql: []const u8) Error!Statement {
-        if (sql.len > sql_bytes_max) return error.TooBig;
+        if (sql.len > SQL_BYTES_MAX) return error.TooBig;
         var handle: ?*c.sqlite3_stmt = null;
         try check(c.sqlite3_prepare_v2(db.handle, sql.ptr, @intCast(sql.len), &handle, null));
         // An empty or comment-only text compiles to no statement.

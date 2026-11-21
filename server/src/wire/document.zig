@@ -131,9 +131,9 @@ pub const Document = struct {
     /// Writes the value at `index` as compact JSON, members in their stored order.
     pub fn encode(document: *const Document, w: *std.Io.Writer, index: Index) codec.EncodeError!void {
         const Frame = struct { node: Index, next: u32 };
-        var stack: [scan.depth_max]Frame = undefined;
+        var stack: [scan.DEPTH_MAX]Frame = undefined;
         var depth: u32 = 0;
-        if (try document.writeOpen(w, index)) {
+        if (try document.write_open(w, index)) {
             stack[0] = .{ .node = index, .next = 0 };
             depth = 1;
         }
@@ -151,13 +151,13 @@ pub const Document = struct {
             var child: Index = undefined;
             if (object) {
                 const entry = document.member(frame.node, frame.next);
-                try codec.writeString(w, entry.name);
+                try codec.write_string(w, entry.name);
                 try w.writeByte(':');
                 child = entry.value;
             } else child = document.element(frame.node, frame.next);
             frame.next += 1;
-            if (try document.writeOpen(w, child)) {
-                if (depth == scan.depth_max) return error.TooDeep;
+            if (try document.write_open(w, child)) {
+                if (depth == scan.DEPTH_MAX) return error.TooDeep;
                 stack[depth] = .{ .node = child, .next = 0 };
                 depth += 1;
             }
@@ -166,14 +166,14 @@ pub const Document = struct {
 
     /// Writes a scalar or an empty container whole, or the opening of a container with
     /// children; true for the latter.
-    fn writeOpen(document: *const Document, w: *std.Io.Writer, index: Index) codec.EncodeError!bool {
+    fn write_open(document: *const Document, w: *std.Io.Writer, index: Index) codec.EncodeError!bool {
         switch (document.tag(index)) {
             .null => try w.writeAll("null"),
             .false => try w.writeAll("false"),
             .true => try w.writeAll("true"),
             .integer => try w.print("{d}", .{document.integer(index)}),
-            .float => try codec.writeFloat(w, document.number(index)),
-            .string => try codec.writeString(w, document.string(index)),
+            .float => try codec.write_float(w, document.number(index)),
+            .string => try codec.write_string(w, document.string(index)),
             .array, .object => |kind| {
                 const count = document.len(index);
                 try w.writeByte(if (kind == .object) '{' else '[');
@@ -198,9 +198,9 @@ const Builder = struct {
 
     fn run(builder: *Builder) ParseError!void {
         const text = builder.text;
-        var stack: [scan.depth_max]Frame = undefined;
+        var stack: [scan.DEPTH_MAX]Frame = undefined;
         var depth: u32 = 0;
-        var index = scan.skipWhitespace(text, 0);
+        var index = scan.skip_whitespace(text, 0);
         // Each pass reads one value and moves `index` forward: text.len + 1 passes bound it.
         var pass: usize = 0;
         while (pass <= text.len) : (pass += 1) {
@@ -209,9 +209,9 @@ const Builder = struct {
             switch (text[index]) {
                 '{', '[' => |open| {
                     const object = open == '{';
-                    if (depth == scan.depth_max) return error.TooDeep;
-                    value = try builder.addNode(if (object) .object else .array, 0, 0);
-                    index = scan.skipWhitespace(text, index + 1);
+                    if (depth == scan.DEPTH_MAX) return error.TooDeep;
+                    value = try builder.add_node(if (object) .object else .array, 0, 0);
+                    index = scan.skip_whitespace(text, index + 1);
                     if (index < text.len and text[index] == @as(u8, if (object) '}' else ']')) {
                         index += 1;
                     } else {
@@ -221,31 +221,31 @@ const Builder = struct {
                             .object = object,
                         };
                         depth += 1;
-                        if (object) index = try builder.addKey(index);
+                        if (object) index = try builder.add_key(index);
                         continue;
                     }
                 },
                 '"' => {
-                    const token = try scan.stringEnd(text, index);
-                    const span = builder.addBytes(text[index + 1 .. token.end - 1]);
-                    value = try builder.addNode(.string, span.offset, span.len);
+                    const token = try scan.string_end(text, index);
+                    const span = builder.add_bytes(text[index + 1 .. token.end - 1]);
+                    value = try builder.add_node(.string, span.offset, span.len);
                     index = token.end;
                 },
                 't' => {
-                    index = try scan.literalEnd(text, index, "true");
-                    value = try builder.addNode(.true, 0, 0);
+                    index = try scan.literal_end(text, index, "true");
+                    value = try builder.add_node(.true, 0, 0);
                 },
                 'f' => {
-                    index = try scan.literalEnd(text, index, "false");
-                    value = try builder.addNode(.false, 0, 0);
+                    index = try scan.literal_end(text, index, "false");
+                    value = try builder.add_node(.false, 0, 0);
                 },
                 'n' => {
-                    index = try scan.literalEnd(text, index, "null");
-                    value = try builder.addNode(.null, 0, 0);
+                    index = try scan.literal_end(text, index, "null");
+                    value = try builder.add_node(.null, 0, 0);
                 },
                 '-', '0'...'9' => {
-                    const end = try scan.numberEnd(text, index);
-                    value = try builder.addNumber(text[index..end]);
+                    const end = try scan.number_end(text, index);
+                    value = try builder.add_number(text[index..end]);
                     index = end;
                 },
                 else => return error.SyntaxError,
@@ -253,11 +253,11 @@ const Builder = struct {
             while (depth > 0) {
                 const top = &stack[depth - 1];
                 try builder.scratch.append(builder.gpa, value);
-                index = scan.skipWhitespace(text, index);
+                index = scan.skip_whitespace(text, index);
                 if (index >= text.len) return error.SyntaxError;
                 if (text[index] == ',') {
-                    index = scan.skipWhitespace(text, index + 1);
-                    if (top.object) index = try builder.addKey(index);
+                    index = scan.skip_whitespace(text, index + 1);
+                    if (top.object) index = try builder.add_key(index);
                     break;
                 }
                 if (text[index] != @as(u8, if (top.object) '}' else ']')) return error.SyntaxError;
@@ -266,35 +266,35 @@ const Builder = struct {
                 value = top.node;
                 depth -= 1;
             } else {
-                if (scan.skipWhitespace(text, index) != text.len) return error.TrailingData;
+                if (scan.skip_whitespace(text, index) != text.len) return error.TrailingData;
                 return;
             }
         }
         return error.SyntaxError;
     }
 
-    fn addNode(builder: *Builder, kind: Tag, a: u32, b: u32) ParseError!u32 {
+    fn add_node(builder: *Builder, kind: Tag, a: u32, b: u32) ParseError!u32 {
         const index: u32 = @intCast(builder.nodes.len);
         try builder.nodes.append(builder.gpa, .{ .tag = kind, .a = a, .b = b });
         return index;
     }
 
-    fn addNumber(builder: *Builder, token: []const u8) ParseError!u32 {
+    fn add_number(builder: *Builder, token: []const u8) ParseError!u32 {
         if (std.mem.findAny(u8, token, ".eE") == null) {
             if (std.fmt.parseInt(i64, token, 10)) |whole| {
                 const bits: u64 = @bitCast(whole);
-                return builder.addNode(.integer, @truncate(bits), @intCast(bits >> 32));
+                return builder.add_node(.integer, @truncate(bits), @intCast(bits >> 32));
             } else |_| {}
         }
         const float = std.fmt.parseFloat(f64, token) catch return error.SyntaxError;
         const bits: u64 = @bitCast(float);
-        return builder.addNode(.float, @truncate(bits), @intCast(bits >> 32));
+        return builder.add_node(.float, @truncate(bits), @intCast(bits >> 32));
     }
 
     const Span = struct { offset: u32, len: u32 };
 
     /// Unescapes a string's inside into `bytes`; the capacity was reserved for the whole text.
-    fn addBytes(builder: *Builder, inner: []const u8) Span {
+    fn add_bytes(builder: *Builder, inner: []const u8) Span {
         const offset = builder.bytes.items.len;
         assert(builder.bytes.capacity - offset >= inner.len);
         const out = builder.bytes.unusedCapacitySlice()[0..inner.len];
@@ -304,15 +304,15 @@ const Builder = struct {
     }
 
     /// Reads `"name":` at `start` into scratch; returns the start of the value.
-    fn addKey(builder: *Builder, start: usize) ParseError!usize {
+    fn add_key(builder: *Builder, start: usize) ParseError!usize {
         const text = builder.text;
         if (start >= text.len or text[start] != '"') return error.SyntaxError;
-        const token = try scan.stringEnd(text, start);
-        const colon = scan.skipWhitespace(text, token.end);
+        const token = try scan.string_end(text, start);
+        const colon = scan.skip_whitespace(text, token.end);
         if (colon >= text.len or text[colon] != ':') return error.SyntaxError;
-        const span = builder.addBytes(text[start + 1 .. token.end - 1]);
+        const span = builder.add_bytes(text[start + 1 .. token.end - 1]);
         try builder.scratch.appendSlice(builder.gpa, &.{ span.offset, span.len });
-        return scan.skipWhitespace(text, colon + 1);
+        return scan.skip_whitespace(text, colon + 1);
     }
 
     fn close(builder: *Builder, frame: Frame) ParseError!void {
@@ -373,19 +373,19 @@ test "document: errors free everything" {
     for (bad) |text| {
         try testing.expect(std.meta.isError(Document.parse(testing.allocator, text)));
     }
-    var deep: [scan.depth_max * 2 + 2]u8 = undefined;
-    @memset(deep[0 .. scan.depth_max + 1], '[');
-    @memset(deep[scan.depth_max + 1 ..], ']');
+    var deep: [scan.DEPTH_MAX * 2 + 2]u8 = undefined;
+    @memset(deep[0 .. scan.DEPTH_MAX + 1], '[');
+    @memset(deep[scan.DEPTH_MAX + 1 ..], ']');
     try testing.expectError(error.TooDeep, Document.parse(testing.allocator, &deep));
     var ok = try Document.parse(testing.allocator, deep[1 .. deep.len - 1]);
     ok.deinit(testing.allocator);
 }
 
 test "document: allocation failures" {
-    try testing.checkAllAllocationFailures(testing.allocator, parseAndFree, .{});
+    try testing.checkAllAllocationFailures(testing.allocator, parse_and_free, .{});
 }
 
-fn parseAndFree(gpa: std.mem.Allocator) !void {
+fn parse_and_free(gpa: std.mem.Allocator) !void {
     var document = try Document.parse(gpa, "{\"a\":[1,{\"b\":\"c\"}],\"d\":null}");
     document.deinit(gpa);
 }

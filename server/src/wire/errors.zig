@@ -42,7 +42,7 @@ pub const ErrorKind = enum(u8) {
     }
 
     /// The kind of a code; null for a code the table does not name.
-    pub fn fromCode(value: i64) ?ErrorKind {
+    pub fn from_code(value: i64) ?ErrorKind {
         inline for (comptime std.enums.values(ErrorKind)) |kind| {
             if (kind.code() == value) return kind;
         }
@@ -75,15 +75,15 @@ pub const RpcError = struct {
 };
 
 /// An error of `kind` with its code and `data.kind` set. `message` is borrowed.
-pub fn rpcError(kind: ErrorKind, message: []const u8) RpcError {
+pub fn rpc_error(kind: ErrorKind, message: []const u8) RpcError {
     return .{ .code = kind.code(), .message = message, .data = .{ .kind = kind } };
 }
 
 test "errors: every code maps back to its kind" {
     const testing = std.testing;
     for (std.enums.values(ErrorKind)) |kind| {
-        try testing.expectEqual(kind, ErrorKind.fromCode(kind.code()).?);
+        try testing.expectEqual(kind, ErrorKind.from_code(kind.code()).?);
     }
-    try testing.expectEqual(@as(?ErrorKind, null), ErrorKind.fromCode(-1));
+    try testing.expectEqual(@as(?ErrorKind, null), ErrorKind.from_code(-1));
     try testing.expectEqual(@as(i32, -32002), ErrorKind.not_initialized.code());
 }

@@ -3,13 +3,13 @@
 const std = @import("std");
 
 /// The most bytes of a session id.
-pub const session_id_bytes_max: u32 = 128;
+pub const SESSION_ID_BYTES_MAX: u32 = 128;
 
 /// A session id is 1 to 128 bytes of `[A-Za-z0-9_-]`. The id names a folder, so this check
 /// keeps path separators, dots and other bytes out of paths.
-pub fn validSessionId(id: []const u8) bool {
+pub fn valid_session_id(id: []const u8) bool {
     if (id.len == 0) return false;
-    if (id.len > session_id_bytes_max) return false;
+    if (id.len > SESSION_ID_BYTES_MAX) return false;
     for (id) |c| {
         const ok = std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
         if (!ok) return false;
@@ -19,16 +19,16 @@ pub fn validSessionId(id: []const u8) bool {
 
 test "ids: session id" {
     const testing = std.testing;
-    try testing.expect(validSessionId("s_f1793dfd2fed60f5"));
-    try testing.expect(validSessionId("A-z_0"));
+    try testing.expect(valid_session_id("s_f1793dfd2fed60f5"));
+    try testing.expect(valid_session_id("A-z_0"));
     const long: [129]u8 = @splat('a');
-    try testing.expect(validSessionId(long[0..128]));
-    try testing.expect(!validSessionId(&long));
-    try testing.expect(!validSessionId(""));
-    try testing.expect(!validSessionId("../x"));
-    try testing.expect(!validSessionId("a.b"));
-    try testing.expect(!validSessionId("a b"));
-    try testing.expect(!validSessionId("a/b"));
-    try testing.expect(!validSessionId("a\\b"));
-    try testing.expect(!validSessionId("é"));
+    try testing.expect(valid_session_id(long[0..128]));
+    try testing.expect(!valid_session_id(&long));
+    try testing.expect(!valid_session_id(""));
+    try testing.expect(!valid_session_id("../x"));
+    try testing.expect(!valid_session_id("a.b"));
+    try testing.expect(!valid_session_id("a b"));
+    try testing.expect(!valid_session_id("a/b"));
+    try testing.expect(!valid_session_id("a\\b"));
+    try testing.expect(!valid_session_id("é"));
 }
