@@ -405,7 +405,8 @@ the floor and the user's choices are in [security.md](security.md#policy).
 # 7. Workers and the planner
 
 A worker is a run of the agent that another agent started. Each project has one scheduler in the host
-(`server/src/workers/scheduler.zig:Scheduler`). The decisions are in a pure actor (`server/src/workers/actor.zig:Actor`):
+(`server/src/workers/scheduler.zig:Scheduler`); its bell is served on the host loop and its git work runs on the
+host pool (`server/src/host/workers.zig:Project`). The decisions are in a pure actor (`server/src/workers/actor.zig:Actor`):
 it takes one message (`admit`, `prepared`, `turn_ended`, `exited`, `cancel`, `resume`, `mail`, `told`, `tick`) and
 returns effects (`persist`, `prepare`, `spawn`, `kill`, `end_notice`). The scheduler only runs the effects, so the
 actor tests need no process, no store and no clock.
@@ -420,7 +421,12 @@ that was read is delivered, not answered: a call ends only with its reply row.
 allow it. When its turn ends in a wait (`message`, `reply`, `worker`, `children`, `timer`), its process ends and the
 run sleeps. When the wait ends, the scheduler starts a new runner from the run's own session, so a waiting worker
 holds no process. After a host restart, a run that was running is queued again with the cause `host_restart`
-(`server/src/workers/scheduler.zig:Scheduler`).
+(`server/src/workers/scheduler.zig:Scheduler`); a sleeping run stays asleep without a process.
+
+A runner is `<binary> --run --worker --session ID --cwd DIR --session-db <root>/.ymir/local/runs/ID/session.db`,
+started in the run's folder (its worktree, if it has one). Its first prompt is the task. A woken run's prompt says
+why it woke (`[ymir wake] ...`: a message, an answer, a timer, a worker or the children ended), then its unread mail,
+at most 32 rows (`server/src/runner/process.zig:worker_prompt`).
 
 | Cause | What the host does |
 |---|---|
@@ -432,15 +438,26 @@ A provider 429 is the provider's own refusal: the run ends with the cause `quota
 (`server/src/workers/run.zig:cause_of_failure`). Usage, spend and quota windows are data only: no quota percentage
 stops, holds or asks to confirm a start.
 
-**End notice.** When a run ends, its parent gets one mail row: `[ymir end] <id> <state>: <result>`. A session's
-own workers report to `supervisor`. The scheduler has one hold point for this notice (`NoticeHook`): a hook can hold
-it, and the parent hears nothing until the scheduler releases it.
+**End notice.** When a run ends, its parent gets one mail row from `ymir`:
+``[ymir_worker completed|cancelled|FAILED] **agent** (runId `id`, exit N)``, a usage line, then the run's full last
+answer, which the scheduler keeps on the run row (`server/src/workers/scheduler.zig:end_text`). A session's own
+workers report to `supervisor`. A run that monitors it gets `[ymir down] <id> (<agent>) ended: <state> — <error>`.
+The scheduler has one hold point for this notice (`NoticeHook`): a hook can hold it, and the parent hears nothing
+until the scheduler releases it.
 
 **Worktrees.** A run that asks for a worktree gets `<root>/.ymir/local/worktrees/<id>` on the branch `ymir/<id>`.
 `git worktree add` runs on a pool thread (`server/src/workers/prep.zig:Prep`): the run stays queued and holds no
-slot, and the start reply does not wait for git. Cleanup removes a tree only after its run ended and its branch is
-merged into the base. A dirty tree waits for a person. Git never forces, and the removal is verified before the run
-is saved (`server/src/workers/cleanup.zig:remove`).
+slot, and the start reply does not wait for git. The start's `copy` list names files that git does not track (a
+local config, for example); they are copied from the project into the new tree. A path outside the project or a
+missing file goes in a notice that the run's first prompt shows, and the run starts anyway.
+
+**Cleanup.** The cleanup state is apart from the run state: `waiting`, `asked`, `approved`, `done` or `deleted`
+(`server/src/workers/run.zig:Cleanup`). When a run with a tree ends, its cleanup waits. A cleaner on the host pool
+checks the tree (`server/src/workers/cleanup.zig:Cleaner`). A tree whose branch is merged into the base goes. If
+not, the parent gets `[ymir cleanup] ...` mail, at most twice, and decides with a `cleanup` request (`approve`,
+`keep` or `retry`); then a person decides. An approved tree with files in it waits for a person. Git never forces,
+and the removal is verified before the run is saved (`server/src/workers/cleanup.zig:remove`). A resume sets the
+asks back to 0.
 
 **The pinned binary.** A worker runs the host's own build: `<workers dir>/bin/<build id>/<binary>`, a hard link of
 the host's binary, or a copy on another volume (`server/src/workers/pin.zig:pin`). A rebuild that replaces the binary
@@ -467,10 +484,17 @@ up to 8 steps; each step has acceptance criteria. The store enforces the rules, 
 
 When a step ends, the next one becomes active; when every step ended, the plan's rows go.
 
-**Coordination tools.** `start`, `worker_start`, `plan`, `close`, `review`, `msg`, `wait` and `query` are codemode
-tools (`server/src/workers/tools.zig:CoordCatalog`). `start{}` without a step needs a `name`. `start{}`,
+**Coordination tools.** `start`, `worker_start`, `plan`, `close`, `review`, `msg`, `wait`, `consult` and `query`
+are codemode tools (`server/src/workers/tools.zig:CoordCatalog`). A runner puts them on top of its own catalog with
+`Coordination.catalog` (`server/src/runner/coordination.zig`). `start{}` without a step needs a `name`. `start{}`,
 `worker_start{}` and each `plan{}` step take the same `policy` field: it becomes the run's worker-chain layer, joined
 with its parent's chain, so a child is never wider than its parent (see [6. Policy](#6-policy)).
+
+**Consultants and oracles.** `consult{question, handoff, model}` starts a consultant run: agent `consultant`,
+security `read-only`, restart `temporary`. The call waits on the caller's bell until the run ends and returns the
+answer with a usage footer; its end notice is read mail. A consultant only reads: its role denies writes and every
+spawn, and it cannot consult or start workers. An oracle answers the workers' calls for a busy main session and
+starts no workers; each reply sends main an `[ymir oracle]` notice with the question and the answer.
 
 ## 8. Storage
 
