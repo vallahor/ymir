@@ -48,15 +48,15 @@ pub const Channel = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        /// Sends one message.
-        send: *const fn (context: *anyopaque, bytes: []const u8, deadline_ns: u64) Error!void,
+        /// Sends one message; `kind` says whether an answer comes back.
+        send: *const fn (context: *anyopaque, bytes: []const u8, kind: protocol.Outgoing, deadline_ns: u64) Error!void,
         /// The next message, in `arena`. Timeout at the deadline; Interrupted when `stop`
         /// turns true; Limit past the message bound; Closed at the end of the stream.
         receive: *const fn (context: *anyopaque, arena: std.mem.Allocator, deadline_ns: u64, stop: *const std.atomic.Value(bool)) Error![]const u8,
     };
 
-    pub fn send(channel: Channel, bytes: []const u8, deadline_ns: u64) Error!void {
-        return channel.vtable.send(channel.context, bytes, deadline_ns);
+    pub fn send(channel: Channel, bytes: []const u8, kind: protocol.Outgoing, deadline_ns: u64) Error!void {
+        return channel.vtable.send(channel.context, bytes, kind, deadline_ns);
     }
 
     pub fn receive(channel: Channel, arena: std.mem.Allocator, deadline_ns: u64, stop: *const std.atomic.Value(bool)) Error![]const u8 {
@@ -89,6 +89,15 @@ pub const Client = struct {
     next_id: u64 = 1,
     /// The server offers tools (set by `handshake`).
     has_tools: bool = false,
+    /// A deadline over every request (the start of the servers); each request also stops at
+    /// `limits.timeout_ms`, whichever comes first.
+    cap_ns: u64 = std.math.maxInt(u64),
+    /// The tools in the catalog. A new session must list the same tools.
+    published: []const Tool = &.{},
+    /// The server ended the session: the next call opens a new one first.
+    needs_session: bool = false,
+    /// A new session listed other tools: every call fails until a reload.
+    catalog_changed: bool = false,
 
     pub fn init(io: std.Io, clock: Clock, channel: Channel, limits: Limits) Client {
         assert(limits.valid());
@@ -96,7 +105,7 @@ pub const Client = struct {
     }
 
     fn deadline(client: *const Client) u64 {
-        return client.clock.monotonic_ns() +| @as(u64, client.limits.timeout_ms) * std.time.ns_per_ms;
+        return @min(client.cap_ns, client.clock.monotonic_ns() +| @as(u64, client.limits.timeout_ms) * std.time.ns_per_ms);
     }
 
     /// `initialize`, then `notifications/initialized`. The answer must echo the protocol
@@ -104,6 +113,10 @@ pub const Client = struct {
     pub fn handshake(client: *Client, arena: std.mem.Allocator, stop: *const std.atomic.Value(bool)) Error!void {
         client.mutex.lockUncancelable(client.io);
         defer client.mutex.unlock(client.io);
+        return client.handshake_locked(arena, stop);
+    }
+
+    fn handshake_locked(client: *Client, arena: std.mem.Allocator, stop: *const std.atomic.Value(bool)) Error!void {
         const until = client.deadline();
         const result = try client.exchange(arena, .initialize, INITIALIZE_PARAMS, until, stop);
         if (result != .object) return error.Protocol;
@@ -119,13 +132,17 @@ pub const Client = struct {
             if (item != .string) return error.Protocol;
         }
         client.has_tools = capabilities.object.get("tools") != null;
-        try client.channel.send(try protocol.notification(arena, .@"notifications/initialized", "{}"), until);
+        try client.channel.send(try protocol.notification(arena, .@"notifications/initialized", "{}"), .notification, until);
     }
 
     /// Every tool, page by page under one deadline, one tool count and one page count.
     pub fn list_tools(client: *Client, arena: std.mem.Allocator, stop: *const std.atomic.Value(bool)) Error![]Tool {
         client.mutex.lockUncancelable(client.io);
         defer client.mutex.unlock(client.io);
+        return client.list_tools_locked(arena, stop);
+    }
+
+    fn list_tools_locked(client: *Client, arena: std.mem.Allocator, stop: *const std.atomic.Value(bool)) Error![]Tool {
         const until = client.deadline();
         var tools: std.ArrayList(Tool) = .empty;
         var cursors: std.ArrayList([]const u8) = .empty;
@@ -168,8 +185,31 @@ pub const Client = struct {
         const params = try std.fmt.allocPrint(arena, "{{\"name\":{s},\"arguments\":{s}}}", .{ name, args_json });
         client.mutex.lockUncancelable(client.io);
         defer client.mutex.unlock(client.io);
-        const result = try client.exchange(arena, .@"tools/call", params, client.deadline(), stop);
+        if (client.catalog_changed) return error.CatalogChanged;
+        if (client.needs_session) try client.open_session(arena, stop);
+        const result = client.exchange(arena, .@"tools/call", params, client.deadline(), stop) catch |err| {
+            // The call is not sent again: the server may have run a write.
+            if (err == error.SessionGone) {
+                client.needs_session = true;
+                return error.Closed;
+            }
+            return err;
+        };
         return result_of(arena, result);
+    }
+
+    /// A new session after the server ended the last one: `initialize`, then `tools/list`.
+    /// Other tools than the published ones keep the server out until a reload.
+    fn open_session(client: *Client, arena: std.mem.Allocator, stop: *const std.atomic.Value(bool)) Error!void {
+        client.handshake_locked(arena, stop) catch |err| return if (err == error.SessionGone) error.Closed else err;
+        const listed: []const Tool = if (client.has_tools) client.list_tools_locked(arena, stop) catch |err| {
+            return if (err == error.SessionGone) error.Closed else err;
+        } else &.{};
+        client.needs_session = false;
+        if (!same_tools(listed, client.published)) {
+            client.catalog_changed = true;
+            return error.CatalogChanged;
+        }
     }
 
     /// Sends one request and reads until its answer. Server requests get their answer on the
@@ -177,7 +217,7 @@ pub const Client = struct {
     fn exchange(client: *Client, arena: std.mem.Allocator, method: protocol.Method, params: []const u8, until: u64, stop: *const std.atomic.Value(bool)) Error!Value {
         const id = client.next_id;
         client.next_id += 1;
-        try client.channel.send(try protocol.request(arena, id, method, params), until);
+        try client.channel.send(try protocol.request(arena, id, method, params), .request, until);
         var count: u32 = 0;
         while (count < MESSAGES_MAX) : (count += 1) {
             const bytes = client.channel.receive(arena, until, stop) catch |err| {
@@ -197,7 +237,7 @@ pub const Client = struct {
                         try protocol.reply_result(arena, request.id_json, "{}")
                     else
                         try protocol.reply_error(arena, request.id_json, protocol.METHOD_NOT_FOUND);
-                    try client.channel.send(reply, until);
+                    try client.channel.send(reply, .notification, until);
                 },
                 .notification => {},
             }
@@ -209,9 +249,18 @@ pub const Client = struct {
     fn cancel(client: *Client, arena: std.mem.Allocator, id: u64, reason: []const u8) void {
         const bytes = protocol.cancelled(arena, id, reason) catch return;
         const until = client.clock.monotonic_ns() +| @as(u64, CANCEL_GRACE_MS) * std.time.ns_per_ms;
-        client.channel.send(bytes, until) catch {};
+        client.channel.send(bytes, .notification, until) catch {};
     }
 };
+
+fn same_tools(a: []const Tool, b: []const Tool) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.description, y.description) or
+            !std.mem.eql(u8, x.schema_json, y.schema_json)) return false;
+    }
+    return true;
+}
 
 /// The JSON Schema type words.
 const SchemaType = enum { object, array, string, number, integer, boolean, null };
@@ -298,7 +347,7 @@ pub const ScriptChannel = struct {
 
     const vtable: Channel.VTable = .{ .send = send, .receive = receive };
 
-    fn send(context: *anyopaque, bytes: []const u8, _: u64) Error!void {
+    fn send(context: *anyopaque, bytes: []const u8, _: protocol.Outgoing, _: u64) Error!void {
         const script: *ScriptChannel = @ptrCast(@alignCast(context));
         const copy = try script.gpa.dupe(u8, bytes);
         errdefer script.gpa.free(copy);

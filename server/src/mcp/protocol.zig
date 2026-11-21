@@ -38,7 +38,24 @@ pub const Error = error{
     Closed,
     /// The server speaks another protocol version, or the platform lacks the transport.
     Unsupported,
+    /// A variable the configuration names is missing, empty or not valid. The text never
+    /// holds the value.
+    Variable,
+    /// HTTP 404 after a session: the server ended the session. The client opens a new one
+    /// before its next call; the call itself ends `Closed`.
+    SessionGone,
+    /// The tools of a new session differ from the published catalog: the server stays out
+    /// until a reload.
+    CatalogChanged,
     OutOfMemory,
+};
+
+/// What a sent message expects back.
+pub const Outgoing = enum {
+    /// A request: an answer with its id.
+    request,
+    /// A notification or the answer to a server request: no answer.
+    notification,
 };
 
 /// The text the model reads for a client error; never the server's own text.
@@ -53,6 +70,9 @@ pub fn error_text(err: Error) []const u8 {
         error.Limit => "the MCP server passed a limit",
         error.Closed => "the MCP server ended the connection",
         error.Unsupported => "the MCP server is not supported here",
+        error.Variable => "a variable that the MCP server configuration names is missing, empty or not valid",
+        error.SessionGone => "the MCP server ended the session",
+        error.CatalogChanged => "the MCP server's tools changed; reload the MCP servers to use it again",
         error.OutOfMemory => "the MCP client ran out of memory",
     };
 }

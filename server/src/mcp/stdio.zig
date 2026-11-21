@@ -19,6 +19,7 @@ const guard_module = @import("../sandbox/guard.zig");
 const Profile = @import("../sandbox/profile.zig").Profile;
 const Clock = @import("../clock.zig").Clock;
 const client_module = @import("client.zig");
+const protocol = @import("protocol.zig");
 const Error = client_module.Error;
 
 const IS_WINDOWS = builtin.os.tag == .windows;
@@ -219,7 +220,7 @@ pub const LineChannel = struct {
         return @intCast(@min(left, POLL_MS));
     }
 
-    fn send(context: *anyopaque, bytes: []const u8, deadline_ns: u64) Error!void {
+    fn send(context: *anyopaque, bytes: []const u8, _: protocol.Outgoing, deadline_ns: u64) Error!void {
         if (IS_WINDOWS) return error.Unsupported;
         const line: *LineChannel = @ptrCast(@alignCast(context));
         if (line.closed) return error.Closed;

@@ -573,8 +573,8 @@ const McpInputs = struct {
 };
 
 /// Starts the trusted and enabled MCP servers of `root` from `<state>/mcp.db`, under the
-/// session's sandbox. Null: no store, no server, or the store is not safe to use. A server
-/// that does not start is logged and left out; the session goes on.
+/// session's sandbox. Null: no store, no server, the store is not safe to use, or one server
+/// did not start (logged; then no server runs and the session goes on without MCP tools).
 fn start_mcp(gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, inputs: McpInputs, stop: *const std.atomic.Value(bool)) ?*mcp.servers.Servers {
     const path = inputs.layout.file(arena, inputs.os, mcp.config.STORE_FILE) catch return null;
     std.Io.Dir.cwd().access(io, path, .{}) catch return null;
@@ -591,8 +591,8 @@ fn start_mcp(gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Al
     var count: usize = 0;
     for (rows) |row| {
         configs[count] = mcp.config.parse(arena, row.id, row.config, inputs.environ) catch |err| {
-            std.log.warn("mcp: the server {s} is not started: {s}", .{ row.id, mcp.protocol.error_text(err) });
-            continue;
+            std.log.warn("mcp: no MCP server starts: the server {s} has a bad config: {s}", .{ row.id, mcp.protocol.error_text(err) });
+            return null;
         };
         count += 1;
     }
@@ -602,12 +602,15 @@ fn start_mcp(gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Al
         .guard = &session_tools.guard,
         .profile = if (session_tools.profiles[0]) |*profile| profile else null,
     };
-    servers.start(gpa, io, clock, configs[0..count], sandbox, .{}, stop) catch {
+    servers.start(gpa, io, clock, configs[0..count], sandbox, .{}, mcp.servers.STARTUP_TIMEOUT_MS, stop) catch {
         gpa.destroy(servers);
         return null;
     };
-    for (servers.entries[0..servers.count]) |entry| {
-        if (entry.state != .ready) std.log.warn("mcp: the server {s} did not start: {s}", .{ entry.id, entry.why });
+    if (servers.failure()) |failed| {
+        std.log.warn("mcp: no MCP server starts: the server {s} did not start: {s}", .{ failed.id, failed.why });
+        servers.deinit();
+        gpa.destroy(servers);
+        return null;
     }
     return servers;
 }
