@@ -142,6 +142,10 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .{ .text = "2 paths busy\nbusy: a.odin held by w1\r\nbusy: b.odin held by w2", .details_json = "{\"outcome\":\"busy\",\"count\":2}" }
         else
             .{ .text = "granted", .details_json = "{\"outcome\":\"granted\",\"count\":0}" },
+        .done => .{ .text = "pass · s", .details_json = "{\"status\":\"pass\",\"summary\":\"s\",\"line\":\"pass · s\"}" },
+        .worker => .{ .text = "w1 · cancelled", .details_json = "{\"id\":\"w1\",\"state\":\"cancelled\",\"text\":\"w1 · cancelled\"}" },
+        .decisions => .{ .text = "No earlier answers match." },
+        .ask_user => .{ .text = "ask_user: the user's question card is not built in this server yet; ask in your final answer.", .failed = true },
         .transcript => .{ .text = "#1 user: hi there\n#2 assistant [read,bash]: ok", .details_json = "{\"items\":[{\"n\":1,\"role\":\"user\",\"text\":\"hi\\nthere\"},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"more\":false}" },
         else => .{ .text = "not a coordination helper", .failed = true },
     };

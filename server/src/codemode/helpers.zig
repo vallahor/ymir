@@ -142,7 +142,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .lesson = .{ .fields = &.{ "id", "topic", "title", "symptom", "problem", "cause", "fix", "rule", "cites", "files", "paths", "body", "verified" }, .usage = "lesson{topic, title?, symptom, cause, fix, cites?}", .returns = "the saved lesson as text" },
     .await = .{ .fields = null, .usage = "await(v)", .returns = "v, or the value of v() when v is a function" },
     .outcome = .{ .fields = null, .usage = "outcome()", .returns = "the details of the last call, null without details, nil before any call" },
-    .wait = .{ .fields = &.{ "ids", "mail", "seconds" }, .usage = "wait{ids?, mail?, seconds?}", .returns = "the runs or mail that ended the wait" },
+    .wait = .{ .fields = &.{ "ids", "mail", "seconds", "call", "timeout" }, .usage = "wait{ids?, mail?, seconds?}", .returns = "the runs or mail that ended the wait" },
     .start = .{ .fields = &.{ "task", "step", "of", "scout", "scout_skip", "plan", "name", "model", "effort", "worktree", "lessons" }, .usage = "start{task, step?, of?, scout or scout_skip}", .returns = "{run, text}" },
     .plan = .{ .fields = &.{ "title", "summary", "steps", "plan", "step", "state", "brief" }, .usage = "plan{title, steps} or plan{step=N, state?, brief?}", .returns = "{plan, text}" },
     .close = .{ .fields = &.{ "step", "checks", "brief", "plan" }, .usage = "close{step, checks}", .returns = "{text}" },
