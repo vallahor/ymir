@@ -411,6 +411,28 @@ pub fn query_words(arena: Allocator, text: []const u8) Allocator.Error![]const [
     return out;
 }
 
+/// Every distinct word of `text`, split and lowercased like `query_words`, into `set`; at most
+/// `limit` words in all. In the arena.
+pub fn add_words(arena: Allocator, set: *std.StringHashMapUnmanaged(void), text: []const u8, limit: u32) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < text.len and set.count() < limit) {
+        if (!word_byte(text[i])) {
+            i += 1;
+            continue;
+        }
+        const end = word_end(text, i);
+        const word = text[i..end];
+        var start: usize = 0;
+        while (start < word.len and set.count() < limit) {
+            const part_end = camel_end(word, start);
+            const lower = try std.ascii.allocLowerString(arena, word[start..part_end]);
+            try set.put(arena, lower, {});
+            start = part_end;
+        }
+        i = end;
+    }
+}
+
 // ---- query --------------------------------------------------------------------------------
 
 pub const Query = struct {

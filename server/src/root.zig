@@ -8,6 +8,12 @@ pub const search = struct {
     pub const index = @import("search/search.zig");
     pub const sources = @import("search/sources.zig");
 };
+/// The lesson store behind lessons{} and lesson{}.
+pub const lessons = struct {
+    pub const lesson = @import("lessons/lesson.zig");
+    pub const store = @import("lessons/store.zig");
+    pub const match = @import("lessons/match.zig");
+};
 /// server.db: the server's own global kv, answer log and model prices.
 pub const server_db = @import("store/server_db.zig");
 /// Spend: model prices and the cost of a call.
@@ -118,6 +124,9 @@ test {
     _ = store;
     _ = search.index;
     _ = search.sources;
+    _ = lessons.lesson;
+    _ = lessons.store;
+    _ = lessons.match;
     _ = server_db;
     _ = spend.prices;
     _ = wire.scan;
