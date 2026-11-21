@@ -610,7 +610,11 @@ pub const Coordination = struct {
         if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
         var checks: std.ArrayList(ResultCheck) = .empty;
         var notes: std.ArrayList([]const u8) = .empty;
-        if (args.checks) |given| if (try result_checks(arena, given, &checks, &notes)) |why| return refused(arena, "{s} Form: {s}", .{ why, REPORT_FORM });
+        var problem: ChecksDiagnostics = .{};
+        if (args.checks) |given| result_checks(arena, given, &checks, &notes, &problem) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |refusal| return refused(arena, "{s} Form: {s}", .{ try problem.describe(arena, refusal), REPORT_FORM }),
+        };
         if (notes.items.len > 0) summary = try std.fmt.allocPrint(arena, "{s}\nCheck notes: {s}", .{ summary, try std.mem.join(arena, "; ", notes.items) });
         summary = try clip(arena, summary);
         if (status == .blocked and summary.len == 0) return .{ .text = "report{}: status \"blocked\" needs the reason in summary=\"...\": what stops you and what you need.", .failed = true };
@@ -658,28 +662,33 @@ pub const Coordination = struct {
     /// checks as agents write them: a list of {cmd, exit} (command= and name= for cmd, code=
     /// and exit_code= for exit, pass=true for exit 0; n= alone names criterion n), a list of
     /// texts ("./test.sh exit 0"), or one text of them split at ";" and line ends. A text with
-    /// no readable exit is no check: it goes to `notes`. Returns why the shape is refused.
-    fn result_checks(arena: Allocator, given: std.json.Value, checks: *std.ArrayList(ResultCheck), notes: *std.ArrayList([]const u8)) Allocator.Error!?[]const u8 {
+    /// no readable exit is no check: it goes to `notes`. A refused shape is an error; its
+    /// detail goes to `diagnostics`.
+    fn result_checks(arena: Allocator, given: std.json.Value, checks: *std.ArrayList(ResultCheck), notes: *std.ArrayList([]const u8), diagnostics: ?*ChecksDiagnostics) (Allocator.Error || ChecksError)!void {
         const items = switch (given) {
-            .null => return null,
+            .null => return,
             .string => |text| {
                 var parts = std.mem.tokenizeAny(u8, text, ";\n");
                 while (parts.next()) |part| try check_text(arena, part, checks, notes);
-                return null;
+                return;
             },
             .array => |list| list.items,
-            .object => |object| if (object.count() == 0) return null else return "report{}: checks is a list, as checks={...}.",
-            else => return "report{}: checks is a list, as checks={...}.",
+            .object => |object| if (object.count() == 0) return else return error.NotList,
+            else => return error.NotList,
         };
-        if (items.len > RESULT_LIST_MAX) return try std.fmt.allocPrint(arena, "report{{}}: checks has {d} items; at most {d}.", .{ items.len, RESULT_LIST_MAX });
+        if (items.len > RESULT_LIST_MAX) {
+            if (diagnostics) |detail| detail.count = items.len;
+            return error.TooMany;
+        }
         for (items, 1..) |item, k| {
+            if (diagnostics) |detail| detail.k = k;
             const object = switch (item) {
                 .string => |text| {
                     try check_text(arena, text, checks, notes);
                     continue;
                 },
                 .object => |object| object,
-                else => return try std.fmt.allocPrint(arena, "report{{}}: check {d} has no cmd: each check is {{cmd=\"./test.sh\", exit=0}} or \"./test.sh exit 0\".", .{k}),
+                else => return error.NoCmd,
             };
             var cmd: []const u8 = "";
             for ([_][]const u8{ "cmd", "command", "name", "note" }) |key| {
@@ -693,24 +702,47 @@ pub const Coordination = struct {
                 .float => |f| cmd = try std.fmt.allocPrint(arena, "criterion {d}", .{f}),
                 else => {},
             };
-            if (cmd.len == 0) return try std.fmt.allocPrint(arena, "report{{}}: check {d} has no cmd: each check is {{cmd=\"./test.sh\", exit=0}} or \"./test.sh exit 0\".", .{k});
+            if (cmd.len == 0) return error.NoCmd;
+            if (diagnostics) |detail| detail.cmd = cmd;
             const exit: i64 = exit: {
                 if (object.get("exit") orelse object.get("code") orelse object.get("exit_code")) |x| switch (x) {
                     .integer => |i| break :exit i,
                     .float => |f| {
                         if (f == @trunc(f) and @abs(f) < 1e15) break :exit @intFromFloat(f);
-                        return try std.fmt.allocPrint(arena, "report{{}}: check {f}: exit {d} is not a whole number.", .{ std.json.fmt(cmd, .{}), f });
+                        if (diagnostics) |detail| detail.exit = f;
+                        return error.ExitNotWhole;
                     },
                     else => {},
                 };
                 // pass=true is exit 0, pass=false exit 1.
                 if (object.get("pass")) |pass| if (pass == .bool) break :exit if (pass.bool) 0 else 1;
-                return try std.fmt.allocPrint(arena, "report{{}}: check {f} has no exit: give the exit status you read, as {{cmd={f}, exit=0}}.", .{ std.json.fmt(cmd, .{}), std.json.fmt(cmd, .{}) });
+                return error.NoExit;
             };
             try checks.append(arena, .{ .cmd = try clip(arena, cmd), .exit = exit });
         }
-        return null;
     }
+
+    /// Why done{} refuses the shape of checks=.
+    const ChecksError = error{ NotList, TooMany, NoCmd, ExitNotWhole, NoExit };
+
+    /// The detail of a ChecksError: the item count, the item number, its cmd and its exit.
+    const ChecksDiagnostics = struct {
+        count: usize = 0,
+        k: usize = 0,
+        cmd: []const u8 = "",
+        exit: f64 = 0,
+
+        /// The refusal text of `err`.
+        fn describe(detail: *const ChecksDiagnostics, arena: Allocator, err: ChecksError) Allocator.Error![]const u8 {
+            switch (err) {
+                error.NotList => return "report{}: checks is a list, as checks={...}.",
+                error.TooMany => return std.fmt.allocPrint(arena, "report{{}}: checks has {d} items; at most {d}.", .{ detail.count, RESULT_LIST_MAX }),
+                error.NoCmd => return std.fmt.allocPrint(arena, "report{{}}: check {d} has no cmd: each check is {{cmd=\"./test.sh\", exit=0}} or \"./test.sh exit 0\".", .{detail.k}),
+                error.ExitNotWhole => return std.fmt.allocPrint(arena, "report{{}}: check {f}: exit {d} is not a whole number.", .{ std.json.fmt(detail.cmd, .{}), detail.exit }),
+                error.NoExit => return std.fmt.allocPrint(arena, "report{{}}: check {f} has no exit: give the exit status you read, as {{cmd={f}, exit=0}}.", .{ std.json.fmt(detail.cmd, .{}), std.json.fmt(detail.cmd, .{}) }),
+            }
+        }
+    };
 
     /// One check as text: "./test.sh exit 0", "./test.sh: exit 0 (no leaks)", "build.sh 0",
     /// "./test.sh". The exit is the number after exit (exit=, exit:, exited), else a lone 0,

@@ -21,22 +21,28 @@ pub const MessageLog = struct {
         return @ptrCast(@alignCast(context.?));
     }
 
+    /// Null: the row was not stored (a failure is logged).
     fn append(context: ?*anyopaque, at_ms: i64, data: []const u8, ctx_window: u64) ?i64 {
-        const message_log = from(context);
+        return from(context).insert(at_ms, data, ctx_window) catch |err| {
+            std.log.warn("message log: a row was not stored: {t}", .{err});
+            return null;
+        };
+    }
+
+    fn insert(message_log: *MessageLog, at_ms: i64, data: []const u8, ctx_window: u64) sqlite.Error!?i64 {
         const db = message_log.db;
         if (!message_log.has_rows_table) {
             // An existing table stays as it is, so a file with another definition text keeps
             // its rows.
-            if (!(has_table(db) catch return null)) db.exec(schema.in_place.agent_message.sql) catch return null;
+            if (!try has_table(db)) try db.exec(schema.in_place.agent_message.sql);
             message_log.has_rows_table = true;
         }
-        var statement = db.prepare("INSERT INTO agent_message (at, data, ctx_window) VALUES (?, ?, ?) RETURNING n") catch return null;
+        var statement = try db.prepare("INSERT INTO agent_message (at, data, ctx_window) VALUES (?, ?, ?) RETURNING n");
         defer statement.finalize();
-        statement.bind_int(1, at_ms) catch return null;
-        statement.bind_text(2, data) catch return null;
-        statement.bind_int(3, @intCast(@min(ctx_window, std.math.maxInt(i64)))) catch return null;
-        const row = statement.step() catch return null;
-        if (!row) return null;
+        try statement.bind_int(1, at_ms);
+        try statement.bind_text(2, data);
+        try statement.bind_int(3, @intCast(@min(ctx_window, std.math.maxInt(i64))));
+        if (!try statement.step()) return null;
         return statement.column_int(0);
     }
 
