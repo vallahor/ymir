@@ -464,6 +464,177 @@ pub fn route_get(db: Db, buffer: []u8, id: i64) Error!?Route {
     };
 }
 
+// ---- oracle routing --------------------------------------------------------------------
+// `oracle_handler:<recipient>` names the oracle that answers the recipient's calls now; a
+// call the oracle took has `route:<id>` = `oracle:<oracle>`. They are rows, so a restart of
+// any process keeps the cycle.
+
+const HANDLER_KEY_BYTES = 160;
+const ORACLE_ROUTE_BYTES = 160;
+
+/// The rows of `mail` that are calls to `?1` that nobody answered and no handler took.
+const CALL_WAITS =
+    \\recipient = ?1 AND call = 1 AND reply_to = 0 AND failed = ''
+    \\ AND NOT EXISTS (SELECT 1 FROM mail r WHERE r.reply_to = mail.id)
+    \\ AND NOT EXISTS (SELECT 1 FROM kv WHERE kv.key = 'route:' || mail.id)
+;
+
+/// The calls of the recipient routed to an oracle (`?2`: the route value, or `oracle:%`) and
+/// still unanswered.
+const ROUTED_OPEN =
+    \\FROM kv JOIN mail m ON m.id = CAST(substr(kv.key, 7) AS INTEGER)
+    \\ WHERE kv.key LIKE 'route:%' AND kv.value LIKE ?2 AND m.recipient = ?1
+    \\ AND NOT EXISTS (SELECT 1 FROM mail r WHERE r.reply_to = m.id)
+;
+
+pub const Waiting = struct {
+    /// The waiting calls, at most the size of the caller's buffer, in id order.
+    ids: []i64,
+    /// Wall ms of the oldest one; 0 when none waits.
+    oldest_at_ms: i64,
+};
+
+/// The calls to `recipient` that wait for an answer and for a handler.
+pub fn calls_waiting(db: Db, recipient: []const u8, ids: []i64) Error!Waiting {
+    var statement = try db.prepare("SELECT id, at FROM mail WHERE " ++ CALL_WAITS ++ " ORDER BY id LIMIT ?2");
+    defer statement.finalize();
+    try statement.bind_text(1, recipient);
+    try statement.bind_int(2, @intCast(@min(ids.len, ROWS_MAX)));
+    var count: usize = 0;
+    var oldest: i64 = 0;
+    while (try statement.step()) : (count += 1) {
+        ids[count] = statement.column_int(0);
+        const at = statement.column_int(1);
+        if (count == 0 or at < oldest) oldest = at;
+    }
+    return .{ .ids = ids[0..count], .oldest_at_ms = oldest };
+}
+
+fn handler_key(buffer: []u8, recipient: []const u8) Error![]const u8 {
+    return std.fmt.bufPrint(buffer, "oracle_handler:{s}", .{recipient}) catch error.Constraint;
+}
+
+/// The oracle that answers the calls of `recipient` now, copied into `buffer`; null: none.
+pub fn oracle_handler(db: Db, buffer: []u8, recipient: []const u8) Error!?[]const u8 {
+    var key: [HANDLER_KEY_BYTES]u8 = undefined;
+    return kv_get(db, buffer, try handler_key(&key, recipient));
+}
+
+/// Makes `oracle` the handler of the calls of `recipient` ("": none, the calls are main's
+/// again). The unanswered calls that an earlier oracle took go back to the recipient: no
+/// route, unread. With `previous` set, only that handler may be replaced: a retiring oracle
+/// cannot end its replacement. Returns the count of calls routed back; null: refused.
+pub fn oracle_set(db: Db, recipient: []const u8, oracle: []const u8, previous: []const u8) Error!?u32 {
+    var key_buffer: [HANDLER_KEY_BYTES]u8 = undefined;
+    const key = try handler_key(&key_buffer, recipient);
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    var active_buffer: [ORACLE_ROUTE_BYTES]u8 = undefined;
+    const active = (try kv_get(db, &active_buffer, key)) orelse "";
+    if (previous.len > 0 and !std.mem.eql(u8, active, previous)) return null;
+    var back: u32 = 0;
+    if (!std.mem.eql(u8, active, oracle)) {
+        var ids: [ROWS_MAX]i64 = undefined;
+        {
+            var statement = try db.prepare("SELECT m.id " ++ ROUTED_OPEN ++ " LIMIT ?3");
+            defer statement.finalize();
+            try statement.bind_text(1, recipient);
+            try statement.bind_text(2, "oracle:%");
+            try statement.bind_int(3, ROWS_MAX);
+            while (try statement.step()) : (back += 1) ids[back] = statement.column_int(0);
+        }
+        var drop = try db.prepare("DELETE FROM kv WHERE key = 'route:' || ?1");
+        defer drop.finalize();
+        var unread = try db.prepare("UPDATE mail SET read = 0, delivered = 0 WHERE id = ?1");
+        defer unread.finalize();
+        for (ids[0..back]) |id| {
+            try drop.bind_int(1, id);
+            _ = try drop.step();
+            drop.reset();
+            try unread.bind_int(1, id);
+            _ = try unread.step();
+            unread.reset();
+        }
+        if (oracle.len == 0) {
+            var statement = try db.prepare("DELETE FROM kv WHERE key = ?1");
+            defer statement.finalize();
+            try statement.bind_text(1, key);
+            _ = try statement.step();
+        } else {
+            try kv_put(db, key, oracle);
+        }
+    }
+    try db.commit();
+    committed = true;
+    return back;
+}
+
+/// The oracle's one mail read: only the waiting calls to `recipient`, and only while
+/// `oracle` is their handler. Each call taken gets its route row and is marked read in the
+/// same transaction; plain mail stays for the recipient.
+pub fn oracle_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, oracle: []const u8, limit: u32) Error![]Mail {
+    var key_buffer: [HANDLER_KEY_BYTES]u8 = undefined;
+    const key = try handler_key(&key_buffer, recipient);
+    var route_buffer: [ORACLE_ROUTE_BYTES]u8 = undefined;
+    const route = std.fmt.bufPrint(&route_buffer, "oracle:{s}", .{oracle}) catch return error.Constraint;
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    var mails: std.ArrayList(Mail) = .empty;
+    errdefer {
+        for (mails.items) |*mail| mail.deinit(gpa);
+        mails.deinit(gpa);
+    }
+    var active_buffer: [ORACLE_ROUTE_BYTES]u8 = undefined;
+    const active = (try kv_get(db, &active_buffer, key)) orelse "";
+    if (oracle.len > 0 and std.mem.eql(u8, active, oracle)) {
+        {
+            var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE " ++ CALL_WAITS ++ " ORDER BY urgent DESC, id LIMIT ?2");
+            defer statement.finalize();
+            try statement.bind_text(1, recipient);
+            try statement.bind_int(2, @min(limit, ROWS_MAX));
+            while (try statement.step()) {
+                var mail = try mail_row(&statement, gpa);
+                mails.append(gpa, mail) catch |err| {
+                    mail.deinit(gpa);
+                    return err;
+                };
+            }
+        }
+        var put = try db.prepare("INSERT INTO kv (key, value) VALUES ('route:' || ?1, ?2)");
+        defer put.finalize();
+        var mark = try db.prepare("UPDATE mail SET read = 1, delivered = 1 WHERE id = ?1");
+        defer mark.finalize();
+        for (mails.items) |*mail| {
+            try put.bind_int(1, mail.id);
+            try put.bind_text(2, route);
+            _ = try put.step();
+            put.reset();
+            try mark.bind_int(1, mail.id);
+            _ = try mark.step();
+            mark.reset();
+            mail.read = true;
+            mail.delivered = true;
+        }
+    }
+    try db.commit();
+    committed = true;
+    return mails.toOwnedSlice(gpa);
+}
+
+/// The count of the calls to `recipient` that `oracle` took and nobody answered yet.
+pub fn oracle_routed_open(db: Db, recipient: []const u8, oracle: []const u8) Error!u32 {
+    var route_buffer: [ORACLE_ROUTE_BYTES]u8 = undefined;
+    const route = std.fmt.bufPrint(&route_buffer, "oracle:{s}", .{oracle}) catch return error.Constraint;
+    var statement = try db.prepare("SELECT count(*) " ++ ROUTED_OPEN);
+    defer statement.finalize();
+    try statement.bind_text(1, recipient);
+    try statement.bind_text(2, route);
+    _ = try statement.step();
+    return @intCast(statement.column_int(0));
+}
+
 // ---- run links -------------------------------------------------------------------------
 
 /// `link`: an abnormal end of one cancels the other. `monitor`: `a` watches `b` and gets a
@@ -580,10 +751,21 @@ pub const TestDb = struct {
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
         var buffer: [256]u8 = undefined;
-        const path = try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
         var refusal: store.Refusal = .{};
-        const db = try store.open(.project, path, .read_write, &refusal);
+        const db = try store.open(.project, try path_of(&buffer, &tmp), .read_write, &refusal);
         return .{ .tmp = tmp, .db = db };
+    }
+
+    /// Closes the file and opens it again, as a restart does.
+    pub fn reopen(t: *TestDb) !void {
+        t.db.close();
+        var buffer: [256]u8 = undefined;
+        var refusal: store.Refusal = .{};
+        t.db = try store.open(.project, try path_of(&buffer, &t.tmp), .read_write, &refusal);
+    }
+
+    fn path_of(buffer: []u8, tmp: *const testing.TmpDir) ![:0]const u8 {
+        return std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
     }
 
     pub fn deinit(t: *TestDb) void {
@@ -744,4 +926,54 @@ test "workers db: claims overlap by folder; another owner is held; release frees
     try testing.expectEqual(ClaimResult.taken, try claim_take(t.db, gpa, "yw_b", "docs/", "", 4));
     try testing.expectEqual(@as(u32, 1), try claim_release(t.db, "yw_a", null));
     try testing.expectEqual(ClaimResult.taken, try claim_take(t.db, gpa, "yw_b", "src/a.zig", "", 5));
+}
+
+test "workers db: an oracle takes only waiting calls; the end routes them back to main; the rows survive a restart" {
+    const gpa = testing.allocator;
+    var t = try TestDb.init();
+    defer t.deinit();
+    const main = "sup:s1";
+    _ = try mail_send(t.db, .{ .sender = "yw_a", .recipient = main, .text = "a note" }, 5);
+    const a = try mail_send(t.db, .{ .sender = "yw_a", .recipient = main, .text = "which db?", .call = true }, 10);
+    const b = try mail_send(t.db, .{ .sender = "yw_b", .recipient = main, .text = "which port?", .call = true }, 20);
+    var ids: [8]i64 = undefined;
+    const waiting = try calls_waiting(t.db, main, &ids);
+    try testing.expectEqual(@as(usize, 2), waiting.ids.len);
+    try testing.expectEqual(@as(i64, 10), waiting.oldest_at_ms);
+    // No handler row: the oracle takes nothing.
+    const none = try oracle_take(t.db, gpa, main, "o_1", 8);
+    try testing.expectEqual(@as(usize, 0), none.len);
+    gpa.free(none);
+    try testing.expectEqual(@as(?u32, 0), try oracle_set(t.db, main, "o_1", ""));
+    const taken = try oracle_take(t.db, gpa, main, "o_1", 8);
+    defer Mail.free_all(gpa, taken);
+    try testing.expectEqual(@as(usize, 2), taken.len);
+    for (taken) |mail| try testing.expect(mail.call);
+    var buffer: [64]u8 = undefined;
+    try testing.expectEqualStrings("o_1", (try route_get(t.db, &buffer, a)).?.oracle);
+    try testing.expectEqual(@as(usize, 0), (try calls_waiting(t.db, main, &ids)).ids.len);
+    try testing.expectEqual(@as(u32, 2), try oracle_routed_open(t.db, main, "o_1"));
+    // The plain mail stays main's.
+    const plain = try mail_take(t.db, gpa, main, 8);
+    defer Mail.free_all(gpa, plain);
+    try testing.expectEqual(@as(usize, 1), plain.len);
+    try testing.expectEqualStrings("a note", plain[0].text);
+    _ = try mail_send(t.db, .{ .sender = main, .recipient = "yw_a", .text = "project.db", .reply_to = a }, 30);
+    try testing.expectEqual(@as(u32, 1), try oracle_routed_open(t.db, main, "o_1"));
+
+    try t.reopen();
+    try testing.expectEqualStrings("o_1", (try oracle_handler(t.db, &buffer, main)).?);
+    try testing.expectEqual(@as(u32, 1), try oracle_routed_open(t.db, main, "o_1"));
+    // Another oracle cannot end this one.
+    try testing.expectEqual(@as(?u32, null), try oracle_set(t.db, main, "", "o_2"));
+    try testing.expectEqual(@as(?u32, 1), try oracle_set(t.db, main, "", "o_1"));
+    try testing.expectEqual(@as(?[]const u8, null), try oracle_handler(t.db, &buffer, main));
+    try testing.expectEqual(@as(?Route, null), try route_get(t.db, &buffer, b));
+    try testing.expectEqual(@as(u32, 0), try oracle_routed_open(t.db, main, "o_1"));
+    // The unanswered call is main's again; the answered one keeps its route.
+    const back = try mail_take(t.db, gpa, main, 8);
+    defer Mail.free_all(gpa, back);
+    try testing.expectEqual(@as(usize, 1), back.len);
+    try testing.expectEqual(b, back[0].id);
+    try testing.expectEqualStrings("o_1", (try route_get(t.db, &buffer, a)).?.oracle);
 }
