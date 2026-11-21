@@ -1450,3 +1450,129 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     // lsp: the fake language server answers the hover.
     try testing.expect(std.mem.find(u8, output, "fake hover at 0:3") != null);
 }
+
+test "runner process: a codemode script with a literal denied call is refused before any statement runs, with one audit row" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fake = @import("../providers/fake.zig");
+    const prerun_module = @import("../policy/prerun.zig");
+    var system_clock: SystemClock = .init(io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/locked");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+
+    var stack = settings_layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = try std.fmt.allocPrint(arena, "{{\"rules\":[{{\"deny\":\"file.write {s}/locked/**\"}}]}}", .{root}) }} });
+    const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
+    var gate: policy_gate.PolicyGate = .init(gpa, io, try policy_gate.load_settings(gpa, &stack, roots, null, .main, null), .main, system_clock.clock());
+    defer gate.deinit();
+    gate.roots = roots;
+    // The audit rows go to the session database, as in a session runner.
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    for (@import("../store/schema.zig").of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
+    }
+    gate.db = db;
+
+    var session_tools: SessionTools = undefined;
+    try session_tools.start(gpa, io, system_clock.clock(), arena, .{
+        .root = root,
+        .home = home,
+        .temp = base,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .policy = &gate.policy,
+        .stack = &stack,
+        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+        .spill_run = 1,
+        .guard = .{ .kind = .passthrough, .available = false },
+        .bash = "",
+    });
+    defer session_tools.deinit(gpa, io);
+    var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), &.{});
+    var session_catalog: SessionCatalog = undefined;
+    try session_catalog.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = system_clock.clock(),
+        .harness = &session_tools.harness,
+        .mcp_set = &mcp_set,
+        .gate = gate.agent_gate(),
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", GRAMMARS_FOLDER }),
+        .temp = base,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .path_env = "/usr/bin:/bin",
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profile = null,
+        .session = "s_1",
+        .policy = &gate,
+    });
+    defer session_catalog.deinit();
+
+    // The first statement writes a file the policy allows; the second one is denied.
+    const code = try std.fmt.allocPrint(arena,
+        \\tools.write{{path="{s}/first.txt", content="ran"}}
+        \\tools.write{{path="{s}/locked/a.md", content="no"}}
+    , .{ root, root });
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = code, .tool_name = "codemode", .tool_arg = "code", .text = "done" } }, .{ .script = .{ .text = "done" } } };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving_provider.cancel(io) catch {};
+    var url_buffer: [64]u8 = undefined;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url_buffer));
+
+    var models: Models = .init(gpa, io, system_clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = root, .date = "2026-11-21" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    models.tools = session_catalog.tools();
+    models.set_gate(gate.agent_gate());
+    const agent = models.agent();
+    try agent.select_model("fake/m");
+    try agent.prompt("write");
+    var result_text: ?[]const u8 = null;
+    var result_error = false;
+    var waited: u32 = 0;
+    while (waited < 30_000) {
+        const output = agent.next() orelse break;
+        switch (output) {
+            .pending => {
+                waited += 1;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            },
+            .tool_end => |end| {
+                result_text = try arena.dupe(u8, end.output);
+                result_error = end.is_error;
+            },
+            .done, .failure => break,
+            else => {},
+        }
+    }
+    const output = result_text.?;
+    try testing.expect(result_error);
+    try testing.expect(std.mem.find(u8, output, prerun_module.REFUSED) != null);
+    // No statement ran: the allowed write before the denied one left no file.
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/first.txt", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/locked/a.md", .{}));
+    var statement = try db.prepare("SELECT count(*) FROM policy_event");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqual(@as(i64, 1), statement.column_int(0));
+}
