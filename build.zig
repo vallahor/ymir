@@ -22,6 +22,16 @@ pub fn build(b: *std.Build) void {
         }),
     });
     options.addOptionPath("fake_lsp", fake_lsp.getEmittedBin());
+    // The fake stdio MCP server the MCP server tests start (server/src/mcp/servers.zig).
+    const fake_mcp = b.addExecutable(.{
+        .name = "fake-mcp",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("server/tests/mcp/fake_server.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    options.addOptionPath("fake_mcp", fake_mcp.getEmittedBin());
 
     const server = b.addModule("ymir_server", .{
         .root_source_file = b.path("server/src/root.zig"),

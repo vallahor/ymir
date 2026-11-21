@@ -220,23 +220,12 @@ pub const Servers = struct {
 const testing = std.testing;
 const SystemClock = @import("../clock.zig").SystemClock;
 
-/// A local stdio MCP server in POSIX sh: it answers initialize, tools/list (one tool, `echo`)
-/// and every other request with the text "ok"; notifications get nothing.
-const FAKE_SERVER =
-    \\while IFS= read -r l; do
-    \\  case $l in *'"id":'*) ;; *) continue ;; esac
-    \\  id=${l#*'"id":'}; id=${id%%,*}
-    \\  case $l in
-    \\  *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id" ;;
-    \\  *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echo.","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
-    \\  *'"crash"'*) exit 3 ;;
-    \\  *) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}]}}\n' "$id" ;;
-    \\  esac
-    \\done
-;
+/// The fake stdio MCP server built by build.zig (server/tests/mcp/fake_server.zig); `mode` is
+/// its argv[1]: `serve` answers, the others crash, hang or break the protocol.
+const FAKE_MCP = @import("build_options").fake_mcp;
 
-fn sh_server(id: []const u8, comptime script: []const u8) config.Server {
-    return .{ .id = id, .transport = .stdio, .argv = &.{ "/bin/sh", "-c", script }, .env = &.{} };
+fn fake_server(id: []const u8, comptime mode: []const u8) config.Server {
+    return .{ .id = id, .transport = .stdio, .argv = &.{ FAKE_MCP, mode }, .env = &.{} };
 }
 
 fn start_test(servers: *Servers, system: *SystemClock, configs: []const config.Server, limits: client_module.Limits, startup_ms: u32, stop: *const std.atomic.Value(bool)) !void {
@@ -247,7 +236,7 @@ test "mcp servers: stdio servers start and answer; a crash during a call reports
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var system: SystemClock = .init(testing.io);
     var stop: std.atomic.Value(bool) = .init(false);
-    const configs = [_]config.Server{ sh_server("good", FAKE_SERVER), sh_server("more", FAKE_SERVER) };
+    const configs = [_]config.Server{ fake_server("good", "serve"), fake_server("more", "serve") };
     var servers: Servers = undefined;
     try start_test(&servers, &system, &configs, .{ .timeout_ms = 2_000 }, STARTUP_TIMEOUT_MS, &stop);
     defer servers.deinit();
@@ -281,9 +270,9 @@ test "mcp servers: the first failure stops the start of all: no catalog and no c
     // A crash ends the start at once, not at the hung server's 20 s limit.
     {
         const configs = [_]config.Server{
-            sh_server("good", FAKE_SERVER),
-            sh_server("crash", "exit 3"),
-            sh_server("hang", "read -r l; exec /bin/sleep 30"),
+            fake_server("good", "serve"),
+            fake_server("crash", "crash"),
+            fake_server("hang", "hang"),
         };
         var servers: Servers = undefined;
         const started = system.clock().monotonic_ns();
@@ -302,7 +291,7 @@ test "mcp servers: the first failure stops the start of all: no catalog and no c
     // A program that does not start stops the start before any handshake.
     {
         const configs = [_]config.Server{
-            sh_server("good", FAKE_SERVER),
+            fake_server("good", "serve"),
             .{ .id = "missing", .transport = .stdio, .argv = &.{"/nonexistent/mcp-server"}, .env = &.{} },
         };
         var servers: Servers = undefined;
@@ -318,8 +307,8 @@ test "mcp servers: one startup deadline for all servers; each request also stops
     var system: SystemClock = .init(testing.io);
     var stop: std.atomic.Value(bool) = .init(false);
     const configs = [_]config.Server{
-        sh_server("slow", "read -r l; exec /bin/sleep 30"),
-        sh_server("late", "read -r l; exec /bin/sleep 30"),
+        fake_server("slow", "hang"),
+        fake_server("late", "hang"),
     };
     // The startup deadline comes first: 300 ms for both together, not 20 s each.
     {
@@ -346,10 +335,10 @@ test "mcp servers: a stdio server that breaks the protocol or a bound is refused
     var system: SystemClock = .init(testing.io);
     var stop: std.atomic.Value(bool) = .init(false);
     const cases = [_]struct { server: config.Server, why: protocol.Error }{
-        .{ .server = sh_server("text", "read -r l; printf 'not json\\n'; read -r l"), .why = error.Protocol },
-        .{ .server = sh_server("long", "read -r l; i=0; while [ $i -lt 300 ]; do printf 'aaaaaaaaaaaaaaaaaaaa'; i=$((i+1)); done; read -r l"), .why = error.Limit },
-        .{ .server = sh_server("twice", "read -r l; printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":1,\"result\":{}}\\n'; read -r l"), .why = error.Protocol },
-        .{ .server = sh_server("version", "read -r l; printf '{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":{}}\\n'; read -r l"), .why = error.Protocol },
+        .{ .server = fake_server("text", "text"), .why = error.Protocol },
+        .{ .server = fake_server("long", "long"), .why = error.Limit },
+        .{ .server = fake_server("twice", "twice"), .why = error.Protocol },
+        .{ .server = fake_server("version", "version"), .why = error.Protocol },
     };
     for (cases) |case| {
         var servers: Servers = undefined;
@@ -363,7 +352,7 @@ test "mcp servers: a stop ends a start that waits" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var system: SystemClock = .init(testing.io);
     var stop: std.atomic.Value(bool) = .init(true);
-    const configs = [_]config.Server{sh_server("hang", "exec /bin/sleep 30")};
+    const configs = [_]config.Server{fake_server("hang", "sleep")};
     var servers: Servers = undefined;
     const started = system.clock().monotonic_ns();
     try servers.start(testing.allocator, testing.io, system.clock(), &configs, null, .{ .timeout_ms = 20_000 }, STARTUP_TIMEOUT_MS, &stop);
@@ -377,7 +366,7 @@ test "mcp servers: call overhead with a local server" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var system: SystemClock = .init(testing.io);
     var stop: std.atomic.Value(bool) = .init(false);
-    const configs = [_]config.Server{sh_server("fake", FAKE_SERVER)};
+    const configs = [_]config.Server{fake_server("fake", "serve")};
     var servers: Servers = undefined;
     try servers.start(testing.allocator, testing.io, system.clock(), &configs, null, .{}, STARTUP_TIMEOUT_MS, &stop);
     defer servers.deinit();
@@ -394,7 +383,7 @@ test "mcp servers: call overhead with a local server" {
         try testing.expectEqualStrings("ok", result.text);
     }
     std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
-    try metric.line("mcp call overhead (Debug, stdio sh server, {d} calls): p50 {d} us, p90 {d} us, max {d} us", .{
+    try metric.line("mcp call overhead (Debug, stdio Zig server, {d} calls): p50 {d} us, p90 {d} us, max {d} us", .{
         CALLS, samples[CALLS / 2] / 1000, samples[CALLS * 9 / 10] / 1000, samples[CALLS - 1] / 1000,
     });
 }
