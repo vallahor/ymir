@@ -377,6 +377,9 @@ test "file undo: a failed snapshot is logged once, counted, and the hooks go on"
     defer f.deinit();
     // `.ymir` is a file: the store's folder cannot be made.
     try f.put(".ymir", "not a folder\n");
+    // The warning of the failed snapshot is expected here: only errors go to the test output.
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
     var undo = try f.undo(f.agent());
     defer undo.deinit();
     const hooks = undo.hooks();

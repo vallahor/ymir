@@ -519,7 +519,10 @@ pub const Store = struct {
         return if (term.success()) .{ .succeeded = stdout } else .{ .failed = stderr };
     }
 
-    fn failed_run(store: *Store, command: []const u8, err: anyerror) Error {
+    /// The errors of reading a git call's output and of waiting for its end.
+    const RunError = Io.File.MultiReader.FillError || Io.File.MultiReader.UnendingError || std.process.Child.WaitError;
+
+    fn failed_run(store: *Store, command: []const u8, err: RunError) Error {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return store.fail(error.GitFailed, "git {s}: {t}", .{ command, err });
     }
