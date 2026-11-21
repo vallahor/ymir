@@ -117,7 +117,20 @@ pub fn run(gpa: Allocator, h: host.Host, source: []const u8, options: Options) E
         const m = p.err().message;
         return fail(h, if (m.len > 0) m else "the script does not parse");
     }
-    if (p.ast.nodes.len > ast.NODES_MAX) {
+    return run_tree_in(arena, h, p.ast, options);
+}
+
+/// Runs a chunk the caller parsed already: the parse that checked the script is the one that
+/// runs (codemode's syntax gate and static check use the same tree). `tree` lives for the call.
+pub fn run_tree(gpa: Allocator, h: host.Host, tree: ast.Ast, options: Options) Error!End {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var guard: MemGuard = .{ .inner = arena_state.allocator(), .limit = MEM_BOUND_FACTOR * options.mem_limit };
+    return run_tree_in(guard.allocator(), h, tree, options);
+}
+
+fn run_tree_in(arena: Allocator, h: host.Host, tree: ast.Ast, options: Options) Error!End {
+    if (tree.nodes.len > ast.NODES_MAX) {
         const m = try std.fmt.allocPrint(arena, "the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
         return fail(h, m);
     }
@@ -128,7 +141,7 @@ pub fn run(gpa: Allocator, h: host.Host, source: []const u8, options: Options) E
     defer @import("coroutine.zig").shutdown(&ev);
     try lib.setup(&ev);
     if (options.setup) |setup| try setup(&ev);
-    ev.main = try chunk_func(&ev, p.ast, options.chunk);
+    ev.main = try chunk_func(&ev, tree, options.chunk);
     finish_run(&ev) catch |e| switch (e) {
         error.LuaError => {
             if (ev.exit_code) |code| return .{ .exited = code };

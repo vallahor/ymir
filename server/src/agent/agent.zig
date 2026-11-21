@@ -33,6 +33,7 @@ const catalog = @import("../harness/catalog.zig");
 const keepwarm_module = @import("keepwarm.zig");
 const guide_module = @import("guide.zig");
 const policy_section = @import("../policy/section.zig");
+const tooling = @import("../codemode/tooling.zig");
 const transcript = @import("transcript.zig");
 
 const History = history_module.History;
@@ -184,6 +185,8 @@ pub const Native = struct {
     policy_known: std.ArrayList(u8) = .empty,
     /// This process has set `policy_sent` once.
     policy_pinned: bool = false,
+    /// The code tooling block: kept as the policy block is (under `mutex`).
+    tooling: tooling.Block = .{},
     /// The last fold's id (0: none).
     fold_id: u64 = 0,
     folds: u32 = 0,
@@ -242,6 +245,7 @@ pub const Native = struct {
         native.message_rows.deinit(native.gpa);
         native.policy_sent.deinit(native.gpa);
         native.policy_known.deinit(native.gpa);
+        native.tooling.deinit(native.gpa);
         native.* = undefined;
     }
 
@@ -403,6 +407,27 @@ pub const Native = struct {
         try native.append_user_text(change);
         // The stored notice comes back with the history; a reopened agent knows the block in
         // force from its first request, so the notice is never sent twice.
+        try native.save(true);
+        try native.push_text(.notice, change);
+    }
+
+    /// The code tooling block in force from now on (codemode/tooling.zig). The next request
+    /// sends one `[ymir tooling]` notice when the model does not know it.
+    pub fn set_tooling_block(native: *Native, text: []const u8) error{OutOfMemory}!void {
+        native.lock();
+        defer native.unlock();
+        try native.tooling.set(native.gpa, text);
+    }
+
+    /// A tooling block the model does not know yet: one notice, stored as the policy's is.
+    fn tooling_notice(native: *Native, arena: Allocator) TurnError!void {
+        const change = change: {
+            native.lock();
+            defer native.unlock();
+            break :change try native.tooling.notice(arena, native.gpa);
+        } orelse return;
+        try native.save(false);
+        try native.append_user_text(change);
         try native.save(true);
         try native.push_text(.notice, change);
     }
@@ -653,10 +678,11 @@ pub const Native = struct {
 
     // Requests
 
-    /// The system tail after the pin: the pinned tail, then the policy block of the pin.
+    /// The system tail after the pin: the pinned tail, then the policy and tooling blocks of
+    /// the pin.
     fn system_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{OutOfMemory}!types.System {
-        if (native.policy_sent.items.len == 0) return .{ .head = pin.head, .tail = pin.tail };
-        return .{ .head = pin.head, .tail = try std.mem.concat(arena, u8, &.{ pin.tail, native.policy_sent.items }) };
+        if (native.policy_sent.items.len == 0 and native.tooling.sent.items.len == 0) return .{ .head = pin.head, .tail = pin.tail };
+        return .{ .head = pin.head, .tail = try std.mem.concat(arena, u8, &.{ pin.tail, native.policy_sent.items, native.tooling.sent.items }) };
     }
 
     fn pin_key(native: *const Native, buffer: []u8) []const u8 {
@@ -696,6 +722,9 @@ pub const Native = struct {
             native.policy_known.clearRetainingCapacity();
             try native.policy_known.appendSlice(native.gpa, now);
             native.policy_pinned = true;
+            native.lock();
+            defer native.unlock();
+            try native.tooling.adopt(native.gpa);
         }
         if (adopts) {
             const next = try prompt.Pin.of(native.gpa, fresh);
@@ -746,6 +775,7 @@ pub const Native = struct {
         const pin = try native.prefix(arena);
         try native.save(false);
         try native.policy_notice(arena);
+        try native.tooling_notice(arena);
         const sent = try native.request_of(arena, pin);
         var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
         const outcome = transport.call(&native.client, &native.detached, &native.lookups, native.gpa, &sent, native.config.descriptor, native.config.credential, &native.abort_call, collect.sink(), native.options(.normal));
@@ -1139,7 +1169,11 @@ const Collect = struct {
                 collect.calls[collect.call_count] = .{ .index = start.index, .id = try arena.dupe(u8, start.id), .name = try arena.dupe(u8, start.name), .args = "" };
                 collect.call_count += 1;
             },
-            .tool_args_delta => {},
+            .tool_args_delta => |args| {
+                for (collect.calls[0..collect.call_count]) |call| {
+                    if (call.index == args.index) collect.native.tools.stream(.{ .id = call.id, .name = call.name, .args_json = args.text });
+                }
+            },
             .tool_end => |end| {
                 for (collect.calls[0..collect.call_count]) |*call| {
                     if (call.index == end.index) call.args = try arena.dupe(u8, end.text);

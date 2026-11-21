@@ -1,0 +1,212 @@
+//! The code tooling list: which tools cover the project's file types, in the system prompt and
+//! as one `[ymir tooling]` notice when it changes mid-session.
+//!
+//! The project's file types are the extensions of its listed files (`git ls-files -z`); a code
+//! type under SHARE_MIN_PERCENT of the code files is left out. A `Probe` passed in says which
+//! tool covers a language. The block goes into the system text after the pin, as the policy
+//! block does: a change keeps the sent text, so the cached prefix stays, and the model gets one
+//! notice instead (agent.zig, `tooling_notice`); the notice is stored as a session item.
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Language = @import("../scout/line_finder.zig").Language;
+const language_of = @import("../scout/line_finder.zig").language_of;
+
+/// Listed files read at most.
+pub const FILES_MAX: u32 = 20_000;
+/// A code file type under this share of the code files is left out.
+pub const SHARE_MIN_PERCENT: u32 = 5;
+/// File types listed at most.
+pub const TYPES_MAX: u32 = 32;
+/// The longest extension kept, the dot included.
+const EXTENSION_MAX: u32 = 16;
+
+pub const OPEN = "\n<code_tooling>\n";
+pub const CLOSE = "</code_tooling>\n";
+pub const NOTICE = "[ymir tooling] The code tooling changed; this list replaces the one in the system prompt.";
+pub const NOTICE_NONE = "[ymir tooling] The code tooling changed: no tree-sitter grammar or LSP server covers this project's file types now; the code_tooling list in the system prompt no longer holds.";
+
+/// A tool the list names.
+pub const Tool = enum {
+    tree_sitter,
+    lsp,
+
+    /// The line of the block, with the extensions the tool covers.
+    fn line(tool: Tool) []const u8 {
+        return switch (tool) {
+            .tree_sitter => "Tree-sitter covers {s}: outline, symbols, callers, refs and region work on these files.\n",
+            .lsp => "LSP covers {s}: use lsp definitions/references/symbols to navigate these files.\n",
+        };
+    }
+};
+
+/// Which tool covers a language now: the server's grammars and language servers, or a fake.
+pub const Probe = struct {
+    context: *anyopaque,
+    covers: *const fn (context: *anyopaque, language: Language, tool: Tool) bool,
+
+    /// No tool covers any language: the block is empty.
+    pub const none: Probe = .{ .context = @ptrCast(@constCast(&none_state)), .covers = covers_none };
+};
+
+const none_state: u8 = 0;
+
+fn covers_none(_: *anyopaque, _: Language, _: Tool) bool {
+    return false;
+}
+
+pub const FileType = struct {
+    /// ".zig": lower case, the dot included.
+    extension: []const u8,
+    language: Language,
+};
+
+/// Prose and data have no code tooling.
+fn is_code(language: Language) bool {
+    return switch (language) {
+        .markdown, .json, .yaml, .toml => false,
+        .zig, .lua, .odin, .go, .python, .javascript, .typescript, .rust, .c, .cpp, .shell, .ruby => true,
+    };
+}
+
+/// The code file types of `listing` (paths split by NUL), in extension order.
+pub fn file_types(arena: Allocator, listing: []const u8) Allocator.Error![]const FileType {
+    const Count = struct { extension: []const u8, language: Language, files: u32 };
+    var counts: std.ArrayList(Count) = .empty;
+    var total: u32 = 0;
+    var files: u32 = 0;
+    var it = std.mem.splitScalar(u8, listing, 0);
+    while (it.next()) |path| {
+        if (files == FILES_MAX) break;
+        files += 1;
+        const base = path[if (std.mem.findScalarLast(u8, path, '/')) |slash| slash + 1 else 0..];
+        if (base.len == 0 or base[0] == '.') continue;
+        const dot = std.mem.findScalarLast(u8, base, '.') orelse continue;
+        const extension = base[dot..];
+        if (extension.len > EXTENSION_MAX) continue;
+        const language = language_of(base) orelse continue;
+        if (!is_code(language)) continue;
+        total += 1;
+        var buffer: [EXTENSION_MAX]u8 = undefined;
+        const lower = std.ascii.lowerString(&buffer, extension);
+        for (counts.items) |*count| {
+            if (std.mem.eql(u8, count.extension, lower)) {
+                count.files += 1;
+                break;
+            }
+        } else {
+            if (counts.items.len == TYPES_MAX) continue;
+            try counts.append(arena, .{ .extension = try arena.dupe(u8, lower), .language = language, .files = 1 });
+        }
+    }
+    var out: std.ArrayList(FileType) = .empty;
+    for (counts.items) |count| {
+        if (count.files * 100 < total * SHARE_MIN_PERCENT) continue;
+        try out.append(arena, .{ .extension = count.extension, .language = count.language });
+    }
+    std.mem.sortUnstable(FileType, out.items, {}, struct {
+        fn less(_: void, a: FileType, b: FileType) bool {
+            return std.mem.order(u8, a.extension, b.extension) == .lt;
+        }
+    }.less);
+    return out.items;
+}
+
+/// The block of the system text: "" when no tool covers a project file type.
+pub fn section(arena: Allocator, types: []const FileType, probe: Probe) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    inline for (comptime std.enums.values(Tool)) |tool| {
+        var covered: std.ArrayList(u8) = .empty;
+        for (types) |file_type| {
+            if (!probe.covers(probe.context, file_type.language, tool)) continue;
+            if (covered.items.len > 0) try covered.append(arena, ' ');
+            try covered.appendSlice(arena, file_type.extension);
+        }
+        if (covered.items.len > 0) try out.print(arena, comptime tool.line(), .{covered.items});
+    }
+    if (out.items.len == 0) return "";
+    return std.mem.concat(arena, u8, &.{ OPEN, out.items, CLOSE });
+}
+
+/// The tooling block of one agent: the block in force, the one sent after the pin and the one
+/// the model knows. The caller holds its lock around each call; the texts are owned by `gpa`.
+pub const Block = struct {
+    now: std.ArrayList(u8) = .empty,
+    sent: std.ArrayList(u8) = .empty,
+    known: std.ArrayList(u8) = .empty,
+
+    pub fn deinit(block: *Block, gpa: Allocator) void {
+        block.now.deinit(gpa);
+        block.sent.deinit(gpa);
+        block.known.deinit(gpa);
+    }
+
+    /// The block in force from now on.
+    pub fn set(block: *Block, gpa: Allocator, text: []const u8) Allocator.Error!void {
+        block.now.clearRetainingCapacity();
+        try block.now.appendSlice(gpa, text);
+    }
+
+    /// A fresh prefix goes out: it carries the block in force, and the model knows it.
+    pub fn adopt(block: *Block, gpa: Allocator) Allocator.Error!void {
+        block.sent.clearRetainingCapacity();
+        try block.sent.appendSlice(gpa, block.now.items);
+        block.known.clearRetainingCapacity();
+        try block.known.appendSlice(gpa, block.now.items);
+    }
+
+    /// The notice for a block the model does not know yet, in `arena`; null: none.
+    pub fn notice(block: *Block, arena: Allocator, gpa: Allocator) Allocator.Error!?[]const u8 {
+        if (std.mem.eql(u8, block.known.items, block.now.items)) return null;
+        block.known.clearRetainingCapacity();
+        try block.known.appendSlice(gpa, block.now.items);
+        if (block.now.items.len == 0) return NOTICE_NONE;
+        return try std.mem.concat(arena, u8, &.{ NOTICE, block.now.items });
+    }
+};
+
+const testing = std.testing;
+
+const FakeProbe = struct {
+    fn covers(_: *anyopaque, language: Language, tool: Tool) bool {
+        return switch (tool) {
+            .tree_sitter => language == .zig or language == .lua,
+            .lsp => language == .zig,
+        };
+    }
+};
+
+test "tooling: file types by share, the block per tool, and the notice on a change" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    // 20 code files: one .sh is 5% (kept); README.md and .gitignore are not code.
+    var listing: std.ArrayList(u8) = .empty;
+    for (0..15) |i| try listing.print(arena, "src/f{d}.zig\x00", .{i});
+    for (0..4) |i| try listing.print(arena, "tools/t{d}.LUA\x00", .{i});
+    try listing.appendSlice(arena, "run.sh\x00README.md\x00.gitignore");
+    const types = try file_types(arena, listing.items);
+    try testing.expectEqual(@as(usize, 3), types.len);
+    try testing.expectEqualStrings(".lua", types[0].extension);
+    try testing.expectEqualStrings(".sh", types[1].extension);
+    try testing.expectEqualStrings(".zig", types[2].extension);
+    const probe: Probe = .{ .context = @ptrCast(@constCast(&none_state)), .covers = FakeProbe.covers };
+    const text = try section(arena, types, probe);
+    try testing.expectEqualStrings(OPEN ++
+        "Tree-sitter covers .lua .zig: outline, symbols, callers, refs and region work on these files.\n" ++
+        "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++ CLOSE, text);
+    try testing.expectEqualStrings("", try section(arena, types, .none));
+
+    var block: Block = .{};
+    defer block.deinit(testing.allocator);
+    try block.set(testing.allocator, text);
+    try block.adopt(testing.allocator);
+    try testing.expectEqual(@as(?[]const u8, null), try block.notice(arena, testing.allocator));
+    try block.set(testing.allocator, "");
+    try testing.expectEqualStrings(NOTICE_NONE, (try block.notice(arena, testing.allocator)).?);
+    try testing.expectEqual(@as(?[]const u8, null), try block.notice(arena, testing.allocator));
+    try block.set(testing.allocator, text);
+    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ NOTICE, text }), (try block.notice(arena, testing.allocator)).?);
+    // The sent block stays until a fresh prefix adopts.
+    try testing.expectEqualStrings(text, block.sent.items);
+}

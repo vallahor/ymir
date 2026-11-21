@@ -1,0 +1,67 @@
+//! The tool catalog seam: codemode calls tools only through a `Catalog` passed in. The harness
+//! gives the real one; a test gives a fake. Codemode keeps the order of the calls, their
+//! outcomes and the pre-run check; the catalog only starts and waits for one call.
+const std = @import("std");
+
+/// What a tool can change: codemode stops before a call with an effect when an earlier failure
+/// was not read (codemode.zig, outcomes).
+pub const Effect = enum { read, write, process, agents };
+
+pub const Tool = struct {
+    name: []const u8,
+    description: []const u8,
+    schema_json: []const u8,
+    effect: Effect,
+    /// The argument fields the tool takes (empty: not checked before the run).
+    fields: []const []const u8 = &.{},
+    /// The tool takes a `path` argument inside the workspace.
+    path_scoped: bool = false,
+    /// Why codemode does not call this tool from a script (null: it may).
+    nested_refusal: ?[]const u8 = null,
+};
+
+pub const Result = struct {
+    text: []const u8,
+    /// The structured fields as one JSON object ("": none).
+    details_json: []const u8 = "",
+    failed: bool = false,
+};
+
+pub const CallId = enum(u32) { _ };
+
+pub const StartError = error{ OutOfMemory, UnknownTool };
+
+pub const Catalog = struct {
+    context: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// The tools, in a fixed order. The slice lives as long as the catalog.
+        list: *const fn (context: *anyopaque) []const Tool,
+        /// Starts one call. A call that sees `stop` ends failed with the text "interrupted".
+        /// Every started call is waited for once.
+        start: *const fn (context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) StartError!CallId,
+        /// The result of call `id`, its text in `arena`.
+        wait: *const fn (context: *anyopaque, id: CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result,
+    };
+
+    pub fn list(catalog: Catalog) []const Tool {
+        return catalog.vtable.list(catalog.context);
+    }
+
+    pub fn start(catalog: Catalog, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) StartError!CallId {
+        return catalog.vtable.start(catalog.context, name, args_json, structured, stop);
+    }
+
+    pub fn wait(catalog: Catalog, id: CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result {
+        return catalog.vtable.wait(catalog.context, id, arena);
+    }
+
+    /// The tool named `name`, or null.
+    pub fn find(catalog: Catalog, name: []const u8) ?Tool {
+        for (catalog.list()) |tool| {
+            if (std.mem.eql(u8, tool.name, name)) return tool;
+        }
+        return null;
+    }
+};
