@@ -280,6 +280,10 @@ pub const Peek = struct {
     newlines: u64,
     spill: []const u8,
     ms: u64,
+    /// How it ended; null while it runs. The job stays in its slot: `take` still reads it.
+    end: ?End,
+    stop: outcome.Stop,
+    machine: outcome.Machine,
 };
 
 pub const Options = struct {
@@ -566,6 +570,9 @@ pub const Procs = struct {
             .newlines = output.newlines,
             .spill = if (output.has_spill()) try arena.dupe(u8, output.spill_path.items) else "",
             .ms = (until -| slot.started_ns) / std.time.ns_per_ms,
+            .end = if (slot.phase == .ended) slot.end_of() else null,
+            .stop = slot.stop,
+            .machine = output.machine,
         };
     }
 

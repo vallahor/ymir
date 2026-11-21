@@ -54,6 +54,7 @@ const prices = @import("../spend/prices.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
 const installer = @import("../syntax/installer.zig");
 const tooling = @import("../codemode/tooling.zig");
+const checks_config = @import("../codemode/checks_config.zig");
 const plugin = @import("../plugin/root.zig");
 const codec = @import("../wire/codec.zig");
 const worker_db = @import("../workers/db.zig");
@@ -400,6 +401,17 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const own_db = session_db orelse try session.db_path(arena, root, session_id);
     const coordinated = open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, launch, session_id, own_db, worker_run);
     defer if (coordinated) coordination.deinit();
+    // The test runners and the gate: the user's checks.json, then the project's, key by key.
+    const checks_files = [_][]const u8{
+        try layout.file(arena, os, "checks.json"),
+        try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" }),
+    };
+    const checks = try checks_config.load(arena, io, &checks_files);
+    if (checks.problems.len > 0) std.log.warn("{s}", .{checks.problems});
+    var checks_with_parsers = checks.config;
+    checks_with_parsers.parsers = try test_parsers_of(arena, io, &loaded.stack, folders.home);
+    checks_with_parsers.io = io;
+    checks_with_parsers.files = &checks_files;
     // The agent's tools: the harness and MCP tools, and codemode over them plus scout, lsp and
     // the coordination tools. They outlive the agent (the defer of `models` runs first).
     var session_catalog: SessionCatalog = undefined;
@@ -424,6 +436,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .coordination = if (coordinated) &coordination else null,
         .stream_mode = try settings_layers.codemode_stream(arena, &loaded.stack, init.environ_map.get("YMIR_CODEMODE_STREAM")),
         .policy = &gate,
+        .checks = checks_with_parsers,
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_catalog.deinit();
     {
@@ -500,6 +513,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .session = session_id,
         .launch_folder = launch,
         .settings_files = settings_files,
+        .checks_files = &checks_files,
         .agent = backend_agent.agent(),
         .clock = system_clock.clock(),
         .grants = gate.grant_sink(),
@@ -1340,6 +1354,24 @@ const SessionTools = struct {
         return out.items;
     }
 };
+
+/// The most bytes of a parser's .lua file: the evaluator's source limit.
+const PARSER_FILE_BYTES_MAX: u32 = 1 << 20;
+
+/// The user's test-output parsers with their Lua source: a name whose value names a .lua file
+/// is that file's text (`~/` is the home folder); a file that does not read leaves the name out.
+fn test_parsers_of(arena: std.mem.Allocator, io: std.Io, stack: *const settings_layers.Stack, home: []const u8) ![]const checks_config.Parser {
+    var out: std.ArrayList(checks_config.Parser) = .empty;
+    for (try settings_layers.test_parsers(arena, stack)) |entry| {
+        var source = entry.text;
+        if (entry.file) {
+            const path = if (std.mem.startsWith(u8, entry.text, "~/")) try std.fs.path.join(arena, &.{ home, entry.text[2..] }) else entry.text;
+            source = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(PARSER_FILE_BYTES_MAX)) catch continue;
+        }
+        try out.append(arena, .{ .name = entry.name, .source = source });
+    }
+    return out.items;
+}
 
 /// The instruction files of the launch folder, in `INSTRUCTION_FILES` order.
 fn instructions_of(arena: std.mem.Allocator, io: std.Io, folder: []const u8) ![]const prompt.Instruction {

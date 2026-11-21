@@ -30,6 +30,18 @@ const KILL_WAIT_NS: u64 = 5 * std.time.ns_per_s;
 pub const NO_BASH = "no bash on this machine; use tools.pwsh";
 const KILL_REASON = "the call asked to kill the job";
 
+/// The word of each end state in a job read (bash job=ID) and its status read: the words the
+/// model reads (running, ended, timeout, cancelled). The state stays an enum inside.
+pub const JOB_STATE_WORDS = std.EnumArray(outcome.State, []const u8).init(.{
+    .passed = "ended",
+    .failed = "ended",
+    .not_started = "ended",
+    .killed = "cancelled",
+    .timed_out = "timeout",
+    .interrupted = "cancelled",
+    .machine_error = "ended",
+});
+
 /// No result counts: the bash tool reports an end, not a test run.
 const NO_COUNTS: outcome.Parser = .{ .parse_fn = no_counts };
 
@@ -104,7 +116,8 @@ fn ended(arena: std.mem.Allocator, spill: *Spill, finished: procs_module.Finishe
         const job_text: ?[]const u8 = if (job) |n| std.fmt.bufPrint(&job_buffer, "{d}", .{n}) catch unreachable else null;
         details = try json(arena, .{
             .exit = exit,
-            .state = @tagName(result.state),
+            .state = if (job != null) JOB_STATE_WORDS.get(result.state) else @tagName(result.state),
+            .ms = finished.ms,
             .output = preview.text,
             .truncated = preview.cut,
             .spill = if (finished.spill.len > 0) finished.spill else null,
@@ -146,6 +159,7 @@ fn job_arg(args: Args) ?u32 {
 pub fn run(arena: std.mem.Allocator, procs: ?*Procs, spill: *Spill, args: Args, structured: bool, stop: *const std.atomic.Value(bool)) error{OutOfMemory}!Result {
     const shells = procs orelse return files.fail(arena, NO_BASH, .{});
     if (args.get("job") != null) return run_job(arena, shells, spill, args, structured, stop);
+    if (args.boolean("status_only")) return files.fail(arena, "status_only requires an owned background job; no command ran", .{});
     const command = args.string("command") orelse return files.fail(arena, "bash needs command (or job)", .{});
     if (std.mem.trim(u8, command, " \t\r\n").len == 0) return files.fail(arena, "bash needs a command that is not empty", .{});
     const timeout_s = seconds_arg(args, "timeout", TIMEOUT_S_DEFAULT, TIMEOUT_S_MAX) orelse
@@ -176,11 +190,13 @@ fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, 
     const number = job_arg(args) orelse return files.fail(arena, "job must be a job number", .{});
     const id = shells.find_job(number) orelse return files.fail(arena, "no job {d}: it ended and was read, or never started", .{number});
     const kill = args.boolean("kill");
+    const status_only = args.boolean("status_only");
     if (kill) shells.cancel(id, .kill);
     const wait_s = seconds_arg(args, "wait", 0, WAIT_S_MAX) orelse 0;
     const wait_ns: u64 = if (kill) KILL_WAIT_NS else @as(u64, wait_s) * std.time.ns_per_s;
     const done = shells.wait(id, stop, wait_ns, false);
     if (!done and stop.load(.acquire)) return interrupted();
+    if (status_only) return status(arena, shells, id, number, structured);
     if (done) {
         const finished = try shells.take(id, arena);
         return ended(arena, spill, finished, 0, KILL_REASON, number, structured);
@@ -194,6 +210,7 @@ fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, 
     if (structured) {
         details = try json(arena, .{
             .state = "running",
+            .ms = peek.ms,
             .output = preview.text,
             .truncated = preview.cut,
             .spill = if (peek.spill.len > 0) peek.spill else null,
@@ -201,6 +218,61 @@ fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, 
         });
     }
     return .{ .text = out.written(), .details_json = details };
+}
+
+/// A job's state without taking it: an ended job stays readable by job=ID. The text is one facts
+/// line, `[job N · STATE · TIME · whole output: PATH]` (the path only when the output has a spill
+/// file); the details keep the output's last bytes. ms is the time since its start (to its end
+/// once it ended).
+fn status(arena: std.mem.Allocator, shells: *Procs, id: procs_module.SlotId, number: u32, structured: bool) error{OutOfMemory}!Result {
+    const peek = try shells.peek(id, arena);
+    var state: []const u8 = "running";
+    var exit: ?u32 = null;
+    if (peek.end) |end| {
+        const result = try outcome.of(arena, .{ .end = end, .stop = peek.stop, .stop_reason = KILL_REASON, .machine = peek.machine, .output = peek.tail }, NO_COUNTS);
+        state = JOB_STATE_WORDS.get(result.state);
+        if (end == .exited) exit = end.exited;
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    write_status(&out.writer, number, state, exit, peek.ms, peek.spill) catch return error.OutOfMemory;
+    var details: []const u8 = "";
+    if (structured) {
+        const cleaned = try model_text.clean(arena, peek.tail);
+        details = try json(arena, .{
+            .exit = exit,
+            .state = state,
+            .ms = peek.ms,
+            .output = if (cleaned.binary) "" else cleaned.text,
+            .truncated = peek.total > peek.tail.len,
+            .spill = if (peek.spill.len > 0) peek.spill else null,
+            .job = try std.fmt.allocPrint(arena, "{d}", .{number}),
+        });
+    }
+    return .{ .text = out.written(), .details_json = details };
+}
+
+/// The facts line of a status read: the running, timeout and cancelled states by their word, an
+/// ended job by its exit.
+fn write_status(writer: *std.Io.Writer, number: u32, state: []const u8, exit: ?u32, ms: u64, spill: []const u8) std.Io.Writer.Error!void {
+    try writer.print("[job {d} · ", .{number});
+    if (std.mem.eql(u8, state, "timeout")) {
+        try writer.print("timed out after {d} s", .{@as(f64, @floatFromInt(ms)) / std.time.ms_per_s});
+    } else if (exit) |code| {
+        try writer.print("exit {d}", .{code});
+    } else {
+        try writer.writeAll(state);
+    }
+    try writer.writeAll(" · ");
+    try write_time(writer, ms);
+    if (spill.len > 0) try writer.print(" · whole output: {s}", .{spill});
+    try writer.writeAll("]\n");
+}
+
+/// A run time as people read it: `850 ms`, `2.5 s`, `3m 7s`.
+fn write_time(writer: *std.Io.Writer, ms: u64) std.Io.Writer.Error!void {
+    if (ms < std.time.ms_per_s) return writer.print("{d} ms", .{ms});
+    if (ms < std.time.ms_per_min) return writer.print("{d:.1} s", .{@as(f64, @floatFromInt(ms)) / std.time.ms_per_s});
+    return writer.print("{d}m {d}s", .{ ms / std.time.ms_per_min, ms / std.time.ms_per_s % 60 });
 }
 
 /// Runs one check, test or gate command and gives its outcome. `stop` interrupts it.
@@ -237,5 +309,22 @@ pub fn check_all(arena: std.mem.Allocator, shells: *Procs, commands: []const []c
             .timed_out, .interrupted => stopped = result.state,
             else => {},
         }
+    }
+}
+
+test "harness bash: a status read is one facts line: state or exit, time, whole output" {
+    const Case = struct { state: []const u8, exit: ?u32, ms: u64, spill: []const u8, text: []const u8 };
+    const cases = [_]Case{
+        .{ .state = "running", .exit = null, .ms = 850, .spill = "", .text = "[job 1 · running · 850 ms]\n" },
+        .{ .state = "ended", .exit = 0, .ms = 2500, .spill = "/x/bash-1-1.log", .text = "[job 1 · exit 0 · 2.5 s · whole output: /x/bash-1-1.log]\n" },
+        .{ .state = "ended", .exit = 2, .ms = 187_000, .spill = "", .text = "[job 1 · exit 2 · 3m 7s]\n" },
+        .{ .state = "cancelled", .exit = null, .ms = 9000, .spill = "", .text = "[job 1 · cancelled · 9.0 s]\n" },
+        .{ .state = "timeout", .exit = null, .ms = 9000, .spill = "", .text = "[job 1 · timed out after 9 s · 9.0 s]\n" },
+    };
+    for (cases) |c| {
+        var buffer: [128]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        try write_status(&writer, 1, c.state, c.exit, c.ms, c.spill);
+        try std.testing.expectEqualStrings(c.text, writer.buffered());
     }
 }

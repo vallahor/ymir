@@ -788,6 +788,34 @@ test "runner: a user language stays after a runner restart and after a reload; n
     try testing.expect(runner.languages.find("go") != null);
 }
 
+test "runner: a reload reads checks.json again and names a file that is not valid JSON" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    const checks = try std.fs.path.join(testing.allocator, &.{ fixture.root, "checks.json" });
+    defer testing.allocator.free(checks);
+    try put(fixture, "checks.json", "{gate: ['make']}");
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .local = names[0], .session = names[1] };
+    options.checks_files = &.{checks};
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    try runner.handle_line(RELOAD);
+    const good = try fixture.take();
+    defer testing.allocator.free(good);
+    try testing.expect(count(good, "\"result\":{\"value\":{\"rev\":0,\"changed\":false}}") == 1);
+
+    try put(fixture, "checks.json", "{gate: [");
+    try runner.handle_line(RELOAD);
+    const bad = try fixture.take();
+    defer testing.allocator.free(bad);
+    const member = try std.fmt.allocPrint(testing.allocator, "\"changed\":false,\"x-ymir/checks\":\"checks: error: {s} is not valid JSON\"}}", .{checks});
+    defer testing.allocator.free(member);
+    try testing.expect(count(bad, member) == 1);
+}
+
 test "runner: a reload with one bad layer changes nothing; a good one changes all layers" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

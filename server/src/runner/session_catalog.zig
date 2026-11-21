@@ -41,6 +41,7 @@ const plugin_host = @import("../plugin/host.zig");
 const plugin_registry = @import("../plugin/registry.zig");
 const Coordination = @import("coordination.zig").Coordination;
 const stream_module = @import("../codemode/stream.zig");
+const checks_config = @import("../codemode/checks_config.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const PolicyGate = @import("../policy/gate.zig").PolicyGate;
 const prompt = @import("../agent/prompt.zig");
@@ -88,6 +89,8 @@ pub const Inputs = struct {
     stream_mode: stream_module.Mode = .on,
     /// The policy of the pre-run check and of the stream's layer probe; null: neither.
     policy: ?*PolicyGate = null,
+    /// The test runners and the gate of checks.json; the strings outlive the catalog.
+    checks: checks_config.Config = .{},
 };
 
 /// The production catalog of one session. It must not move after `start`.
@@ -187,7 +190,7 @@ pub const SessionCatalog = struct {
         const inner = session.plugin_catalog.catalog();
         // The coordination owns its layer: its deinit frees it.
         const top = if (inputs.coordination) |coordination| try coordination.catalog(inner) else inner;
-        session.codemode = .{ .gpa = gpa, .io = io, .catalog = top, .gate = inputs.gate, .mode = inputs.stream_mode };
+        session.codemode = .{ .gpa = gpa, .io = io, .catalog = top, .gate = inputs.gate, .mode = inputs.stream_mode, .checks = inputs.checks };
         if (inputs.coordination) |coordination| session.codemode.coordination = coordination.helpers();
         if (inputs.policy) |policy| {
             session.policy_hooks = .{ .gate = policy };

@@ -1,0 +1,25 @@
+--- FAIL: TestSum (0.00s)
+    m_test.go:7: Sum = 3, want 12
+--- FAIL: TestSub (0.00s)
+    --- FAIL: TestSub/inner (0.00s)
+        m_test.go:13: inner broke
+--- FAIL: TestPanic (0.00s)
+panic: runtime error: index out of range [1] with length 1 [recovered, repanicked]
+
+goroutine 7 [running]:
+testing.tRunner.func1.2({0x104e502a0, 0x108b49f80138})
+	/Users/someuser/.asdf/installs/golang/1.27.2/go/src/testing/testing.go:2125 +0x1a0
+testing.tRunner.func1()
+	/Users/someuser/.asdf/installs/golang/1.27.2/go/src/testing/testing.go:2128 +0x2c8
+panic({0x104e502a0?, 0x108b49f80138?})
+	/Users/someuser/.asdf/installs/golang/1.27.2/go/src/runtime/panic.go:859 +0x120
+m.At(...)
+	/tmp/p713real/go/m.go:12
+m.TestPanic(0x108b4a11eb48?)
+	/tmp/p713real/go/m_test.go:20 +0x20
+testing.tRunner(0x108b4a11eb48, 0x104e5b738)
+	/Users/someuser/.asdf/installs/golang/1.27.2/go/src/testing/testing.go:2195 +0xc4
+created by testing.(*T).Run in goroutine 1
+	/Users/someuser/.asdf/installs/golang/1.27.2/go/src/testing/testing.go:2260 +0x3b8
+FAIL	m	0.299s
+FAIL
