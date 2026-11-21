@@ -1228,6 +1228,12 @@ test "runner: x-ymir/start with no model: the fallback runs when the agent canno
     defer testing.allocator.free(start);
     try testing.expectEqual(@as(usize, 1), count(start, "gone/x is not available here: this session runs fake/m"));
     try testing.expectEqualStrings("\"fake/m\"", layer_value(&runner, .session, "model").?);
+
+    // The idle runner puts the new model in force before session/read shows the agent's model.
+    try testing.expectEqualStrings("", fixture.fake.model.items);
+    const read = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}");
+    defer testing.allocator.free(read);
+    try testing.expectEqualStrings("fake/m", fixture.fake.model.items);
 }
 const plugin_host = @import("../plugin/host.zig");
 

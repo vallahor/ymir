@@ -1486,6 +1486,7 @@ pub const Runner = struct {
             undefined,
         };
         var setting_count: usize = 2;
+        try runner.select_idle(arena);
         const of = runner.agent.stats();
         if (of.model.len > 0) {
             const values = try runner.model_settings(arena, of);
@@ -2039,9 +2040,17 @@ pub const Runner = struct {
         _ = try runner.publish(.@"item.completed", runner.turn_or_null(), id, null, item, item);
     }
 
+    /// An idle runner puts the `model` setting in force before a reply that shows the agent's
+    /// model: the reply shows the model of the next turn, also one that `x-ymir/start` set.
+    fn select_idle(runner: *Runner, arena: std.mem.Allocator) !void {
+        if (runner.busy()) return;
+        try runner.agent.select_model(try runner.model_in_force(arena));
+    }
+
     /// model/list: the models that the agent lists, and the model that it runs.
     fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        try runner.select_idle(arena);
         var models: std.ArrayList(protocol.ModelInfo) = .empty;
         for (try runner.agent.models(arena)) |model| {
             try models.append(arena, .{ .provider = model.provider, .id = model.id, .name = model.name, .context_window = model.context_window });
