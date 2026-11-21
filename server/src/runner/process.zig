@@ -482,6 +482,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     if (price_db) |db| db_pricer = .{ .db = db, .gpa = gpa };
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
+    gate.guide_on = section_on;
     const wants_fake = backend == .fake;
     var models: Models = .init(gpa, io, system_clock.clock(), init.environ_map, wants_fake, .{
         .descriptor = undefined,

@@ -7,6 +7,7 @@ const assert = std.debug.assert;
 const action = @import("action.zig");
 const layers = @import("layers.zig");
 const check_module = @import("check.zig");
+const section = @import("section.zig");
 const audit = @import("audit.zig");
 const prerun_module = @import("prerun.zig");
 const sqlite = @import("../store/sqlite.zig");
@@ -46,6 +47,10 @@ pub const PolicyGate = struct {
     grant_arena: std.heap.ArenaAllocator,
     /// The texts of the last check.
     arena: std.heap.ArenaAllocator,
+    /// The rules this session refused by: the first refusal by a rule gets the guide line.
+    guide: section.Guide = .{},
+    /// The guide line is on (`YMIR_POLICY_SECTION` is not 0).
+    guide_on: bool = true,
 
     /// Takes `policy`; `deinit` frees it.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, policy: Policy, session: check_module.Session, clock: Clock) PolicyGate {
@@ -158,7 +163,7 @@ pub const PolicyGate = struct {
         const outcome = try check_module.check(arena, &gate.policy, call, gate.session, gate.resolver, list.grants());
         if (outcome.decision == .allow) return .allow;
         const audit_id = try gate.write_audit(arena, call, &outcome);
-        if (outcome.decision == .deny) return .{ .deny = outcome.text };
+        if (outcome.decision == .deny) return .{ .deny = try gate.guided(arena, &outcome) };
         assert(gate.session == .main);
         assert(outcome.verdicts.len == outcome.actions.len);
         var asked: std.ArrayList(u8) = .empty;
@@ -185,6 +190,15 @@ pub const PolicyGate = struct {
             .audit_id = audit_id,
             .asked = asked.items,
         } };
+    }
+
+    /// A deny's text, with the guide line the first time this session refuses by its rule.
+    fn guided(gate: *PolicyGate, arena: std.mem.Allocator, outcome: *const check_module.Outcome) std.mem.Allocator.Error![]const u8 {
+        const verdict = outcome.verdict;
+        if (verdict.rule.len == 0) return outcome.text;
+        const key = try std.mem.concat(arena, u8, &.{ action.layer_name(verdict.layer), "\x00", verdict.rule });
+        const line = gate.guide.line(key, gate.session != .main, gate.guide_on) orelse return outcome.text;
+        return std.mem.concat(arena, u8, &.{ outcome.text, "\n", line });
     }
 
     /// Best effort: a failed insert loses the row and nothing else.
@@ -282,6 +296,29 @@ test "policy gate: allow, deny and ask, each refusal audited" {
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 2), statement.column_int(0));
+}
+
+test "policy gate: the first refusal by a rule gets the guide line, a worker its own, the switch none" {
+    var clock: FakeClock = .{ .wall = 5 };
+    const rules = "{\"rules\":[{\"deny\":\"file.write /p/docs/**\"},{\"deny\":\"file.write /p/out/**\"}]}";
+    const write = agent_module.ToolCall{ .id = "c1", .name = "write", .args = "{\"path\":\"/p/docs/a.md\",\"content\":\"\"}" };
+    var gate: PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{rules}, .{ .workspace = "/p", .project = "/p" }), .main, clock.clock());
+    defer gate.deinit();
+    const first = gate.agent_gate().check(write).deny;
+    try testing.expect(std.mem.startsWith(u8, first, "Blocked by the global policy rule"));
+    try testing.expect(std.mem.endsWith(u8, first, "\n" ++ section.GUIDE));
+    // The same rule again: no line.
+    try testing.expect(std.mem.find(u8, gate.agent_gate().check(write).deny, "[ymir guide]") == null);
+    // Another rule: its first refusal gets the line.
+    const other = agent_module.ToolCall{ .id = "c2", .name = "write", .args = "{\"path\":\"/p/out/a.md\",\"content\":\"\"}" };
+    try testing.expect(std.mem.endsWith(u8, gate.agent_gate().check(other).deny, "\n" ++ section.GUIDE));
+    var worker: PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{rules}, .{ .workspace = "/p", .project = "/p" }), .worker, clock.clock());
+    defer worker.deinit();
+    try testing.expect(std.mem.endsWith(u8, worker.agent_gate().check(write).deny, "\n" ++ section.GUIDE_WORKER));
+    var off: PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{rules}, .{ .workspace = "/p", .project = "/p" }), .main, clock.clock());
+    defer off.deinit();
+    off.guide_on = section.enabled("0");
+    try testing.expect(std.mem.find(u8, off.agent_gate().check(write).deny, "[ymir guide]") == null);
 }
 
 test "policy gate: layered is true only with a policy layer" {
