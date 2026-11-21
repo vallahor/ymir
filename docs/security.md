@@ -83,11 +83,17 @@ allows this call, `deny` refuses it. Any later answer gets `conflict`. An interr
 cannot show a card yet: its ask is a deny, and the refusal names the rule and its reason, so the worker can report
 the block to its parent.
 
+One call can hold more than one action (a bash command line with `&&` or `;`). The card names every asked action
+of the call at once. A refusal names every deny rule of the call once, then each asked action. An asked action
+that the user allowed for the session or the project (the `policy_grants` list) is allowed and left out of both
+texts; a grant never turns a deny into allow. The audit row names the action that the deciding rule covers, for
+example `exec git commit -m y` of `git add x && git commit -m y` under `ask exec git commit *`.
+
 ## Scripts
 
 Before a codemode script runs, each call whose argument is a table of literals is checked. If one is denied, no
-statement of the script runs, and the refusal names every refused call and each rule once, so one rewrite fixes
-them all. A call with a computed argument is checked when it runs.
+statement of the script runs, and the refusal names every refused call (five, then a count) and each rule once,
+also each deny rule of a bash command line, so one rewrite fixes them all. A call with a computed argument is checked when it runs.
 
 ## The audit log
 

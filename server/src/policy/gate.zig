@@ -28,6 +28,8 @@ pub const PolicyGate = struct {
     /// The worker id of the audit rows; empty for the main session.
     run: []const u8 = "",
     resolver: check_module.Resolver = .{},
+    /// The asked actions the user allowed for the session or the project; the default has none.
+    grants: check_module.Grants = .{},
     /// The texts of the last check.
     arena: std.heap.ArenaAllocator,
 
@@ -56,7 +58,7 @@ pub const PolicyGate = struct {
         _ = gate.arena.reset(.retain_capacity);
         const arena = gate.arena.allocator();
         const call: check_module.Call = .{ .tool = tool_call.name, .args = tool_call.args, .id = tool_call.id };
-        const outcome = try check_module.check(arena, &gate.policy, call, gate.session, gate.resolver);
+        const outcome = try check_module.check(arena, &gate.policy, call, gate.session, gate.resolver, gate.grants);
         if (outcome.decision == .allow) return .allow;
         const audit_id = try gate.write_audit(arena, call, &outcome);
         if (outcome.decision == .deny) return .{ .deny = outcome.text };
