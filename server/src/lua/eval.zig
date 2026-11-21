@@ -29,6 +29,7 @@ const io_lib = @import("io_lib.zig");
 const coroutine = @import("coroutine.zig");
 const grow = @import("grow.zig");
 const host = @import("host.zig");
+const origin = @import("origin.zig");
 
 const Value = value.Value;
 const NIL = value.NIL;
@@ -131,6 +132,10 @@ pub const Eval = struct {
     /// The pcalls and xpcalls in progress: an xpcall handler runs
     /// only for the errors its own xpcall catches (xpcall.zig).
     protected: u32 = 0,
+    /// Type errors outside pcall make a note (origin.zig); off: none is made.
+    notes: bool = false,
+    /// The note of the last type error outside pcall.
+    note: origin.Note = .{},
     cs: CallStack = .{},
     ret: []const Value = &.{},
     depth: u32 = 0,
@@ -590,7 +595,7 @@ fn index_error(ev: *Eval, t: Value, site: ?Site) Error {
     @branchHint(.cold);
     const line = if (site) |s| s.line else current_line(ev);
     const a = if (site) |s| s.a else 0;
-    return rt_errorf(ev, line, "attempt to index a {s} value{s}", .{ value.type_name(t), try var_info(ev, a) });
+    return origin.type_errorf(ev, line, a, t, "attempt to index a {s} value{s}", .{ value.type_name(t), try var_info(ev, a) });
 }
 
 /// t[k] = v with metatables. site null: no node.
@@ -720,7 +725,7 @@ fn call_error(ev: *Eval, id: NodeId, fv: Value) Error {
         return rt_errorf(ev, line, "attempt to call a {s} value (method '{s}')", .{ value.type_name(fv), name });
     }
     const a = c.nodes.items(.a)[id];
-    return rt_errorf(ev, line, "attempt to call a {s} value{s}", .{ value.type_name(fv), try var_info(ev, a) });
+    return origin.type_errorf(ev, line, a, fv, "attempt to call a {s} value{s}", .{ value.type_name(fv), try var_info(ev, a) });
 }
 
 pub fn call_value(ev: *Eval, fv: Value, args: []const Value) Error![]const Value {
@@ -877,7 +882,7 @@ fn bitwise_meta(ev: *Eval, op: Op, a: Value, b: Value, id: NodeId) Error!Value {
     if (aok and bok) return rt_error(ev, line, "number has no integer representation");
     const culprit = if (aok) b else a;
     const cn = if (aok) c.nodes.items(.b)[id] else c.nodes.items(.a)[id];
-    return rt_errorf(ev, line, "attempt to perform bitwise operation on a {s} value{s}", .{ value.type_name(culprit), try var_info(ev, cn) });
+    return origin.type_errorf(ev, line, cn, culprit, "attempt to perform bitwise operation on a {s} value{s}", .{ value.type_name(culprit), try var_info(ev, cn) });
 }
 
 /// An arithmetic operand that is no number: the metamethod, else the error.
@@ -894,9 +899,9 @@ fn arith_meta(ev: *Eval, op: Op, a: Value, b: Value, xok: bool, id: NodeId) Erro
     const culprit = if (xok) b else a;
     const cn = if (xok) c.nodes.items(.b)[id] else c.nodes.items(.a)[id];
     if (culprit.kind == .string) {
-        return rt_errorf(ev, line, "attempt to perform arithmetic on a string value{s}", .{try var_info(ev, cn)});
+        return origin.type_errorf(ev, line, cn, culprit, "attempt to perform arithmetic on a string value{s}", .{try var_info(ev, cn)});
     }
-    return rt_errorf(ev, line, "attempt to perform arithmetic on a {s} value{s}", .{ value.type_name(culprit), try var_info(ev, cn) });
+    return origin.type_errorf(ev, line, cn, culprit, "attempt to perform arithmetic on a {s} value{s}", .{ value.type_name(culprit), try var_info(ev, cn) });
 }
 
 /// The metamethod name lstrlib.c trymt prints (mtname + 2).
@@ -1025,7 +1030,7 @@ fn concat_meta(ev: *Eval, a: Value, b: Value, xok: bool, id: NodeId) Error!Value
     const c = ev.cur();
     const culprit = if (xok) b else a;
     const cn = if (xok) c.nodes.items(.b)[id] else c.nodes.items(.a)[id];
-    return rt_errorf(ev, c.nodes.items(.line)[id], "attempt to concatenate a {s} value{s}", .{ value.type_name(culprit), try var_info(ev, cn) });
+    return origin.type_errorf(ev, c.nodes.items(.line)[id], cn, culprit, "attempt to concatenate a {s} value{s}", .{ value.type_name(culprit), try var_info(ev, cn) });
 }
 
 fn eval_unary(ev: *Eval, id: NodeId) Error!Value {
@@ -1075,10 +1080,10 @@ fn unary_meta(ev: *Eval, op: Op, x: Value, id: NodeId) Error!Value {
     const line = c.nodes.items(.line)[id];
     const a = c.nodes.items(.a)[id];
     switch (op) {
-        .len => return rt_errorf(ev, line, "attempt to get length of a {s} value{s}", .{ value.type_name(x), try var_info(ev, a) }),
+        .len => return origin.type_errorf(ev, line, a, x, "attempt to get length of a {s} value{s}", .{ value.type_name(x), try var_info(ev, a) }),
         .neg => {
             if (x.kind == .string) return rt_error(ev, line, "attempt to unm a 'string' with a 'string'");
-            return rt_errorf(ev, line, "attempt to perform arithmetic on a {s} value{s}", .{ value.type_name(x), try var_info(ev, a) });
+            return origin.type_errorf(ev, line, a, x, "attempt to perform arithmetic on a {s} value{s}", .{ value.type_name(x), try var_info(ev, a) });
         },
         .bnot => {
             if (value.to_number(&ev.o, x) != null) return rt_error(ev, line, "number has no integer representation");

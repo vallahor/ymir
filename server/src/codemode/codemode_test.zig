@@ -148,6 +148,38 @@ test "codemode: a script error and a syntax error quote their line" {
     try testing.expect(std.mem.endsWith(u8, s.result.text, "\n>    2 | local = 2"));
 }
 
+test "codemode: a type error that ends the run gets its note; a caught one gets none" {
+    const Want = struct { source: []const u8, text: []const u8 };
+    const cases = [_]Want{
+        // The variable's origin, then the line with a caret under the expression.
+        .{
+            .source = "local t = nil\ntext(t.x)",
+            .text = "[script error]\n[string \"codemode\"]:2: attempt to index a nil value (local 't')\nt is nil: set at line 1\n>    2 | text(t.x)\n       |      ^",
+        },
+        // A missing field: the table's own fields, the near name and the origin of the table.
+        .{
+            .source = "local r = {path = 'a', text = 'b'}\nreturn #r.pth",
+            .text = "[script error]\n[string \"codemode\"]:2: attempt to get length of a nil value (field 'pth')\nr.pth is nil: r has no field 'pth' (did you mean 'path'?); r has fields path, text\nr is a table: set at line 1\n>    2 | return #r.pth\n       |         ^^^^^",
+        },
+        // A global the script never sets.
+        .{
+            .source = "return x + 1",
+            .text = "[script error]\n[string \"codemode\"]:1: attempt to perform arithmetic on a nil value (global 'x')\nx is nil: never set in this script\n>    1 | return x + 1\n       |        ^",
+        },
+        // Inside pcall: no note; the error that ends the run is error()'s own, with the excerpt.
+        .{
+            .source = "local ok, e = pcall(function() local t = nil return t.x end)\nerror(e, 0)",
+            .text = "[script error]\n[string \"codemode\"]:1: attempt to index a nil value (local 't')\n>    1 | local ok, e = pcall(function() local t = nil return t.x end)",
+        },
+    };
+    for (cases) |c| {
+        var r: Run = .init();
+        defer r.deinit();
+        try r.go(c.source, r.opts());
+        try testing.expectEqualStrings(c.text, r.result.text);
+    }
+}
+
 test "codemode: a syntax error, an unknown tool and a long source run no call" {
     var r: Run = .init();
     defer r.deinit();

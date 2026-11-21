@@ -197,7 +197,7 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
     }
     var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source), .trace = trace_of(options), .statements = try failure_module.statements(arena, &parser.ast, catalog) };
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
-    const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner, .check = check_names }) catch |e| switch (e) {
+    const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner, .check = check_names, .notes = true }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
         error.WriteFailed => return error.OutOfMemory,
@@ -260,7 +260,7 @@ pub fn stream_run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: lu
     s.* = .{ .runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .trace = trace_of(options) }, .hold = hold, .names = names };
     const host: lua_host.Host = .{ .ctx = &s.runner, .vtable = &HOST_VTABLE };
     const gate: engine.StreamGate = .{ .context = s, .check = stream_check };
-    s.end = engine.run_streamed(gpa, host, source, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &s.runner }, gate) catch |e| switch (e) {
+    s.end = engine.run_streamed(gpa, host, source, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &s.runner, .notes = true }, gate) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
         error.WriteFailed => return error.OutOfMemory,

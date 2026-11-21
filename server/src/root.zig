@@ -133,6 +133,7 @@ test {
     _ = @import("lua/eval.zig");
     _ = @import("lua/eval_ast.zig");
     _ = @import("lua/engine.zig");
+    _ = @import("lua/origin.zig");
     @import("std").testing.refAllDecls(@import("lua/table_meta.zig"));
     _ = @import("lua/support/text.zig");
     _ = @import("lua/support/json.zig");

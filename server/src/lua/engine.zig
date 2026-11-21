@@ -12,6 +12,7 @@ const host = @import("host.zig");
 const lib = @import("lib.zig");
 const Parser = @import("parser.zig").Parser;
 const lexer = @import("lexer.zig");
+const origin = @import("origin.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -107,6 +108,8 @@ pub const Options = struct {
     /// The check after the setup, before the chunk runs: a text ends the run as its error
     /// (codemode's name check against the globals the setup made).
     check: ?*const fn (ev: *Eval, tree: *const ast.Ast) Error!?[]const u8 = null,
+    /// A type error that ends the run gets its note (origin.zig): codemode's runs.
+    notes: bool = false,
 };
 
 /// Runs `source` as one chunk. Text, console lines and the returned value go to the host as
@@ -144,6 +147,7 @@ fn run_tree_in(arena: Allocator, h: host.Host, tree: ast.Ast, options: Options) 
     var ev: Eval = undefined;
     try ev.init(arena, h);
     ev.lib_ctx = options.lib_ctx;
+    ev.notes = options.notes;
     // the suspended coroutines' threads end before the run arena goes
     defer @import("coroutine.zig").shutdown(&ev);
     try lib.setup(&ev);
@@ -162,7 +166,7 @@ pub fn run_main(ev: *Eval, on_return: ?*const fn (ev: *Eval, results: []const Va
     finish_run(ev, on_return) catch |e| switch (e) {
         error.LuaError => {
             if (ev.exit_code) |code| return .{ .exited = code };
-            const msg = if (ev.err.kind == .string) value.as_str(&ev.o, ev.err) else "Lua failed";
+            const msg = if (ev.err.kind == .string) try origin.with_note(ev, value.as_str(&ev.o, ev.err)) else "Lua failed";
             _ = try fail(ev.host, msg);
             return if (ev.stopped) .stopped else .failed;
         },
@@ -264,6 +268,7 @@ pub fn run_streamed(gpa: Allocator, h: host.Host, source: lexer.Source, options:
     var ev: Eval = undefined;
     try ev.init(arena, h);
     ev.lib_ctx = options.lib_ctx;
+    ev.notes = options.notes;
     // the suspended coroutines' threads end before the run arena goes
     defer @import("coroutine.zig").shutdown(&ev);
     try lib.setup(&ev);
@@ -275,7 +280,7 @@ pub fn run_streamed(gpa: Allocator, h: host.Host, source: lexer.Source, options:
                 s.end = .{ .exited = code };
                 return s;
             }
-            const msg = if (ev.err.kind == .string) value.as_str(&ev.o, ev.err) else "Lua failed";
+            const msg = if (ev.err.kind == .string) try origin.with_note(&ev, value.as_str(&ev.o, ev.err)) else "Lua failed";
             _ = try fail(h, msg);
             s.end = if (ev.stopped) .stopped else .failed;
             return s;
