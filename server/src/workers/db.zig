@@ -136,6 +136,19 @@ pub const Mail = struct {
         return mail_kind(mail.sender, mail.call, mail.reply_to, mail.text);
     }
 
+    /// The mail as a part of its recipient's prompt: `#ID from SENDER` (a call says how to
+    /// answer; a reply names the call), then the text on the next line.
+    pub fn write_prompt(mail: *const Mail, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (mail.reply_to != 0) {
+            try writer.print("#{d} from {s}, the answer to your #{d}", .{ mail.id, mail.sender, mail.reply_to });
+        } else if (mail.call) {
+            try writer.print("#{d} from {s} (a call: answer with msg reply id {d})", .{ mail.id, mail.sender, mail.id });
+        } else {
+            try writer.print("#{d} from {s}", .{ mail.id, mail.sender });
+        }
+        try writer.print(":\n{s}", .{mail.text});
+    }
+
     pub fn deinit(mail: *Mail, gpa: std.mem.Allocator) void {
         for ([_][]const u8{ mail.sender, mail.recipient, mail.text, mail.chain, mail.failed }) |text| gpa.free(text);
         mail.* = undefined;

@@ -61,6 +61,8 @@ const AGENT_TOKEN: loop_module.Token = 2;
 /// a lost wake costs at most this delay.
 const AGENT_POLL_NS: u64 = 100 * std.time.ns_per_ms;
 const EVENTS_MAX = 16;
+/// Unread mails one worker prompt takes at most; the rest waits for the next turn.
+const WORKER_MAIL_MAX: u32 = 32;
 const READ_BYTES = 64 << 10;
 /// Bytes the Windows reader thread may hold before the loop takes them.
 const PENDING_BYTES_MAX = 2 * frame.MESSAGE_BYTES_MAX;
@@ -151,6 +153,26 @@ fn worker_run_of(arena: std.mem.Allocator, root: []const u8, id: []const u8) !?W
         if (std.mem.eql(u8, row.id, id)) return row;
     }
     return null;
+}
+
+/// A worker's prompt: what woke or resumed it (else its task), then its unread mail, which
+/// is taken (marked read) here. Mail that cannot be read stays for the next turn.
+fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun) ![]const u8 {
+    const head = if (run_row.resume_text.len > 0) run_row.resume_text else run_row.task;
+    const path = try paths.project_file(arena, paths.Os.native, root, .project_db);
+    const path_z = try arena.dupeSentinel(u8, path, 0);
+    var refusal: store.Refusal = undefined;
+    var db = store.open(.project, path_z, .read_write, &refusal) catch return head;
+    defer db.close();
+    const mails = worker_db.mail_take(db, arena, run_row.id, WORKER_MAIL_MAX) catch return head;
+    if (mails.len == 0) return head;
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try text.writer.writeAll(head);
+    for (mails) |*mail| {
+        try text.writer.writeAll("\n\n");
+        try mail.write_prompt(&text.writer);
+    }
+    return text.written();
 }
 
 /// Runs the runner until stdin ends. `args` follow `--run`. Returns the exit code.
@@ -315,7 +337,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     if (worker_run) |run_row| {
         models.set_wake(.{ .context = &loop, .function = wake_loop });
         defer models.halt();
-        const text = if (run_row.resume_text.len > 0) run_row.resume_text else run_row.task;
+        const text = try worker_prompt(arena, root, run_row);
         return worker_turn(gpa, &runner, &loop, session_id, text, out);
     }
     var reader = try frame.LineReader.init(gpa, frame.MESSAGE_BYTES_MAX);

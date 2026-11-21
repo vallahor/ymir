@@ -26,6 +26,32 @@ pub const SESSION_PREFIX = "sup:";
 /// The notice text a run gets when its turn ended without `report{}`.
 pub const NUDGE_TEXT = "Your turn ended without report{}. Send report{status, summary} now.";
 
+/// The head of a woken run's prompt; the reason follows.
+pub const WAKE_PREFIX = "[ymir wake] ";
+
+/// What ended a wait. The woken run's next prompt says it.
+pub const Wake = union(enum) {
+    message,
+    /// The call id whose answer came.
+    answer: []const u8,
+    time,
+    time_limit,
+    /// The run id that ended.
+    worker_ended: []const u8,
+    children_ended,
+
+    fn text(wake: Wake, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
+        return switch (wake) {
+            .message => gpa.dupe(u8, WAKE_PREFIX ++ "a message came"),
+            .answer => |call| std.fmt.allocPrint(gpa, WAKE_PREFIX ++ "the answer to your call #{s} came", .{call}),
+            .time => gpa.dupe(u8, WAKE_PREFIX ++ "the time came"),
+            .time_limit => gpa.dupe(u8, WAKE_PREFIX ++ "waited until the time limit"),
+            .worker_ended => |id| std.fmt.allocPrint(gpa, WAKE_PREFIX ++ "{s} ended", .{id}),
+            .children_ended => gpa.dupe(u8, WAKE_PREFIX ++ "all your workers ended"),
+        };
+    }
+};
+
 /// A tree's own limit: runs at once under session `root`, in place of the global and
 /// session limits (limits.zig).
 pub const TreeSlots = struct { root: []const u8, max: u32 };
@@ -208,7 +234,7 @@ pub const Actor = struct {
                     .reply => m.reply_to != 0 and m.reply_to == (std.fmt.parseInt(i64, run.wait_arg, 10) catch -1),
                     .none, .worker, .children, .timer, .paused => false,
                 };
-                if (wakes) try actor.wake(m.run, out);
+                if (wakes) try actor.wake(m.run, if (run.wait_kind == .reply) .{ .answer = run.wait_arg } else .message, out);
             },
             .told => |t| {
                 const run = actor.get(t.run);
@@ -221,7 +247,7 @@ pub const Actor = struct {
                     const run = &entry.run;
                     if (run.state != .sleeping or run.wait_until == 0 or run.wait_until > now_ms) continue;
                     if (run.wait_kind == .paused) continue;
-                    try actor.wake(@intCast(index), out);
+                    try actor.wake(@intCast(index), if (run.wait_kind == .timer) .time else .time_limit, out);
                 }
             },
         }
@@ -264,11 +290,11 @@ pub const Actor = struct {
                 run.wait_until = w.until_ms;
                 try out.add(.{ .persist = index });
                 // A wait for something that already happened ends at once.
-                if (w.kind == .children and actor.live_children(index) == 0) try actor.wake(index, out);
+                if (w.kind == .children and actor.live_children(index) == 0) try actor.wake(index, .children_ended, out);
                 if (w.kind == .worker) {
                     if (actor.find(w.arg)) |other| {
                         const target = actor.get(other);
-                        if (target.state.terminal() and target.told) try actor.wake(index, out);
+                        if (target.state.terminal() and target.told) try actor.wake(index, .{ .worker_ended = target.id }, out);
                     }
                 }
             },
@@ -309,7 +335,13 @@ pub const Actor = struct {
         run.wait_until = 0;
     }
 
-    fn wake(actor: *Actor, index: u32, out: *Effects) Error!void {
+    /// The run goes on in a new runner; its prompt says what woke it.
+    fn wake(actor: *Actor, index: u32, why: Wake, out: *Effects) Error!void {
+        const run = actor.get(index);
+        const text = try why.text(actor.gpa);
+        defer actor.gpa.free(text);
+        try run.set(actor.gpa, "resume_text", text);
+        run.resume_task = false;
         actor.requeue(index);
         try out.add(.{ .persist = index });
     }
@@ -389,7 +421,7 @@ pub const Actor = struct {
             .children => actor.live_children(parent) == 0,
             .none, .message, .reply, .timer, .paused => false,
         };
-        if (wakes) try actor.wake(parent, out);
+        if (wakes) try actor.wake(parent, if (waiting.wait_kind == .worker) .{ .worker_ended = run.id } else .children_ended, out);
     }
 
     /// The session at the root of a run's tree: the text after `sup:`, or "" when unknown.
@@ -599,12 +631,16 @@ test "workers actor: sleep has no process and each wait kind wakes" {
     try testing.expectEqual(State.sleeping, f.state(p));
     try f.send(.{ .mail = .{ .run = p, .sender = "yw_c" } });
     try testing.expect(f.has(.{ .spawn = p }));
+    // The new runner's prompt says what woke the run.
+    try testing.expectEqualStrings("[ymir wake] a message came", f.actor.get(p).resume_text);
+    try testing.expect(!f.actor.get(p).resume_task);
     // reply to call 42
     try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .reply, .arg = "42" } } } });
     try f.send(.{ .mail = .{ .run = p, .sender = "yw_c", .reply_to = 41 } });
     try testing.expectEqual(State.sleeping, f.state(p));
     try f.send(.{ .mail = .{ .run = p, .sender = "yw_c", .reply_to = 42 } });
     try testing.expectEqual(State.running, f.state(p));
+    try testing.expectEqualStrings("[ymir wake] the answer to your call #42 came", f.actor.get(p).resume_text);
     // timer
     try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .timer, .until_ms = f.now_ms + 50 } } } });
     try f.send(.tick);
@@ -612,6 +648,7 @@ test "workers actor: sleep has no process and each wait kind wakes" {
     f.now_ms += 50;
     try f.send(.tick);
     try testing.expectEqual(State.running, f.state(p));
+    try testing.expectEqualStrings("[ymir wake] the time came", f.actor.get(p).resume_text);
     // worker: wakes only when the end is told, not when it happens
     try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
     f.actor.get(c).report = .pass;
@@ -619,9 +656,11 @@ test "workers actor: sleep has no process and each wait kind wakes" {
     try testing.expectEqual(State.sleeping, f.state(p));
     try f.send(.{ .told = .{ .run = c } });
     try testing.expectEqual(State.running, f.state(p));
+    try testing.expectEqualStrings("[ymir wake] yw_c ended", f.actor.get(p).resume_text);
     // children: none live, wakes at once
     try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .children } } } });
     try testing.expectEqual(State.running, f.state(p));
+    try testing.expectEqualStrings("[ymir wake] all your workers ended", f.actor.get(p).resume_text);
     // paused: a tick never wakes it, only a resume
     try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .paused, .until_ms = 1 } } } });
     try f.send(.tick);

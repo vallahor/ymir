@@ -4,7 +4,8 @@
 --
 -- BIN is the ymir-server binary under test. Each case starts `BIN fake-provider`, then a host with a private HOME
 -- and `--state` root under /tmp, connects to its socket and drives sessions with the wire methods. Nothing of the
--- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan workers pin policy (default: all). The other probe
+-- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan workers pin policy restart (default:
+-- all). The other probe
 -- cases need more workers (parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
 -- fallback, sidebar, endtrash, btw, fork, oracle, two, codemode, engine, order, stream); the script prints them as
 -- skipped. Prints `ok CASE` or `FAIL CASE: why`; exit 0 when every case passed, 1 when one failed, 2 on a usage error.
@@ -20,7 +21,7 @@ if path.sep == "\\" then
   os.exit(0)
 end
 
-local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin", "policy" }
+local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin", "policy", "restart" }
 local SKIPPED = {
   parallel = "needs workers (P7)",
   claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
@@ -383,6 +384,48 @@ local function case_policy(home, project)
   if not tostring(data):find("exec rm", 1, true) then return "the run's policy: " .. tostring(data) end
 end
 
+-- restart: a waiting worker survives a host restart with no process, and mail wakes it in a new runner from its
+-- session. The run sleeps on a message wait as a worker's wait{mail=true} leaves it (the sqlite3 command line writes
+-- the row here); a new host keeps it sleeping; a mail row wakes it; the new runner's prompt says why and has the mail.
+local function case_restart(home, project)
+  local fake, url = fake_start({ "--text", "DONE" })
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local run = c:call("workers/start", { session = session, task = "first turn" }).session
+  local first = run_end(project, run)
+  c.conn:close()
+  host:kill()
+  local db = path.join(project, ".ymir", "local", "project.db")
+  local slept = proc.run({ "sqlite3", db, ("UPDATE run SET state = 'sleeping', ended = 0, data = json_set(data, " ..
+    "'$.state', 'sleeping', '$.wait_kind', 'message', '$.wait_arg', '', '$.ended_ms', 0) WHERE id = '%s'"):format(run) })
+
+  host, socket = host_start(home, url)
+  c = connect(socket)
+  session = session_of(c:call("session/create", { root = project }))
+  time.sleep(1.2)
+  local kept = project_rows(project, ("SELECT state FROM run WHERE id = '%s'"):format(run))
+  local runners = proc.run({ "pgrep", "-f", "--session " .. run })
+  local mailed = proc.run({ "sqlite3", db, ("INSERT INTO mail (at, sender, recipient, text) VALUES (%d, 'sup:%s', '%s', " ..
+    "'please go on')"):format(math.floor(time.now() * 1000), session, run) })
+  local state, data = run_end(project, run)
+  local found = proc.run({ "find", path.join(project, ".ymir"), "-path", "*" .. run .. "*", "-name", "session.db" })
+  local dumped = proc.run({ "sqlite3", (found.stdout or ""):match("[^\n]+") or "none", ".dump" })
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if first ~= "done" then return "the first turn is " .. tostring(first) end
+  if not slept.ok then return "sqlite3 update: " .. tostring(slept.error) end
+  if not (kept and kept[1] and kept[1][1] == "sleeping") then return "after the restart the run is " .. json.encode(kept) end
+  if (runners.stdout or ""):find("%d") then return "a sleeping run has a runner process: " .. runners.stdout end
+  if not mailed.ok then return "sqlite3 insert: " .. tostring(mailed.error) end
+  if state ~= "done" then return "the woken run is " .. tostring(state) .. ": " .. tostring(data) end
+  local out = dumped.stdout or ""
+  if not out:find("[ymir wake] a message came", 1, true) then return "no wake text in the run's session.db" end
+  if not out:find("please go on", 1, true) then return "no mail in the woken runner's prompt" end
+  if not out:find("first turn", 1, true) then return "the woken runner lost the first turn's session" end
+end
+
 -- The ymir-server processes (host and runners) whose command line names `state`.
 local function processes_of(state)
   local r = proc.run({ "pgrep", "-f", state })
@@ -424,7 +467,7 @@ end
 
 assert(fs.mkdir(base))
 local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan,
-  workers = case_workers, pin = case_pin, policy = case_policy }
+  workers = case_workers, pin = case_pin, policy = case_policy, restart = case_restart }
 for _, name in ipairs(CASES) do
   if want(name) then run_case(name, bodies[name]) end
 end
