@@ -1,6 +1,6 @@
 //! The lsp client against a fake language server (server/tests/lsp/fake_server.zig, built by
-//! build.zig): initialize, each request kind, a crash, a timeout, the idle stop and a missing
-//! server. Each case runs in a private temp folder.
+//! build.zig): initialize, each request kind, push and pull diagnostics, a crash, a timeout and
+//! a missing server. Each case runs in a private temp folder.
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
@@ -38,7 +38,7 @@ const Fixture = struct {
     line_finder: LineFinder = .{},
     client: Client,
 
-    const Setup = struct { idle_ns: u64 = servers_module.IDLE_NS_DEFAULT, request_ns: u64 = 10 * std.time.ns_per_s };
+    const Setup = struct { request_ns: u64 = 10 * std.time.ns_per_s };
 
     fn init(fixture: *Fixture, setup: Setup) !void {
         const io = testing.io;
@@ -49,7 +49,7 @@ const Fixture = struct {
         errdefer fixture.arena_state.deinit();
         const arena = fixture.arena_state.allocator();
         try fixture.tmp.dir.createDirPath(io, "ws/sub");
-        for ([_][]const u8{ "ws/a.fk", "ws/c.fkc", "ws/h.fkh", "ws/m.lua", "ws/sub/b.fk" }) |name| {
+        for ([_][]const u8{ "ws/a.fk", "ws/c.fkc", "ws/h.fkh", "ws/s.fks", "ws/p.fkp", "ws/f.fkf", "ws/m.lua", "ws/sub/b.fk" }) |name| {
             try fixture.tmp.dir.writeFile(io, .{ .sub_path = name, .data = SOURCE });
         }
         try fixture.tmp.dir.writeFile(io, .{ .sub_path = "ws/m.lua", .data = "local function alpha()\n  return beta(alpha)\nend\n" });
@@ -63,9 +63,12 @@ const Fixture = struct {
             \\[{{"id":"fake","extensions":[".fk"],"lsp":{{"id":"fake-lsp","markers":["fake.json"],"command":[{f},"serve"],"init":{{"probe":7}}}}}},
             \\ {{"id":"fake-crash","extensions":[".fkc"],"lsp":{{"id":"fake-crash","command":[{f},"crash"]}}}},
             \\ {{"id":"fake-hang","extensions":[".fkh"],"lsp":{{"id":"fake-hang","command":[{f},"hang"]}}}},
+            \\ {{"id":"fake-settle","extensions":[".fks"],"lsp":{{"id":"fake-settle","command":[{f},"settle"]}}}},
+            \\ {{"id":"fake-pull","extensions":[".fkp"],"lsp":{{"id":"fake-pull","command":[{f},"pull"]}}}},
+            \\ {{"id":"fake-pull-fail","extensions":[".fkf"],"lsp":{{"id":"fake-pull-fail","command":[{f},"pull_fail"]}}}},
             \\ {{"id":"lua","lsp":{{"id":"lua-missing","command":["ymir-no-such-language-server"]}}}},
             \\ {{"id":"zig","lsp":{{"id":"fake-zig","command":[{f},"serve"]}}}}]
-        , .{ fake, fake, fake, fake })});
+        , .{ fake, fake, fake, fake, fake, fake, fake })});
         try fixture.servers.start(.{
             .gpa = testing.allocator,
             .io = io,
@@ -73,7 +76,6 @@ const Fixture = struct {
             .guard = PLAIN,
             .profile = null,
             .env = &.{"PATH=/usr/bin:/bin"},
-            .idle_ns = setup.idle_ns,
         });
         fixture.client = .init(.{
             .gpa = testing.allocator,
@@ -84,7 +86,6 @@ const Fixture = struct {
             .path_env = "/usr/bin:/bin",
             .fallback = fixture.line_finder.finder(),
             .request_ns = setup.request_ns,
-            .diagnostics_ns = 2 * std.time.ns_per_s,
         });
     }
 
@@ -166,21 +167,35 @@ test "lsp client: a server that does not answer in time is stopped" {
     try testing.expectEqual(@as(u32, 0), fixture.client.sessions.items.len);
 }
 
-test "lsp client: an idle server is stopped, and the next call starts a fresh one" {
+test "lsp client: the timeouts and diagnostics waits of the doc, and no idle timer" {
+    const options: client_module.Options = .{ .gpa = testing.allocator, .io = testing.io, .clock = undefined, .servers = undefined, .workspace = "/", .path_env = "" };
+    try testing.expectEqual(60 * std.time.ns_per_s, options.init_ns);
+    try testing.expectEqual(20 * std.time.ns_per_s, options.request_ns);
+    try testing.expectEqual(3 * std.time.ns_per_s, options.push_ns);
+    try testing.expectEqual(300 * std.time.ns_per_ms, options.settle_ns);
+    try testing.expectEqual(5 * std.time.ns_per_s, options.pull_ns);
+    // A server lives until the session's agent closes: the servers have no idle setting.
+    try testing.expect(!@hasField(servers_module.Options, "idle_ns"));
+}
+
+test "lsp client: a push answer waits until no newer publish comes for the settle time" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
-    try fixture.init(.{ .idle_ns = 100 * std.time.ns_per_ms });
+    try fixture.init(.{});
     defer fixture.deinit();
-    _ = try fixture.ask(.{ .kind = .symbols, .path = "a.fk" });
-    const id = fixture.client.sessions.items[0].id;
-    var waited: u32 = 0;
-    while (waited < WAIT_MS_MAX and !fixture.servers.state(id).ended) : (waited += 10) {
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
-    }
-    try testing.expect(fixture.servers.state(id).idled);
-    const again = try fixture.ask(.{ .kind = .symbols, .path = "a.fk" });
-    try testing.expect(!again.failed);
-    try expect_contains(again.text, "function alpha");
+    const answer = try fixture.ask(.{ .kind = .diagnostics, .path = "s.fks" });
+    try expect_contains(answer.text, "s.fks:2:3: warning: fake warning settled");
+}
+
+test "lsp client: a pull server is asked; a failed pull falls back to push" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const pulled = try fixture.ask(.{ .kind = .diagnostics, .path = "p.fkp" });
+    try expect_contains(pulled.text, "p.fkp:1:4: error: fake pull");
+    const pushed = try fixture.ask(.{ .kind = .diagnostics, .path = "f.fkf" });
+    try expect_contains(pushed.text, "f.fkf:2:3: warning: fake warning v1");
 }
 
 test "lsp client: a missing server says why in one line, and the line finder answers" {

@@ -3,10 +3,13 @@
 //! - `serve` answers every request with fixed places, publishes one diagnostic per document
 //!   version and echoes the init options in its hover text;
 //! - `crash` exits with code 3 at the first request after `initialize`;
-//! - `hang` answers `initialize` and nothing after it.
+//! - `hang` answers `initialize` and nothing after it;
+//! - `settle` serves, and publishes a second diagnostic 100 ms after the first;
+//! - `pull` serves as a pull server: `textDocument/diagnostic` answers, nothing is published;
+//! - `pull_fail` is a pull server whose `textDocument/diagnostic` fails; it publishes.
 const std = @import("std");
 
-const Mode = enum { serve, crash, hang };
+const Mode = enum { serve, crash, hang, settle, pull, pull_fail };
 
 const MESSAGES_MAX: u32 = 100_000;
 const HEADER_LINES_MAX: u32 = 16;
@@ -39,23 +42,36 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, method, "initialize")) {
             const options = params.object.get("initializationOptions") orelse .null;
             try init_options.appendSlice(init.gpa, try std.json.Stringify.valueAlloc(arena, options, .{}));
-            try reply(arena, out, id.?, "{\"capabilities\":{\"definitionProvider\":true,\"referencesProvider\":true,\"hoverProvider\":true,\"documentSymbolProvider\":true},\"serverInfo\":{\"name\":\"fake\"}}");
+            const pull = mode == .pull or mode == .pull_fail;
+            try reply(arena, out, id.?, if (pull)
+                "{\"capabilities\":{\"definitionProvider\":true,\"diagnosticProvider\":{\"interFileDependencies\":false,\"workspaceDiagnostics\":false}},\"serverInfo\":{\"name\":\"fake\"}}"
+            else
+                "{\"capabilities\":{\"definitionProvider\":true,\"referencesProvider\":true,\"hoverProvider\":true,\"documentSymbolProvider\":true},\"serverInfo\":{\"name\":\"fake\"}}");
             continue;
         }
         if (std.mem.eql(u8, method, "textDocument/didOpen") or std.mem.eql(u8, method, "textDocument/didChange")) {
             const document = params.object.get("textDocument").?;
             const uri = document.object.get("uri").?.string;
             const version = document.object.get("version").?.integer;
+            if (mode == .pull) continue;
             // A log line first: the client skips notifications it does not use.
             try send(arena, out, "{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\",\"params\":{\"type\":3,\"message\":\"opened\"}}");
-            try send(arena, out, try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":{f},\"version\":{d},\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":1,\"character\":2}},\"end\":{{\"line\":1,\"character\":6}}}},\"severity\":2,\"message\":\"fake warning v{d}\"}}]}}}}", .{ std.json.fmt(uri, .{}), version, version }));
+            try publish(arena, out, uri, version, try std.fmt.allocPrint(arena, "fake warning v{d}", .{version}));
+            if (mode == .settle) {
+                io.sleep(.fromMilliseconds(100), .awake) catch {};
+                try publish(arena, out, uri, version, "fake warning settled");
+            }
             continue;
         }
         const request_id = id orelse continue;
         switch (mode) {
             .crash => return 3,
             .hang => continue,
-            .serve => {},
+            .serve, .settle, .pull, .pull_fail => {},
+        }
+        if (std.mem.eql(u8, method, "textDocument/diagnostic") and mode == .pull) {
+            try reply(arena, out, request_id, "{\"kind\":\"full\",\"items\":[{\"range\":{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":8}},\"severity\":1,\"message\":\"fake pull\"}]}");
+            continue;
         }
         if (std.mem.eql(u8, method, "shutdown")) {
             try reply(arena, out, request_id, "null");
@@ -98,6 +114,10 @@ fn read_message(arena: std.mem.Allocator, in: *std.Io.Reader) !?[]const u8 {
     const body = try arena.alloc(u8, size);
     try in.readSliceAll(body);
     return body;
+}
+
+fn publish(arena: std.mem.Allocator, out: *std.Io.Writer, uri: []const u8, version: i64, message: []const u8) !void {
+    try send(arena, out, try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":{f},\"version\":{d},\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":1,\"character\":2}},\"end\":{{\"line\":1,\"character\":6}}}},\"severity\":2,\"message\":{f}}}]}}}}", .{ std.json.fmt(uri, .{}), version, std.json.fmt(message, .{}) }));
 }
 
 fn send(arena: std.mem.Allocator, out: *std.Io.Writer, body: []const u8) !void {

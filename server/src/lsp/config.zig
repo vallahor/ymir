@@ -20,6 +20,9 @@ pub const Config = struct {
     markers: []const []const u8,
     /// The `initializationOptions` as JSON text; "null": none.
     init_json: []const u8,
+    /// The server's own diagnostics waits (`push_grace_ms`, `pull_grace_ms`); 0: the client's.
+    push_grace_ms: u32 = 0,
+    pull_grace_ms: u32 = 0,
 };
 
 /// A file's server, or the one line that says why there is none.
@@ -33,6 +36,8 @@ const LspField = struct {
     markers: ?[]const []const u8 = null,
     command: ?[]const []const u8 = null,
     init: ?std.json.Value = null,
+    push_grace_ms: ?u32 = null,
+    pull_grace_ms: ?u32 = null,
 };
 
 fn parse_names(arena: Allocator, text: ?[]const u8) Allocator.Error![]const []const u8 {
@@ -75,6 +80,8 @@ pub fn of_entry(arena: Allocator, table: *const languages.Table, entry: *const l
     var command = lsp.command;
     var markers = lsp.markers;
     var init = lsp.init;
+    var push_grace_ms = lsp.push_grace_ms;
+    var pull_grace_ms = lsp.pull_grace_ms;
     // An entry that only names the server takes the rest from the entry that describes it.
     if (command == null and lsp.id.len > 0) {
         for (table.entries) |*other| {
@@ -83,6 +90,8 @@ pub fn of_entry(arena: Allocator, table: *const languages.Table, entry: *const l
             command = described.command;
             if (markers == null) markers = described.markers;
             if (init == null) init = described.init;
+            if (push_grace_ms == null) push_grace_ms = described.push_grace_ms;
+            if (pull_grace_ms == null) pull_grace_ms = described.pull_grace_ms;
             break;
         }
     }
@@ -96,6 +105,8 @@ pub fn of_entry(arena: Allocator, table: *const languages.Table, entry: *const l
         .command = argv,
         .markers = markers orelse &.{},
         .init_json = init_json,
+        .push_grace_ms = push_grace_ms orelse 0,
+        .pull_grace_ms = pull_grace_ms orelse 0,
     } };
 }
 
@@ -149,6 +160,13 @@ test "lsp config: a server from the table, a shared server id, and the reasons f
     // No lsp entry, and no language at all.
     try testing.expect(std.mem.find(u8, (try of_path(arena, &table, "build.zig")).missing, "no language server for zig") != null);
     try testing.expect(std.mem.find(u8, (try of_path(arena, &table, "notes.qqq")).missing, "no language in the language table") != null);
+    // A server entry may set its own diagnostics waits.
+    const waits = try languages.merge(arena, &.{
+        \\[{"id":"odin","lsp":{"id":"ols","command":["ols"],"push_grace_ms":1500,"pull_grace_ms":2500}}]
+    });
+    const ols = (try of_path(arena, &waits, "a.odin")).config;
+    try testing.expectEqual(@as(u32, 1500), ols.push_grace_ms);
+    try testing.expectEqual(@as(u32, 2500), ols.pull_grace_ms);
 }
 
 test "lsp config: a program is found by path and on PATH, a missing one is null" {
