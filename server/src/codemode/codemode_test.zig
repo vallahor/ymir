@@ -190,14 +190,33 @@ test "codemode: a syntax error, an unknown tool and a long source run no call" {
     try testing.expect(std.mem.find(u8, r.result.details_json, "\"error_line\":2") != null);
     try r.go("tools.write{path='a'}\ntools.reed{path='a'}", r.opts());
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error: no code ran]\n[string \"codemode\"]:2: tools.reed is no tool"));
-    // async and await are plain names: await is the helper that gives its value.
-    try r.go("local h = 1\nreturn await(h)", r.opts());
-    try testing.expectEqualStrings("1", r.result.text);
     const long = try r.arena.allocator().alloc(u8, codemode.SOURCE_MAX + 1);
     @memset(long, ' ');
     try r.go(long, r.opts());
     try testing.expectEqualStrings("[syntax error: no code ran]\nsource exceeds 1 MiB; split the script into more runs", r.result.text);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+}
+
+test "codemode: await is an unknown name" {
+    var r: Run = .init();
+    defer r.deinit();
+    // A call of await fails as the call of any unknown global: the hint names the near names.
+    try r.go("await(1)", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings(
+        \\[script error]
+        \\[string "codemode"]:1: attempt to call a nil value (global 'await')
+        \\no code ran: the check before the run found it
+        \\hint: there is no await; the closest: wait, claim, git. signature(name) shows a call's fields.
+        \\>    1 | await(1)
+    , r.result.text);
+    // signature gives the text of any unknown name, with this name in it.
+    const arena = r.arena.allocator();
+    try r.go("return select(2, pcall(signature, 'zzzzz'))", r.opts());
+    const unknown = try std.mem.replaceOwned(u8, arena, r.result.text, "zzzzz", "await");
+    try r.go("return select(2, pcall(signature, 'await'))", r.opts());
+    try testing.expectEqualStrings("unknown tool: await; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects.", r.result.text);
+    try testing.expectEqualStrings(unknown, r.result.text);
 }
 
 test "codemode: a plain failure raises, pcall catches it, the report names the tool and the calls" {

@@ -50,9 +50,14 @@ pub const State = struct {
     dumps: std.ArrayList(Dump) = .empty,
 };
 
+/// The globals of load and the host's store.
+pub const GLOBALS = [_]struct { []const u8, value.Builtin }{
+    .{ "store", lib_store },
+    .{ "load", lib_load },
+};
+
 pub fn setup(ev: *Eval) Error!void {
-    try lib.set_fn(ev, ev.globals, "load", lib_load);
-    try lib.set_fn(ev, ev.globals, "store", lib_store);
+    for (GLOBALS) |b| try lib.set_fn(ev, ev.globals, b[0], b[1]);
     try lib.set_fn(ev, ev.string_lib, "dump", lib_dump);
 }
 

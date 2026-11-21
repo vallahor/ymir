@@ -509,12 +509,12 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
     });
 }
 
-test "codemode helpers: parallel is an unknown name, await and outcome" {
+test "codemode helpers: parallel and await are unknown names; outcome" {
     try expect_cases(&.{
         .{ .source = "return type(parallel)..' '..type(_G.parallel)", .text = "nil nil" },
         .{ .source = "return select(2, pcall(signature, 'parallel'))", .text = "unknown tool: parallel; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
         .{ .source = "return select(2, pcall(function() return parallel{} end))", .text = "[string \"codemode\"]:1: attempt to call a nil value (global 'parallel')" },
-        .{ .source = "return await(5)..' '..await(function() return 6 end)", .text = "5 6" },
+        .{ .source = "return type(await)..' '..type(_G.await)", .text = "nil nil" },
         .{ .source = "return tostring(outcome())", .text = "nil" },
         .{ .source = "tools.bash{command='make'} return outcome().exit", .text = "0" },
         .{ .source = "tools.read{path='x'} return tostring(outcome() == json.null)", .text = "true" },
