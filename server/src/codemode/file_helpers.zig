@@ -184,16 +184,17 @@ fn too_big(arena: Allocator, n: usize) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "the text is {d} bytes, over the 1 MiB of one pattern call: match per line (for l in string.lines(s) do ... end) or on parts", .{n});
 }
 
+const TOO_MANY_MATCHES_TEXT = "over 10000 matches; narrow the pattern or the files";
+
 /// Every literal occurrence of `pattern`, as (start, end) pairs.
-fn literal_matches(arena: Allocator, s: []const u8, pattern: []const u8, ints: *std.ArrayList(i64)) Allocator.Error!?[]const u8 {
+fn literal_matches(arena: Allocator, s: []const u8, pattern: []const u8, ints: *std.ArrayList(i64)) error{ TooManyMatches, OutOfMemory }!void {
     assert(pattern.len > 0);
     var pos: usize = 0;
     while (std.mem.find(u8, s[pos..], pattern)) |at| {
-        if (ints.items.len / 2 >= regex.MATCHES_MAX) return "over 10000 matches; narrow the pattern or the files";
+        if (ints.items.len / 2 >= regex.MATCHES_MAX) return error.TooManyMatches;
         try ints.appendSlice(arena, &.{ @intCast(pos + at), @intCast(pos + at + pattern.len) });
         pos += at + pattern.len;
     }
-    return null;
 }
 
 /// The text of group `g` of the match at `base`.
@@ -252,10 +253,14 @@ fn replace_text(arena: Allocator, comment: Comment, s: []const u8, pattern: []co
     if (keep) |kinds| {
         var ints: std.ArrayList(i64) = .empty;
         if (is_regex) {
-            const scanned = try regex.exec(arena, s, pattern, "", 0, regex.MATCHES_MAX, &ints, true, std.math.maxInt(usize), -1);
-            if (scanned.err) |e| return .{ .err = e };
-            groups = scanned.groups;
-        } else if (try literal_matches(arena, s, pattern, &ints)) |e| return .{ .err = e };
+            groups = regex.exec(arena, s, pattern, "", 0, regex.MATCHES_MAX, &ints, true, std.math.maxInt(usize), -1) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |e| return .{ .err = regex_call.describe(e, .{}) },
+            };
+        } else literal_matches(arena, s, pattern, &ints) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooManyMatches => return .{ .err = TOO_MANY_MATCHES_TEXT },
+        };
         const per = 2 * groups;
         var kept: std.ArrayList(i64) = .empty;
         var m: usize = 0;
@@ -276,7 +281,11 @@ fn replace_text(arena: Allocator, comment: Comment, s: []const u8, pattern: []co
         }
     } else {
         var res: regex_call.Result = .{};
-        if (try regex_call.run(arena, .{ .op = if (is_regex) 's' else 'l', .pattern = pattern, .repl = repl, .s = s }, &res)) |e| return .{ .err = e };
+        var diagnostics: regex_call.Diagnostics = .{};
+        regex_call.run(arena, .{ .op = if (is_regex) 's' else 'l', .pattern = pattern, .repl = repl, .s = s }, &res, &diagnostics) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |e| return .{ .err = regex_call.describe(e, diagnostics) },
+        };
         groups = res.groups;
         out.count = @intCast(res.count);
         if (res.count > 0) out.first = @intCast(res.first);
@@ -294,9 +303,11 @@ const Matches = struct { ints: []const i64 = &.{}, per: usize = 2, err: []const 
 fn line_matches(arena: Allocator, s: []const u8, pattern: []const u8) Allocator.Error!Matches {
     if (s.len + pattern.len > TEXT_MAX) return .{ .err = try too_big(arena, s.len) };
     var ints: std.ArrayList(i64) = .empty;
-    const scanned = try regex.exec(arena, s, pattern, "m", 0, regex.MATCHES_MAX, &ints, true, std.math.maxInt(usize), -1);
-    if (scanned.err) |e| return .{ .err = e };
-    return .{ .ints = ints.items, .per = 2 * scanned.groups };
+    const groups = regex.exec(arena, s, pattern, "m", 0, regex.MATCHES_MAX, &ints, true, std.math.maxInt(usize), -1) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |e| return .{ .err = regex_call.describe(e, .{}) },
+    };
+    return .{ .ints = ints.items, .per = 2 * groups };
 }
 
 const Found1 = struct { at: usize = 0, found: bool = false, err: []const u8 = "" };

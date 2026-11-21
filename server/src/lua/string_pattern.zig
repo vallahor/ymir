@@ -79,7 +79,11 @@ fn re_call(ev: *Eval, op: u8, kind: Kind, sv: Value, pv: Value, repl: Value, fla
     };
     try eval.check_stop(ev, 0);
     var res: call.Result = .{};
-    if (try call.run(ev.arena, req, &res)) |e| return eval.throw(ev, e);
+    var diagnostics: call.Diagnostics = .{};
+    call.run(ev.arena, req, &res, &diagnostics) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |e| return eval.throw(ev, call.describe(e, diagnostics)),
+    };
     if (op == 's' or op == 'l') {
         const out = try ev.arena.alloc(Value, 3);
         out[0] = try value.str_copy(&ev.o, ev.arena, res.out);

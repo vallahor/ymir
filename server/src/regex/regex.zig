@@ -22,17 +22,31 @@ pub const RESULT_MAX = 16 << 20; // REGEX_RESULT_MAX: a gsub result
 /// The stack buffer of one compile; a larger compile goes on in the arena.
 const COMPILE_BUFFER_SIZE = 16 << 10;
 
-const MATCH_LIMIT_TEXT = "regex match limit: over 10000 matches; match per line (for l in string.lines(s)) or narrow the pattern";
+/// A pattern that does not compile, or a limit of the run; call.zig `describe` gives its text.
+pub const ExecError = error{
+    PatternTooLong,
+    InitPastEnd,
+    UnknownFlag,
+    PosixClass,
+    NestTooDeep,
+    ProgramTooBig,
+    BadRegex,
+    SubjectTooLarge,
+    MemoryLimit,
+    WorkLimit,
+    RegexMatchLimit,
+    IntsLimit,
+};
 
 /// The matches of pattern in s from byte init (0-based), at most
 /// max_matches. out gets, per match, the byte offsets (start, end; -1 when a group did not
 /// take part) of the whole match and of each group. flags: i (ignore case), x (ignore spaces),
 /// b (bytes, not UTF-8), m (^ and $ at each line). strict: more than max_matches matches is
 /// an error. out_max bounds out's length. last: where the previous match of the same scan
-/// ended (-1: none): an empty match there is refused.
-pub fn exec(gpa: Allocator, s: []const u8, pattern_in: []const u8, flag_text_in: []const u8, init: isize, max_matches: usize, out: *std.ArrayList(i64), strict: bool, out_max: usize, last: isize) Allocator.Error!match.Scanned {
-    if (pattern_in.len > PATTERN_MAX) return .{ .groups = 0, .err = "pattern limit (4096 bytes)" };
-    if (init < 0 or init > s.len) return .{ .groups = 0, .err = "init is past the end of the string" };
+/// ended (-1: none): an empty match there is refused. Returns the groups per match.
+pub fn exec(gpa: Allocator, s: []const u8, pattern_in: []const u8, flag_text_in: []const u8, init: isize, max_matches: usize, out: *std.ArrayList(i64), strict: bool, out_max: usize, last: isize) (ExecError || Allocator.Error)!usize {
+    if (pattern_in.len > PATTERN_MAX) return error.PatternTooLong;
+    if (init < 0 or init > s.len) return error.InitPastEnd;
     var pattern = pattern_in;
     // (?i), (?m), (?x) or a mix at the start, as RE2 writes them: the same as the flags argument
     var inline_flags: []const u8 = "";
@@ -52,10 +66,10 @@ pub fn exec(gpa: Allocator, s: []const u8, pattern_in: []const u8, flag_text_in:
             'x' => flags.ignore_whitespace = true,
             'b' => flags.unicode = false,
             'm' => multiline = true,
-            else => return .{ .groups = 0, .err = "unknown flag: flags are i (ignore case), m (^ and $ at each line) and x (ignore spaces)" },
+            else => return error.UnknownFlag,
         };
     }
-    if (check_syntax(pattern)) |e| return .{ .groups = 0, .err = e };
+    try check_syntax(pattern);
     // Unicode mode must not see invalid UTF-8; byte mode reads one byte per step
     if (!std.unicode.utf8ValidateSlice(s) or !std.unicode.utf8ValidateSlice(pattern)) flags.unicode = false;
 
@@ -76,11 +90,7 @@ pub fn exec(gpa: Allocator, s: []const u8, pattern_in: []const u8, flag_text_in:
         }
         compiled = b.items;
     }
-    const program = pike.create(arena, compiled, flags) catch |e| return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.ProgramTooBig => .{ .groups = 0, .err = "pattern too large once compiled (repeat counts multiply it)" },
-        error.BadRegex => .{ .groups = 0, .err = BAD_REGEX_TEXT },
-    };
+    const program = try pike.create(arena, compiled, flags);
     const groups = program.save_top / 2 + 1;
     var m = try pike.Machine.init(gpa, &program, RUN_BYTES);
     defer m.deinit(gpa);
@@ -100,18 +110,16 @@ pub fn exec(gpa: Allocator, s: []const u8, pattern_in: []const u8, flag_text_in:
             line_start = line_end + 1;
             continue;
         }
-        if (try segment(&scan, s, line_start, line_end, @max(from, line_start), limit)) |e| return .{ .groups = groups, .err = e };
+        try segment(&scan, s, line_start, line_end, @max(from, line_start), limit);
         if (!multiline) break;
         line_start = line_end + 1;
     }
-    if (scan.found > max_matches) return .{ .groups = groups, .err = MATCH_LIMIT_TEXT };
-    return .{ .groups = groups };
+    if (scan.found > max_matches) return error.RegexMatchLimit;
+    return groups;
 }
 
-const BAD_REGEX_TEXT = "bad regex: check ( ) [ ] { } and escapes; RE2-like syntax: \\d \\w \\s \\b, (?:...), (?i) at the start, *? +?; no backreferences, lookaround or \\x escapes; at most 9 groups";
-
 /// POSIX classes and the group depth, checked before the parse.
-fn check_syntax(pattern: []const u8) ?[]const u8 {
+fn check_syntax(pattern: []const u8) error{ PosixClass, NestTooDeep }!void {
     var depth: usize = 0;
     var escaped = false;
     for (pattern, 0..) |c, i| {
@@ -120,13 +128,12 @@ fn check_syntax(pattern: []const u8) ?[]const u8 {
         } else if (c == '\\') {
             escaped = true;
         } else if (c == '[' and posix_class(pattern[i + 1 ..])) {
-            return "POSIX classes such as [[:alpha:]] are not supported: use [A-Za-z], \\d, \\w or \\s";
+            return error.PosixClass;
         } else if (c == '(') {
             depth += 1;
-            if (depth > DEPTH_MAX) return "pattern nests groups too deep (64)";
+            if (depth > DEPTH_MAX) return error.NestTooDeep;
         } else if (c == ')') depth -|= 1;
     }
-    return null;
 }
 
 /// The state of one exec across its segments. Its pointers live for the exec call (rule 4).
@@ -144,7 +151,7 @@ const Scan = struct {
 };
 
 /// The matches in s[start..end] (a subject of its own) from byte from; offsets in out are of s.
-fn segment(scan: *Scan, whole: []const u8, start: usize, end: usize, from: usize, max_matches: usize) Allocator.Error!?[]const u8 {
+fn segment(scan: *Scan, whole: []const u8, start: usize, end: usize, from: usize, max_matches: usize) (error{ SubjectTooLarge, MemoryLimit, WorkLimit, IntsLimit } || Allocator.Error)!void {
     const s = whole[start..end];
     assert(from >= start);
     var pos = from - start;
@@ -152,15 +159,13 @@ fn segment(scan: *Scan, whole: []const u8, start: usize, end: usize, from: usize
     // bounded: pos grows each pass
     while (scan.found < max_matches and pos <= s.len) {
         const left = s.len - pos + 1;
-        if (left * ops > RUN_CELLS) {
-            return "regex subject too large for this pattern: match per line (for l in string.lines(s)), or simplify the pattern";
-        }
+        if (left * ops > RUN_CELLS) return error.SubjectTooLarge;
         const r = pike.run(scan.gpa, scan.m, scan.p, s, pos, scan.unicode) catch |e| switch (e) {
-            error.Over => return "regex memory limit: match per line (for l in string.lines(s)), or use fewer groups ((?:...) does not capture)",
+            error.Over => return error.MemoryLimit,
             error.OutOfMemory => return error.OutOfMemory,
         };
         scan.cells += (r.stop - pos + 1) * ops;
-        if (scan.cells > CALL_CELLS) return "regex work limit for one call: match per line (for l in string.lines(s)), or simplify the pattern";
+        if (scan.cells > CALL_CELLS) return error.WorkLimit;
         var a: i64 = -1;
         var b: i64 = -1;
         if (r.matched) {
@@ -171,7 +176,7 @@ fn segment(scan: *Scan, whole: []const u8, start: usize, end: usize, from: usize
         const st: i64 = @intCast(start);
         // an empty match right after the previous match is not a new one (Lua 5.4)
         if (!(a == b and st + a == scan.last_end)) {
-            if (scan.out.items.len + 2 * scan.groups > scan.out_max) return "regex match limit (too many matches x groups in one call)";
+            if (scan.out.items.len + 2 * scan.groups > scan.out_max) return error.IntsLimit;
             try scan.out.ensureUnusedCapacity(scan.gpa, 2 * scan.groups);
             for (0..scan.groups) |g| {
                 const x = r.saved[2 * g];
@@ -192,7 +197,6 @@ fn segment(scan: *Scan, whole: []const u8, start: usize, end: usize, from: usize
         if (scan.unicode) size = std.unicode.utf8ByteSequenceLength(s[au]) catch 1;
         pos = au + size;
     }
-    return null;
 }
 
 /// s starts with ":name:]" (after a "["): a POSIX class.
@@ -213,14 +217,12 @@ test "exec reports matches, groups and errors" {
     const gpa = testing.allocator;
     var out: std.ArrayList(i64) = .empty;
     defer out.deinit(gpa);
-    var r = try exec(gpa, "key = value", "(\\w+) = (\\w+)", "", 0, 1, &out, false, INTS_MAX, -1);
-    try testing.expectEqual(@as(usize, 3), r.groups);
+    const groups = try exec(gpa, "key = value", "(\\w+) = (\\w+)", "", 0, 1, &out, false, INTS_MAX, -1);
+    try testing.expectEqual(@as(usize, 3), groups);
     try testing.expectEqualSlices(i64, &.{ 0, 11, 0, 3, 6, 11 }, out.items);
     out.clearRetainingCapacity();
-    r = try exec(gpa, "a\nb", "^\\w$", "m", 0, 10, &out, false, INTS_MAX, -1);
+    _ = try exec(gpa, "a\nb", "^\\w$", "m", 0, 10, &out, false, INTS_MAX, -1);
     try testing.expectEqualSlices(i64, &.{ 0, 1, 2, 3 }, out.items);
-    r = try exec(gpa, "x", "[[:alpha:]]", "", 0, 1, &out, false, INTS_MAX, -1);
-    try testing.expect(r.err != null);
-    r = try exec(gpa, "x", "(", "", 0, 1, &out, false, INTS_MAX, -1);
-    try testing.expectEqualStrings(BAD_REGEX_TEXT, r.err.?);
+    try testing.expectError(error.PosixClass, exec(gpa, "x", "[[:alpha:]]", "", 0, 1, &out, false, INTS_MAX, -1));
+    try testing.expectError(error.BadRegex, exec(gpa, "x", "(", "", 0, 1, &out, false, INTS_MAX, -1));
 }
