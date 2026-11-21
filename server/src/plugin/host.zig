@@ -22,6 +22,7 @@ const registry_module = @import("registry.zig");
 const descriptor_module = @import("descriptor.zig");
 const invoke_module = @import("invoke.zig");
 const lua_plugin = @import("lua_plugin.zig");
+const service_module = @import("service.zig");
 
 const Package = package_module.Package;
 const Registry = registry_module.Registry;
@@ -42,6 +43,8 @@ pub const Options = struct {
     /// The canonical working-tree root: the key of the consent.
     root: []const u8,
     built_in_providers: []const []const u8 = &.{},
+    /// The transport and credentials of service tools; null: a service tool call fails.
+    services: ?service_module.Services = null,
 };
 
 /// One installed package as the discovery saw it.
@@ -73,6 +76,7 @@ pub const Host = struct {
     root: []u8,
     /// The harness a Lua plugin's `ymir.call` reaches; null: the call is refused.
     harness: ?lua_plugin.Harness = null,
+    services: ?service_module.Services,
     registry: Registry,
     /// The loaded packages of the published set, in plugin id order. The slice never moves
     /// while it is published: a reload makes a new one.
@@ -94,6 +98,7 @@ pub const Host = struct {
             .plugins_dir = plugins_dir,
             .store_path = store_path,
             .root = root,
+            .services = options.services,
             .registry = .init(gpa, options.built_in_providers),
         };
     }
@@ -366,13 +371,23 @@ pub const Host = struct {
     }
 
     /// Calls the published tool `plugin__<plugin>__<tool>` with its final arguments. The
-    /// caller has passed the policy gate.
+    /// caller has passed the policy gate. A service tool's requests go out here, and only here;
+    /// other calls wait for them.
     pub fn call_tool(host: *Host, arena: Allocator, name: []const u8, args_json: []const u8) Allocator.Error!Outcome {
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
         const entry = host.registry.find_tool(name) orelse
             return .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "no plugin tool {s}", .{name}) };
-        const operation = try std.fmt.allocPrint(arena, "tool.{s}", .{entry.descriptor.tool.id});
+        const tool = entry.descriptor.tool;
+        if (tool.service) |service| {
+            const services = host.services orelse return .{ .is_error = true, .text = "this server sends no service requests for plugin tools" };
+            const plugin = switch (try host.active_plugin(arena, entry.plugin)) {
+                .plugin => |plugin| plugin,
+                .refused => |outcome| return outcome,
+            };
+            return service_module.call(arena, plugin, tool.id, service, args_json, services);
+        }
+        const operation = try std.fmt.allocPrint(arena, "tool.{s}", .{tool.id});
         return host.call(arena, entry.plugin, operation, args_json);
     }
 
@@ -390,12 +405,22 @@ pub const Host = struct {
     }
 
     fn call(host: *Host, arena: Allocator, plugin: []const u8, operation: []const u8, input: []const u8) Allocator.Error!Outcome {
+        return switch (try host.active_plugin(arena, plugin)) {
+            .plugin => |active| active.invoke(arena, operation, input),
+            .refused => |outcome| outcome,
+        };
+    }
+
+    const Active = union(enum) { plugin: invoke_module.Plugin, refused: Outcome };
+
+    /// The active, not disabled plugin `plugin`, or the error outcome of a call to it.
+    fn active_plugin(host: *Host, arena: Allocator, plugin: []const u8) Allocator.Error!Active {
         const index = host.active_index(plugin) orelse
-            return .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "the plugin {s} is not active", .{plugin}) };
+            return .{ .refused = .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "the plugin {s} is not active", .{plugin}) } };
         if (host.revoked.isSet(index)) {
-            return .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "the plugin {s} is disabled", .{plugin}) };
+            return .{ .refused = .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "the plugin {s} is disabled", .{plugin}) } };
         }
-        return host.active[index].as_plugin().invoke(arena, operation, input);
+        return .{ .plugin = host.active[index].as_plugin() };
     }
 
     /// The published tools: the entries of kind tool, in plugin id order.
@@ -527,10 +552,15 @@ const Fixture = struct {
     }
 
     fn host(fixture: *Fixture, root: []const u8) !Host {
+        return fixture.host_with(root, null);
+    }
+
+    fn host_with(fixture: *Fixture, root: []const u8, services: ?service_module.Services) !Host {
         return .init(testing.allocator, testing.io, .{
             .plugins_dir = try fixture.path("state/plugins"),
             .store_path = try fixture.path("state/plugins.db"),
             .root = root,
+            .services = services,
         });
     }
 
@@ -773,4 +803,160 @@ test "plugin host: inspect shows an active plugin" {
     try fixture.activate(&host);
     const report = try host.inspect(fixture.arena());
     try testing.expect(std.mem.find(u8, report, "\"trusted\":true,\"enabled\":true,\"active\":true") != null);
+}
+/// A service tool: `tool.search` builds two GET requests from the arguments, and
+/// `tool.search.response` returns what it got.
+const SERVICE_ENTRY =
+    \\return function(operation, input)
+    \\  if operation == "register" then
+    \\    return ymir.json.encode(ymir.json.array({
+    \\      {kind = "tool", id = "search", description = "Searches", input_schema = "{}",
+    \\       service_version = 1, base = "https://jira.example/", key_env = "YMIR_TEST_KEY"},
+    \\      {kind = "tool", id = "bad", description = "Escapes", input_schema = "{}",
+    \\       service_version = 1, base = "https://jira.example", key_env = "YMIR_TEST_KEY"}}))
+    \\  end
+    \\  if operation == "tool.search" then
+    \\    local q = ymir.json.decode(input).q
+    \\    return ymir.json.encode({kind = "http", timeout_ms = 5000, requests = ymir.json.array({
+    \\      {method = "GET", path = "/rest/search?q=" .. q},
+    \\      {method = "POST", path = "/rest/issue", body = "{}", headers = ymir.json.array({{name = "Content-Type", value = "application/json"}})}})})
+    \\  end
+    \\  if operation == "tool.bad" then
+    \\    return ymir.json.encode({kind = "http", requests = ymir.json.array({{method = "GET", path = "//evil.example/x"}})})
+    \\  end
+    \\  if operation == "tool.search.response" then return ymir.json.encode({got = input}) end
+    \\  error("no operation " .. operation)
+    \\end
+;
+
+/// Records each send and answers 200 with the request path, or fails every send.
+const FakeTransport = struct {
+    sends: u32 = 0,
+    fail: bool = false,
+    url: [128]u8 = undefined,
+    url_len: usize = 0,
+    authorization: [64]u8 = undefined,
+    authorization_len: usize = 0,
+
+    fn transport(fake: *FakeTransport) service_module.Transport {
+        return .{ .context = fake, .send_fn = send };
+    }
+
+    fn send(context: *anyopaque, arena: Allocator, request: service_module.Send) service_module.Transport.Error!service_module.Response {
+        const fake: *FakeTransport = @ptrCast(@alignCast(context));
+        fake.sends += 1;
+        if (fake.fail) return error.Transport;
+        fake.url_len = @min(request.url.len, fake.url.len);
+        @memcpy(fake.url[0..fake.url_len], request.url[0..fake.url_len]);
+        fake.authorization_len = @min(request.authorization.len, fake.authorization.len);
+        @memcpy(fake.authorization[0..fake.authorization_len], request.authorization[0..fake.authorization_len]);
+        return .{ .status = if (request.method == .POST) 201 else 200, .body = try arena.dupe(u8, request.url[request.origin.len..]) };
+    }
+};
+
+/// The credential `YMIR_TEST_KEY`, or none.
+fn test_credential(context: *const anyopaque, name: []const u8) ?[]const u8 {
+    const set: *const bool = @ptrCast(@alignCast(context));
+    if (!set.* or !std.mem.eql(u8, name, "YMIR_TEST_KEY")) return null;
+    return "secret-token";
+}
+
+const CREDENTIAL_SET: bool = true;
+const CREDENTIAL_UNSET: bool = false;
+
+fn service_host(fixture: *Fixture, fake: *FakeTransport, credential: *const bool) !Host {
+    try fixture.write_source(MANIFEST, SERVICE_ENTRY);
+    var host_state = try fixture.host_with(fixture.base, .{
+        .transport = fake.transport(),
+        .credentials = .{ .context = credential, .get_fn = test_credential },
+    });
+    errdefer host_state.deinit();
+    try fixture.activate(&host_state);
+    return host_state;
+}
+
+test "plugin host: a service tool sends its requests with the credential and maps the responses" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var fake: FakeTransport = .{};
+    var host_state = try service_host(&fixture, &fake, &CREDENTIAL_SET);
+    defer host_state.deinit();
+    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a%20b\"}");
+    try testing.expect(!outcome.is_error);
+    try testing.expectEqual(@as(u32, 2), fake.sends);
+    try testing.expectEqualStrings("https://jira.example/rest/issue", fake.url[0..fake.url_len]);
+    try testing.expectEqualStrings("Bearer secret-token", fake.authorization[0..fake.authorization_len]);
+    // The response callback gets the statuses and bodies in request order, never the credential.
+    try testing.expect(std.mem.find(u8, outcome.text, "{\\\"status\\\":200,\\\"body\\\":\\\"/rest/search?q=a%20b\\\"},{\\\"status\\\":201") != null);
+    try testing.expect(std.mem.find(u8, outcome.text, "secret-token") == null);
+}
+
+test "plugin host: a service envelope that leaves the origin sends nothing" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var fake: FakeTransport = .{};
+    var host_state = try service_host(&fixture, &fake, &CREDENTIAL_SET);
+    defer host_state.deinit();
+    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__bad", "{}");
+    try testing.expect(outcome.is_error);
+    try testing.expect(std.mem.find(u8, outcome.text, "the path starts with //") != null);
+    try testing.expectEqual(@as(u32, 0), fake.sends);
+}
+
+test "plugin host: a service tool with no credential sends nothing" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var fake: FakeTransport = .{};
+    var host_state = try service_host(&fixture, &fake, &CREDENTIAL_UNSET);
+    defer host_state.deinit();
+    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a\"}");
+    try testing.expect(outcome.is_error);
+    try testing.expect(std.mem.find(u8, outcome.text, "the credential variable YMIR_TEST_KEY is not set") != null);
+    try testing.expectEqual(@as(u32, 0), fake.sends);
+}
+
+test "plugin host: a failed service request stops the operation and is not sent again" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var fake: FakeTransport = .{ .fail = true };
+    var host_state = try service_host(&fixture, &fake, &CREDENTIAL_SET);
+    defer host_state.deinit();
+    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a\"}");
+    try testing.expect(outcome.is_error);
+    try testing.expect(std.mem.find(u8, outcome.text, "request 1 failed (Transport)") != null);
+    try testing.expectEqual(@as(u32, 1), fake.sends);
+}
+
+test "plugin host: a command call of a service plugin sends nothing" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var fake: FakeTransport = .{};
+    var host_state = try service_host(&fixture, &fake, &CREDENTIAL_SET);
+    defer host_state.deinit();
+    _ = try host_state.command(fixture.arena(), "demo", "search", "{}");
+    try testing.expectEqual(@as(u32, 0), fake.sends);
+}
+
+test "plugin host: a service tool on a host with no service I/O fails" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.write_source(MANIFEST, SERVICE_ENTRY);
+    var host_state = try fixture.host(fixture.base);
+    defer host_state.deinit();
+    try fixture.activate(&host_state);
+    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a\"}");
+    try testing.expect(outcome.is_error);
+    try testing.expectEqualStrings("this server sends no service requests for plugin tools", outcome.text);
 }

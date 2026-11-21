@@ -166,6 +166,23 @@ object, inside a JSON string.
 3. On allow, `tool.<id>` gets the final arguments as its input.
 4. Its JSON text is the tool result. A failure is an error. An `is_error` member in the result is plain data.
 
+A service tool adds `"service_version":1`, `"base"` and `"key_env"` to the descriptor (`server/src/plugin/service.zig`).
+`base` is one HTTP(S) origin: a scheme, a host and a port, with no user, path, query or fragment. `key_env` is the
+name of the environment variable that holds a bearer credential; the plugin never sees the credential.
+
+1. After the policy check, `tool.<id>` gets the final arguments and returns a request envelope:
+   `{"kind":"http","requests":[{"method","path","body?","headers?":[{"name","value"}]}],"timeout_ms"}`.
+2. The server checks the whole envelope before it sends anything: 1 to 16 requests; `GET`, `POST`, `PUT`, `PATCH` or
+   `DELETE`; a `path` that starts with one `/`, with no encoded slash, backslash or dot before the query and no encoded
+   NUL, CR or LF; at most 32 headers, none that the server owns (`Authorization`, `Cookie`, `Host`, `Connection`,
+   `Content-Length`, `Proxy-*` and the like); `timeout_ms` 1 to 60000 (default 10000).
+3. The server adds `Authorization: Bearer <credential>` and sends the requests to the origin in order. It follows no
+   redirect and uses no proxy. A transport failure, a timeout or a body over 1 MiB stops the operation; requests sent
+   before it are not undone and are never sent again.
+4. `tool.<id>.response` gets `{"responses":[{"status","body"}]}` in request order and returns the tool result.
+
+Only a tool call sends requests: a command call or the plugin check never does. `"kind":"websocket"` is refused.
+
 ### Context
 
 The descriptor: `{"kind":"context","id","hook"}`, with `hook` `before_request` or `fold`.

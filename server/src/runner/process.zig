@@ -304,11 +304,14 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // the runner, which call them.
     const built_in = try arena.alloc([]const u8, descriptor_module.BUILT_IN.len);
     for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
+    var service_http: plugin.service.HttpTransport = .init(gpa, io);
+    defer service_http.deinit();
     var plugins: plugin.host.Host = try .init(gpa, io, .{
         .plugins_dir = try layout.file(arena, os, plugin.host.PLUGINS_FOLDER),
         .store_path = try layout.file(arena, os, plugin.consent.STORE_FILE),
         .root = root,
         .built_in_providers = built_in,
+        .services = .{ .transport = service_http.transport(), .credentials = .of_environ(init.environ_map) },
     });
     defer plugins.deinit();
     // The agent's tools: the harness and MCP tools, and codemode over them plus scout and lsp.

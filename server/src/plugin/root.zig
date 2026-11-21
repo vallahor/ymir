@@ -13,6 +13,7 @@ pub const check = @import("check.zig");
 pub const consent = @import("consent.zig");
 pub const host = @import("host.zig");
 pub const cli = @import("cli.zig");
+pub const service = @import("service.zig");
 
 test {
     _ = manifest;
@@ -26,5 +27,6 @@ test {
     _ = check;
     _ = consent;
     _ = host;
+    _ = service;
     _ = @import("custom_wire_test.zig");
 }
