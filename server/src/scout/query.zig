@@ -60,6 +60,33 @@ pub const Bounds = struct {
     packet_bytes_max: u32 = PACKET_BYTES_MAX,
 };
 
+/// The semantic seam of scout: the references a language server resolves for a definition.
+/// The lsp tool gives one (lsp/tool.zig); without it, references come from syntax.
+pub const Semantic = struct {
+    context: *anyopaque,
+    /// The uses of `name`, defined at `path`:`line` (1-based); rows or the one line why none.
+    references: *const fn (context: *anyopaque, arena: Allocator, path: []const u8, line: u32, name: []const u8) Allocator.Error!SemanticAnswer,
+};
+
+pub const SemanticRow = struct {
+    /// Relative to the project root, as scout paths are; a row outside the scan is left out.
+    path: []const u8,
+    /// 1-based.
+    line: u32,
+};
+
+pub const SemanticAnswer = union(enum) {
+    rows: []const SemanticRow,
+    /// No server answered: the one line that says why.
+    missing: []const u8,
+};
+
+/// Semantic calls one scout call makes at most; past it, syntax answers.
+const SEMANTIC_CALLS_MAX: u32 = 2;
+/// The line of a references result the language server answered.
+pub const SEMANTIC_LINE = "References from the language server.";
+const SEMANTIC_SPENT = "lsp: the semantic calls of this scout call are spent (at most 2); narrow queries; syntax answers.";
+
 pub const View = enum { compact, full };
 
 pub const Target = struct {
@@ -348,6 +375,8 @@ const Scan = struct {
     tree: Tree,
     finder: Finder,
     bounds: Bounds,
+    semantic: ?Semantic = null,
+    semantic_calls: u32 = 0,
     entries_left: u32,
     source_left: u32,
     parses: u32 = 0,
@@ -833,6 +862,17 @@ fn references(scan: *Scan, q: Query, r: *QueryResult, sources: []Source, full: b
     r.groups.clearRetainingCapacity();
     r.more = false;
     r.next = 0;
+    if (scan.semantic) |semantic| {
+        if (scan.semantic_calls < SEMANTIC_CALLS_MAX) {
+            scan.semantic_calls += 1;
+            switch (try semantic.references(semantic.context, arena, s.path, s.first, s.name)) {
+                .rows => |rows| return semantic_references(scan, q, r, sources, full, rows),
+                .missing => |why| r.lsp_line = why,
+            }
+        } else {
+            r.lsp_line = SEMANTIC_SPENT;
+        }
+    }
     var word = s.name;
     if (std.mem.findLastAny(u8, word, ".:")) |cut| word = word[cut + 1 ..];
     var count: u32 = 0;
@@ -854,6 +894,37 @@ fn references(scan: *Scan, q: Query, r: *QueryResult, sources: []Source, full: b
             }
             count += 1;
         }
+    }
+    if (count == 0) r.status = .no_match;
+    r.hits = count;
+    r.more = count > q.offset + q.limit;
+    if (r.more) r.next = q.offset + q.limit;
+}
+
+/// The rows of the language server's references, with their source lines.
+fn semantic_references(scan: *Scan, q: Query, r: *QueryResult, sources: []Source, full: bool, rows: []const SemanticRow) Allocator.Error!void {
+    const arena = scan.arena;
+    r.coverage = .semantic;
+    r.lsp_line = SEMANTIC_LINE;
+    var count: u32 = 0;
+    var lines_index: ?usize = null;
+    var lines: []const []const u8 = &.{};
+    for (rows) |row| {
+        const index = find_source(sources, row.path) orelse continue;
+        const source = &sources[index];
+        if (count >= q.offset and count - q.offset < q.limit) {
+            if (lines_index == null or lines_index.? != index) {
+                lines = try line_finder.split_lines(arena, source.data);
+                lines_index = index;
+            }
+            if (row.line == 0 or row.line > lines.len) continue;
+            const line = lines[row.line - 1];
+            const g = try r.group(arena, source.path);
+            g.language = source.language;
+            const text = if (full) line else try clip(arena, line, LINE_BYTES_MAX);
+            try g.ranges.append(arena, .{ .path = source.path, .first = row.line, .last = row.line, .text = text });
+        }
+        count += 1;
     }
     if (count == 0) r.status = .no_match;
     r.hits = count;
@@ -1039,8 +1110,9 @@ pub const Result = struct {
     files_cut: bool,
 };
 
-/// Runs a parsed request over `tree`, reading definitions through `finder`.
-pub fn run(arena: Allocator, tree: Tree, finder: Finder, request: Request, bounds: Bounds) Allocator.Error!Outcome {
+/// Runs a parsed request over `tree`, reading definitions through `finder` and references
+/// through `semantic` when given.
+pub fn run(arena: Allocator, tree: Tree, finder: Finder, request: Request, bounds: Bounds, semantic: ?Semantic) Allocator.Error!Outcome {
     assert(request.roots.len > 0 and request.roots.len <= ROOTS_MAX);
     assert(request.queries.len > 0 and request.queries.len <= QUERIES_MAX);
     for (request.roots) |root| {
@@ -1051,6 +1123,7 @@ pub fn run(arena: Allocator, tree: Tree, finder: Finder, request: Request, bound
         .tree = tree,
         .finder = finder,
         .bounds = bounds,
+        .semantic = semantic,
         .entries_left = bounds.entries_max,
         .source_left = bounds.source_bytes_max,
     };

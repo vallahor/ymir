@@ -67,6 +67,15 @@ pub const agent = struct {
 };
 
 /// The host: client connections, routing to the session runners, fan-out and subscribe reads.
+/// The language servers behind `lsp{}`: framing, the table's servers, their processes, the client.
+pub const lsp = struct {
+    pub const rpc = @import("lsp/rpc.zig");
+    pub const config = @import("lsp/config.zig");
+    pub const servers = @import("lsp/servers.zig");
+    pub const client = @import("lsp/client.zig");
+    pub const tool = @import("lsp/tool.zig");
+};
+
 pub const host = struct {
     pub const host = @import("host/host.zig");
     pub const runners = @import("host/runners.zig");
@@ -135,6 +144,12 @@ test {
     _ = @import("scout/store.zig");
     _ = @import("scout/tree.zig");
     _ = @import("scout/scout_test.zig");
+    _ = lsp.rpc;
+    _ = lsp.config;
+    _ = lsp.servers;
+    _ = lsp.client;
+    _ = lsp.tool;
+    _ = @import("lsp/lsp_test.zig");
     _ = paths;
     _ = project;
     _ = lifeline;

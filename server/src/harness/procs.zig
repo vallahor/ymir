@@ -974,7 +974,7 @@ fn send_all(socket: Fd, command: []const u8) bool {
 
 /// A Unix socket pair: [0] the harness's end (non-blocking), [1] the shell's. Both close on
 /// exec; macOS: no SIGPIPE on the harness's end.
-fn socket_pair() ?[2]Fd {
+pub fn socket_pair() ?[2]Fd {
     if (IS_WINDOWS) return null;
     const c = std.c;
     var pair: [2]Fd = undefined;

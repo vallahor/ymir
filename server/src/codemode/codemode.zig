@@ -246,6 +246,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     }
     try lib.set_fn(ev, ev.globals, "read_all", lua_read_all);
     try lib.set_fn(ev, ev.globals, "replace_all", lua_replace_all);
+    try lib.set_fn(ev, ev.globals, "lsp", lua_lsp);
     try lib.set_fn(ev, ev.globals, "edit_files", lua_edit_files);
 }
 
@@ -377,6 +378,22 @@ fn lua_replace_all(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const
 fn lua_edit_files(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     _ = f;
     return file_helper(ev, args, file_helpers.edit_files, file_helpers.EDIT_FILES_USAGE);
+}
+
+const LSP_USAGE = "lsp{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"diagnostics\", path=\"src/a.zig\", symbol=\"name\", line=12}";
+
+/// lsp{...}: the lsp tool's answer as a table {text, source, items, truncated}; a failed call
+/// raises its text.
+fn lua_lsp(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    const fields = lib.arg(args, 0);
+    if (fields.kind != .table) return eval.throw_at_caller(ev, LSP_USAGE);
+    const runner = runner_of(ev);
+    const tool = runner.catalog.find("lsp") orelse return eval.throw_at_caller(ev, "lsp{}: this session has no lsp tool");
+    const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{fields}));
+    const result = try nested_call(ev, runner, tool.name, args_json, true, tool.effect);
+    if (result.failed) return eval.throw_at_caller(ev, result.text);
+    return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json)));
 }
 
 /// A file helper over its argument table: its error raises, its result is a table.

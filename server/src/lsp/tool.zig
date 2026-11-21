@@ -1,0 +1,177 @@
+//! The lsp tool: `tools.lsp{action, path, line?, symbol?, column?}` and the `lsp{}` helper ask
+//! the file's language server for a definition, references, hover text, the document symbols or
+//! the diagnostics (client.zig). Without a server one line says why and the definition finder
+//! answers. `LspCatalog` adds the tool to a tool catalog, so codemode calls it like any other.
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const catalog_module = @import("../codemode/catalog.zig");
+const languages = @import("../settings/languages.zig");
+const client_module = @import("client.zig");
+const query = @import("../scout/query.zig");
+
+const Catalog = catalog_module.Catalog;
+const Tool = catalog_module.Tool;
+const Result = catalog_module.Result;
+const CallId = catalog_module.CallId;
+const Client = client_module.Client;
+const Kind = client_module.Kind;
+
+pub const NAME = "lsp";
+
+pub const DESCRIPTION = "Navigate before reading or editing: definition (docs, body at path:line), references (callers, uses), hover (types, docs), symbols (outline of path), diagnostics (the server's errors and warnings of path). symbol: the name (its line with line=); without a symbol, line and column (1-based) give the place.";
+
+pub const SCHEMA =
+    \\{"type":"object","required":["action","path"],"properties":{"action":{"type":"string","enum":["definition","references","hover","symbols","diagnostics"]},"path":{"type":"string"},"line":{"type":"integer","description":"1-based (default: the symbol's first use)"},"symbol":{"type":"string"},"column":{"type":"integer","description":"1-based, without symbol"}}}
+;
+
+pub const TOOL: Tool = .{
+    .name = NAME,
+    .description = DESCRIPTION,
+    .schema_json = SCHEMA,
+    .effect = .read,
+    .fields = &.{ "action", "path", "line", "symbol", "column" },
+};
+
+const Args = struct {
+    action: []const u8,
+    path: []const u8,
+    line: u32 = 0,
+    symbol: []const u8 = "",
+    column: u32 = 0,
+};
+
+const USAGE = "lsp{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"diagnostics\", path=\"src/a.zig\", symbol=\"name\", line=12, column=5}";
+
+pub const LspTool = struct {
+    client: *Client,
+    /// The language table of the session's settings; it must outlive the tool.
+    table: *const languages.Table,
+
+    /// One call: `args_json` as the model wrote it. `structured`: details hold the rows.
+    pub fn call(tool: *LspTool, arena: Allocator, args_json: []const u8, structured: bool) Allocator.Error!Result {
+        const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return failure(try std.fmt.allocPrint(arena, "lsp: the arguments do not fit ({t}); {s}", .{ err, USAGE })),
+        };
+        const kind = std.meta.stringToEnum(Kind, args.action) orelse {
+            return failure(try std.fmt.allocPrint(arena, "lsp: unknown action {s}; {s}", .{ args.action, USAGE }));
+        };
+        if (args.path.len == 0) return failure("lsp: a path is required; " ++ USAGE);
+        const answer = try tool.client.ask(arena, tool.table, .{ .kind = kind, .path = args.path, .line = args.line, .symbol = args.symbol, .column = args.column });
+        if (answer.failed) return failure(answer.text);
+        const details = if (structured) try std.json.Stringify.valueAlloc(arena, .{
+            .text = answer.text,
+            .source = @tagName(answer.source),
+            .items = answer.items,
+            .truncated = answer.truncated,
+        }, .{}) else "";
+        return .{ .text = answer.text, .details_json = details };
+    }
+
+    /// Scout's semantic seam over this tool's client.
+    pub fn semantic(tool: *LspTool) query.Semantic {
+        return .{ .context = tool, .references = semantic_references };
+    }
+
+    fn semantic_references(context: *anyopaque, arena: Allocator, path: []const u8, line: u32, name: []const u8) Allocator.Error!query.SemanticAnswer {
+        const tool: *LspTool = @ptrCast(@alignCast(context));
+        const answer = try tool.client.ask(arena, tool.table, .{ .kind = .references, .path = path, .line = line, .symbol = name });
+        if (answer.source == .server and !answer.failed) {
+            const rows = try arena.alloc(query.SemanticRow, answer.items.len);
+            for (answer.items, rows) |item, *row| row.* = .{ .path = item.path, .line = item.line };
+            return .{ .rows = rows };
+        }
+        // The first line of a fallback or a failure says why the server did not answer.
+        const end = std.mem.findScalar(u8, answer.text, '\n') orelse answer.text.len;
+        return .{ .missing = answer.text[0..end] };
+    }
+};
+
+fn failure(text: []const u8) Result {
+    return .{ .text = text, .failed = true };
+}
+
+/// Calls in flight in an lsp catalog at most; codemode waits for each call before the next.
+const PENDING_MAX: u32 = 8;
+/// Lsp call ids carry this bit; the inner catalog's ids never do.
+const LSP_BIT: u32 = 1 << 30;
+
+/// A tool catalog plus the lsp tool. An lsp call runs when it starts; its result waits in a
+/// slot until it is waited for.
+pub const LspCatalog = struct {
+    gpa: Allocator,
+    inner: Catalog,
+    tool: *LspTool,
+    tools: []const Tool,
+    slots: [PENDING_MAX]Slot,
+
+    const Slot = struct {
+        used: bool = false,
+        memory: std.heap.ArenaAllocator,
+        result: Result = .{ .text = "" },
+    };
+
+    const VTABLE: Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
+
+    pub fn init(gpa: Allocator, inner: Catalog, tool: *LspTool) Allocator.Error!LspCatalog {
+        const inner_tools = inner.list();
+        const tools = try gpa.alloc(Tool, inner_tools.len + 1);
+        @memcpy(tools[0..inner_tools.len], inner_tools);
+        tools[inner_tools.len] = TOOL;
+        var out: LspCatalog = .{ .gpa = gpa, .inner = inner, .tool = tool, .tools = tools, .slots = undefined };
+        for (&out.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
+        return out;
+    }
+
+    pub fn deinit(lsp_catalog: *LspCatalog) void {
+        for (&lsp_catalog.slots) |*slot| slot.memory.deinit();
+        lsp_catalog.gpa.free(lsp_catalog.tools);
+        lsp_catalog.* = undefined;
+    }
+
+    pub fn catalog(lsp_catalog: *LspCatalog) Catalog {
+        return .{ .context = lsp_catalog, .vtable = &VTABLE };
+    }
+
+    fn list(context: *anyopaque) []const Tool {
+        const lsp_catalog: *LspCatalog = @ptrCast(@alignCast(context));
+        return lsp_catalog.tools;
+    }
+
+    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+        const lsp_catalog: *LspCatalog = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, name, NAME)) {
+            const id = try lsp_catalog.inner.start(name, args_json, structured, stop);
+            assert(@backingInt(id) & LSP_BIT == 0);
+            return id;
+        }
+        for (&lsp_catalog.slots, 0..) |*slot, index| {
+            if (slot.used) continue;
+            _ = slot.memory.reset(.retain_capacity);
+            slot.result = if (stop.load(.acquire))
+                failure("interrupted")
+            else
+                try lsp_catalog.tool.call(slot.memory.allocator(), args_json, structured);
+            slot.used = true;
+            return @fromBackingInt(LSP_BIT | @as(u32, @intCast(index)));
+        }
+        return error.OutOfMemory;
+    }
+
+    fn wait(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Result {
+        const lsp_catalog: *LspCatalog = @ptrCast(@alignCast(context));
+        const raw: u32 = @backingInt(id);
+        if (raw & LSP_BIT == 0) return lsp_catalog.inner.wait(id, arena);
+        const index = raw & ~LSP_BIT;
+        assert(index < PENDING_MAX);
+        const slot = &lsp_catalog.slots[index];
+        assert(slot.used);
+        slot.used = false;
+        return .{
+            .text = try arena.dupe(u8, slot.result.text),
+            .details_json = try arena.dupe(u8, slot.result.details_json),
+            .failed = slot.result.failed,
+        };
+    }
+};

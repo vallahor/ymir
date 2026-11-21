@@ -145,6 +145,7 @@ const HELPER_TOOLS = [_]struct { helper: []const u8, tool: []const u8 }{
     .{ .helper = "git", .tool = "git_state" },
     .{ .helper = "git_data", .tool = "git_state" },
     .{ .helper = "replace_all", .tool = "replace_all" },
+    .{ .helper = "lsp", .tool = "lsp" },
 };
 
 /// The tool a literal call makes; null: a helper with no policy action.

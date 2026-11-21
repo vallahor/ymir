@@ -9,8 +9,12 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const Language = @import("../scout/line_finder.zig").Language;
 const language_of = @import("../scout/line_finder.zig").language_of;
+const grammars = @import("../syntax/grammars.zig");
+const languages = @import("../settings/languages.zig");
+const lsp_config = @import("../lsp/config.zig");
 
 /// Listed files read at most.
 pub const FILES_MAX: u32 = 20_000;
@@ -54,6 +58,71 @@ const none_state: u8 = 0;
 fn covers_none(_: *anyopaque, _: Language, _: Tool) bool {
     return false;
 }
+
+/// One file name of each language: the grammar and the language server are found by it.
+const SAMPLE = std.EnumArray(Language, []const u8).init(.{
+    .zig = "a.zig",
+    .lua = "a.lua",
+    .odin = "a.odin",
+    .go = "a.go",
+    .python = "a.py",
+    .javascript = "a.js",
+    .typescript = "a.ts",
+    .rust = "a.rs",
+    .c = "a.c",
+    .cpp = "a.cpp",
+    .shell = "a.sh",
+    .ruby = "a.rb",
+    .markdown = "a.md",
+    .json = "a.json",
+    .yaml = "a.yaml",
+    .toml = "a.toml",
+});
+
+/// The probe of the running server: tree-sitter covers a language when a grammar (built in, or
+/// downloaded on its first use) reads its files; LSP covers it when the language table gives it
+/// a server whose program is installed (on PATH or at its path).
+pub const SystemProbe = struct {
+    io: Io,
+    /// The table of the session's settings; it outlives the probe.
+    table: *const languages.Table,
+    /// The PATH the servers start with.
+    path_env: []const u8,
+    /// Each answer's scratch memory, reset per call.
+    scratch: std.heap.ArenaAllocator,
+
+    pub fn init(gpa: Allocator, io: Io, table: *const languages.Table, path_env: []const u8) SystemProbe {
+        return .{ .io = io, .table = table, .path_env = path_env, .scratch = .init(gpa) };
+    }
+
+    pub fn deinit(system: *SystemProbe) void {
+        system.scratch.deinit();
+        system.* = undefined;
+    }
+
+    pub fn probe(system: *SystemProbe) Probe {
+        return .{ .context = system, .covers = covers };
+    }
+
+    fn covers(context: *anyopaque, language: Language, tool: Tool) bool {
+        const system: *SystemProbe = @ptrCast(@alignCast(context));
+        const sample = SAMPLE.get(language);
+        return switch (tool) {
+            .tree_sitter => grammars.known_of_extension(grammars.extension_of(sample)) != null,
+            .lsp => {
+                defer _ = system.scratch.reset(.retain_capacity);
+                const arena = system.scratch.allocator();
+                const resolved = lsp_config.of_path(arena, system.table, sample) catch return false;
+                const config = switch (resolved) {
+                    .config => |config| config,
+                    .missing => return false,
+                };
+                const found = lsp_config.find_program(arena, system.io, system.path_env, config.command[0]) catch return false;
+                return found != null;
+            },
+        };
+    }
+};
 
 pub const FileType = struct {
     /// ".zig": lower case, the dot included.
@@ -209,4 +278,32 @@ test "tooling: file types by share, the block per tool, and the notice on a chan
     try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ NOTICE, text }), (try block.notice(arena, testing.allocator)).?);
     // The sent block stays until a fresh prefix adopts.
     try testing.expectEqualStrings(text, block.sent.items);
+}
+
+test "tooling: the system probe fills the block when a grammar or a server covers a type" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    // The test binary stands in for an installed language server of zig.
+    const program = try std.process.executablePathAlloc(testing.io, arena);
+    const layer = try std.fmt.allocPrint(arena, "[{{\"id\":\"zig\",\"lsp\":{{\"id\":\"zls\",\"command\":[{f}]}}}}]", .{std.json.fmt(program, .{})});
+    const table = try languages.merge(arena, &.{layer});
+    var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
+    defer system.deinit();
+    const types = [_]FileType{ .{ .extension = ".lua", .language = .lua }, .{ .extension = ".zig", .language = .zig } };
+    try testing.expectEqualStrings(OPEN ++
+        "Tree-sitter covers .lua .zig: outline, symbols, callers, refs and region work on these files.\n" ++
+        "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++ CLOSE, try section(arena, &types, system.probe()));
+}
+
+test "tooling: the system probe gives no block when no grammar and no server covers a type" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    // odin has no grammar, and its server (ols) is not on an empty PATH.
+    const table = try languages.merge(arena, &.{});
+    var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
+    defer system.deinit();
+    const types = [_]FileType{.{ .extension = ".odin", .language = .odin }};
+    try testing.expectEqualStrings("", try section(arena, &types, system.probe()));
 }
