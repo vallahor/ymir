@@ -14,6 +14,9 @@ const USAGE =
     \\
 ;
 
+/// The first argument: a subcommand or a mode flag.
+const Command = enum { script, @"fake-provider", @"provider-check", @"plugin-check", @"--run", @"--host", @"net-relay", @"--version" };
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -23,64 +26,37 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &stdout_file.interface;
     defer out.flush() catch {};
 
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "script")) {
-        var stderr_buffer: [1024]u8 = undefined;
-        var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
-        const err = &stderr_file.interface;
-        defer err.flush() catch {};
-        return ymir_server.script.run(init, args[2..], out, err);
+    const command = if (args.len >= 2) std.meta.stringToEnum(Command, args[1]) else null;
+    if (command == null or (command == .@"--version" and args.len != 2)) {
+        try out.writeAll(USAGE);
+        return 2;
     }
+    var stderr_buffer: [1024]u8 = undefined;
+    var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
+    const err = &stderr_file.interface;
+    defer err.flush() catch {};
+    const rest = args[2..];
     const providers = ymir_server.providers.cli;
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "fake-provider")) {
-        var stderr_buffer: [1024]u8 = undefined;
-        var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
-        defer stderr_file.interface.flush() catch {};
-        return providers.fake_provider(init, args[2..], out, &stderr_file.interface);
+    switch (command.?) {
+        .script => return ymir_server.script.run(init, rest, out, err),
+        .@"fake-provider" => return providers.fake_provider(init, rest, out, err),
+        .@"provider-check" => return providers.provider_check(init, rest, out, err),
+        .@"plugin-check" => return ymir_server.plugin.check.run(init, rest, out, err),
+        .@"--run" => return ymir_server.runner.process.run(init, rest, out, err),
+        .@"--host" => {
+            // The host runs on the event loop, which has no Windows code yet.
+            if (comptime builtin.os.tag == .windows) {
+                try err.writeAll("ymir-server: --host is not available on Windows yet\n");
+                return 2;
+            } else return ymir_server.host.serve.run(init, rest, out, err);
+        },
+        .@"net-relay" => return ymir_server.sandbox.relay.run(io, rest, err),
+        .@"--version" => {
+            try out.print("ymir-server {s} (sqlite {s})\n", .{
+                ymir_server.build_id,
+                ymir_server.sqlite.library_version(),
+            });
+            return 0;
+        },
     }
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "provider-check")) {
-        var stderr_buffer: [1024]u8 = undefined;
-        var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
-        defer stderr_file.interface.flush() catch {};
-        return providers.provider_check(init, args[2..], out, &stderr_file.interface);
-    }
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "plugin-check")) {
-        var stderr_buffer: [1024]u8 = undefined;
-        var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
-        defer stderr_file.interface.flush() catch {};
-        return ymir_server.plugin.check.run(init, args[2..], out, &stderr_file.interface);
-    }
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "--run")) {
-        var stderr_buffer: [1024]u8 = undefined;
-        var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
-        const err = &stderr_file.interface;
-        defer err.flush() catch {};
-        return ymir_server.runner.process.run(init, args[2..], out, err);
-    }
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "--host")) {
-        var stderr_buffer: [1024]u8 = undefined;
-        var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
-        const err = &stderr_file.interface;
-        defer err.flush() catch {};
-        // The host runs on the event loop, which has no Windows code yet.
-        if (comptime builtin.os.tag == .windows) {
-            try err.writeAll("ymir-server: --host is not available on Windows yet\n");
-            return 2;
-        } else return ymir_server.host.serve.run(init, args[2..], out, err);
-    }
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "net-relay")) {
-        var stderr_buffer: [1024]u8 = undefined;
-        var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
-        const err = &stderr_file.interface;
-        defer err.flush() catch {};
-        return ymir_server.sandbox.relay.run(io, args[2..], err);
-    }
-    if (args.len == 2 and std.mem.eql(u8, args[1], "--version")) {
-        try out.print("ymir-server {s} (sqlite {s})\n", .{
-            ymir_server.build_id,
-            ymir_server.sqlite.library_version(),
-        });
-        return 0;
-    }
-    try out.writeAll(USAGE);
-    return 2;
 }

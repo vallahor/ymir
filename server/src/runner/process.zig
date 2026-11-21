@@ -72,9 +72,9 @@ const WORKER_MAIL_MAX: u32 = 32;
 const READ_BYTES = 64 << 10;
 /// Bytes the Windows reader thread may hold before the loop takes them.
 const PENDING_BYTES_MAX = 2 * frame.MESSAGE_BYTES_MAX;
-/// "ymir": the native agent (the default when the host passes no backend); "fake": the
-/// agent with no model.
-const BACKENDS = [_][]const u8{ "ymir", "fake" };
+/// `ymir`: the native agent (the default when the host passes no backend); `fake`: the agent
+/// with no model.
+const Backend = enum { ymir, fake };
 /// The grammar store's folder in the global state root (13-state-layout).
 const GRAMMARS_FOLDER = "grammars";
 /// The instruction files of the system tail, looked for in the launch folder.
@@ -93,12 +93,15 @@ const Args = struct {
     model: ?[]const u8 = null,
 };
 
+/// The flags of the runner command line.
+const Flag = enum { @"--worker", @"--session-db", @"--model", @"--root", @"--session", @"--backend", @"--cwd", @"--state" };
+
 fn parse_args(args: []const []const u8) ?Args {
     var parsed: Args = .{};
     var index: usize = 0;
     while (index < args.len) {
-        const name = args[index];
-        if (std.mem.eql(u8, name, "--worker")) {
+        const flag = std.meta.stringToEnum(Flag, args[index]) orelse return null;
+        if (flag == .@"--worker") {
             parsed.worker = true;
             index += 1;
             continue;
@@ -106,21 +109,16 @@ fn parse_args(args: []const []const u8) ?Args {
         if (index + 1 >= args.len) return null;
         const value = args[index + 1];
         index += 2;
-        if (std.mem.eql(u8, name, "--session-db")) {
-            parsed.session_db = value;
-        } else if (std.mem.eql(u8, name, "--model")) {
-            parsed.model = value;
-        } else if (std.mem.eql(u8, name, "--root")) {
-            parsed.root = value;
-        } else if (std.mem.eql(u8, name, "--session")) {
-            parsed.session = value;
-        } else if (std.mem.eql(u8, name, "--backend")) {
-            parsed.backend = value;
-        } else if (std.mem.eql(u8, name, "--cwd")) {
-            parsed.cwd = value;
-        } else if (std.mem.eql(u8, name, "--state")) {
-            parsed.state = value;
-        } else return null;
+        switch (flag) {
+            .@"--worker" => unreachable,
+            .@"--session-db" => parsed.session_db = value,
+            .@"--model" => parsed.model = value,
+            .@"--root" => parsed.root = value,
+            .@"--session" => parsed.session = value,
+            .@"--backend" => parsed.backend = value,
+            .@"--cwd" => parsed.cwd = value,
+            .@"--state" => parsed.state = value,
+        }
     }
     if (parsed.worker) {
         // A worker's flags each need a value; the session runner's own flags are not its.
@@ -137,7 +135,7 @@ fn parse_args(args: []const []const u8) ?Args {
 }
 
 fn has_worker_flag(args: []const []const u8) bool {
-    for (args) |arg| if (std.mem.eql(u8, arg, "--worker")) return true;
+    for (args) |arg| if (std.meta.stringToEnum(Flag, arg) == .@"--worker") return true;
     return false;
 }
 
@@ -274,11 +272,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     else
         null;
     const session_db: ?[]const u8 = if (parsed.session_db) |path| paths.absolute(arena, os, current, path) catch return fail.send(out, session_id, "the worker runner did not open: Session") else null;
-    if (parsed.backend) |backend| {
-        var known = false;
-        for (BACKENDS) |name| known = known or std.mem.eql(u8, name, backend);
-        if (!known) return fail.send(out, session_id, runner_module.open_error_text(&message_buffer, session_id, error.Backend, 0));
-    }
+    const backend: Backend = if (parsed.backend) |text|
+        std.meta.stringToEnum(Backend, text) orelse return fail.send(out, session_id, runner_module.open_error_text(&message_buffer, session_id, error.Backend, 0))
+    else
+        .ymir;
 
     const folders = paths.native_folders(arena, init.environ_map) catch return fail.send(out, session_id, "the session runner did not open: no home folder");
     var layout = paths.state_layout(gpa, os, folders, paths.state_override(parsed.state, init.environ_map), current) catch return fail.send(out, session_id, "the session runner did not open: no state folder");
@@ -372,7 +369,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     defer session_catalog.deinit();
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
-    const wants_fake = if (parsed.backend) |backend| std.mem.eql(u8, backend, "fake") else false;
+    const wants_fake = backend == .fake;
     var models: Models = .init(gpa, io, system_clock.clock(), init.environ_map, wants_fake, .{
         .descriptor = undefined,
         .model = "",

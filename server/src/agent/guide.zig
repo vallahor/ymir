@@ -186,7 +186,7 @@ pub const Guide = struct {
         assert(calls.len <= CALLS_MAX);
         for (calls) |call| try guide.track(context, call);
         var batch_edit = false;
-        for (calls) |call| batch_edit = batch_edit or is(call, "edit") or is(call, "write");
+        for (calls) |call| batch_edit = batch_edit or tool_of(call) == .edit or tool_of(call) == .write;
         defer if (batch_edit) {
             guide.mutated = true;
         };
@@ -196,11 +196,11 @@ pub const Guide = struct {
         var ids: [CALLS_MAX][]const u8 = undefined;
         var id_count: usize = 0;
         for (calls) |call| {
-            if (!is(call, "worker")) continue;
+            if (tool_of(call) != .worker) continue;
             const args = parse(arena, call.args) orelse continue;
-            const action = text_of(args, "action");
+            const action = action_of(args);
             const id = text_of(args, "id");
-            if (!(eql(action, "status") or eql(action, "activity")) or id.len == 0) continue;
+            if (!(action == .status or action == .activity) or id.len == 0) continue;
             if (contains(ids[0..id_count], id)) continue;
             ids[id_count] = id;
             id_count += 1;
@@ -208,7 +208,7 @@ pub const Guide = struct {
         if (id_count >= 2 and guide.pick(.workers)) return print(arena, "{s}\ntext(worker_activity{{}})", .{TEXT.get(.workers)});
 
         for (calls) |call| {
-            if (!is(call, "bash")) continue;
+            if (tool_of(call) != .bash) continue;
             const args = parse(arena, call.args) orelse continue;
             const command = text_of(args, "command");
             const seconds = sleep_seconds(command);
@@ -224,9 +224,9 @@ pub const Guide = struct {
         // Clone: a start that skips scout evidence while the session holds a scout id whose
         // scope its task names.
         if (guide.scout_id.len > 0) for (calls) |call| {
-            if (!is(call, "worker")) continue;
+            if (tool_of(call) != .worker) continue;
             const args = parse(arena, call.args) orelse continue;
-            if (!eql(text_of(args, "action"), "start") or field(args, "scout_skip") == null) continue;
+            if (action_of(args) != .start or field(args, "scout_skip") == null) continue;
             const scope = guide.scope;
             const covers = scope.len == 0 or eql(scope, ".") or std.mem.find(u8, text_of(args, "task"), scope) != null;
             if (covers and guide.pick(.clone)) {
@@ -252,7 +252,8 @@ pub const Guide = struct {
 
     /// State from one call: a scout result's id and scope, a test file read.
     fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!void {
-        if (is(call, "read")) {
+        const tool = tool_of(call) orelse return;
+        if (tool == .read) {
             var scratch: [8192]u8 = undefined;
             var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
             const args = parse(fixed.allocator(), call.args) orelse return;
@@ -265,7 +266,7 @@ pub const Guide = struct {
             try guide.tests_read.append(guide.gpa, copy);
             return;
         }
-        if (!is(call, "scout")) return;
+        if (tool != .scout) return;
         guide.scouted = true;
         const at = std.mem.find(u8, call.text, "Evidence s") orelse return;
         const rest = call.text[at + "Evidence ".len ..];
@@ -285,11 +286,12 @@ pub const Guide = struct {
         var steps: []const Value = &.{};
         var created = false;
         for (calls) |call| {
-            if (!is(call, "plan") and !is(call, "worker")) continue;
+            const tool = tool_of(call) orelse continue;
+            if (tool != .plan and tool != .worker) continue;
             const args = parse(arena, call.args) orelse continue;
-            const action = text_of(args, "action");
-            if (is(call, "worker") and eql(action, "start")) return "";
-            if (is(call, "plan") and eql(action, "create")) {
+            const action = action_of(args);
+            if (tool == .worker and action == .start) return "";
+            if (tool == .plan and action == .create) {
                 created = true;
                 steps = array_of(args, "steps");
             }
@@ -324,8 +326,11 @@ pub const Guide = struct {
         var query_count: usize = 0;
         var files: i64 = 0;
         for (calls) |call| {
-            if (is(call, "read") or is(call, "scout") or is(call, "lsp")) return "";
-            if (!is(call, "grep")) continue;
+            switch (tool_of(call) orelse continue) {
+                .read, .scout, .lsp => return "",
+                .grep => {},
+                else => continue,
+            }
             const args = parse(arena, call.args) orelse continue;
             if (field(args, "expand") != null or bool_of(args, "body")) continue;
             const pattern = text_of(args, "pattern");
@@ -377,7 +382,7 @@ pub const Guide = struct {
         var test_path: []const u8 = "";
         var count: usize = 0;
         for (calls) |call| {
-            if (!is(call, "read")) continue;
+            if (tool_of(call) != .read) continue;
             const args = parse(arena, call.args) orelse continue;
             const path = relative(text_of(args, "path"), context.cwd);
             if (path.len == 0 or test_file(path)) continue;
@@ -421,7 +426,8 @@ pub const Guide = struct {
         var find: []const u8 = "";
         var with: []const u8 = "";
         for (calls) |call| {
-            if (is(call, "codemode")) {
+            const tool = tool_of(call) orelse continue;
+            if (tool == .codemode) {
                 const args = parse(arena, call.args) orelse continue;
                 const code = text_of(args, "code");
                 if (std.mem.find(u8, code, "edit_files") != null) {
@@ -432,13 +438,13 @@ pub const Guide = struct {
                     find = try lua_string(arena, block, "find");
                     with = try lua_string(arena, block, "with");
                 };
-            } else if (is(call, "grep")) {
+            } else if (tool == .grep) {
                 if (grep == null) grep = parse(arena, call.args);
-            } else if (is(call, "write")) {
+            } else if (tool == .write) {
                 const args = parse(arena, call.args) orelse continue;
                 const path = relative(text_of(args, "path"), context.cwd);
                 if (find.len > 0 and !call.failed and path.len > 0) try wrote.append(arena, path);
-            } else if (is(call, "edit")) {
+            } else if (tool == .edit) {
                 if (call.failed) continue;
                 const args = parse(arena, call.args) orelse continue;
                 const path = relative(text_of(args, "path"), context.cwd);
@@ -570,8 +576,20 @@ fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-fn is(call: Call, name: []const u8) bool {
-    return eql(call.name, name);
+/// The tools whose calls the hints read. The calls of other tools (helpers, MCP and plugin
+/// tools) are read by none.
+const Tool = enum { read, write, edit, bash, grep, scout, lsp, worker, plan, codemode };
+
+/// The tool of a call; null for a tool that no hint reads.
+fn tool_of(call: Call) ?Tool {
+    return std.meta.stringToEnum(Tool, call.name);
+}
+
+/// The `action` arguments that the hints read.
+const Action = enum { status, activity, start, create };
+
+fn action_of(args: Value) ?Action {
+    return std.meta.stringToEnum(Action, text_of(args, "action"));
 }
 
 fn contains(list: anytype, text: []const u8) bool {
@@ -700,11 +718,11 @@ fn sibling_test(arena: Allocator, context: Context, path: []const u8) error{OutO
 /// the read of its definitions by name.
 fn hint_body(arena: Allocator, calls: []const Call) error{OutOfMemory}![]const u8 {
     var last: ?usize = null;
-    for (calls, 0..) |call, index| if (is(call, "grep")) {
+    for (calls, 0..) |call, index| if (tool_of(call) == .grep) {
         last = index;
     };
     const index = last orelse return "";
-    for (calls[index + 1 ..]) |call| if (is(call, "read") or is(call, "scout")) return "";
+    for (calls[index + 1 ..]) |call| if (tool_of(call) == .read or tool_of(call) == .scout) return "";
     const call = calls[index];
     const args = parse(arena, call.args) orelse return "";
     if (field(args, "expand")) |expand| {
@@ -921,13 +939,11 @@ fn root_form(arena: Allocator, context: Context, command: []const u8) error{OutO
             count += 1;
         }
         if (count < 2) continue;
-        const tool = words[0][if (std.mem.findScalarLast(u8, words[0], '/')) |slash| slash + 1 else 0..];
-        const form = if (eql(tool, "grep") or eql(tool, "rg"))
-            try grep_form(arena, context, words[1..count])
-        else if (eql(tool, "ls") or eql(tool, "cat") or eql(tool, "find"))
-            try path_form(arena, context, tool, words[1..count])
-        else
-            "";
+        const name = words[0][if (std.mem.findScalarLast(u8, words[0], '/')) |slash| slash + 1 else 0..];
+        const form = switch (std.meta.stringToEnum(ShellTool, name) orelse continue) {
+            .grep, .rg => try grep_form(arena, context, words[1..count]),
+            .ls, .cat, .find => |tool| try path_form(arena, context, tool, words[1..count]),
+        };
         if (form.len > 0) return form;
     }
     return "";
@@ -976,10 +992,13 @@ fn grep_form(arena: Allocator, context: Context, words: []const []const u8) erro
     return out.written();
 }
 
-fn path_form(arena: Allocator, context: Context, tool: []const u8, words: []const []const u8) error{OutOfMemory}![]const u8 {
+/// The shell programs that have a path tool form.
+const ShellTool = enum { grep, rg, ls, cat, find };
+
+fn path_form(arena: Allocator, context: Context, tool: ShellTool, words: []const []const u8) error{OutOfMemory}![]const u8 {
     if (words.len != 1 or words[0][0] == '-') return "";
     const root = try root_path(arena, context, words[0]) orelse return "";
-    const name = if (eql(tool, "cat")) "read" else tool;
+    const name = if (tool == .cat) "read" else @tagName(tool);
     var out: Writer.Allocating = .init(arena);
     const w = &out.writer;
     w.print("text(tools.{s}{{path=", .{name}) catch return error.OutOfMemory;

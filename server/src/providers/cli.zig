@@ -33,6 +33,9 @@ pub const CHECK_USAGE =
     \\
 ;
 
+/// The options of `fake-provider`; each takes a value.
+const FakeOption = enum { @"--port", @"--delay", @"--deltas", @"--text", @"--tool", @"--tool-name", @"--tool-arg", @"--replay" };
+
 fn value_of(args: []const []const u8, at: *usize) ?[]const u8 {
     if (at.* + 1 >= args.len) return null;
     at.* += 1;
@@ -49,35 +52,43 @@ pub fn fake_provider(init: std.process.Init, args: []const []const u8, out: *Wri
     var replies: std.ArrayList(fake.Reply) = .empty;
     var at: usize = 0;
     while (at < args.len) : (at += 1) {
-        const name = args[at];
+        const option = std.meta.stringToEnum(FakeOption, args[at]) orelse {
+            try err.writeAll(FAKE_USAGE);
+            return EXIT_USAGE;
+        };
         const value = value_of(args, &at) orelse {
             try err.writeAll(FAKE_USAGE);
             return EXIT_USAGE;
         };
         const number = std.fmt.parseInt(u32, value, 10) catch null;
-        if (std.mem.eql(u8, name, "--port") and number != null and number.? <= std.math.maxInt(u16)) {
-            port = @intCast(number.?);
-        } else if (std.mem.eql(u8, name, "--delay") and number != null) {
-            delay_ms = number.?;
-        } else if (std.mem.eql(u8, name, "--deltas") and number != null and number.? <= fake.DELTAS_MAX) {
-            script.deltas = number.?;
-        } else if (std.mem.eql(u8, name, "--text")) {
-            script.text = value;
-        } else if (std.mem.eql(u8, name, "--tool") and value.len <= fake.TOOL_BYTES_MAX) {
-            script.tool = value;
-        } else if (std.mem.eql(u8, name, "--tool-name") and value.len > 0 and value.len <= fake.TOOL_NAME_MAX) {
-            script.tool_name = value;
-        } else if (std.mem.eql(u8, name, "--tool-arg") and value.len > 0 and value.len <= fake.TOOL_NAME_MAX) {
-            script.tool_arg = value;
-        } else if (std.mem.eql(u8, name, "--replay") and replies.items.len < REPLAYS_MAX) {
-            const bytes = std.Io.Dir.cwd().readFileAlloc(io, value, arena, .limited(REPLAY_BYTES_MAX)) catch |e| {
-                try err.print("error: cannot read {s}: {t}\n", .{ value, e });
-                return EXIT_USAGE;
-            };
-            try replies.append(arena, .{ .recorded = bytes });
-        } else {
+        const valid = switch (option) {
+            .@"--port" => number != null and number.? <= std.math.maxInt(u16),
+            .@"--delay" => number != null,
+            .@"--deltas" => number != null and number.? <= fake.DELTAS_MAX,
+            .@"--text" => true,
+            .@"--tool" => value.len <= fake.TOOL_BYTES_MAX,
+            .@"--tool-name", .@"--tool-arg" => value.len > 0 and value.len <= fake.TOOL_NAME_MAX,
+            .@"--replay" => replies.items.len < REPLAYS_MAX,
+        };
+        if (!valid) {
             try err.writeAll(FAKE_USAGE);
             return EXIT_USAGE;
+        }
+        switch (option) {
+            .@"--port" => port = @intCast(number.?),
+            .@"--delay" => delay_ms = number.?,
+            .@"--deltas" => script.deltas = number.?,
+            .@"--text" => script.text = value,
+            .@"--tool" => script.tool = value,
+            .@"--tool-name" => script.tool_name = value,
+            .@"--tool-arg" => script.tool_arg = value,
+            .@"--replay" => {
+                const bytes = std.Io.Dir.cwd().readFileAlloc(io, value, arena, .limited(REPLAY_BYTES_MAX)) catch |e| {
+                    try err.print("error: cannot read {s}: {t}\n", .{ value, e });
+                    return EXIT_USAGE;
+                };
+                try replies.append(arena, .{ .recorded = bytes });
+            },
         }
     }
     if (replies.items.len == 0) try replies.append(arena, .{ .script = script });
