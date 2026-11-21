@@ -1,6 +1,5 @@
 //! The reader of the config files that the user writes (`.ymir/checks.json`, `.ymir/notes.json`
-//! and the settings files): JSON5 (https://json5.org/), the set that the Odin server reads with
-//! `core:encoding/json` in its JSON5 mode (README standing answer 10). Plain JSON gives the same
+//! and the settings files): JSON5 (https://json5.org/). Plain JSON gives the same
 //! `std.json.Value` as `std.json.parseFromSliceLeaky(std.json.Value, ...)`. The server writes
 //! plain JSON.
 //!
@@ -13,9 +12,8 @@
 //! U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000, U+FEFF). In a string, a raw control
 //! character other than CR and LF is kept, and a byte that is not UTF-8 reads as U+FFFD.
 //!
-//! Where it differs from the Odin reader: an integer outside i64 is a `number_string` (std.json)
-//! and a hexadecimal one is an error, where Odin wraps it; `-0` is a float //! `-0` is a float (std.json). The errors are Odin's set; `TooLarge` and
-//! `NumberOutOfRange` are new.
+//! Numbers follow std.json: a decimal integer outside i64 is a `number_string`, a hexadecimal
+//! one is `NumberOutOfRange`, and `-0` is a float. A text over `bytes_max` is `TooLarge`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -25,7 +23,7 @@ const Value = std.json.Value;
 pub const BYTES_MAX_DEFAULT: u32 = 4 * 1024 * 1024;
 /// The largest `bytes_max`: every offset fits a u32 with room to look a few bytes ahead.
 pub const BYTES_MAX_LIMIT: u32 = 1 << 30;
-/// The deepest nesting of objects and arrays by default (Odin's `MAX_DEPTH`).
+/// The deepest nesting of objects and arrays by default.
 pub const DEPTH_MAX_DEFAULT: u32 = 128;
 
 pub const Options = struct {
@@ -254,7 +252,7 @@ fn fail(diagnostics: ?*Diagnostics, text: []const u8, at: u32, err: Error) Error
     return err;
 }
 
-/// The text ends at `token`: the end, or NUL bytes only (Odin reads a NUL as the end).
+/// The text ends at `token`: the end, or NUL bytes only (a NUL reads as the end).
 fn at_end(text: []const u8, token: Token) bool {
     if (token.kind != .eof) return false;
     for (text[token.start..]) |byte| {

@@ -4,6 +4,9 @@ ymir reads its settings from JSON files. Each file is one JSON object: a key is 
 its value is the setting's value. The files have no version field. ymir keeps keys it does not
 know when it writes a file.
 
+ymir reads the files as JSON5: comments, trailing commas, unquoted keys and single-quoted
+strings are allowed. `Infinity` and `NaN` are refused. ymir writes plain JSON.
+
 ## Layers
 
 A setting comes from the most specific layer that sets it, in this order (the last wins):

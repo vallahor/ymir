@@ -159,7 +159,6 @@ test "json5: document level" {
 }
 
 test "json5: errors" {
-    // Odin: Unexpected_Token.
     try expect_error(error.UnexpectedToken, "[1 /* x");
     try expect_error(error.UnexpectedToken, "[1,,]");
     try expect_error(error.UnexpectedToken, "[,]");
@@ -176,30 +175,25 @@ test "json5: errors" {
     try expect_error(error.UnexpectedToken, "[abc]");
     try expect_error(error.UnexpectedToken, "[#]");
     try expect_error(error.UnexpectedToken, "/* open");
-    // Odin: Expected_String_For_Object_Key.
     try expect_error(error.ExpectedKey, "{1:2}");
     try expect_error(error.ExpectedKey, "{-a:1}");
     try expect_error(error.ExpectedKey, "{+a:1}");
     try expect_error(error.ExpectedKey, "{-Infinity:1}");
     try expect_error(error.ExpectedKey, "{\x00}");
     try expect_error(error.ExpectedKey, "{,}");
-    // Odin: Expected_Colon_After_Key.
     try expect_error(error.ExpectedColon, "{a 1}");
     try expect_error(error.ExpectedColon, "{a=1}");
-    // Odin: Duplicate_Object_Key.
     try expect_error(error.DuplicateKey, "{\"a\":1,a:2}");
-    // Odin: Invalid_Number.
     try expect_error(error.InvalidNumber, "0x");
     try expect_error(error.InvalidNumber, ".");
     try expect_error(error.InvalidNumber, ".e5");
     try expect_error(error.InvalidNumber, "01");
     try expect_error(error.InvalidNumber, "1e");
     try expect_error(error.InvalidNumber, "{a:-01}");
-    // Odin wraps these; here they are out of range.
+    // A hexadecimal integer outside i64 is out of range.
     try expect_error(error.NumberOutOfRange, "0x8000000000000000");
     try expect_error(error.NumberOutOfRange, "-0x8000000000000001");
     try expect_error(error.NumberOutOfRange, "0x10000000000000000");
-    // Odin: Invalid_String.
     try expect_error(error.InvalidString, "\"\\xZ1\"");
     try expect_error(error.InvalidString, "\"\\01\"");
     try expect_error(error.InvalidString, "\"\\1\"");
