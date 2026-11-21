@@ -611,6 +611,27 @@ pub fn calls_waiting(db: Db, recipient: []const u8, ids: []i64) Error!Waiting {
     return .{ .ids = ids[0..count], .oldest_at_ms = oldest };
 }
 
+/// An unanswered call to a recipient: its sender and its mail id.
+pub const OpenCall = struct { sender: []const u8, id: i64 };
+
+/// The oldest unanswered call of each sender to `recipient`, at most ROWS_MAX senders. The
+/// senders live in `arena`.
+pub fn calls_open(db: Db, arena: std.mem.Allocator, recipient: []const u8) Error![]OpenCall {
+    var statement = try db.prepare(
+        \\SELECT sender, MIN(id) FROM mail WHERE recipient = ?1 AND call = 1 AND reply_to = 0
+        \\ AND failed = '' AND NOT EXISTS (SELECT 1 FROM mail r WHERE r.reply_to = mail.id)
+        \\ GROUP BY sender ORDER BY sender LIMIT ?2
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, recipient);
+    try statement.bind_int(2, ROWS_MAX);
+    var out: std.ArrayList(OpenCall) = .empty;
+    while (try statement.step()) {
+        try out.append(arena, .{ .sender = try arena.dupe(u8, statement.column_text(0)), .id = statement.column_int(1) });
+    }
+    return out.items;
+}
+
 fn handler_key(buffer: []u8, recipient: []const u8) Error![]const u8 {
     return std.fmt.bufPrint(buffer, "oracle_handler:{s}", .{recipient}) catch error.Constraint;
 }

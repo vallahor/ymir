@@ -539,13 +539,15 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     models.registry = &plugins.registry;
     models.tools = session_catalog.tools();
     models.set_gate(gate.agent_gate());
-    // The project's own hints join the results (`.ymir/notes.json` of the launch folder), and
-    // the lesson a failure matches (the project's lessons, when its project.db is open).
+    // The project's own hints join the results (`.ymir/notes.json` of the launch folder), the
+    // lesson a failure matches (the project's lessons, when its project.db is open) and, with
+    // coordination, the status changes of the agent's workers.
     var note_sources: NoteSources = .{
         .project_hints = .{ .io = io, .root = launch },
         .lesson_hints = .init(gpa, io, system_clock.clock(), if (coordinated) coordination.db else null, root),
     };
     defer note_sources.deinit();
+    if (coordinated) note_sources.workers = .init(gpa, system_clock.clock(), coordination.db, coordination.planner_db, coordination.coordinator.caller.id);
     models.notes = note_sources.sources();
     // The model at the start; the runner gives the model in force again before each turn.
     const start_model = parsed.model orelse start_model: {

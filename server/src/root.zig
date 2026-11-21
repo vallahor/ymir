@@ -80,6 +80,7 @@ pub const runner = struct {
     pub const session_catalog = @import("runner/session_catalog.zig");
     pub const oracle_seed = @import("runner/oracle_seed.zig");
     pub const skills = @import("runner/skills.zig");
+    pub const note_sources = @import("runner/note_sources.zig");
 };
 
 /// The native agent: history, folds and the system text with its prefix pin.
@@ -247,6 +248,7 @@ test {
     _ = runner.session_catalog;
     _ = runner.oracle_seed;
     _ = runner.skills;
+    _ = runner.note_sources;
     _ = agent.history;
     _ = agent.fold;
     _ = agent.prompt;

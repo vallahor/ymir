@@ -14,6 +14,7 @@ pub const prep = @import("prep.zig");
 pub const limits = @import("limits.zig");
 pub const limit = @import("limit.zig");
 pub const status = @import("status.zig");
+pub const status_push = @import("status_push.zig");
 pub const cleanup = @import("cleanup.zig");
 pub const wire = @import("wire.zig");
 pub const oracle = @import("oracle.zig");
@@ -26,6 +27,7 @@ test {
     _ = limit;
     _ = @import("limit_test.zig");
     _ = status;
+    _ = status_push;
     _ = cleanup;
     _ = wire;
     _ = oracle;
