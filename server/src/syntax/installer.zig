@@ -191,12 +191,33 @@ pub const Store = struct {
         return store.ready(index);
     }
 
-    /// Whether a user grammar reads files with `extension`; it is not loaded here.
-    pub fn has_user_grammar(store: *Store, extension: []const u8) bool {
+    /// Whether an installed grammar with an outline query reads `extension`: a user grammar
+    /// with its own or ymir's query, or a pinned grammar whose library is in the store. A
+    /// grammar that can be downloaded but is not installed does not count. Nothing is loaded.
+    pub fn has_installed(store: *Store, extension: []const u8) bool {
         if (extension.len == 0) return false;
+        var buffer: [4096]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        const scratch = fixed.allocator();
         store.mutex.lockUncancelable(store.io);
         defer store.mutex.unlock(store.io);
-        return store.find_user(extension) != null;
+        if (store.find_user(extension)) |index| {
+            const slot = store.slots[index];
+            if (grammars.known_of_id(slot.id)) |known| {
+                if (grammars.outline_of(known).len > 0) return true;
+            }
+            const query_path = std.fs.path.join(scratch, &.{ store.root, slot.id, "local", "queries", "outline.scm" }) catch return false;
+            return store.exists(query_path);
+        }
+        const known = grammars.known_of_extension(extension) orelse return false;
+        const download = switch (known) {
+            .download => |download| download,
+            .builtin => return false,
+        };
+        const entry = grammars.DOWNLOADS.get(download);
+        if (entry.outline.len == 0) return false;
+        const library_path = std.fs.path.join(scratch, &.{ store.root, @tagName(download), entry.rev, library_name(store.os) }) catch return false;
+        return store.exists(library_path);
     }
 
     /// A pinned grammar, installed on its first use; null: the install or the load failed.

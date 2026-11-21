@@ -89,8 +89,9 @@ const SAMPLE = std.EnumArray(Language, []const u8).init(.{
     .toml = "a.toml",
 });
 
-/// The probe of the running server: tree-sitter covers a language when a grammar (built in, or
-/// downloaded on its first use) reads its files; LSP covers it when the language table gives it
+/// The probe of the running server: tree-sitter covers a language when a grammar with an outline
+/// query is present (built in, or installed in the store) for its files; a grammar that can be
+/// downloaded but is not installed does not count. LSP covers it when the language table gives it
 /// a server whose program is installed (on PATH or at its path). The probe starts no server.
 pub const SystemProbe = struct {
     io: Io,
@@ -123,9 +124,12 @@ pub const SystemProbe = struct {
         return switch (tool) {
             .tree_sitter => {
                 const extension = grammars.extension_of(sample);
-                if (grammars.known_of_extension(extension) != null) return true;
+                if (grammars.known_of_extension(extension)) |known| switch (known) {
+                    .builtin => return grammars.outline_of(known).len > 0,
+                    .download => {},
+                };
                 const store = system.store orelse return false;
-                return store.has_user_grammar(extension);
+                return store.has_installed(extension);
             },
             .lsp => {
                 defer _ = system.scratch.reset(.retain_capacity);
@@ -324,4 +328,7 @@ test "tooling: the system probe gives no block when no grammar and no server cov
     defer system.deinit();
     const types = [_]FileType{.{ .extension = ".odin", .language = .odin }};
     try testing.expectEqualStrings("", try section(arena, &types, system.probe()));
+    // The python grammar can be downloaded but is not installed: it does not count.
+    const python = [_]FileType{.{ .extension = ".py", .language = .python }};
+    try testing.expectEqualStrings("", try section(arena, &python, system.probe()));
 }

@@ -254,6 +254,28 @@ test "syntax store: a download with a bad sha256 is refused and nothing is insta
     try testing.expect(!try fixture.exists(arena, &.{"json"}));
 }
 
+test "syntax store: only an installed grammar with an outline query counts as installed" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var network: FakeNetwork = .{};
+    var compiler: FakeCompiler = .{ .mode = .none };
+    var fixture: StoreFixture = undefined;
+    try fixture.init(arena, network.network(), compiler.compiler());
+    defer fixture.deinit();
+    // Downloadable, not installed: no.
+    try testing.expect(!fixture.store.has_installed("json"));
+    // Its library in the store: yes, with nothing downloaded or loaded.
+    const entry = grammars.DOWNLOADS.get(.json);
+    const library = try std.fs.path.join(arena, &.{ fixture.root, "json", entry.rev, installer.library_name(builtin.os.tag) });
+    try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(library).?);
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = library, .data = "" });
+    try testing.expect(fixture.store.has_installed("json"));
+    try testing.expectEqual(@as(u32, 0), network.fetches);
+    // No grammar at all: no.
+    try testing.expect(!fixture.store.has_installed("odin"));
+}
+
 test "syntax store: no compiler gives one line and the line finder" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
