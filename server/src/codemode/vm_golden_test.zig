@@ -295,15 +295,22 @@ const FILES_FAILED = [_]struct { []const u8, []const u8 }{
     .{ "missing", "missing: no such file" },
 };
 
+/// The lines of one raw page of the fake: small, so a case reads more than one page.
+const PAGE_LINES: u32 = 2;
+
 /// A raw read: the exact bytes in details.content, a failure, or (bad.txt) an answer with no
-/// content. The files of the case come before FILES.
+/// content. The files of the case come before FILES. With offset it gives a page of PAGE_LINES
+/// lines; the first page of e.txt reads and the next fails.
 fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Error!Result {
-    const Args = struct { path: []const u8 = "" };
+    const Args = struct { path: []const u8 = "", offset: ?u64 = null, byte: ?u64 = null };
     const parsed = std.json.parseFromSliceLeaky(Args, arena, args, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => Args{},
     };
     const path = parsed.path;
+    if (std.mem.eql(u8, path, "e.txt") and parsed.offset == 1) {
+        return .{ .text = "e1\n", .details_json = "{\"path\":\"e.txt\",\"content\":\"e1\\n\",\"next\":2,\"next_byte\":3}" };
+    }
     for (FILES_FAILED) |f| {
         if (has(path, f[0])) return .{ .text = f[1], .failed = true };
     }
@@ -315,8 +322,35 @@ fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Err
     if (files) |own| {
         if (own.object.get(path)) |c| content = c.string;
     }
+    if (parsed.offset) |offset| return page(arena, path, content, offset, parsed.byte orelse 0);
     const details = std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = content }, .{}) catch return error.OutOfMemory;
     return .{ .text = content, .details_json = details };
+}
+
+/// The raw page of `content` from line `first`, or from `byte` when it is not 0.
+fn page(arena: Allocator, path: []const u8, content: []const u8, first: u64, byte: u64) Allocator.Error!Result {
+    var start: usize = @min(byte, content.len);
+    if (byte == 0) {
+        var line: u64 = 1;
+        while (line < first and start < content.len) : (line += 1) {
+            start = if (std.mem.findScalarPos(u8, content, start, '\n')) |e| e + 1 else content.len;
+        }
+    }
+    var end = start;
+    for (0..PAGE_LINES) |_| {
+        if (end >= content.len) break;
+        end = if (std.mem.findScalarPos(u8, content, end, '\n')) |e| e + 1 else content.len;
+    }
+    const more = end < content.len;
+    const Page = struct { path: []const u8, content: []const u8, next: ?u64, next_byte: ?usize };
+    const fields: Page = .{
+        .path = path,
+        .content = content[start..end],
+        .next = if (more) first + PAGE_LINES else null,
+        .next_byte = if (more) end else null,
+    };
+    const details = std.json.Stringify.valueAlloc(arena, fields, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
+    return .{ .text = fields.content, .details_json = details };
 }
 
 /// The worker, plan and db tools as their owners answer: text, and the outcome as details.

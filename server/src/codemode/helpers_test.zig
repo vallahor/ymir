@@ -41,6 +41,11 @@ const RULES = [_]Rule{
     .{ .name = "read", .has = "\"missing\"", .text = "missing: no such file", .failed = true },
     .{ .name = "read", .has = "\"bin.dat\"", .text = "bin.dat is a binary file (3 bytes)", .failed = true },
     .{ .name = "read", .has = "\"a.txt\"", .details = "{\"path\":\"a.txt\",\"content\":\"l1\\nl2\\r\\nl3\\n\"}" },
+    // p.jsonl and q.txt come in two pages; the second page of q.txt fails.
+    .{ .name = "read", .has = "\"p.jsonl\",\"raw\":true,\"offset\":1}", .details = "{\"path\":\"p.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n\",\"next\":3,\"next_byte\":9}" },
+    .{ .name = "read", .has = "\"p.jsonl\",\"raw\":true,\"offset\":3,\"byte\":9}", .details = "{\"path\":\"p.jsonl\",\"content\":\"[2]\\n\"}" },
+    .{ .name = "read", .has = "\"q.txt\",\"raw\":true,\"offset\":1}", .details = "{\"path\":\"q.txt\",\"content\":\"q1\\nq2\\n\",\"next\":3,\"next_byte\":6}" },
+    .{ .name = "read", .has = "\"q.txt\"", .text = "q.txt: read failed", .failed = true },
     .{ .name = "read", .has = "\"b.json\"", .details = "{\"path\":\"b.json\",\"content\":\"{\\\"k\\\":[1,2]}\"}" },
     .{ .name = "read", .has = "\"c.jsonl\"", .details = "{\"path\":\"c.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n[2]\\nnot json\\n\"}" },
     .{ .name = "grep", .has = "near", .text = "2 hits", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":5,\"text\":\"x\"},{\"path\":\"a.zig\",\"line\":30,\"text\":\"y\"}]}" },
@@ -231,8 +236,14 @@ test "codemode helpers: pick keeps the fields of each item" {
 
 test "codemode helpers: lines, read_json and jsonl read exact bytes" {
     try expect_cases(&.{
-        .{ .source = "local t = {} for l, n in lines('a.txt') do t[#t+1] = n..'='..l end return table.concat(t, ',')", .text = "1=l1,2=l2,3=l3", .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n" },
+        .{ .source = "local t = {} for l, n in lines('a.txt') do t[#t+1] = n..'='..l end return table.concat(t, ',')", .text = "1=l1,2=l2,3=l3", .calls = "read {\"path\":\"a.txt\",\"raw\":true,\"offset\":1}\n" },
         .{ .source = "local t = {} for l in lines('x\\ny') do t[#t+1] = l end return table.concat(t, ',')", .text = "x,y", .calls = "" },
+        // A file of more pages: the next page starts at the line and byte the page before names.
+        .{ .source = "local t = {} for l, n in lines('p.jsonl') do t[#t+1] = n..'='..l end return table.concat(t, ',')", .text = "1={\"a\":1},2=,3=[2]", .calls = "read {\"path\":\"p.jsonl\",\"raw\":true,\"offset\":1}\nread {\"path\":\"p.jsonl\",\"raw\":true,\"offset\":3,\"byte\":9}\n" },
+        .{ .source = "local j = jsonl('p.jsonl') return json.encode(j[1])..' '..json.encode(j[2])..' '..tostring(j[3])", .text = "{\"a\":1} [2] nil" },
+        // A page that fails raises at the loop and names the line it would give.
+        .{ .source = "local t = {} local ok, e = pcall(function() for l in lines('q.txt') do t[#t+1] = l end end) return table.concat(t, ',')..' '..e", .text = "q1,q2 [string \"codemode\"]:1: lines(q.txt) line 3: q.txt: read failed" },
+        .{ .source = "return select(2, pcall(lines, 'bin.dat'))", .text = "lines(bin.dat): is a binary file" },
         .{ .source = "return select(2, pcall(lines, 'missing'))", .text = "lines(missing): missing: no such file" },
         .{ .source = "return select(2, pcall(lines, 5))", .text = "lines: a path string is required" },
         .{ .source = "return select(2, pcall(read_json, nil))", .text = "read_json(nil): a path string is required" },

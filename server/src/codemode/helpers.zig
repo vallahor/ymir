@@ -257,6 +257,13 @@ const FIELD_TEXT = blk: {
 /// The read of a file's exact bytes, as read_all makes it.
 pub const ReadFile = *const fn (ev: *Eval, path: []const u8) LuaFailure!file_helpers.Read;
 
+/// One raw page of a file, as lines and jsonl read it: whole lines with their line ends, and the
+/// first line of the next page and the byte where it starts (next 0: the file ends here), or
+/// binary, or why it cannot be read.
+pub const Page = struct { content: []const u8 = "", next: i64 = 0, next_byte: i64 = 0, binary: bool = false, err: []const u8 = "" };
+/// The read of the page that starts at line `first`; `byte` > 0 is where that line starts.
+pub const ReadPage = *const fn (ev: *Eval, path: []const u8, first: i64, byte: i64) LuaFailure!Page;
+
 /// What the native helpers reach: the script's tools table, the catalog's tools, the read of a
 /// file's exact bytes and re.find. One per run, in the run arena; each helper holds it as its
 /// built-in state.
@@ -264,6 +271,7 @@ const Context = struct {
     tools: TableId,
     catalog: []const catalog_module.Tool,
     read_file: ReadFile,
+    read_page: ReadPage,
     re_find: Value,
     /// The checks config of the last tests{}, headless{}, steps{} or gate{} call: each one reads
     /// the checks.json files again.
@@ -332,13 +340,14 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets
 /// `tools.NAME` to the global helper of each helper name that no catalog tool has. Call it after
 /// the other helpers are bound.
-pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, with_catalog: bool, checks: checks_config.Config, log_dir: []const u8) LuaFailure!void {
+pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, read_page: ReadPage, with_catalog: bool, checks: checks_config.Config, log_dir: []const u8) LuaFailure!void {
     const context = try ev.arena.create(Context);
     const re = value.raw_get_str(&ev.o, ev.globals, "re");
     context.* = .{
         .tools = tools,
         .catalog = catalog_tools,
         .read_file = read_file,
+        .read_page = read_page,
         .re_find = if (re.kind == .table) value.raw_get_str(&ev.o, re.u.t, "find") else NIL,
         .checks = checks,
         .log_dir = log_dir,
@@ -569,8 +578,8 @@ const Call = struct {
         return v;
     }
 
-    /// The exact bytes of a file; an error names the helper and the path.
-    fn whole(c: Call, path_value: Value) LuaFailure![]const u8 {
+    /// The path of a file helper's call; an error names the helper.
+    fn path_of(c: Call, path_value: Value) LuaFailure![]const u8 {
         const ev = c.ev;
         if (path_value.kind != .string or path_value.n == 0) return switch (c.helper) {
             .lines, .jsonl => c.failf("{s}: a path string is required", .{c.name()}),
@@ -578,10 +587,31 @@ const Call = struct {
         };
         const path = try ev.arena.dupe(u8, value.as_str(&ev.o, path_value));
         if (std.mem.startsWith(u8, path, "[exit ")) return c.fail(try exit_line_text(ev.arena, path));
-        const read = try c.context.read_file(ev, path);
+        return path;
+    }
+
+    /// The exact bytes of a file; an error names the helper and the path.
+    fn whole(c: Call, path_value: Value) LuaFailure![]const u8 {
+        const path = try c.path_of(path_value);
+        const read = try c.context.read_file(c.ev, path);
         if (read.binary) return c.failf("{s}({s}): is a binary file", .{ c.name(), path });
         if (read.err.len > 0) return c.failf("{s}({s}): {s}", .{ c.name(), path, read.err });
         return read.content;
+    }
+
+    /// A cursor over the pages of a file, at its first page; an error names the helper and the
+    /// path.
+    fn cursor(c: Call, path_value: Value) LuaFailure!TableId {
+        const ev = c.ev;
+        const path = try c.path_of(path_value);
+        const page = try c.context.read_page(ev, path, 1, 0);
+        if (page.binary) return c.failf("{s}({s}): is a binary file", .{ c.name(), path });
+        if (page.err.len > 0) return c.failf("{s}({s}): {s}", .{ c.name(), path, page.err });
+        const t = try new_table(ev);
+        try put_text(ev, t, "path", path);
+        try put_page(ev, t, page);
+        try put(ev, t, "n", value.int_value(0));
+        return t;
     }
 };
 
@@ -885,35 +915,84 @@ fn contains(list: []const []const u8, s: []const u8) bool {
     return false;
 }
 
-/// lines(path or text): an iterator of (line, n).
+// ---- the cursor of lines and jsonl: a table of the page's text ("content"), the position in it
+// ("pos"), the count of lines given ("n"), the path ("path", nil for a text) and the next page's
+// first line and byte ("next", "next_byte"; next 0: no next page). A page holds whole lines, so
+// the pages read in turn give the lines of the whole file, whatever its size.
+
+/// Puts a page into a cursor, at its start.
+fn put_page(ev: *Eval, t: TableId, page: Page) LuaFailure!void {
+    try put_text(ev, t, "content", page.content);
+    try put(ev, t, "pos", value.int_value(0));
+    try put(ev, t, "next", value.int_value(page.next));
+    try put(ev, t, "next_byte", value.int_value(page.next_byte));
+}
+
+/// The next line of a cursor, null at the end of the file. A page that ends reads the next one;
+/// a page that cannot be read raises "NAME(PATH) line N: ...", N the line it would give.
+fn cursor_next(ev: *Eval, context: *Context, t: TableId, name: []const u8, from_lua: bool) LuaFailure!?Value {
+    // A page with bytes gives a line: at most the current page and one more.
+    for (0..2) |_| {
+        const content = get(ev, t, "content");
+        var it: LineIter = .{ .s = value.as_str(&ev.o, content), .pos = @intCast(get(ev, t, "pos").u.i), .n = get(ev, t, "n").u.i };
+        if (it.next_range()) |r| {
+            // A part of a string in the store is not copied.
+            const line = try value.str_copy(&ev.o, ev.arena, value.as_str(&ev.o, content)[r.start..r.end]);
+            try put(ev, t, "pos", value.int_value(@intCast(it.pos)));
+            try put(ev, t, "n", value.int_value(it.n));
+            return line;
+        }
+        const next = get(ev, t, "next").u.i;
+        if (next <= 0) return null;
+        const path = try text_of(ev, get(ev, t, "path"));
+        const page = try context.read_page(ev, path, next, get(ev, t, "next_byte").u.i);
+        if (page.binary or page.err.len > 0) {
+            const why = if (page.binary) "is a binary file" else page.err;
+            const msg = try std.fmt.allocPrint(ev.arena, "{s}({s}) line {d}: {s}", .{ name, path, it.n + 1, why });
+            return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
+        }
+        // An empty page ends the file: no read repeats.
+        if (page.content.len == 0) return null;
+        try put_page(ev, t, page);
+    }
+    return null;
+}
+
+/// A cursor over a text that holds a newline: one page, no next.
+fn text_cursor(ev: *Eval, text: Value) LuaFailure!TableId {
+    const t = try new_table(ev);
+    try put(ev, t, "content", text);
+    try put(ev, t, "pos", value.int_value(0));
+    try put(ev, t, "n", value.int_value(0));
+    try put(ev, t, "next", value.int_value(0));
+    return t;
+}
+
+/// The context of a built-in that a helper made (its state).
+fn context_of(ev: *Eval, f: FuncId) *Context {
+    return @ptrCast(@alignCast(ev.o.funcs.items(.state)[@backingInt(f)].?));
+}
+
+/// lines(path or text): an iterator of (line, n). A path is read page by page.
 fn lua_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const x = lib.arg(args, 0);
-    var content = x;
-    if (x.kind != .string or std.mem.findScalar(u8, value.as_str(&ev.o, x), '\n') == null) {
-        content = try value.str_copy(&ev.o, ev.arena, try c.whole(x));
-    }
+    const is_text = x.kind == .string and std.mem.findScalar(u8, value.as_str(&ev.o, x), '\n') != null;
+    const t = if (is_text) try text_cursor(ev, x) else try c.cursor(x);
     const it = try lib.builtin(ev, "lines", lua_line_next);
-    const vals = try ev.arena.alloc(Value, 3);
-    vals[0] = content;
-    vals[1] = value.int_value(0);
-    vals[2] = value.int_value(0);
+    const vals = try ev.arena.alloc(Value, 1);
+    vals[0] = value.table_value(t);
     ev.o.funcs.items(.vals)[@backingInt(it.u.func)] = vals;
+    ev.o.funcs.items(.state)[@backingInt(it.u.func)] = c.context;
     return lib.ret1(ev, it);
 }
 
-/// The next (line, n) of a lines iterator: its text, the position and the count in its values.
+/// The next (line, n) of a lines iterator: its cursor is its value.
 fn lua_line_next(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     _ = args;
-    const vals = ev.o.funcs.items(.vals)[@backingInt(f)];
-    const content = vals[0];
-    var it: LineIter = .{ .s = value.as_str(&ev.o, content), .pos = @intCast(vals[1].u.i), .n = vals[2].u.i };
-    const r = it.next_range() orelse return lib.ret1(ev, NIL);
-    vals[1] = value.int_value(@intCast(it.pos));
-    vals[2] = value.int_value(it.n);
-    // A part of a string in the store is not copied.
-    const line = try value.str_copy(&ev.o, ev.arena, value.as_str(&ev.o, content)[r.start..r.end]);
-    return lib.ret2(ev, line, value.int_value(it.n));
+    const t = ev.o.funcs.items(.vals)[@backingInt(f)][0].u.t;
+    const line = try cursor_next(ev, context_of(ev, f), t, "lines", ev.builtin_lua) orelse return lib.ret1(ev, NIL);
+    return lib.ret2(ev, line, get(ev, t, "n"));
 }
 
 /// read_json(path): the file's JSON value.
@@ -929,47 +1008,38 @@ fn lua_read_json(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     };
 }
 
-/// jsonl(path): a table of the JSON values of the lines that are not blank. A call gives the
-/// next value; t[i] reads up to the i-th. The metatable holds the text, the position, the line
-/// number, the count read and the path.
+/// jsonl(path): a table of the JSON values of the lines that are not blank, read page by page.
+/// A call gives the next value; t[i] reads up to the i-th. The metatable is the cursor and holds
+/// the count read.
 fn lua_jsonl(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const content = try c.whole(lib.arg(args, 0));
-    const path = try text_of(ev, lib.arg(args, 0));
+    const mt = try c.cursor(lib.arg(args, 0));
     const values = try new_table(ev);
-    const mt = try new_table(ev);
-    try put(ev, mt, "__call", try lib.builtin(ev, "jsonl", jsonl_call));
-    try put(ev, mt, "__index", try lib.builtin(ev, "jsonl", jsonl_index));
-    try put_text(ev, mt, "content", content);
-    try put_text(ev, mt, "path", path);
-    try put(ev, mt, "pos", value.int_value(0));
-    try put(ev, mt, "n", value.int_value(0));
+    const call = try lib.builtin(ev, "jsonl", jsonl_call);
+    const index = try lib.builtin(ev, "jsonl", jsonl_index);
+    ev.o.funcs.items(.state)[@backingInt(call.u.func)] = c.context;
+    ev.o.funcs.items(.state)[@backingInt(index.u.func)] = c.context;
+    try put(ev, mt, "__call", call);
+    try put(ev, mt, "__index", index);
     try put(ev, mt, "count", value.int_value(0));
     ev.o.tables.items(.mt)[@backingInt(values)] = mt;
     return lib.ret1(ev, value.table_value(values));
 }
 
 /// The next JSON value of a jsonl table, nil past the last line.
-fn jsonl_pull(ev: *Eval, mt: TableId, from_lua: bool) LuaFailure!Value {
-    const content = get(ev, mt, "content");
-    var it: LineIter = .{ .s = value.as_str(&ev.o, content), .pos = @intCast(get(ev, mt, "pos").u.i), .n = get(ev, mt, "n").u.i };
-    // The lines of the text bound the loop.
-    while (it.next_range()) |r| {
-        if (!has_text(value.as_str(&ev.o, content)[r.start..r.end])) continue;
-        try put(ev, mt, "pos", value.int_value(@intCast(it.pos)));
-        try put(ev, mt, "n", value.int_value(it.n));
-        const line = try value.str_copy(&ev.o, ev.arena, value.as_str(&ev.o, content)[r.start..r.end]);
+fn jsonl_pull(ev: *Eval, context: *Context, mt: TableId, from_lua: bool) LuaFailure!Value {
+    // The lines of the file bound the loop.
+    while (try cursor_next(ev, context, mt, "jsonl", from_lua)) |line| {
+        if (!has_text(value.as_str(&ev.o, line))) continue;
         switch (try json.decode_text(ev, line, line.n)) {
             .ok => |v| return v,
             .err => {
                 const path = try text_of(ev, get(ev, mt, "path"));
-                const msg = try std.fmt.allocPrint(ev.arena, "jsonl({s}) line {d}: JSON decode failed", .{ path, it.n });
+                const msg = try std.fmt.allocPrint(ev.arena, "jsonl({s}) line {d}: JSON decode failed", .{ path, get(ev, mt, "n").u.i });
                 return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
             },
         }
     }
-    try put(ev, mt, "pos", value.int_value(@intCast(it.pos)));
-    try put(ev, mt, "n", value.int_value(it.n));
     return NIL;
 }
 
@@ -981,18 +1051,16 @@ fn jsonl_keep(ev: *Eval, t: TableId, mt: TableId, v: Value) LuaFailure!void {
 }
 
 fn jsonl_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    _ = f;
     const from_lua = ev.builtin_lua;
     const t = lib.arg(args, 0);
     assert(t.kind == .table);
     const mt = meta.table_mt(ev, t.u.t);
-    const v = try jsonl_pull(ev, mt, from_lua);
+    const v = try jsonl_pull(ev, context_of(ev, f), mt, from_lua);
     if (v.kind != .nil) try jsonl_keep(ev, t.u.t, mt, v);
     return lib.ret1(ev, v);
 }
 
 fn jsonl_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    _ = f;
     const from_lua = ev.builtin_lua;
     const t = lib.arg(args, 0);
     const k = lib.arg(args, 1);
@@ -1001,7 +1069,7 @@ fn jsonl_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
     const mt = meta.table_mt(ev, t.u.t);
     // Each pull reads a line or ends: the lines of the text bound the loop.
     while (get(ev, mt, "count").u.i < k.u.i) {
-        const v = try jsonl_pull(ev, mt, from_lua);
+        const v = try jsonl_pull(ev, context_of(ev, f), mt, from_lua);
         if (v.kind == .nil) return lib.ret1(ev, NIL);
         try jsonl_keep(ev, t.u.t, mt, v);
     }

@@ -589,7 +589,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    try helpers.setup(ev, table, runner.tools, read_file, runner.catalog_global, runner.options.checks, runner.options.log_dir);
+    try helpers.setup(ev, table, runner.tools, read_file, read_page, runner.catalog_global, runner.options.checks, runner.options.log_dir);
     if (runner.trace != null) try trace_helpers(ev, table);
 }
 
@@ -828,6 +828,24 @@ const Link = struct {
         return .{ .content = details.content };
     }
 
+    /// One raw page: the whole lines from line `first` (`byte` > 0: where that line starts).
+    fn read_page(link: *Link, arena: Allocator, path: []const u8, first: i64, byte: i64) LuaFailure!helpers.Page {
+        const Args = struct { path: []const u8, raw: bool = true, offset: i64, byte: ?i64 = null };
+        const fields: Args = .{ .path = path, .offset = first, .byte = if (byte > 0) byte else null };
+        const args = try std.json.Stringify.valueAlloc(arena, fields, .{ .emit_null_optional_fields = false });
+        const result = try nested_call(link.ev, link.runner, "read", args, true, link.effect_of("read"), .ok);
+        if (result.failed) {
+            if (std.mem.find(u8, result.text, "is a binary file") != null) return .{ .binary = true };
+            return .{ .err = result.text };
+        }
+        const Details = struct { content: []const u8, next: ?i64 = null, next_byte: ?i64 = null };
+        const details = std.json.parseFromSliceLeaky(Details, arena, result.details_json, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .err = try std.fmt.allocPrint(arena, "read {s} gave no exact content (read raw=true)", .{path}) },
+        };
+        return .{ .content = details.content, .next = details.next orelse 0, .next_byte = details.next_byte orelse 0 };
+    }
+
     fn find(context: *anyopaque, arena: Allocator, pattern: []const u8, limit: u32) LuaFailure!file_helpers.Found {
         const link: *Link = @ptrCast(@alignCast(context));
         const args = try std.json.Stringify.valueAlloc(arena, .{ .pattern = pattern, .limit = limit }, .{});
@@ -853,6 +871,12 @@ const Link = struct {
 fn read_file(ev: *Eval, path: []const u8) LuaFailure!file_helpers.Read {
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     return Link.read(&link, ev.arena, path);
+}
+
+/// One raw page of a file for lines and jsonl.
+fn read_page(ev: *Eval, path: []const u8, first: i64, byte: i64) LuaFailure!helpers.Page {
+    var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
+    return Link.read_page(&link, ev.arena, path, first, byte);
 }
 
 /// read_all(path): the file's exact bytes, never cut.

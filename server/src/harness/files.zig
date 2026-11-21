@@ -28,6 +28,12 @@ pub const LINE_BYTES_MAX: usize = 2000;
 pub const FILE_BYTES_MAX: usize = 64 << 20;
 /// The largest exact-bytes read (`raw=true`).
 pub const RAW_BYTES_MAX: usize = 8 << 20;
+/// The most lines and bytes of one raw page (`raw=true` with `offset`): lines(path) and
+/// jsonl(path) read a file of any size page by page.
+pub const RAW_PAGE_LINES_MAX: u32 = 1_000_000;
+pub const RAW_PAGE_BYTES_MAX: usize = RAW_BYTES_MAX;
+/// The read buffer of a raw page.
+const RAW_PAGE_BUFFER_BYTES: usize = 64 << 10;
 /// Bytes at the start of a file that decide whether it is binary.
 pub const BINARY_PROBE: usize = 8192;
 /// The most files one grep or find walks.
@@ -152,6 +158,103 @@ fn raw_too_big(arena: std.mem.Allocator, context: *const Context, full: []const 
     return fail(arena, "{s} is {d} bytes, over the {d} of read_all, nothing read: stream it with for l, n in lines(path) do ... end (any size), or page it with tools.read{{path=..., offset=N, limit=M}}", .{ shown_path, size, RAW_BYTES_MAX });
 }
 
+/// Where a raw page starts: its first line and, when not 0, the byte where that line starts (the
+/// `next_byte` of the page before), so the read skips no lines.
+const PageStart = struct { first: u64, byte: u64 };
+
+/// A raw page: the whole lines from line `first`, at most `limit` lines and RAW_PAGE_BYTES_MAX
+/// bytes, as the file holds them (line ends included). The details name the page's first and
+/// last line and, while the file goes on, `next` and `next_byte`: the first line of the next
+/// page and the byte where it starts. The file is read as a stream, so its size has no limit.
+fn read_raw_page(arena: std.mem.Allocator, context: *const Context, full: []const u8, start: PageStart, limit: u32, structured: bool) error{OutOfMemory}!Result {
+    const first = start.first;
+    assert(first >= 1);
+    assert(limit >= 1);
+    const shown_path = display(context, full);
+    const file = Io.Dir.cwd().openFile(context.io, full, .{}) catch |err| switch (err) {
+        error.IsDir => return fail(arena, "{s} is a folder, not a file: list it with ls{{path=...}} or find{{pattern=\"dir/**/*.ext\"}}", .{shown_path}),
+        else => return open_error(arena, context, "read", full, err),
+    };
+    defer file.close(context.io);
+    var buffer: [RAW_PAGE_BUFFER_BYTES]u8 = undefined;
+    var file_reader = file.reader(context.io, &buffer);
+    const reader = &file_reader.interface;
+    var byte: u64 = start.byte;
+    if (byte > 0) {
+        file_reader.seekTo(byte) catch return page_failed(arena, shown_path, null);
+    } else {
+        // The lines before the page; the end of the file ends the loop.
+        var line: u64 = 1;
+        while (line < first) : (line += 1) {
+            byte += reader.discardDelimiterInclusive('\n') catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
+            };
+        }
+    }
+    var content: std.Io.Writer.Allocating = .init(arena);
+    var count: u32 = 0;
+    var at_end = false;
+    while (count < limit) {
+        _ = reader.peekByte() catch |err| switch (err) {
+            error.EndOfStream => {
+                at_end = true;
+                break;
+            },
+            error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
+        };
+        const kept = content.written().len;
+        const room = RAW_PAGE_BYTES_MAX -| kept;
+        _ = reader.streamDelimiterLimit(&content.writer, '\n', .limited(room)) catch |err| switch (err) {
+            error.StreamTooLong => {
+                if (count == 0) return fail(arena, "{s}: line {d} is over {d} bytes: a raw page holds whole lines", .{ shown_path, first, RAW_PAGE_BYTES_MAX });
+                // The line goes to the next page.
+                content.shrinkRetainingCapacity(kept);
+                break;
+            },
+            error.WriteFailed => return error.OutOfMemory,
+            error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
+        };
+        count += 1;
+        _ = reader.takeByte() catch |err| switch (err) {
+            error.EndOfStream => {
+                at_end = true;
+                break;
+            },
+            error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
+        };
+        content.writer.writeByte('\n') catch return error.OutOfMemory;
+    }
+    if (!at_end) {
+        if (reader.peekByte()) |_| {} else |err| switch (err) {
+            error.EndOfStream => at_end = true,
+            error.ReadFailed => return page_failed(arena, shown_path, file_reader.err),
+        }
+    }
+    const bytes = content.written();
+    if (first == 1 and try is_binary(arena, bytes)) return fail(arena, "{s} is a binary file", .{shown_path});
+    const last = first + count - 1;
+    const Page = struct { path: []const u8, content: []const u8, first: u64, last: u64, next: ?u64, next_byte: ?u64 };
+    const page: Page = .{
+        .path = shown_path,
+        .content = bytes,
+        .first = first,
+        .last = last,
+        .next = if (at_end) null else last + 1,
+        .next_byte = if (at_end) null else byte + bytes.len,
+    };
+    const details = if (!structured) "" else std.json.Stringify.valueAlloc(arena, page, .{ .emit_null_optional_fields = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return .{ .text = bytes, .details_json = details };
+}
+
+/// The failure of a raw page whose read failed.
+fn page_failed(arena: std.mem.Allocator, shown_path: []const u8, err: ?Io.File.Reader.Error) error{OutOfMemory}!Result {
+    if (err) |e| return fail(arena, "{s}: read failed ({t})", .{ shown_path, e });
+    return fail(arena, "{s}: read failed", .{shown_path});
+}
+
 pub const LoadError = Io.Dir.ReadFileAllocError;
 const StoreError = Io.Dir.CreateDirPathError || Io.Dir.WriteFileError;
 /// The failures of a file tool that the model reads as one line.
@@ -209,6 +312,14 @@ pub fn read(arena: std.mem.Allocator, context: *const Context, args: Args, struc
     const full = try resolve(arena, context, path);
     const shown_path = display(context, full);
     const raw = args.boolean("raw");
+    if (raw) {
+        if (args.int("offset")) |offset| {
+            const first: u64 = if (offset < 1) 1 else @intCast(offset);
+            const byte = args.int("byte") orelse 0;
+            const start: u64 = if (byte < 1) 0 else @intCast(byte);
+            return read_raw_page(arena, context, full, .{ .first = first, .byte = start }, count_arg(args, "limit", RAW_PAGE_LINES_MAX, RAW_PAGE_LINES_MAX), structured);
+        }
+    }
     const bytes = load(arena, context, full, if (raw) RAW_BYTES_MAX else FILE_BYTES_MAX) catch |err| switch (err) {
         error.StreamTooLong, error.FileTooBig => return if (raw) raw_too_big(arena, context, full, shown_path) else file_error(arena, shown_path, err),
         error.IsDir => return fail(arena, "{s} is a folder, not a file: list it with ls{{path=...}} or find{{pattern=\"dir/**/*.ext\"}}", .{shown_path}),
@@ -970,6 +1081,55 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
     try testing.expectEqualStrings("cannot read src/parsr.zig: Not_Exist\nNearest folder that exists: src. Close names there: parser.zig.", near.text);
     const folder = try fixture.call(read, "{\"path\":\"src\"}", false);
     try testing.expectEqualStrings("src is a folder, not a file: list it with ls{path=...} or find{pattern=\"dir/**/*.ext\"}", folder.text);
+}
+
+test "harness files: a raw read with offset gives a page of whole lines and the next page's line" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("a.txt", "one\r\ntwo\nthree\n");
+    const first = try fixture.call(read, "{\"path\":\"a.txt\",\"raw\":true,\"offset\":1,\"limit\":2}", true);
+    try testing.expectEqualStrings("one\r\ntwo\n", first.text);
+    try testing.expectEqualStrings("{\"path\":\"a.txt\",\"content\":\"one\\r\\ntwo\\n\",\"first\":1,\"last\":2,\"next\":3,\"next_byte\":9}", first.details_json);
+    // The last page has no next; byte starts the page there with no skipped lines.
+    const last = try fixture.call(read, "{\"path\":\"a.txt\",\"raw\":true,\"offset\":3,\"limit\":2}", true);
+    try testing.expectEqualStrings("{\"path\":\"a.txt\",\"content\":\"three\\n\",\"first\":3,\"last\":3}", last.details_json);
+    const at_byte = try fixture.call(read, "{\"path\":\"a.txt\",\"raw\":true,\"offset\":3,\"byte\":9}", true);
+    try testing.expectEqualStrings(last.details_json, at_byte.details_json);
+    // A skip without byte counts the bytes of the skipped lines.
+    const middle = try fixture.call(read, "{\"path\":\"a.txt\",\"raw\":true,\"offset\":2,\"limit\":1}", true);
+    try testing.expectEqualStrings("{\"path\":\"a.txt\",\"content\":\"two\\n\",\"first\":2,\"last\":2,\"next\":3,\"next_byte\":9}", middle.details_json);
+    // Past the end: an empty page.
+    const past = try fixture.call(read, "{\"path\":\"a.txt\",\"raw\":true,\"offset\":9}", true);
+    try testing.expect(!past.failed);
+    try testing.expectEqualStrings("{\"path\":\"a.txt\",\"content\":\"\",\"first\":9,\"last\":8}", past.details_json);
+    // A last line without a line end.
+    try fixture.put("open.txt", "x\ny");
+    const open = try fixture.call(read, "{\"path\":\"open.txt\",\"raw\":true,\"offset\":1}", true);
+    try testing.expectEqualStrings("{\"path\":\"open.txt\",\"content\":\"x\\ny\",\"first\":1,\"last\":2}", open.details_json);
+    // A file over the raw limit pages by bytes: a line that does not fit goes to the next page.
+    const arena = fixture.arena_state.allocator();
+    const half = try arena.alloc(u8, RAW_PAGE_BYTES_MAX / 2 + 1);
+    @memset(half, 'h');
+    try fixture.put("big.txt", try std.mem.concat(arena, u8, &.{ half, "\n", half, "\n" }));
+    const big_first = try fixture.call(read, "{\"path\":\"big.txt\",\"raw\":true,\"offset\":1}", false);
+    try testing.expectEqual(half.len + 1, big_first.text.len);
+    const big_second = try fixture.call(read, "{\"path\":\"big.txt\",\"raw\":true,\"offset\":2}", true);
+    try testing.expectEqual(half.len + 1, big_second.text.len);
+    try testing.expect(std.mem.endsWith(u8, big_second.details_json, "\"first\":2,\"last\":2}"));
+    // One line over the page bytes, a binary file and a missing file fail.
+    const long = try arena.alloc(u8, RAW_PAGE_BYTES_MAX + 1);
+    @memset(long, 'l');
+    try fixture.put("long.txt", long);
+    const over = try fixture.call(read, "{\"path\":\"long.txt\",\"raw\":true,\"offset\":1}", true);
+    try testing.expect(over.failed);
+    try testing.expectEqualStrings("long.txt: line 1 is over 8388608 bytes: a raw page holds whole lines", over.text);
+    try fixture.put("b.bin", "a\x00b");
+    const binary = try fixture.call(read, "{\"path\":\"b.bin\",\"raw\":true,\"offset\":1}", true);
+    try testing.expectEqualStrings("b.bin is a binary file", binary.text);
+    const gone = try fixture.call(read, "{\"path\":\"gone.txt\",\"raw\":true,\"offset\":1}", true);
+    try testing.expect(gone.failed);
+    try testing.expect(std.mem.startsWith(u8, gone.text, "cannot read gone.txt: Not_Exist"));
 }
 
 test "harness files: write makes folders, edit needs one match" {
