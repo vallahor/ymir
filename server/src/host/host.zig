@@ -197,6 +197,9 @@ pub const Client = struct {
     fd: Fd = -1,
     /// The API's client id (`c_<id>`): never reused, unlike a slot.
     id: u64 = 0,
+    /// `reader`, `outbox` and `device` hold buffers. A closed slot keeps small buffers, so
+    /// the next client of the slot connects without an allocation.
+    held: bool = false,
     reader: frame.LineReader = undefined,
     outbox: frame.Outbox = undefined,
     write_watched: bool = false,
@@ -205,7 +208,7 @@ pub const Client = struct {
     /// A framing error: close when the queue is sent.
     close_after: bool = false,
     level: Level = .drive,
-    device: []u8 = &.{},
+    device: std.ArrayList(u8) = .empty,
     since: [24]u8 = undefined,
     since_len: u8 = 0,
     subs: std.ArrayList(Sub) = .empty,
@@ -390,6 +393,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     h.stopping = true;
     for (h.clients, 0..) |*entry, slot| {
         if (entry.live) client_close(&h, @intCast(slot));
+        client_release(&h, @intCast(slot));
     }
     for (h.runners, 0..) |*entry, slot| {
         if (entry.state == .live) runners.gone(&h, @intCast(slot), "the host stopped", false);
@@ -525,22 +529,25 @@ fn accept_all(h: *Host) void {
             fd_module.close(fd);
             continue;
         };
-        const reader = frame.LineReader.init(h.gpa, frame.MESSAGE_BYTES_MAX) catch {
-            fd_module.close(fd);
-            continue;
-        };
         const entry = &h.clients[slot];
-        const gen = next_gen(entry.gen);
+        if (!entry.held) {
+            const reader = frame.LineReader.init(h.gpa, frame.MESSAGE_BYTES_MAX) catch {
+                fd_module.close(fd);
+                continue;
+            };
+            entry.reader = reader;
+            entry.outbox = .init(client_outbox_limit(h));
+            entry.held = true;
+        }
+        entry.reader.reset();
+        entry.outbox.reset();
+        entry.device.clearRetainingCapacity();
         h.next_client_id += 1;
-        entry.* = .{
-            .live = true,
-            .gen = gen,
-            .fd = fd,
-            .id = h.next_client_id,
-            .reader = reader,
-            .outbox = .init(client_outbox_limit(h)),
-        };
-        h.loop.watch_fd(fd, .{ .read = true }, token(.client, slot, gen, 0)) catch {
+        entry.live = true;
+        entry.gen = next_gen(entry.gen);
+        entry.fd = fd;
+        entry.id = h.next_client_id;
+        h.loop.watch_fd(fd, .{ .read = true }, token(.client, slot, entry.gen, 0)) catch {
             client_close(h, slot);
             continue;
         };
@@ -560,7 +567,10 @@ fn client_readable(h: *Host, slot: u32) void {
     while (reads < READS_PER_EVENT) : (reads += 1) {
         const entry = &h.clients[slot];
         if (entry.close_after) break;
-        const space = entry.reader.writable();
+        const space = entry.reader.writable(h.gpa) catch {
+            client_close(h, slot);
+            return;
+        };
         const count = c.read(entry.fd, space.ptr, space.len);
         if (count < 0) {
             switch (c.errno(count)) {
@@ -653,16 +663,39 @@ pub fn client_close(h: *Host, slot: u32) void {
     h.loop.unwatch_fd(entry.fd) catch {};
     fd_module.close(entry.fd);
     entry.live = false;
-    entry.reader.deinit(h.gpa);
-    entry.outbox.deinit(h.gpa);
-    h.gpa.free(entry.device);
+    // A buffer that grew past its first size goes back; the slot keeps the small ones.
+    if (entry.reader.buffer.len > frame.READER_BYTES_INITIAL or
+        entry.outbox.bytes.capacity > frame.READER_BYTES_INITIAL or
+        entry.device.capacity > DEVICE_BYTES_KEPT) client_release(h, slot);
     var subs = entry.subs;
     entry.subs = .empty;
     for (subs.items) |sub| presence_changed(h, sub.session);
     for (subs.items) |sub| h.gpa.free(sub.session);
     subs.deinit(h.gpa);
-    const gen = entry.gen;
-    entry.* = .{ .gen = gen };
+    const live = &h.clients[slot];
+    live.* = .{
+        .gen = live.gen,
+        .held = live.held,
+        .reader = live.reader,
+        .outbox = live.outbox,
+        .device = live.device,
+    };
+}
+
+/// The most device-name bytes a closed slot keeps allocated.
+const DEVICE_BYTES_KEPT = 256;
+
+/// Frees the buffers of a closed slot.
+fn client_release(h: *Host, slot: u32) void {
+    const entry = &h.clients[slot];
+    assert(!entry.live);
+    if (entry.held) {
+        entry.reader.deinit(h.gpa);
+        entry.outbox.deinit(h.gpa);
+        entry.held = false;
+    }
+    entry.device.deinit(h.gpa);
+    entry.device = .empty;
 }
 
 /// Queues one line for the client. A client whose outbox is full of replies is too slow to
@@ -897,8 +930,8 @@ fn client_level(h: *Host, ref: Ref, params: []const Member) void {
     var info_buffer: [MEMBERS_MAX]Member = undefined;
     const info = object_members(params, "client_info", &info_buffer);
     const name = string_member(h, info, "name") orelse "";
-    h.gpa.free(entry.device);
-    entry.device = h.gpa.dupe(u8, name) catch &.{};
+    entry.device.clearRetainingCapacity();
+    entry.device.appendSlice(h.gpa, name) catch entry.device.clearRetainingCapacity();
     if (entry.since_len == 0) {
         const text = session_module.rfc3339_ms(&entry.since, h.now_ms());
         entry.since_len = @intCast(text.len);
@@ -1213,7 +1246,7 @@ fn write_presence(h: *Host, w: *std.Io.Writer, session: []const u8) std.Io.Write
         try w.print("{{\"client\":\"c_{d}\",\"author\":", .{entry.id});
         try write_author(h, w);
         try w.print(",\"level\":\"{s}\",\"device\":", .{@tagName(entry.level)});
-        try quote(w, entry.device);
+        try quote(w, entry.device.items);
         try w.writeAll(",\"since\":");
         try quote(w, entry.since[0..entry.since_len]);
         try w.writeByte('}');

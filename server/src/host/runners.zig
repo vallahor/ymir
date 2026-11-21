@@ -162,7 +162,10 @@ fn readable(h: *Host, slot: u32) void {
     var reads: u32 = 0;
     while (reads < READS_PER_EVENT) : (reads += 1) {
         const entry = &h.runners[slot];
-        const space = entry.reader.writable();
+        const space = entry.reader.writable(h.gpa) catch {
+            gone(h, slot, "the host is out of memory", true);
+            return;
+        };
         const count = c.read(entry.fd, space.ptr, space.len);
         if (count < 0) {
             switch (c.errno(count)) {

@@ -210,7 +210,7 @@ const Input = struct {
     /// Moves the bytes that came in to `reader`. Returns true at the end of stdin.
     fn read(input: *Input, reader: *frame.LineReader) !bool {
         if (!IS_WINDOWS) {
-            const free = reader.writable();
+            const free = try reader.writable(input.gpa);
             const count = std.c.read(0, free.ptr, @min(free.len, READ_BYTES));
             if (count <= 0) return true;
             reader.commit(@intCast(count));
@@ -219,7 +219,7 @@ const Input = struct {
         }
         input.mutex.lockUncancelable(input.io);
         defer input.mutex.unlock(input.io);
-        const taken = reader.feed(input.pending.items);
+        const taken = try reader.feed(input.gpa, input.pending.items);
         std.mem.copyForwards(u8, input.pending.items[0 .. input.pending.items.len - taken], input.pending.items[taken..]);
         input.pending.shrinkRetainingCapacity(input.pending.items.len - taken);
         // Bytes left over wait for the next post.
