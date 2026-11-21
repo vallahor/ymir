@@ -401,6 +401,11 @@ pub const Run = struct {
         return std.json.Stringify.valueAlloc(gpa, run.*, .{});
     }
 
+    /// The `data` column, written to `writer`.
+    pub fn encode_to(run: *const Run, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        return std.json.Stringify.value(run.*, .{}, writer);
+    }
+
     /// The run of a `data` column. An unknown enum name or a bad shape is an error; fields
     /// this build does not know are skipped.
     pub fn decode(gpa: std.mem.Allocator, data: []const u8) error{ OutOfMemory, BadRow }!Run {

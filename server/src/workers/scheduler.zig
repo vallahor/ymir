@@ -101,6 +101,9 @@ pub const Options = struct {
     limit: ?limit_module.Hook = null,
 };
 
+/// The most bytes the usage arena keeps between two usage events.
+const USAGE_ARENA_KEPT_BYTES_MAX = 1 << 20;
+
 /// The head of the mail that tells a parent a limit decision or a failed limit call.
 pub const LIMIT_PREFIX = "[ymir limit] ";
 
@@ -181,12 +184,18 @@ pub const Scheduler = struct {
     /// The reasons of the last start that a limit refused (`error.LimitRefused`).
     refused_buffer: [limit_module.REASON_BYTES_MAX]u8 = undefined,
     refused_len: u32 = 0,
+    /// The arena of the limit calls of usage events, kept from one event to the next: a fresh
+    /// arena takes each of its blocks from `gpa` again at every model call.
+    usage_arena: std.heap.ArenaAllocator,
+    /// A usage event uses `usage_arena` now; a nested one takes its own arena.
+    usage_arena_busy: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, db: Db, clock: clock_module.Clock, options: Options) Scheduler {
-        return .{ .gpa = gpa, .actor = .init(gpa, options.config), .db = db, .clock = clock, .options = options };
+        return .{ .gpa = gpa, .actor = .init(gpa, options.config), .db = db, .clock = clock, .options = options, .usage_arena = .init(gpa) };
     }
 
     pub fn deinit(scheduler: *Scheduler) void {
+        scheduler.usage_arena.deinit();
         scheduler.actor.deinit();
         scheduler.held.deinit(scheduler.gpa);
         scheduler.* = undefined;
@@ -316,9 +325,15 @@ pub const Scheduler = struct {
         };
         if (scheduler.options.usage) |sink| sink.publish(&data);
         const hook = scheduler.options.limit orelse return;
-        var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
+        var nested_arena: std.heap.ArenaAllocator = .init(scheduler.gpa);
+        defer nested_arena.deinit();
+        const kept = !scheduler.usage_arena_busy;
+        scheduler.usage_arena_busy = true;
+        defer if (kept) {
+            _ = scheduler.usage_arena.reset(.{ .retain_with_limit = USAGE_ARENA_KEPT_BYTES_MAX });
+            scheduler.usage_arena_busy = false;
+        };
+        const arena = if (kept) scheduler.usage_arena.allocator() else nested_arena.allocator();
         const input = try limit_module.input_of(arena, .usage, null, &data);
         const answers = try hook.ask(arena, input);
         const reasons = try scheduler.limit_record(arena, run.id, run.parent, .usage, answers);

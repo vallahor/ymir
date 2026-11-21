@@ -360,6 +360,90 @@ test "workers limit route: when two plugins answer, the strictest wins" {
     try testing.expectEqualStrings("cap/tokens stop: over 100 tokens; tree/tree hold: the tree is over 100 tokens", s.actor.get(w).@"error");
 }
 
+/// Answers without reading its input: its call is the evaluator's own cost.
+const NOOP_SOURCE =
+    \\return function(operation, input)
+    \\  if operation == "register" then
+    \\    return ymir.json.encode(ymir.json.array({{kind = "limit", id = "noop"}}))
+    \\  end
+    \\  return "{\"decision\":\"continue\"}"
+    \\end
+;
+
+fn p50(samples: []u64) f64 {
+    std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+    return @as(f64, @floatFromInt(samples[samples.len / 2])) / 1000.0;
+}
+
+fn since(start: std.Io.Timestamp) u64 {
+    return @intCast(start.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds);
+}
+
+test "workers limit route: the parts of one limit round trip (Debug timing)" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    try rig.load("cap", CAP_SOURCE);
+    var s = rig.scheduler();
+    defer s.deinit();
+    const w = try s.start(try new_run("yw_w", "sup:s1", "work"));
+    const ROUNDS = 200;
+    var round: [ROUNDS]u64 = undefined;
+    for (&round) |*sample| {
+        const start = std.Io.Clock.awake.now(testing.io);
+        try s.send(.{ .usage = .{ .run = w, .call = .{ .calls = 1 } } });
+        sample.* = since(start);
+    }
+    try rig.load("noop", NOOP_SOURCE);
+    const count: protocol.UsageCount = .{ .input = 10, .output = 2, .cache_read = 0, .cache_write = 0, .calls = 1 };
+    const data: protocol.UsageData = .{ .run = "yw_w", .session = "s1", .parent = "sup:s1", .worker = "", .model = "m", .point = .call, .call = count, .turns = 0, .wall_ms = 5, .run_total = count, .tree_total = count };
+    const cap = rig.packages[0].as_plugin();
+    const noop = rig.packages[1].as_plugin();
+    const target: limit_module.Target = .{ .plugin_id = "cap", .limit_id = "tokens", .plugin = cap };
+    var encode: [ROUNDS]u64 = undefined;
+    var evaluator: [ROUNDS]u64 = undefined;
+    var plugin_call: [ROUNDS]u64 = undefined;
+    var decode: [ROUNDS]u64 = undefined;
+    var audit: [ROUNDS]u64 = undefined;
+    var run_row: [ROUNDS]u64 = undefined;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for (0..ROUNDS) |i| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        var start = std.Io.Clock.awake.now(testing.io);
+        const input = try limit_module.input_of(a, .usage, null, &data);
+        encode[i] = since(start);
+        start = std.Io.Clock.awake.now(testing.io);
+        _ = try noop.invoke(a, "limit.noop", input);
+        evaluator[i] = since(start);
+        start = std.Io.Clock.awake.now(testing.io);
+        const outcome = try cap.invoke(a, "limit.tokens", input);
+        plugin_call[i] = since(start);
+        start = std.Io.Clock.awake.now(testing.io);
+        const answer = try limit_module.answer_of(a, target, outcome);
+        decode[i] = since(start);
+        start = std.Io.Clock.awake.now(testing.io);
+        try limit_module.audit_write(rig.t.db, a, 1, "yw_parts", .usage, answer);
+        audit[i] = since(start);
+        start = std.Io.Clock.awake.now(testing.io);
+        try db_module.run_put(rig.t.db, testing.allocator, s.actor.get(w), "s1", null);
+        run_row[i] = since(start);
+    }
+    // The same call in a new arena each time: every evaluator allocation is a new block.
+    var fresh_call: [ROUNDS]u64 = undefined;
+    for (&fresh_call) |*sample| {
+        var fresh: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer fresh.deinit();
+        const input = try limit_module.input_of(fresh.allocator(), .usage, null, &data);
+        const start = std.Io.Clock.awake.now(testing.io);
+        _ = try cap.invoke(fresh.allocator(), "limit.tokens", input);
+        sample.* = since(start);
+    }
+    try metric.line("[metric] limit round trip parts p50 us: round {d:.3}; encode {d:.3}, evaluator (no-op call) {d:.3}, plugin call {d:.3} (in a new arena {d:.3}), decode {d:.3}, db audit {d:.3}, run row {d:.3}", .{
+        p50(&round), p50(&encode), p50(&evaluator), p50(&plugin_call), p50(&fresh_call), p50(&decode), p50(&audit), p50(&run_row),
+    });
+}
+
 test "workers limit route: the persisted limit round trip (Debug timing)" {
     var rig = try Rig.init();
     defer rig.deinit();

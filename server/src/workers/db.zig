@@ -17,11 +17,21 @@ pub const HOPS_MAX: u32 = 8;
 
 // ---- runs ------------------------------------------------------------------------------
 
+/// The `data` column of a run row up to this size encodes on the stack; a longer one allocates.
+const RUN_DATA_STACK_BYTES = 4096;
+
 /// Writes the whole run row. `session` and `supervisor` are the session at the root of the
 /// run's tree (empty when unknown); `answer` is the full last answer, or null to keep it.
 pub fn run_put(db: Db, gpa: std.mem.Allocator, run: *const Run, session: []const u8, answer: ?[]const u8) Error!void {
-    const data = try run.encode(gpa);
-    defer gpa.free(data);
+    // Each model call writes the row: a row that fits encodes on the stack, with no allocation.
+    var buffer: [RUN_DATA_STACK_BYTES]u8 = undefined;
+    var fixed: std.Io.Writer = .fixed(&buffer);
+    var owned: ?[]u8 = null;
+    defer if (owned) |text| gpa.free(text);
+    const data = if (run.encode_to(&fixed)) |_| fixed.buffered() else |_| blk: {
+        owned = try run.encode(gpa);
+        break :blk owned.?;
+    };
     var statement = try db.prepare(
         \\INSERT INTO run (id, parent, name, state, created, ended, data, answer, session, supervisor, plan, step)
         \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, coalesce(?8, ''), ?9, ?10, ?11, ?12)
@@ -649,6 +659,27 @@ test "workers db: a run row survives a reopen and loads live runs only" {
         gpa.free(all);
     }
     try testing.expectEqual(@as(usize, 2), all.len);
+}
+
+test "workers db: a run row longer than the stack buffer is written whole" {
+    const gpa = testing.allocator;
+    var t = try TestDb.init();
+    defer t.deinit();
+    var run: Run = .{ .created_ms = 1 };
+    defer run.deinit(gpa);
+    try run.set(gpa, "id", "yw_long");
+    const long = try gpa.alloc(u8, RUN_DATA_STACK_BYTES + 100);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    try run.set(gpa, "error", long);
+    try run_put(t.db, gpa, &run, "", null);
+    const all = try run_load(t.db, gpa, false);
+    defer {
+        for (all) |*loaded| loaded.deinit(gpa);
+        gpa.free(all);
+    }
+    try testing.expectEqual(@as(usize, 1), all.len);
+    try testing.expectEqualStrings(long, all[0].@"error");
 }
 
 test "workers db: mail is taken once, urgent first; a delivered call is not answered" {
