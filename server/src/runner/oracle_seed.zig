@@ -189,6 +189,22 @@ pub fn write_seed_file(io: std.Io, buffer: *[SEED_PATH_BYTES_MAX]u8, state_root:
     return path;
 }
 
+/// Removes the seed file at `path` and its folder: no fork can take its capture any more. A
+/// part that is gone already (the app removes both after its import) is no failure; another
+/// failure is logged.
+pub fn remove_seed_file(io: std.Io, path: []const u8) void {
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => std.log.warn("oracle seed: {s} stays: {t}", .{ path, err }),
+    };
+    const folder = std.fs.path.dirname(path) orelse return;
+    cwd.deleteDir(io, folder) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => std.log.warn("oracle seed: {s} stays: {t}", .{ folder, err }),
+    };
+}
+
 /// Removes a part of a seed folder that a failed write left; a failure is logged.
 fn remove_part(io: std.Io, path: []const u8, kind: enum { file, folder }) void {
     const cwd = std.Io.Dir.cwd();

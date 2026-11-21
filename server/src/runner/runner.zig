@@ -390,6 +390,10 @@ pub const Runner = struct {
     oracle_checked_ms: i64 = 0,
     /// The last check saw an oracle that handles main's calls.
     oracle_open: bool = false,
+    /// The path of main's newest seed file. The next ask, the end of the cycle and the close
+    /// remove it: no fork can take an older capture. Length 0: none.
+    oracle_seed_path: [oracle_seed.SEED_PATH_BYTES_MAX]u8 = undefined,
+    oracle_seed_path_len: u16 = 0,
     /// The wall ms of the last mail watch (0: none yet).
     mail_checked_ms: i64 = 0,
     /// An oracle session: main's session id; empty: not an oracle. Owned by `gpa`.
@@ -742,6 +746,7 @@ pub const Runner = struct {
                 std.log.warn("runner: main's calls were not given back: {t}", .{err});
             }
         }
+        runner.drop_seed_file();
         runner.gpa.free(runner.oracle_source);
         runner.gpa.free(runner.oracle_import);
         runner.writer.close();
@@ -821,6 +826,9 @@ pub const Runner = struct {
                 var seed_buffer: [oracle_seed.SEED_PATH_BYTES_MAX]u8 = undefined;
                 const seed_file: ?[]const u8 = if (row > 0) try runner.oracle_seed_file(&seed_buffer, generation, row) else null;
                 if (seed_file) |seed| {
+                    runner.drop_seed_file();
+                    @memcpy(runner.oracle_seed_path[0..seed.len], seed);
+                    runner.oracle_seed_path_len = @intCast(seed.len);
                     try oracle_seed.write_note(runner.out, .{ .seed = seed, .generation = generation, .row = row });
                     _ = try runner.publish(.@"x-ymir/oracle", null, null, null, protocol.XOracleData{
                         .end = false,
@@ -836,6 +844,7 @@ pub const Runner = struct {
                 // The unanswered calls of the oracle are main's again.
                 if (handler.len > 0) _ = worker_db.oracle_set(db, recipient, "", handler) catch return;
                 runner.oracle_open = false;
+                runner.drop_seed_file();
                 _ = try runner.publish(.@"x-ymir/oracle", null, null, null, protocol.XOracleData{
                     .end = true,
                     .session = runner.session_id,
@@ -847,6 +856,13 @@ pub const Runner = struct {
             },
         }
         runner.oracle_cycle = oracle_module.apply(runner.oracle_cycle, decision, now);
+    }
+
+    /// Removes main's newest seed file, if any.
+    fn drop_seed_file(runner: *Runner) void {
+        if (runner.oracle_seed_path_len == 0) return;
+        oracle_seed.remove_seed_file(runner.io, runner.oracle_seed_path[0..runner.oracle_seed_path_len]);
+        runner.oracle_seed_path_len = 0;
     }
 
     /// Writes the seed file of capture row `row` for the ask of `generation`, with a new

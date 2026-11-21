@@ -559,7 +559,9 @@ decision is pure and reads the time through the clock (`server/src/workers/oracl
    (`server/src/runner/oracle_seed.zig:write_seed_file`). Before the event, main's runner sends the host the note
    `runner/oracle {seed, generation, row}`; the host keeps the capture in memory and never reads the file. The app
    starts an oracle only from a seed file that exists, and removes the file and its folder after the oracle's import.
-   A host restart loses the capture: a fork of an older seed gets `invalid_params`, and the next ask makes a new one.
+   Main's runner removes its newest seed file and folder at the next ask, at the end of the cycle and at its close:
+   no fork can take that capture then (`server/src/runner/runner.zig:Runner.drop_seed_file`). A host restart loses
+   the capture: a fork of an older seed gets `invalid_params`, and the next ask makes a new one.
 2. The app calls `session/fork {session: <main>, side: "oracle", seed}`. The host takes only main's current
    seed; another seed, a repeated, lower or ended generation, or a second fork of one seed gets
    `invalid_params` (`server/src/host/runners.zig:oracle_capture`). In one transaction the fork writes the

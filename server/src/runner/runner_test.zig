@@ -2316,6 +2316,8 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"type\":\"x-ymir/oracle\""));
     try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"end\":true"));
     try testing.expectEqual(@as(?[]const u8, null), try worker_db.oracle_handler(main.project_db, &handler_buffer, "sup:s_1"));
+    // The end removes the seed file and its folder, which no fork can take now.
+    try testing.expectEqual(@as(u32, 0), try entry_count(oracle_folder));
     fixture.out.clearRetainingCapacity();
 
     // A second cycle: the oracle takes a new call, then main goes idle. The end gives the
@@ -2324,6 +2326,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     fixture.clock.advance_ns(30 * std.time.ns_per_s);
     try main.oracle_check();
     try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"generation\":2,\"asking\""));
+    try testing.expectEqual(@as(u32, 1), try entry_count(oracle_folder));
     try testing.expectEqual(@as(?u32, 0), try worker_db.oracle_set(main.project_db, "sup:s_1", "o_1", ""));
     fixture.clock.advance_ns(std.time.ns_per_s);
     try oracle.oracle_check();
@@ -2340,6 +2343,63 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"end\":true"));
     try testing.expectEqualSlices(i64, &.{second}, (try worker_db.calls_waiting(main.project_db, "sup:s_1", &ids)).ids);
     try testing.expect(!main.oracle_wants_check());
+    try testing.expectEqual(@as(u32, 0), try entry_count(oracle_folder));
+}
+
+test "runner oracle: a new ask removes the seed of the ask before it; the close removes the last one" {
+    const gpa = testing.allocator;
+    const worker_db = @import("../workers/db.zig");
+    const transcript = @import("../agent/transcript.zig");
+    const MessageLog = @import("message_log.zig").MessageLog;
+    const store = @import("../store/store.zig");
+    const schema = @import("../store/schema.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const state_root = try std.fs.path.join(gpa, &.{ fixture.root, "state" });
+    defer gpa.free(state_root);
+    const oracle_folder = try std.fs.path.join(gpa, &.{ state_root, "oracle" });
+    defer gpa.free(oracle_folder);
+    var options = fixture.options(fixture.root, null);
+    options.state_root = state_root;
+    {
+        var main = try Runner.open(gpa, testing.io, &fixture.out.writer, options);
+        defer main.close();
+        {
+            var arena_state: std.heap.ArenaAllocator = .init(gpa);
+            defer arena_state.deinit();
+            var refusal: store.Refusal = .{};
+            try store.ensure(main.writer.db, schema.in_place.agent_message, &refusal);
+            var message_log: MessageLog = .{ .db = main.writer.db };
+            const rows = try transcript.rows_of(arena_state.allocator(), .{ .role = .user, .blocks = &.{.{ .text = "use project.db" }} }, null, .{ .apart = false }, 1);
+            for (rows) |row| fixture.fake.capture_row = message_log.log().append_fn.?(&message_log, T0, row, 0) orelse return error.NotStored;
+        }
+        try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
+        _ = try worker_db.mail_send(main.project_db, .{ .sender = "yw_a", .recipient = "sup:s_1", .text = "which db?", .call = true }, T0);
+        fixture.clock.advance_ns(30 * std.time.ns_per_s);
+        try main.oracle_check();
+        try testing.expectEqual(@as(u32, 1), try entry_count(oracle_folder));
+        const first = main.oracle_seed_path[0..main.oracle_seed_path_len];
+        const first_folder = try gpa.dupe(u8, std.fs.path.dirname(first).?);
+        defer gpa.free(first_folder);
+        // No oracle came: the next ask writes a new seed, and the first one goes.
+        fixture.clock.advance_ns(120 * std.time.ns_per_s);
+        try main.oracle_check();
+        try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"generation\":2,\"asking\""));
+        try testing.expectEqual(@as(u32, 1), try entry_count(oracle_folder));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, first_folder, .{}));
+        fixture.out.clearRetainingCapacity();
+    }
+    try testing.expectEqual(@as(u32, 0), try entry_count(oracle_folder));
+}
+
+/// The entries of folder `path`.
+fn entry_count(path: []const u8) !u32 {
+    var dir = try std.Io.Dir.cwd().openDir(testing.io, path, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var entries = dir.iterate();
+    var n: u32 = 0;
+    while (try entries.next(testing.io)) |_| n += 1;
+    return n;
 }
 
 // File undo: `files/history`, `files/undo` and `/ymir-undo`.
