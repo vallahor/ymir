@@ -231,7 +231,7 @@ const SystemClock = @import("../clock.zig").SystemClock;
 
 /// The fake stdio MCP server built by build.zig (server/tests/mcp/fake_server.zig); `mode` is
 /// its argv[1]: `serve` answers, the others crash, hang or break the protocol.
-const FAKE_MCP = @import("build_options").fake_mcp;
+const FAKE_MCP = @import("test_options").fake_mcp;
 
 fn fake_server(id: []const u8, comptime mode: []const u8) config.Server {
     return .{ .id = id, .transport = .stdio, .argv = &.{ FAKE_MCP, mode }, .env = &.{} };

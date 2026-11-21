@@ -135,7 +135,7 @@ pub fn check(
 }
 
 const testing = std.testing;
-const build_options = @import("build_options");
+const test_options = @import("test_options");
 
 const HELLO_C_MANIFEST = "{\"id\":\"hello-c\",\"version\":\"0.1.0\",\"contract\":1,\"experimental\":true,\"runtime\":\"native\",\"entry\":\"plugin.so\",\"roles\":\"server\"}";
 const LUA_MANIFEST = "{\"id\":\"hello-lua\",\"version\":\"0.1.0\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
@@ -181,7 +181,7 @@ fn expect_refused(manifest: []const u8, entry_name: []const u8, entry: []const u
 }
 
 fn hello_c_library() ![]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(testing.io, build_options.hello_c, testing.allocator, .limited(64 << 20));
+    return std.Io.Dir.cwd().readFileAlloc(testing.io, test_options.hello_c, testing.allocator, .limited(64 << 20));
 }
 
 test "plugin check: the C example loads, registers and answers its tool" {

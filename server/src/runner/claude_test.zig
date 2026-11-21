@@ -11,7 +11,7 @@ const agent_module = @import("agent.zig");
 const Runner = @import("runner.zig").Runner;
 const FakeClock = @import("../clock.zig").FakeClock;
 const SystemClock = @import("../clock.zig").SystemClock;
-const build_options = @import("build_options");
+const test_options = @import("test_options");
 const plugin_descriptor = @import("../plugin/descriptor.zig");
 const plugin_registry = @import("../plugin/registry.zig");
 const plugin_host = @import("../plugin/host.zig");
@@ -35,7 +35,7 @@ const Fixture = struct {
         errdefer fixture.tmp.cleanup();
         fixture.root = try fixture.tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
         errdefer testing.allocator.free(fixture.root);
-        fixture.exe = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, build_options.fake_claude, testing.allocator);
+        fixture.exe = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, test_options.fake_claude, testing.allocator);
         errdefer testing.allocator.free(fixture.exe);
         fixture.clock = .init(testing.io);
         fixture.env = .{mode};

@@ -22,7 +22,7 @@ const scout_tool = @import("../scout/tool.zig");
 const query = @import("../scout/query.zig");
 const DiskTree = @import("../scout/tree.zig").DiskTree;
 const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
-const FAKE_LSP = @import("build_options").fake_lsp;
+const FAKE_LSP = @import("test_options").fake_lsp;
 
 const PLAIN: guard.Guard = .{ .kind = .passthrough, .available = false };
 const SOURCE = "fn alpha() {\n  beta(alpha)\n}\n";

@@ -1994,7 +1994,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     });
     defer session_catalog.deinit();
     // The fake language server reads .fk files.
-    const fake_lsp = std.json.fmt(try std.Io.Dir.cwd().realPathFileAlloc(io, @import("build_options").fake_lsp, arena), .{});
+    const fake_lsp = std.json.fmt(try std.Io.Dir.cwd().realPathFileAlloc(io, @import("test_options").fake_lsp, arena), .{});
     const table = try languages.merge(arena, &.{try std.fmt.allocPrint(arena,
         \\[{{"id":"fake","extensions":[".fk"],"lsp":{{"id":"fake-lsp","command":[{f},"serve"]}}}}]
     , .{fake_lsp})});
