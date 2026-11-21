@@ -437,7 +437,7 @@ the floor and the user's choices are in [security.md](security.md#policy).
 A worker is a run of the agent that another agent started. Each project has one scheduler in the host
 (`server/src/workers/scheduler.zig:Scheduler`); its bell is served on the host loop and its git work runs on the
 host pool (`server/src/host/workers.zig:Project`). The decisions are in a pure actor (`server/src/workers/actor.zig:Actor`):
-it takes one message (`admit`, `prepared`, `turn_ended`, `exited`, `cancel`, `resume`, `mail`, `told`, `tick`) and
+it takes one message (`admit`, `start_failed`, `prepared`, `turn_ended`, `exited`, `cancel`, `resume`, `mail`, `told`, `tick`) and
 returns effects (`persist`, `prepare`, `spawn`, `kill`, `end_notice`). The scheduler only runs the effects, so the
 actor tests need no process, no store and no clock.
 

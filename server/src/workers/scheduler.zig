@@ -173,10 +173,20 @@ pub const Scheduler = struct {
         for (effects.slice()) |effect| try scheduler.run_effect(effect);
     }
 
-    /// Admits a start request: the run is written queued before the reply goes.
+    /// Admits a start request: the run is written queued before the reply goes. The actor
+    /// owns `run` from here, on an error too. A run the actor took whose admission failed
+    /// ends failed with cause `start`: it never runs without its reply.
     pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
-        try scheduler.send(.{ .admit = run });
-        return @intCast(scheduler.actor.entries.items.len - 1);
+        const index: u32 = @intCast(scheduler.actor.entries.items.len);
+        scheduler.send(.{ .admit = run }) catch |err| {
+            if (scheduler.actor.entries.items.len > index) {
+                var buffer: [64]u8 = undefined;
+                const text = std.fmt.bufPrint(&buffer, "the start was not admitted: {t}", .{err}) catch unreachable;
+                scheduler.send(.{ .start_failed = .{ .run = index, .@"error" = text } }) catch {};
+            }
+            return err;
+        };
+        return index;
     }
 
     fn run_effect(scheduler: *Scheduler, effect: Effect) Error!void {
@@ -397,6 +407,28 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqualStrings("ymir", mails[0].sender);
     try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
     try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\nUsage: 1 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+}
+
+test "workers scheduler: a start whose row is not written ends failed with cause start; nothing leaks" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    // The run table is gone: the admission's row write fails after the actor took the run.
+    try rig.t.db.exec("DROP TABLE run");
+    try testing.expectError(error.Sqlite, s.start(try new_run("yw_w", "sup:s1", false)));
+    // One owner: the actor keeps the run (its deinit frees it), and the run ended.
+    try testing.expectEqual(@as(usize, 1), s.actor.entries.items.len);
+    const run = s.actor.get(0);
+    try testing.expectEqual(run_module.State.failed, run.state);
+    try testing.expectEqual(run_module.EndCause.start, run.cause);
+    try testing.expect(std.mem.startsWith(u8, run.@"error", "the start was not admitted: "));
+    // The slot it took was asked for no runner; the end asks to end one, if any.
+    try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
+    try testing.expectEqual(@as(usize, 1), rig.runners.killed.items.len);
+    // A later tick does not start it.
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 0), rig.runners.spawned.items.len);
 }
 
 test "workers scheduler: a provider 429 ends the run with an error the parent sees; no quota gate" {
