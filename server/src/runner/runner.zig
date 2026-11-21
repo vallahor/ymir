@@ -59,6 +59,9 @@ const USER_CLIENT = "local";
 const PROJECT_FILE_BYTES_MAX = 4096;
 /// The settings key of the user's session and project grants.
 const GRANTS_KEY = "policy_grants";
+/// A `turn/start` text that starts with this is no prompt: it writes the session's security
+/// mode (the client's mode chip). The reply has item "".
+const MODE_COMMAND = "/ymir-mode ";
 
 pub const OpenError = error{
     /// project.db could not be opened.
@@ -90,6 +93,8 @@ pub const Options = struct {
     lock_wait_ms: u32 = LOCK_WAIT_MS,
     /// Where session and project answers go (the policy gate); none: they allow the call only.
     grants: agent_module.GrantSink = .none,
+    /// Where a changed `mode` setting goes (the policy gate); none: it holds from the next start.
+    mode: agent_module.ModeSink = .none,
 };
 
 /// A valid session id: 1 to 128 of `[A-Za-z0-9_-]`.
@@ -146,6 +151,7 @@ pub const Runner = struct {
     out: *std.Io.Writer,
     agent: Agent,
     grants: agent_module.GrantSink,
+    mode_sink: agent_module.ModeSink,
     writer: session.Writer,
     project_db: store.Db,
     session_id: []u8,
@@ -175,6 +181,9 @@ pub const Runner = struct {
     /// The asked actions of the open approval, each ended by a 0 byte: a session or project
     /// answer grants them.
     approval_asked: std.ArrayList(u8) = .empty,
+    /// The open request is a policy rule's card (`request/dialog`, a select), not the mode's
+    /// `request/approval`.
+    approval_dialog: bool = false,
     /// The last resolved request: a later answer to it gets conflict.
     resolved_request: std.ArrayList(u8) = .empty,
     /// The ids of the runner's calls to the host.
@@ -234,6 +243,7 @@ pub const Runner = struct {
             .out = out,
             .agent = options.agent,
             .grants = options.grants,
+            .mode_sink = options.mode,
             .writer = writer,
             .project_db = project_db,
             .session_id = session_id,
@@ -729,10 +739,22 @@ pub const Runner = struct {
 
     // Approvals
 
-    const APPROVAL_DECISIONS = [_]protocol.ApprovalDecision{ .once, .session, .project, .deny };
+    const TITLE_BYTES_MAX = 128;
+    /// The mode's card: the call runs once or not.
+    const APPROVAL_DECISIONS = [_]protocol.ApprovalDecision{ .once, .deny };
+    /// A policy rule's card: a select of these options, each with its decision.
+    const POLICY_OPTIONS = [_][]const u8{ "Allow once", "Allow for this session", "Always in this project", "Deny" };
+    const POLICY_DECISIONS = [_]protocol.ApprovalDecision{ .once, .session, .project, .deny };
+    comptime {
+        assert(POLICY_OPTIONS.len == POLICY_DECISIONS.len);
+    }
+    /// The bytes of the asked actions that one card keeps.
+    const ASKED_BYTES_MAX = 64 << 10;
 
-    /// Opens the user's card for a tool call: `request.opened`, then `request/approval` to the
-    /// host, which sends it to the drive clients.
+    /// Opens the user's card for a tool call: `request.opened`, then a request to the host,
+    /// which sends it to the drive clients. The mode's ask is `request/approval` (once or
+    /// deny); a policy rule's ask is a `request/dialog` select that also offers the session
+    /// and project grants.
     fn open_approval(runner: *Runner, approval: agent_module.Approval) !void {
         assert(runner.approval_request.items.len == 0);
         var id_buffer: [ID_BYTES]u8 = undefined;
@@ -741,32 +763,77 @@ pub const Runner = struct {
         runner.approval_call.clearRetainingCapacity();
         try runner.approval_call.appendSlice(runner.gpa, approval.call_id);
         runner.approval_audit = approval.audit_id;
+        runner.approval_dialog = approval.policy.len > 0;
         runner.approval_asked.clearRetainingCapacity();
-        for (approval.asked, 0..) |entry, index| {
-            if (index >= GRANTS_MAX) break;
-            try runner.approval_asked.appendSlice(runner.gpa, entry);
-            try runner.approval_asked.append(runner.gpa, 0);
-        }
+        if (approval.asked.len <= ASKED_BYTES_MAX) try runner.approval_asked.appendSlice(runner.gpa, approval.asked);
         runner.rpc_count += 1;
         runner.approval_rpc = runner.rpc_count;
+        // The card's title names the tool, as clients show it ("Allow write?").
+        var title_buffer: [TITLE_BYTES_MAX]u8 = undefined;
+        const title = if (approval.tool.len > 0)
+            std.fmt.bufPrint(&title_buffer, "Allow {s}?", .{approval.tool}) catch "Allow the tool call?"
+        else
+            "Allow the tool call?";
+        if (!runner.approval_dialog) {
+            const request: protocol.Request = .{
+                .request = runner.approval_request.items,
+                .session = runner.session_id,
+                .kind = .tool,
+                .reason = approval.what,
+                .title = title,
+                .message = approval.what,
+                .available_decisions = &APPROVAL_DECISIONS,
+            };
+            _ = try runner.publish(.@"request.opened", runner.turn.items, null, null, request, null);
+            try event.write_request(runner.out, runner.approval_rpc, "request/approval", request);
+            try runner.out.writeByte('\n');
+            return;
+        }
+        const text = try std.fmt.allocPrint(runner.gpa, "{s}\n\n{s}\n\n{s}", .{ title, approval.what, approval.policy });
+        defer runner.gpa.free(text);
         const request: protocol.Request = .{
             .request = runner.approval_request.items,
             .session = runner.session_id,
-            .kind = .tool,
-            .reason = approval.question,
-            .available_decisions = &APPROVAL_DECISIONS,
+            .kind = .select,
+            .title = text,
+            .options = &POLICY_OPTIONS,
         };
         _ = try runner.publish(.@"request.opened", runner.turn.items, null, null, request, null);
-        try event.write_request(runner.out, runner.approval_rpc, "request/approval", request);
+        try event.write_request(runner.out, runner.approval_rpc, "request/dialog", request);
         try runner.out.writeByte('\n');
+    }
+
+    /// The decision of a policy card's option; null: not an option.
+    fn option_decision(option: []const u8) ?protocol.ApprovalDecision {
+        for (POLICY_OPTIONS, POLICY_DECISIONS) |item, decision| {
+            if (std.mem.eql(u8, item, option)) return decision;
+        }
+        return null;
+    }
+
+    /// The answer to a policy card: a `DialogResult` (a cancelled select is a deny) or a
+    /// decision name. Null: neither.
+    fn dialog_decision(arena: std.mem.Allocator, json: []const u8) ?protocol.ApprovalDecision {
+        if (codec.decode(protocol.ApprovalDecision, arena, json, null)) |decision| return decision else |_| {}
+        const Answer = struct { value: ?[]const u8 = null, cancelled: bool = false };
+        const answer = codec.decode(Answer, arena, json, null) catch return null;
+        if (answer.cancelled) return .deny;
+        return option_decision(answer.value orelse return null);
     }
 
     /// Resolves the open approval: `request.resolved`, the audit answer, then the agent goes
     /// on. Returns the event's seq.
     fn resolve_approval(runner: *Runner, decision: protocol.ApprovalDecision, author: protocol.Author, answer_agent: bool) !i64 {
         assert(runner.approval_request.items.len > 0);
-        var decision_buffer: [16]u8 = undefined;
-        const decision_json = std.fmt.bufPrint(&decision_buffer, "\"{s}\"", .{@tagName(decision)}) catch unreachable;
+        if (!runner.approval_dialog) assert(decision != .session and decision != .project);
+        // An approval resolves with the decision's name, a dialog with its `DialogResult`.
+        var decision_buffer: [64]u8 = undefined;
+        const decision_json = if (!runner.approval_dialog)
+            std.fmt.bufPrint(&decision_buffer, "\"{s}\"", .{@tagName(decision)}) catch unreachable
+        else if (decision == .cancel)
+            "{\"cancelled\":true}"
+        else
+            std.fmt.bufPrint(&decision_buffer, "{{\"value\":\"{s}\"}}", .{dialog_option(decision)}) catch unreachable;
         const seq = try runner.publish(.@"request.resolved", runner.turn_or_null(), null, author, protocol.RequestResolvedData{
             .request = runner.approval_request.items,
             .decision = .{ .json = decision_json },
@@ -839,6 +906,13 @@ pub const Runner = struct {
         }, null);
     }
 
+    fn dialog_option(decision: protocol.ApprovalDecision) []const u8 {
+        for (POLICY_OPTIONS, POLICY_DECISIONS) |item, known| {
+            if (known == decision) return item;
+        }
+        unreachable;
+    }
+
     /// The turn ends while its approval is open: the request resolves as cancelled. The
     /// agent's turn is already aborted, so it gets no answer.
     fn cancel_approval(runner: *Runner) !void {
@@ -865,9 +939,22 @@ pub const Runner = struct {
             _ = try runner.resolve_approval(.cancel, LOCAL_AUTHOR, true);
             return;
         }
+        if (runner.approval_dialog) {
+            // A select's answer: an option; any other value is a deny, as a cancelled select.
+            const Answer = struct { value: ?[]const u8 = null, cancelled: bool = false, author: ?protocol.Author = null };
+            const answer = codec.decode(Answer, arena, message.result.json, null) catch Answer{ .cancelled = true };
+            const decision = if (answer.value) |value| option_decision(value) orelse .deny else .deny;
+            _ = try runner.resolve_approval(decision, answer.author orelse LOCAL_AUTHOR, true);
+            return;
+        }
         const Answer = struct { decision: protocol.ApprovalDecision, author: ?protocol.Author = null };
         const answer = codec.decode(Answer, arena, message.result.json, null) catch Answer{ .decision = .cancel };
-        _ = try runner.resolve_approval(answer.decision, answer.author orelse LOCAL_AUTHOR, true);
+        // The mode's card offers no grant: a session or project answer is a deny.
+        const decision: protocol.ApprovalDecision = switch (answer.decision) {
+            .session, .project => .deny,
+            else => answer.decision,
+        };
+        _ = try runner.resolve_approval(decision, answer.author orelse LOCAL_AUTHOR, true);
     }
 
     // Requests
@@ -1059,6 +1146,10 @@ pub const Runner = struct {
     fn turn_start(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
         const params = try runner.params_of(protocol.TurnStartParams, arena, message) orelse return;
         if (params.input.text.len == 0) return runner.reply_kind(message.id, .invalid_params, "input.text: empty");
+        if (std.mem.startsWith(u8, params.input.text, MODE_COMMAND)) {
+            const word = std.mem.trim(u8, params.input.text[MODE_COMMAND.len..], " \t\r\n");
+            return runner.mode_command(arena, message, caller, word);
+        }
         const was_busy = runner.busy();
         if (was_busy and runner.queue.full()) {
             var rpc_error = errors.rpc_error(.overloaded, "the queue is full; retry later");
@@ -1076,6 +1167,23 @@ pub const Runner = struct {
             try runner.begin_turn(user_id, params.input.text, mode, caller.author);
         }
         try runner.reply(message.id, protocol.TurnStartResult{ .item = user_id, .queued = was_busy, .seq = runner.writer.last_seq });
+    }
+
+    /// `/ymir-mode WORD`: a session settings write of `mode`, idle or busy; no turn and no
+    /// user item. The policy check uses the mode from its next call.
+    fn mode_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller, word: []const u8) !void {
+        var known = false;
+        for (table.MODES) |name| known = known or std.mem.eql(u8, name, word);
+        if (!known) {
+            return runner.reply_kind(message.id, .invalid_params, try std.fmt.allocPrint(arena, "unknown security mode \"{s}\": one of read-only, ask, auto, full", .{word}));
+        }
+        var value: std.Io.Writer.Allocating = .init(arena);
+        try codec.write_string(&value.writer, word);
+        const pairs = [_]files.Pair{.{ .key = "mode", .value = value.written() }};
+        switch (try runner.store_settings(arena, .session, &pairs, caller.author)) {
+            .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
+            .seq => |seq| return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq }),
+        }
     }
 
     fn turn_interrupt(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
@@ -1144,9 +1252,19 @@ pub const Runner = struct {
             }
             return runner.reply_kind(message.id, .not_found, "no such open request");
         }
+        if (runner.approval_dialog) {
+            const decision = dialog_decision(arena, params.decision.json) orelse {
+                return runner.reply_kind(message.id, .invalid_params, "decision: an option of the select, or once, session, project, deny or cancel");
+            };
+            const seq = try runner.resolve_approval(decision, caller.author, true);
+            return runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+        }
         const decision = codec.decode(protocol.ApprovalDecision, arena, params.decision.json, null) catch {
-            return runner.reply_kind(message.id, .invalid_params, "decision: once, session, project, deny or cancel");
+            return runner.reply_kind(message.id, .invalid_params, "decision: once, deny or cancel");
         };
+        if (decision == .session or decision == .project) {
+            return runner.reply_kind(message.id, .invalid_params, "decision: once, deny or cancel");
+        }
         const seq = try runner.resolve_approval(decision, caller.author, true);
         try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
     }
@@ -1268,33 +1386,60 @@ pub const Runner = struct {
             try layers.write_refusal(&text.writer, layer, pair.key, check);
             return runner.reply_kind(message.id, if (check == .scope) .setting_scope else .invalid_params, text.written());
         }
+        switch (try runner.store_settings(arena, params.scope, pairs.items, caller.author)) {
+            .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
+            .seq => |seq| return runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = seq }),
+        }
+    }
+
+    const Stored = union(enum) {
+        /// The seq of the last `settings.updated`, or the last seq when nothing changed.
+        seq: i64,
+        refused: struct { kind: errors.ErrorKind, text: []const u8 },
+    };
+
+    /// Writes checked `pairs` to the scope's settings file, one `settings.updated` each; values
+    /// that are already there write nothing. A `mode` pair sends the merged mode to the policy
+    /// check, also when the file had it: the start may have taken another one (YMIR_SECURITY).
+    fn store_settings(runner: *Runner, arena: std.mem.Allocator, scope: protocol.WriteScope, pairs: []const files.Pair, author: protocol.Author) !Stored {
+        const layer = write_layer(scope);
         const loaded = try runner.load_settings(arena);
         const own = loaded.stack.get(layer);
         var same = true;
-        for (pairs.items) |pair| {
+        var has_mode = false;
+        for (pairs) |pair| {
+            has_mode = has_mode or std.mem.eql(u8, pair.key, "mode");
             const old = own.get(pair.key);
             if (pair.value) |text| {
                 if (old == null or !std.mem.eql(u8, old.?, try files.compact(arena, text))) same = false;
             } else if (old != null) same = false;
         }
-        if (same) return runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = runner.writer.last_seq });
-        const path = runner.settings_files.of(layer) orelse {
-            return runner.reply_kind(message.id, .unsupported, "no settings file of this scope here");
-        };
-        if (try files.write(arena, runner.io, std.Io.Dir.cwd(), path, layer, pairs.items)) |refusal| {
-            return runner.reply_kind(message.id, .internal, refusal);
-        }
         var seq = runner.writer.last_seq;
-        for (pairs.items) |pair| {
-            runner.settings_rev += 1;
-            seq = try runner.publish(.@"settings.updated", runner.turn_or_null(), null, caller.author, protocol.SettingsUpdatedData{
-                .scope = params.scope,
-                .key = pair.key,
-                .value = raw_or_null(if (pair.value) |text| try files.compact(arena, text) else null),
-                .rev = runner.settings_rev,
-                .stored = true,
-            }, null);
+        if (!same) {
+            const path = runner.settings_files.of(layer) orelse {
+                return .{ .refused = .{ .kind = .unsupported, .text = "no settings file of this scope here" } };
+            };
+            if (try files.write(arena, runner.io, std.Io.Dir.cwd(), path, layer, pairs)) |refusal| {
+                return .{ .refused = .{ .kind = .internal, .text = refusal } };
+            }
+            for (pairs) |pair| {
+                runner.settings_rev += 1;
+                seq = try runner.publish(.@"settings.updated", runner.turn_or_null(), null, author, protocol.SettingsUpdatedData{
+                    .scope = scope,
+                    .key = pair.key,
+                    .value = raw_or_null(if (pair.value) |text| try files.compact(arena, text) else null),
+                    .rev = runner.settings_rev,
+                    .stored = true,
+                }, null);
+            }
         }
-        try runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = seq });
+        if (has_mode) {
+            const merged_from = if (same) loaded else try runner.load_settings(arena);
+            const merged = try layers.merge(arena, &merged_from.stack, "mode");
+            if (merged.value) |text| {
+                if (layers.plain_string(text)) |word| runner.mode_sink.set(word);
+            }
+        }
+        return .{ .seq = seq };
     }
 };

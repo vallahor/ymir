@@ -10,6 +10,7 @@ pub const process = @import("process/root.zig");
 pub const sandbox = @import("sandbox/root.zig");
 pub const paths = @import("platform/paths.zig");
 pub const project = @import("platform/project.zig");
+pub const lifeline = @import("platform/lifeline.zig");
 pub const settings = struct {
     pub const table = @import("settings/table.zig");
     pub const layers = @import("settings/layers.zig");
@@ -113,6 +114,7 @@ test {
     _ = @import("lua/support/regex.zig");
     _ = paths;
     _ = project;
+    _ = lifeline;
     _ = settings.table;
     _ = settings.layers;
     _ = settings.files;

@@ -82,12 +82,19 @@ pub const Wake = struct {
 
 pub const Approval = struct {
     call_id: []const u8,
-    /// What runs, and the rule that asks.
-    question: []const u8,
+    /// The tool's name: the card's title asks for it (empty: no name).
+    tool: []const u8 = "",
+    /// What runs: the call's `command` argument, else its `path` argument, else its raw JSON
+    /// arguments.
+    what: []const u8,
+    /// The card of a policy rule that asks: `The <source> policy asks: <rule>`. Empty: the
+    /// mode asks, and the card offers only once and deny.
+    policy: []const u8 = "",
     /// The audit row of the ask (0: none): the runner records the answer there.
     audit_id: i64 = 0,
-    /// The asked actions as `<kind> <target>`: what a session or project answer grants.
-    asked: []const []const u8 = &.{},
+    /// The asked actions as `<kind> <target>`, each ended by a 0 byte: what a session or
+    /// project answer grants.
+    asked: []const u8 = "",
 };
 
 /// Where the user's session and project grants go: the policy check that the next calls
@@ -101,6 +108,20 @@ pub const GrantSink = struct {
     pub fn grant(sink: GrantSink, entry: []const u8) error{OutOfMemory}!void {
         const grant_fn = sink.grant_fn orelse return;
         return grant_fn(sink.context, entry);
+    }
+};
+
+/// Where a changed security mode goes (the policy check): the word of the `mode` setting,
+/// for the next calls. `none` drops it, so the mode of the runner's start holds.
+pub const ModeSink = struct {
+    context: ?*anyopaque = null,
+    set_fn: ?*const fn (context: ?*anyopaque, word: []const u8) void = null,
+
+    pub const none: ModeSink = .{};
+
+    pub fn set(sink: ModeSink, word: []const u8) void {
+        const set_fn = sink.set_fn orelse return;
+        set_fn(sink.context, word);
     }
 };
 
@@ -391,7 +412,7 @@ test "fake agent: the scripted tool call meets the gate" {
     _ = agent.next();
     try testing.expect(agent.next().? == .done);
 
-    gate.result = .{ .ask = .{ .call_id = "c1", .question = "write out.txt?", .audit_id = 3 } };
+    gate.result = .{ .ask = .{ .call_id = "c1", .what = "out.txt", .audit_id = 3 } };
     try agent.prompt("go");
     const approval = agent.next().?.approval;
     try testing.expectEqualStrings("c1", approval.call_id);

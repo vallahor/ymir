@@ -314,7 +314,8 @@ test "runner: an ask opens request/approval; the first answer resolves it, a lat
     try testing.expectEqual(@as(usize, 1), count(opened, "\"type\":\"request.opened\""));
     try testing.expectEqual(@as(usize, 1), count(opened, "\"id\":1,\"method\":\"request/approval\""));
     // request.opened and request/approval carry the same request.
-    try testing.expectEqual(@as(usize, 2), count(opened, "\"available_decisions\":[\"once\",\"session\",\"project\",\"deny\"]"));
+    // The mode's card: the tool in the title, the path as message and reason, once or deny.
+    try testing.expectEqual(@as(usize, 2), count(opened, "\"kind\":\"tool\",\"reason\":\"out.txt\",\"title\":\"Allow write?\",\"message\":\"out.txt\",\"available_decisions\":[\"once\",\"deny\"]"));
     try testing.expectEqual(@as(usize, 0), count(opened, "\"type\":\"turn.completed\""));
     const request = try testing.allocator.dupe(u8, runner.open_request());
     defer testing.allocator.free(request);
@@ -358,11 +359,15 @@ test "runner: request/respond deny refuses the call; an interrupt cancels an ope
     defer runner.close();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
     try run_turn(&runner);
+    // The mode's card offers no grant: a session answer is refused and the card stays open.
+    try respond(&runner, 5, "session");
+    try testing.expect(runner.open_request().len > 0);
     var buffer: [256]u8 = undefined;
     try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"deny\"}}}}", .{runner.open_request()}));
     try run_turn(&runner);
     const denied = try fixture.take();
     defer testing.allocator.free(denied);
+    try testing.expectEqual(@as(usize, 1), count(denied, "\"id\":5,\"error\":{\"code\":-32602"));
     try testing.expectEqual(@as(usize, 1), count(denied, "\"id\":2,\"result\":{\"seq\":"));
     try testing.expect(count(denied, "fake tool refused: the user denied it") >= 1);
 
@@ -381,6 +386,12 @@ test "runner: request/respond deny refuses the call; an interrupt cancels an ope
 fn respond(runner: *Runner, id: u32, decision: []const u8) !void {
     var buffer: [256]u8 = undefined;
     try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"{s}\"}}}}", .{ id, runner.open_request(), decision }));
+}
+
+/// A `request/respond` whose decision is the JSON `decision`.
+fn respond_json(runner: *Runner, id: u32, decision: []const u8) !void {
+    var buffer: [256]u8 = undefined;
+    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{s}}}}}", .{ id, runner.open_request(), decision }));
 }
 
 fn start_turn(runner: *Runner, id: u32) !void {
@@ -406,13 +417,19 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     defer runner.close();
     gate.db = runner.writer.db;
 
-    // The card; the answer is "session": the call runs and the grant is stored.
+    // The rule's card is a select; the answer "Allow for this session": the call runs and
+    // the grant is stored.
     try start_turn(&runner, 1);
     try testing.expect(runner.open_request().len > 0);
-    try respond(&runner, 2, "session");
+    try respond_json(&runner, 2, "{\"value\":\"Allow for this session\"}");
     try run_turn(&runner);
     const granted = try fixture.take();
     defer testing.allocator.free(granted);
+    try testing.expectEqual(@as(usize, 1), count(granted, "\"method\":\"request/dialog\""));
+    try testing.expectEqual(@as(usize, 0), count(granted, "\"method\":\"request/approval\""));
+    // The answer is matched by its label: the four labels are exact, in this order.
+    try testing.expectEqual(@as(usize, 2), count(granted, "\"kind\":\"select\",\"title\":\"Allow bash?\\n\\ngit push\\n\\nThe global policy asks: ask exec git push *\",\"options\":[\"Allow once\",\"Allow for this session\",\"Always in this project\",\"Deny\"]"));
+    try testing.expectEqual(@as(usize, 1), count(granted, "\"decision\":{\"value\":\"Allow for this session\"}"));
     try testing.expect(count(granted, "fake tool ran: bash") >= 1);
     try testing.expectEqual(@as(usize, 1), count(granted, "\"type\":\"settings.updated\""));
     const stored = try std.Io.Dir.cwd().readFileAlloc(testing.io, session_file, testing.allocator, .limited(4096));
@@ -433,19 +450,87 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     const card = try fixture.take();
     defer testing.allocator.free(card);
     try testing.expectEqual(@as(usize, 1), count(card, "\"type\":\"request.opened\""));
-    try testing.expect(count(card, "exec npm publish (rule") >= 1);
-    try testing.expectEqual(@as(usize, 0), count(card, "git push"));
-    try respond(&runner, 5, "deny");
+    try testing.expectEqual(@as(usize, 2), count(card, "The global policy asks: ask exec npm publish *"));
+    try testing.expectEqual(@as(usize, 0), count(card, "asks: ask exec git push"));
+    // The host's reply to the select: Deny.
+    var reply_buffer: [96]u8 = undefined;
+    try runner.handle_line(try std.fmt.bufPrint(&reply_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"value\":\"Deny\"}}}}", .{runner.approval_rpc}));
     try run_turn(&runner);
+    const refused_card = try fixture.take();
+    defer testing.allocator.free(refused_card);
+    try testing.expectEqual(@as(usize, 1), count(refused_card, "\"decision\":{\"value\":\"Deny\"}"));
+    try testing.expect(count(refused_card, "fake tool refused: the user denied it") >= 1);
 
     // The next refusal names the deny rule and leaves the granted action out.
     fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"rm a; git push\"}" };
-    testing.allocator.free(try fixture.take());
     try start_turn(&runner, 6);
     const refused = try fixture.take();
     defer testing.allocator.free(refused);
     try testing.expect(count(refused, "deny exec rm *") >= 1);
     try testing.expectEqual(@as(usize, 0), count(refused, "git push"));
+}
+
+test "runner: /ymir-mode writes the session mode, starts no turn and makes the next call ask" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const policy = try Policy.load(testing.allocator, &.{}, .{ .project = fixture.root, .workspace = fixture.root });
+    var gate: policy_gate.PolicyGate = .init(testing.allocator, policy, .main, fixture.clock.clock());
+    defer gate.deinit();
+    const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "session.json" });
+    defer testing.allocator.free(session_file);
+    fixture.fake.tool = .{ .id = "c1", .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}" };
+    fixture.fake.gate = gate.agent_gate();
+    var options = fixture.options(fixture.root, null);
+    options.settings_files.session = session_file;
+    options.mode = gate.mode_sink();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    // Auto: the write runs without a card.
+    try start_turn(&runner, 1);
+    const auto = try fixture.take();
+    defer testing.allocator.free(auto);
+    try testing.expectEqual(@as(usize, 0), count(auto, "\"type\":\"request.opened\""));
+    try testing.expect(count(auto, "fake tool ran: write") >= 1);
+
+    // An unknown mode: an error, nothing written.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode lax\"}}}");
+    const bad = try fixture.take();
+    defer testing.allocator.free(bad);
+    try testing.expectEqual(@as(usize, 1), count(bad, "\"id\":2,\"error\":"));
+    try testing.expectEqual(@as(usize, 1), count(bad, "unknown security mode"));
+    try testing.expectEqual(@as(usize, 0), count(bad, "\"type\":"));
+
+    // ask: a session write with item "", no turn and no user item.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode ask\"}}}");
+    try testing.expect(!runner.busy());
+    const set = try fixture.take();
+    defer testing.allocator.free(set);
+    try testing.expectEqual(@as(usize, 1), count(set, "\"id\":3,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 1), count(set, "\"type\":\"settings.updated\""));
+    try testing.expectEqual(@as(usize, 0), count(set, "\"type\":\"turn.started\""));
+    try testing.expectEqual(@as(usize, 0), count(set, "user_message"));
+    const stored = try std.Io.Dir.cwd().readFileAlloc(testing.io, session_file, testing.allocator, .limited(4096));
+    defer testing.allocator.free(stored);
+    try testing.expect(std.mem.find(u8, stored, "\"mode\"") != null);
+    try testing.expect(std.mem.find(u8, stored, "\"ask\"") != null);
+
+    // The same write again changes no file and still holds.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode ask\"}}}");
+    const again = try fixture.take();
+    defer testing.allocator.free(again);
+    try testing.expectEqual(@as(usize, 1), count(again, "\"id\":4,\"result\":{\"item\":\"\""));
+    try testing.expectEqual(@as(usize, 0), count(again, "\"type\":\"settings.updated\""));
+
+    // The next write asks.
+    try start_turn(&runner, 5);
+    const card = try fixture.take();
+    defer testing.allocator.free(card);
+    try testing.expectEqual(@as(usize, 1), count(card, "\"type\":\"request.opened\""));
+    try testing.expectEqual(@as(usize, 2), count(card, "\"title\":\"Allow write?\""));
+    try respond(&runner, 6, "once");
+    try run_turn(&runner);
+    try testing.expect(!runner.busy());
 }
 
 test "runner: session_start picks the working folder; session/read reports it and the root" {

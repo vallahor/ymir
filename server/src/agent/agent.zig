@@ -96,6 +96,8 @@ const Item = struct {
     a: []u8 = &.{},
     b: []u8 = &.{},
     c: []u8 = &.{},
+    d: []u8 = &.{},
+    e: []u8 = &.{},
     flag: bool = false,
     audit: i64 = 0,
 
@@ -103,7 +105,20 @@ const Item = struct {
         gpa.free(item.a);
         gpa.free(item.b);
         gpa.free(item.c);
+        gpa.free(item.d);
+        gpa.free(item.e);
         item.* = undefined;
+    }
+
+    /// An item of `kind` with a copy of each text in `texts`, in field order `a` to `e`. A
+    /// failed copy frees the copies made before it.
+    fn copy(gpa: Allocator, kind: Kind, texts: []const []const u8) error{OutOfMemory}!Item {
+        var item: Item = .{ .kind = kind };
+        const fields = [_]*[]u8{ &item.a, &item.b, &item.c, &item.d, &item.e };
+        assert(texts.len <= fields.len);
+        errdefer for (fields) |field| gpa.free(field.*);
+        for (texts, 0..) |text, index| fields[index].* = try gpa.dupe(u8, text);
+        return item;
     }
 
     fn output(item: *const Item) seam.Output {
@@ -113,7 +128,7 @@ const Item = struct {
             .message_end => .{ .message_end = item.a },
             .tool_start => .{ .tool_start = .{ .call_id = item.a, .name = item.b, .args = item.c } },
             .tool_end => .{ .tool_end = .{ .call_id = item.a, .output = item.b, .is_error = item.flag } },
-            .approval => .{ .approval = .{ .call_id = item.a, .question = item.b, .audit_id = item.audit } },
+            .approval => .{ .approval = .{ .call_id = item.a, .what = item.b, .tool = item.c, .policy = item.d, .asked = item.e, .audit_id = item.audit } },
             .failure => .{ .failure = item.a },
             .done => .done,
         };
@@ -156,6 +171,9 @@ pub const Native = struct {
     steers: std.ArrayList([]u8) = .empty,
     totals: seam.Stats = .{},
     waiting_approval: bool = false,
+    /// The id of the call whose ask waits (empty: none), owned by `gpa`: only an answer to
+    /// this call lets the turn go on.
+    waiting_call: []u8 = &.{},
     // Owned by the runner's thread.
     current: ?Item = null,
     /// The runner's view: a turn runs until `done` or `failure` was pulled, or an abort.
@@ -287,9 +305,12 @@ pub const Native = struct {
 
     fn vt_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
         const native = from(context);
-        _ = call_id;
-        native.answer_allow = allow;
-        native.answer_event.set(native.io);
+        native.lock();
+        const waits = native.waiting_approval and std.mem.eql(u8, native.waiting_call, call_id);
+        if (waits) native.answer_allow = allow;
+        native.unlock();
+        // An answer to another call (a stale or a wrong one) changes nothing.
+        if (waits) native.answer_event.set(native.io);
     }
 
     fn vt_stats(context: *anyopaque) seam.Stats {
@@ -687,21 +708,24 @@ pub const Native = struct {
                 return false;
             },
             .ask => |approval| {
+                const waiting_call = try native.gpa.dupe(u8, slot.call.id);
                 native.answer_event.reset();
                 native.lock();
                 native.waiting_approval = true;
+                native.waiting_call = waiting_call;
                 native.unlock();
-                try native.push(.{
-                    .kind = .approval,
-                    .a = try native.gpa.dupe(u8, approval.call_id),
-                    .b = try native.gpa.dupe(u8, approval.question),
-                    .audit = approval.audit_id,
-                });
+                defer {
+                    native.lock();
+                    native.waiting_approval = false;
+                    native.gpa.free(native.waiting_call);
+                    native.waiting_call = &.{};
+                    native.unlock();
+                }
+                var item = try Item.copy(native.gpa, .approval, &.{ approval.call_id, approval.what, approval.tool, approval.policy, approval.asked });
+                item.audit = approval.audit_id;
+                try native.push(item);
                 native.wake.call();
                 native.answer_event.waitUncancelable(native.io);
-                native.lock();
-                native.waiting_approval = false;
-                native.unlock();
                 if (native.stopped()) return false;
                 if (native.answer_allow) return true;
                 slot.result = .{ .text = seam.FakeAgent.USER_DENIED, .is_error = true };
@@ -744,31 +768,22 @@ pub const Native = struct {
     }
 
     fn push_tool_start(native: *Native, slot: *const Slot) TurnError!void {
-        try native.push(.{
-            .kind = .tool_start,
-            .a = try native.gpa.dupe(u8, slot.call.id),
-            .b = try native.gpa.dupe(u8, slot.call.name),
-            .c = try native.gpa.dupe(u8, slot.call.args_json),
-        });
+        try native.push(try Item.copy(native.gpa, .tool_start, &.{ slot.call.id, slot.call.name, slot.call.args_json }));
         native.wake.call();
     }
 
     fn push_tool_end(native: *Native, slot: *const Slot) TurnError!void {
-        try native.push(.{
-            .kind = .tool_end,
-            .a = try native.gpa.dupe(u8, slot.call.id),
-            .b = try native.gpa.dupe(u8, slot.result.text),
-            .flag = slot.result.is_error,
-        });
+        var item = try Item.copy(native.gpa, .tool_end, &.{ slot.call.id, slot.result.text });
+        item.flag = slot.result.is_error;
+        try native.push(item);
         native.wake.call();
     }
 
     // The queue
 
     fn push_text(native: *Native, kind: Kind, text: []const u8) error{ OutOfMemory, QueueFull }!void {
-        const copy = try native.gpa.dupe(u8, text);
-        errdefer native.gpa.free(copy);
-        try native.push(.{ .kind = kind, .a = copy });
+        // push takes the copy, also when it fails.
+        try native.push(.{ .kind = kind, .a = try native.gpa.dupe(u8, text) });
         native.wake.call();
     }
 
@@ -945,3 +960,15 @@ const Collect = struct {
         return out.items;
     }
 };
+
+fn copy_approval(gpa: Allocator) !void {
+    var item = try Item.copy(gpa, .approval, &.{ "c1", "out.txt", "write", "The global policy asks: ask file.write *", "file.write out.txt\x00" });
+    defer item.free(gpa);
+    const approval = item.output().approval;
+    try std.testing.expectEqualStrings("out.txt", approval.what);
+    try std.testing.expectEqualStrings("file.write out.txt\x00", approval.asked);
+}
+
+test "agent core: an approval item copies its five texts and frees them when a copy fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, copy_approval, .{});
+}
