@@ -136,6 +136,13 @@ The descriptor:
 frames, and the descriptor has `"provider_api":1`; the server owns HTTP, framing (`ndjson` or `sse`) and
 cancellation.
 
+The input of `provider.<id>.request` depends on the wire (`server/src/plugin/custom_wire.zig`, `input_kind`). On
+`openai`, `responses` or `anthropic` it is the request the server built:
+`{"url","headers":[{"name","value"}],"body","model","credential"}`. On `custom` it is the normalized request of step 1
+below. Both return `{"url","headers":[{"name","value"}],"body"}`. The url starts with `http://` or `https://`; a header
+name is not empty and has no CR, LF or `:`; a header value has no CR or LF. Input and output are each at most 1 MiB.
+Each failure fails the request.
+
 The call sequence of one request on the custom wire (`server/src/plugin/custom_wire.zig`):
 
 1. `provider.<id>.request` gets the normalized request:
