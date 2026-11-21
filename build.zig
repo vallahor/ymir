@@ -91,6 +91,8 @@ pub fn build(b: *std.Build) void {
     conformance.addPassthruArgs();
     b.step("conformance", "Run the script corpus (NAME... after -- limits it)").dependOn(&conformance.step);
     const doc_check = script_step(b, exe, "tools/doc_check.lua");
+    // The doc check builds the C plugin example of docs/plugins.md with this zig.
+    doc_check.addArg(b.graph.zig_exe);
     b.step("doc_check", "Check the public docs").dependOn(&doc_check.step);
     // `zig build state_conformance -- --writer BIN --reader BIN`: no binary argument is added.
     const state_conformance = b.addRunArtifact(exe);

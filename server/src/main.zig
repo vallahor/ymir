@@ -7,6 +7,7 @@ const USAGE =
     \\       ymir-server script FILE [ARG...]
     \\       ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--delay MS] [--replay FILE]...
     \\       ymir-server provider-check FILE [--model M]
+    \\       ymir-server plugin-check DIR [--config JSON] [--call OPERATION [--input JSON]]
     \\       ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]
     \\       ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
     \\       ymir-server net-relay --socket PATH --listen HTTP_PORT,SOCKS_PORT -- COMMAND [ARG...]
@@ -41,6 +42,12 @@ pub fn main(init: std.process.Init) !u8 {
         var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
         defer stderr_file.interface.flush() catch {};
         return providers.provider_check(init, args[2..], out, &stderr_file.interface);
+    }
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "plugin-check")) {
+        var stderr_buffer: [1024]u8 = undefined;
+        var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
+        defer stderr_file.interface.flush() catch {};
+        return ymir_server.plugin.check.run(init, args[2..], out, &stderr_file.interface);
     }
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--run")) {
         var stderr_buffer: [1024]u8 = undefined;

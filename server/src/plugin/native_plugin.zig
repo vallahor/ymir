@@ -138,6 +138,15 @@ pub const NativePlugin = struct {
         plugin.* = undefined;
     }
 
+    /// True when the library's entry returns NULL for `major`: a plugin must refuse an ABI it
+    /// was not built for. False for a table with no library.
+    pub fn refuses_major(plugin: *NativePlugin, major: u32) bool {
+        assert(major != ABI_MAJOR);
+        const library = if (plugin.library) |*library| library else return false;
+        const entry = library.lookup(EntryFn, ENTRY) orelse return false;
+        return entry(major, ABI_MINOR) == null;
+    }
+
     pub fn as_plugin(native: *NativePlugin) invoke_module.Plugin {
         return .{ .context = native, .invoke_fn = invoke_erased };
     }

@@ -1,22 +1,25 @@
 -- The doc check: the public docs match the code they describe.
 --
---   ymir-server script tools/doc_check.lua BIN
+--   ymir-server script tools/doc_check.lua BIN [ZIG]
 --
--- BIN is the ymir-server binary that runs the docs' Lua blocks. Run it from the repository
+-- BIN is the ymir-server binary that runs the docs' Lua blocks. ZIG is the zig binary that builds
+-- the C plugin example of docs/plugins.md; without it that build is skipped. Run it from the repository
 -- root (`zig build doc_check` does). It fails when:
 -- - a doc of the list below is missing, or misses a heading of its outline;
 -- - a relative link or an anchor does not resolve;
 -- - a code pointer (`path` or `path:symbol`, its first part a folder or file of the repository root)
 --   names a file or symbol that does not exist;
 -- - a code block marked to run (```lua run) fails: it runs with `ymir-server script`, with BIN as arg[1];
+-- - the plugin example of docs/plugins.md (```c plugin and ```json plugin) differs from
+--   examples/plugins/hello_c, does not build, or fails tools/plugin_check.lua;
 -- - the wire schema has a method, an event or an error kind that docs/wire.md does not list;
 -- - a doc uses a forbidden word (the list below);
 -- - a cited test (`path` and the test name in quotes) does not exist.
 -- Exit 0 when every check holds, 1 when one fails, 2 on a usage error.
 
-local bin = arg[1]
+local bin, zig = arg[1], arg[2]
 if not bin then
-  io.stderr:write("usage: ymir-server script tools/doc_check.lua BIN\n")
+  io.stderr:write("usage: ymir-server script tools/doc_check.lua BIN [ZIG]\n")
   os.exit(2)
 end
 if not (bin:sub(1, 1) == "/" or bin:sub(1, 1) == "\\" or bin:find("^%a:")) then
@@ -55,6 +58,11 @@ local docs = {
     path = "docs/security.md",
     headings = { "Policy", "Rules", "Layers and the floor", "Modes", "Asks", "Scripts", "The audit log", "The policy block",
       "OS sandbox", "Network allowlist and proxy" },
+  },
+  {
+    path = "docs/plugins.md",
+    headings = { "What a plugin can add", "The C ABI", "Lua plugins", "Life cycle", "Policy", "Operations", "Provider",
+      "Tool", "Context", "Command", "Limit", "A minimal example", "How to test", "Checklist before publishing" },
   },
 }
 
@@ -164,12 +172,42 @@ local function run_block(doc, n, code)
   end
 end
 
+-- The plugin example blocks: each must equal its file in examples/plugins/hello_c.
+local plugin_blocks = {}
+local plugin_files = { c = "examples/plugins/hello_c/plugin.c", json = "examples/plugins/hello_c/plugin.json" }
+
+local function plugin_block(doc, n, language, code)
+  local file = plugin_files[language]
+  if not file then return fail(doc, n, "a plugin block is c or json, not " .. language) end
+  if read(file) ~= code then return fail(doc, n, "the " .. language .. " plugin block differs from " .. file) end
+  plugin_blocks[language] = { doc = doc, line = n, code = code }
+end
+
+-- Builds the C example with ZIG and runs the plugin check on it. Packages do not load on
+-- Windows yet, so the run there stops after the comparison.
+local function check_plugin_example()
+  local c, manifest = plugin_blocks.c, plugin_blocks.json
+  if not c and not manifest then return end
+  if not c or not manifest then return fail("docs/plugins.md", 0, "the plugin example needs a c and a json block") end
+  if not zig or path.sep == "\\" then return end
+  local dir = path.join(scratch, "hello_c")
+  assert(fs.mkdir(dir))
+  assert(fs.write(path.join(dir, "plugin.c"), c.code))
+  assert(fs.write(path.join(dir, "plugin.json"), manifest.code))
+  local built = proc.run({ zig, "cc", "-shared", "-fPIC", "-std=c11", "-I", "sdk/plugin", "-o", path.join(dir, "plugin.so"),
+    path.join(dir, "plugin.c") }, { timeout = 300 })
+  if not built.ok then return fail(c.doc, c.line, "the C plugin does not build: " .. (built.error or "") .. built.stderr) end
+  local r = proc.run({ bin, "script", "tools/plugin_check.lua", bin, dir, "--call", "tool.greet", "--input", '{"name":"Ada"}' },
+    { timeout = run_seconds_max })
+  if not r.ok then fail(c.doc, c.line, "the C plugin fails the plugin check:\n" .. r.stdout .. r.stderr) end
+end
+
 local function check_doc(d)
   local text, why = read(d.path)
   if not text then return fail(d.path, 0, "the doc is missing: " .. why) end
   local lines, fenced = split(text)
   local have = {}
-  local block, block_line = nil, 0
+  local block, block_line, block_language = nil, 0, nil
   for n, l in ipairs(lines) do
     local low = l:lower()
     for _, w in ipairs(forbidden) do
@@ -179,13 +217,16 @@ local function check_doc(d)
     end
     if block then
       if l:match("^%s*```") then
-        run_block(d.path, block_line, table.concat(block, "\n") .. "\n")
-        block = nil
+        local code = table.concat(block, "\n") .. "\n"
+        if block_language then plugin_block(d.path, block_line, block_language, code) else run_block(d.path, block_line, code) end
+        block, block_language = nil, nil
       else
         block[#block + 1] = l
       end
     elseif l:match("^%s*```lua run%s*$") then
       block, block_line = {}, n
+    elseif l:match("^%s*```(%a+) plugin%s*$") then
+      block, block_line, block_language = {}, n, l:match("^%s*```(%a+) plugin%s*$")
     elseif not fenced[n] then
       local h = l:match("^#+%s+(.-)%s*$")
       if h then have[h] = true end
@@ -194,7 +235,7 @@ local function check_doc(d)
       for file, name in l:gmatch('`([^`]+)`%s+"([^"]+)"') do check_test(d.path, n, file, name) end
     end
   end
-  if block then fail(d.path, block_line, "the Lua block has no end") end
+  if block then fail(d.path, block_line, "the code block has no end") end
   for _, h in ipairs(d.headings) do
     if not have[h] then fail(d.path, 0, 'the heading "' .. h .. '" is missing') end
   end
@@ -222,6 +263,7 @@ end
 
 for _, d in ipairs(docs) do check_doc(d) end
 check_schema()
+check_plugin_example()
 fs.remove_tree(scratch)
 print(("doc_check: %d docs, %d Lua blocks, %d failures"):format(#docs, block_count, failures))
 os.exit(failures == 0 and 0 or 1)

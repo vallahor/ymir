@@ -9,6 +9,7 @@ pub const lua_plugin = @import("lua_plugin.zig");
 pub const native_plugin = @import("native_plugin.zig");
 pub const package = @import("package.zig");
 pub const custom_wire = @import("custom_wire.zig");
+pub const check = @import("check.zig");
 
 test {
     _ = manifest;
@@ -19,5 +20,6 @@ test {
     _ = native_plugin;
     _ = package;
     _ = custom_wire;
+    _ = check;
     _ = @import("custom_wire_test.zig");
 }
