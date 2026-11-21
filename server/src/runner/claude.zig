@@ -381,7 +381,9 @@ pub const ClaudeAgent = struct {
         if (!claude.live) return;
         var buffer: [256]u8 = undefined;
         const line = std.fmt.bufPrint(&buffer, "{{\"type\":\"control_request\",\"request_id\":\"ymir-mode-{d}\",\"request\":{{\"subtype\":\"set_permission_mode\",\"mode\":\"{s}\"}}}}", .{ claude.clock.wall_ms(), @tagName(next_mode) }) catch unreachable;
-        claude.send(line) catch {};
+        claude.send(line) catch |err| switch (err) {
+            error.Closed => {},
+        };
     }
 
     /// Starts the child when none runs and no start failure waits for a prompt. A start that
@@ -419,7 +421,9 @@ pub const ClaudeAgent = struct {
         var line: std.Io.Writer.Allocating = .init(claude.gpa);
         defer line.deinit();
         line.writer.print("{{\"type\":\"control_request\",\"request_id\":\"ymir-model-{d}\",\"request\":{{\"subtype\":\"set_model\",\"model\":{f}}}}}", .{ claude.clock.wall_ms(), std.json.fmt(id, .{}) }) catch return error.OutOfMemory;
-        claude.send(line.written()) catch {};
+        claude.send(line.written()) catch |err| switch (err) {
+            error.Closed => {},
+        };
     }
 
     fn stats(context: *anyopaque) agent_module.Stats {
@@ -586,7 +590,7 @@ pub const ClaudeAgent = struct {
         const claude = from(context);
         if (!std.mem.eql(u8, call_id, claude.ask_call.items)) return;
         const behavior: Behavior = if (allow) .allow else .deny;
-        claude.send_permission(claude.ask_request.items, behavior, claude.ask_input.items, USER_DENIED_TEXT) catch {};
+        claude.send_permission(claude.ask_request.items, behavior, claude.ask_input.items, USER_DENIED_TEXT) catch |err| std.log.warn("claude: the answer was not sent: {t}", .{err});
         claude.clear_ask();
     }
 
@@ -818,7 +822,9 @@ pub const ClaudeAgent = struct {
             .deny => writer.print(",\"message\":{f}", .{std.json.fmt(message, .{})}) catch return error.OutOfMemory,
         }
         writer.writeAll("}}}") catch return error.OutOfMemory;
-        claude.send(line.written()) catch {};
+        claude.send(line.written()) catch |err| switch (err) {
+            error.Closed => {},
+        };
     }
 
     fn send_user(claude: *ClaudeAgent, text: []const u8) error{OutOfMemory}!void {
