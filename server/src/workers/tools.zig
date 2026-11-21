@@ -24,7 +24,7 @@ const Run = run_module.Run;
 
 pub const Name = enum { start, worker_start, plan, close, review, msg, wait, consult, query };
 
-const START_FIELDS = [_][]const u8{ "task", "name", "step", "of", "policy", "model", "worktree", "copy", "group", "scout", "scout_skip", "lessons" };
+const START_FIELDS = [_][]const u8{ "task", "name", "step", "of", "policy", "model", "worktree", "group", "scout", "scout_skip", "lessons" };
 
 /// Each schema comes from the struct that the call parses, so the two stay in step; strict:
 /// codemode takes a typo of a field, drops an unknown field and fails a missing required one
@@ -218,8 +218,6 @@ pub const Coordinator = struct {
         policy: ?std.json.Value = null,
         model: []const u8 = "",
         worktree: bool = false,
-        /// Files copied into the new worktree, relative to the project root.
-        copy: []const []const u8 = &.{},
         group: []const u8 = "",
         scout: ?std.json.Value = null,
         scout_skip: []const u8 = "",
@@ -255,7 +253,6 @@ pub const Coordinator = struct {
             .model = args.model,
             .policy = chain,
             .worktree = args.worktree,
-            .copy = try std.mem.join(arena, "\n", args.copy),
             .group = args.group,
             .of = args.of,
             .agent = if (args.of.len != 0) .reviewer else .worker,

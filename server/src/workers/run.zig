@@ -321,10 +321,7 @@ pub const Run = struct {
     /// The security mode of its agent.
     security: Security = .default,
     worktree: bool = false,
-    /// Files copied from the project into its new worktree: one path per line, relative to
-    /// the project root (files git does not track, such as a local config).
-    copy: []const u8 = "",
-    /// What the copy skipped or could not do; its first prompt says it. Empty: all copied.
+    /// What the worktree-include copy skipped or could not do; its first prompt says it. Empty: all copied.
     wt_notice: []const u8 = "",
     wt_path: []const u8 = "",
     wt_branch: []const u8 = "",

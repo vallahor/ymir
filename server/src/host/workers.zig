@@ -141,7 +141,7 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
     defer h.gpa.free(path_z);
     var refusal: store.Refusal = undefined;
     const db = store.open(.project, path_z, .read_write, &refusal) catch return false;
-    var prep = prep_module.Prep.init(h.gpa, h.io, .of_pool(h.pool), root, host.token(.worker_prep, index, 0, 0)) catch {
+    var prep = prep_module.Prep.init(h.gpa, h.io, .of_pool(h.pool), root, h.config.state_root, host.token(.worker_prep, index, 0, 0)) catch {
         var unused = db;
         unused.close();
         return false;

@@ -4,6 +4,10 @@
 //! as `prepared` on the scheduler's own thread (`finish`).
 //!
 //! The tree of run `<id>` is `<root>/.ymir/local/worktrees/<id>` on the branch `ymir/<id>`.
+//!
+//! Files git does not track come into a new tree from two lists, no start field: the
+//! repository list `<root>/.ymir/worktree-include`, then the private list
+//! `<state root>/projects/<project folder>/worktree-include`.
 
 const std = @import("std");
 const Io = std.Io;
@@ -25,9 +29,14 @@ pub const JOB_MEMORY = 256 * 1024;
 pub const OUTPUT_MAX = 4096;
 pub const ERROR_MAX = 300;
 pub const TREES_DIR = ".ymir/local/worktrees";
-/// The longest copy list of one run, and the files it names at most.
-pub const COPY_MAX = 4096;
-pub const COPY_FILES_MAX = 64;
+/// The repository's copy list, relative to the project root.
+pub const INCLUDE_FILE = ".ymir/worktree-include";
+/// The bytes of one list read at most, the lines of both lists, the paths one glob gives,
+/// and the entries of one copied folder.
+pub const LIST_BYTES_MAX = 16 * 1024;
+pub const LINES_MAX = 64;
+pub const MATCHES_MAX = 256;
+pub const TREE_ENTRIES_MAX = 10_000;
 pub const NOTICE_MAX = 1024;
 pub const BRANCH_PREFIX = "ymir/";
 
@@ -57,6 +66,8 @@ const Job = struct {
     index: u32 = 0,
     memory: []u8 = &.{},
     root: []const u8 = "",
+    /// The private copy list; empty: none.
+    private_list: []const u8 = "",
     id_buffer: [ID_MAX]u8 = undefined,
     id_len: usize = 0,
     path_buffer: [PATH_MAX]u8 = undefined,
@@ -66,8 +77,6 @@ const Job = struct {
     error_buffer: [ERROR_MAX]u8 = undefined,
     @"error": []const u8 = "",
     ok: bool = false,
-    copy_buffer: [COPY_MAX]u8 = undefined,
-    copy: []const u8 = "",
     notice_buffer: [NOTICE_MAX]u8 = undefined,
     notice: []const u8 = "",
 
@@ -82,6 +91,8 @@ pub const Prep = struct {
     executor: Executor,
     /// The project root: the repository the trees branch from.
     root: []const u8,
+    /// `<state root>/projects/<project folder>/worktree-include`, owned; empty: no state root.
+    private_list: []const u8,
     /// Tokens `token_base + slot` come back from the executor.
     token_base: Token,
     jobs: [PREP_MAX]Job = @splat(.{}),
@@ -89,13 +100,17 @@ pub const Prep = struct {
     /// Run indices that wait for a free job, oldest first.
     waiting: std.ArrayList(u32) = .empty,
 
-    pub fn init(gpa: std.mem.Allocator, io: Io, executor: Executor, root: []const u8, token_base: Token) error{OutOfMemory}!Prep {
+    /// `state_root`: the global state folder (`~/.ymir`); empty: no private list.
+    pub fn init(gpa: std.mem.Allocator, io: Io, executor: Executor, root: []const u8, state_root: []const u8, token_base: Token) error{OutOfMemory}!Prep {
+        const private_list = try private_list_path(gpa, state_root, root);
+        errdefer gpa.free(private_list);
         const memory = try gpa.alloc(u8, PREP_MAX * JOB_MEMORY);
-        return .{ .gpa = gpa, .io = io, .executor = executor, .root = root, .token_base = token_base, .memory = memory };
+        return .{ .gpa = gpa, .io = io, .executor = executor, .root = root, .private_list = private_list, .token_base = token_base, .memory = memory };
     }
 
     /// Call it after the executor has no job of this Prep left.
     pub fn deinit(prep: *Prep) void {
+        prep.gpa.free(prep.private_list);
         prep.gpa.free(prep.memory);
         prep.waiting.deinit(prep.gpa);
         prep.* = undefined;
@@ -107,11 +122,11 @@ pub const Prep = struct {
 
     fn begin_fn(context: *anyopaque, index: u32, run: *const Run) void {
         const prep: *Prep = @ptrCast(@alignCast(context));
-        prep.begin(index, run.id, run.copy);
+        prep.begin(index, run.id);
     }
 
     /// Takes a job for run `index`, else puts the run in the wait list.
-    fn begin(prep: *Prep, index: u32, id: []const u8, copy: []const u8) void {
+    fn begin(prep: *Prep, index: u32, id: []const u8) void {
         const slot = for (&prep.jobs, 0..) |*job, i| {
             if (!job.used) break i;
         } else {
@@ -119,19 +134,13 @@ pub const Prep = struct {
             return;
         };
         const job = &prep.jobs[slot];
-        job.* = .{ .used = true, .io = prep.io, .index = index, .root = prep.root, .memory = prep.memory[slot * JOB_MEMORY ..][0..JOB_MEMORY] };
+        job.* = .{ .used = true, .io = prep.io, .index = index, .root = prep.root, .private_list = prep.private_list, .memory = prep.memory[slot * JOB_MEMORY ..][0..JOB_MEMORY] };
         if (id.len > ID_MAX) {
             job.@"error" = "the run id is too long";
             job.used = true;
         } else {
             @memcpy(job.id_buffer[0..id.len], id);
             job.id_len = id.len;
-        }
-        if (copy.len > COPY_MAX) {
-            job.notice = "the copy list is too long: nothing was copied";
-        } else {
-            @memcpy(job.copy_buffer[0..copy.len], copy);
-            job.copy = job.copy_buffer[0..copy.len];
         }
         prep.executor.submit(.{ .run = run_job, .context = job, .token = prep.token_base + slot }) catch {
             job.* = .{};
@@ -165,10 +174,24 @@ pub const Prep = struct {
             const index = prep.waiting.orderedRemove(0);
             const run = scheduler.actor.get(index);
             if (run.state != .queued or run.wt_path.len != 0) continue;
-            prep.begin(index, run.id, run.copy);
+            prep.begin(index, run.id);
         }
     }
 };
+
+/// `<state_root>/projects/<project folder>/worktree-include`; empty when `state_root` is.
+/// The project folder is `--<root>--` with the leading separators dropped and each `/`, `\`
+/// and `:` made `-`, the folder name of the project in the state root.
+pub fn private_list_path(gpa: std.mem.Allocator, state_root: []const u8, root: []const u8) error{OutOfMemory}![]u8 {
+    if (state_root.len == 0) return gpa.dupe(u8, "");
+    const trimmed = std.mem.trimStart(u8, root, "/\\");
+    const folder = try std.fmt.allocPrint(gpa, "--{s}--", .{trimmed});
+    defer gpa.free(folder);
+    for (folder[2 .. folder.len - 2]) |*c| {
+        if (c.* == '/' or c.* == '\\' or c.* == ':') c.* = '-';
+    }
+    return std.fs.path.join(gpa, &.{ state_root, "projects", folder, "worktree-include" });
+}
 
 /// Runs on a pool thread: touches only the job, git and the files.
 fn run_job(context: *anyopaque) void {
@@ -191,53 +214,230 @@ fn run_job(context: *anyopaque) void {
     };
     if (result.term.success()) {
         job.ok = true;
-        copy_files(job);
+        include_copy(job);
         return;
     }
     const first = std.mem.sliceTo(std.mem.trim(u8, result.stderr, " \r\n"), '\n');
     job.@"error" = std.fmt.bufPrint(&job.error_buffer, "git worktree add failed: {s}", .{first[0..@min(first.len, ERROR_MAX - 40)]}) catch "git worktree add failed";
 }
 
-/// Copies the files of the run's copy list from the project into its new tree. A path that
-/// leaves the project, a missing source, or a failed copy goes in the notice, not in an
-/// error: the run starts anyway. A file the tree already has stays as it is.
-fn copy_files(job: *Job) void {
-    if (job.copy.len == 0) return;
-    var notice: Io.Writer = .fixed(&job.notice_buffer);
+/// Copies the paths of both lists from the project into the new tree. The repository list is
+/// read first; a line in both is copied once. Each line is a glob relative to the project
+/// root (`*`, `?`, `[...]` inside one segment); blank lines and `#` lines are skipped. Only
+/// paths that exist in the project and are absent in the tree are copied; a folder is copied
+/// whole. A miss or a failed copy goes in the notice, never in an error: the run starts anyway.
+fn include_copy(job: *Job) void {
+    var fixed: std.heap.FixedBufferAllocator = .init(job.memory);
+    const scratch = fixed.allocator();
+    var lines: std.ArrayList([]const u8) = .empty;
+    var dropped = false;
+    const repo_list = std.fs.path.join(scratch, &.{ job.root, INCLUDE_FILE }) catch return;
+    collect(job.io, scratch, repo_list, &lines, &dropped);
+    collect(job.io, scratch, job.private_list, &lines, &dropped);
+    if (lines.items.len == 0) return;
+    var skipped: std.ArrayList([]const u8) = .empty;
+    var failed: std.ArrayList([]const u8) = .empty;
     const cwd = Io.Dir.cwd();
-    var lines = std.mem.splitScalar(u8, job.copy, '\n');
-    var count: u32 = 0;
-    while (lines.next()) |line| {
-        const relative = std.mem.trim(u8, line, " \t\r");
-        if (relative.len == 0) continue;
-        count += 1;
-        if (count > COPY_FILES_MAX) {
-            note(&notice, "more than {d} files: the rest was not copied", .{COPY_FILES_MAX});
-            break;
-        }
-        if (!inside(relative)) {
-            note(&notice, "{s}: not a path inside the project", .{relative});
+    for (lines.items) |line| {
+        var matches: std.ArrayList([]const u8) = .empty;
+        if (!inside(line)) {
+            // A path that leaves the project would also leave the tree: it is not copied.
+            skipped.append(scratch, line) catch {};
             continue;
         }
-        var source_buffer: [PATH_MAX]u8 = undefined;
-        var target_buffer: [PATH_MAX]u8 = undefined;
-        const sep = std.fs.path.sep_str;
-        const source = std.fmt.bufPrint(&source_buffer, "{s}" ++ sep ++ "{s}", .{ job.root, relative }) catch {
-            note(&notice, "{s}: the path is too long", .{relative});
+        expand(job.io, scratch, job.root, line, &matches);
+        if (matches.items.len == 0) {
+            skipped.append(scratch, line) catch {};
             continue;
-        };
-        const target = std.fmt.bufPrint(&target_buffer, "{s}" ++ sep ++ "{s}", .{ job.path, relative }) catch {
-            note(&notice, "{s}: the path is too long", .{relative});
-            continue;
-        };
-        if (cwd.access(job.io, target, .{})) |_| continue else |_| {}
-        if (std.fs.path.dirname(target)) |folder| cwd.createDirPath(job.io, folder) catch {};
-        cwd.copyFile(source, cwd, target, job.io, .{}) catch |err| switch (err) {
-            error.FileNotFound => note(&notice, "{s}: not in the project", .{relative}),
-            else => note(&notice, "{s}: copy failed: {t}", .{ relative, err }),
-        };
+        }
+        for (matches.items) |relative| {
+            const target = std.fs.path.join(scratch, &.{ job.path, relative }) catch continue;
+            if (cwd.access(job.io, target, .{})) |_| continue else |_| {}
+            const source = std.fs.path.join(scratch, &.{ job.root, relative }) catch continue;
+            if (cwd.access(job.io, source, .{})) |_| {} else |_| {
+                skipped.append(scratch, relative) catch {};
+                continue;
+            }
+            copy_path(job.io, scratch, source, target) catch |err| {
+                const entry = std.fmt.allocPrint(scratch, "{s}: {t}", .{ relative, err }) catch relative;
+                failed.append(scratch, entry) catch {};
+            };
+        }
+    }
+    var notice: Io.Writer = .fixed(&job.notice_buffer);
+    if (skipped.items.len > 0) list_write(&notice, "skipped missing inputs: ", skipped.items);
+    if (failed.items.len > 0) {
+        if (skipped.items.len > 0) notice.writeAll("; ") catch {};
+        list_write(&notice, "copy failed: ", failed.items);
+    }
+    if (dropped) {
+        if (notice.end != 0) notice.writeAll("; ") catch {};
+        notice.print("more than {d} lines: the rest was not read", .{LINES_MAX}) catch {};
     }
     job.notice = notice.buffered();
+}
+
+/// Adds the lines of the list at `path` that `lines` does not have yet. A missing file adds
+/// nothing; past LINES_MAX `dropped` is set.
+fn collect(io: Io, scratch: std.mem.Allocator, path: []const u8, lines: *std.ArrayList([]const u8), dropped: *bool) void {
+    if (path.len == 0) return;
+    const data = Io.Dir.cwd().readFileAlloc(io, path, scratch, .limited(LIST_BYTES_MAX)) catch return;
+    var it = std.mem.splitScalar(u8, data, '\n');
+    next: while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        for (lines.items) |seen| {
+            if (std.mem.eql(u8, seen, line)) continue :next;
+        }
+        if (lines.items.len >= LINES_MAX) {
+            dropped.* = true;
+            return;
+        }
+        lines.append(scratch, line) catch return;
+    }
+}
+
+fn list_write(notice: *Io.Writer, head: []const u8, items: []const []const u8) void {
+    notice.writeAll(head) catch return;
+    for (items, 0..) |item, i| {
+        if (i > 0) notice.writeAll(", ") catch return;
+        notice.writeAll(item) catch return;
+    }
+}
+
+fn has_meta(text: []const u8) bool {
+    return std.mem.findAny(u8, text, "*?[") != null;
+}
+
+/// The paths under `root` that `pattern` names, relative to `root`. A pattern with no
+/// wildcard names itself, present or not; a glob names only what exists.
+fn expand(io: Io, scratch: std.mem.Allocator, root: []const u8, pattern: []const u8, matches: *std.ArrayList([]const u8)) void {
+    if (!has_meta(pattern)) {
+        matches.append(scratch, pattern) catch {};
+        return;
+    }
+    const cwd = Io.Dir.cwd();
+    var current: std.ArrayList([]const u8) = .empty;
+    current.append(scratch, "") catch return;
+    var segments = std.mem.tokenizeAny(u8, pattern, "/\\");
+    while (segments.next()) |segment| {
+        var next: std.ArrayList([]const u8) = .empty;
+        for (current.items) |prefix| {
+            if (!has_meta(segment)) {
+                const candidate = std.fs.path.join(scratch, &.{ prefix, segment }) catch return;
+                const full = std.fs.path.join(scratch, &.{ root, candidate }) catch return;
+                if (cwd.access(io, full, .{})) |_| {
+                    if (next.items.len < MATCHES_MAX) next.append(scratch, candidate) catch return;
+                } else |_| {}
+                continue;
+            }
+            const folder = std.fs.path.join(scratch, &.{ root, prefix }) catch return;
+            var dir = cwd.openDir(io, folder, .{ .iterate = true }) catch continue;
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (it.next(io) catch null) |entry| {
+                if (!segment_match(segment, entry.name)) continue;
+                if (next.items.len >= MATCHES_MAX) break;
+                const candidate = std.fs.path.join(scratch, &.{ prefix, entry.name }) catch return;
+                next.append(scratch, candidate) catch return;
+            }
+        }
+        current = next;
+        if (current.items.len == 0) return;
+    }
+    matches.* = current;
+}
+
+/// One path segment against a glob segment: `*` any run of bytes, `?` one byte, `[...]` one
+/// byte of a set (`a-z` ranges, `^` or `!` negates). One backtrack point for `*`.
+fn segment_match(pattern: []const u8, name: []const u8) bool {
+    var p: usize = 0;
+    var n: usize = 0;
+    var star_p: ?usize = null;
+    var star_n: usize = 0;
+    while (n < name.len) {
+        if (p < pattern.len) {
+            switch (pattern[p]) {
+                '*' => {
+                    star_p = p;
+                    star_n = n;
+                    p += 1;
+                    continue;
+                },
+                '?' => {
+                    p += 1;
+                    n += 1;
+                    continue;
+                },
+                '[' => if (class_match(pattern[p..], name[n])) |len| {
+                    p += len;
+                    n += 1;
+                    continue;
+                },
+                else => if (pattern[p] == name[n]) {
+                    p += 1;
+                    n += 1;
+                    continue;
+                },
+            }
+        }
+        if (star_p) |at| {
+            star_n += 1;
+            n = star_n;
+            p = at + 1;
+            continue;
+        }
+        return false;
+    }
+    while (p < pattern.len and pattern[p] == '*') p += 1;
+    return p == pattern.len;
+}
+
+/// The length of the set at the start of `pattern` when `c` is in it; null when it is not,
+/// or when the set has no `]`.
+fn class_match(pattern: []const u8, c: u8) ?usize {
+    var i: usize = 1;
+    const negate = i < pattern.len and (pattern[i] == '^' or pattern[i] == '!');
+    if (negate) i += 1;
+    var hit = false;
+    var first = true;
+    while (i < pattern.len) {
+        if (pattern[i] == ']' and !first) return if (hit != negate) i + 1 else null;
+        first = false;
+        if (i + 2 < pattern.len and pattern[i + 1] == '-' and pattern[i + 2] != ']') {
+            if (pattern[i] <= c and c <= pattern[i + 2]) hit = true;
+            i += 3;
+        } else {
+            if (pattern[i] == c) hit = true;
+            i += 1;
+        }
+    }
+    return null;
+}
+
+/// Copies a file, or a folder with all it holds, to `target`, which does not exist yet.
+fn copy_path(io: Io, scratch: std.mem.Allocator, source: []const u8, target: []const u8) anyerror!void {
+    const cwd = Io.Dir.cwd();
+    if (std.fs.path.dirname(target)) |folder| try cwd.createDirPath(io, folder);
+    const stat = try cwd.statFile(io, source, .{});
+    if (stat.kind != .directory) return cwd.copyFile(source, cwd, target, io, .{});
+    var from = try cwd.openDir(io, source, .{ .iterate = true });
+    defer from.close(io);
+    try cwd.createDirPath(io, target);
+    var to = try cwd.openDir(io, target, .{});
+    defer to.close(io);
+    var walker = try from.walk(scratch);
+    defer walker.deinit();
+    var count: u32 = 0;
+    while (try walker.next(io)) |entry| {
+        count += 1;
+        if (count > TREE_ENTRIES_MAX) return error.TooManyEntries;
+        switch (entry.kind) {
+            .directory => try to.createDirPath(io, entry.path),
+            .file => try entry.dir.copyFile(entry.basename, to, entry.path, io, .{}),
+            else => {},
+        }
+    }
 }
 
 /// A relative path with no `..` part: it stays inside the folder it is joined to.
@@ -248,12 +448,6 @@ fn inside(relative: []const u8) bool {
         if (std.mem.eql(u8, part, "..")) return false;
     }
     return true;
-}
-
-/// Adds one entry to the notice; a full notice drops the rest.
-fn note(notice: *Io.Writer, comptime format: []const u8, args: anytype) void {
-    if (notice.end != 0) notice.writeAll("; ") catch return;
-    notice.print(format, args) catch {};
 }
 
 const testing = std.testing;
@@ -309,13 +503,17 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
     try git(io, root, &.{ "init", "-q" });
-    try git(io, root, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tracked.txt", .data = "old" });
+    try git(io, root, &.{ "add", "tracked.txt" });
+    try git(io, root, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init" });
+    const state_root = try std.fs.path.join(testing.allocator, &.{ root, "state" });
+    defer testing.allocator.free(state_root);
 
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var fake_clock: clock_module.FakeClock = .{ .wall = 1_000 };
     var inline_executor: InlineExecutor = .{};
-    var prep: Prep = try .init(testing.allocator, io, inline_executor.executor(), root, 500);
+    var prep: Prep = try .init(testing.allocator, io, inline_executor.executor(), root, state_root, 500);
     defer prep.deinit();
     var context: u8 = 0;
     var scheduler: Scheduler = .init(testing.allocator, t.db, fake_clock.clock(), .{
@@ -343,23 +541,46 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     try testing.expectEqual(run_module.EndCause.start, scheduler.actor.get(b).cause);
     try testing.expect(std.mem.startsWith(u8, scheduler.actor.get(b).@"error", "git worktree add failed"));
 
-    // The copy list: files git does not track go into the new tree; a path outside the
-    // project and a missing file go in the notice, and the run starts anyway.
+    // The two worktree-include lists: the repository one, then the private one under the
+    // state root. Files git does not track go into the new tree; misses go in the notice,
+    // and the run starts anyway.
     try tmp.dir.createDirPath(io, "conf");
+    try tmp.dir.createDirPath(io, "cache/deep");
     try tmp.dir.writeFile(io, .{ .sub_path = "local.env", .data = "KEY=1" });
     try tmp.dir.writeFile(io, .{ .sub_path = "conf/dev.json", .data = "{}" });
-    var with_copy = try owned("yw_d");
-    try with_copy.set(testing.allocator, "copy", "local.env\nconf/dev.json\n\nmissing.txt\n../outside.txt");
-    const d = try scheduler.start(with_copy);
+    try tmp.dir.writeFile(io, .{ .sub_path = "conf/prod.json", .data = "[]" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "conf/notes.txt", .data = "n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "cache/deep/blob", .data = "b" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "private.env", .data = "P=1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tracked.txt", .data = "new" });
+    try tmp.dir.writeFile(io, .{ .sub_path = INCLUDE_FILE, .data = "local.env\nconf/*.json\nmissing.txt\n# a comment\n\nnomatch/*.x\ntracked.txt\ncache\n../outside.txt\n" });
+    const named = try private_list_path(testing.allocator, "/state", "/Users/a/proj");
+    defer testing.allocator.free(named);
+    try testing.expectEqualStrings("/state/projects/--Users-a-proj--/worktree-include", named);
+    try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(prep.private_list).?);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = prep.private_list, .data = "private.env\nmissing.txt\n" });
+    const d = try scheduler.start(try owned("yw_d"));
     try prep.finish(&scheduler, inline_executor.tokens[2]);
     const copied = scheduler.actor.get(d);
     try testing.expectEqual(run_module.State.running, copied.state);
     var read_buffer: [64]u8 = undefined;
     var tree = try Io.Dir.cwd().openDir(io, copied.wt_path, .{});
     defer tree.close(io);
+    // A literal line of the repository list.
     try testing.expectEqualStrings("KEY=1", try tree.readFile(io, "local.env", &read_buffer));
+    // A glob line: each match, and nothing it does not match.
     try testing.expectEqualStrings("{}", try tree.readFile(io, "conf/dev.json", &read_buffer));
-    try testing.expectEqualStrings("missing.txt: not in the project; ../outside.txt: not a path inside the project", copied.wt_notice);
+    try testing.expectEqualStrings("[]", try tree.readFile(io, "conf/prod.json", &read_buffer));
+    try testing.expectError(error.FileNotFound, tree.readFile(io, "conf/notes.txt", &read_buffer));
+    // A line of the private list.
+    try testing.expectEqualStrings("P=1", try tree.readFile(io, "private.env", &read_buffer));
+    // A folder is copied whole.
+    try testing.expectEqualStrings("b", try tree.readFile(io, "cache/deep/blob", &read_buffer));
+    // A path the tree has already stays as it is.
+    try testing.expectEqualStrings("old", try tree.readFile(io, "tracked.txt", &read_buffer));
+    // The notice: missing.txt is in both lists and shows once; a glob with no match and a
+    // path outside the project are skipped too.
+    try testing.expectEqualStrings("skipped missing inputs: missing.txt, nomatch/*.x, ../outside.txt", copied.wt_notice);
 
     // A full executor: the run waits and starts when a job is free again.
     inline_executor.full = true;
