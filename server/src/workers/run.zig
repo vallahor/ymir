@@ -135,6 +135,9 @@ pub const Activity = enum { unknown, requesting, thinking, writing, tool, retry,
 /// The agent kind of a run.
 pub const Agent = enum { worker, reviewer, consultant };
 
+/// The status a run's `report{}` gave in its current attempt.
+pub const Report = enum { none, pass, issues, blocked };
+
 /// One table lookup from a request or row field to an enum; unknown text is an error.
 pub fn parse(comptime E: type, text: []const u8) error{UnknownName}!E {
     return std.meta.stringToEnum(E, text) orelse error.UnknownName;
@@ -223,8 +226,8 @@ pub const Run = struct {
     cause: EndCause = .none,
     /// Automatic retries spent per cause.
     retries: [END_CAUSE_COUNT]u8 = @splat(0),
-    /// The report{} status of the current attempt; empty: none.
-    report: []const u8 = "",
+    /// The report{} status of the current attempt.
+    report: Report = .none,
     /// The end notice was sent to the parent (or held and then sent).
     told: bool = false,
 

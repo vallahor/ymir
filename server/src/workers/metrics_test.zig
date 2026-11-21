@@ -51,7 +51,7 @@ fn scheduler_of(db: db_module.Db, clock: clock_module.Clock, config: actor_modul
 }
 
 fn owned(id: []const u8, parent: []const u8) !Run {
-    const run: Run = .{ .id = id, .parent = parent, .task = "t", .report = "pass" };
+    const run: Run = .{ .id = id, .parent = parent, .task = "t", .report = .pass };
     return run.clone(testing.allocator);
 }
 

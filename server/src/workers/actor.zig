@@ -235,7 +235,7 @@ pub const Actor = struct {
         switch (turn) {
             .done => |text| {
                 try run.set(actor.gpa, "result", Run.first_line(text));
-                if (actor.config.nudge_report and run.report.len == 0 and !run.nudged and run.agent == .worker) {
+                if (actor.config.nudge_report and run.report == .none and !run.nudged and run.agent == .worker) {
                     run.nudged = true;
                     try run.set(actor.gpa, "resume_text", NUDGE_TEXT);
                     run.resume_task = false;
@@ -513,7 +513,7 @@ test "workers actor: a request is admitted, spawned, and its end told" {
     const a = try f.admit("yw_a", "sup:s1", .{});
     try testing.expect(f.has(.{ .spawn = a }));
     try testing.expectEqual(State.running, f.state(a));
-    f.actor.get(a).report = try testing.allocator.dupe(u8, "pass");
+    f.actor.get(a).report = .pass;
     try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .done = "## All done\nrest" } } });
     try testing.expectEqual(State.done, f.state(a));
     try testing.expect(f.has(.{ .end_notice = a }));
@@ -614,7 +614,7 @@ test "workers actor: sleep has no process and each wait kind wakes" {
     try testing.expectEqual(State.running, f.state(p));
     // worker: wakes only when the end is told, not when it happens
     try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
-    f.actor.get(c).report = try testing.allocator.dupe(u8, "pass");
+    f.actor.get(c).report = .pass;
     try f.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "ok" } } });
     try testing.expectEqual(State.sleeping, f.state(p));
     try f.send(.{ .told = .{ .run = c } });
@@ -686,7 +686,7 @@ test "workers actor: tree links and group strategies" {
 
     const s1 = try f.admit("yw_s1", "yw_q", .{ .group = "h" });
     const s2 = try f.admit("yw_s2", "yw_q", .{ .group = "h" });
-    f.actor.get(s1).report = try testing.allocator.dupe(u8, "pass");
+    f.actor.get(s1).report = .pass;
     try f.send(.{ .turn_ended = .{ .run = s1, .end = .{ .done = "ok" } } });
     try testing.expectEqual(State.running, f.state(s2));
     const s3 = try f.admit("yw_s3", "yw_q", .{ .group = "h" });

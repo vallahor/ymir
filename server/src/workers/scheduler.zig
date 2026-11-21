@@ -285,12 +285,11 @@ const Rig = struct {
 };
 
 fn new_run(id: []const u8, parent: []const u8, worktree: bool) !Run {
-    var run: Run = .{ .worktree = worktree, .report = "" };
+    var run: Run = .{ .worktree = worktree, .report = .pass };
     errdefer run.deinit(testing.allocator);
     try run.set(testing.allocator, "id", id);
     try run.set(testing.allocator, "parent", parent);
     try run.set(testing.allocator, "task", "work");
-    try run.set(testing.allocator, "report", "pass");
     return run;
 }
 
