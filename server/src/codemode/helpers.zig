@@ -278,6 +278,10 @@ const Context = struct {
     checks: checks_config.Config,
     /// Where a gate runner step writes its log; "": nowhere (codemode.Options.log_dir).
     log_dir: []const u8,
+    /// search{}, lessons{} and lesson{} call it; null: they raise "not available in this
+    /// server yet".
+    coordination: ?Coordination,
+    stop: *const std.atomic.Value(bool),
 };
 
 /// The native function of each helper; null: the helper is bound elsewhere (the file helpers,
@@ -340,7 +344,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets
 /// `tools.NAME` to the global helper of each helper name that no catalog tool has. Call it after
 /// the other helpers are bound.
-pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, read_page: ReadPage, with_catalog: bool, checks: checks_config.Config, log_dir: []const u8) LuaFailure!void {
+pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, read_page: ReadPage, with_catalog: bool, checks: checks_config.Config, log_dir: []const u8, coordination: ?Coordination, stop: *const std.atomic.Value(bool)) LuaFailure!void {
     const context = try ev.arena.create(Context);
     const re = value.raw_get_str(&ev.o, ev.globals, "re");
     context.* = .{
@@ -351,6 +355,8 @@ pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.To
         .re_find = if (re.kind == .table) value.raw_get_str(&ev.o, re.u.t, "find") else NIL,
         .checks = checks,
         .log_dir = log_dir,
+        .coordination = coordination,
+        .stop = stop,
     };
     for (std.enums.values(Helper)) |helper| {
         const native = NATIVES.get(helper) orelse continue;
@@ -564,6 +570,27 @@ const Call = struct {
         }
         const r = try eval.call_value(ev, f, argv[0..count]);
         return if (r.len > 0) r[0] else NIL;
+    }
+
+    /// The Coordination call of this helper with the argument table `args`: its result; its
+    /// failure raises.
+    fn coordinate(c: Call, args: TableId) LuaFailure!catalog_module.Result {
+        const link = c.context.coordination orelse return c.failf("{s}: not available in this server yet", .{c.name()});
+        const args_json = try c.ev.arena.dupe(u8, try json.encode(c.ev, &.{value.table_value(args)}));
+        const r = try link.call(link.context, c.ev.arena, c.helper, args_json, c.context.stop);
+        if (r.failed) return c.fail(r.text);
+        return r;
+    }
+
+    /// A Coordination result as the script gets it: its details as a text result, or their
+    /// field `key`; its text when it has no details.
+    fn answer(c: Call, r: catalog_module.Result, key: ?[]const u8) LuaFailure!Value {
+        const ev = c.ev;
+        if (r.details_json.len == 0) return value.str_copy(&ev.o, ev.arena, r.text);
+        const details = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, r.details_json));
+        if (!is_table(ev, details)) return details;
+        if (key) |k| return get(ev, details.u.t, k);
+        return text_result(ev, details.u.t);
     }
 
     /// The table of named arguments: every key is a field of the helper (or expect), as
@@ -3569,31 +3596,70 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     }
 }
 
-/// search{query=, in=, limit=} (or search("query")): checks its fields; the search index is
-/// not in this server yet.
+/// A value as a list: a string as a list of one; any other value as it is.
+fn list_of(ev: *Eval, v: Value) LuaFailure!Value {
+    if (v.kind != .string) return v;
+    const list = try new_list(ev);
+    try set_at(ev, list, 1, v);
+    return value.table_value(list);
+}
+
+/// search{query=, in=, limit=} (or search("query")): the ranked hits of the project's search
+/// index over its lessons, plan entries and worker reports, as {items, text}. q= and text=
+/// are query, k= and n= limit; in= a string is a list of one.
 fn lua_search(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try c.named(try wrapped(ev, lib.arg(args, 0), "query", null));
     const query = either(either(get(ev, t, "query"), get(ev, t, "q")), get(ev, t, "text"));
     if (query.kind != .string or query.n == 0) return c.fail("search: query is required (q= and text= work too); fields: query, q, text, in, limit, k, n");
-    return c.fail("search: not available in this server yet (no search index)");
+    const out = try new_table(ev);
+    try put(ev, out, "query", query);
+    try put(ev, out, "in", try list_of(ev, get(ev, t, "in")));
+    try put(ev, out, "limit", either(either(get(ev, t, "limit"), get(ev, t, "k")), get(ev, t, "n")));
+    return lib.ret1(ev, try c.answer(try c.coordinate(out), null));
 }
 
-/// lessons{about=, ...} (a string is about, a number id): checks its fields; the lesson store
-/// is not in this server yet.
+/// lessons{about=, file=, symbol=, since=, topic=, limit=} finds lessons, lessons{id=, full=}
+/// reads one (a string is about, a number id): the lessons as text, or with items=true their
+/// items. query=, q= and text= are about, path= file; a number since= is an age in days.
 fn lua_lessons(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    _ = try c.named(try wrapped(ev, lib.arg(args, 0), "about", "id"));
-    return c.fail("lessons: not available in this server yet (no lesson store)");
+    const t = try c.named(try wrapped(ev, lib.arg(args, 0), "about", "id"));
+    const out = try new_table(ev);
+    const id = get(ev, t, "id");
+    if (value.truthy(id)) {
+        try put(ev, out, "id", id);
+        try put(ev, out, "full", get(ev, t, "full"));
+    } else {
+        try put(ev, out, "about", either(either(either(get(ev, t, "about"), get(ev, t, "query")), get(ev, t, "q")), get(ev, t, "text")));
+        try put(ev, out, "file", either(get(ev, t, "file"), get(ev, t, "path")));
+        try put(ev, out, "symbol", get(ev, t, "symbol"));
+        const since = get(ev, t, "since");
+        switch (since.kind) {
+            .int, .float => try put_text(ev, out, "since", try std.fmt.allocPrint(ev.arena, "{s}d", .{try tostring(ev, since)})),
+            else => try put(ev, out, "since", since),
+        }
+        try put(ev, out, "topic", get(ev, t, "topic"));
+        try put(ev, out, "limit", get(ev, t, "limit"));
+    }
+    const r = try c.coordinate(out);
+    if (value.truthy(get(ev, t, "items"))) return lib.ret1(ev, try c.answer(r, "items"));
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, r.text));
 }
 
-/// lesson{topic=, ...}: checks its fields and that a fix list holds only strings and numbers;
-/// the lesson store is not in this server yet.
+/// lesson{topic=, title=, symptom=, cause=, fix=, cites=, body=, id=, verified=}: saves a
+/// lesson and gives its saved line. problem= is symptom, rule= fix (a list: its lines),
+/// files= and paths= cites (a string: one).
 fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try c.named(try wrapped(ev, lib.arg(args, 0), null, null));
+    const out = try new_table(ev);
+    for ([_][]const u8{ "id", "topic", "title" }) |key| try put(ev, out, key, get(ev, t, key));
+    try put(ev, out, "symptom", either(get(ev, t, "symptom"), get(ev, t, "problem")));
+    try put(ev, out, "cause", get(ev, t, "cause"));
     const fix = either(get(ev, t, "fix"), get(ev, t, "rule"));
     if (is_table(ev, fix)) {
+        var lines: std.ArrayList(u8) = .empty;
         const count = value.raw_len(&ev.o, fix.u.t);
         var i: i64 = 1;
         while (i <= count) : (i += 1) {
@@ -3602,9 +3668,17 @@ fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
                 .string, .int, .float => {},
                 else => return c.failf("invalid value ({s}) at index {d} in table for 'concat'", .{ value.type_name(v), i }),
             }
+            if (i > 1) try lines.append(ev.arena, '\n');
+            try lines.appendSlice(ev.arena, try tostring(ev, v));
         }
+        try put_text(ev, out, "fix", lines.items);
+    } else {
+        try put(ev, out, "fix", fix);
     }
-    return c.fail("lesson: not available in this server yet (no lesson store)");
+    try put(ev, out, "cites", try list_of(ev, either(either(get(ev, t, "cites"), get(ev, t, "files")), get(ev, t, "paths"))));
+    for ([_][]const u8{ "body", "verified" }) |key| try put(ev, out, key, get(ev, t, key));
+    const r = try c.coordinate(out);
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, r.text));
 }
 
 /// claim's argument table: a string or a list is paths; paths= a string is a list of one.
