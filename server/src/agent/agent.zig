@@ -995,7 +995,11 @@ const Collect = struct {
                 collect.calls[collect.call_count] = .{ .index = start.index, .id = try arena.dupe(u8, start.id), .name = try arena.dupe(u8, start.name), .args = "" };
                 collect.call_count += 1;
             },
-            .tool_args_delta => {},
+            .tool_args_delta => |args| {
+                for (collect.calls[0..collect.call_count]) |call| {
+                    if (call.index == args.index) collect.native.tools.stream(.{ .id = call.id, .name = call.name, .args_json = args.text });
+                }
+            },
             .tool_end => |end| {
                 for (collect.calls[0..collect.call_count]) |*call| {
                     if (call.index == end.index) call.args = try arena.dupe(u8, end.text);
