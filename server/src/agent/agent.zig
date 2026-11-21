@@ -40,6 +40,7 @@ const payload_module = @import("payload.zig");
 const secret_mask = @import("secret_mask.zig");
 const notes_module = @import("notes.zig");
 const notice_nonce = @import("notice.zig");
+const explore = @import("../harness/explore.zig");
 
 const History = history_module.History;
 const Tools = tools_module.Tools;
@@ -376,6 +377,7 @@ pub const Native = struct {
                 return native.push_text(.failure, "the history is full: fold or start a new session") catch error.OutOfMemory;
             },
         };
+        native.tools.request(text);
         native.running = true;
         native.start_task(.turn) catch {
             native.push_text(.failure, "the agent thread did not start") catch return error.OutOfMemory;
@@ -1150,7 +1152,11 @@ pub const Native = struct {
         const texts = try arena.alloc([]const u8, count_calls);
         for (slots[0..count_calls], texts) |slot, *text| text.* = slot.result.text;
         const context: guide_module.Context = .{ .io = native.io, .cwd = native.config.parts.cwd, .answer = answer.items, .results = texts };
-        const guide_line = if (native.stopped()) "" else try native.guide.turn(arena, context, guide_calls[0..count_calls], false);
+        // A result with the explore block holds the next script: the guide adds no hint.
+        const explored = for (texts) |text| {
+            if (std.mem.find(u8, text, explore.HEAD) != null) break true;
+        } else false;
+        const guide_line = if (native.stopped()) "" else try native.guide.turn(arena, context, guide_calls[0..count_calls], explored);
         var note_calls: [CALLS_MAX]notes_module.Call = undefined;
         for (slots[0..count_calls], note_calls[0..count_calls], texts) |slot, *call, text| call.* = .{
             .name = slot.call.name,

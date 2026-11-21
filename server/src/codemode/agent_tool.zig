@@ -42,6 +42,8 @@ pub const OUT_OF_MEMORY = "codemode ran out of memory; no more calls ran";
 pub const STREAMS_MAX: u32 = 8;
 /// The longest call id a stream keeps.
 const CALL_ID_MAX: u32 = 128;
+/// The bytes of a request the explore block reads its names from.
+const REQUEST_BYTES_MAX: usize = 16 << 10;
 /// The most bytes of a call id in a spill file name.
 const SPILL_NAME_MAX: u32 = 64;
 
@@ -72,6 +74,9 @@ pub const AgentTool = struct {
     workspace: ?trace_module.Workspace = null,
     /// A result said that its script rewrote existing files whole: once per session.
     rewrite_noted: std.atomic.Value(bool) = .init(false),
+    /// The latest request (owned, at most REQUEST_BYTES_MAX) and whether its first search ran;
+    /// its finder outlives the tool.
+    explore: codemode.Explore = .{},
     /// The calls whose arguments stream. The agent sends the deltas of one answer before it
     /// runs the answer's calls, on one thread at a time: no lock.
     streams: [STREAMS_MAX]Streaming = @splat(.{}),
@@ -91,7 +96,7 @@ pub const AgentTool = struct {
     };
 
     const SCHEMAS = [_]types.ToolSchema{.{ .name = NAME, .description = DESCRIPTION, .schema = SCHEMA }};
-    const VTABLE: agent_tools.Tools.VTable = .{ .schemas = schemas, .lane = lane, .run = run, .stream = stream, .folded = folded };
+    const VTABLE: agent_tools.Tools.VTable = .{ .schemas = schemas, .lane = lane, .run = run, .stream = stream, .folded = folded, .request = request };
 
     pub fn tools(tool: *AgentTool) agent_tools.Tools {
         return .{ .context = tool, .vtable = &VTABLE };
@@ -100,6 +105,15 @@ pub const AgentTool = struct {
     pub fn deinit(tool: *AgentTool) void {
         for (&tool.streams) |*slot| tool.end_stream(slot);
         tool.kept.deinit();
+        tool.gpa.free(tool.explore.request);
+    }
+
+    /// A new request: its first grep or scout gets the explore block. No memory: no block.
+    fn request(context: *anyopaque, text: []const u8) void {
+        const tool: *AgentTool = @ptrCast(@alignCast(context));
+        tool.gpa.free(tool.explore.request);
+        tool.explore.request = tool.gpa.dupe(u8, text[0..@min(text.len, REQUEST_BYTES_MAX)]) catch "";
+        tool.explore.done.store(false, .release);
     }
 
     /// A fold dropped the calls of the history: the kept run goes with them.
@@ -152,6 +166,7 @@ pub const AgentTool = struct {
             .files = tool.files(),
             .root = tool.root(),
             .rewrite_noted = &tool.rewrite_noted,
+            .explore = &tool.explore,
         };
         // No memory for the early reads: the call still runs whole at its end.
         pick.stream = stream_module.Stream.create(tool.gpa, tool.io, tool.catalog, config) catch |err| switch (err) {
@@ -224,6 +239,7 @@ pub const AgentTool = struct {
             .root = tool.root(),
             .rewrite_noted = &tool.rewrite_noted,
             .kept = &tool.kept,
+            .explore = &tool.explore,
         }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
         const text = tool.capped(arena, call.id, result.text) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
         return .{ .text = text, .is_error = result.failed, .details = result.details_json, .nested = result.nested };

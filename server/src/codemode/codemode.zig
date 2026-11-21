@@ -42,6 +42,9 @@ const slip = @import("slip.zig");
 const repair = @import("repair.zig");
 const resume_module = @import("resume.zig");
 const project_notes = @import("../harness/project_notes.zig");
+const explore_module = @import("../harness/explore.zig");
+const harness_files = @import("../harness/files.zig");
+const finder_module = @import("../scout/finder.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -113,6 +116,16 @@ pub const Prefetched = struct {
     used: bool = false,
 };
 
+/// The request whose first grep or scout gets the explore block (harness/explore.zig).
+pub const Explore = struct {
+    /// The request's text; "" none. Set between runs.
+    request: []const u8 = "",
+    /// The first search of the request ran: the request gets no other block.
+    done: std.atomic.Value(bool) = .init(false),
+    /// The definitions; null: the line finder.
+    finder: ?finder_module.Finder = null,
+};
+
 pub const Options = struct {
     /// True: the run ends now (a cancel). Each call gets it too.
     stop: *const std.atomic.Value(bool),
@@ -147,6 +160,9 @@ pub const Options = struct {
     /// The session's kept run (resume.zig): a failed run may stay for a resume{} call. Null:
     /// no run is kept.
     kept: ?*resume_module.Slot = null,
+    /// The request's explore state: its first grep or scout ends the result with the
+    /// definitions the request names. Null, no `io` or "" `root`: no block.
+    explore: ?*Explore = null,
 };
 
 /// A call that ended, for the failure summary or the "already ran" list.
@@ -294,6 +310,8 @@ const Runner = struct {
     /// The project's hint lines of the calls, each once, at most HINT_LINES_MAX: after the
     /// navigation lines.
     hints: std.ArrayList([]const u8) = .empty,
+    /// The explore block of the request's first search: the last note of the result.
+    explore_block: []const u8 = "",
     /// The file changes the script can undo (mark, revert).
     revert: revert_module.Revert,
     /// The change of the last call when it was an edit or write; null: another call.
@@ -930,6 +948,19 @@ fn rewrite_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(runner.arena, "{s}\n\nnote: this script rewrote {d} existing files whole. For one change in many files, replace_all{{find=..., with=..., glob={{\"src/**/*.c\",\"docs/**/*.md\"}}, regex=true, expect=N}} finds them, checks the count and writes only the changed ones; a moved folder: git mv first.", .{ text, n });
 }
 
+/// Keeps the explore block of the request's first grep or scout for the end of the run, once
+/// per request. A scout with no path shows earlier evidence: it gets no block.
+fn explore_first(runner: *Runner, name: []const u8, args_json: []const u8) Allocator.Error!void {
+    const state = runner.options.explore orelse return;
+    const io = runner.options.io orelse return;
+    if (runner.options.root.len == 0 or state.request.len == 0) return;
+    const path = try call_path(runner.arena, args_json);
+    if (path.len == 0 and std.mem.eql(u8, name, "scout")) return;
+    if (state.done.swap(true, .acq_rel)) return;
+    const context: harness_files.Context = .{ .io = io, .root = runner.options.root, .finder = state.finder };
+    runner.explore_block = try explore_module.first_block(runner.arena, &context, state.request, path, runner.options.stop);
+}
+
 /// One catalog call of the script or of a helper: the outcome gate before an effect, the call
 /// limit, the stop, the call, and its line in the "already ran" list.
 fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool, effect: catalog_module.Effect, expect: Expect) LuaFailure!Result {
@@ -980,6 +1011,7 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
         .path = try call_path(runner.arena, args_json),
     });
     const searched = std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "scout");
+    if (searched and !result.failed) try explore_first(runner, name, args_json);
     try nested_record(runner, owned_name, args_json, if (result.failed or searched) result.text else "", result.failed);
     return result;
 }
@@ -1895,6 +1927,10 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     text = try rewrite_note(runner, text);
     text = try with_lines(arena, text, runner.navs.items);
     text = try with_lines(arena, text, runner.hints.items);
+    if (runner.explore_block.len > 0) {
+        const body = std.mem.trimEnd(u8, text, "\n");
+        text = try std.mem.concat(arena, u8, &.{ body, if (body.len > 0) "\n" else "", std.mem.trimEnd(u8, runner.explore_block, "\n") });
+    }
     var executed_field: []const u8 = "";
     if (runner.top_spans.len > 0) {
         const record = try executed.sequential(arena, runner.top_spans, runner.top_ran.items, runner.top_started, runner.calls.items, runner.options.root);

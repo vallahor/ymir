@@ -1475,3 +1475,84 @@ test "codemode resume: the refusals run nothing and name why" {
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = 1]]}");
     try expect_has(r.result.text, "run r1 is gone (a later codemode call dropped it); send the whole script again");
 }
+
+/// A catalog of grep and scout: each call gives "NAME ok"; fail=true fails it.
+const Searches = struct {
+    pending: std.ArrayList(Result) = .empty,
+
+    const TOOLS = [_]Tool{
+        .{ .name = "grep", .description = "", .schema_json = "{}", .effect = .read, .path_scoped = true },
+        .{ .name = "scout", .description = "", .schema_json = "{}", .effect = .read, .path_scoped = true },
+    };
+
+    fn catalog(searches: *Searches) catalog_module.Catalog {
+        return .{ .context = searches, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+    }
+
+    fn list(_: *anyopaque) []const Tool {
+        return &TOOLS;
+    }
+
+    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, _: bool, _: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+        const searches: *Searches = @ptrCast(@alignCast(context));
+        const failed = std.mem.find(u8, args_json, "\"fail\":true") != null;
+        const text = if (std.mem.eql(u8, name, "grep")) "grep ok" else "scout ok";
+        try searches.pending.append(testing.allocator, .{ .text = text, .failed = failed });
+        return @fromBackingInt(@intCast(searches.pending.items.len - 1));
+    }
+
+    fn wait(context: *anyopaque, id: CallId, _: std.mem.Allocator) error{OutOfMemory}!Result {
+        const searches: *Searches = @ptrCast(@alignCast(context));
+        return searches.pending.items[@backingInt(id)];
+    }
+};
+
+test "codemode explore: the first grep or scout of a request ends the result with the explore block" {
+    const explore_module = @import("../harness/explore.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.zig", .data = "pub fn add_two() void {}\n" });
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    var searches: Searches = .{};
+    defer searches.pending.deinit(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var explore: codemode.Explore = .{ .request = "Make add_two add three." };
+    const options: codemode.Options = .{ .stop = &stop, .io = testing.io, .root = root, .explore = &explore };
+    const run = struct {
+        fn go(a: std.mem.Allocator, s: *Searches, source: []const u8, o: codemode.Options) ![]const u8 {
+            return (try codemode.run(testing.allocator, a, s.catalog(), source, o)).text;
+        }
+    }.go;
+    const head = "grep ok\n" ++ explore_module.HEAD ++ "src/a.zig:1-1 function add_two\n1: pub fn add_two() void {}\n";
+    // A failed grep gets no block and leaves it for the next search.
+    try testing.expectEqualStrings("scout ok", try run(arena, &searches, "text(tools.scout{path='src', fail=true, expect='any'})", options));
+    // A scout with no path shows earlier evidence: no block.
+    try testing.expectEqualStrings("scout ok", try run(arena, &searches, "text(tools.scout{recall='s1'})", options));
+    // The first search of the request: the block is the last note, after one line end.
+    try testing.expect(std.mem.startsWith(u8, try run(arena, &searches, "text(tools.grep{pattern='x', path='src'})", options), head));
+    // Once per request.
+    try testing.expectEqualStrings("grep ok", try run(arena, &searches, "text(tools.grep{pattern='x', path='src'})", options));
+    // A new request gets its own block.
+    explore.done.store(false, .release);
+    try testing.expect(std.mem.startsWith(u8, try run(arena, &searches, "text(tools.grep{pattern='x'})", options), head));
+    // A request that names no definition gives no block.
+    explore = .{ .request = "Fix the bug." };
+    try testing.expectEqualStrings("grep ok", try run(arena, &searches, "text(tools.grep{pattern='x'})", options));
+}
+
+test "codemode explore: the agent tool keeps the latest request and opens its block again" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog() };
+    defer tool.deinit();
+    tool.explore.done.store(true, .release);
+    tool.tools().request("first add_two");
+    tool.tools().request("then add_three");
+    try testing.expectEqualStrings("then add_three", tool.explore.request);
+    try testing.expect(!tool.explore.done.load(.acquire));
+}
