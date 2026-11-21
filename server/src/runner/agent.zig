@@ -51,7 +51,7 @@ pub const Agent = struct {
 };
 
 /// An agent with no model: each user text gets one reply message, "fake reply: <text>", sent
-/// in deltas of at most `DELTA_BYTES`.
+/// in one delta.
 pub const FakeAgent = struct {
     gpa: std.mem.Allocator,
     state: State = .idle,
@@ -60,7 +60,6 @@ pub const FakeAgent = struct {
     /// Steer texts not answered yet, oldest first.
     steers: std.ArrayList([]u8) = .empty,
 
-    pub const DELTA_BYTES = 16;
     pub const REPLY_PREFIX = "fake reply: ";
     /// The most steers waiting in one turn: the runner's queue limit.
     pub const STEERS_MAX = 64;
@@ -134,10 +133,8 @@ pub const FakeAgent = struct {
             },
             .deltas => {
                 if (fake.offset < fake.reply.items.len) {
-                    const end = @min(fake.offset + DELTA_BYTES, fake.reply.items.len);
-                    const chunk = fake.reply.items[fake.offset..end];
-                    fake.offset = end;
-                    return .{ .delta = chunk };
+                    fake.offset = fake.reply.items.len;
+                    return .{ .delta = fake.reply.items };
                 }
                 fake.state = .ended;
                 return .{ .message_end = fake.reply.items };
@@ -168,7 +165,7 @@ pub const FakeAgent = struct {
 
 const testing = std.testing;
 
-test "fake agent: one reply in deltas, then a steer's reply, then done" {
+test "fake agent: one reply in one delta, then a steer's reply, then done" {
     var fake = FakeAgent.init(testing.allocator);
     defer fake.deinit();
     const agent = fake.agent();
@@ -176,24 +173,8 @@ test "fake agent: one reply in deltas, then a steer's reply, then done" {
     try testing.expect(!agent.abort());
     try agent.prompt("hello there, agent");
     try testing.expect(agent.next().? == .message_start);
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(testing.allocator);
-    var steps: u32 = 0;
-    while (steps < 100) : (steps += 1) {
-        const output = agent.next().?;
-        switch (output) {
-            .delta => |chunk| {
-                try testing.expect(chunk.len <= FakeAgent.DELTA_BYTES);
-                try text.appendSlice(testing.allocator, chunk);
-            },
-            .message_end => |whole| {
-                try testing.expectEqualStrings(text.items, whole);
-                break;
-            },
-            else => return error.TestUnexpectedResult,
-        }
-    }
-    try testing.expectEqualStrings("fake reply: hello there, agent", text.items);
+    try testing.expectEqualStrings("fake reply: hello there, agent", agent.next().?.delta);
+    try testing.expectEqualStrings("fake reply: hello there, agent", agent.next().?.message_end);
     try agent.steer("more");
     try testing.expect(agent.next().? == .message_start);
     try testing.expectEqualStrings("fake reply: more", agent.next().?.delta);

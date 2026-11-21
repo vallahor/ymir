@@ -27,8 +27,13 @@ pub const Next = struct {
     line: []const u8 = "",
 };
 
-/// Splits a byte stream into lines. The buffer is taken once at init: limit + 2 bytes (the line,
-/// a CR and the LF), so the steady state never allocates.
+/// The first buffer of a `LineReader`: most messages fit, so a reader seldom grows.
+pub const READER_BYTES_INITIAL: u32 = 64 * 1024;
+
+/// Splits a byte stream into lines. The buffer starts at `READER_BYTES_INITIAL` and doubles
+/// while a line does not fit, up to limit + 2 bytes (the line, a CR and the LF). A new reader
+/// does not take the whole limit at once: a connection that sends small lines costs one small
+/// buffer, and the steady state does not allocate.
 pub const LineReader = struct {
     buffer: []u8,
     /// Bytes of `buffer` that hold data.
@@ -45,7 +50,7 @@ pub const LineReader = struct {
     pub fn init(gpa: std.mem.Allocator, limit: u32) std.mem.Allocator.Error!LineReader {
         assert(limit > 0);
         assert(limit <= MESSAGE_BYTES_MAX);
-        return .{ .buffer = try gpa.alloc(u8, limit + 2), .limit = limit };
+        return .{ .buffer = try gpa.alloc(u8, @min(limit + 2, READER_BYTES_INITIAL)), .limit = limit };
     }
 
     pub fn deinit(reader: *LineReader, gpa: std.mem.Allocator) void {
@@ -53,15 +58,25 @@ pub const LineReader = struct {
         reader.* = undefined;
     }
 
+    /// Drops the bytes held and keeps the buffer, for the next stream.
+    pub fn reset(reader: *LineReader) void {
+        reader.* = .{ .buffer = reader.buffer, .limit = reader.limit };
+    }
+
     /// The free space to read transport bytes into; then call `commit`. Lines returned before
     /// are no longer valid. Never empty after `next` returned `.more`.
-    pub fn writable(reader: *LineReader) []u8 {
+    pub fn writable(reader: *LineReader, gpa: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
         if (reader.start > 0) {
             const pending = reader.end - reader.start;
             std.mem.copyForwards(u8, reader.buffer[0..pending], reader.buffer[reader.start..reader.end]);
             reader.scanned -= reader.start;
             reader.end = pending;
             reader.start = 0;
+        }
+        const size_max = reader.limit + 2;
+        if (reader.end == reader.buffer.len and reader.buffer.len < size_max) {
+            const size = @min(size_max, reader.buffer.len * 2);
+            reader.buffer = try gpa.realloc(reader.buffer, size);
         }
         return reader.buffer[reader.end..];
     }
@@ -71,13 +86,20 @@ pub const LineReader = struct {
         reader.end += @intCast(count);
     }
 
-    /// Copies as many of `bytes` as fit and returns the count. Call `next` until `.more`
-    /// before the next feed.
-    pub fn feed(reader: *LineReader, bytes: []const u8) usize {
-        const free = reader.writable();
-        const count = @min(free.len, bytes.len);
-        @memcpy(free[0..count], bytes[0..count]);
-        reader.commit(count);
+    /// Copies as many of `bytes` as fit (the buffer grows up to its limit) and returns the
+    /// count. Call `next` until `.more` before the next feed.
+    pub fn feed(reader: *LineReader, gpa: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!usize {
+        var count: usize = 0;
+        // Each pass fills the buffer or doubles it; 32 doublings pass any u32 limit.
+        var pass: u32 = 0;
+        while (count < bytes.len and pass < 32) : (pass += 1) {
+            const free = try reader.writable(gpa);
+            if (free.len == 0) break;
+            const take = @min(free.len, bytes.len - count);
+            @memcpy(free[0..take], bytes[count..][0..take]);
+            reader.commit(take);
+            count += take;
+        }
         return count;
     }
 
@@ -138,6 +160,12 @@ pub const Outbox = struct {
         outbox.* = undefined;
     }
 
+    /// Drops the queued bytes and keeps the buffer, for the next receiver.
+    pub fn reset(outbox: *Outbox) void {
+        outbox.bytes.clearRetainingCapacity();
+        outbox.head = 0;
+    }
+
     /// Bytes queued and not sent.
     pub fn pending_bytes(outbox: *const Outbox) u32 {
         return @as(u32, @intCast(outbox.bytes.items.len)) - outbox.head;
@@ -187,7 +215,7 @@ fn read_parts(reader: *LineReader, parts: []const []const u8, out: *std.ArrayLis
     for (parts) |part| {
         var rest = part;
         while (true) {
-            rest = rest[reader.feed(rest)..];
+            rest = rest[try reader.feed(testing.allocator, rest)..];
             while (true) {
                 const result = reader.next();
                 switch (result.status) {
@@ -247,12 +275,15 @@ test "frame: message limit" {
     @memset(big, 'a');
     big[MESSAGE_BYTES_MAX] = '\r';
     big[MESSAGE_BYTES_MAX + 1] = '\n';
-    try testing.expectEqual(big.len, reader.feed(big));
+    // A new reader holds a small buffer; it grows to the limit for a long line.
+    try testing.expectEqual(@as(usize, READER_BYTES_INITIAL), reader.buffer.len);
+    try testing.expectEqual(big.len, try reader.feed(testing.allocator, big));
+    try testing.expectEqual(@as(usize, MESSAGE_BYTES_MAX + 2), reader.buffer.len);
     const at_limit = reader.next();
     try testing.expectEqual(Status.line, at_limit.status);
     try testing.expectEqual(@as(usize, MESSAGE_BYTES_MAX), at_limit.line.len);
     big[MESSAGE_BYTES_MAX] = 'a';
-    try testing.expectEqual(big.len, reader.feed(big));
+    try testing.expectEqual(big.len, try reader.feed(testing.allocator, big));
     try testing.expectEqual(Status.too_long, reader.next().status);
     try testing.expectEqual(Status.more, reader.next().status);
 }

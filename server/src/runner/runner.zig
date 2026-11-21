@@ -49,6 +49,8 @@ pub const PROJECT_ROOT_KEY = "x-ymir/project_root";
 /// The author of what the runner does on its own (and of requests without a host author).
 pub const LOCAL_AUTHOR: protocol.Author = .{ .id = "local", .name = "", .via = "local" };
 const ID_BYTES = 48;
+/// The `client` of a user message: the text came through the local session API.
+const USER_CLIENT = "local";
 const PROJECT_FILE_BYTES_MAX = 4096;
 
 pub const OpenError = error{
@@ -441,22 +443,31 @@ pub const Runner = struct {
         return runner.publish(.@"queue.updated", runner.turn_or_null(), null, null, try runner.queue.view(arena), null);
     }
 
-    /// The user's text as an item of the running turn: item.started, then item.completed.
+    /// The user's text as an item of the running turn: item.started, then item.completed. The
+    /// text is whole when it comes, so both events carry the completed item.
     fn publish_user_item(runner: *Runner, id: []const u8, text: []const u8, mode: protocol.TurnMode, author: protocol.Author) !void {
         var time_buffer: [24]u8 = undefined;
         const Item = protocol.ItemOf(protocol.UserMessageData);
-        var item: Item = .{
+        const item: Item = .{
             .id = id,
             .turn = runner.turn.items,
             .kind = .user_message,
             .author = author,
-            .status = .running,
+            .status = .completed,
             .at = runner.now_text(&time_buffer),
-            .data = .{ .text = text, .mode = mode, .client = "" },
+            .data = .{ .text = text, .mode = mode, .client = USER_CLIENT },
         };
         _ = try runner.publish(.@"item.started", runner.turn.items, id, author, item, item);
-        item.status = .completed;
         _ = try runner.publish(.@"item.completed", runner.turn.items, id, author, item, item);
+    }
+
+    /// The agent's run ended; the turn is still busy until `end_turn` completes it.
+    fn publish_run_ended(runner: *Runner) !void {
+        _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{ .busy = runner.busy(), .@"x-ymir/running" = false }, null);
+    }
+
+    fn publish_busy(runner: *Runner) !void {
+        _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{ .busy = runner.busy() }, null);
     }
 
     fn publish_agent_item(runner: *Runner, comptime event_type: protocol.EventType, status: protocol.ItemStatus) !void {
@@ -491,6 +502,10 @@ pub const Runner = struct {
             .started_at = runner.now_text(&time_buffer),
         }, null);
         runner.turns += 1;
+        try runner.publish_busy();
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        _ = try runner.publish_queue(arena_state.allocator());
         try runner.publish_user_item(user_id, text, mode, author);
         try runner.agent.prompt(text);
     }
@@ -508,13 +523,12 @@ pub const Runner = struct {
         @memcpy(turn, runner.turn.items);
         runner.turn.clearRetainingCapacity();
         _ = try runner.publish(.@"turn.completed", turn, null, null, protocol.TurnCompletedData{ .status = status, .usage = zero_usage }, null);
+        try runner.publish_busy();
         if (!drain) return;
         var entry = runner.queue.take(null) orelse return;
         defer entry.deinit(runner.gpa);
+        // begin_turn publishes the queue without the entry.
         try runner.begin_turn(entry.id, entry.text, entry.mode, entry.author);
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        _ = try runner.publish_queue(arena_state.allocator());
     }
 
     /// Moves the running turn one agent output forward. A queued steer goes in at a message
@@ -558,7 +572,10 @@ pub const Runner = struct {
                 runner.message_id.clearRetainingCapacity();
                 runner.message_text.clearRetainingCapacity();
             },
-            .done => try runner.end_turn(.completed, true),
+            .done => {
+                try runner.publish_run_ended();
+                try runner.end_turn(.completed, true);
+            },
         }
     }
 
@@ -587,7 +604,7 @@ pub const Runner = struct {
         const name = message.method;
         if (std.mem.eql(u8, name, "session/read")) return runner.session_read(arena, message);
         if (std.mem.eql(u8, name, "session/stats")) return runner.session_stats(arena, message);
-        if (std.mem.eql(u8, name, "session/update")) return runner.session_update(arena, message, caller);
+        if (std.mem.eql(u8, name, "session/update")) return runner.session_update(arena, message);
         if (std.mem.eql(u8, name, "turn/start")) return runner.turn_start(arena, message, caller);
         if (std.mem.eql(u8, name, "turn/interrupt")) return runner.turn_interrupt(arena, message, caller);
         if (std.mem.eql(u8, name, "queue/list")) return runner.queue_list(arena, message);
@@ -674,7 +691,8 @@ pub const Runner = struct {
         try runner.reply(message.id, runner.stats());
     }
 
-    fn session_update(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+    /// The rename is the runner's own event: its author is `LOCAL_AUTHOR`, whoever asked.
+    fn session_update(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         const params = try runner.params_of(protocol.SessionUpdateParams, arena, message) orelse return;
         var seq = runner.writer.last_seq;
         if (params.title) |title| {
@@ -685,7 +703,7 @@ pub const Runner = struct {
             const copy = try runner.gpa.dupe(u8, title);
             runner.gpa.free(runner.writer.title);
             runner.writer.title = copy;
-            seq = try runner.publish(.@"session.updated", null, null, caller.author, protocol.SessionUpdatedData{ .title = title }, null);
+            seq = try runner.publish(.@"session.updated", null, null, LOCAL_AUTHOR, protocol.SessionUpdatedData{ .title = title }, null);
         }
         var time_buffer: [24]u8 = undefined;
         try runner.reply(message.id, protocol.SessionUpdateResult{ .session = runner.session_info(&time_buffer), .seq = seq });

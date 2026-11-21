@@ -393,7 +393,12 @@ assert(replies[1].result.session.id == "s_doc")
 assert(replies[2].result.queued == false and replies[2].result.seq >= 1)
 assert(replies[3].error.code == -32601 and replies[3].error.data.kind == "method_not_found")
 assert(replies[4].error.data.kind == "unsupported" and replies[4].error.data.capability == "session/items")
-assert(events[1] == "turn.started" and events[#events] == "turn.completed")
+local started, completed
+for i, t in ipairs(events) do
+  if t == "turn.started" and not started then started = i end
+  if t == "turn.completed" then completed = i end
+end
+assert(started and completed and started < completed, table.concat(events, " "))
 assert(fs.remove_tree(dir))
 ```
 
