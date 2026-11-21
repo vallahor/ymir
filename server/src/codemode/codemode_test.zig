@@ -15,6 +15,8 @@ const Fake = struct {
     calls: std.ArrayList([]const u8) = .empty,
     pending: std.ArrayList(Result) = .empty,
     gpa: std.mem.Allocator,
+    /// Set at each call: a test waits for a call of a streamed run.
+    started: std.Io.Event = .unset,
 
     const TOOLS = [_]Tool{
         .{ .name = "read", .description = "", .schema_json = "{}", .effect = .read, .path_scoped = true },
@@ -60,6 +62,7 @@ const Fake = struct {
         errdefer fake.gpa.free(text);
         const id: CallId = @fromBackingInt(@intCast(fake.pending.items.len));
         try fake.pending.append(fake.gpa, .{ .text = text, .details_json = details, .failed = failed });
+        fake.started.set(testing.io);
         return id;
     }
 
@@ -269,7 +272,7 @@ fn gate_seam(_: ?*anyopaque, call: agent_seam.ToolCall) agent_seam.GateResult {
 test "codemode agent tool: one schema under the payload ceiling, the bash lane, the gate per call" {
     var r: Run = .init();
     defer r.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .catalog = r.fake.catalog(), .gate = .{ .check_fn = gate_seam } };
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .gate = .{ .check_fn = gate_seam } };
     const tools = tool.tools();
     try testing.expectEqual(@as(usize, 1), tools.schemas().len);
     try testing.expectEqualStrings("codemode", tools.schemas()[0].name);
@@ -318,7 +321,7 @@ test "codemode: replace_all finds, reads raw and writes through the catalog; rea
 test "codemode stream: reads start while the arguments stream; effects wait; a read after a write runs again" {
     var r: Run = .init();
     defer r.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .catalog = r.fake.catalog() };
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .mode = .reads };
     defer tool.deinit();
     const tools = tool.tools();
     const args =
@@ -344,7 +347,7 @@ test "codemode stream: reads start while the arguments stream; effects wait; a r
 test "codemode stream: a script that does not parse at its end names the reads that ran early" {
     var r: Run = .init();
     defer r.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .catalog = r.fake.catalog() };
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .mode = .reads };
     defer tool.deinit();
     const tools = tool.tools();
     const args =
@@ -360,6 +363,118 @@ test "codemode stream: a script that does not parse at its end names the reads t
     try testing.expect(result.is_error);
     try testing.expect(std.mem.startsWith(u8, result.text, "[syntax error: no code ran]\n"));
     try testing.expect(std.mem.endsWith(u8, result.text, "\nRead while the arguments streamed (no effect ran): read a.txt"));
+}
+
+fn stream_in_pieces(tools: agent_tools.Tools, id: []const u8, args: []const u8) void {
+    var index: usize = 0;
+    while (index < args.len) : (index += 4) {
+        tools.stream(.{ .id = id, .name = "codemode", .args_json = args[index..@min(args.len, index + 4)] });
+    }
+}
+
+const WRITE_LINE = "tools.write{path='b.txt', content='x'}\\n";
+const WRITE_CALL = "write {\"content\":\"x\",\"path\":\"b.txt\"}";
+
+test "codemode stream on: a write runs before the arguments end, once" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog() };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"" ++ WRITE_LINE ++ "local n = 1\\nprint(n)\\n\"}";
+    // A statement is complete when the token after it arrives.
+    const first = std.mem.find(u8, args, "print").?;
+    stream_in_pieces(tools, "o1", args[0..first]);
+    r.fake.started.waitUncancelable(testing.io);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    stream_in_pieces(tools, "o1", args[first..]);
+    const result = tools.run(r.arena.allocator(), .{ .id = "o1", .name = "codemode", .args_json = args }, &r.stop);
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("1", result.text);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
+}
+
+test "codemode stream off: nothing starts before the end; the write runs once" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .mode = .off };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"tools.read{path='a'}\\n" ++ WRITE_LINE ++ "\"}";
+    stream_in_pieces(tools, "f1", args);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    const result = tools.run(r.arena.allocator(), .{ .id = "f1", .name = "codemode", .args_json = args }, &r.stop);
+    try testing.expect(!result.is_error);
+    try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+    try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[1]);
+}
+
+fn probe_layered(context: *anyopaque) bool {
+    const layered: *std.atomic.Value(bool) = @ptrCast(@alignCast(context));
+    return layered.load(.acquire);
+}
+
+test "codemode stream on: a policy layer set mid-stream holds the next statements for one pre-run check" {
+    var r: Run = .init();
+    defer r.deinit();
+    var layered: std.atomic.Value(bool) = .init(false);
+    var context: u8 = 0;
+    var tool: agent_tool.AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .prerun = .{ .context = &context, .check = refuse_writes },
+        .probe = .{ .context = &layered, .layered = probe_layered },
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"" ++ WRITE_LINE ++ "tools.write{path='c.txt', content='y'}\\n\"}";
+    // No layer: the first write runs once the second statement arrives, without the
+    // pre-run check; the second one is complete only at the end of the code.
+    const second = args.len - 2;
+    stream_in_pieces(tools, "h1", args[0..second]);
+    r.fake.started.waitUncancelable(testing.io);
+    layered.store(true, .release);
+    stream_in_pieces(tools, "h1", args[second..]);
+    const result = tools.run(r.arena.allocator(), .{ .id = "h1", .name = "codemode", .args_json = args }, &r.stop);
+    try testing.expect(result.is_error);
+    try testing.expect(std.mem.startsWith(u8, result.text, "[refused: the held statements did not run]\n" ++ prerun_module.REFUSED));
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
+}
+
+test "codemode stream on: a syntax error after a statement ran names what ran and stops" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog() };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"" ++ WRITE_LINE ++ "x = = 1\\ntools.read{path='a'}\\n\"}";
+    stream_in_pieces(tools, "y1", args);
+    const result = tools.run(r.arena.allocator(), .{ .id = "y1", .name = "codemode", .args_json = args }, &r.stop);
+    try testing.expect(result.is_error);
+    try testing.expect(std.mem.startsWith(u8, result.text, "[syntax error: the statements before it ran]\n"));
+    try testing.expect(std.mem.endsWith(u8, result.text, "\nalready ran: write b.txt ok"));
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+}
+
+test "codemode stream on: an interrupt keeps the effects that ran and runs nothing more" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog() };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"" ++ WRITE_LINE ++ "print(1)\\ntools.read{path='z'}\\n\"}";
+    const cut = std.mem.find(u8, args, "'z'}").?;
+    stream_in_pieces(tools, "i1", args[0..cut]);
+    r.fake.started.waitUncancelable(testing.io);
+    r.stop.store(true, .release);
+    const result = tools.run(r.arena.allocator(), .{ .id = "i1", .name = "codemode", .args_json = args }, &r.stop);
+    try testing.expect(result.is_error);
+    try testing.expect(std.mem.find(u8, result.text, "cancelled") != null);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
 }
 
 /// A script that arrives in pieces: each `more` gives one more piece and notes the calls so far.

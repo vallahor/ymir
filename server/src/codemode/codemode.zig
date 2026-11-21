@@ -180,6 +180,8 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
 pub const Hold = struct {
     context: *anyopaque,
     check: *const fn (context: *anyopaque) bool,
+    /// The reads started while the held statements streamed; the run takes their results.
+    reads: *const fn (context: *anyopaque) []Prefetched,
 };
 
 /// A run whose script streams in. It lives at one address from `stream_run` to `stream_report`:
@@ -213,6 +215,8 @@ pub fn stream_run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: lu
         // The engine reports a Lua error as an error output.
         error.LuaError => unreachable,
     };
+    // A stop ends the source: the statements after it never came.
+    if (s.end.end == .done and options.stop.load(.acquire)) s.end.end = .stopped;
 }
 
 /// The checks of a streamed batch: the static check of its nodes, then the hold.
@@ -237,6 +241,8 @@ fn stream_check(context: *anyopaque, batch: engine.StreamGate.Batch) value.Error
             return .{ .stop = refused };
         }
     }
+    const hold = s.hold.?;
+    s.runner.options.prefetched = hold.reads(hold.context);
     return .run;
 }
 

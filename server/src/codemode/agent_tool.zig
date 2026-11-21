@@ -38,9 +38,14 @@ const CALL_ID_MAX: u32 = 128;
 /// `deinit` ends the streams whose call never ran.
 pub const AgentTool = struct {
     gpa: Allocator,
+    io: std.Io,
     catalog: catalog_module.Catalog,
     gate: seam.Gate = .none,
     prerun: ?codemode.Prerun = null,
+    /// What runs while the arguments stream (setting `codemode_stream`).
+    mode: stream_module.Mode = .on,
+    /// Says whether a policy layer is set; null: none.
+    probe: ?stream_module.Probe = null,
     /// The calls whose arguments stream. The agent sends the deltas of one answer before it
     /// runs the answer's calls, on one thread at a time: no lock.
     streams: [STREAMS_MAX]Streaming = @splat(.{}),
@@ -77,9 +82,11 @@ pub const AgentTool = struct {
         return null;
     }
 
-    /// A delta of a codemode call's arguments: reads of the script start early (stream.zig).
+    /// A delta of a codemode call's arguments: its statements or its reads start early
+    /// (stream.zig).
     fn stream(context: *anyopaque, call: agent_tools.Call) void {
         const tool: *AgentTool = @ptrCast(@alignCast(context));
+        if (tool.mode == .off) return;
         if (!std.mem.eql(u8, call.name, NAME) or call.id.len > CALL_ID_MAX) return;
         const slot = tool.find_stream(call.id) orelse tool.open_stream(call.id) orelse return;
         // No memory for the early reads: the call still runs whole at its end.
@@ -96,8 +103,13 @@ pub const AgentTool = struct {
             if (slot.serial < pick.serial) pick = slot;
         }
         tool.end_stream(pick);
-        const gate: ?codemode.Gate = .{ .context = tool, .check = gate_check };
-        pick.stream = stream_module.Stream.create(tool.gpa, tool.catalog, gate) catch return null;
+        const config: stream_module.Config = .{
+            .mode = tool.mode,
+            .gate = .{ .context = tool, .check = gate_check },
+            .prerun = tool.prerun,
+            .probe = tool.probe,
+        };
+        pick.stream = stream_module.Stream.create(tool.gpa, tool.io, tool.catalog, config) catch return null;
         @memcpy(pick.id[0..id.len], id);
         pick.id_len = @intCast(id.len);
         tool.serial += 1;
@@ -124,6 +136,14 @@ pub const AgentTool = struct {
         };
         const streamed = tool.find_stream(call.id);
         defer if (streamed) |slot| tool.end_stream(slot);
+        if (streamed) |slot| {
+            const s = slot.stream.?;
+            // `on` mode: the statements ran while the arguments streamed; take that run.
+            if (s.config.mode == .on) {
+                const done = s.finish(arena, args.code, stop) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
+                if (done) |result| return .{ .text = result.text, .is_error = result.failed };
+            }
+        }
         const result = codemode.run(tool.gpa, arena, tool.catalog, args.code, .{
             .stop = stop,
             .prerun = tool.prerun,
