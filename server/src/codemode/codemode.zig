@@ -34,9 +34,13 @@ const checks_config = @import("checks_config.zig");
 const tool_fields = @import("tool_fields.zig");
 const trace_module = @import("trace.zig");
 const failure_module = @import("failure.zig");
+const executed = @import("executed.zig");
+const revert_module = @import("revert.zig");
 const hint_module = @import("hint.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
+const repair = @import("repair.zig");
+const resume_module = @import("resume.zig");
 const project_notes = @import("../harness/project_notes.zig");
 
 const Eval = eval.Eval;
@@ -140,6 +144,9 @@ pub const Options = struct {
     /// Set once a result said that its script rewrote existing files whole: the note comes
     /// once per session. Null: no note.
     rewrite_noted: ?*std.atomic.Value(bool) = null,
+    /// The session's kept run (resume.zig): a failed run may stay for a resume{} call. Null:
+    /// no run is kept.
+    kept: ?*resume_module.Slot = null,
 };
 
 /// A call that ended, for the failure summary or the "already ran" list.
@@ -244,6 +251,8 @@ const Runner = struct {
     calls: std.ArrayList(Call) = .empty,
     /// The calls for the agent's guide, in run order.
     nested: std.ArrayList(catalog_module.Nested) = .empty,
+    /// The bytes of the arguments and texts `nested` keeps (nested_record).
+    nested_bytes: usize = 0,
     /// The gate refused the last call.
     gate_refused: bool = false,
     /// The tool whose error ended the run, and that error.
@@ -273,11 +282,24 @@ const Runner = struct {
     clock: Clock = .{},
     /// The top-level statements of the script, for the failure summary; empty: not known.
     statements: []const failure_module.Stmt = &.{},
+    /// The source bytes of each top-level statement, for the executed structure; empty: not
+    /// known.
+    top_spans: []const ast_module.TopSpan = &.{},
+    /// The index of each top-level statement run in order, at most executed.RUNS_MAX;
+    /// `top_started` counts them all.
+    top_ran: std.ArrayList(u32) = .empty,
+    top_started: u32 = 0,
     /// The navigation lines of the calls, each once, at most NAV_LINES_MAX: after the output.
     navs: std.ArrayList([]const u8) = .empty,
     /// The project's hint lines of the calls, each once, at most HINT_LINES_MAX: after the
     /// navigation lines.
     hints: std.ArrayList([]const u8) = .empty,
+    /// The file changes the script can undo (mark, revert).
+    revert: revert_module.Revert,
+    /// The change of the last call when it was an edit or write; null: another call.
+    last_change: ?u32 = null,
+    /// The line of the call whose unread outcome stopped the run (outcome_gate); 0: none.
+    gate_line: i32 = 0,
 };
 
 /// The navigation lines one run shows.
@@ -293,22 +315,59 @@ const STORE_KEY_PREFIX: usize = 900;
 
 /// Runs one script. The result's text and details live in `arena`; nothing else outlives the
 /// call. `gpa` holds the parse and the run.
-pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u8, options: Options) Allocator.Error!Result {
-    if (source.len > SOURCE_MAX) {
-        return refusal(arena, "syntax error: no code ran", "source exceeds 1 MiB; split the script into more runs", source.len);
+pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, script: []const u8, options: Options) Allocator.Error!Result {
+    if (script.len > SOURCE_MAX) {
+        return refusal(arena, "syntax error: no code ran", "source exceeds 1 MiB; split the script into more runs", script.len);
     }
+    var kept: ?*resume_module.Kept = null;
+    if (options.kept) |slot| {
+        switch (try resume_module.form(gpa, arena, script)) {
+            .other => slot.drop(.call),
+            .usage => return refusal(arena, resume_module.REFUSED_HEAD, resume_module.RESUME_USAGE, script.len),
+            .alone => return refusal(arena, resume_module.REFUSED_HEAD, resume_module.RESUME_ALONE, script.len),
+            .args => |args| return resume_run(gpa, arena, catalog, slot, args, script.len, options),
+        }
+        kept = try resume_module.Kept.create(gpa, options.mem_limit);
+    }
+    // A run that may be kept parses in the kept memory: its evaluator runs on the tree later.
+    // The memory goes with the run unless the run stays in the slot.
+    defer if (kept) |k| if (options.kept.?.kept != k) k.destroy();
+    const parse_gpa = if (kept) |k| k.memory.allocator() else gpa;
+    const source = try keep_text(kept, try repair.escapes(arena, script));
     var parser: Parser = undefined;
-    parser.init(gpa);
-    defer parser.deinit();
-    if (!try parser.parse(source, .{})) {
-        const message = parser.err().message;
-        const body = if (message.len > 0) message else "the script does not parse";
-        return read_ahead(arena, try syntax_refusal(arena, source, body, catalog), options.prefetched);
+    parser.init(parse_gpa);
+    defer if (kept == null) parser.deinit();
+    if (try parser.parse(source, .{})) return run_parsed(gpa, arena, catalog, source, &parser, options, kept);
+    const message = parser.err().message;
+    if (std.mem.find(u8, message, "unfinished long string") != null) {
+        // A long string closed with a slip runs as meant, with a note.
+        if (try repair.long_closers(gpa, arena, source)) |fixed| {
+            const fixed_source = try keep_text(kept, fixed.source);
+            var again: Parser = undefined;
+            again.init(parse_gpa);
+            defer if (kept == null) again.deinit();
+            const parsed = try again.parse(fixed_source, .{});
+            assert(parsed);
+            var result = try run_parsed(gpa, arena, catalog, fixed_source, &again, options, kept);
+            result.text = try std.fmt.allocPrint(arena, "(repaired the long string closers: {s})\n{s}", .{ fixed.note, result.text });
+            return result;
+        }
     }
+    const body = if (message.len > 0) message else "the script does not parse";
+    return read_ahead(arena, try syntax_refusal(arena, source, body, catalog), options.prefetched);
+}
+
+/// `text` in the kept run's memory when the run may be kept, else `text` itself.
+fn keep_text(kept: ?*resume_module.Kept, text: []const u8) Allocator.Error![]const u8 {
+    const k = kept orelse return text;
+    return k.memory.allocator().dupe(u8, text);
+}
+
+/// The checks and the run of a script that parses. With `kept` the run uses its memory and
+/// evaluator, and stays in the session's slot when a resume pays (keep_run).
+fn run_parsed(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u8, parser: *const Parser, options: Options, kept: ?*resume_module.Kept) Allocator.Error!Result {
     const tools = catalog.list();
-    const names = try arena.alloc([]const u8, tools.len);
-    for (tools, names) |tool, *name| name.* = tool.name;
-    if (try static_check.check(arena, &parser.ast, names)) |problems| {
+    if (try static_check.check(arena, &parser.ast, tools)) |problems| {
         return read_ahead(arena, try refusal(arena, "script error: no code ran", problems, source.len), options.prefetched);
     }
     if (options.prerun) |check| {
@@ -316,9 +375,11 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
         const refused = try check.check(check.context, arena, calls);
         if (refused.len > 0) return read_ahead(arena, try refusal(arena, "", refused, source.len), options.prefetched);
     }
-    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source), .trace = trace_of(options), .clock = .start(options), .statements = try failure_module.statements(arena, &parser.ast, catalog) };
+    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source), .trace = trace_of(options), .clock = .start(options), .statements = try failure_module.statements(arena, &parser.ast, catalog), .top_spans = parser.ast.top_spans.items, .revert = .{ .gpa = gpa, .files = options.files } };
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
-    const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner, .check = check_names, .notes = true }) catch |e| switch (e) {
+    const run_options: engine.Options = .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner, .check = check_names, .notes = true, .keep = kept != null };
+    const ran = if (kept) |k| engine.run_tree_at(k.guard.allocator(), &k.ev, host, parser.ast, run_options) else engine.run_tree(gpa, host, parser.ast, run_options);
+    const end = ran catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
         error.WriteFailed => return error.OutOfMemory,
@@ -326,12 +387,123 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
         error.LuaError => unreachable,
     };
     if (runner.write_failed) return error.OutOfMemory;
-    return report(&runner, end, source);
+    var result = try report(&runner, end, source);
+    if (kept) |k| try keep_run(&runner, k, options.kept.?, end, &parser.ast, &result);
+    return result;
+}
+
+/// A resume{} call (resume.zig): the kept run goes on with the new script from the first
+/// statement the call changes. A refused call runs nothing and leaves the run kept.
+fn resume_run(gpa: Allocator, arena: Allocator, catalog: Catalog, slot: *resume_module.Slot, args: resume_module.Args, code_bytes: usize, options: Options) Allocator.Error!Result {
+    const now: ?i64 = if (options.io) |io| Clock.now_ms(io) else null;
+    const k = switch (try slot.take(arena, args.id, now)) {
+        .kept => |k| k,
+        .refused => |text| return refusal(arena, resume_module.REFUSED_HEAD, text, code_bytes),
+    };
+    errdefer k.destroy();
+    const memory = k.memory.allocator();
+    // The kept memory owns the parse: the evaluator runs on the tree after this call.
+    var parser: Parser = undefined;
+    parser.init(memory);
+    const ready = switch (try resume_module.prepare(gpa, arena, memory, k, args, &parser)) {
+        .ready => |ready| ready,
+        .refused => |text| return keep_refused(arena, slot, k, resume_module.REFUSED_HEAD, text, code_bytes),
+    };
+    const tools = catalog.list();
+    if (try static_check.check(arena, &parser.ast, tools)) |problems| {
+        return keep_refused(arena, slot, k, "script error: no code ran", problems, ready.source.len);
+    }
+    if (options.prerun) |check| {
+        const calls = try prerun_module.literal_calls(arena, &parser.ast);
+        const refused = try check.check(check.context, arena, calls);
+        if (refused.len > 0) return keep_refused(arena, slot, k, "", refused, ready.source.len);
+    }
+    const names = try arena.alloc([]const u8, tools.len);
+    for (tools, names) |tool, *name| name.* = tool.name;
+    if (try name_check.check(arena, &parser.ast, &k.ev.o, k.ev.globals, names)) |problem| {
+        return keep_refused(arena, slot, k, "script error: no code ran", try std.fmt.allocPrint(arena, "{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE }), ready.source.len);
+    }
+    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(ready.source), .trace = trace_of(options), .clock = .start(options), .statements = try failure_module.statements(arena, &parser.ast, catalog), .top_spans = parser.ast.top_spans.items, .revert = .{ .gpa = gpa, .files = options.files } };
+    const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
+    const slots = try resume_module.first_slots(&k.ev, &k.tree, &parser.ast, ready.boundary, k.slots);
+    const id = k.id;
+    const end = engine.resume_tree(&k.ev, host, parser.ast, ready.from, slots, .{ .lib_ctx = &runner, .keep = true }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The host's out appends to the arena only: its one failure is no memory.
+        error.WriteFailed => return error.OutOfMemory,
+        // The engine reports a Lua error as an error output.
+        error.LuaError => unreachable,
+    };
+    if (runner.write_failed) return error.OutOfMemory;
+    var result = try report(&runner, end, ready.source);
+    const kept_line = switch (ready.from) {
+        0 => try std.fmt.allocPrint(arena, "(resumed run r{d} from s1)", .{id}),
+        1 => try std.fmt.allocPrint(arena, "(resumed run r{d} from s2: s1 did not run again)", .{id}),
+        else => try std.fmt.allocPrint(arena, "(resumed run r{d} from s{d}: s1-s{d} did not run again)", .{ id, ready.from + 1, ready.from }),
+    };
+    result.text = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ kept_line, result.text });
+    try keep_run(&runner, k, slot, end, &parser.ast, &result);
+    if (slot.kept != k) {
+        k.destroy();
+        slot.why = if (end == .done) .done else .stop;
+    }
+    return result;
+}
+
+/// A refused resume: the run stays kept.
+fn keep_refused(arena: Allocator, slot: *resume_module.Slot, k: *resume_module.Kept, head: []const u8, body: []const u8, code_bytes: usize) Allocator.Error!Result {
+    const result = try refusal(arena, head, body, code_bytes);
+    slot.put(k);
+    return result;
+}
+
+/// Keeps a failed run in the session's slot when a resume pays: the run ended at a script or
+/// tool error (no stop and no exit), its memory is at most KEEP_ARENA_MAX, and the failed
+/// statement with the text after it holds at least RESUME_MIN_REST bytes. The report gets the
+/// statements line and the resume line.
+fn keep_run(runner: *Runner, k: *resume_module.Kept, slot: *resume_module.Slot, end: engine.End, tree: *const ast_module.Ast, result: *Result) Allocator.Error!void {
+    if (end != .failed or runner.stop != null) return;
+    const slots = k.ev.kept_slots orelse return;
+    if (k.guard.over or k.guard.used > resume_module.KEEP_ARENA_MAX) return;
+    const spans = tree.top_spans.items;
+    const point = k.ev.stmt_index;
+    if (point >= spans.len) return;
+    var at = point;
+    if (runner.gate_line > 0) {
+        if (failure_module.stmt_at(runner.statements, @intCast(runner.gate_line))) |i| at = @min(point, @as(u32, @intCast(i)));
+    }
+    const insert = at < point;
+    // A replace keeps the run only when a statement follows the failed one.
+    if (!insert and point + 1 >= spans.len) return;
+    if (tree.source.len - spans[at].start < resume_module.RESUME_MIN_REST) return;
+    k.tree = tree.*;
+    k.slots = slots;
+    k.at = at;
+    k.point = point;
+    k.insert = insert;
+    k.stamp_ms = if (runner.options.io) |io| Clock.now_ms(io) else null;
+    k.id = slot.next_id();
+    const stop = try resume_module.stop_text(runner.arena, tree, .{ .id = k.id, .at = at, .point = point, .insert = insert });
+    result.text = try std.fmt.allocPrint(runner.arena, "{s}\n{s}", .{ result.text, stop });
+    slot.put(k);
+}
+
+/// A streamed run that ended at a syntax error before any statement ran, on a source that the
+/// whole run repairs (repair.zig): the call runs whole. A statement that ran keeps the stream's
+/// result, so a repair never replays an effect.
+pub fn repairs_streamed(s: *const Streamed, gpa: Allocator, arena: Allocator, code: []const u8) Allocator.Error!bool {
+    if (s.end.statements > 0 or !s.end.syntax_error) return false;
+    if (code.len > SOURCE_MAX) return false;
+    if ((try repair.escapes(arena, code)).ptr != code.ptr) return true;
+    return try repair.long_closers(gpa, arena, code) != null;
 }
 
 /// The name check of a whole script after the setup: its problem, then the note that no code ran.
 fn check_names(ev: *Eval, tree: *const @import("../lua/ast.zig").Ast) value.Error!?[]const u8 {
-    const problem = try name_check.check(ev.arena, tree, &ev.o, ev.globals) orelse return null;
+    const runner = runner_of(ev);
+    const names = try ev.arena.alloc([]const u8, runner.tools.len);
+    for (runner.tools, names) |tool, *name| name.* = tool.name;
+    const problem = try name_check.check(ev.arena, tree, &ev.o, ev.globals, names) orelse return null;
     return try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE });
 }
 
@@ -378,7 +550,7 @@ pub fn stream_run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: lu
     const tools = catalog.list();
     const names = try arena.alloc([]const u8, tools.len);
     for (tools, names) |tool, *name| name.* = tool.name;
-    s.* = .{ .runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .trace = trace_of(options), .clock = .start(options) }, .hold = hold, .names = names };
+    s.* = .{ .runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .trace = trace_of(options), .clock = .start(options), .revert = .{ .gpa = gpa, .files = options.files } }, .hold = hold, .names = names };
     const host: lua_host.Host = .{ .ctx = &s.runner, .vtable = &HOST_VTABLE };
     const gate: engine.StreamGate = .{ .context = s, .check = stream_check };
     s.end = engine.run_streamed(gpa, host, source, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &s.runner, .notes = true }, gate) catch |e| switch (e) {
@@ -403,12 +575,12 @@ fn stream_check(context: *anyopaque, batch: engine.StreamGate.Batch) value.Error
 
 fn stream_verdict(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!engine.StreamGate.Verdict {
     const arena = s.runner.arena;
-    if (try static_check.check_from(arena, batch.tree, batch.first_node, s.names)) |problems| {
+    if (try static_check.check_from(arena, batch.tree, batch.first_node, s.runner.tools)) |problems| {
         s.runner.failure_head = "script error: these statements did not run";
         return .{ .stop = problems };
     }
     // A later statement may define a name the check misses: the batch waits for the end.
-    if (try name_check.check(arena, batch.tree, &batch.ev.o, batch.ev.globals)) |problem| {
+    if (try name_check.check(arena, batch.tree, &batch.ev.o, batch.ev.globals, s.names)) |problem| {
         if (!batch.last) return .hold;
         if (!s.ran) return .{ .stop = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE }) };
         s.runner.failure_head = "script error: these statements did not run";
@@ -438,17 +610,20 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
     const runner = &s.runner;
     if (runner.write_failed) return error.OutOfMemory;
     runner.arena = arena;
+    // The whole parse gives the statements' bytes; a syntax error keeps those before it.
+    var parser: Parser = undefined;
+    parser.init(arena);
+    defer parser.deinit();
+    const parsed = try parser.parse(source, .{});
+    runner.top_spans = parser.ast.top_spans.items;
     if (s.end.syntax_error) {
         const body = if (runner.err.len > 0) runner.err else "the script does not parse";
         if (s.end.statements == 0) return syntax_refusal(arena, source, body, runner.catalog);
         runner.failure_head = "syntax error: the statements before it ran";
         const hint = try slip.hint(arena, source);
         if (hint.len > 0) runner.err = try std.fmt.allocPrint(arena, "{s}\nhint: {s}", .{ body, hint });
-    } else if (s.end.end == .failed) {
-        var parser: Parser = undefined;
-        parser.init(arena);
-        defer parser.deinit();
-        if (try parser.parse(source, .{})) runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
+    } else if (s.end.end == .failed and parsed) {
+        runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
     }
     return report(runner, s.end.end, source);
 }
@@ -564,8 +739,12 @@ fn runner_of(ev: *Eval) *Runner {
 /// Installs `tools`: one built-in per catalog tool.
 fn setup(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
+    ev.on_stmt = record_stmt;
     const table = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__index", try lib.builtin(ev, "__index", tools_alias));
+    ev.o.tables.items(.mt)[@backingInt(table)] = mt;
     for (runner.tools, 0..) |tool, index| {
         const f = try lib.builtin(ev, tool.name, tool_call);
         const vals = try ev.arena.alloc(Value, 1);
@@ -578,6 +757,8 @@ fn setup(ev: *Eval) LuaFailure!void {
     try lib.set_fn(ev, ev.globals, "lsp", lua_lsp);
     try lib.set_fn(ev, ev.globals, "edit_files", lua_edit_files);
     try lib.set_fn(ev, ev.globals, "outcome", lua_outcome);
+    try lib.set_fn(ev, ev.globals, "mark", lua_mark);
+    try lib.set_fn(ev, ev.globals, "revert", lua_revert);
     for (helpers.COORDINATION) |helper| {
         const f = try lib.builtin(ev, @tagName(helper), lua_coordination);
         const vals = try ev.arena.alloc(Value, 1);
@@ -585,8 +766,23 @@ fn setup(ev: *Eval) LuaFailure!void {
         ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    try helpers.setup(ev, table, runner.tools, read_file, runner.catalog_global, runner.options.checks, runner.options.log_dir);
+    try helpers.setup(ev, table, runner.tools, read_file, read_page, runner.catalog_global, runner.options.checks, runner.options.log_dir);
     if (runner.trace != null) try trace_helpers(ev, table);
+}
+
+/// __index of `tools`: `tools.mcp__ymir__NAME` and `tools.ymir__NAME` give the tool NAME of
+/// the catalog; any other missing name, and a prefixed helper, give nil.
+fn tools_alias(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    const t = lib.arg(args, 0);
+    const k = lib.arg(args, 1);
+    assert(t.kind == .table);
+    if (k.kind != .string) return lib.ret1(ev, NIL);
+    const base = name_check.unprefixed(value.as_str(&ev.o, k)) orelse return lib.ret1(ev, NIL);
+    for (runner_of(ev).tools) |tool| {
+        if (std.mem.eql(u8, tool.name, base)) return lib.ret1(ev, value.raw_get_str(&ev.o, t.u.t, base));
+    }
+    return lib.ret1(ev, NIL);
 }
 
 /// With a trace, each helper with effects is bound through `lua_traced`: its call is a call of
@@ -638,6 +834,13 @@ fn entry_failed(ev: *Eval, helper: helpers.Helper, out: []const Value) bool {
     return ok.kind == .bool and !value.truthy(ok);
 }
 
+/// Records the top-level statement that starts, for the executed structure.
+fn record_stmt(ev: *Eval) LuaFailure!void {
+    const runner = runner_of(ev);
+    runner.top_started +|= 1;
+    if (runner.top_ran.items.len < executed.RUNS_MAX) try runner.top_ran.append(runner.arena, ev.stmt_index);
+}
+
 fn at_of(ev: *const Eval) trace_module.At {
     return .{ .stmt = ev.stmt_index, .line = ev.stmt_line };
 }
@@ -676,10 +879,15 @@ fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     }
     const args_json = try call_args(ev, tool.name, fields, &form, dropped);
     if (tool.nested_refusal) |why| {
-        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "tools.{s}: {s}", .{ tool.name, why }));
+        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "{s}: {s}", .{ tool.name, why }));
     }
     const result = try nested_call(ev, runner, tool.name, args_json, form.structured, tool.effect, form.expect);
-    return give_result(ev, runner, tool.name, result, form);
+    const change = runner.last_change;
+    const out = try give_result(ev, runner, tool.name, result, form);
+    if (form.structured) {
+        if (change) |change_index| try attach_revert(ev, out[0], change_index);
+    }
+    return out;
 }
 
 /// Keeps a call's navigation line for the end of the run: once, and while there is room.
@@ -725,7 +933,8 @@ fn rewrite_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
 /// limit, the stop, the call, and its line in the "already ran" list.
 fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool, effect: catalog_module.Effect, expect: Expect) LuaFailure!Result {
     if (effect != .read) {
-        try outcome_gate(ev, runner, name);
+        // A revert's restore runs like always=true: after a failure the script did not read.
+        if (!runner.revert.busy) try outcome_gate(ev, runner, name);
         runner.effect_ran = true;
     }
     try eval.check_stop(ev, 0);
@@ -744,7 +953,10 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     if (runner.trace) |*t| traced = try t.call_start(runner.arena, at_of(ev), name, try call_path(runner.arena, args_json), effect == .read);
     runner.gate_refused = false;
     const untimed_from = runner.clock.mark();
+    const change = try runner.revert.before(runner.arena, name, try call_path(runner.arena, args_json), effect == .read);
     const result = try call_catalog(ev, runner, name, args_json, structured);
+    try runner.revert.after(runner.arena, change);
+    runner.last_change = change;
     if (UNTIMED.has(name)) runner.clock.add_untimed(runner.clock.since(untimed_from));
     if (traced) |i| {
         const t = &runner.trace.?;
@@ -763,17 +975,60 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
         .failed = result.failed,
         .read = effect == .read,
         .stmt = ev.stmt_index,
+        .run = runner.top_started -| 1,
         .path = try call_path(runner.arena, args_json),
     });
     const searched = std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "scout");
-    try runner.nested.append(runner.arena, .{
-        .name = owned_name,
-        .args_json = try runner.arena.dupe(u8, args_json),
-        .text = if (result.failed or searched) try runner.arena.dupe(u8, result.text) else "",
-        .failed = result.failed,
+    try nested_record(runner, owned_name, args_json, if (result.failed or searched) result.text else "", result.failed);
+    return result;
+}
+
+/// The JSON bytes of one argument field the guide's record keeps past JOB_BYTES.
+const NESTED_FIELD_MAX: usize = 1024;
+/// The bytes of a call's text the guide's record keeps past JOB_BYTES.
+const NESTED_TEXT_HEAD: usize = 4096;
+
+/// Adds a call to the guide's record. Its arguments and text are kept whole while the record
+/// holds less than JOB_BYTES; past it the call keeps the argument fields of at most
+/// NESTED_FIELD_MAX bytes and the head of its text, so a loop of large writes does not grow the
+/// record with each one.
+fn nested_record(runner: *Runner, name: []const u8, args_json: []const u8, text: []const u8, failed: bool) Allocator.Error!void {
+    const arena = runner.arena;
+    var args = args_json;
+    var kept_text = text;
+    if (runner.nested_bytes + args.len + text.len > JOB_BYTES) {
+        args = try short_fields(arena, args_json);
+        if (kept_text.len > NESTED_TEXT_HEAD) {
+            var end = NESTED_TEXT_HEAD;
+            // A UTF-8 continuation byte is no place to cut.
+            while (end > 0 and kept_text[end] & 0xC0 == 0x80) end -= 1;
+            kept_text = kept_text[0..end];
+        }
+    }
+    runner.nested_bytes += args.len + kept_text.len;
+    try runner.nested.append(arena, .{
+        .name = name,
+        .args_json = try arena.dupe(u8, args),
+        .text = try arena.dupe(u8, kept_text),
+        .failed = failed,
         .refused = runner.gate_refused,
     });
-    return result;
+}
+
+/// The fields of a JSON object whose values have at most NESTED_FIELD_MAX bytes of JSON.
+fn short_fields(arena: Allocator, args_json: []const u8) Allocator.Error![]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "{}",
+    };
+    if (parsed != .object) return "{}";
+    var short: std.json.ObjectMap = .empty;
+    var it = parsed.object.iterator();
+    while (it.next()) |field| {
+        const field_json = try std.json.Stringify.valueAlloc(arena, field.value_ptr.*, .{});
+        if (field_json.len <= NESTED_FIELD_MAX) try short.put(arena, field.key_ptr.*, field.value_ptr.*);
+    }
+    return std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = short }, .{});
 }
 
 // ---- the file helpers
@@ -809,6 +1064,24 @@ const Link = struct {
         return .{ .content = details.content };
     }
 
+    /// One raw page: the whole lines from line `first` (`byte` > 0: where that line starts).
+    fn read_page(link: *Link, arena: Allocator, path: []const u8, first: i64, byte: i64) LuaFailure!helpers.Page {
+        const Args = struct { path: []const u8, raw: bool = true, offset: i64, byte: ?i64 = null };
+        const fields: Args = .{ .path = path, .offset = first, .byte = if (byte > 0) byte else null };
+        const args = try std.json.Stringify.valueAlloc(arena, fields, .{ .emit_null_optional_fields = false });
+        const result = try nested_call(link.ev, link.runner, "read", args, true, link.effect_of("read"), .ok);
+        if (result.failed) {
+            if (std.mem.find(u8, result.text, "is a binary file") != null) return .{ .binary = true };
+            return .{ .err = result.text };
+        }
+        const Details = struct { content: []const u8, next: ?i64 = null, next_byte: ?i64 = null };
+        const details = std.json.parseFromSliceLeaky(Details, arena, result.details_json, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .err = try std.fmt.allocPrint(arena, "read {s} gave no exact content (read raw=true)", .{path}) },
+        };
+        return .{ .content = details.content, .next = details.next orelse 0, .next_byte = details.next_byte orelse 0 };
+    }
+
     fn find(context: *anyopaque, arena: Allocator, pattern: []const u8, limit: u32) LuaFailure!file_helpers.Found {
         const link: *Link = @ptrCast(@alignCast(context));
         const args = try std.json.Stringify.valueAlloc(arena, .{ .pattern = pattern, .limit = limit }, .{});
@@ -830,10 +1103,148 @@ const Link = struct {
     }
 };
 
+// ---- mark and revert
+
+/// e:revert() of a structured edit or write result: the method reads its change.
+fn attach_revert(ev: *Eval, result: Value, index: u32) LuaFailure!void {
+    if (result.kind != .table) return;
+    const mt = ev.o.tables.items(.mt)[@backingInt(result.u.t)];
+    if (mt == .none) return;
+    const f = try lib.builtin(ev, "revert", lua_revert_change);
+    const vals = try ev.arena.alloc(Value, 1);
+    vals[0] = value.int_value(index);
+    ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__revert", f);
+}
+
+/// mark{paths?}: a point in the script; paths: files and folders kept too, so a bash or MCP
+/// change inside them can be undone.
+fn lua_mark(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    const runner = runner_of(ev);
+    var paths: std.ArrayList([]const u8) = .empty;
+    const a = lib.arg(args, 0);
+    if (a.kind == .table) {
+        var key = NIL;
+        // Each step takes the next key of the table: bounded by its size.
+        while (value.table_next(&ev.o, a.u.t, key)) |next| {
+            if (next.k.kind == .nil) break;
+            key = next.k;
+            if (next.k.kind != .string or !std.mem.eql(u8, value.as_str(&ev.o, next.k), "paths")) return eval.throw_at_caller(ev, revert_module.MARK_USAGE);
+            if (next.v.kind == .string) try paths.append(ev.arena, value.as_str(&ev.o, next.v));
+            if (next.v.kind != .table) continue;
+            const n = value.raw_len(&ev.o, next.v.u.t);
+            var i: i64 = 1;
+            while (i <= n) : (i += 1) {
+                const path = value.raw_get(&ev.o, next.v.u.t, value.int_value(i));
+                if (path.kind == .string) try paths.append(ev.arena, value.as_str(&ev.o, path));
+            }
+        }
+    } else if (a.kind != .nil) return eval.throw_at_caller(ev, revert_module.MARK_USAGE);
+    if (runner.revert.marks.items.len >= revert_module.MARKS_MAX) {
+        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "mark: at most {d} marks in one run", .{revert_module.MARKS_MAX}));
+    }
+    const m = try runner.revert.mark(runner.arena, paths.items);
+    const t = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, t, "mark", value.int_value(m.number));
+    try value.raw_set_str(&ev.o, ev.arena, t, "files", value.int_value(m.files));
+    var over: []const u8 = "";
+    if (m.over.len > 0) over = try std.fmt.allocPrint(ev.arena, "; not kept (over {d} bytes or no folder): {s}", .{ revert_module.BUDGET, try std.mem.join(ev.arena, ", ", m.over) });
+    const text = try std.fmt.allocPrint(ev.arena, "mark {d}: {d} files kept{s}", .{ m.number, m.files, over });
+    try value.raw_set_str(&ev.o, ev.arena, t, "text", try value.str_copy(&ev.o, ev.arena, text));
+    return lib.ret1(ev, helpers.text_result(ev, t));
+}
+
+/// revert(m) or revert{m, always=true}: every change since the mark, the last first; the
+/// mark's files as they were.
+fn lua_revert(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    const runner = runner_of(ev);
+    var a = lib.arg(args, 0);
+    if (a.kind == .table and value.raw_get_str(&ev.o, a.u.t, "mark").kind == .nil) a = value.raw_get(&ev.o, a.u.t, value.int_value(1));
+    const id = if (a.kind == .table) value.raw_get_str(&ev.o, a.u.t, "mark") else NIL;
+    if (id.kind != .int or id.u.i < 1 or id.u.i > runner.revert.marks.items.len) return eval.throw_at_caller(ev, revert_module.REVERT_USAGE);
+    const got = try runner.revert.mark_targets(runner.arena, @intCast(id.u.i));
+    var undone: revert_module.Report = .{ .outside = got.outside };
+    try run_revert(ev, runner, "revert", got.targets, &undone);
+    return revert_value(ev, runner, &undone);
+}
+
+/// e:revert(): the one change of a structured edit or write result; a second call reverts
+/// nothing.
+fn lua_revert_change(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = args;
+    const runner = runner_of(ev);
+    const index: u32 = @intCast(ev.o.funcs.items(.vals)[@backingInt(f)][0].u.i);
+    var undone: revert_module.Report = .{};
+    if (runner.revert.change_target(index)) |target| {
+        const label = try std.fmt.allocPrint(runner.arena, "revert {s}", .{runner.revert.shown(target.path)});
+        try run_revert(ev, runner, label, &.{target}, &undone);
+    }
+    return revert_value(ev, runner, &undone);
+}
+
+/// Restores the targets: with a trace, one row call named `label`, its restores not named.
+fn run_revert(ev: *Eval, runner: *Runner, label: []const u8, targets: []const revert_module.Target, undone: *revert_module.Report) LuaFailure!void {
+    var traced: ?u32 = null;
+    if (runner.trace) |*t| {
+        traced = try t.label_start(runner.arena, at_of(ev), label);
+        t.inner += 1;
+    }
+    var link: Link = .{ .ev = ev, .runner = runner };
+    const restore: revert_module.Restore = .{ .context = &link, .put = restore_put };
+    runner.revert.apply(runner.arena, targets, restore, undone) catch |e| {
+        if (runner.trace) |*t| t.inner -= 1;
+        return e;
+    };
+    if (runner.trace) |*t| {
+        t.inner -= 1;
+        if (traced) |i| t.entry_end(i, !undone.ok());
+    }
+}
+
+/// A restore: a write of the content before, or a bash rm of a file the script created.
+fn restore_put(context: *anyopaque, path: []const u8, content: ?[]const u8) LuaFailure![]const u8 {
+    const link: *Link = @ptrCast(@alignCast(context));
+    const arena = link.ev.arena;
+    if (content) |bytes| return Link.write(link, arena, path, bytes);
+    const quoted = try std.mem.replaceOwned(u8, arena, path, "'", "'\\''");
+    const command = try std.fmt.allocPrint(arena, "rm -f -- '{s}'", .{quoted});
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command }, .{});
+    const result = try nested_call(link.ev, link.runner, "bash", args, false, link.effect_of("bash"), .ok);
+    return if (result.failed) result.text else "";
+}
+
+/// A revert's result: the lists of files by outcome, ok, and its text.
+fn revert_value(ev: *Eval, runner: *Runner, undone: *const revert_module.Report) LuaFailure![]const Value {
+    const t = try value.new_table(&ev.o, ev.arena, 0, .none);
+    const lists = [_]struct { key: []const u8, paths: []const []const u8 }{
+        .{ .key = "reverted", .paths = undone.reverted.items },
+        .{ .key = "removed", .paths = undone.removed.items },
+        .{ .key = "conflicts", .paths = undone.conflicts.items },
+        .{ .key = "not_revertible", .paths = undone.not_revertible.items },
+    };
+    for (lists) |list| {
+        const array = try value.new_table(&ev.o, ev.arena, 0, .array);
+        for (list.paths, 1..) |path, i| try value.raw_set(&ev.o, ev.arena, array, value.int_value(@intCast(i)), try value.str_copy(&ev.o, ev.arena, path));
+        try value.raw_set_str(&ev.o, ev.arena, t, list.key, value.table_value(array));
+    }
+    if (undone.outside.len > 0) try value.raw_set_str(&ev.o, ev.arena, t, "outside", try value.str_copy(&ev.o, ev.arena, undone.outside));
+    try value.raw_set_str(&ev.o, ev.arena, t, "ok", value.bool_value(undone.ok()));
+    try value.raw_set_str(&ev.o, ev.arena, t, "text", try value.str_copy(&ev.o, ev.arena, try undone.text(runner.arena)));
+    return lib.ret1(ev, helpers.text_result(ev, t));
+}
+
 /// The exact bytes of a file for the helpers, as read_all reads them.
 fn read_file(ev: *Eval, path: []const u8) LuaFailure!file_helpers.Read {
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     return Link.read(&link, ev.arena, path);
+}
+
+/// One raw page of a file for lines and jsonl.
+fn read_page(ev: *Eval, path: []const u8, first: i64, byte: i64) LuaFailure!helpers.Page {
+    var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
+    return Link.read_page(&link, ev.arena, path, first, byte);
 }
 
 /// read_all(path): the file's exact bytes, never cut.
@@ -1183,6 +1594,10 @@ fn outcome_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     const mt = ev.o.tables.items(.mt)[@backingInt(t.u.t)];
     const outcome = value.raw_get_str(&ev.o, mt, "__outcome");
     if (outcome.kind != .table) return lib.ret1(ev, NIL);
+    if (k.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, k), "revert")) {
+        const method = value.raw_get_str(&ev.o, mt, "__revert");
+        if (method.kind == .function) return lib.ret1(ev, method);
+    }
     const runner = runner_of(ev);
     if (runner.miss.set and runner.miss.watch == t.u.t and k.kind == .string) {
         const key = value.as_str(&ev.o, k);
@@ -1205,6 +1620,7 @@ fn outcome_gate(ev: *Eval, runner: *Runner, name: []const u8) LuaFailure!void {
     const message = try std.fmt.allocPrint(runner.arena, "line {d}: {s}; tools.{s} not run", .{ miss.line, miss.text, name });
     runner.failed_tool = miss.name;
     runner.failed_err = message;
+    runner.gate_line = miss.line;
     miss.* = .{};
     ev.unsupported = true;
     return eval.throw(ev, message);
@@ -1360,6 +1776,7 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
     var edited: std.ArrayList([]const u8) = .empty;
     for (calls) |call| {
         if (call.failed or call.path.len == 0 or !std.mem.eql(u8, call.name, "edit")) continue;
+        if (runner.revert.reverted.contains(call.path)) continue;
         for (edited.items) |path| {
             if (std.mem.eql(u8, path, call.path)) break;
         } else try edited.append(runner.arena, call.path);
@@ -1477,7 +1894,13 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     text = try rewrite_note(runner, text);
     text = try with_lines(arena, text, runner.navs.items);
     text = try with_lines(arena, text, runner.hints.items);
-    const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d},\"open_line\":{d}}}", .{ runner.calls.items.len, code_bytes, text.len, line, open });
+    var executed_field: []const u8 = "";
+    if (runner.top_spans.len > 0) {
+        const record = try executed.sequential(arena, runner.top_spans, runner.top_ran.items, runner.top_started, runner.calls.items, runner.options.root);
+        const executed_text = try executed.text(arena, source, record, executed.TEXT_MAX);
+        executed_field = try std.fmt.allocPrint(arena, ",\"executed\":{s}", .{try std.json.Stringify.valueAlloc(arena, executed_text, .{})});
+    }
+    const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\"{s},\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d},\"open_line\":{d}}}", .{ executed_field, runner.calls.items.len, code_bytes, text.len, line, open });
     return .{ .text = text, .details_json = details, .failed = end != .done, .nested = runner.nested.items };
 }
 

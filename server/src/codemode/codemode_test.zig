@@ -6,6 +6,7 @@ const catalog_module = @import("catalog.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const trace_module = @import("trace.zig");
+const revert_module = @import("revert.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -115,6 +116,96 @@ test "codemode: a call returns its text, the args drop expect, prints come first
     try testing.expect(std.mem.find(u8, r.result.details_json, "\"calls\":1") != null);
 }
 
+/// The details' `executed` text of the last run.
+fn executed_of(r: *Run) ![]const u8 {
+    const Details = struct { executed: []const u8 = "" };
+    const details = try std.json.parseFromSliceLeaky(Details, r.arena.allocator(), r.result.details_json, .{ .ignore_unknown_fields = true });
+    return details.executed;
+}
+
+const EXECUTED_HEAD =
+    "-- executed structure: the statements as they ran, a blank line between groups\n" ++
+    "-- a group: the statements whose calls started between two waits for a result (approximate start times)\n";
+
+test "codemode executed: the details keep the statements as they ran, each call ends its group" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local a = tools.read{path="a.txt"}
+        \\local b = tools.read{path="b.txt"} local c = 1
+        \\print(a)
+        \\tools.write{path="a.txt", content="y"}
+        \\print("done", b, c)
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings(EXECUTED_HEAD ++
+        \\local a = tools.read{path="a.txt"}
+        \\
+        \\local b = tools.read{path="b.txt"}
+        \\
+        \\local c = 1
+        \\print(a)
+        \\tools.write{path="a.txt", content="y"}
+        \\
+        \\print("done", b, c)
+        \\
+    , try executed_of(&r));
+}
+
+test "codemode executed: a failed run shows the statements that ran and counts the others" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local a = tools.read{path="a.txt"}
+        \\error("stop")
+        \\print(a)
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings(EXECUTED_HEAD ++
+        \\local a = tools.read{path="a.txt"}
+        \\
+        \\error("stop")
+        \\-- not run: 1 statements
+        \\
+    , try executed_of(&r));
+}
+
+test "codemode executed: a top-level goto shows each run of a statement, the label once" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local n = 0
+        \\::again::
+        \\n = n + 1
+        \\if n < 2 then goto again end
+    , r.opts());
+    try testing.expectEqualStrings(EXECUTED_HEAD ++
+        \\local n = 0
+        \\::again::
+        \\n = n + 1
+        \\if n < 2 then goto again end
+        \\n = n + 1
+        \\if n < 2 then goto again end
+        \\
+    , try executed_of(&r));
+}
+
+test "codemode: past 16 MiB the guide's record keeps a call's short fields only" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local s = string.rep('x', 1000000)
+        \\for i = 1, 20 do tools.write{path='f'..i, content=s} end
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    const nested = r.result.nested;
+    try testing.expectEqual(20, nested.len);
+    // 16 calls of 1 MB fit in 16 MiB, the 17th does not.
+    try testing.expect(nested[15].args_json.len > 1000000);
+    try testing.expectEqualStrings("{\"path\":\"f17\"}", nested[16].args_json);
+    try testing.expectEqualStrings("{\"path\":\"f20\"}", nested[19].args_json);
+}
+
 test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool raises the discovery text" {
     const Want = struct { source: []const u8, text: []const u8 };
     const cases = [_]Want{
@@ -190,12 +281,64 @@ test "codemode: a syntax error, an unknown tool and a long source run no call" {
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[syntax error: no code ran]\n[string \"codemode\"]:2:"));
     try testing.expect(std.mem.find(u8, r.result.details_json, "\"error_line\":2") != null);
     try r.go("tools.write{path='a'}\ntools.reed{path='a'}", r.opts());
-    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error: no code ran]\n[string \"codemode\"]:2: tools.reed is no tool"));
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n[string \"codemode\"]:2: attempt to call a nil value (field 'reed')\nno code ran: the check before the run found it\n"));
     const long = try r.arena.allocator().alloc(u8, codemode.SOURCE_MAX + 1);
     @memset(long, ' ');
     try r.go(long, r.opts());
     try testing.expectEqualStrings("[syntax error: no code ran]\nsource exceeds 1 MiB; split the script into more runs", r.result.text);
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+}
+
+test "codemode: the name check refuses a call of tools.NAME of no tool and a bad literal re pattern" {
+    var r: Run = .init();
+    defer r.deinit();
+    const note = "\nno code ran: the check before the run found it";
+    // tools.NAME of no tool, helper or alias.
+    try r.go("print(1)\ntools.nope{}", r.opts());
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n[string \"codemode\"]:2: attempt to call a nil value (field 'nope')" ++ note));
+    // A prefixed alias of a helper is no alias.
+    try r.go("tools.mcp__ymir__pick({}, 'a')", r.opts());
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n[string \"codemode\"]:1: attempt to call a nil value (field 'mcp__ymir__pick')" ++ note));
+    // A read of tools.NAME of no tool is nil and runs.
+    try r.go("return type(tools.nope)", r.opts());
+    try testing.expectEqualStrings("nil", r.result.text);
+    // A script's own entry, a helper and an alias of a tool pass.
+    try r.go("tools.mine = function() return 'm' end\nreturn tools.mine()", r.opts());
+    try testing.expectEqualStrings("m", r.result.text);
+    try r.go("local picked = tools.pick({}, 'a')\nreturn type(picked)", r.opts());
+    try testing.expect(!r.result.failed);
+    // A call under pcall is not checked.
+    try r.go("return tostring(pcall(function() return tools.nope() end))", r.opts());
+    try testing.expect(!r.result.failed);
+    // A literal pattern the regex engine refuses, and a literal flag it does not know.
+    try r.go("print(1)\nre.find('ab', '(a')", r.opts());
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n[string \"codemode\"]:2: re.find: \"(a\": bad regex:"));
+    try testing.expect(std.mem.find(u8, r.result.text, note) != null);
+    try r.go("re.gsub('ab', 'a', 'b', nil, 'q')", r.opts());
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n[string \"codemode\"]:1: re.gsub: \"a\": unknown flag: flags are i (ignore case)"));
+    try r.go("for w in re.gmatch('ab', '[a', 'i') do end", r.opts());
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n[string \"codemode\"]:1: re.gmatch: \"[a\": bad regex:"));
+    // A good pattern, a computed pattern and computed flags run.
+    try r.go("local p = '(a'\nreturn tostring(re.find('ab', 'a', 1, 'i')) .. ' ' .. tostring(pcall(re.find, 'ab', p))", r.opts());
+    try testing.expectEqualStrings("1 false", r.result.text);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+}
+
+test "codemode: tools.mcp__ymir__NAME and tools.ymir__NAME give the tool NAME" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("return tostring(tools.mcp__ymir__read == tools.read) .. ' ' .. tostring(tools.ymir__read == tools.read)", r.opts());
+    try testing.expectEqualStrings("true true", r.result.text);
+    // The prefix never gives a helper, and a prefixed name of no tool is nil.
+    try r.go("return type(tools.ymir__pick) .. ' ' .. type(tools.mcp__ymir__nope) .. ' ' .. type(tools.pick)", r.opts());
+    try testing.expectEqualStrings("nil nil function", r.result.text);
+    // The alias calls the tool.
+    try r.go("tools.mcp__ymir__read{path='a'}", r.opts());
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings("read {\"path\":\"a\"}", r.fake.calls.items[0]);
+    // A tool that is no nested call raises its reason without a position.
+    try r.go("return select(2, pcall(tools.ymir__plan, {}))", r.opts());
+    try testing.expectEqualStrings("plan: plan is a direct call only", r.result.text);
 }
 
 test "codemode: await is an unknown name" {
@@ -325,7 +468,7 @@ test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
     try testing.expectEqualStrings("[stopped]\ncancelled", r.result.text);
     r.stop.store(false, .release);
     try r.go("tools.plan{title='x'}", r.opts());
-    try testing.expect(std.mem.find(u8, r.result.text, "tools.plan: plan is a direct call only") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "\nplan: plan is a direct call only") != null);
     try r.go("tools.read('a')", r.opts());
     try testing.expect(std.mem.find(u8, r.result.text, "tools.read: the arguments are a table of named fields") != null);
     try r.go("tools.read{'a'}", r.opts());
@@ -728,6 +871,33 @@ const Pieces = struct {
     }
 };
 
+test "codemode: bad escapes, a raw line break in a quoted string and slipped long string closers are repaired" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("return 'fn poll|emit\\('", r.opts());
+    try testing.expectEqualStrings("fn poll|emit\\(", r.result.text);
+    // The line break stays in the text, and the lines after keep their numbers.
+    try r.go("local s = \"a\nb\"\nprint(s)\nerror('x')", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "a\nb\n"));
+    try testing.expect(std.mem.find(u8, r.result.text, "[string \"codemode\"]:4: x") != null);
+    // A long string closed with a slip runs as meant; a note names the repair.
+    try r.go("local s=[=[#!/bin/sh\nexit \"$fail\"=]\nreturn s", r.opts());
+    try testing.expectEqualStrings("(repaired the long string closers: line 2: =] read as ]=], the end of the [=[ string of line 1)\n#!/bin/sh\nexit \"$fail\"", r.result.text);
+    // With no sure repair the syntax error stays, with its hint.
+    try r.go("local s=[=[x=]\nreturn s(", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "line 1: =] does not close the [=[ string of line 1: close it with ]=]") != null);
+    // A streamed run that stopped at the bad escape before any statement ran runs whole.
+    const text = "print('a\\(')\n";
+    var pieces: Pieces = .{ .text = text, .ends = &.{}, .fake = &r.fake };
+    var s: codemode.Streamed = undefined;
+    try codemode.stream_run(testing.allocator, r.arena.allocator(), r.fake.catalog(), pieces.source(), r.opts(), null, &s);
+    try testing.expect(try codemode.repairs_streamed(&s, testing.allocator, r.arena.allocator(), text));
+    try testing.expect(!try codemode.repairs_streamed(&s, testing.allocator, r.arena.allocator(), "print('a\\n')\n"));
+    try testing.expect(try codemode.repairs_streamed(&s, testing.allocator, r.arena.allocator(), "local s=[=[x]==]\nreturn s\n"));
+}
+
 test "codemode streamed run: a write runs before the rest arrives; an unknown tool later stops the run" {
     var r: Run = .init();
     defer r.deinit();
@@ -744,7 +914,8 @@ test "codemode streamed run: a write runs before the rest arrives; an unknown to
         \\one
         \\
         \\[script error: these statements did not run]
-        \\[string "codemode"]:3: tools.nope is no tool (field 'nope'); the tools: read, write, bash, find, plan
+        \\[string "codemode"]:3: attempt to call a nil value (field 'nope')
+        \\hint: there is no tool "nope"; the closest is the helper done: call done{...} without tools.
         \\>    3 | tools.nope{}
         \\summary: the script failed at line 3 after 1 call; 1 ok; 0 not run
         \\calls[1]{n,status,tool,arg:raw}:
@@ -901,4 +1072,406 @@ test "codemode notes: a script that rewrote 2 existing files whole gets the repl
         \\tools.write{path='b.txt', content='5'}
     , o);
     try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
+}
+
+/// Files in memory behind a catalog: write and edit change them, bash runs `put PATH TEXT`,
+/// `rm -f -- 'PATH'` and `fail`; the trace and the reverts read them. "d" is a folder.
+const Disk = struct {
+    gpa: std.mem.Allocator,
+    files: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    pending: std.ArrayList(Result) = .empty,
+
+    const TOOLS = [_]Tool{
+        .{ .name = "read", .description = "", .schema_json = "{}", .effect = .read, .path_scoped = true },
+        .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },
+        .{ .name = "edit", .description = "", .schema_json = "{}", .effect = .write },
+        .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
+    };
+
+    fn deinit(disk: *Disk) void {
+        for (disk.files.keys(), disk.files.values()) |key, content| {
+            disk.gpa.free(key);
+            disk.gpa.free(content);
+        }
+        disk.files.deinit(disk.gpa);
+        for (disk.pending.items) |result| disk.gpa.free(result.text);
+        disk.pending.deinit(disk.gpa);
+    }
+
+    fn put(disk: *Disk, path: []const u8, content: []const u8) !void {
+        const copy = try disk.gpa.dupe(u8, content);
+        errdefer disk.gpa.free(copy);
+        if (disk.files.getPtr(path)) |old| {
+            disk.gpa.free(old.*);
+            old.* = copy;
+            return;
+        }
+        const key = try disk.gpa.dupe(u8, path);
+        errdefer disk.gpa.free(key);
+        try disk.files.put(disk.gpa, key, copy);
+    }
+
+    fn remove(disk: *Disk, path: []const u8) void {
+        const entry = disk.files.fetchOrderedRemove(path) orelse return;
+        disk.gpa.free(entry.key);
+        disk.gpa.free(entry.value);
+    }
+
+    fn catalog(disk: *Disk) catalog_module.Catalog {
+        return .{ .context = disk, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+    }
+
+    fn list(_: *anyopaque) []const Tool {
+        return &TOOLS;
+    }
+
+    /// The call's text: "" when it worked, else why it failed.
+    fn apply(disk: *Disk, name: []const u8, args_json: []const u8) ![]const u8 {
+        const Args = struct { path: []const u8 = "", content: []const u8 = "", oldText: []const u8 = "", newText: []const u8 = "", command: []const u8 = "" };
+        const parsed = try std.json.parseFromSlice(Args, disk.gpa, args_json, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const args = parsed.value;
+        if (std.mem.eql(u8, name, "write")) {
+            try disk.put(args.path, args.content);
+        } else if (std.mem.eql(u8, name, "edit")) {
+            const old = disk.files.get(args.path) orelse return "edit: no file";
+            const at = std.mem.find(u8, old, args.oldText) orelse return "edit: no match";
+            const new = try std.mem.concat(disk.gpa, u8, &.{ old[0..at], args.newText, old[at + args.oldText.len ..] });
+            defer disk.gpa.free(new);
+            try disk.put(args.path, new);
+        } else if (std.mem.eql(u8, name, "bash")) {
+            const command = args.command;
+            if (std.mem.startsWith(u8, command, "rm -f -- '")) {
+                disk.remove(command["rm -f -- '".len .. command.len - 1]);
+            } else if (std.mem.startsWith(u8, command, "put ")) {
+                const path, const content = std.mem.cutScalar(u8, command["put ".len..], ' ').?;
+                try disk.put(path, content);
+            } else return "exit 1";
+        }
+        return "";
+    }
+
+    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+        _ = stop;
+        const disk: *Disk = @ptrCast(@alignCast(context));
+        const failure = disk.apply(name, args_json) catch return error.OutOfMemory;
+        const text = try disk.gpa.dupe(u8, if (failure.len > 0) failure else name);
+        errdefer disk.gpa.free(text);
+        const details = if (!structured) "" else if (failure.len > 0) "{\"exit\":1}" else "{}";
+        try disk.pending.append(disk.gpa, .{ .text = text, .details_json = details, .failed = failure.len > 0 });
+        return @fromBackingInt(@intCast(disk.pending.items.len - 1));
+    }
+
+    fn wait(context: *anyopaque, id: CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result {
+        const disk: *Disk = @ptrCast(@alignCast(context));
+        const result = disk.pending.items[@backingInt(id)];
+        return .{ .text = try arena.dupe(u8, result.text), .details_json = result.details_json, .failed = result.failed };
+    }
+
+    fn workspace(disk: *Disk) trace_module.Files {
+        return .{ .context = disk, .read = read, .display = display, .list = folder };
+    }
+
+    fn read(context: *anyopaque, arena: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!trace_module.Snapshot {
+        const disk: *Disk = @ptrCast(@alignCast(context));
+        const content = disk.files.get(path) orelse return .absent;
+        return .{ .content = try arena.dupe(u8, content) };
+    }
+
+    fn display(_: *anyopaque, path: []const u8) []const u8 {
+        return path;
+    }
+
+    fn folder(context: *anyopaque, arena: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!?trace_module.Listing {
+        const disk: *Disk = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, path, "d")) return null;
+        var paths: std.ArrayList([]const u8) = .empty;
+        for (disk.files.keys()) |key| {
+            if (std.mem.startsWith(u8, key, "d/")) try paths.append(arena, try arena.dupe(u8, key));
+        }
+        return .{ .paths = paths.items, .truncated = false };
+    }
+
+    /// Runs `source` over the files; `workspace` false: the run reads no file.
+    fn go(disk: *Disk, arena: std.mem.Allocator, source: []const u8, with_files: bool) !Result {
+        var stop: std.atomic.Value(bool) = .init(false);
+        return codemode.run(testing.allocator, arena, disk.catalog(), source, .{ .stop = &stop, .files = if (with_files) disk.workspace() else null });
+    }
+};
+
+fn expect_has(text: []const u8, part: []const u8) !void {
+    if (std.mem.find(u8, text, part) == null) {
+        std.debug.print("missing: {s}\nin: {s}\n", .{ part, text });
+        return error.TestExpectedPart;
+    }
+}
+
+test "codemode revert: e:revert() restores the file one edit changed; a second call reverts nothing" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    try disk.put("a.txt", "one\n");
+    const result = try disk.go(arena_state.allocator(),
+        \\local e = tools.edit({path="a.txt", oldText="one", newText="two"}, {structured=true})
+        \\local first = e:revert()
+        \\return first.text .. " | " .. e:revert().text
+    , true);
+    try testing.expectEqualStrings("one\n", disk.files.get("a.txt").?);
+    try expect_has(result.text, "reverted: a.txt | nothing to revert");
+}
+
+test "codemode revert: revert(m) undoes each change since the mark, the last first, and removes a created file" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    try disk.put("a.txt", "one\n");
+    const result = try disk.go(arena_state.allocator(),
+        \\tools.edit{path="a.txt", oldText="one", newText="two"}
+        \\local m = mark{}
+        \\tools.edit{path="a.txt", oldText="two", newText="three"}
+        \\tools.edit{path="a.txt", oldText="three", newText="four"}
+        \\tools.write{path="b.txt", content="new"}
+        \\return revert(m).text
+    , true);
+    try testing.expectEqualStrings("two\n", disk.files.get("a.txt").?);
+    try testing.expect(!disk.files.contains("b.txt"));
+    try expect_has(result.text, "reverted: a.txt; removed: b.txt");
+}
+
+test "codemode revert: a file changed since the script's change is a conflict and stays" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    try disk.put("a.txt", "one\n");
+    const result = try disk.go(arena_state.allocator(),
+        \\local m = mark{}
+        \\tools.edit{path="a.txt", oldText="one", newText="two"}
+        \\tools.bash{command="put a.txt other"}
+        \\local r = revert(m)
+        \\return tostring(r.ok) .. " " .. r.text
+    , true);
+    try testing.expectEqualStrings("other", disk.files.get("a.txt").?);
+    try expect_has(result.text, "false conflict (changed since this script's change; left as it is): a.txt (1 bash call since the mark: only files under its paths are known)");
+}
+
+test "codemode revert: mark{paths} keeps a folder, so a bash change inside it is undone" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    try disk.put("d/x.txt", "x");
+    const result = try disk.go(arena_state.allocator(),
+        \\local m = mark{paths={"d"}}
+        \\tools.bash{command="put d/x.txt changed"}
+        \\tools.bash{command="put d/new.txt made"}
+        \\return m.text .. " | " .. revert(m).text
+    , true);
+    try testing.expectEqualStrings("x", disk.files.get("d/x.txt").?);
+    try testing.expect(!disk.files.contains("d/new.txt"));
+    try expect_has(result.text, "mark 1: 1 files kept | reverted: d/x.txt; removed: d/new.txt (2 bash calls since the mark: only files under its paths are known)");
+}
+
+test "codemode revert: a file past the budget, or a run without a workspace, is not revertible" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    const big = try testing.allocator.alloc(u8, revert_module.BUDGET + 1);
+    defer testing.allocator.free(big);
+    @memset(big, 'z');
+    try disk.put("big.txt", big);
+    try disk.put("a.txt", "one\n");
+    const script =
+        \\local m = mark{}
+        \\tools.write{path="big.txt", content="y"}
+        \\tools.write{path="a.txt", content="y"}
+        \\return revert(m).text
+    ;
+    const over = try disk.go(arena_state.allocator(), script, true);
+    try expect_has(over.text, "reverted: a.txt; not revertible (no snapshot): big.txt");
+    const blind = try disk.go(arena_state.allocator(), script, false);
+    try expect_has(blind.text, "not revertible (no snapshot): a.txt, big.txt");
+}
+
+test "codemode revert: mark takes only paths, revert only a mark" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    const bad_mark = try disk.go(arena_state.allocator(), "mark{path='a.txt'}", true);
+    try expect_has(bad_mark.text, revert_module.MARK_USAGE);
+    const bad_revert = try disk.go(arena_state.allocator(), "revert({})", true);
+    try expect_has(bad_revert.text, revert_module.REVERT_USAGE);
+}
+
+test "codemode revert: the restore of revert{m, always=true} runs after a failure the script did not read" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    try disk.put("a.txt", "one\n");
+    _ = try disk.go(arena_state.allocator(),
+        \\local m = mark{}
+        \\tools.write{path="a.txt", content="new"}
+        \\local b = tools.bash({command="fail"}, {structured=true})
+        \\revert{m, always=true}
+    , true);
+    try testing.expectEqualStrings("one\n", disk.files.get("a.txt").?);
+}
+
+test "codemode revert: a reverted edit is no edit in place in the failure summary" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    try disk.put("a.txt", "one\n");
+    try disk.put("b.txt", "one\n");
+    const result = try disk.go(arena_state.allocator(),
+        \\tools.edit{path="b.txt", oldText="one", newText="two"}
+        \\local m = mark{}
+        \\tools.edit{path="a.txt", oldText="one", newText="two"}
+        \\revert(m)
+        \\error("stop")
+    , true);
+    try expect_has(result.text, "edits in place: b.txt (applied");
+}
+
+// ---- resume
+
+const resume_module = @import("resume.zig");
+
+/// A comment that makes the text from the failed statement on long enough to keep the run.
+const PAD = "\n-- " ++ @as([1100]u8, @splat('x'));
+
+fn go_kept(r: *Run, slot: *resume_module.Slot, source: []const u8) !void {
+    var o = r.opts();
+    o.kept = slot;
+    try r.go(source, o);
+}
+
+const KEPT_SCRIPT =
+    \\local a = tools.read{path="a.txt"}
+    \\local n = 41
+    \\error("boom")
+    \\print(a .. " " .. (n + 1))
+++ PAD;
+
+test "codemode resume: a failed run is kept; its report names the statements and the resume line" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    try go_kept(&r, &slot, KEPT_SCRIPT);
+    try testing.expect(slot.kept != null);
+    try expect_has(r.result.text, "\nstatements: s1 line 1, s2 line 2, s3 line 3, s4 line 4\n");
+    try expect_has(r.result.text, "\nresume: run r1 kept. If only s3 (the failed statement) must change: one call resume{run=\"r1\", code=[[...]]} runs your code in place of s3, then s4 with the kept locals; s1-s2 do not run again and their effects stay. Keep the local names s3 declares.");
+    try testing.expect(std.mem.endsWith(u8, r.result.text, "\nresume{run=\"r1\", oldText=[[<the wrong part of s3>]], newText=[[<its fix>]]}"));
+}
+
+test "codemode resume: the code runs in place of the failed statement with the kept locals; the statements before it do not run again" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    try go_kept(&r, &slot, KEPT_SCRIPT);
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = n + 1]]}");
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("(resumed run r1 from s3: s1-s2 did not run again)\nread {\"path\":\"a.txt\"} 43", r.result.text);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expect(slot.kept == null);
+}
+
+test "codemode resume: oldText and newText patch the failed statement" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    try go_kept(&r, &slot, KEPT_SCRIPT);
+    try go_kept(&r, &slot, "resume{run=\"r1\", oldText=[[error(\"boom\")]], newText=[[n = n + 2]]}");
+    try expect_has(r.result.text, "read {\"path\":\"a.txt\"} 44");
+}
+
+test "codemode resume: a captured local keeps its cell, so a kept function still sees it" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    try go_kept(&r, &slot,
+        \\local count = 0
+        \\local function inc() count = count + 1 return count end
+        \\inc()
+        \\error("boom")
+        \\print(inc() + count * 10)
+    ++ PAD);
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[inc()]]}");
+    try testing.expectEqualStrings("(resumed run r1 from s4: s1-s3 did not run again)\n33", r.result.text);
+}
+
+test "codemode resume: an unread outcome that stopped the run gives the insert form; the code runs before the stopped statement" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    try go_kept(&r, &slot,
+        \\local b = tools.bash({command="x", fail=true}, {structured=true})
+        \\tools.write{path="a.txt", content="y"}
+        \\print("end")
+    ++ PAD);
+    try expect_has(r.result.text, "\nresume: run r1 kept (s1's outcome stopped it before s2). If a fix lets s2-s3 run unchanged: one call resume{run=\"r1\", code=[[...]]} runs your code, then s2-s3 with the kept locals; s1 does not run again and its effects stay. Repeat s1 in the code when it checks the fix.");
+    try expect_has(r.result.text, "\nresume{run=\"r1\", code=[[local b = tools.bash({command=\"x\", fail=true}, {structured=true})]]}");
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[print(b.ok)]]}");
+    try testing.expectEqualStrings("(resumed run r1 from s2: s1 did not run again)\nfalse\nend", r.result.text);
+    try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+}
+
+test "codemode resume: a resumed run that fails again is kept under a new id" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    try go_kept(&r, &slot, KEPT_SCRIPT);
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[error(\"again\")]]}");
+    try expect_has(r.result.text, "\nresume: run r2 kept.");
+    try testing.expectEqual(@as(u32, 2), slot.kept.?.id);
+}
+
+test "codemode resume: no run is kept when the rest is short, or when no statement follows the failed one" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    try go_kept(&r, &slot, "local n = 1\nerror(\"boom\")\nprint(n)");
+    try testing.expect(slot.kept == null);
+    try testing.expect(std.mem.find(u8, r.result.text, "resume:") == null);
+    try go_kept(&r, &slot, "local n = 1\nerror(\"boom\")" ++ PAD);
+    try testing.expect(slot.kept == null);
+}
+
+test "codemode resume: the refusals run nothing and name why" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slot: resume_module.Slot = .{};
+    defer slot.deinit();
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[x()]]}");
+    try testing.expectEqualStrings("[resume refused: no code ran]\nrun r1 is gone (no run is kept); send the whole script again", r.result.text);
+    try go_kept(&r, &slot, KEPT_SCRIPT);
+    try go_kept(&r, &slot, "resume{run=\"r7\", code=[[x()]]}");
+    try expect_has(r.result.text, "run r7 is gone (the kept run is r1); send resume{run=\"r1\", ...} or the whole script");
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = 1]], replace=\"s9\"}");
+    try expect_has(r.result.text, "resume: replace=\"s9\" is not one of s1-s4");
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[nosuch()]]}");
+    try expect_has(r.result.text, "[script error: no code ran]");
+    try go_kept(&r, &slot, "resume{run=\"r1\"}");
+    try expect_has(r.result.text, resume_module.RESUME_USAGE);
+    try go_kept(&r, &slot, "print(1)\nresume{run=\"r1\", code=[[x]]}");
+    try expect_has(r.result.text, resume_module.RESUME_ALONE);
+    // The refused calls leave the run kept and ran no call.
+    try testing.expectEqual(@as(u32, 1), slot.kept.?.id);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try go_kept(&r, &slot, "print(1)");
+    try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = 1]]}");
+    try expect_has(r.result.text, "run r1 is gone (a later codemode call dropped it); send the whole script again");
 }

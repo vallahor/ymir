@@ -41,6 +41,11 @@ const RULES = [_]Rule{
     .{ .name = "read", .has = "\"missing\"", .text = "missing: no such file", .failed = true },
     .{ .name = "read", .has = "\"bin.dat\"", .text = "bin.dat is a binary file (3 bytes)", .failed = true },
     .{ .name = "read", .has = "\"a.txt\"", .details = "{\"path\":\"a.txt\",\"content\":\"l1\\nl2\\r\\nl3\\n\"}" },
+    // p.jsonl and q.txt come in two pages; the second page of q.txt fails.
+    .{ .name = "read", .has = "\"p.jsonl\",\"raw\":true,\"offset\":1}", .details = "{\"path\":\"p.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n\",\"next\":3,\"next_byte\":9}" },
+    .{ .name = "read", .has = "\"p.jsonl\",\"raw\":true,\"offset\":3,\"byte\":9}", .details = "{\"path\":\"p.jsonl\",\"content\":\"[2]\\n\"}" },
+    .{ .name = "read", .has = "\"q.txt\",\"raw\":true,\"offset\":1}", .details = "{\"path\":\"q.txt\",\"content\":\"q1\\nq2\\n\",\"next\":3,\"next_byte\":6}" },
+    .{ .name = "read", .has = "\"q.txt\"", .text = "q.txt: read failed", .failed = true },
     .{ .name = "read", .has = "\"b.json\"", .details = "{\"path\":\"b.json\",\"content\":\"{\\\"k\\\":[1,2]}\"}" },
     .{ .name = "read", .has = "\"c.jsonl\"", .details = "{\"path\":\"c.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n[2]\\nnot json\\n\"}" },
     .{ .name = "grep", .has = "near", .text = "2 hits", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":5,\"text\":\"x\"},{\"path\":\"a.zig\",\"line\":30,\"text\":\"y\"}]}" },
@@ -59,6 +64,9 @@ const RULES = [_]Rule{
     // definition.
     .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"nest\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"signature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":5,\"col\":19,\"text\":\"fn alpha() void { go(); }\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":5,\"signature\":\"fn alpha() void\"}}],\"outside\":[],\"unparsed\":[],\"truncated\":false}" },
     .{ .name = "grep", .has = "\"limit\":5000,\"path\":\"nest\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\"},{\"path\":\"a.zig\",\"line\":5,\"col\":19,\"text\":\"fn alpha() void { go(); }\"}],\"truncated\":false}" },
+    // refs{name='go', path='words'}: no hit file parses.
+    .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"words\"", .details = "{\"items\":[{\"path\":\"a.txt\",\"line\":1,\"col\":1,\"text\":\"go(1)\"},{\"path\":\"b.md\",\"line\":2,\"col\":3,\"text\":\"a go\"}],\"outside\":[],\"unparsed\":[\"a.txt\",\"b.md\"],\"truncated\":false}" },
+    .{ .name = "grep", .has = "\"limit\":5000,\"path\":\"words\"", .details = "{\"items\":[{\"path\":\"a.txt\",\"line\":1,\"col\":1,\"text\":\"go(1)\"},{\"path\":\"b.md\",\"line\":2,\"col\":3,\"text\":\"a go\"}],\"truncated\":false}" },
     // refs{name='go'}: the word grep, then the same grep with expand=definition.
     .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"signature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    S.go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"signature\":\"fn alpha() void\"}}],\"outside\":[\"b.zig:1:const x = go;\"],\"truncated\":false}" },
     .{ .name = "grep", .has = "\"limit\":5000", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\"},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    S.go();\"},{\"path\":\"b.zig\",\"line\":1,\"col\":11,\"text\":\"const x = go;\"}],\"truncated\":false}" },
@@ -231,8 +239,14 @@ test "codemode helpers: pick keeps the fields of each item" {
 
 test "codemode helpers: lines, read_json and jsonl read exact bytes" {
     try expect_cases(&.{
-        .{ .source = "local t = {} for l, n in lines('a.txt') do t[#t+1] = n..'='..l end return table.concat(t, ',')", .text = "1=l1,2=l2,3=l3", .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n" },
+        .{ .source = "local t = {} for l, n in lines('a.txt') do t[#t+1] = n..'='..l end return table.concat(t, ',')", .text = "1=l1,2=l2,3=l3", .calls = "read {\"path\":\"a.txt\",\"raw\":true,\"offset\":1}\n" },
         .{ .source = "local t = {} for l in lines('x\\ny') do t[#t+1] = l end return table.concat(t, ',')", .text = "x,y", .calls = "" },
+        // A file of more pages: the next page starts at the line and byte the page before names.
+        .{ .source = "local t = {} for l, n in lines('p.jsonl') do t[#t+1] = n..'='..l end return table.concat(t, ',')", .text = "1={\"a\":1},2=,3=[2]", .calls = "read {\"path\":\"p.jsonl\",\"raw\":true,\"offset\":1}\nread {\"path\":\"p.jsonl\",\"raw\":true,\"offset\":3,\"byte\":9}\n" },
+        .{ .source = "local j = jsonl('p.jsonl') return json.encode(j[1])..' '..json.encode(j[2])..' '..tostring(j[3])", .text = "{\"a\":1} [2] nil" },
+        // A page that fails raises at the loop and names the line it would give.
+        .{ .source = "local t = {} local ok, e = pcall(function() for l in lines('q.txt') do t[#t+1] = l end end) return table.concat(t, ',')..' '..e", .text = "q1,q2 [string \"codemode\"]:1: lines(q.txt) line 3: q.txt: read failed" },
+        .{ .source = "return select(2, pcall(lines, 'bin.dat'))", .text = "lines(bin.dat): is a binary file" },
         .{ .source = "return select(2, pcall(lines, 'missing'))", .text = "lines(missing): missing: no such file" },
         .{ .source = "return select(2, pcall(lines, 5))", .text = "lines: a path string is required" },
         .{ .source = "return select(2, pcall(read_json, nil))", .text = "read_json(nil): a path string is required" },
@@ -344,6 +358,15 @@ test "codemode helpers: refs names the files it cannot parse and leaves out thei
     });
 }
 
+test "codemode helpers: refs answers from the word grep when no hit file parses" {
+    try expect_cases(&.{
+        // The head names grep, and a name before ( is a use too.
+        .{ .source = "return tostring(refs{name='go', path='words'})", .text = "refs of go (grep, by name): 2 in 2 of 2 files\na.txt:1:1 use: go(1)\nb.md:2:3 use: a go" },
+        .{ .source = "local r = refs{name='go', path='words'} return r.source..' '..r.items[1].kind..' '..#r.skipped..' '..tostring(r.partial)", .text = "grep use 0 false" },
+        .{ .source = "return refs{name='go', path='words'}.summary", .text = "2 references of go in 2 files (grep): a.txt 1 (0 def, 0 call, 1 use); b.md 1 (0 def, 0 call, 1 use)" },
+    });
+}
+
 test "codemode helpers: refs keeps at most 2000 rows per file" {
     try expect_cases(&.{
         .{ .source = "local r = refs{name='go', path='many'} return #r.items..' '..r.by_file[1].total..' '..r.by_file[2].total..' '..tostring(r.partial)", .text = "2001 2000 1 true" },
@@ -385,7 +408,12 @@ test "codemode helpers: where groups the hits by their definitions, bodies when 
 test "codemode helpers: fmt, signature and contract" {
     try expect_cases(&.{
         .{ .source = "return fmt('%d-%s', 1, 'a')", .text = "1-a" },
-        .{ .source = "return signature('pick')", .text = helpers.PICK_USAGE ++ " -> {items, shown, text, total?, truncated}" },
+        .{ .source = "return signature('pick')", .text = helpers.PICK_USAGE ++ " -> {items, shown, total?, truncated, path?, text}" },
+        .{ .source = "return signature('replace_all')", .text = "replace_all{find, with, glob or paths, regex?, expect?, dry?, kinds?} -> {total, files, written, text}" },
+        .{ .source = "return signature('edit_files')", .text = "edit_files{paths or glob, steps, expect?, dry?} -> {total, files, missing, written, text}" },
+        .{ .source = "return signature('check')", .text = "check{paths={\"src/a.zig\"}} -> ok:boolean, text:string, items" },
+        .{ .source = "return signature('tests')", .text = "tests{packages?, names?, seconds?} -> {ok, passed, failed, failures, leaks, log, text, ...}" },
+        .{ .source = "return signature('headless')", .text = "headless{scripts?, seconds?} -> {ok, results, failures, log, text, ...}" },
         .{ .source = "return signature('read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
         .{ .source = "return signature('tools.read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
         .{ .source = "return select(2, pcall(signature, 5))", .text = "unknown tool: 5; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
@@ -631,6 +659,9 @@ test "codemode helpers: git and git_data run git through bash" {
         .{ .source = "return git{blame={path='a', from=2, to=4}}", .text = "built", .calls = "bash {\"command\":\"git blame -L 2,4 -- 'a' | head -n 400\"}\n" },
         .{ .source = "return select(2, pcall(git, {blame={}}))", .text = "git: blame={path, from?, to?} needs a path", .calls = "" },
         .{ .source = "return select(2, pcall(git, {log=-1}))", .text = "git: log is a whole number", .calls = "" },
+        .{ .source = "return select(2, pcall(git, {show='HEAD:a', log=2}))", .text = "git: show takes only from=, symbols= and dir= (got log)", .calls = "" },
+        .{ .source = "return select(2, pcall(git, {blame={path='a'}, rev='x'}))", .text = "git: blame takes no other field (got rev)", .calls = "" },
+        .{ .source = "return select(2, pcall(git, {audit=true, rev='x'}))", .text = "git: audit takes base= or nothing (the worktree), not rev=", .calls = "" },
         .{ .source = "return select(2, pcall(git, {names={'f'}}))", .text = "git: names= is not available in this server yet", .calls = "" },
         .{ .source = "return select(2, pcall(git, 'x'))", .text = "git{...}: give a table with fields base, rev, range, show, from, dir, paths, names, hunks, log, files, context, blame, audit, symbols", .calls = "" },
         // a failed git raises its output

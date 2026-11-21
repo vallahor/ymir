@@ -48,6 +48,8 @@ pub const Call = struct {
     read: bool = false,
     /// The index of its top-level statement.
     stmt: u32 = 0,
+    /// The run of its top-level statement, counted from 0 (a goto runs a statement again).
+    run: u32 = 0,
     /// Its `path` argument; "": none.
     path: []const u8 = "",
 };
@@ -95,6 +97,7 @@ fn effect_of(catalog: catalog_module.Catalog, callee: prerun.Callee) Effect {
         return if (tool.effect == .read) .read else .write;
     }
     if (std.mem.eql(u8, callee.name, "lsp")) return .read;
+    if (std.mem.eql(u8, callee.name, "revert")) return .write;
     const helper = std.meta.stringToEnum(Helper, callee.name) orelse return .none;
     if (trace_module.ENTRIES.contains(helper)) return .write;
     if (READS.contains(helper)) return .read;

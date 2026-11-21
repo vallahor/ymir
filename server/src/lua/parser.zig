@@ -166,6 +166,8 @@ pub const Parser = struct {
     name_self: NameId,
     /// Streamed parse: the source offset where the last `stream_next` began.
     batch_start: u32,
+    /// The end of the last token consumed.
+    last_end: u32,
 
     pub fn init(p: *Parser, gpa: Allocator) void {
         p.* = undefined;
@@ -249,6 +251,7 @@ pub const Parser = struct {
         p.ccalls = 0;
         p.has_ahead = false;
         p.lastline = 1;
+        p.last_end = 0;
         p.lx.init(src, &p.ast, a, try chunk_id(a, options.chunk));
         p.t = .{ .kind = .eos, .start = 0, .end = 0, .line = 1 };
         p.ahead = p.t;
@@ -264,10 +267,21 @@ pub const Parser = struct {
         while (true) {
             if (p.block_follow(true)) break;
             const is_return = p.t.kind == .kw_return;
-            try p.statement();
+            try p.top_statement();
             if (is_return) break;
         }
         try p.chunk_close();
+    }
+
+    /// A main-block statement: each node it pushes spans its source bytes.
+    fn top_statement(p: *Parser) Fail!void {
+        const start = p.t.start;
+        const mark = p.stack.items.len;
+        assert(p.ast.top_spans.items.len == mark);
+        try p.statement();
+        for (mark..p.stack.items.len) |_| {
+            try p.ast.top_spans.append(p.arena, .{ .start = start, .end = p.last_end });
+        }
     }
 
     /// The main function before its first statement; its statements go on `stack` from 0.
@@ -338,7 +352,7 @@ pub const Parser = struct {
         while (true) {
             if (p.block_follow(true)) break;
             const is_return = p.t.kind == .kw_return;
-            try p.statement();
+            try p.top_statement();
             if (is_return) break;
             if (p.gotos.items.len == 0) return .statements;
         }
@@ -421,6 +435,7 @@ pub const Parser = struct {
     /// llex.c luaX_next.
     fn next(p: *Parser) Fail!void {
         p.lastline = p.lx.line;
+        p.last_end = p.t.end;
         if (p.has_ahead) {
             p.t = p.ahead;
             p.has_ahead = false;

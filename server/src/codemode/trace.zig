@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const model_text = @import("../harness/model_text.zig");
 const Helper = @import("helpers.zig").Helper;
+const harness_files = @import("../harness/files.zig");
 
 /// The call labels a row names; past it, a count.
 pub const CALLS_SHOWN: u32 = 3;
@@ -42,6 +43,16 @@ pub const Files = struct {
     read: *const fn (context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error!Snapshot,
     /// The path as the rows show it: relative to the workspace when it is inside it.
     display: *const fn (context: *anyopaque, path: []const u8) []const u8,
+    /// The files under a folder, each as `path/name`; null: `path` is no folder. A null
+    /// function lists no folder.
+    list: ?*const fn (context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error!?Listing = null,
+};
+
+/// The files under a folder.
+pub const Listing = struct {
+    paths: []const []const u8,
+    /// The folder holds more files than a walk gives.
+    truncated: bool,
 };
 
 /// The files of the folder `root` on `io`.
@@ -50,7 +61,19 @@ pub const Workspace = struct {
     root: []const u8,
 
     pub fn files(workspace: *Workspace) Files {
-        return .{ .context = workspace, .read = read, .display = display };
+        return .{ .context = workspace, .read = read, .display = display, .list = list };
+    }
+
+    fn list(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error!?Listing {
+        const workspace: *Workspace = @ptrCast(@alignCast(context));
+        const full = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(arena, &.{ workspace.root, path });
+        var dir = std.Io.Dir.cwd().openDir(workspace.io, full, .{}) catch return null;
+        dir.close(workspace.io);
+        const walked = try harness_files.walk(arena, workspace.io, full);
+        const paths = try arena.alloc([]const u8, walked.files.items.len);
+        const base = std.mem.trimEnd(u8, path, "/");
+        for (walked.files.items, paths) |name, *joined| joined.* = try std.fmt.allocPrint(arena, "{s}/{s}", .{ base, name });
+        return .{ .paths = paths, .truncated = walked.truncated };
     }
 
     fn read(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error!Snapshot {
@@ -247,6 +270,13 @@ pub const Trace = struct {
         if (t.inner > 0 or !ENTRIES.contains(helper)) return null;
         if (t.ops.items.len >= OPS_MAX) return null;
         try t.ops.append(arena, .{ .at = at, .label = @tagName(helper), .verify = VERIFY.contains(helper) });
+        return @intCast(t.ops.items.len - 1);
+    }
+
+    /// A row call that no helper names (a revert): its label as given.
+    pub fn label_start(t: *Trace, arena: Allocator, at: At, label: []const u8) Allocator.Error!?u32 {
+        if (t.inner > 0 or t.ops.items.len >= OPS_MAX) return null;
+        try t.ops.append(arena, .{ .at = at, .label = try arena.dupe(u8, label) });
         return @intCast(t.ops.items.len - 1);
     }
 

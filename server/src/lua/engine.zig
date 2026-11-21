@@ -110,6 +110,8 @@ pub const Options = struct {
     check: ?*const fn (ev: *Eval, tree: *const ast.Ast) Error!?[]const u8 = null,
     /// A type error that ends the run gets its note (origin.zig): codemode's runs.
     notes: bool = false,
+    /// A failed main chunk leaves its locals in `Eval.kept_slots` (codemode's resume).
+    keep: bool = false,
 };
 
 /// Runs `source` as one chunk. Text, console lines and the returned value go to the host as
@@ -127,7 +129,8 @@ pub fn run(gpa: Allocator, h: host.Host, source: []const u8, options: Options) E
         const m = p.err().message;
         return fail(h, if (m.len > 0) m else "the script does not parse");
     }
-    return run_tree_in(arena, h, p.ast, options);
+    var ev: Eval = undefined;
+    return run_tree_at(arena, &ev, h, p.ast, options);
 }
 
 /// Runs a chunk the caller parsed already: the parse that checked the script is the one that
@@ -136,27 +139,71 @@ pub fn run_tree(gpa: Allocator, h: host.Host, tree: ast.Ast, options: Options) E
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     var guard: MemGuard = .{ .inner = arena_state.allocator(), .limit = MEM_BOUND_FACTOR * options.mem_limit };
-    return run_tree_in(guard.allocator(), h, tree, options);
+    var ev: Eval = undefined;
+    return run_tree_at(guard.allocator(), &ev, h, tree, options);
 }
 
-fn run_tree_in(arena: Allocator, h: host.Host, tree: ast.Ast, options: Options) Error!End {
+/// `run_tree` in the caller's run arena and evaluator: both outlive the call, so a failed run
+/// can go on (`resume_tree`). `tree` lives as long as the evaluator.
+pub fn run_tree_at(arena: Allocator, ev: *Eval, h: host.Host, tree: ast.Ast, options: Options) Error!End {
     if (tree.nodes.len > ast.NODES_MAX) {
         const m = try std.fmt.allocPrint(arena, "the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
         return fail(h, m);
     }
-    var ev: Eval = undefined;
     try ev.init(arena, h);
     ev.lib_ctx = options.lib_ctx;
     ev.notes = options.notes;
+    ev.keep = options.keep;
     // the suspended coroutines' threads end before the run arena goes
-    defer @import("coroutine.zig").shutdown(&ev);
-    try lib.setup(&ev);
-    if (options.setup) |setup| try setup(&ev);
+    defer @import("coroutine.zig").shutdown(ev);
+    try lib.setup(ev);
+    if (options.setup) |setup| try setup(ev);
     if (options.check) |check| {
-        if (try check(&ev, &tree)) |message| return fail(h, message);
+        if (try check(ev, &tree)) |message| return fail(h, message);
     }
-    ev.main = try chunk_func(&ev, tree, options.chunk);
-    return run_main(&ev, options.on_return);
+    ev.main = try chunk_func(ev, tree, options.chunk);
+    return run_main(ev, options.on_return);
+}
+
+/// Runs `tree`'s main chunk again in the evaluator of a failed run (`run_tree_at`): the globals
+/// and every value stay, the top-level statements before `from` do not run, and the chunk's
+/// first slots hold `slots` (the locals those statements declared). The setup does not run
+/// again; `options.lib_ctx` and `h` replace the old run's. `tree` lives as long as `ev`.
+pub fn resume_tree(ev: *Eval, h: host.Host, tree: ast.Ast, from: u32, slots: []const Value, options: Options) Error!End {
+    assert(ev.cs.frames.len == 0);
+    assert(ev.co.list.len <= 1);
+    defer @import("coroutine.zig").shutdown(ev);
+    ev.host = h;
+    ev.lib_ctx = options.lib_ctx;
+    ev.keep = options.keep;
+    ev.kept_slots = null;
+    // The state of one run starts again.
+    ev.err = value.NIL;
+    ev.unsupported = false;
+    ev.stopped = false;
+    ev.exit_code = null;
+    ev.note = .{};
+    ev.ret = &.{};
+    ev.depth = 0;
+    ev.ticks = 0;
+    ev.output = 0;
+    ev.outputs = 0;
+    ev.protected = 0;
+    ev.msgh.clearRetainingCapacity();
+    ev.cs.tbc.clearRetainingCapacity();
+    ev.cs.slots.clearRetainingCapacity();
+    ev.lua_call = false;
+    ev.tail_call = false;
+    ev.builtin_lua = false;
+    ev.call_site = 0;
+    if (tree.nodes.len > ast.NODES_MAX) {
+        const m = try std.fmt.allocPrint(ev.arena, "the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
+        return fail(h, m);
+    }
+    ev.main = try chunk_func(ev, tree, options.chunk);
+    ev.resume_from = from;
+    ev.resume_slots = slots;
+    return run_main(ev, options.on_return);
 }
 
 /// Runs the main chunk of an evaluator its embedder set up (`ev.main` is set) to the end of

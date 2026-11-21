@@ -2,6 +2,9 @@
 //! parse tree against the globals the run's setup made. It refuses before any call runs, so no
 //! half-done effects remain. It finds:
 //!   - a call of a global that the globals and the script do not define;
+//!   - a call of `tools.NAME` that is no entry of the tools table and no alias of a tool;
+//!   - re.find, re.match, re.gmatch or re.gsub with a literal pattern (and flags) the regex
+//!     engine refuses;
 //!   - `local x = lines(...)` (or string.lines, string.gmatch, re.gmatch), then `#x` or `x[i]`:
 //!     x is an iterator, not a table (jsonl gives a table that reads on, so it passes);
 //!   - `local x = check{...}` (or plan_create), then `x.field`: x is the first value.
@@ -15,6 +18,7 @@ const Ast = ast_module.Ast;
 const NodeId = ast_module.NodeId;
 const value = @import("../lua/value.zig");
 const hint_module = @import("hint.zig");
+const regex_call = @import("../regex/call.zig");
 
 /// The end of the check's error: nothing ran.
 pub const PRE_CHECK_NOTE = "no code ran: the check before the run found it";
@@ -38,20 +42,56 @@ const Helper = enum {
 /// The names that make globals at run time.
 const RuntimeName = enum { _G, _ENV, load };
 
-/// What a script's own code makes: the globals it assigns, and whether it makes globals at
-/// run time.
-const Defined = struct {
+/// The re functions whose literal pattern the check compiles, with the index of their flags.
+const ReFunction = enum {
+    find,
+    match,
+    gmatch,
+    gsub,
+
+    /// re.find(s, p, init, flags), re.gmatch(s, p, flags), re.gsub(s, p, repl, n, flags).
+    fn flags_at(function: ReFunction) usize {
+        return switch (function) {
+            .find, .match => 3,
+            .gmatch => 2,
+            .gsub => 4,
+        };
+    }
+};
+
+/// The prefixes a client puts before a tool name: `tools.mcp__ymir__read` is `tools.read`.
+const TOOL_PREFIXES = [_][]const u8{ "mcp__ymir__", "ymir__" };
+
+/// NAME without the client prefix of `tools.mcp__ymir__NAME` or `tools.ymir__NAME`, or null.
+/// The prefix form names a catalog tool only, never a helper: the caller checks the name.
+pub fn unprefixed(name: []const u8) ?[]const u8 {
+    for (TOOL_PREFIXES) |prefix| {
+        if (std.mem.startsWith(u8, name, prefix)) return name[prefix.len..];
+    }
+    return null;
+}
+
+fn is_tool(name: []const u8, tool_names: []const []const u8) bool {
+    for (tool_names) |known| {
+        if (std.mem.eql(u8, known, name)) return true;
+    }
+    return false;
+}
+
+/// What a script's own code makes: the globals it assigns, its `tools.NAME` entries (as
+/// "tools.NAME"), and whether it makes globals at run time.
+pub const Defined = struct {
     assigned: std.StringHashMapUnmanaged(void) = .empty,
     runtime_names: bool = false,
 
-    fn has(defined: *const Defined, name: []const u8) bool {
+    pub fn has(defined: *const Defined, name: []const u8) bool {
         return defined.assigned.contains(name);
     }
 };
 
 /// The first problem of `tree` with its position (and a hint line where the fix is known), or
-/// null. `globals` is the run's global table after its setup.
-pub fn check(arena: Allocator, tree: *const Ast, objects: *const value.Objects, globals: value.TableId) Allocator.Error!?[]const u8 {
+/// null. `globals` is the run's global table after its setup; `tool_names` the catalog tools.
+pub fn check(arena: Allocator, tree: *const Ast, objects: *const value.Objects, globals: value.TableId, tool_names: []const []const u8) Allocator.Error!?[]const u8 {
     const defined = try defined_of(arena, tree);
     const protected = try protected_of(arena, tree);
     const kinds = tree.nodes.items(.kind);
@@ -59,7 +99,7 @@ pub fn check(arena: Allocator, tree: *const Ast, objects: *const value.Objects, 
         if (protected[index]) continue;
         const id: NodeId = @intCast(index);
         const problem = switch (kind) {
-            .call => try global_call(arena, tree, id, &defined, objects, globals),
+            .call => try call_problem(arena, tree, id, &defined, .{ .objects = objects, .globals = globals, .tool_names = tool_names }),
             .local_decl => try local_use(arena, tree, id, &defined),
             else => null,
         };
@@ -68,7 +108,7 @@ pub fn check(arena: Allocator, tree: *const Ast, objects: *const value.Objects, 
     return null;
 }
 
-fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
+pub fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
     var defined: Defined = .{};
     const kinds = tree.nodes.items(.kind);
     for (kinds, 0..) |kind, index| {
@@ -77,6 +117,9 @@ fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
             .assign => for (tree.span_ids(node.list2)) |target| {
                 const t = tree.nodes.get(target);
                 if (t.kind == .global) try defined.assigned.put(arena, tree.name_text(t.name), {});
+                if (tools_field(tree, target)) |name| {
+                    try defined.assigned.put(arena, try std.mem.concat(arena, u8, &.{ "tools.", name }), {});
+                }
             },
             .global => {
                 if (std.meta.stringToEnum(RuntimeName, tree.name_text(node.name)) != null) defined.runtime_names = true;
@@ -90,7 +133,7 @@ fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
 }
 
 /// The nodes under the arguments of a pcall or xpcall call, function bodies included.
-fn protected_of(arena: Allocator, tree: *const Ast) Allocator.Error![]bool {
+pub fn protected_of(arena: Allocator, tree: *const Ast) Allocator.Error![]bool {
     const count = tree.nodes.len;
     const protected = try arena.alloc(bool, count);
     @memset(protected, false);
@@ -121,16 +164,81 @@ fn protected_of(arena: Allocator, tree: *const Ast) Allocator.Error![]bool {
     return protected;
 }
 
-/// `NAME(...)` of a global that no setup and no assignment of the script makes.
-fn global_call(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const Defined, objects: *const value.Objects, globals: value.TableId) Allocator.Error!?[]const u8 {
+/// The names a call may reach after the run's setup.
+const Reach = struct {
+    objects: *const value.Objects,
+    globals: value.TableId,
+    tool_names: []const []const u8,
+};
+
+/// NAME in `tools.NAME` (a constant key on the global tools), else null.
+pub fn tools_field(tree: *const Ast, id: NodeId) ?[]const u8 {
+    const node = tree.nodes.get(id);
+    if (node.kind != .index or node.v == 0) return null;
+    const table = tree.nodes.get(node.a);
+    if (table.kind != .global or !std.mem.eql(u8, tree.name_text(table.name), "tools")) return null;
+    return tree.str_text(@intCast(node.v));
+}
+
+/// A call the run would fail on: `NAME(...)` of a global that no setup and no assignment of
+/// the script makes, `tools.NAME(...)` of no tool, helper or alias, or a literal re pattern
+/// the regex engine refuses.
+fn call_problem(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const Defined, reach: Reach) Allocator.Error!?[]const u8 {
     const node = tree.nodes.get(id);
     assert(node.kind == .call);
     const callee = tree.nodes.get(node.a);
-    if (callee.kind != .global or defined.runtime_names) return null;
-    const name = tree.name_text(callee.name);
-    if (defined.has(name)) return null;
-    if (value.raw_get_str(objects, globals, name).kind != .nil) return null;
-    return try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: attempt to call a nil value (global '{s}')", .{ node.line, name });
+    if (callee.kind == .global) {
+        if (defined.runtime_names) return null;
+        const name = tree.name_text(callee.name);
+        if (defined.has(name)) return null;
+        if (value.raw_get_str(reach.objects, reach.globals, name).kind != .nil) return null;
+        return try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: attempt to call a nil value (global '{s}')", .{ node.line, name });
+    }
+    if (tools_field(tree, node.a)) |name| {
+        if (defined.has("tools")) return null;
+        if (defined.has(try std.mem.concat(arena, u8, &.{ "tools.", name }))) return null;
+        const tools = value.raw_get_str(reach.objects, reach.globals, "tools");
+        if (tools.kind != .table) return null;
+        if (value.raw_get_str(reach.objects, tools.u.t, name).kind != .nil) return null;
+        if (unprefixed(name)) |base| {
+            if (is_tool(base, reach.tool_names)) return null;
+        }
+        return try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: attempt to call a nil value (field '{s}')", .{ node.line, name });
+    }
+    return re_problem(arena, tree, node, defined);
+}
+
+/// `re.FN(s, "pattern", ...)` with a literal pattern and literal or absent flags that the regex
+/// engine refuses: the error the call would raise, with the pattern.
+fn re_problem(arena: Allocator, tree: *const Ast, node: ast_module.Node, defined: *const Defined) Allocator.Error!?[]const u8 {
+    const callee = tree.nodes.get(node.a);
+    if (callee.kind != .index or callee.v == 0) return null;
+    const table = tree.nodes.get(callee.a);
+    if (table.kind != .global or !std.mem.eql(u8, tree.name_text(table.name), "re") or defined.has("re")) return null;
+    const function = std.meta.stringToEnum(ReFunction, tree.str_text(@intCast(callee.v))) orelse return null;
+    const args = tree.span_ids(node.list);
+    if (args.len < 2) return null;
+    const pattern_node = tree.nodes.get(args[1]);
+    if (pattern_node.kind != .string) return null;
+    var flags: []const u8 = "";
+    const flags_at = function.flags_at();
+    if (args.len > flags_at) {
+        const flags_node = tree.nodes.get(args[flags_at]);
+        switch (flags_node.kind) {
+            .string => flags = tree.str_text(@intCast(flags_node.v)),
+            .nil => {},
+            else => return null,
+        }
+    }
+    const pattern = tree.str_text(@intCast(pattern_node.v));
+    var result: regex_call.Result = .{};
+    defer result.deinit(arena);
+    var diagnostics: regex_call.Diagnostics = .{};
+    regex_call.run(arena, .{ .op = 'f', .flags = flags, .pattern = pattern, .s = "" }, &result, &diagnostics) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |e| return try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: re.{t}: \"{f}\": {s}", .{ node.line, function, std.zig.fmtString(pattern), regex_call.describe(e, diagnostics) }),
+    };
+    return null;
 }
 
 /// `local x = <an iterator maker or a helper with values>`: the first use of x that the value

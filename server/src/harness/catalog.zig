@@ -90,12 +90,12 @@ pub const INTERRUPTED = agent_tools.INTERRUPTED;
 pub const TOOLS = [KIND_COUNT]Tool{
     .{
         .name = "read",
-        .description = "Read a text file; every line is numbered. offset: first line (1-based); limit: lines (at most 2000). raw=true: the exact bytes. symbol or symbols: definitions by name (a folder path searches it); outline=true: the definitions; region=N: the one holding line N; callers=true: who calls symbol.",
+        .description = "Read a text file; every line is numbered. offset: first line (1-based); limit: lines (at most 2000). raw=true: the exact bytes; with offset, a page of whole lines (details next and next_byte; byte: where line offset starts). symbol or symbols: definitions by name (a folder path searches it); outline=true: the definitions; region=N: the one holding line N; callers=true: who calls symbol.",
         .schema_json =
-        \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"raw":{"type":"boolean"},"symbol":{"type":"string"},"symbols":{"type":"array","items":{"type":"string"}},"outline":{"type":"boolean"},"region":{"type":"integer"},"callers":{"type":"boolean"}},"required":["path"]}
+        \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"raw":{"type":"boolean"},"byte":{"type":"integer"},"symbol":{"type":"string"},"symbols":{"type":"array","items":{"type":"string"}},"outline":{"type":"boolean"},"region":{"type":"integer"},"callers":{"type":"boolean"}},"required":["path"]}
         ,
         .effect = .read,
-        .fields = &.{ "path", "offset", "limit", "raw", "symbol", "symbols", "outline", "region", "callers" },
+        .fields = &.{ "path", "offset", "limit", "raw", "byte", "symbol", "symbols", "outline", "region", "callers" },
         .path_scoped = true,
     },
     .{

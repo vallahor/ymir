@@ -205,6 +205,9 @@ pub const Options = struct {
 };
 
 /// The parse of one chunk. Every list is allocated in the parse's arena.
+/// The source bytes of one top-level statement: from its first token to the end of its last.
+pub const TopSpan = struct { start: u32, end: u32 };
+
 pub const Ast = struct {
     source: []const u8 = "",
     nodes: std.MultiArrayList(Node) = .empty,
@@ -218,6 +221,8 @@ pub const Ast = struct {
     name_table: []u32 = &.{}, // open addressing: NameId, 0 empty
     main: ProtoId = 0,
     body: NodeId = 0, // the chunk's block, when done
+    /// The source bytes of each main-block statement node, in the order of the chunk's list.
+    top_spans: std.ArrayList(TopSpan) = .empty,
 
     pub fn span_ids(ast: *const Ast, span: Span) []const u32 {
         return ast.ids.items[span.start..][0..span.len];
