@@ -26,6 +26,7 @@ pub const wire = struct {
     pub const errors = @import("wire/errors.zig");
     pub const protocol = @import("wire/protocol.zig");
     pub const event = @import("wire/event.zig");
+    pub const envelope = @import("wire/envelope.zig");
 };
 pub const script = @import("script.zig");
 
@@ -42,6 +43,7 @@ test {
     _ = wire.errors;
     _ = wire.protocol;
     _ = wire.event;
+    _ = wire.envelope;
     _ = @import("wire/golden_test.zig");
     _ = clock;
     _ = loop;

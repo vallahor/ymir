@@ -26,6 +26,16 @@ pub const SnapshotMode = enum { auto, full, none };
 pub const SettingLayer = enum { default, global, project_shared, project, session };
 pub const WriteScope = enum { session, project, global };
 pub const NoticeLevel = enum { info, warning, @"error" };
+pub const SettingType = enum { string, integer, number, boolean, array, object };
+/// What a server request asks: tool, command and file_change go with `request/approval`, the
+/// others are the dialogs of `request/dialog`.
+pub const RequestKind = enum { tool, command, file_change, select, confirm, input, editor };
+/// The answer to an approval request on the wire (request/respond, request.resolved). Session
+/// and project grants go to that settings layer.
+pub const ApprovalDecision = enum { once, session, project, deny, cancel };
+pub const FileChangeKind = enum { add, modify, delete, rename };
+pub const FsKind = enum { file, dir, link };
+pub const VcsKind = enum { git, jj };
 pub const ItemKind = enum {
     user_message,
     agent_message,
@@ -210,12 +220,165 @@ pub const ToolCallData = struct {
     };
 };
 
+pub const ReasoningData = struct {
+    text: []const u8,
+    redacted: bool = false,
+    pub const omit_empty = .{"redacted"};
+};
+
+pub const CommandData = struct {
+    command: []const u8,
+    /// `!!cmd`: kept out of the context.
+    exclude: bool = false,
+    output: []const u8 = "",
+    exit: ?i64 = null,
+    pub const omit_empty = .{ "exclude", "output" };
+};
+
+pub const FileChangeData = struct {
+    path: []const u8,
+    kind: FileChangeKind,
+    diff: []const u8,
+};
+
+/// A `request` item: the request and, when answered, its answer.
+pub const RequestData = struct {
+    request: Request,
+    answer: ?RequestResolvedData = null,
+};
+
+pub const NoticeData = struct {
+    level: NoticeLevel,
+    text: []const u8,
+    /// What said it.
+    code: ?[]const u8 = null,
+    /// The code's parts; a client words the notice from them.
+    @"x-ymir/args": []const []const u8 = &.{},
+    pub const omit_empty = .{"x-ymir/args"};
+};
+
+pub const MailData = struct {
+    from: []const u8,
+    hops: i64,
+    chain: []const []const u8 = &.{},
+    text: []const u8,
+    refs: []const []const u8 = &.{},
+    pub const omit_empty = .{ "chain", "refs" };
+};
+
+pub const CompactionData = struct {
+    summary: []const u8,
+    /// -1: not measured.
+    tokens_before: i64,
+    /// -1: not measured.
+    tokens_after: i64,
+    /// manual, threshold or overflow.
+    @"x-ymir/reason": []const u8 = "",
+    @"x-ymir/reduction_kind": []const u8 = "",
+    /// Status failed: why.
+    @"x-ymir/error": []const u8 = "",
+    /// Status failed: cancelled, nothing happened.
+    @"x-ymir/aborted": bool = false,
+    /// The same compaction again: no status line.
+    @"x-ymir/quiet": bool = false,
+    pub const omit_empty = .{ "x-ymir/reason", "x-ymir/reduction_kind", "x-ymir/error", "x-ymir/aborted", "x-ymir/quiet" };
+};
+
+/// An agent's custom message: a display row, or a skill mark.
+pub const XCustomData = struct {
+    custom_type: []const u8,
+    display: bool = false,
+    text: []const u8 = "",
+    details: Raw = .{},
+    pub const omit_empty = .{ "display", "text", "details" };
+};
+
+pub const SeqRange = struct {
+    from_seq: i64,
+    to_seq: i64,
+};
+
+pub const ReferenceData = struct {
+    ref: []const u8,
+    range: ?SeqRange = null,
+    summary: ?[]const u8 = null,
+};
+
+pub const WorkerData = struct {
+    session: []const u8,
+    plan: ?i64 = null,
+    step: ?i64 = null,
+};
+
+/// The data type of an item kind.
+pub fn ItemData(comptime kind: ItemKind) type {
+    return switch (kind) {
+        .user_message => UserMessageData,
+        .agent_message => AgentMessageData,
+        .reasoning => ReasoningData,
+        .tool_call => ToolCallData,
+        .command => CommandData,
+        .file_change => FileChangeData,
+        .request => RequestData,
+        .notice => NoticeData,
+        .mail => MailData,
+        .compaction => CompactionData,
+        .reference => ReferenceData,
+        .worker => WorkerData,
+        .@"x-ymir/custom" => XCustomData,
+    };
+}
+
+/// An approval or a dialog: the params of `request/approval` and `request/dialog`, and an
+/// entry of a snapshot.
+pub const Request = struct {
+    request: []const u8,
+    session: []const u8,
+    item: ?[]const u8 = null,
+    kind: RequestKind,
+    /// Approvals: what runs.
+    reason: []const u8 = "",
+    /// Dialogs.
+    title: []const u8 = "",
+    /// Dialogs.
+    message: []const u8 = "",
+    /// Select.
+    options: []const []const u8 = &.{},
+    /// Input, editor, confirm.
+    default: Raw = .{},
+    /// Approvals.
+    available_decisions: []const ApprovalDecision = &.{},
+    /// The agent answers the request itself after this time (0: never).
+    @"x-ymir/timeout_ms": i64 = 0,
+    pub const omit_empty = .{ "reason", "title", "message", "options", "default", "available_decisions", "x-ymir/timeout_ms" };
+};
+
 pub const QueueEntry = struct {
     id: []const u8,
     author: Author,
     text: []const u8,
     mode: TurnMode,
     at: []const u8,
+};
+
+pub const MailEntry = struct {
+    id: []const u8,
+    from: []const u8,
+    text: []const u8,
+    at: []const u8,
+    hops: i64 = 0,
+    refs: []const []const u8 = &.{},
+    pub const omit_empty = .{ "hops", "refs" };
+};
+
+pub const WorkerInfo = struct {
+    session: []const u8,
+    state: []const u8,
+    plan: ?i64 = null,
+    step: ?i64 = null,
+    model: []const u8 = "",
+    usage: ?Usage = null,
+    pub const omit_empty = .{"model"};
 };
 
 pub const Presence = struct {
@@ -280,6 +443,47 @@ pub const ItemDeltaData = struct {
     text: []const u8,
 };
 
+pub const ItemUpdatedData = struct {
+    item: []const u8,
+    status_text: ?[]const u8 = null,
+    progress: ?f64 = null,
+    /// A display while the call runs; never part of the tool call's data.
+    @"x-ymir/lua_display": Raw = .{},
+    pub const omit_empty = .{"x-ymir/lua_display"};
+};
+
+pub const RequestResolvedData = struct {
+    request: []const u8,
+    /// An `ApprovalDecision` for approvals, a `DialogResult` for dialogs.
+    decision: Raw,
+    author: Author,
+};
+
+pub const SettingsUpdatedData = struct {
+    scope: WriteScope,
+    key: []const u8,
+    /// null: the override is gone.
+    value: Raw,
+    rev: i64,
+    /// The value is in the scope's database (false: memory only, or an import).
+    stored: bool = false,
+    pub const omit_empty = .{"stored"};
+};
+
+pub const InboxUpdatedData = struct {
+    count: i64,
+    items: []const MailEntry = &.{},
+    pub const omit_empty = .{"items"};
+};
+
+pub const WorkerUpdatedData = struct {
+    session: []const u8,
+    state: []const u8,
+    plan: ?i64 = null,
+    step: ?i64 = null,
+    usage: ?Usage = null,
+};
+
 pub const RetryStatus = struct {
     attempt: i64,
     max: i64,
@@ -309,10 +513,56 @@ pub const StatusUpdatedData = struct {
     pub const omit_empty = .{"widgets"};
 };
 
+pub const StatsUpdatedData = struct {
+    /// Null: not measured, which differs from 0.
+    context_tokens: ?i64 = null,
+    context_window: i64,
+    cost: f64,
+};
+
 pub const ResyncData = struct {
     reason: []const u8,
     last_seq: i64,
 };
+
+pub const PtyOutputData = struct {
+    pty: []const u8,
+    base64: []const u8,
+};
+
+/// The main agent asks for an oracle (end false), or the oracle can go (end true).
+pub const XOracleData = struct {
+    end: bool,
+    session: []const u8,
+    seed: []const u8,
+    generation: i64,
+    asking: bool,
+    calls: []const i64,
+};
+
+/// The data type of an event type.
+pub fn EventData(comptime event_type: EventType) type {
+    return switch (event_type) {
+        .@"session.updated" => SessionUpdatedData,
+        .@"turn.started" => Turn,
+        .@"turn.completed" => TurnCompletedData,
+        .@"item.started", .@"item.completed" => Item,
+        .@"item.delta" => ItemDeltaData,
+        .@"item.updated" => ItemUpdatedData,
+        .@"queue.updated" => []const QueueEntry,
+        .@"request.opened" => Request,
+        .@"request.resolved" => RequestResolvedData,
+        .@"settings.updated" => SettingsUpdatedData,
+        .@"inbox.updated" => InboxUpdatedData,
+        .@"worker.updated" => WorkerUpdatedData,
+        .@"presence.updated" => []const Presence,
+        .@"status.updated" => StatusUpdatedData,
+        .@"stats.updated" => StatsUpdatedData,
+        .resync => ResyncData,
+        .@"x-ymir/pty.output" => PtyOutputData,
+        .@"x-ymir/oracle" => XOracleData,
+    };
+}
 
 // Methods
 
@@ -327,6 +577,11 @@ pub const SessionIdResult = struct {
 };
 
 pub const SeqResult = struct {
+    seq: i64,
+};
+
+pub const ItemResult = struct {
+    item: []const u8,
     seq: i64,
 };
 
@@ -483,9 +738,9 @@ pub const Snapshot = struct {
     turn: ?Turn = null,
     items: []const Item = &.{},
     queue: []const QueueEntry = &.{},
-    requests: []const Raw = &.{},
+    requests: []const Request = &.{},
     settings: []const SettingValue = &.{},
-    workers: []const Raw = &.{},
+    workers: []const WorkerInfo = &.{},
     presence: []const Presence = &.{},
     history_cursor: ?[]const u8 = null,
     @"x-ymir/skills": []const SnapshotSkill = &.{},
@@ -523,3 +778,706 @@ pub const SessionUpdateResult = struct {
     session: Session,
     seq: i64,
 };
+
+pub const PolicyLogParams = struct {
+    session: []const u8,
+    /// Default 100, at most 1000.
+    limit: ?i64 = null,
+};
+
+/// A security-policy audit row of the session.
+pub const PolicyEvent = struct {
+    id: i64,
+    at: i64,
+    run: []const u8,
+    call_id: []const u8,
+    tool: []const u8,
+    action: []const u8,
+    decision: []const u8,
+    rule: []const u8,
+    layer: []const u8,
+    answer: []const u8,
+    answered_by: []const u8,
+    answered_at: i64,
+    note: []const u8,
+};
+
+pub const PolicyLogResult = struct {
+    events: []const PolicyEvent = &.{},
+    pub const omit_empty = .{"events"};
+};
+
+pub const ItemsParams = struct {
+    session: []const u8,
+    before: ?[]const u8 = null,
+    /// At most 200.
+    limit: ?i64 = null,
+    kinds: []const ItemKind = &.{},
+    pub const omit_empty = .{"kinds"};
+};
+
+pub const ItemsResult = struct {
+    items: []const Item = &.{},
+    next: ?[]const u8 = null,
+    pub const omit_empty = .{"items"};
+};
+
+pub const ProjectSessionsParams = struct {
+    project: []const u8,
+    limit: ?i64 = null,
+    before: ?[]const u8 = null,
+};
+
+pub const SessionSummary = struct {
+    id: []const u8,
+    title: []const u8,
+    parent: ?ParentRef = null,
+    last_active: []const u8,
+    status: SessionStatus,
+};
+
+pub const ProjectSessionsResult = struct {
+    sessions: []const SessionSummary = &.{},
+    next: ?[]const u8 = null,
+    pub const omit_empty = .{"sessions"};
+};
+
+pub const TurnInterruptParams = struct {
+    session: []const u8,
+    /// The next turn to start.
+    then: ?Input = null,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const QueueResult = struct {
+    queue: []const QueueEntry = &.{},
+    pub const omit_empty = .{"queue"};
+};
+
+pub const QueueCancelParams = struct {
+    session: []const u8,
+    id: []const u8,
+    client_request_id: ?[]const u8 = null,
+};
+
+/// The params of a mutating method that needs only the session.
+pub const MutateParams = struct {
+    session: []const u8,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const QueueClearResult = struct {
+    withdrawn: []const QueueEntry = &.{},
+    seq: i64,
+    pub const omit_empty = .{"withdrawn"};
+};
+
+pub const CommandExecParams = struct {
+    session: []const u8,
+    command: []const u8,
+    exclude: bool = false,
+    client_request_id: ?[]const u8 = null,
+    pub const omit_empty = .{"exclude"};
+};
+
+pub const CommandInterruptParams = struct {
+    session: []const u8,
+    item: []const u8,
+};
+
+pub const ModelInfo = struct {
+    provider: []const u8,
+    id: []const u8,
+    name: []const u8,
+    context_window: i64,
+};
+
+pub const ModelListResult = struct {
+    models: []const ModelInfo = &.{},
+    pub const omit_empty = .{"models"};
+};
+
+/// `source`: who serves the command ("extension": the agent's own; "prompt": a template).
+pub const CommandInfo = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    source: []const u8 = "",
+    pub const omit_empty = .{ "description", "source" };
+};
+
+/// `path`: the skill's SKILL.md.
+pub const SkillInfo = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    path: []const u8 = "",
+    on: bool,
+    pub const omit_empty = .{ "description", "path" };
+};
+
+pub const CommandsListResult = struct {
+    commands: []const CommandInfo = &.{},
+    skills: []const SkillInfo = &.{},
+    pub const omit_empty = .{ "commands", "skills" };
+};
+
+pub const SkillsSetParams = struct {
+    session: []const u8,
+    name: []const u8,
+    on: bool,
+};
+
+pub const ForkParams = struct {
+    session: []const u8,
+    before_item: ?[]const u8 = null,
+    /// One of `before_item` and `through_turn`.
+    through_turn: ?[]const u8 = null,
+    title: ?[]const u8 = null,
+    /// "btw" or "oracle": a side session, out of session lists.
+    side: ?[]const u8 = null,
+    /// Side "oracle": the context snapshot file it starts from.
+    seed: ?[]const u8 = null,
+};
+
+pub const RevertParams = struct {
+    session: []const u8,
+    to_item: []const u8,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const AttachParams = struct {
+    session: []const u8,
+    /// A link or a session id.
+    ref: []const u8,
+    range: ?SeqRange = null,
+    summary: bool = false,
+    pub const omit_empty = .{"summary"};
+};
+
+pub const WorkersListResult = struct {
+    workers: []const WorkerInfo = &.{},
+    pub const omit_empty = .{"workers"};
+};
+
+pub const WorkersStartParams = struct {
+    /// The supervisor's session.
+    session: []const u8,
+    task: []const u8,
+    plan: ?i64 = null,
+    step: ?i64 = null,
+    model: ?[]const u8 = null,
+};
+
+pub const PlanReadParams = struct {
+    project: []const u8,
+    plan: ?i64 = null,
+};
+
+pub const PlanStep = struct {
+    step: i64,
+    title: []const u8,
+    state: []const u8,
+    /// The worker's session.
+    worker: ?[]const u8 = null,
+};
+
+pub const Plan = struct {
+    id: i64,
+    title: []const u8,
+    state: []const u8,
+    steps: []const PlanStep = &.{},
+    pub const omit_empty = .{"steps"};
+};
+
+pub const PlanReadResult = struct {
+    plans: []const Plan = &.{},
+    pub const omit_empty = .{"plans"};
+};
+
+pub const InboxResult = struct {
+    items: []const MailEntry = &.{},
+    pub const omit_empty = .{"items"};
+};
+
+pub const InboxReleaseParams = struct {
+    session: []const u8,
+    /// None: all.
+    ids: []const []const u8 = &.{},
+    pub const omit_empty = .{"ids"};
+};
+
+/// The open params of experimental methods: their shapes are not fixed in version 1.
+pub const XParams = struct {
+    session: []const u8,
+    value: Raw = .{},
+    pub const omit_empty = .{"value"};
+};
+
+pub const PluginCommandParams = struct {
+    session: []const u8,
+    plugin: []const u8,
+    command: []const u8,
+    args: Raw = .{},
+    pub const omit_empty = .{"args"};
+};
+
+/// The open result of experimental methods.
+pub const XResult = struct {
+    value: Raw = .{},
+    pub const omit_empty = .{"value"};
+};
+
+pub const MailSendParams = struct {
+    /// The sender.
+    session: []const u8,
+    /// "peer:<label>" or a session.
+    to: []const u8,
+    text: []const u8,
+    refs: []const []const u8 = &.{},
+    hops: ?i64 = null,
+    chain: []const []const u8 = &.{},
+    /// `mail/call` only.
+    timeout_ms: ?i64 = null,
+    pub const omit_empty = .{ "refs", "chain" };
+};
+
+pub const MailIdResult = struct {
+    id: []const u8,
+};
+
+pub const MailCallResult = struct {
+    reply: ?MailEntry = null,
+    timeout: bool = false,
+    pub const omit_empty = .{"timeout"};
+};
+
+pub const MailReplyParams = struct {
+    session: []const u8,
+    /// A mail id.
+    to: []const u8,
+    text: []const u8,
+};
+
+pub const PresenceResult = struct {
+    presence: []const Presence = &.{},
+    pub const omit_empty = .{"presence"};
+};
+
+pub const ShareCreateParams = struct {
+    session: []const u8,
+    level: Level,
+    label: []const u8,
+    /// Seconds.
+    expires_in: ?i64 = null,
+    from_now: bool = false,
+    pub const omit_empty = .{"from_now"};
+};
+
+pub const LinkInfo = struct {
+    id: []const u8,
+    label: []const u8,
+    level: Level,
+    created_at: []const u8,
+    expires_at: ?[]const u8 = null,
+    from_seq: ?i64 = null,
+};
+
+pub const ShareCreateResult = struct {
+    link: LinkInfo,
+    /// Holds the token; shown once.
+    url: []const u8,
+    token: []const u8,
+};
+
+pub const ShareListResult = struct {
+    links: []const LinkInfo = &.{},
+    pub const omit_empty = .{"links"};
+};
+
+pub const ShareRevokeParams = struct {
+    session: []const u8,
+    id: []const u8,
+};
+
+/// With `scope`: that layer's raw values only; without: the effective values with their chains.
+pub const SettingsReadParams = struct {
+    session: []const u8,
+    scope: ?SettingLayer = null,
+    keys: []const []const u8 = &.{},
+    pub const omit_empty = .{"keys"};
+};
+
+pub const SettingsReadResult = struct {
+    settings: []const SettingValue = &.{},
+    pub const omit_empty = .{"settings"};
+};
+
+/// `values`: key to value, null removes the override; or one `key` and its `value`.
+pub const SettingsWriteParams = struct {
+    session: []const u8,
+    scope: WriteScope,
+    values: Raw = .{},
+    key: []const u8 = "",
+    value: Raw = .{},
+    client_request_id: ?[]const u8 = null,
+    pub const omit_empty = .{ "values", "key", "value" };
+};
+
+pub const SettingsWriteResult = struct {
+    rev: i64,
+    seq: i64,
+};
+
+pub const SettingSchema = struct {
+    key: []const u8,
+    type: SettingType,
+    scopes: []const SettingLayer,
+    default: Raw = .{},
+    pub const omit_empty = .{"default"};
+};
+
+pub const SettingsSchemaResult = struct {
+    settings: []const SettingSchema = &.{},
+    pub const omit_empty = .{"settings"};
+};
+
+pub const ApprovalResult = struct {
+    decision: ApprovalDecision,
+};
+
+pub const DialogResult = struct {
+    value: Raw = .{},
+    cancelled: bool = false,
+    pub const omit_empty = .{ "value", "cancelled" };
+};
+
+/// `decision`: an approval's decision name or a `DialogResult`.
+pub const RespondParams = struct {
+    session: []const u8,
+    request: []const u8,
+    decision: Raw,
+};
+
+pub const FsListParams = struct {
+    session: []const u8,
+    path: []const u8,
+    glob: ?[]const u8 = null,
+    limit: ?i64 = null,
+};
+
+pub const FsEntry = struct {
+    path: []const u8,
+    kind: FsKind,
+    size: i64,
+};
+
+pub const FsListResult = struct {
+    entries: []const FsEntry = &.{},
+    pub const omit_empty = .{"entries"};
+};
+
+pub const ByteRange = struct {
+    offset: i64,
+    length: i64,
+};
+
+pub const FsReadParams = struct {
+    session: []const u8,
+    path: []const u8,
+    range: ?ByteRange = null,
+};
+
+/// `text` for UTF-8 files, `base64` otherwise.
+pub const FsReadResult = struct {
+    text: ?[]const u8 = null,
+    base64: ?[]const u8 = null,
+    size: i64,
+};
+
+pub const FsWriteParams = struct {
+    session: []const u8,
+    path: []const u8,
+    base64: []const u8,
+};
+
+pub const VcsChange = struct {
+    path: []const u8,
+    /// The porcelain letters of git, or the jj state.
+    status: []const u8,
+};
+
+pub const VcsStatusResult = struct {
+    kind: VcsKind,
+    branch: []const u8,
+    changes: []const VcsChange = &.{},
+    pub const omit_empty = .{"changes"};
+};
+
+pub const VcsDiffParams = struct {
+    session: []const u8,
+    path: ?[]const u8 = null,
+    against: ?[]const u8 = null,
+};
+
+pub const VcsDiffResult = struct {
+    diff: []const u8,
+};
+
+pub const PtyOpenParams = struct {
+    session: []const u8,
+    cols: i64,
+    rows: i64,
+    command: ?[]const u8 = null,
+};
+
+pub const PtyOpenResult = struct {
+    pty: []const u8,
+};
+
+pub const PtyWriteParams = struct {
+    session: []const u8,
+    pty: []const u8,
+    base64: []const u8,
+};
+
+pub const PtyResizeParams = struct {
+    session: []const u8,
+    pty: []const u8,
+    cols: i64,
+    rows: i64,
+};
+
+/// The params and result types of a method; `result` is null for a notification.
+pub const MethodTypes = struct {
+    name: []const u8,
+    params: type,
+    result: ?type,
+};
+
+fn types(name: []const u8, comptime Params: type, comptime Result: ?type) MethodTypes {
+    return .{ .name = name, .params = Params, .result = Result };
+}
+
+/// The params and result types of every method of `methods.table`, in table order.
+pub const method_types = [_]MethodTypes{
+    types("initialize", InitializeParams, InitializeResult),
+    types("initialized", Empty, null),
+    types("event", Event, null),
+    types("session/read", SessionParams, SessionReadResult),
+    types("session/subscribe", SubscribeParams, SubscribeResult),
+    types("session/unsubscribe", SessionParams, Empty),
+    types("session/items", ItemsParams, ItemsResult),
+    types("session/update", SessionUpdateParams, SessionUpdateResult),
+    types("session/stats", SessionParams, SessionStats),
+    types("session/policy_log", PolicyLogParams, PolicyLogResult),
+    types("session/end", SessionParams, Empty),
+    types("project/sessions", ProjectSessionsParams, ProjectSessionsResult),
+    types("session/create", SessionCreateParams, SessionIdResult),
+    types("session/close", SessionCloseParams, SessionCloseResult),
+    types("turn/start", TurnStartParams, TurnStartResult),
+    types("turn/interrupt", TurnInterruptParams, SeqResult),
+    types("queue/list", SessionParams, QueueResult),
+    types("queue/cancel", QueueCancelParams, SeqResult),
+    types("queue/clear", MutateParams, QueueClearResult),
+    types("command/exec", CommandExecParams, ItemResult),
+    types("command/interrupt", CommandInterruptParams, SeqResult),
+    types("model/list", SessionParams, ModelListResult),
+    types("commands/list", SessionParams, CommandsListResult),
+    types("skills/set", SkillsSetParams, SeqResult),
+    types("context/compact", MutateParams, ItemResult),
+    types("context/fold", MutateParams, ItemResult),
+    types("session/fork", ForkParams, SessionIdResult),
+    types("session/revert", RevertParams, SeqResult),
+    types("session/unrevert", MutateParams, SeqResult),
+    types("context/attach", AttachParams, ItemResult),
+    types("workers/list", SessionParams, WorkersListResult),
+    types("workers/start", WorkersStartParams, SessionIdResult),
+    types("workers/resume", SessionParams, Empty),
+    types("workers/pause", SessionParams, Empty),
+    types("workers/cancel", SessionParams, Empty),
+    types("workers/discard", SessionParams, Empty),
+    types("plan/read", PlanReadParams, PlanReadResult),
+    types("inbox/list", SessionParams, InboxResult),
+    types("inbox/release", InboxReleaseParams, SeqResult),
+    types("x-ymir/continuation", XParams, XResult),
+    types("mail/send", MailSendParams, MailIdResult),
+    types("mail/call", MailSendParams, MailCallResult),
+    types("mail/reply", MailReplyParams, MailIdResult),
+    types("participants/list", SessionParams, PresenceResult),
+    types("share/create", ShareCreateParams, ShareCreateResult),
+    types("share/list", SessionParams, ShareListResult),
+    types("share/revoke", ShareRevokeParams, Empty),
+    types("settings/read", SettingsReadParams, SettingsReadResult),
+    types("settings/write", SettingsWriteParams, SettingsWriteResult),
+    types("settings/schema", SessionParams, SettingsSchemaResult),
+    types("request/approval", Request, ApprovalResult),
+    types("request/dialog", Request, DialogResult),
+    types("request/respond", RespondParams, SeqResult),
+    types("fs/list", FsListParams, FsListResult),
+    types("fs/read", FsReadParams, FsReadResult),
+    types("fs/write", FsWriteParams, Empty),
+    types("vcs/status", SessionParams, VcsStatusResult),
+    types("vcs/diff", VcsDiffParams, VcsDiffResult),
+    types("x-ymir/pty/open", PtyOpenParams, PtyOpenResult),
+    types("x-ymir/pty/write", PtyWriteParams, Empty),
+    types("x-ymir/pty/resize", PtyResizeParams, Empty),
+    types("x-ymir/mcp/inspect", SessionParams, XResult),
+    types("x-ymir/mcp/reload", SessionParams, XResult),
+    types("x-ymir/plugin/inspect", SessionParams, XResult),
+    types("x-ymir/plugin/reload", SessionParams, XResult),
+    types("x-ymir/plugin/command", PluginCommandParams, XResult),
+    types("x-ymir/settings/reload", SessionParams, XResult),
+    types("x-ymir/payload", XParams, XResult),
+    types("x-ymir/oracle", XParams, XResult),
+    types("x-ymir/continue_at", XParams, XResult),
+    types("x-ymir/usage", XParams, XResult),
+};
+
+comptime {
+    // One row per method of the table, in the same order; a notification has no result.
+    @setEvalBranchQuota(method_types.len * 256);
+    if (method_types.len != methods.table.len) @compileError("method_types and methods.table differ in length");
+    for (method_types, methods.table) |row, method| {
+        if (!std.mem.eql(u8, row.name, method.name)) @compileError("method_types row out of order: " ++ row.name);
+        if ((row.result == null) != method.flags.notification) @compileError("result of a notification: " ++ row.name);
+    }
+}
+
+const testing = std.testing;
+const errors = @import("errors.zig");
+
+/// A value with every member set: optionals and slices hold one value down to a depth of 4.
+fn fill(comptime T: type, arena: std.mem.Allocator, depth: u32) error{OutOfMemory}!T {
+    if (T == Raw) return .{ .json = "{\"k\":[1,\"t\\u2028\"]}" };
+    switch (@typeInfo(T)) {
+        .bool => return true,
+        .int => return 7,
+        .float => return 1.5,
+        .@"enum" => {
+            const values = comptime std.enums.values(T);
+            return values[values.len - 1];
+        },
+        .optional => |optional| {
+            if (depth > 4) return null;
+            return try fill(optional.child, arena, depth + 1);
+        },
+        .pointer => |pointer| {
+            if (pointer.child == u8) return "s \"é\"\n\u{2028}\u{2029}\x01";
+            if (depth > 4) return &.{};
+            const items = try arena.alloc(pointer.child, 1);
+            items[0] = try fill(pointer.child, arena, depth + 1);
+            return items;
+        },
+        .@"struct" => |info| {
+            var value: T = undefined;
+            _ = &value;
+            inline for (info.field_names, info.field_types) |name, Field| {
+                @field(value, name) = try fill(Field, arena, depth);
+            }
+            return value;
+        },
+        else => @compileError("fill has no value for " ++ @typeName(T)),
+    }
+}
+
+/// Encode, decode, encode: the two encodings are equal and hold no raw LF.
+fn round_trip(comptime T: type, filled: bool, arena: std.mem.Allocator) !void {
+    const value: T = if (filled) try fill(T, arena, 0) else std.mem.zeroes(T);
+    var first: std.Io.Writer.Allocating = .init(arena);
+    try codec.encode(&first.writer, value);
+    var diagnostic: codec.Diagnostic = .{};
+    const decoded = codec.decode(T, arena, first.written(), &diagnostic) catch |err| {
+        std.debug.print("{s}: decode failed at {s}: {s}\n{s}\n", .{ @typeName(T), diagnostic.path(), diagnostic.reason, first.written() });
+        return err;
+    };
+    var second: std.Io.Writer.Allocating = .init(arena);
+    try codec.encode(&second.writer, decoded);
+    testing.expectEqualStrings(first.written(), second.written()) catch |err| {
+        std.debug.print("{s}: the round trip differs\n", .{@typeName(T)});
+        return err;
+    };
+    try testing.expect(std.mem.findScalar(u8, first.written(), '\n') == null);
+}
+
+test "protocol: every message round-trips, empty and filled" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]bool{ false, true }) |filled| {
+        inline for (method_types) |row| {
+            try round_trip(row.params, filled, arena);
+            if (row.result) |Result| try round_trip(Result, filled, arena);
+        }
+        inline for (comptime std.enums.values(EventType)) |event_type| {
+            try round_trip(EventData(event_type), filled, arena);
+        }
+        inline for (comptime std.enums.values(ItemKind)) |kind| {
+            try round_trip(ItemData(kind), filled, arena);
+        }
+        try round_trip(errors.RpcError, filled, arena);
+    }
+}
+
+test "protocol: decode rules" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Unknown members are skipped; a missing optional is null; an absent omit_empty member is zero.
+    var start = try codec.decode(TurnStartParams, arena,
+        \\{"session":"s1","input":{"text":"hi","later":[1]},"zzz":{"a":null}}
+    , null);
+    try testing.expectEqualStrings("hi", start.input.text);
+    try testing.expect(start.mode == null);
+    try testing.expectEqual(@as(usize, 0), start.input.images.len);
+    // Enums go by their wire names.
+    start = try codec.decode(TurnStartParams, arena,
+        \\{"session":"s1","input":{"text":""},"mode":"steer"}
+    , null);
+    try testing.expectEqual(TurnMode.steer, start.mode.?);
+    try expect_json("\"queue\"", TurnMode.queue);
+    try expect_json("\"item.delta\"", EventType.@"item.delta");
+    // A null optional is null; an absent defaulted member takes its default.
+    const subscribe = try codec.decode(SubscribeParams, arena, "{\"session\":\"s\",\"after_seq\":null}", null);
+    try testing.expect(subscribe.after_seq == null);
+    try testing.expectEqual(SnapshotMode.auto, subscribe.snapshot);
+
+    const cases = [_]struct { text: []const u8, path: []const u8, reason: []const u8 }{
+        .{ .text = "{\"input\":{\"text\":\"x\"}}", .path = "session", .reason = "missing" },
+        .{ .text = "{\"session\":\"s\",\"input\":{\"text\":\"x\",\"images\":[{\"mime_type\":\"image/png\"}]}}", .path = "input.images[0].base64", .reason = "missing" },
+        .{ .text = "{\"session\":\"s\",\"input\":{\"text\":\"x\"},\"mode\":\"later\"}", .path = "mode", .reason = "unknown name" },
+        .{ .text = "{\"session\":7,\"input\":{\"text\":\"x\"}}", .path = "session", .reason = "expected a string" },
+        .{ .text = "{\"session\":\"s\",\"input\":[]}", .path = "input", .reason = "expected an object" },
+        .{ .text = "{\"session\":null,\"input\":{\"text\":\"x\"}}", .path = "session", .reason = "expected a string" },
+    };
+    for (cases) |case| {
+        var diagnostic: codec.Diagnostic = .{};
+        if (codec.decode(TurnStartParams, arena, case.text, &diagnostic)) |_| {
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        try testing.expectEqualStrings(case.path, diagnostic.path());
+        try testing.expectEqualStrings(case.reason, diagnostic.reason);
+    }
+    // Integers: a whole number with a fraction part is read; a fraction or a value out of range fails.
+    const items = try codec.decode(ItemsParams, arena, "{\"session\":\"s\",\"limit\":3.0}", null);
+    try testing.expectEqual(@as(i64, 3), items.limit.?);
+    try testing.expectError(error.WrongKind, codec.decode(ItemsParams, arena, "{\"session\":\"s\",\"limit\":3.5}", null));
+    try testing.expectError(error.OutOfRange, codec.decode(ItemsParams, arena, "{\"session\":\"s\",\"limit\":9223372036854775808}", null));
+}
+
+fn expect_json(expected: []const u8, value: anytype) !void {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try codec.encode(&out.writer, value);
+    try testing.expectEqualStrings(expected, out.written());
+}
+
+test "protocol: omit rules and non-finite floats" {
+    // A null optional and a zero omit_empty member are left out; a required zero member stays.
+    try expect_json("{\"session\":\"s\"}", SubscribeParams{ .session = "s" });
+    try expect_json("{\"text\":\"\"}", Input{ .text = "" });
+    try expect_json("{\"context_window\":0,\"cost\":0}", StatsUpdatedData{ .context_window = 0, .cost = 0 });
+    try expect_json("{\"tool\":\"t\",\"args\":null}", ToolCallData{ .tool = "t", .args = .{} });
+    var buffer: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try testing.expectError(error.NonFiniteFloat, codec.encode(&out, Usage{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .cost = std.math.inf(f64) }));
+    try testing.expectError(error.NonFiniteFloat, codec.encode(&out, ItemUpdatedData{ .item = "i", .progress = std.math.nan(f64) }));
+}
