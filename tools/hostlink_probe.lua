@@ -365,7 +365,7 @@ local function case_policy(home, project)
     task = "remove the file", cwd = project, policy = json.encode({ rules = { { deny = "exec rm *" } } }) } })
   local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
     :format(math.floor(time.now() * 1000), session, request:gsub("'", "''"))
-  local inserted = proc.run({ "sqlite3", path.join(project, ".ymir", "local", "project.db"), sql })
+  local inserted = proc.run({ "sqlite3", "-cmd", ".timeout 5000", path.join(project, ".ymir", "local", "project.db"), sql })
   local state, data
   if inserted.ok then state, data = run_end(project, run) end
   local kept = fs.exists(victim)
@@ -402,7 +402,7 @@ local function case_consult(home, project)
     cwd = project, agent = "consultant", security = "read-only", restart = "temporary" } })
   local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
     :format(math.floor(time.now() * 1000), session, request:gsub("'", "''"))
-  local inserted = proc.run({ "sqlite3", path.join(project, ".ymir", "local", "project.db"), sql })
+  local inserted = proc.run({ "sqlite3", "-cmd", ".timeout 5000", path.join(project, ".ymir", "local", "project.db"), sql })
   local state, data
   if inserted.ok then state, data = run_end(project, run) end
   local kept = fs.exists(victim)
@@ -544,7 +544,7 @@ local function case_restart(home, project)
   c.conn:close()
   host:kill()
   local db = path.join(project, ".ymir", "local", "project.db")
-  local slept = proc.run({ "sqlite3", db, ("UPDATE run SET state = 'sleeping', ended = 0, data = json_set(data, " ..
+  local slept = proc.run({ "sqlite3", "-cmd", ".timeout 5000", db, ("UPDATE run SET state = 'sleeping', ended = 0, data = json_set(data, " ..
     "'$.state', 'sleeping', '$.wait_kind', 'message', '$.wait_arg', '', '$.ended_ms', 0) WHERE id = '%s'"):format(run) })
 
   host, socket = host_start(home, url)
@@ -553,7 +553,7 @@ local function case_restart(home, project)
   time.sleep(1.2)
   local kept = project_rows(project, ("SELECT state FROM run WHERE id = '%s'"):format(run))
   local runners = proc.run({ "pgrep", "-f", "--session " .. run })
-  local mailed = proc.run({ "sqlite3", db, ("INSERT INTO mail (at, sender, recipient, text) VALUES (%d, 'sup:%s', '%s', " ..
+  local mailed = proc.run({ "sqlite3", "-cmd", ".timeout 5000", db, ("INSERT INTO mail (at, sender, recipient, text) VALUES (%d, 'sup:%s', '%s', " ..
     "'please go on')"):format(math.floor(time.now() * 1000), session, run) })
   local state, data = run_end(project, run)
   local found = proc.run({ "find", path.join(project, ".ymir"), "-path", "*" .. run .. "*", "-name", "session.db" })
@@ -596,7 +596,7 @@ local function case_cleanup(home, project)
   local insert = function(id, request)
     local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
       :format(math.floor(time.now() * 1000), session, json.encode(request):gsub("'", "''"))
-    return proc.run({ "sqlite3", db, sql })
+    return proc.run({ "sqlite3", "-cmd", ".timeout 5000", db, sql })
   end
   local run = "yw_00000000000000c1"
   -- Opens the project's workers (project.db) before the row goes in.
