@@ -388,8 +388,11 @@ pub fn tmpfile(io: *Io, arena: Allocator) Allocator.Error!FileId {
 
 // ---- os ----
 
+/// The errors of a remove or a rename.
+const OsError = std.Io.Dir.DeleteFileError || std.Io.Dir.DeleteDirError || std.Io.Dir.RenameError;
+
 /// The message and errno of a failed remove or rename of path.
-fn os_fail(arena: Allocator, path: []const u8, cmd_text: []const u8, e: anyerror) Allocator.Error!Fail {
+fn os_fail(arena: Allocator, path: []const u8, cmd_text: []const u8, e: OsError) Allocator.Error!Fail {
     if (e == error.FileNotFound) {
         return .{ .msg = try std.fmt.allocPrint(arena, "{s}: No such file or directory", .{path}), .errno = ENOENT };
     }
