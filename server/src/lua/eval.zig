@@ -344,14 +344,14 @@ pub fn var_info(ev: *Eval, id: NodeId) Error![]const u8 {
     @branchHint(.cold);
     if (id == 0) return "";
     const c = ev.cur();
-    const n = c.nodes.get(id);
+    const n = eval_ast.full(c, id);
     return switch (n.kind) {
         .local => try std.fmt.allocPrint(ev.arena, " (local '{s}')", .{eval_ast.name_text(c, n.name)}),
         .upvalue => try std.fmt.allocPrint(ev.arena, " (upvalue '{s}')", .{eval_ast.name_text(c, n.name)}),
         .global => try std.fmt.allocPrint(ev.arena, " (global '{s}')", .{eval_ast.name_text(c, n.name)}),
         .index => {
             if (c.nodes.items(.kind)[n.b] == .string) {
-                const key = eval_ast.str_text(c, @intCast(c.nodes.items(.v)[n.b]));
+                const key = eval_ast.str_text(c, @intCast(c.nodes.items(.data)[n.b].lhs));
                 return std.fmt.allocPrint(ev.arena, " (field '{s}')", .{key});
             }
             return " (field '?')";
@@ -505,25 +505,25 @@ pub fn eval_expr(ev: *Eval, start: NodeId) Error!Value {
         .nil => return NIL,
         .true => return value.TRUE,
         .false => return value.FALSE,
-        .int => return value.int_value(eval_ast.int_of(c.nodes.items(.v)[id])),
-        .float => return value.float_value(eval_ast.float_of(c.nodes.items(.v)[id])),
-        .string => return eval_ast.str_of(c, @intCast(c.nodes.items(.v)[id])),
+        .int => return value.int_value(eval_ast.int_of(eval_ast.field(c, id, .v))),
+        .float => return value.float_value(eval_ast.float_of(eval_ast.field(c, id, .v))),
+        .string => return eval_ast.str_of(c, @intCast(c.nodes.items(.data)[id].lhs)),
         .vararg => {
             const va = varargs(ev);
             return if (va.len > 0) va[0] else NIL;
         },
-        .function => return make_closure(ev, @intCast(c.nodes.items(.v)[id])),
-        .local => return get_local(ev, eval_ast.var_of(c, @intCast(c.nodes.items(.v)[id]))),
+        .function => return make_closure(ev, @intCast(c.nodes.items(.data)[id].lhs)),
+        .local => return get_local(ev, eval_ast.var_of(c, @intCast(c.nodes.items(.data)[id].lhs))),
         .upvalue => {
-            const cell = upvals(ev)[@intCast(c.nodes.items(.v)[id])];
+            const cell = upvals(ev)[@intCast(c.nodes.items(.data)[id].lhs)];
             return ev.o.cells.items[@backingInt(cell)];
         },
         .global => return eval_global(ev, id),
         .index => {
-            const site: Site = .{ .line = c.nodes.items(.line)[id], .a = c.nodes.items(.a)[id] };
-            const b = c.nodes.items(.b)[id];
+            const site: Site = .{ .line = c.nodes.items(.line)[id], .a = c.nodes.items(.data)[id].lhs };
+            const b = c.nodes.items(.data)[id].rhs;
             const t = try eval_expr(ev, site.a);
-            if (kinds[b] == .string) return index_key(ev, t, eval_ast.str_key(c, @intCast(c.nodes.items(.v)[b])), site);
+            if (kinds[b] == .string) return index_key(ev, t, eval_ast.str_key(c, @intCast(c.nodes.items(.data)[b].lhs)), site);
             const k = try eval_expr(ev, b);
             return index_value(ev, t, k, site);
         },
@@ -532,7 +532,7 @@ pub fn eval_expr(ev: *Eval, start: NodeId) Error!Value {
             return if (out.len > 0) out[0] else NIL;
         },
         .paren => {
-            id = c.nodes.items(.a)[id];
+            id = c.nodes.items(.data)[id].lhs;
             continue :dispatch kinds[id];
         },
         .table => return eval_table(ev, id),
@@ -554,8 +554,8 @@ fn unsupported_expr(ev: *Eval, line: i32) Error {
 /// value.
 fn eval_global(ev: *Eval, id: NodeId) Error!Value {
     const c = ev.cur();
-    if (c.nodes.items(.a)[id] != 0 or c.env_moved) return env_get(ev, id);
-    const v = value.raw_get_key(&ev.o, ev.globals, eval_ast.name_key(c, c.nodes.items(.name)[id]));
+    if (c.nodes.items(.data)[id].lhs != 0 or c.env_moved) return env_get(ev, id);
+    const v = value.raw_get_key(&ev.o, ev.globals, eval_ast.name_key(c, c.nodes.items(.data)[id].rhs));
     if (v.kind == .nil and ev.o.tables.items(.mt)[@backingInt(ev.globals)] != .none) {
         return env_get(ev, id); // _G's __index (setmetatable(_G, ...))
     }
@@ -610,8 +610,8 @@ fn make_closure(ev: *Eval, pid: ast.ProtoId) Error!Value {
 
 fn eval_table(ev: *Eval, id: NodeId) Error!Value {
     const c = ev.cur();
-    const vals_ids = eval_ast.kids(c, c.nodes.items(.list)[id]);
-    const keys = eval_ast.kids(c, c.nodes.items(.list2)[id]);
+    const vals_ids = eval_ast.kids(c, eval_ast.field(c, id, .list));
+    const keys = eval_ast.kids(c, eval_ast.field(c, id, .list2));
     const kinds = c.nodes.items(.kind);
     const lines = c.nodes.items(.line);
     const t = try value.new_table(&ev.o, ev.arena, vals_ids.len, .none);
@@ -620,7 +620,7 @@ fn eval_table(ev: *Eval, id: NodeId) Error!Value {
         const k = keys[i];
         if (k != 0) {
             if (kinds[k] == .string) {
-                const key = eval_ast.str_key(c, @intCast(c.nodes.items(.v)[k]));
+                const key = eval_ast.str_key(c, @intCast(c.nodes.items(.data)[k].lhs));
                 try value.raw_set_key(&ev.o, ev.arena, t, key, try eval_expr(ev, v));
                 continue;
             }
@@ -732,7 +732,7 @@ fn env_cell(ev: *Eval) CellId {
 
 fn env_of(ev: *Eval, id: NodeId) Error!Value {
     const c = ev.cur();
-    const a = c.nodes.items(.a)[id];
+    const a = c.nodes.items(.data)[id].lhs;
     if (a != 0) return eval_expr(ev, a);
     const cell = env_cell(ev);
     const env = if (cell != .none) ev.o.cells.items[@backingInt(cell)] else NIL;
@@ -744,16 +744,16 @@ fn env_of(ev: *Eval, id: NodeId) Error!Value {
 
 fn env_get(ev: *Eval, id: NodeId) Error!Value {
     const c = ev.cur();
-    const site: Site = .{ .line = c.nodes.items(.line)[id], .a = c.nodes.items(.a)[id] };
-    const key = eval_ast.name_value(c, c.nodes.items(.name)[id]);
+    const site: Site = .{ .line = c.nodes.items(.line)[id], .a = c.nodes.items(.data)[id].lhs };
+    const key = eval_ast.name_value(c, c.nodes.items(.data)[id].rhs);
     const env = try env_of(ev, id);
     return index_value(ev, env, key, site);
 }
 
 fn env_set(ev: *Eval, id: NodeId, v: Value) Error!void {
     const c = ev.cur();
-    const site: Site = .{ .line = c.nodes.items(.line)[id], .a = c.nodes.items(.a)[id] };
-    const key = eval_ast.name_value(c, c.nodes.items(.name)[id]);
+    const site: Site = .{ .line = c.nodes.items(.line)[id], .a = c.nodes.items(.data)[id].lhs };
+    const key = eval_ast.name_value(c, c.nodes.items(.data)[id].rhs);
     const env = try env_of(ev, id);
     return set_index(ev, env, key, v, site);
 }
@@ -766,17 +766,16 @@ fn env_set(ev: *Eval, id: NodeId, v: Value) Error!void {
 pub fn eval_call(ev: *Eval, id: NodeId, tail: bool) Error![]const Value {
     const c = ev.cur();
     const kind = c.nodes.items(.kind)[id];
-    const a = c.nodes.items(.a)[id];
+    const a = c.nodes.items(.data)[id].lhs;
     const line = c.nodes.items(.line)[id];
-    const list = eval_ast.kids(c, c.nodes.items(.list)[id]);
-    const name = c.nodes.items(.name)[id];
+    const list = eval_ast.kids(c, eval_ast.field(c, id, .list));
     const mark = ev.cs.vtop;
     defer ev.cs.vtop = mark;
     var fv: Value = undefined;
     var args: []const Value = undefined;
     if (kind == .method_call) {
         const recv = try eval_expr(ev, a);
-        fv = try index_key(ev, recv, eval_ast.name_key(c, name), .{ .line = line, .a = a });
+        fv = try index_key(ev, recv, eval_ast.name_key(c, eval_ast.field(c, id, .name)), .{ .line = line, .a = a });
         args = try eval_args(ev, recv, list);
     } else {
         fv = try eval_expr(ev, a);
@@ -803,10 +802,10 @@ fn call_error(ev: *Eval, id: NodeId, fv: Value) Error {
     const c = ev.cur();
     const line = c.nodes.items(.line)[id];
     if (c.nodes.items(.kind)[id] == .method_call) {
-        const name = eval_ast.name_text(c, c.nodes.items(.name)[id]);
+        const name = eval_ast.name_text(c, eval_ast.field(c, id, .name));
         return rt_errorf(ev, line, "attempt to call a {s} value (method '{s}')", .{ value.type_name(fv), name });
     }
-    const a = c.nodes.items(.a)[id];
+    const a = c.nodes.items(.data)[id].lhs;
     return origin.type_errorf(ev, line, a, fv, "attempt to call a {s} value{s}", .{ value.type_name(fv), try var_info(ev, a) });
 }
 
@@ -889,8 +888,8 @@ fn call_function_named(ev: *Eval, f: FuncId, args: []const Value, name: []const 
 fn eval_binary(ev: *Eval, id: NodeId) Error!Value {
     const c = ev.cur();
     const op = c.nodes.items(.op)[id];
-    const a = c.nodes.items(.a)[id];
-    const b = c.nodes.items(.b)[id];
+    const a = c.nodes.items(.data)[id].lhs;
+    const b = c.nodes.items(.data)[id].rhs;
     switch (op) {
         .@"and" => {
             const x = try eval_expr(ev, a);
@@ -964,7 +963,7 @@ fn bitwise_meta(ev: *Eval, op: Op, a: Value, b: Value, id: NodeId) Error!Value {
     const bok = value.to_number(&ev.o, b) != null;
     if (aok and bok) return rt_error(ev, line, "number has no integer representation");
     const culprit = if (aok) b else a;
-    const cn = if (aok) c.nodes.items(.b)[id] else c.nodes.items(.a)[id];
+    const cn = if (aok) c.nodes.items(.data)[id].rhs else c.nodes.items(.data)[id].lhs;
     return origin.type_errorf(ev, line, cn, culprit, "attempt to perform bitwise operation on a {s} value{s}", .{ value.type_name(culprit), try var_info(ev, cn) });
 }
 
@@ -980,7 +979,7 @@ fn arith_meta(ev: *Eval, op: Op, a: Value, b: Value, xok: bool, id: NodeId) Erro
         return rt_errorf(ev, line, "attempt to {s} a '{s}' with a '{s}'", .{ string_mm_name(op), value.type_name(a), value.type_name(b) });
     }
     const culprit = if (xok) b else a;
-    const cn = if (xok) c.nodes.items(.b)[id] else c.nodes.items(.a)[id];
+    const cn = if (xok) c.nodes.items(.data)[id].rhs else c.nodes.items(.data)[id].lhs;
     if (culprit.kind == .string) {
         return origin.type_errorf(ev, line, cn, culprit, "attempt to perform arithmetic on a string value{s}", .{try var_info(ev, cn)});
     }
@@ -1112,14 +1111,14 @@ fn concat_meta(ev: *Eval, a: Value, b: Value, xok: bool, id: NodeId) Error!Value
     if (h.kind != .nil) return meta.mm_call1(ev, h, &.{ a, b });
     const c = ev.cur();
     const culprit = if (xok) b else a;
-    const cn = if (xok) c.nodes.items(.b)[id] else c.nodes.items(.a)[id];
+    const cn = if (xok) c.nodes.items(.data)[id].rhs else c.nodes.items(.data)[id].lhs;
     return origin.type_errorf(ev, c.nodes.items(.line)[id], cn, culprit, "attempt to concatenate a {s} value{s}", .{ value.type_name(culprit), try var_info(ev, cn) });
 }
 
 fn eval_unary(ev: *Eval, id: NodeId) Error!Value {
     const c = ev.cur();
     const op = c.nodes.items(.op)[id];
-    const x = try eval_expr(ev, c.nodes.items(.a)[id]);
+    const x = try eval_expr(ev, c.nodes.items(.data)[id].lhs);
     switch (op) {
         .not => return value.bool_value(!value.truthy(x)),
         .len => switch (x.kind) {
@@ -1161,7 +1160,7 @@ fn unary_meta(ev: *Eval, op: Op, x: Value, id: NodeId) Error!Value {
     }
     const c = ev.cur();
     const line = c.nodes.items(.line)[id];
-    const a = c.nodes.items(.a)[id];
+    const a = c.nodes.items(.data)[id].lhs;
     switch (op) {
         .len => return origin.type_errorf(ev, line, a, x, "attempt to get length of a {s} value{s}", .{ value.type_name(x), try var_info(ev, a) }),
         .neg => {
@@ -1183,7 +1182,7 @@ fn unary_meta(ev: *Eval, op: Op, x: Value, id: NodeId) Error!Value {
 pub fn exec_block(ev: *Eval, b: NodeId) Error!Flow {
     const base = ev.cs.tbc.items.len;
     const c = ev.cur();
-    const list = eval_ast.kids(c, c.nodes.items(.list)[b]);
+    const list = eval_ast.kids(c, eval_ast.field(c, b, .list));
     const lines = c.nodes.items(.line);
     var i: usize = 0;
     while (i < list.len) : (i += 1) {
@@ -1219,9 +1218,9 @@ pub fn exec_block(ev: *Eval, b: NodeId) Error!Flow {
 fn label_at(ev: *const Eval, list: []const NodeId, name: ast.NameId) ?usize {
     const c = ev.cur();
     const kinds = c.nodes.items(.kind);
-    const names = c.nodes.items(.name);
+    const datas = c.nodes.items(.data);
     for (list, 0..) |s, i| {
-        if (kinds[s] == .label and names[s] == name) return i;
+        if (kinds[s] == .label and datas[s].rhs == name) return i;
     }
     return null;
 }
@@ -1230,17 +1229,17 @@ fn assign_target(ev: *Eval, t: NodeId, v: Value) Error!void {
     const ci = @backingInt(ev.code);
     const c = ev.cur();
     switch (c.nodes.items(.kind)[t]) {
-        .local => return set_local(ev, eval_ast.var_of(c, @intCast(c.nodes.items(.v)[t])), v, false),
+        .local => return set_local(ev, eval_ast.var_of(c, @intCast(c.nodes.items(.data)[t].lhs)), v, false),
         .upvalue => {
-            const cell = upvals(ev)[@intCast(c.nodes.items(.v)[t])];
+            const cell = upvals(ev)[@intCast(c.nodes.items(.data)[t].lhs)];
             ev.o.cells.items[@backingInt(cell)] = v;
-            if (c.nodes.items(.name)[t] == c.name_env) ev.codes.items[ci].env_moved = true;
+            if (c.nodes.items(.data)[t].rhs == c.name_env) ev.codes.items[ci].env_moved = true;
         },
         .global => {
-            if (c.nodes.items(.a)[t] != 0 or c.env_moved or ev.o.tables.items(.mt)[@backingInt(ev.globals)] != .none) {
+            if (c.nodes.items(.data)[t].lhs != 0 or c.env_moved or ev.o.tables.items(.mt)[@backingInt(ev.globals)] != .none) {
                 return env_set(ev, t, v);
             }
-            try value.raw_set_key(&ev.o, ev.arena, ev.globals, eval_ast.name_key(c, c.nodes.items(.name)[t]), v);
+            try value.raw_set_key(&ev.o, ev.arena, ev.globals, eval_ast.name_key(c, c.nodes.items(.data)[t].rhs), v);
         },
         else => {
             @branchHint(.cold);
@@ -1263,8 +1262,8 @@ fn exec_stmt(ev: *Eval, id: NodeId) Error!Flow {
     switch (kind) {
         .local_decl => {
             const vars = c.tree.vars.items;
-            const ids = eval_ast.kids(c, c.nodes.items(.vars)[id]);
-            const vals = try eval_list(ev, eval_ast.kids(c, c.nodes.items(.list)[id]));
+            const ids = eval_ast.kids(c, eval_ast.field(c, id, .vars));
+            const vals = try eval_list(ev, eval_ast.kids(c, eval_ast.field(c, id, .list)));
             for (ids, 0..) |v, i| {
                 const lv = &vars[v];
                 const x = if (i < vals.len) vals[i] else NIL;
@@ -1273,16 +1272,16 @@ fn exec_stmt(ev: *Eval, id: NodeId) Error!Flow {
             }
         },
         .local_function => {
-            const v = eval_ast.var_of(c, eval_ast.kids(c, c.nodes.items(.vars)[id])[0]);
+            const v = eval_ast.var_of(c, eval_ast.kids(c, eval_ast.field(c, id, .vars))[0]);
             try set_local(ev, v, NIL, true);
-            try set_local(ev, v, try make_closure(ev, @intCast(c.nodes.items(.v)[id])), false);
+            try set_local(ev, v, try make_closure(ev, @intCast(c.nodes.items(.data)[id].lhs)), false);
         },
         .assign => try exec_assign(ev, id),
-        .call_stmt => _ = try eval_call(ev, c.nodes.items(.a)[id], false),
-        .do_stmt => return exec_block(ev, c.nodes.items(.a)[id]),
+        .call_stmt => _ = try eval_call(ev, c.nodes.items(.data)[id].lhs, false),
+        .do_stmt => return exec_block(ev, c.nodes.items(.data)[id].lhs),
         .while_stmt => {
-            const cond = c.nodes.items(.a)[id];
-            const body = c.nodes.items(.b)[id];
+            const cond = c.nodes.items(.data)[id].lhs;
+            const body = c.nodes.items(.data)[id].rhs;
             // A Lua loop: bounded by the script, the memory bound (tick) and nothing else.
             while (true) {
                 if (!value.truthy(try eval_expr(ev, cond))) break;
@@ -1293,8 +1292,8 @@ fn exec_stmt(ev: *Eval, id: NodeId) Error!Flow {
             }
         },
         .repeat_stmt => {
-            const cond = c.nodes.items(.a)[id];
-            const body = c.nodes.items(.b)[id];
+            const cond = c.nodes.items(.data)[id].lhs;
+            const body = c.nodes.items(.data)[id].rhs;
             while (true) {
                 const f = try exec_block(ev, body);
                 if (f == .brk) break;
@@ -1304,9 +1303,9 @@ fn exec_stmt(ev: *Eval, id: NodeId) Error!Flow {
             }
         },
         .if_stmt => {
-            const blocks = eval_ast.kids(c, c.nodes.items(.list2)[id]);
-            const else_block = c.nodes.items(.d)[id];
-            for (eval_ast.kids(c, c.nodes.items(.list)[id]), 0..) |cond, i| {
+            const blocks = eval_ast.kids(c, eval_ast.field(c, id, .list2));
+            const else_block = eval_ast.field(c, id, .d);
+            for (eval_ast.kids(c, eval_ast.field(c, id, .list)), 0..) |cond, i| {
                 if (value.truthy(try eval_expr(ev, cond))) return exec_block(ev, blocks[i]);
             }
             if (else_block != 0) return exec_block(ev, else_block);
@@ -1314,7 +1313,7 @@ fn exec_stmt(ev: *Eval, id: NodeId) Error!Flow {
         .num_for => return exec_num_for(ev, id),
         .gen_for => return exec_gen_for(ev, id),
         .return_stmt => {
-            const list = eval_ast.kids(c, c.nodes.items(.list)[id]);
+            const list = eval_ast.kids(c, eval_ast.field(c, id, .list));
             const kinds = c.nodes.items(.kind);
             if (list.len == 1 and (kinds[list[0]] == .call or kinds[list[0]] == .method_call)) {
                 ev.ret = try eval_call(ev, list[0], true);
@@ -1325,7 +1324,7 @@ fn exec_stmt(ev: *Eval, id: NodeId) Error!Flow {
         },
         .break_stmt => return .brk,
         .goto_stmt => {
-            ev.jump = c.nodes.items(.name)[id];
+            ev.jump = c.nodes.items(.data)[id].rhs;
             return .goto;
         },
         .label => {},
@@ -1342,26 +1341,25 @@ fn exec_stmt(ev: *Eval, id: NodeId) Error!Flow {
 /// from the last target to the first.
 fn exec_assign(ev: *Eval, id: NodeId) Error!void {
     const c = ev.cur();
-    const targets = eval_ast.kids(c, c.nodes.items(.list2)[id]);
+    const targets = eval_ast.kids(c, eval_ast.field(c, id, .list2));
     const kinds = c.nodes.items(.kind);
-    const as = c.nodes.items(.a);
-    const bs = c.nodes.items(.b);
+    const datas = c.nodes.items(.data);
     const lines = c.nodes.items(.line);
-    const list = eval_ast.kids(c, c.nodes.items(.list)[id]);
+    const list = eval_ast.kids(c, eval_ast.field(c, id, .list));
     if (targets.len == 1 and list.len == 1) {
         // one target, one expression: the same order with no list (eval_expr keeps a call's
         // first value)
         const t = targets[0];
         var place: Place = .{};
         if (kinds[t] == .index) {
-            place.t = try eval_expr(ev, as[t]);
-            place.k = try eval_expr(ev, bs[t]);
+            place.t = try eval_expr(ev, datas[t].lhs);
+            place.k = try eval_expr(ev, datas[t].rhs);
         }
         const v = try eval_expr(ev, list[0]);
         if (kinds[t] == .index) {
-            const site: Site = .{ .line = lines[t], .a = as[t] };
-            const b = bs[t];
-            if (kinds[b] == .string) return set_key(ev, place.t, eval_ast.str_key(c, @intCast(c.nodes.items(.v)[b])), v, site);
+            const site: Site = .{ .line = lines[t], .a = datas[t].lhs };
+            const b = datas[t].rhs;
+            if (kinds[b] == .string) return set_key(ev, place.t, eval_ast.str_key(c, @intCast(c.nodes.items(.data)[b].lhs)), v, site);
             return set_index(ev, place.t, place.k, v, site);
         }
         return assign_target(ev, t, v);
@@ -1372,8 +1370,8 @@ fn exec_assign(ev: *Eval, id: NodeId) Error!void {
         places[2 * i] = NIL;
         places[2 * i + 1] = NIL;
         if (kinds[t] == .index) {
-            places[2 * i] = try eval_expr(ev, as[t]);
-            places[2 * i + 1] = try eval_expr(ev, bs[t]);
+            places[2 * i] = try eval_expr(ev, datas[t].lhs);
+            places[2 * i + 1] = try eval_expr(ev, datas[t].rhs);
         }
     }
     const vals = try eval_list(ev, list);
@@ -1383,7 +1381,7 @@ fn exec_assign(ev: *Eval, id: NodeId) Error!void {
         const t = targets[i];
         const v = if (i < vals.len) vals[i] else NIL;
         if (kinds[t] == .index) {
-            try set_index(ev, places[2 * i], places[2 * i + 1], v, .{ .line = lines[t], .a = as[t] });
+            try set_index(ev, places[2 * i], places[2 * i + 1], v, .{ .line = lines[t], .a = datas[t].lhs });
         } else {
             try assign_target(ev, t, v);
         }
@@ -1401,11 +1399,11 @@ fn for_number(ev: *Eval, v: Value, what: []const u8, line: i32) Error!Value {
 fn exec_num_for(ev: *Eval, id: NodeId) Error!Flow {
     const c = ev.cur();
     const line = c.nodes.items(.line)[id];
-    const body = c.nodes.items(.d)[id];
-    const step_id = c.nodes.items(.c)[id];
-    const v = eval_ast.var_of(c, eval_ast.kids(c, c.nodes.items(.vars)[id])[0]);
-    const a = try eval_expr(ev, c.nodes.items(.a)[id]);
-    const b = try eval_expr(ev, c.nodes.items(.b)[id]);
+    const body = eval_ast.field(c, id, .d);
+    const step_id = eval_ast.field(c, id, .c);
+    const v = eval_ast.var_of(c, eval_ast.kids(c, eval_ast.field(c, id, .vars))[0]);
+    const a = try eval_expr(ev, c.nodes.items(.data)[id].lhs);
+    const b = try eval_expr(ev, eval_ast.field(c, id, .b));
     const step = if (step_id != 0) try eval_expr(ev, step_id) else value.int_value(1);
     const init = try for_number(ev, a, "initial value", line);
     const limit = try for_number(ev, b, "limit", line);
@@ -1488,10 +1486,10 @@ fn exec_gen_for(ev: *Eval, id: NodeId) Error!Flow {
 fn gen_for_loop(ev: *Eval, id: NodeId) Error!Flow {
     const c = ev.cur();
     const line = c.nodes.items(.line)[id];
-    const body = c.nodes.items(.d)[id];
+    const body = eval_ast.field(c, id, .d);
     const vars = c.tree.vars.items;
-    const ids = eval_ast.kids(c, c.nodes.items(.vars)[id]);
-    const vals = try eval_list(ev, eval_ast.kids(c, c.nodes.items(.list)[id]));
+    const ids = eval_ast.kids(c, eval_ast.field(c, id, .vars));
+    const vals = try eval_list(ev, eval_ast.kids(c, eval_ast.field(c, id, .list)));
     const f = if (vals.len > 0) vals[0] else NIL;
     const st = if (vals.len > 1) vals[1] else NIL;
     var ctrl = if (vals.len > 2) vals[2] else NIL;
@@ -1535,7 +1533,7 @@ pub fn exec_chunk(ev: *Eval, f: FuncId) Error![]const Value {
     defer ev.code = saved;
     const c = ev.cur();
     const p = eval_ast.proto_of(c, ev.o.funcs.items(.proto)[fi]);
-    const list = eval_ast.kids(c, c.nodes.items(.list)[p.body]);
+    const list = eval_ast.kids(c, eval_ast.field(c, p.body, .list));
     const lines = c.nodes.items(.line);
     const nslots: u32 = @intCast(p.nslots);
     try push_frame(ev, .{ .func = f, .nslots = nslots, .line = 0 }, &.{});

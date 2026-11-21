@@ -284,7 +284,7 @@ test "scopes and upvalues" {
     const src = "local a, b = 1\nlocal function f(x, ...)\n  local c\n  return function() return a + c + x + g end\nend\n";
     try testing.expect(try p.parse(src, .{}));
     const a = &p.ast;
-    try testing.expectEqual(2, a.nodes.items(.list)[a.body].len);
+    try testing.expectEqual(2, a.get(a.body, .list).len);
     // protos: 1 main, 2 f, 3 the inner function
     try testing.expectEqual(4, a.protos.items.len);
     const inner = a.protos.items[3];
@@ -301,20 +301,20 @@ test "scopes and upvalues" {
 }
 
 /// The first value of the last statement (a local declaration).
-fn value_of(p: *Parser, src: []const u8) !ast.Node {
+fn value_of(p: *Parser, src: []const u8) !ast.Full {
     try testing.expect(try p.parse(src, .{}));
     const a = &p.ast;
-    const stmts = a.span_ids(a.nodes.items(.list)[a.body]);
-    const decl = a.nodes.get(stmts[stmts.len - 1]);
+    const stmts = a.span_ids(a.get(a.body, .list));
+    const decl = a.full(stmts[stmts.len - 1]);
     try testing.expectEqual(.local_decl, decl.kind);
-    return a.nodes.get(a.span_ids(decl.list)[0]);
+    return a.full(a.span_ids(decl.list)[0]);
 }
 
-fn as_float(n: ast.Node) f64 {
+fn as_float(n: ast.Full) f64 {
     return @bitCast(n.v);
 }
 
-fn as_int(n: ast.Node) i64 {
+fn as_int(n: ast.Full) i64 {
     return @bitCast(n.v);
 }
 
@@ -464,11 +464,12 @@ fn fuzz_check(p: *Parser, src: []const u8) !void {
     try testing.expect(p.ast.body != 0 and p.ast.body < count);
     const ids = p.ast.ids.items.len;
     for (1..count) |i| {
-        try testing.expect(nodes.items(.a)[i] < count);
-        try testing.expect(nodes.items(.b)[i] < count);
-        try testing.expect(nodes.items(.c)[i] < count);
-        try testing.expect(nodes.items(.d)[i] < count);
-        for ([_]ast.Span{ nodes.items(.list)[i], nodes.items(.list2)[i], nodes.items(.vars)[i] }) |s| {
+        const n = p.ast.full(@intCast(i));
+        try testing.expect(n.a < count);
+        try testing.expect(n.b < count);
+        try testing.expect(n.c < count);
+        try testing.expect(n.d < count);
+        for ([_]ast.Span{ n.list, n.list2, n.vars }) |s| {
             try testing.expect(s.start + s.len <= ids);
         }
     }

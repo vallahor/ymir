@@ -102,8 +102,9 @@ pub const NodeFlags = packed struct(u8) {
     padding: u7 = 0,
 };
 
-/// One AST node. Field use by kind (line: the line the VM gives the node's errors: the operator
-/// for binary/unary, the argument list for call/method_call, else the first token):
+/// A node's fields as `full` gives them (0: the kind has no such field). Field use by kind (line:
+/// the line the VM gives the node's errors: the operator for binary/unary, the argument list for
+/// call/method_call, else the first token):
 ///   int v=i64 bits; float v=f64 bits; string v=StrId; function v=ProtoId
 ///   local v=VarId, name; upvalue v=index into the proto's upvalues, name; global name,
 ///   a=the _ENV expression when a script local or upvalue named _ENV is in scope (0: the chunk's)
@@ -115,7 +116,7 @@ pub const NodeFlags = packed struct(u8) {
 ///   a=cond (inside the block's scope); if_stmt list=conds list2=blocks d=else block;
 ///   num_for vars(1) a=start b=limit c=step (0: none) d=block; gen_for vars list=exprs d=block;
 ///   return_stmt list=values; local_function vars(1) v=ProtoId; goto_stmt name; label name
-pub const Node = struct {
+pub const Full = struct {
     kind: NodeKind,
     op: Op = .add,
     flags: NodeFlags = .{},
@@ -130,6 +131,162 @@ pub const Node = struct {
     vars: Span = .{},
     v: u64 = 0,
 };
+
+pub const Field = std.meta.FieldEnum(Full);
+
+/// A node's two words: its fields, or in `rhs` the start of its record in `Ast.ids` (`loc`).
+pub const Data = extern struct { lhs: u32 = 0, rhs: u32 = 0 };
+
+/// One node as stored: 15 bytes in the node lists. The line stays per node: it is the line of
+/// the node's error texts.
+pub const Node = struct {
+    kind: NodeKind,
+    op: Op = .add,
+    flags: NodeFlags = .{},
+    line: i32,
+    data: Data = .{},
+};
+
+/// Where a field of a node is.
+const Loc = union(enum) {
+    none,
+    /// A word in lhs; a span: its start in lhs, its length in rhs.
+    lhs,
+    rhs,
+    /// v: lhs is the low half, rhs the high half.
+    wide,
+    /// The word `ids[rhs + i]`; a span: its start there, its length in the next word.
+    record: u8,
+    /// The one var of a local_function: a span of length 1 that starts at rhs.
+    one,
+};
+
+/// Where field f of a node of this kind is. `a` is always in lhs.
+fn loc(kind: NodeKind, comptime f: Field) Loc {
+    return switch (kind) {
+        .none, .nil, .true, .false, .vararg, .break_stmt => .none,
+        .int, .float => if (f == .v) .wide else .none,
+        .string, .function => if (f == .v) .lhs else .none,
+        .local, .upvalue => switch (f) {
+            .v => .lhs,
+            .name => .rhs,
+            else => .none,
+        },
+        .global => switch (f) {
+            .a => .lhs,
+            .name => .rhs,
+            else => .none,
+        },
+        .index, .binary, .while_stmt, .repeat_stmt => switch (f) {
+            .a => .lhs,
+            .b => .rhs,
+            else => .none,
+        },
+        .unary, .paren, .call_stmt, .do_stmt => if (f == .a) .lhs else .none,
+        .block, .return_stmt => if (f == .list) .lhs else .none,
+        .goto_stmt, .label => if (f == .name) .rhs else .none,
+        .local_function => switch (f) {
+            .v => .lhs,
+            .vars => .one,
+            else => .none,
+        },
+        .call => switch (f) {
+            .a => .lhs,
+            .list => .{ .record = 0 },
+            else => .none,
+        },
+        .method_call => switch (f) {
+            .a => .lhs,
+            .list => .{ .record = 0 },
+            .name => .{ .record = 2 },
+            else => .none,
+        },
+        .table => switch (f) {
+            .list => .{ .record = 0 },
+            .list2 => .{ .record = 2 },
+            else => .none,
+        },
+        .local_decl, .gen_for => switch (f) {
+            .vars => .{ .record = 0 },
+            .list => .{ .record = 2 },
+            .d => if (kind == .gen_for) .{ .record = 4 } else .none,
+            else => .none,
+        },
+        .assign => switch (f) {
+            .list2 => .{ .record = 0 },
+            .list => .{ .record = 2 },
+            else => .none,
+        },
+        .if_stmt => switch (f) {
+            .list => .{ .record = 0 },
+            .list2 => .{ .record = 2 },
+            .d => .{ .record = 4 },
+            else => .none,
+        },
+        .num_for => switch (f) {
+            .a => .lhs,
+            .b => .{ .record = 0 },
+            .c => .{ .record = 1 },
+            .d => .{ .record = 2 },
+            .vars => .{ .record = 3 },
+            else => .none,
+        },
+    };
+}
+
+/// The words of a node's record in `Ast.ids` (0: the node has none).
+pub fn record_len(kind: NodeKind) u32 {
+    return switch (kind) {
+        .call => 2,
+        .method_call => 3,
+        .table, .local_decl, .assign => 4,
+        .if_stmt, .num_for, .gen_for => 5,
+        else => 0,
+    };
+}
+
+pub const Nodes = std.MultiArrayList(Node).Slice;
+
+/// Field f of node id (0 or an empty span: its kind has none). `ids` holds the records.
+pub fn field(nodes: Nodes, ids: []const u32, id: NodeId, comptime f: Field) @FieldType(Full, @tagName(f)) {
+    const T = @FieldType(Full, @tagName(f));
+    switch (f) {
+        .kind, .op, .flags, .line => return nodes.items(@field(std.MultiArrayList(Node).Field, @tagName(f)))[id],
+        else => {},
+    }
+    const d = nodes.items(.data)[id];
+    const at = loc(nodes.items(.kind)[id], f);
+    if (T == Span) return switch (at) {
+        .none => .{},
+        .lhs => .{ .start = d.lhs, .len = d.rhs },
+        .record => |i| .{ .start = ids[d.rhs + i], .len = ids[d.rhs + i + 1] },
+        .one => .{ .start = d.rhs, .len = 1 },
+        .rhs, .wide => unreachable,
+    };
+    if (T == u64) return switch (at) {
+        .none => 0,
+        .lhs => d.lhs,
+        .wide => @as(u64, d.rhs) << 32 | d.lhs,
+        .rhs, .record, .one => unreachable,
+    };
+    return switch (at) {
+        .none => 0,
+        .lhs => d.lhs,
+        .rhs => d.rhs,
+        .record => |i| ids[d.rhs + i],
+        .wide, .one => unreachable,
+    };
+}
+
+/// Every field of node id. An index node's v is its constant string key's StrId (0: none).
+pub fn full_of(nodes: Nodes, ids: []const u32, id: NodeId) Full {
+    var n: Full = .{ .kind = nodes.items(.kind)[id], .line = nodes.items(.line)[id] };
+    inline for (comptime std.enums.values(Field)) |f| {
+        @field(n, @tagName(f)) = field(nodes, ids, id, f);
+    }
+    if (n.kind == .index and nodes.items(.kind)[n.b] == .string) n.v = nodes.items(.data)[n.b].lhs;
+    return n;
+}
 
 pub const Attrib = enum(u8) {
     regular,
@@ -224,6 +381,75 @@ pub const Ast = struct {
     /// The source bytes of each main-block statement node, in the order of the chunk's list.
     top_spans: std.ArrayList(TopSpan) = .empty,
 
+    /// A new node of this kind with its record (record_len) in `ids`; its fields are 0.
+    pub fn add_node(ast: *Ast, arena: Allocator, kind: NodeKind, line: i32) Allocator.Error!NodeId {
+        const id: NodeId = @intCast(ast.nodes.len);
+        try ast.nodes.ensureUnusedCapacity(arena, 1);
+        var data: Data = .{};
+        const words = record_len(kind);
+        if (words > 0) {
+            data.rhs = @intCast(ast.ids.items.len);
+            try ast.ids.appendNTimes(arena, 0, words);
+        }
+        ast.nodes.appendAssumeCapacity(.{ .kind = kind, .line = line, .data = data });
+        return id;
+    }
+
+    pub fn get(ast: *const Ast, id: NodeId, comptime f: Field) @FieldType(Full, @tagName(f)) {
+        return field(ast.nodes.slice(), ast.ids.items, id, f);
+    }
+
+    pub fn full(ast: *const Ast, id: NodeId) Full {
+        return full_of(ast.nodes.slice(), ast.ids.items, id);
+    }
+
+    /// Sets field f of node id; its kind has the field (a 0 value may go to a field it has not).
+    pub fn set(ast: *Ast, id: NodeId, comptime f: Field, value: @FieldType(Full, @tagName(f))) void {
+        assert(id != 0);
+        const T = @FieldType(Full, @tagName(f));
+        const nodes = ast.nodes.slice();
+        switch (f) {
+            .kind, .op, .flags, .line => {
+                nodes.items(@field(std.MultiArrayList(Node).Field, @tagName(f)))[id] = value;
+                return;
+            },
+            else => {},
+        }
+        const d = &nodes.items(.data)[id];
+        const ids = ast.ids.items;
+        const at = loc(nodes.items(.kind)[id], f);
+        if (T == Span) {
+            switch (at) {
+                .none => assert(value.len == 0),
+                .lhs => d.* = .{ .lhs = value.start, .rhs = value.len },
+                .record => |i| {
+                    ids[d.rhs + i] = value.start;
+                    ids[d.rhs + i + 1] = value.len;
+                },
+                .one => {
+                    assert(value.len == 1);
+                    d.rhs = value.start;
+                },
+                .rhs, .wide => unreachable,
+            }
+        } else if (T == u64) {
+            switch (at) {
+                .none => assert(value == 0),
+                .lhs => d.lhs = @intCast(value),
+                .wide => d.* = .{ .lhs = @truncate(value), .rhs = @intCast(value >> 32) },
+                .rhs, .record, .one => unreachable,
+            }
+        } else {
+            switch (at) {
+                .none => assert(value == 0),
+                .lhs => d.lhs = value,
+                .rhs => d.rhs = value,
+                .record => |i| ids[d.rhs + i] = value,
+                .wide, .one => unreachable,
+            }
+        }
+    }
+
     pub fn span_ids(ast: *const Ast, span: Span) []const u32 {
         return ast.ids.items[span.start..][0..span.len];
     }
@@ -304,8 +530,61 @@ pub fn name_hash(text: []const u8) u32 {
 
 comptime {
     assert(@sizeOf(Span) == 8);
-    assert(@sizeOf(Node) == 64);
+    assert(@sizeOf(Data) == 8);
+    assert(@sizeOf(Node) == 16);
     assert(@sizeOf(Var) <= 24);
     assert(@sizeOf(UpvalDesc) <= 16);
     assert(NODES_MAX < std.math.maxInt(u32));
+}
+
+test "ast nodes: each field of each kind keeps its value, and records do not overlap" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    @setEvalBranchQuota(20_000);
+    const arena = arena_state.allocator();
+    var tree: Ast = .{};
+    try tree.nodes.append(arena, .{ .kind = .none, .line = 0 });
+    const fields = comptime [_]Field{ .name, .a, .b, .c, .d, .list, .list2, .vars, .v };
+    inline for (comptime std.enums.values(NodeKind)) |kind| {
+        if (kind == .none) continue;
+        // Two nodes of one kind: the second one's values must not change the first one's.
+        const first = try tree.add_node(arena, kind, 7);
+        const second = try tree.add_node(arena, kind, 8);
+        inline for (fields, 0..) |f, i| {
+            const at = comptime loc(kind, f);
+            if (at != .none) {
+                inline for (.{ first, second }, 0..) |id, n| {
+                    const seed: u32 = @intCast(100 * n + i + 1);
+                    const T = @FieldType(Full, @tagName(f));
+                    const value: T = if (T == Span)
+                        .{ .start = seed, .len = if (at == .one) 1 else seed + 1 }
+                    else if (T == u64)
+                        (if (at == .wide) @as(u64, seed) << 40 | seed else seed)
+                    else
+                        seed;
+                    tree.set(id, f, value);
+                }
+            }
+        }
+        inline for (fields, 0..) |f, i| {
+            const at = comptime loc(kind, f);
+            const T = @FieldType(Full, @tagName(f));
+            const got = tree.get(first, f);
+            if (at == .none) {
+                try std.testing.expectEqual(std.mem.zeroes(T), got);
+            } else {
+                const seed: u32 = @intCast(i + 1);
+                if (T == Span) {
+                    try std.testing.expectEqual(seed, got.start);
+                    try std.testing.expectEqual(if (at == .one) 1 else seed + 1, got.len);
+                } else if (T == u64) {
+                    try std.testing.expectEqual(if (at == .wide) @as(u64, seed) << 40 | seed else seed, got);
+                } else {
+                    try std.testing.expectEqual(seed, got);
+                }
+            }
+        }
+        try std.testing.expectEqual(kind, tree.get(first, .kind));
+        try std.testing.expectEqual(7, tree.get(first, .line));
+    }
 }

@@ -65,7 +65,7 @@ pub fn tbc_goto(ev: *Eval, list: []const NodeId, label: usize, at: usize) Error!
     var n: usize = 0;
     for (list[label + 1 .. at]) |s| {
         if (kinds[s] != .local_decl) continue;
-        for (eval_ast.kids(c, c.nodes.items(.vars)[s])) |v| {
+        for (eval_ast.kids(c, eval_ast.field(c, s, .vars))) |v| {
             const lv = &vars[v];
             if (lv.attrib != .close) continue;
             if (value.truthy(eval.get_local(ev, lv))) n += 1;

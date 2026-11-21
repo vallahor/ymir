@@ -190,27 +190,26 @@ fn refuse(diagnostics: ?*Diagnostics, detail: Diagnostics, err: LoadError) LoadE
 pub fn removed_call(arena: Allocator, tree: *const ast_module.Ast) Allocator.Error!?RemovedCall {
     const kinds = tree.nodes.items(.kind);
     const lines = tree.nodes.items(.line);
-    const names = tree.nodes.items(.name);
-    const children = tree.nodes.items(.a);
-    const keys = tree.nodes.items(.v);
     var named = try std.DynamicBitSetUnmanaged.initEmpty(arena, kinds.len);
     var best_line: i32 = std.math.maxInt(i32);
     var best_call: []const u8 = "";
     var best: Removed = .io;
     for (kinds, 0..) |kind, index| {
-        if (kind != .index or keys[index] == 0) continue;
-        const table = children[index];
+        if (kind != .index) continue;
+        const node = tree.full(@intCast(index));
+        if (node.v == 0) continue;
+        const table = node.a;
         if (kinds[table] != .global) continue;
-        const global = std.meta.stringToEnum(Removed, tree.name_text(names[table])) orelse continue;
+        const global = std.meta.stringToEnum(Removed, tree.name_text(tree.get(@intCast(table), .name))) orelse continue;
         named.set(table);
         if (lines[index] >= best_line) continue;
         best_line = lines[index];
         best = global;
-        best_call = try std.fmt.allocPrint(arena, "{s}.{s}", .{ @tagName(global), tree.str_text(@intCast(keys[index])) });
+        best_call = try std.fmt.allocPrint(arena, "{s}.{s}", .{ @tagName(global), tree.str_text(@intCast(node.v)) });
     }
     for (kinds, 0..) |kind, index| {
         if (kind != .global or named.isSet(index)) continue;
-        const global = std.meta.stringToEnum(Removed, tree.name_text(names[index])) orelse continue;
+        const global = std.meta.stringToEnum(Removed, tree.name_text(tree.get(@intCast(index), .name))) orelse continue;
         if (lines[index] >= best_line) continue;
         best_line = lines[index];
         best = global;

@@ -49,7 +49,7 @@ pub fn literal_calls_from(arena: std.mem.Allocator, ast: *const Ast, first: u32)
     for (kinds[first..], first..) |kind, index| {
         if (kind != .call) continue;
         if (out.items.len >= CALLS_MAX) break;
-        const node = ast.nodes.get(index);
+        const node = ast.full(@intCast(index));
         const callee = callee_name(ast, node.a) orelse continue;
         const args = ast.span_ids(node.list);
         if (args.len != 1) continue;
@@ -68,12 +68,12 @@ pub const Callee = struct { name: []const u8, native: bool };
 
 /// `tools.NAME` or a global helper `NAME`.
 pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
-    const node = ast.nodes.get(id);
+    const node = ast.full(id);
     switch (node.kind) {
         .global => return .{ .name = ast.name_text(node.name), .native = false },
         .index => {
             if (node.v == 0) return null;
-            const table = ast.nodes.get(node.a);
+            const table = ast.full(node.a);
             if (table.kind != .global or !std.mem.eql(u8, ast.name_text(table.name), "tools")) return null;
             return .{ .name = ast.str_text(@intCast(node.v)), .native = true };
         },
@@ -84,7 +84,7 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
 /// Writes the literal value at `id` as JSON; false: it is not a literal.
 fn write_literal(ast: *const Ast, w: *std.Io.Writer, id: u32, depth: u32) std.Io.Writer.Error!bool {
     if (depth > TABLE_DEPTH_MAX) return false;
-    const node = ast.nodes.get(id);
+    const node = ast.full(id);
     switch (node.kind) {
         .string => try codec.write_string(w, ast.str_text(@intCast(node.v))),
         .int => try w.print("{d}", .{@as(i64, @bitCast(node.v))}),
@@ -122,7 +122,7 @@ fn write_literal(ast: *const Ast, w: *std.Io.Writer, id: u32, depth: u32) std.Io
             try w.writeByte('{');
             for (values, keys, 0..) |value, key, i| {
                 if (key == 0) return false;
-                const key_node = ast.nodes.get(key);
+                const key_node = ast.full(key);
                 if (key_node.kind != .string) return false;
                 if (i > 0) try w.writeByte(',');
                 try codec.write_string(w, ast.str_text(@intCast(key_node.v)));

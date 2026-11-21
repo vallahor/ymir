@@ -160,6 +160,16 @@ pub fn code_grow(o: *value.Objects, arena: Allocator, c: *Code, tree: ast.Ast) A
     c.nodes = tree.nodes.slice();
 }
 
+/// Field f of node id (ast.field): 0 or an empty span when its kind has none.
+pub inline fn field(c: *const Code, id: NodeId, comptime f: ast.Field) @FieldType(ast.Full, @tagName(f)) {
+    return ast.field(c.nodes, c.tree.ids.items, id, f);
+}
+
+/// Every field of node id.
+pub fn full(c: *const Code, id: NodeId) ast.Full {
+    return ast.full_of(c.nodes, c.tree.ids.items, id);
+}
+
 /// The node ids of a span (a list of children).
 pub inline fn kids(c: *const Code, s: Span) []const NodeId {
     return c.tree.ids.items[s.start..][0..s.len];
@@ -229,9 +239,9 @@ test "code_init puts literals and names in the byte store once" {
     const c = try code_init(&o, arena, p.ast);
     const used = o.bytes.items.len;
     var found: u32 = 0;
-    for (c.nodes.items(.kind), c.nodes.items(.v)) |k, v| {
+    for (c.nodes.items(.kind), c.nodes.items(.data)) |k, d| {
         if (k != .string) continue;
-        const s = str_of(&c, @intCast(v));
+        const s = str_of(&c, d.lhs);
         const t = value.as_str(&o, s);
         if (std.mem.eql(u8, t, "a\tb") or std.mem.eql(u8, t, "plain")) found += 1;
     }

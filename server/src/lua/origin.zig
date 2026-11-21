@@ -89,7 +89,7 @@ fn make(ev: *Eval, line: i32, id: NodeId, v: Value) Allocator.Error!void {
 fn describe_value(ev: *Eval, w: *Out, id: NodeId, v: Value) Allocator.Error!void {
     const c = ev.cur();
     const arena = ev.arena;
-    const n = c.nodes.get(id);
+    const n = eval_ast.full(c, id);
     const name = try expr_text(arena, c, id);
     if (name.len == 0) return;
     switch (n.kind) {
@@ -128,7 +128,7 @@ fn describe_origin(ev: *Eval, w: *Out, root: NodeId, line: i32, depth: u32, v: ?
     assert(depth <= 1);
     const c = ev.cur();
     const arena = ev.arena;
-    const n = c.nodes.get(root);
+    const n = eval_ast.full(c, root);
     const name = eval_ast.name_text(c, n.name);
     var variable: u32 = 0;
     switch (n.kind) {
@@ -152,7 +152,7 @@ fn describe_origin(ev: *Eval, w: *Out, root: NodeId, line: i32, depth: u32, v: ?
             if (near.len > 0) try w.print(arena, " (did you mean '{s}'?)", .{near});
         },
         .value => {
-            const r = c.nodes.get(o.rhs);
+            const r = eval_ast.full(c, o.rhs);
             if (r.kind == .call or r.kind == .method_call) {
                 const callee = try expr_text(arena, c, if (r.kind == .call) r.a else o.rhs);
                 try w.print(arena, "the result of {s} at line {d}", .{ callee, o.line });
@@ -166,7 +166,7 @@ fn describe_origin(ev: *Eval, w: *Out, root: NodeId, line: i32, depth: u32, v: ?
                 } else {
                     try w.print(arena, "set at line {d} to {s}\n", .{ o.line, s });
                     const from = root_var(c, o.rhs);
-                    if (depth > 0 or from == 0 or c.nodes.items(.name)[from] == n.name) return;
+                    if (depth > 0 or from == 0 or eval_ast.field(c, from, .name) == n.name) return;
                     if (peek(ev, o.rhs, 0)) |rv| try describe_value(ev, w, o.rhs, rv);
                     return describe_origin(ev, w, from, o.line, depth + 1, null);
                 }
@@ -189,16 +189,16 @@ const NIL_REASONS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "open", "the file did not open" },
 });
 
-fn nil_reason(c: *const Code, call: ast.Node) []const u8 {
+fn nil_reason(c: *const Code, call: ast.Full) []const u8 {
     var name: []const u8 = "";
     if (call.kind == .method_call) {
         name = eval_ast.name_text(c, call.name);
     } else {
-        const g = c.nodes.get(call.a);
+        const g = eval_ast.full(c, call.a);
         switch (g.kind) {
             .global => name = eval_ast.name_text(c, g.name),
             .index => {
-                const k = c.nodes.get(g.b);
+                const k = eval_ast.full(c, g.b);
                 if (k.kind == .string) name = eval_ast.str_text(c, @intCast(k.v));
             },
             else => {},
@@ -223,7 +223,7 @@ fn source_line(arena: Allocator, w: *Out, c: *const Code, line: i32, id: NodeId,
     text = std.mem.trimEnd(u8, text, " \t\r");
     if (text.len > LINE_MAX or std.mem.trim(u8, text, " \t\r\n").len == 0) return;
     try w.print(arena, "> {d:>4} | {s}\n", .{ @as(u32, @intCast(line)), text });
-    const n = c.nodes.get(id);
+    const n = eval_ast.full(c, id);
     const what = switch (n.kind) {
         .call => try expr_text(arena, c, n.a),
         .method_call => try std.fmt.allocPrint(arena, "{s}:{s}", .{ try expr_text(arena, c, n.a), eval_ast.name_text(c, n.name) }),
@@ -310,7 +310,7 @@ fn find_origin(c: *const Code, variable: u32, name: ast.NameId, line: i32) Origi
     var best: Origin = .{};
     const s = c.nodes;
     for (1..s.len) |idx| {
-        const n = s.get(@intCast(idx));
+        const n = eval_ast.full(c, @intCast(idx));
         switch (n.kind) {
             .local_decl => {
                 if (variable == 0) continue;
@@ -322,9 +322,9 @@ fn find_origin(c: *const Code, variable: u32, name: ast.NameId, line: i32) Origi
                 for (eval_ast.kids(c, n.list2), 0..) |t, i| {
                     const tk = s.items(.kind)[t];
                     const hit = if (variable != 0)
-                        tk == .local and s.items(.v)[t] == variable
+                        tk == .local and eval_ast.field(c, t, .v) == variable
                     else
-                        tk == .global and s.items(.a)[t] == 0 and s.items(.name)[t] == name;
+                        tk == .global and eval_ast.field(c, t, .a) == 0 and eval_ast.field(c, t, .name) == name;
                     if (hit) take(&best, value_at(c, eval_ast.kids(c, n.list), i, n.line), line);
                 }
             },
@@ -355,7 +355,7 @@ fn find_origin(c: *const Code, variable: u32, name: ast.NameId, line: i32) Origi
 fn root_var(c: *const Code, id: NodeId) NodeId {
     var x = id;
     for (0..DEPTH_MAX) |_| {
-        const n = c.nodes.get(x);
+        const n = eval_ast.full(c, x);
         switch (n.kind) {
             .local, .upvalue => return x,
             .global => return if (n.a == 0) x else 0,
@@ -379,7 +379,7 @@ fn plain_table(ev: *const Eval, t: value.TableId, text_too: bool) bool {
 /// tables); null for anything else (a call, a tagged table, a value still pending).
 fn peek(ev: *Eval, id: NodeId, depth: u32) ?Value {
     const c = ev.cur();
-    const n = c.nodes.get(id);
+    const n = eval_ast.full(c, id);
     const v: Value = switch (n.kind) {
         .int => return value.int_value(eval_ast.int_of(n.v)),
         .string => return eval_ast.str_of(c, @intCast(n.v)),
@@ -428,7 +428,7 @@ fn expr_text(arena: Allocator, c: *const Code, id: NodeId) Allocator.Error![]con
 
 fn write_expr(arena: Allocator, w: *Out, c: *const Code, id: NodeId, depth: u32) Allocator.Error!bool {
     if (depth > DEPTH_MAX) return false;
-    const n = c.nodes.get(id);
+    const n = eval_ast.full(c, id);
     switch (n.kind) {
         .local, .upvalue, .global => try w.appendSlice(arena, eval_ast.name_text(c, n.name)),
         .int => try w.print(arena, "{d}", .{eval_ast.int_of(n.v)}),
@@ -444,7 +444,7 @@ fn write_expr(arena: Allocator, w: *Out, c: *const Code, id: NodeId, depth: u32)
         },
         .index => {
             if (!try write_expr(arena, w, c, n.a, depth + 1)) return false;
-            const k = c.nodes.get(n.b);
+            const k = eval_ast.full(c, n.b);
             const key = if (k.kind == .string) eval_ast.str_text(c, @intCast(k.v)) else "";
             if (is_name(key)) {
                 try w.print(arena, ".{s}", .{key});
