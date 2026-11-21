@@ -1,0 +1,11 @@
+thinking_start
+thinking_delta "**Plan**"
+thinking_delta "\n\n"
+thinking_delta "List the files."
+signature "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"gAAAAB-redacted\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"**Plan**\"}]}"
+tool_start 1 "call_R1" "bash"
+tool_args_delta 1 "{\"command\":"
+tool_args_delta 1 "\"ls\"}"
+tool_end 1 "{\"command\":\"ls\"}"
+usage input=904 output=80 cache_read=4096 cache_write=0 cache_write_1h=0
+stop tool_use

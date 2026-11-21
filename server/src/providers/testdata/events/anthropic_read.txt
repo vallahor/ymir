@@ -1,0 +1,9 @@
+usage input=2 output=17 cache_read=0 cache_write=21789 cache_write_1h=21789
+tool_start 0 "toolu_01R5zTMZNTdRn84GVVmNLqfV" "Read"
+tool_args_delta 0 "{\"file_path\": \"/private/tm"
+tool_args_delta 0 "p/cc/a.tx"
+tool_args_delta 0 "t"
+tool_args_delta 0 "\"}"
+tool_end 0 "{\"file_path\": \"/private/tmp/cc/a.txt\"}"
+usage input=2 output=61 cache_read=0 cache_write=21789 cache_write_1h=21789
+stop tool_use

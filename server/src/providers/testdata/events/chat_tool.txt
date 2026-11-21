@@ -1,0 +1,9 @@
+tool_start 0 "call_Ab1" "bash"
+tool_args_delta 0 "{\"comm"
+tool_args_delta 0 "and\":\"ls\"}"
+tool_start 1 "call_Ab2" "read"
+tool_args_delta 1 "{\"path\":\"a.txt\"}"
+tool_end 0 "{\"command\":\"ls\"}"
+tool_end 1 "{\"path\":\"a.txt\"}"
+usage input=464 output=30 cache_read=1536 cache_write=0 cache_write_1h=0
+stop tool_use

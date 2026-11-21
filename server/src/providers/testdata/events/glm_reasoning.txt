@@ -1,0 +1,8 @@
+thinking_delta "The user"
+thinking_delta " wants ls."
+text_delta "Listing."
+tool_start 0 "call_-81" "bash"
+tool_args_delta 0 "{\"command\":\"ls\"}"
+tool_end 0 "{\"command\":\"ls\"}"
+usage input=65 output=40 cache_read=768 cache_write=0 cache_write_1h=0
+stop tool_use
