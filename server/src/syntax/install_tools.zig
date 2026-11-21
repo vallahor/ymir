@@ -32,6 +32,12 @@ pub const BUILD_FOLDER = ".build";
 /// `BUILD_FOLDER`.
 pub const COMPILE_ENV_KEYS = [_][]const u8{ "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "TMPDIR", "TMP", "TEMP" };
 
+/// What the policy's `net` rules say about a download host; null: no rule decides.
+pub const NetRules = struct {
+    context: *anyopaque,
+    decide: *const fn (context: *anyopaque, host: []const u8, port: u16) net.RuleDecision,
+};
+
 pub const InstallTools = struct {
     gpa: Allocator,
     io: Io,
@@ -48,6 +54,8 @@ pub const InstallTools = struct {
     net_mode: profile_module.NetMode = .allowlist,
     /// Null: an empty list.
     allowlist: ?*const net.Allowlist = null,
+    /// The session's `net` policy rules; null: none.
+    rules: ?NetRules = null,
 
     const COMPILER_VTABLE: installer.Compiler.VTable = .{ .found = found, .run = run };
 
@@ -63,7 +71,10 @@ pub const InstallTools = struct {
     pub fn refusal(tools: *const InstallTools, arena: Allocator, url: []const u8) Allocator.Error!?[]const u8 {
         const empty: net.Allowlist = .{};
         const host = host_of(url);
-        const verdict = net.decide(tools.allowlist orelse &empty, .{ .mode = tools.net_mode, .rule = null, .ask_mode = false }, host, 443);
+        // The proxy's order: a net rule decides first, then the list. No card can ask here:
+        // an ask is a refusal.
+        const rule: net.RuleDecision = if (tools.rules) |rules| rules.decide(rules.context, host, 443) else null;
+        const verdict = net.decide(tools.allowlist orelse &empty, .{ .mode = tools.net_mode, .rule = rule, .ask_mode = false }, host, 443);
         if (verdict.decision == .allow) return null;
         var line: Io.Writer.Allocating = .init(arena);
         net.write_refusal(&line.writer, host, 443, verdict.reason) catch return error.OutOfMemory;
@@ -214,6 +225,36 @@ test "syntax install tools: a download is one curl with the fetch limits, to an 
     // A closed network refuses every host.
     tools.net_mode = .off;
     try testing.expectEqualStrings("ymir sandbox: raw.githubusercontent.com:443 is refused: the sandbox network is closed (sandbox_net).", (try tools.refusal(arena, url)).?);
+}
+
+test "syntax install tools: a net policy rule decides a download host before the allowlist" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const url = "https://raw.githubusercontent.com/o/r/v/src/parser.c";
+    const Fake = struct {
+        decision: net.RuleDecision,
+        fn decide(context: *anyopaque, _: []const u8, _: u16) net.RuleDecision {
+            const fake: *@This() = @ptrCast(@alignCast(context));
+            return fake.decision;
+        }
+    };
+    var fake: Fake = .{ .decision = .deny };
+    var list: net.Allowlist = try .init_default(testing.allocator);
+    defer list.deinit(testing.allocator);
+    var tools: InstallTools = .{ .gpa = testing.allocator, .io = testing.io, .clock = undefined, .guard = .{ .kind = .passthrough, .available = false }, .profile = null, .env = &.{}, .path_env = "", .allowlist = &list, .rules = .{ .context = &fake, .decide = Fake.decide } };
+    // A deny rule refuses a host the list allows.
+    try testing.expectEqualStrings("ymir sandbox: raw.githubusercontent.com:443 is refused by a net policy rule.", (try tools.refusal(arena, url)).?);
+    // An ask rule refuses too: no card asks for a download.
+    fake.decision = .ask;
+    try testing.expectEqualStrings("ymir sandbox: raw.githubusercontent.com:443 is refused by a net policy rule.", (try tools.refusal(arena, url)).?);
+    // An allow rule passes a host off the list.
+    fake.decision = .allow;
+    tools.allowlist = null;
+    try testing.expectEqual(@as(?[]const u8, null), try tools.refusal(arena, url));
+    // No rule: the list decides.
+    fake.decision = null;
+    try testing.expect((try tools.refusal(arena, url)) != null);
 }
 
 test "syntax install tools: the compile runs with the network off and writes only the install folder" {

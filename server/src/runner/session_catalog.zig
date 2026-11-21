@@ -142,6 +142,7 @@ pub const SessionCatalog = struct {
             .path_env = inputs.path_env,
             .net_mode = inputs.net_mode,
             .allowlist = inputs.allowlist,
+            .rules = if (inputs.policy) |gate| .{ .context = gate, .decide = gate_net_rule } else null,
         };
         try session.store.init(.{ .gpa = gpa, .io = io, .root = inputs.grammar_root, .network = session.install.network(), .compiler = session.install.compiler(), .auto_download = inputs.auto_download });
         errdefer session.store.deinit();
@@ -675,6 +676,23 @@ const PolicyHooks = struct {
     }
 };
 
+/// The session policy's verdict on `net host:port` for a grammar download: the rule that
+/// decides, or null when only the mode preset does (the proxy's rule input, net.RuleDecision).
+fn gate_net_rule(context: *anyopaque, host: []const u8, port: u16) net.RuleDecision {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context));
+    var buffer: [320]u8 = undefined;
+    const target = std.fmt.bufPrint(&buffer, "{s}:{d}", .{ host, port }) catch return .deny;
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    const verdict = gate.policy.decide(.{ .kind = .net, .target = target });
+    if (verdict.layer == .mode) return null;
+    return switch (verdict.decision) {
+        .allow => .allow,
+        .ask => .ask,
+        .deny => .deny,
+    };
+}
+
 const testing = std.testing;
 const policy_gate = @import("../policy/gate.zig");
 const Policy = @import("../policy/layers.zig").Policy;
@@ -714,6 +732,24 @@ const EchoCatalog = struct {
         return .{ .text = try arena.dupe(u8, echo.results[@backingInt(id)]) };
     }
 };
+
+test "session catalog: a grammar download host meets the session's net policy rules" {
+    var clock: FakeClock = .{ .wall = 5 };
+    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"net raw.githubusercontent.com:*\"},{\"allow\":\"net mirror.example:443\"}]}"}, .{ .workspace = "/p", .project = "/p" });
+    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    // A deny rule refuses the default download host, though the default list allows it.
+    try testing.expectEqual(@as(net.RuleDecision, .deny), gate_net_rule(&gate, "raw.githubusercontent.com", 443));
+    var list: net.Allowlist = try .init_default(testing.allocator);
+    defer list.deinit(testing.allocator);
+    var install: InstallTools = .{ .gpa = testing.allocator, .io = testing.io, .clock = clock.clock(), .guard = .{ .kind = .passthrough, .available = false }, .profile = null, .env = &.{}, .path_env = "", .allowlist = &list, .rules = .{ .context = &gate, .decide = gate_net_rule } };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings("ymir sandbox: raw.githubusercontent.com:443 is refused by a net policy rule.", (try install.refusal(arena_state.allocator(), "https://raw.githubusercontent.com/o/r/v/src/parser.c")).?);
+    // An allow rule decides; no rule leaves the mode preset, which is no rule.
+    try testing.expectEqual(@as(net.RuleDecision, .allow), gate_net_rule(&gate, "mirror.example", 443));
+    try testing.expectEqual(@as(net.RuleDecision, null), gate_net_rule(&gate, "other.example", 443));
+}
 
 test "session catalog: MCP calls in a codemode script pass the policy gate on their final arguments" {
     var clock: FakeClock = .{ .wall = 5 };

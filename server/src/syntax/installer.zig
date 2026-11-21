@@ -6,8 +6,8 @@
 //! finder reads the files.
 //!
 //! The network and the compiler are passed in. In the server the server runs them itself, not
-//! the agent's bash (`InstallTools`): a download goes only to a host the network allowlist
-//! allows, and the compiler runs in the OS sandbox with the network off and only the install's
+//! the agent's bash (`InstallTools`): a download goes only to a host the `net` policy rules
+//! and the network allowlist allow, and the compiler runs in the OS sandbox with the network off and only the install's
 //! `<version>.tmp` folder writable. With `auto_download` off (the default) nothing downloads or
 //! compiles by itself: a pinned grammar that is not installed stays missing, and its files get
 //! the line finder.
