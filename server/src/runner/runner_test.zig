@@ -1629,7 +1629,7 @@ test "runner: a shell line's output keeps the bash tool's cap" {
     try testing.expect(completed.len < 2 * cap.CAP + 4096);
 }
 
-test "runner: a !! shell line runs with no policy check, has x-ymir/bypass and writes a user_bypass row" {
+test "runner: a !! shell line runs with no policy check and has x-ymir/bypass" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -1657,20 +1657,6 @@ test "runner: a !! shell line runs with no policy check, has x-ymir/bypass and w
     defer testing.allocator.free(plain);
     try testing.expectEqual(@as(usize, 0), count(plain, "x-ymir/bypass"));
     try respond(&runner, 3, "deny");
-
-    const path = try fixture.db_path();
-    defer testing.allocator.free(path);
-    var db = try @import("../store/sqlite.zig").Db.open(path, .read_only);
-    defer db.close();
-    var statement = try db.prepare("SELECT command, author, via, exit FROM user_bypass");
-    defer statement.finalize();
-    try testing.expect(try statement.step());
-    try testing.expectEqualStrings("touch made.txt; exit 3", statement.column_text(0));
-    try testing.expectEqualStrings("u_a", statement.column_text(1));
-    try testing.expectEqualStrings("local", statement.column_text(2));
-    try testing.expectEqual(@as(i64, 3), statement.column_int(3));
-    // The plain line wrote no row.
-    try testing.expect(!try statement.step());
 }
 
 test "runner: the next turn's prompt has each ended shell line first, but not one with exclude" {

@@ -81,32 +81,6 @@ pub fn write_answer(db: sqlite.Db, id: i64, given: Answer, by: []const u8, at_ms
     _ = try statement.step();
 }
 
-/// One `!!` shell line of the user: it ran with no policy check, so it gets its own row.
-pub const BypassRow = struct {
-    at_ms: i64,
-    item: []const u8,
-    command: []const u8,
-    author: []const u8,
-    via: []const u8,
-    /// Null: the command did not exit by itself.
-    exit: ?i64,
-};
-
-/// Writes one `user_bypass` row (the table `schema.in_place.user_bypass`); the command is
-/// redacted first.
-pub fn write_bypass(db: sqlite.Db, row: BypassRow) sqlite.Error!void {
-    var statement = try db.prepare("INSERT INTO user_bypass (at, item, command, author, via, exit) VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
-    defer statement.finalize();
-    var command_buffer: [TEXT_BYTES_MAX]u8 = undefined;
-    try statement.bind_int(1, row.at_ms);
-    try statement.bind_text(2, cut(row.item));
-    try statement.bind_text(3, redact(row.command, &command_buffer));
-    try statement.bind_text(4, cut(row.author));
-    try statement.bind_text(5, cut(row.via));
-    if (row.exit) |code| try statement.bind_int(6, code) else try statement.bind_null(6);
-    _ = try statement.step();
-}
-
 fn cut(text: []const u8) []const u8 {
     return text[0..@min(text.len, TEXT_BYTES_MAX)];
 }

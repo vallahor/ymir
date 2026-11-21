@@ -424,11 +424,6 @@ pub const in_place = struct {
         \\CREATE TABLE agent_message (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
         \\ data TEXT NOT NULL, ctx_window INTEGER NOT NULL DEFAULT 0)
     };
-    /// session.db: the audit of the user's `!!` shell lines, which bypass the policy check.
-    pub const user_bypass: Object = .{ .name = "user_bypass", .sql =
-        \\CREATE TABLE user_bypass (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
-        \\ item TEXT NOT NULL, command TEXT NOT NULL, author TEXT NOT NULL, via TEXT NOT NULL, exit INTEGER)
-    };
     /// project.db: worker approvals.
     pub const approval: Object = .{ .name = "approval", .sql =
         \\CREATE TABLE approval (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, origin TEXT NOT NULL, holder TEXT NOT NULL, nonce TEXT NOT NULL, body TEXT NOT NULL, taken INTEGER NOT NULL DEFAULT 0, answer TEXT NOT NULL DEFAULT '', answered_by TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', answered_at INTEGER NOT NULL DEFAULT 0)
