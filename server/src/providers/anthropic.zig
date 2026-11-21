@@ -311,7 +311,7 @@ pub fn strict_schema(scratch: std.mem.Allocator, schema: []const u8) std.mem.All
     };
     defer doc.deinit(scratch);
     const root: document.Index = .root;
-    if (!std.mem.eql(u8, stream.string(&doc, stream.get(&doc, root, "type")), "object")) return null;
+    if (schema_type(&doc, root) != .object) return null;
     if (!keys_ok(&doc, root, true)) return null;
     const required = stream.get(&doc, root, "required");
     if (stream.get(&doc, root, "properties")) |properties| {
@@ -320,11 +320,11 @@ pub fn strict_schema(scratch: std.mem.Allocator, schema: []const u8) std.mem.All
             const property = doc.member(properties, @intCast(position));
             if (!listed(&doc, required, property.name)) return null;
             if (doc.tag(property.value) != .object or !keys_ok(&doc, property.value, false)) return null;
-            const kind = stream.string(&doc, stream.get(&doc, property.value, "type"));
-            if (std.mem.eql(u8, kind, "array")) {
+            const kind = schema_type(&doc, property.value);
+            if (kind == .array) {
                 const items = stream.get(&doc, property.value, "items") orelse return null;
                 if (doc.tag(items) != .object or !keys_ok(&doc, items, false)) return null;
-                if (!scalar(stream.string(&doc, stream.get(&doc, items, "type")))) return null;
+                if (!scalar(schema_type(&doc, items))) return null;
             } else if (!scalar(kind)) return null;
         }
     }
@@ -337,12 +337,18 @@ pub fn strict_schema(scratch: std.mem.Allocator, schema: []const u8) std.mem.All
     return try std.mem.concat(scratch, u8, &.{ "{\"additionalProperties\":false,", text[1..] });
 }
 
-fn scalar(kind: []const u8) bool {
-    const names = [_][]const u8{ "string", "integer", "number", "boolean" };
-    for (names) |name| {
-        if (std.mem.eql(u8, kind, name)) return true;
-    }
-    return false;
+/// The JSON Schema types that strict mode reads; null for another type or none.
+const SchemaType = enum { string, integer, number, boolean, array, object };
+
+fn schema_type(doc: *const document.Document, node: document.Index) ?SchemaType {
+    return std.meta.stringToEnum(SchemaType, stream.string(doc, stream.get(doc, node, "type")));
+}
+
+fn scalar(kind: ?SchemaType) bool {
+    return switch (kind orelse return false) {
+        .string, .integer, .number, .boolean => true,
+        .array, .object => false,
+    };
 }
 
 fn listed(doc: *const document.Document, list: ?document.Index, name: []const u8) bool {
@@ -354,121 +360,153 @@ fn listed(doc: *const document.Document, list: ?document.Index, name: []const u8
     return false;
 }
 
-const REFUSED_KEYS = [_][]const u8{
-    "minimum",           "maximum",          "exclusiveMinimum", "exclusiveMaximum",      "multipleOf",
-    "maxItems",          "uniqueItems",      "minContains",      "maxContains",           "minProperties",
-    "maxProperties",     "minLength",        "maxLength",        "pattern",               "format",
-    "$ref",              "$defs",            "definitions",      "allOf",                 "anyOf",
-    "oneOf",             "not",              "if",               "then",                  "else",
-    "patternProperties", "dependentSchemas", "dependencies",     "unevaluatedProperties", "propertyNames",
-    "contains",          "prefixItems",      "const",            "default",
-};
+/// How strict mode treats a schema keyword. A keyword that is not in `SCHEMA_KEYS` passes.
+const SchemaKey = enum { refused, min_items, nested };
+
+const SCHEMA_KEYS = std.StaticStringMap(SchemaKey).initComptime(.{
+    .{ "minimum", .refused },          .{ "maximum", .refused },               .{ "exclusiveMinimum", .refused },
+    .{ "exclusiveMaximum", .refused }, .{ "multipleOf", .refused },            .{ "maxItems", .refused },
+    .{ "uniqueItems", .refused },      .{ "minContains", .refused },           .{ "maxContains", .refused },
+    .{ "minProperties", .refused },    .{ "maxProperties", .refused },         .{ "minLength", .refused },
+    .{ "maxLength", .refused },        .{ "pattern", .refused },               .{ "format", .refused },
+    .{ "$ref", .refused },             .{ "$defs", .refused },                 .{ "definitions", .refused },
+    .{ "allOf", .refused },            .{ "anyOf", .refused },                 .{ "oneOf", .refused },
+    .{ "not", .refused },              .{ "if", .refused },                    .{ "then", .refused },
+    .{ "else", .refused },             .{ "patternProperties", .refused },     .{ "dependentSchemas", .refused },
+    .{ "dependencies", .refused },     .{ "unevaluatedProperties", .refused }, .{ "propertyNames", .refused },
+    .{ "contains", .refused },         .{ "prefixItems", .refused },           .{ "const", .refused },
+    .{ "default", .refused },          .{ "minItems", .min_items },            .{ "properties", .nested },
+    .{ "required", .nested },          .{ "additionalProperties", .nested },
+});
 
 /// A schema node that strict mode takes: no refused keyword, nested objects only at the root.
 fn keys_ok(doc: *const document.Document, node: document.Index, root: bool) bool {
     for (0..doc.len(node)) |position| {
         const entry = doc.member(node, @intCast(position));
-        for (REFUSED_KEYS) |key| {
-            if (std.mem.eql(u8, entry.name, key)) return false;
+        switch (SCHEMA_KEYS.get(entry.name) orelse continue) {
+            .refused => return false,
+            .min_items => {
+                const value = stream.integer(doc, entry.value) orelse return false;
+                if (value > 1) return false;
+            },
+            .nested => if (!root) return false,
         }
-        if (std.mem.eql(u8, entry.name, "minItems")) {
-            const value = stream.integer(doc, entry.value) orelse return false;
-            if (value > 1) return false;
-        }
-        const nested = std.mem.eql(u8, entry.name, "properties") or
-            std.mem.eql(u8, entry.name, "required") or
-            std.mem.eql(u8, entry.name, "additionalProperties");
-        if (nested and !root) return false;
     }
     return true;
 }
 
 // Stream events
 
-fn stop_of(reason: []const u8) types.StopReason {
-    if (std.mem.eql(u8, reason, "tool_use")) return .tool_use;
-    if (std.mem.eql(u8, reason, "max_tokens")) return .length;
-    if (std.mem.eql(u8, reason, "model_context_window_exceeded")) return .length;
-    return .end_turn;
+/// The stop reasons the parser tells apart; `refusal` and `sensitive` are errors.
+const StopType = enum { end_turn, tool_use, max_tokens, model_context_window_exceeded, refusal, sensitive };
+
+/// The event types of the stream that the parser reads; it skips the others.
+const EventType = enum { message_start, content_block_start, content_block_delta, content_block_stop, message_delta, @"error" };
+
+/// The content block types that start an event.
+const BlockType = enum { tool_use, thinking, redacted_thinking };
+
+/// The delta types that carry content.
+const DeltaType = enum { text_delta, thinking_delta, signature_delta, input_json_delta };
+
+/// The `type` member of a node as one of the enum's tags; null for another text.
+fn type_of(comptime T: type, doc: *const document.Document, node: ?document.Index) ?T {
+    return std.meta.stringToEnum(T, stream.string(doc, stream.get(doc, node, "type")));
 }
 
 /// One SSE frame's data into events.
 pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
     const doc = (try state.parse(frame)) orelse return;
     const root: document.Index = .root;
-    const kind = stream.string(&doc, stream.get(&doc, root, "type"));
-    if (std.mem.eql(u8, kind, "message_start")) {
-        const usage = stream.get(&doc, stream.get(&doc, root, "message"), "usage");
-        state.usage = usage_of(&doc, usage);
-        try state.emit(.{ .usage = state.usage });
-    } else if (std.mem.eql(u8, kind, "content_block_start")) {
-        const block = stream.get(&doc, root, "content_block");
-        const block_kind = stream.string(&doc, stream.get(&doc, block, "type"));
-        if (std.mem.eql(u8, block_kind, "tool_use")) {
-            const index = stream.small_index(&doc, stream.get(&doc, root, "index")) orelse return;
-            const id = stream.string(&doc, stream.get(&doc, block, "id"));
-            const name = stream.string(&doc, stream.get(&doc, block, "name"));
-            try state.tool_start(index, id, name);
-        } else if (std.mem.eql(u8, block_kind, "thinking")) {
-            try state.emit(.thinking_start);
-        } else if (std.mem.eql(u8, block_kind, "redacted_thinking")) {
-            try state.emit(.{ .redacted_thinking = stream.string(&doc, stream.get(&doc, block, "data")) });
-        }
-    } else if (std.mem.eql(u8, kind, "content_block_delta")) {
-        const delta = stream.get(&doc, root, "delta");
-        const delta_kind = stream.string(&doc, stream.get(&doc, delta, "type"));
-        // Empty deltas (progress markers) carry nothing.
-        if (std.mem.eql(u8, delta_kind, "text_delta")) {
-            const text = stream.string(&doc, stream.get(&doc, delta, "text"));
-            if (text.len > 0) try state.emit(.{ .text_delta = text });
-        } else if (std.mem.eql(u8, delta_kind, "thinking_delta")) {
-            const text = stream.string(&doc, stream.get(&doc, delta, "thinking"));
-            if (text.len > 0) try state.emit(.{ .thinking_delta = text });
-        } else if (std.mem.eql(u8, delta_kind, "signature_delta")) {
-            try state.emit(.{ .signature = stream.string(&doc, stream.get(&doc, delta, "signature")) });
-        } else if (std.mem.eql(u8, delta_kind, "input_json_delta")) {
-            const index = stream.small_index(&doc, stream.get(&doc, root, "index")) orelse return;
-            try state.tool_args(index, stream.string(&doc, stream.get(&doc, delta, "partial_json")));
-        }
-    } else if (std.mem.eql(u8, kind, "content_block_stop")) {
-        const index = stream.small_index(&doc, stream.get(&doc, root, "index")) orelse return;
-        try state.tool_end(index, null);
-    } else if (std.mem.eql(u8, kind, "message_delta")) {
-        const usage = stream.get(&doc, root, "usage");
-        if (stream.integer(&doc, stream.get(&doc, usage, "output_tokens"))) |_| {
-            state.usage.output = stream.count(&doc, stream.get(&doc, usage, "output_tokens"));
-            state.usage.reported.output = true;
+    switch (type_of(EventType, &doc, root) orelse return) {
+        .message_start => {
+            const usage = stream.get(&doc, stream.get(&doc, root, "message"), "usage");
+            state.usage = usage_of(&doc, usage);
             try state.emit(.{ .usage = state.usage });
-        }
-        const delta = stream.get(&doc, root, "delta");
-        const reason = stream.string(&doc, stream.get(&doc, delta, "stop_reason"));
-        if (reason.len == 0) return;
-        // A refusal is an error, not a stop.
-        if (std.mem.eql(u8, reason, "refusal")) {
-            const why = stream.string(&doc, stream.get(&doc, stream.get(&doc, delta, "stop_details"), "explanation"));
-            const text = if (why.len > 0) why else "the model refused to complete the request";
-            try state.fail(.fatal, try state.print("refusal: {s}", .{text}));
-        } else if (std.mem.eql(u8, reason, "sensitive")) {
-            try state.fail(.fatal, "sensitive: the provider stopped the answer (content flagged by its safety filters)");
-        } else {
-            try state.tool_end_all();
-            try state.emit(.{ .stop = stop_of(reason) });
-        }
-    } else if (std.mem.eql(u8, kind, "error")) {
-        const failure = stream.get(&doc, root, "error");
-        const error_kind = stream.string(&doc, stream.get(&doc, failure, "type"));
-        const message = stream.string(&doc, stream.get(&doc, failure, "message"));
-        try state.fail(class_of_kind(error_kind), try state.print("{s}: {s}", .{ error_kind, message }));
+        },
+        .content_block_start => {
+            const block = stream.get(&doc, root, "content_block");
+            switch (type_of(BlockType, &doc, block) orelse return) {
+                .tool_use => {
+                    const index = stream.small_index(&doc, stream.get(&doc, root, "index")) orelse return;
+                    const id = stream.string(&doc, stream.get(&doc, block, "id"));
+                    const name = stream.string(&doc, stream.get(&doc, block, "name"));
+                    try state.tool_start(index, id, name);
+                },
+                .thinking => try state.emit(.thinking_start),
+                .redacted_thinking => try state.emit(.{ .redacted_thinking = stream.string(&doc, stream.get(&doc, block, "data")) }),
+            }
+        },
+        .content_block_delta => {
+            const delta = stream.get(&doc, root, "delta");
+            // Empty deltas (progress markers) carry nothing.
+            switch (type_of(DeltaType, &doc, delta) orelse return) {
+                .text_delta => {
+                    const text = stream.string(&doc, stream.get(&doc, delta, "text"));
+                    if (text.len > 0) try state.emit(.{ .text_delta = text });
+                },
+                .thinking_delta => {
+                    const text = stream.string(&doc, stream.get(&doc, delta, "thinking"));
+                    if (text.len > 0) try state.emit(.{ .thinking_delta = text });
+                },
+                .signature_delta => try state.emit(.{ .signature = stream.string(&doc, stream.get(&doc, delta, "signature")) }),
+                .input_json_delta => {
+                    const index = stream.small_index(&doc, stream.get(&doc, root, "index")) orelse return;
+                    try state.tool_args(index, stream.string(&doc, stream.get(&doc, delta, "partial_json")));
+                },
+            }
+        },
+        .content_block_stop => {
+            const index = stream.small_index(&doc, stream.get(&doc, root, "index")) orelse return;
+            try state.tool_end(index, null);
+        },
+        .message_delta => try message_delta(state, &doc),
+        .@"error" => {
+            const failure = stream.get(&doc, root, "error");
+            const error_kind = stream.string(&doc, stream.get(&doc, failure, "type"));
+            const message = stream.string(&doc, stream.get(&doc, failure, "message"));
+            try state.fail(class_of_kind(error_kind), try state.print("{s}: {s}", .{ error_kind, message }));
+        },
     }
 }
 
+/// The usage and the stop reason of a `message_delta` event.
+fn message_delta(state: *stream.State, doc: *const document.Document) stream.Error!void {
+    const root: document.Index = .root;
+    const usage = stream.get(doc, root, "usage");
+    if (stream.integer(doc, stream.get(doc, usage, "output_tokens"))) |_| {
+        state.usage.output = stream.count(doc, stream.get(doc, usage, "output_tokens"));
+        state.usage.reported.output = true;
+        try state.emit(.{ .usage = state.usage });
+    }
+    const delta = stream.get(doc, root, "delta");
+    const reason = stream.string(doc, stream.get(doc, delta, "stop_reason"));
+    if (reason.len == 0) return;
+    // Another reason (stop_sequence, pause_turn) ends the turn.
+    const stop: types.StopReason = switch (std.meta.stringToEnum(StopType, reason) orelse .end_turn) {
+        .tool_use => .tool_use,
+        .max_tokens, .model_context_window_exceeded => .length,
+        // A refusal is an error, not a stop.
+        .refusal => {
+            const why = stream.string(doc, stream.get(doc, stream.get(doc, delta, "stop_details"), "explanation"));
+            const text = if (why.len > 0) why else "the model refused to complete the request";
+            return state.fail(.fatal, try state.print("refusal: {s}", .{text}));
+        },
+        .sensitive => return state.fail(.fatal, "sensitive: the provider stopped the answer (content flagged by its safety filters)"),
+        .end_turn => .end_turn,
+    };
+    try state.tool_end_all();
+    try state.emit(.{ .stop = stop });
+}
+
+/// The `error` event types that a retry can mend; another type is fatal.
+const RETRYABLE_KINDS = std.StaticStringMap(void).initComptime(.{
+    .{"overloaded_error"}, .{"rate_limit_error"}, .{"api_error"}, .{"timeout_error"},
+});
+
 /// The class of an `error` event by its type.
 fn class_of_kind(kind: []const u8) types.ErrorClass {
-    const retryable = [_][]const u8{ "overloaded_error", "rate_limit_error", "api_error", "timeout_error" };
-    for (retryable) |name| {
-        if (std.mem.eql(u8, kind, name)) return .retryable;
-    }
-    return .fatal;
+    return if (RETRYABLE_KINDS.has(kind)) .retryable else .fatal;
 }
 
 /// The usage of `message_start`: `input_tokens` is already the uncached part.

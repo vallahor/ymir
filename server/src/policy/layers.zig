@@ -37,12 +37,15 @@ pub const Mode = enum {
 
     /// The mode of a settings value; null: not a mode.
     pub fn parse(word: []const u8) ?Mode {
-        if (std.mem.eql(u8, word, "read-only")) return .read_only;
-        if (std.mem.eql(u8, word, "ask")) return .ask;
-        if (std.mem.eql(u8, word, "auto")) return .auto;
-        if (std.mem.eql(u8, word, "full")) return .full;
-        return null;
+        return by_word.get(word);
     }
+
+    const by_word = std.StaticStringMap(Mode).initComptime(.{
+        .{ "read-only", .read_only },
+        .{ "ask", .ask },
+        .{ "auto", .auto },
+        .{ "full", .full },
+    });
 };
 
 /// The role adds a narrow layer: a worker writes only in its worktree and its temp folder,

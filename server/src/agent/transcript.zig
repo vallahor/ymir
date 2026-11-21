@@ -252,21 +252,20 @@ pub fn parse_row(arena: Allocator, text: []const u8, why: *[]const u8) RowError!
     var pass: usize = 0;
     while (pass <= text.len) : (pass += 1) {
         const name = try reader.member(&first) orelse break;
-        if (std.mem.eql(u8, name, "role")) {
-            const role = try reader.string();
-            kind = kind_of(role) orelse return reader.fail("the role is not user, assistant or toolResult");
-        } else if (std.mem.eql(u8, name, "content")) {
-            blocks = try reader.content();
-        } else if (std.mem.eql(u8, name, "toolCallId")) {
-            call_id = try reader.string();
-        } else if (std.mem.eql(u8, name, "isError")) {
-            is_error = try reader.boolean();
-        } else if (std.mem.eql(u8, name, "ymirApart")) {
-            apart = try reader.boolean();
-        } else if (std.mem.eql(u8, name, "ymirFoldKeep")) {
-            fold_keep = try reader.integer();
-        } else {
+        const key = ROW_KEYS.get(name) orelse {
             _ = try reader.value();
+            continue;
+        };
+        switch (key) {
+            .role => {
+                const role = try reader.string();
+                kind = ROLES.get(role) orelse return reader.fail("the role is not user, assistant or toolResult");
+            },
+            .content => blocks = try reader.content(),
+            .tool_call_id => call_id = try reader.string(),
+            .is_error => is_error = try reader.boolean(),
+            .apart => apart = try reader.boolean(),
+            .fold_keep => fold_keep = try reader.integer(),
         }
     } else return reader.fail("not JSON");
     if (reader.peek() != null) return reader.fail("text after the message");
@@ -283,14 +282,52 @@ pub fn parse_row(arena: Allocator, text: []const u8, why: *[]const u8) RowError!
     return .{ .kind = .tool_result, .blocks = result, .apart = apart };
 }
 
-fn kind_of(role: []const u8) ?Kind {
-    if (std.mem.eql(u8, role, "user")) return .user;
+/// The members of a row that the reader keeps; it skips the others.
+const RowKey = enum { role, content, tool_call_id, is_error, apart, fold_keep };
+
+const ROW_KEYS = std.StaticStringMap(RowKey).initComptime(.{
+    .{ "role", .role },
+    .{ "content", .content },
+    .{ "toolCallId", .tool_call_id },
+    .{ "isError", .is_error },
+    .{ "ymirApart", .apart },
+    .{ "ymirFoldKeep", .fold_keep },
+});
+
+const ROLES = std.StaticStringMap(Kind).initComptime(.{
+    .{ "user", .user },
     // ymir's hidden user messages (an injected skill) are in the context as the user's.
-    if (std.mem.eql(u8, role, "custom")) return .user;
-    if (std.mem.eql(u8, role, "assistant")) return .assistant;
-    if (std.mem.eql(u8, role, "toolResult")) return .tool_result;
-    return null;
-}
+    .{ "custom", .user },
+    .{ "assistant", .assistant },
+    .{ "toolResult", .tool_result },
+});
+
+/// The members of a content block that the reader keeps; it skips the others.
+const BlockKey = enum { kind, text, thinking, signature, thinking_signature, redacted, id, name, arguments, data, mime_type };
+
+const BLOCK_KEYS = std.StaticStringMap(BlockKey).initComptime(.{
+    .{ "type", .kind },
+    .{ "text", .text },
+    .{ "thinking", .thinking },
+    .{ "signature", .signature },
+    .{ "thinkingSignature", .thinking_signature },
+    .{ "redacted", .redacted },
+    .{ "id", .id },
+    .{ "name", .name },
+    .{ "arguments", .arguments },
+    .{ "data", .data },
+    .{ "mimeType", .mime_type },
+});
+
+/// The block types the reader keeps; blocks of another type are left out.
+const BlockType = enum { text, image, tool_call, thinking };
+
+const BLOCK_TYPES = std.StaticStringMap(BlockType).initComptime(.{
+    .{ "text", .text },
+    .{ "image", .image },
+    .{ "toolCall", .tool_call },
+    .{ "thinking", .thinking },
+});
 
 /// A cursor over one row's JSON text. Strings without escapes point into the text.
 const Reader = struct {
@@ -392,7 +429,7 @@ const Reader = struct {
 
     fn block(reader: *Reader) RowError!?Block {
         try reader.take('{');
-        var kind: []const u8 = "";
+        var kind: ?BlockType = null;
         var text: []const u8 = "";
         var thinking: []const u8 = "";
         var signature: []const u8 = "";
@@ -407,42 +444,36 @@ const Reader = struct {
         var pass: usize = 0;
         while (pass <= reader.text.len) : (pass += 1) {
             const member_name = try reader.member(&first) orelse break;
-            if (std.mem.eql(u8, member_name, "type")) {
-                kind = try reader.string();
-            } else if (std.mem.eql(u8, member_name, "text")) {
-                text = try reader.string();
-            } else if (std.mem.eql(u8, member_name, "thinking")) {
-                thinking = try reader.string();
-            } else if (std.mem.eql(u8, member_name, "signature")) {
-                signature = try reader.string();
-            } else if (std.mem.eql(u8, member_name, "thinkingSignature")) {
-                thinking_signature = try reader.string();
-            } else if (std.mem.eql(u8, member_name, "redacted")) {
-                redacted = try reader.string();
-            } else if (std.mem.eql(u8, member_name, "id")) {
-                id = try reader.string();
-            } else if (std.mem.eql(u8, member_name, "name")) {
-                name = try reader.string();
-            } else if (std.mem.eql(u8, member_name, "arguments")) {
+            const key = BLOCK_KEYS.get(member_name) orelse {
+                _ = try reader.value();
+                continue;
+            };
+            switch (key) {
+                // An unknown type leaves the block out.
+                .kind => kind = BLOCK_TYPES.get(try reader.string()),
+                .text => text = try reader.string(),
+                .thinking => thinking = try reader.string(),
+                .signature => signature = try reader.string(),
+                .thinking_signature => thinking_signature = try reader.string(),
+                .redacted => redacted = try reader.string(),
+                .id => id = try reader.string(),
+                .name => name = try reader.string(),
                 // A string holds arguments that were not a JSON object; an object is kept as
                 // its bytes.
-                arguments = if (reader.peek() == '"') try reader.string() else try reader.value();
-            } else if (std.mem.eql(u8, member_name, "data")) {
-                data = try reader.string();
-            } else if (std.mem.eql(u8, member_name, "mimeType")) {
-                mime = try reader.string();
-            } else {
-                _ = try reader.value();
+                .arguments => arguments = if (reader.peek() == '"') try reader.string() else try reader.value(),
+                .data => data = try reader.string(),
+                .mime_type => mime = try reader.string(),
             }
         } else return reader.fail("not JSON");
-        if (std.mem.eql(u8, kind, "text")) return .{ .text = text };
-        if (std.mem.eql(u8, kind, "image")) return .{ .image = .{ .media_type = mime, .data = data } };
-        if (std.mem.eql(u8, kind, "toolCall")) return .{ .tool_call = .{ .id = id, .name = name, .args_json = arguments } };
-        if (std.mem.eql(u8, kind, "thinking")) {
-            if (redacted.len > 0) return .{ .redacted_thinking = redacted };
-            return .{ .thinking = .{ .text = thinking, .signature = if (signature.len > 0) signature else thinking_signature } };
-        }
-        return null;
+        return switch (kind orelse return null) {
+            .text => .{ .text = text },
+            .image => .{ .image = .{ .media_type = mime, .data = data } },
+            .tool_call => .{ .tool_call = .{ .id = id, .name = name, .args_json = arguments } },
+            .thinking => if (redacted.len > 0)
+                .{ .redacted_thinking = redacted }
+            else
+                .{ .thinking = .{ .text = thinking, .signature = if (signature.len > 0) signature else thinking_signature } },
+        };
     }
 };
 
