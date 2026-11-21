@@ -11,6 +11,7 @@ const clock_module = @import("../clock.zig");
 const store = @import("../store/store.zig");
 const db_module = @import("../workers/db.zig");
 const bell_module = @import("../workers/bell.zig");
+const bus_module = @import("../workers/bus.zig");
 const requests = @import("../workers/requests.zig");
 const tools = @import("../workers/tools.zig");
 const run_module = @import("../workers/run.zig");
@@ -1003,6 +1004,8 @@ pub const Coordination = struct {
 
     fn claim_failed(arena: Allocator, err: anyerror) Allocator.Error!catalog_module.Result {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.TooManyClaims) return .{ .text = try std.fmt.allocPrint(arena, "claim refused: the project has {d} claims (holds and wants), the most it keeps; release claims you are done with", .{bus_module.CLAIMS_MAX}), .failed = true };
+        if (err == error.PatternTooLong) return .{ .text = try std.fmt.allocPrint(arena, "claim refused: a path longer than {d} bytes", .{bus_module.PATTERN_BYTES_MAX}), .failed = true };
         return .{ .text = try std.fmt.allocPrint(arena, "claim failed: {t}", .{err}), .failed = true };
     }
 
@@ -1182,4 +1185,3 @@ test "runner coordination: a stop ends wait{} at once" {
     try testing.expect(clock.wall_ms() - run_started < Coordination.WAIT_SLICE_MS);
     try testing.expectEqualStrings("yw_c running\n", run_wait.text);
 }
-

@@ -697,7 +697,7 @@ fn bus_save(db: Db, bus: *bus_module.Bus, now_ms: i64) Error!void {
 
 /// `who` claims `pattern` (bus.zig `claim`) in one transaction. The texts of the result live
 /// in `arena`.
-pub fn claim_take(db: Db, arena: std.mem.Allocator, who: []const u8, pattern: []const u8, priority: i64, now_ms: i64) Error!bus_module.ClaimResult {
+pub fn claim_take(db: Db, arena: std.mem.Allocator, who: []const u8, pattern: []const u8, priority: i64, now_ms: i64) (Error || bus_module.ClaimError)!bus_module.ClaimResult {
     try db.begin_immediate();
     var committed = false;
     defer if (!committed) db.rollback();
