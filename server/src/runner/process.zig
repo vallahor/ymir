@@ -180,6 +180,10 @@ const Input = struct {
     pending: std.ArrayList(u8) = .empty,
     /// Windows: the reader thread saw the end of stdin.
     eof: bool = false,
+    /// macOS and Linux: stdin is a file that can seek (a redirected file). The kernel never
+    /// reports such a file readable at its end, and a read never blocks on it, so the loop
+    /// gets a post after each read instead of a watch.
+    seekable: bool = false,
     gpa: std.mem.Allocator = undefined,
 
     fn start(input: *Input, gpa: std.mem.Allocator) !void {
@@ -189,13 +193,16 @@ const Input = struct {
             const thread = try std.Thread.spawn(.{}, read_thread, .{input});
             // The thread ends at the end of stdin, or with the process.
             thread.detach();
+        } else if (std.c.lseek(0, 0, std.c.SEEK.CUR) >= 0) {
+            input.seekable = true;
+            try input.loop.post(STDIN_TOKEN);
         } else {
             try input.loop.watch_fd(0, .{ .read = true }, STDIN_TOKEN);
         }
     }
 
     fn deinit(input: *Input, gpa: std.mem.Allocator) void {
-        if (!IS_WINDOWS) input.loop.unwatch_fd(0) catch {};
+        if (!IS_WINDOWS and !input.seekable) input.loop.unwatch_fd(0) catch {};
         // On Windows the detached thread may still hold the buffer: the process ends next.
         if (!IS_WINDOWS) input.pending.deinit(gpa);
     }
@@ -207,6 +214,7 @@ const Input = struct {
             const count = std.c.read(0, free.ptr, @min(free.len, READ_BYTES));
             if (count <= 0) return true;
             reader.commit(@intCast(count));
+            if (input.seekable) try input.loop.post(STDIN_TOKEN);
             return false;
         }
         input.mutex.lockUncancelable(input.io);

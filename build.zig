@@ -51,6 +51,13 @@ pub fn build(b: *std.Build) void {
     b.step("conformance", "Run the script corpus (NAME... after -- limits it)").dependOn(&conformance.step);
     const doc_check = script_step(b, exe, "tools/doc_check.lua");
     b.step("doc_check", "Check the public docs").dependOn(&doc_check.step);
+    // `zig build state_conformance -- --writer BIN --reader BIN`: no binary argument is added.
+    const state_conformance = b.addRunArtifact(exe);
+    state_conformance.setCwd(b.path("."));
+    state_conformance.addArgs(&.{ "script", "tools/state_conformance.lua" });
+    state_conformance.addPassthruArgs();
+    state_conformance.has_side_effects = true;
+    b.step("state_conformance", "Check state conformance between two binaries (-- --writer BIN --reader BIN)").dependOn(&state_conformance.step);
 
     // Not installed, so no binary is emitted: the fastest compile check.
     const check_exe = b.addExecutable(.{ .name = "ymir-server", .root_module = exe.root_module });
