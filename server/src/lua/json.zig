@@ -319,34 +319,30 @@ pub fn setup(ev: *Eval) Error!void {
 
 const ParseError = error{ Unexpected, OutOfRange };
 
-/// The parser over the text: a string value of the byte store, re-read at each use, as a new
-/// string may move the store.
+/// The value of a JSON text, or the error text.
+pub const Decoded = union(enum) { ok: Value, err: []const u8 };
+
+/// The parser over the tokens of std.json.Scanner. The scanner reads a slice of the byte store:
+/// `parse` reserves room in the store for every string of the text first, so the store does not
+/// move while the scanner reads it. The scanner checks the grammar, the white space (SP, HT, LF
+/// and CR), UTF-8 and the \u escapes (no lone surrogate); the depth, node and cardinality limits
+/// and the duplicate keys are checked here.
 const Decoder = struct {
     ev: *Eval,
-    text: Value,
-    len: u32,
-    at: u32,
-    cur: cm_json.Token,
-    prev: cm_json.TokenKind = .eof,
+    scanner: *std.json.Scanner,
     integers: bool,
     nodes: u32 = 0,
     /// The first json_to_nodes error; it counts only when the parse passes.
     late: ?[]const u8 = null,
 
-    fn src(d: *const Decoder) []const u8 {
-        return value.as_str(&d.ev.o, d.text)[0..d.len];
-    }
-
-    fn advance(d: *Decoder) void {
-        d.prev = d.cur.kind;
-        d.cur = cm_json.next_token(d.src(), &d.at);
-    }
-
-    fn expect(d: *Decoder, kind: cm_json.TokenKind) ParseError!void {
-        const k = d.cur.kind;
-        if (k == .eof or k == .invalid) return error.Unexpected;
-        d.advance();
-        if (k != kind) return error.Unexpected;
+    fn next(d: *Decoder) ParseError!std.json.Token {
+        return d.scanner.next() catch |e| switch (e) {
+            error.SyntaxError, error.UnexpectedEndOfInput => error.Unexpected,
+            // The input is complete: the scanner asks for no more.
+            error.BufferUnderrun => unreachable,
+            // The stack has room for DEPTH_MAX + 1 levels and the depth check stops there.
+            error.OutOfMemory => unreachable,
+        };
     }
 
     fn node(d: *Decoder) void {
@@ -358,39 +354,62 @@ const Decoder = struct {
         if (d.late == null) d.late = msg;
     }
 
-    fn string(d: *Decoder, t: cm_json.Token) Error!Value {
+    /// The string that starts with token `first`: a string without escapes is one `.string`
+    /// token, a slice of the text, so its bytes stay where they are (str_copy does not copy a
+    /// part of the store). Escapes come as parts, joined in `json_buf`.
+    fn string(d: *Decoder, first: std.json.Token) (Error || ParseError)!Value {
         const ev = d.ev;
-        const quoted = d.src()[t.start..t.end];
-        if (std.mem.findScalar(u8, quoted, '\\') == null) return value.str_copy(&ev.o, ev.arena, quoted[1 .. quoted.len - 1]);
+        if (first == .string) return value.str_copy(&ev.o, ev.arena, first.string);
         ev.json_buf.clearRetainingCapacity();
-        try cm_json.unquote(ev.arena, &ev.json_buf, quoted);
+        var t = first;
+        // Each part takes at least one byte of the text: the text bounds the loop.
+        while (true) {
+            switch (t) {
+                .partial_string => |s| try ev.json_buf.appendSlice(ev.arena, s),
+                .partial_string_escaped_1 => |b| try ev.json_buf.appendSlice(ev.arena, &b),
+                .partial_string_escaped_2 => |b| try ev.json_buf.appendSlice(ev.arena, &b),
+                .partial_string_escaped_3 => |b| try ev.json_buf.appendSlice(ev.arena, &b),
+                .partial_string_escaped_4 => |b| try ev.json_buf.appendSlice(ev.arena, &b),
+                .string => |s| {
+                    try ev.json_buf.appendSlice(ev.arena, s);
+                    break;
+                },
+                else => return error.Unexpected,
+            }
+            t = try d.next();
+        }
         return value.str_copy(&ev.o, ev.arena, ev.json_buf.items);
     }
 
-    /// parse_value; recursion is bounded by the depth preflight checked.
-    fn parse_value(d: *Decoder, depth: u32) (Error || ParseError)!Value {
-        assert(depth <= cm_json.DECODE_DEPTH_MAX);
-        const t = d.cur;
-        switch (t.kind) {
-            .null, .false, .true, .integer, .float, .string => {
-                d.node();
-                d.advance();
-            },
-            .open_bracket => return d.parse_array(depth),
-            .open_brace => return d.parse_object(depth),
+    /// parse_value on the value that starts with token t; recursion is bounded by the depth
+    /// check of parse_array and parse_object.
+    fn parse_value(d: *Decoder, t: std.json.Token) (Error || ParseError)!Value {
+        // An '[' or '{' token is on the stack already; `deeper` stops the next level.
+        assert(d.scanner.stackHeight() <= cm_json.DECODE_DEPTH_MAX + 1);
+        switch (t) {
+            .array_begin => return d.parse_array(),
+            .object_begin => return d.parse_object(),
+            .null, .false, .true, .number => {},
+            .string, .partial_string => {},
+            .partial_string_escaped_1, .partial_string_escaped_2 => {},
+            .partial_string_escaped_3, .partial_string_escaped_4 => {},
             else => return error.Unexpected,
         }
-        const text = d.src()[t.start..t.end];
-        switch (t.kind) {
+        d.node();
+        switch (t) {
             .null => return value.table_value(d.ev.json_null),
             .false => return value.FALSE,
             .true => return value.TRUE,
-            .string => return d.string(t),
-            .integer => if (d.integers) {
-                const n = std.fmt.parseInt(i64, text, 10) catch return error.OutOfRange;
-                return value.int_value(n);
-            },
-            else => {},
+            .number => |text| return d.number(text),
+            else => return d.string(t),
+        }
+    }
+
+    fn number(d: *Decoder, text: []const u8) ParseError!Value {
+        const integer = std.mem.findAny(u8, text, ".eE") == null;
+        if (integer and d.integers) {
+            const n = std.fmt.parseInt(i64, text, 10) catch return error.OutOfRange;
+            return value.int_value(n);
         }
         const f = std.fmt.parseFloat(f64, text) catch return error.OutOfRange;
         if (std.math.isNan(f) or std.math.isInf(f)) return error.OutOfRange;
@@ -407,79 +426,92 @@ const Decoder = struct {
         return value.float_value(f);
     }
 
-    fn parse_array(d: *Decoder, depth: u32) (Error || ParseError)!Value {
+    /// The depth limit: the error text is preflight's, which runs when the parse fails.
+    fn deeper(d: *Decoder) ParseError!void {
+        if (d.scanner.stackHeight() > cm_json.DECODE_DEPTH_MAX) return error.Unexpected;
+    }
+
+    fn parse_array(d: *Decoder) (Error || ParseError)!Value {
         const ev = d.ev;
         d.node();
-        try d.expect(.open_bracket);
+        try d.deeper();
         const t = try value.new_table(&ev.o, ev.arena, 0, .array);
         var n: i64 = 0;
-        // Each pass reads one value or fails.
-        while (d.cur.kind != .close_bracket) {
-            const v = try d.parse_value(depth + 1);
+        // Each pass reads one value or fails; the scanner checks the commas.
+        while (true) {
+            const first = try d.next();
+            if (first == .array_end) break;
+            const v = try d.parse_value(first);
             n += 1;
             try value.raw_set(&ev.o, ev.arena, t, value.int_value(n), v);
-            if (d.cur.kind != .comma) break;
-            d.advance();
         }
-        if (d.prev == .comma) return error.Unexpected;
-        try d.expect(.close_bracket);
         if (n > ARRAY_ITEMS_MAX) d.fail_late("JSON array cardinality limit");
         return value.table_value(t);
     }
 
-    fn parse_object(d: *Decoder, depth: u32) (Error || ParseError)!Value {
+    fn parse_object(d: *Decoder) (Error || ParseError)!Value {
         const ev = d.ev;
         d.node();
-        try d.expect(.open_brace);
+        try d.deeper();
         const t = try value.new_table(&ev.o, ev.arena, 0, .object);
         var n: u32 = 0;
-        while (d.cur.kind != .close_brace) {
-            const key_token = d.cur;
-            try d.expect(.string);
-            const key = try d.string(key_token);
-            try d.expect(.colon);
-            const v = try d.parse_value(depth + 1);
-            if (value.raw_get(&ev.o, t, key).kind != .nil) return error.Unexpected; // a duplicate key
-            try value.raw_set(&ev.o, ev.arena, t, key, v);
+        // Each pass reads one key and its value or fails; the scanner checks ':' and ','.
+        while (true) {
+            const first = try d.next();
+            if (first == .object_end) break;
+            const key = try d.string(first);
+            const v = try d.parse_value(try d.next());
+            // The duplicate check comes after the value: an error in the value comes first.
+            const k: value.StrKey = .{ .s = value.str_of(key), .hash = value.str_hash(value.as_str(&ev.o, key)) };
+            if (!try value.raw_add_key(&ev.o, ev.arena, t, k, v)) return error.Unexpected;
             n += 1;
-            if (d.cur.kind != .comma) break;
-            d.advance();
         }
-        if (d.prev == .comma) return error.Unexpected;
-        try d.expect(.close_brace);
         if (n > OBJECT_KEYS_MAX) d.fail_late("JSON object cardinality limit");
         return value.table_value(t);
     }
 };
 
 /// json_parse and json_to_nodes on the first len bytes of string s: the value, or the error text.
-fn parse(ev: *Eval, s: Value, len: u32, integers: bool) (Error || ParseError)!union(enum) { ok: Value, err: []const u8 } {
+fn parse(ev: *Eval, s: Value, len: u32, integers: bool) (Error || ParseError)!Decoded {
+    // The decoded strings are no longer than the text: with this room no string moves the store.
+    if (ev.o.bytes.items.len + len > std.math.maxInt(u32)) return error.OutOfMemory;
+    try ev.o.ensure_bytes(ev.arena, len);
+    const bytes = ev.o.bytes.items.ptr;
+    defer assert(ev.o.bytes.items.ptr == bytes);
     const src = value.as_str(&ev.o, s)[0..len];
-    var d: Decoder = .{ .ev = ev, .text = s, .len = len, .at = cm_json.first_offset(src), .cur = undefined, .integers = integers };
-    d.cur = cm_json.next_token(src, &d.at);
-    const v = try d.parse_value(0);
-    if (d.cur.kind != .eof) return error.Unexpected;
+    // The nesting stack: one bit per level. ArrayList takes at least a cache line (128 bytes on
+    // some targets) at its first growth.
+    var stack_buffer: [256]u8 = undefined;
+    var stack_memory: std.heap.FixedBufferAllocator = .init(&stack_buffer);
+    var scanner: std.json.Scanner = .initCompleteInput(stack_memory.allocator(), src[cm_json.first_offset(src)..]);
+    scanner.ensureTotalStackCapacity(cm_json.DECODE_DEPTH_MAX + 1) catch unreachable;
+    var d: Decoder = .{ .ev = ev, .scanner = &scanner, .integers = integers };
+    const v = try d.parse_value(try d.next());
+    if (try d.next() != .end_of_document) return error.Unexpected;
     if (d.late) |msg| return .{ .err = msg };
     return .{ .ok = v };
 }
 
+/// The error text of a text that did not parse. preflight's errors (the size, UTF-8, control
+/// bytes, a token, the nesting, the depth, an escape) come before the parse's in every text,
+/// and the scanner does not tell them apart: preflight keeps those checks and their texts.
+fn decode_error(ev: *Eval, s: Value, len: u32, parse_error: []const u8) Decoded {
+    return .{ .err = cm_json.preflight(value.as_str(&ev.o, s)[0..len]) orelse parse_error };
+}
+
 /// json_decode_text: the value of the first len bytes of string s, or the error text.
-pub fn decode_text(ev: *Eval, s: Value, len: u32) Error!union(enum) { ok: Value, err: []const u8 } {
+pub fn decode_text(ev: *Eval, s: Value, len: u32) Error!Decoded {
     if (len > TEXT_MAX) return .{ .err = "value exceeds 1 MiB" };
-    if (cm_json.preflight(value.as_str(&ev.o, s)[0..len])) |msg| return .{ .err = msg };
-    const r = parse(ev, s, len, true) catch |e| switch (e) {
+    const range = "JSON number out of supported range (past a 64-bit float)";
+    return parse(ev, s, len, true) catch |e| switch (e) {
         // An integer past i64: every number read as a float.
         error.OutOfRange => parse(ev, s, len, false) catch |e2| switch (e2) {
-            error.OutOfRange => return .{ .err = "JSON number out of supported range (past a 64-bit float)" },
-            error.Unexpected => return .{ .err = "JSON decode failed" },
-            else => |x| return x,
+            error.OutOfRange => decode_error(ev, s, len, range),
+            error.Unexpected => decode_error(ev, s, len, "JSON decode failed"),
+            else => |x| x,
         },
-        error.Unexpected => return .{ .err = "JSON decode failed" },
-        else => |x| return x,
-    };
-    return switch (r) {
-        .ok => |v| .{ .ok = v },
-        .err => |m| .{ .err = m },
+        error.Unexpected => decode_error(ev, s, len, "JSON decode failed"),
+        else => |x| x,
     };
 }
 
@@ -560,4 +592,113 @@ fn read_numbered(s: []const u8) bool {
 pub fn lib_decode(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     return lib.ret1(ev, try decode(ev, lib.arg(args, 0)));
+}
+
+const testing = std.testing;
+
+/// The output of a run of `source`.
+fn expect_output(source: []const u8, expected: []const u8) !void {
+    const engine = @import("engine.zig");
+    const host = @import("host.zig");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var w: host.WriterHost = .{ .text = &out.writer, .console = &out.writer, .err = &out.writer };
+    _ = try engine.run(testing.allocator, w.host(), source, .{});
+    try testing.expectEqualStrings(expected, out.written());
+}
+
+test "json.decode keeps the codec policy and its error texts" {
+    // Each line: a text, then what json.decode gives (the error text, or the value's encoding).
+    try expect_output(
+        \\local function d(s)
+        \\  local ok, v = pcall(json.decode, s)
+        \\  print(ok and json.encode(v) or v)
+        \\end
+        \\-- the text: at most 1 MiB
+        \\d(string.rep(" ", 1048576) .. "1")
+        \\d(string.rep(" ", 1048575) .. "1")
+        \\-- the depth: at most 64
+        \\d(string.rep("[", 64) .. string.rep("]", 64))
+        \\d(string.rep("[", 65) .. string.rep("]", 65))
+        \\-- white space: SP, HT, LF and CR only
+        \\d(" \t\r\n[1]\n")
+        \\d("\v1")
+        \\d("\f1")
+        \\d("\u{a0}1")
+        \\-- strict UTF-8: a bad byte, an overlong form, an encoded surrogate
+        \\d("\"\xff\"")
+        \\d("\"\xc0\xaf\"")
+        \\d("\"\xed\xa0\x80\"")
+        \\-- \u escapes: a pair is one rune, a lone surrogate is rejected
+        \\d("\"\\ud83d\\ude00\\u00e9\\n\\/\"")
+        \\d("\"\\ud800\"")
+        \\d("\"\\udc00\"")
+        \\d("\"\\ud800\\u0041\"")
+        \\d("\"\\'\"")
+        \\-- duplicate keys
+        \\d("{\"a\":1,\"b\":2}")
+        \\d("{\"a\":1,\"a\":2}")
+        \\-- an error in a value comes before the duplicate key
+        \\d("{\"a\":1,\"a\":1e400}")
+        \\-- preflight's errors come before the parse's, wherever they are
+        \\d("[1,,\"\\ud800\"]")
+        \\d("[1 2]")
+        \\d("01")
+        \\d("]")
+        \\d("")
+        \\-- numbers: past i64 every number is a float, past f64 an error
+        \\d("[18446744073709551616, 2]")
+        \\d("[1e400]")
+        \\d("\u{feff}[true,false,null]")
+    ,
+        "value exceeds 1 MiB\n" ++
+            "1\n" ++
+            "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]\n" ++
+            "JSON depth limit\n" ++
+            "[1]\n" ++
+            "invalid or oversized JSON text\n" ++
+            "invalid or oversized JSON text\n" ++
+            "invalid JSON token\n" ++
+            "invalid or oversized JSON text\n" ++
+            "invalid or oversized JSON text\n" ++
+            "invalid or oversized JSON text\n" ++
+            "\"\u{1F600}\u{e9}\\n/\"\n" ++
+            "JSON Unicode/escape policy\n" ++
+            "JSON Unicode/escape policy\n" ++
+            "JSON Unicode/escape policy\n" ++
+            "JSON Unicode/escape policy\n" ++
+            "{\"a\":1,\"b\":2}\n" ++
+            "JSON decode failed\n" ++
+            "JSON number out of supported range (past a 64-bit float)\n" ++
+            "JSON Unicode/escape policy\n" ++
+            "JSON decode failed\n" ++
+            "invalid JSON token\n" ++
+            "invalid JSON nesting\n" ++
+            "JSON decode failed\n" ++
+            "[18446744073709552000.0,2]\n" ++
+            "JSON number out of supported range (past a 64-bit float)\n" ++
+            "[true,false,null]\n",
+    );
+}
+
+test "json.decode limits the nodes, the array items and the object keys" {
+    try expect_output(
+        \\local function d(s)
+        \\  local ok, v = pcall(json.decode, s)
+        \\  print(ok and "ok" or v)
+        \\end
+        \\local function list(n) return "[" .. string.rep("0,", n - 1) .. "0]" end
+        \\-- 1 + 5 + 5 * 13106 = 65536 nodes, then one more
+        \\local five = "[" .. string.rep(list(13106) .. ",", 4) .. list(13106) .. "]"
+        \\d(five)
+        \\d("[" .. string.rep(list(13106) .. ",", 4) .. list(13107) .. "]")
+        \\d(list(16384))
+        \\d(list(16385))
+        \\local keys = {}
+        \\for i = 1, 4097 do keys[i] = '"k' .. i .. '":0' end
+        \\d("{" .. table.concat(keys, ",", 1, 4096) .. "}")
+        \\d("{" .. table.concat(keys, ",") .. "}")
+    ,
+        "ok\nJSON depth/node limit\nok\nJSON array cardinality limit\nok\nJSON object cardinality limit\n",
+    );
 }

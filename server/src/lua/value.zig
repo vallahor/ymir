@@ -476,7 +476,7 @@ pub fn raw_set(o: *Objects, arena: Allocator, t: TableId, key: Value, v: Value) 
     }
     if (k.kind == .string) return raw_set_key(o, arena, t, .{ .s = str_of(k), .hash = str_hash(as_str(o, k)) }, v);
     const adapter: OtherAdapter = .{ .keys = o.tables.items(.keys)[ti].items };
-    return set_entry(o, arena, ti, hash_key(k), adapter, k, v);
+    _ = try set_entry(o, arena, ti, hash_key(k), adapter, k, v, .set);
 }
 
 /// raw_set for a string key whose hash is known: the key is hashed once.
@@ -484,20 +484,34 @@ pub fn raw_set_key(o: *Objects, arena: Allocator, t: TableId, k: StrKey, v: Valu
     const ti = table_index(o, t);
     const bytes = o.bytes.items[@backingInt(k.s.id)..][0..k.s.n];
     const adapter: StrAdapter = .{ .bytes = o.bytes.items, .keys = o.tables.items(.keys)[ti].items, .key_hash = k.hash };
-    return set_entry(o, arena, ti, bytes, adapter, str_value(k.s), v);
+    _ = try set_entry(o, arena, ti, bytes, adapter, str_value(k.s), v, .set);
 }
 
+/// Adds string key k with value v (not nil) to t with one index lookup: json.decode's object
+/// keys. false: t has the key already and nothing changes.
+pub fn raw_add_key(o: *Objects, arena: Allocator, t: TableId, k: StrKey, v: Value) Allocator.Error!bool {
+    assert(v.kind != .nil);
+    const ti = table_index(o, t);
+    const bytes = o.bytes.items[@backingInt(k.s.id)..][0..k.s.n];
+    const adapter: StrAdapter = .{ .bytes = o.bytes.items, .keys = o.tables.items(.keys)[ti].items, .key_hash = k.hash };
+    return set_entry(o, arena, ti, bytes, adapter, str_value(k.s), v, .add);
+}
+
+/// What set_entry does with a key that is there: `set` gives it the value, `add` keeps it.
+const SetMode = enum { set, add };
+
 /// Sets the value of key k in table ti's hash part; `lookup` and `adapter` find k in the index.
-/// A new key with a nil value is not added.
-fn set_entry(o: *Objects, arena: Allocator, ti: usize, lookup: anytype, adapter_given: anytype, k: Value, v: Value) Allocator.Error!void {
+/// A new key with a nil value is not added. true: k was not in the index.
+fn set_entry(o: *Objects, arena: Allocator, ti: usize, lookup: anytype, adapter_given: anytype, k: Value, v: Value, mode: SetMode) Allocator.Error!bool {
     const s = o.tables.slice();
     const vals = &s.items(.vals)[ti];
     const keys = &s.items(.keys)[ti];
     const index = &s.items(.index)[ti];
     var adapter = adapter_given;
     if (v.kind == .nil) {
-        if (index.getKeyAdapted(lookup, adapter)) |j| vals.items[j] = v;
-        return;
+        const j = index.getKeyAdapted(lookup, adapter) orelse return true;
+        if (mode == .set) vals.items[j] = v;
+        return false;
     }
     // Room first: an index entry never names a missing key. The index's own growth hashes the
     // keys again from `keys`.
@@ -509,12 +523,13 @@ fn set_entry(o: *Objects, arena: Allocator, ti: usize, lookup: anytype, adapter_
     const context: IndexContext = .{ .bytes = o.bytes.items, .keys = keys.items };
     const gop = try index.getOrPutContextAdapted(arena, lookup, adapter, context);
     if (gop.found_existing) {
-        vals.items[gop.key_ptr.*] = v;
-        return;
+        if (mode == .set) vals.items[gop.key_ptr.*] = v;
+        return false;
     }
     gop.key_ptr.* = @intCast(keys.items.len);
     keys.appendAssumeCapacity(k);
     vals.appendAssumeCapacity(v);
+    return true;
 }
 
 /// t[key] = v for a string key. The key's bytes go to the byte store.
