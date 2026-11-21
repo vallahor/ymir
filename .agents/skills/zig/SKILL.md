@@ -37,6 +37,18 @@ description: Zig version, std APIs and build commands of this repository. Load i
 - Dispatch on a method or tool enum with `switch`; `inline else` + `@field(Handlers, @tagName(tag))` when every
   arm is the same call shape.
 
+## Errors
+
+- A function that can fail returns an error union `E!T`. A public function names its error set
+  (`const ReadError = error{ NotFound, TooLarge };`, merged with `||`, such as `ReadError || Allocator.Error`); the
+  caller writes `const value = try f();` or `f() catch |err| switch (err) { ... }` with one arm per error.
+- `?T` only when absence is a normal answer (lookup miss); `E!?T` when the caller must tell missing from broken.
+- Detail for a person goes in a `?*Diagnostics` the caller passes; the text is made only at the edge: wire encode
+  (the JSON-RPC code and message), the model-facing text, the log. Good example: `settings/json5.zig`
+  (`parse(arena, text, options, diagnostics)` + `describe(err)`).
+- Model-facing texts that the docs pin are rendered from the error at the edge, not carried as strings
+  through the call chain.
+
 ## C libraries
 
 - SQLite: on macOS the system library (`linkSystemLibrary("sqlite3")`); on Linux and Windows the official
