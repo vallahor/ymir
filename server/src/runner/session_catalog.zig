@@ -22,7 +22,8 @@ const files = @import("../harness/files.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const agent_tool = @import("../codemode/agent_tool.zig");
 const codemode_module = @import("../codemode/codemode.zig");
-const CatalogTools = @import("../syntax/catalog_tools.zig").CatalogTools;
+const InstallTools = @import("../syntax/install_tools.zig").InstallTools;
+const net = @import("../sandbox/net.zig");
 const tooling = @import("../codemode/tooling.zig");
 const installer = @import("../syntax/installer.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
@@ -57,21 +58,24 @@ pub const Inputs = struct {
     harness: *Harness,
     /// The harness tools and the session's MCP tools; it outlives the catalog.
     mcp_set: *mcp.tools.Set,
-    /// The agent's policy gate: nested calls and grammar installs pass it.
+    /// The agent's policy gate: nested calls pass it.
     gate: seam.Gate,
     /// The absolute work folder.
     root: []const u8,
     /// The grammar store root (`<state>/grammars`).
     grammar_root: []const u8,
-    /// A folder the sandbox may write: downloads and compiles land here first.
-    temp: []const u8,
     /// The environment of the language servers.
     env: []const []const u8,
     /// The PATH the language servers are looked for in.
     path_env: []const u8,
     guard: guard_module.Guard,
-    /// The sandbox profile of the language servers; null: the sandbox is off.
+    /// The sandbox profile of the language servers and the grammar compiles; null: the
+    /// sandbox is off.
     profile: ?*const profile_module.Profile,
+    /// The session's network (`sandbox_net` and its allowlist): a grammar download host must
+    /// pass it. Null: an empty list.
+    net_mode: profile_module.NetMode = .allowlist,
+    allowlist: ?*const net.Allowlist = null,
     session: []const u8,
     /// The session's plugins; it outlives the catalog. Null: no plugin tools.
     plugins: ?*plugin_host.Host = null,
@@ -89,10 +93,7 @@ pub const SessionCatalog = struct {
     gpa: Allocator,
     io: Io,
     harness: *Harness,
-    install_gate: InstallGate,
-    install: CatalogTools,
-    /// The private folder of the downloads and compiles in the temporary folder.
-    install_dir: []const u8,
+    install: InstallTools,
     store: installer.Store,
     trees: TreeFinder,
     root_dir: Io.Dir,
@@ -127,17 +128,18 @@ pub const SessionCatalog = struct {
         session.gpa = gpa;
         session.io = io;
         session.harness = inputs.harness;
-        // Downloads and compiles go to a folder of this runner in the temporary folder: the
-        // sandbox writes there, never in the store.
-        session.install_dir = try std.fmt.allocPrint(gpa, "{s}{c}ymir-grammars-{s}", .{ inputs.temp, std.fs.path.sep, &tag });
-        errdefer gpa.free(session.install_dir);
-        session.install_gate = .{ .gate = inputs.gate };
+        // The server installs grammars itself: the download host passes the session's network,
+        // and the compile runs in the sandbox, writing only the install's `.tmp` folder.
         session.install = .{
+            .gpa = gpa,
             .io = io,
-            .catalog = inputs.harness.tool_catalog(),
-            .gate = session.install_gate.codemode_gate(),
-            .download_dir = session.install_dir,
-            .build_dir = session.install_dir,
+            .clock = inputs.clock,
+            .guard = inputs.guard,
+            .profile = inputs.profile,
+            .env = inputs.env,
+            .path_env = inputs.path_env,
+            .net_mode = inputs.net_mode,
+            .allowlist = inputs.allowlist,
         };
         try session.store.init(.{ .gpa = gpa, .io = io, .root = inputs.grammar_root, .network = session.install.network(), .compiler = session.install.compiler() });
         errdefer session.store.deinit();
@@ -217,8 +219,6 @@ pub const SessionCatalog = struct {
         session.root_dir.close(session.io);
         session.trees.deinit();
         session.store.deinit();
-        Io.Dir.cwd().deleteTree(session.io, session.install_dir) catch {};
-        session.gpa.free(session.install_dir);
         session.* = undefined;
     }
 
@@ -670,25 +670,6 @@ const PolicyHooks = struct {
     fn layered(context: *anyopaque) bool {
         const hooks: *PolicyHooks = @ptrCast(@alignCast(context));
         return hooks.gate.layered();
-    }
-};
-
-/// The agent's gate as codemode's gate: "" allows the call.
-const InstallGate = struct {
-    gate: seam.Gate,
-
-    fn codemode_gate(install_gate: *InstallGate) codemode_module.Gate {
-        return .{ .context = install_gate, .check = check };
-    }
-
-    fn check(context: *anyopaque, arena: Allocator, name: []const u8, args_json: []const u8) Allocator.Error![]const u8 {
-        const install_gate: *InstallGate = @ptrCast(@alignCast(context));
-        return switch (install_gate.gate.check(.{ .id = "", .name = name, .args = args_json })) {
-            .allow => "",
-            // The texts of a check live until the next check: copy them.
-            .deny => |text| try arena.dupe(u8, text),
-            .ask => |approval| try std.fmt.allocPrint(arena, "the policy asks before {s} {s}, and a grammar install cannot ask", .{ name, approval.what }),
-        };
     }
 };
 

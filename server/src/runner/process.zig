@@ -404,11 +404,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .gate = gate.agent_gate(),
         .root = root,
         .grammar_root = try layout.file(arena, os, GRAMMARS_FOLDER),
-        .temp = tmp,
         .env = shell_env,
         .path_env = init.environ_map.get("PATH") orelse "",
         .guard = session_tools.guard,
         .profile = if (session_tools.profiles[0]) |*profile| profile else null,
+        .net_mode = session_tools.net_mode,
+        .allowlist = &session_tools.allowlist,
         .session = session_id,
         .plugins = &plugins,
         .coordination = if (coordinated) &coordination else null,
@@ -1083,6 +1084,8 @@ fn env_of(arena: std.mem.Allocator, map: *const std.process.Environ.Map) error{O
 /// `net_allow`, through the proxy). Must not move after `start`.
 const SessionTools = struct {
     allowlist: net.Allowlist,
+    /// The `sandbox_net` mode.
+    net_mode: profile_module.NetMode,
     proxy: proxy_module.Proxy,
     proxy_on: bool,
     profiles: [1]?profile_module.Profile,
@@ -1115,6 +1118,7 @@ const SessionTools = struct {
             try session_tools.allowlist.add_texts(gpa, texts);
         }
         const mode = net_mode_of(try settings_layers.merge(arena, inputs.stack, "sandbox_net"));
+        session_tools.net_mode = mode;
         session_tools.proxy_on = false;
         if (mode == .allowlist) {
             // No proxy: the allowlist becomes the closed `localhost` network (Net.effective).
@@ -1764,7 +1768,6 @@ test "runner process: one codemode call runs scout, read outline and lsp through
         .gate = .none,
         .root = root,
         .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", GRAMMARS_FOLDER }),
-        .temp = base,
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = .{ .kind = .passthrough, .available = false },
@@ -1893,7 +1896,6 @@ test "runner process: a codemode script with a literal denied call is refused be
         .gate = gate.agent_gate(),
         .root = root,
         .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", GRAMMARS_FOLDER }),
-        .temp = base,
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = .{ .kind = .passthrough, .available = false },

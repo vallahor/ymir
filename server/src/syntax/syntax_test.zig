@@ -151,16 +151,29 @@ const FakeNetwork = struct {
     fetches: u32 = 0,
     /// Serve these bytes for parser.c instead of the right ones.
     parser_override: ?[]const u8 = null,
+    /// The file the first download was written to.
+    first_path: []const u8 = "",
 
     fn network(fake: *FakeNetwork) installer.Network {
         return .{ .context = fake, .fetch = fetch };
     }
 
-    fn fetch(context: *anyopaque, arena: Allocator, url: []const u8, bytes_max: u32) Allocator.Error!installer.Fetched {
-        _ = arena;
+    fn fetch(context: *anyopaque, arena: Allocator, url: []const u8, path: []const u8, bytes_max: u32) Allocator.Error!?[]const u8 {
         _ = bytes_max;
         const fake: *FakeNetwork = @ptrCast(@alignCast(context));
         fake.fetches += 1;
+        if (fake.fetches == 1) fake.first_path = try testing.allocator.dupe(u8, path);
+        const data = (try serve(fake, url)) orelse return "404";
+        _ = arena;
+        Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = data }) catch return "cannot write";
+        return null;
+    }
+
+    fn deinit(fake: *FakeNetwork) void {
+        if (fake.first_path.len > 0) testing.allocator.free(fake.first_path);
+    }
+
+    fn serve(fake: *FakeNetwork, url: []const u8) Allocator.Error!?[]const u8 {
         const files = [_]struct { []const u8, []const u8 }{
             .{ "/src/parser.c", fake.parser_override orelse @embedFile("testdata/json/src/parser.c") },
             .{ "/src/tree_sitter/parser.h", @embedFile("testdata/json/src/tree_sitter/parser.h") },
@@ -169,9 +182,9 @@ const FakeNetwork = struct {
             .{ "/LICENSE", @embedFile("testdata/json/LICENSE") },
         };
         for (files) |file| {
-            if (std.mem.endsWith(u8, url, file[0])) return .{ .data = file[1] };
+            if (std.mem.endsWith(u8, url, file[0])) return file[1];
         }
-        return .{ .failure = "404" };
+        return null;
     }
 };
 
@@ -179,6 +192,10 @@ const FakeNetwork = struct {
 const FakeCompiler = struct {
     mode: enum { none, failing, real },
     runs: u32 = 0,
+    /// The folder the last compile was allowed to write, and its output.
+    writable: [Io.Dir.max_path_bytes]u8 = undefined,
+    writable_len: usize = 0,
+    output_in_writable: bool = false,
 
     const VTABLE: installer.Compiler.VTable = .{ .found = found, .run = run };
 
@@ -195,9 +212,14 @@ const FakeCompiler = struct {
         };
     }
 
-    fn run(context: *anyopaque, arena: Allocator, argv: []const []const u8) Allocator.Error!?[]const u8 {
+    fn run(context: *anyopaque, arena: Allocator, argv: []const []const u8, writable: []const u8) Allocator.Error!?[]const u8 {
         const fake: *FakeCompiler = @ptrCast(@alignCast(context));
         fake.runs += 1;
+        @memcpy(fake.writable[0..writable.len], writable);
+        fake.writable_len = writable.len;
+        for (argv[0 .. argv.len - 1], argv[1..]) |flag, value| {
+            if (std.mem.eql(u8, flag, "-o")) fake.output_in_writable = std.mem.startsWith(u8, value, writable);
+        }
         switch (fake.mode) {
             .none => unreachable,
             .failing => return "parser.c:1:1: error: expected identifier\nparser.c:2:1: error: more",
@@ -245,13 +267,59 @@ test "syntax store: a download with a bad sha256 is refused and nothing is insta
     defer state.deinit();
     const arena = state.allocator();
     var network: FakeNetwork = .{ .parser_override = "int x;\n" };
+    defer network.deinit();
     var compiler: FakeCompiler = .{ .mode = .failing };
     var fixture: StoreFixture = undefined;
     try fixture.init(arena, network.network(), compiler.compiler());
     defer fixture.deinit();
     try testing.expectEqual(@as(?grammars.Grammar, null), fixture.store.download_grammar(.json));
     try testing.expectEqualStrings("grammar json: src/parser.c does not match its sha256; it is not installed; the line finder reads its files", fixture.finder.finder().note("a.json").?);
-    try testing.expect(!try fixture.exists(arena, &.{"json"}));
+    // The files were fetched into <rev>.download first.
+    const rev = grammars.DOWNLOADS.get(.json).rev;
+    const download = try std.fs.path.join(arena, &.{ fixture.root, "json", try std.mem.concat(arena, u8, &.{ rev, ".download" }) });
+    try testing.expect(std.mem.startsWith(u8, network.first_path, download));
+    // Nothing compiled; no <rev> folder, and no .download or .tmp folder is left.
+    try testing.expectEqual(@as(u32, 0), compiler.runs);
+    try testing.expect(!try fixture.exists(arena, &.{ "json", rev }));
+    try testing.expect(!try fixture.exists(arena, &.{ "json", try std.mem.concat(arena, u8, &.{ rev, ".download" }) }));
+    try testing.expect(!try fixture.exists(arena, &.{ "json", try std.mem.concat(arena, u8, &.{ rev, ".tmp" }) }));
+}
+
+test "syntax store: a failed compile leaves no version folder; the compile writes only <rev>.tmp" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var network: FakeNetwork = .{};
+    defer network.deinit();
+    var compiler: FakeCompiler = .{ .mode = .failing };
+    var fixture: StoreFixture = undefined;
+    try fixture.init(arena, network.network(), compiler.compiler());
+    defer fixture.deinit();
+    try testing.expectEqual(@as(?grammars.Grammar, null), fixture.store.download_grammar(.json));
+    const rev = grammars.DOWNLOADS.get(.json).rev;
+    const temporary = try std.mem.concat(arena, u8, &.{ rev, ".tmp" });
+    // The compile's one writable folder is <rev>.tmp, and its output is in it.
+    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ fixture.root, "json", temporary }), compiler.writable[0..compiler.writable_len]);
+    try testing.expect(compiler.output_in_writable);
+    // No <rev> folder, no .tmp and no .download folder.
+    try testing.expect(!try fixture.exists(arena, &.{ "json", rev }));
+    try testing.expect(!try fixture.exists(arena, &.{ "json", temporary }));
+    try testing.expect(!try fixture.exists(arena, &.{ "json", try std.mem.concat(arena, u8, &.{ rev, ".download" }) }));
+    // A later install starts clean: it runs the compile again.
+    var again: installer.Store = undefined;
+    try again.init(.{ .gpa = testing.allocator, .io = testing.io, .root = fixture.root, .network = network.network(), .compiler = compiler.compiler() });
+    defer again.deinit();
+    try testing.expectEqual(@as(?grammars.Grammar, null), again.download_grammar(.json));
+    try testing.expectEqual(@as(u32, 2), compiler.runs);
+}
+
+test "syntax store: the outline query is checked against the built parser" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const zig_grammar = grammars.builtin_grammar(.zig);
+    try testing.expectEqual(@as(?[]const u8, null), try installer.query_failure(arena, zig_grammar.language, zig_grammar.outline));
+    try testing.expectEqualStrings("queries/outline.scm does not compile with the built parser (node_type error at byte 1); it is not installed", (try installer.query_failure(arena, zig_grammar.language, "(no_such_node) @item\n")).?);
 }
 
 test "syntax store: only an installed grammar with an outline query counts as installed" {
@@ -259,6 +327,7 @@ test "syntax store: only an installed grammar with an outline query counts as in
     defer state.deinit();
     const arena = state.allocator();
     var network: FakeNetwork = .{};
+    defer network.deinit();
     var compiler: FakeCompiler = .{ .mode = .none };
     var fixture: StoreFixture = undefined;
     try fixture.init(arena, network.network(), compiler.compiler());
@@ -281,6 +350,7 @@ test "syntax store: no compiler gives one line and the line finder" {
     defer state.deinit();
     const arena = state.allocator();
     var network: FakeNetwork = .{};
+    defer network.deinit();
     var compiler: FakeCompiler = .{ .mode = .none };
     var fixture: StoreFixture = undefined;
     try fixture.init(arena, network.network(), compiler.compiler());
@@ -298,6 +368,7 @@ test "syntax store: a failed compile gives its first line and the line finder" {
     defer state.deinit();
     const arena = state.allocator();
     var network: FakeNetwork = .{};
+    defer network.deinit();
     var compiler: FakeCompiler = .{ .mode = .failing };
     var fixture: StoreFixture = undefined;
     try fixture.init(arena, network.network(), compiler.compiler());
@@ -311,6 +382,7 @@ test "syntax store: a failure is kept, so the next file starts no second install
     defer state.deinit();
     const arena = state.allocator();
     var network: FakeNetwork = .{};
+    defer network.deinit();
     var compiler: FakeCompiler = .{ .mode = .failing };
     var fixture: StoreFixture = undefined;
     try fixture.init(arena, network.network(), compiler.compiler());
@@ -332,12 +404,33 @@ test "syntax store: a pinned grammar downloads, compiles with zig cc and loads" 
     const arena = state.allocator();
     if (!have_zig(arena)) return error.SkipZigTest;
     var network: FakeNetwork = .{};
+    defer network.deinit();
     var compiler: FakeCompiler = .{ .mode = .real };
     var fixture: StoreFixture = undefined;
     try fixture.init(arena, network.network(), compiler.compiler());
     defer fixture.deinit();
+    // Two older versions, the index naming one as the current and the other as the previous.
+    for ([_][]const u8{ "older", "prev" }) |version| {
+        const path = try std.fs.path.join(arena, &.{ fixture.root, "json", version, "x" });
+        try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+        try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "" });
+    }
+    const index_path = try std.fs.path.join(arena, &.{ fixture.root, installer.INDEX_FILE });
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = index_path, .data = "{\"langs\":{\"json\":{\"version\":\"prev\",\"previous\":\"older\"}}}" });
     const found = (try fixture.finder.finder().defs(arena, "a.json", "{\n  \"name\": 1\n}\n")).?;
     try testing.expectEqualDeep(@as([]const Def, &.{.{ .name = "name", .kind = .variable, .first = 2, .last = 2 }}), found);
+    const rev = grammars.DOWNLOADS.get(.json).rev;
+    // The library is in <rev>, and no .tmp or .download folder is left.
+    try testing.expect(try fixture.exists(arena, &.{ "json", rev, installer.library_name(builtin.os.tag) }));
+    try testing.expect(!try fixture.exists(arena, &.{ "json", try std.mem.concat(arena, u8, &.{ rev, ".tmp" }) }));
+    try testing.expect(!try fixture.exists(arena, &.{ "json", try std.mem.concat(arena, u8, &.{ rev, ".download" }) }));
+    // The index names <rev> and keeps the old current version as the previous one.
+    const index = try Io.Dir.cwd().readFileAlloc(testing.io, index_path, arena, .limited(1 << 16));
+    const expected = try std.fmt.allocPrint(arena, "\"json\": {{\n      \"version\": \"{s}\",\n      \"previous\": \"prev\"\n    }}", .{rev});
+    try testing.expect(std.mem.find(u8, index, expected) != null);
+    // The previous version stays; the older one is pruned.
+    try testing.expect(try fixture.exists(arena, &.{ "json", "prev" }));
+    try testing.expect(!try fixture.exists(arena, &.{ "json", "older" }));
 }
 
 test "syntax store: a user grammar of the same id wins over the pinned download" {
@@ -346,6 +439,7 @@ test "syntax store: a user grammar of the same id wins over the pinned download"
     const arena = state.allocator();
     if (!have_zig(arena)) return error.SkipZigTest;
     var network: FakeNetwork = .{};
+    defer network.deinit();
     var compiler: FakeCompiler = .{ .mode = .real };
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
