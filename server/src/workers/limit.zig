@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const sqlite = @import("../store/sqlite.zig");
 const invoke = @import("../plugin/invoke.zig");
 const registry_module = @import("../plugin/registry.zig");
+const plugin_host = @import("../plugin/host.zig");
 const protocol = @import("../wire/protocol.zig");
 
 /// The decisions in strictness order: a higher value wins.
@@ -97,6 +98,44 @@ pub const Route = struct {
             answer.* = try answer_of(arena, target, outcome);
         }
         return answers;
+    }
+};
+
+/// Asks the published `limit` descriptors of a plugin host, in plugin id order, under its
+/// lock: a disabled plugin's call fails like any failed call.
+pub const PluginsRoute = struct {
+    plugins: *plugin_host.Host,
+
+    pub fn hook(route: *PluginsRoute) Hook {
+        return .{ .context = route, .ask_fn = ask };
+    }
+
+    fn ask(context: *anyopaque, arena: Allocator, input: []const u8) Allocator.Error![]const Answer {
+        const route: *PluginsRoute = @ptrCast(@alignCast(context));
+        const plugins = route.plugins;
+        plugins.mutex.lockUncancelable(plugins.io);
+        defer plugins.mutex.unlock(plugins.io);
+        var answers: std.ArrayList(Answer) = .empty;
+        for (plugins.registry.entries) |entry| {
+            if (entry.descriptor != .limit) continue;
+            if (answers.items.len == TARGETS_MAX) break;
+            const target: Target = .{ .plugin_id = entry.plugin, .limit_id = entry.descriptor.limit.id, .plugin = undefined };
+            const outcome: invoke.Outcome = if (active_of(plugins, entry.plugin)) |plugin| blk: {
+                const operation = try std.fmt.allocPrint(arena, OPERATION_PREFIX ++ "{s}", .{target.limit_id});
+                break :blk try plugin.invoke(arena, operation, input);
+            } else .{ .is_error = true, .text = "the plugin is not active" };
+            try answers.append(arena, try answer_of(arena, target, outcome));
+        }
+        return answers.items;
+    }
+
+    fn active_of(plugins: *plugin_host.Host, id: []const u8) ?invoke.Plugin {
+        for (plugins.active, 0..) |*package, index| {
+            if (!std.mem.eql(u8, package.manifest.id, id)) continue;
+            if (plugins.revoked.isSet(index)) return null;
+            return package.as_plugin();
+        }
+        return null;
     }
 };
 

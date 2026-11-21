@@ -564,12 +564,22 @@ fn worker_turn(gpa: std.mem.Allocator, runner: *Runner, loop: *loop_module.Loop,
             else => {},
         };
     }
-    const end: worker_wire.End = switch (runner.last_status) {
+    var end: worker_wire.End = switch (runner.last_status) {
         .completed => .{ .status = .completed, .text = runner.last_text.items },
         .interrupted => .{ .status = .interrupted, .text = runner.last_text.items },
         .failed => .{ .status = .failed, .text = runner.last_text.items },
         // No turn started: the run has no prompt.
         .running => .{ .status = .failed, .text = "the run has no prompt" },
+    };
+    // This process runs one turn: the agent's totals are the turn's model calls.
+    const of = runner.agent.stats();
+    end.usage = .{
+        .input = of.input,
+        .output = of.output,
+        .cache_read = of.cache_read,
+        .cache_write = of.cache_write,
+        .cost = of.cost,
+        .calls = @intCast(std.math.clamp(of.reported + of.unknown, 0, std.math.maxInt(u32))),
     };
     try worker_wire.write_end(out, end);
     try out.flush();

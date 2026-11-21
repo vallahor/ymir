@@ -93,7 +93,9 @@ pub const Msg = union(enum) {
     start_failed: struct { run: u32, @"error": []const u8 },
     /// The worktree preparation of a run ended (off the request path).
     prepared: struct { run: u32, ok: bool, path: []const u8 = "", branch: []const u8 = "", @"error": []const u8 = "", notice: []const u8 = "" },
-    turn_ended: struct { run: u32, end: TurnEnd },
+    /// `usage`: the model calls of the turn; they count before the end, so the end's usage
+    /// event has them.
+    turn_ended: struct { run: u32, end: TurnEnd, usage: run_module.Usage = .{} },
     /// The runner process went away before its turn ended.
     exited: struct { run: u32 },
     cancel: struct { run: u32 },
@@ -234,7 +236,10 @@ pub const Actor = struct {
                 if (run.state == .running) try out.add(.{ .kill = f.run });
                 try actor.end(f.run, .failed, .start, f.@"error", now_ms, out);
             },
-            .turn_ended => |t| try actor.turn_ended(t.run, t.end, now_ms, out),
+            .turn_ended => |t| {
+                if (t.usage.calls > 0) try actor.add_call(t.run, t.usage, out);
+                try actor.turn_ended(t.run, t.end, now_ms, out);
+            },
             .exited => |e| {
                 const run = actor.get(e.run);
                 if (run.state != .running) return;
@@ -310,17 +315,19 @@ pub const Actor = struct {
                 try run.set(actor.gpa, "cleanup_why", if (d.how == .keep) CleanupWhy.KEPT ++ ": its worktree and branch stay" else CleanupWhy.APPROVED);
                 try out.add(.{ .persist = d.run });
             },
-            .usage => |u| {
-                // A call that arrives after the end still counts: spend is never dropped.
-                const entry = &actor.entries.items[u.run];
-                entry.run.add_usage(u.call);
-                entry.last_call = u.call;
-                try out.add(.{ .persist = u.run });
-                try out.add(.{ .usage = .{ .run = u.run, .point = .call } });
-            },
+            .usage => |u| try actor.add_call(u.run, u.call, out),
             .limit => |l| try actor.limit(l.run, l.act, l.reason, now_ms, out),
         }
         try actor.fill_slots(now_ms, out);
+    }
+
+    /// A call that arrives after the end still counts: spend is never dropped.
+    fn add_call(actor: *Actor, index: u32, call: run_module.Usage, out: *Effects) Error!void {
+        const entry = &actor.entries.items[index];
+        entry.run.add_usage(call);
+        entry.last_call = call;
+        try out.add(.{ .persist = index });
+        try out.add(.{ .usage = .{ .run = index, .point = .call } });
     }
 
     fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effects) Error!void {

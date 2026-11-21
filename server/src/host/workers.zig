@@ -22,6 +22,12 @@ const child_module = @import("../process/child.zig");
 const paths = @import("../platform/paths.zig");
 const pin_module = @import("../workers/pin.zig");
 const cleanup_module = @import("../workers/cleanup.zig");
+const protocol = @import("../wire/protocol.zig");
+const codec = @import("../wire/codec.zig");
+const limit_module = @import("../workers/limit.zig");
+const plugin_host = @import("../plugin/host.zig");
+const plugin_consent = @import("../plugin/consent.zig");
+const providers_descriptor = @import("../providers/descriptor.zig");
 
 const Scheduler = scheduler_module.Scheduler;
 const Run = run_module.Run;
@@ -73,6 +79,11 @@ pub const Project = struct {
     /// The pinned worker runner binary of this host's build; empty: the unpinned path.
     exe: [pin_module.PATH_MAX]u8 = undefined,
     exe_len: u32 = 0,
+    /// The trusted and enabled plugins of the project root; their `limit` descriptors decide
+    /// on the starts and usage of its runs. Open only with a state folder.
+    plugins: plugin_host.Host = undefined,
+    plugins_open: bool = false,
+    limit_route: limit_module.PluginsRoute = undefined,
 
     /// The binary a worker runner of this project starts from.
     fn runner_exe(project: *const Project) []const u8 {
@@ -134,10 +145,13 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
         return false;
     };
     project.* = .{ .open = true, .h = h, .index = index, .db = db, .prep = prep, .cleaner = cleaner };
+    open_plugins(h, project, root);
     project.scheduler = .init(h.gpa, db, h.config.clock, .{
         .runners = .{ .context = project, .vtable = &RUNNERS },
         .preparer = project.prep.preparer(),
         .ring = .{ .context = project, .ring_fn = ring },
+        .usage = .{ .context = project, .publish_fn = publish_usage },
+        .limit = if (project.plugins_open) project.limit_route.hook() else null,
     });
     if (h.bell) |*bell| db_module.bell_put(db, bell.port(), requests.HOST, own_pid()) catch {};
     pin_exe(h, project, root);
@@ -178,6 +192,7 @@ fn close(h: *Host, project: *Project) void {
     if (!project.open) return;
     if (h.bell) |*bell| db_module.bell_drop(project.db, bell.port()) catch {};
     project.scheduler.deinit();
+    if (project.plugins_open) project.plugins.deinit();
     project.prep.deinit();
     project.cleaner.deinit();
     project.db.close();
@@ -292,6 +307,50 @@ pub fn start_run(h: *Host, index: u32, session: []const u8, task: []const u8, pl
     _ = project.scheduler.start(run) catch return null;
     start_pending(h);
     return run_id;
+}
+
+/// Loads the trusted and enabled plugins of `root` from `<state>/plugins`. A failure writes
+/// one log line; the project then has no limit plugin.
+fn open_plugins(h: *Host, project: *Project, root: []const u8) void {
+    if (h.config.state_root.len == 0) return;
+    var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const built_in = arena.alloc([]const u8, providers_descriptor.BUILT_IN.len) catch return;
+    for (providers_descriptor.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
+    const plugins_dir = std.fs.path.join(arena, &.{ h.config.state_root, plugin_host.PLUGINS_FOLDER }) catch return;
+    const store_path = std.fs.path.join(arena, &.{ h.config.state_root, plugin_consent.STORE_FILE }) catch return;
+    project.plugins = plugin_host.Host.init(h.gpa, h.io, .{
+        .plugins_dir = plugins_dir,
+        .store_path = store_path,
+        .root = root,
+        .built_in_providers = built_in,
+    }) catch return;
+    project.plugins_open = true;
+    project.limit_route = .{ .plugins = &project.plugins };
+    if (project.plugins.reload(arena) catch null) |why| std.log.warn("plugins: no limit plugin loads: {s}", .{why});
+}
+
+/// Sends a usage event to the subscribers of the run's session (not durable).
+fn publish_usage(context: *anyopaque, data: *const protocol.UsageData) void {
+    const project: *Project = @ptrCast(@alignCast(context));
+    const h = project.h;
+    if (data.session.len == 0) return;
+    const w = h.begin();
+    (struct {
+        fn build(host_ptr: *Host, out: *std.Io.Writer, usage: *const protocol.UsageData) codec.EncodeError!void {
+            try out.writeAll(host.EVENT_PREFIX ++ "{\"session\":");
+            try host.quote(out, usage.session);
+            try out.writeAll(",\"type\":\"usage\",\"at\":");
+            try host.write_at(host_ptr, out);
+            try out.writeAll(",\"data\":");
+            try codec.encode(out, usage.*);
+            try out.writeAll("}");
+        }
+    }).build(h, w, data) catch return;
+    const line = h.gpa.dupe(u8, h.written()) catch return;
+    defer h.gpa.free(line);
+    host.fan_out(h, data.session, line, -1);
 }
 
 fn ring(context: *anyopaque, who: []const u8) void {
@@ -456,9 +515,9 @@ fn finish(h: *Host, proc: *Proc) void {
     }
     const output = child.stdout.data.items;
     const msg: actor_module.Msg = if (wire.find_end(arena, output)) |line| switch (line.status) {
-        .completed => .{ .turn_ended = .{ .run = index, .end = .{ .done = line.text } } },
-        .interrupted => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .cancelled, .@"error" = clip(line.text) } } } },
-        .failed => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .provider, .@"error" = clip(line.text) } } } },
+        .completed => .{ .turn_ended = .{ .run = index, .end = .{ .done = line.text }, .usage = line.usage } },
+        .interrupted => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .cancelled, .@"error" = clip(line.text) } }, .usage = line.usage } },
+        .failed => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .provider, .@"error" = clip(line.text) } }, .usage = line.usage } },
     } else if (wire.find_failed(arena, output)) |text|
         .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = clip(text) } } } }
     else

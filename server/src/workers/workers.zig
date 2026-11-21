@@ -21,6 +21,7 @@ test {
     _ = prep;
     _ = limits;
     _ = limit;
+    _ = @import("limit_test.zig");
     _ = status;
     _ = cleanup;
     _ = wire;
