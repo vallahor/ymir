@@ -1,0 +1,522 @@
+//! Codemode: the model sends one Lua script; the script calls tools and returns one result.
+//!
+//! The order of a run: the source limit, the parse (the syntax gate), the static check and the
+//! pre-run check on that same parse tree, then the run of that tree. A syntax error, a static
+//! problem or a refused call stops the script before any call runs. Tools are reached only
+//! through the `Catalog` passed in.
+//!
+//! Outcomes: a call takes `expect="ok"` (the default), `"fail"` or `"any"`, in its arguments or
+//! in its options table. A plain call that fails under "ok" raises its text as an error (pcall
+//! catches it). A structured call returns its table with `ok=false`; when the script does not
+//! read an outcome field of that table (ok, exit, failures, ...) before its next call with an
+//! effect (a write, a process, an agent), the run stops before that call. With "fail" or "any"
+//! a failed call gives its text (or table) as its value.
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const ast_module = @import("../lua/ast.zig");
+const Parser = @import("../lua/parser.zig").Parser;
+const engine = @import("../lua/engine.zig");
+const lua_host = @import("../lua/host.zig");
+const value = @import("../lua/value.zig");
+const eval = @import("../lua/eval.zig");
+const lib = @import("../lua/lib.zig");
+const json = @import("../lua/json.zig");
+const codec = @import("../wire/codec.zig");
+const prerun_module = @import("../policy/prerun.zig");
+const catalog_module = @import("catalog.zig");
+const static_check = @import("static_check.zig");
+
+const Eval = eval.Eval;
+const Value = value.Value;
+const TableId = value.TableId;
+const FuncId = value.FuncId;
+const LuaFailure = value.Error;
+const NIL = value.NIL;
+
+pub const Catalog = catalog_module.Catalog;
+pub const Tool = catalog_module.Tool;
+pub const Result = catalog_module.Result;
+
+/// A script over this many bytes is refused before the parse.
+pub const SOURCE_MAX: usize = ast_module.SOURCE_MAX;
+/// The live memory of one run.
+pub const MEM_LIMIT: usize = 256 << 20;
+/// The tool calls of one run.
+pub const CALLS_MAX: u32 = 65536;
+/// The calls the "already ran" list names one by one; past it, counts per tool and the last ones.
+pub const RAN_MAX: u32 = 8;
+/// The tools the counts per tool name.
+pub const TOOLS_SHOWN: u32 = 12;
+/// The longest "what" of one call in the "already ran" list.
+pub const WHAT_MAX: u32 = 60;
+
+/// The fields of a structured result that read its outcome.
+pub const OUTCOME_FIELDS = [_][]const u8{ "ok", "exit", "exit_code", "failures", "failed", "passed", "timed_out", "error", "results" };
+
+pub const Expect = enum { ok, fail, any };
+
+/// The pre-run check: the refusal text for the literal calls of the parse ("": the script may
+/// run). The policy check of the agent lives behind it (policy/prerun.zig).
+pub const Prerun = struct {
+    context: *anyopaque,
+    check: *const fn (context: *anyopaque, arena: Allocator, calls: []const prerun_module.LiteralCall) Allocator.Error![]const u8,
+};
+
+/// The check of one call before it starts: its refusal text, or "" when it may run.
+pub const Gate = struct {
+    context: *anyopaque,
+    check: *const fn (context: *anyopaque, arena: Allocator, name: []const u8, args_json: []const u8) Allocator.Error![]const u8,
+};
+
+pub const Options = struct {
+    /// True: the run ends now (a cancel or a steer). Each call gets it too.
+    stop: *const std.atomic.Value(bool),
+    prerun: ?Prerun = null,
+    gate: ?Gate = null,
+    mem_limit: usize = MEM_LIMIT,
+    calls_max: u32 = CALLS_MAX,
+};
+
+/// A call that ended, for the "already ran" list.
+const Call = struct {
+    name: []const u8,
+    what: []const u8,
+    failed: bool,
+};
+
+/// A call whose outcome was not the expected one, waiting for the next call with an effect.
+const Miss = struct {
+    set: bool = false,
+    line: i32 = 0,
+    name: []const u8 = "",
+    text: []const u8 = "",
+    /// The default expect: a read of an outcome field handles it.
+    implicit: bool = true,
+    handled: bool = false,
+    /// The structured result whose outcome fields count as read.
+    watch: TableId = .none,
+};
+
+const Runner = struct {
+    /// The result's arena: every text the runner keeps lives here.
+    arena: Allocator,
+    catalog: Catalog,
+    options: Options,
+    tools: []const Tool,
+    texts: std.ArrayList(u8) = .empty,
+    console: std.ArrayList(u8) = .empty,
+    returned: []const u8 = "",
+    err: []const u8 = "",
+    calls: std.ArrayList(Call) = .empty,
+    /// The tool whose error ended the run, and that error.
+    failed_tool: []const u8 = "",
+    failed_err: []const u8 = "",
+    miss: Miss = .{},
+    write_failed: bool = false,
+};
+
+/// Runs one script. The result's text and details live in `arena`; nothing else outlives the
+/// call. `gpa` holds the parse and the run.
+pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u8, options: Options) Allocator.Error!Result {
+    if (source.len > SOURCE_MAX) {
+        return refusal(arena, "syntax error: no code ran", "source exceeds 1 MiB; split the script into more runs", source.len);
+    }
+    var parser: Parser = undefined;
+    parser.init(gpa);
+    defer parser.deinit();
+    if (!try parser.parse(source, .{})) {
+        const message = parser.err().message;
+        return refusal(arena, "syntax error: no code ran", if (message.len > 0) message else "the script does not parse", source.len);
+    }
+    const tools = catalog.list();
+    const names = try arena.alloc([]const u8, tools.len);
+    for (tools, names) |tool, *name| name.* = tool.name;
+    if (try static_check.check(arena, &parser.ast, names)) |problems| {
+        return refusal(arena, "script error: no code ran", problems, source.len);
+    }
+    if (options.prerun) |check| {
+        const calls = try prerun_module.literal_calls(arena, &parser.ast);
+        const refused = try check.check(check.context, arena, calls);
+        if (refused.len > 0) return refusal(arena, "", refused, source.len);
+    }
+    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools };
+    const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
+    const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The host's out appends to the arena only: its one failure is no memory.
+        error.WriteFailed => return error.OutOfMemory,
+        // The engine reports a Lua error as an error output.
+        error.LuaError => unreachable,
+    };
+    if (runner.write_failed) return error.OutOfMemory;
+    return report(&runner, end, source.len);
+}
+
+/// The result of a script that did not run.
+fn refusal(arena: Allocator, head: []const u8, body: []const u8, code_bytes: usize) Allocator.Error!Result {
+    const text = if (head.len > 0) try std.fmt.allocPrint(arena, "[{s}]\n{s}", .{ head, body }) else body;
+    const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":0,\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d}}}", .{ code_bytes, text.len, error_line(body) });
+    return .{ .text = text, .details_json = details, .failed = true };
+}
+
+// ---- the host
+
+const HOST_VTABLE: lua_host.Host.VTable = .{ .out = host_out, .stop = host_stop };
+
+fn host_out(context: *anyopaque, kind: lua_host.Kind, text: []const u8) std.Io.Writer.Error!void {
+    const runner: *Runner = @ptrCast(@alignCast(context));
+    keep_out(runner, kind, text) catch {
+        runner.write_failed = true;
+        return error.WriteFailed;
+    };
+}
+
+fn keep_out(runner: *Runner, kind: lua_host.Kind, text: []const u8) Allocator.Error!void {
+    switch (kind) {
+        .text => {
+            try runner.texts.appendSlice(runner.arena, text);
+            try runner.texts.append(runner.arena, '\n');
+        },
+        .console => {
+            try runner.console.appendSlice(runner.arena, text);
+            try runner.console.append(runner.arena, '\n');
+        },
+        .result => runner.returned = try runner.arena.dupe(u8, text),
+        .err => runner.err = try runner.arena.dupe(u8, text),
+    }
+}
+
+fn host_stop(context: *anyopaque) bool {
+    const runner: *Runner = @ptrCast(@alignCast(context));
+    return runner.options.stop.load(.acquire);
+}
+
+fn runner_of(ev: *Eval) *Runner {
+    return @ptrCast(@alignCast(ev.lib_ctx.?));
+}
+
+// ---- the tools table
+
+/// Installs `tools`: one built-in per catalog tool.
+fn setup(ev: *Eval) LuaFailure!void {
+    const runner = runner_of(ev);
+    const table = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
+    for (runner.tools, 0..) |tool, index| {
+        const f = try lib.builtin(ev, tool.name, tool_call);
+        const vals = try ev.arena.alloc(Value, 1);
+        vals[0] = value.int_value(@intCast(index));
+        ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
+        try value.raw_set_str(&ev.o, ev.arena, table, tool.name, f);
+    }
+}
+
+/// How one call was asked for.
+const CallForm = struct {
+    expect: Expect = .ok,
+    explicit: bool = false,
+    structured: bool = false,
+};
+
+/// tools.NAME(args, options): starts the call, waits for it and gives its result.
+fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const index: usize = @intCast(ev.o.funcs.items(.vals)[@backingInt(f)][0].u.i);
+    const tool = runner.tools[index];
+    var form: CallForm = .{};
+    const fields = lib.arg(args, 0);
+    if (fields.kind != .nil and fields.kind != .table) {
+        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "tools.{s}: the arguments are a table of named fields, as tools.{s}{{...}}", .{ tool.name, tool.name }));
+    }
+    const extra = lib.arg(args, 1);
+    if (extra.kind == .table) {
+        form.structured = value.truthy(value.raw_get_str(&ev.o, extra.u.t, "structured"));
+        try read_expect(ev, tool.name, extra.u.t, &form);
+    } else if (extra.kind != .nil) {
+        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "tools.{s}: the second argument is the options table, as {{structured=true}}", .{tool.name}));
+    }
+    const args_json = try call_args(ev, tool.name, fields, &form);
+    if (tool.nested_refusal) |why| {
+        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "tools.{s}: {s}", .{ tool.name, why }));
+    }
+    if (tool.effect != .read) try outcome_gate(ev, runner, tool.name);
+    if (runner.calls.items.len >= runner.options.calls_max) {
+        ev.unsupported = true;
+        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "the run made {d} tool calls, the limit of one run; split the work into more runs", .{runner.calls.items.len}));
+    }
+    try eval.check_stop(ev, 0);
+    const result = try call_catalog(ev, runner, tool.name, args_json, form.structured);
+    try runner.calls.append(runner.arena, .{
+        .name = try runner.arena.dupe(u8, tool.name),
+        .what = try call_what(runner.arena, args_json),
+        .failed = result.failed,
+    });
+    return give_result(ev, runner, tool.name, result, form);
+}
+
+/// expect="ok"|"fail"|"any" of a table.
+fn read_expect(ev: *Eval, name: []const u8, t: TableId, form: *CallForm) LuaFailure!void {
+    const e = value.raw_get_str(&ev.o, t, "expect");
+    if (e.kind != .string) return;
+    const text = value.as_str(&ev.o, e);
+    if (std.mem.eql(u8, text, "ok")) {
+        form.expect = .ok;
+    } else if (std.mem.eql(u8, text, "fail")) {
+        form.expect = .fail;
+    } else if (std.mem.eql(u8, text, "any")) {
+        form.expect = .any;
+    } else {
+        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "tools.{s}: expect is \"ok\", \"fail\" or \"any\", not \"{s}\"", .{ name, text }));
+    }
+    form.explicit = true;
+}
+
+/// The arguments as one JSON object, without the codemode fields (expect, always).
+fn call_args(ev: *Eval, name: []const u8, fields: Value, form: *CallForm) LuaFailure![]const u8 {
+    if (fields.kind == .nil) return "{}";
+    const t = fields.u.t;
+    try read_expect(ev, name, t, form);
+    const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
+    var key = NIL;
+    var count: u32 = 0;
+    // A table has fewer than 2^32 keys: the loop ends at its last one.
+    while (value.table_next(&ev.o, t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.k.kind != .string) {
+            return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "tools.{s}: the arguments are named fields, as tools.{s}{{path=\"a\"}}, not a list", .{ name, name }));
+        }
+        const k = value.as_str(&ev.o, next.k);
+        if (std.mem.eql(u8, k, "expect") or std.mem.eql(u8, k, "always")) continue;
+        try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
+        count += 1;
+    }
+    if (count == 0) return "{}";
+    const text = try json.encode(ev, &.{value.table_value(copy)});
+    assert(text.len > 0 and text[0] == '{');
+    return ev.arena.dupe(u8, text);
+}
+
+/// The gate, then the catalog's start and wait. A refusal or an unknown tool is a failed result.
+fn call_catalog(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool) LuaFailure!Result {
+    if (runner.options.gate) |gate| {
+        const refused = try gate.check(gate.context, ev.arena, name, args_json);
+        if (refused.len > 0) return .{ .text = refused, .failed = true };
+    }
+    const id = runner.catalog.start(name, args_json, structured, runner.options.stop) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownTool => return .{ .text = try std.fmt.allocPrint(ev.arena, "no tool named {s}", .{name}), .failed = true },
+    };
+    return runner.catalog.wait(id, ev.arena);
+}
+
+/// The call's value as its form asks, and its outcome.
+fn give_result(ev: *Eval, runner: *Runner, name: []const u8, result: Result, form: CallForm) LuaFailure![]const Value {
+    const v = if (form.structured) try structured_value(ev, result) else try value.str_copy(&ev.o, ev.arena, result.text);
+    if (result.failed and form.expect == .ok and !form.structured) {
+        runner.failed_tool = try runner.arena.dupe(u8, name);
+        runner.failed_err = try runner.arena.dupe(u8, result.text);
+        return eval.throw(ev, result.text);
+    }
+    const missed = (form.expect == .ok and result.failed) or (form.expect == .fail and !result.failed);
+    if (missed and !runner.miss.set) {
+        runner.miss = .{
+            .set = true,
+            .line = eval.current_line(ev),
+            .name = try runner.arena.dupe(u8, name),
+            .text = try std.fmt.allocPrint(runner.arena, "{s} {s} (expected {s})", .{ name, if (result.failed) "failed" else "passed", if (form.expect == .ok) "ok" else "fail" }),
+            .implicit = !form.explicit,
+            .watch = if (v.kind == .table) v.u.t else .none,
+        };
+    }
+    return lib.ret1(ev, v);
+}
+
+/// A structured result: the details as a table, with `text`; its outcome fields (ok and the
+/// others) are read through a metatable, so a read of one marks the outcome read.
+fn structured_value(ev: *Eval, result: Result) LuaFailure!Value {
+    var t: TableId = undefined;
+    const decoded = if (result.details_json.len > 0) try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json)) else NIL;
+    if (decoded.kind == .table) {
+        t = decoded.u.t;
+    } else {
+        t = try value.new_table(&ev.o, ev.arena, 0, .object);
+    }
+    const outcome = try value.new_table(&ev.o, ev.arena, 0, .none);
+    for (OUTCOME_FIELDS) |field| {
+        const v = value.raw_get_str(&ev.o, t, field);
+        if (v.kind == .nil) continue;
+        try value.raw_set_str(&ev.o, ev.arena, outcome, field, v);
+        try value.raw_set_str(&ev.o, ev.arena, t, field, NIL);
+    }
+    try value.raw_set_str(&ev.o, ev.arena, outcome, "ok", value.bool_value(!result.failed));
+    if (value.raw_get_str(&ev.o, t, "text").kind == .nil) {
+        try value.raw_set_str(&ev.o, ev.arena, t, "text", try value.str_copy(&ev.o, ev.arena, result.text));
+    }
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__index", try lib.builtin(ev, "__index", outcome_index));
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__outcome", value.table_value(outcome));
+    ev.o.tables.items(.mt)[@backingInt(t)] = mt;
+    return value.table_value(t);
+}
+
+/// __index of a structured result: an outcome field, and the mark that the script read it.
+fn outcome_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    _ = f;
+    const t = lib.arg(args, 0);
+    const k = lib.arg(args, 1);
+    assert(t.kind == .table);
+    const mt = ev.o.tables.items(.mt)[@backingInt(t.u.t)];
+    const outcome = value.raw_get_str(&ev.o, mt, "__outcome");
+    if (outcome.kind != .table) return lib.ret1(ev, NIL);
+    const runner = runner_of(ev);
+    if (runner.miss.set and runner.miss.watch == t.u.t and k.kind == .string) {
+        const key = value.as_str(&ev.o, k);
+        for (OUTCOME_FIELDS) |field| {
+            if (std.mem.eql(u8, field, key)) runner.miss.handled = true;
+        }
+    }
+    return lib.ret1(ev, value.raw_get(&ev.o, outcome.u.t, k));
+}
+
+/// Before a call with an effect: a failure the script did not read stops the run here. pcall
+/// does not catch the stop.
+fn outcome_gate(ev: *Eval, runner: *Runner, name: []const u8) LuaFailure!void {
+    const miss = &runner.miss;
+    if (!miss.set) return;
+    if (miss.implicit and miss.handled) {
+        miss.* = .{};
+        return;
+    }
+    const message = try std.fmt.allocPrint(runner.arena, "line {d}: {s}; tools.{s} not run", .{ miss.line, miss.text, name });
+    runner.failed_tool = miss.name;
+    runner.failed_err = message;
+    miss.* = .{};
+    ev.unsupported = true;
+    return eval.throw(ev, message);
+}
+
+// ---- the report
+
+/// "path action step state" of a call's arguments, at most WHAT_MAX bytes ("" when none).
+fn call_what(arena: Allocator, args_json: []const u8) Allocator.Error![]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
+    if (parsed != .object) return "";
+    var parts: std.ArrayList(u8) = .empty;
+    for ([_][]const u8{ "path", "action", "step", "state" }) |key| {
+        const field = parsed.object.get(key) orelse continue;
+        const text = switch (field) {
+            .string => |s| s,
+            .integer => |i| try std.fmt.allocPrint(arena, "{d}", .{i}),
+            else => continue,
+        };
+        if (parts.items.len > 0) try parts.append(arena, ' ');
+        try parts.appendSlice(arena, text);
+    }
+    if (parts.items.len <= WHAT_MAX) return parts.items;
+    var cut: usize = WHAT_MAX - "...".len;
+    while (cut > 0 and (parts.items[cut] & 0xC0) == 0x80) cut -= 1;
+    return std.fmt.allocPrint(arena, "{s}…", .{parts.items[0..cut]});
+}
+
+/// "edit a.txt ok", "bash exit 0".
+fn ran_line(w: *std.ArrayList(u8), arena: Allocator, call: Call) Allocator.Error!void {
+    const outcome = if (call.failed) "failed" else if (std.mem.eql(u8, call.name, "bash")) "exit 0" else "ok";
+    if (call.what.len == 0) return w.print(arena, "{s} {s}", .{ call.name, outcome });
+    return w.print(arena, "{s} {s} {s}", .{ call.name, call.what, outcome });
+}
+
+/// "already ran: ..." for the calls that ended: each up to RAN_MAX; past it the calls per
+/// tool and the last RAN_MAX, so a stop after many calls stays short.
+fn ran_list(arena: Allocator, calls: []const Call) Allocator.Error![]const u8 {
+    if (calls.len == 0) return "";
+    var w: std.ArrayList(u8) = .empty;
+    if (calls.len <= RAN_MAX) {
+        try w.appendSlice(arena, "already ran: ");
+    } else {
+        try w.print(arena, "already ran {d} calls: ", .{calls.len});
+        var names: std.ArrayList([]const u8) = .empty;
+        for (calls) |call| {
+            for (names.items) |name| {
+                if (std.mem.eql(u8, name, call.name)) break;
+            } else try names.append(arena, call.name);
+        }
+        for (names.items, 0..) |name, x| {
+            if (x == TOOLS_SHOWN) {
+                try w.print(arena, "; {d} more tools", .{names.items.len - TOOLS_SHOWN});
+                break;
+            }
+            var ok: u32 = 0;
+            var failed: u32 = 0;
+            for (calls) |call| {
+                if (!std.mem.eql(u8, call.name, name)) continue;
+                if (call.failed) failed += 1 else ok += 1;
+            }
+            if (x > 0) try w.appendSlice(arena, "; ");
+            try w.appendSlice(arena, name);
+            if (ok > 0) try w.print(arena, " {d} {s}", .{ ok, if (std.mem.eql(u8, name, "bash")) "exit 0" else "ok" });
+            if (failed > 0) try w.print(arena, "{s} {d} failed", .{ if (ok > 0) "," else "", failed });
+        }
+        try w.print(arena, ". The last {d}: ", .{RAN_MAX});
+    }
+    const shown = @min(calls.len, RAN_MAX);
+    for (calls[calls.len - shown ..], 0..) |call, i| {
+        if (i > 0) try w.appendSlice(arena, "; ");
+        try ran_line(&w, arena, call);
+    }
+    return w.items;
+}
+
+/// The line of a `[string "codemode"]:N:` message (0: none).
+pub fn error_line(message: []const u8) u32 {
+    const marker = "]:";
+    const at = std.mem.find(u8, message, marker) orelse return 0;
+    const rest = message[at + marker.len ..];
+    const end = std.mem.findScalar(u8, rest, ':') orelse return 0;
+    return std.fmt.parseInt(u32, rest[0..end], 10) catch 0;
+}
+
+fn part(w: *std.ArrayList(u8), arena: Allocator, head: []const u8, body: []const u8) Allocator.Error!void {
+    if (body.len == 0) return;
+    if (w.items.len > 0) try w.appendSlice(arena, "\n\n");
+    if (head.len > 0) try w.print(arena, "[{s}]\n", .{head});
+    try w.appendSlice(arena, body);
+}
+
+/// The model's text: the printed text, the console, the returned value, then how the run ended.
+fn report(runner: *Runner, end: engine.End, code_bytes: usize) Allocator.Error!Result {
+    const arena = runner.arena;
+    var w: std.ArrayList(u8) = .empty;
+    const texts = std.mem.trimEnd(u8, runner.texts.items, "\n");
+    const console = std.mem.trimEnd(u8, runner.console.items, "\n");
+    try part(&w, arena, "", texts);
+    try part(&w, arena, "console", console);
+    try part(&w, arena, if (texts.len > 0 or console.len > 0) "returned" else "", runner.returned);
+    const miss = runner.miss;
+    if (miss.set and !(miss.implicit and miss.handled)) {
+        try part(&w, arena, "", try std.fmt.allocPrint(arena, "[outcome] line {d}: {s}", .{ miss.line, miss.text }));
+    }
+    var line: u32 = 0;
+    switch (end) {
+        .done, .exited => {},
+        .failed => {
+            const tool_failed = runner.failed_tool.len > 0 and std.mem.eql(u8, runner.err, runner.failed_err);
+            if (tool_failed) {
+                try part(&w, arena, try std.fmt.allocPrint(arena, "tool error: {s}", .{runner.failed_tool}), runner.err);
+            } else {
+                line = error_line(runner.err);
+                try part(&w, arena, "script error", if (runner.err.len > 0) runner.err else "the script failed");
+            }
+            const ran = try ran_list(arena, runner.calls.items);
+            if (ran.len > 0) try w.print(arena, "\n{s}", .{ran});
+        },
+        .stopped => try part(&w, arena, "stopped", "cancelled"),
+    }
+    const text = if (w.items.len == 0) "(no output)" else w.items;
+    const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d}}}", .{ runner.calls.items.len, code_bytes, text.len, line });
+    return .{ .text = text, .details_json = details, .failed = end != .done };
+}

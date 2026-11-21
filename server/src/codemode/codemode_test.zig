@@ -1,0 +1,234 @@
+//! Codemode runs against a fake catalog: the calls it makes, their order and the text it gives.
+const std = @import("std");
+const testing = std.testing;
+const codemode = @import("codemode.zig");
+const catalog_module = @import("catalog.zig");
+const prerun_module = @import("../policy/prerun.zig");
+
+const Tool = catalog_module.Tool;
+const Result = catalog_module.Result;
+const CallId = catalog_module.CallId;
+
+/// A catalog that answers each call at once: "NAME ARGS". A call with fail=true in its
+/// arguments fails; structured, its details are {"exit":1} or {"n":1}.
+const Fake = struct {
+    calls: std.ArrayList([]const u8) = .empty,
+    pending: std.ArrayList(Result) = .empty,
+    gpa: std.mem.Allocator,
+
+    const TOOLS = [_]Tool{
+        .{ .name = "read", .description = "", .schema_json = "{}", .effect = .read, .path_scoped = true },
+        .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },
+        .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
+        .{ .name = "plan", .description = "", .schema_json = "{}", .effect = .agents, .nested_refusal = "plan is a direct call only" },
+    };
+
+    fn deinit(fake: *Fake) void {
+        for (fake.calls.items) |call| fake.gpa.free(call);
+        fake.calls.deinit(fake.gpa);
+        for (fake.pending.items) |result| fake.gpa.free(result.text);
+        fake.pending.deinit(fake.gpa);
+    }
+
+    fn catalog(fake: *Fake) catalog_module.Catalog {
+        return .{ .context = fake, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+    }
+
+    fn list(_: *anyopaque) []const Tool {
+        return &TOOLS;
+    }
+
+    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+        const fake: *Fake = @ptrCast(@alignCast(context));
+        const call = try std.fmt.allocPrint(fake.gpa, "{s} {s}", .{ name, args_json });
+        errdefer fake.gpa.free(call);
+        try fake.calls.append(fake.gpa, call);
+        const failed = std.mem.find(u8, args_json, "\"fail\":true") != null or stop.load(.acquire);
+        const details = if (!structured) "" else if (failed) "{\"exit\":1}" else "{\"n\":1}";
+        const text = try fake.gpa.dupe(u8, call);
+        errdefer fake.gpa.free(text);
+        const id: CallId = @fromBackingInt(@intCast(fake.pending.items.len));
+        try fake.pending.append(fake.gpa, .{ .text = text, .details_json = details, .failed = failed });
+        return id;
+    }
+
+    fn wait(context: *anyopaque, id: CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result {
+        const fake: *Fake = @ptrCast(@alignCast(context));
+        const result = fake.pending.items[@backingInt(id)];
+        return .{ .text = try arena.dupe(u8, result.text), .details_json = result.details_json, .failed = result.failed };
+    }
+};
+
+const Run = struct {
+    fake: Fake,
+    arena: std.heap.ArenaAllocator,
+    stop: std.atomic.Value(bool) = .init(false),
+    result: Result = .{ .text = "" },
+
+    fn init() Run {
+        return .{ .fake = .{ .gpa = testing.allocator }, .arena = .init(testing.allocator) };
+    }
+
+    fn deinit(r: *Run) void {
+        r.fake.deinit();
+        r.arena.deinit();
+    }
+
+    fn go(r: *Run, source: []const u8, options: codemode.Options) !void {
+        var o = options;
+        o.stop = &r.stop;
+        r.result = try codemode.run(testing.allocator, r.arena.allocator(), r.fake.catalog(), source, o);
+    }
+
+    fn opts(r: *Run) codemode.Options {
+        return .{ .stop = &r.stop };
+    }
+};
+
+test "codemode: a call returns its text, the args drop expect, prints come first" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local t = tools.read{path="a.txt", expect="ok"}
+        \\print(t)
+        \\return 7
+    , r.opts());
+    try testing.expectEqualStrings("read {\"path\":\"a.txt\"}\n\n[returned]\n7", r.result.text);
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expect(std.mem.find(u8, r.result.details_json, "\"calls\":1") != null);
+}
+
+test "codemode: a syntax error, an unknown tool and a long source run no call" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("tools.write{path='a'}\nlocal x = = 1", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[syntax error: no code ran]\n[string \"codemode\"]:2:"));
+    try testing.expect(std.mem.find(u8, r.result.details_json, "\"error_line\":2") != null);
+    try r.go("tools.write{path='a'}\ntools.reed{path='a'}", r.opts());
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error: no code ran]\n[string \"codemode\"]:2: tools.reed is no tool"));
+    // async and await are plain names: an undefined await fails when it runs.
+    try r.go("local h = 1\nawait(h)", r.opts());
+    try testing.expect(std.mem.find(u8, r.result.text, "attempt to call a nil value (global 'await')") != null);
+    const long = try r.arena.allocator().alloc(u8, codemode.SOURCE_MAX + 1);
+    @memset(long, ' ');
+    try r.go(long, r.opts());
+    try testing.expectEqualStrings("[syntax error: no code ran]\nsource exceeds 1 MiB; split the script into more runs", r.result.text);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+}
+
+test "codemode: a plain failure raises, pcall catches it, the report names the tool and the calls" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\print(pcall(tools.bash, {command="x", fail=true}))
+        \\tools.write{path="a.txt", content="1"}
+        \\tools.bash{command="y", fail=true}
+        \\tools.write{path="b.txt"}
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
+    try testing.expectEqualStrings(
+        \\false bash {"command":"x","fail":true}
+        \\
+        \\[tool error: bash]
+        \\bash {"command":"y","fail":true}
+        \\already ran: bash failed; write a.txt ok; bash failed
+    , r.result.text);
+}
+
+test "codemode: an unread structured failure stops the next call with an effect; reads still run" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local b = tools.bash({command="t", fail=true}, {structured=true})
+        \\tools.read{path="a"}
+        \\print(pcall(tools.write, {path="b"}))
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[tool error: bash]\nline 1: bash failed (expected ok); tools.write not run"));
+}
+
+test "codemode: a read outcome field handles the failure; expect fail and any" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local b = tools.bash({command="t", fail=true}, {structured=true})
+        \\print(b.ok, b.exit, b.text ~= nil)
+        \\tools.write{path="b"}
+        \\print(tools.bash{command="u", fail=true, expect="any"})
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
+    try testing.expectEqualStrings("false 1 true\nbash {\"command\":\"u\",\"fail\":true}", r.result.text);
+    try r.go("tools.read({path='a'}, {expect='fail'})", r.opts());
+    try testing.expectEqualStrings("[outcome] line 1: read passed (expected fail)", r.result.text);
+    try r.go("tools.read({path='a'}, {expect='maybe'})", r.opts());
+    try testing.expect(std.mem.find(u8, r.result.text, "expect is \"ok\", \"fail\" or \"any\", not \"maybe\"") != null);
+}
+
+test "codemode: an explicit expect=ok failure stops even when read" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local b = tools.bash({command="t", fail=true, expect="ok"}, {structured=true})
+        \\print(b.ok)
+        \\tools.write{path="b"}
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+}
+
+fn refuse_writes(_: *anyopaque, arena: std.mem.Allocator, calls: []const prerun_module.LiteralCall) std.mem.Allocator.Error![]const u8 {
+    for (calls) |call| {
+        if (std.mem.eql(u8, call.name, "write")) return std.fmt.allocPrint(arena, "{s} its tools.write{{...}} call.", .{prerun_module.REFUSED});
+    }
+    return "";
+}
+
+fn gate_bash(_: *anyopaque, _: std.mem.Allocator, name: []const u8, _: []const u8) std.mem.Allocator.Error![]const u8 {
+    return if (std.mem.eql(u8, name, "bash")) "refused by rule \"deny exec *\"" else "";
+}
+
+test "codemode: the pre-run check refuses before any call; the gate refuses one call" {
+    var r: Run = .init();
+    defer r.deinit();
+    var context: u8 = 0;
+    var options = r.opts();
+    options.prerun = .{ .context = &context, .check = refuse_writes };
+    try r.go("tools.read{path='a'}\ntools.write{path='b', content='c'}", options);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, prerun_module.REFUSED));
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    options = r.opts();
+    options.gate = .{ .context = &context, .check = gate_bash };
+    try r.go("print(tools.bash{command='ls', expect='any'}) tools.read{path='a'}", options);
+    try testing.expectEqualStrings("refused by rule \"deny exec *\"", r.result.text);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+}
+
+test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
+    var r: Run = .init();
+    defer r.deinit();
+    r.stop.store(true, .release);
+    try r.go("while true do end", .{ .stop = &r.stop });
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings("[stopped]\ncancelled", r.result.text);
+    r.stop.store(false, .release);
+    try r.go("tools.plan{title='x'}", r.opts());
+    try testing.expect(std.mem.find(u8, r.result.text, "tools.plan: plan is a direct call only") != null);
+    try r.go("tools.read('a')", r.opts());
+    try testing.expect(std.mem.find(u8, r.result.text, "tools.read: the arguments are a table of named fields") != null);
+    try r.go("tools.read{'a'}", r.opts());
+    try testing.expect(std.mem.find(u8, r.result.text, "not a list") != null);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+}
+
+test "codemode: the already-ran list counts per tool past its limit" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("for i = 1, 10 do tools.read{path='f' .. i} end\ntools.bash{command='x', fail=true}", r.opts());
+    try testing.expect(std.mem.find(u8, r.result.text, "already ran 11 calls: read 10 ok; bash 1 failed. The last 8: read f4 ok;") != null);
+}
