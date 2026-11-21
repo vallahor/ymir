@@ -101,7 +101,7 @@ const CC_DIGIT: u8 = 2;
 const CC_XDIGIT: u8 = 4;
 const CC_SPACE: u8 = 8;
 const CC_PRINT: u8 = 16;
-const CC_ALNUM: u8 = CC_ALPHA | CC_DIGIT;
+pub const CC_ALNUM: u8 = CC_ALPHA | CC_DIGIT;
 
 /// lctype.c without LUA_UCID: bytes over 127 are neither letters nor printable.
 pub const CHAR_CLASS: [256]u8 = blk: {
@@ -183,6 +183,9 @@ pub const Lexer = struct {
     err: ast_mod.Error,
     /// The rest of a growing source; null: `src` is all of it.
     source: ?Source,
+    /// The token a syntax error names: the parser's current token, or a short string that a
+    /// line break ended. Null when the error names none. Codemode's slip hints read it.
+    err_at: ?Token,
 
     pub fn init(lx: *Lexer, src: []const u8, ast: *Ast, arena: Allocator, chunk_id: []const u8) void {
         assert(src.len < std.math.maxInt(u32));
@@ -196,6 +199,7 @@ pub const Lexer = struct {
             .chunk_id = chunk_id,
             .err = .{},
             .source = null,
+            .err_at = null,
         };
     }
 
@@ -535,7 +539,9 @@ pub const Lexer = struct {
             switch (c) {
                 EOZ => return lx.fail(.syntax, "unfinished string", "<eof>"),
                 '\n', '\r' => {
-                    return lx.fail(.syntax, "unfinished string", try lx.quote(lx.buf.items));
+                    const near = try lx.quote(lx.buf.items);
+                    lx.err_at = .{ .kind = .string, .start = t.start, .end = lx.pos, .line = t.line };
+                    return lx.fail(.syntax, "unfinished string", near);
                 },
                 '\\' => {
                     try lx.save_next();

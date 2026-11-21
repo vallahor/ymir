@@ -149,6 +149,38 @@ test "codemode: a script error and a syntax error quote their line" {
     try testing.expect(std.mem.endsWith(u8, s.result.text, "\n>    2 | local = 2"));
 }
 
+test "codemode: a type error that ends the run gets its note; a caught one gets none" {
+    const Want = struct { source: []const u8, text: []const u8 };
+    const cases = [_]Want{
+        // The variable's origin, then the line with a caret under the expression.
+        .{
+            .source = "local t = nil\ntext(t.x)",
+            .text = "[script error]\n[string \"codemode\"]:2: attempt to index a nil value (local 't')\nt is nil: set at line 1\n>    2 | text(t.x)\n       |      ^",
+        },
+        // A missing field: the table's own fields, the near name and the origin of the table.
+        .{
+            .source = "local r = {path = 'a', text = 'b'}\nreturn #r.pth",
+            .text = "[script error]\n[string \"codemode\"]:2: attempt to get length of a nil value (field 'pth')\nr.pth is nil: r has no field 'pth' (did you mean 'path'?); r has fields path, text\nr is a table: set at line 1\n>    2 | return #r.pth\n       |         ^^^^^",
+        },
+        // A global the script never sets.
+        .{
+            .source = "return x + 1",
+            .text = "[script error]\n[string \"codemode\"]:1: attempt to perform arithmetic on a nil value (global 'x')\nx is nil: never set in this script\n>    1 | return x + 1\n       |        ^",
+        },
+        // Inside pcall: no note; the error that ends the run is error()'s own, with the excerpt.
+        .{
+            .source = "local ok, e = pcall(function() local t = nil return t.x end)\nerror(e, 0)",
+            .text = "[script error]\n[string \"codemode\"]:1: attempt to index a nil value (local 't')\n>    1 | local ok, e = pcall(function() local t = nil return t.x end)",
+        },
+    };
+    for (cases) |c| {
+        var r: Run = .init();
+        defer r.deinit();
+        try r.go(c.source, r.opts());
+        try testing.expectEqualStrings(c.text, r.result.text);
+    }
+}
+
 test "codemode: a syntax error, an unknown tool and a long source run no call" {
     var r: Run = .init();
     defer r.deinit();
@@ -184,7 +216,12 @@ test "codemode: a plain failure raises, pcall catches it, the report names the t
         \\
         \\[tool error: bash]
         \\bash {"command":"y","fail":true}
-        \\already ran: bash failed; write a.txt ok; bash failed
+        \\summary: call 3 failed (line 3): bash; 1 ok; 1 not run
+        \\calls[2]{n,status,tool,arg:raw}:
+        \\  1,failed,bash,
+        \\  2,ok,write,a.txt
+        \\not_run[1]{line,code:raw}:
+        \\  4,tools.write{path="b.txt"}
     , r.result.text);
 }
 
@@ -276,10 +313,12 @@ test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
 }
 
-test "codemode: the already-ran list counts per tool past its limit" {
+test "codemode: the call limit lists the calls that ran, counted per tool past its limit" {
     var r: Run = .init();
     defer r.deinit();
-    try r.go("for i = 1, 10 do tools.read{path='f' .. i} end\ntools.bash{command='x', fail=true}", r.opts());
+    var options = r.opts();
+    options.calls_max = 11;
+    try r.go("for i = 1, 10 do tools.read{path='f' .. i} end\npcall(tools.bash, {command='x', fail=true})\ntools.read{path='g'}", options);
     try testing.expect(std.mem.find(u8, r.result.text, "already ran 11 calls: read 10 ok; bash 1 failed. The last 8: read f4 ok;") != null);
 }
 
@@ -614,7 +653,9 @@ test "codemode streamed run: a write runs before the rest arrives; an unknown to
         \\[script error: these statements did not run]
         \\[string "codemode"]:3: tools.nope is no tool (field 'nope'); the tools: read, write, bash, find, plan
         \\>    3 | tools.nope{}
-        \\already ran: write b.txt ok
+        \\summary: the script failed at line 3 after 1 call; 1 ok; 0 not run
+        \\calls[1]{n,status,tool,arg:raw}:
+        \\  1,ok,write,b.txt
     , result.text);
 }
 
@@ -626,4 +667,61 @@ test "codemode: same_args leaves out expect, always and nulls, and compares numb
     try testing.expect(!try codemode.same_args(a, "{\"path\":\"a\"}", "{\"path\":\"b\"}"));
     try testing.expect(!try codemode.same_args(a, "{\"path\":\"a\"}", "{\"path\":\"a\",\"raw\":true}"));
     try testing.expect(try codemode.same_args(a, "{\"q\":[{\"id\":\"h\"}]}", "{\"q\":[{\"id\":\"h\"}]}"));
+}
+
+test "codemode name check: a call or a use that fails for sure runs no code" {
+    const note = "\nno code ran: the check before the run found it";
+    const refused = [_]struct { source: []const u8, has: []const u8 }{
+        .{ .source = "tools.write{path='a'}\ntext(lenn('x'))", .has = "[script error]\n[string \"codemode\"]:2: attempt to call a nil value (global 'lenn')" ++ note ++ "\nhint: there is no lenn" },
+        .{ .source = "local rows = lines('a')\ntext(#rows)", .has = ":2: #rows: lines(...) returns an iterator (a function), not a table\nhint: collect it first: local rows = {}; for v in lines(...) do rows[#rows + 1] = v end" },
+        .{ .source = "local m = re.gmatch('s', 'x')\ntext(m[1])", .has = ":2: m[...]: re.gmatch(...) returns an iterator" },
+        .{ .source = "local ls = string.lines('a')\ntext(#ls)", .has = ":2: #ls: string.lines(...) returns an iterator" },
+        .{ .source = "local r = check{}\ntext(r.report)", .has = ":2: r.report: check{...} returns ok, report, items; r is its first value (ok), not a table\nhint: check{...} returns ok, report, items: local ok, report, items = check{...}" },
+    };
+    for (refused) |c| {
+        var r: Run = .init();
+        defer r.deinit();
+        try r.go(c.source, r.opts());
+        try testing.expect(r.result.failed);
+        try testing.expect(std.mem.find(u8, r.result.text, c.has) != null);
+        try testing.expect(std.mem.find(u8, r.result.text, note) != null);
+        try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    }
+    // Pass: under pcall, a global the script assigns, globals made at run time, a local set
+    // again, an iterator in a loop, jsonl (a table that reads on).
+    const passed = [_][]const u8{
+        "print(pcall(function() return lenn() end))",
+        "function f() return 1 end\ntext(f())",
+        "local g = load('return 1')\nprint(pcall(lenn))",
+        "local rows = lines('a'); rows = {}; text(#rows)",
+        "local j = jsonl('a'); text(#j)",
+        "local it = string.gmatch('a b', '%a'); for w in it do text(w) end",
+    };
+    for (passed) |source| {
+        var r: Run = .init();
+        defer r.deinit();
+        try r.go(source, r.opts());
+        try testing.expect(std.mem.find(u8, r.result.text, note) == null);
+    }
+}
+
+test "codemode streamed run: the name check waits for the end, then stops the run" {
+    const cases = [_]struct { text: []const u8, end: usize, calls: usize, want: []const u8 }{
+        // A later statement defines the name: the held statements run.
+        .{ .text = "local function g() return f() end\nfunction f() text('ok') end\ng()\n", .end = 34, .calls = 0, .want = "ok" },
+        // Nothing ran: no code ran.
+        .{ .text = "text(lenn('x'))\nprint(1)\n", .end = 16, .calls = 0, .want = "[script error]\n[string \"codemode\"]:1: attempt to call a nil value (global 'lenn')\nno code ran: the check before the run found it\nhint: there is no lenn" },
+        // A write ran: the statements after it did not run.
+        .{ .text = "tools.write{path='b.txt', content='x'}\nlenn()\n", .end = 39, .calls = 1, .want = "[script error: these statements did not run]\n[string \"codemode\"]:2: attempt to call a nil value (global 'lenn')\nhint: there is no lenn" },
+    };
+    for (cases) |c| {
+        var r: Run = .init();
+        defer r.deinit();
+        var pieces: Pieces = .{ .text = c.text, .ends = &.{ c.end, c.text.len }, .fake = &r.fake };
+        var s: codemode.Streamed = undefined;
+        try codemode.stream_run(testing.allocator, r.arena.allocator(), r.fake.catalog(), pieces.source(), r.opts(), null, &s);
+        const result = try codemode.stream_report(&s, r.arena.allocator(), c.text);
+        try testing.expectEqualStrings(c.want, result.text[0..@min(c.want.len, result.text.len)]);
+        try testing.expectEqual(c.calls, r.fake.calls.items.len);
+    }
 }

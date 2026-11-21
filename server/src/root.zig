@@ -139,6 +139,7 @@ test {
     _ = @import("lua/eval.zig");
     _ = @import("lua/eval_ast.zig");
     _ = @import("lua/engine.zig");
+    _ = @import("lua/origin.zig");
     @import("std").testing.refAllDecls(@import("lua/table_meta.zig"));
     _ = @import("lua/support/text.zig");
     _ = @import("lua/support/json.zig");
@@ -156,6 +157,11 @@ test {
     _ = @import("lua/support/regex.zig");
     _ = @import("codemode/static_check.zig");
     _ = @import("codemode/codemode_test.zig");
+    _ = @import("codemode/trace.zig");
+    _ = @import("codemode/failure.zig");
+    _ = @import("codemode/hint.zig");
+    _ = @import("codemode/name_check.zig");
+    _ = @import("codemode/slip.zig");
     _ = @import("codemode/agent_tool.zig");
     _ = @import("codemode/file_helpers_test.zig");
     _ = @import("codemode/stream.zig");

@@ -12,6 +12,7 @@ const host = @import("host.zig");
 const lib = @import("lib.zig");
 const Parser = @import("parser.zig").Parser;
 const lexer = @import("lexer.zig");
+const origin = @import("origin.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -104,6 +105,11 @@ pub const Options = struct {
     /// Takes the chunk's returned values instead of the `result` output (a plugin's entry
     /// returns its dispatch function, which the embedder calls in the same run).
     on_return: ?*const fn (ev: *Eval, results: []const Value) Error!void = null,
+    /// The check after the setup, before the chunk runs: a text ends the run as its error
+    /// (codemode's name check against the globals the setup made).
+    check: ?*const fn (ev: *Eval, tree: *const ast.Ast) Error!?[]const u8 = null,
+    /// A type error that ends the run gets its note (origin.zig): codemode's runs.
+    notes: bool = false,
 };
 
 /// Runs `source` as one chunk. Text, console lines and the returned value go to the host as
@@ -141,10 +147,14 @@ fn run_tree_in(arena: Allocator, h: host.Host, tree: ast.Ast, options: Options) 
     var ev: Eval = undefined;
     try ev.init(arena, h);
     ev.lib_ctx = options.lib_ctx;
+    ev.notes = options.notes;
     // the suspended coroutines' threads end before the run arena goes
     defer @import("coroutine.zig").shutdown(&ev);
     try lib.setup(&ev);
     if (options.setup) |setup| try setup(&ev);
+    if (options.check) |check| {
+        if (try check(&ev, &tree)) |message| return fail(h, message);
+    }
     ev.main = try chunk_func(&ev, tree, options.chunk);
     return run_main(&ev, options.on_return);
 }
@@ -156,7 +166,7 @@ pub fn run_main(ev: *Eval, on_return: ?*const fn (ev: *Eval, results: []const Va
     finish_run(ev, on_return) catch |e| switch (e) {
         error.LuaError => {
             if (ev.exit_code) |code| return .{ .exited = code };
-            const msg = if (ev.err.kind == .string) value.as_str(&ev.o, ev.err) else "Lua failed";
+            const msg = if (ev.err.kind == .string) try origin.with_note(ev, value.as_str(&ev.o, ev.err)) else "Lua failed";
             _ = try fail(ev.host, msg);
             return if (ev.stopped) .stopped else .failed;
         },
@@ -224,6 +234,8 @@ pub const StreamGate = struct {
     pub const Batch = struct {
         /// The parse so far.
         tree: *const ast.Ast,
+        /// The run's evaluator, for the call: the globals the setup made.
+        ev: *const Eval,
         /// The statements not run yet were parsed into the nodes from this one.
         first_node: u32,
         /// No statement comes after these.
@@ -256,6 +268,7 @@ pub fn run_streamed(gpa: Allocator, h: host.Host, source: lexer.Source, options:
     var ev: Eval = undefined;
     try ev.init(arena, h);
     ev.lib_ctx = options.lib_ctx;
+    ev.notes = options.notes;
     // the suspended coroutines' threads end before the run arena goes
     defer @import("coroutine.zig").shutdown(&ev);
     try lib.setup(&ev);
@@ -267,7 +280,7 @@ pub fn run_streamed(gpa: Allocator, h: host.Host, source: lexer.Source, options:
                 s.end = .{ .exited = code };
                 return s;
             }
-            const msg = if (ev.err.kind == .string) value.as_str(&ev.o, ev.err) else "Lua failed";
+            const msg = if (ev.err.kind == .string) try origin.with_note(&ev, value.as_str(&ev.o, ev.err)) else "Lua failed";
             _ = try fail(h, msg);
             s.end = if (ev.stopped) .stopped else .failed;
             return s;
@@ -303,7 +316,7 @@ fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, options: Options, ga
         const last = step == .done;
         // After a `return` ran, the rest is parsed for its syntax only.
         if (returned == null) {
-            const batch: StreamGate.Batch = .{ .tree = &p.ast, .first_node = first_node, .last = last };
+            const batch: StreamGate.Batch = .{ .tree = &p.ast, .ev = ev, .first_node = first_node, .last = last };
             const verdict: StreamGate.Verdict = if (gate) |g| try g.check(g.context, batch) else .run;
             switch (verdict) {
                 .hold => assert(!last),

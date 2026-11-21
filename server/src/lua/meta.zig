@@ -197,7 +197,7 @@ pub fn newindex_meta(ev: *Eval, t: Value, k: Value, v: Value, site: ?Site) Error
             if (h.kind == .nil) {
                 if (site != null and i == 0) {
                     const info = try eval.var_info(ev, site.?.a);
-                    return eval.rt_errorf(ev, line, "attempt to index a {s} value{s}", .{ value.type_name(cur), info });
+                    return @import("origin.zig").type_errorf(ev, line, site.?.a, cur, "attempt to index a {s} value{s}", .{ value.type_name(cur), info });
                 }
                 return eval.rt_errorf(ev, line, "attempt to index a {s} value", .{value.type_name(cur)});
             }

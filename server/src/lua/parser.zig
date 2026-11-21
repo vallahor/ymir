@@ -184,6 +184,19 @@ pub const Parser = struct {
         return p.lx.err;
     }
 
+    /// The token the parse error names, when it names one.
+    pub fn error_token(p: *const Parser) ?Token {
+        assert(p.lx.err.kind != .none);
+        return p.lx.err_at;
+    }
+
+    /// Starts the lexer on `src` alone: the caller reads the tokens with `p.lx.scan()`.
+    pub fn lex_only(p: *Parser, src: []const u8) Allocator.Error!void {
+        _ = p.arena_state.reset(.retain_capacity);
+        p.arena = p.arena_state.allocator();
+        try p.begin(src, .{});
+    }
+
     /// Parses a whole chunk into `p.ast` (valid until the next parse). false: `p.err()` holds the
     /// VM's message. The arena of the previous parse is reused.
     pub fn parse(p: *Parser, src: []const u8, options: Options) Allocator.Error!bool {
@@ -427,6 +440,7 @@ pub const Parser = struct {
     /// `if (token)`).
     fn syntax_error(p: *Parser, msg: []const u8) Fail {
         const near = if (p.t.kind == ch(0)) "" else try p.lx.token_near(p.t);
+        p.lx.err_at = p.t;
         return p.lx.fail(.syntax, msg, near);
     }
 

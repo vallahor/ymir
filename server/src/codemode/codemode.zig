@@ -32,6 +32,11 @@ const file_helpers = @import("file_helpers.zig");
 const helpers = @import("helpers.zig");
 const checks_config = @import("checks_config.zig");
 const tool_fields = @import("tool_fields.zig");
+const trace_module = @import("trace.zig");
+const failure_module = @import("failure.zig");
+const hint_module = @import("hint.zig");
+const name_check = @import("name_check.zig");
+const slip = @import("slip.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -103,14 +108,12 @@ pub const Options = struct {
     /// The folder where a gate runner step writes its log and exit file: the session's spill
     /// folder, whose files go after SPILL_DAYS. "": a runner step has no log of its own.
     log_dir: []const u8 = "",
+    /// The workspace files the trace of the run reads; null: the result has no trace.
+    files: ?trace_module.Files = null,
 };
 
-/// A call that ended, for the "already ran" list.
-const Call = struct {
-    name: []const u8,
-    what: []const u8,
-    failed: bool,
-};
+/// A call that ended, for the failure summary or the "already ran" list.
+const Call = failure_module.Call;
 
 /// A call whose outcome was not the expected one, waiting for the next call with an effect.
 const Miss = struct {
@@ -157,6 +160,12 @@ const Runner = struct {
     stored_bytes: usize = 0,
     /// The script may name TOOL_CATALOG: setup decodes the catalog for it.
     catalog_global: bool = true,
+    /// The trace of the calls with effects; null: off (Options.files).
+    trace: ?trace_module.Trace = null,
+    /// The run reached its limit of calls: the report lists the calls, not a summary.
+    calls_limit: bool = false,
+    /// The top-level statements of the script, for the failure summary; empty: not known.
+    statements: []const failure_module.Stmt = &.{},
     /// The navigation lines of the calls, each once, at most NAV_LINES_MAX: after the output.
     navs: std.ArrayList([]const u8) = .empty,
 };
@@ -183,7 +192,7 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
         const message = parser.err().message;
         const body = if (message.len > 0) message else "the script does not parse";
         var refused = try refusal(arena, "syntax error: no code ran", body, source.len);
-        refused.text = try with_excerpt(arena, refused.text, source, error_line(body));
+        refused.text = try syntax_text(arena, refused.text, source, body, catalog);
         return read_ahead(arena, refused, options.prefetched);
     }
     const tools = catalog.list();
@@ -197,9 +206,9 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
         const refused = try check.check(check.context, arena, calls);
         if (refused.len > 0) return read_ahead(arena, try refusal(arena, "", refused, source.len), options.prefetched);
     }
-    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source) };
+    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source), .trace = trace_of(options), .statements = try failure_module.statements(arena, &parser.ast, catalog) };
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
-    const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner }) catch |e| switch (e) {
+    const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner, .check = check_names, .notes = true }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
         error.WriteFailed => return error.OutOfMemory,
@@ -208,6 +217,17 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
     };
     if (runner.write_failed) return error.OutOfMemory;
     return report(&runner, end, source);
+}
+
+/// The name check of a whole script after the setup: its problem, then the note that no code ran.
+fn check_names(ev: *Eval, tree: *const @import("../lua/ast.zig").Ast) value.Error!?[]const u8 {
+    const problem = try name_check.check(ev.arena, tree, &ev.o, ev.globals) orelse return null;
+    return try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE });
+}
+
+fn trace_of(options: Options) ?trace_module.Trace {
+    const files = options.files orelse return null;
+    return .{ .files_io = files };
 }
 
 /// The source names TOOL_CATALOG, or _G that can reach it. A streamed run does not know its whole
@@ -235,6 +255,8 @@ pub const Streamed = struct {
     names: []const []const u8,
     /// The statements not run yet wait for the end of the source.
     held: bool = false,
+    /// A batch of statements was let run: the run may have effects.
+    ran: bool = false,
 };
 
 /// Runs a script whose text grows while it runs (engine.zig `run_streamed`): each complete
@@ -246,10 +268,10 @@ pub fn stream_run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: lu
     const tools = catalog.list();
     const names = try arena.alloc([]const u8, tools.len);
     for (tools, names) |tool, *name| name.* = tool.name;
-    s.* = .{ .runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools }, .hold = hold, .names = names };
+    s.* = .{ .runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .trace = trace_of(options) }, .hold = hold, .names = names };
     const host: lua_host.Host = .{ .ctx = &s.runner, .vtable = &HOST_VTABLE };
     const gate: engine.StreamGate = .{ .context = s, .check = stream_check };
-    s.end = engine.run_streamed(gpa, host, source, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &s.runner }, gate) catch |e| switch (e) {
+    s.end = engine.run_streamed(gpa, host, source, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &s.runner, .notes = true }, gate) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
         error.WriteFailed => return error.OutOfMemory,
@@ -260,13 +282,27 @@ pub fn stream_run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: lu
     if (s.end.end == .done and options.stop.load(.acquire)) s.end.end = .stopped;
 }
 
-/// The checks of a streamed batch: the static check of its nodes, then the hold.
+/// The checks of a streamed batch: the static check of its nodes, the name check of the
+/// statements so far, then the hold.
 fn stream_check(context: *anyopaque, batch: engine.StreamGate.Batch) value.Error!engine.StreamGate.Verdict {
     const s: *Streamed = @ptrCast(@alignCast(context));
+    const verdict = try stream_verdict(s, batch);
+    if (verdict == .run) s.ran = true;
+    return verdict;
+}
+
+fn stream_verdict(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!engine.StreamGate.Verdict {
     const arena = s.runner.arena;
     if (try static_check.check_from(arena, batch.tree, batch.first_node, s.names)) |problems| {
         s.runner.failure_head = "script error: these statements did not run";
         return .{ .stop = problems };
+    }
+    // A later statement may define a name the check misses: the batch waits for the end.
+    if (try name_check.check(arena, batch.tree, &batch.ev.o, batch.ev.globals)) |problem| {
+        if (!batch.last) return .hold;
+        if (!s.ran) return .{ .stop = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE }) };
+        s.runner.failure_head = "script error: these statements did not run";
+        return .{ .stop = problem };
     }
     if (!s.held) {
         const hold = s.hold orelse return .run;
@@ -296,10 +332,17 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
         const body = if (runner.err.len > 0) runner.err else "the script does not parse";
         if (s.end.statements == 0) {
             var refused = try refusal(arena, "syntax error: no code ran", body, source.len);
-            refused.text = try with_excerpt(arena, refused.text, source, error_line(body));
+            refused.text = try syntax_text(arena, refused.text, source, body, runner.catalog);
             return refused;
         }
         runner.failure_head = "syntax error: the statements before it ran";
+        const hint = try slip.hint(arena, source);
+        if (hint.len > 0) runner.err = try std.fmt.allocPrint(arena, "{s}\nhint: {s}", .{ body, hint });
+    } else if (s.end.end == .failed) {
+        var parser: Parser = undefined;
+        parser.init(arena);
+        defer parser.deinit();
+        if (try parser.parse(source, .{})) runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
     }
     return report(runner, s.end.end, source);
 }
@@ -410,6 +453,60 @@ fn setup(ev: *Eval) LuaFailure!void {
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
     try helpers.setup(ev, table, runner.tools, read_file, runner.catalog_global, runner.options.checks, runner.options.log_dir);
+    if (runner.trace != null) try trace_helpers(ev, table);
+}
+
+/// With a trace, each helper with effects is bound through `lua_traced`: its call is a call of
+/// its statement's row, and the calls it makes are not named.
+fn trace_helpers(ev: *Eval, table: TableId) LuaFailure!void {
+    var it = trace_module.ENTRIES.iterator();
+    while (it.next()) |helper| {
+        const name = @tagName(helper);
+        const global = value.raw_get_str(&ev.o, ev.globals, name);
+        if (global.kind != .function) continue;
+        const f = try lib.builtin(ev, name, lua_traced);
+        const vals = try ev.arena.alloc(Value, 2);
+        vals[0] = value.int_value(@backingInt(helper));
+        vals[1] = global;
+        ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
+        try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
+        const listed = value.raw_get_str(&ev.o, table, name);
+        if (listed.kind == .function and listed.u.func == global.u.func) try value.raw_set_str(&ev.o, ev.arena, table, name, f);
+    }
+}
+
+/// A traced helper: runs the helper it wraps as a call of the running statement.
+fn lua_traced(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const vals = ev.o.funcs.items(.vals)[@backingInt(f)];
+    const helper: helpers.Helper = @fromBackingInt(@intCast(vals[0].u.i));
+    const inner = vals[1].u.func;
+    const call = ev.o.funcs.items(.builtin)[@backingInt(inner)].?;
+    const t = &runner.trace.?;
+    const index = try t.entry_start(runner.arena, at_of(ev), helper);
+    t.inner += 1;
+    const out = call(ev, args, inner) catch |e| {
+        t.inner -= 1;
+        if (index) |i| t.entry_end(i, true);
+        return e;
+    };
+    t.inner -= 1;
+    if (index) |i| t.entry_end(i, entry_failed(ev, helper, out));
+    return out;
+}
+
+/// The helper's result says it failed: check's false, or a table whose ok is false.
+fn entry_failed(ev: *Eval, helper: helpers.Helper, out: []const Value) bool {
+    if (out.len == 0) return false;
+    const v = out[0];
+    if (v.kind == .bool and helper == .check) return !value.truthy(v);
+    if (v.kind != .table) return false;
+    const ok = value.raw_get_str(&ev.o, v.u.t, "ok");
+    return ok.kind == .bool and !value.truthy(ok);
+}
+
+fn at_of(ev: *const Eval) trace_module.At {
+    return .{ .stmt = ev.stmt_index, .line = ev.stmt_line };
 }
 
 /// How one call was asked for.
@@ -448,7 +545,7 @@ fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     if (tool.nested_refusal) |why| {
         return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "tools.{s}: {s}", .{ tool.name, why }));
     }
-    const result = try nested_call(ev, runner, tool.name, args_json, form.structured, tool.effect);
+    const result = try nested_call(ev, runner, tool.name, args_json, form.structured, tool.effect, form.expect);
     return give_result(ev, runner, tool.name, result, form);
 }
 
@@ -463,18 +560,26 @@ fn keep_nav(runner: *Runner, nav: []const u8) Allocator.Error!void {
 
 /// One catalog call of the script or of a helper: the outcome gate before an effect, the call
 /// limit, the stop, the call, and its line in the "already ran" list.
-fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool, effect: catalog_module.Effect) LuaFailure!Result {
+fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool, effect: catalog_module.Effect, expect: Expect) LuaFailure!Result {
     if (effect != .read) {
         try outcome_gate(ev, runner, name);
         runner.effect_ran = true;
     }
     if (runner.calls.items.len >= runner.options.calls_max) {
         ev.unsupported = true;
+        runner.calls_limit = true;
         return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "the run made {d} tool calls, the limit of one run; split the work into more runs", .{runner.calls.items.len}));
     }
     try eval.check_stop(ev, 0);
+    var traced: ?u32 = null;
+    if (runner.trace) |*t| traced = try t.call_start(runner.arena, at_of(ev), name, try call_path(runner.arena, args_json), effect == .read);
     runner.gate_refused = false;
     const result = try call_catalog(ev, runner, name, args_json, structured);
+    if (traced) |i| {
+        const t = &runner.trace.?;
+        try t.call_end(runner.arena, i, result.failed);
+        if (result.failed and expect != .ok) t.expected(i);
+    }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     if (result.nav.len > 0) try keep_nav(runner, result.nav);
     const owned_name = try runner.arena.dupe(u8, name);
@@ -482,6 +587,9 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
         .name = owned_name,
         .what = try call_what(runner.arena, args_json),
         .failed = result.failed,
+        .read = effect == .read,
+        .stmt = ev.stmt_index,
+        .path = try call_path(runner.arena, args_json),
     });
     const searched = std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "scout");
     try runner.nested.append(runner.arena, .{
@@ -514,7 +622,7 @@ const Link = struct {
     fn read(context: *anyopaque, arena: Allocator, path: []const u8) LuaFailure!file_helpers.Read {
         const link: *Link = @ptrCast(@alignCast(context));
         const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .raw = true }, .{});
-        const result = try nested_call(link.ev, link.runner, "read", args, true, link.effect_of("read"));
+        const result = try nested_call(link.ev, link.runner, "read", args, true, link.effect_of("read"), .ok);
         if (result.failed) {
             if (std.mem.find(u8, result.text, "is a binary file") != null) return .{ .binary = true };
             return .{ .err = result.text };
@@ -530,7 +638,7 @@ const Link = struct {
     fn find(context: *anyopaque, arena: Allocator, pattern: []const u8, limit: u32) LuaFailure!file_helpers.Found {
         const link: *Link = @ptrCast(@alignCast(context));
         const args = try std.json.Stringify.valueAlloc(arena, .{ .pattern = pattern, .limit = limit }, .{});
-        const result = try nested_call(link.ev, link.runner, "find", args, true, link.effect_of("find"));
+        const result = try nested_call(link.ev, link.runner, "find", args, true, link.effect_of("find"), .ok);
         if (result.failed) return .{ .err = result.text };
         const Details = struct { paths: []const []const u8 = &.{}, truncated: bool = false };
         const details = std.json.parseFromSliceLeaky(Details, arena, result.details_json, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
@@ -543,7 +651,7 @@ const Link = struct {
     fn write(context: *anyopaque, arena: Allocator, path: []const u8, content: []const u8) LuaFailure![]const u8 {
         const link: *Link = @ptrCast(@alignCast(context));
         const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = content }, .{});
-        const result = try nested_call(link.ev, link.runner, "write", args, false, link.effect_of("write"));
+        const result = try nested_call(link.ev, link.runner, "write", args, false, link.effect_of("write"), .ok);
         return if (result.failed) result.text else "";
     }
 };
@@ -591,7 +699,7 @@ fn lua_lsp(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const tool = runner.catalog.find("lsp") orelse return eval.throw_at_caller(ev, "lsp{}: this session has no lsp tool");
     const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{fields}));
-    const result = try nested_call(ev, runner, tool.name, args_json, true, tool.effect);
+    const result = try nested_call(ev, runner, tool.name, args_json, true, tool.effect, .ok);
     if (result.failed) return eval.throw_at_caller(ev, result.text);
     return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json)));
 }
@@ -952,6 +1060,17 @@ fn call_what(arena: Allocator, args_json: []const u8) Allocator.Error![]const u8
     return std.fmt.allocPrint(arena, "{s}…", .{parts.items[0..cut]});
 }
 
+/// The `path` string of a call's arguments ("" when none).
+fn call_path(arena: Allocator, args_json: []const u8) Allocator.Error![]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
+    if (parsed != .object) return "";
+    const path = parsed.object.get("path") orelse return "";
+    return if (path == .string) path.string else "";
+}
+
 /// "edit a.txt ok", "bash exit 0".
 fn ran_line(w: *std.ArrayList(u8), arena: Allocator, call: Call) Allocator.Error!void {
     const outcome = if (call.failed) "failed" else if (std.mem.eql(u8, call.name, "bash")) "exit 0" else "ok";
@@ -1016,26 +1135,78 @@ fn part(w: *std.ArrayList(u8), arena: Allocator, head: []const u8, body: []const
     try w.appendSlice(arena, body);
 }
 
-/// The longest script line an excerpt quotes, in bytes.
-const EXCERPT_LINE_MAX: u32 = 160;
+/// The names `tools.NAME` may use.
+fn tool_names(arena: Allocator, catalog: Catalog) Allocator.Error![]const []const u8 {
+    const tools = catalog.list();
+    const names = try arena.alloc([]const u8, tools.len);
+    for (tools, names) |tool, *name| name.* = tool.name;
+    return names;
+}
 
-/// `text`, then line `line` of `source` marked with ">", as "> %4d | text": the model and the
-/// client see where the script failed. `text` alone when the source has no such line.
-fn with_excerpt(arena: Allocator, text: []const u8, source: []const u8, line: u32) Allocator.Error![]const u8 {
-    if (line == 0) return text;
-    var it = std.mem.splitScalar(u8, source, '\n');
-    var number: u32 = 0;
-    // The split gives at most source.len + 1 lines: the loop ends.
-    while (it.next()) |raw| {
-        number += 1;
-        if (number < line) continue;
-        const quoted = std.mem.trimEnd(u8, raw, "\r");
-        if (quoted.len <= EXCERPT_LINE_MAX) return std.fmt.allocPrint(arena, "{s}\n> {d:>4} | {s}", .{ text, line, quoted });
-        var cut: usize = EXCERPT_LINE_MAX;
-        while (cut > 0 and (quoted[cut] & 0xC0) == 0x80) cut -= 1;
-        return std.fmt.allocPrint(arena, "{s}\n> {d:>4} | {s}…", .{ text, line, quoted[0..cut] });
+/// The text of a script that did not parse: `text`, the hint, then the lines the error names
+/// (the line of a bracket left open, and the error's line): the model and the client see where.
+fn syntax_text(arena: Allocator, text: []const u8, source: []const u8, message: []const u8, catalog: Catalog) Allocator.Error![]const u8 {
+    const line = error_line(message);
+    var open: u32 = 0;
+    if (line > 0) {
+        if (hint_module.open_bracket(source, message)) |bracket| open = hint_module.line_at(source, bracket.at);
     }
-    return text;
+    var w: std.ArrayList(u8) = .empty;
+    try w.appendSlice(arena, text);
+    // A slip hint is proven by the fixed script; the other rules read the message and the text.
+    var hint = try slip.hint(arena, source);
+    if (hint.len == 0) hint = try hint_module.hint_for(arena, source, message, try tool_names(arena, catalog));
+    if (hint.len > 0) try w.print(arena, "\nhint: {s}", .{hint});
+    try w.appendSlice(arena, try hint_module.error_excerpt(arena, source, open, line));
+    return w.items;
+}
+
+/// The summary of a run that failed after calls ended in a known statement; null: the calls
+/// are listed instead (no call ended, the statements are not known, or the call limit ended it).
+fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_module.Failure {
+    const calls = runner.calls.items;
+    const stmts = runner.statements;
+    if (calls.len == 0 or stmts.len == 0 or runner.calls_limit) return null;
+    var failed: u32 = 0;
+    if (tool_failed) {
+        var i = calls.len;
+        while (i > 0) {
+            i -= 1;
+            if (calls[i].failed and std.mem.eql(u8, calls[i].name, runner.failed_tool)) {
+                failed = @intCast(i + 1);
+                break;
+            }
+        }
+    }
+    // The statement of the failed call; else the one the error names, or the last one with a call.
+    var at: usize = calls[calls.len - 1].stmt;
+    if (failed > 0) {
+        at = calls[failed - 1].stmt;
+    } else if (failure_module.stmt_at(stmts, error_line(runner.err))) |named| {
+        at = @max(at, named);
+    }
+    if (at >= stmts.len) return null;
+    var edited: std.ArrayList([]const u8) = .empty;
+    for (calls) |call| {
+        if (call.failed or call.path.len == 0 or !std.mem.eql(u8, call.name, "edit")) continue;
+        for (edited.items) |path| {
+            if (std.mem.eql(u8, path, call.path)) break;
+        } else try edited.append(runner.arena, call.path);
+    }
+    var not_run: std.ArrayList(failure_module.Stmt) = .empty;
+    for (stmts[at + 1 ..]) |st| {
+        if (st.effect != .none) try not_run.append(runner.arena, st);
+    }
+    return .{ .failed = failed, .calls = calls, .not_run = not_run.items, .stopped = stmts[at].line, .edited = edited.items };
+}
+
+/// Why the statements after the end did not run.
+fn why_not_run(end: engine.End) []const u8 {
+    return switch (end) {
+        .done, .failed => "the script returned before them",
+        .exited => "os.exit ended the run",
+        .stopped => "the run was stopped",
+    };
 }
 
 /// The model's text: the printed text, the console, the returned value, then how the run ended.
@@ -1053,6 +1224,7 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
         try part(&w, arena, "", try std.fmt.allocPrint(arena, "[outcome] line {d}: {s}", .{ miss.line, miss.text }));
     }
     var line: u32 = 0;
+    var ending: trace_module.Ending = .{ .why = why_not_run(end) };
     switch (end) {
         .done, .exited => {},
         .failed => {
@@ -1063,14 +1235,34 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
                 line = error_line(runner.err);
                 const message = try support_json.valid_utf8(arena, runner.err) orelse runner.err;
                 try part(&w, arena, runner.failure_head, if (message.len > 0) message else "the script failed");
-                const quoted = try with_excerpt(arena, "", source, line);
-                try w.appendSlice(arena, quoted);
             }
-            const ran = try ran_list(arena, runner.calls.items);
-            if (ran.len > 0) try w.print(arena, "\n{s}", .{ran});
+            // A note of the error may hold its own hint and quote its line already.
+            if (std.mem.find(u8, runner.err, "\nhint: ") == null) {
+                const hint = try hint_module.hint_for(arena, source, runner.err, try tool_names(arena, runner.catalog));
+                if (hint.len > 0) try w.print(arena, "\nhint: {s}", .{hint});
+            }
+            if (line > 0 and std.mem.find(u8, runner.err, try std.fmt.allocPrint(arena, "\n> {d:>4} | ", .{line})) == null) {
+                try w.appendSlice(arena, try hint_module.error_excerpt(arena, source, 0, line));
+            }
+            if (try failure_of(runner, tool_failed)) |f| {
+                var out: std.Io.Writer.Allocating = .init(arena);
+                failure_module.render(&out.writer, f) catch return error.OutOfMemory;
+                try w.print(arena, "\n{s}", .{out.written()});
+                ending.summary = true;
+                var not_run: std.ArrayList(trace_module.NotRun) = .empty;
+                for (f.not_run) |st| {
+                    if (st.effect == .write) try not_run.append(arena, .{ .line = st.line, .code = st.head });
+                }
+                ending.not_run = not_run.items;
+            } else {
+                const ran = try ran_list(arena, runner.calls.items);
+                if (ran.len > 0) try w.print(arena, "\n{s}", .{ran});
+            }
         },
         .stopped => try part(&w, arena, "stopped", "cancelled"),
     }
+    // The trace comes before the navigation lines: they point past the run.
+    if (runner.trace) |*t| try part(&w, arena, "", try t.text(arena, ending));
     var text: []const u8 = if (w.items.len == 0) "(no output)" else w.items;
     if (runner.navs.items.len > 0) {
         const navs = try std.mem.join(arena, "\n", runner.navs.items);
