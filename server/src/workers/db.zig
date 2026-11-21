@@ -1,0 +1,510 @@
+//! The worker rows of project.db: runs, mail, bells and claims. SQLite is the IPC between
+//! the scheduler, the runners and the clients: a row is the message, a bell ring only says
+//! "look again". Every row survives a restart of any process.
+
+const std = @import("std");
+const sqlite = @import("../store/sqlite.zig");
+const run_module = @import("run.zig");
+const Run = run_module.Run;
+
+pub const Db = sqlite.Db;
+pub const Error = sqlite.Error || error{ OutOfMemory, BadRow };
+
+/// The most rows one read returns: every read loop stops here.
+pub const ROWS_MAX: u32 = 1024;
+/// The most hops a forwarded mail makes before it is refused.
+pub const HOPS_MAX: u32 = 8;
+
+// ---- runs ------------------------------------------------------------------------------
+
+/// Writes the whole run row. `session` and `supervisor` are the session at the root of the
+/// run's tree (empty when unknown); `answer` is the full last answer, or null to keep it.
+pub fn run_put(db: Db, gpa: std.mem.Allocator, run: *const Run, session: []const u8, answer: ?[]const u8) Error!void {
+    const data = try run.encode(gpa);
+    defer gpa.free(data);
+    var statement = try db.prepare(
+        \\INSERT INTO run (id, parent, name, state, created, ended, data, answer, session, supervisor, plan, step)
+        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, coalesce(?8, ''), ?9, ?10, ?11, ?12)
+        \\ ON CONFLICT(id) DO UPDATE SET parent=?2, name=?3, state=?4, ended=?6, data=?7,
+        \\ answer=coalesce(?8, answer), session=?9, supervisor=?10, plan=?11, step=?12
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, run.id);
+    try statement.bind_text(2, run.parent);
+    try statement.bind_text(3, run.name);
+    try statement.bind_text(4, @tagName(run.state));
+    try statement.bind_int(5, run.created_ms);
+    try statement.bind_int(6, run.ended_ms);
+    try statement.bind_text(7, data);
+    if (answer) |text| try statement.bind_text(8, text) else try statement.bind_null(8);
+    try statement.bind_text(9, session);
+    try statement.bind_text(10, if (session.len == 0) "" else run.parent);
+    var plan_buffer: [24]u8 = undefined;
+    const plan = if (run.plan == 0) "" else std.fmt.bufPrint(&plan_buffer, "{d}", .{run.plan}) catch unreachable;
+    try statement.bind_text(11, plan);
+    try statement.bind_int(12, run.step);
+    _ = try statement.step();
+}
+
+/// The runs of the project in creation order, at most `ROWS_MAX`; `live_only` skips ended
+/// runs. Owned by `gpa`: free each with `Run.deinit`, then the slice.
+pub fn run_load(db: Db, gpa: std.mem.Allocator, live_only: bool) Error![]Run {
+    var statement = try db.prepare(
+        \\SELECT data FROM run WHERE ?1 = 0 OR state IN ('queued', 'running', 'sleeping')
+        \\ ORDER BY created, id LIMIT ?2
+    );
+    defer statement.finalize();
+    try statement.bind_int(1, @intFromBool(live_only));
+    try statement.bind_int(2, ROWS_MAX);
+    var runs: std.ArrayList(Run) = .empty;
+    errdefer {
+        for (runs.items) |*run| run.deinit(gpa);
+        runs.deinit(gpa);
+    }
+    while (try statement.step()) {
+        var run = try Run.decode(gpa, statement.column_text(0));
+        runs.append(gpa, run) catch |err| {
+            run.deinit(gpa);
+            return err;
+        };
+    }
+    return runs.toOwnedSlice(gpa);
+}
+
+pub fn run_answer(db: Db, gpa: std.mem.Allocator, id: []const u8) Error!?[]u8 {
+    var statement = try db.prepare("SELECT answer FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return null;
+    return try gpa.dupe(u8, statement.column_text(0));
+}
+
+// ---- mail ------------------------------------------------------------------------------
+
+/// What a mail row is. The row keeps it in `call` and `reply_to`; there is no other kind.
+pub const MailKind = enum { message, call, reply };
+
+pub const Mail = struct {
+    id: i64 = 0,
+    at: i64 = 0,
+    sender: []const u8 = "",
+    recipient: []const u8 = "",
+    text: []const u8 = "",
+    urgent: bool = false,
+    call: bool = false,
+    /// The id of the call this row answers; 0: not a reply.
+    reply_to: i64 = 0,
+    read: bool = false,
+    hops: u32 = 0,
+    chain: []const u8 = "",
+    /// The recipient's runner took the row in. Delivery is not an answer: a call ends only
+    /// on a reply row.
+    delivered: bool = false,
+    failed: []const u8 = "",
+
+    pub fn kind(mail: *const Mail) MailKind {
+        if (mail.reply_to != 0) return .reply;
+        if (mail.call) return .call;
+        return .message;
+    }
+
+    pub fn deinit(mail: *Mail, gpa: std.mem.Allocator) void {
+        for ([_][]const u8{ mail.sender, mail.recipient, mail.text, mail.chain, mail.failed }) |text| gpa.free(text);
+        mail.* = undefined;
+    }
+
+    pub fn free_all(gpa: std.mem.Allocator, mails: []Mail) void {
+        for (mails) |*mail| mail.deinit(gpa);
+        gpa.free(mails);
+    }
+};
+
+/// Writes one mail row and returns its id. The caller rings the recipient's bell after the
+/// commit, never before: a ring before the row is a lost wake.
+pub fn mail_send(db: Db, mail: Mail, now_ms: i64) Error!i64 {
+    if (mail.hops > HOPS_MAX) return error.Constraint;
+    var statement = try db.prepare(
+        \\INSERT INTO mail (at, sender, recipient, text, urgent, call, reply_to, hops, chain)
+        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    );
+    defer statement.finalize();
+    try statement.bind_int(1, now_ms);
+    try statement.bind_text(2, mail.sender);
+    try statement.bind_text(3, mail.recipient);
+    try statement.bind_text(4, mail.text);
+    try statement.bind_int(5, @intFromBool(mail.urgent));
+    try statement.bind_int(6, @intFromBool(mail.call));
+    try statement.bind_int(7, mail.reply_to);
+    try statement.bind_int(8, mail.hops);
+    try statement.bind_text(9, mail.chain);
+    _ = try statement.step();
+    return db.last_insert_rowid();
+}
+
+const MAIL_COLUMNS = "id, at, sender, recipient, text, urgent, call, reply_to, read, hops, chain, delivered, failed";
+
+fn mail_row(statement: *sqlite.Statement, gpa: std.mem.Allocator) error{OutOfMemory}!Mail {
+    var mail: Mail = .{
+        .id = statement.column_int(0),
+        .at = statement.column_int(1),
+        .urgent = statement.column_int(5) != 0,
+        .call = statement.column_int(6) != 0,
+        .reply_to = statement.column_int(7),
+        .read = statement.column_int(8) != 0,
+        .hops = @intCast(std.math.clamp(statement.column_int(9), 0, std.math.maxInt(u32))),
+        .delivered = statement.column_int(11) != 0,
+    };
+    const texts = [_]struct { []const u8, u31 }{ .{ "sender", 2 }, .{ "recipient", 3 }, .{ "text", 4 }, .{ "chain", 10 }, .{ "failed", 12 } };
+    inline for (texts) |entry| @field(mail, entry[0]) = "";
+    errdefer mail.deinit(gpa);
+    inline for (texts) |entry| @field(mail, entry[0]) = try gpa.dupe(u8, statement.column_text(entry[1]));
+    return mail;
+}
+
+/// The one mail read: takes the unread rows of `recipient` in id order (urgent first), at
+/// most `limit`, and marks them read and delivered in the same transaction. Replies to the
+/// recipient's own open calls stay unread: `reply_wait` takes them.
+pub fn mail_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u32) Error![]Mail {
+    const max = @min(limit, ROWS_MAX);
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    var mails: std.ArrayList(Mail) = .empty;
+    errdefer {
+        for (mails.items) |*mail| mail.deinit(gpa);
+        mails.deinit(gpa);
+    }
+    {
+        var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE recipient = ?1 AND read = 0 AND reply_to = 0 ORDER BY urgent DESC, id LIMIT ?2");
+        defer statement.finalize();
+        try statement.bind_text(1, recipient);
+        try statement.bind_int(2, max);
+        while (try statement.step()) {
+            var mail = try mail_row(&statement, gpa);
+            mails.append(gpa, mail) catch |err| {
+                mail.deinit(gpa);
+                return err;
+            };
+        }
+    }
+    {
+        var statement = try db.prepare("UPDATE mail SET read = 1, delivered = 1 WHERE id = ?1");
+        defer statement.finalize();
+        for (mails.items) |*mail| {
+            try statement.bind_int(1, mail.id);
+            _ = try statement.step();
+            statement.reset();
+            mail.read = true;
+            mail.delivered = true;
+        }
+    }
+    try db.commit();
+    committed = true;
+    return mails.toOwnedSlice(gpa);
+}
+
+/// The count of unread rows for `recipient`, replies included: the scheduler's wake check.
+pub fn mail_unread(db: Db, recipient: []const u8) Error!u32 {
+    var statement = try db.prepare("SELECT count(*) FROM mail WHERE recipient = ?1 AND read = 0");
+    defer statement.finalize();
+    try statement.bind_text(1, recipient);
+    _ = try statement.step();
+    return @intCast(statement.column_int(0));
+}
+
+/// Answers whether an unread row waits for `recipient`: from `sender` (empty: anyone),
+/// or the reply to call `reply_to` (0: not a reply wait). Returns the sender of the row.
+pub fn mail_pending(db: Db, buffer: []u8, recipient: []const u8, sender: []const u8, reply_to: i64) Error!?[]const u8 {
+    var statement = try db.prepare(
+        \\SELECT sender FROM mail WHERE read = 0 AND recipient = ?1 AND
+        \\ (CASE WHEN ?3 != 0 THEN reply_to = ?3 ELSE reply_to = 0 AND (?2 = '' OR sender = ?2) END)
+        \\ ORDER BY id LIMIT 1
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, recipient);
+    try statement.bind_text(2, sender);
+    try statement.bind_int(3, reply_to);
+    if (!try statement.step()) return null;
+    const text = statement.column_text(0);
+    if (text.len > buffer.len) return error.BadRow;
+    @memcpy(buffer[0..text.len], text);
+    return buffer[0..text.len];
+}
+
+/// The reply to call `call_id`, marked read; null while none came.
+pub fn reply_take(db: Db, gpa: std.mem.Allocator, call_id: i64) Error!?Mail {
+    var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE reply_to = ?1 ORDER BY id LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_int(1, call_id);
+    if (!try statement.step()) return null;
+    var mail = try mail_row(&statement, gpa);
+    errdefer mail.deinit(gpa);
+    var mark = try db.prepare("UPDATE mail SET read = 1, delivered = 1 WHERE id = ?1");
+    defer mark.finalize();
+    try mark.bind_int(1, mail.id);
+    _ = try mark.step();
+    mail.read = true;
+    mail.delivered = true;
+    return mail;
+}
+
+/// Marks a mail row failed with its reason (an unknown recipient, an ended run).
+pub fn mail_fail(db: Db, id: i64, reason: []const u8) Error!void {
+    var statement = try db.prepare("UPDATE mail SET failed = ?2, read = 1 WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    try statement.bind_text(2, reason);
+    _ = try statement.step();
+}
+
+// ---- bells -----------------------------------------------------------------------------
+
+/// Records that `who` listens on the bell at `port`.
+pub fn bell_put(db: Db, port: u16, who: []const u8, pid: i64) Error!void {
+    var statement = try db.prepare("INSERT OR REPLACE INTO bell (port, who, pid) VALUES (?1, ?2, ?3)");
+    defer statement.finalize();
+    try statement.bind_int(1, port);
+    try statement.bind_text(2, who);
+    try statement.bind_int(3, pid);
+    _ = try statement.step();
+}
+
+pub fn bell_drop(db: Db, port: u16) Error!void {
+    var statement = try db.prepare("DELETE FROM bell WHERE port = ?1");
+    defer statement.finalize();
+    try statement.bind_int(1, port);
+    _ = try statement.step();
+}
+
+/// The bell ports of `who`, at most `out.len`.
+pub fn bell_ports(db: Db, who: []const u8, out: []u16) Error![]u16 {
+    var statement = try db.prepare("SELECT port FROM bell WHERE who = ?1 ORDER BY port LIMIT ?2");
+    defer statement.finalize();
+    try statement.bind_text(1, who);
+    try statement.bind_int(2, @intCast(@min(out.len, ROWS_MAX)));
+    var count: usize = 0;
+    while (try statement.step()) : (count += 1) {
+        out[count] = std.math.cast(u16, statement.column_int(0)) orelse return error.BadRow;
+    }
+    return out[0..count];
+}
+
+/// Answers whether a process id is alive (the seam lets tests decide).
+pub const Liveness = struct {
+    context: *const anyopaque,
+    alive_fn: *const fn (context: *const anyopaque, pid: i64) bool,
+
+    pub fn alive(liveness: Liveness, pid: i64) bool {
+        return liveness.alive_fn(liveness.context, pid);
+    }
+};
+
+/// Deletes the bell rows of processes that are gone; returns how many.
+pub fn bell_prune(db: Db, liveness: Liveness) Error!u32 {
+    var dead: [ROWS_MAX]u16 = undefined;
+    var count: u32 = 0;
+    {
+        var statement = try db.prepare("SELECT port, pid FROM bell LIMIT ?1");
+        defer statement.finalize();
+        try statement.bind_int(1, ROWS_MAX);
+        while (try statement.step()) {
+            if (liveness.alive(statement.column_int(1))) continue;
+            dead[count] = std.math.cast(u16, statement.column_int(0)) orelse continue;
+            count += 1;
+        }
+    }
+    for (dead[0..count]) |port| try bell_drop(db, port);
+    return count;
+}
+
+// ---- claims ----------------------------------------------------------------------------
+
+/// Two claim patterns overlap when one names the other or a folder that holds it. A
+/// pattern is a path relative to the project; a trailing `/` or `/**` names a folder.
+pub fn claims_overlap(a: []const u8, b: []const u8) bool {
+    const x = folder_of(a);
+    const y = folder_of(b);
+    return within(x, y) or within(y, x);
+}
+
+fn folder_of(pattern: []const u8) []const u8 {
+    var text = pattern;
+    if (std.mem.endsWith(u8, text, "/**")) text = text[0 .. text.len - 3];
+    return std.mem.trimEnd(u8, text, "/");
+}
+
+/// True when `inner` is `outer` or a path under it.
+fn within(inner: []const u8, outer: []const u8) bool {
+    if (outer.len == 0) return true;
+    if (!std.mem.startsWith(u8, inner, outer)) return false;
+    return inner.len == outer.len or inner[outer.len] == '/';
+}
+
+pub const ClaimResult = union(enum) {
+    taken,
+    /// Another owner holds an overlapping pattern; the text is that owner, owned by `gpa`.
+    held: []u8,
+};
+
+/// Takes `pattern` for `owner` unless another owner holds an overlapping one. Taking a
+/// pattern the owner already holds again only refreshes it.
+pub fn claim_take(db: Db, gpa: std.mem.Allocator, owner: []const u8, pattern: []const u8, note: []const u8, now_ms: i64) Error!ClaimResult {
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    {
+        var statement = try db.prepare("SELECT owner, pattern FROM claim WHERE owner != ?1 ORDER BY at LIMIT ?2");
+        defer statement.finalize();
+        try statement.bind_text(1, owner);
+        try statement.bind_int(2, ROWS_MAX);
+        while (try statement.step()) {
+            if (claims_overlap(pattern, statement.column_text(1))) {
+                const holder = try gpa.dupe(u8, statement.column_text(0));
+                return .{ .held = holder };
+            }
+        }
+    }
+    var insert = try db.prepare("INSERT OR REPLACE INTO claim (owner, pattern, at, note) VALUES (?1, ?2, ?3, ?4)");
+    defer insert.finalize();
+    try insert.bind_text(1, owner);
+    try insert.bind_text(2, pattern);
+    try insert.bind_int(3, now_ms);
+    try insert.bind_text(4, note);
+    _ = try insert.step();
+    try db.commit();
+    committed = true;
+    return .taken;
+}
+
+/// Releases the claims of `owner`: one pattern, or all of them when `pattern` is null.
+pub fn claim_release(db: Db, owner: []const u8, pattern: ?[]const u8) Error!u32 {
+    var statement = try db.prepare("DELETE FROM claim WHERE owner = ?1 AND (?2 IS NULL OR pattern = ?2)");
+    defer statement.finalize();
+    try statement.bind_text(1, owner);
+    if (pattern) |text| try statement.bind_text(2, text) else try statement.bind_null(2);
+    _ = try statement.step();
+    return @intCast(db.changes());
+}
+
+const testing = std.testing;
+const store = @import("../store/store.zig");
+
+pub const TestDb = struct {
+    tmp: testing.TmpDir,
+    db: Db,
+
+    pub fn init() !TestDb {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var buffer: [256]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+        var refusal: store.Refusal = .{};
+        const db = try store.open(.project, path, .read_write, &refusal);
+        return .{ .tmp = tmp, .db = db };
+    }
+
+    pub fn deinit(t: *TestDb) void {
+        t.db.close();
+        t.tmp.cleanup();
+    }
+};
+
+test "workers db: a run row survives a reopen and loads live runs only" {
+    const gpa = testing.allocator;
+    var t = try TestDb.init();
+    defer t.deinit();
+    var a: Run = .{ .created_ms = 1 };
+    defer a.deinit(gpa);
+    try a.set(gpa, "id", "yw_a");
+    try a.set(gpa, "parent", "sup:s1");
+    a.state = .sleeping;
+    a.wait_kind = .reply;
+    try run_put(t.db, gpa, &a, "s1", "full answer");
+    var b: Run = .{ .created_ms = 2 };
+    defer b.deinit(gpa);
+    try b.set(gpa, "id", "yw_b");
+    b.state = .done;
+    try run_put(t.db, gpa, &b, "", null);
+    a.state = .running;
+    try run_put(t.db, gpa, &a, "s1", null);
+    const live = try run_load(t.db, gpa, true);
+    defer {
+        for (live) |*run| run.deinit(gpa);
+        gpa.free(live);
+    }
+    try testing.expectEqual(@as(usize, 1), live.len);
+    try testing.expectEqual(run_module.State.running, live[0].state);
+    const answer = (try run_answer(t.db, gpa, "yw_a")).?;
+    defer gpa.free(answer);
+    try testing.expectEqualStrings("full answer", answer);
+    const all = try run_load(t.db, gpa, false);
+    defer {
+        for (all) |*run| run.deinit(gpa);
+        gpa.free(all);
+    }
+    try testing.expectEqual(@as(usize, 2), all.len);
+}
+
+test "workers db: mail is taken once, urgent first; a delivered call is not answered" {
+    const gpa = testing.allocator;
+    var t = try TestDb.init();
+    defer t.deinit();
+    _ = try mail_send(t.db, .{ .sender = "yw_a", .recipient = "yw_b", .text = "one" }, 10);
+    _ = try mail_send(t.db, .{ .sender = "yw_a", .recipient = "yw_b", .text = "two", .urgent = true }, 11);
+    const call = try mail_send(t.db, .{ .sender = "yw_a", .recipient = "yw_b", .text = "why?", .call = true }, 12);
+    const taken = try mail_take(t.db, gpa, "yw_b", 10);
+    defer Mail.free_all(gpa, taken);
+    try testing.expectEqual(@as(usize, 3), taken.len);
+    try testing.expectEqualStrings("two", taken[0].text);
+    try testing.expectEqual(MailKind.call, taken[2].kind());
+    try testing.expect(taken[2].delivered);
+    const again = try mail_take(t.db, gpa, "yw_b", 10);
+    defer Mail.free_all(gpa, again);
+    try testing.expectEqual(@as(usize, 0), again.len);
+    try testing.expectEqual(@as(?Mail, null), try reply_take(t.db, gpa, call));
+    _ = try mail_send(t.db, .{ .sender = "yw_b", .recipient = "yw_a", .text = "because", .reply_to = call }, 13);
+    try testing.expectEqual(@as(u32, 1), try mail_unread(t.db, "yw_a"));
+    const plain = try mail_take(t.db, gpa, "yw_a", 10);
+    defer Mail.free_all(gpa, plain);
+    try testing.expectEqual(@as(usize, 0), plain.len);
+    var reply = (try reply_take(t.db, gpa, call)).?;
+    defer reply.deinit(gpa);
+    try testing.expectEqualStrings("because", reply.text);
+    try testing.expectEqual(MailKind.reply, reply.kind());
+    try testing.expectError(error.Constraint, mail_send(t.db, .{ .sender = "a", .recipient = "b", .text = "x", .hops = HOPS_MAX + 1 }, 14));
+}
+
+fn alive_odd(_: *const anyopaque, pid: i64) bool {
+    return @mod(pid, 2) == 1;
+}
+
+test "workers db: bells by owner, and rows of dead processes are pruned" {
+    var t = try TestDb.init();
+    defer t.deinit();
+    try bell_put(t.db, 5001, "yw_a", 11);
+    try bell_put(t.db, 5002, "yw_a", 12);
+    try bell_put(t.db, 5003, "yw_b", 13);
+    var ports: [8]u16 = undefined;
+    try testing.expectEqualSlices(u16, &.{ 5001, 5002 }, try bell_ports(t.db, "yw_a", &ports));
+    const liveness: Liveness = .{ .context = undefined, .alive_fn = alive_odd };
+    try testing.expectEqual(@as(u32, 1), try bell_prune(t.db, liveness));
+    try testing.expectEqualSlices(u16, &.{5001}, try bell_ports(t.db, "yw_a", &ports));
+}
+
+test "workers db: claims overlap by folder; another owner is held; release frees" {
+    const gpa = testing.allocator;
+    try testing.expect(claims_overlap("src/a.zig", "src/"));
+    try testing.expect(claims_overlap("src/**", "src/x/y.zig"));
+    try testing.expect(!claims_overlap("src/a.zig", "src/ab.zig"));
+    try testing.expect(!claims_overlap("srcx/a", "src"));
+    var t = try TestDb.init();
+    defer t.deinit();
+    try testing.expectEqual(ClaimResult.taken, try claim_take(t.db, gpa, "yw_a", "src/", "", 1));
+    try testing.expectEqual(ClaimResult.taken, try claim_take(t.db, gpa, "yw_a", "src/", "again", 2));
+    const held = try claim_take(t.db, gpa, "yw_b", "src/a.zig", "", 3);
+    defer if (held == .held) gpa.free(held.held);
+    try testing.expectEqualStrings("yw_a", held.held);
+    try testing.expectEqual(ClaimResult.taken, try claim_take(t.db, gpa, "yw_b", "docs/", "", 4));
+    try testing.expectEqual(@as(u32, 1), try claim_release(t.db, "yw_a", null));
+    try testing.expectEqual(ClaimResult.taken, try claim_take(t.db, gpa, "yw_b", "src/a.zig", "", 5));
+}

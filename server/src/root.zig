@@ -41,6 +41,7 @@ pub const providers = @import("providers/root.zig");
 pub const harness = @import("harness/root.zig");
 /// session.db: the writer lock, durable appends, snapshot and replay reads.
 pub const session = @import("session/session.zig");
+pub const workers = @import("workers/workers.zig");
 /// The session runner: one writer per session, its queue, its agent and its folders.
 pub const runner = struct {
     pub const runner = @import("runner/runner.zig");
@@ -130,6 +131,7 @@ test {
     _ = session;
     _ = session.lock;
     _ = @import("session/session_test.zig");
+    _ = workers;
     @import("std").testing.refAllDecls(runner.runner.Runner);
     _ = runner.runner;
     _ = runner.queue;
