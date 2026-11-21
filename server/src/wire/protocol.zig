@@ -205,8 +205,8 @@ pub const ToolCallData = struct {
     /// The calls a script ran.
     @"x-ymir/nested": Raw = .{},
     pub const omit_empty = .{
-        "output",          "result",       "x-ymir/pending", "x-ymir/call_id",
-        "x-ymir/no_id",    "x-ymir/message", "x-ymir/nested",
+        "output",       "result",         "x-ymir/pending", "x-ymir/call_id",
+        "x-ymir/no_id", "x-ymir/message", "x-ymir/nested",
     };
 };
 

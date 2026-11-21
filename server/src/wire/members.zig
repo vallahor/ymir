@@ -131,17 +131,19 @@ test "members: find, read and forward" {
     const line =
         \\ {"jsonrpc":"2.0","id":7,"method":"turn/start","params":{"input":{"text":"a\nb"}},"m\u0065thod":"x","n":"\"q\""}
     ;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var buffer: [8]Member = undefined;
     const list = try members(line, &buffer);
     try testing.expectEqual(@as(usize, 6), list.len);
     try testing.expectEqual(@as(i64, 7), try integer(find(list, "id").?));
-    try testing.expectEqualStrings("x", try string(find(list, "method").?, testing.allocator));
+    try testing.expectEqualStrings("x", try string(find(list, "method").?, arena));
     try testing.expectEqual(scan.Kind.object, find(list, "params").?.kind);
     try testing.expectEqualStrings("{\"input\":{\"text\":\"a\\nb\"}}", find(list, "params").?.value);
     try testing.expect(find(list, "nope") == null);
     try testing.expectError(error.WrongKind, integer(find(list, "params").?));
-    const quoted = try string(find(list, "n").?, testing.allocator);
-    defer testing.allocator.free(quoted);
+    const quoted = try string(find(list, "n").?, arena);
     try testing.expectEqualStrings("\"q\"", quoted);
 
     var out: std.Io.Writer.Allocating = .init(testing.allocator);

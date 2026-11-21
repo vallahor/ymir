@@ -139,9 +139,9 @@ test "golden: events and replies are byte-equal to the sample" {
         };
         checked += 1;
     }
-    // 43 lines read by the clients, of which 32 are events.
-    try testing.expectEqual(@as(u32, 43), checked);
-    try testing.expectEqual(@as(u32, 32), events);
+    // 46 lines read by the clients, of which 35 are events.
+    try testing.expectEqual(@as(u32, 46), checked);
+    try testing.expectEqual(@as(u32, 35), events);
     try testing.expectEqual(@as(usize, 0), requests.items.len);
 }
 

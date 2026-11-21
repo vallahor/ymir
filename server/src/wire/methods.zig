@@ -175,7 +175,7 @@ comptime {
 
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    try testing.expectEqual(@as(usize, 69), table.len);
+    try testing.expectEqual(@as(usize, 71), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);

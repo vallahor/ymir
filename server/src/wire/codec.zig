@@ -190,7 +190,7 @@ pub fn writeString(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void
             '\t' => try w.writeAll("\\t"),
             else => {
                 const escaped = [6]u8{
-                    '\\',                       'u',
+                    '\\',                          'u',
                     hex[(code_point >> 12) & 0xf], hex[(code_point >> 8) & 0xf],
                     hex[(code_point >> 4) & 0xf],  hex[code_point & 0xf],
                 };
@@ -677,7 +677,7 @@ test "codec: decode" {
         .{ .text = "{\"session\":\"a\",\"input\":{\"text\":\"\"},\"mode\":\"x\"}", .err = error.UnknownName, .path = "mode" },
         .{ .text = "{\"session\":\"a\",\"input\":{\"text\":\"\"},\"mode\":null,\"count\":256}", .err = error.OutOfRange, .path = "count" },
         .{ .text = "{\"session\":\"a\",\"input\":{\"text\":\"\"},\"mode\":null,\"count\":1.5}", .err = error.WrongKind, .path = "count" },
-        .{ .text = "{\"session\":\"a\"} x", .err = error.TrailingData, .path = "" },
+        .{ .text = "{\"session\":\"a\",\"input\":{\"text\":\"\"},\"mode\":null,\"count\":1,\"ratio\":1} x", .err = error.TrailingData, .path = "" },
         .{ .text = "{\"session\":\"a\",}", .err = error.SyntaxError, .path = "" },
         .{ .text = "[]", .err = error.WrongKind, .path = "" },
     };
