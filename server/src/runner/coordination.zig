@@ -58,9 +58,11 @@ pub const Coordination = struct {
     coord: tools.CoordCatalog = undefined,
     coord_ready: bool = false,
 
+    pub const OpenError = store.OpenError || db_module.Error || std.Io.net.IpAddress.BindError;
+
     /// Opens project.db, planner.db and the caller's bell. The bell row names the caller, so
     /// the host's reply ring reaches this process.
-    pub fn open(coordination: *Coordination, gpa: Allocator, io: std.Io, clock: clock_module.Clock, options: Options) !void {
+    pub fn open(coordination: *Coordination, gpa: Allocator, io: std.Io, clock: clock_module.Clock, options: Options) OpenError!void {
         var refusal: store.Refusal = .{};
         var db = try store.open(.project, options.project_db, .read_write, &refusal);
         errdefer db.close();
@@ -70,7 +72,10 @@ pub const Coordination = struct {
         errdefer bell.close(io);
         try db_module.bell_put(db, bell.port(), options.caller.id, own_pid());
         // Last: nothing after it fails, so it needs no errdefer.
-        const server_db: ?db_module.Db = if (options.server_db) |path| store.open(.server, path, .read_write, &refusal) catch null else null;
+        const server_db: ?db_module.Db = if (options.server_db) |path| (store.open(.server, path, .read_write, &refusal) catch |err| no_server_db: {
+            std.log.warn("coordination: server.db did not open: {t}", .{err});
+            break :no_server_db null;
+        }) else null;
         var seed: [8]u8 = undefined;
         io.random(&seed);
         coordination.* = .{
@@ -97,7 +102,7 @@ pub const Coordination = struct {
 
     pub fn deinit(coordination: *Coordination) void {
         if (coordination.coord_ready) coordination.coord.deinit();
-        db_module.bell_drop(coordination.db, coordination.bell.port()) catch {};
+        db_module.bell_drop(coordination.db, coordination.bell.port()) catch |err| std.log.warn("coordination: the bell row was not dropped: {t}", .{err});
         coordination.bell.close(coordination.io);
         if (coordination.server_db) |*server_db| server_db.close();
         coordination.planner_db.close();
@@ -210,19 +215,24 @@ pub const Coordination = struct {
         const to = if (args.reply != 0) result.text[(std.mem.findLast(u8, result.text, " ") orelse 0) + 1 ..] else args.to;
         coordination.ring_of(to);
         coordination.ring_of(requests.HOST);
-        const queued = read_details(Queued, arena, result.details_json) orelse return result;
+        const queued = try read_details(Queued, arena, result.details_json) orelse return result;
         return .{ .text = result.text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = queued.id, .state = queued.state, .text = result.text }, .{}) };
     }
 
+    /// The state of a msg{} that the coordinator gives: a sent message waits in the queue.
+    const MailState = enum { queued };
     /// The details of a queued msg{}.
-    const Queued = struct { id: i64, state: []const u8 };
+    const Queued = struct { id: i64, state: MailState };
     /// The details of a started run.
     const Started = struct { run: []const u8 };
 
     /// The details of a coordinator result as `T`; null when they do not read. They come from a
     /// stored row, which follows the rule of a stored file: an unknown member is ignored.
-    fn read_details(comptime T: type, arena: Allocator, details_json: []const u8) ?T {
-        return std.json.parseFromSliceLeaky(T, arena, details_json, .{ .ignore_unknown_fields = true }) catch null;
+    fn read_details(comptime T: type, arena: Allocator, details_json: []const u8) Allocator.Error!?T {
+        return std.json.parseFromSliceLeaky(T, arena, details_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => null,
+        };
     }
 
     /// A helper's arguments; the field check ran in codemode, so a field this helper does not
@@ -287,7 +297,7 @@ pub const Coordination = struct {
         if (args.step != 0) coordination.use_plan(args.plan) catch |err| return failed(arena, "start", err);
         const result = try coordination.forward(arena, .start, .{ .task = task, .step = args.step, .of = args.of, .scout = args.scout, .scout_skip = args.scout_skip, .name = args.name, .model = args.model, .worktree = args.worktree, .lessons = args.lessons });
         if (result.failed) return result;
-        const started = read_details(Started, arena, result.details_json) orelse return result;
+        const started = try read_details(Started, arena, result.details_json) orelse return result;
         return with_text(arena, result, .{ .run = started.run, .text = result.text });
     }
 
@@ -325,7 +335,7 @@ pub const Coordination = struct {
         }
         coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
         if (args.step != 0) {
-            if (std.mem.eql(u8, args.state, "done"))
+            if (std.meta.stringToEnum(planner.StepState, args.state) == .done)
                 return .{ .text = try std.fmt.allocPrint(arena, "plan: a step closes with close{{step={d}, checks={{{{n=1, pass=true}}}}}}, not state=\"done\".", .{args.step}), .failed = true };
             const result = try coordination.forward(arena, .plan, .{ .step = args.step, .state = args.state, .brief = args.brief });
             if (result.failed) return result;
@@ -395,18 +405,23 @@ pub const Coordination = struct {
     }
 
     const ReviewArgs = struct { verdict: []const u8 = "", text: []const u8 = "", step: u32 = 0, plan: i64 = 0 };
+    /// The verdicts review{} takes. The word stays a text in ReviewArgs: an unknown word gets
+    /// the review refusal, not the refusal of bad arguments.
+    const Verdict = enum { approve, changes };
 
     /// review{verdict, text, step}: a verdict entry on a step; approve does not close the
     /// step. details: {verdict, text}.
     fn review(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
         const args = parse_args(ReviewArgs, arena, args_json) catch |err| return bad_args(arena, .review, err);
-        const approve = std.mem.eql(u8, args.verdict, "approve");
-        if (!approve and !std.mem.eql(u8, args.verdict, "changes")) return .{ .text = "review: verdict is \"approve\" or \"changes\": review{verdict=\"approve\", text=\"...\", step=N}", .failed = true };
+        const verdict = std.meta.stringToEnum(Verdict, args.verdict) orelse return .{ .text = "review: verdict is \"approve\" or \"changes\": review{verdict=\"approve\", text=\"...\", step=N}", .failed = true };
         coordination.use_plan(args.plan) catch |err| return failed(arena, "review", err);
-        var result = try coordination.forward(arena, .review, .{ .verdict = args.verdict, .text = args.text, .step = args.step });
+        var result = try coordination.forward(arena, .review, .{ .verdict = verdict, .text = args.text, .step = args.step });
         if (result.failed) return result;
-        if (approve) result.text = try std.fmt.allocPrint(arena, "{s}\nApprove records the verdict; it does not close the step: its owner closes it with close{{step={d}}}.", .{ result.text, args.step });
-        return with_text(arena, result, .{ .verdict = args.verdict, .text = result.text });
+        switch (verdict) {
+            .approve => result.text = try std.fmt.allocPrint(arena, "{s}\nApprove records the verdict; it does not close the step: its owner closes it with close{{step={d}}}.", .{ result.text, args.step }),
+            .changes => {},
+        }
+        return with_text(arena, result, .{ .verdict = verdict, .text = result.text });
     }
 
     /// How long wait{} waits by default, per run or for mail.
@@ -443,11 +458,12 @@ pub const Coordination = struct {
                 else => return .{ .text = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}", .failed = true },
             };
             const ended = coordination.wait_run(arena, id, if (notice.len == 0) wait_ms else 0, &notice, stop) catch |err| return failed(arena, "wait", err);
+            const state: []const u8 = if (ended.state) |known| @tagName(known) else "";
             if (index > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
             std.json.Stringify.value(id, .{}, &out.writer) catch return error.OutOfMemory;
             out.writer.writeByte(':') catch return error.OutOfMemory;
-            std.json.Stringify.value(.{ .id = ended.id, .state = ended.state, .status = ended.state, .text = ended.text }, .{}, &out.writer) catch return error.OutOfMemory;
-            text.writer.print("{s} {s}{s}{s}\n", .{ ended.id, ended.state, if (ended.text.len > 0) ": " else "", ended.text }) catch return error.OutOfMemory;
+            std.json.Stringify.value(.{ .id = ended.id, .state = state, .status = state, .text = ended.text }, .{}, &out.writer) catch return error.OutOfMemory;
+            text.writer.print("{s} {s}{s}{s}\n", .{ ended.id, state, if (ended.text.len > 0) ": " else "", ended.text }) catch return error.OutOfMemory;
         }
         if (notice.len > 0) {
             out.writer.writeAll(",\"notice\":") catch return error.OutOfMemory;
@@ -523,7 +539,7 @@ pub const Coordination = struct {
         if (args.cancel and coordination.coordinator.caller.role == .consultant) return .{ .text = "worker cancel: a consultant starts and commands no workers", .failed = true };
         if (!args.cancel and (args.model != null or args.effort != null)) return .{ .text = "worker model: a live model change is not built in this server yet", .failed = true };
         const found = coordination.run_state(arena, args.id) catch |err| return failed(arena, "worker", err);
-        if (found.state.len == 0) return .{ .text = try std.fmt.allocPrint(arena, "worker: no worker {s}", .{args.id}), .failed = true };
+        const state = found.state orelse return .{ .text = try std.fmt.allocPrint(arena, "worker: no worker {s}", .{args.id}), .failed = true };
         if (args.cancel) {
             if (!(coordination.is_child(found.id) catch |err| return failed(arena, "worker", err)))
                 return .{ .text = try std.fmt.allocPrint(arena, "worker cancel: {s} is not a run you started", .{found.id}), .failed = true };
@@ -537,10 +553,10 @@ pub const Coordination = struct {
         }
         if (args.brief) {
             const task = coordination.task_of(arena, found.id) catch |err| return failed(arena, "worker", err);
-            return .{ .text = task, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = found.id, .state = found.state, .text = task }, .{}) };
+            return .{ .text = task, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = found.id, .state = state, .text = task }, .{}) };
         }
-        const text = try std.fmt.allocPrint(arena, "{s} · {s}{s}{s}", .{ found.id, found.state, if (found.text.len > 0) "\n\n" else "", found.text });
-        return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = found.id, .state = found.state, .text = text }, .{}) };
+        const text = try std.fmt.allocPrint(arena, "{s} · {t}{s}{s}", .{ found.id, state, if (found.text.len > 0) "\n\n" else "", found.text });
+        return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = found.id, .state = state, .text = text }, .{}) };
     }
 
     /// Run `id` has the caller as its parent.
@@ -711,7 +727,11 @@ pub const Coordination = struct {
                 while (i < low.len and (low[i] == ' ' or low[i] == '=' or low[i] == ':')) i += 1;
                 var j = i;
                 while (j < low.len and std.ascii.isDigit(low[j])) j += 1;
-                if (j > i) break :exit std.fmt.parseInt(i64, low[i..j], 10) catch std.math.maxInt(i64);
+                // Only digits: an exit too large for i64 is still a nonzero exit.
+                if (j > i) break :exit std.fmt.parseInt(i64, low[i..j], 10) catch |err| switch (err) {
+                    error.Overflow => std.math.maxInt(i64),
+                    error.InvalidCharacter => unreachable,
+                };
             }
             var words = std.mem.tokenizeAny(u8, low, " :,()=");
             while (words.next()) |w| if (std.mem.eql(u8, w, "0")) break :exit 0;
@@ -902,7 +922,8 @@ pub const Coordination = struct {
         return .{ .text = "ask_user: the user's question card is not built in this server yet; ask in your final answer.", .failed = true };
     }
 
-    const RunState = struct { id: []const u8, state: []const u8, text: []const u8 };
+    /// state null: no run has that id or name.
+    const RunState = struct { id: []const u8, state: ?run_module.State, text: []const u8 };
 
     /// Waits up to `wait_ms` for run `name` (an id, or the name of the caller's child) to
     /// end; mail for the caller sets `notice` and ends the wait. A stop ends it too.
@@ -910,8 +931,8 @@ pub const Coordination = struct {
         const deadline = coordination.clock.wall_ms() + wait_ms;
         while (true) {
             const found = try coordination.run_state(arena, name);
-            const state = std.meta.stringToEnum(run_module.State, found.state);
-            if (found.state.len == 0 or (state != null and state.?.terminal())) return found;
+            const state = found.state orelse return found;
+            if (state.terminal()) return found;
             const unread = try db_module.mail_unread(coordination.db, coordination.coordinator.caller.id);
             if (unread > 0) {
                 notice.* = try std.fmt.allocPrint(arena, "{d} mail came while you waited: read it with wait{{mail=true}}", .{unread});
@@ -924,17 +945,17 @@ pub const Coordination = struct {
     }
 
     /// Run `name` (an id, or the name of the caller's child): its id, state and the first
-    /// line of its answer; state "" when no run has that id or name.
+    /// line of its answer; state null when no run has that id or name.
     fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !RunState {
         var statement = try coordination.db.prepare("SELECT id, state, answer FROM run WHERE id = ?1 OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
         defer statement.finalize();
         try statement.bind_text(1, name);
         try statement.bind_text(2, coordination.coordinator.caller.id);
-        if (!try statement.step()) return .{ .id = name, .state = "", .text = "no such run" };
+        if (!try statement.step()) return .{ .id = name, .state = null, .text = "no such run" };
         const answer = statement.column_text(2);
         return .{
             .id = try arena.dupe(u8, statement.column_text(0)),
-            .state = try arena.dupe(u8, statement.column_text(1)),
+            .state = std.meta.stringToEnum(run_module.State, statement.column_text(1)) orelse return error.BadRow,
             .text = try arena.dupe(u8, answer[0 .. std.mem.findScalar(u8, answer, '\n') orelse answer.len]),
         };
     }
@@ -991,6 +1012,7 @@ pub const Coordination = struct {
         defer statement.finalize();
         try statement.bind_text(1, coordination.coordinator.caller.id);
         if (!try statement.step()) return false;
+        // A run outside a plan has no plan number: the step is not its own.
         const plan_id = std.fmt.parseInt(i64, statement.column_text(0), 10) catch return false;
         return plan_id == id and statement.column_int(1) == n;
     }
@@ -1215,15 +1237,15 @@ test "runner coordination: start{} writes a request row and gets the host's repl
 test "runner coordination: msg details with an unknown member still read" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const queued = Coordination.read_details(Coordination.Queued, arena.allocator(), "{\"id\":7,\"state\":\"queued\",\"later\":true}").?;
+    const queued = (try Coordination.read_details(Coordination.Queued, arena.allocator(), "{\"id\":7,\"state\":\"queued\",\"later\":true}")).?;
     try testing.expectEqual(@as(i64, 7), queued.id);
-    try testing.expectEqualStrings("queued", queued.state);
+    try testing.expectEqual(Coordination.MailState.queued, queued.state);
 }
 
 test "runner coordination: start details with an unknown member still read" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const started = Coordination.read_details(Coordination.Started, arena.allocator(), "{\"run\":\"yw_1\",\"later\":true}").?;
+    const started = (try Coordination.read_details(Coordination.Started, arena.allocator(), "{\"run\":\"yw_1\",\"later\":true}")).?;
     try testing.expectEqualStrings("yw_1", started.run);
 }
 
