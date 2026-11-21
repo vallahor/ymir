@@ -2083,7 +2083,6 @@ const CoordinationRig = struct {
             .gate = .none,
             .root = rig.root,
             .grammar_root = try std.fs.path.join(arena, &.{ rig.home, ".ymir", GRAMMARS_FOLDER }),
-            .temp = rig.base,
             .env = &.{"PATH=/usr/bin:/bin"},
             .path_env = "/usr/bin:/bin",
             .guard = .{ .kind = .passthrough, .available = false },
