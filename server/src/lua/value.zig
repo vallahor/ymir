@@ -164,6 +164,11 @@ pub const Func = struct {
     mode: ArgMode = .deep, // a built-in's
 };
 
+comptime {
+    assert(@sizeOf(Table) == 168);
+    assert(@sizeOf(Func) == 80);
+}
+
 /// The run's objects (design.md 3.5, 3.9): every string's bytes, table, function and upvalue
 /// cell, allocated from the run allocator and never freed before the run ends. A slice or
 /// pointer into a store lives until the next append to it: resolve the handle at the use.

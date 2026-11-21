@@ -432,3 +432,120 @@ test "chunk id" {
     try testing.expectEqualStrings("x", try parser.chunk_id(a, "=x"));
     try testing.expectEqualStrings("f.lua", try parser.chunk_id(a, "@f.lua"));
 }
+
+// ---- fuzz: a bounded, seeded run on edited golden scripts and on random token sequences
+
+const GOLDEN = @embedFile("../codemode/testdata/vm_golden.jsonl");
+const FUZZ_SEED: u64 = 0x1a2b_3c4d_5e6f;
+const FUZZ_CASES: u32 = 3000;
+const FUZZ_LEN_MAX: usize = 1 << 12;
+const FUZZ_EDITS_MAX: u32 = 4;
+const FUZZ_TOKENS_MAX: u32 = 200;
+const FUZZ_TOKENS = [_][]const u8{
+    "local", "function", "end",    "if",       "then",     "else",  "elseif", "while", "do",
+    "for",   "in",       "repeat", "until",    "return",   "break", "goto",   "::",    "x",
+    "y",     "_ENV",     "self",   "(",        ")",        "{",     "}",      "[",     "]",
+    "=",     "==",       "~=",     "<",        "<=",       ">",     ">=",     "+",     "-",
+    "*",     "/",        "//",     "%",        "^",        "..",    "...",    "#",     "&",
+    "|",     "~",        "<<",     ">>",       ",",        ";",     ":",      ".",     "1",
+    "0x10",  "1.5e3",    "'s'",    "\"t\\n\"", "[[long]]", "--c\n", "nil",    "true",  "false",
+    "and",   "or",       "not",    "<const>",  "<close>",  "\n",    "a.b",    "f()",   "t[1]",
+};
+
+/// One parse of `src`: a refusal has a message; an accepted parse has a body and every child
+/// id and span inside the parse's lists.
+fn fuzz_check(p: *Parser, src: []const u8) !void {
+    if (!try p.parse(src, .{})) {
+        try testing.expect(p.err().message.len > 0);
+        return;
+    }
+    const nodes = p.ast.nodes.slice();
+    const count = nodes.len;
+    try testing.expect(p.ast.body != 0 and p.ast.body < count);
+    const ids = p.ast.ids.items.len;
+    for (1..count) |i| {
+        try testing.expect(nodes.items(.a)[i] < count);
+        try testing.expect(nodes.items(.b)[i] < count);
+        try testing.expect(nodes.items(.c)[i] < count);
+        try testing.expect(nodes.items(.d)[i] < count);
+        for ([_]ast.Span{ nodes.items(.list)[i], nodes.items(.list2)[i], nodes.items(.vars)[i] }) |s| {
+            try testing.expect(s.start + s.len <= ids);
+        }
+    }
+}
+
+test "lua parser fuzz: edited golden scripts and token sequences parse or fail with a message" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var scripts: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, GOLDEN, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const Row = struct { code: []const u8 };
+        const row = try std.json.parseFromSliceLeaky(Row, arena, line, .{ .ignore_unknown_fields = true });
+        try scripts.append(arena, row.code);
+    }
+    try testing.expect(scripts.items.len > 0);
+    var prng: std.Random.DefaultPrng = .init(FUZZ_SEED);
+    const random = prng.random();
+    var p: Parser = undefined;
+    p.init(testing.allocator);
+    defer p.deinit();
+    var buffer: [FUZZ_LEN_MAX]u8 = undefined;
+    var accepted: u32 = 0;
+    for (0..FUZZ_CASES) |case| {
+        var len: usize = 0;
+        if (case % 2 == 0) {
+            const script = scripts.items[random.uintLessThan(usize, scripts.items.len)];
+            len = @min(script.len, buffer.len);
+            @memcpy(buffer[0..len], script[0..len]);
+            for (0..random.intRangeAtMost(u32, 1, FUZZ_EDITS_MAX)) |_| {
+                len = fuzz_edit(random, &buffer, len);
+            }
+        } else {
+            for (0..random.intRangeAtMost(u32, 1, FUZZ_TOKENS_MAX)) |_| {
+                const token = FUZZ_TOKENS[random.uintLessThan(usize, FUZZ_TOKENS.len)];
+                if (len + token.len + 1 > buffer.len) break;
+                @memcpy(buffer[len..][0..token.len], token);
+                buffer[len + token.len] = ' ';
+                len += token.len + 1;
+            }
+        }
+        errdefer std.debug.print("fuzz case {d}: {f}\n", .{ case, std.zig.fmtString(buffer[0..len]) });
+        try fuzz_check(&p, buffer[0..len]);
+        if (p.lx.err.kind == .none) accepted += 1;
+    }
+    // Both outcomes are reached: the edits keep some scripts valid and break others.
+    try testing.expect(accepted > 0);
+    try testing.expect(accepted < FUZZ_CASES);
+}
+
+/// One random edit of `buffer[0..len]`: a byte changed, a range deleted or a range copied.
+fn fuzz_edit(random: std.Random, buffer: *[FUZZ_LEN_MAX]u8, len: usize) usize {
+    if (len == 0) {
+        buffer[0] = random.int(u8);
+        return 1;
+    }
+    const at = random.uintLessThan(usize, len);
+    switch (random.uintLessThan(u8, 3)) {
+        0 => {
+            buffer[at] = random.int(u8);
+            return len;
+        },
+        1 => {
+            const n = random.intRangeAtMost(usize, 1, @min(len - at, 16));
+            @memmove(buffer[at .. len - n], buffer[at + n .. len]);
+            return len - n;
+        },
+        else => {
+            const n = @min(random.intRangeAtMost(usize, 1, @min(len - at, 32)), buffer.len - len);
+            const from = random.uintLessThan(usize, len - n + 1);
+            var copy: [32]u8 = undefined;
+            @memcpy(copy[0..n], buffer[from..][0..n]);
+            @memmove(buffer[at + n .. len + n], buffer[at..len]);
+            @memcpy(buffer[at..][0..n], copy[0..n]);
+            return len + n;
+        },
+    }
+}

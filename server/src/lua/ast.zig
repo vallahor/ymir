@@ -304,6 +304,7 @@ pub fn name_hash(text: []const u8) u32 {
 
 comptime {
     assert(@sizeOf(Span) == 8);
+    assert(@sizeOf(Node) == 64);
     assert(@sizeOf(Var) <= 24);
     assert(@sizeOf(UpvalDesc) <= 16);
     assert(NODES_MAX < std.math.maxInt(u32));

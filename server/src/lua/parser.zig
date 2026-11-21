@@ -222,12 +222,14 @@ pub const Parser = struct {
         const a = p.arena;
         p.options = options;
         p.ast = .{ .source = src };
-        // First capacities from the source size: an arena keeps a grown array's old block.
-        const nodes_guess = src.len / 5 + 16;
-        try p.ast.nodes.ensureTotalCapacity(a, nodes_guess);
-        try p.ast.ids.ensureTotalCapacity(a, nodes_guess);
-        try p.ast.vars.ensureTotalCapacity(a, src.len / 40 + 8);
-        try p.ast.strs.ensureTotalCapacity(a, src.len / 20 + 8);
+        // First capacities from the source size: an arena keeps a grown array's old block. The
+        // ratios are above the largest counts per source byte that `zig build bench_lua_parse --
+        // 1 tools/*.lua` gave (2026-11-21: nodes 0.132, ids 0.082, vars 0.012, strs 0.024); the
+        // constant covers the short scripts (vm_golden: up to 0.45 nodes per byte).
+        try p.ast.nodes.ensureTotalCapacity(a, src.len / 7 + 32);
+        try p.ast.ids.ensureTotalCapacity(a, src.len / 12 + 16);
+        try p.ast.vars.ensureTotalCapacity(a, src.len / 64 + 8);
+        try p.ast.strs.ensureTotalCapacity(a, src.len / 32 + 8);
         try p.ast.protos.ensureTotalCapacity(a, 16);
         try p.ast.upvals.ensureTotalCapacity(a, 16);
         try p.ast.names.ensureTotalCapacity(a, 64);

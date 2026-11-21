@@ -71,6 +71,10 @@ pub const Frame = struct {
     tail: bool,
 };
 
+comptime {
+    assert(@sizeOf(Frame) == 36);
+}
+
 /// One coroutine's call state: the frames, the shared slot array, the
 /// running frame's shortcuts and the builtins' small result lists.
 pub const CallStack = struct {
