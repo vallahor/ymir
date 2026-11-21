@@ -47,11 +47,27 @@ const PlanMark = struct {
     updated_ids: []const i64 = &.{},
 };
 
-/// Where the last report scan stopped: a run that ends (again) gets a newer `ended`.
+/// Where the last report scan stopped: a run that ends (again) gets a newer `ended`. A row
+/// write that failed and was retried later keeps its older `ended`: the tally of the rows up to
+/// the mark tells it.
 const ReportMark = struct {
     ended: i64 = 0,
     ended_ids: []const []const u8 = &.{},
+    tally: Tally = .{},
 };
+
+/// The run rows with 0 < ended < a mark (a row at the mark is read by the mark's ids), and a checksum of their `ended` (each value below
+/// TALLY_MODULUS: no overflow below 2^32 rows).
+const Tally = struct { count: i64 = 0, sum: i64 = 0 };
+const TALLY_MODULUS = 2147483647;
+
+fn ended_tally(db: Db, ended: i64) Error!Tally {
+    var statement = try db.prepare("SELECT count(*), coalesce(sum(ended % " ++ std.fmt.comptimePrint("{d}", .{TALLY_MODULUS}) ++ "), 0) FROM run WHERE ended > 0 AND ended < ?1");
+    defer statement.finalize();
+    try statement.bind_int(1, ended);
+    if (!try statement.step()) return .{};
+    return .{ .count = statement.column_int(0), .sum = statement.column_int(1) };
+}
 
 /// The mark at `key`; the zero mark (a full scan) when there is none or it is no mark.
 fn mark_get(comptime Mark: type, arena: Allocator, db: Db, key: []const u8) Error!Mark {
@@ -239,6 +255,10 @@ pub fn sync_reports(gpa: Allocator, index: Index) Error!Synced {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var mark = try mark_get(ReportMark, arena, index.db, REPORTS_KEY);
+    // A row written late ended before the mark: this sync reads every row again, and the unit
+    // stamps skip the indexed ones.
+    const marked_tally = mark.tally;
+    if (mark.ended > 0 and !std.meta.eql(try ended_tally(index.db, mark.ended), marked_tally)) mark = .{};
     var at_ids: std.ArrayList([]const u8) = try .initCapacity(arena, MARK_IDS_MAX);
     at_ids.appendSliceAssumeCapacity(mark.ended_ids[0..@min(mark.ended_ids.len, MARK_IDS_MAX)]);
     var synced: Synced = .{};
@@ -285,7 +305,8 @@ pub fn sync_reports(gpa: Allocator, index: Index) Error!Synced {
         try search.unit_put(gpa, index, .reports, run.id, run.stamp, try search.chunk_lines(row, answer, path, title, search.CHUNK_LINES));
         synced.written += 1;
     }
-    if (synced.scanned > 0) try mark_put(arena, index.db, REPORTS_KEY, mark);
+    mark.tally = try ended_tally(index.db, mark.ended);
+    if (synced.scanned > 0 or !std.meta.eql(mark.tally, marked_tally)) try mark_put(arena, index.db, REPORTS_KEY, mark);
     return synced;
 }
 
@@ -423,6 +444,12 @@ test "search sources: a run's report is indexed, and again when the run ends aga
     try db.exec("UPDATE run SET state = 'done', ended = 20, answer = 'An emu report.' WHERE id = 'yw_2'");
     try testing.expectEqual(Synced{ .written = 1, .scanned = 1 }, try sync_reports(testing.allocator, index));
     try testing.expectEqual(Synced{}, try sync_reports(testing.allocator, index));
+    // A row write that failed is retried later with its older ended time: the tally up to the
+    // mark changed, so every row is read again and only the late one is written.
+    try db.exec("INSERT INTO run (id, parent, state, created, ended, data, answer) VALUES ('yw_3', 'sup:s', 'done', 3, 15, '{}', 'A koala report.')");
+    try testing.expectEqual(Synced{ .written = 1, .scanned = 3 }, try sync_reports(testing.allocator, index));
+    try testing.expectEqual(Synced{}, try sync_reports(testing.allocator, index));
+    try testing.expectEqual(1, (try search.query(arena.allocator(), index, .{ .text = "koala" })).len);
     try testing.expectEqual(0, (try search.query(arena.allocator(), index, .{ .text = "quokka" })).len);
     try testing.expectEqual(1, (try search.query(arena.allocator(), index, .{ .text = "wombat" })).len);
 }
