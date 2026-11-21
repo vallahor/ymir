@@ -250,6 +250,8 @@ pub const Scheduler = struct {
             .spawn => |index| scheduler.options.runners.spawn(scheduler.actor.get(index)),
             .kill => |index| scheduler.options.runners.kill(scheduler.actor.get(index)),
             .end_notice => |index| {
+                // First: every end lets its claims go, so the next in line gets them.
+                try scheduler.release_claims(index);
                 const decision: NoticeHook.Decision = if (scheduler.options.notice) |hook| hook.decide(scheduler.actor.get(index)) else .send;
                 switch (decision) {
                     .send => try scheduler.tell(index),
@@ -369,6 +371,15 @@ pub const Scheduler = struct {
         defer scheduler.gpa.free(text);
         _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = run.parent, .text = text }, scheduler.clock.wall_ms());
         if (scheduler.options.ring) |r| r.ring(run.parent);
+    }
+
+    /// Lets every claim of the ended run `index` go (kv `bus`) and rings the runs that its
+    /// release told: the next holders.
+    fn release_claims(scheduler: *Scheduler, index: u32) Error!void {
+        var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+        defer arena_state.deinit();
+        const released = try db_module.claim_release(scheduler.db, arena_state.allocator(), scheduler.actor.get(index).id, "", scheduler.clock.wall_ms());
+        if (scheduler.options.ring) |r| for (released.notes) |note| r.ring(note.to);
     }
 
     fn persist(scheduler: *Scheduler, index: u32) Error!void {
@@ -561,6 +572,25 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqualStrings("ymir", mails[0].sender);
     try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
     try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\nUsage: 1 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+}
+
+test "workers scheduler: a run's end lets its claims go; the next in line gets them" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const a = try s.start(try new_run("yw_a", "sup:s1", false));
+    try testing.expect((try db_module.claim_take(rig.t.db, arena, "yw_a", "/p/src/", 0, 1)).granted);
+    try testing.expect(!(try db_module.claim_take(rig.t.db, arena, "yw_b", "/p/src/a.zig", 0, 2)).granted);
+    try s.send(.{ .turn_ended = .{ .run = a, .end = .{ .done = "done" } } });
+    const bus = try db_module.bus_load(rig.t.db, arena);
+    try testing.expectEqual(@as(usize, 1), bus.holds.items.len);
+    try testing.expectEqualStrings("yw_b", bus.holds.items[0].who);
+    try testing.expectEqualStrings("/p/src/a.zig", bus.holds.items[0].pattern);
+    try testing.expectEqual(@as(usize, 0), bus.wants.items.len);
 }
 
 test "workers scheduler: a start whose row is not written ends failed with cause start; nothing leaks" {

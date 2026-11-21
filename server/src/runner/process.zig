@@ -1972,7 +1972,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     try testing.expect(std.mem.find(u8, output, "fake hover at 0:3") != null);
 }
 
-test "runner process: claim{} in a worker's codemode call takes the claim rows through the session catalog, after the field check" {
+test "runner process: claim{} in a worker's codemode call claims through kv bus, after the field check" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -2040,8 +2040,12 @@ test "runner process: claim{} in a worker's codemode call takes the claim rows t
         \\local t = {paths={'b'}} t.zz = 1
         \\local ok, e = pcall(claim, t)
         \\local c = tostring(claim{paths={'c'}, expect='any', always=true})
-        \\return a .. '|' .. tostring(e) .. '|' .. c
+        \\local _, busy = pcall(claim, {paths={'d'}})
+        \\return a .. '|' .. tostring(e) .. '|' .. c .. '|' .. tostring(busy)
     ;
+    // Another run holds d.
+    const d_pattern = try std.fmt.allocPrint(arena, "{s}/d", .{root});
+    try testing.expect((try worker_db.claim_take(coordination.db, arena, "yw_2", d_pattern, 0, 1)).granted);
     const replies = [_]fake.Reply{ .{ .script = .{ .tool = SCRIPT, .tool_name = "codemode", .tool_arg = "code", .text = "done" } }, .{ .script = .{ .text = "done" } } };
     var provider = try fake.Server.init(io, 0, &replies);
     defer provider.deinit(io, gpa);
@@ -2086,16 +2090,18 @@ test "runner process: claim{} in a worker's codemode call takes the claim rows t
     try testing.expect(!result_error);
     // pths is a typo of paths: claim takes it. zz is no field: one error names it and the
     // fields, and b is not claimed. expect and always are call options: they are not sent.
-    try testing.expectEqualStrings("true|[string \"codemode\"]:3: claim: unknown field zz; fields: paths, priority|true", output);
-    // The worker owns the claim rows of a and c in project.db.
-    var statement = try coordination.db.prepare("SELECT owner, pattern FROM claim ORDER BY pattern");
-    defer statement.finalize();
-    for ([_][]const u8{ "a", "c" }) |pattern| {
-        try testing.expect(try statement.step());
-        try testing.expectEqualStrings("yw_1", statement.column_text(0));
-        try testing.expectEqualStrings(pattern, statement.column_text(1));
+    // d is busy: the claim raises its busy line and waits in line.
+    try testing.expectEqualStrings("true|[string \"codemode\"]:3: claim: unknown field zz; fields: paths, priority|true|[string \"codemode\"]:5: busy: d held by yw_2; a mail comes when granted", output);
+    // kv bus: yw_2 holds d, the worker holds a and c (under its cwd) and waits for d.
+    var bus = try worker_db.bus_load(coordination.db, arena);
+    try testing.expectEqual(@as(usize, 3), bus.holds.items.len);
+    for (bus.holds.items[1..], [_][]const u8{ "a", "c" }) |hold, name| {
+        try testing.expectEqualStrings("yw_1", hold.who);
+        try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}/{s}", .{ root, name }), hold.pattern);
     }
-    try testing.expect(!try statement.step());
+    try testing.expectEqual(@as(usize, 1), bus.wants.items.len);
+    try testing.expectEqualStrings("yw_1", bus.wants.items[0].who);
+    try testing.expectEqualStrings(d_pattern, bus.wants.items[0].pattern);
 }
 
 test "runner process: a codemode script with a literal denied call is refused before any statement runs, with one audit row" {

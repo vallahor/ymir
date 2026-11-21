@@ -1,10 +1,11 @@
-//! The worker rows of project.db: runs, mail, bells and claims. SQLite is the IPC between
+//! The worker rows of project.db: runs, mail, bells, and the claims in kv `bus`. SQLite is the IPC between
 //! the scheduler, the runners and the clients: a row is the message, a bell ring only says
 //! "look again". Every row survives a restart of any process.
 
 const std = @import("std");
 const sqlite = @import("../store/sqlite.zig");
 const run_module = @import("run.zig");
+const bus_module = @import("bus.zig");
 const Run = run_module.Run;
 
 pub const Db = sqlite.Db;
@@ -673,71 +674,60 @@ pub fn monitors_of(db: Db, gpa: std.mem.Allocator, id: []const u8) Error![][]u8 
 
 // ---- claims ----------------------------------------------------------------------------
 
-/// Two claim patterns overlap when one names the other or a folder that holds it. A
-/// pattern is a path relative to the project; a trailing `/` or `/**` names a folder.
-pub fn claims_overlap(a: []const u8, b: []const u8) bool {
-    const x = folder_of(a);
-    const y = folder_of(b);
-    return within(x, y) or within(y, x);
+/// The kv key of the claims (bus.zig): one JSON text of the holds and the wants.
+pub const KEY_BUS = "bus";
+
+/// The claims in `arena`; an empty bus when kv has none.
+pub fn bus_load(db: Db, arena: std.mem.Allocator) Error!bus_module.Bus {
+    var statement = try db.prepare("SELECT value FROM kv WHERE key = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, KEY_BUS);
+    const text = if (try statement.step()) try arena.dupe(u8, statement.column_text(0)) else "";
+    return bus_module.Bus.decode(arena, text);
 }
 
-fn folder_of(pattern: []const u8) []const u8 {
-    var text = pattern;
-    if (std.mem.endsWith(u8, text, "/**")) text = text[0 .. text.len - 3];
-    return std.mem.trimEnd(u8, text, "/");
+/// Saves the claims and sends the notes of the change as mail from ymir. The caller rings
+/// the recipients after the commit.
+fn bus_save(db: Db, bus: *bus_module.Bus, now_ms: i64) Error!void {
+    try kv_put(db, KEY_BUS, try bus.encode());
+    for (bus.notes.items) |note| {
+        _ = try mail_send(db, .{ .sender = SENDER_YMIR, .recipient = note.to, .text = note.text, .urgent = note.urgent }, now_ms);
+    }
 }
 
-/// True when `inner` is `outer` or a path under it.
-fn within(inner: []const u8, outer: []const u8) bool {
-    if (outer.len == 0) return true;
-    if (!std.mem.startsWith(u8, inner, outer)) return false;
-    return inner.len == outer.len or inner[outer.len] == '/';
-}
-
-pub const ClaimResult = union(enum) {
-    taken,
-    /// Another owner holds an overlapping pattern; the text is that owner, owned by `gpa`.
-    held: []u8,
-};
-
-/// Takes `pattern` for `owner` unless another owner holds an overlapping one. Taking a
-/// pattern the owner already holds again only refreshes it.
-pub fn claim_take(db: Db, gpa: std.mem.Allocator, owner: []const u8, pattern: []const u8, note: []const u8, now_ms: i64) Error!ClaimResult {
+/// `who` claims `pattern` (bus.zig `claim`) in one transaction. The texts of the result live
+/// in `arena`.
+pub fn claim_take(db: Db, arena: std.mem.Allocator, who: []const u8, pattern: []const u8, priority: i64, now_ms: i64) Error!bus_module.ClaimResult {
     try db.begin_immediate();
     var committed = false;
     defer if (!committed) db.rollback();
-    {
-        var statement = try db.prepare("SELECT owner, pattern FROM claim WHERE owner != ?1 ORDER BY at LIMIT ?2");
-        defer statement.finalize();
-        try statement.bind_text(1, owner);
-        try statement.bind_int(2, ROWS_MAX);
-        while (try statement.step()) {
-            if (claims_overlap(pattern, statement.column_text(1))) {
-                const holder = try gpa.dupe(u8, statement.column_text(0));
-                return .{ .held = holder };
-            }
-        }
-    }
-    var insert = try db.prepare("INSERT OR REPLACE INTO claim (owner, pattern, at, note) VALUES (?1, ?2, ?3, ?4)");
-    defer insert.finalize();
-    try insert.bind_text(1, owner);
-    try insert.bind_text(2, pattern);
-    try insert.bind_int(3, now_ms);
-    try insert.bind_text(4, note);
-    _ = try insert.step();
+    var bus = try bus_load(db, arena);
+    const result = try bus.claim(who, pattern, priority, now_ms);
+    try bus_save(db, &bus, now_ms);
     try db.commit();
     committed = true;
-    return .taken;
+    return result;
 }
 
-/// Releases the claims of `owner`: one pattern, or all of them when `pattern` is null.
-pub fn claim_release(db: Db, owner: []const u8, pattern: ?[]const u8) Error!u32 {
-    var statement = try db.prepare("DELETE FROM claim WHERE owner = ?1 AND (?2 IS NULL OR pattern = ?2)");
-    defer statement.finalize();
-    try statement.bind_text(1, owner);
-    if (pattern) |text| try statement.bind_text(2, text) else try statement.bind_null(2);
-    _ = try statement.step();
-    return @intCast(db.changes());
+pub const Released = struct {
+    /// The holds let go.
+    count: u32,
+    /// The notes sent as mail: the caller rings their recipients.
+    notes: []const bus_module.Note,
+};
+
+/// `who` lets `pattern` go ("": every claim of `who`, as when its run ended) in one
+/// transaction; the queue is granted again.
+pub fn claim_release(db: Db, arena: std.mem.Allocator, who: []const u8, pattern: []const u8, now_ms: i64) Error!Released {
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    var bus = try bus_load(db, arena);
+    const count = try bus.release(who, pattern, now_ms);
+    try bus_save(db, &bus, now_ms);
+    try db.commit();
+    committed = true;
+    return .{ .count = count, .notes = bus.notes.items };
 }
 
 const testing = std.testing;
@@ -910,22 +900,44 @@ test "workers db: bells by owner, and rows of dead processes are pruned" {
     try testing.expectEqualSlices(u16, &.{5001}, try bell_ports(t.db, "yw_a", &ports));
 }
 
-test "workers db: claims overlap by folder; another owner is held; release frees" {
-    const gpa = testing.allocator;
-    try testing.expect(claims_overlap("src/a.zig", "src/"));
-    try testing.expect(claims_overlap("src/**", "src/x/y.zig"));
-    try testing.expect(!claims_overlap("src/a.zig", "src/ab.zig"));
-    try testing.expect(!claims_overlap("srcx/a", "src"));
+test "workers db: claims live in kv bus; a busy claim waits and its holder gets mail; release grants it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var t = try TestDb.init();
     defer t.deinit();
-    try testing.expectEqual(ClaimResult.taken, try claim_take(t.db, gpa, "yw_a", "src/", "", 1));
-    try testing.expectEqual(ClaimResult.taken, try claim_take(t.db, gpa, "yw_a", "src/", "again", 2));
-    const held = try claim_take(t.db, gpa, "yw_b", "src/a.zig", "", 3);
-    defer if (held == .held) gpa.free(held.held);
-    try testing.expectEqualStrings("yw_a", held.held);
-    try testing.expectEqual(ClaimResult.taken, try claim_take(t.db, gpa, "yw_b", "docs/", "", 4));
-    try testing.expectEqual(@as(u32, 1), try claim_release(t.db, "yw_a", null));
-    try testing.expectEqual(ClaimResult.taken, try claim_take(t.db, gpa, "yw_b", "src/a.zig", "", 5));
+    try testing.expect((try claim_take(t.db, arena, "yw_a", "src/", 0, 1)).granted);
+    const busy = try claim_take(t.db, arena, "yw_b", "src/a.zig", 0, 2);
+    try testing.expect(!busy.granted);
+    try testing.expectEqualStrings("yw_a", busy.holder);
+    try testing.expect((try claim_take(t.db, arena, "yw_b", "docs/", 0, 3)).granted);
+    // The claims are the kv row; the claim table stays empty.
+    try t.reopen();
+    var bus = try bus_load(t.db, arena);
+    try testing.expectEqual(@as(usize, 2), bus.holds.items.len);
+    try testing.expectEqual(@as(usize, 1), bus.wants.items.len);
+    var rows = try t.db.prepare("SELECT count(*) FROM claim");
+    defer rows.finalize();
+    try testing.expect(try rows.step());
+    try testing.expectEqual(@as(i64, 0), rows.column_int(0));
+    // The run of yw_a ends: its hold goes and yw_b gets the path.
+    const released = try claim_release(t.db, arena, "yw_a", "", 4);
+    try testing.expectEqual(@as(u32, 1), released.count);
+    try testing.expectEqual(@as(usize, 1), released.notes.len);
+    try testing.expectEqualStrings("yw_b", released.notes[0].to);
+    bus = try bus_load(t.db, arena);
+    try testing.expectEqual(@as(usize, 2), bus.holds.items.len);
+    try testing.expectEqual(@as(usize, 0), bus.wants.items.len);
+    // The mail from ymir: the holder heard who waits, and the waiter heard its turn (urgent).
+    const mails_a = try mail_take(t.db, testing.allocator, "yw_a", 8);
+    defer Mail.free_all(testing.allocator, mails_a);
+    try testing.expectEqual(@as(usize, 1), mails_a.len);
+    try testing.expectEqualStrings("yw_b waits for src/a.zig, which you hold: release it (claim release) once you are done with it.", mails_a[0].text);
+    const mails_b = try mail_take(t.db, testing.allocator, "yw_b", 8);
+    defer Mail.free_all(testing.allocator, mails_b);
+    try testing.expectEqual(@as(usize, 1), mails_b.len);
+    try testing.expect(mails_b[0].urgent);
+    try testing.expectEqualStrings(SENDER_YMIR, mails_b[0].sender);
 }
 
 test "workers db: an oracle takes only waiting calls; the end routes them back to main; the rows survive a restart" {

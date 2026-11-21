@@ -3,6 +3,7 @@
 pub const run = @import("run.zig");
 pub const actor = @import("actor.zig");
 pub const db = @import("db.zig");
+pub const bus = @import("bus.zig");
 pub const bell = @import("bell.zig");
 pub const planner = @import("planner.zig");
 pub const scheduler = @import("scheduler.zig");
@@ -18,6 +19,7 @@ pub const wire = @import("wire.zig");
 pub const oracle = @import("oracle.zig");
 
 test {
+    _ = bus;
     _ = pin;
     _ = prep;
     _ = limits;

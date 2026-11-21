@@ -104,9 +104,11 @@ pub const Coordination = struct {
 
     const ClaimArgs = struct { paths: []const []const u8, priority: i64 = 0 };
 
-    /// claim{paths, priority?}: takes each path for the caller. A path that another run holds
-    /// is not taken: its line is "busy: P held by X" and the outcome is busy; the other paths
-    /// are taken. details: {"outcome":"granted"|"busy","count":N}, N the busy paths.
+    /// claim{paths, priority?}: claims each path for the caller (workers/bus.zig). A path that
+    /// another run holds waits in line: its line is "busy: P held by X; a mail comes when
+    /// granted" and the outcome is busy; the other paths are granted. A relative path is under
+    /// the caller's cwd, so claims in another worktree do not block. details:
+    /// {"outcome":"granted"|"busy","count":N}, N the busy paths.
     fn claim(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
         const caller = coordination.coordinator.caller;
         switch (caller.role) {
@@ -124,18 +126,28 @@ pub const Coordination = struct {
         var text: std.Io.Writer.Allocating = .init(arena);
         for (args.paths, 0..) |path, index| {
             if (index > 0) text.writer.writeByte('\n') catch return error.OutOfMemory;
-            switch (db_module.claim_take(coordination.db, arena, caller.id, path, "", now) catch |err| return claim_failed(arena, err)) {
-                .taken => text.writer.print("{s}: granted", .{path}) catch return error.OutOfMemory,
-                .held => |by| {
-                    busy += 1;
-                    text.writer.print("busy: {s} held by {s}", .{ path, by }) catch return error.OutOfMemory;
-                },
+            const pattern = try pattern_of(arena, caller.cwd, path);
+            const result = db_module.claim_take(coordination.db, arena, caller.id, pattern, args.priority, now) catch |err| return claim_failed(arena, err);
+            if (result.granted) {
+                text.writer.print("{s}: granted", .{path}) catch return error.OutOfMemory;
+            } else {
+                busy += 1;
+                text.writer.print("busy: {s} held by {s}; a mail comes when granted", .{ path, result.holder }) catch return error.OutOfMemory;
             }
         }
         return .{
             .text = text.written(),
             .details_json = try std.fmt.allocPrint(arena, "{{\"outcome\":\"{s}\",\"count\":{d}}}", .{ if (busy > 0) "busy" else "granted", busy }),
         };
+    }
+
+    /// The claim pattern of `path`: an absolute path as it is, else under `cwd`. A folder
+    /// keeps its trailing `/`.
+    fn pattern_of(arena: Allocator, cwd: []const u8, path: []const u8) Allocator.Error![]const u8 {
+        if (std.fs.path.isAbsolute(path) or cwd.len == 0) return path;
+        var rest = path;
+        while (std.mem.startsWith(u8, rest, "./")) rest = rest[2..];
+        return std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, cwd, "/"), rest });
     }
 
     fn claim_failed(arena: Allocator, err: anyerror) Allocator.Error!catalog_module.Result {

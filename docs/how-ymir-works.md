@@ -496,8 +496,11 @@ does not change the workers of a running host.
 `session` come from the settings, and a tree limit replaces both for one session's tree until the tree or its plan
 ends. These are slot counts only; the core has no cost, token or time budget.
 
-**Claims.** A run claims folders before it writes there. Two claims overlap when one folder holds the other; the
-second run gets `held` with the owner's id (`server/src/workers/db.zig:claim_take`).
+**Claims.** A run claims paths, folders or globs before it writes there (`claim{paths}` in codemode). The claims
+are one JSON text in the project's kv row `bus` (`server/src/workers/db.zig:claim_take`). A claim that overlaps
+the claim of another run waits in line: the call raises `busy: P held by X`, the holder gets mail, and the next in
+line gets an urgent mail when the path is its own. A run's end lets its claims go
+(`server/src/workers/bus.zig:Bus.release`).
 
 **Status.** Clients see a phase (`queued`, `running`, `idle`, `blocked`, `done`, `failed`) and a reason in it,
 computed from the run row and the host's facts (`server/src/workers/status.zig:status_of`).
