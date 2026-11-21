@@ -32,6 +32,7 @@ const prompt = @import("prompt.zig");
 const transcript = @import("transcript.zig");
 const server_db = @import("../store/server_db.zig");
 const prices = @import("../spend/prices.zig");
+const tooling = @import("../codemode/tooling.zig");
 
 const Native = native_module.Native;
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
@@ -900,4 +901,42 @@ test "agent core: a tooling change sends one notice and keeps the prefix" {
     try testing.expect(std.mem.find(u8, head_of(bodies[0]), "covers .zig: outline") != null);
     try testing.expectEqualStrings(head_of(bodies[0]), head_of(bodies[1]));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bodies[1], notice));
+}
+
+/// A tooling source that counts its checks and covers .lua from the second one.
+const CountedSource = struct {
+    checks: u32 = 0,
+
+    fn source(counted: *CountedSource) tooling.Source {
+        return .{ .context = counted, .block = block };
+    }
+
+    fn block(context: *anyopaque, _: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
+        const counted: *CountedSource = @ptrCast(@alignCast(context));
+        counted.checks += 1;
+        return "\n<code_tooling>\nTree-sitter covers .lua .zig: outline.\n</code_tooling>\n";
+    }
+};
+
+test "agent core: the code tooling is checked again at a request at most every 30 s" {
+    const replies = [_]fake.Reply{ .{ .script = .{ .text = "a" } }, .{ .script = .{ .text = "b" } }, .{ .script = .{ .text = "c" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    try h.native.set_tooling_block("\n<code_tooling>\nTree-sitter covers .zig: outline.\n</code_tooling>\n");
+    var counted: CountedSource = .{};
+    h.native.set_tooling_source(counted.source());
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    // Under 30 s since the block was set: no check; at 30 s: one check.
+    const steps = [_]u64{ 0, 29 * std.time.ns_per_s, std.time.ns_per_s };
+    const checks = [_]u32{ 0, 0, 1 };
+    for (steps, checks) |step, expected| {
+        h.clock.advance_ns(step);
+        try h.native.agent().prompt("go");
+        try pull(&h.native, &out, null);
+        try testing.expectEqual(expected, counted.checks);
+    }
+    try h.finish();
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "notice [ymir tooling] The code tooling changed"));
 }

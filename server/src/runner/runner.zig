@@ -772,6 +772,11 @@ pub const Runner = struct {
         return seq;
     }
 
+    /// The Install notice of a missing grammar (not stored).
+    pub fn publish_grammar_notice(runner: *Runner, data: protocol.XGrammarNoticeData) !void {
+        _ = try runner.publish(.@"x-ymir/grammar.notice", null, null, null, data, null);
+    }
+
     fn turn_or_null(runner: *const Runner) ?[]const u8 {
         return if (runner.turn.items.len > 0) runner.turn.items else null;
     }

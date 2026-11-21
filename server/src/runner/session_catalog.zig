@@ -22,7 +22,8 @@ const files = @import("../harness/files.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const agent_tool = @import("../codemode/agent_tool.zig");
 const codemode_module = @import("../codemode/codemode.zig");
-const CatalogTools = @import("../syntax/catalog_tools.zig").CatalogTools;
+const InstallTools = @import("../syntax/install_tools.zig").InstallTools;
+const net = @import("../sandbox/net.zig");
 const tooling = @import("../codemode/tooling.zig");
 const installer = @import("../syntax/installer.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
@@ -57,21 +58,26 @@ pub const Inputs = struct {
     harness: *Harness,
     /// The harness tools and the session's MCP tools; it outlives the catalog.
     mcp_set: *mcp.tools.Set,
-    /// The agent's policy gate: nested calls and grammar installs pass it.
+    /// The agent's policy gate: nested calls pass it.
     gate: seam.Gate,
     /// The absolute work folder.
     root: []const u8,
     /// The grammar store root (`<state>/grammars`).
     grammar_root: []const u8,
-    /// A folder the sandbox may write: downloads and compiles land here first.
-    temp: []const u8,
     /// The environment of the language servers.
     env: []const []const u8,
     /// The PATH the language servers are looked for in.
     path_env: []const u8,
     guard: guard_module.Guard,
-    /// The sandbox profile of the language servers; null: the sandbox is off.
+    /// The sandbox profile of the language servers and the grammar compiles; null: the
+    /// sandbox is off.
     profile: ?*const profile_module.Profile,
+    /// The session's network (`sandbox_net` and its allowlist): a grammar download host must
+    /// pass it. Null: an empty list.
+    net_mode: profile_module.NetMode = .allowlist,
+    allowlist: ?*const net.Allowlist = null,
+    /// The `auto_download` setting: off, nothing downloads or compiles by itself.
+    auto_download: bool = false,
     session: []const u8,
     /// The session's plugins; it outlives the catalog. Null: no plugin tools.
     plugins: ?*plugin_host.Host = null,
@@ -89,10 +95,7 @@ pub const SessionCatalog = struct {
     gpa: Allocator,
     io: Io,
     harness: *Harness,
-    install_gate: InstallGate,
-    install: CatalogTools,
-    /// The private folder of the downloads and compiles in the temporary folder.
-    install_dir: []const u8,
+    install: InstallTools,
     store: installer.Store,
     trees: TreeFinder,
     root_dir: Io.Dir,
@@ -111,6 +114,9 @@ pub const SessionCatalog = struct {
     policy_hooks: PolicyHooks,
     agent_tools: AgentTools,
     probe: tooling.SystemProbe,
+    /// The project's code file types, listed once at the first tooling block.
+    file_types: ?[]const tooling.FileType = null,
+    file_types_arena: std.heap.ArenaAllocator,
 
     /// The language table until the runner gives the session's (`set_table`).
     const EMPTY_TABLE: languages.Table = .{};
@@ -124,19 +130,21 @@ pub const SessionCatalog = struct {
         session.gpa = gpa;
         session.io = io;
         session.harness = inputs.harness;
-        // Downloads and compiles go to a folder of this runner in the temporary folder: the
-        // sandbox writes there, never in the store.
-        session.install_dir = try std.fmt.allocPrint(gpa, "{s}{c}ymir-grammars-{s}", .{ inputs.temp, std.fs.path.sep, &tag });
-        errdefer gpa.free(session.install_dir);
-        session.install_gate = .{ .gate = inputs.gate };
+        // The server installs grammars itself: the download host passes the session's network,
+        // and the compile runs in the sandbox, writing only the install's `.tmp` folder.
         session.install = .{
+            .gpa = gpa,
             .io = io,
-            .catalog = inputs.harness.tool_catalog(),
-            .gate = session.install_gate.codemode_gate(),
-            .download_dir = session.install_dir,
-            .build_dir = session.install_dir,
+            .clock = inputs.clock,
+            .guard = inputs.guard,
+            .profile = inputs.profile,
+            .env = inputs.env,
+            .path_env = inputs.path_env,
+            .net_mode = inputs.net_mode,
+            .allowlist = inputs.allowlist,
+            .rules = if (inputs.policy) |gate| .{ .context = gate, .decide = gate_net_rule } else null,
         };
-        try session.store.init(.{ .gpa = gpa, .io = io, .root = inputs.grammar_root, .network = session.install.network(), .compiler = session.install.compiler() });
+        try session.store.init(.{ .gpa = gpa, .io = io, .root = inputs.grammar_root, .network = session.install.network(), .compiler = session.install.compiler(), .auto_download = inputs.auto_download });
         errdefer session.store.deinit();
         session.trees = .{ .io = io, .store = &session.store };
         errdefer session.trees.deinit();
@@ -191,6 +199,8 @@ pub const SessionCatalog = struct {
         errdefer comptime unreachable;
         session.probe = .init(gpa, io, &EMPTY_TABLE, inputs.path_env);
         session.probe.store = &session.store;
+        session.file_types = null;
+        session.file_types_arena = .init(gpa);
         // The read and grep definition forms use the same finder.
         inputs.harness.context.finder = session.trees.finder();
     }
@@ -198,6 +208,7 @@ pub const SessionCatalog = struct {
     /// No call may be open: the agent is gone.
     pub fn deinit(session: *SessionCatalog) void {
         session.harness.context.finder = null;
+        session.file_types_arena.deinit();
         session.probe.deinit();
         session.agent_tools.deinit(session.gpa);
         session.codemode.deinit();
@@ -212,8 +223,6 @@ pub const SessionCatalog = struct {
         session.root_dir.close(session.io);
         session.trees.deinit();
         session.store.deinit();
-        Io.Dir.cwd().deleteTree(session.io, session.install_dir) catch {};
-        session.gpa.free(session.install_dir);
         session.* = undefined;
     }
 
@@ -229,16 +238,32 @@ pub const SessionCatalog = struct {
     }
 
     /// The code tooling block of the files under `root` now; "" when no tool covers a type.
+    /// The files are listed at the first call only; each call checks the tools again.
     pub fn tooling_block(session: *SessionCatalog, arena: Allocator, root: []const u8) Allocator.Error![]const u8 {
-        const walked = try files.walk(arena, session.io, root);
-        var listing: std.ArrayList(u8) = .empty;
-        for (walked.files.items, 0..) |path, index| {
-            if (index == tooling.FILES_MAX) break;
-            if (index > 0) try listing.append(arena, 0);
-            try listing.appendSlice(arena, path);
-        }
-        const file_types = try tooling.file_types(arena, listing.items);
+        const file_types = session.file_types orelse listed: {
+            const kept = session.file_types_arena.allocator();
+            const walked = try files.walk(arena, session.io, root);
+            var listing: std.ArrayList(u8) = .empty;
+            for (walked.files.items, 0..) |path, index| {
+                if (index == tooling.FILES_MAX) break;
+                if (index > 0) try listing.append(arena, 0);
+                try listing.appendSlice(arena, path);
+            }
+            const found = try tooling.file_types(kept, listing.items);
+            session.file_types = found;
+            break :listed found;
+        };
         return tooling.section(arena, file_types, session.probe.probe());
+    }
+
+    /// The tooling recheck of the agent: the listed file types against the probe now.
+    pub fn tooling_source(session: *SessionCatalog) tooling.Source {
+        return .{ .context = session, .block = tooling_again };
+    }
+
+    fn tooling_again(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+        const session: *SessionCatalog = @ptrCast(@alignCast(context));
+        return tooling.section(arena, session.file_types orelse &.{}, session.probe.probe());
     }
 };
 
@@ -654,24 +679,22 @@ const PolicyHooks = struct {
     }
 };
 
-/// The agent's gate as codemode's gate: "" allows the call.
-const InstallGate = struct {
-    gate: seam.Gate,
-
-    fn codemode_gate(install_gate: *InstallGate) codemode_module.Gate {
-        return .{ .context = install_gate, .check = check };
-    }
-
-    fn check(context: *anyopaque, arena: Allocator, name: []const u8, args_json: []const u8) Allocator.Error![]const u8 {
-        const install_gate: *InstallGate = @ptrCast(@alignCast(context));
-        return switch (install_gate.gate.check(.{ .id = "", .name = name, .args = args_json })) {
-            .allow => "",
-            // The texts of a check live until the next check: copy them.
-            .deny => |text| try arena.dupe(u8, text),
-            .ask => |approval| try std.fmt.allocPrint(arena, "the policy asks before {s} {s}, and a grammar install cannot ask", .{ name, approval.what }),
-        };
-    }
-};
+/// The session policy's verdict on `net host:port` for a grammar download: the rule that
+/// decides, or null when only the mode preset does (the proxy's rule input, net.RuleDecision).
+fn gate_net_rule(context: *anyopaque, host: []const u8, port: u16) net.RuleDecision {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context));
+    var buffer: [320]u8 = undefined;
+    const target = std.fmt.bufPrint(&buffer, "{s}:{d}", .{ host, port }) catch return .deny;
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    const verdict = gate.policy.decide(.{ .kind = .net, .target = target });
+    if (verdict.layer == .mode) return null;
+    return switch (verdict.decision) {
+        .allow => .allow,
+        .ask => .ask,
+        .deny => .deny,
+    };
+}
 
 const testing = std.testing;
 const policy_gate = @import("../policy/gate.zig");
@@ -712,6 +735,24 @@ const EchoCatalog = struct {
         return .{ .text = try arena.dupe(u8, echo.results[@backingInt(id)]) };
     }
 };
+
+test "session catalog: a grammar download host meets the session's net policy rules" {
+    var clock: FakeClock = .{ .wall = 5 };
+    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"net raw.githubusercontent.com:*\"},{\"allow\":\"net mirror.example:443\"}]}"}, .{ .workspace = "/p", .project = "/p" });
+    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    // A deny rule refuses the default download host, though the default list allows it.
+    try testing.expectEqual(@as(net.RuleDecision, .deny), gate_net_rule(&gate, "raw.githubusercontent.com", 443));
+    var list: net.Allowlist = try .init_default(testing.allocator);
+    defer list.deinit(testing.allocator);
+    var install: InstallTools = .{ .gpa = testing.allocator, .io = testing.io, .clock = clock.clock(), .guard = .{ .kind = .passthrough, .available = false }, .profile = null, .env = &.{}, .path_env = "", .allowlist = &list, .rules = .{ .context = &gate, .decide = gate_net_rule } };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings("ymir sandbox: raw.githubusercontent.com:443 is refused by a net policy rule.", (try install.refusal(arena_state.allocator(), "https://raw.githubusercontent.com/o/r/v/src/parser.c")).?);
+    // An allow rule decides; no rule leaves the mode preset, which is no rule.
+    try testing.expectEqual(@as(net.RuleDecision, .allow), gate_net_rule(&gate, "mirror.example", 443));
+    try testing.expectEqual(@as(net.RuleDecision, null), gate_net_rule(&gate, "other.example", 443));
+}
 
 test "session catalog: MCP calls in a codemode script pass the policy gate on their final arguments" {
     var clock: FakeClock = .{ .wall = 5 };

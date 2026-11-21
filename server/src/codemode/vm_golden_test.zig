@@ -360,4 +360,5 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
     }
     try metric.line("vm_golden: {d} passed, {d} failed, {d} not run, of {d}", .{ passed, failed, skipped, number });
     try testing.expectEqual(@as(u32, 60), number);
+    try testing.expectEqual(@as(u32, 0), failed);
 }

@@ -157,6 +157,7 @@ pub const SETTINGS = [_]Setting{
     .{ .name = "review_timeout", .kind = .positive_integer, .default = "15", .layers = ALL, .effect = "Minutes before a review counts as failed." },
     .{ .name = "languages", .kind = .languages, .layers = ALL, .effect = "What the server knows per language, merged over the built-in list: an entry with a known id replaces the fields it gives, \"remove\": true removes the id, a new id goes first." },
     .{ .name = "test_parsers", .kind = .test_parsers, .layers = ALL, .effect = "Test-output parsers in Lua by format name, over the bundled ones; null removes a name. Only the global layer may name a .lua file." },
+    .{ .name = "auto_download", .kind = .choice, .choices = &OFF_ON, .default = "\"off\"", .layers = NO_SESSION, .effect = "Install a pinned tree-sitter grammar the first time a file needs it: the server downloads its files and compiles them. Off, nothing downloads or compiles by itself; the grammar stays not installed and its files get the line finder." },
 };
 
 comptime {

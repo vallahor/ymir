@@ -75,17 +75,23 @@ pub const SemanticRow = struct {
     line: u32,
 };
 
-pub const SemanticAnswer = union(enum) {
-    rows: []const SemanticRow,
-    /// No server answered: the one line that says why.
-    missing: []const u8,
+pub const SemanticAnswer = struct {
+    status: packet_module.LspStatus,
+    /// Why the server did not confirm; "" when it did.
+    detail: []const u8 = "",
+    rows: []const SemanticRow = &.{},
 };
 
-/// Semantic calls one scout call makes at most; past it, syntax answers.
-const SEMANTIC_CALLS_MAX: u32 = 2;
-/// The line of a references result the language server answered.
-pub const SEMANTIC_LINE = "References from the language server.";
-const SEMANTIC_SPENT = "lsp: the semantic calls of this scout call are spent (at most 2); narrow queries; syntax answers.";
+/// Files one scout call asks the language server about at most; past it, syntax answers.
+const SEMANTIC_FILES_MAX: u32 = 2;
+/// The wait of one scout question to the language server, its start included.
+pub const SEMANTIC_WAIT_NS: u64 = std.time.ns_per_s;
+/// The detail of an LSP row is cut after this many bytes.
+const LSP_DETAIL_MAX: u32 = 384;
+/// The detail of the LSP row without a language server seam.
+pub const LSP_NO_CALLBACK = "no native LSP callback; lexical evidence only";
+/// The coverage of a references query past its semantic calls.
+const SEMANTIC_SPENT = "semantic fanout or deadline exhausted; narrow queries";
 
 pub const View = enum { compact, full };
 
@@ -862,17 +868,24 @@ fn references(scan: *Scan, q: Query, r: *QueryResult, sources: []Source, full: b
     r.groups.clearRetainingCapacity();
     r.more = false;
     r.next = 0;
+    var spent = false;
     if (scan.semantic) |semantic| {
-        if (scan.semantic_calls < SEMANTIC_CALLS_MAX) {
+        if (scan.semantic_calls < SEMANTIC_FILES_MAX) {
             scan.semantic_calls += 1;
-            switch (try semantic.references(semantic.context, arena, s.path, s.first, s.name)) {
-                .rows => |rows| return semantic_references(scan, q, r, sources, full, rows),
-                .missing => |why| r.lsp_line = why,
-            }
+            const answer = try semantic.references(semantic.context, arena, s.path, s.first, s.name);
+            if (answer.status == .confirmed) return semantic_references(scan, q, r, sources, full, answer.rows);
+            r.lsp = try lsp_row(arena, s.path, answer.status, answer.detail);
         } else {
-            r.lsp_line = SEMANTIC_SPENT;
+            spent = true;
         }
+    } else {
+        r.lsp = try lsp_row(arena, s.path, .unavailable, LSP_NO_CALLBACK);
     }
+    defer if (spent) {
+        r.status = .budget_exhausted;
+        r.partial = true;
+        r.coverage = .semantic_spent;
+    };
     var word = s.name;
     if (std.mem.findLastAny(u8, word, ".:")) |cut| word = word[cut + 1 ..];
     var count: u32 = 0;
@@ -901,11 +914,22 @@ fn references(scan: *Scan, q: Query, r: *QueryResult, sources: []Source, full: b
     if (r.more) r.next = q.offset + q.limit;
 }
 
+/// The LSP row of a references query the language server did not confirm.
+fn lsp_row(arena: Allocator, path: []const u8, status: packet_module.LspStatus, detail: []const u8) Allocator.Error!packet_module.LspRow {
+    var cut = @min(detail.len, LSP_DETAIL_MAX);
+    while (cut > 0 and cut < detail.len and (detail[cut] & 0xC0) == 0x80) cut -= 1;
+    return .{
+        .path = path,
+        .status = status,
+        .detail = detail[0..cut],
+        .recovery = try std.fmt.allocPrint(arena, "read{{path=\"{s}\",outline=true}}; retry lsp{{action=\"symbols\",path=\"{s}\"}} after checking Settings → Code checks", .{ path, path }),
+    };
+}
+
 /// The rows of the language server's references, with their source lines.
 fn semantic_references(scan: *Scan, q: Query, r: *QueryResult, sources: []Source, full: bool, rows: []const SemanticRow) Allocator.Error!void {
     const arena = scan.arena;
     r.coverage = .semantic;
-    r.lsp_line = SEMANTIC_LINE;
     var count: u32 = 0;
     var lines_index: ?usize = null;
     var lines: []const []const u8 = &.{};

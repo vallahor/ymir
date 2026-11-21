@@ -240,6 +240,8 @@ test "scout query: references list the uses of one definition, comments left out
     try testing.expectEqual(@as(usize, 1), r.groups.items[0].ranges.items.len);
     try testing.expectEqual(@as(u32, 4), r.groups.items[0].ranges.items[0].first);
     try testing.expect(std.mem.find(u8, out.text, "  Uses of function helper (src/main.zig:7-10).\n") != null);
+    // No language server seam: the unavailable row.
+    try testing.expect(std.mem.find(u8, out.text, "  [LSP src/main.zig: unavailable; no native LSP callback; lexical evidence only; ") != null);
     // Two definitions with one name are ambiguous.
     const twin = [_]File{
         .{ .path = "a.zig", .data = "fn same() void {}\n" },
