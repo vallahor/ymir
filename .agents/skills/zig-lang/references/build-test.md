@@ -1,0 +1,135 @@
+# build.zig and tests (Zig 0.17.1)
+
+Read this when you write or change `build.zig`, add C sources or a library artifact, or need
+more of the test API than the core gives. The test examples are compiled in
+`checks/probe.zig` (`zig test checks/probe.zig`). The `build.zig` below was built once by
+hand with 0.17.1 (`zig build check`, `test`, `run`, `--release=fast`), because `zig test`
+cannot run a build script.
+
+## 1. build.zig
+
+```zig
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const mod = b.addModule("lib", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const exe = b.addExecutable(.{
+        .name = "app",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "lib", .module = mod }},
+        }),
+    });
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.addPassthruArgs(); // zig build run -- a b
+    b.step("run", "Run the app").dependOn(&run_cmd.step);
+
+    const tests = b.addTest(.{ .root_module = mod });
+    b.step("test", "Run tests").dependOn(&b.addRunArtifact(tests).step);
+
+    // Not installed, so no binary is emitted: a fast type check.
+    const check = b.addExecutable(.{ .name = "check", .root_module = exe.root_module });
+    b.step("check", "Type check").dependOn(&check.step);
+}
+```
+
+- A module carries the source, target, mode, imports, C sources and libraries. Artifacts
+  (`addExecutable`, `addTest`, `addLibrary`) take a `root_module`.
+- Type check: `zig build check`, or `zig build check --watch -fincremental` for errors while
+  you edit. On macOS do not use `-fincremental` with a step that emits a binary: the linker
+  panics.
+- Old `if (b.args) |args| run_cmd.addArgs(args);` is now `run_cmd.addPassthruArgs();`.
+- Options: `const trace = b.option(bool, "trace", "Enable tracing") orelse false;`, then
+  `const options = b.addOptions(); options.addOption(bool, "trace", trace);` and
+  `mod.addOptions("build_options", options);`. Code reads `@import("build_options").trace`.
+- Test fixtures (fake servers, helper binaries) stay out of the product graph. A path from
+  `options.addOptionPath` makes the module depend on the step that builds the path, so put
+  fixture paths in a second options set that only the test module imports. Then `zig build`
+  and `zig build check` do not build the fixtures; check it with `zig build --summary new`.
+- C code and libraries are module calls: `mod.addCSourceFiles(.{ .files = &.{"src/x.c"},
+  .flags = &.{"-std=c11"} })`, `mod.addIncludePath(b.path("include"))`,
+  `mod.linkSystemLibrary("z", .{})`, and `.link_libc = true` in the module options.
+- Library: `const lib = b.addLibrary(.{ .name = "x", .linkage = .static, .root_module = mod
+  });`, `lib.installHeader(b.path("include/x.h"), "x.h");`, `b.installArtifact(lib);`. The
+  rules for the exported API are in [c-abi.md](c-abi.md).
+- Cross-compile: `zig build -Dtarget=x86_64-linux-gnu` (libc is included). `zig build check
+  -Dtarget=...` type checks only and does not link; `zig build -Dtarget=... --prefix DIR`
+  proves the link.
+- A C library that the OS ships (SQLite on macOS): `linkSystemLibrary`. Where the OS has none:
+  the official source release as a build.zig.zon dependency, the same version on every target.
+  Bind the C functions by hand with their exact C signatures. Read the library's build flags
+  that change behavior (the macOS SQLite is built with `SQLITE_THREADSAFE=2`: open connections
+  in full mutex mode when threads share them).
+- Pin the compiler: `.minimum_zig_version = "0.17.1"` in build.zig.zon.
+
+## 2. Tests
+
+```zig
+test "list keeps order" {
+    const gpa = std.testing.allocator; // fails the test on a leak or a double free
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(gpa);
+    try list.append(gpa, 1);
+    try std.testing.expectEqual(1, list.items.len);
+}
+
+fn build_list(gpa: std.mem.Allocator, n: u32) !void {
+    var list: std.ArrayList(u32) = .empty;
+    defer list.deinit(gpa);
+    for (0..n) |i| try list.append(gpa, @intCast(i));
+}
+
+test "every allocation failure is handled" {
+    const gpa = std.testing.allocator;
+    try std.testing.checkAllAllocationFailures(gpa, build_list, .{@as(u32, 20)});
+}
+```
+
+- A test runs only when its file is reached from the test root: reference every file that has
+  tests in a `test` block of the root (`_ = @import("x.zig");`), and check that a new file's
+  tests appear in `zig build test --summary all`.
+- `expectEqual(expected, actual)`: expected first; a literal takes the type of `actual`
+  (`expectEqual(3, count)`).
+  Also `expectEqualStrings`, `expectEqualSlices`, `expectError`, `expectFmt`.
+- Files: `std.testing.io` and `var tmp = std.testing.tmpDir(.{}); defer tmp.cleanup();`, then
+  `tmp.dir`.
+- Fuzz: `try std.testing.fuzz(context, test_one, .{});` with `fn test_one(context: C, smith:
+  *std.testing.Smith) anyerror!void`; take input with `smith.slice(&buffer)`. Run with
+  `zig build test --fuzz`; a plain test run executes it once.
+- Run: `zig build test --summary all`; add `--test-timeout 30s` for tests that can hang. One
+  file: `zig test src/file.zig`, also with `-OReleaseFast` for a fast path.
+- The runner runs the tests of one binary in sequence. The build runs the binaries in
+  parallel and caches a passed run: no rerun without a change.
+- Error paths that are not allocations, and the reference test for a fast path:
+  [style-safety.md](style-safety.md) section 4 and [simd-parsing.md](simd-parsing.md)
+  section 5.
+
+## 3. The build cache
+
+- Two caches: the local one, `.zig-cache/` in the project (or worktree), and the global one,
+  `~/.cache/zig`, shared by every project. Add `.zig-cache/` and `zig-out/` to `.gitignore`.
+- Move them with `zig build --cache-dir <dir>` or `ZIG_LOCAL_CACHE_DIR`, and
+  `ZIG_GLOBAL_CACHE_DIR` (no flag for the global cache in 0.17.1).
+- Measure a clean build with empty caches, without deleting the shared ones:
+  `ZIG_GLOBAL_CACHE_DIR=/tmp/zc-g zig build --cache-dir /tmp/zc-l -Doptimize=ReleaseFast`.
+- Zig never prunes its caches and has no clean command. Deleting them is safe: the next build
+  recompiles. `zig build --summary new` shows only the steps that did not come from the cache.
+- Each git worktree has its own `.zig-cache/` and `zig-out/` (often hundreds of MB). Delete them
+  before you remove a finished worktree; on macOS run the `rm -rf` in the background, because
+  it can take minutes.
+
+## Sources
+
+- Zig std: `Build.zig`, `Build/Module.zig`, `Build/Step/Compile.zig`, `Build/Step/Run.zig`,
+  `testing.zig`, `testing/Smith.zig`.

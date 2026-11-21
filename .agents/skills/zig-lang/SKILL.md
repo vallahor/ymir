@@ -1,0 +1,214 @@
+---
+name: zig-lang
+license: MIT
+description: >-
+  Zig 0.17.1 core for any task that reads or writes .zig, build.zig or build.zig.zon: the APIs
+  that changed since older Zig, main and std.Io, core rules for data layout, safety, limits,
+  memory and tests, and a map of references (performance, style, SIMD, C ABI, async, build).
+---
+
+# Zig 0.17.1
+
+Your training data is mostly Zig 0.11 to 0.14; much of it no longer compiles. This file is the
+core: read it whole, then read only the references that the task needs. When an API is unsure,
+read the std source, not memory: `$(zig env | grep lib_dir)`/std. The examples are compiled:
+`zig test checks/<file>.zig`. A citation such as "perf 13" is section 13 of `checks/perf.zig`;
+"ct" is `comptime.zig`, and `lang.zig`, `io.zig` and `stdx.zig` hold the examples of this file.
+
+## Reference map: read the file before you write the code that it covers
+
+- [performance-memory.md](references/performance-memory.md): when you design a data structure,
+  choose an allocator, write a hot loop, split work over cores or measure speed.
+- [style-safety.md](references/style-safety.md): when you write asserts, set limits, shape a
+  function, design error paths, choose a dispatch form or name things.
+- [simd-parsing.md](references/simd-parsing.md): when you write a byte scanner, tokenizer,
+  decoder or state machine, use `@Vector`, or build a table at compile time.
+- [comptime.md](references/comptime.md): when you turn text into an enum, switch over many
+  names, write a generic type or function, read `@typeInfo`, or build a table or type at
+  compile time.
+- [async-io.md](references/async-io.md): when you use `io.async`, `io.concurrent`, `Io.Group`,
+  `Io.Queue`, cancelation or locks, or pass data between threads.
+- [c-abi.md](references/c-abi.md): when a Zig library exports functions or types to C.
+- [build-test.md](references/build-test.md): when you write or change `build.zig`, add C
+  sources or a library artifact, need more of the test API (fuzz, files, failures), or
+  manage the build cache (clean builds, worktree cleanup).
+- [tiger-style.md](references/tiger-style.md): the full TigerStyle text; read a section only
+  when a rule in style-safety.md needs the reasoning behind it.
+
+## Workflow
+
+- Run `zig version` first. Pin `.minimum_zig_version` in build.zig.zon. Use the LLVM backend:
+  the self-hosted backend (`-fno-llvm`) hangs on aarch64-macos with 0.17.1.
+- Iterate with a type check, not a full build: `zig build check`, or `zig build check --watch
+  -fincremental`. On macOS use `-fincremental` only for a step that emits no binary.
+- When the change is done: `zig build test --summary all`, then `zig fmt` on the changed files.
+  Read the first `error:` and its `note:` lines.
+- Release modes: `zig build -Doptimize=ReleaseFast` (or `--release=fast`), `zig test
+  -OReleaseFast`. A performance claim needs a measurement in a release mode, never in Debug.
+
+## Wrong (old Zig) → right (0.17.1)
+
+† marks a deprecated form that still compiles; the other old forms are compile errors. The
+0.17.1 forms are compiled in probe and stdx 1 to 3.
+
+| Old | 0.17.1 |
+|---|---|
+| `std.ArrayList(T).init(gpa)` | `var l: std.ArrayList(T) = .empty;` (no stored allocator) |
+| `l.append(x)`, `l.deinit()` | `try l.append(gpa, x)`, `l.deinit(gpa)`: allocator per call |
+| `std.AutoHashMap(K, V).init(gpa)` † | `std.AutoHashMapUnmanaged(K, V) = .empty`, `put(gpa, k, v)` |
+| `AutoArrayHashMapUnmanaged`, `StaticBitSet` † | `std.array_hash_map.Auto(K, V)`, `std.bit_set.Static(n)` |
+| `PriorityQueue.init(gpa, ctx)`, `add` | `= .empty`, `push(gpa, x)`, `pop()`: the least item first |
+| `std.fifo.LinearFifo` | `std.Deque(T) = .empty`, `pushBack(gpa, x)`, `popFront()` |
+| `std.BoundedArray` | `std.ArrayList(T).initBuffer(&buffer)` + `appendAssumeCapacity` |
+| `std.io.getStdOut().writer()` | `std.Io.File.stdout().writer(io, &buffer)`, then `&w.interface` |
+| `std.io.fixedBufferStream` | `var w: std.Io.Writer = .fixed(&buf);` + `w.buffered()` |
+| `list.writer()` | `std.Io.Writer.Allocating = .init(gpa)`, `&aw.writer`, `aw.written()` |
+| `std.fs.cwd()` | `std.Io.Dir.cwd()`; every file, network and time call takes `io` |
+| `dir.readFileAlloc(gpa, path, max)` | `dir.readFileAlloc(io, path, gpa, .limited(max))` |
+| `std.time.Timer`, `milliTimestamp` | `std.Io.Timestamp.now(io, .awake)`, `.untilNow(io, .awake)` |
+| `std.Thread.Mutex` | `var m: std.Io.Mutex = .init; try m.lock(io); m.unlock(io);` |
+| `std.Thread.sleep(ns)` | `try io.sleep(.fromMilliseconds(1), .awake)` |
+| `std.net`, `crypto.random` | `std.Io.net` (needs `io`); `io.random(&b)`, `io.randomSecure(&b)` |
+| `@setCold(true)` | `@branchHint(.cold)` as the first statement of the block |
+| `GeneralPurposeAllocator`, `DebugAllocator` † | `init.gpa` (main); `std.heap.SafeAllocator` |
+| `argsAlloc`, `getenv` | `init.minimal.args.toSlice(arena)`, `init.environ_map.get(k)` |
+| `builtin.mode == .Debug` (compile error) | `.debug`, `.safe`, `.fast`, `.small` |
+| `@Type(.{ .int = ... })` | `@Int(.unsigned, 12)`, `@Struct`, `@Union`, `@Enum`, `@Tuple` |
+| `@typeInfo(T).Struct.fields`, `std.meta.fields` | `.@"struct".field_names`, `.field_types`, `.field_attrs` |
+| `std.builtin.Type` † | `std.lang.Type`: parallel slices per field (comptime.md section 3) |
+| `@intFromEnum`, `@enumFromInt` † | `@backingInt(e)`, `@fromBackingInt(n)` (also packed structs) |
+| `std.mem.indexOf*` | `std.mem.find`, `findScalar`, `findLast`, `findPos`, `findAny` |
+| `std.mem.copyForwards`, `copyBackwards` † | `@memmove(dest, source)`: the regions may overlap |
+| `std.fmt.bufPrint`, `allocPrint` † | `std.mem.print(&buf, fmt, args)`, `gpa.print(fmt, args)` |
+| `gpa.dupeZ(u8, s)` | `gpa.dupeSentinel(u8, s, 0)`; `std.mem.printSentinel(&buf, fmt, args, 0)` |
+| `testing.refAllDeclsRecursive(@This())` | `std.testing.refAllDecls(@This())` in each file with tests |
+| `format(self, fmt, opts, w)` | `fn format(self: T, w: *std.Io.Writer) std.Io.Writer.Error!void` |
+| `usingnamespace`, `async`/`await` | removed: re-export each decl; use `io.async`, `Io.Group` |
+| `var n: usize = undefined; n += 1;` | `var n: usize = 0;` (it compiles, but the read is illegal behavior) |
+
+## main and Io
+
+```zig
+const std = @import("std");
+
+pub fn main(init: std.process.Init) !u8 {
+    const io = init.io; // passed explicitly, like an allocator; `init.gpa` is the allocator
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_file = std.Io.File.stdout().writer(io, &stdout_buffer);
+    const out = &stdout_file.interface;
+    defer out.flush() catch {};
+    try out.print("{d} args\n", .{args.len});
+    return 0;
+}
+```
+
+- Library code takes `io: std.Io` and `gpa: std.mem.Allocator` as parameters; it makes neither.
+- A function that reads or writes takes `*std.Io.Reader` or `*std.Io.Writer`. A file gives
+  them (`var fr = file.reader(io, &buffer);`, then `&fr.interface`), memory gives
+  `.fixed(bytes)`, and `std.Io.Writer.Discarding` drops the bytes. `r.takeDelimiter('\n')`
+  returns a line or null; `takeInt` and `writeInt` take the type and the byte order (io 1, io 2).
+- `std.debug.print` locks stderr and drops write errors: for debugging, not for output. Verbs:
+  `{d}` number, `{s}` string, `{x}` hex, `{c}` byte, `{f}` calls `format`, `{any}`, `{t}` tag,
+  `{q}` quoted, `{B}` byte size, `{?d}` optional, `{!d}` error union; pad with `{d:>4}`, `{x:0>4}`.
+- Casts take the type from the destination: `const small: u16 = @intCast(n);`, or inline
+  `@as(u16, @intCast(n))`. A decl literal resolves in the result type, also through `?T` and
+  `E!T`: `= .empty`, `.fixed(&buf)`, `.{ .limit = .of(8) }`, `= try .initCapacity(gpa, 4)`
+  (lang 3).
+- An untyped `const flag = 1;` is a `comptime_int` that takes the result type (`bits |= flag`).
+  Give it a type (`const flag: c_int = 1;`) where the expression has none: `if (c) flag else 4`,
+  `var v = flag;`, `flag << shift`.
+- `std.fs.path` has a function per OS form (`resolveAllocPosix`, `resolveAllocWindows`,
+  `isAbsoluteWindows`, `dirnamePosix`) that runs on any host: one test covers both forms.
+- `for (items, 0..) |item, i|`, `for (0..n) |i|`, `for (&out, a, b) |*o, x, y|` (equal lengths).
+  `@splat(@splat('.'))` fills a nested array; `text[i..][0..n]` is a start and a length;
+  `const key, const value = std.mem.cutScalar(u8, text, '=').?;` splits once (lang 4).
+- `switch` is exhaustive. A labeled `switch` with `continue :sw next` is a dispatch loop. With
+  a union operand (`sw: switch (State{ .start = {} })`, `continue :sw .{ .digits = 0 }`) it is
+  a state machine whose states hold their own data (lang 2).
+
+## Core rules
+
+### Data layout (enforced)
+
+A change that breaks one of these is wrong even when it compiles and passes tests. Fix it, or
+get an explicit exception from the user and record it with the reason.
+
+1. Many-item records (nodes, tokens, instructions) live in `std.MultiArrayList(T)` or parallel
+   arrays, never one allocation per item. Children are `u32` indices; variable-size children
+   go in one shared `extra` array.
+2. A field that refers to another object is a typed index (`enum(u32) { none = maxInt(u32), _ }`)
+   or a generational handle, never `*T`, `?*T` or `[]*T`. Resolve it at the use site.
+3. Frames and stacks are arrays: a frame names its caller by index, and locals are a range in
+   one shared slot array.
+4. A pointer may live in a parameter or a local for one call, while nothing can grow or free
+   the storage. It must not stay in a field that outlives the call, cross a thread or point
+   into a growable array.
+
+5. Data that comes in variants is a `union(enum)` with a `switch`: each variant holds only its
+   own fields, the switch is exhaustive, and many values go in `std.MultiArrayList(U)` (tags
+   and payloads in two arrays). Lock the size with `comptime assert(@sizeOf(U) == N)`. Put the
+   methods on the union: `|*payload|` changes it in place, `u == .tag` tests the variant,
+   `std.meta.Tag(U)` is the tag enum, and `inline else => |payload, tag|` serves variants of
+   one shape (lang 1).
+
+Exception: a field may cache a pointer into storage that never moves, for a measured hot path,
+with one owner, one refresh function and an assert against the index. The conditions and the
+review commands are in performance-memory.md section 3.
+
+### Safety and asserts
+
+- Assert arguments, results and invariants, about two asserts per function. One property per
+  assert; write an implication as `if (a) assert(b);`.
+- `assert` is for programmer errors only. Data from outside gets an error value. In ReleaseFast
+  a failed assert is `unreachable`, so a wrong assert is illegal behavior.
+- Lock layouts and relations between constants: `comptime { assert(@sizeOf(Value) == 16); }`.
+- A function that can fail returns an error union `E!T`; a public function names its error
+  set (`error{ Empty, TooLarge }`, merged with `||`). `?T` is "absent is normal"; detail for a
+  person goes in a `?*Diagnostics` the caller passes (style-safety.md section 4).
+- Handle every error: `try`, `errdefer` on the line after the acquire (a statement, with no
+  capture), `catch |err| switch (err)` with named arms and `else => |rest| return rest` for
+  the errors that pass through (lang 7). Never `catch {}` and never `_ =` on an error union.
+- After the last fallible step of a state change: `errdefer comptime unreachable;`.
+- A stored result that can fail is a tagged union with a `ready` and a `failed` case; "no
+  value" is `?T`, so every value of `T` stays valid (style-safety.md section 4).
+
+### Control flow and limits
+
+- To wait, block on `Io.Event`, `Io.Condition` or a future, with one `Io.Timeout`. Short
+  parallel tasks go to `io.async` or `Io.Group` with one result slot each; every child process
+  gets a timeout (async-io.md section 3).
+- Put a limit on every loop, queue, buffer and input. Name it with the unit and the qualifier
+  last (`depth_max`, `timeout_ms_max`) and return a clear error at the limit.
+- No recursion by default: use a loop with a fixed-capacity stack. Recursion needs a `depth`
+  argument, an error at `depth_max` and a test that reaches the limit.
+- The parent function keeps the branches, the loops and the state; helpers are pure leaves.
+  Check this when a function passes about 70 lines; a flat `switch` or a table may be long.
+- Write positive conditions (`if (index < count)`) and nested `if`/`else`, not compound ones.
+- Store `u32` or smaller (fields, indices, counts). Use `usize` only where the language gives
+  it (slice `len`, `for (0..n)`, std and C APIs). Convert once with `@intCast`, next to the
+  limit that proves the fit. State the rounding: `@divExact`, `@divFloor`, `@divTrunc`, `@divCeil`.
+- Names: no abbreviations; `gpa` or `arena`, not `allocator`; follow the case convention of
+  the project. At most 100 columns; comments say why. A trailing comma after the last item of
+  a struct literal, an argument list or an array makes `zig fmt` put one item per line.
+
+### Memory and allocators
+
+- Every function that allocates takes the allocator, named by contract: `gpa` (the caller
+  frees), `arena` (freed in bulk), `scratch` (never escapes).
+- One lifetime, one owner: `var arena: std.heap.ArenaAllocator = .init(gpa);` with
+  `defer arena.deinit();`, and `_ = arena.reset(.retain_capacity);` between runs.
+- The steady-state path does not allocate. Reserve first (`ensureUnusedCapacity`, then
+  `appendAssumeCapacity`) or take the memory at init (`initBuffer` + `appendBounded`).
+- Hot loops: check the whole batch once, then loop with no error path. The compiler does not
+  make a full-width vector loop from a plain loop: write `@Vector` code for a hot scan.
+
+### Tests
+
+- Use `std.testing.allocator` (fails on a leak or a double free) and `std.testing.io`.
+- `try std.testing.expectEqual(3, actual);`: expected first; a literal takes the type of
+  `actual`.
+- Use `std.testing.expect*`, not `assert`: a release test run does not detect a failed `assert`.
+- Cover the error paths: `try std.testing.checkAllAllocationFailures(gpa, function, .{args});`.
+- A fast path (SIMD, table, cache) keeps its simple version as the reference. Test both on
+  seeded random input (`std.Random.DefaultPrng`), also with `-OReleaseFast`.
