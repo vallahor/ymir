@@ -121,6 +121,12 @@ fn sleep_ms(ms: c_int) void {
     _ = c.poll(undefined, 0, ms);
 }
 
+test "host: the wire id is the app's wire id" {
+    // The schema file stays byte-equal to the app's until the extensions join it; the id
+    // changes once then, with this test.
+    try testing.expectEqualStrings("604a29dd20369bf7", &host.wire_id());
+}
+
 test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -494,7 +500,7 @@ test "host oracle: the app forks main's current capture; a stale, repeated or ca
         var refusal: store.Refusal = .{};
         var db = try store.open(.session, path, .read_write, &refusal);
         defer db.close();
-        try db.exec("INSERT INTO setting (key, value, at) VALUES ('x-ymir/backend', '\"fake\"', 1)");
+        try db.exec("INSERT INTO setting (key, value, at) VALUES ('backend', '\"fake\"', 1)");
         try store.ensure(db, schema.in_place.agent_message, &refusal);
         var message_log: MessageLog = .{ .db = db };
         for ([_][]const u8{ "which db?", "after the request" }, 0..) |text, index| {
@@ -605,7 +611,7 @@ test "host oracle: the app forks main's current capture; a stale, repeated or ca
         // The setting row: the seed, the source and the generation.
         try testing.expectEqualStrings("{\"seed\":\"s_1#1@1\",\"source\":\"s_1\",\"generation\":1}", statement.column_text(0));
         statement.reset();
-        try statement.bind_text(1, "x-ymir/backend");
+        try statement.bind_text(1, "backend");
         try testing.expect(try statement.step());
         try testing.expectEqualStrings("\"fake\"", statement.column_text(0));
         // The capture's messages are the oracle's rows; the row after the capture is not.

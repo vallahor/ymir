@@ -105,6 +105,7 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
     const schema = try helpers.schema_fields(ev.arena, schema_json) orelse return .{};
     var fields: Fields = .{};
     if (t) |table| {
+        try positional(ev, table, schema);
         var key = NIL;
         // A table has fewer than 2^32 keys: the loop ends at its last one.
         while (value.table_next(&ev.o, table, key)) |next| {
@@ -137,6 +138,19 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
         try note.print(ev.arena, "(ignored unknown field{s}{s}; fields: {s})", .{ if (ignored.items.len > 1) "s " else " ", try std.mem.join(ev.arena, ", ", ignored.items), list });
     }
     return .{ .note = note.items, .dropped = ignored.items };
+}
+
+/// One positional value (t[1], no t[2]) and one required field not given: the value is that
+/// field, as tools.read{"a.c"} for tools.read{path="a.c"}.
+fn positional(ev: *Eval, t: TableId, schema: helpers.SchemaFields) LuaFailure!void {
+    if (schema.required.len != 1) return;
+    const one: Value = .{ .kind = .int, .u = .{ .i = 1 } };
+    const two: Value = .{ .kind = .int, .u = .{ .i = 2 } };
+    const v = value.raw_get(&ev.o, t, one);
+    if (v.kind == .nil or value.raw_get(&ev.o, t, two).kind != .nil) return;
+    if (value.raw_get_str(&ev.o, t, schema.required[0]).kind != .nil) return;
+    try value.raw_set_str(&ev.o, ev.arena, t, schema.required[0], v);
+    try value.raw_set(&ev.o, ev.arena, t, one, NIL);
 }
 
 fn is_option(key: []const u8) bool {
@@ -219,7 +233,7 @@ fn choices_of(arena: Allocator, schema: helpers.SchemaFields, k: []const u8) All
 
 /// The field k is a typo of (oldtext, comand, pth), or "". any: every field may be the one
 /// meant; else only the required and behavior fields.
-fn typo_of(k: []const u8, valid: []const []const u8, required: []const []const u8, any: bool) []const u8 {
+pub fn typo_of(k: []const u8, valid: []const []const u8, required: []const []const u8, any: bool) []const u8 {
     if (k.len > TYPO_LEN_MAX) return "";
     var lower_k: [TYPO_LEN_MAX]u8 = undefined;
     const lk = std.ascii.lowerString(&lower_k, k);
@@ -413,4 +427,9 @@ test "typo_of: a swap, one edit, and no near field" {
     try std.testing.expectEqualStrings("task", typo_of("taks", &valid, &.{"action"}, false));
     try std.testing.expectEqualStrings("action", typo_of("acton", &valid, &.{"action"}, false));
     try std.testing.expectEqualStrings("", typo_of("zzz", &valid, &.{"action"}, false));
+    // Distance 2 needs a field of 6 or more bytes; distance 1 one of 4 or more.
+    try std.testing.expectEqualStrings("action", typo_of("acton_", &valid, &.{}, true));
+    try std.testing.expectEqualStrings("", typo_of("tx", &valid, &.{}, true));
+    try std.testing.expectEqualStrings("text", typo_of("tex", &valid, &.{}, true));
+    try std.testing.expectEqualStrings("", typo_of("tsxx", &valid, &.{}, true));
 }

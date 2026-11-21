@@ -164,6 +164,21 @@ test "runner claude: backend: a turn runs in the claude child and ends with its 
     try testing.expect(count(lines, "\"kind\":\"agent_message\",\"status\":\"completed\"") == 1 and count(lines, "\"data\":{\"text\":\"fake claude: hi\"}") == 1 and count(lines, "\"status\":\"completed\",\"usage\"") == 1);
 }
 
+test "runner claude: init model: with no model setting, session/read shows the model of Claude's init line" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var runner = try fixture.open(.@"claude-code");
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try run_turn(&runner);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}");
+    const lines = fixture.out.written();
+    try testing.expectEqual(@as(usize, 1), count(lines, "{\"key\":\"model\",\"value\":\"claude-code/sonnet\",\"scope\":\"session\"}"));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"contextWindow\":200000"));
+}
+
 test "runner claude: missing: no claude on PATH fails the turn with the install text" {
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;

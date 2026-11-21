@@ -113,6 +113,29 @@ test "codemode: a call returns its text, the args drop expect, prints come first
     try testing.expect(std.mem.find(u8, r.result.details_json, "\"calls\":1") != null);
 }
 
+test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool raises the discovery text" {
+    const Want = struct { source: []const u8, text: []const u8 };
+    const cases = [_]Want{
+        // ALL_TOOLS: the tools a script may call, in catalog order (plan is a direct call only).
+        .{ .source = "return table.concat(ALL_TOOLS, ',')", .text = "read,write,bash,find" },
+        // TOOL_CATALOG: one table per catalog tool, the schema decoded.
+        .{ .source = "return #TOOL_CATALOG..' '..TOOL_CATALOG[1].name..' '..tostring(TOOL_CATALOG[1].nested)..' ['..TOOL_CATALOG[1].reason..'] '..type(TOOL_CATALOG[1].schema)", .text = "5 read true [] table" },
+        .{ .source = "local c = TOOL_CATALOG[5] return c.name..' '..tostring(c.nested)..' '..c.reason..' '..c.description..'|'..tostring(c.strict)..' '..tostring(c.fields)", .text = "plan false plan is a direct call only |false false" },
+        // _G reaches it too.
+        .{ .source = "return type(_G['TOOL_CATALOG'])", .text = "table" },
+        // A tool the script may not call: its signature says why.
+        .{ .source = "return signature('tools.plan')", .text = "plan: plan is a direct call only" },
+        // Not caught: the text has no position and no excerpt.
+        .{ .source = "signature('nope')", .text = "[script error]\nunknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
+    };
+    for (cases) |c| {
+        var r: Run = .init();
+        defer r.deinit();
+        try r.go(c.source, r.opts());
+        try testing.expectEqualStrings(c.text, r.result.text);
+    }
+}
+
 test "codemode: a script error and a syntax error quote their line" {
     var r: Run = .init();
     defer r.deinit();

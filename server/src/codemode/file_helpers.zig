@@ -24,6 +24,14 @@ pub const PREVIEW: u32 = 120;
 pub const TEXT_MAX: usize = 1_048_000;
 /// An insert anchor's statement spans at most these lines.
 pub const STATEMENT_LINES: u32 = 200;
+/// The most bytes of a file that one helper value holds (read_json, replace_all); read_all
+/// takes up to the raw read limit.
+pub const READ_WHOLE_MAX: usize = 1 << 20;
+
+/// The refusal of a file over READ_WHOLE_MAX.
+pub fn over_whole(arena: Allocator, path: []const u8, size: usize) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s} is {d} bytes: over the {d} limit of a whole read; page it with tools.read{{path=..., offset=N}}", .{ path, size, READ_WHOLE_MAX });
+}
 
 pub const REPLACE_USAGE =
     \\replace_all{find="old", with="new", glob="src/**/*.zig" or glob={"src/**/*.zig","docs/**/*.md"} or paths={...}, regex=false, expect=N, dry=false, kinds={"code"} (or "comment", "string")}
@@ -551,10 +559,12 @@ pub fn replace_all(arena: Allocator, files: Files, args: JsonValue) Failure!Outc
     var skipped: [3]u32 = .{ 0, 0, 0 };
     var total: u32 = 0;
     for (list.items) |path| {
-        if (path.len == 0 or outside(path)) return fail(arena, "replace_all: {s} is outside the project (use a relative path inside it)", .{path});
+        if (path.len == 0) return fail(arena, "replace_all: a path string is required", .{});
+        if (outside(path)) return fail(arena, "replace_all: {s} is outside the project (use a relative path inside it)", .{path});
         const read = try files.read(arena, path);
         if (read.binary) continue;
         if (read.err.len > 0) return fail(arena, "replace_all: {s}", .{read.err});
+        if (read.content.len > READ_WHOLE_MAX) return fail(arena, "replace_all: {s}", .{try over_whole(arena, path, read.content.len)});
         const comment = if (keep != null) try comment_of(arena, &table, path) else Comment{};
         const res = try replace_text(arena, comment, read.content, find, refs.repl, is_regex, refs.top, keep, &skipped);
         if (res.err.len > 0) return fail(arena, "replace_all: {s}\nNo file was written.", .{res.err});
@@ -717,7 +727,8 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
         var path = listed;
         while (std.mem.startsWith(u8, path, "./")) path = path[2..];
         if ((try seen.getOrPut(arena, path)).found_existing) continue;
-        if (path.len == 0 or outside(path)) return fail(arena, "edit_files: {s} is outside the project (use a relative path inside it)", .{path});
+        if (path.len == 0) return fail(arena, "edit_files: a path string is required", .{});
+        if (outside(path)) return fail(arena, "edit_files: {s} is outside the project (use a relative path inside it)", .{path});
         const read = try files.read(arena, path);
         if (read.binary) continue;
         if (read.err.len > 0) return fail(arena, "edit_files: {s}\nNo file was written.", .{read.err});

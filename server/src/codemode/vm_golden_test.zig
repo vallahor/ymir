@@ -1,13 +1,15 @@
 //! The recorded codemode golden: 60 scripts with the text and the calls the codemode
 //! evaluator must give on one fake catalog. A case that calls a helper this server does not
 //! have yet counts as not run, not as a failure. The diffs and the counts go to the metric file
-//! (metric.zig).
+//! (metric.zig). A case whose recording depends on the old evaluator's internals keeps its
+//! number and has the expected value of this server, with the reason in its `reason` field.
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const metric = @import("../metric.zig");
+const helpers = @import("helpers.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -20,16 +22,22 @@ const Row = struct {
     catalog: []const u8 = "",
     text: []const u8,
     calls: []const u8,
+    /// Why the expected value differs from the recording ("": it does not).
+    reason: []const u8 = "",
+    /// The exact bytes of the files of this case, by path, over the ones of FILES.
+    files: ?std.json.Value = null,
+    /// The later step that builds what this case needs ("": this one); such a case is not run.
+    later: []const u8 = "",
 };
 
-/// The tools of the golden catalog when a case gives none.
-const TOOL_NAMES = [_][]const u8{ "read", "write", "find", "bash", "grep", "plan", "msg", "worker", "claim", "git_state", "search_index", "lesson_store", "proc_stack", "code_outline", "check", "lsp", "worker_look", "db_query" };
+/// The tools of the golden catalog when a case gives none: the public tools of this server.
+const TOOL_NAMES = [_][]const u8{ "read", "write", "edit", "find", "ls", "bash", "grep", "plan", "msg", "worker", "claim", "check", "lsp" };
 
 fn effect_of(name: []const u8) catalog_module.Effect {
-    const Name = enum { write, claim, lesson_store, bash, check, plan, msg, worker };
+    const Name = enum { write, edit, claim, bash, check, plan, msg, worker };
     const known = std.meta.stringToEnum(Name, name) orelse return .read;
     return switch (known) {
-        .write, .claim, .lesson_store => .write,
+        .write, .edit, .claim => .write,
         .bash, .check => .process,
         .plan, .msg, .worker => .agents,
     };
@@ -54,6 +62,7 @@ const CHECK_TEXT =
 const Fake = struct {
     arena: Allocator,
     tools: []const Tool,
+    files: ?std.json.Value = null,
     calls: std.ArrayList(u8) = .empty,
     results: std.ArrayList(Result) = .empty,
 
@@ -67,12 +76,11 @@ const Fake = struct {
     }
 
     fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
-        _ = structured;
         _ = stop;
         const fake: *Fake = @ptrCast(@alignCast(context));
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
         const number = fake.results.items.len + 1;
-        const result = try answer(fake.arena, name, args_json, number);
+        const result = try answer(fake.arena, name, args_json, number, structured, fake.files);
         const id: CallId = @fromBackingInt(@intCast(fake.results.items.len));
         try fake.results.append(fake.arena, result);
         return id;
@@ -85,81 +93,159 @@ const Fake = struct {
     }
 };
 
+/// The coordination helpers of the golden: they write their calls to the fake's list, and each
+/// answer depends on the helper and the argument text.
+const Desk = struct {
+    fake: *Fake,
+
+    fn coordination(desk: *Desk) helpers.Coordination {
+        return .{ .context = desk, .call = call };
+    }
+
+    fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8) Allocator.Error!Result {
+        _ = arena;
+        const desk: *Desk = @ptrCast(@alignCast(context));
+        try desk.fake.calls.print(desk.fake.arena, "{s} {s}\n", .{ @tagName(helper), args_json });
+        return coordination_answer(helper, args_json);
+    }
+};
+
+const DB_ROWS = "{\"columns\":[\"n\",\"role\",\"tool\",\"text\",\"at\"],\"rows\":[{\"n\":1,\"role\":\"user\",\"tool\":\"\",\"text\":\"hi\\nthere\",\"at\":null},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"count\":2,\"more\":false,\"text\":\"n role\\n1 user\"}";
+
+fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
+    return switch (helper) {
+        .wait => if (has(args, "\"seconds\":7"))
+            .{ .text = "No mail after 7 s.", .details_json = "{\"outcome\":\"timeout\"}" }
+        else if (has(args, "\"mail\":true"))
+            .{ .text = "mail #4 from w1: done", .details_json = "{\"outcome\":\"found\",\"mail_id\":4}" }
+        else
+            .{ .text = "w1 · ended\n\nthe report\nline 2\nw2 · running", .details_json = "{\"runs\":[{\"id\":\"w1\",\"state\":\"ended\",\"reason\":\"pass\",\"report\":\"the report\\nline 2\"},{\"id\":\"w2\",\"state\":\"running\",\"reason\":\"working\"}]}" },
+        .plan => if (has(args, "\"title\""))
+            .{ .text = "plan P7", .details_json = "{\"plan\":7}" }
+        else if (has(args, "\"state\""))
+            .{ .text = "step done", .details_json = "{\"ended\":true,\"next_step\":2,\"plan\":7}" }
+        else
+            .{ .text = "plan P7: t\n  1. s · open" },
+        .start => .{ .text = "started yw_new", .details_json = "{\"run\":\"yw_new\",\"text\":\"started yw_new\"}" },
+        .close => .{ .text = "step 4 closed" },
+        .review => .{ .text = "review approve on step 2" },
+        .msg => if (has(args, "\"call\":true"))
+            .{ .text = "call #4 sent", .details_json = "{\"id\":4,\"state\":\"delivered\"}" }
+        else
+            .{ .text = "sent", .details_json = "{\"id\":3,\"state\":\"queued\"}" },
+        .query => .{ .text = "id\nw1", .details_json = "{\"rows\":[{\"id\":\"w1\"}],\"count\":1,\"more\":false,\"text\":\"id\\nw1\"}" },
+        .me => .{ .text = "w1", .details_json = "{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\":1,\"step\":2}" },
+        .parent => .{ .text = "no parent run", .failed = true },
+        .children, .siblings => .{ .text = "1 run", .details_json = "[{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\":1,\"step\":2}]" },
+        .db => if (has(args, "bad")) .{ .text = "db: near \"bad\": syntax error", .failed = true } else .{ .text = "n role\n1 user", .details_json = DB_ROWS },
+        .claim => if (has(args, "busy"))
+            .{ .text = "2 paths busy\nbusy: a.odin held by w1\r\nbusy: b.odin held by w2", .details_json = "{\"outcome\":\"busy\",\"count\":2}" }
+        else
+            .{ .text = "granted", .details_json = "{\"outcome\":\"granted\",\"count\":0}" },
+        .transcript => .{ .text = "#1 user: hi there\n#2 assistant [read,bash]: ok", .details_json = "{\"items\":[{\"n\":1,\"role\":\"user\",\"text\":\"hi\\nthere\"},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"more\":false}" },
+        else => .{ .text = "not a coordination helper", .failed = true },
+    };
+}
+
 fn has(args: []const u8, s: []const u8) bool {
     return std.mem.find(u8, args, s) != null;
 }
 
-fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize) Allocator.Error!Result {
+fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, structured: bool, files: ?std.json.Value) Allocator.Error!Result {
     const eql = std.mem.eql;
     if (eql(u8, name, "bash") and has(args, "\"fail\"")) return .{ .text = "bash failed", .failed = true };
-    if (eql(u8, name, "read") and has(args, "\"raw\":true") and has(args, "\"a.txt\"")) return page(arena, args);
+    if (eql(u8, name, "read") and has(args, "\"raw\":true")) return raw(arena, args, files);
+    if (eql(u8, name, "read") and structured and has(args, "\"a.txt\"")) return .{ .text = "a.txt: 10 lines", .details_json = "{\"path\":\"a.txt\",\"first\":1,\"last\":10,\"total\":10,\"lines\":[\"l1\",\"l2\",\"l3\",\"l4\",\"l5\",\"l6\",\"l7\",\"l8\",\"l9\",\"l10\"]}" };
     if (eql(u8, name, "bash") and has(args, "__FOUND__")) return .{ .text = "__FOUND__ 2\n__LINE__ 7:ready now\nlog a\nlog b" };
     if (eql(u8, name, "bash") and has(args, "awk 'END") and has(args, "'run.log'")) return .{ .text = "12\nalpha\nbeta" };
     if (eql(u8, name, "bash") and has(args, "grep -n") and has(args, "run.log")) return .{ .text = "4:foo one\n9:foo two" };
     if (eql(u8, name, "bash") and has(args, "ps -eo")) return .{ .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30" };
-    if (eql(u8, name, "code_outline") and has(args, "\"refs\"")) {
-        const py = if (has(args, "mixed")) ",{\"path\":\"c.py\",\"line\":1,\"kind\":\"use\"}" else "";
-        return .{ .text = try std.fmt.allocPrint(arena, "{{\"items\":[{{\"path\":\"a.odin\",\"line\":3,\"kind\":\"definition\"}},{{\"path\":\"b.odin\",\"line\":5,\"kind\":\"call\"}},{{\"path\":\"a.odin\",\"line\":9,\"kind\":\"use\"}}{s}],\"text\":\"outline {d}\"}}", .{ py, number }) };
-    }
     if (eql(u8, name, "lsp") and has(args, "lspok")) return .{ .text = "3 references in 2 files" };
-    if (eql(u8, name, "git_state") or eql(u8, name, "search_index") or eql(u8, name, "lesson_store") or eql(u8, name, "code_outline")) {
-        return .{ .text = try std.fmt.allocPrint(arena, "{{\"text\":\"{s} result {d}\",\"args\":{s},\"items\":[1,2]}}", .{ name, number, args }) };
-    }
     if (eql(u8, name, "grep") and has(args, "near")) return .{ .text = "5:a\n6:b\r\n30:c\n" };
-    if (eql(u8, name, "grep") and has(args, "ctxmulti")) return .{ .text = "a.odin-3-x\na.odin:4:ctxmulti y\na.odin-5-z\na.odin-9-far\n--\nb:c.odin:9:Q\nb:c.odin-10-w\r\n[12 more lines; 40 of 52 shown]\n" };
-    if (eql(u8, name, "grep") and has(args, "ctxone")) return .{ .text = "2-pre\n3:one ctxone\n4-mid\n5:two\n6-post\n--\n20:three\nNo matches\n[more lines]\n" };
-    if (eql(u8, name, "grep") and has(args, "hit")) return .{ .text = "a.odin:12:x\n7: y\n:3:z\nb:c:9:w\n99999999999999999999:q" };
+    // The grep tool gives its structured items in the details: the match rows, with the
+    // definition that holds each one when expand=definition.
+    if (eql(u8, name, "grep") and has(args, "ctxmulti")) return .{
+        .text = "a.odin-3-x\na.odin:4:ctxmulti y\na.odin-5-z\na.odin-9-far\n--\nb:c.odin:9:Q\nb:c.odin-10-w\r\n[12 more lines; 40 of 52 shown]\n",
+        .details_json = if (structured) "{\"items\":[{\"path\":\"a.odin\",\"line\":4,\"col\":1,\"text\":\"ctxmulti y\"},{\"path\":\"b:c.odin\",\"line\":9,\"col\":1,\"text\":\"Q\"}],\"truncated\":true}" else "",
+    };
+    if (eql(u8, name, "grep") and has(args, "ctxone")) return .{
+        .text = "2-pre\n3:one ctxone\n4-mid\n5:two\n6-post\n--\n20:three\nNo matches\n[more lines]\n",
+        .details_json = if (structured) "{\"items\":[{\"path\":\"a.odin\",\"line\":3,\"col\":5,\"text\":\"one ctxone\"},{\"path\":\"a.odin\",\"line\":5,\"col\":1,\"text\":\"two\"},{\"path\":\"a.odin\",\"line\":20,\"col\":1,\"text\":\"three\"}],\"truncated\":true}" else "",
+    };
+    if (eql(u8, name, "grep") and structured and has(args, "\"pattern\":\"\\\\b")) return refs_grep(arena, args);
+    if (eql(u8, name, "grep") and has(args, "hit")) return .{
+        .text = "a.odin:12:x\n7: y\n:3:z\nb:c:9:w\n99999999999999999999:q",
+        .details_json = if (!structured) "" else if (has(args, "\"expand\":\"definition\""))
+            "{\"items\":[{\"path\":\"a.odin\",\"line\":12,\"col\":1,\"text\":\"x\",\"def\":{\"name\":\"hit_fn\",\"kind\":\"function\",\"first\":10,\"last\":14}},{\"path\":\"a.odin\",\"line\":13,\"col\":1,\"text\":\"y\",\"def\":{\"name\":\"hit_fn\",\"kind\":\"function\",\"first\":10,\"last\":14}},{\"path\":\"b:c\",\"line\":9,\"col\":1,\"text\":\"w\"}],\"truncated\":false}"
+        else
+            "{\"items\":[{\"path\":\"a.odin\",\"line\":12,\"col\":1,\"text\":\"x\"},{\"path\":\"a.odin\",\"line\":13,\"col\":1,\"text\":\"y\"},{\"path\":\"b:c\",\"line\":9,\"col\":1,\"text\":\"w\"}],\"truncated\":false}",
+    };
     if (eql(u8, name, "check") and has(args, "none")) return .{ .text = "no check for: a.txt" };
     if (eql(u8, name, "check") and has(args, "diag")) return .{ .text = CHECK_TEXT };
-    if (eql(u8, name, "find") and has(args, "many")) return .{ .text = "summary: 10001 files in 1 folder\nshown: 1 of 10001 files (limit=10001 shows all)\n\"src/\"[1]: a.txt" };
-    if (eql(u8, name, "find") and has(args, "none")) return .{ .text = "No files" };
-    if (eql(u8, name, "find")) return .{ .text = "summary: 3 files in 1 folder\n\"src/\"[3]: a.txt,bin.dat,b.txt" };
-    if (eql(u8, name, "read") and has(args, "\"raw\":true")) {
-        if (raw(args)) |r| return r;
-    }
-    if (eql(u8, name, "read") and has(args, "bin.dat")) return .{ .text = "bin.dat is a binary file", .failed = true };
-    if (eql(u8, name, "read") and has(args, "gone")) return .{ .text = "gone.txt: no such file", .failed = true };
+    if (eql(u8, name, "find") and has(args, "many")) return .{ .text = "summary: 10001 files in 1 folder\nshown: 1 of 10001 files (limit=10001 shows all)\n\"src/\"[1]: a.txt", .details_json = if (structured) "{\"paths\":[\"src/a.txt\"],\"total\":10001,\"truncated\":true}" else "" };
+    if (eql(u8, name, "find") and has(args, "none")) return .{ .text = "No files", .details_json = if (structured) "{\"paths\":[],\"total\":0,\"truncated\":false}" else "" };
+    if (eql(u8, name, "find")) return .{ .text = "summary: 3 files in 1 folder\n\"src/\"[3]: a.txt,bin.dat,b.txt", .details_json = if (structured) "{\"paths\":[\"src/a.txt\",\"src/bin.dat\",\"src/b.txt\"],\"total\":3,\"truncated\":false}" else "" };
     if (eql(u8, name, "claim") and has(args, "busy")) return .{ .text = "busy: a.odin held by w1\nother\r\nbusy: b.odin held by w2\n" };
     if (control(name, args)) |r| return r;
+    if (eql(u8, name, "grep") and structured) return .{ .text = try std.fmt.allocPrint(arena, "grep result {d}: {s}\nline two", .{ number, args }), .details_json = "{\"items\":[],\"truncated\":false}" };
     return .{ .text = try std.fmt.allocPrint(arena, "{s} result {d}: {s}\nline two", .{ name, number, args }) };
 }
 
-/// The number after `key` in the argument text (0: none).
-fn number_after(args: []const u8, key: []const u8) usize {
-    const at = std.mem.find(u8, args, key) orelse return 0;
-    var n: usize = 0;
-    for (args[at + key.len ..]) |c| {
-        if (c < '0' or c > '9') break;
-        n = n * 10 + (c - '0');
+/// A word grep of refs: the definition of the name, a call and a use, in two files.
+fn refs_grep(arena: Allocator, args: []const u8) Allocator.Error!Result {
+    const Args = struct { pattern: []const u8 };
+    const parsed = std.json.parseFromSliceLeaky(Args, arena, args, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => Args{ .pattern = "\\bx\\b" },
+    };
+    const word = parsed.pattern[2 .. parsed.pattern.len - 2];
+    return .{
+        .text = try std.fmt.allocPrint(arena, "a.odin:3:{0s} :: proc() {{  [in {0s} 3-8]\nb.odin:5:  {0s}(1)\na.odin:9:x := {0s}  [in other 9-12]", .{word}),
+        .details_json = try std.fmt.allocPrint(arena, "{{\"items\":[{{\"path\":\"a.odin\",\"line\":3,\"col\":1,\"text\":\"{0s} :: proc() {{\",\"def\":{{\"name\":\"{0s}\",\"kind\":\"proc\",\"first\":3,\"last\":8}}}},{{\"path\":\"b.odin\",\"line\":5,\"col\":3,\"text\":\"  {0s}(1)\"}},{{\"path\":\"a.odin\",\"line\":9,\"col\":6,\"text\":\"x := {0s}\",\"def\":{{\"name\":\"other\",\"kind\":\"proc\",\"first\":9,\"last\":12}}}}],\"truncated\":false}}", .{word}),
+    };
+}
+
+/// The exact bytes a raw read (`raw=true`) gives, by path.
+const FILES = [_]struct { []const u8, []const u8 }{
+    .{ "a.txt", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n" },
+    .{ "l.txt", "x\r\ny\nz" },
+    .{ "k.jsonl", "\"x\"\n\n" },
+    .{ "j.jsonl", "{\"a\":1}\n \t\r\n[2,3]\nnot json" },
+};
+
+/// The bytes of a file that no case names.
+const FILE_DEFAULT = "line two";
+
+/// The failed raw reads: a part of the path and the failure text.
+const FILES_FAILED = [_]struct { []const u8, []const u8 }{
+    .{ "bin.dat", "bin.dat is a binary file" },
+    .{ "gone", "gone.txt: no such file" },
+    .{ "e.txt", "e.txt: read failed" },
+    .{ "missing", "missing: no such file" },
+};
+
+/// A raw read: the exact bytes in details.content, a failure, or (bad.txt) an answer with no
+/// content. The files of the case come before FILES.
+fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Error!Result {
+    const Args = struct { path: []const u8 = "" };
+    const parsed = std.json.parseFromSliceLeaky(Args, arena, args, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => Args{},
+    };
+    const path = parsed.path;
+    for (FILES_FAILED) |f| {
+        if (has(path, f[0])) return .{ .text = f[1], .failed = true };
     }
-    return n;
-}
-
-/// A raw read page of a 10-line file (lines "l1".."l10"), at most 5 lines a page: the header
-/// "first 0 total byte".
-fn page(arena: Allocator, args: []const u8) Allocator.Error!Result {
-    const first = @max(number_after(args, "\"offset\":"), 1);
-    const limit = number_after(args, "\"limit\":");
-    var b: std.ArrayList(u8) = .empty;
-    try b.print(arena, "{d} 0 10 99\n", .{first});
-    var n = first;
-    while (n < @min(first + @min(limit, 5), 11)) : (n += 1) try b.print(arena, "l{d}\n", .{n});
-    return .{ .text = b.items };
-}
-
-/// Raw read pages for lines and jsonl ("first last total byte", then the lines): two pages a
-/// file, or a failure.
-fn raw(args: []const u8) ?Result {
-    if (has(args, "\"j.jsonl\"") and has(args, "\"offset\":1,")) return .{ .text = "1 3 4 20\n{\"a\":1}\n \t\r\n[2,3]" };
-    if (has(args, "\"j.jsonl\"")) return .{ .text = "4 4 4 30\nnot json" };
-    if (has(args, "\"k.jsonl\"")) return .{ .text = "1 2 2 9\n\"x\"\n\n" };
-    if (has(args, "\"l.txt\"") and has(args, "\"offset\":1,")) return .{ .text = "1 2 3 9\nx\r\ny" };
-    if (has(args, "\"l.txt\"")) return .{ .text = "3 3 3 12\nz" };
-    if (has(args, "\"e.txt\"") and has(args, "\"offset\":1,")) return .{ .text = "1 1 2 5\nq" };
-    if (has(args, "\"e.txt\"")) return .{ .text = "e.txt: read failed", .failed = true };
-    if (has(args, "\"missing\"")) return .{ .text = "missing: no such file", .failed = true };
-    if (has(args, "\"bad.txt\"")) return .{ .text = "zzz\nq" };
-    return null;
+    if (std.mem.eql(u8, path, "bad.txt")) return .{ .text = "zzz\nq" };
+    var content: []const u8 = FILE_DEFAULT;
+    for (FILES) |f| {
+        if (std.mem.eql(u8, path, f[0])) content = f[1];
+    }
+    if (files) |own| {
+        if (own.object.get(path)) |c| content = c.string;
+    }
+    const details = std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = content }, .{}) catch return error.OutOfMemory;
+    return .{ .text = content, .details_json = details };
 }
 
 /// The worker, plan and db tools as their owners answer: text, and the outcome as details.
@@ -175,12 +261,6 @@ fn control(name: []const u8, args: []const u8) ?Result {
     if (eql(u8, name, "plan") and has(args, "\"action\":\"create\"")) return .{ .text = "plan P7", .details_json = "{\"plan\":7}" };
     if (eql(u8, name, "plan") and has(args, "\"action\":\"decide\"")) return .{ .text = "decision D3", .details_json = "{\"decision\":3}" };
     if (eql(u8, name, "plan") and has(args, "\"state\":\"done\"")) return .{ .text = "step done", .details_json = "{\"ended\":true,\"next_step\":2,\"next_owner\":\"\",\"plan\":7}" };
-    if (eql(u8, name, "worker_look") and has(args, "\"action\":\"result\"") and has(args, "yw_r1")) return .{ .text = "{\"result\":{\"status\":\"pass\",\"summary\":\"s\"}}" };
-    if (eql(u8, name, "worker_look") and has(args, "\"action\":\"result\"")) return .{ .text = "no result", .failed = true };
-    if (eql(u8, name, "worker_look") and has(args, "\"action\":\"report\"")) return .{ .text = "{\"line\":\"pass: s\",\"status\":\"pass\",\"issues\":null}" };
-    if (eql(u8, name, "worker_look")) return .{ .text = "{\"text\":\"look\",\"id\":null,\"n\":1}" };
-    if (eql(u8, name, "db_query") and has(args, "bad")) return .{ .text = "not json" };
-    if (eql(u8, name, "db_query")) return .{ .text = "{\"columns\":[\"n\",\"role\",\"tool\",\"text\",\"at\"],\"rows\":[{\"n\":1,\"role\":\"user\",\"tool\":\"\",\"text\":\"hi\\nthere\",\"at\":null},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"count\":2,\"more\":false,\"text\":\"n role\\n1 user\"}" };
     return null;
 }
 
@@ -218,30 +298,11 @@ fn not_run(text: []const u8) bool {
         "attempt to call a nil value (global '",
         "bad argument #1 to 'pcall' (function expected, got nil)",
         "is no tool (field '",
-        "no tool or helper of that name",
     };
     for (MISSING) |m| {
         if (has(text, m)) return true;
     }
     return false;
-}
-
-const PRELUDE_ID = "[string \"ymir-prelude\"]:";
-
-/// The text with each prelude line number as N: the helpers' own line numbers are not part of
-/// what a script sees.
-fn without_prelude_lines(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var rest = text;
-    while (std.mem.find(u8, rest, PRELUDE_ID)) |at| {
-        try out.appendSlice(arena, rest[0 .. at + PRELUDE_ID.len]);
-        var end = at + PRELUDE_ID.len;
-        while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') end += 1;
-        try out.append(arena, 'N');
-        rest = rest[end..];
-    }
-    try out.appendSlice(arena, rest);
-    return out.items;
 }
 
 /// The bytes of a diff line: an escaped window fits a metric line.
@@ -276,14 +337,15 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const row = try std.json.parseFromSliceLeaky(Row, arena, line, .{ .ignore_unknown_fields = true });
-        var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, row.catalog) };
+        var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, row.catalog), .files = row.files };
+        var desk: Desk = .{ .fake = &fake };
         var stop: std.atomic.Value(bool) = .init(false);
-        const result = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, .{ .stop = &stop });
-        const same_text = std.mem.eql(u8, try without_prelude_lines(arena, row.text), try without_prelude_lines(arena, result.text));
+        const result = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, .{ .stop = &stop, .coordination = desk.coordination() });
+        const same_text = std.mem.eql(u8, row.text, result.text);
         const same_calls = std.mem.eql(u8, row.calls, fake.calls.items);
         if (same_text and same_calls) {
             passed += 1;
-        } else if (not_run(result.text)) {
+        } else if (row.later.len > 0 or not_run(result.text)) {
             skipped += 1;
             try metric.line("vm_golden {d}: not run", .{number});
         } else {

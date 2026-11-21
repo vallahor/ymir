@@ -141,6 +141,13 @@ pub fn display(context: *const Context, full: []const u8) []const u8 {
     return full;
 }
 
+/// The refusal of a raw read over RAW_BYTES_MAX (read_all's limit): the size and the ways to
+/// read the file in parts.
+fn raw_too_big(arena: std.mem.Allocator, context: *const Context, full: []const u8, shown_path: []const u8) error{OutOfMemory}!Result {
+    const size = if (Io.Dir.cwd().statFile(context.io, full, .{})) |stat| stat.size else |_| RAW_BYTES_MAX + 1;
+    return fail(arena, "{s} is {d} bytes, over the {d} of read_all, nothing read: stream it with for l, n in lines(path) do ... end (any size), or page it with tools.read{{path=..., offset=N, limit=M}}", .{ shown_path, size, RAW_BYTES_MAX });
+}
+
 pub fn file_error(arena: std.mem.Allocator, path: []const u8, err: anyerror) error{OutOfMemory}!Result {
     return switch (err) {
         error.FileNotFound => fail(arena, "{s}: no such file", .{path}),
@@ -184,10 +191,13 @@ pub fn read(arena: std.mem.Allocator, context: *const Context, args: Args, struc
     const full = try resolve(arena, context, path);
     const shown_path = display(context, full);
     const raw = args.boolean("raw");
-    const bytes = load(arena, context, full, if (raw) RAW_BYTES_MAX else FILE_BYTES_MAX) catch |err| return file_error(arena, shown_path, err);
+    const bytes = load(arena, context, full, if (raw) RAW_BYTES_MAX else FILE_BYTES_MAX) catch |err| switch (err) {
+        error.StreamTooLong, error.FileTooBig => return if (raw) raw_too_big(arena, context, full, shown_path) else file_error(arena, shown_path, err),
+        else => return file_error(arena, shown_path, err),
+    };
     if (try is_binary(arena, bytes)) return fail(arena, "{s} is a binary file ({d} bytes)", .{ shown_path, bytes.len });
     if (raw) {
-        if (bytes.len > RAW_BYTES_MAX) return fail(arena, "{s} is larger than {d} MiB", .{ shown_path, RAW_BYTES_MAX >> 20 });
+        if (bytes.len > RAW_BYTES_MAX) return raw_too_big(arena, context, full, shown_path);
         const details = if (structured) try json(arena, .{ .path = shown_path, .content = bytes }) else "";
         return .{ .text = bytes, .details_json = details };
     }
@@ -657,6 +667,12 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
     const binary = try fixture.call(read, "{\"path\":\"b.bin\",\"raw\":true}", true);
     try testing.expect(binary.failed);
     try testing.expectEqualStrings("b.bin is a binary file (3 bytes)", binary.text);
+    const big = try fixture.arena_state.allocator().alloc(u8, RAW_BYTES_MAX + 1);
+    @memset(big, 'x');
+    try fixture.put("big.txt", big);
+    const over = try fixture.call(read, "{\"path\":\"big.txt\",\"raw\":true}", true);
+    try testing.expect(over.failed);
+    try testing.expectEqualStrings("big.txt is 8388609 bytes, over the 8388608 of read_all, nothing read: stream it with for l, n in lines(path) do ... end (any size), or page it with tools.read{path=..., offset=N, limit=M}", over.text);
     const missing = try fixture.call(read, "{\"path\":\"none.txt\"}", false);
     try testing.expectEqualStrings("none.txt: no such file", missing.text);
 }

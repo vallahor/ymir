@@ -438,7 +438,7 @@
       "type": "object"
     },
     "Event_Type": {
-      "enum": ["session.updated", "turn.started", "turn.completed", "item.started", "item.delta", "item.updated", "item.completed", "queue.updated", "request.opened", "request.resolved", "settings.updated", "inbox.updated", "worker.updated", "presence.updated", "status.updated", "stats.updated", "usage", "resync", "x-ymir/pty.output", "x-ymir/oracle"],
+      "enum": ["session.updated", "turn.started", "turn.completed", "item.started", "item.delta", "item.updated", "item.completed", "queue.updated", "request.opened", "request.resolved", "settings.updated", "inbox.updated", "worker.updated", "presence.updated", "status.updated", "stats.updated", "resync", "x-ymir/pty.output", "x-ymir/oracle"],
       "type": "string"
     },
     "File_Change_Data": {
@@ -2989,73 +2989,6 @@
       "required": ["input", "output", "cache_read", "cache_write", "cost"],
       "type": "object"
     },
-    "Usage_Count": {
-      "properties": {
-        "cache_read": {
-          "type": "integer"
-        },
-        "cache_write": {
-          "type": "integer"
-        },
-        "calls": {
-          "type": "integer"
-        },
-        "cost": {
-          "type": "number"
-        },
-        "input": {
-          "type": "integer"
-        },
-        "output": {
-          "type": "integer"
-        }
-      },
-      "required": ["input", "output", "cache_read", "cache_write", "calls"],
-      "type": "object"
-    },
-    "Usage_Data": {
-      "properties": {
-        "call": {
-          "$ref": "#/$defs/Usage_Count"
-        },
-        "model": {
-          "type": "string"
-        },
-        "parent": {
-          "type": "string"
-        },
-        "point": {
-          "$ref": "#/$defs/Usage_Point"
-        },
-        "run": {
-          "type": "string"
-        },
-        "run_total": {
-          "$ref": "#/$defs/Usage_Count"
-        },
-        "session": {
-          "type": "string"
-        },
-        "tree_total": {
-          "$ref": "#/$defs/Usage_Count"
-        },
-        "turns": {
-          "type": "integer"
-        },
-        "wall_ms": {
-          "type": "integer"
-        },
-        "worker": {
-          "type": "string"
-        }
-      },
-      "required": ["run", "session", "parent", "worker", "model", "point", "call", "turns", "wall_ms", "run_total", "tree_total"],
-      "type": "object"
-    },
-    "Usage_Point": {
-      "enum": ["call", "end", "hold"],
-      "type": "string"
-    },
     "User_Message_Data": {
       "properties": {
         "client": {
@@ -3534,12 +3467,6 @@
         "$ref": "#/$defs/Turn"
       },
       "durable": true
-    },
-    "usage": {
-      "data": {
-        "$ref": "#/$defs/Usage_Data"
-      },
-      "durable": false
     },
     "worker.updated": {
       "data": {

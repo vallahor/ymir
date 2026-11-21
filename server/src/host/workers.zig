@@ -339,7 +339,7 @@ fn open_plugins(h: *Host, project: *Project, root: []const u8) void {
     if (project.plugins.reload(arena) catch null) |why| std.log.warn("plugins: no limit plugin loads: {s}", .{why});
 }
 
-/// Sends a usage event to the subscribers of the run's session (not durable).
+/// Sends an `x-ymir/usage` event to the subscribers of the run's session (not durable).
 fn publish_usage(context: *anyopaque, data: *const protocol.UsageData) void {
     const project: *Project = @ptrCast(@alignCast(context));
     const h = project.h;
@@ -349,7 +349,7 @@ fn publish_usage(context: *anyopaque, data: *const protocol.UsageData) void {
         fn build(host_ptr: *Host, out: *std.Io.Writer, usage: *const protocol.UsageData) codec.EncodeError!void {
             try out.writeAll(host.EVENT_PREFIX ++ "{\"session\":");
             try host.quote(out, usage.session);
-            try out.writeAll(",\"type\":\"usage\",\"at\":");
+            try out.writeAll(",\"type\":\"x-ymir/usage\",\"at\":");
             try host.write_at(host_ptr, out);
             try out.writeAll(",\"data\":");
             try codec.encode(out, usage.*);

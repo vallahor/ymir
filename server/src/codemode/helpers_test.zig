@@ -1,11 +1,13 @@
 //! The codemode helpers against a fake catalog: one case per rule and per error text. Each
 //! case is a script, the text it gives and, when it matters, the calls it makes.
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const helpers = @import("helpers.zig");
+const file_helpers = @import("file_helpers.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -21,7 +23,14 @@ const TOOLS = [_]Tool{
     .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
     .{ .name = "check", .description = "", .schema_json = "{}", .effect = .read },
     .{ .name = "msg", .description = "", .schema_json = "{}", .effect = .agents },
+    .{ .name = "probe", .description = "", .schema_json = PROBE_SCHEMA, .effect = .read, .strict = true },
 };
+
+/// A strict tool: mode is required and has choices; path and limit are behavior fields; offset
+/// is not.
+const PROBE_SCHEMA =
+    \\{"type":"object","properties":{"mode":{"enum":["a","b"]},"path":{"type":"string"},"limit":{"type":"integer"},"offset":{"type":"integer"}},"required":["mode"]}
+;
 
 /// One answer of the fake: the first rule whose tool is `name` and whose argument text holds
 /// `has` gives the result.
@@ -29,6 +38,7 @@ const Rule = struct { name: []const u8, has: []const u8, text: []const u8 = "", 
 
 const RULES = [_]Rule{
     .{ .name = "read", .has = "\"missing\"", .text = "missing: no such file", .failed = true },
+    .{ .name = "read", .has = "\"bin.dat\"", .text = "bin.dat is a binary file (3 bytes)", .failed = true },
     .{ .name = "read", .has = "\"a.txt\"", .details = "{\"path\":\"a.txt\",\"content\":\"l1\\nl2\\r\\nl3\\n\"}" },
     .{ .name = "read", .has = "\"b.json\"", .details = "{\"path\":\"b.json\",\"content\":\"{\\\"k\\\":[1,2]}\"}" },
     .{ .name = "read", .has = "\"c.jsonl\"", .details = "{\"path\":\"c.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n[2]\\nnot json\\n\"}" },
@@ -37,7 +47,8 @@ const RULES = [_]Rule{
     .{ .name = "read", .has = "\"region\":6", .text = "function alpha · a.zig:5-7 · 3 lines", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
     .{ .name = "read", .has = "\"region\":90", .text = "a.zig:90 is outside every definition", .failed = true },
     .{ .name = "read", .has = "\"outline\":true", .text = "path: a.zig\nsummary: 3 definitions, 7 lines (zig)", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"S\",\"kind\":\"struct\",\"first\":1,\"last\":3,\"depth\":0},{\"path\":\"a.zig\",\"name\":\"go\",\"kind\":\"method\",\"first\":2,\"last\":2,\"depth\":1},{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
-    .{ .name = "grep", .has = "\\\\bS\\\\.go\\\\b", .text = "a.zig:6: S.go();  [in alpha 5-7: fn alpha() void {]", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"S.go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}}]}" },
+    .{ .name = "grep", .has = "\\\\bgo\\\\b", .text = "a.zig:2: fn go() void {}  [in go 2-2]", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":4,\"text\":\"fn go() void {}\",\"def\":{\"name\":\"go\",\"kind\":\"method\",\"first\":2,\"last\":2}},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    S.go ();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}},{\"path\":\"b.zig\",\"line\":4,\"col\":9,\"text\":\"const f = go;\"},{\"path\":\"c.zig\",\"line\":1,\"col\":1,\"text\":\"go(); ago(); go;\"},{\"path\":\"b.zig\",\"line\":5,\"col\":1,\"text\":\"go_on(); go\"}]}" },
+    .{ .name = "grep", .has = "\\\\bm\\\\$\\\\b", .text = "No matches", .details = "{\"items\":[]}" },
     .{ .name = "grep", .has = "\"literal\":true", .text = "3 hits", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"go\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}},{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}},{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"truncated\":false}" },
     .{ .name = "check", .has = "a.zig", .text = "1 error", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":1}]}", .failed = true },
     .{ .name = "bash", .has = "-ge 1 ]", .text = "__TIMEOUT__ 1\nlog a", .details = "{\"exit\":0}" },
@@ -46,10 +57,16 @@ const RULES = [_]Rule{
     .{ .name = "bash", .has = "grep -n", .text = "4:foo one\n9:foo two", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "ps -eo", .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30\n  303   101    00:01    64 ps -eo pid=,ppid=,etime=,rss=,args=", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "make fail", .text = "err1\nerr2", .details = "{\"exit\":2}", .failed = true },
+    .{ .name = "bash", .has = "py-spy dump", .text = "Thread_0: main\n  frame 1", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 
 fn answer(arena: Allocator, name: []const u8, args: []const u8) Allocator.Error!Result {
+    if (std.mem.eql(u8, name, "read") and std.mem.find(u8, args, "\"big.json\"") != null) {
+        const content = try arena.alloc(u8, file_helpers.READ_WHOLE_MAX + 1);
+        @memset(content, '1');
+        return .{ .text = "", .details_json = try std.fmt.allocPrint(arena, "{{\"path\":\"big.json\",\"content\":\"{s}\"}}", .{content}) };
+    }
     for (RULES) |rule| {
         if (std.mem.eql(u8, rule.name, name) and std.mem.find(u8, args, rule.has) != null) {
             return .{ .text = rule.text, .details_json = rule.details, .failed = rule.failed };
@@ -100,6 +117,11 @@ const Desk = struct {
     fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8) Allocator.Error!Result {
         const desk: *Desk = @ptrCast(@alignCast(context));
         desk.seen = try std.fmt.allocPrint(desk.arena, "{s} {s}", .{ @tagName(helper), args_json });
+        if (helper == .claim) {
+            if (std.mem.find(u8, args_json, "busy") != null) return .{ .text = try arena.dupe(u8, "2 paths busy\nbusy: a held by w1\r\nbusy: b held by w2"), .details_json = try arena.dupe(u8, "{\"outcome\":\"busy\",\"count\":2}") };
+            if (std.mem.find(u8, args_json, "closed") != null) return .{ .text = try arena.dupe(u8, "the claim store is closed"), .details_json = "" };
+            return .{ .text = try arena.dupe(u8, "granted"), .details_json = try arena.dupe(u8, "{\"outcome\":\"granted\",\"count\":0}") };
+        }
         return .{ .text = try arena.dupe(u8, "sent"), .details_json = try arena.dupe(u8, "{\"id\":3,\"state\":\"queued\"}") };
     }
 };
@@ -153,13 +175,28 @@ test "codemode helpers: lines, read_json and jsonl read exact bytes" {
         .{ .source = "local t = {} for l, n in lines('a.txt') do t[#t+1] = n..'='..l end return table.concat(t, ',')", .text = "1=l1,2=l2,3=l3", .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n" },
         .{ .source = "local t = {} for l in lines('x\\ny') do t[#t+1] = l end return table.concat(t, ',')", .text = "x,y", .calls = "" },
         .{ .source = "return select(2, pcall(lines, 'missing'))", .text = "lines(missing): missing: no such file" },
-        .{ .source = "return select(2, pcall(lines, 5))", .text = "lines(number): a path string is required" },
+        .{ .source = "return select(2, pcall(lines, 5))", .text = "lines: a path string is required" },
         .{ .source = "return select(2, pcall(read_json, nil))", .text = "read_json(nil): a path string is required" },
         .{ .source = "local ok, e = pcall(function() return read_all('') end) return e", .text = "[string \"codemode\"]:1: read_all(): a path string is required" },
         .{ .source = "return json.encode(read_json('b.json'))", .text = "{\"k\":[1,2]}" },
         .{ .source = "return (select(2, pcall(read_json, 'c.jsonl')):match('^read_json%(c.jsonl%): '))", .text = "read_json(c.jsonl): " },
         .{ .source = "local j = jsonl('c.jsonl') return json.encode(j[1])..' '..json.encode(j[2])", .text = "{\"a\":1} [2]" },
         .{ .source = "local n = 0 local ok, e = pcall(function() for v in jsonl('c.jsonl') do n = n + 1 end end) return n..' '..e:match('jsonl.*')", .text = "2 jsonl(c.jsonl) line 4: JSON decode failed" },
+    });
+}
+
+test "codemode helpers: a file helper takes the exact bytes of one raw read, within its limits" {
+    try expect_cases(&.{
+        .{ .source = "return read_all('a.txt')", .text = "l1\nl2\r\nl3\n", .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n" },
+        .{ .source = "return select(2, pcall(read_json, 'big.json'))", .text = "read_json(big.json): big.json is 1048577 bytes: over the 1048576 limit of a whole read; page it with tools.read{path=..., offset=N}" },
+        .{ .source = "return select(2, pcall(read_all, 'bin.dat'))", .text = "[string \"codemode\"]:1: read_all(bin.dat): is a binary file" },
+    });
+}
+
+test "codemode helpers: a helper error names the line of the script call and the helper" {
+    try expect_cases(&.{
+        .{ .source = "local ok, e = pcall(function()\n  return lines(5)\nend) return e", .text = "[string \"codemode\"]:2: lines: a path string is required" },
+        .{ .source = "local x = 1\nlocal ok, e = pcall(function() local y = 2\n\n  return read_lines{path='a.txt'} end) return e", .text = "[string \"codemode\"]:4: read_lines: lines is required; fields: path, lines" },
     });
 }
 
@@ -212,8 +249,20 @@ test "codemode helpers: outline lists the definitions and keeps the kinds asked 
 }
 
 test "codemode helpers: refs finds the name as a word with the definition of each use" {
+    const kinds = "local r = refs{name='go', path='src'} local k = {} for _, it in ipairs(r.items) do k[#k+1] = it.kind end return ";
     try expect_cases(&.{
-        .{ .source = "local r = refs{name='S.go', path='src'} return tostring(r)..' | '..r.items[1].def.name", .text = "a.zig:6: S.go();  [in alpha 5-7: fn alpha() void {] | alpha", .calls = "grep {\"expand\":\"definition\",\"path\":\"src\",\"pattern\":\"\\\\bS\\\\.go\\\\b\"}\n" },
+        // One grep call: the name as a word, with the definitions.
+        .{ .source = "return tostring(refs{name='go', path='src'})", .text = "a.zig:2: fn go() void {}  [in go 2-2]", .calls = "grep {\"expand\":\"definition\",\"path\":\"src\",\"pattern\":\"\\\\bgo\\\\b\"}\n" },
+        // The kind of each hit: the definition of the name on its first line; "(" after the
+        // name (spaces between) is a call; else a use; a longer word holds no use of the name.
+        .{ .source = kinds ++ "table.concat(k, ',')", .text = "definition,call,use,call,use" },
+        // by_file: the counts per file, most first, then by path.
+        .{ .source = kinds ++ "json.encode(r.by_file)", .text = "[{\"call\":1,\"definition\":1,\"path\":\"a.zig\",\"total\":2,\"use\":0},{\"call\":0,\"definition\":0,\"path\":\"b.zig\",\"total\":2,\"use\":2},{\"call\":1,\"definition\":0,\"path\":\"c.zig\",\"total\":1,\"use\":0}]" },
+        // summary and source.
+        .{ .source = kinds ++ "r.summary..' | '..r.source", .text = "5 references of go in 3 files (tree-sitter): a.zig 2 (1 def, 1 call, 0 use); b.zig 2 (0 def, 0 call, 2 use); c.zig 1 (0 def, 1 call, 0 use) | tree-sitter" },
+        // No hit: no file in the summary.
+        .{ .source = "local r = refs{name='m$'} return r.summary..' '..#r.by_file", .text = "0 references of m$ in 0 files (tree-sitter) 0", .calls = "grep {\"expand\":\"definition\",\"pattern\":\"\\\\bm\\\\$\\\\b\"}\n" },
+        .{ .source = "return select(2, pcall(refs, {name='a b'}))", .text = "refs{name=\"old_name\", path=\"src\"}: name is one identifier", .calls = "" },
         .{ .source = "return select(2, pcall(refs, {path='src'}))", .text = "refs: name is required; fields: name, path" },
     });
 }
@@ -236,8 +285,8 @@ test "codemode helpers: fmt, signature and contract" {
         .{ .source = "return signature('pick')", .text = helpers.PICK_USAGE ++ " -> {items, shown, text, total?, truncated}" },
         .{ .source = "return signature('read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
         .{ .source = "return signature('tools.read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
-        .{ .source = "return select(2, pcall(signature, 5))", .text = "signature(\"read\"): give a tool or helper name" },
-        .{ .source = "return select(2, pcall(signature, 'nope'))", .text = "signature(nope): no tool or helper of that name" },
+        .{ .source = "return select(2, pcall(signature, 5))", .text = "unknown tool: 5; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
+        .{ .source = "return select(2, pcall(signature, 'nope'))", .text = "unknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
         .{ .source = "local c = contract('tail') return c.kind..' '..table.concat(c.fields, ',')..' '..tostring(c.positional)", .text = "helper path,n,match,regex false" },
         .{ .source = "local c = contract('lines') return c.kind..' '..#c.fields..' '..tostring(c.positional)", .text = "helper 0 true" },
         .{ .source = "local c = contract('read') return c.kind..' '..c.name..' '..table.concat(c.fields, ',')..' '..table.concat(c.required, ',')", .text = "tool tools.read offset,path path" },
@@ -245,10 +294,31 @@ test "codemode helpers: fmt, signature and contract" {
     });
 }
 
+test "codemode helpers: signature and contract name an unknown tool with the exact discovery text" {
+    try expect_cases(&.{
+        // tools.NAME and async.NAME name the catalog tool; the error shows NAME without the prefix.
+        .{ .source = "return signature('async.read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
+        .{ .source = "return select(2, pcall(signature, 'tools.nope'))", .text = "unknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
+        .{ .source = "return select(2, pcall(signature, 'tools.pick'))", .text = "unknown tool: pick; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
+        // A value that is no string shows as tostring gives it.
+        .{ .source = "return select(2, pcall(signature))", .text = "unknown tool: nil; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
+        // A name with "model" in it, in any case, adds the models sentence.
+        .{ .source = "return select(2, pcall(signature, 'list_Models'))", .text = "unknown tool: list_Models; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. No tool lists models: worker_start{model=\"provider/id\"} refuses an unknown id and names the connected ones. This is a runtime discovery miss; do not replay earlier effects." },
+        // contract has its own miss texts.
+        .{ .source = "return select(2, pcall(contract, 'nope'))", .text = "contract: unknown tool or helper nope; ALL_TOOLS lists the tools, signature(NAME) the helpers" },
+        .{ .source = "return select(2, pcall(contract, 'async.nope'))", .text = "contract: unknown tool tools.nope; ALL_TOOLS lists the tools" },
+        // A contract's text is the signature.
+        .{ .source = "return tostring(contract('read')) == signature('read') and tostring(contract('tail')) == signature('tail')", .text = "true" },
+    });
+}
+
 test "codemode helpers: check runs the check tool, the others say they are not available" {
     try expect_cases(&.{
         .{ .source = "local ok, t, items = check{paths={'a.zig'}} return tostring(ok)..' '..t..' '..#items", .text = "false 1 error 1", .calls = "check {\"paths\":[\"a.zig\"]}\n" },
         .{ .source = "local ok = check('a.zig') return tostring(ok)", .text = "false", .calls = "check {\"paths\":[\"a.zig\"]}\n" },
+        .{ .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)", .text = "false", .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n" },
+        .{ .source = "return select(2, pcall(check, 5))", .text = "check{...}: give a table with fields paths", .calls = "" },
+        .{ .source = "return select(2, pcall(check, true))", .text = "check{...}: give a table with fields paths", .calls = "" },
         .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: not available in this server yet (no tests tool)" },
         .{ .source = "return select(2, pcall(gate, {}))", .text = "gate: not available in this server yet (no gate tool)" },
         .{ .source = "return select(2, pcall(headless, {}))", .text = "headless: not available in this server yet (no headless tool)" },
@@ -336,13 +406,11 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
     });
 }
 
-test "codemode helpers: parallel, await and outcome" {
+test "codemode helpers: parallel is an unknown name, await and outcome" {
     try expect_cases(&.{
-        .{ .source = "return json.encode(parallel{function() return 1 end, function() return 'b' end})", .text = "[1,\"b\"]" },
-        .{ .source = "return json.encode(parallel{})", .text = "[]" },
-        .{ .source = "return select(2, pcall(parallel, 'x'))", .text = "parallel requires a dense callback list" },
-        .{ .source = "return select(2, pcall(parallel, {1}))", .text = "parallel requires a dense callback list" },
-        .{ .source = "return select(2, pcall(parallel, {[2]=print}))", .text = "parallel requires a dense callback list" },
+        .{ .source = "return type(parallel)..' '..type(_G.parallel)", .text = "nil nil" },
+        .{ .source = "return select(2, pcall(signature, 'parallel'))", .text = "unknown tool: parallel; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
+        .{ .source = "return select(2, pcall(function() return parallel{} end))", .text = "[string \"codemode\"]:1: attempt to call a nil value (global 'parallel')" },
         .{ .source = "return await(5)..' '..await(function() return 6 end)", .text = "5 6" },
         .{ .source = "return tostring(outcome())", .text = "nil" },
         .{ .source = "tools.bash{command='make'} return outcome().exit", .text = "0" },
@@ -359,7 +427,7 @@ test "codemode helpers: tools.NAME of a helper is the helper; a tool keeps its n
 }
 
 test "codemode helpers: the coordination helpers bind through the interface passed in" {
-    const names = [_][]const u8{ "wait", "start", "plan", "close", "review", "msg", "claim", "query", "me", "parent", "children", "siblings", "db", "transcript" };
+    const names = [_][]const u8{ "wait", "start", "plan", "close", "review", "msg", "query", "me", "parent", "children", "siblings", "db", "transcript", "claim" };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -382,7 +450,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
 
 test "codemode helpers: an empty list of a helper is [], a plain empty table is {}" {
     try expect_cases(&.{
-        .{ .source = "return json.encode(pick({items={}}, {'a'}).items)..' '..json.encode(parallel{})..' '..json.encode({})", .text = "[] [] {}" },
+        .{ .source = "return json.encode(pick({items={}}, {'a'}).items)..' '..json.encode({})", .text = "[] {}" },
         // in tool arguments an empty table is an empty list; the script's table does not change
         .{ .source = "local a = {} tools.read{path='z', steps={{accept=a}}} return json.encode(a)", .text = "{}", .calls = "read {\"path\":\"z\",\"steps\":[{\"accept\":[]}]}\n" },
     });
@@ -398,4 +466,138 @@ test "codemode helpers: is_field takes each named field and expect, nothing else
     try testing.expect(!helpers.is_field(.tail, "path "));
     try testing.expect(!helpers.is_field(.pick, "path"));
     try testing.expect(!helpers.is_field(.me, "id"));
+}
+
+const PS_CALL = "bash {\"command\":\"ps -eo pid=,ppid=,etime=,rss=,args=\"}\n";
+
+test "codemode helpers: stacks takes a pid and refuses a process this server did not start" {
+    try expect_cases(&.{
+        // a process that descends from another one, not from this server
+        .{ .source = "return select(2, pcall(stacks, 202))", .text = "stacks: pid 202 is not a running process this agent started", .calls = PS_CALL },
+        // one positional value is the pid; a one-edit typo is the field
+        .{ .source = "return select(2, pcall(stacks, {7}))", .text = "stacks: pid 7 is not a running process this agent started" },
+        .{ .source = "return select(2, pcall(stacks, {pdi=7}))", .text = "stacks: pid 7 is not a running process this agent started" },
+        .{ .source = "return select(2, pcall(stacks, {}))", .text = "stacks: pid is required; fields: pid", .calls = "" },
+        .{ .source = "return select(2, pcall(stacks))", .text = "stacks: pid is required; fields: pid", .calls = "" },
+        .{ .source = "return select(2, pcall(stacks, 'x'))", .text = "stacks{...}: give a table with fields pid", .calls = "" },
+        .{ .source = "return select(2, pcall(stacks, 0))", .text = "stacks: pid is a process id", .calls = "" },
+    });
+}
+
+test "codemode helpers: stacks of this server's own process reads the stack through bash" {
+    // stacks refuses on Windows before it reads a pid.
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const pid = std.c.getpid();
+    const source = try std.fmt.allocPrint(testing.allocator, "return stacks({d})", .{pid});
+    defer testing.allocator.free(source);
+    const calls = try std.fmt.allocPrint(testing.allocator, "{s}bash {{\"command\":\"{{ sample {d} 1 2>/dev/null || eu-stack -p {d} 2>/dev/null || gdb -p {d} -batch -ex 'thread apply all bt' 2>/dev/null || py-spy dump --pid {d} 2>/dev/null; }} | head -n 400\"}}\n", .{ PS_CALL, pid, pid, pid, pid });
+    defer testing.allocator.free(calls);
+    try expect_cases(&.{.{ .source = source, .text = "Thread_0: main\n  frame 1", .calls = calls }});
+}
+
+test "codemode helpers: git and git_data run git through bash" {
+    const DEFAULT = "git status --short --branch && git log --oneline -n 5 && git diff --stat HEAD && { git diff --check HEAD || true; }";
+    try expect_cases(&.{
+        // no fields, nil or false: the uncommitted work against HEAD
+        .{ .source = "return git()", .text = "built", .calls = "bash {\"command\":\"" ++ DEFAULT ++ "\"}\n" },
+        .{ .source = "return git(false)", .text = "built", .calls = "bash {\"command\":\"" ++ DEFAULT ++ "\"}\n" },
+        // cwd= is dir= and show="REV" is rev= when those are not given
+        .{ .source = "return git{cwd='d', show='HEAD'}", .text = "built", .calls = "bash {\"command\":\"git -C 'd' show --stat --format=medium 'HEAD'\"}\n" },
+        .{ .source = "return select(2, pcall(git, {cwd='y', dir='x'}))", .text = "git: unknown field cwd; fields: base, rev, range, show, from, dir, paths, names, hunks, log, files, context, blame, audit, symbols", .calls = "" },
+        // show="REV:PATH": 400 numbered lines from from=
+        .{ .source = "return git{show='HEAD:a', from=3}", .text = "12\nalpha\nbeta", .calls = "bash {\"command\":\"git show 'HEAD:a' | awk -v f=3 'NR>=f && NR<f+400 {printf \\\"%6d\\\\t%s\\\\n\\\", NR, $0}'\"}\n" },
+        // range, paths, log, context and hunks
+        .{ .source = "return git{range='a..b', paths={'s'}, log=2, context=1, hunks=true}", .text = "built", .calls = "bash {\"command\":\"git log --oneline -n 2 'a..b' -- 's' && git diff --stat 'a..b' -- 's' && git diff -U1 'a..b' -- 's' | head -n 2000\"}\n" },
+        // base: the work since the fork point
+        .{ .source = "return git{base='main'}", .text = "built", .calls = "bash {\"command\":\"fork=$(git merge-base 'main' HEAD) && git log --oneline -n 5 \\\"$fork\\\"..HEAD && git diff --stat \\\"$fork\\\" && { git diff --check \\\"$fork\\\" || true; }\"}\n" },
+        .{ .source = "return git{blame={path='a', from=2, to=4}}", .text = "built", .calls = "bash {\"command\":\"git blame -L 2,4 -- 'a' | head -n 400\"}\n" },
+        .{ .source = "return select(2, pcall(git, {blame={}}))", .text = "git: blame={path, from?, to?} needs a path", .calls = "" },
+        .{ .source = "return select(2, pcall(git, {log=-1}))", .text = "git: log is a whole number", .calls = "" },
+        .{ .source = "return select(2, pcall(git, {names={'f'}}))", .text = "git: names= is not available in this server yet", .calls = "" },
+        .{ .source = "return select(2, pcall(git, 'x'))", .text = "git{...}: give a table with fields base, rev, range, show, from, dir, paths, names, hunks, log, files, context, blame, audit, symbols", .calls = "" },
+        // a failed git raises its output
+        .{ .source = "return select(2, pcall(git, {rev='make fail'}))", .text = "git: err1\nerr2" },
+        .{ .source = "return json.encode(git_data{rev='r'})", .text = "{\"command\":\"git show --stat --format=medium 'r'\",\"text\":\"built\"}" },
+        .{ .source = "return select(2, pcall(git_data, {zzz=1}))", .text = "git_data: unknown field zzz; fields: base, rev, range, show, from, dir, paths, names, hunks, log, files, context, blame, audit, symbols", .calls = "" },
+    });
+}
+
+test "codemode helpers: search, lessons and lesson check their fields; their store is not here yet" {
+    try expect_cases(&.{
+        .{ .source = "return select(2, pcall(search, 'q'))", .text = "search: not available in this server yet (no search index)", .calls = "" },
+        .{ .source = "return select(2, pcall(search, {qeury='x'}))", .text = "search: not available in this server yet (no search index)" },
+        .{ .source = "return select(2, pcall(search, {}))", .text = "search: query is required (q= and text= work too); fields: query, q, text, in, limit, k, n" },
+        .{ .source = "return select(2, pcall(search, {text='', limit=2}))", .text = "search: query is required (q= and text= work too); fields: query, q, text, in, limit, k, n" },
+        .{ .source = "return select(2, pcall(search, {query='x', zz=1}))", .text = "search: unknown field zz; fields: query, q, text, in, limit, k, n" },
+        .{ .source = "return select(2, pcall(lessons, 'about'))", .text = "lessons: not available in this server yet (no lesson store)", .calls = "" },
+        .{ .source = "return select(2, pcall(lessons, 7))", .text = "lessons: not available in this server yet (no lesson store)" },
+        .{ .source = "return select(2, pcall(lessons, {about='x', zzz=1}))", .text = "lessons: unknown field zzz; fields: about, query, q, text, file, path, symbol, since, topic, limit, id, full, items" },
+        .{ .source = "return select(2, pcall(lesson, {fix={1, {}}}))", .text = "invalid value (table) at index 2 in table for 'concat'" },
+        .{ .source = "return select(2, pcall(lesson, {topic='t', rule={'a', 2}}))", .text = "lesson: not available in this server yet (no lesson store)", .calls = "" },
+        .{ .source = "return select(2, pcall(lesson))", .text = "lesson: not available in this server yet (no lesson store)" },
+        .{ .source = "return select(2, pcall(lesson, 'x'))", .text = "lesson{...}: give a table with fields id, topic, title, symptom, problem, cause, fix, rule, cites, files, paths, body, verified" },
+    });
+}
+
+test "codemode helpers: claim sends its paths through the coordination interface" {
+    const Want = struct { source: []const u8, text: []const u8, seen: []const u8 };
+    const cases = [_]Want{
+        // a string or a list is paths; paths= a string is a list of one
+        .{ .source = "return tostring(claim('a'))", .text = "true", .seen = "claim {\"paths\":[\"a\"]}" },
+        .{ .source = "return tostring(claim{'a', 'b'})", .text = "true", .seen = "claim {\"paths\":[\"a\",\"b\"]}" },
+        .{ .source = "return tostring(claim{paths='a', priority=1})", .text = "true", .seen = "claim {\"paths\":[\"a\"],\"priority\":1}" },
+        // busy: only the busy lines raise
+        .{ .source = "return select(2, pcall(claim, {paths={'busy'}}))", .text = "[string \"codemode\"]:1: busy: a held by w1\nbusy: b held by w2", .seen = "claim {\"paths\":[\"busy\"]}" },
+        // not granted and no busy line: the text raises
+        .{ .source = "return select(2, pcall(claim, {paths={'closed'}}))", .text = "[string \"codemode\"]:1: the claim store is closed", .seen = "claim {\"paths\":[\"closed\"]}" },
+        // no paths: the usage, and no call
+        .{ .source = "return select(2, pcall(claim, 5))", .text = "[string \"codemode\"]:1: " ++ helpers.CLAIM_USAGE, .seen = "" },
+        .{ .source = "return select(2, pcall(claim, {}))", .text = "[string \"codemode\"]:1: " ++ helpers.CLAIM_USAGE, .seen = "" },
+    };
+    for (cases) |c| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var stop: std.atomic.Value(bool) = .init(false);
+        var desk: Desk = .{ .arena = arena };
+        var fake: Fake = .{ .arena = arena };
+        const result = try codemode.run(testing.allocator, arena, fake.catalog(), c.source, .{ .stop = &stop, .coordination = desk.coordination() });
+        try testing.expectEqualStrings(c.text, result.text);
+        try testing.expectEqualStrings(c.seen, desk.seen);
+        try testing.expectEqualStrings("", fake.calls.items);
+    }
+}
+
+test "codemode helpers: the field check of a strict tool call and of a helper" {
+    try expect_cases(&.{
+        // A typo of a behavior field is taken when the field is absent; the note names it.
+        .{ .source = "return tools.probe{mode='a', pth='x'}", .text = "probe {\"mode\":\"a\",\"path\":\"x\"}\n(took pth as path)", .calls = "probe {\"mode\":\"a\",\"path\":\"x\"}\n" },
+        // Names compare in ASCII lowercase: distance 0.
+        .{ .source = "return tools.probe{MODE='a'}", .text = "probe {\"mode\":\"a\"}\n(took MODE as mode)" },
+        // A swap of two neighbour bytes is a typo. A field that is neither required nor a
+        // behavior field (offset) is no typo target for a tool call.
+        .{ .source = "return tools.probe{mdoe='a', ofset=1}", .text = "probe {\"mode\":\"a\"}\n(took mdoe as mode)\n(ignored unknown field ofset; fields: limit, mode, offset, path)" },
+        // Two unknown fields: "fields" in the note; they are not sent.
+        .{ .source = "return tools.probe{mode='a', zz=1, yy=2}", .text = "probe {\"mode\":\"a\"}\n(ignored unknown fields yy, zz; fields: limit, mode, offset, path)", .calls = "probe {\"mode\":\"a\"}\n" },
+        // The real field given too: an error.
+        .{ .source = "return select(2, pcall(tools.probe, {mode='a', path='x', pth='y'}))", .text = "probe: unknown field pth (did you mean path? it is given too); fields: limit, mode, offset, path", .calls = "" },
+        // A missing required field with an enum names its choices.
+        .{ .source = "return select(2, pcall(tools.probe, {path='x'}))", .text = "probe: mode is required (a, b); fields: limit, mode, offset, path", .calls = "" },
+        // Every problem goes into one error.
+        .{ .source = "return select(2, pcall(tools.probe, {path='x', pth='y'}))", .text = "probe: unknown field pth (did you mean path? it is given too); mode is required (a, b); fields: limit, mode, offset, path", .calls = "" },
+        // Types are not checked.
+        .{ .source = "return tools.probe{mode=5}", .text = "probe {\"mode\":5}" },
+        // One positional value and one required field: the value is that field.
+        .{ .source = "return tools.probe{'b'}", .text = "probe {\"mode\":\"b\"}" },
+        // A name of more than 40 bytes is no typo.
+        .{ .source = "return tools.probe{mode='a', paaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaath=1}", .text = "probe {\"mode\":\"a\"}\n(ignored unknown field paaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaath; fields: limit, mode, offset, path)" },
+        // A helper: any valid field can be the one meant (match is no behavior field).
+        .{ .source = "return tostring(tail{path='a.txt', mtach='l'}.text)", .text = "     4\tfoo one\n     9\tfoo two", .calls = "bash {\"command\":\"[ -f 'a.txt' ] || { echo \\\"no such file: \\\"'a.txt'; exit 2; }; grep -nF -e 'l' -- 'a.txt' | tail -n 30\"}\n" },
+        // A helper: an unknown field is an error.
+        .{ .source = "local t = {path='a.txt'} t.zz = 1 return select(2, pcall(tail, t))", .text = "tail: unknown field zz; fields: path, n, match, regex" },
+        // A helper: a typo with its field given too is an error.
+        .{ .source = "return select(2, pcall(tail, {path='a.txt', pth='b'}))", .text = "tail: unknown field pth (did you mean path? it is given too); fields: path, n, match, regex" },
+        // The pre-run check refuses an unknown literal field of a helper, not a typo.
+        .{ .source = "return tail{path='a.txt', zz=1}", .text = "[script error: no code ran]\n[string \"codemode\"]:1: tail: unknown field zz; fields: path, n, match, regex" },
+    });
 }

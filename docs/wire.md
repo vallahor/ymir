@@ -91,7 +91,7 @@ ones too (a local drive client is the session's user). A method under the client
 
 "Served" says who answers today. "host": the host. "runner": the session's runner. "unsupported": the method gets
 `unsupported` with `data.capability` set to the method. A runner method that the fake agent does not serve
-(`command/*`, `model/list`, `commands/list`, `context/compact` and the runner's `x-ymir/*` methods) also gets
+(`command/*`, `context/compact` and the runner's `x-ymir/*` methods) also gets
 `unsupported`. A name that is not in the table gets `method_not_found`. Mutating methods take an optional
 `client_request_id` and reply with the `seq` of their event.
 
@@ -186,6 +186,8 @@ Notes on the served methods:
 - `turn/start` takes `input.text` (not empty). Without a running turn it starts one. While a turn runs, the input
   goes in the queue: `mode: "steer"` (the default) goes in at the next message boundary of the running turn,
   `mode: "queue"` starts the next turn. A full queue (64 entries) gets `overloaded` with `retry_after_ms` 1000.
+  A text that starts with `/ymir-mode ` writes the session's `mode` setting. Another text that starts with `/ymir-`
+  is a client's own command: it is no prompt. Both reply with item `""`, start no turn and make no user item.
 - `turn/interrupt` ends the running turn as `interrupted`; without a running turn it gets `conflict`. With `then`, a
   new turn starts at once with that input; without it, the next queued entry starts.
 - `session/close` ends the session's runner so that its writer lock goes. A busy runner (a turn runs or a request
@@ -231,10 +233,13 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `presence.updated` | no | the list of the session's subscribers: `client`, `author`, `level`, `device`, `since` |
 | `status.updated` | no | `busy`, `status_line`, and `x-ymir/exit` when a runner ended |
 | `stats.updated` | no | StatsUpdatedData |
-| `usage` | no | UsageData: `run`, `session`, `parent`, `worker`, `model`, `point` (`call`, `end`, `hold`: the periodic re-check of a run that a limit holds), `call`, `turns`, `wall_ms`, `run_total`, `tree_total`; each count has `input`, `output`, `cache_read`, `cache_write`, `cost` (absent when no price is known), `calls`. One per model call of a worker run or of a session; a session's has `run` `sup:<session>`, an empty `parent` and its own totals as `tree_total` |
+| `x-ymir/usage` | no | UsageData: `run`, `session`, `parent`, `worker`, `model`, `point` (`call`, `end`, `hold`: the periodic re-check of a run that a limit holds), `call`, `turns`, `wall_ms`, `run_total`, `tree_total`; each count has `input`, `output`, `cache_read`, `cache_write`, `cost` (absent when no price is known), `calls`. One per model call of a worker run or of a session; a session's has `run` `sup:<session>`, an empty `parent` and its own totals as `tree_total` |
 | `resync` | no | `reason` ("slow"), `last_seq` |
 | `x-ymir/pty.output` | no | PtyOutputData |
 | `x-ymir/oracle` | no | XOracleData |
+
+`x-ymir/usage` is not in the schema file: until the extensions join the schema, the schema file and its wire id stay
+the ones of the app (`server/src/host/host_test.zig` "host: the wire id is the app's wire id").
 
 Order rules:
 
@@ -331,9 +336,10 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 | `x-ymir/skills` | snapshot | the skill state before the first item of a cut snapshot: `name`, `off`, `drop` |
 | `x-ymir/work_dir` | `session/read` settings | the session's working folder |
 | `x-ymir/project_root` | `session/read` settings | the session's project root |
+| `x-ymir/start` | `settings/write` key, scope `session` | the client's start settings `{env?, model?, thinking?, fallback?}`, write only and kept in memory (no file, no event). When the agent cannot run `model` (or, with no `model`, the model that it is set to run) and it can run `fallback`, the session runs `fallback` and gets a warning `notice` item. A session with no `model` setting keeps the model as its own (one `settings.updated`). The runner does not apply `env` and `thinking` yet. Another `x-ymir/` key gets `setting_scope` |
 | `x-ymir/error` | agent message item data | why an agent message failed |
 | `x-ymir/custom` | item kind | an item of an extension |
-| `x-ymir/pty.output`, `x-ymir/oracle` | event types | terminal output and oracle progress |
+| `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/usage` | event types | terminal output, oracle progress and the usage of model calls |
 | `x-ymir/...` methods | method table | experimental methods; their shapes are not fixed in version 1. The table marks them for `capabilities.experimental`; the host does not check that flag yet |
 
 ## A minimal client

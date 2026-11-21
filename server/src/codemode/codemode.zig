@@ -143,6 +143,8 @@ const Runner = struct {
     stored: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// The bytes of the keys and values store took in this run.
     stored_bytes: usize = 0,
+    /// The script may name TOOL_CATALOG: setup decodes the catalog for it.
+    catalog_global: bool = true,
 };
 
 /// The bytes store takes in one run, keys and values.
@@ -178,7 +180,7 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
         const refused = try check.check(check.context, arena, calls);
         if (refused.len > 0) return read_ahead(arena, try refusal(arena, "", refused, source.len), options.prefetched);
     }
-    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools };
+    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source) };
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
     const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -189,6 +191,12 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
     };
     if (runner.write_failed) return error.OutOfMemory;
     return report(&runner, end, source);
+}
+
+/// The source names TOOL_CATALOG, or _G that can reach it. A streamed run does not know its whole
+/// source and always decodes the catalog.
+fn names_catalog(source: []const u8) bool {
+    return std.mem.find(u8, source, "TOOL_CATALOG") != null or std.mem.find(u8, source, "_G") != null;
 }
 
 /// True while a policy layer is set: the statements of a streamed run not run yet wait for the
@@ -380,7 +388,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    try helpers.setup(ev, table, runner.tools, read_file);
+    try helpers.setup(ev, table, runner.tools, read_file, runner.catalog_global);
 }
 
 /// How one call was asked for.
@@ -559,7 +567,9 @@ fn file_helper(ev: *Eval, args: []const Value, helper: *const fn (Allocator, fil
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     const outcome = try helper(ev.arena, link.files(), parsed);
     if (outcome.failed) return eval.throw_at_caller(ev, outcome.text);
-    return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, outcome.details_json)));
+    const result = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, outcome.details_json));
+    if (result.kind != .table) return lib.ret1(ev, result);
+    return lib.ret1(ev, helpers.text_result(ev, result.u.t));
 }
 
 /// outcome(): the details of the last call as a table, json.null when it had none, nil before
@@ -590,13 +600,32 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     const link = runner.options.coordination orelse {
         return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "{s}: not available in this server yet", .{name}));
     };
-    const fields = lib.arg(args, 0);
+    var fields = lib.arg(args, 0);
+    if (helper == .claim) fields = try helpers.claim_args(ev, fields) orelse return eval.throw_at_caller(ev, helpers.CLAIM_USAGE);
     const args_json = if (fields.kind == .nil) "{}" else try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, fields, 0)}));
     const result = try link.call(link.context, ev.arena, helper, args_json);
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     if (result.failed) return eval.throw_at_caller(ev, result.text);
+    if (helper == .claim) return claim_result(ev, result);
     if (result.details_json.len > 0) return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json)));
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+}
+
+/// claim's result: true when the outcome is granted; else its busy lines (or its text) raise,
+/// so the edit after the claim does not run.
+fn claim_result(ev: *Eval, result: catalog_module.Result) LuaFailure![]const Value {
+    const Details = struct { outcome: []const u8 = "" };
+    const details = std.json.parseFromSliceLeaky(Details, ev.arena, result.details_json, .{ .ignore_unknown_fields = true }) catch Details{};
+    if (std.mem.eql(u8, details.outcome, "granted")) return lib.ret1(ev, value.TRUE);
+    var busy: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, result.text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (!std.mem.startsWith(u8, line, "busy: ")) continue;
+        if (busy.items.len > 0) try busy.append(ev.arena, '\n');
+        try busy.appendSlice(ev.arena, line);
+    }
+    return eval.throw_at_caller(ev, if (busy.items.len > 0) busy.items else result.text);
 }
 
 /// expect="ok"|"fail"|"any" of a table.

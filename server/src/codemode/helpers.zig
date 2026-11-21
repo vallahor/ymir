@@ -4,6 +4,7 @@
 //! fields when they run, so both refuse the same ones. Each native helper is a built-in of the
 //! evaluator, bound in `setup` as the tools and the file helpers are.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const value = @import("../lua/value.zig");
@@ -14,6 +15,7 @@ const json = @import("../lua/json.zig");
 const catalog_module = @import("catalog.zig");
 const file_helpers = @import("file_helpers.zig");
 const check_items = @import("check_items.zig");
+const tool_fields = @import("tool_fields.zig");
 const DefKind = @import("../scout/finder.zig").DefKind;
 
 const Eval = eval.Eval;
@@ -50,8 +52,14 @@ pub const Helper = enum {
     wait_for,
     procs,
     headless,
+    stacks,
+    // the repository and the project's knowledge
+    git,
+    git_data,
+    search,
+    lessons,
+    lesson,
     // flow
-    parallel,
     await,
     outcome,
     // coordination (the Coordination interface)
@@ -61,7 +69,6 @@ pub const Helper = enum {
     close,
     review,
     msg,
-    claim,
     query,
     me,
     parent,
@@ -69,10 +76,11 @@ pub const Helper = enum {
     siblings,
     db,
     transcript,
+    claim,
 };
 
 /// The coordination helpers: each calls `Coordination.call`.
-pub const COORDINATION = [_]Helper{ .wait, .start, .plan, .close, .review, .msg, .claim, .query, .me, .parent, .children, .siblings, .db, .transcript };
+pub const COORDINATION = [_]Helper{ .wait, .start, .plan, .close, .review, .msg, .query, .me, .parent, .children, .siblings, .db, .transcript, .claim };
 
 pub fn is_coordination(helper: Helper) bool {
     for (COORDINATION) |c| {
@@ -88,12 +96,18 @@ pub const Spec = struct {
     returns: []const u8,
 };
 
+/// The fields of git and git_data.
+const GIT_FIELDS = [_][]const u8{ "base", "rev", "range", "show", "from", "dir", "paths", "names", "hunks", "log", "files", "context", "blame", "audit", "symbols" };
+
+/// claim's usage, also its error for an argument that names no paths.
+pub const CLAIM_USAGE = "claim{paths={\"src/a.odin\"}}";
+
 pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured result, a list of item tables or one record";
 
 pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .pick = .{ .fields = null, .usage = PICK_USAGE, .returns = "{items, shown, text, total?, truncated}" },
     .lines = .{ .fields = null, .usage = "lines(path or text): for line, n in lines(p) do ... end", .returns = "an iterator of (line, n)" },
-    .read_lines = .{ .fields = &.{ "path", "lines" }, .usage = "read_lines{path=\"src/a.c\", lines={12, \"40-45\"}}", .returns = "the numbered lines as text" },
+    .read_lines = .{ .fields = &.{ "path", "lines" }, .usage = "read_lines{path=\"src/a.c\", lines={12, \"40-45\"}}", .returns = "{path, items={{line, text}}, total, missing, text}" },
     .around = .{ .fields = &.{ "path", "pattern", "before", "after", "max" }, .usage = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}", .returns = "the lines around each match as text" },
     .region = .{ .fields = &.{ "path", "line" }, .usage = "region{path=\"src/a.odin\", line=120}", .returns = "the definition around the line" },
     .outline = .{ .fields = &.{ "path", "kinds" }, .usage = "outline{path=\"src/a.odin\"}", .returns = "the definitions of the file" },
@@ -115,7 +129,12 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .wait_for = .{ .fields = &.{ "path", "command", "pid", "match", "seconds", "every", "regex", "job", "fail", "progress", "idle_seconds", "max_seconds" }, .usage = "wait_for{path=\"/tmp/run.log\", match=\"EXIT\"}", .returns = "{found, line?, reason, seconds, tail, text}" },
     .procs = .{ .fields = &.{ "match", "regex" }, .usage = "procs{match=\"X\"}", .returns = "{items={{pid, ppid, etime, rss_kb, command}}, text}" },
     .headless = .{ .fields = &.{ "task", "seconds" }, .usage = "headless{task, seconds?}", .returns = "{ok, text}" },
-    .parallel = .{ .fields = null, .usage = "parallel{function() ... end, ...}", .returns = "the first value of each function, in order" },
+    .stacks = .{ .fields = &.{"pid"}, .usage = "stacks{pid=N}", .returns = "the stack of a running process this agent started, as text" },
+    .git = .{ .fields = &GIT_FIELDS, .usage = "git{base?, rev?, range?, paths?, names?, log?, show=\"REV:PATH\", blame={path,from?,to?}}", .returns = "the git output as text" },
+    .git_data = .{ .fields = &GIT_FIELDS, .usage = "git_data{the fields of git}", .returns = "{text, command}" },
+    .search = .{ .fields = &.{ "query", "q", "text", "in", "limit", "k", "n" }, .usage = "search{query, in?, limit?}", .returns = "{items, text}" },
+    .lessons = .{ .fields = &.{ "about", "query", "q", "text", "file", "path", "symbol", "since", "topic", "limit", "id", "full", "items" }, .usage = "lessons{about?, file?, symbol?, topic?, limit?}", .returns = "the lessons as text" },
+    .lesson = .{ .fields = &.{ "id", "topic", "title", "symptom", "problem", "cause", "fix", "rule", "cites", "files", "paths", "body", "verified" }, .usage = "lesson{topic, title?, symptom, cause, fix, cites?}", .returns = "the saved lesson as text" },
     .await = .{ .fields = null, .usage = "await(v)", .returns = "v, or the value of v() when v is a function" },
     .outcome = .{ .fields = null, .usage = "outcome()", .returns = "the details of the last call, null without details, nil before any call" },
     .wait = .{ .fields = &.{ "ids", "mail", "seconds" }, .usage = "wait{ids?, mail?, seconds?}", .returns = "the runs or mail that ended the wait" },
@@ -124,7 +143,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .close = .{ .fields = &.{ "step", "checks", "plan" }, .usage = "close{step, checks}", .returns = "{text}" },
     .review = .{ .fields = &.{ "verdict", "text", "step", "plan" }, .usage = "review{verdict, text, step?}", .returns = "{text}" },
     .msg = .{ .fields = &.{ "to", "text", "call", "reply", "urgent" }, .usage = "msg{to?, text, call?, reply?, urgent?}", .returns = "{id, state}" },
-    .claim = .{ .fields = &.{ "paths", "note", "release" }, .usage = "claim{paths={\"src/a.zig\"}, note?, release?}", .returns = "{claimed, held, text}" },
     .query = .{ .fields = &.{ "from", "where", "select", "limit" }, .usage = "query{from, where?, select?, limit?}", .returns = "{rows, count, more, text}" },
     .me = .{ .fields = &.{}, .usage = "me()", .returns = "this run" },
     .parent = .{ .fields = &.{}, .usage = "parent()", .returns = "the parent run" },
@@ -132,6 +150,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .siblings = .{ .fields = &.{}, .usage = "siblings()", .returns = "the sibling runs" },
     .db = .{ .fields = &.{ "name", "sql" }, .usage = "db{name?, sql}", .returns = "{rows, columns, text}" },
     .transcript = .{ .fields = &.{"id"}, .usage = "transcript{id}", .returns = "{messages, text}" },
+    .claim = .{ .fields = &.{ "paths", "priority" }, .usage = CLAIM_USAGE, .returns = "true; a busy path raises" },
 });
 
 /// The helper of a global name; null: no helper.
@@ -170,23 +189,6 @@ comptime {
     }
 }
 
-/// Two names one edit apart: one letter added, dropped or changed, or two neighbours swapped.
-fn one_edit(a: []const u8, b: []const u8) bool {
-    if (a.len == b.len) {
-        var i: usize = 0;
-        while (i < a.len and a[i] == b[i]) i += 1;
-        if (i == a.len) return false;
-        if (std.mem.eql(u8, a[i + 1 ..], b[i + 1 ..])) return true;
-        return i + 1 < a.len and a[i] == b[i + 1] and a[i + 1] == b[i] and std.mem.eql(u8, a[i + 2 ..], b[i + 2 ..]);
-    }
-    const long = if (a.len > b.len) a else b;
-    const short = if (a.len > b.len) b else a;
-    if (long.len != short.len + 1) return false;
-    var i: usize = 0;
-    while (i < short.len and long[i] == short[i]) i += 1;
-    return std.mem.eql(u8, long[i + 1 ..], short[i..]);
-}
-
 /// The named fields of each helper and `expect`, the field of every call, for one lookup.
 const FIELD_SETS = blk: {
     @setEvalBranchQuota(20_000);
@@ -205,6 +207,15 @@ const FIELD_SETS = blk: {
 /// A key the named argument table of the helper may hold: one of its fields, or `expect`.
 pub fn is_field(helper: Helper, key: []const u8) bool {
     return FIELD_SETS.get(helper).has(key);
+}
+
+/// A key the helper takes as one of its fields when that field is not given: cwd= is dir= of
+/// git and git_data.
+pub fn is_alias(helper: Helper, key: []const u8) bool {
+    return switch (helper) {
+        .git, .git_data => std.mem.eql(u8, key, "cwd"),
+        else => false,
+    };
 }
 
 /// The fields of a helper as text, "path, lines".
@@ -261,7 +272,12 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .wait_for = lua_wait_for,
     .procs = lua_procs,
     .headless = lua_by_tool,
-    .parallel = lua_parallel,
+    .stacks = lua_stacks,
+    .git = lua_git,
+    .git_data = lua_git,
+    .search = lua_search,
+    .lessons = lua_lessons,
+    .lesson = lua_lesson,
     .await = lua_await,
     .outcome = null,
     .wait = null,
@@ -270,7 +286,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .close = null,
     .review = null,
     .msg = null,
-    .claim = null,
     .query = null,
     .me = null,
     .parent = null,
@@ -278,12 +293,13 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .siblings = null,
     .db = null,
     .transcript = null,
+    .claim = null,
 });
 
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets
 /// `tools.NAME` to the global helper of each helper name that no catalog tool has. Call it after
 /// the other helpers are bound.
-pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile) LuaFailure!void {
+pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, with_catalog: bool) LuaFailure!void {
     const context = try ev.arena.create(Context);
     const re = value.raw_get_str(&ev.o, ev.globals, "re");
     context.* = .{
@@ -308,6 +324,40 @@ pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.To
         const global = value.raw_get_str(&ev.o, ev.globals, name);
         if (global.kind == .function) try value.raw_set_str(&ev.o, ev.arena, tools, name, global);
     }
+    try catalog_globals(ev, catalog_tools, with_catalog);
+}
+
+/// ALL_TOOLS: the names of the tools a script may call, in catalog order. TOOL_CATALOG (when
+/// `with_catalog`: the script names it): one table per catalog tool, {name, description, schema,
+/// nested, reason, strict, fields}, its schema decoded once for the run.
+fn catalog_globals(ev: *Eval, catalog_tools: []const catalog_module.Tool, with_catalog: bool) LuaFailure!void {
+    const all = try new_list(ev);
+    var n: i64 = 0;
+    for (catalog_tools) |t| {
+        if (t.nested_refusal != null) continue;
+        n += 1;
+        try set_at(ev, all, n, try value.str_copy(&ev.o, ev.arena, t.name));
+    }
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "ALL_TOOLS", value.table_value(all));
+    if (!with_catalog) return;
+    const list = try new_list(ev);
+    for (catalog_tools, 1..) |t, i| {
+        const row = try new_table(ev);
+        try put_text(ev, row, "name", t.name);
+        try put_text(ev, row, "description", t.description);
+        const schema_json = try value.str_copy(&ev.o, ev.arena, t.schema_json);
+        const schema = switch (try json.decode_text(ev, schema_json, schema_json.n)) {
+            .ok => |v| v,
+            .err => NIL,
+        };
+        try put(ev, row, "schema", schema);
+        try put(ev, row, "nested", value.bool_value(t.nested_refusal == null));
+        try put_text(ev, row, "reason", t.nested_refusal orelse "");
+        try put(ev, row, "strict", value.bool_value(t.strict));
+        try put(ev, row, "fields", value.bool_value(t.fields.len > 0));
+        try set_at(ev, list, @intCast(i), value.table_value(row));
+    }
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "TOOL_CATALOG", value.table_value(list));
 }
 
 /// read_all's error for a path that is the last line of a tools.bash result.
@@ -390,14 +440,15 @@ const Call = struct {
         return if (r.len > 0) r[0] else NIL;
     }
 
-    /// The table of named arguments: every key is a field of the helper (or expect). A key one
-    /// edit from a field that is not given is taken as that field (pth as path), in a copy.
+    /// The table of named arguments: every key is a field of the helper (or expect). A key that
+    /// is a typo of a field not given is taken as that field (pth as path), in a copy; the other
+    /// keys are the problems of one error, as the field check of a tool call names them.
     fn named(c: Call, t: Value) LuaFailure!TableId {
         const ev = c.ev;
         const fields = SPECS.get(c.helper).fields.?;
         if (!is_table(ev, t)) return c.failf("{s}{{...}}: give a table with fields {s}", .{ c.name(), FIELD_TEXT.get(c.helper) });
-        var taken: [FIELDS_MAX]struct { key: []const u8, field: []const u8 } = undefined;
-        var taken_count: usize = 0;
+        var unknown: [FIELDS_MAX][]const u8 = undefined;
+        var unknown_count: usize = 0;
         var key = NIL;
         // A table has fewer than 2^32 keys: the loop ends at its last one.
         while (value.table_next(&ev.o, t.u.t, key)) |next| {
@@ -408,14 +459,30 @@ const Call = struct {
             }
             const k = value.as_str(&ev.o, next.k);
             if (is_field(c.helper, k)) continue;
-            const field = c.near_field(t.u.t, k, taken[0..taken_count]) orelse
-                return c.failf("{s}: unknown field {s}; fields: {s}", .{ c.name(), k, FIELD_TEXT.get(c.helper) });
-            // One entry a field: a field is taken at most once.
-            assert(taken_count < FIELDS_MAX);
-            taken[taken_count] = .{ .key = k, .field = field };
-            taken_count += 1;
+            if (unknown_count == FIELDS_MAX) return c.failf("{s}: more than {d} unknown fields; fields: {s}", .{ c.name(), FIELDS_MAX, FIELD_TEXT.get(c.helper) });
+            unknown[unknown_count] = try ev.arena.dupe(u8, k);
+            unknown_count += 1;
         }
-        if (taken_count == 0) return t.u.t;
+        if (unknown_count == 0) return t.u.t;
+        std.mem.sort([]const u8, unknown[0..unknown_count], {}, text_less);
+        var taken: [FIELDS_MAX]struct { key: []const u8, field: []const u8 } = undefined;
+        var taken_count: usize = 0;
+        var problems: std.ArrayList([]const u8) = .empty;
+        for (unknown[0..unknown_count]) |k| {
+            const field = tool_fields.typo_of(k, fields, &.{}, true);
+            const given = field.len > 0 and (get(ev, t.u.t, field).kind != .nil or for (taken[0..taken_count]) |x| {
+                if (std.mem.eql(u8, x.field, field)) break true;
+            } else false);
+            if (field.len > 0 and !given) {
+                taken[taken_count] = .{ .key = k, .field = field };
+                taken_count += 1;
+            } else if (field.len > 0) {
+                try problems.append(ev.arena, try std.fmt.allocPrint(ev.arena, "unknown field {s} (did you mean {s}? it is given too)", .{ k, field }));
+            } else {
+                try problems.append(ev.arena, try std.fmt.allocPrint(ev.arena, "unknown field {s}", .{k}));
+            }
+        }
+        if (problems.items.len > 0) return c.failf("{s}: {s}; fields: {s}", .{ c.name(), try std.mem.join(ev.arena, "; ", problems.items), FIELD_TEXT.get(c.helper) });
         const copy = try new_table(ev);
         key = NIL;
         while (value.table_next(&ev.o, t.u.t, key)) |next| {
@@ -430,22 +497,6 @@ const Call = struct {
         return copy;
     }
 
-    /// The one field of the helper one edit from key, not given and not taken yet; null: none
-    /// or more than one.
-    fn near_field(c: Call, t: TableId, key: []const u8, taken: anytype) ?[]const u8 {
-        var found: ?[]const u8 = null;
-        for (SPECS.get(c.helper).fields.?) |field| {
-            if (!one_edit(key, field) or get(c.ev, t, field).kind != .nil) continue;
-            const used = for (taken) |x| {
-                if (std.mem.eql(u8, x.field, field)) break true;
-            } else false;
-            if (used) continue;
-            if (found != null) return null;
-            found = field;
-        }
-        return found;
-    }
-
     fn required(c: Call, t: TableId, field: []const u8) LuaFailure!Value {
         const v = get(c.ev, t, field);
         if (v.kind == .nil) return c.failf("{s}: {s} is required; fields: {s}", .{ c.name(), field, FIELD_TEXT.get(c.helper) });
@@ -455,7 +506,10 @@ const Call = struct {
     /// The exact bytes of a file; an error names the helper and the path.
     fn whole(c: Call, path_value: Value) LuaFailure![]const u8 {
         const ev = c.ev;
-        if (path_value.kind != .string or path_value.n == 0) return c.failf("{s}({s}): a path string is required", .{ c.name(), path_shown(ev, path_value) });
+        if (path_value.kind != .string or path_value.n == 0) return switch (c.helper) {
+            .lines, .jsonl => c.failf("{s}: a path string is required", .{c.name()}),
+            else => c.failf("{s}({s}): a path string is required", .{ c.name(), path_shown(ev, path_value) }),
+        };
         const path = try ev.arena.dupe(u8, value.as_str(&ev.o, path_value));
         if (std.mem.startsWith(u8, path, "[exit ")) return c.fail(try exit_line_text(ev.arena, path));
         const read = try c.context.read_file(ev, path);
@@ -500,7 +554,7 @@ fn new_list(ev: *Eval) LuaFailure!TableId {
 
 /// A result whose tostring, and whose value as the script's result, is its `text` field; its
 /// methods are the string functions, so r:match(p) reads the text.
-fn text_result(ev: *Eval, t: TableId) Value {
+pub fn text_result(ev: *Eval, t: TableId) Value {
     ev.o.tables.items(.meta)[@backingInt(t)] = .text;
     ev.o.tables.items(.mt)[@backingInt(t)] = ev.string_mt;
     return value.table_value(t);
@@ -801,6 +855,7 @@ fn lua_read_json(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     const c: Call = .of(ev, f);
     const content = try c.whole(lib.arg(args, 0));
     const path = try text_of(ev, lib.arg(args, 0));
+    if (content.len > file_helpers.READ_WHOLE_MAX) return c.failf("read_json({s}): {s}", .{ path, try file_helpers.over_whole(ev.arena, path, content.len) });
     const s = try value.str_copy(&ev.o, ev.arena, content);
     return switch (try json.decode_text(ev, s, s.n)) {
         .ok => |v| lib.ret1(ev, v),
@@ -829,7 +884,7 @@ fn lua_jsonl(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
 }
 
 /// The next JSON value of a jsonl table, nil past the last line.
-fn jsonl_pull(ev: *Eval, mt: TableId) LuaFailure!Value {
+fn jsonl_pull(ev: *Eval, mt: TableId, from_lua: bool) LuaFailure!Value {
     const content = get(ev, mt, "content");
     var it: LineIter = .{ .s = value.as_str(&ev.o, content), .pos = @intCast(get(ev, mt, "pos").u.i), .n = get(ev, mt, "n").u.i };
     // The lines of the text bound the loop.
@@ -842,7 +897,8 @@ fn jsonl_pull(ev: *Eval, mt: TableId) LuaFailure!Value {
             .ok => |v| return v,
             .err => {
                 const path = try text_of(ev, get(ev, mt, "path"));
-                return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "jsonl({s}) line {d}: JSON decode failed", .{ path, it.n }));
+                const msg = try std.fmt.allocPrint(ev.arena, "jsonl({s}) line {d}: JSON decode failed", .{ path, it.n });
+                return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
             },
         }
     }
@@ -860,16 +916,18 @@ fn jsonl_keep(ev: *Eval, t: TableId, mt: TableId, v: Value) LuaFailure!void {
 
 fn jsonl_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     _ = f;
+    const from_lua = ev.builtin_lua;
     const t = lib.arg(args, 0);
     assert(t.kind == .table);
     const mt = meta.table_mt(ev, t.u.t);
-    const v = try jsonl_pull(ev, mt);
+    const v = try jsonl_pull(ev, mt, from_lua);
     if (v.kind != .nil) try jsonl_keep(ev, t.u.t, mt, v);
     return lib.ret1(ev, v);
 }
 
 fn jsonl_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     _ = f;
+    const from_lua = ev.builtin_lua;
     const t = lib.arg(args, 0);
     const k = lib.arg(args, 1);
     assert(t.kind == .table);
@@ -877,7 +935,7 @@ fn jsonl_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
     const mt = meta.table_mt(ev, t.u.t);
     // Each pull reads a line or ends: the lines of the text bound the loop.
     while (get(ev, mt, "count").u.i < k.u.i) {
-        const v = try jsonl_pull(ev, mt);
+        const v = try jsonl_pull(ev, mt, from_lua);
         if (v.kind == .nil) return lib.ret1(ev, NIL);
         try jsonl_keep(ev, t.u.t, mt, v);
     }
@@ -904,7 +962,8 @@ fn first_less(_: void, x: [2]i64, y: [2]i64) bool {
     return x[0] < y[0];
 }
 
-/// read_lines{path, lines}: the numbered lines, then the asked lines past the end.
+/// read_lines{path, lines}: {path, items={{line, text}}, total, missing, text}; the text has
+/// the numbered lines, then the asked lines past the end.
 fn lua_read_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try c.named(lib.arg(args, 0));
@@ -941,17 +1000,25 @@ fn lua_read_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
     var it: LineIter = .{ .s = try c.whole(path) };
     while (it.next()) |line| try all.append(ev.arena, line);
     const total: i64 = @intCast(all.items.len);
+    const items = try new_list(ev);
+    const missing = try new_list(ev);
     var out: std.ArrayList(u8) = .empty;
     var past: std.ArrayList(u8) = .empty;
     for (merged.items) |r| {
         var n = r[0];
         while (n <= r[1]) : (n += 1) {
             if (n <= total) {
+                const line = all.items[@intCast(n - 1)];
                 if (out.items.len > 0) try out.append(ev.arena, '\n');
-                try out.print(ev.arena, "{d:>6}\t{s}", .{ @as(u64, @intCast(n)), all.items[@intCast(n - 1)] });
+                try out.print(ev.arena, "{d:>6}\t{s}", .{ @as(u64, @intCast(n)), line });
+                const item = try new_table(ev);
+                try put(ev, item, "line", value.int_value(n));
+                try put_text(ev, item, "text", line);
+                try set_at(ev, items, @intCast(value.raw_len(&ev.o, items) + 1), value.table_value(item));
             } else {
                 if (past.items.len > 0) try past.appendSlice(ev.arena, ", ");
                 try past.print(ev.arena, "{d}", .{n});
+                try set_at(ev, missing, @intCast(value.raw_len(&ev.o, missing) + 1), value.int_value(n));
             }
         }
     }
@@ -959,7 +1026,13 @@ fn lua_read_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
         if (out.items.len > 0) try out.append(ev.arena, '\n');
         try out.print(ev.arena, "[past the end ({d} lines): {s}]", .{ total, past.items });
     }
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, out.items));
+    const result = try new_table(ev);
+    try put(ev, result, "path", path);
+    try put(ev, result, "items", value.table_value(items));
+    try put(ev, result, "total", value.int_value(total));
+    try put(ev, result, "missing", value.table_value(missing));
+    try put_text(ev, result, "text", out.items);
+    return lib.ret1(ev, text_result(ev, result));
 }
 
 fn read_range(c: Call, item: Value) LuaFailure![2]i64 {
@@ -1159,24 +1232,101 @@ const KIND_TEXT = blk: {
     break :blk text;
 };
 
-/// refs{name, path}: each use of the name as a word, with the definition that holds it (grep
-/// expand=definition).
+/// The files the refs summary names; the rest are counted.
+const REFS_FILES_SHOWN: usize = 10;
+
+const RefKind = enum { definition, call, use };
+
+const RefsFile = struct { path: []const u8, total: u32 = 0, counts: std.EnumArray(RefKind, u32) = .initFill(0) };
+
+/// refs{name, path}: each use of the name as a word (grep expand=definition), each with its kind:
+/// the definition of that name on its first line, a call when "(" follows the name, else a use.
+/// The result adds by_file (the counts per file, most first), summary and source.
 fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try structure_args(c, lib.arg(args, 0));
     const name = try text_of(ev, try text_field(c, t, "name"));
-    var pattern: std.ArrayList(u8) = .empty;
-    try pattern.appendSlice(ev.arena, "\\b");
     for (name) |ch| {
-        if (std.mem.findScalar(u8, "\\.+*?()|[]{}^$", ch) != null) try pattern.append(ev.arena, '\\');
-        try pattern.append(ev.arena, ch);
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '$') return c.failf("{s}: name is one identifier", .{SPECS.get(.refs).usage});
     }
-    try pattern.appendSlice(ev.arena, "\\b");
+    const escaped = try std.mem.replaceOwned(u8, ev.arena, name, "$", "\\$");
     const grep_args = try new_table(ev);
-    try put_text(ev, grep_args, "pattern", pattern.items);
+    try put_text(ev, grep_args, "pattern", try std.fmt.allocPrint(ev.arena, "\\b{s}\\b", .{escaped}));
     try put(ev, grep_args, "path", get(ev, t, "path"));
     try put_text(ev, grep_args, "expand", "definition");
-    return structure_answer(c, try c.call_tool("grep", value.table_value(grep_args), true));
+    const found = try c.call_tool("grep", value.table_value(grep_args), true);
+    if (!value.truthy(try get_field(ev, found, "ok"))) return c.failf("refs: {s}", .{try tostring(ev, try get_field(ev, found, "text"))});
+    const hits = try get_field(ev, found, "items");
+    const count: i64 = if (hits.kind == .table) value.raw_len(&ev.o, hits.u.t) else 0;
+    var files: std.ArrayList(RefsFile) = .empty;
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const hit = at(ev, hits.u.t, i);
+        if (!is_table(ev, hit)) continue;
+        const kind = try ref_kind(ev, name, hit.u.t);
+        try put_text(ev, hit.u.t, "kind", @tagName(kind));
+        const path = try text_of(ev, get(ev, hit.u.t, "path"));
+        const file = for (files.items) |*file| {
+            if (std.mem.eql(u8, file.path, path)) break file;
+        } else blk: {
+            try files.append(ev.arena, .{ .path = path });
+            break :blk &files.items[files.items.len - 1];
+        };
+        file.total += 1;
+        file.counts.getPtr(kind).* += 1;
+    }
+    std.mem.sort(RefsFile, files.items, {}, struct {
+        fn less(_: void, a: RefsFile, b: RefsFile) bool {
+            return if (a.total != b.total) a.total > b.total else std.mem.order(u8, a.path, b.path) == .lt;
+        }
+    }.less);
+    var summary: std.ArrayList(u8) = .empty;
+    try summary.print(ev.arena, "{d} references of {s} in {d} files (tree-sitter)", .{ count, name, files.items.len });
+    const by_file = try new_list(ev);
+    for (files.items, 1..) |file, n| {
+        if (n <= REFS_FILES_SHOWN) try summary.print(ev.arena, "{s}{s} {d} ({d} def, {d} call, {d} use)", .{
+            if (n == 1) ": " else "; ", file.path, file.total, file.counts.get(.definition), file.counts.get(.call), file.counts.get(.use),
+        });
+        const row = try new_table(ev);
+        try put_text(ev, row, "path", file.path);
+        try put(ev, row, "total", value.int_value(file.total));
+        inline for (comptime std.enums.values(RefKind)) |kind| try put(ev, row, @tagName(kind), value.int_value(file.counts.get(kind)));
+        try set_at(ev, by_file, @intCast(n), value.table_value(row));
+    }
+    if (files.items.len > REFS_FILES_SHOWN) try summary.print(ev.arena, "; {d} more files", .{files.items.len - REFS_FILES_SHOWN});
+    const out = try new_table(ev);
+    try put(ev, out, "text", try get_field(ev, found, "text"));
+    try put(ev, out, "items", if (hits.kind == .table) hits else value.table_value(try new_list(ev)));
+    try put_text(ev, out, "source", "tree-sitter");
+    try put(ev, out, "by_file", value.table_value(by_file));
+    try put_text(ev, out, "summary", summary.items);
+    return lib.ret1(ev, text_result(ev, out));
+}
+
+/// The kind of one refs hit: its definition holds the name and starts on its line, "(" follows
+/// the first whole-word use of the name, or else a use.
+fn ref_kind(ev: *Eval, name: []const u8, hit: TableId) LuaFailure!RefKind {
+    const def = get(ev, hit, "def");
+    if (is_table(ev, def)) {
+        const first = get(ev, def.u.t, "first");
+        const line = get(ev, hit, "line");
+        if (first.kind == .int and line.kind == .int and first.u.i == line.u.i and std.mem.eql(u8, try text_of(ev, get(ev, def.u.t, "name")), name)) return .definition;
+    }
+    const text = try text_of(ev, get(ev, hit, "text"));
+    var from: usize = 0;
+    while (std.mem.findPos(u8, text, from, name)) |start| {
+        const end = start + name.len;
+        from = end;
+        if (start > 0 and is_word_byte(text[start - 1])) continue;
+        if (end < text.len and is_word_byte(text[end])) continue;
+        const rest = std.mem.trimStart(u8, text[end..], " \t");
+        return if (rest.len > 0 and rest[0] == '(') .call else .use;
+    }
+    return .use;
+}
+
+fn is_word_byte(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_';
 }
 
 const Holder = struct { path: []const u8, name: []const u8, kind: []const u8, first: i64, last: i64 };
@@ -1254,23 +1404,34 @@ fn lua_where(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
 }
 
 /// The tool or helper a name means.
-const Named = union(enum) { tool: catalog_module.Tool, helper: Helper };
+const Named = union(enum) { tool: catalog_module.Tool, helper: Helper, none };
 
-fn lookup(c: Call, v: Value) LuaFailure!Named {
-    const ev = c.ev;
-    if (v.kind != .string) return c.failf("{s}(\"read\"): give a tool or helper name", .{c.name()});
-    const name = try text_of(ev, v);
-    const tool_name = if (std.mem.startsWith(u8, name, "tools.")) name["tools.".len..] else name;
-    for (c.context.catalog) |t| {
-        if (tool_name.len < name.len and std.mem.eql(u8, t.name, tool_name)) return .{ .tool = t };
-    }
+/// NAME of tools.NAME or async.NAME, else the name itself.
+fn tool_part(name: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, name, "tools.") or std.mem.startsWith(u8, name, "async.")) return name["tools.".len..];
+    return name;
+}
+
+/// tools.NAME and async.NAME name a catalog tool; a bare name a helper, else a catalog tool.
+fn lookup(c: Call, name: []const u8) Named {
+    const tool_name = tool_part(name);
     if (tool_name.len == name.len) {
         if (helper_of(name)) |helper| return .{ .helper = helper };
-        for (c.context.catalog) |t| {
-            if (std.mem.eql(u8, t.name, name)) return .{ .tool = t };
-        }
     }
-    return c.failf("{s}({s}): no tool or helper of that name", .{ c.name(), name });
+    for (c.context.catalog) |t| {
+        if (std.mem.eql(u8, t.name, tool_name)) return .{ .tool = t };
+    }
+    return .none;
+}
+
+/// The error of a name that is no tool or helper; a name with "model" in it also says where the
+/// model ids are. It has no position: a script that catches it reads the same text.
+fn unknown_tool(ev: *Eval, name: []const u8) LuaFailure {
+    const models = if (std.ascii.findIgnoreCase(name, "model") != null)
+        " No tool lists models: worker_start{model=\"provider/id\"} refuses an unknown id and names the connected ones."
+    else
+        "";
+    return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "unknown tool: {s}; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas.{s} This is a runtime discovery miss; do not replay earlier effects.", .{ name, models }));
 }
 
 /// The fields of a tool schema, sorted, and its required fields; null: no properties object.
@@ -1323,11 +1484,24 @@ fn schema_text(arena: Allocator, schema_json: []const u8) Allocator.Error![]cons
 /// signature(name): the call form of a tool or helper.
 fn lua_signature(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const text = switch (try lookup(c, lib.arg(args, 0))) {
-        .tool => |t| try std.fmt.allocPrint(ev.arena, "tools.{s}{s}{s}{s}", .{ t.name, try schema_text(ev.arena, t.schema_json), if (t.description.len > 0) ": " else "", t.description }),
-        .helper => |h| try std.fmt.allocPrint(ev.arena, "{s} -> {s}", .{ SPECS.get(h).usage, SPECS.get(h).returns }),
+    const v = lib.arg(args, 0);
+    if (v.kind != .string) return unknown_tool(ev, try text_of(ev, try meta.tostring_value(ev, v)));
+    const name = try text_of(ev, v);
+    const named = lookup(c, name);
+    if (named == .none) return unknown_tool(ev, tool_part(name));
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, try signature_text(ev.arena, named)));
+}
+
+/// The signature of a tool or helper: its call form, or why a script cannot call the tool.
+fn signature_text(arena: Allocator, named: Named) Allocator.Error![]const u8 {
+    return switch (named) {
+        .tool => |t| if (t.nested_refusal) |why|
+            try std.fmt.allocPrint(arena, "{s}: {s}", .{ t.name, why })
+        else
+            try std.fmt.allocPrint(arena, "tools.{s}{s}{s}{s}", .{ t.name, try schema_text(arena, t.schema_json), if (t.description.len > 0) ": " else "", t.description }),
+        .helper => |h| try std.fmt.allocPrint(arena, "{s} -> {s}", .{ SPECS.get(h).usage, SPECS.get(h).returns }),
+        .none => unreachable,
     };
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, text));
 }
 
 fn text_list(ev: *Eval, texts: []const []const u8) LuaFailure!Value {
@@ -1336,11 +1510,26 @@ fn text_list(ev: *Eval, texts: []const []const u8) LuaFailure!Value {
     return value.table_value(list);
 }
 
-/// contract(name): the fields and texts of a tool or helper as a table.
+/// contract(name): the fields and texts of a tool or helper as a table; its text is the signature.
 fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
+    const v = lib.arg(args, 0);
+    if (v.kind != .string) return c.failf("{s}(\"read\"): give a tool or helper name", .{c.name()});
+    const name = try text_of(ev, v);
     const out = try new_table(ev);
-    switch (try lookup(c, lib.arg(args, 0))) {
+    const named = lookup(c, name);
+    const callable = switch (named) {
+        .tool => |t| t.nested_refusal == null,
+        .helper => true,
+        .none => false,
+    };
+    if (!callable) {
+        const tool_name = tool_part(name);
+        if (tool_name.len < name.len) return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "contract: unknown tool tools.{s}; ALL_TOOLS lists the tools", .{tool_name}));
+        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "contract: unknown tool or helper {s}; ALL_TOOLS lists the tools, signature(NAME) the helpers", .{name}));
+    }
+    switch (named) {
+        .none => unreachable,
         .tool => |t| {
             const fields = try schema_fields(ev.arena, t.schema_json);
             try put_text(ev, out, "name", try std.fmt.allocPrint(ev.arena, "tools.{s}", .{t.name}));
@@ -1359,7 +1548,8 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
             try put_text(ev, out, "returns", spec.returns);
         },
     }
-    return lib.ret1(ev, value.table_value(out));
+    try put_text(ev, out, "text", try signature_text(ev.arena, named));
+    return lib.ret1(ev, text_result(ev, out));
 }
 
 // ---- processes and checks
@@ -1847,34 +2037,262 @@ fn lua_procs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     return lib.ret1(ev, text_result(ev, out));
 }
 
-// ---- flow
+/// The most parent steps stacks walks from a pid to this server.
+const STACKS_DEPTH_MAX = 64;
 
-/// parallel{f1, f2, ...}: the calls of a script run in order, so it calls each function and
-/// keeps its first value.
-fn lua_parallel(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+/// The argument table of a helper that also takes one value: a string as {[string_key] = v}, a
+/// number as {[number_key] = v}, nil or false as {}; any other value as it is.
+fn wrapped(ev: *Eval, given: Value, string_key: ?[]const u8, number_key: ?[]const u8) LuaFailure!Value {
+    const key = switch (given.kind) {
+        .string => string_key,
+        .int, .float => number_key,
+        .nil => return value.table_value(try new_table(ev)),
+        .bool => if (value.truthy(given)) null else return value.table_value(try new_table(ev)),
+        else => null,
+    };
+    const k = key orelse return given;
+    const t = try new_table(ev);
+    try put(ev, t, k, given);
+    return value.table_value(t);
+}
+
+/// stacks{pid=N} (or stacks(N), stacks{N}): the stack of a running process that descends from
+/// this server, read with the first stack tool there is (macOS sample; Linux eu-stack or gdb;
+/// Python py-spy); another pid raises.
+fn lua_stacks(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const dense = "parallel requires a dense callback list";
-    const fs = lib.arg(args, 0);
-    if (!is_table(ev, fs)) return c.fail(dense);
-    const n = value.raw_len(&ev.o, fs.u.t);
-    var count: i64 = 0;
+    var given = try wrapped(ev, lib.arg(args, 0), null, "pid");
+    if (is_table(ev, given) and get(ev, given.u.t, "pid").kind == .nil and at(ev, given.u.t, 1).kind != .nil) {
+        const t = try new_table(ev);
+        try put(ev, t, "pid", at(ev, given.u.t, 1));
+        given = value.table_value(t);
+    }
+    const t = try c.named(given);
+    const pid_value = try c.required(t, "pid");
+    const pid: i64 = switch (pid_value.kind) {
+        .int => pid_value.u.i,
+        .float => if (std.math.isFinite(pid_value.u.f) and @floor(pid_value.u.f) == pid_value.u.f and @abs(pid_value.u.f) < 1 << 31) @intFromFloat(pid_value.u.f) else 0,
+        else => 0,
+    };
+    if (pid < 1) return c.fail("stacks: pid is a process id");
+    if (builtin.os.tag == .windows) return c.fail("stacks: not available on Windows in this server yet");
+    const own: i64 = std.c.getpid();
+    const ps_args = try new_table(ev);
+    try put_text(ev, ps_args, "command", "ps -eo pid=,ppid=,etime=,rss=,args=");
+    const ps = try c.call_tool("bash", value.table_value(ps_args), true);
+    const ps_output_value = either(try get_field(ev, ps, "output"), try get_field(ev, ps, "text"));
+    const ps_output = if (ps_output_value.kind == .nil) "" else try tostring(ev, ps_output_value);
+    if (!value.truthy(try get_field(ev, ps, "ok"))) return c.failf("stacks: {s}", .{ps_output});
+    var at_pid = pid;
+    var depth: usize = 0;
+    const owned = while (depth < STACKS_DEPTH_MAX) : (depth += 1) {
+        if (at_pid == own) break true;
+        if (at_pid <= 1) break false;
+        var it: LineIter = .{ .s = ps_output };
+        const parent = while (it.next()) |line| {
+            const row = proc_row(line) orelse continue;
+            if (row.pid == at_pid) break @as(i64, @intCast(row.ppid));
+        } else break false;
+        at_pid = parent;
+    } else false;
+    if (!owned) return c.failf("stacks: pid {d} is not a running process this agent started", .{pid});
+    const command = try std.fmt.allocPrint(ev.arena, "{{ sample {d} 1 2>/dev/null || eu-stack -p {d} 2>/dev/null || gdb -p {d} -batch -ex 'thread apply all bt' 2>/dev/null || py-spy dump --pid {d} 2>/dev/null; }} | head -n 400", .{ pid, pid, pid, pid });
+    const bash_args = try new_table(ev);
+    try put_text(ev, bash_args, "command", command);
+    const r = try c.call_tool("bash", value.table_value(bash_args), true);
+    const output_value = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
+    const output = if (output_value.kind == .nil) "" else try tostring(ev, output_value);
+    if (std.mem.trim(u8, output, " \t\r\n").len == 0) {
+        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, try std.fmt.allocPrint(ev.arena, "stacks: no stack for pid {d} (no tool could read it: macOS sample; Linux eu-stack or gdb; Python py-spy)", .{pid})));
+    }
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, output));
+}
+
+/// The git argument table with cwd= as dir= (when dir is not given) and show="REV" without
+/// ":PATH" as rev= (when rev is not given); t itself when neither applies.
+fn git_aliases(ev: *Eval, t: TableId) LuaFailure!TableId {
+    const show = get(ev, t, "show");
+    const cwd_as_dir = get(ev, t, "cwd").kind != .nil and get(ev, t, "dir").kind == .nil;
+    const show_as_rev = show.kind == .string and std.mem.findScalar(u8, value.as_str(&ev.o, show), ':') == null and get(ev, t, "rev").kind == .nil;
+    if (!cwd_as_dir and !show_as_rev) return t;
+    const copy = try new_table(ev);
     var key = NIL;
     // A table has fewer than 2^32 keys: the loop ends at its last one.
-    while (value.table_next(&ev.o, fs.u.t, key)) |next| {
+    while (value.table_next(&ev.o, t, key)) |next| {
         if (next.k.kind == .nil) break;
         key = next.k;
-        count += 1;
-        if (next.k.kind != .int or next.k.u.i < 1 or next.k.u.i > n or next.v.kind != .function) return c.fail(dense);
+        var k = next.k;
+        if (k.kind == .string) {
+            const name = value.as_str(&ev.o, k);
+            if (cwd_as_dir and std.mem.eql(u8, name, "cwd")) k = try value.str_copy(&ev.o, ev.arena, "dir");
+            if (show_as_rev and std.mem.eql(u8, name, "show")) k = try value.str_copy(&ev.o, ev.arena, "rev");
+        }
+        try value.raw_set(&ev.o, ev.arena, copy, k, next.v);
     }
-    if (count != n) return c.fail(dense);
-    const out = try new_list(ev);
-    var i: i64 = 1;
-    while (i <= n) : (i += 1) {
-        const r = try eval.call_value(ev, at(ev, fs.u.t, i), &.{});
-        if (r.len > 0) try set_at(ev, out, i, r[0]);
-    }
-    return lib.ret1(ev, value.table_value(out));
+    return copy;
 }
+
+/// A whole number field of git, or its default.
+fn git_count(c: Call, t: TableId, field: []const u8, default: i64) LuaFailure!i64 {
+    const v = get(c.ev, t, field);
+    return switch (v.kind) {
+        .nil => default,
+        .int => if (v.u.i >= 0 and v.u.i <= 100_000) v.u.i else c.failf("{s}: {s} is a whole number", .{ c.name(), field }),
+        else => c.failf("{s}: {s} is a whole number", .{ c.name(), field }),
+    };
+}
+
+/// The shell command of a git call: show of a file, blame, one commit, a range, the work since
+/// the fork point from base, or the uncommitted work; each read-only and bounded.
+fn git_command(c: Call, t: TableId) LuaFailure![]const u8 {
+    const ev = c.ev;
+    const arena = ev.arena;
+    for ([_][]const u8{ "names", "files", "audit", "symbols" }) |field| {
+        if (value.truthy(get(ev, t, field))) return c.failf("{s}: {s}= is not available in this server yet", .{ c.name(), field });
+    }
+    const dir = get(ev, t, "dir");
+    const g = if (dir.kind == .string) try std.fmt.allocPrint(arena, "git -C {s}", .{try quote(arena, value.as_str(&ev.o, dir))}) else "git";
+    var scope: std.ArrayList(u8) = .empty;
+    const paths = get(ev, t, "paths");
+    if (is_table(ev, paths)) {
+        try scope.appendSlice(arena, " --");
+        var i: i64 = 1;
+        // A list has fewer than 2^31 entries: the loop ends at its first nil.
+        while (at(ev, paths.u.t, i).kind == .string) : (i += 1) {
+            try scope.print(arena, " {s}", .{try quote(arena, value.as_str(&ev.o, at(ev, paths.u.t, i)))});
+        }
+    }
+    const log = try git_count(c, t, "log", 5);
+    const context = try git_count(c, t, "context", 3);
+    const hunks = value.truthy(get(ev, t, "hunks"));
+    const show = get(ev, t, "show");
+    if (show.kind == .string) {
+        const from = try git_count(c, t, "from", 1);
+        return std.fmt.allocPrint(arena, "{s} show {s} | awk -v f={d} 'NR>=f && NR<f+400 {{printf \"%6d\\t%s\\n\", NR, $0}}'", .{ g, try quote(arena, value.as_str(&ev.o, show)), from });
+    }
+    const blame = get(ev, t, "blame");
+    if (is_table(ev, blame)) {
+        const path = get(ev, blame.u.t, "path");
+        if (path.kind != .string) return c.failf("{s}: blame={{path, from?, to?}} needs a path", .{c.name()});
+        const from = get(ev, blame.u.t, "from");
+        const to = get(ev, blame.u.t, "to");
+        const lines = if (from.kind == .int) try std.fmt.allocPrint(arena, " -L {d},{s}", .{ from.u.i, if (to.kind == .int) try std.fmt.allocPrint(arena, "{d}", .{to.u.i}) else "" }) else "";
+        return std.fmt.allocPrint(arena, "{s} blame{s} -- {s} | head -n 400", .{ g, lines, try quote(arena, value.as_str(&ev.o, path)) });
+    }
+    var command: std.ArrayList(u8) = .empty;
+    const rev = get(ev, t, "rev");
+    const range = get(ev, t, "range");
+    const base = get(ev, t, "base");
+    var patch_of: []const u8 = undefined;
+    if (rev.kind == .string) {
+        const r = try quote(arena, value.as_str(&ev.o, rev));
+        try command.print(arena, "{s} show --stat --format=medium {s}{s}", .{ g, r, scope.items });
+        patch_of = try std.fmt.allocPrint(arena, "{s} show -U{d} --format= {s}{s}", .{ g, context, r, scope.items });
+    } else if (range.kind == .string) {
+        const r = try quote(arena, value.as_str(&ev.o, range));
+        try command.print(arena, "{s} log --oneline -n {d} {s}{s} && {s} diff --stat {s}{s}", .{ g, log, r, scope.items, g, r, scope.items });
+        patch_of = try std.fmt.allocPrint(arena, "{s} diff -U{d} {s}{s}", .{ g, context, r, scope.items });
+    } else if (base.kind == .string) {
+        try command.print(arena, "fork=$({s} merge-base {s} HEAD) && {s} log --oneline -n {d} \"$fork\"..HEAD && {s} diff --stat \"$fork\"{s} && {{ {s} diff --check \"$fork\"{s} || true; }}", .{ g, try quote(arena, value.as_str(&ev.o, base)), g, log, g, scope.items, g, scope.items });
+        patch_of = try std.fmt.allocPrint(arena, "{s} diff -U{d} \"$fork\"{s}", .{ g, context, scope.items });
+    } else {
+        try command.print(arena, "{s} status --short --branch{s} && {s} log --oneline -n {d} && {s} diff --stat HEAD{s} && {{ {s} diff --check HEAD{s} || true; }}", .{ g, scope.items, g, log, g, scope.items, g, scope.items });
+        patch_of = try std.fmt.allocPrint(arena, "{s} diff -U{d} HEAD{s}", .{ g, context, scope.items });
+    }
+    if (hunks) try command.print(arena, " && {s} | head -n 2000", .{patch_of});
+    return command.items;
+}
+
+/// git{...} and git_data{...}: git commands through bash; git gives the output as text,
+/// git_data {text, command}.
+fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c: Call = .of(ev, f);
+    const given = try wrapped(ev, lib.arg(args, 0), null, null);
+    const t = try c.named(if (is_table(ev, given)) value.table_value(try git_aliases(ev, given.u.t)) else given);
+    const command = try git_command(c, t);
+    const bash_args = try new_table(ev);
+    try put_text(ev, bash_args, "command", command);
+    const r = try c.call_tool("bash", value.table_value(bash_args), true);
+    const output_value = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
+    const output = if (output_value.kind == .nil) "" else try tostring(ev, output_value);
+    if (!value.truthy(try get_field(ev, r, "ok"))) return c.failf("{s}: {s}", .{ c.name(), output });
+    switch (c.helper) {
+        .git_data => {
+            const out = try new_table(ev);
+            try put_text(ev, out, "text", output);
+            try put_text(ev, out, "command", command);
+            return lib.ret1(ev, text_result(ev, out));
+        },
+        else => return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, output)),
+    }
+}
+
+/// search{query=, in=, limit=} (or search("query")): checks its fields; the search index is
+/// not in this server yet.
+fn lua_search(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c: Call = .of(ev, f);
+    const t = try c.named(try wrapped(ev, lib.arg(args, 0), "query", null));
+    const query = either(either(get(ev, t, "query"), get(ev, t, "q")), get(ev, t, "text"));
+    if (query.kind != .string or query.n == 0) return c.fail("search: query is required (q= and text= work too); fields: query, q, text, in, limit, k, n");
+    return c.fail("search: not available in this server yet (no search index)");
+}
+
+/// lessons{about=, ...} (a string is about, a number id): checks its fields; the lesson store
+/// is not in this server yet.
+fn lua_lessons(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c: Call = .of(ev, f);
+    _ = try c.named(try wrapped(ev, lib.arg(args, 0), "about", "id"));
+    return c.fail("lessons: not available in this server yet (no lesson store)");
+}
+
+/// lesson{topic=, ...}: checks its fields and that a fix list holds only strings and numbers;
+/// the lesson store is not in this server yet.
+fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c: Call = .of(ev, f);
+    const t = try c.named(try wrapped(ev, lib.arg(args, 0), null, null));
+    const fix = either(get(ev, t, "fix"), get(ev, t, "rule"));
+    if (is_table(ev, fix)) {
+        const count = value.raw_len(&ev.o, fix.u.t);
+        var i: i64 = 1;
+        while (i <= count) : (i += 1) {
+            const v = at(ev, fix.u.t, i);
+            switch (v.kind) {
+                .string, .int, .float => {},
+                else => return c.failf("invalid value ({s}) at index {d} in table for 'concat'", .{ value.type_name(v), i }),
+            }
+        }
+    }
+    return c.fail("lesson: not available in this server yet (no lesson store)");
+}
+
+/// claim's argument table: a string or a list is paths; paths= a string is a list of one.
+/// null: the argument names no paths.
+pub fn claim_args(ev: *Eval, given: Value) LuaFailure!?Value {
+    if (given.kind == .string) {
+        const list = try new_list(ev);
+        try set_at(ev, list, 1, given);
+        const t = try new_table(ev);
+        try put(ev, t, "paths", value.table_value(list));
+        return value.table_value(t);
+    }
+    if (!is_table(ev, given)) return null;
+    const paths = get(ev, given.u.t, "paths");
+    const t = try new_table(ev);
+    if (paths.kind == .nil and at(ev, given.u.t, 1).kind != .nil) {
+        try put(ev, t, "paths", given);
+    } else if (paths.kind == .string) {
+        const list = try new_list(ev);
+        try set_at(ev, list, 1, paths);
+        try put(ev, t, "paths", value.table_value(list));
+        try put(ev, t, "priority", get(ev, given.u.t, "priority"));
+    } else if (is_table(ev, paths)) {
+        try put(ev, t, "paths", paths);
+        try put(ev, t, "priority", get(ev, given.u.t, "priority"));
+    } else return null;
+    return value.table_value(t);
+}
+
+// ---- flow
 
 /// await(v): v, or the values of v() when v is a function.
 fn lua_await(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {

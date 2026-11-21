@@ -102,11 +102,11 @@ pub const Coordination = struct {
         };
     }
 
-    const ClaimArgs = struct { paths: []const []const u8, note: []const u8 = "", release: bool = false };
-    const Held = struct { path: []const u8, by: []const u8 };
+    const ClaimArgs = struct { paths: []const []const u8, priority: i64 = 0 };
 
-    /// Takes each path for the caller, or releases them (release=true). A path that another
-    /// run holds is not taken: the call fails and names the holder; the other paths are taken.
+    /// claim{paths, priority?}: takes each path for the caller. A path that another run holds
+    /// is not taken: its line is "busy: P held by X" and the outcome is busy; the other paths
+    /// are taken. details: {"outcome":"granted"|"busy","count":N}, N the busy paths.
     fn claim(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
         const caller = coordination.coordinator.caller;
         switch (caller.role) {
@@ -116,33 +116,25 @@ pub const Coordination = struct {
         }
         const args = std.json.parseFromSliceLeaky(ClaimArgs, arena, args_json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .text = try std.fmt.allocPrint(arena, "claim refused: bad arguments ({t}); claim{{paths={{\"src/a.zig\"}}, note?, release?}}", .{err}), .failed = true },
+            else => return .{ .text = try std.fmt.allocPrint(arena, "claim refused: bad arguments ({t}); {s}", .{ err, helpers_module.CLAIM_USAGE }), .failed = true },
         };
-        if (args.paths.len == 0) return .{ .text = "claim needs paths: claim{paths={\"src/a.zig\"}}", .failed = true };
-        if (args.release) {
-            var released: u32 = 0;
-            for (args.paths) |path| released += db_module.claim_release(coordination.db, caller.id, path) catch |err| return claim_failed(arena, err);
-            return .{ .text = try std.fmt.allocPrint(arena, "released {d} of {d} claims", .{ released, args.paths.len }) };
-        }
+        if (args.paths.len == 0) return .{ .text = helpers_module.CLAIM_USAGE, .failed = true };
         const now = coordination.clock.wall_ms();
-        var claimed: std.ArrayList([]const u8) = .empty;
-        var held: std.ArrayList(Held) = .empty;
-        for (args.paths) |path| {
-            switch (db_module.claim_take(coordination.db, arena, caller.id, path, args.note, now) catch |err| return claim_failed(arena, err)) {
-                .taken => try claimed.append(arena, path),
-                .held => |by| try held.append(arena, .{ .path = path, .by = by }),
+        var busy: u32 = 0;
+        var text: std.Io.Writer.Allocating = .init(arena);
+        for (args.paths, 0..) |path, index| {
+            if (index > 0) text.writer.writeByte('\n') catch return error.OutOfMemory;
+            switch (db_module.claim_take(coordination.db, arena, caller.id, path, "", now) catch |err| return claim_failed(arena, err)) {
+                .taken => text.writer.print("{s}: granted", .{path}) catch return error.OutOfMemory,
+                .held => |by| {
+                    busy += 1;
+                    text.writer.print("busy: {s} held by {s}", .{ path, by }) catch return error.OutOfMemory;
+                },
             }
         }
-        var text: std.Io.Writer.Allocating = .init(arena);
-        if (claimed.items.len > 0) {
-            text.writer.writeAll("claimed ") catch return error.OutOfMemory;
-            for (claimed.items, 0..) |path, index| text.writer.print("{s}{s}", .{ if (index > 0) ", " else "", path }) catch return error.OutOfMemory;
-        }
-        for (held.items) |one| text.writer.print("{s}busy: {s} held by {s}", .{ if (text.written().len > 0) "\n" else "", one.path, one.by }) catch return error.OutOfMemory;
         return .{
             .text = text.written(),
-            .details_json = try std.json.Stringify.valueAlloc(arena, .{ .claimed = claimed.items, .held = held.items, .text = text.written() }, .{}),
-            .failed = held.items.len > 0,
+            .details_json = try std.fmt.allocPrint(arena, "{{\"outcome\":\"{s}\",\"count\":{d}}}", .{ if (busy > 0) "busy" else "granted", busy }),
         };
     }
 

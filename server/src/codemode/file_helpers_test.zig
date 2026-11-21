@@ -116,6 +116,19 @@ test "file helpers: replace_all kinds keep code, comment or string matches" {
     try testing.expectEqualStrings("0 replacements in 0 files", out.text);
 }
 
+test "file helpers: replace_all refuses a file over the whole read limit" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const big = try arena.alloc(u8, helpers.READ_WHOLE_MAX + 1);
+    @memset(big, 'x');
+    var fake: Fake = .{ .arena = arena, .paths = &.{"big.txt"}, .texts = &.{big} };
+    const out = try helpers.replace_all(arena, fake.files(), try args(arena, "{\"find\":\"x\",\"with\":\"y\",\"paths\":[\"big.txt\"]}"));
+    try testing.expect(out.failed);
+    try testing.expectEqualStrings("replace_all: big.txt is 1048577 bytes: over the 1048576 limit of a whole read; page it with tools.read{path=..., offset=N}", out.text);
+    try testing.expectEqual(@as(usize, 0), fake.written.items.len);
+}
+
 test "file helpers: edit_files replaces, inserts after an import once and deletes lines" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
