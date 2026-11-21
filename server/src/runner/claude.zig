@@ -940,3 +940,8 @@ test "runner claude: tool map: Read, Write, Edit, MultiEdit, Bash, Grep, Glob an
     try std.testing.expectEqualStrings("find {\"path\":\"/p\"} true", try mapped_test(arena, "Glob", "{\"path\":\"/p\"}"));
     try std.testing.expectEqualStrings("ls {\"path\":\"/p\"} true", try mapped_test(arena, "LS", "{\"path\":\"/p\"}"));
 }
+
+test "runner claude: interrupt wait: a cancel waits 2 s for Claude's turn to end" {
+    // `Config.interrupt_wait_ms` defaults to this constant.
+    try std.testing.expectEqual(@as(u32, 2000), INTERRUPT_WAIT_MS);
+}

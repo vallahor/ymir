@@ -28,3 +28,7 @@ Notes:
   `server/src/plugin/lua_plugin.zig`). The copy and the run of the entry and the dispatch function are the cost now.
 - These are Debug numbers. A speed claim needs a ReleaseFast measurement; none was made here.
 - No earlier number exists to compare with.
+
+Targets (08-plugins, Gaps), per call, p50, without the tool's own work: native at most 50 µs, Lua at most 1 ms. The
+baseline is the median of 1000 calls of a no-op native tool and a no-op Lua tool through the runner's tool path. The
+numbers above are means through `plugin-check`, not that path; the baseline and a ReleaseFast run are still to do.

@@ -1519,3 +1519,9 @@ test "protocol: omit rules and non-finite floats" {
     try testing.expectError(error.NonFiniteFloat, codec.encode(&out, Usage{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .cost = std.math.inf(f64) }));
     try testing.expectError(error.NonFiniteFloat, codec.encode(&out, ItemUpdatedData{ .item = "i", .progress = std.math.nan(f64) }));
 }
+
+test "protocol: plugins add no event type: no event name holds plugin" {
+    for (std.meta.tags(EventType)) |tag| {
+        try testing.expect(std.mem.find(u8, @tagName(tag), "plugin") == null);
+    }
+}
