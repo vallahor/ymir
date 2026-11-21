@@ -25,6 +25,7 @@ pub const Member = members_module.Member;
 const scan = @import("../wire/scan.zig");
 pub const methods = @import("../wire/methods.zig");
 const errors = @import("../wire/errors.zig");
+const protocol = @import("../wire/protocol.zig");
 pub const session_module = @import("../session/session.zig");
 const project = @import("../platform/project.zig");
 pub const paths = @import("../platform/paths.zig");
@@ -800,13 +801,15 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
         reply_error(h, ref, id, .invalid_request, "no method");
         return;
     };
+    // Null for a method the API does not name: the runner answers it.
+    const index = methods.find(method);
     if (id_member == null) {
-        if (std.mem.eql(u8, method, "initialized") and entry.answered) entry.initialized = true;
+        if (index == .initialized and entry.answered) entry.initialized = true;
         return;
     }
     var params_buffer: [MEMBERS_MAX]Member = undefined;
     const params = object_members(list, "params", &params_buffer);
-    if (std.mem.eql(u8, method, "initialize")) {
+    if (index == .initialize) {
         if (entry.answered) {
             reply_error(h, ref, id, .invalid_request, "already initialized");
             return;
@@ -826,9 +829,9 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
         return;
     }
     // First: a client below the method's level registers no project root either.
-    if (!allowed(h, ref, id, method, params)) return;
-    if (methods.find(method)) |index| {
-        if (methods.get(index).served == .none) {
+    if (!allowed(h, ref, id, index, params)) return;
+    if (index) |known_index| {
+        if (methods.get(known_index).served == .none) {
             reply_unsupported(h, ref, id, method);
             return;
         }
@@ -840,21 +843,24 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
             return;
         };
     }
-    if (std.mem.eql(u8, method, "session/create")) return create_session(h, ref, id, params, known);
+    if (index == .@"session/create") return create_session(h, ref, id, params, known);
     const session = string_member(h, params, "session") orelse {
         reply_error(h, ref, id, .method_not_found, method);
         return;
     };
-    if (std.mem.eql(u8, method, "session/fork")) return work.fork(h, ref, id, session, params, known);
-    if (std.mem.eql(u8, method, "workers/start")) return start_worker(h, ref, id, session, params);
-    if (std.mem.eql(u8, method, "session/unsubscribe")) return unsubscribe(h, ref, session, id);
-    if (std.mem.eql(u8, method, "participants/list")) return participants(h, ref, session, id);
-    if (std.mem.eql(u8, method, "session/close")) {
-        const force = members_module.find(params, "force");
-        return close_session(h, ref, session, id, force != null and force.?.kind == .true);
-    }
-    // Admission comes before any database read. A reader never starts a runner.
-    if (std.mem.eql(u8, method, "session/subscribe")) return work.subscribe(h, ref, session, id, params, known);
+    if (index) |known_index| switch (known_index) {
+        .@"session/fork" => return work.fork(h, ref, id, session, params, known),
+        .@"workers/start" => return start_worker(h, ref, id, session, params),
+        .@"session/unsubscribe" => return unsubscribe(h, ref, session, id),
+        .@"participants/list" => return participants(h, ref, session, id),
+        .@"session/close" => {
+            const force = members_module.find(params, "force");
+            return close_session(h, ref, session, id, force != null and force.?.kind == .true);
+        },
+        // Admission comes before any database read. A reader never starts a runner.
+        .@"session/subscribe" => return work.subscribe(h, ref, session, id, params, known),
+        else => {},
+    };
     const slot = runner_for_request(h, session, params, known) orelse {
         reply_error(h, ref, id, .not_found, "no such session");
         return;
@@ -1033,13 +1039,13 @@ fn process_id() i64 {
 
 /// False: the client's level is under the method's (forbidden sent). A method the API does
 /// not name passes: the runner answers method_not_found.
-fn allowed(h: *Host, ref: Ref, id: []const u8, method: []const u8, params: []const Member) bool {
-    const index = methods.find(method) orelse return true;
+fn allowed(h: *Host, ref: Ref, id: []const u8, method: ?methods.Index, params: []const Member) bool {
+    const index = method orelse return true;
     var level = methods.get(index).level;
     // settings/write of the project or the global layer reaches other sessions: admin.
-    if (std.mem.eql(u8, method, "settings/write")) {
+    if (index == .@"settings/write") {
         const scope = string_member(h, params, "scope") orelse "";
-        if (!std.mem.eql(u8, scope, "session")) level = .admin;
+        if (std.meta.stringToEnum(protocol.WriteScope, scope) != .session) level = .admin;
     }
     // A local drive client is the session's user: it may call the admin methods.
     const need: Level = if (level == .admin) .drive else level;

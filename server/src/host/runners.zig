@@ -234,6 +234,9 @@ fn send(h: *Host, slot: u32, line: []const u8) bool {
     return true;
 }
 
+/// The notifications a runner sends to the host.
+const RunnerNote = enum { @"runner/ready", @"runner/failed", event };
+
 /// One line of the runner: an event, runner/ready, runner/failed, a reply to a forwarded
 /// request, or a request for the clients.
 fn runner_line(h: *Host, slot: u32, line: []const u8) void {
@@ -255,11 +258,13 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
         return;
     };
     var params_buffer: [host.MEMBERS_MAX]Member = undefined;
-    if (std.mem.eql(u8, method, "runner/ready")) {
+    // Null: a request for the clients.
+    const note = std.meta.stringToEnum(RunnerNote, method);
+    if (note == .@"runner/ready") {
         if (!entry.ready) runner_ready(h, slot);
         return;
     }
-    if (std.mem.eql(u8, method, "runner/failed")) {
+    if (note == .@"runner/failed") {
         if (entry.ready) return;
         // The open failed (another process writes the session): the waiting requests and
         // the subscribers get this message when the runner ends.
@@ -269,7 +274,7 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
         }
         return;
     }
-    if (std.mem.eql(u8, method, "event")) {
+    if (note == .event) {
         const params = host.object_members(list, "params", &params_buffer);
         const seq = host.int_member(params, "seq") orelse -1;
         if (host.string_member(h, params, "type")) |kind| {

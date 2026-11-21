@@ -1043,20 +1043,21 @@ pub const Runner = struct {
         }
         const forwarded = codec.decode(Forwarded, arena, if (message.params.json.len == 0) "{}" else message.params.json, null) catch Forwarded{};
         const caller: Caller = .{ .author = forwarded.author orelse LOCAL_AUTHOR, .level = forwarded.level };
-        const name = message.method;
-        if (std.mem.eql(u8, name, "session/read")) return runner.session_read(arena, message);
-        if (std.mem.eql(u8, name, "session/stats")) return runner.session_stats(arena, message);
-        if (std.mem.eql(u8, name, "session/update")) return runner.session_update(arena, message);
-        if (std.mem.eql(u8, name, "turn/start")) return runner.turn_start(arena, message, caller);
-        if (std.mem.eql(u8, name, "turn/interrupt")) return runner.turn_interrupt(arena, message, caller);
-        if (std.mem.eql(u8, name, "queue/list")) return runner.queue_list(arena, message);
-        if (std.mem.eql(u8, name, "queue/cancel")) return runner.queue_cancel(arena, message, caller);
-        if (std.mem.eql(u8, name, "queue/clear")) return runner.queue_clear(arena, message);
-        if (std.mem.eql(u8, name, "request/respond")) return runner.request_respond(arena, message, caller);
-        if (std.mem.eql(u8, name, "settings/read")) return runner.settings_read(arena, message);
-        if (std.mem.eql(u8, name, "settings/write")) return runner.settings_write(arena, message, caller);
-        if (std.mem.eql(u8, name, "x-ymir/settings/reload")) return runner.settings_reload(arena, message);
-        return runner.reply_unsupported(message.id, name, "not served by the fake agent");
+        return switch (index) {
+            .@"session/read" => runner.session_read(arena, message),
+            .@"session/stats" => runner.session_stats(arena, message),
+            .@"session/update" => runner.session_update(arena, message),
+            .@"turn/start" => runner.turn_start(arena, message, caller),
+            .@"turn/interrupt" => runner.turn_interrupt(arena, message, caller),
+            .@"queue/list" => runner.queue_list(arena, message),
+            .@"queue/cancel" => runner.queue_cancel(arena, message, caller),
+            .@"queue/clear" => runner.queue_clear(arena, message),
+            .@"request/respond" => runner.request_respond(arena, message, caller),
+            .@"settings/read" => runner.settings_read(arena, message),
+            .@"settings/write" => runner.settings_write(arena, message, caller),
+            .@"x-ymir/settings/reload" => runner.settings_reload(arena, message),
+            else => runner.reply_unsupported(message.id, message.method, "not served by the fake agent"),
+        };
     }
 
     fn reply(runner: *Runner, id: codec.Raw, result: anytype) !void {

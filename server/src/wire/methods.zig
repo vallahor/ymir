@@ -128,8 +128,13 @@ pub const table = [_]Method{
     entry("x-ymir/usage", .view, .client, experimental, .none),
 };
 
-/// An index into `table`.
-pub const Index = enum(u8) { _ };
+/// A method of `table`: the tag is the method name and the value is its position in `table`.
+/// Decode a name once with `find`; dispatch with `switch`; encode with `@tagName`.
+pub const Index = blk: {
+    var names: [table.len][]const u8 = undefined;
+    for (table, 0..) |method, position| names[position] = method.name;
+    break :blk @Enum(u8, .exhaustive, &names, &std.simd.iota(u8, table.len));
+};
 
 const by_name = blk: {
     var pairs: [table.len]struct { []const u8, Index } = undefined;
@@ -182,6 +187,8 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Level.drive, start.level);
     try testing.expect(find("turn/steer") == null);
     try testing.expect(find("nope/never") == null);
+    try testing.expectEqual(Index.@"turn/start", find("turn/start").?);
+    try testing.expectEqualStrings("turn/start", @tagName(Index.@"turn/start"));
     try testing.expectEqual(Served.none, get(find("session/items").?).served);
     try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
