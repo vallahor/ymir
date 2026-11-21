@@ -183,7 +183,12 @@ test "codemode: a plain failure raises, pcall catches it, the report names the t
         \\
         \\[tool error: bash]
         \\bash {"command":"y","fail":true}
-        \\already ran: bash failed; write a.txt ok; bash failed
+        \\summary: call 3 failed (line 3): bash; 1 ok; 1 not run
+        \\calls[2]{n,status,tool,arg:raw}:
+        \\  1,failed,bash,
+        \\  2,ok,write,a.txt
+        \\not_run[1]{line,code:raw}:
+        \\  4,tools.write{path="b.txt"}
     , r.result.text);
 }
 
@@ -275,10 +280,12 @@ test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
 }
 
-test "codemode: the already-ran list counts per tool past its limit" {
+test "codemode: the call limit lists the calls that ran, counted per tool past its limit" {
     var r: Run = .init();
     defer r.deinit();
-    try r.go("for i = 1, 10 do tools.read{path='f' .. i} end\ntools.bash{command='x', fail=true}", r.opts());
+    var options = r.opts();
+    options.calls_max = 11;
+    try r.go("for i = 1, 10 do tools.read{path='f' .. i} end\npcall(tools.bash, {command='x', fail=true})\ntools.read{path='g'}", options);
     try testing.expect(std.mem.find(u8, r.result.text, "already ran 11 calls: read 10 ok; bash 1 failed. The last 8: read f4 ok;") != null);
 }
 
@@ -540,7 +547,9 @@ test "codemode streamed run: a write runs before the rest arrives; an unknown to
         \\[script error: these statements did not run]
         \\[string "codemode"]:3: tools.nope is no tool (field 'nope'); the tools: read, write, bash, find, plan
         \\>    3 | tools.nope{}
-        \\already ran: write b.txt ok
+        \\summary: the script failed at line 3 after 1 call; 1 ok; 0 not run
+        \\calls[1]{n,status,tool,arg:raw}:
+        \\  1,ok,write,b.txt
     , result.text);
 }
 

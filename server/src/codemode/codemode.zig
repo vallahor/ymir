@@ -32,6 +32,7 @@ const helpers = @import("helpers.zig");
 const checks_config = @import("checks_config.zig");
 const tool_fields = @import("tool_fields.zig");
 const trace_module = @import("trace.zig");
+const failure_module = @import("failure.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -106,12 +107,8 @@ pub const Options = struct {
     files: ?trace_module.Files = null,
 };
 
-/// A call that ended, for the "already ran" list.
-const Call = struct {
-    name: []const u8,
-    what: []const u8,
-    failed: bool,
-};
+/// A call that ended, for the failure summary or the "already ran" list.
+const Call = failure_module.Call;
 
 /// A call whose outcome was not the expected one, waiting for the next call with an effect.
 const Miss = struct {
@@ -156,6 +153,10 @@ const Runner = struct {
     catalog_global: bool = true,
     /// The trace of the calls with effects; null: off (Options.files).
     trace: ?trace_module.Trace = null,
+    /// The run reached its limit of calls: the report lists the calls, not a summary.
+    calls_limit: bool = false,
+    /// The top-level statements of the script, for the failure summary; empty: not known.
+    statements: []const failure_module.Stmt = &.{},
 };
 
 /// The bytes store takes in one run, keys and values.
@@ -191,7 +192,7 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
         const refused = try check.check(check.context, arena, calls);
         if (refused.len > 0) return read_ahead(arena, try refusal(arena, "", refused, source.len), options.prefetched);
     }
-    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source), .trace = trace_of(options) };
+    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source), .trace = trace_of(options), .statements = try failure_module.statements(arena, &parser.ast, catalog) };
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
     const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -299,6 +300,11 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
             return refused;
         }
         runner.failure_head = "syntax error: the statements before it ran";
+    } else if (s.end.end == .failed) {
+        var parser: Parser = undefined;
+        parser.init(arena);
+        defer parser.deinit();
+        if (try parser.parse(source, .{})) runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
     }
     return report(runner, s.end.end, source);
 }
@@ -510,6 +516,7 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     }
     if (runner.calls.items.len >= runner.options.calls_max) {
         ev.unsupported = true;
+        runner.calls_limit = true;
         return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "the run made {d} tool calls, the limit of one run; split the work into more runs", .{runner.calls.items.len}));
     }
     try eval.check_stop(ev, 0);
@@ -526,6 +533,9 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
         .name = try runner.arena.dupe(u8, name),
         .what = try call_what(runner.arena, args_json),
         .failed = result.failed,
+        .read = effect == .read,
+        .stmt = ev.stmt_index,
+        .path = try call_path(runner.arena, args_json),
     });
     return result;
 }
@@ -1082,6 +1092,45 @@ fn with_excerpt(arena: Allocator, text: []const u8, source: []const u8, line: u3
     return text;
 }
 
+/// The summary of a run that failed after calls ended in a known statement; null: the calls
+/// are listed instead (no call ended, the statements are not known, or the call limit ended it).
+fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_module.Failure {
+    const calls = runner.calls.items;
+    const stmts = runner.statements;
+    if (calls.len == 0 or stmts.len == 0 or runner.calls_limit) return null;
+    var failed: u32 = 0;
+    if (tool_failed) {
+        var i = calls.len;
+        while (i > 0) {
+            i -= 1;
+            if (calls[i].failed and std.mem.eql(u8, calls[i].name, runner.failed_tool)) {
+                failed = @intCast(i + 1);
+                break;
+            }
+        }
+    }
+    // The statement of the failed call; else the one the error names, or the last one with a call.
+    var at: usize = calls[calls.len - 1].stmt;
+    if (failed > 0) {
+        at = calls[failed - 1].stmt;
+    } else if (failure_module.stmt_at(stmts, error_line(runner.err))) |named| {
+        at = @max(at, named);
+    }
+    if (at >= stmts.len) return null;
+    var edited: std.ArrayList([]const u8) = .empty;
+    for (calls) |call| {
+        if (call.failed or call.path.len == 0 or !std.mem.eql(u8, call.name, "edit")) continue;
+        for (edited.items) |path| {
+            if (std.mem.eql(u8, path, call.path)) break;
+        } else try edited.append(runner.arena, call.path);
+    }
+    var not_run: std.ArrayList(failure_module.Stmt) = .empty;
+    for (stmts[at + 1 ..]) |st| {
+        if (st.effect != .none) try not_run.append(runner.arena, st);
+    }
+    return .{ .failed = failed, .calls = calls, .not_run = not_run.items, .stopped = stmts[at].line, .edited = edited.items };
+}
+
 /// Why the statements after the end did not run.
 fn why_not_run(end: engine.End) []const u8 {
     return switch (end) {
@@ -1107,6 +1156,7 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
         try part(&w, arena, "", try std.fmt.allocPrint(arena, "[outcome] line {d}: {s}", .{ miss.line, miss.text }));
     }
     var line: u32 = 0;
+    var ending: trace_module.Ending = .{ .why = why_not_run(end) };
     switch (end) {
         .done, .exited => {},
         .failed => {
@@ -1119,12 +1169,24 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
                 const quoted = try with_excerpt(arena, "", source, line);
                 try w.appendSlice(arena, quoted);
             }
-            const ran = try ran_list(arena, runner.calls.items);
-            if (ran.len > 0) try w.print(arena, "\n{s}", .{ran});
+            if (try failure_of(runner, tool_failed)) |f| {
+                var out: std.Io.Writer.Allocating = .init(arena);
+                failure_module.render(&out.writer, f) catch return error.OutOfMemory;
+                try w.print(arena, "\n{s}", .{out.written()});
+                ending.summary = true;
+                var not_run: std.ArrayList(trace_module.NotRun) = .empty;
+                for (f.not_run) |st| {
+                    if (st.effect == .write) try not_run.append(arena, .{ .line = st.line, .code = st.head });
+                }
+                ending.not_run = not_run.items;
+            } else {
+                const ran = try ran_list(arena, runner.calls.items);
+                if (ran.len > 0) try w.print(arena, "\n{s}", .{ran});
+            }
         },
         .stopped => try part(&w, arena, "stopped", "cancelled"),
     }
-    if (runner.trace) |*t| try part(&w, arena, "", try t.text(arena, .{ .why = why_not_run(end) }));
+    if (runner.trace) |*t| try part(&w, arena, "", try t.text(arena, ending));
     const text = if (w.items.len == 0) "(no output)" else w.items;
     const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d}}}", .{ runner.calls.items.len, code_bytes, text.len, line });
     return .{ .text = text, .details_json = details, .failed = end != .done };

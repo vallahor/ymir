@@ -64,10 +64,10 @@ pub fn literal_calls_from(arena: std.mem.Allocator, ast: *const Ast, first: u32)
     return out.items;
 }
 
-const Callee = struct { name: []const u8, native: bool };
+pub const Callee = struct { name: []const u8, native: bool };
 
 /// `tools.NAME` or a global helper `NAME`.
-fn callee_name(ast: *const Ast, id: u32) ?Callee {
+pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
     const node = ast.nodes.get(id);
     switch (node.kind) {
         .global => return .{ .name = ast.name_text(node.name), .native = false },
