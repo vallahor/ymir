@@ -60,8 +60,8 @@ pub const Host = struct {
         wait: ?*const fn (ctx: *anyopaque, ids: []const u32, arena: Allocator, results: []CallResult) CallError!void = null,
         /// The session store: the JSON text stored under `key` (in `arena`), or null.
         load: ?*const fn (ctx: *anyopaque, key: []const u8, arena: Allocator) Allocator.Error!?[]const u8 = null,
-        /// Stores the JSON text under `key` for the session.
-        store: ?*const fn (ctx: *anyopaque, key: []const u8, json_text: []const u8) Allocator.Error!void = null,
+        /// Stores the JSON text under `key` for the session: "" when kept, else why not.
+        store: ?*const fn (ctx: *anyopaque, key: []const u8, json_text: []const u8) Allocator.Error![]const u8 = null,
     };
 
     pub fn out(h: Host, kind: Kind, text: []const u8) std.Io.Writer.Error!void {

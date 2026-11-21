@@ -138,7 +138,17 @@ const Runner = struct {
     last_details: ?[]const u8 = null,
     /// The head of an error that ended the run and is no tool's.
     failure_head: []const u8 = "script error",
+    /// The values of store(key, v) as JSON, for load(key) in this run.
+    stored: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// The bytes of the keys and values store took in this run.
+    stored_bytes: usize = 0,
 };
+
+/// The bytes store takes in one run, keys and values.
+const STORE_BYTES_MAX: usize = 4 << 20;
+/// A longer key is kept as its first STORE_KEY_PREFIX bytes and a hash of the whole key.
+const STORE_KEY_MAX: usize = 1024;
+const STORE_KEY_PREFIX: usize = 900;
 
 /// Runs one script. The result's text and details live in `arena`; nothing else outlives the
 /// call. `gpa` holds the parse and the run.
@@ -292,7 +302,7 @@ fn read_ahead(arena: Allocator, result: Result, prefetched: []const Prefetched) 
 
 // ---- the host
 
-const HOST_VTABLE: lua_host.Host.VTable = .{ .out = host_out, .stop = host_stop };
+const HOST_VTABLE: lua_host.Host.VTable = .{ .out = host_out, .stop = host_stop, .load = host_load, .store = host_store };
 
 fn host_out(context: *anyopaque, kind: lua_host.Kind, text: []const u8) std.Io.Writer.Error!void {
     const runner: *Runner = @ptrCast(@alignCast(context));
@@ -320,6 +330,23 @@ fn keep_out(runner: *Runner, kind: lua_host.Kind, text: []const u8) Allocator.Er
 fn host_stop(context: *anyopaque) bool {
     const runner: *Runner = @ptrCast(@alignCast(context));
     return runner.options.stop.load(.acquire);
+}
+
+/// load(key): the JSON text store kept under key in this run.
+fn host_load(context: *anyopaque, key: []const u8, arena: Allocator) Allocator.Error!?[]const u8 {
+    const runner: *Runner = @ptrCast(@alignCast(context));
+    const kept = runner.stored.get(try store_key(arena, key)) orelse return null;
+    return try arena.dupe(u8, kept);
+}
+
+/// store(key, v): keeps the JSON text for this run, within STORE_BYTES_MAX.
+fn host_store(context: *anyopaque, key: []const u8, json_text: []const u8) Allocator.Error![]const u8 {
+    const runner: *Runner = @ptrCast(@alignCast(context));
+    const kept_key = try store_key(runner.arena, key);
+    if (runner.stored_bytes + kept_key.len + json_text.len > STORE_BYTES_MAX) return "store budget exceeded";
+    runner.stored_bytes += kept_key.len + json_text.len;
+    try runner.stored.put(runner.arena, kept_key, try runner.arena.dupe(u8, json_text));
+    return "";
 }
 
 fn runner_of(ev: *Eval) *Runner {
@@ -535,6 +562,14 @@ fn lua_outcome(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
     const details = runner_of(ev).last_details orelse return lib.ret1(ev, NIL);
     if (details.len == 0) return lib.ret1(ev, value.table_value(ev.json_null));
     return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, details)));
+}
+
+/// The key store and load use: a key over STORE_KEY_MAX bytes is its prefix and its FNV-1a hash.
+fn store_key(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
+    if (key.len <= STORE_KEY_MAX) return arena.dupe(u8, key);
+    var hash: u64 = 14695981039346656037;
+    for (key) |byte| hash = (hash ^ byte) *% 1099511628211;
+    return std.fmt.allocPrint(arena, "{s}#{x:0>16}", .{ key[0..STORE_KEY_PREFIX], hash });
 }
 
 /// A coordination helper (plan, msg, ...): its argument table as JSON to the Coordination
