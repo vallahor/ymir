@@ -33,6 +33,9 @@ pub const Clock = @import("../clock.zig").Clock;
 pub const runners = @import("runners.zig");
 pub const work = @import("work.zig");
 pub const records = @import("records.zig");
+pub const workers = @import("workers.zig");
+const bell_module = @import("../workers/bell.zig");
+const prep_module = @import("../workers/prep.zig");
 
 pub const Fd = c.fd_t;
 pub const ErrorKind = errors.ErrorKind;
@@ -84,7 +87,16 @@ pub const Kind = enum(u4) {
     fork_job,
     stop,
     idle_check,
-    _,
+    /// The workers' bell: a ring for new request or mail rows.
+    bell,
+    /// The workers' slice timer.
+    workers_slice,
+    /// A worktree preparation job; the slot is the project, the part the job.
+    worker_prep,
+    /// A worker runner process; the slot is its process slot, the part the child's.
+    worker_child,
+    /// A worktree cleanup check; the slot is the project, the part the job.
+    worker_clean,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;
@@ -181,6 +193,10 @@ pub const Config = struct {
     ready: ?*const fn (context: ?*anyopaque, socket_path: []const u8) void = null,
     ready_context: ?*anyopaque = null,
     pool_threads: u32 = 2,
+    /// The worker runner binary (`<exe> --run --worker`); empty: workers do not start.
+    worker_exe: []const u8 = "",
+    /// The environment of a worker runner; the host adds the run's own entries.
+    worker_env: []const []const u8 = &.{},
 };
 
 pub const Sub = struct {
@@ -264,6 +280,10 @@ pub const Host = struct {
     retries: std.StringHashMapUnmanaged([]u8) = .empty,
     jobs: [work.SNAPSHOT_JOBS]work.SnapshotJob = @splat(.{}),
     forks: [work.FORK_JOBS]work.ForkJob = @splat(.{}),
+    /// The workers of each project, by project index; `PROJECTS_MAX` slots that never move.
+    workers: []workers.Project = &.{},
+    worker_procs: []workers.Proc = &.{},
+    bell: ?bell_module.Bell = null,
     live_bytes: usize = 0,
     live_lines: usize = 0,
     /// Builds one outgoing line; reused.
@@ -330,7 +350,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     defer loop.deinit();
     var pool = Pool.init(gpa, io, &loop, token(.pool_signal, 0, 0, 0), .{
         .threads = config.pool_threads,
-        .jobs_max = work.SNAPSHOT_JOBS + work.FORK_JOBS,
+        .jobs_max = work.SNAPSHOT_JOBS + work.FORK_JOBS + 4 * prep_module.PREP_MAX,
     }) catch return fail("no pool");
     defer pool.deinit();
     pool.start() catch return fail("cannot start the pool threads");
@@ -363,6 +383,15 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     defer gpa.free(h.runners);
     for (h.runners) |*entry| entry.* = .{};
     defer host_free(&h);
+    h.workers = gpa.alloc(workers.Project, PROJECTS_MAX) catch return fail("out of memory");
+    defer gpa.free(h.workers);
+    for (h.workers) |*entry| entry.* = .{};
+    h.worker_procs = gpa.alloc(workers.Proc, workers.PROCS_MAX) catch return fail("out of memory");
+    defer gpa.free(h.worker_procs);
+    for (h.worker_procs) |*entry| entry.* = .{};
+    workers.start(&h);
+    // After `work.wait_all`: no preparation job is left on the pool.
+    defer workers.stop(&h);
     for (config.projects) |entry| {
         add_project(&h, entry.id, entry.root) catch return fail("out of memory");
     }
@@ -373,6 +402,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     runners.arm_idle_check(&h);
 
     var events: [EVENTS_PER_WAIT]Event = undefined;
+    // The stop is consumed when the loop ends: a later run in the same process starts again.
+    defer stop_requested.store(false, .release);
     while (!h.failed and !stop_requested.load(.acquire)) {
         const ready_events = loop.wait(&events, null) catch {
             h.failed = true;
@@ -476,6 +507,8 @@ pub fn add_project(h: *Host, id: []const u8, root: []const u8) error{OutOfMemory
     const root_copy = try h.gpa.dupe(u8, root);
     errdefer h.gpa.free(root_copy);
     try h.projects.append(h.gpa, .{ .id = id_copy, .root = root_copy });
+    // A project that has project.db gets its scheduler now, so its live runs go on.
+    _ = workers.open(h, @intCast(h.projects.items.len - 1), false);
 }
 
 fn host_free(h: *Host) void {
@@ -530,6 +563,9 @@ fn dispatch(h: *Host, ev: Event) void {
         .pool_signal => work.on_pool(h),
         .stop => h.stopping = true,
         .idle_check => runners.on_idle_check(h),
+        .bell => workers.on_bell(h),
+        .workers_slice => workers.on_slice(h),
+        .worker_child => workers.on_child(h, d.slot, d.gen, ev),
         else => {},
     }
 }
@@ -810,6 +846,7 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
         return;
     };
     if (std.mem.eql(u8, method, "session/fork")) return work.fork(h, ref, id, session, params, known);
+    if (std.mem.eql(u8, method, "workers/start")) return start_worker(h, ref, id, session, params);
     if (std.mem.eql(u8, method, "session/unsubscribe")) return unsubscribe(h, ref, session, id);
     if (std.mem.eql(u8, method, "participants/list")) return participants(h, ref, session, id);
     if (std.mem.eql(u8, method, "session/close")) {
@@ -1106,6 +1143,33 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
         return;
     }
     reply_error(h, ref, id, .not_found, "no such project");
+}
+
+/// workers/start {session, task, plan?, step?}: a run of the session's project that the session
+/// started; the reply's `session` is the run id. The run is admitted before the reply; its
+/// worktree and its runner come later, off the request path.
+fn start_worker(h: *Host, ref: Ref, id: []const u8, session: []const u8, params: []const Member) void {
+    const task = string_member(h, params, "task") orelse "";
+    if (task.len == 0) {
+        reply_error(h, ref, id, .invalid_params, "task: a non-empty string");
+        return;
+    }
+    const plan = int_member(params, "plan") orelse 0;
+    const step = int_member(params, "step") orelse 0;
+    if (plan < 0 or step < 0 or step > std.math.maxInt(u32)) {
+        reply_error(h, ref, id, .invalid_params, "plan, step: integers of at least 0");
+        return;
+    }
+    const project_index = workers.project_of_session(h, session) orelse {
+        reply_error(h, ref, id, .not_found, "no such session");
+        return;
+    };
+    var run_buffer: [19]u8 = undefined;
+    const run_id = workers.start_run(h, project_index, session, task, plan, @intCast(step), &run_buffer) orelse {
+        reply_error(h, ref, id, .internal, "the run did not start");
+        return;
+    };
+    reply_session(h, ref, id, run_id);
 }
 
 /// `<prefix><16 hex>` from random bytes.

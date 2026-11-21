@@ -314,3 +314,93 @@ test "host: a socket path over the limit fails before listen with the path and i
     try testing.expectEqual(@as(u8, 1), code);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, listen_dir, .{}));
 }
+test "host workers: a start request row gets its reply row through the host's bell" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const store = @import("../store/store.zig");
+    const db_module = @import("../workers/db.zig");
+    const requests = @import("../workers/requests.zig");
+    const bell_module = @import("../workers/bell.zig");
+    const Run = @import("../workers/run.zig").Run;
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yw_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const root = try paths.real_path(gpa, io, base);
+    defer gpa.free(root);
+    const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
+    defer gpa.free(listen_dir);
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    // project.db exists before the host starts, so the host opens its scheduler at once.
+    const db_path = try paths.project_file(gpa, .native, root, .project_db);
+    defer gpa.free(db_path);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(db_path).?);
+    const db_path_z = try gpa.dupeSentinel(u8, db_path, 0);
+    defer gpa.free(db_path_z);
+    var refusal: store.Refusal = undefined;
+    var db = try store.open(.project, db_path_z, .read_write, &refusal);
+    defer db.close();
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    // The host's bell is in project.db.
+    var ports_buffer: [4]u16 = undefined;
+    const ports = try db_module.bell_ports(db, requests.HOST, &ports_buffer);
+    try testing.expectEqual(@as(usize, 1), ports.len);
+
+    var run: Run = .{};
+    defer run.deinit(gpa);
+    try run.set(gpa, "id", "yw_host1");
+    try run.set(gpa, "parent", "sup:s_1");
+    try run.set(gpa, "name", "one");
+    try run.set(gpa, "task", "do");
+    const call = try requests.send(db, gpa, "sup:s_1", .{ .kind = .start, .run = run }, system_clock.clock().wall_ms());
+    var bell = try bell_module.Bell.open(io);
+    defer bell.close(io);
+    bell.ring(io, ports[0]);
+    var reply: ?db_module.Mail = null;
+    for (0..2000) |_| {
+        reply = try db_module.reply_take(db, gpa, call);
+        if (reply != null) break;
+        sleep_ms(1);
+    }
+    var got = reply orelse return error.NoReply;
+    defer got.deinit(gpa);
+    try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_host1\",\"error\":\"\"}", got.text);
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+    // A stopped host takes its bell row away.
+    try testing.expectEqual(@as(usize, 0), (try db_module.bell_ports(db, requests.HOST, &ports_buffer)).len);
+}

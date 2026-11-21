@@ -25,6 +25,10 @@ pub const JOB_MEMORY = 256 * 1024;
 pub const OUTPUT_MAX = 4096;
 pub const ERROR_MAX = 300;
 pub const TREES_DIR = ".ymir/local/worktrees";
+/// The longest copy list of one run, and the files it names at most.
+pub const COPY_MAX = 4096;
+pub const COPY_FILES_MAX = 64;
+pub const NOTICE_MAX = 1024;
 pub const BRANCH_PREFIX = "ymir/";
 
 /// Runs a job on another thread; its token comes back to the owner, who calls `finish`.
@@ -32,7 +36,7 @@ pub const Executor = struct {
     context: *anyopaque,
     submit_fn: *const fn (context: *anyopaque, job: pool_module.Job) error{ QueueFull, Stopping }!void,
 
-    fn submit(executor: Executor, job: pool_module.Job) error{ QueueFull, Stopping }!void {
+    pub fn submit(executor: Executor, job: pool_module.Job) error{ QueueFull, Stopping }!void {
         return executor.submit_fn(executor.context, job);
     }
 
@@ -62,6 +66,10 @@ const Job = struct {
     error_buffer: [ERROR_MAX]u8 = undefined,
     @"error": []const u8 = "",
     ok: bool = false,
+    copy_buffer: [COPY_MAX]u8 = undefined,
+    copy: []const u8 = "",
+    notice_buffer: [NOTICE_MAX]u8 = undefined,
+    notice: []const u8 = "",
 
     fn id(job: *const Job) []const u8 {
         return job.id_buffer[0..job.id_len];
@@ -99,11 +107,11 @@ pub const Prep = struct {
 
     fn begin_fn(context: *anyopaque, index: u32, run: *const Run) void {
         const prep: *Prep = @ptrCast(@alignCast(context));
-        prep.begin(index, run.id);
+        prep.begin(index, run.id, run.copy);
     }
 
     /// Takes a job for run `index`, else puts the run in the wait list.
-    fn begin(prep: *Prep, index: u32, id: []const u8) void {
+    fn begin(prep: *Prep, index: u32, id: []const u8, copy: []const u8) void {
         const slot = for (&prep.jobs, 0..) |*job, i| {
             if (!job.used) break i;
         } else {
@@ -118,6 +126,12 @@ pub const Prep = struct {
         } else {
             @memcpy(job.id_buffer[0..id.len], id);
             job.id_len = id.len;
+        }
+        if (copy.len > COPY_MAX) {
+            job.notice = "the copy list is too long: nothing was copied";
+        } else {
+            @memcpy(job.copy_buffer[0..copy.len], copy);
+            job.copy = job.copy_buffer[0..copy.len];
         }
         prep.executor.submit(.{ .run = run_job, .context = job, .token = prep.token_base + slot }) catch {
             job.* = .{};
@@ -136,7 +150,7 @@ pub const Prep = struct {
         const job = &prep.jobs[@intCast(token - prep.token_base)];
         std.debug.assert(job.used);
         defer job.* = .{};
-        try scheduler.send(.{ .prepared = .{ .run = job.index, .ok = job.ok, .path = job.path, .branch = job.branch, .@"error" = job.@"error" } });
+        try scheduler.send(.{ .prepared = .{ .run = job.index, .ok = job.ok, .path = job.path, .branch = job.branch, .@"error" = job.@"error", .notice = job.notice } });
         prep.retry(scheduler);
     }
 
@@ -151,7 +165,7 @@ pub const Prep = struct {
             const index = prep.waiting.orderedRemove(0);
             const run = scheduler.actor.get(index);
             if (run.state != .queued or run.wt_path.len != 0) continue;
-            prep.begin(index, run.id);
+            prep.begin(index, run.id, run.copy);
         }
     }
 };
@@ -177,10 +191,69 @@ fn run_job(context: *anyopaque) void {
     };
     if (result.term.success()) {
         job.ok = true;
+        copy_files(job);
         return;
     }
     const first = std.mem.sliceTo(std.mem.trim(u8, result.stderr, " \r\n"), '\n');
     job.@"error" = std.fmt.bufPrint(&job.error_buffer, "git worktree add failed: {s}", .{first[0..@min(first.len, ERROR_MAX - 40)]}) catch "git worktree add failed";
+}
+
+/// Copies the files of the run's copy list from the project into its new tree. A path that
+/// leaves the project, a missing source, or a failed copy goes in the notice, not in an
+/// error: the run starts anyway. A file the tree already has stays as it is.
+fn copy_files(job: *Job) void {
+    if (job.copy.len == 0) return;
+    var notice: Io.Writer = .fixed(&job.notice_buffer);
+    const cwd = Io.Dir.cwd();
+    var lines = std.mem.splitScalar(u8, job.copy, '\n');
+    var count: u32 = 0;
+    while (lines.next()) |line| {
+        const relative = std.mem.trim(u8, line, " \t\r");
+        if (relative.len == 0) continue;
+        count += 1;
+        if (count > COPY_FILES_MAX) {
+            note(&notice, "more than {d} files: the rest was not copied", .{COPY_FILES_MAX});
+            break;
+        }
+        if (!inside(relative)) {
+            note(&notice, "{s}: not a path inside the project", .{relative});
+            continue;
+        }
+        var source_buffer: [PATH_MAX]u8 = undefined;
+        var target_buffer: [PATH_MAX]u8 = undefined;
+        const sep = std.fs.path.sep_str;
+        const source = std.fmt.bufPrint(&source_buffer, "{s}" ++ sep ++ "{s}", .{ job.root, relative }) catch {
+            note(&notice, "{s}: the path is too long", .{relative});
+            continue;
+        };
+        const target = std.fmt.bufPrint(&target_buffer, "{s}" ++ sep ++ "{s}", .{ job.path, relative }) catch {
+            note(&notice, "{s}: the path is too long", .{relative});
+            continue;
+        };
+        if (cwd.access(job.io, target, .{})) |_| continue else |_| {}
+        if (std.fs.path.dirname(target)) |folder| cwd.createDirPath(job.io, folder) catch {};
+        cwd.copyFile(source, cwd, target, job.io, .{}) catch |err| switch (err) {
+            error.FileNotFound => note(&notice, "{s}: not in the project", .{relative}),
+            else => note(&notice, "{s}: copy failed: {t}", .{ relative, err }),
+        };
+    }
+    job.notice = notice.buffered();
+}
+
+/// A relative path with no `..` part: it stays inside the folder it is joined to.
+fn inside(relative: []const u8) bool {
+    if (std.fs.path.isAbsolute(relative) or std.fs.path.isAbsoluteWindows(relative)) return false;
+    var parts = std.mem.tokenizeAny(u8, relative, "/\\");
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
+/// Adds one entry to the notice; a full notice drops the rest.
+fn note(notice: *Io.Writer, comptime format: []const u8, args: anytype) void {
+    if (notice.end != 0) notice.writeAll("; ") catch return;
+    notice.print(format, args) catch {};
 }
 
 const testing = std.testing;
@@ -270,12 +343,30 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     try testing.expectEqual(run_module.EndCause.start, scheduler.actor.get(b).cause);
     try testing.expect(std.mem.startsWith(u8, scheduler.actor.get(b).@"error", "git worktree add failed"));
 
+    // The copy list: files git does not track go into the new tree; a path outside the
+    // project and a missing file go in the notice, and the run starts anyway.
+    try tmp.dir.createDirPath(io, "conf");
+    try tmp.dir.writeFile(io, .{ .sub_path = "local.env", .data = "KEY=1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "conf/dev.json", .data = "{}" });
+    var with_copy = try owned("yw_d");
+    try with_copy.set(testing.allocator, "copy", "local.env\nconf/dev.json\n\nmissing.txt\n../outside.txt");
+    const d = try scheduler.start(with_copy);
+    try prep.finish(&scheduler, inline_executor.tokens[2]);
+    const copied = scheduler.actor.get(d);
+    try testing.expectEqual(run_module.State.running, copied.state);
+    var read_buffer: [64]u8 = undefined;
+    var tree = try Io.Dir.cwd().openDir(io, copied.wt_path, .{});
+    defer tree.close(io);
+    try testing.expectEqualStrings("KEY=1", try tree.readFile(io, "local.env", &read_buffer));
+    try testing.expectEqualStrings("{}", try tree.readFile(io, "conf/dev.json", &read_buffer));
+    try testing.expectEqualStrings("missing.txt: not in the project; ../outside.txt: not a path inside the project", copied.wt_notice);
+
     // A full executor: the run waits and starts when a job is free again.
     inline_executor.full = true;
     const c = try scheduler.start(try owned("yw_c"));
     try testing.expectEqual(@as(usize, 1), prep.waiting.items.len);
     inline_executor.full = false;
     prep.retry(&scheduler);
-    try prep.finish(&scheduler, inline_executor.tokens[2]);
+    try prep.finish(&scheduler, inline_executor.tokens[3]);
     try testing.expectEqual(run_module.State.running, scheduler.actor.get(c).state);
 }

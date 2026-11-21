@@ -48,7 +48,7 @@ const Request = types.Request;
 const Event = types.Event;
 
 /// The most attempts after the first for a retryable failure in one turn.
-pub const RETRY_MAX: u32 = 4;
+pub const PROVIDER_RETRY_MAX: u32 = 4;
 pub const BACKOFF_MS_FIRST: u32 = 500;
 pub const BACKOFF_MS_MAX: u32 = 8_000;
 /// The bytes read from the connection at a time.
@@ -326,7 +326,7 @@ pub const Renew = struct {
 
 pub const Options = struct {
     mode: Mode = .normal,
-    retry_max: u32 = RETRY_MAX,
+    retry_max: u32 = PROVIDER_RETRY_MAX,
     backoff_ms_first: u32 = BACKOFF_MS_FIRST,
     backoff_ms_max: u32 = BACKOFF_MS_MAX,
     connect_timeout_ms: u32 = CONNECT_TIMEOUT_MS,

@@ -4,8 +4,9 @@
 --
 -- BIN is the ymir-server binary under test. Each case starts `BIN fake-provider`, then a host with a private HOME
 -- and `--state` root under /tmp, connects to its socket and drives sessions with the wire methods. Nothing of the
--- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan (default: all). The other probe cases need
--- workers (workers, parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
+-- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan workers pin policy restart cleanup
+-- (default: all). The other probe
+-- cases need more workers (parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
 -- fallback, sidebar, endtrash, btw, fork, oracle, two, codemode, engine, order, stream); the script prints them as
 -- skipped. Prints `ok CASE` or `FAIL CASE: why`; exit 0 when every case passed, 1 when one failed, 2 on a usage error.
 
@@ -20,9 +21,9 @@ if path.sep == "\\" then
   os.exit(0)
 end
 
-local CASES = { "turn", "stop", "reopen", "approve", "orphan" }
+local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin", "policy", "restart", "cleanup", "consult" }
 local SKIPPED = {
-  workers = "needs workers (P7)", parallel = "needs workers (P7)",
+  parallel = "needs workers (P7)",
   claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
   sidebar = "needs a client", endtrash = "needs a client", btw = "needs a client", fork = "needs a client",
   oracle = "needs workers (P7)", two = "needs a client", codemode = "needs the tool runtime",
@@ -53,10 +54,11 @@ end
 
 -- A host on a fresh HOME and state root of the case, with the fake provider as the model. `extra`: more
 -- environment for the host (nil: none).
-local function host_start(home, url, extra)
+-- `exe`: the host binary (nil: BIN).
+local function host_start(home, url, extra, exe)
   local env = { HOME = home, YMIR_PROVIDER_FAKE_URL = url, YMIR_PROVIDER_FAKE_MODELS = "m", YMIR_MODEL = "fake/m" }
   for k, v in pairs(extra or {}) do env[k] = v end
-  local host = assert(proc.spawn({ bin, "--host", "--listen", "unix:" .. path.join(home, "s"),
+  local host = assert(proc.spawn({ exe or bin, "--host", "--listen", "unix:" .. path.join(home, "s"),
     "--state", path.join(home, "state") }, { cwd = home, env = env }))
   local ready = host:read_line(10000)
   local socket = ready and ready:match("^ready unix:(%S+)$")
@@ -261,6 +263,288 @@ local function case_approve(home, project)
   if not c:text():find("DONE", 1, true) then return "no DONE in the events" end
 end
 
+-- The rows of `sql` in project.db of `project` (nil while it does not exist).
+local function project_rows(project, sql)
+  local rows = sqlite.read(path.join(project, ".ymir", "local", "project.db"), sql)
+  return rows
+end
+
+-- workers: workers/start admits a run of the session at once; the host starts its runner (`--run --worker`) off
+-- the request path, the runner's turn gets the fake provider's text, and the session gets the end notice as mail.
+local function case_workers(home, project)
+  local fake, url = fake_start({ "--text", "WORKED" })
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local started = time.now()
+  local run = c:call("workers/start", { session = session, task = "say WORKED" }).session
+  local reply_ms = (time.now() - started) * 1000
+  local state, data, mail
+  local deadline = time.now() + WAIT_MS / 1000
+  while time.now() < deadline do
+    local rows = project_rows(project, ("SELECT state, data FROM run WHERE id = '%s'"):format(run))
+    state = rows and rows[1] and rows[1][1]
+    data = rows and rows[1] and rows[1][2]
+    -- A run that a session started tells the session's supervisor.
+    local mails = project_rows(project, "SELECT text FROM mail WHERE recipient = 'supervisor'")
+    mail = mails and mails[1] and mails[1][1]
+    if mail then break end
+    time.sleep(0.05)
+  end
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if type(run) ~= "string" or not run:find("^yw_") then return "workers/start: no run id: " .. tostring(run) end
+  if state ~= "done" then return "the run is " .. tostring(state) .. ", not done: " .. tostring(data) end
+  if not mail then return "no end notice to the supervisor; the run: " .. tostring(data) end
+  if not mail:find("[ymir_worker completed]", 1, true) or not mail:find("WORKED", 1, true) then
+    return "end notice: " .. mail
+  end
+  print(("workers: workers/start reply %.1f ms; the worker's turn and its end notice through the host"):format(reply_ms))
+end
+
+-- The state and the result of run `run` once it ended (nil, nil after WAIT_MS).
+local function run_end(project, run)
+  local deadline = time.now() + WAIT_MS / 1000
+  while time.now() < deadline do
+    local rows = project_rows(project, ("SELECT state, data FROM run WHERE id = '%s'"):format(run))
+    local state = rows and rows[1] and rows[1][1]
+    if state == "done" or state == "failed" or state == "cancelled" then return state, rows[1][2] end
+    time.sleep(0.05)
+  end
+end
+
+-- pin: the host runs from a copy of BIN. Its first worker pins the binary in the project's .ymir/local/bin/<build
+-- id>/; the copy is then removed, and the next worker still starts, from the pin.
+local function case_pin(home, project)
+  local exe = path.join(home, "ymir-server")
+  local copied = proc.run({ "cp", bin, exe })
+  if not copied.ok then return "cp: " .. tostring(copied.error) end
+  local fake, url = fake_start({ "--text", "PINNED" })
+  local host, socket = host_start(home, url, nil, exe)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local first = c:call("workers/start", { session = session, task = "one" }).session
+  local first_state, first_data = run_end(project, first)
+  local pins = {}
+  local bin_dir = path.join(project, ".ymir", "local", "bin")
+  for _, id in ipairs(fs.list(bin_dir) or {}) do
+    if fs.exists(path.join(bin_dir, id, "ymir-server")) then pins[#pins + 1] = id end
+  end
+  fs.remove_tree(exe)
+  local second = c:call("workers/start", { session = session, task = "two" }).session
+  local second_state, second_data = run_end(project, second)
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if first_state ~= "done" then return "the first run is " .. tostring(first_state) .. ": " .. tostring(first_data) end
+  if #pins ~= 1 then return "pins in " .. bin_dir .. ": " .. #pins end
+  if second_state ~= "done" then
+    return "the run after the binary was removed is " .. tostring(second_state) .. ": " .. tostring(second_data)
+  end
+end
+
+-- policy: a worker whose run has a policy refuses what the policy denies. The fake model asks each worker for
+-- `rm -f victim.txt`. A worker from workers/start (no policy) removes the file. A start request row whose run has
+-- the policy `deny exec rm *` (as a parent's start{policy=...} writes it; the sqlite3 command line writes it here)
+-- gets a worker that keeps the file.
+local function case_policy(home, project)
+  local victim = path.join(project, "victim.txt")
+  assert(fs.write(victim, "keep"))
+  local fake, url = fake_start({ "--tool", "rm -f victim.txt", "--text", "DONE" })
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local open = c:call("workers/start", { session = session, task = "remove the file" }).session
+  local open_state, open_data = run_end(project, open)
+  local removed = not fs.exists(victim)
+  assert(fs.write(victim, "keep"))
+  local run = "yw_00000000000000a1"
+  local request = json.encode({ kind = "start", run = { id = run, parent = "sup:" .. session, name = "guarded",
+    task = "remove the file", cwd = project, policy = json.encode({ rules = { { deny = "exec rm *" } } }) } })
+  local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
+    :format(math.floor(time.now() * 1000), session, request:gsub("'", "''"))
+  local inserted = proc.run({ "sqlite3", path.join(project, ".ymir", "local", "project.db"), sql })
+  local state, data
+  if inserted.ok then state, data = run_end(project, run) end
+  local kept = fs.exists(victim)
+  local found = proc.run({ "find", path.join(project, ".ymir"), "-path", "*" .. run .. "*", "-name", "session.db" })
+  local dumped = proc.run({ "sqlite3", (found.stdout or ""):match("[^\n]+") or "none", ".dump" })
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if open_state ~= "done" then return "the run without a policy is " .. tostring(open_state) .. ": " .. tostring(open_data) end
+  if not removed then return "the run without a policy did not remove the file" end
+  if not inserted.ok then return "sqlite3: " .. tostring(inserted.error) end
+  if state ~= "done" then return "the run with the policy is " .. tostring(state) .. ": " .. tostring(data) end
+  if not kept then return "the run with the policy removed the file" end
+  if not (dumped.stdout or ""):find([[Blocked by the worker policy rule \"deny exec rm *\"]], 1, true) then
+    return "no policy refusal in the worker's session.db " .. tostring(found.stdout)
+  end
+  if not tostring(data):find("exec rm", 1, true) then return "the run's policy: " .. tostring(data) end
+end
+
+-- consult: a consultant run (agent consultant, security read-only, restart temporary, as consult{} writes its start
+-- request) reads only: the fake model asks it for `rm -f victim.txt` and the file stays. Its last text is the run's
+-- answer, and its end notice is read history: the caller has the answer as its tool result.
+local function case_consult(home, project)
+  local victim = path.join(project, "victim.txt")
+  local fake, url = fake_start({ "--tool", "rm -f victim.txt", "--text", "ANSWERED" })
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  -- A first worker opens the project's scheduler and project.db.
+  run_end(project, c:call("workers/start", { session = session, task = "first" }).session)
+  assert(fs.write(victim, "keep"))
+  local run = "yw_00000000000000d1"
+  local request = json.encode({ kind = "start", run = { id = run, parent = "sup:" .. session, task = "remove the file",
+    cwd = project, agent = "consultant", security = "read-only", restart = "temporary" } })
+  local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
+    :format(math.floor(time.now() * 1000), session, request:gsub("'", "''"))
+  local inserted = proc.run({ "sqlite3", path.join(project, ".ymir", "local", "project.db"), sql })
+  local state, data
+  if inserted.ok then state, data = run_end(project, run) end
+  local kept = fs.exists(victim)
+  local answer = project_rows(project, ("SELECT answer FROM run WHERE id = '%s'"):format(run))
+  local notice = project_rows(project, ("SELECT read FROM mail WHERE recipient = 'supervisor' AND text LIKE '%%%s%%'"):format(run))
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if not inserted.ok then return "sqlite3: " .. tostring(inserted.error) end
+  if state ~= "done" then return "the consultant is " .. tostring(state) .. ": " .. tostring(data) end
+  if not kept then return "the read-only consultant removed the file" end
+  local text = answer and answer[1] and answer[1][1]
+  if text ~= "ANSWERED" then return "the consultant's answer: " .. tostring(text) end
+  local read = notice and notice[1] and notice[1][1]
+  if tostring(read) ~= "1" then return "the consultant's end notice is not read history: " .. tostring(read) end
+end
+
+-- restart: a waiting worker survives a host restart with no process, and mail wakes it in a new runner from its
+-- session. The run sleeps on a message wait as a worker's wait{mail=true} leaves it (the sqlite3 command line writes
+-- the row here); a new host keeps it sleeping; a mail row wakes it; the new runner's prompt says why and has the mail.
+local function case_restart(home, project)
+  local fake, url = fake_start({ "--text", "DONE" })
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local run = c:call("workers/start", { session = session, task = "first turn" }).session
+  local first = run_end(project, run)
+  c.conn:close()
+  host:kill()
+  local db = path.join(project, ".ymir", "local", "project.db")
+  local slept = proc.run({ "sqlite3", db, ("UPDATE run SET state = 'sleeping', ended = 0, data = json_set(data, " ..
+    "'$.state', 'sleeping', '$.wait_kind', 'message', '$.wait_arg', '', '$.ended_ms', 0) WHERE id = '%s'"):format(run) })
+
+  host, socket = host_start(home, url)
+  c = connect(socket)
+  session = session_of(c:call("session/create", { root = project }))
+  time.sleep(1.2)
+  local kept = project_rows(project, ("SELECT state FROM run WHERE id = '%s'"):format(run))
+  local runners = proc.run({ "pgrep", "-f", "--session " .. run })
+  local mailed = proc.run({ "sqlite3", db, ("INSERT INTO mail (at, sender, recipient, text) VALUES (%d, 'sup:%s', '%s', " ..
+    "'please go on')"):format(math.floor(time.now() * 1000), session, run) })
+  local state, data = run_end(project, run)
+  local found = proc.run({ "find", path.join(project, ".ymir"), "-path", "*" .. run .. "*", "-name", "session.db" })
+  local dumped = proc.run({ "sqlite3", (found.stdout or ""):match("[^\n]+") or "none", ".dump" })
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if first ~= "done" then return "the first turn is " .. tostring(first) end
+  if not slept.ok then return "sqlite3 update: " .. tostring(slept.error) end
+  if not (kept and kept[1] and kept[1][1] == "sleeping") then return "after the restart the run is " .. json.encode(kept) end
+  if (runners.stdout or ""):find("%d") then return "a sleeping run has a runner process: " .. runners.stdout end
+  if not mailed.ok then return "sqlite3 insert: " .. tostring(mailed.error) end
+  if state ~= "done" then return "the woken run is " .. tostring(state) .. ": " .. tostring(data) end
+  local out = dumped.stdout or ""
+  if not out:find("[ymir wake] a message came", 1, true) then return "no wake text in the run's session.db" end
+  if not out:find("please go on", 1, true) then return "no mail in the woken runner's prompt" end
+  if not out:find("first turn", 1, true) then return "the woken runner lost the first turn's session" end
+end
+
+-- cleanup: a worker in a worktree leaves a file there. When its run ends, the host checks the tree off the loop:
+-- it holds work, so the host asks the parent by mail and the tree stays. The work is then committed on the run's
+-- branch (not merged), and the parent's approval (a cleanup request row; the sqlite3 command line writes it here)
+-- removes the tree. The branch, not merged, stays. The start's copy option brings an ignored local file into the
+-- tree; a missing one is named in the worker's first prompt.
+local function case_cleanup(home, project)
+  local git = function(dir, ...)
+    return proc.run({ "git", "-C", dir, "-c", "user.email=t@t", "-c", "user.name=t", ... })
+  end
+  git(project, "init", "-q")
+  assert(fs.write(path.join(project, "README"), "x"))
+  assert(fs.write(path.join(project, ".gitignore"), "local.env\n.ymir/\n"))
+  assert(fs.write(path.join(project, "local.env"), "KEY=1"))
+  git(project, "add", "README", ".gitignore")
+  local base = git(project, "commit", "-qm", "init")
+  local fake, url = fake_start({ "--tool", "echo work > made.txt", "--text", "DONE" })
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local db = path.join(project, ".ymir", "local", "project.db")
+  local insert = function(id, request)
+    local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
+      :format(math.floor(time.now() * 1000), session, json.encode(request):gsub("'", "''"))
+    return proc.run({ "sqlite3", db, sql })
+  end
+  local run = "yw_00000000000000c1"
+  -- Opens the project's workers (project.db) before the row goes in.
+  c:call("workers/start", { session = session, task = "warm up" })
+  local started = insert(run, { kind = "start", run = { id = run, parent = "sup:" .. session, task = "make a file",
+    cwd = project, worktree = true, copy = "local.env\nnope.txt" } })
+  local state, data = run_end(project, run)
+  local tree = path.join(project, ".ymir", "local", "worktrees", run)
+  local function cleanup_of()
+    local rows = project_rows(project, ("SELECT json_extract(data, '$.cleanup'), json_extract(data, '$.cleanup_why')" ..
+      " FROM run WHERE id = '%s'"):format(run))
+    return rows and rows[1] and rows[1][1], rows and rows[1] and rows[1][2]
+  end
+  local asked, why
+  local deadline = time.now() + WAIT_MS / 1000
+  while time.now() < deadline do
+    local mails = project_rows(project, ("SELECT text FROM mail WHERE recipient = 'supervisor' AND text LIKE " ..
+      "'[ymir cleanup] %s%%'"):format(run))
+    asked = mails and mails[1] and mails[1][1]
+    if asked then break end
+    time.sleep(0.05)
+  end
+  local waiting, waiting_why = cleanup_of()
+  local kept = fs.exists(path.join(tree, "made.txt"))
+  local copied = fs.exists(path.join(tree, "local.env"))
+  local session_db = path.join(project, ".ymir", "local", "runs", run, "session.db")
+  local dumped = proc.run({ "sqlite3", session_db, ".dump" })
+  git(tree, "add", "made.txt")
+  local committed = git(tree, "commit", "-qm", "work")
+  local approved = insert(run, { kind = "cleanup", id = run, how = "approve" })
+  local done
+  deadline = time.now() + WAIT_MS / 1000
+  while time.now() < deadline do
+    done, why = cleanup_of()
+    if done == "done" then break end
+    time.sleep(0.05)
+  end
+  local gone = not fs.exists(tree)
+  local branch = git(project, "rev-parse", "--verify", "-q", "ymir/" .. run)
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if not base.ok then return "git commit: " .. tostring(base.error) end
+  if not started.ok then return "sqlite3: " .. tostring(started.error) end
+  if state ~= "done" then return "the run is " .. tostring(state) .. ": " .. tostring(data) end
+  if not asked then return "no cleanup ask to the parent; cleanup " .. tostring(waiting) .. ": " .. tostring(waiting_why) end
+  if not asked:find("the worktree holds files", 1, true) then return "the ask: " .. asked end
+  if waiting ~= "waiting" then return "before the approval the cleanup is " .. tostring(waiting) end
+  if not kept then return "the tree went before the approval" end
+  if not copied then return "local.env was not copied into the tree" end
+  if not (dumped.stdout or ""):find("not copied: nope.txt: not in the project", 1, true) then
+    return "no copy notice in the worker's prompt"
+  end
+  if not committed.ok then return "git commit in the tree: " .. tostring(committed.error) end
+  if not approved.ok then return "sqlite3: " .. tostring(approved.error) end
+  if done ~= "done" then return "after the approval the cleanup is " .. tostring(done) .. ": " .. tostring(why) end
+  if not gone then return "the tree is still there: " .. tree end
+  if not branch.ok then return "the branch that is not merged went" end
+end
+
 -- The ymir-server processes (host and runners) whose command line names `state`.
 local function processes_of(state)
   local r = proc.run({ "pgrep", "-f", state })
@@ -301,7 +585,9 @@ local function case_orphan(home, project)
 end
 
 assert(fs.mkdir(base))
-local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan }
+local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan,
+  workers = case_workers, pin = case_pin, policy = case_policy, restart = case_restart,
+  cleanup = case_cleanup, consult = case_consult }
 for _, name in ipairs(CASES) do
   if want(name) then run_case(name, bodies[name]) end
 end

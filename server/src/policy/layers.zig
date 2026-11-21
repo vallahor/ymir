@@ -243,6 +243,7 @@ pub const Policy = struct {
                 return allow;
             },
             .reviewer, .consultant => {
+                if (subject.kind == .spawn) return .{ .decision = .deny, .layer = .role, .rule = "role reviewer", .why = "a reviewer or a consultant starts no agents" };
                 const why = read_only_why(subject) orelse return allow;
                 return .{ .decision = .deny, .layer = .role, .rule = "role reviewer", .why = why };
             },

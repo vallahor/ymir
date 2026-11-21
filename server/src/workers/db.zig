@@ -47,10 +47,11 @@ pub fn run_put(db: Db, gpa: std.mem.Allocator, run: *const Run, session: []const
 }
 
 /// The runs of the project in creation order, at most `ROWS_MAX`; `live_only` skips ended
-/// runs. Owned by `gpa`: free each with `Run.deinit`, then the slice.
+/// runs whose cleanup does not wait. Owned by `gpa`: free each with `Run.deinit`, then the slice.
 pub fn run_load(db: Db, gpa: std.mem.Allocator, live_only: bool) Error![]Run {
     var statement = try db.prepare(
         \\SELECT data FROM run WHERE ?1 = 0 OR state IN ('queued', 'running', 'sleeping')
+        \\ OR json_extract(data, '$.cleanup') IN ('waiting', 'asked', 'approved')
         \\ ORDER BY created, id LIMIT ?2
     );
     defer statement.finalize();
@@ -71,6 +72,15 @@ pub fn run_load(db: Db, gpa: std.mem.Allocator, live_only: bool) Error![]Run {
     return runs.toOwnedSlice(gpa);
 }
 
+/// Keeps `answer` as the run's full last answer; the row must exist.
+pub fn run_answer_put(db: Db, id: []const u8, answer: []const u8) Error!void {
+    var statement = try db.prepare("UPDATE run SET answer = ?2 WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    try statement.bind_text(2, answer);
+    _ = try statement.step();
+}
+
 pub fn run_answer(db: Db, gpa: std.mem.Allocator, id: []const u8) Error!?[]u8 {
     var statement = try db.prepare("SELECT answer FROM run WHERE id = ?1");
     defer statement.finalize();
@@ -81,8 +91,38 @@ pub fn run_answer(db: Db, gpa: std.mem.Allocator, id: []const u8) Error!?[]u8 {
 
 // ---- mail ------------------------------------------------------------------------------
 
-/// What a mail row is. The row keeps it in `call` and `reply_to`; there is no other kind.
-pub const MailKind = enum { message, call, reply };
+/// What a mail row is. There is no kind column: `mail_kind` derives it from the row.
+pub const MailKind = enum {
+    message,
+    call,
+    reply,
+    /// The host's own mail (sender `ymir`): end notices, down notices.
+    notice,
+    /// A copy of mail to a supervisor's worker, for the supervisor (sender `ymir`).
+    copy,
+    /// A concrete finding (`[ymir finding] `).
+    finding,
+    /// A relayed user decision (`[ymir decision] `).
+    decision,
+};
+
+/// The sender of the host's own mail.
+pub const SENDER_YMIR = "ymir";
+pub const FINDING_PREFIX = "[ymir finding] ";
+pub const DECISION_PREFIX = "[ymir decision] ";
+pub const COPY_PREFIX = "[ymir copy] ";
+
+/// The one derivation of a mail row's kind.
+pub fn mail_kind(sender: []const u8, call: bool, reply_to: i64, text: []const u8) MailKind {
+    if (reply_to != 0) return .reply;
+    if (call) return .call;
+    if (std.mem.eql(u8, sender, SENDER_YMIR)) {
+        return if (std.mem.startsWith(u8, text, COPY_PREFIX)) .copy else .notice;
+    }
+    if (std.mem.startsWith(u8, text, FINDING_PREFIX)) return .finding;
+    if (std.mem.startsWith(u8, text, DECISION_PREFIX)) return .decision;
+    return .message;
+}
 
 pub const Mail = struct {
     id: i64 = 0,
@@ -103,9 +143,20 @@ pub const Mail = struct {
     failed: []const u8 = "",
 
     pub fn kind(mail: *const Mail) MailKind {
-        if (mail.reply_to != 0) return .reply;
-        if (mail.call) return .call;
-        return .message;
+        return mail_kind(mail.sender, mail.call, mail.reply_to, mail.text);
+    }
+
+    /// The mail as a part of its recipient's prompt: `#ID from SENDER` (a call says how to
+    /// answer; a reply names the call), then the text on the next line.
+    pub fn write_prompt(mail: *const Mail, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (mail.reply_to != 0) {
+            try writer.print("#{d} from {s}, the answer to your #{d}", .{ mail.id, mail.sender, mail.reply_to });
+        } else if (mail.call) {
+            try writer.print("#{d} from {s} (a call: answer with msg reply id {d})", .{ mail.id, mail.sender, mail.id });
+        } else {
+            try writer.print("#{d} from {s}", .{ mail.id, mail.sender });
+        }
+        try writer.print(":\n{s}", .{mail.text});
     }
 
     pub fn deinit(mail: *Mail, gpa: std.mem.Allocator) void {
@@ -124,8 +175,8 @@ pub const Mail = struct {
 pub fn mail_send(db: Db, mail: Mail, now_ms: i64) Error!i64 {
     if (mail.hops > HOPS_MAX) return error.Constraint;
     var statement = try db.prepare(
-        \\INSERT INTO mail (at, sender, recipient, text, urgent, call, reply_to, hops, chain)
-        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        \\INSERT INTO mail (at, sender, recipient, text, urgent, call, reply_to, hops, chain, read)
+        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
     );
     defer statement.finalize();
     try statement.bind_int(1, now_ms);
@@ -137,6 +188,7 @@ pub fn mail_send(db: Db, mail: Mail, now_ms: i64) Error!i64 {
     try statement.bind_int(7, mail.reply_to);
     try statement.bind_int(8, mail.hops);
     try statement.bind_text(9, mail.chain);
+    try statement.bind_int(10, @intFromBool(mail.read));
     _ = try statement.step();
     return db.last_insert_rowid();
 }
@@ -317,6 +369,122 @@ pub fn bell_prune(db: Db, liveness: Liveness) Error!u32 {
     return count;
 }
 
+// ---- mail routing ----------------------------------------------------------------------
+// A forwarded call keeps its routing in kv: `fwd:<new id>` names the original call, who
+// forwarded it and its origin; `route:<call id>` says where the call went (a forward or an
+// oracle). Only these functions read or write the two key forms.
+
+pub const Forward = struct {
+    /// The call the forward answers in the end.
+    original: i64,
+    by: []const u8,
+    origin: []const u8,
+};
+
+pub const Route = union(enum) {
+    forward: i64,
+    oracle: []const u8,
+};
+
+const ROUTE_KEY_BYTES = 32;
+
+fn kv_put(db: Db, key: []const u8, value: []const u8) Error!void {
+    var statement = try db.prepare("INSERT OR REPLACE INTO kv (key, value) VALUES (?1, ?2)");
+    defer statement.finalize();
+    try statement.bind_text(1, key);
+    try statement.bind_text(2, value);
+    _ = try statement.step();
+}
+
+/// The value of `key` copied into `buffer` (cut at its size); null when there is none.
+fn kv_get(db: Db, buffer: []u8, key: []const u8) Error!?[]const u8 {
+    var statement = try db.prepare("SELECT value FROM kv WHERE key = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, key);
+    if (!try statement.step()) return null;
+    const value = statement.column_text(0);
+    const n = @min(value.len, buffer.len);
+    @memcpy(buffer[0..n], value[0..n]);
+    return buffer[0..n];
+}
+
+pub fn forward_put(db: Db, id: i64, forward: Forward) Error!void {
+    var key: [ROUTE_KEY_BYTES]u8 = undefined;
+    var value: [512]u8 = undefined;
+    const text = std.fmt.bufPrint(&value, "{d}\t{s}\t{s}", .{ forward.original, forward.by, forward.origin }) catch return error.Constraint;
+    try kv_put(db, std.fmt.bufPrint(&key, "fwd:{d}", .{id}) catch unreachable, text);
+}
+
+/// The forward of mail `id`; its strings live in `buffer`.
+pub fn forward_get(db: Db, buffer: []u8, id: i64) Error!?Forward {
+    var key: [ROUTE_KEY_BYTES]u8 = undefined;
+    const value = (try kv_get(db, buffer, std.fmt.bufPrint(&key, "fwd:{d}", .{id}) catch unreachable)) orelse return null;
+    var fields = std.mem.splitScalar(u8, value, '\t');
+    const original = std.fmt.parseInt(i64, fields.next() orelse return error.BadRow, 10) catch return error.BadRow;
+    const by = fields.next() orelse return error.BadRow;
+    const origin = fields.next() orelse return error.BadRow;
+    return .{ .original = original, .by = by, .origin = origin };
+}
+
+pub fn route_put(db: Db, id: i64, route: Route) Error!void {
+    var key: [ROUTE_KEY_BYTES]u8 = undefined;
+    var value: [256]u8 = undefined;
+    const text = switch (route) {
+        .forward => |to| std.fmt.bufPrint(&value, "forward:{d}", .{to}) catch unreachable,
+        .oracle => |name| std.fmt.bufPrint(&value, "oracle:{s}", .{name}) catch return error.Constraint,
+    };
+    try kv_put(db, std.fmt.bufPrint(&key, "route:{d}", .{id}) catch unreachable, text);
+}
+
+/// Where call `id` went; an oracle name lives in `buffer`.
+pub fn route_get(db: Db, buffer: []u8, id: i64) Error!?Route {
+    var key: [ROUTE_KEY_BYTES]u8 = undefined;
+    const value = (try kv_get(db, buffer, std.fmt.bufPrint(&key, "route:{d}", .{id}) catch unreachable)) orelse return null;
+    const colon = std.mem.findScalar(u8, value, ':') orelse return error.BadRow;
+    const RouteKind = std.meta.Tag(Route);
+    const kind = std.meta.stringToEnum(RouteKind, value[0..colon]) orelse return error.BadRow;
+    return switch (kind) {
+        .forward => .{ .forward = std.fmt.parseInt(i64, value[colon + 1 ..], 10) catch return error.BadRow },
+        .oracle => .{ .oracle = value[colon + 1 ..] },
+    };
+}
+
+// ---- run links -------------------------------------------------------------------------
+
+/// `link`: an abnormal end of one cancels the other. `monitor`: `a` watches `b` and gets a
+/// `[ymir down]` mail when `b` ends.
+pub const LinkKind = enum { link, monitor };
+
+pub fn link_add(db: Db, a: []const u8, b: []const u8, kind: LinkKind) Error!void {
+    var statement = try db.prepare("INSERT OR IGNORE INTO link (a, b, kind) VALUES (?1, ?2, ?3)");
+    defer statement.finalize();
+    try statement.bind_text(1, a);
+    try statement.bind_text(2, b);
+    try statement.bind_text(3, @tagName(kind));
+    _ = try statement.step();
+}
+
+/// The runs that monitor `id`, at most `ROWS_MAX`. Owned by `gpa`.
+pub fn monitors_of(db: Db, gpa: std.mem.Allocator, id: []const u8) Error![][]u8 {
+    var statement = try db.prepare("SELECT a FROM link WHERE b = ?1 AND kind = 'monitor' ORDER BY a LIMIT ?2");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    try statement.bind_int(2, ROWS_MAX);
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |item| gpa.free(item);
+        out.deinit(gpa);
+    }
+    while (try statement.step()) {
+        const copy = try gpa.dupe(u8, statement.column_text(0));
+        out.append(gpa, copy) catch |err| {
+            gpa.free(copy);
+            return err;
+        };
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 // ---- claims ----------------------------------------------------------------------------
 
 /// Two claim patterns overlap when one names the other or a folder that holds it. A
@@ -408,6 +576,39 @@ pub const TestDb = struct {
         t.tmp.cleanup();
     }
 };
+
+test "workers db: one function derives the mail kind; routing lives in kv behind a typed API" {
+    try testing.expectEqual(MailKind.reply, mail_kind("yw_a", true, 7, "x"));
+    try testing.expectEqual(MailKind.call, mail_kind("yw_a", true, 0, "[ymir finding] x"));
+    try testing.expectEqual(MailKind.notice, mail_kind("ymir", false, 0, "[ymir_worker completed] x"));
+    try testing.expectEqual(MailKind.copy, mail_kind("ymir", false, 0, "[ymir copy] x"));
+    try testing.expectEqual(MailKind.finding, mail_kind("yw_a", false, 0, "[ymir finding] a bug"));
+    try testing.expectEqual(MailKind.decision, mail_kind("sup:s1", false, 0, "[ymir decision] keep"));
+    try testing.expectEqual(MailKind.message, mail_kind("yw_a", false, 0, "hello"));
+
+    var t = try TestDb.init();
+    defer t.deinit();
+    var buffer: [256]u8 = undefined;
+    try testing.expectEqual(@as(?Forward, null), try forward_get(t.db, &buffer, 5));
+    try forward_put(t.db, 9, .{ .original = 5, .by = "yw_b", .origin = "writer" });
+    const forward = (try forward_get(t.db, &buffer, 9)).?;
+    try testing.expectEqual(@as(i64, 5), forward.original);
+    try testing.expectEqualStrings("yw_b", forward.by);
+    try testing.expectEqualStrings("writer", forward.origin);
+    try route_put(t.db, 5, .{ .forward = 9 });
+    try testing.expectEqual(@as(i64, 9), (try route_get(t.db, &buffer, 5)).?.forward);
+    try route_put(t.db, 5, .{ .oracle = "yw_o" });
+    try testing.expectEqualStrings("yw_o", (try route_get(t.db, &buffer, 5)).?.oracle);
+    // The keys are the kv forms other readers know.
+    var statement = try t.db.prepare("SELECT key, value FROM kv ORDER BY key");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqualStrings("fwd:9", statement.column_text(0));
+    try testing.expectEqualStrings("5\tyw_b\twriter", statement.column_text(1));
+    try testing.expect(try statement.step());
+    try testing.expectEqualStrings("route:5", statement.column_text(0));
+    try testing.expectEqualStrings("oracle:yw_o", statement.column_text(1));
+}
 
 test "workers db: a run row survives a reopen and loads live runs only" {
     const gpa = testing.allocator;

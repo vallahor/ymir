@@ -13,6 +13,7 @@ pub const prep = @import("prep.zig");
 pub const limits = @import("limits.zig");
 pub const status = @import("status.zig");
 pub const cleanup = @import("cleanup.zig");
+pub const wire = @import("wire.zig");
 
 test {
     _ = pin;
@@ -20,6 +21,7 @@ test {
     _ = limits;
     _ = status;
     _ = cleanup;
+    _ = wire;
     _ = @import("metrics_test.zig");
     _ = tools;
     _ = @import("tools_test.zig");

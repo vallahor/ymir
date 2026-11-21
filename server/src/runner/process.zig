@@ -47,8 +47,15 @@ const policy_action = @import("../policy/action.zig");
 const mcp = @import("../mcp/root.zig");
 const store = @import("../store/store.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
+const codec = @import("../wire/codec.zig");
+const worker_db = @import("../workers/db.zig");
+const worker_wire = @import("../workers/wire.zig");
+const WorkerRun = @import("../workers/run.zig").Run;
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]\n";
+pub const WORKER_USAGE = "usage: ymir-server --run --worker --session RUN --cwd DIR --session-db FILE [--model M]\n";
+/// The worker runner's project state folder (`<root>/.ymir/local`), set by the host.
+pub const WORKERS_DIR_ENV = "YMIR_WORKERS_DIR";
 const IS_WINDOWS = builtin.os.tag == .windows;
 const STDIN_TOKEN: loop_module.Token = 1;
 const AGENT_TOKEN: loop_module.Token = 2;
@@ -56,6 +63,10 @@ const AGENT_TOKEN: loop_module.Token = 2;
 /// a lost wake costs at most this delay.
 const AGENT_POLL_NS: u64 = 100 * std.time.ns_per_ms;
 const EVENTS_MAX = 16;
+/// The head of what the worktree copy skipped, in a worker's first prompt.
+const WORKTREE_NOTICE_PREFIX = "[ymir worktree] not copied: ";
+/// Unread mails one worker prompt takes at most; the rest waits for the next turn.
+const WORKER_MAIL_MAX: u32 = 32;
 const READ_BYTES = 64 << 10;
 /// Bytes the Windows reader thread may hold before the loop takes them.
 const PENDING_BYTES_MAX = 2 * frame.MESSAGE_BYTES_MAX;
@@ -73,16 +84,31 @@ const Args = struct {
     backend: ?[]const u8 = null,
     cwd: ?[]const u8 = null,
     state: ?[]const u8 = null,
+    /// `--worker`: the runner of a worker run. It has no session wire: it runs the run's
+    /// prompt as one turn, writes the end line and exits.
+    worker: bool = false,
+    session_db: ?[]const u8 = null,
+    model: ?[]const u8 = null,
 };
 
 fn parse_args(args: []const []const u8) ?Args {
     var parsed: Args = .{};
     var index: usize = 0;
-    while (index < args.len) : (index += 2) {
+    while (index < args.len) {
+        const name = args[index];
+        if (std.mem.eql(u8, name, "--worker")) {
+            parsed.worker = true;
+            index += 1;
+            continue;
+        }
         if (index + 1 >= args.len) return null;
         const value = args[index + 1];
-        const name = args[index];
-        if (std.mem.eql(u8, name, "--root")) {
+        index += 2;
+        if (std.mem.eql(u8, name, "--session-db")) {
+            parsed.session_db = value;
+        } else if (std.mem.eql(u8, name, "--model")) {
+            parsed.model = value;
+        } else if (std.mem.eql(u8, name, "--root")) {
             parsed.root = value;
         } else if (std.mem.eql(u8, name, "--session")) {
             parsed.session = value;
@@ -94,14 +120,76 @@ fn parse_args(args: []const []const u8) ?Args {
             parsed.state = value;
         } else return null;
     }
+    if (parsed.worker) {
+        // A worker's flags each need a value; the session runner's own flags are not its.
+        if (parsed.root != null or parsed.backend != null or parsed.state != null) return null;
+        for ([_]?[]const u8{ parsed.session, parsed.cwd, parsed.session_db }) |value| {
+            if (value == null or value.?.len == 0) return null;
+        }
+        if (parsed.model) |model| if (model.len == 0) return null;
+        return parsed;
+    }
+    if (parsed.session_db != null or parsed.model != null) return null;
     if (parsed.root == null or parsed.session == null) return null;
     return parsed;
+}
+
+fn has_worker_flag(args: []const []const u8) bool {
+    for (args) |arg| if (std.mem.eql(u8, arg, "--worker")) return true;
+    return false;
+}
+
+/// The policy role of a run's agent kind.
+fn role_of(agent: anytype) policy_layers.Role {
+    return switch (agent) {
+        .worker => .worker,
+        .reviewer => .reviewer,
+        .consultant => .consultant,
+    };
+}
+
+/// The run row of worker `id` in project.db; its strings live in `arena`. Null: no such run.
+fn worker_run_of(arena: std.mem.Allocator, root: []const u8, id: []const u8) !?WorkerRun {
+    const path = try paths.project_file(arena, paths.Os.native, root, .project_db);
+    const path_z = try arena.dupeSentinel(u8, path, 0);
+    var refusal: store.Refusal = undefined;
+    var db = try store.open(.project, path_z, .read_only, &refusal);
+    defer db.close();
+    for (try worker_db.run_load(db, arena, false)) |row| {
+        if (std.mem.eql(u8, row.id, id)) return row;
+    }
+    return null;
+}
+
+/// A worker's prompt: what woke or resumed it (else its task), then its unread mail, which
+/// is taken (marked read) here. Mail that cannot be read stays for the next turn.
+fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun) ![]const u8 {
+    const first = run_row.resume_text.len == 0;
+    const task = if (first and run_row.wt_notice.len > 0)
+        try std.fmt.allocPrint(arena, "{s}\n\n" ++ WORKTREE_NOTICE_PREFIX ++ "{s}", .{ run_row.task, run_row.wt_notice })
+    else
+        run_row.task;
+    const head = if (first) task else run_row.resume_text;
+    const path = try paths.project_file(arena, paths.Os.native, root, .project_db);
+    const path_z = try arena.dupeSentinel(u8, path, 0);
+    var refusal: store.Refusal = undefined;
+    var db = store.open(.project, path_z, .read_write, &refusal) catch return head;
+    defer db.close();
+    const mails = worker_db.mail_take(db, arena, run_row.id, WORKER_MAIL_MAX) catch return head;
+    if (mails.len == 0) return head;
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try text.writer.writeAll(head);
+    for (mails) |*mail| {
+        try text.writer.writeAll("\n\n");
+        try mail.write_prompt(&text.writer);
+    }
+    return text.written();
 }
 
 /// Runs the runner until stdin ends. `args` follow `--run`. Returns the exit code.
 pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer, err_out: *std.Io.Writer) !u8 {
     const parsed = parse_args(args) orelse {
-        try err_out.writeAll(USAGE);
+        try err_out.writeAll(if (has_worker_flag(args)) WORKER_USAGE else USAGE);
         return 2;
     };
     const session_id = parsed.session.?;
@@ -128,8 +216,20 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     };
 
     const current = paths.real_path(arena, io, ".") catch return fail.send(out, session_id, "the session runner did not open: no working folder");
-    const root = paths.absolute(arena, os, current, parsed.root.?) catch return fail.send(out, session_id, "the session runner did not open: Project");
+    // A worker's project is the one of the host's workers folder (`<root>/.ymir/local`).
+    const root_text = if (parsed.worker) worker_root: {
+        const dir = init.environ_map.get(WORKERS_DIR_ENV) orelse return fail.send(out, session_id, "the worker runner did not open: " ++ WORKERS_DIR_ENV ++ " is not set");
+        const state = std.fs.path.dirname(dir) orelse break :worker_root dir;
+        break :worker_root std.fs.path.dirname(state) orelse state;
+    } else parsed.root.?;
+    const root = paths.absolute(arena, os, current, root_text) catch return fail.send(out, session_id, "the session runner did not open: Project");
     const launch = if (parsed.cwd) |cwd| paths.absolute(arena, os, current, cwd) catch return fail.send(out, session_id, "the session runner did not open: Project") else root;
+    // A worker's run row: its prompt, its policy chain, its security mode and its role.
+    const worker_run: ?WorkerRun = if (parsed.worker)
+        (worker_run_of(arena, root, session_id) catch null) orelse return fail.send(out, session_id, "the worker runner did not open: the run is not in project.db")
+    else
+        null;
+    const session_db: ?[]const u8 = if (parsed.session_db) |path| paths.absolute(arena, os, current, path) catch return fail.send(out, session_id, "the worker runner did not open: Session") else null;
     if (parsed.backend) |backend| {
         var known = false;
         for (BACKENDS) |name| known = known or std.mem.eql(u8, name, backend);
@@ -139,20 +239,31 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const folders = paths.native_folders(arena, init.environ_map) catch return fail.send(out, session_id, "the session runner did not open: no home folder");
     var layout = paths.state_layout(gpa, os, folders, paths.state_override(parsed.state, init.environ_map), current) catch return fail.send(out, session_id, "the session runner did not open: no state folder");
     defer layout.deinit(gpa);
-    const session_folder = try paths.run_file(arena, os, root, .session, session_id);
+    const session_folder = if (session_db) |path| std.fs.path.dirname(path) orelse root else try paths.run_file(arena, os, root, .session, session_id);
     const settings_files = try files.files_of(arena, os, &layout, root, session_folder);
 
     var system_clock: SystemClock = .init(io);
     // The policy: each settings layer's rules, and YMIR_SECURITY before the `mode` setting.
     const loaded = files.load(arena, io, std.Io.Dir.cwd(), settings_files, false) catch return fail.send(out, session_id, "the session runner did not open: the settings did not load");
     const tmp = paths.temp_folder(arena, os, init.environ_map, folders) catch return fail.send(out, session_id, "the session runner did not open: no temporary folder");
-    const roots: policy_gate.Roots = .{ .home = folders.home, .project = root, .workspace = root, .tmp = tmp };
-    const mode_override = init.environ_map.get("YMIR_SECURITY");
-    const policy = try policy_gate.load_settings(gpa, &loaded.stack, roots, mode_override, .main);
-    var gate: policy_gate.PolicyGate = .init(gpa, io, policy, .main, system_clock.clock());
+    // A worker writes only in its own folder (its worktree): that is its workspace.
+    const roots: policy_gate.Roots = .{ .home = folders.home, .project = root, .workspace = if (worker_run != null) launch else root, .tmp = tmp };
+    var mode_override = init.environ_map.get("YMIR_SECURITY");
+    var role: policy_layers.Role = .main;
+    var chain: ?[]const u8 = null;
+    if (worker_run) |run_row| {
+        if (run_row.security.len > 0) mode_override = run_row.security;
+        role = role_of(run_row.agent);
+        if (run_row.policy.len > 0) chain = run_row.policy;
+    }
+    const policy = try policy_gate.load_settings(gpa, &loaded.stack, roots, mode_override, role, chain);
+    // A worker has nobody to ask: its asks are refusals.
+    var gate: policy_gate.PolicyGate = .init(gpa, io, policy, if (worker_run != null) .worker else .main, system_clock.clock());
     defer gate.deinit();
     gate.roots = roots;
     gate.mode_override = mode_override;
+    gate.chain = chain;
+    if (worker_run != null) gate.run = session_id;
     // The grants of earlier session and project answers hold from the start.
     for (try settings_layers.grants_of(arena, &loaded.stack, "policy_grants")) |entry| try gate.grant(entry);
     // The session's tools: every shell in the OS sandbox, its network through the proxy. It
@@ -160,7 +271,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const shell_env = try env_of(arena, init.environ_map);
     var session_tools: SessionTools = undefined;
     session_tools.start(gpa, io, system_clock.clock(), arena, .{
-        .root = root,
+        .root = if (worker_run != null) launch else root,
         .home = folders.home,
         .temp = tmp,
         .env = shell_env,
@@ -227,13 +338,19 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     models.tools = session_catalog.tools();
     models.set_gate(gate.agent_gate());
     // The model at the start; the runner gives the model in force again before each turn.
-    {
+    if (parsed.model) |model| {
+        try models.select(model);
+    } else {
         const value = try settings_layers.merge(arena, &loaded.stack, "model");
         const text = if (value.value) |json| settings_layers.plain_string(json) orelse "" else "";
         try models.select(text);
     }
     var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on };
-    var runner = Runner.open(gpa, io, out, .{
+    // A worker's session events go to its session.db only; its stdout has the end line.
+    var discard_buffer: [256]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
+    const runner_out = if (worker_run != null) &discard.writer else out;
+    var runner = Runner.open(gpa, io, runner_out, .{
         .root = root,
         .session = session_id,
         .launch_folder = launch,
@@ -242,6 +359,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .clock = system_clock.clock(),
         .grants = gate.grant_sink(),
         .policy = policy_feed.sink(),
+        .db_path = session_db,
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {
@@ -269,6 +387,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
 
     var loop = try loop_module.Loop.init(gpa, io, system_clock.clock(), .{});
     defer loop.deinit();
+    if (worker_run) |run_row| {
+        models.set_wake(.{ .context = &loop, .function = wake_loop });
+        defer models.halt();
+        const text = try worker_prompt(arena, root, run_row);
+        return worker_turn(gpa, &runner, &loop, session_id, text, out);
+    }
     var reader = try frame.LineReader.init(gpa, frame.MESSAGE_BYTES_MAX);
     defer reader.deinit(gpa);
     var input: Input = .{ .io = io, .loop = &loop };
@@ -306,6 +430,40 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         };
         out.flush() catch return 1;
     }
+    return 0;
+}
+
+/// A worker's one turn: `prompt` goes in as a turn of the session, the turn runs to its end,
+/// then the end line goes to `out`. Returns the exit code.
+fn worker_turn(gpa: std.mem.Allocator, runner: *Runner, loop: *loop_module.Loop, session_id: []const u8, prompt_text: []const u8, out: *std.Io.Writer) !u8 {
+    var line: std.Io.Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    try line.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":");
+    try codec.write_string(&line.writer, session_id);
+    try line.writer.writeAll(",\"input\":{\"text\":");
+    try codec.write_string(&line.writer, prompt_text);
+    try line.writer.writeAll("}}}");
+    try runner.handle_line(line.written());
+    var events: [EVENTS_MAX]loop_module.Event = undefined;
+    // Each pass waits on the agent or moves the turn one step; the turn bounds the passes.
+    while (runner.busy()) {
+        const timeout: u64 = if (runner.wants_step()) 0 else AGENT_POLL_NS;
+        _ = try loop.wait(&events, timeout);
+        runner.agent_woke();
+        if (runner.wants_step()) runner.step() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            else => {},
+        };
+    }
+    const end: worker_wire.End = switch (runner.last_status) {
+        .completed => .{ .status = .completed, .text = runner.last_text.items },
+        .interrupted => .{ .status = .interrupted, .text = runner.last_text.items },
+        .failed => .{ .status = .failed, .text = runner.last_text.items },
+        // No turn started: the run has no prompt.
+        .running => .{ .status = .failed, .text = "the run has no prompt" },
+    };
+    try worker_wire.write_end(out, end);
+    try out.flush();
     return 0;
 }
 
@@ -1019,7 +1177,7 @@ test "runner process: a session's bash call runs in the sandbox and its network 
     stack.set(.global, .{ .members = &.{.{ .key = "net_allow", .value = try std.fmt.allocPrint(arena, "[\"127.0.0.1:{d}\"]", .{port}) }} });
     stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = try std.fmt.allocPrint(arena, "{{\"rules\":[{{\"deny\":\"file.write {s}/locked/**\"}}]}}", .{root}) }} });
     const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
-    var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .main);
+    var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .main, null);
     defer policy.deinit();
 
     var session_tools: SessionTools = undefined;
@@ -1111,7 +1269,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
 
     var stack = settings_layers.empty_stack();
     const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
-    var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .main);
+    var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .main, null);
     defer policy.deinit();
     var session_tools: SessionTools = undefined;
     try session_tools.start(gpa, io, system_clock.clock(), arena, .{
