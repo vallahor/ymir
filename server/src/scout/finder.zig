@@ -1,12 +1,12 @@
-//! The definition finder seam: scout asks one `Finder` for the definitions and the references
-//! of a file. The line finder (line_finder.zig) reads lines; a syntax tree finder can take its
-//! place behind the same interface, and the line finder stays as the fallback for files that
-//! have no grammar.
+//! The definition finder seam: scout, read and grep ask one `Finder` for the definitions and
+//! the references of a file. The syntax finder (syntax/tree_finder.zig) reads a tree-sitter tree;
+//! the line finder (line_finder.zig) reads lines and stays as the fallback for files that have no
+//! grammar.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 /// What a definition is; shown by its tag name.
-pub const DefKind = enum { function, method, procedure, type, class, constant, @"test", module, macro, heading };
+pub const DefKind = enum { function, method, procedure, type, class, constant, @"test", module, macro, heading, @"struct", @"enum", @"union", interface, variable, section };
 
 /// One definition: its name, its kind and its lines (from 1).
 pub const Def = struct {
@@ -35,6 +35,10 @@ pub const Finder = struct {
         /// The uses of `name` in the file, in line order, its definition lines left out; null
         /// when the finder does not know the file's language.
         refs: *const fn (context: *anyopaque, arena: Allocator, path: []const u8, data: []const u8, name: []const u8) Allocator.Error!?[]const Ref,
+        /// One line about the grammar of the file when it could not be used (an install that
+        /// failed, a library that did not load), so the line finder answered; null otherwise.
+        /// The text lives as long as the finder.
+        note: ?*const fn (context: *anyopaque, path: []const u8) ?[]const u8 = null,
     };
 
     pub fn defs(finder: Finder, arena: Allocator, path: []const u8, data: []const u8) Allocator.Error!?[]const Def {
@@ -43,6 +47,11 @@ pub const Finder = struct {
 
     pub fn refs(finder: Finder, arena: Allocator, path: []const u8, data: []const u8, name: []const u8) Allocator.Error!?[]const Ref {
         return finder.vtable.refs(finder.context, arena, path, data, name);
+    }
+
+    pub fn note(finder: Finder, path: []const u8) ?[]const u8 {
+        const note_fn = finder.vtable.note orelse return null;
+        return note_fn(finder.context, path);
     }
 };
 

@@ -25,6 +25,7 @@ pub fn build(b: *std.Build) void {
     // server_info.wire is the fnv64a hash of the wire schema text.
     server.addAnonymousImport("wire_schema", .{ .root_source_file = b.path("docs/api/schema-v1.json") });
     link_sqlite(b, server, target);
+    link_tree_sitter(b, server, target);
 
     const exe = b.addExecutable(.{
         .name = "ymir-server",
@@ -75,6 +76,67 @@ fn script_step(b: *std.Build, exe: *std.Build.Step.Compile, file: []const u8) *s
     run.addArtifactArg(exe);
     run.has_side_effects = true;
     return run;
+}
+
+/// A grammar built into the binary: its build.zig.zon dependency, the folder of its
+/// `parser.c` and whether it has a `scanner.c`. server/src/syntax/grammars.zig lists the same ids.
+const BuiltinGrammar = struct { dependency: []const u8, src: []const u8, scanner: bool };
+
+const BUILTIN_GRAMMARS = [_]BuiltinGrammar{
+    .{ .dependency = "grammar_lua", .src = "src", .scanner = true },
+    .{ .dependency = "grammar_go", .src = "src", .scanner = false },
+    .{ .dependency = "grammar_rust", .src = "src", .scanner = true },
+    .{ .dependency = "grammar_cpp", .src = "src", .scanner = true },
+    .{ .dependency = "grammar_java", .src = "src", .scanner = false },
+    .{ .dependency = "grammar_csharp", .src = "src", .scanner = true },
+    .{ .dependency = "grammar_ruby", .src = "src", .scanner = true },
+    .{ .dependency = "grammar_php", .src = "php/src", .scanner = true },
+    .{ .dependency = "grammar_zig", .src = "src", .scanner = false },
+    .{ .dependency = "grammar_yaml", .src = "src", .scanner = true },
+};
+
+/// The tree-sitter runtime (`src/lib.c` of the published 0.27.1 crate, without
+/// TREE_SITTER_FEATURE_WASM: no wasm grammars) and the built-in grammars, in one static library.
+/// The sources are pinned by their build.zig.zon hashes.
+fn link_tree_sitter(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    const runtime = b.dependency("tree_sitter", .{});
+    const library = c_library(b, target, "tree_sitter");
+    library.root_module.addIncludePath(runtime.path("src"));
+    library.root_module.addIncludePath(runtime.path("include"));
+    library.root_module.addCSourceFile(.{
+        .file = runtime.path("src/lib.c"),
+        .flags = &.{ "-std=c11", "-D_DEFAULT_SOURCE", "-D_BSD_SOURCE", "-D_DARWIN_C_SOURCE" },
+    });
+    module.linkLibrary(library);
+    // One library per grammar: each one includes its own `tree_sitter/*.h` from its source folder.
+    for (BUILTIN_GRAMMARS) |grammar| {
+        const source = b.dependency(grammar.dependency, .{});
+        const grammar_library = c_library(b, target, grammar.dependency);
+        grammar_library.root_module.addIncludePath(source.path(grammar.src));
+        grammar_library.root_module.addCSourceFile(.{
+            .file = source.path(b.fmt("{s}/parser.c", .{grammar.src})),
+            .flags = &.{"-std=c11"},
+        });
+        if (grammar.scanner) grammar_library.root_module.addCSourceFile(.{
+            .file = source.path(b.fmt("{s}/scanner.c", .{grammar.src})),
+            .flags = &.{"-std=c11"},
+        });
+        module.linkLibrary(grammar_library);
+    }
+}
+
+fn c_library(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8) *std.Build.Step.Compile {
+    return b.addLibrary(.{
+        .name = name,
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = target,
+            // The runtime and the generated parsers are tested upstream; an optimized build keeps
+            // the server's debug tests fast.
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+        }),
+    });
 }
 
 /// macOS links the system SQLite (the SDK's library), so A/B runs against other builds on the
