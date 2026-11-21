@@ -316,7 +316,7 @@ pub fn write(arena: std.mem.Allocator, context: *const Context, args: Args, stru
     const existed = if (Io.Dir.cwd().statFile(context.io, full, .{})) |_| true else |_| false;
     store(context, full, content) catch |err| return file_error(arena, shown_path, err);
     const lines = std.mem.count(u8, content, "\n") + @intFromBool(content.len > 0 and content[content.len - 1] != '\n');
-    const text = try std.fmt.allocPrint(arena, "{s} {s}: {d} bytes, {d} lines\n", .{ if (existed) "replaced" else "created", shown_path, content.len, lines });
+    const text = try std.fmt.allocPrint(arena, "{s} {s} ({d} lines)", .{ if (existed) "Wrote" else "Created", shown_path, lines });
     const details = if (structured) try json(arena, .{ .path = shown_path, .bytes = content.len, .created = !existed }) else "";
     return .{ .text = text, .details_json = details };
 }
@@ -365,7 +365,7 @@ pub fn edit(arena: std.mem.Allocator, context: *const Context, args: Args, struc
     if (content.len > FILE_BYTES_MAX) return fail(arena, "the edited {s} would be larger than {d} MiB", .{ shown_path, FILE_BYTES_MAX >> 20 });
     store(context, full, content) catch |err| return file_error(arena, shown_path, err);
     const count = replacements.items.len;
-    const text = try std.fmt.allocPrint(arena, "edited {s}: {d} {s}, first at line {d}\n", .{ shown_path, count, if (count == 1) "replacement" else "replacements", first_line });
+    const text = try std.fmt.allocPrint(arena, "Edited {s} ({d} {s})", .{ shown_path, count, if (count == 1) "change" else "changes" });
     const details = if (structured) try json(arena, .{ .path = shown_path, .edits = count, .line = first_line }) else "";
     return .{ .text = text, .details_json = details };
 }
@@ -977,14 +977,14 @@ test "harness files: write makes folders, edit needs one match" {
     try fixture.init();
     defer fixture.deinit();
     const wrote = try fixture.call(write, "{\"path\":\"d/e/f.txt\",\"content\":\"a = 1\\nb = 1\\n\"}", false);
-    try testing.expectEqualStrings("created d/e/f.txt: 12 bytes, 2 lines\n", wrote.text);
+    try testing.expectEqualStrings("Created d/e/f.txt (2 lines)", wrote.text);
     const twice = try fixture.call(edit, "{\"path\":\"d/e/f.txt\",\"oldText\":\" = 1\",\"newText\":\" = 2\"}", false);
     try testing.expect(twice.failed);
     try testing.expectEqualStrings("edit 1: oldText matches 2 times in d/e/f.txt; add text around it so it matches once", twice.text);
     const missing = try fixture.call(edit, "{\"path\":\"d/e/f.txt\",\"oldText\":\"c = 1\",\"newText\":\"\"}", false);
     try testing.expect(missing.failed);
     const ok = try fixture.call(edit, "{\"path\":\"d/e/f.txt\",\"edits\":[{\"oldText\":\"a = 1\",\"newText\":\"a = 2\"},{\"oldText\":\"b = 1\",\"newText\":\"b = 3\"}]}", false);
-    try testing.expectEqualStrings("edited d/e/f.txt: 2 replacements, first at line 1\n", ok.text);
+    try testing.expectEqualStrings("Edited d/e/f.txt (2 changes)", ok.text);
     var buffer: [64]u8 = undefined;
     try testing.expectEqualStrings("a = 2\nb = 3\n", try fixture.tmp.dir.readFile(testing.io, "d/e/f.txt", &buffer));
 }
