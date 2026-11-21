@@ -86,6 +86,7 @@ pub const agent = struct {
     pub const secret_mask = @import("agent/secret_mask.zig");
     pub const notes = @import("agent/notes.zig");
     pub const file_undo = @import("agent/file_undo.zig");
+    pub const snapshot_store = @import("agent/snapshot_store.zig");
 };
 
 /// The host: client connections, routing to the session runners, fan-out and subscribe reads.
@@ -236,6 +237,7 @@ test {
     _ = agent.secret_mask;
     _ = agent.notes;
     _ = agent.file_undo;
+    _ = agent.snapshot_store;
     _ = @import("agent/agent_test.zig");
     _ = @import("runner/runner_test.zig");
     _ = @import("runner/codemode_text_golden_test.zig");
