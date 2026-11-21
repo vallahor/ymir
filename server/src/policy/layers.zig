@@ -40,6 +40,16 @@ pub const Mode = enum {
         return by_word.get(word);
     }
 
+    /// The settings word of the mode.
+    pub fn text(mode: Mode) []const u8 {
+        return switch (mode) {
+            .read_only => "read-only",
+            .ask => "ask",
+            .auto => "auto",
+            .full => "full",
+        };
+    }
+
     const by_word = std.StaticStringMap(Mode).initComptime(.{
         .{ "read-only", .read_only },
         .{ "ask", .ask },

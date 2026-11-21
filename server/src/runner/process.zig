@@ -289,11 +289,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const tmp = paths.temp_folder(arena, os, init.environ_map, folders) catch return fail.send(out, session_id, "the session runner did not open: no temporary folder");
     // A worker writes only in its own folder (its worktree): that is its workspace.
     const roots: policy_gate.Roots = .{ .home = folders.home, .project = root, .workspace = if (worker_run != null) launch else root, .tmp = tmp };
-    var mode_override = init.environ_map.get("YMIR_SECURITY");
+    var mode_override: ?policy_layers.Mode = if (init.environ_map.get("YMIR_SECURITY")) |word| policy_layers.Mode.parse(word) else null;
     var role: policy_layers.Role = .main;
     var chain: ?[]const u8 = null;
     if (worker_run) |run_row| {
-        if (run_row.security.len > 0) mode_override = run_row.security;
+        if (run_row.security.mode()) |mode| mode_override = mode;
         role = role_of(run_row.agent);
         if (run_row.policy.len > 0) chain = run_row.policy;
     }

@@ -936,7 +936,7 @@ test "runner: a settings/write of mode and a policy rule applies both to the nex
     defer gate.deinit();
     gate.roots = .{ .project = fixture.root, .workspace = fixture.root };
     // The start took the mode from the environment (YMIR_SECURITY).
-    gate.mode_override = "full";
+    gate.mode_override = .full;
     gate.policy.mode = .full;
     var options = fixture.options(fixture.root, null);
     options.settings_files = .{ .local = names[0], .session = names[1] };

@@ -8,6 +8,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const provider_types = @import("../providers/types.zig");
+const Mode = @import("../policy/layers.zig").Mode;
 
 pub const State = enum {
     /// Waits for a slot.
@@ -191,6 +192,43 @@ pub const LESSONS_MAX = 512;
 /// The longest one-line result kept on the row.
 pub const RESULT_MAX = 300;
 
+/// The security mode of a run's agent. In the row it is the `mode` setting word, and ""
+/// for `.default` (the session's mode, else auto), so rows written before the enum still
+/// decode.
+pub const Security = enum {
+    default,
+    read_only,
+    ask,
+    auto,
+    full,
+
+    /// The mode it forces on the agent's policy; null: none.
+    pub fn mode(security: Security) ?Mode {
+        return switch (security) {
+            .default => null,
+            .read_only => .read_only,
+            .ask => .ask,
+            .auto => .auto,
+            .full => .full,
+        };
+    }
+
+    pub fn jsonStringify(security: Security, writer: anytype) !void {
+        try writer.write(if (security.mode()) |forced| forced.text() else "");
+    }
+
+    pub fn jsonParse(arena: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Security {
+        const word = try std.json.innerParse([]const u8, arena, source, options);
+        if (word.len == 0) return .default;
+        return switch (Mode.parse(word) orelse return error.InvalidEnumTag) {
+            .read_only => .read_only,
+            .ask => .ask,
+            .auto => .auto,
+            .full => .full,
+        };
+    }
+};
+
 /// A run row. String fields are owned by the allocator given to `deinit`, `set` and `clone`.
 pub const Run = struct {
     id: []const u8 = "",
@@ -206,8 +244,8 @@ pub const Run = struct {
     /// The worker-chain policy layer (JSON policy text); empty: none. A child gets its
     /// parent's chain and its own: the chain only narrows.
     policy: []const u8 = "",
-    /// The security mode of its agent; empty: auto.
-    security: []const u8 = "",
+    /// The security mode of its agent.
+    security: Security = .default,
     worktree: bool = false,
     /// Files copied from the project into its new worktree: one path per line, relative to
     /// the project root (files git does not track, such as a local config).
@@ -375,6 +413,16 @@ test "workers run: the row round trips with enum names, an unknown name is refus
     try testing.expectEqual(WaitKind.reply, back.wait_kind);
     try testing.expectEqualStrings("do it", back.task);
     try testing.expectEqual(@as(u8, 1), back.retries[@backingInt(EndCause.overload)]);
+    try testing.expectEqual(Security.default, back.security);
+    // The security mode is the `mode` word in the row; "" is the default.
+    var consultant: Run = .{ .security = .read_only };
+    const consultant_data = try consultant.encode(gpa);
+    defer gpa.free(consultant_data);
+    try testing.expect(std.mem.find(u8, consultant_data, "\"security\":\"read-only\"") != null);
+    var consultant_back = try Run.decode(gpa, consultant_data);
+    defer consultant_back.deinit(gpa);
+    try testing.expectEqual(Security.read_only, consultant_back.security);
+    try testing.expectError(error.BadRow, Run.decode(gpa, "{\"security\":\"root\"}"));
     try testing.expectError(error.BadRow, Run.decode(gpa, "{\"state\":\"asleep\"}"));
     try testing.expectError(error.UnknownName, parse(State, "asleep"));
     try testing.expectEqual(Strategy.rest_for_one, try parse(Strategy, "rest_for_one"));

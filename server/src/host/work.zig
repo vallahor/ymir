@@ -62,6 +62,9 @@ pub const SnapshotJob = struct {
 
 pub const Side = enum { fork, btw, oracle };
 
+/// The `side` words of session/fork; no `side` is a fork.
+const SIDE_BY_WORD = std.StaticStringMap(Side).initComptime(.{ .{ "btw", .btw }, .{ "oracle", .oracle } });
+
 pub const ForkJob = struct {
     state: State = .free,
     pending: bool = false,
@@ -394,13 +397,7 @@ fn publish(h: *Host, job: *SnapshotJob) void {
 pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []const Member, known: ?u32) void {
     const side_name = host.string_member(h, params, "side") orelse "";
     const seed = host.string_member(h, params, "seed") orelse "";
-    const side: Side = if (side_name.len == 0)
-        .fork
-    else if (std.mem.eql(u8, side_name, "btw"))
-        .btw
-    else if (std.mem.eql(u8, side_name, "oracle"))
-        .oracle
-    else {
+    const side: Side = if (side_name.len == 0) .fork else SIDE_BY_WORD.get(side_name) orelse {
         host.reply_error(h, ref, id, .invalid_params, "side: btw or oracle");
         return;
     };

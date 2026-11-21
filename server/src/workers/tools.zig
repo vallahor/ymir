@@ -59,7 +59,6 @@ pub const Role = enum { main, worker, reviewer, consultant, oracle };
 /// The brief at the head of a consultant's task.
 const CONSULT_BRIEF = "You are a read-only consultant. Another agent (the caller) waits for your answer in the same step. Your final message is the answer: make it direct and complete, with file paths and line numbers where they help. Read what you need, but do not edit or write files, do not start workers and do not ask another consultant.";
 /// A consultant reads only.
-const CONSULT_SECURITY = "read-only";
 /// The longest a consult waits for its consultant, and the reads of its row at most.
 const CONSULT_WAIT_MS: i64 = 2 * 60 * 60 * 1000;
 const CONSULT_ROUNDS_MAX: u32 = 100_000;
@@ -158,7 +157,7 @@ pub const Coordinator = struct {
             .agent = .consultant,
             .model = args.model,
             .policy = coordinator.caller.policy,
-            .security = CONSULT_SECURITY,
+            .security = .read_only,
             // A death is the answer's failure, not a resume this wait would not see.
             .restart = .temporary,
             .created_ms = now,

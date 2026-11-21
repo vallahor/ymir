@@ -29,7 +29,7 @@ pub const PolicyGate = struct {
     policy: Policy,
     /// The roots and the mode override that `swap_settings` builds a new policy with.
     roots: Roots = .{},
-    mode_override: ?[]const u8 = null,
+    mode_override: ?layers.Mode = null,
     /// The worker chain's policy text that `swap_settings` keeps; null: none.
     chain: ?[]const u8 = null,
     session: check_module.Session,
@@ -217,7 +217,7 @@ pub fn load_settings(
     gpa: std.mem.Allocator,
     stack: *const settings_layers.Stack,
     roots: action.Roots,
-    mode_override: ?[]const u8,
+    mode_override: ?layers.Mode,
     role: layers.Role,
     chain: ?[]const u8,
 ) std.mem.Allocator.Error!Policy {
@@ -238,8 +238,8 @@ pub fn load_settings(
     var policy = try Policy.load(gpa, &texts, roots);
     errdefer policy.deinit();
     policy.role = role;
-    if (mode_override) |word| {
-        if (layers.Mode.parse(word)) |mode| policy.mode = mode;
+    if (mode_override) |mode| {
+        policy.mode = mode;
         return policy;
     }
     var scratch: std.heap.ArenaAllocator = .init(gpa);

@@ -149,7 +149,7 @@ test "workers tools: consult starts a read-only consultant and returns its answe
     try testing.expect(std.mem.startsWith(u8, got.text, "Use the bell.\n\n[consultant "));
     const run = rig.scheduler.actor.get(0);
     try testing.expectEqual(run_module.Agent.consultant, run.agent);
-    try testing.expectEqualStrings("read-only", run.security);
+    try testing.expectEqual(run_module.Security.read_only, run.security);
     try testing.expectEqual(run_module.Restart.temporary, run.restart);
     try testing.expectEqual(run_module.State.done, run.state);
     try testing.expect(std.mem.find(u8, run.task, "Question:\nhow do runners wake?\n\nHandoff from the caller:\nsee bell.zig") != null);
