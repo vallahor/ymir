@@ -5,8 +5,10 @@
 //! point itself cannot move, so no guard rule is needed.
 //!
 //! Any network mode but `on` unshares the network: the namespace has only its own loopback.
-//! The proxy would come in through a Unix socket and a relay inside the namespace; the relay
-//! is not built yet, so the backend does not claim `net_proxy_only` and an allowlist is closed.
+//! For an allowlist the proxy comes in through its Unix socket, bound at the same path, and
+//! the command runs under `ymir-server net-relay`, which relays the proxy's two ports on the
+//! namespace loopback to that socket. The read-only root bind makes the server binary
+//! readable inside. Without the relay or the socket an allowlist is closed.
 
 const std = @import("std");
 const profile_module = @import("profile.zig");
@@ -44,12 +46,22 @@ pub const SystemProbe = struct {
     }
 };
 
-/// The argv that runs `argv` under the profile.
+/// True when an allowlist profile can reach the proxy: the relay binary (`relay_exe`, the
+/// ymir-server binary; empty: none) and the proxy's socket exist.
+pub fn relay_ready(probe: Probe, profile: *const Profile, relay_exe: []const u8) bool {
+    if (relay_exe.len == 0) return false;
+    if (profile.net.socket.len == 0) return false;
+    return probe.kind(profile.net.socket) != .missing;
+}
+
+/// The argv that runs `argv` under the profile; an allowlist with a ready relay runs it under
+/// `net-relay`.
 pub fn wrap(
     arena: std.mem.Allocator,
     probe: Probe,
     profile: *const Profile,
     argv: []const []const u8,
+    relay_exe: []const u8,
 ) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     try out.appendSlice(arena, &.{ BWRAP, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc" });
@@ -69,7 +81,14 @@ pub fn wrap(
         if (probe.kind(socket) != .missing) try out.appendSlice(arena, &.{ "--ro-bind", "/dev/null", socket });
     }
     if (profile.net.effective() != .on) try out.append(arena, "--unshare-net");
+    const relay = profile.net.effective() == .allowlist and relay_ready(probe, profile, relay_exe);
+    const socket = profile.net.socket;
+    if (relay) try out.appendSlice(arena, &.{ "--bind", socket, socket });
     try out.appendSlice(arena, &.{ "--die-with-parent", "--" });
+    if (relay) {
+        const ports = try std.fmt.allocPrint(arena, "{d},{d}", .{ profile.net.http_port, profile.net.socks_port });
+        try out.appendSlice(arena, &.{ relay_exe, "net-relay", "--socket", socket, "--listen", ports, "--" });
+    }
     try out.appendSlice(arena, argv);
     return out.items;
 }
@@ -120,7 +139,7 @@ test "sandbox bwrap: binds in order, hidden paths, sockets and the network" {
         .sockets_deny = &.{"/w/agent.sock"},
         .net = .{ .mode = .off },
     };
-    const argv = try wrap(arena, list.probe(), &profile, &.{ "/bin/bash", "-s" });
+    const argv = try wrap(arena, list.probe(), &profile, &.{ "/bin/bash", "-s" }, "/srv/ymir-server");
     const joined = try std.mem.join(arena, " ", argv);
     try testing.expectEqualStrings(BWRAP ++ " --ro-bind / / --dev /dev --proc /proc" ++
         " --bind /w/proj /w/proj --ro-bind /w/proj/.git/hooks /w/proj/.git/hooks" ++
@@ -129,7 +148,33 @@ test "sandbox bwrap: binds in order, hidden paths, sockets and the network" {
         " --unshare-net --die-with-parent -- /bin/bash -s", joined);
 
     const open: Profile = .{ .write_roots = &.{"/w/proj"}, .net = .{ .mode = .on } };
-    const open_argv = try wrap(arena, list.probe(), &open, &.{"/bin/true"});
+    const open_argv = try wrap(arena, list.probe(), &open, &.{"/bin/true"}, "/srv/ymir-server");
     const open_joined = try std.mem.join(arena, " ", open_argv);
     try testing.expect(std.mem.find(u8, open_joined, "--unshare-net") == null);
+}
+
+test "sandbox bwrap: an allowlist binds the proxy socket and runs the shell under net-relay" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var list: ListProbe = .{ .entries = &.{ "/w/proj/", "/run/ymir/p.sock" } };
+    const profile: Profile = .{
+        .write_roots = &.{"/w/proj"},
+        .net = .{ .mode = .allowlist, .http_port = 4100, .socks_port = 4101, .token = "t", .socket = "/run/ymir/p.sock" },
+    };
+    try testing.expect(relay_ready(list.probe(), &profile, "/srv/ymir-server"));
+    const argv = try wrap(arena, list.probe(), &profile, &.{ "/bin/bash", "-s" }, "/srv/ymir-server");
+    const joined = try std.mem.join(arena, " ", argv);
+    try testing.expectEqualStrings(BWRAP ++ " --ro-bind / / --dev /dev --proc /proc --bind /w/proj /w/proj" ++
+        " --unshare-net --bind /run/ymir/p.sock /run/ymir/p.sock --die-with-parent --" ++
+        " /srv/ymir-server net-relay --socket /run/ymir/p.sock --listen 4100,4101 -- /bin/bash -s", joined);
+
+    // No relay binary, or no socket: the namespace keeps only its loopback.
+    try testing.expect(!relay_ready(list.probe(), &profile, ""));
+    const closed = try std.mem.join(arena, " ", try wrap(arena, list.probe(), &profile, &.{"/bin/true"}, ""));
+    try testing.expect(std.mem.find(u8, closed, "net-relay") == null);
+    try testing.expect(std.mem.find(u8, closed, "--unshare-net") != null);
+    var gone = profile;
+    gone.net.socket = "/run/ymir/gone.sock";
+    try testing.expect(!relay_ready(list.probe(), &gone, "/srv/ymir-server"));
 }

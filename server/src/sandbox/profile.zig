@@ -53,6 +53,8 @@ pub const Net = struct {
     socks_port: u16 = 0,
     /// The shell's own proxy token: it names the shell to the proxy.
     token: []const u8 = "",
+    /// The proxy's Unix socket (Linux: bwrap binds it for the relay); empty: none.
+    socket: []const u8 = "",
 
     /// The mode the process gets: an allowlist without a proxy is the closed `localhost`.
     pub fn effective(net: Net) NetMode {
@@ -107,6 +109,7 @@ pub const Profile = struct {
         hasher.update(std.mem.asBytes(&profile.net.http_port));
         hasher.update(std.mem.asBytes(&profile.net.socks_port));
         hash_text(&hasher, profile.net.token);
+        hash_text(&hasher, profile.net.socket);
         hasher.update(std.mem.asBytes(&profile.limits.file_size_bytes));
         hasher.update(std.mem.asBytes(&profile.limits.cpu_seconds));
         hasher.update(std.mem.asBytes(&profile.limits.processes));

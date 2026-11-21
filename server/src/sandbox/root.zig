@@ -10,6 +10,7 @@ pub const Guard = guard.Guard;
 pub const net = @import("net.zig");
 pub const proxy = @import("proxy.zig");
 pub const Proxy = proxy.Proxy;
+pub const relay = @import("relay.zig");
 
 test {
     _ = profile;
@@ -18,5 +19,6 @@ test {
     _ = guard;
     _ = net;
     _ = proxy;
+    _ = relay;
     _ = @import("macos_test.zig");
 }
