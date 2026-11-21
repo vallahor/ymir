@@ -136,6 +136,10 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
         .parent => .{ .text = "no parent run", .failed = true },
         .children, .siblings => .{ .text = "1 run", .details_json = "[{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\":1,\"step\":2}]" },
         .db => if (has(args, "bad")) .{ .text = "db: near \"bad\": syntax error", .failed = true } else .{ .text = "n role\n1 user", .details_json = DB_ROWS },
+        .claim => if (has(args, "busy"))
+            .{ .text = "2 paths busy\nbusy: a.odin held by w1\r\nbusy: b.odin held by w2", .details_json = "{\"outcome\":\"busy\",\"count\":2}" }
+        else
+            .{ .text = "granted", .details_json = "{\"outcome\":\"granted\",\"count\":0}" },
         .transcript => .{ .text = "#1 user: hi there\n#2 assistant [read,bash]: ok", .details_json = "{\"items\":[{\"n\":1,\"role\":\"user\",\"text\":\"hi\\nthere\"},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"more\":false}" },
         else => .{ .text = "not a coordination helper", .failed = true },
     };

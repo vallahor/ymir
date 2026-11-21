@@ -600,13 +600,32 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     const link = runner.options.coordination orelse {
         return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "{s}: not available in this server yet", .{name}));
     };
-    const fields = lib.arg(args, 0);
+    var fields = lib.arg(args, 0);
+    if (helper == .claim) fields = try helpers.claim_args(ev, fields) orelse return eval.throw_at_caller(ev, helpers.CLAIM_USAGE);
     const args_json = if (fields.kind == .nil) "{}" else try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, fields, 0)}));
     const result = try link.call(link.context, ev.arena, helper, args_json);
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     if (result.failed) return eval.throw_at_caller(ev, result.text);
+    if (helper == .claim) return claim_result(ev, result);
     if (result.details_json.len > 0) return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json)));
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+}
+
+/// claim's result: true when the outcome is granted; else its busy lines (or its text) raise,
+/// so the edit after the claim does not run.
+fn claim_result(ev: *Eval, result: catalog_module.Result) LuaFailure![]const Value {
+    const Details = struct { outcome: []const u8 = "" };
+    const details = std.json.parseFromSliceLeaky(Details, ev.arena, result.details_json, .{ .ignore_unknown_fields = true }) catch Details{};
+    if (std.mem.eql(u8, details.outcome, "granted")) return lib.ret1(ev, value.TRUE);
+    var busy: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, result.text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (!std.mem.startsWith(u8, line, "busy: ")) continue;
+        if (busy.items.len > 0) try busy.append(ev.arena, '\n');
+        try busy.appendSlice(ev.arena, line);
+    }
+    return eval.throw_at_caller(ev, if (busy.items.len > 0) busy.items else result.text);
 }
 
 /// expect="ok"|"fail"|"any" of a table.

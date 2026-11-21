@@ -49,6 +49,7 @@ const RULES = [_]Rule{
     .{ .name = "bash", .has = "grep -n", .text = "4:foo one\n9:foo two", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "ps -eo", .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30\n  303   101    00:01    64 ps -eo pid=,ppid=,etime=,rss=,args=", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "make fail", .text = "err1\nerr2", .details = "{\"exit\":2}", .failed = true },
+    .{ .name = "bash", .has = "py-spy dump", .text = "Thread_0: main\n  frame 1", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 
@@ -108,6 +109,11 @@ const Desk = struct {
     fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8) Allocator.Error!Result {
         const desk: *Desk = @ptrCast(@alignCast(context));
         desk.seen = try std.fmt.allocPrint(desk.arena, "{s} {s}", .{ @tagName(helper), args_json });
+        if (helper == .claim) {
+            if (std.mem.find(u8, args_json, "busy") != null) return .{ .text = try arena.dupe(u8, "2 paths busy\nbusy: a held by w1\r\nbusy: b held by w2"), .details_json = try arena.dupe(u8, "{\"outcome\":\"busy\",\"count\":2}") };
+            if (std.mem.find(u8, args_json, "closed") != null) return .{ .text = try arena.dupe(u8, "the claim store is closed"), .details_json = "" };
+            return .{ .text = try arena.dupe(u8, "granted"), .details_json = try arena.dupe(u8, "{\"outcome\":\"granted\",\"count\":0}") };
+        }
         return .{ .text = try arena.dupe(u8, "sent"), .details_json = try arena.dupe(u8, "{\"id\":3,\"state\":\"queued\"}") };
     }
 };
@@ -413,7 +419,7 @@ test "codemode helpers: tools.NAME of a helper is the helper; a tool keeps its n
 }
 
 test "codemode helpers: the coordination helpers bind through the interface passed in" {
-    const names = [_][]const u8{ "wait", "start", "plan", "close", "review", "msg", "query", "me", "parent", "children", "siblings", "db", "transcript" };
+    const names = [_][]const u8{ "wait", "start", "plan", "close", "review", "msg", "query", "me", "parent", "children", "siblings", "db", "transcript", "claim" };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -452,4 +458,102 @@ test "codemode helpers: is_field takes each named field and expect, nothing else
     try testing.expect(!helpers.is_field(.tail, "path "));
     try testing.expect(!helpers.is_field(.pick, "path"));
     try testing.expect(!helpers.is_field(.me, "id"));
+}
+
+const PS_CALL = "bash {\"command\":\"ps -eo pid=,ppid=,etime=,rss=,args=\"}\n";
+
+test "codemode helpers: stacks takes a pid and refuses a process this server did not start" {
+    try expect_cases(&.{
+        // a process that descends from another one, not from this server
+        .{ .source = "return select(2, pcall(stacks, 202))", .text = "stacks: pid 202 is not a running process this agent started", .calls = PS_CALL },
+        // one positional value is the pid; a one-edit typo is the field
+        .{ .source = "return select(2, pcall(stacks, {7}))", .text = "stacks: pid 7 is not a running process this agent started" },
+        .{ .source = "return select(2, pcall(stacks, {pdi=7}))", .text = "stacks: pid 7 is not a running process this agent started" },
+        .{ .source = "return select(2, pcall(stacks, {}))", .text = "stacks: pid is required; fields: pid", .calls = "" },
+        .{ .source = "return select(2, pcall(stacks))", .text = "stacks: pid is required; fields: pid", .calls = "" },
+        .{ .source = "return select(2, pcall(stacks, 'x'))", .text = "stacks{...}: give a table with fields pid", .calls = "" },
+        .{ .source = "return select(2, pcall(stacks, 0))", .text = "stacks: pid is a process id", .calls = "" },
+    });
+}
+
+test "codemode helpers: stacks of this server's own process reads the stack through bash" {
+    const pid = std.c.getpid();
+    const source = try std.fmt.allocPrint(testing.allocator, "return stacks({d})", .{pid});
+    defer testing.allocator.free(source);
+    const calls = try std.fmt.allocPrint(testing.allocator, "{s}bash {{\"command\":\"{{ sample {d} 1 2>/dev/null || eu-stack -p {d} 2>/dev/null || gdb -p {d} -batch -ex 'thread apply all bt' 2>/dev/null || py-spy dump --pid {d} 2>/dev/null; }} | head -n 400\"}}\n", .{ PS_CALL, pid, pid, pid, pid });
+    defer testing.allocator.free(calls);
+    try expect_cases(&.{.{ .source = source, .text = "Thread_0: main\n  frame 1", .calls = calls }});
+}
+
+test "codemode helpers: git and git_data run git through bash" {
+    const DEFAULT = "git status --short --branch && git log --oneline -n 5 && git diff --stat HEAD && { git diff --check HEAD || true; }";
+    try expect_cases(&.{
+        // no fields, nil or false: the uncommitted work against HEAD
+        .{ .source = "return git()", .text = "built", .calls = "bash {\"command\":\"" ++ DEFAULT ++ "\"}\n" },
+        .{ .source = "return git(false)", .text = "built", .calls = "bash {\"command\":\"" ++ DEFAULT ++ "\"}\n" },
+        // cwd= is dir= and show="REV" is rev= when those are not given
+        .{ .source = "return git{cwd='d', show='HEAD'}", .text = "built", .calls = "bash {\"command\":\"git -C 'd' show --stat --format=medium 'HEAD'\"}\n" },
+        .{ .source = "return select(2, pcall(git, {cwd='y', dir='x'}))", .text = "git: unknown field cwd; fields: base, rev, range, show, from, dir, paths, names, hunks, log, files, context, blame, audit, symbols", .calls = "" },
+        // show="REV:PATH": 400 numbered lines from from=
+        .{ .source = "return git{show='HEAD:a', from=3}", .text = "12\nalpha\nbeta", .calls = "bash {\"command\":\"git show 'HEAD:a' | awk -v f=3 'NR>=f && NR<f+400 {printf \\\"%6d\\\\t%s\\\\n\\\", NR, $0}'\"}\n" },
+        // range, paths, log, context and hunks
+        .{ .source = "return git{range='a..b', paths={'s'}, log=2, context=1, hunks=true}", .text = "built", .calls = "bash {\"command\":\"git log --oneline -n 2 'a..b' -- 's' && git diff --stat 'a..b' -- 's' && git diff -U1 'a..b' -- 's' | head -n 2000\"}\n" },
+        // base: the work since the fork point
+        .{ .source = "return git{base='main'}", .text = "built", .calls = "bash {\"command\":\"fork=$(git merge-base 'main' HEAD) && git log --oneline -n 5 \\\"$fork\\\"..HEAD && git diff --stat \\\"$fork\\\" && { git diff --check \\\"$fork\\\" || true; }\"}\n" },
+        .{ .source = "return git{blame={path='a', from=2, to=4}}", .text = "built", .calls = "bash {\"command\":\"git blame -L 2,4 -- 'a' | head -n 400\"}\n" },
+        .{ .source = "return select(2, pcall(git, {blame={}}))", .text = "git: blame={path, from?, to?} needs a path", .calls = "" },
+        .{ .source = "return select(2, pcall(git, {log=-1}))", .text = "git: log is a whole number", .calls = "" },
+        .{ .source = "return select(2, pcall(git, {names={'f'}}))", .text = "git: names= is not available in this server yet", .calls = "" },
+        .{ .source = "return select(2, pcall(git, 'x'))", .text = "git{...}: give a table with fields base, rev, range, show, from, dir, paths, names, hunks, log, files, context, blame, audit, symbols", .calls = "" },
+        // a failed git raises its output
+        .{ .source = "return select(2, pcall(git, {rev='make fail'}))", .text = "git: err1\nerr2" },
+        .{ .source = "return json.encode(git_data{rev='r'})", .text = "{\"command\":\"git show --stat --format=medium 'r'\",\"text\":\"built\"}" },
+        .{ .source = "return select(2, pcall(git_data, {zzz=1}))", .text = "git_data: unknown field zzz; fields: base, rev, range, show, from, dir, paths, names, hunks, log, files, context, blame, audit, symbols", .calls = "" },
+    });
+}
+
+test "codemode helpers: search, lessons and lesson check their fields; their store is not here yet" {
+    try expect_cases(&.{
+        .{ .source = "return select(2, pcall(search, 'q'))", .text = "search: not available in this server yet (no search index)", .calls = "" },
+        .{ .source = "return select(2, pcall(search, {qeury='x'}))", .text = "search: not available in this server yet (no search index)" },
+        .{ .source = "return select(2, pcall(search, {}))", .text = "search: query is required (q= and text= work too); fields: query, q, text, in, limit, k, n" },
+        .{ .source = "return select(2, pcall(search, {text='', limit=2}))", .text = "search: query is required (q= and text= work too); fields: query, q, text, in, limit, k, n" },
+        .{ .source = "return select(2, pcall(search, {query='x', zz=1}))", .text = "search: unknown field zz; fields: query, q, text, in, limit, k, n" },
+        .{ .source = "return select(2, pcall(lessons, 'about'))", .text = "lessons: not available in this server yet (no lesson store)", .calls = "" },
+        .{ .source = "return select(2, pcall(lessons, 7))", .text = "lessons: not available in this server yet (no lesson store)" },
+        .{ .source = "return select(2, pcall(lessons, {about='x', zzz=1}))", .text = "lessons: unknown field zzz; fields: about, query, q, text, file, path, symbol, since, topic, limit, id, full, items" },
+        .{ .source = "return select(2, pcall(lesson, {fix={1, {}}}))", .text = "invalid value (table) at index 2 in table for 'concat'" },
+        .{ .source = "return select(2, pcall(lesson, {topic='t', rule={'a', 2}}))", .text = "lesson: not available in this server yet (no lesson store)", .calls = "" },
+        .{ .source = "return select(2, pcall(lesson))", .text = "lesson: not available in this server yet (no lesson store)" },
+        .{ .source = "return select(2, pcall(lesson, 'x'))", .text = "lesson{...}: give a table with fields id, topic, title, symptom, problem, cause, fix, rule, cites, files, paths, body, verified" },
+    });
+}
+
+test "codemode helpers: claim sends its paths through the coordination interface" {
+    const Want = struct { source: []const u8, text: []const u8, seen: []const u8 };
+    const cases = [_]Want{
+        // a string or a list is paths; paths= a string is a list of one
+        .{ .source = "return tostring(claim('a'))", .text = "true", .seen = "claim {\"paths\":[\"a\"]}" },
+        .{ .source = "return tostring(claim{'a', 'b'})", .text = "true", .seen = "claim {\"paths\":[\"a\",\"b\"]}" },
+        .{ .source = "return tostring(claim{paths='a', priority=1})", .text = "true", .seen = "claim {\"paths\":[\"a\"],\"priority\":1}" },
+        // busy: only the busy lines raise
+        .{ .source = "return select(2, pcall(claim, {paths={'busy'}}))", .text = "[string \"codemode\"]:1: busy: a held by w1\nbusy: b held by w2", .seen = "claim {\"paths\":[\"busy\"]}" },
+        // not granted and no busy line: the text raises
+        .{ .source = "return select(2, pcall(claim, {paths={'closed'}}))", .text = "[string \"codemode\"]:1: the claim store is closed", .seen = "claim {\"paths\":[\"closed\"]}" },
+        // no paths: the usage, and no call
+        .{ .source = "return select(2, pcall(claim, 5))", .text = "[string \"codemode\"]:1: " ++ helpers.CLAIM_USAGE, .seen = "" },
+        .{ .source = "return select(2, pcall(claim, {}))", .text = "[string \"codemode\"]:1: " ++ helpers.CLAIM_USAGE, .seen = "" },
+    };
+    for (cases) |c| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var stop: std.atomic.Value(bool) = .init(false);
+        var desk: Desk = .{ .arena = arena };
+        var fake: Fake = .{ .arena = arena };
+        const result = try codemode.run(testing.allocator, arena, fake.catalog(), c.source, .{ .stop = &stop, .coordination = desk.coordination() });
+        try testing.expectEqualStrings(c.text, result.text);
+        try testing.expectEqualStrings(c.seen, desk.seen);
+        try testing.expectEqualStrings("", fake.calls.items);
+    }
 }
