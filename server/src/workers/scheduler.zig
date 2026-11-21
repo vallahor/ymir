@@ -231,7 +231,15 @@ pub const Scheduler = struct {
         return .{ .gpa = gpa, .actor = .init(gpa, options.config), .db = db, .clock = clock, .options = options, .usage_arena = .init(gpa) };
     }
 
+    /// A row or answer that still waits for its write gets one last try; one that fails again
+    /// is lost, with a log line. project.db must still be open.
     pub fn deinit(scheduler: *Scheduler) void {
+        scheduler.save_unsaved();
+        for (scheduler.actor.entries.items) |entry| {
+            if (!entry.unsaved and entry.answer_unsaved == null) continue;
+            const what = if (entry.answer_unsaved != null) "its last change and its answer are" else "its last change is";
+            std.log.warn("workers: run {s} did not reach project.db before the close: {s} lost", .{ entry.run.id, what });
+        }
         scheduler.usage_arena.deinit();
         scheduler.actor.deinit();
         scheduler.held.deinit(scheduler.gpa);
@@ -254,9 +262,9 @@ pub const Scheduler = struct {
             scheduler.adopt_due();
         }
         // The full last answer goes on the row before the end notice reads it.
-        if (msg == .turn_ended and msg.turn_ended.end == .done) {
-            try db_module.run_answer_put(scheduler.db, scheduler.actor.get(msg.turn_ended.run).id, msg.turn_ended.end.done);
-        }
+        // A failed write keeps the answer for a later tick (`answer_put`): the run still takes
+        // the message.
+        if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.answer_put(msg.turn_ended.run, msg.turn_ended.end.done);
         var effects: Effects = .{};
         try scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects);
         try scheduler.run_effects(&effects);
@@ -866,12 +874,13 @@ test "workers scheduler: a turn without report tells the parent its last text, t
 test "workers scheduler: a start whose row is not written ends failed with cause start; nothing leaks" {
     var rig = try Rig.init();
     defer rig.deinit();
+    // The warnings of the lost start failure and of the close (the row is still lost) are
+    // expected here: only errors go to the test output.
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
     var s = rig.scheduler(NoticeHook.none);
     defer s.deinit();
     // The run table is gone: the admission's row write fails after the actor took the run.
-    // The warning of the lost start failure is expected here: only errors go to the test output.
-    testing.log_level = .err;
-    defer testing.log_level = .warn;
     try rig.t.db.exec("DROP TABLE run");
     try testing.expectError(error.Sqlite, s.start(try new_run("yw_w", "sup:s1", false)));
     // One owner: the actor keeps the run (its deinit frees it), and the run ended.
@@ -921,15 +930,16 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
 test "workers scheduler: a turn end whose row writes fail still ends the run and tells the parent" {
     var rig = try Rig.init();
     defer rig.deinit();
+    // The warnings of the failed writes and of the close (the rows and the answer are still
+    // lost) are expected here: only errors go to the test output.
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
     var s = rig.scheduler(NoticeHook.none);
     defer s.deinit();
     const p = try s.start(try new_run("yw_p", "sup:s1", false));
     const c = try s.start(try new_run("yw_c", "yw_p", false));
     try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .children } } } });
-    // The run table is gone: the answer and every row write of the end fail. Their warnings
-    // are expected here: only errors go to the test output.
-    testing.log_level = .err;
-    defer testing.log_level = .warn;
+    // The run table is gone: the answer and every row write of the end fail.
     try rig.t.db.exec("DROP TABLE run");
     s.send_end(.{ .turn_ended = .{ .run = c, .end = .{ .done = "child result" } } });
     try testing.expectEqual(run_module.State.done, s.actor.get(c).state);
@@ -1041,6 +1051,28 @@ test "workers scheduler: an answer write that fails keeps the answer; a later ti
     try testing.expectEqual(1, (try search.query(arena.allocator(), index, .{ .text = "wombat" })).len);
     // No second end notice.
     try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "sup:s1"));
+}
+
+test "workers scheduler: the close writes a waiting answer with its row once more" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    // The warning of the unsaved answer is expected here: only errors go to the test output.
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+    var s = rig.scheduler(NoticeHook.none);
+    var closed = false;
+    defer if (!closed) s.deinit();
+    const w = try s.start(try new_run("yw_w", "sup:s1", false));
+    try rig.t.db.exec("CREATE TRIGGER no_answer BEFORE UPDATE OF answer ON run WHEN NEW.id = 'yw_w' AND NEW.answer <> OLD.answer BEGIN SELECT RAISE(ABORT, 'test'); END");
+    s.send_end(.{ .turn_ended = .{ .run = w, .end = .{ .done = "The wombat report." } } });
+    try testing.expect(s.actor.entries.items[w].answer_unsaved != null);
+    try rig.t.db.exec("DROP TRIGGER no_answer");
+    s.deinit();
+    closed = true;
+    const answer = try row_answer(rig.t.db, "yw_w");
+    defer testing.allocator.free(answer);
+    try testing.expectEqualStrings("The wombat report.", answer);
+    try testing.expectEqual(run_module.State.done, try row_state(rig.t.db, "yw_w"));
 }
 
 test "workers scheduler: a kept answer is cut at the limit, at the start of a UTF-8 character" {
