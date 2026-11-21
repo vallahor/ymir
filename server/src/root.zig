@@ -118,6 +118,7 @@ test {
     _ = @import("codemode/agent_tool.zig");
     _ = @import("codemode/file_helpers_test.zig");
     _ = @import("codemode/stream.zig");
+    _ = @import("codemode/tooling.zig");
     _ = @import("scout/line_finder.zig");
     _ = @import("scout/store.zig");
     _ = @import("scout/tree.zig");

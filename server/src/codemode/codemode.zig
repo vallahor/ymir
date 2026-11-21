@@ -396,15 +396,9 @@ fn read_expect(ev: *Eval, name: []const u8, t: TableId, form: *CallForm) LuaFail
     const e = value.raw_get_str(&ev.o, t, "expect");
     if (e.kind != .string) return;
     const text = value.as_str(&ev.o, e);
-    if (std.mem.eql(u8, text, "ok")) {
-        form.expect = .ok;
-    } else if (std.mem.eql(u8, text, "fail")) {
-        form.expect = .fail;
-    } else if (std.mem.eql(u8, text, "any")) {
-        form.expect = .any;
-    } else {
+    form.expect = std.meta.stringToEnum(Expect, text) orelse {
         return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "tools.{s}: expect is \"ok\", \"fail\" or \"any\", not \"{s}\"", .{ name, text }));
-    }
+    };
     form.explicit = true;
 }
 
