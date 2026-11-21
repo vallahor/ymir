@@ -89,7 +89,7 @@ pub const Config = struct {
     keepwarm: bool = true,
 };
 
-const Kind = enum { message_start, delta, message_end, tool_start, tool_end, approval, failure, done };
+const Kind = enum { message_start, delta, message_end, tool_start, tool_end, approval, failure, done, notice };
 
 /// One queued output; its texts are owned by the agent's allocator.
 const Item = struct {
@@ -117,6 +117,7 @@ const Item = struct {
             .approval => .{ .approval = .{ .call_id = item.a, .question = item.b, .audit_id = item.audit } },
             .failure => .{ .failure = item.a },
             .done => .done,
+            .notice => .{ .notice = item.a },
         };
     }
 };
@@ -353,13 +354,15 @@ pub const Native = struct {
         return arena.dupe(u8, native.policy_now);
     }
 
-    /// A policy block the model does not know yet goes into the history as one notice.
+    /// A policy block the model does not know yet goes into the history as one notice, and to
+    /// the runner, which stores it as a session item.
     fn policy_notice(native: *Native, arena: Allocator) TurnError!void {
         const now = try native.policy_current(arena);
         const change = try policy_section.change_notice(arena, native.policy_known.items, now) orelse return;
         native.policy_known.clearRetainingCapacity();
         try native.policy_known.appendSlice(native.gpa, now);
         try native.append_user_text(change);
+        try native.push_text(.notice, change);
     }
 
     /// A mid-session change for the model (a setting, a policy change): it goes into the next

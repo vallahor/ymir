@@ -86,6 +86,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
                 try w.print("approval {s}\n", .{approval.question});
                 agent.answer(approval.call_id, answer orelse return);
             },
+            .notice => |text| try w.print("notice {s}\n", .{text}),
             .failure => |text| {
                 try w.print("failure {s}\n", .{text});
                 return;
@@ -472,6 +473,10 @@ test "agent core: a policy change sends one notice and keeps the prefix; a model
     const bodies = h.server.bodies.items;
     try testing.expectEqual(@as(usize, 4), bodies.len);
     const notice = "[ymir policy] The security policy changed; this list replaces the one in the system prompt.";
+    // One notice for the runner to store, at the request after the change.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "notice " ++ notice));
+    try testing.expect(std.mem.find(u8, out.written(), "notice ").? > std.mem.find(u8, out.written(), "end a").?);
+    try testing.expect(std.mem.find(u8, out.written(), "notice ").? < std.mem.find(u8, out.written(), "end b").?);
     try testing.expectEqual(@as(usize, 0), std.mem.count(u8, bodies[0], notice));
     // The same prefix bytes after the change; the notice is in the history once.
     try testing.expectEqualStrings(head_of(bodies[0]), head_of(bodies[1]));
@@ -485,6 +490,52 @@ test "agent core: a policy change sends one notice and keeps the prefix; a model
     try testing.expect(std.mem.find(u8, fourth, "exec curl *") != null);
     try testing.expect(std.mem.find(u8, fourth, "exec rm *") == null);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bodies[3], notice));
+}
+
+test "agent core: a new agent after a policy change sends the block and no notice" {
+    const replies = [_]fake.Reply{.{ .script = .{ .text = "a" } }};
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    // A reopened session: the runner builds the agent with the policy in force.
+    h.native.set_policy_block("\n<security_policy>\ndeny exec curl *\n</security_policy>\n");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("one");
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const body = h.server.bodies.items[0];
+    try testing.expect(std.mem.find(u8, head_of(body), "exec curl *") != null);
+    try testing.expect(std.mem.find(u8, body, "[ymir policy]") == null);
+    try testing.expect(std.mem.find(u8, out.written(), "notice ") == null);
+}
+
+test "agent core: a fold after a policy change sends the new block and no notice" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "the summary" } },
+        .{ .script = .{ .text = "second" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.set_policy_block("\n<security_policy>\ndeny exec rm *\n</security_policy>\n");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("one");
+    try pull(&h.native, &out, null);
+    h.native.set_policy_block("\n<security_policy>\ndeny exec curl *\n</security_policy>\n");
+    try h.native.agent().prompt("two");
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(@as(u32, 1), h.native.folds);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 3), bodies.len);
+    // The request after the fold has a fresh system text with the new block.
+    try testing.expect(std.mem.find(u8, head_of(bodies[2]), "exec curl *") != null);
+    try testing.expect(std.mem.find(u8, head_of(bodies[2]), "exec rm *") == null);
+    for (bodies) |body| try testing.expect(std.mem.find(u8, body, "[ymir policy]") == null);
+    try testing.expect(std.mem.find(u8, out.written(), "notice ") == null);
 }
 
 test "agent core: a cold cache, a new model or a fold adopt a fresh prefix" {

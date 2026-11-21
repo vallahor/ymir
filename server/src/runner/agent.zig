@@ -33,6 +33,9 @@ pub const Output = union(enum) {
     /// The model request failed after the retries: the turn ends failed with this text. The
     /// open message, if any, ends failed with it.
     failure: []const u8,
+    /// The agent's own message in the user role (a policy change): it is in the agent's
+    /// history, and the runner stores it as a session item. Valid until the next call.
+    notice: []const u8,
 };
 
 pub const ToolStart = struct {

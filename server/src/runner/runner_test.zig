@@ -6,7 +6,9 @@ const std = @import("std");
 const testing = std.testing;
 const runner_module = @import("runner.zig");
 const Runner = runner_module.Runner;
-const FakeAgent = @import("agent.zig").FakeAgent;
+const agent_seam = @import("agent.zig");
+const FakeAgent = agent_seam.FakeAgent;
+const Agent = agent_seam.Agent;
 const session = @import("../session/session.zig");
 const protocol = @import("../wire/protocol.zig");
 const FakeClock = @import("../clock.zig").FakeClock;
@@ -734,6 +736,103 @@ test "runner: a reload that changes a policy rule changes the next decision; a b
     try testing.expect(count(bad, "\"id\":9,\"error\":") == 1);
     try testing.expect(!try write_tool(&gate, docs));
     try testing.expect(try write_tool(&gate, src));
+}
+
+/// The fake agent with one notice before the next output of a turn.
+const NoticeAgent = struct {
+    fake: *FakeAgent,
+    notice: []const u8 = "",
+
+    fn agent(notice_agent: *NoticeAgent) Agent {
+        return .{ .context = notice_agent, .vtable = &vtable };
+    }
+
+    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats };
+
+    fn of(context: *anyopaque) *NoticeAgent {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return of(context).fake.agent().prompt(text);
+    }
+
+    fn steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return of(context).fake.agent().steer(text);
+    }
+
+    fn abort(context: *anyopaque) bool {
+        return of(context).fake.agent().abort();
+    }
+
+    fn next(context: *anyopaque) ?agent_seam.Output {
+        const notice_agent = of(context);
+        if (notice_agent.notice.len > 0) {
+            const text = notice_agent.notice;
+            notice_agent.notice = "";
+            return .{ .notice = text };
+        }
+        return notice_agent.fake.agent().next();
+    }
+
+    fn answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
+        of(context).fake.agent().answer(call_id, allow);
+    }
+
+    fn stats(context: *anyopaque) agent_seam.Stats {
+        return of(context).fake.agent().stats();
+    }
+};
+
+/// The stored items that the agent put in the user role.
+fn notice_items(fixture: *Fixture) !i64 {
+    const path = try fixture.db_path();
+    defer testing.allocator.free(path);
+    var db = try @import("../store/sqlite.zig").Db.open(path, .read_only);
+    defer db.close();
+    var statement = try db.prepare("SELECT count(*) FROM item WHERE kind = 'user_message' AND data LIKE '%\"x-ymir/notice\":true%'");
+    defer statement.finalize();
+    if (!try statement.step()) return error.TestUnexpectedResult;
+    return statement.column_int(0);
+}
+
+test "runner: the agent's notice is stored once as a session item; the fake agent sends none" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{}, .{}), .main, fixture.clock.clock());
+    defer gate.deinit();
+    var notice_agent: NoticeAgent = .{ .fake = &fixture.fake };
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .local = names[0], .session = names[1] };
+    options.policy = gate.policy_sink();
+    options.agent = notice_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    // A policy change with the fake agent: no notice.
+    try put(fixture, "local.json", "{\"policy\":{\"rules\":[{\"deny\":\"exec rm *\"}]}}");
+    const reloaded = try send(fixture, &runner, RELOAD);
+    defer testing.allocator.free(reloaded);
+    try testing.expect(count(reloaded, "\"changed\":true") == 1);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"one\"}}}");
+    try run_turn(&runner);
+    try testing.expectEqual(@as(i64, 0), try notice_items(fixture));
+
+    // An agent notice: one completed item in the user role, marked as a notice.
+    notice_agent.notice = "[ymir policy] The security policy changed; this list replaces the one in the system prompt.";
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"two\"}}}");
+    try run_turn(&runner);
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"text\":\"[ymir policy] The security policy changed"));
+    try testing.expectEqual(@as(i64, 1), try notice_items(fixture));
+
+    // The next turn stores no other notice.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"three\"}}}");
+    try run_turn(&runner);
+    try testing.expectEqual(@as(i64, 1), try notice_items(fixture));
 }
 
 test "runner: a settings/write of model changes the model of the next turn" {

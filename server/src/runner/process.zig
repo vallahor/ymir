@@ -600,6 +600,38 @@ test "runner process: arguments" {
     try testing.expect(parse_args(&.{ "--root", "/r", "--session", "s", "--what", "x" }) == null);
 }
 
+test "runner process: the policy feed puts a new policy in the gate and in the live agent" {
+    const testing = std.testing;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("YMIR_PROVIDER_FAKE_URL", "http://127.0.0.1:9/v1");
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var models: Models = .init(testing.allocator, testing.io, clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = "/p", .date = "2026-01-01" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    try models.agent().select_model("fake/m1");
+    try testing.expect(models.native_ready);
+    const Policy = @import("../policy/layers.zig").Policy;
+    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{}, .{}), .main, clock.clock());
+    defer gate.deinit();
+    var feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = true };
+    const rules_before = gate.policy.rules.len;
+    var stack = settings_layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = "{\"rules\":[{\"deny\":\"exec rm *\"}]}" }} });
+    try feed.sink().swap(&stack);
+    try testing.expect(std.mem.find(u8, models.native.policy_now, "exec rm *") != null);
+    try testing.expectEqual(rules_before + 1, gate.policy.rules.len);
+    // No rule left: the agent's block is empty.
+    stack = settings_layers.empty_stack();
+    try feed.sink().swap(&stack);
+    try testing.expectEqual(@as(usize, 0), models.native.policy_now.len);
+}
+
 test "runner process: the model in force picks the agent and its provider model" {
     const testing = std.testing;
     var env: std.process.Environ.Map = .init(testing.allocator);

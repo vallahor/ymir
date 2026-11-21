@@ -57,6 +57,8 @@ pub const LOCAL_AUTHOR: protocol.Author = .{ .id = "local", .name = "", .via = "
 const ID_BYTES = 48;
 /// The `client` of a user message: the text came through the local session API.
 const USER_CLIENT = "local";
+/// The client of an item that the agent itself puts in the user role.
+const NOTICE_CLIENT = "ymir";
 const PROJECT_FILE_BYTES_MAX = 4096;
 /// The settings key of the user's session and project grants.
 const GRANTS_KEY = "policy_grants";
@@ -548,6 +550,24 @@ pub const Runner = struct {
 
     /// The user's text as an item of the running turn: item.started, then item.completed. The
     /// text is whole when it comes, so both events carry the completed item.
+    /// The agent's notice in the user role as a completed item of the running turn: a resume
+    /// reads it from the session, so it is neither lost nor sent again.
+    fn publish_notice_item(runner: *Runner, text: []const u8) !void {
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const id = runner.new_id(&id_buffer, "u");
+        var time_buffer: [24]u8 = undefined;
+        const Item = protocol.ItemOf(protocol.UserMessageData);
+        const item: Item = .{
+            .id = id,
+            .turn = runner.turn.items,
+            .kind = .user_message,
+            .status = .completed,
+            .at = runner.now_text(&time_buffer),
+            .data = .{ .text = text, .mode = .steer, .client = NOTICE_CLIENT, .@"x-ymir/notice" = true },
+        };
+        _ = try runner.publish(.@"item.completed", runner.turn.items, id, null, item, item);
+    }
+
     fn publish_user_item(runner: *Runner, id: []const u8, text: []const u8, mode: protocol.TurnMode, author: protocol.Author) !void {
         var time_buffer: [24]u8 = undefined;
         const Item = protocol.ItemOf(protocol.UserMessageData);
@@ -746,6 +766,7 @@ pub const Runner = struct {
             .pending => runner.agent_waiting = true,
             .tool_start => |start| try runner.tool_started(start),
             .tool_end => |end| try runner.tool_ended(end),
+            .notice => |text| try runner.publish_notice_item(text),
             .failure => |text| {
                 if (runner.message_id.items.len == 0) {
                     var id_buffer: [ID_BYTES]u8 = undefined;
