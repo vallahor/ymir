@@ -166,6 +166,7 @@ test {
     _ = @import("codemode/name_check.zig");
     _ = @import("codemode/slip.zig");
     _ = @import("codemode/repair.zig");
+    _ = @import("codemode/resume.zig");
     _ = @import("codemode/agent_tool.zig");
     _ = @import("codemode/file_helpers_test.zig");
     _ = @import("codemode/stream.zig");

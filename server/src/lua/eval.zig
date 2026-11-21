@@ -128,6 +128,14 @@ pub const Eval = struct {
     /// Called before each top-level statement of the main chunk runs (codemode's record of
     /// the statements as they ran).
     on_stmt: ?*const fn (ev: *Eval) Error!void = null,
+    /// A kept run (codemode's resume): when the main chunk fails, `kept_slots` gets the values
+    /// of its frame's slots (a captured local's slot names its cell).
+    keep: bool = false,
+    kept_slots: ?[]const Value = null,
+    /// A resumed main chunk starts at this top-level statement, its first slots set to
+    /// `resume_slots`; exec_chunk takes both once.
+    resume_from: u32 = 0,
+    resume_slots: []const Value = &.{},
     /// The script library's exit ended the run with this code.
     exit_code: ?i64 = null,
     /// Called when the main chunk ends without error (the script library stores open files).
@@ -1457,18 +1465,26 @@ pub fn exec_chunk(ev: *Eval, f: FuncId) Error![]const Value {
     const p = eval_ast.proto_of(c, ev.o.funcs.items(.proto)[fi]);
     const list = eval_ast.kids(c, c.nodes.items(.list)[p.body]);
     const lines = c.nodes.items(.line);
-    try push_frame(ev, .{ .func = f, .nslots = @intCast(p.nslots), .line = 0 }, &.{});
+    const nslots: u32 = @intCast(p.nslots);
+    try push_frame(ev, .{ .func = f, .nslots = nslots, .line = 0 }, &.{});
     defer pop_frame(ev);
+    const start = ev.resume_from;
+    const given = ev.resume_slots;
+    ev.resume_from = 0;
+    ev.resume_slots = &.{};
+    assert(given.len <= nslots);
+    assert(start <= list.len);
+    @memcpy(ev.cs.slots.items[ev.cs.base..][0..given.len], given);
     // The run's end closes the <close> values left, with the error when it failed.
-    const r = chunk_stmts(ev, list, lines) catch |e| {
+    const r = chunk_from(ev, list, lines, start, ev.cs.tbc.items.len) catch |e| {
+        // Only the main frame is left after an error: its slots are the chunk's locals.
+        if (ev.keep and e == error.LuaError and ev.cs.frames.len == 1) {
+            ev.kept_slots = try ev.arena.dupe(Value, ev.cs.slots.items[ev.cs.base..][0..nslots]);
+        }
         if (e != error.LuaError or ev.unsupported) return e;
         return close.tbc_end(ev, &.{}, true);
     };
-    return close.tbc_end(ev, r, false);
-}
-
-fn chunk_stmts(ev: *Eval, list: []const NodeId, lines: []const i32) Error![]const Value {
-    return (try chunk_from(ev, list, lines, 0, ev.cs.tbc.items.len)) orelse &.{};
+    return close.tbc_end(ev, r orelse &.{}, false);
 }
 
 /// The main chunk's statements from `start`: its returned values, or null at the end of `list`.

@@ -1043,6 +1043,7 @@ pub const Native = struct {
             if (native.script_calls.fetchRemove(block.tool_call.id)) |entry| native.gpa.free(entry.key);
         };
         try native.history.fold(note, keep);
+        native.tools.folded();
         try native.save_fold(keep);
         native.folds += 1;
         native.rewritten = true;

@@ -16,6 +16,7 @@ const checks_config = @import("checks_config.zig");
 const trace_module = @import("trace.zig");
 const cap = @import("../harness/cap.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
+const resume_module = @import("resume.zig");
 
 pub const NAME = "codemode";
 
@@ -78,6 +79,9 @@ pub const AgentTool = struct {
     serial: u32 = 0,
     /// Keeps the spill file names of one nanosecond apart.
     spill_number: u64 = 0,
+    /// The session's kept run for a resume{} call (resume.zig). The agent runs one codemode
+    /// call at a time and folds between batches: no lock.
+    kept: resume_module.Slot = .{},
 
     const Streaming = struct {
         stream: ?*stream_module.Stream = null,
@@ -87,7 +91,7 @@ pub const AgentTool = struct {
     };
 
     const SCHEMAS = [_]types.ToolSchema{.{ .name = NAME, .description = DESCRIPTION, .schema = SCHEMA }};
-    const VTABLE: agent_tools.Tools.VTable = .{ .schemas = schemas, .lane = lane, .run = run, .stream = stream };
+    const VTABLE: agent_tools.Tools.VTable = .{ .schemas = schemas, .lane = lane, .run = run, .stream = stream, .folded = folded };
 
     pub fn tools(tool: *AgentTool) agent_tools.Tools {
         return .{ .context = tool, .vtable = &VTABLE };
@@ -95,6 +99,13 @@ pub const AgentTool = struct {
 
     pub fn deinit(tool: *AgentTool) void {
         for (&tool.streams) |*slot| tool.end_stream(slot);
+        tool.kept.deinit();
+    }
+
+    /// A fold dropped the calls of the history: the kept run goes with them.
+    fn folded(context: *anyopaque) void {
+        const tool: *AgentTool = @ptrCast(@alignCast(context));
+        tool.kept.drop(.fold);
     }
 
     fn end_stream(_: *AgentTool, slot: *Streaming) void {
@@ -184,12 +195,16 @@ pub const AgentTool = struct {
         };
         const streamed = tool.find_stream(call.id);
         defer if (streamed) |slot| tool.end_stream(slot);
+        // A resume call never runs while it streams (stream.zig): it runs whole here.
+        const resume_call = resume_module.is_resume(args.code);
         if (streamed) |slot| {
             const s = slot.stream.?;
             // `on` mode: the statements ran while the arguments streamed; take that run.
-            if (s.config.mode == .on) {
+            if (s.config.mode == .on and !resume_call) {
                 const done = s.finish(arena, args.code, stop) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
                 if (done) |result| {
+                    // The streamed run was another codemode call: the kept run goes.
+                    tool.kept.drop(.call);
                     const text = tool.capped(arena, call.id, result.text) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
                     return .{ .text = text, .is_error = result.failed, .details = result.details_json, .nested = result.nested };
                 }
@@ -208,6 +223,7 @@ pub const AgentTool = struct {
             .files = tool.files(),
             .root = tool.root(),
             .rewrite_noted = &tool.rewrite_noted,
+            .kept = &tool.kept,
         }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
         const text = tool.capped(arena, call.id, result.text) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
         return .{ .text = text, .is_error = result.failed, .details = result.details_json, .nested = result.nested };

@@ -1,0 +1,613 @@
+//! Kept runs. A codemode run that fails where a resume pays is kept with its evaluator: the
+//! globals, the main chunk's locals and every value they hold. The stop report names the
+//! top-level statements (s1, s2, ...) and ends with a resume line. The next call can be the one
+//! statement `resume{run="rN", code=[[...]], replace="s4"}`: the kept script with the code in
+//! place of the replaced statements is parsed again, the statements before them keep their
+//! state and do not run again, and the run goes on from there. Any other codemode call, a fold,
+//! the session's end or KEEP_TTL_MS drop the kept run.
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const ast_module = @import("../lua/ast.zig");
+const Ast = ast_module.Ast;
+const TopSpan = ast_module.TopSpan;
+const NodeId = ast_module.NodeId;
+const Parser = @import("../lua/parser.zig").Parser;
+const engine = @import("../lua/engine.zig");
+const eval = @import("../lua/eval.zig");
+const value = @import("../lua/value.zig");
+const Eval = eval.Eval;
+const Value = value.Value;
+
+/// A kept run goes this long after its stop.
+pub const KEEP_TTL_MS: i64 = 10 * 60 * 1000;
+/// A run whose memory is larger is not kept.
+pub const KEEP_ARENA_MAX: usize = 64 << 20;
+/// A run is kept only when the failed statement and the text after it hold this many bytes:
+/// the text a resume does not send again.
+pub const RESUME_MIN_REST: usize = 1024;
+/// The stop report's example holds a statement up to this many bytes.
+pub const EXAMPLE_MAX: usize = 600;
+/// The statements line names this many statements at most.
+pub const STMTS_SHOWN: u32 = 40;
+
+pub const RESUME_ALONE = "resume{} is a whole script: send resume{run=\"rN\", code=[[...]]} as the only statement";
+pub const RESUME_USAGE = "resume: send resume{run=\"rN\", code=[[...]]} with constant strings; replace=\"s4\", \"s4-s6\" or \"s4-\" is optional; or resume{run=\"rN\", oldText=[[...]], newText=[[...]]} in place of code (no replace)";
+/// The head of a resume that did not run.
+pub const REFUSED_HEAD = "resume refused: no code ran";
+
+const REPLACE_LINE = "resume: run r{d} kept. If only s{d} (the failed statement) must change: one call resume{{run=\"r{d}\", code=[[...]]}} runs your code in place of s{d}{s}; {s}. Keep the local names s{d} declares.";
+const INSERT_LINE = "resume: run r{d} kept (s{d}'s outcome stopped it before s{d}). If a fix lets {s} run unchanged: one call resume{{run=\"r{d}\", code=[[...]]}} runs your code, then {s} with the kept locals; {s}. Repeat s{d} in the code when it checks the fix.";
+const PATCH_LINE = "For a long s{d}, oldText=[[...]], newText=[[...]] in place of code patches its text (it must match once from s{d} on), so s{d} is not sent again.";
+const ELSE_LINE = "If {s}, send a whole script{s}.";
+const END_LINE = "Any other codemode call drops the kept run.";
+
+/// Why no run is kept.
+pub const Why = enum {
+    none,
+    call,
+    fold,
+    end,
+    ttl,
+    done,
+    stop,
+
+    pub fn text(why: Why) []const u8 {
+        return switch (why) {
+            .none => "no run is kept",
+            .call => "a later codemode call dropped it",
+            .fold => "a fold dropped it",
+            .end => "the session ended",
+            .ttl => "10 minutes passed since the stop",
+            .done => "its resume ran to the end",
+            .stop => "its resume stopped where it cannot resume",
+        };
+    }
+};
+
+/// A kept run: its evaluator and the memory of its runs, parses and sources. It lives at one
+/// address: the evaluator's allocator points into it.
+pub const Kept = struct {
+    gpa: Allocator,
+    memory: std.heap.ArenaAllocator,
+    guard: engine.MemGuard,
+    ev: Eval,
+    /// The script as it ran last, in `memory`, and its parse.
+    tree: Ast = .{},
+    /// The main chunk's slots at the stop.
+    slots: []const Value = &.{},
+    id: u32 = 0,
+    /// The stop: the statement that failed (or whose outcome stopped the run), and the
+    /// statement that did not start after an outcome stop (`insert`), 0-based.
+    at: u32 = 0,
+    point: u32 = 0,
+    insert: bool = false,
+    /// When the run stopped, in ms of the awake clock; null: no clock, no TTL.
+    stamp_ms: ?i64 = null,
+
+    pub fn create(gpa: Allocator, mem_limit: usize) Allocator.Error!*Kept {
+        const k = try gpa.create(Kept);
+        k.* = .{ .gpa = gpa, .memory = .init(gpa), .guard = undefined, .ev = undefined };
+        k.guard = .{ .inner = k.memory.allocator(), .limit = engine.MEM_BOUND_FACTOR * mem_limit };
+        return k;
+    }
+
+    pub fn destroy(k: *Kept) void {
+        const gpa = k.gpa;
+        k.memory.deinit();
+        gpa.destroy(k);
+    }
+
+    /// The source of the run as it ran last.
+    pub fn source(k: *const Kept) []const u8 {
+        return k.tree.source;
+    }
+};
+
+/// The session's kept run: at most one. The agent runs codemode calls one at a time and folds
+/// between batches, on one thread: no lock.
+pub const Slot = struct {
+    kept: ?*Kept = null,
+    /// Why no run is kept, for the next resume that names one.
+    why: Why = .none,
+    /// The id of the last run kept.
+    last_id: u32 = 0,
+
+    pub fn deinit(slot: *Slot) void {
+        slot.drop(.end);
+    }
+
+    pub fn drop(slot: *Slot, why: Why) void {
+        const k = slot.kept orelse return;
+        k.destroy();
+        slot.kept = null;
+        slot.why = why;
+    }
+
+    pub fn put(slot: *Slot, k: *Kept) void {
+        assert(slot.kept == null);
+        assert(k.id > 0);
+        slot.kept = k;
+    }
+
+    pub fn next_id(slot: *Slot) u32 {
+        slot.last_id += 1;
+        return slot.last_id;
+    }
+
+    pub const Taken = union(enum) {
+        kept: *Kept,
+        refused: []const u8,
+    };
+
+    /// The kept run `id` leaves the slot for its resume; `now_ms` null: no TTL.
+    pub fn take(slot: *Slot, arena: Allocator, id: u32, now_ms: ?i64) Allocator.Error!Taken {
+        const k = slot.kept orelse return .{ .refused = try gone(arena, id, slot.why.text()) };
+        if (k.id != id) return .{ .refused = try std.fmt.allocPrint(arena, "run r{d} is gone (the kept run is r{d}); send resume{{run=\"r{d}\", ...}} or the whole script", .{ id, k.id, k.id }) };
+        if (now_ms) |now| {
+            if (k.stamp_ms) |stamp| {
+                if (now - stamp > KEEP_TTL_MS) {
+                    slot.drop(.ttl);
+                    return .{ .refused = try gone(arena, id, Why.ttl.text()) };
+                }
+            }
+        }
+        slot.kept = null;
+        return .{ .kept = k };
+    }
+};
+
+fn gone(arena: Allocator, id: u32, why: []const u8) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "run r{d} is gone ({s}); send the whole script again", .{ id, why });
+}
+
+// ---- the call
+
+pub const Args = struct {
+    id: u32,
+    code: []const u8 = "",
+    replace: []const u8 = "",
+    /// oldText and newText in place of code.
+    patch: bool = false,
+    old_text: []const u8 = "",
+    new_text: []const u8 = "",
+};
+
+pub const Form = union(enum) {
+    /// Not a resume: the script runs whole.
+    other,
+    /// The arguments are wrong (RESUME_USAGE).
+    usage,
+    /// resume inside a longer script (RESUME_ALONE).
+    alone,
+    args: Args,
+};
+
+/// A script that starts with the resume call: its arguments stream to the end before any
+/// statement runs (stream.zig).
+pub fn is_resume(code: []const u8) bool {
+    const text = std.mem.trimStart(u8, code, " \t\r\n");
+    const name = "resume";
+    if (!std.mem.startsWith(u8, text, name) or text.len == name.len) return false;
+    return switch (text[name.len]) {
+        '{', '(', ' ', '\t', '\n', '\r' => true,
+        else => false,
+    };
+}
+
+const Field = enum { run, code, replace, old_text, new_text };
+const FIELDS = std.StaticStringMap(Field).initComptime(.{
+    .{ "run", .run },
+    .{ "code", .code },
+    .{ "replace", .replace },
+    .{ "oldText", .old_text },
+    .{ "newText", .new_text },
+});
+
+/// What a script is: the one statement resume{...} with constant strings, another use of
+/// the global resume, or another script. The texts live in `arena`.
+pub fn form(gpa: Allocator, arena: Allocator, code: []const u8) Allocator.Error!Form {
+    if (std.mem.find(u8, code, "resume") == null) return .other;
+    var parser: Parser = undefined;
+    parser.init(gpa);
+    defer parser.deinit();
+    if (!try parser.parse(code, .{})) return .other;
+    const tree = &parser.ast;
+    const kinds = tree.nodes.items(.kind);
+    const names = tree.nodes.items(.name);
+    for (kinds, names) |kind, name| {
+        if (kind == .global and name != 0 and std.mem.eql(u8, tree.name_text(name), "resume")) break;
+    } else return .other;
+    const call = only_call(tree) orelse return .alone;
+    return args_of(arena, tree, call);
+}
+
+/// The call node of a chunk that is one call of the global resume; null: another chunk.
+fn only_call(tree: *const Ast) ?NodeId {
+    const nodes = tree.nodes.slice();
+    const statements = tree.span_ids(nodes.items(.list)[tree.body]);
+    if (statements.len != 1) return null;
+    const statement = statements[0];
+    if (nodes.items(.kind)[statement] != .call_stmt) return null;
+    const call = nodes.items(.a)[statement];
+    if (nodes.items(.kind)[call] != .call) return null;
+    const callee = nodes.items(.a)[call];
+    if (nodes.items(.kind)[callee] != .global) return null;
+    if (!std.mem.eql(u8, tree.name_text(nodes.items(.name)[callee]), "resume")) return null;
+    return call;
+}
+
+fn args_of(arena: Allocator, tree: *const Ast, call: NodeId) Allocator.Error!Form {
+    const nodes = tree.nodes.slice();
+    const kinds = nodes.items(.kind);
+    const list = tree.span_ids(nodes.items(.list)[call]);
+    if (list.len != 1 or kinds[list[0]] != .table) return .usage;
+    const table = list[0];
+    const values = tree.span_ids(nodes.items(.list)[table]);
+    const keys = tree.span_ids(nodes.items(.list2)[table]);
+    if (keys.len != values.len) return .usage;
+    var run: []const u8 = "";
+    var args: Args = .{ .id = 0 };
+    var has_code = false;
+    var has_new = false;
+    for (keys, values) |key, item| {
+        if (key == 0 or kinds[key] != .string or kinds[item] != .string) return .usage;
+        const field = FIELDS.get(tree.str_text(@intCast(nodes.items(.v)[key]))) orelse return .usage;
+        const text = try arena.dupe(u8, tree.str_text(@intCast(nodes.items(.v)[item])));
+        switch (field) {
+            .run => run = text,
+            .code => {
+                args.code = text;
+                has_code = true;
+            },
+            .replace => args.replace = text,
+            .old_text => {
+                args.old_text = text;
+                args.patch = true;
+            },
+            .new_text => {
+                args.new_text = text;
+                has_new = true;
+            },
+        }
+    }
+    if (has_code == args.patch) return .usage;
+    if (args.patch and (!has_new or args.replace.len > 0 or args.old_text.len == 0)) return .usage;
+    if (!args.patch and has_new) return .usage;
+    if (run.len < 2 or run[0] != 'r') return .usage;
+    args.id = std.fmt.parseInt(u32, run[1..], 10) catch return .usage;
+    if (args.id == 0) return .usage;
+    return .{ .args = args };
+}
+
+/// The statements `replace` names over `n`: [a, b), 0-based. "sA", "sA-sB" or "sA-" (through
+/// the last); null: not such a range, or out of 1..n.
+pub fn range(text: []const u8, n: u32) ?[2]u32 {
+    const dash = std.mem.findScalar(u8, text, '-');
+    const low = if (dash) |i| text[0..i] else text;
+    const high = if (dash) |i| text[i + 1 ..] else text;
+    const x = statement_number(low) orelse return null;
+    const y = if (high.len == 0) n else statement_number(high) orelse return null;
+    if (x < 1 or y < x or y > n) return null;
+    return .{ x - 1, y };
+}
+
+fn statement_number(text: []const u8) ?u32 {
+    if (text.len < 2 or text[0] != 's') return null;
+    return std.fmt.parseInt(u32, text[1..], 10) catch null;
+}
+
+/// A resume whose script parses as the kept one up to the statement it starts from.
+pub const Ready = struct {
+    /// The new script, in the caller's arena.
+    source: []const u8,
+    /// The first statement that runs, 0-based.
+    from: u32,
+    /// The variables the statements before `from` declare: ids 1..boundary.
+    boundary: u32,
+};
+
+pub const Prepared = union(enum) {
+    ready: Ready,
+    refused: []const u8,
+};
+
+/// The new script of a resume, in `memory`, parsed into `parser` (the caller's), and checked
+/// against the kept parse: the statements before the start and their locals. The texts of a
+/// refusal live in `arena`.
+pub fn prepare(gpa: Allocator, arena: Allocator, memory: Allocator, k: *const Kept, args: Args, parser: *Parser) Allocator.Error!Prepared {
+    const old = k.source();
+    const spans = k.tree.top_spans.items;
+    const n: u32 = @intCast(spans.len);
+    assert(k.at < n);
+    assert(k.point < n);
+    var a: u32 = k.point;
+    var b: u32 = if (k.insert) k.point else k.point + 1;
+    if (args.replace.len > 0) {
+        const r = range(args.replace, n) orelse return .{ .refused = try std.fmt.allocPrint(arena, "resume: replace=\"{s}\" is not one of s1-s{d} (\"s4\", \"s4-s6\", \"s4-\"); run r{d} is kept: send replace=\"s{d}\" or leave it out", .{ args.replace, n, k.id, k.point + 1 }) };
+        a = r[0];
+        b = r[1];
+    }
+    var from = @min(a, k.point);
+    var source: []const u8 = "";
+    if (args.patch) {
+        // One text patch of the stopped statement and the rest: a long statement is not sent
+        // again.
+        from = k.point;
+        const tail = old[spans[k.point].start..];
+        const count = std.mem.count(u8, tail, args.old_text);
+        if (count != 1) return .{ .refused = try std.fmt.allocPrint(arena, "resume: oldText matches {d} times in s{d}-s{d} (the text from the failed statement on); run r{d} is kept: send an oldText that matches once there", .{ count, k.point + 1, n, k.id }) };
+        const i = spans[k.point].start + std.mem.find(u8, tail, args.old_text).?;
+        source = try std.mem.concat(memory, u8, &.{ old[0..i], args.new_text, old[i + args.old_text.len ..] });
+    } else {
+        const pre = if (a < n) spans[a].start else old.len;
+        const post = if (b < n) spans[b].start else old.len;
+        source = try std.mem.concat(memory, u8, &.{ old[0..pre], args.code, "\n", old[post..] });
+    }
+    if (source.len > ast_module.SOURCE_MAX) return .{ .refused = try std.fmt.allocPrint(arena, "resume: the script is over 1 MiB; run r{d} is kept: send shorter code", .{k.id}) };
+    if (!try parser.parse(source, .{})) {
+        const message = parser.err().message;
+        return .{ .refused = try std.fmt.allocPrint(arena, "resume: the code does not parse: {s}; run r{d} is kept: send the code again", .{ if (message.len > 0) message else "a syntax error", k.id }) };
+    }
+    if (parser.ast.nodes.len > ast_module.NODES_MAX) return .{ .refused = try std.fmt.allocPrint(arena, "resume: the script is over {d} syntax nodes; run r{d} is kept: send shorter code", .{ ast_module.NODES_MAX, k.id }) };
+    // The variables the statements before the start declare: the parse of those statements
+    // alone has them all, in the same order.
+    var prefix: Parser = undefined;
+    prefix.init(gpa);
+    defer prefix.deinit();
+    const before = if (from < n) spans[from].start else old.len;
+    var what: ?[]const u8 = null;
+    var boundary: u32 = 0;
+    if (try prefix.parse(source[0..before], .{})) {
+        boundary = @intCast(prefix.ast.vars.items.len);
+        what = try drift(arena, &k.tree, &parser.ast, from, boundary);
+    } else what = "a statement before it";
+    if (what) |text| return .{ .refused = try std.fmt.allocPrint(arena, "resume: the code changes how {s} parses; run r{d} is kept: send code that starts and ends with whole statements", .{ text, k.id }) };
+    return .{ .ready = .{ .source = source, .from = from, .boundary = boundary } };
+}
+
+/// What the new parse does not see as the old one did before statement `from`: a statement or
+/// a local of the main chunk; null: all the same.
+pub fn drift(arena: Allocator, old: *const Ast, new: *const Ast, from: u32, boundary: u32) Allocator.Error!?[]const u8 {
+    const old_spans = old.top_spans.items;
+    const new_spans = new.top_spans.items;
+    assert(from <= old_spans.len);
+    if (new_spans.len < from) return "a statement before it";
+    for (old_spans[0..from], new_spans[0..from], 1..) |o, n, i| {
+        if (o.start != n.start or o.end != n.end) return try std.fmt.allocPrint(arena, "s{d}", .{i});
+    }
+    if (boundary > old.vars.items.len or boundary > new.vars.items.len) return "a statement before it";
+    for (1..boundary) |v| {
+        const o = old.vars.items[v];
+        const n = new.vars.items[v];
+        const old_main = o.proto == old.main;
+        if (old_main != (n.proto == new.main) or o.slot != n.slot or !std.mem.eql(u8, old.names.items[o.name].text, new.names.items[n.name].text)) {
+            return try std.fmt.allocPrint(arena, "the local {s}", .{old.names.items[o.name].text});
+        }
+    }
+    return null;
+}
+
+/// The first slots of the resumed main chunk: the kept values of the main chunk's locals that
+/// the statements before the start declared (ids 1..boundary). A local that only one of the
+/// two parses captures moves into a cell or out of it; one both capture keeps its cell, which
+/// the kept functions share.
+pub fn first_slots(ev: *Eval, old: *const Ast, new: *const Ast, boundary: u32, kept: []const Value) Allocator.Error![]const Value {
+    const nslots: u32 = @intCast(new.protos.items[new.main].nslots);
+    const slots = try ev.arena.alloc(Value, nslots);
+    @memset(slots, value.NIL);
+    assert(boundary <= old.vars.items.len);
+    assert(boundary <= new.vars.items.len);
+    for (1..boundary) |v| {
+        const o = old.vars.items[v];
+        const n = new.vars.items[v];
+        if (o.proto != old.main or o.slot < 0) continue;
+        const s: u32 = @intCast(o.slot);
+        if (s >= kept.len or s >= slots.len) continue;
+        const held = kept[s];
+        if (o.flags.captured == n.flags.captured) {
+            slots[s] = held;
+        } else if (o.flags.captured) {
+            slots[s] = ev.o.cells.items[@backingInt(held.u.cell)];
+        } else {
+            // A new cell, as eval.new_cell makes it.
+            const cell: value.CellId = @fromBackingInt(@as(u32, @intCast(ev.o.cells.items.len)));
+            try ev.o.cells.append(ev.arena, held);
+            slots[s] = .{ .kind = .nil, .u = .{ .cell = cell } };
+        }
+    }
+    return slots;
+}
+
+// ---- the stop report
+
+/// Where a kept run stopped, for its report.
+pub const Stop = struct {
+    id: u32,
+    at: u32,
+    point: u32,
+    insert: bool,
+};
+
+/// The statements line and the resume line of a kept run, with an example call.
+pub fn stop_text(arena: Allocator, tree: *const Ast, stop: Stop) Allocator.Error![]const u8 {
+    const spans = tree.top_spans.items;
+    const n: u32 = @intCast(spans.len);
+    assert(stop.point < n);
+    assert(stop.at <= stop.point);
+    var w: std.ArrayList(u8) = .empty;
+    try statements_line(&w, arena, tree.source, spans);
+    try w.append(arena, '\n');
+    const id = stop.id;
+    const done = try done_text(arena, stop.point);
+    const before = if (stop.point == 0) "" else try std.fmt.allocPrint(arena, " that does not repeat {s}", .{try span_text(arena, 1, stop.point)});
+    const at_text = std.mem.trim(u8, tree.source[spans[stop.at].start..spans[stop.at].end], " \t\r\n");
+    if (stop.insert) {
+        const rest = try span_text(arena, stop.point + 1, n);
+        try w.print(arena, INSERT_LINE, .{ id, stop.at + 1, stop.point + 1, rest, id, rest, done, stop.at + 1 });
+        try w.append(arena, ' ');
+        try w.print(arena, ELSE_LINE, .{ try std.fmt.allocPrint(arena, "{s} must change", .{rest}), before });
+        try w.print(arena, " {s}", .{END_LINE});
+        if (at_text.len <= EXAMPLE_MAX) {
+            const equals = try level(arena, at_text);
+            try w.print(arena, "\nresume{{run=\"r{d}\", code=[{s}[{s}]{s}]}}", .{ id, equals, at_text, equals });
+        }
+    } else {
+        const a = stop.point + 1;
+        const then = if (a < n) try std.fmt.allocPrint(arena, ", then {s} with the kept locals", .{try span_text(arena, a + 1, n)}) else ", then the run ends";
+        try w.print(arena, REPLACE_LINE, .{ id, a, id, a, then, done, a });
+        try w.append(arena, ' ');
+        try w.print(arena, PATCH_LINE, .{ a, a, a });
+        try w.append(arena, ' ');
+        try w.print(arena, ELSE_LINE, .{ "the fix is elsewhere", before });
+        try w.print(arena, " {s}", .{END_LINE});
+        try w.print(arena, "\nresume{{run=\"r{d}\", oldText=[[<the wrong part of s{d}>]], newText=[[<its fix>]]}}", .{ id, a });
+    }
+    return w.items;
+}
+
+/// "statements: s1 line 1, s2 lines 2-4, ...": the first STMTS_SHOWN, then the count left.
+fn statements_line(w: *std.ArrayList(u8), arena: Allocator, source: []const u8, spans: []const TopSpan) Allocator.Error!void {
+    try w.appendSlice(arena, "statements: ");
+    var line: u32 = 1;
+    var offset: u32 = 0;
+    const shown: u32 = @intCast(@min(spans.len, STMTS_SHOWN));
+    for (spans[0..shown], 1..) |span, i| {
+        assert(span.start >= offset);
+        assert(span.end <= source.len);
+        line += @intCast(std.mem.count(u8, source[offset..span.start], "\n"));
+        const last = line + @as(u32, @intCast(std.mem.count(u8, source[span.start..span.end], "\n")));
+        offset = span.start;
+        if (i > 1) try w.appendSlice(arena, ", ");
+        if (last == line) {
+            try w.print(arena, "s{d} line {d}", .{ i, line });
+        } else {
+            try w.print(arena, "s{d} lines {d}-{d}", .{ i, line, last });
+        }
+    }
+    if (spans.len > shown) try w.print(arena, ", and {d} more through s{d}", .{ spans.len - shown, spans.len });
+}
+
+/// "sA" or "sA-sB", 1-based.
+fn span_text(arena: Allocator, a: u32, b: u32) Allocator.Error![]const u8 {
+    assert(a <= b);
+    if (a == b) return std.fmt.allocPrint(arena, "s{d}", .{a});
+    return std.fmt.allocPrint(arena, "s{d}-s{d}", .{ a, b });
+}
+
+/// The statements before the k-th that ran.
+fn done_text(arena: Allocator, k: u32) Allocator.Error![]const u8 {
+    return switch (k) {
+        0 => "no statement before it ran",
+        1 => "s1 does not run again and its effects stay",
+        else => std.fmt.allocPrint(arena, "s1-s{d} do not run again and their effects stay", .{k}),
+    };
+}
+
+/// The `=` of a long bracket that holds `text`.
+fn level(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var equals: std.ArrayList(u8) = .empty;
+    // Each pass adds one `=`: bounded by the length of the text.
+    while (equals.items.len <= text.len) : (try equals.append(arena, '=')) {
+        const closer = try std.mem.concat(arena, u8, &.{ "]", equals.items, "]" });
+        const end = try std.mem.concat(arena, u8, &.{ "]", equals.items });
+        if (std.mem.find(u8, text, closer) == null and !std.mem.endsWith(u8, text, end)) break;
+    }
+    return equals.items;
+}
+
+const testing = std.testing;
+
+test "codemode resume: the call forms, the usage errors and resume inside a longer script" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gpa = testing.allocator;
+    try testing.expect(try form(gpa, arena, "print('x')") == .other);
+    try testing.expect(try form(gpa, arena, "local resume = 1 print(resume)") == .other);
+    const code = (try form(gpa, arena, "resume{run=\"r2\", code=[[print(1)]], replace=\"s3-\"}")).args;
+    try testing.expectEqual(2, code.id);
+    try testing.expectEqualStrings("print(1)", code.code);
+    try testing.expectEqualStrings("s3-", code.replace);
+    const patch = (try form(gpa, arena, "resume{run=\"r1\", oldText=[[a]], newText=[[b]]}")).args;
+    try testing.expect(patch.patch);
+    try testing.expectEqualStrings("a", patch.old_text);
+    try testing.expectEqualStrings("b", patch.new_text);
+    // Both code and oldText, a patch with replace, a variable, a bad id, no table.
+    try testing.expect(try form(gpa, arena, "resume{run=\"r1\", code=[[x]], oldText=[[a]], newText=[[b]]}") == .usage);
+    try testing.expect(try form(gpa, arena, "resume{run=\"r1\", oldText=[[a]], newText=[[b]], replace=\"s1\"}") == .usage);
+    try testing.expect(try form(gpa, arena, "local c = 'x' resume{run=\"r1\", code=c}") == .alone);
+    try testing.expect(try form(gpa, arena, "resume{run=\"r1\", code=x}") == .usage);
+    try testing.expect(try form(gpa, arena, "resume{run=\"1\", code=[[x]]}") == .usage);
+    try testing.expect(try form(gpa, arena, "resume{run=\"r0\", code=[[x]]}") == .usage);
+    try testing.expect(try form(gpa, arena, "resume('r1')") == .usage);
+    try testing.expect(try form(gpa, arena, "print(1)\nresume{run=\"r1\", code=[[x]]}") == .alone);
+}
+
+test "codemode resume: replace ranges" {
+    try testing.expectEqual([2]u32{ 3, 4 }, range("s4", 6).?);
+    try testing.expectEqual([2]u32{ 3, 6 }, range("s4-s6", 6).?);
+    try testing.expectEqual([2]u32{ 3, 6 }, range("s4-", 6).?);
+    // x < 1, y < x, y > n, and no s.
+    try testing.expectEqual(null, range("s0", 6));
+    try testing.expectEqual(null, range("s4-s3", 6));
+    try testing.expectEqual(null, range("s4-s7", 6));
+    try testing.expectEqual(null, range("4", 6));
+}
+
+test "codemode resume: a fold, the session's end and the TTL drop the kept run with their reason" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slot: Slot = .{};
+    defer slot.deinit();
+    const first = try Kept.create(testing.allocator, 1 << 20);
+    first.id = slot.next_id();
+    slot.put(first);
+    slot.drop(.fold);
+    try testing.expectEqualStrings("run r1 is gone (a fold dropped it); send the whole script again", (try slot.take(arena, 1, null)).refused);
+    const second = try Kept.create(testing.allocator, 1 << 20);
+    second.id = slot.next_id();
+    second.stamp_ms = 1000;
+    slot.put(second);
+    try testing.expectEqualStrings("run r2 is gone (10 minutes passed since the stop); send the whole script again", (try slot.take(arena, 2, 1000 + KEEP_TTL_MS + 1)).refused);
+    try testing.expect(slot.kept == null);
+    const third = try Kept.create(testing.allocator, 1 << 20);
+    third.id = slot.next_id();
+    slot.put(third);
+    slot.deinit();
+    try testing.expectEqual(Why.end, slot.why);
+}
+
+test "codemode resume: a script that starts with the resume call waits for its whole arguments" {
+    try testing.expect(is_resume("  \nresume{run=\"r1\""));
+    try testing.expect(is_resume("resume ("));
+    try testing.expect(!is_resume("resumed()"));
+    try testing.expect(!is_resume("resume"));
+    try testing.expect(!is_resume("print(1)\nresume{"));
+}
+
+test "codemode resume: a new script that parses the kept statements or their locals another way is refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var old: Parser = undefined;
+    old.init(testing.allocator);
+    defer old.deinit();
+    try testing.expect(try old.parse("local a = 1\nprint(a)", .{}));
+    var same: Parser = undefined;
+    same.init(testing.allocator);
+    defer same.deinit();
+    try testing.expect(try same.parse("local a = 1\nprint(a, 2)", .{}));
+    try testing.expectEqual(null, try drift(arena, &old.ast, &same.ast, 1, 2));
+    var renamed: Parser = undefined;
+    renamed.init(testing.allocator);
+    defer renamed.deinit();
+    try testing.expect(try renamed.parse("local z = 1\nprint(z)", .{}));
+    try testing.expectEqualStrings("the local a", (try drift(arena, &old.ast, &renamed.ast, 1, 2)).?);
+    var moved: Parser = undefined;
+    moved.init(testing.allocator);
+    defer moved.deinit();
+    try testing.expect(try moved.parse("local a  = 1\nprint(a)", .{}));
+    try testing.expectEqualStrings("s1", (try drift(arena, &old.ast, &moved.ast, 1, 2)).?);
+}

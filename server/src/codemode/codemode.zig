@@ -40,6 +40,7 @@ const hint_module = @import("hint.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
 const repair = @import("repair.zig");
+const resume_module = @import("resume.zig");
 const project_notes = @import("../harness/project_notes.zig");
 
 const Eval = eval.Eval;
@@ -143,6 +144,9 @@ pub const Options = struct {
     /// Set once a result said that its script rewrote existing files whole: the note comes
     /// once per session. Null: no note.
     rewrite_noted: ?*std.atomic.Value(bool) = null,
+    /// The session's kept run (resume.zig): a failed run may stay for a resume{} call. Null:
+    /// no run is kept.
+    kept: ?*resume_module.Slot = null,
 };
 
 /// A call that ended, for the failure summary or the "already ran" list.
@@ -294,6 +298,8 @@ const Runner = struct {
     revert: revert_module.Revert,
     /// The change of the last call when it was an edit or write; null: another call.
     last_change: ?u32 = null,
+    /// The line of the call whose unread outcome stopped the run (outcome_gate); 0: none.
+    gate_line: i32 = 0,
 };
 
 /// The navigation lines one run shows.
@@ -313,21 +319,36 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, script: []const u
     if (script.len > SOURCE_MAX) {
         return refusal(arena, "syntax error: no code ran", "source exceeds 1 MiB; split the script into more runs", script.len);
     }
-    const source = try repair.escapes(arena, script);
+    var kept: ?*resume_module.Kept = null;
+    if (options.kept) |slot| {
+        switch (try resume_module.form(gpa, arena, script)) {
+            .other => slot.drop(.call),
+            .usage => return refusal(arena, resume_module.REFUSED_HEAD, resume_module.RESUME_USAGE, script.len),
+            .alone => return refusal(arena, resume_module.REFUSED_HEAD, resume_module.RESUME_ALONE, script.len),
+            .args => |args| return resume_run(gpa, arena, catalog, slot, args, script.len, options),
+        }
+        kept = try resume_module.Kept.create(gpa, options.mem_limit);
+    }
+    // A run that may be kept parses in the kept memory: its evaluator runs on the tree later.
+    // The memory goes with the run unless the run stays in the slot.
+    defer if (kept) |k| if (options.kept.?.kept != k) k.destroy();
+    const parse_gpa = if (kept) |k| k.memory.allocator() else gpa;
+    const source = try keep_text(kept, try repair.escapes(arena, script));
     var parser: Parser = undefined;
-    parser.init(gpa);
-    defer parser.deinit();
-    if (try parser.parse(source, .{})) return run_parsed(gpa, arena, catalog, source, &parser, options);
+    parser.init(parse_gpa);
+    defer if (kept == null) parser.deinit();
+    if (try parser.parse(source, .{})) return run_parsed(gpa, arena, catalog, source, &parser, options, kept);
     const message = parser.err().message;
     if (std.mem.find(u8, message, "unfinished long string") != null) {
         // A long string closed with a slip runs as meant, with a note.
         if (try repair.long_closers(gpa, arena, source)) |fixed| {
+            const fixed_source = try keep_text(kept, fixed.source);
             var again: Parser = undefined;
-            again.init(gpa);
-            defer again.deinit();
-            const parsed = try again.parse(fixed.source, .{});
+            again.init(parse_gpa);
+            defer if (kept == null) again.deinit();
+            const parsed = try again.parse(fixed_source, .{});
             assert(parsed);
-            var result = try run_parsed(gpa, arena, catalog, fixed.source, &again, options);
+            var result = try run_parsed(gpa, arena, catalog, fixed_source, &again, options, kept);
             result.text = try std.fmt.allocPrint(arena, "(repaired the long string closers: {s})\n{s}", .{ fixed.note, result.text });
             return result;
         }
@@ -336,8 +357,15 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, script: []const u
     return read_ahead(arena, try syntax_refusal(arena, source, body, catalog), options.prefetched);
 }
 
-/// The checks and the run of a script that parses.
-fn run_parsed(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u8, parser: *const Parser, options: Options) Allocator.Error!Result {
+/// `text` in the kept run's memory when the run may be kept, else `text` itself.
+fn keep_text(kept: ?*resume_module.Kept, text: []const u8) Allocator.Error![]const u8 {
+    const k = kept orelse return text;
+    return k.memory.allocator().dupe(u8, text);
+}
+
+/// The checks and the run of a script that parses. With `kept` the run uses its memory and
+/// evaluator, and stays in the session's slot when a resume pays (keep_run).
+fn run_parsed(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u8, parser: *const Parser, options: Options, kept: ?*resume_module.Kept) Allocator.Error!Result {
     const tools = catalog.list();
     if (try static_check.check(arena, &parser.ast, tools)) |problems| {
         return read_ahead(arena, try refusal(arena, "script error: no code ran", problems, source.len), options.prefetched);
@@ -349,7 +377,9 @@ fn run_parsed(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []cons
     }
     var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source), .trace = trace_of(options), .clock = .start(options), .statements = try failure_module.statements(arena, &parser.ast, catalog), .top_spans = parser.ast.top_spans.items, .revert = .{ .gpa = gpa, .files = options.files } };
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
-    const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner, .check = check_names, .notes = true }) catch |e| switch (e) {
+    const run_options: engine.Options = .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner, .check = check_names, .notes = true, .keep = kept != null };
+    const ran = if (kept) |k| engine.run_tree_at(k.guard.allocator(), &k.ev, host, parser.ast, run_options) else engine.run_tree(gpa, host, parser.ast, run_options);
+    const end = ran catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
         error.WriteFailed => return error.OutOfMemory,
@@ -357,7 +387,105 @@ fn run_parsed(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []cons
         error.LuaError => unreachable,
     };
     if (runner.write_failed) return error.OutOfMemory;
-    return report(&runner, end, source);
+    var result = try report(&runner, end, source);
+    if (kept) |k| try keep_run(&runner, k, options.kept.?, end, &parser.ast, &result);
+    return result;
+}
+
+/// A resume{} call (resume.zig): the kept run goes on with the new script from the first
+/// statement the call changes. A refused call runs nothing and leaves the run kept.
+fn resume_run(gpa: Allocator, arena: Allocator, catalog: Catalog, slot: *resume_module.Slot, args: resume_module.Args, code_bytes: usize, options: Options) Allocator.Error!Result {
+    const now: ?i64 = if (options.io) |io| Clock.now_ms(io) else null;
+    const k = switch (try slot.take(arena, args.id, now)) {
+        .kept => |k| k,
+        .refused => |text| return refusal(arena, resume_module.REFUSED_HEAD, text, code_bytes),
+    };
+    errdefer k.destroy();
+    const memory = k.memory.allocator();
+    // The kept memory owns the parse: the evaluator runs on the tree after this call.
+    var parser: Parser = undefined;
+    parser.init(memory);
+    const ready = switch (try resume_module.prepare(gpa, arena, memory, k, args, &parser)) {
+        .ready => |ready| ready,
+        .refused => |text| return keep_refused(arena, slot, k, resume_module.REFUSED_HEAD, text, code_bytes),
+    };
+    const tools = catalog.list();
+    if (try static_check.check(arena, &parser.ast, tools)) |problems| {
+        return keep_refused(arena, slot, k, "script error: no code ran", problems, ready.source.len);
+    }
+    if (options.prerun) |check| {
+        const calls = try prerun_module.literal_calls(arena, &parser.ast);
+        const refused = try check.check(check.context, arena, calls);
+        if (refused.len > 0) return keep_refused(arena, slot, k, "", refused, ready.source.len);
+    }
+    const names = try arena.alloc([]const u8, tools.len);
+    for (tools, names) |tool, *name| name.* = tool.name;
+    if (try name_check.check(arena, &parser.ast, &k.ev.o, k.ev.globals, names)) |problem| {
+        return keep_refused(arena, slot, k, "script error: no code ran", try std.fmt.allocPrint(arena, "{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE }), ready.source.len);
+    }
+    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(ready.source), .trace = trace_of(options), .clock = .start(options), .statements = try failure_module.statements(arena, &parser.ast, catalog), .top_spans = parser.ast.top_spans.items, .revert = .{ .gpa = gpa, .files = options.files } };
+    const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
+    const slots = try resume_module.first_slots(&k.ev, &k.tree, &parser.ast, ready.boundary, k.slots);
+    const id = k.id;
+    const end = engine.resume_tree(&k.ev, host, parser.ast, ready.from, slots, .{ .lib_ctx = &runner, .keep = true }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The host's out appends to the arena only: its one failure is no memory.
+        error.WriteFailed => return error.OutOfMemory,
+        // The engine reports a Lua error as an error output.
+        error.LuaError => unreachable,
+    };
+    if (runner.write_failed) return error.OutOfMemory;
+    var result = try report(&runner, end, ready.source);
+    const kept_line = switch (ready.from) {
+        0 => try std.fmt.allocPrint(arena, "(resumed run r{d} from s1)", .{id}),
+        1 => try std.fmt.allocPrint(arena, "(resumed run r{d} from s2: s1 did not run again)", .{id}),
+        else => try std.fmt.allocPrint(arena, "(resumed run r{d} from s{d}: s1-s{d} did not run again)", .{ id, ready.from + 1, ready.from }),
+    };
+    result.text = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ kept_line, result.text });
+    try keep_run(&runner, k, slot, end, &parser.ast, &result);
+    if (slot.kept != k) {
+        k.destroy();
+        slot.why = if (end == .done) .done else .stop;
+    }
+    return result;
+}
+
+/// A refused resume: the run stays kept.
+fn keep_refused(arena: Allocator, slot: *resume_module.Slot, k: *resume_module.Kept, head: []const u8, body: []const u8, code_bytes: usize) Allocator.Error!Result {
+    const result = try refusal(arena, head, body, code_bytes);
+    slot.put(k);
+    return result;
+}
+
+/// Keeps a failed run in the session's slot when a resume pays: the run ended at a script or
+/// tool error (no stop and no exit), its memory is at most KEEP_ARENA_MAX, and the failed
+/// statement with the text after it holds at least RESUME_MIN_REST bytes. The report gets the
+/// statements line and the resume line.
+fn keep_run(runner: *Runner, k: *resume_module.Kept, slot: *resume_module.Slot, end: engine.End, tree: *const ast_module.Ast, result: *Result) Allocator.Error!void {
+    if (end != .failed or runner.stop != null) return;
+    const slots = k.ev.kept_slots orelse return;
+    if (k.guard.over or k.guard.used > resume_module.KEEP_ARENA_MAX) return;
+    const spans = tree.top_spans.items;
+    const point = k.ev.stmt_index;
+    if (point >= spans.len) return;
+    var at = point;
+    if (runner.gate_line > 0) {
+        if (failure_module.stmt_at(runner.statements, @intCast(runner.gate_line))) |i| at = @min(point, @as(u32, @intCast(i)));
+    }
+    const insert = at < point;
+    // A replace keeps the run only when a statement follows the failed one.
+    if (!insert and point + 1 >= spans.len) return;
+    if (tree.source.len - spans[at].start < resume_module.RESUME_MIN_REST) return;
+    k.tree = tree.*;
+    k.slots = slots;
+    k.at = at;
+    k.point = point;
+    k.insert = insert;
+    k.stamp_ms = if (runner.options.io) |io| Clock.now_ms(io) else null;
+    k.id = slot.next_id();
+    const stop = try resume_module.stop_text(runner.arena, tree, .{ .id = k.id, .at = at, .point = point, .insert = insert });
+    result.text = try std.fmt.allocPrint(runner.arena, "{s}\n{s}", .{ result.text, stop });
+    slot.put(k);
 }
 
 /// A streamed run that ended at a syntax error before any statement ran, on a source that the
@@ -1492,6 +1620,7 @@ fn outcome_gate(ev: *Eval, runner: *Runner, name: []const u8) LuaFailure!void {
     const message = try std.fmt.allocPrint(runner.arena, "line {d}: {s}; tools.{s} not run", .{ miss.line, miss.text, name });
     runner.failed_tool = miss.name;
     runner.failed_err = message;
+    runner.gate_line = miss.line;
     miss.* = .{};
     ev.unsupported = true;
     return eval.throw(ev, message);
