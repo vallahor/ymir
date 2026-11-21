@@ -1,0 +1,684 @@
+//! The settings files: read a layer from its file, stamp the files for reload, and write keys
+//! atomically. The files are user JSON objects with no version field; a write keeps every
+//! other key (unknown ones too) and their order. Every call takes the folder that relative paths
+//! start from, so tests pass a temporary folder.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const table = @import("table.zig");
+const layers = @import("layers.zig");
+const paths = @import("../platform/paths.zig");
+const scan = @import("../wire/scan.zig");
+const codec = @import("../wire/codec.zig");
+const document_module = @import("../wire/document.zig");
+const Document = document_module.Document;
+const Index = document_module.Index;
+
+const Layer = table.Layer;
+const Member = layers.Member;
+
+/// The largest settings file that is read.
+pub const FILE_BYTES_MAX: u32 = 4 * 1024 * 1024;
+
+pub const Error = std.mem.Allocator.Error || std.Io.Cancelable;
+
+/// The file of each layer; null: that layer has no file here.
+pub const Files = struct {
+    global: ?[]const u8 = null,
+    shared: ?[]const u8 = null,
+    local: ?[]const u8 = null,
+    session: ?[]const u8 = null,
+
+    pub fn of(files: Files, layer: Layer) ?[]const u8 {
+        return switch (layer) {
+            .default => null,
+            .global => files.global,
+            .project_shared => files.shared,
+            .project => files.local,
+            .session => files.session,
+        };
+    }
+};
+
+/// The files of a session: the global file of the state layout, the project's two files under
+/// its root, and `settings.json` in the session's folder.
+pub fn files_of(
+    arena: std.mem.Allocator,
+    os: paths.Os,
+    layout: *const paths.StateLayout,
+    project_root: ?[]const u8,
+    session_folder: ?[]const u8,
+) paths.Error!Files {
+    var files: Files = .{ .global = layout.settings_file };
+    if (project_root) |root| {
+        files.shared = try paths.project_file(arena, os, root, .shared_settings);
+        files.local = try paths.project_file(arena, os, root, .local_settings);
+    }
+    if (session_folder) |folder| files.session = try paths.join(arena, os, &.{ folder, paths.SETTINGS_FILE });
+    return files;
+}
+
+/// The members of a settings file's text, or where and why it is not a settings object.
+pub const Parsed = union(enum) {
+    members: []const Member,
+    failed: struct { line: u32, why: []const u8 },
+};
+
+/// The top-level members of `text` in file order, each value as compact JSON text. Strings
+/// live in `arena`.
+pub fn parse_members(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!Parsed {
+    var why: []const u8 = "";
+    var at: usize = 0;
+    const members = members_at(arena, text, &at, &why) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Bad => {
+            const line = 1 + std.mem.count(u8, text[0..@min(at, text.len)], "\n");
+            return .{ .failed = .{ .line = @intCast(@min(line, std.math.maxInt(u32))), .why = why } };
+        },
+    };
+    return .{ .members = members };
+}
+
+fn members_at(arena: std.mem.Allocator, text: []const u8, at: *usize, why: *[]const u8) error{ OutOfMemory, Bad }![]const Member {
+    var out: std.ArrayList(Member) = .empty;
+    var index: usize = if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) 3 else 0;
+    index = scan.skip_whitespace(text, index);
+    if (index >= text.len or text[index] != '{') return bad(at, why, index, "not a JSON object");
+    index = scan.skip_whitespace(text, index + 1);
+    if (index < text.len and text[index] == '}') {
+        index += 1;
+    } else {
+        // Each pass reads one member and moves forward, so text.len passes bound the loop.
+        var pass: usize = 0;
+        while (pass <= text.len) : (pass += 1) {
+            if (index >= text.len or text[index] != '"') return bad(at, why, index, "a key (a JSON string) expected");
+            const key_end = scan.string_end(text, index) catch return bad(at, why, index, "not a valid key");
+            const key = try unescaped(arena, text[index + 1 .. key_end.end - 1], key_end.escaped);
+            const key_at = index;
+            index = scan.skip_whitespace(text, key_end.end);
+            if (index >= text.len or text[index] != ':') return bad(at, why, index, "':' expected");
+            index = scan.skip_whitespace(text, index + 1);
+            if (index >= text.len or scan.kind_of(text[index]) == null) return bad(at, why, index, "a value expected");
+            const value_end = scan.value_end(text, index) catch |err| {
+                return bad(at, why, index, try std.fmt.allocPrint(arena, "not a JSON value ({s})", .{@errorName(err)}));
+            };
+            for (out.items) |entry| {
+                if (std.mem.eql(u8, entry.key, key)) {
+                    var quoted: std.Io.Writer.Allocating = .init(arena);
+                    codec.write_string(&quoted.writer, key) catch return error.OutOfMemory;
+                    return bad(at, why, key_at, try std.fmt.allocPrint(arena, "the key {s} twice", .{quoted.written()}));
+                }
+            }
+            if (out.items.len == layers.MEMBERS_MAX) {
+                return bad(at, why, key_at, try std.fmt.allocPrint(arena, "more than {d} keys", .{layers.MEMBERS_MAX}));
+            }
+            const value = compact(arena, text[index..value_end]) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return bad(at, why, index, "not a JSON value"),
+            };
+            try out.append(arena, .{ .key = key, .value = value });
+            index = scan.skip_whitespace(text, value_end);
+            if (index < text.len and text[index] == ',') {
+                index = scan.skip_whitespace(text, index + 1);
+                continue;
+            }
+            if (index < text.len and text[index] == '}') {
+                index += 1;
+                break;
+            }
+            return bad(at, why, index, "',' or '}' expected");
+        }
+    }
+    if (scan.skip_whitespace(text, index) < text.len) return bad(at, why, index, "text after the object");
+    return out.toOwnedSlice(arena);
+}
+
+fn bad(at: *usize, why: *[]const u8, index: usize, text: []const u8) error{Bad} {
+    at.* = index;
+    why.* = text;
+    return error.Bad;
+}
+
+fn unescaped(arena: std.mem.Allocator, inner: []const u8, escaped: bool) std.mem.Allocator.Error![]const u8 {
+    if (!escaped) return arena.dupe(u8, inner);
+    const out = try arena.alloc(u8, inner.len);
+    return out[0..scan.unescape(inner, out)];
+}
+
+/// One JSON value as compact text.
+pub fn compact(arena: std.mem.Allocator, text: []const u8) (document_module.ParseError || error{NonFiniteFloat})![]const u8 {
+    var document = try Document.parse(arena, text);
+    defer document.deinit(arena);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    document.encode(&out.writer, .root) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        error.TooDeep => return error.TooDeep,
+        error.NonFiniteFloat => return error.NonFiniteFloat,
+    };
+    return out.written();
+}
+
+/// A layer read from its file.
+pub const Read = struct {
+    values: layers.Values = .{},
+    /// Null: the layer is as the file says (a missing file is an empty layer). Else the
+    /// file could not be read or parsed (`path:line: why`): the layer is empty and its policy
+    /// fails closed.
+    failure: ?[]const u8 = null,
+};
+
+/// The layer in the file at `path`. Strings live in `arena`.
+pub fn read_layer(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) Error!Read {
+    const text = dir.readFileAlloc(io, path, arena, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        else => return .{ .failure = try io_failure(arena, err, path, "not readable") },
+    };
+    switch (try parse_members(arena, text)) {
+        .members => |members| return .{ .values = .{ .members = members } },
+        .failed => |failed| return .{
+            .failure = try std.fmt.allocPrint(arena, "{s}:{d}: {s}", .{ path, failed.line, failed.why }),
+        },
+    }
+}
+
+fn io_failure(arena: std.mem.Allocator, err: anyerror, path: []const u8, what: []const u8) Error![]const u8 {
+    if (err == error.Canceled) return error.Canceled;
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return std.fmt.allocPrint(arena, "{s}: {s} ({s})", .{ path, what, @errorName(err) });
+}
+
+/// The refusal texts of a layer's values, each `path: <refusal>`: a key the layer may not
+/// set, a bad value, a removed key. The server's own keys (`x-ymir/`) are not checked.
+pub fn value_errors(
+    arena: std.mem.Allocator,
+    path: []const u8,
+    layer: Layer,
+    values: layers.Values,
+    out: *std.ArrayList([]const u8),
+) std.mem.Allocator.Error!void {
+    for (values.members) |entry| {
+        if (table.is_own_key(entry.key)) continue;
+        const check = try layers.write_check(arena, layer, entry.key, entry.value);
+        if (check == .ok) continue;
+        try out.append(arena, try refusal_text(arena, path, layer, entry.key, check));
+    }
+}
+
+fn refusal_text(arena: std.mem.Allocator, path: []const u8, layer: Layer, key: []const u8, check: layers.WriteCheck) std.mem.Allocator.Error![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    const w = &text.writer;
+    w.print("{s}: ", .{path}) catch return error.OutOfMemory;
+    layers.write_refusal(w, layer, key, check) catch return error.OutOfMemory;
+    return text.written();
+}
+
+/// When a file changed: its modification time and size; zero when it is not there.
+pub const Stamp = struct {
+    mtime_ns: i96 = 0,
+    size: u64 = 0,
+};
+
+pub const Stamps = std.EnumArray(Layer, Stamp);
+
+pub fn stamp(io: std.Io, dir: std.Io.Dir, path: ?[]const u8) std.Io.Cancelable!Stamp {
+    const file = path orelse return .{};
+    const stat = dir.statFile(io, file, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return .{},
+    };
+    return .{ .mtime_ns = stat.mtime.nanoseconds, .size = stat.size };
+}
+
+pub fn stamps_of(io: std.Io, dir: std.Io.Dir, files: Files) std.Io.Cancelable!Stamps {
+    var out: Stamps = .initFill(.{});
+    for (std.enums.values(Layer)) |layer| out.set(layer, try stamp(io, dir, files.of(layer)));
+    return out;
+}
+
+/// The files changed since `before`: read them again.
+pub fn stamps_equal(a: *const Stamps, b: *const Stamps) bool {
+    for (a.values, b.values) |x, y| {
+        if (x.mtime_ns != y.mtime_ns or x.size != y.size) return false;
+    }
+    return true;
+}
+
+/// Every layer read from its files.
+pub const Loaded = struct {
+    /// The layers as they apply: the shared layer after its narrowing.
+    stack: layers.Stack,
+    /// The file failures, the refused values and the ignored shared keys, in layer order.
+    errors: []const []const u8,
+    /// The layers whose file failed: their policy fails closed.
+    broken: table.Layers,
+    stamps: Stamps,
+};
+
+/// Reads every layer's file. The shared layer is narrowed against the default and global
+/// layers; `untrusted`: the working tree is not trusted, so the shared file gives only its
+/// security keys. Strings live in `arena`.
+pub fn load(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, files: Files, untrusted: bool) Error!Loaded {
+    var stack = layers.empty_stack();
+    var errors: std.ArrayList([]const u8) = .empty;
+    var broken: table.Layers = .{};
+    const stamps = try stamps_of(io, dir, files);
+    for ([_]Layer{ .global, .project_shared, .project, .session }) |layer| {
+        const path = files.of(layer) orelse continue;
+        const read = try read_layer(arena, io, dir, path);
+        if (read.failure) |failure| {
+            try errors.append(arena, failure);
+            broken.insert(layer);
+            continue;
+        }
+        var values = read.values;
+        if (layer == .project_shared) {
+            var ignored: std.ArrayList([]const u8) = .empty;
+            values = try layers.shared_narrow(arena, values, &stack, &ignored, untrusted);
+            for (ignored.items) |item| try errors.append(arena, try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, item }));
+        }
+        try value_errors(arena, path, layer, values, &errors);
+        stack.set(layer, values);
+    }
+    return .{ .stack = stack, .errors = try errors.toOwnedSlice(arena), .broken = broken, .stamps = stamps };
+}
+
+/// One key to write: JSON text, or null to remove the key.
+pub const Pair = struct {
+    key: []const u8,
+    value: ?[]const u8,
+};
+
+/// Sets or removes keys in the settings file of `layer` at `path`. The file's other keys and
+/// their order stay; a new key goes at the end. Null: written, or nothing to change. Else the
+/// text of the refusal: a bad value or key (nothing is written), a file that does not parse
+/// (no write over it), or the I/O failure. Removals from a missing file make no file.
+pub fn write(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    layer: Layer,
+    pairs: []const Pair,
+) Error!?[]const u8 {
+    for (pairs) |pair| {
+        const check = try layers.write_check(arena, layer, pair.key, pair.value);
+        if (check != .ok) return try refusal_text(arena, path, layer, pair.key, check);
+    }
+    var members: std.ArrayList(Member) = .empty;
+    if (dir.readFileAlloc(io, path, arena, .limited(FILE_BYTES_MAX))) |text| {
+        switch (try parse_members(arena, text)) {
+            .members => |got| try members.appendSlice(arena, got),
+            .failed => |failed| return try std.fmt.allocPrint(
+                arena,
+                "{s}:{d}: {s} (not written: fix the file first)",
+                .{ path, failed.line, failed.why },
+            ),
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return try io_failure(arena, err, path, "not readable"),
+    }
+    var changed = false;
+    for (pairs) |pair| {
+        var found: ?usize = null;
+        for (members.items, 0..) |entry, position| {
+            if (std.mem.eql(u8, entry.key, pair.key)) found = position;
+        }
+        const text = pair.value orelse {
+            if (found) |position| {
+                _ = members.orderedRemove(position);
+                changed = true;
+            }
+            continue;
+        };
+        // write_check proved the text is JSON.
+        const value = compact(arena, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => unreachable,
+        };
+        if (found) |position| {
+            if (!std.mem.eql(u8, members.items[position].value, value)) {
+                members.items[position].value = value;
+                changed = true;
+            }
+        } else {
+            if (members.items.len == layers.MEMBERS_MAX) {
+                return try std.fmt.allocPrint(arena, "{s}: more than {d} keys (not written)", .{ path, layers.MEMBERS_MAX });
+            }
+            try members.append(arena, .{ .key = pair.key, .value = value });
+            changed = true;
+        }
+    }
+    if (!changed) return null;
+    const content = try pretty_file(arena, members.items);
+    return write_atomic(io, dir, path, content) catch |err| return try io_failure(arena, err, path, "not written");
+}
+
+fn write_atomic(io: std.Io, dir: std.Io.Dir, path: []const u8, content: []const u8) !?[]const u8 {
+    var atomic = try dir.createFileAtomic(io, path, .{ .make_path = true, .replace = true });
+    defer atomic.deinit(io);
+    var buffer: [4096]u8 = undefined;
+    var writer = atomic.file.writer(io, &buffer);
+    try writer.interface.writeAll(content);
+    try writer.interface.flush();
+    try atomic.replace(io);
+    return null;
+}
+
+/// The file text: one member per line, values indented by two spaces per level.
+fn pretty_file(arena: std.mem.Allocator, members: []const Member) std.mem.Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    write_pretty_file(arena, w, members) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        // Each value is compact text that parsed before.
+        else => unreachable,
+    };
+    return out.written();
+}
+
+fn write_pretty_file(arena: std.mem.Allocator, w: *std.Io.Writer, members: []const Member) !void {
+    if (members.len == 0) return w.writeAll("{}\n");
+    try w.writeByte('{');
+    for (members, 0..) |entry, position| {
+        try w.writeAll(if (position > 0) ",\n  " else "\n  ");
+        try codec.write_string(w, entry.key);
+        try w.writeAll(": ");
+        var document = try Document.parse(arena, entry.value);
+        defer document.deinit(arena);
+        try write_pretty(w, &document, 1);
+    }
+    try w.writeAll("\n}\n");
+}
+
+/// Writes the document's value with one child per line, starting at indent `level`.
+fn write_pretty(w: *std.Io.Writer, document: *const Document, level: u32) codec.EncodeError!void {
+    const Frame = struct { node: Index, next: u32 };
+    var stack: [scan.DEPTH_MAX]Frame = undefined;
+    var depth: u32 = 0;
+    if (try write_open(w, document, .root)) {
+        stack[0] = .{ .node = .root, .next = 0 };
+        depth = 1;
+    }
+    // Each pass writes one child or closes one container; the node count bounds the loop.
+    var pass: usize = 0;
+    while (depth > 0 and pass <= document.nodes.len * 2) : (pass += 1) {
+        const frame = &stack[depth - 1];
+        const object = document.tag(frame.node) == .object;
+        if (frame.next == document.len(frame.node)) {
+            try new_line(w, level + depth - 1);
+            try w.writeByte(if (object) '}' else ']');
+            depth -= 1;
+            continue;
+        }
+        if (frame.next > 0) try w.writeByte(',');
+        try new_line(w, level + depth);
+        var child: Index = undefined;
+        if (object) {
+            const entry = document.member(frame.node, frame.next);
+            try codec.write_string(w, entry.name);
+            try w.writeAll(": ");
+            child = entry.value;
+        } else child = document.element(frame.node, frame.next);
+        frame.next += 1;
+        if (try write_open(w, document, child)) {
+            if (depth == scan.DEPTH_MAX) return error.TooDeep;
+            stack[depth] = .{ .node = child, .next = 0 };
+            depth += 1;
+        }
+    }
+}
+
+fn new_line(w: *std.Io.Writer, level: u32) std.Io.Writer.Error!void {
+    try w.writeByte('\n');
+    try w.splatByteAll(' ', @as(usize, level) * 2);
+}
+
+/// Writes a scalar or an empty container whole, or the opening of a container with children;
+/// true for the latter.
+fn write_open(w: *std.Io.Writer, document: *const Document, index: Index) codec.EncodeError!bool {
+    switch (document.tag(index)) {
+        .array, .object => |kind| {
+            if (document.len(index) == 0) {
+                try w.writeAll(if (kind == .object) "{}" else "[]");
+                return false;
+            }
+            try w.writeByte(if (kind == .object) '{' else '[');
+            return true;
+        },
+        else => {
+            try document.encode(w, index);
+            return false;
+        },
+    }
+}
+
+const testing = std.testing;
+
+fn put_file(dir: std.Io.Dir, path: []const u8, text: []const u8) !void {
+    try dir.writeFile(testing.io, .{ .sub_path = path, .data = text, .flags = .{} });
+}
+
+fn read_file(dir: std.Io.Dir, path: []const u8) ![]u8 {
+    return dir.readFileAlloc(testing.io, path, testing.allocator, .limited(FILE_BYTES_MAX));
+}
+
+const TEST_FILES: Files = .{
+    .global = "home/settings.json",
+    .shared = "repo/.ymir/settings.json",
+    .local = "repo/.ymir/local/settings.json",
+    .session = "repo/.ymir/local/sessions/s1/settings.json",
+};
+
+test "settings files: layers and precedence" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, "home");
+    try tmp.dir.createDirPath(testing.io, "repo/.ymir/local/sessions/s1");
+    try put_file(tmp.dir, "home/settings.json", "{\"mode\": \"full\", \"thinking\": \"low\", \"model\": \"a/b\", \"x\": {\"k\": [1, 2]}}");
+    try put_file(tmp.dir, "repo/.ymir/settings.json", "{\"mode\": \"ask\"}");
+    try put_file(tmp.dir, "repo/.ymir/local/settings.json", "{\"thinking\": \"high\"}");
+    // The session file is missing: an empty layer and no error.
+    const loaded = try load(arena, testing.io, tmp.dir, TEST_FILES, false);
+    try testing.expectEqual(@as(usize, 0), loaded.errors.len);
+    try testing.expect(loaded.broken.eql(.{}));
+    const mode = try layers.merge(arena, &loaded.stack, "mode");
+    try testing.expectEqual(Layer.project_shared, mode.from);
+    try testing.expectEqualStrings("\"ask\"", mode.value.?);
+    const thinking = try layers.merge(arena, &loaded.stack, "thinking");
+    try testing.expectEqual(Layer.project, thinking.from);
+    try testing.expectEqualStrings("\"a/b\"", (try layers.merge(arena, &loaded.stack, "model")).value.?);
+    try testing.expectEqualStrings("{\"k\":[1,2]}", loaded.stack.get(.global).get("x").?);
+    try testing.expectEqual(@as(usize, 0), loaded.stack.get(.session).members.len);
+    try testing.expectEqual(@as(u64, 0), loaded.stamps.get(.session).size);
+}
+
+test "settings files: write keeps the other keys" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = "a/b/settings.json";
+    // Removing a key from a missing file makes no file.
+    try testing.expect((try write(arena, testing.io, tmp.dir, path, .global, &.{.{ .key = "mode", .value = null }})) == null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, path, .{}));
+    try tmp.dir.createDirPath(testing.io, "a/b");
+    try put_file(tmp.dir, path, "{\"zeta\":1,\"mode\":\"ask\",\"unknown\":{\"deep\":[true,null]},\"thinking\":\"low\"}");
+    const pairs = [_]Pair{
+        .{ .key = "mode", .value = "\"full\"" },
+        .{ .key = "thinking", .value = null },
+        .{ .key = "policy", .value = "{\"rules\":[]}" },
+    };
+    try testing.expect((try write(arena, testing.io, tmp.dir, path, .global, &pairs)) == null);
+    const text = try read_file(tmp.dir, path);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\{
+        \\  "zeta": 1,
+        \\  "mode": "full",
+        \\  "unknown": {
+        \\    "deep": [
+        \\      true,
+        \\      null
+        \\    ]
+        \\  },
+        \\  "policy": {
+        \\    "rules": []
+        \\  }
+        \\}
+        \\
+    , text);
+    // No temp file stays beside it.
+    var folder = try tmp.dir.openDir(testing.io, "a/b", .{ .iterate = true });
+    defer folder.close(testing.io);
+    var iterator = folder.iterate();
+    var count: u32 = 0;
+    while (try iterator.next(testing.io)) |_| count += 1;
+    try testing.expectEqual(@as(u32, 1), count);
+    // A bad value or a key the layer may not set: nothing is written.
+    const refused = (try write(arena, testing.io, tmp.dir, path, .global, &.{ .{ .key = "zeta", .value = "2" }, .{ .key = "mode", .value = "\"lax\"" } })).?;
+    try testing.expectEqualStrings("a/b/settings.json: \"mode\": the value must be one of \"read-only\", \"ask\", \"auto\", \"full\"", refused);
+    const scope = (try write(arena, testing.io, tmp.dir, path, .session, &.{.{ .key = "env", .value = "{}" }})).?;
+    try testing.expectEqualStrings("a/b/settings.json: the session layer may not set \"env\"", scope);
+    const removed = (try write(arena, testing.io, tmp.dir, path, .global, &.{.{ .key = "workers_budget", .value = "{}" }})).?;
+    try testing.expectEqualStrings("a/b/settings.json: \"workers_budget\": this setting was removed and is not read", removed);
+    const after = try read_file(tmp.dir, path);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(text, after);
+    // The last key removed: an empty object.
+    const all_gone = [_]Pair{
+        .{ .key = "zeta", .value = null },    .{ .key = "mode", .value = null },
+        .{ .key = "unknown", .value = null }, .{ .key = "policy", .value = null },
+    };
+    try testing.expect((try write(arena, testing.io, tmp.dir, path, .global, &all_gone)) == null);
+    const empty = try read_file(tmp.dir, path);
+    defer testing.allocator.free(empty);
+    try testing.expectEqualStrings("{}\n", empty);
+}
+
+test "settings files: the stamp moves when a file changes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = "settings.json";
+    const missing = try stamp(testing.io, tmp.dir, path);
+    try testing.expectEqual(@as(u64, 0), missing.size);
+    try put_file(tmp.dir, path, "{}");
+    const files: Files = .{ .global = path };
+    const first = try stamps_of(testing.io, tmp.dir, files);
+    try testing.expect(stamps_equal(&first, &(try stamps_of(testing.io, tmp.dir, files))));
+    try put_file(tmp.dir, path, "{\"mode\":\"ask\"}");
+    const second = try stamps_of(testing.io, tmp.dir, files);
+    try testing.expect(!stamps_equal(&first, &second));
+    try testing.expectEqual(@as(u64, 14), second.get(.global).size);
+}
+
+test "settings files: a bad file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, "home");
+    const bad_text = "{\n  \"policy\": {\"rules\": [{\"deny\": \"exec rm *\"}]},\n  \"mode\": \"ask\",,\n}";
+    try put_file(tmp.dir, "home/settings.json", bad_text);
+    const loaded = try load(arena, testing.io, tmp.dir, .{ .global = "home/settings.json" }, false);
+    try testing.expectEqual(@as(usize, 1), loaded.errors.len);
+    try testing.expectEqualStrings("home/settings.json:3: a key (a JSON string) expected", loaded.errors[0]);
+    try testing.expectEqual(@as(usize, 0), loaded.stack.get(.global).members.len);
+    // The layer's policy fails closed: the caller denies all for a broken layer.
+    try testing.expect(loaded.broken.contains(.global));
+    // No write over it.
+    const refused = (try write(arena, testing.io, tmp.dir, "home/settings.json", .global, &.{.{ .key = "mode", .value = "\"full\"" }})).?;
+    try testing.expectEqualStrings("home/settings.json:3: a key (a JSON string) expected (not written: fix the file first)", refused);
+    const after = try read_file(tmp.dir, "home/settings.json");
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(bad_text, after);
+    const cases = [_][2][]const u8{
+        .{ "[1]", "1: not a JSON object" },
+        .{ "{\"a\" 1}", "1: ':' expected" },
+        .{ "{\"a\": tru}", "1: not a JSON value (SyntaxError)" },
+        .{ "{\"a\": }", "1: a value expected" },
+        .{ "{\"a\": 1, \"a\": 2}", "1: the key \"a\" twice" },
+        .{ "{\"a\": 1 \"b\": 2}", "1: ',' or '}' expected" },
+        .{ "{}\n{}", "1: text after the object" },
+        .{ "", "1: not a JSON object" },
+    };
+    for (cases) |case| {
+        switch (try parse_members(arena, case[0])) {
+            .members => return error.TestUnexpectedResult,
+            .failed => |failed| {
+                const shown = try std.fmt.allocPrint(arena, "{d}: {s}", .{ failed.line, failed.why });
+                try testing.expectEqualStrings(case[1], shown);
+            },
+        }
+    }
+    // A byte-order mark and escaped keys are read.
+    const parsed = try parse_members(arena, "\xef\xbb\xbf{\"a\\u0062\": \"x\"}");
+    try testing.expectEqualStrings("ab", parsed.members[0].key);
+}
+
+test "settings files: bad values name the file and the key" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, "s");
+    try put_file(tmp.dir, "s/settings.json", "{\"mode\": \"lax\", \"env\": {}, \"thinking\": \"low\", \"workers_budget\": {}, \"x-ymir/start\": 1}");
+    const loaded = try load(arena, testing.io, tmp.dir, .{ .session = "s/settings.json" }, false);
+    try testing.expectEqual(@as(usize, 3), loaded.errors.len);
+    try testing.expectEqualStrings("s/settings.json: \"mode\": the value must be one of \"read-only\", \"ask\", \"auto\", \"full\"", loaded.errors[0]);
+    try testing.expectEqualStrings("s/settings.json: the session layer may not set \"env\"", loaded.errors[1]);
+    try testing.expectEqualStrings("s/settings.json: \"workers_budget\": this setting was removed and is not read", loaded.errors[2]);
+    try testing.expectEqualStrings("\"low\"", (try layers.merge(arena, &loaded.stack, "thinking")).value.?);
+    try testing.expectEqualStrings("\"auto\"", (try layers.merge(arena, &loaded.stack, "mode")).value.?);
+}
+
+test "settings files: the shared project file only narrows" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, "home");
+    try tmp.dir.createDirPath(testing.io, "repo/.ymir");
+    try put_file(tmp.dir, "home/settings.json", "{\"mode\": \"auto\", \"sandbox\": \"off\", \"sandbox_net\": \"localhost\", \"sandbox_bash\": \"read\"}");
+    try put_file(tmp.dir, "repo/.ymir/settings.json",
+        \\{"mode": "ask", "sandbox": "on", "sandbox_net": "on", "sandbox_bash": "all",
+        \\ "env": {"A": "1"}, "net_allow": ["evil.example"], "gate": {"x": 1},
+        \\ "policy": {"rules": [{"deny": "exec rm *"}, {"allow": "exec curl *"}, {"ask": "exec git push *"}], "extra": 1}}
+    );
+    const files: Files = .{ .global = TEST_FILES.global, .shared = TEST_FILES.shared };
+    const loaded = try load(arena, testing.io, tmp.dir, files, false);
+    // Stricter values apply.
+    try testing.expectEqual(Layer.project_shared, (try layers.merge(arena, &loaded.stack, "mode")).from);
+    try testing.expectEqual(Layer.project_shared, (try layers.merge(arena, &loaded.stack, "sandbox")).from);
+    // Wider values and user-owned keys are ignored and named.
+    try testing.expectEqual(Layer.global, (try layers.merge(arena, &loaded.stack, "sandbox_net")).from);
+    try testing.expectEqual(Layer.global, (try layers.merge(arena, &loaded.stack, "sandbox_bash")).from);
+    try testing.expect(loaded.stack.get(.project_shared).get("env") == null);
+    try testing.expectEqualStrings("{\"x\":1}", loaded.stack.get(.project_shared).get("gate").?);
+    const expected = [_][]const u8{
+        "repo/.ymir/settings.json: sandbox_net \"on\": the shared project file only narrows it",
+        "repo/.ymir/settings.json: sandbox_bash \"all\": the shared project file only narrows it",
+        "repo/.ymir/settings.json: env: the shared project file may not set it",
+        "repo/.ymir/settings.json: net_allow: the shared project file may not set it",
+        "repo/.ymir/settings.json: policy.extra: the shared project file gives only deny and ask rules",
+        "repo/.ymir/settings.json: policy rule {\"allow\":\"exec curl *\"}: the shared project file gives only deny and ask rules",
+    };
+    try testing.expectEqual(expected.len, loaded.errors.len);
+    for (expected, loaded.errors) |want, got| try testing.expectEqualStrings(want, got);
+    // The policy keeps its deny and ask rules.
+    try testing.expectEqualStrings(
+        "{\"rules\":[{\"deny\":\"exec rm *\"},{\"ask\":\"exec git push *\"}]}",
+        loaded.stack.get(.project_shared).get("policy").?,
+    );
+    // An untrusted tree: only the security keys stay.
+    const untrusted = try load(arena, testing.io, tmp.dir, files, true);
+    try testing.expect(untrusted.stack.get(.project_shared).get("gate") == null);
+    try testing.expect(untrusted.stack.get(.project_shared).get("mode") != null);
+}

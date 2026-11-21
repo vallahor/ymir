@@ -20,6 +20,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     server.addOptions("build_options", options);
+    // The settings doc test compares docs/configuration.md with the settings table.
+    server.addAnonymousImport("configuration_doc", .{ .root_source_file = b.path("docs/configuration.md") });
     link_sqlite(b, server, target);
 
     const exe = b.addExecutable(.{

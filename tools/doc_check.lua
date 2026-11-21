@@ -6,7 +6,8 @@
 -- root (`zig build doc_check` does). It fails when:
 -- - a doc of the list below is missing, or misses a heading of its outline;
 -- - a relative link or an anchor does not resolve;
--- - a code pointer (`path` or `path:symbol`) names a file or symbol that does not exist;
+-- - a code pointer (`path` or `path:symbol`, its first part a folder or file of the repository root)
+--   names a file or symbol that does not exist;
 -- - a code block marked to run (```lua run) fails: it runs with `ymir-server script`;
 -- - a doc uses a forbidden word (the list below);
 -- - a cited test (`path` and the test name in quotes) does not exist.
@@ -27,6 +28,9 @@ local docs = {
     path = "docs/scripts.md",
     headings = { "The script entry", "The script library", "Exit codes", "Windows", "Project scripts" },
   },
+  -- Its settings table is compared with the settings table by the test
+  -- server/src/settings/doc.zig "settings doc: docs/configuration.md matches the table".
+  { path = "docs/configuration.md", headings = { "Layers", "Settings" } },
 }
 
 -- Words the docs must not use: code is described in its own terms, never as derived from
@@ -104,7 +108,8 @@ end
 
 local function check_pointer(doc, n, token)
   local file, symbol = token:match("^([%w_%./%-]+/[%w_%.%-]+%.%a+):?([%w_]*)$")
-  if not file then return end
+  -- a path whose first part is not in the repository root is an example (`DIR/settings.json`)
+  if not file or not fs.exists(file:match("^[^/]+")) then return end
   local text = read(file)
   if not text then return fail(doc, n, "the code pointer " .. token .. " names no file") end
   if symbol ~= "" and not word(text, symbol) then
