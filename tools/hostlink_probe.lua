@@ -4,8 +4,8 @@
 --
 -- BIN is the ymir-server binary under test. Each case starts `BIN fake-provider`, then a host with a private HOME
 -- and `--state` root under /tmp, connects to its socket and drives sessions with the wire methods. Nothing of the
--- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan workers pin policy restart (default:
--- all). The other probe
+-- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan workers pin policy restart cleanup
+-- (default: all). The other probe
 -- cases need more workers (parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
 -- fallback, sidebar, endtrash, btw, fork, oracle, two, codemode, engine, order, stream); the script prints them as
 -- skipped. Prints `ok CASE` or `FAIL CASE: why`; exit 0 when every case passed, 1 when one failed, 2 on a usage error.
@@ -21,7 +21,7 @@ if path.sep == "\\" then
   os.exit(0)
 end
 
-local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin", "policy", "restart" }
+local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin", "policy", "restart", "cleanup" }
 local SKIPPED = {
   parallel = "needs workers (P7)",
   claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
@@ -426,6 +426,80 @@ local function case_restart(home, project)
   if not out:find("first turn", 1, true) then return "the woken runner lost the first turn's session" end
 end
 
+-- cleanup: a worker in a worktree leaves a file there. When its run ends, the host checks the tree off the loop:
+-- it holds work, so the host asks the parent by mail and the tree stays. The work is then committed on the run's
+-- branch (not merged), and the parent's approval (a cleanup request row; the sqlite3 command line writes it here)
+-- removes the tree. The branch, not merged, stays.
+local function case_cleanup(home, project)
+  local git = function(dir, ...)
+    return proc.run({ "git", "-C", dir, "-c", "user.email=t@t", "-c", "user.name=t", ... })
+  end
+  git(project, "init", "-q")
+  assert(fs.write(path.join(project, "README"), "x"))
+  git(project, "add", "README")
+  local base = git(project, "commit", "-qm", "init")
+  local fake, url = fake_start({ "--tool", "echo work > made.txt", "--text", "DONE" })
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local db = path.join(project, ".ymir", "local", "project.db")
+  local insert = function(id, request)
+    local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
+      :format(math.floor(time.now() * 1000), session, json.encode(request):gsub("'", "''"))
+    return proc.run({ "sqlite3", db, sql })
+  end
+  local run = "yw_00000000000000c1"
+  -- Opens the project's workers (project.db) before the row goes in.
+  c:call("workers/start", { session = session, task = "warm up" })
+  local started = insert(run, { kind = "start", run = { id = run, parent = "sup:" .. session, task = "make a file",
+    cwd = project, worktree = true } })
+  local state, data = run_end(project, run)
+  local tree = path.join(project, ".ymir", "local", "worktrees", run)
+  local function cleanup_of()
+    local rows = project_rows(project, ("SELECT json_extract(data, '$.cleanup'), json_extract(data, '$.cleanup_why')" ..
+      " FROM run WHERE id = '%s'"):format(run))
+    return rows and rows[1] and rows[1][1], rows and rows[1] and rows[1][2]
+  end
+  local asked, why
+  local deadline = time.now() + WAIT_MS / 1000
+  while time.now() < deadline do
+    local mails = project_rows(project, ("SELECT text FROM mail WHERE recipient = 'supervisor' AND text LIKE " ..
+      "'[ymir cleanup] %s%%'"):format(run))
+    asked = mails and mails[1] and mails[1][1]
+    if asked then break end
+    time.sleep(0.05)
+  end
+  local waiting, waiting_why = cleanup_of()
+  local kept = fs.exists(path.join(tree, "made.txt"))
+  git(tree, "add", "made.txt")
+  local committed = git(tree, "commit", "-qm", "work")
+  local approved = insert(run, { kind = "cleanup", id = run, how = "approve" })
+  local done
+  deadline = time.now() + WAIT_MS / 1000
+  while time.now() < deadline do
+    done, why = cleanup_of()
+    if done == "done" then break end
+    time.sleep(0.05)
+  end
+  local gone = not fs.exists(tree)
+  local branch = git(project, "rev-parse", "--verify", "-q", "ymir/" .. run)
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if not base.ok then return "git commit: " .. tostring(base.error) end
+  if not started.ok then return "sqlite3: " .. tostring(started.error) end
+  if state ~= "done" then return "the run is " .. tostring(state) .. ": " .. tostring(data) end
+  if not asked then return "no cleanup ask to the parent; cleanup " .. tostring(waiting) .. ": " .. tostring(waiting_why) end
+  if not asked:find("the worktree holds files", 1, true) then return "the ask: " .. asked end
+  if waiting ~= "waiting" then return "before the approval the cleanup is " .. tostring(waiting) end
+  if not kept then return "the tree went before the approval" end
+  if not committed.ok then return "git commit in the tree: " .. tostring(committed.error) end
+  if not approved.ok then return "sqlite3: " .. tostring(approved.error) end
+  if done ~= "done" then return "after the approval the cleanup is " .. tostring(done) .. ": " .. tostring(why) end
+  if not gone then return "the tree is still there: " .. tree end
+  if not branch.ok then return "the branch that is not merged went" end
+end
+
 -- The ymir-server processes (host and runners) whose command line names `state`.
 local function processes_of(state)
   local r = proc.run({ "pgrep", "-f", state })
@@ -467,7 +541,8 @@ end
 
 assert(fs.mkdir(base))
 local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan,
-  workers = case_workers, pin = case_pin, policy = case_policy, restart = case_restart }
+  workers = case_workers, pin = case_pin, policy = case_policy, restart = case_restart,
+  cleanup = case_cleanup }
 for _, name in ipairs(CASES) do
   if want(name) then run_case(name, bodies[name]) end
 end

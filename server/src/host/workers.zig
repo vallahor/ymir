@@ -21,6 +21,7 @@ const wire = @import("../workers/wire.zig");
 const child_module = @import("../process/child.zig");
 const paths = @import("../platform/paths.zig");
 const pin_module = @import("../workers/pin.zig");
+const cleanup_module = @import("../workers/cleanup.zig");
 
 const Scheduler = scheduler_module.Scheduler;
 const Run = run_module.Run;
@@ -68,6 +69,7 @@ pub const Project = struct {
     db: db_module.Db = undefined,
     scheduler: Scheduler = undefined,
     prep: prep_module.Prep = undefined,
+    cleaner: cleanup_module.Cleaner = undefined,
     /// The pinned worker runner binary of this host's build; empty: the unpinned path.
     exe: [pin_module.PATH_MAX]u8 = undefined,
     exe_len: u32 = 0,
@@ -120,12 +122,18 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
     defer h.gpa.free(path_z);
     var refusal: store.Refusal = undefined;
     const db = store.open(.project, path_z, .read_write, &refusal) catch return false;
-    const prep = prep_module.Prep.init(h.gpa, h.io, .of_pool(h.pool), root, host.token(.worker_prep, index, 0, 0)) catch {
+    var prep = prep_module.Prep.init(h.gpa, h.io, .of_pool(h.pool), root, host.token(.worker_prep, index, 0, 0)) catch {
         var unused = db;
         unused.close();
         return false;
     };
-    project.* = .{ .open = true, .h = h, .index = index, .db = db, .prep = prep };
+    const cleaner = cleanup_module.Cleaner.init(h.gpa, h.io, .of_pool(h.pool), root, host.token(.worker_clean, index, 0, 0)) catch {
+        prep.deinit();
+        var unused = db;
+        unused.close();
+        return false;
+    };
+    project.* = .{ .open = true, .h = h, .index = index, .db = db, .prep = prep, .cleaner = cleaner };
     project.scheduler = .init(h.gpa, db, h.config.clock, .{
         .runners = .{ .context = project, .vtable = &RUNNERS },
         .preparer = project.prep.preparer(),
@@ -171,6 +179,7 @@ fn close(h: *Host, project: *Project) void {
     if (h.bell) |*bell| db_module.bell_drop(project.db, bell.port()) catch {};
     project.scheduler.deinit();
     project.prep.deinit();
+    project.cleaner.deinit();
     project.db.close();
     project.* = .{};
 }
@@ -180,10 +189,13 @@ fn own_pid() i64 {
     return c.getpid();
 }
 
-/// Answers the open requests and wakes the runs whose mail came.
+/// Answers the open requests and wakes the runs whose mail came. A request may decide a
+/// cleanup: the trees are checked again at once.
 fn serve(project: *Project) void {
-    _ = requests.serve(&project.scheduler) catch {};
+    const served = requests.serve(&project.scheduler) catch 0;
     project.scheduler.check_mail() catch {};
+    if (served > 0) project.cleaner.kick();
+    project.cleaner.sweep(&project.scheduler, project.scheduler.clock.wall_ms());
 }
 
 /// The bell rang: drain the rings, then read the rows of every open project.
@@ -228,11 +240,20 @@ pub fn prepared(h: *Host, index: u32, token: host.Token) void {
     start_pending(h);
 }
 
-/// Answers whether a preparation job still runs on the pool.
+/// A cleanup check of project `index` came back from the pool.
+pub fn cleaned(h: *Host, index: u32, token: host.Token) void {
+    if (index >= h.workers.len) return;
+    const project = &h.workers[index];
+    if (!project.open or !project.cleaner.owns(token)) return;
+    project.cleaner.finish(&project.scheduler, token) catch {};
+}
+
+/// Answers whether a preparation or cleanup job still runs on the pool.
 pub fn any_preparing(h: *const Host) bool {
     for (h.workers) |*project| {
         if (!project.open) continue;
         for (project.prep.jobs) |job| if (job.used) return true;
+        if (project.cleaner.busy()) return true;
     }
     return false;
 }
@@ -416,6 +437,8 @@ fn finish(h: *Host, proc: *Proc) void {
     defer proc_free(proc);
     const project = &h.workers[proc.project];
     if (!project.open) return;
+    // A run that ended may leave a tree: the next sweep checks at once.
+    project.cleaner.kick();
     const index = project.scheduler.actor.find(proc.id()) orelse return;
     var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
     defer arena_state.deinit();

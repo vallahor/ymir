@@ -137,6 +137,14 @@ pub fn down_text(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}![]u
     return std.fmt.allocPrint(gpa, "[ymir down] {s} ({t}) ended: {t} — {s}", .{ run.id, run.agent, run.state, run.@"error" });
 }
 
+/// The head of the mail that asks a parent to approve a cleanup.
+pub const CLEANUP_ASK_PREFIX = "[ymir cleanup] ";
+
+/// The mail recipient of a run's parent: a session's own workers report to `supervisor`.
+fn parent_recipient(run: *const Run) []const u8 {
+    return if (std.mem.startsWith(u8, run.parent, actor_module.SESSION_PREFIX)) "supervisor" else run.parent;
+}
+
 pub const Scheduler = struct {
     gpa: std.mem.Allocator,
     actor: Actor,
@@ -185,7 +193,19 @@ pub const Scheduler = struct {
                     .hold => try scheduler.held.append(scheduler.gpa, index),
                 }
             },
+            .cleanup_ask => |index| try scheduler.ask_cleanup(index),
         }
+    }
+
+    /// Mails the parent that the run's cleanup waits for its approval, and rings it.
+    fn ask_cleanup(scheduler: *Scheduler, index: u32) Error!void {
+        const run = scheduler.actor.get(index);
+        const text = try std.fmt.allocPrint(scheduler.gpa, CLEANUP_ASK_PREFIX ++ "{s} ({d} of {d}): {s}. Merge its branch {s}, or approve the removal of {s}: a request of kind cleanup, how approve. Then a person decides.", .{
+            run.id, run.cleanup_asks, run_module.CLEANUP_ASKS, run.cleanup_why, run.wt_branch, run.wt_path,
+        });
+        defer scheduler.gpa.free(text);
+        _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = parent_recipient(run), .text = text }, scheduler.clock.wall_ms());
+        if (scheduler.options.ring) |r| r.ring(run.parent);
     }
 
     fn persist(scheduler: *Scheduler, index: u32) Error!void {
@@ -198,7 +218,7 @@ pub const Scheduler = struct {
     fn tell(scheduler: *Scheduler, index: u32) Error!void {
         const gpa = scheduler.gpa;
         const run = scheduler.actor.get(index);
-        const recipient = if (std.mem.startsWith(u8, run.parent, actor_module.SESSION_PREFIX)) "supervisor" else run.parent;
+        const recipient = parent_recipient(run);
         const answer = (try db_module.run_answer(scheduler.db, gpa, run.id)) orelse try gpa.dupe(u8, "");
         defer gpa.free(answer);
         const text = try end_text(gpa, run, if (answer.len != 0) answer else run.result, scheduler.actor.config);

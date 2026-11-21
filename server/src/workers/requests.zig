@@ -8,6 +8,7 @@ const run_module = @import("run.zig");
 const db_module = @import("db.zig");
 const bell_module = @import("bell.zig");
 const scheduler_module = @import("scheduler.zig");
+const cleanup = @import("cleanup.zig");
 
 const Run = run_module.Run;
 const Db = db_module.Db;
@@ -17,7 +18,7 @@ pub const HOST = "host";
 /// Requests one serve call takes at most.
 pub const SERVE_MAX: u32 = 64;
 
-pub const Kind = enum { start, cancel, @"resume" };
+pub const Kind = enum { start, cancel, @"resume", cleanup };
 
 pub const Request = struct {
     kind: Kind,
@@ -27,6 +28,8 @@ pub const Request = struct {
     id: []const u8 = "",
     /// resume: the text.
     text: []const u8 = "",
+    /// cleanup: the decision on run `id`.
+    how: ?run_module.CleanupHow = null,
 };
 
 pub const Reply = struct {
@@ -50,7 +53,7 @@ pub fn serve(scheduler: *scheduler_module.Scheduler) scheduler_module.Scheduler.
     for (mails) |mail| {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        const reply = try handle(scheduler, arena.allocator(), mail.text);
+        const reply = try handle(scheduler, arena.allocator(), mail.sender, mail.text);
         const text = try std.json.Stringify.valueAlloc(arena.allocator(), reply, .{});
         _ = try db_module.mail_send(scheduler.db, .{ .sender = HOST, .recipient = mail.sender, .text = text, .reply_to = mail.id }, scheduler.clock.wall_ms());
         if (scheduler.options.ring) |r| r.ring_fn(r.context, mail.sender);
@@ -58,7 +61,7 @@ pub fn serve(scheduler: *scheduler_module.Scheduler) scheduler_module.Scheduler.
     return @intCast(mails.len);
 }
 
-fn handle(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, text: []const u8) scheduler_module.Scheduler.Error!Reply {
+fn handle(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, sender: []const u8, text: []const u8) scheduler_module.Scheduler.Error!Reply {
     const request = std.json.parseFromSliceLeaky(Request, arena, text, .{ .ignore_unknown_fields = true }) catch
         return .{ .ok = false, .@"error" = "bad request" };
     switch (request.kind) {
@@ -76,6 +79,13 @@ fn handle(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, text
                 try scheduler.send(.{ .cancel = .{ .run = index } })
             else
                 try scheduler.send(.{ .@"resume" = .{ .run = index, .text = request.text } });
+            return .{ .ok = true, .id = request.id };
+        },
+        .cleanup => {
+            const how = request.how orelse return .{ .ok = false, .@"error" = "cleanup needs how: approve, keep or retry" };
+            const index = scheduler.actor.find(request.id) orelse return .{ .ok = false, .@"error" = "no such run" };
+            if (cleanup.refusal(scheduler.actor.get(index), sender, how)) |why| return .{ .ok = false, .@"error" = why };
+            try scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = how } });
             return .{ .ok = true, .id = request.id };
         },
     }

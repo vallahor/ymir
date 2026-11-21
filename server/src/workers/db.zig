@@ -47,10 +47,11 @@ pub fn run_put(db: Db, gpa: std.mem.Allocator, run: *const Run, session: []const
 }
 
 /// The runs of the project in creation order, at most `ROWS_MAX`; `live_only` skips ended
-/// runs. Owned by `gpa`: free each with `Run.deinit`, then the slice.
+/// runs whose cleanup does not wait. Owned by `gpa`: free each with `Run.deinit`, then the slice.
 pub fn run_load(db: Db, gpa: std.mem.Allocator, live_only: bool) Error![]Run {
     var statement = try db.prepare(
         \\SELECT data FROM run WHERE ?1 = 0 OR state IN ('queued', 'running', 'sleeping')
+        \\ OR json_extract(data, '$.cleanup') IN ('waiting', 'asked', 'approved')
         \\ ORDER BY created, id LIMIT ?2
     );
     defer statement.finalize();

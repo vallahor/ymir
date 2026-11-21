@@ -13,6 +13,8 @@ const Run = run_module.Run;
 const State = run_module.State;
 const EndCause = run_module.EndCause;
 const WaitKind = run_module.WaitKind;
+const Cleanup = run_module.Cleanup;
+const CleanupWhy = run_module.CleanupWhy;
 
 /// The most runs one actor keeps: every loop over the table stops here.
 pub const RUNS_MAX: u32 = 4096;
@@ -100,6 +102,11 @@ pub const Msg = union(enum) {
     told: struct { run: u32 },
     /// The time passed: timers and wait timeouts end.
     tick,
+    /// A check of the run's tree ended (cleanup.zig). `from`: the cleanup state as the
+    /// check began; a run that changed since then keeps its new state.
+    cleaned: struct { run: u32, from: Cleanup, cleanup: Cleanup, why: []const u8, ask_parent: bool = false },
+    /// The parent or a person decided a cleanup that waits (checked: cleanup.refusal).
+    cleanup_decide: struct { run: u32, how: run_module.CleanupHow },
 };
 
 pub const Effect = union(enum) {
@@ -114,6 +121,8 @@ pub const Effect = union(enum) {
     /// The run reached an end: the scheduler may hold the notice, then tells the parent
     /// and sends `told` back.
     end_notice: u32,
+    /// Ask the parent to approve the run's cleanup (its `cleanup_why` says what waits).
+    cleanup_ask: u32,
 };
 
 pub const Entry = struct {
@@ -220,6 +229,7 @@ pub const Actor = struct {
                         run.resume_task = true;
                         run.wait_kind = .none;
                         run.told = false;
+                        run.cleanup_asks = 0;
                         actor.requeue(r.run);
                         try out.add(.{ .persist = r.run });
                     },
@@ -249,6 +259,31 @@ pub const Actor = struct {
                     if (run.wait_kind == .paused) continue;
                     try actor.wake(@intCast(index), if (run.wait_kind == .timer) .time else .time_limit, out);
                 }
+            },
+            .cleaned => |c| {
+                const run = actor.get(c.run);
+                if (!run.state.terminal() or run.cleanup != c.from) return;
+                run.cleanup = c.cleanup;
+                try run.set(actor.gpa, "cleanup_why", c.why);
+                if (c.ask_parent) {
+                    run.cleanup_asks += 1;
+                    try out.add(.{ .cleanup_ask = c.run });
+                }
+                try out.add(.{ .persist = c.run });
+            },
+            .cleanup_decide => |d| {
+                const run = actor.get(d.run);
+                switch (d.how) {
+                    .approve => run.cleanup = .approved,
+                    .keep => run.cleanup = .done,
+                    // The person fixed what blocks: no more asks to the parent.
+                    .retry => {
+                        run.cleanup = .approved;
+                        run.cleanup_asks = @max(run.cleanup_asks, run_module.CLEANUP_ASKS);
+                    },
+                }
+                try run.set(actor.gpa, "cleanup_why", if (d.how == .keep) CleanupWhy.KEPT ++ ": its worktree and branch stay" else CleanupWhy.APPROVED);
+                try out.add(.{ .persist = d.run });
             },
         }
         try actor.fill_slots(now_ms, out);
@@ -358,6 +393,11 @@ pub const Actor = struct {
         run.wait_kind = .none;
         run.told = false;
         if (message.len != 0) try run.set(actor.gpa, "error", message);
+        // What it made waits for its cleanup; the execution state stays terminal apart from it.
+        if (run.wt_path.len != 0 and run.cleanup == .none) {
+            run.cleanup = .waiting;
+            try run.set(actor.gpa, "cleanup_why", CleanupWhy.PENDING ++ "the run ended");
+        }
         try out.add(.{ .persist = index });
         try out.add(.{ .end_notice = index });
         if (state == .done) return;
@@ -538,6 +578,41 @@ const Fixture = struct {
         return fixture.actor.get(index).state;
     }
 };
+
+test "workers actor: an end with a tree waits for its cleanup apart from its state; a resume clears the asks" {
+    var f = Fixture.init(.{});
+    defer f.deinit();
+    const a = try f.admit("yw_a", "sup:s1", .{});
+    const b = try f.admit("yw_b", "sup:s1", .{});
+    try f.actor.get(a).set(testing.allocator, "wt_path", "/w/yw_a");
+    f.actor.get(a).report = .pass;
+    f.actor.get(b).report = .pass;
+    try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .done = "ok" } } });
+    try f.send(.{ .turn_ended = .{ .run = b, .end = .{ .done = "ok" } } });
+    try testing.expectEqual(State.done, f.state(a));
+    try testing.expectEqual(Cleanup.waiting, f.actor.get(a).cleanup);
+    try testing.expectEqualStrings("cleanup pending: the run ended", f.actor.get(a).cleanup_why);
+    try testing.expectEqual(Cleanup.none, f.actor.get(b).cleanup);
+    // A check that asks the parent counts the ask.
+    try f.send(.{ .cleaned = .{ .run = a, .from = .waiting, .cleanup = .waiting, .why = "cleanup waits for approval: x", .ask_parent = true } });
+    try testing.expect(f.has(.{ .cleanup_ask = a }));
+    try testing.expectEqual(@as(u32, 1), f.actor.get(a).cleanup_asks);
+    // A check that began before a decision is dropped.
+    try f.send(.{ .cleanup_decide = .{ .run = a, .how = .approve } });
+    try testing.expectEqualStrings("approved: cleaning up", f.actor.get(a).cleanup_why);
+    try f.send(.{ .cleaned = .{ .run = a, .from = .waiting, .cleanup = .waiting, .why = "cleanup waits for approval: x", .ask_parent = true } });
+    try testing.expectEqual(Cleanup.approved, f.actor.get(a).cleanup);
+    try testing.expect(!f.has(.{ .cleanup_ask = a }));
+    // A retry spends the asks; keep ends the cleanup.
+    try f.send(.{ .cleanup_decide = .{ .run = a, .how = .retry } });
+    try testing.expectEqual(run_module.CLEANUP_ASKS, f.actor.get(a).cleanup_asks);
+    try f.send(.{ .cleanup_decide = .{ .run = a, .how = .keep } });
+    try testing.expectEqual(Cleanup.done, f.actor.get(a).cleanup);
+    try testing.expectEqualStrings("kept by you: its worktree and branch stay", f.actor.get(a).cleanup_why);
+    try testing.expectEqual(State.done, f.state(a));
+    try f.send(.{ .@"resume" = .{ .run = a, .text = "more" } });
+    try testing.expectEqual(@as(u32, 0), f.actor.get(a).cleanup_asks);
+}
 
 test "workers actor: a request is admitted, spawned, and its end told" {
     var f = Fixture.init(.{});

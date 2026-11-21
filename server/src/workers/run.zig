@@ -163,6 +163,10 @@ pub const CleanupWhy = struct {
     pub const DISCARDED = "discarded by you";
 };
 
+/// A decision on a cleanup that waits: the parent approves; a person approves, keeps the
+/// tree, or has it checked again as approved.
+pub const CleanupHow = enum { approve, keep, retry };
+
 /// The asks of a cleanup to the parent before a person decides.
 pub const CLEANUP_ASKS: u32 = 2;
 /// The host's automatic resumes per end cause and run.

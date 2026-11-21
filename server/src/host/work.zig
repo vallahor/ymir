@@ -306,6 +306,7 @@ pub fn on_pool(h: *Host) void {
                 .snapshot_job => if (d.slot < SNAPSHOT_JOBS) snapshot_done(h, &h.jobs[d.slot]),
                 .fork_job => if (d.slot < FORK_JOBS) fork_done(h, &h.forks[d.slot]),
                 .worker_prep => host.workers.prepared(h, d.slot, token),
+                .worker_clean => host.workers.cleaned(h, d.slot, token),
                 else => {},
             }
         }

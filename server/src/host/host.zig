@@ -95,6 +95,8 @@ pub const Kind = enum(u4) {
     worker_prep,
     /// A worker runner process; the slot is its process slot, the part the child's.
     worker_child,
+    /// A worktree cleanup check; the slot is the project, the part the job.
+    worker_clean,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;

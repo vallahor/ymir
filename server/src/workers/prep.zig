@@ -32,7 +32,7 @@ pub const Executor = struct {
     context: *anyopaque,
     submit_fn: *const fn (context: *anyopaque, job: pool_module.Job) error{ QueueFull, Stopping }!void,
 
-    fn submit(executor: Executor, job: pool_module.Job) error{ QueueFull, Stopping }!void {
+    pub fn submit(executor: Executor, job: pool_module.Job) error{ QueueFull, Stopping }!void {
         return executor.submit_fn(executor.context, job);
     }
 
