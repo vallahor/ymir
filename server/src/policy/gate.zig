@@ -116,12 +116,30 @@ pub const PolicyGate = struct {
         if (outcome.decision == .deny) return .{ .deny = outcome.text };
         assert(gate.session == .main);
         assert(outcome.verdicts.len == outcome.actions.len);
-        var asked: std.ArrayList([]const u8) = .empty;
+        var asked: std.ArrayList(u8) = .empty;
+        var asked_count: u32 = 0;
         for (outcome.actions, outcome.verdicts) |item, verdict| {
             if (verdict.decision != .ask) continue;
-            try asked.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ action.kind_word(item.kind), item.target }));
+            if (asked_count >= check_module.GRANTS_MAX) break;
+            asked_count += 1;
+            try asked.appendSlice(arena, action.kind_word(item.kind));
+            try asked.append(arena, ' ');
+            try asked.appendSlice(arena, item.target);
+            try asked.append(arena, 0);
         }
-        return .{ .ask = .{ .call_id = tool_call.id, .tool = tool_call.name, .question = outcome.text, .audit_id = audit_id, .asked = asked.items } };
+        // The mode's ask is a card with once and deny; a rule's ask names its layer and rule.
+        const policy_line = if (outcome.verdict.layer == .mode)
+            ""
+        else
+            try std.fmt.allocPrint(arena, "The {s} policy asks: {s}", .{ action.layer_name(outcome.verdict.layer), outcome.verdict.rule });
+        return .{ .ask = .{
+            .call_id = tool_call.id,
+            .tool = tool_call.name,
+            .what = try what_of(arena, tool_call.args),
+            .policy = policy_line,
+            .audit_id = audit_id,
+            .asked = asked.items,
+        } };
     }
 
     /// Best effort: a failed insert loses the row and nothing else.
@@ -131,6 +149,21 @@ pub const PolicyGate = struct {
         return audit.write(db, row) catch 0;
     }
 };
+
+/// What a card shows of a call: its `command` argument, else its `path` argument, else the raw
+/// JSON arguments.
+pub fn what_of(arena: std.mem.Allocator, args: []const u8) std.mem.Allocator.Error![]const u8 {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return args,
+    };
+    if (value != .object) return args;
+    for ([_][]const u8{ "command", "path" }) |key| {
+        const field = value.object.get(key) orelse continue;
+        if (field == .string and field.string.len > 0) return field.string;
+    }
+    return args;
+}
 
 /// The policy of a settings stack: each layer's `policy` text, the mode (`mode_override`
 /// first, then the `mode` setting; default auto) and the role.
@@ -192,10 +225,33 @@ test "policy gate: allow, deny and ask, each refusal audited" {
     const asked = seam.check(.{ .id = "c3", .name = "bash", .args = "{\"command\":\"git push origin\"}" });
     try testing.expectEqualStrings("c3", asked.ask.call_id);
     try testing.expect(asked.ask.audit_id > 0);
+    // A rule's ask: what runs, the rule's card line and the asked action.
+    try testing.expectEqualStrings("git push origin", asked.ask.what);
+    try testing.expectEqualStrings("The global policy asks: ask exec git push *", asked.ask.policy);
+    try testing.expectEqualStrings("exec git push origin\x00", asked.ask.asked);
     var statement = try db.prepare("SELECT count(*) FROM policy_event");
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 2), statement.column_int(0));
+}
+
+test "policy gate: the mode's ask has no rule line; what is command, else path, else the arguments" {
+    var clock: FakeClock = .{ .wall = 5 };
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = "/p", .project = "/p" });
+    policy.mode = .ask;
+    var gate: PolicyGate = .init(testing.allocator, policy, .main, clock.clock());
+    defer gate.deinit();
+    const asked = gate.agent_gate().check(.{ .id = "c1", .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"x\"}" });
+    try testing.expectEqualStrings("write", asked.ask.tool);
+    try testing.expectEqualStrings("out.txt", asked.ask.what);
+    try testing.expectEqualStrings("", asked.ask.policy);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("ls", try what_of(arena, "{\"path\":\"a\",\"command\":\"ls\"}"));
+    try testing.expectEqualStrings("a", try what_of(arena, "{\"command\":\"\",\"path\":\"a\"}"));
+    try testing.expectEqualStrings("{\"query\":\"q\"}", try what_of(arena, "{\"query\":\"q\"}"));
+    try testing.expectEqualStrings("not json", try what_of(arena, "not json"));
 }
 
 test "policy gate: a worker's ask is a deny" {

@@ -181,6 +181,9 @@ pub const Runner = struct {
     /// The asked actions of the open approval, each ended by a 0 byte: a session or project
     /// answer grants them.
     approval_asked: std.ArrayList(u8) = .empty,
+    /// The open request is a policy rule's card (`request/dialog`, a select), not the mode's
+    /// `request/approval`.
+    approval_dialog: bool = false,
     /// The last resolved request: a later answer to it gets conflict.
     resolved_request: std.ArrayList(u8) = .empty,
     /// The ids of the runner's calls to the host.
@@ -737,10 +740,21 @@ pub const Runner = struct {
     // Approvals
 
     const TITLE_BYTES_MAX = 128;
-    const APPROVAL_DECISIONS = [_]protocol.ApprovalDecision{ .once, .session, .project, .deny };
+    /// The mode's card: the call runs once or not.
+    const APPROVAL_DECISIONS = [_]protocol.ApprovalDecision{ .once, .deny };
+    /// A policy rule's card: a select of these options, each with its decision.
+    const POLICY_OPTIONS = [_][]const u8{ "Allow once", "Allow for this session", "Allow for this project", "Deny" };
+    const POLICY_DECISIONS = [_]protocol.ApprovalDecision{ .once, .session, .project, .deny };
+    comptime {
+        assert(POLICY_OPTIONS.len == POLICY_DECISIONS.len);
+    }
+    /// The bytes of the asked actions that one card keeps.
+    const ASKED_BYTES_MAX = 64 << 10;
 
-    /// Opens the user's card for a tool call: `request.opened`, then `request/approval` to the
-    /// host, which sends it to the drive clients.
+    /// Opens the user's card for a tool call: `request.opened`, then a request to the host,
+    /// which sends it to the drive clients. The mode's ask is `request/approval` (once or
+    /// deny); a policy rule's ask is a `request/dialog` select that also offers the session
+    /// and project grants.
     fn open_approval(runner: *Runner, approval: agent_module.Approval) !void {
         assert(runner.approval_request.items.len == 0);
         var id_buffer: [ID_BYTES]u8 = undefined;
@@ -749,12 +763,9 @@ pub const Runner = struct {
         runner.approval_call.clearRetainingCapacity();
         try runner.approval_call.appendSlice(runner.gpa, approval.call_id);
         runner.approval_audit = approval.audit_id;
+        runner.approval_dialog = approval.policy.len > 0;
         runner.approval_asked.clearRetainingCapacity();
-        for (approval.asked, 0..) |entry, index| {
-            if (index >= GRANTS_MAX) break;
-            try runner.approval_asked.appendSlice(runner.gpa, entry);
-            try runner.approval_asked.append(runner.gpa, 0);
-        }
+        if (approval.asked.len <= ASKED_BYTES_MAX) try runner.approval_asked.appendSlice(runner.gpa, approval.asked);
         runner.rpc_count += 1;
         runner.approval_rpc = runner.rpc_count;
         // The card's title names the tool, as clients show it ("Allow write?").
@@ -763,26 +774,66 @@ pub const Runner = struct {
             std.fmt.bufPrint(&title_buffer, "Allow {s}?", .{approval.tool}) catch "Allow the tool call?"
         else
             "Allow the tool call?";
+        if (!runner.approval_dialog) {
+            const request: protocol.Request = .{
+                .request = runner.approval_request.items,
+                .session = runner.session_id,
+                .kind = .tool,
+                .reason = approval.what,
+                .title = title,
+                .message = approval.what,
+                .available_decisions = &APPROVAL_DECISIONS,
+            };
+            _ = try runner.publish(.@"request.opened", runner.turn.items, null, null, request, null);
+            try event.write_request(runner.out, runner.approval_rpc, "request/approval", request);
+            try runner.out.writeByte('\n');
+            return;
+        }
+        const text = try std.fmt.allocPrint(runner.gpa, "{s}\n\n{s}\n\n{s}", .{ title, approval.what, approval.policy });
+        defer runner.gpa.free(text);
         const request: protocol.Request = .{
             .request = runner.approval_request.items,
             .session = runner.session_id,
-            .kind = .tool,
-            .reason = approval.question,
-            .title = title,
-            .message = approval.question,
-            .available_decisions = &APPROVAL_DECISIONS,
+            .kind = .select,
+            .title = text,
+            .options = &POLICY_OPTIONS,
         };
         _ = try runner.publish(.@"request.opened", runner.turn.items, null, null, request, null);
-        try event.write_request(runner.out, runner.approval_rpc, "request/approval", request);
+        try event.write_request(runner.out, runner.approval_rpc, "request/dialog", request);
         try runner.out.writeByte('\n');
+    }
+
+    /// The decision of a policy card's option; null: not an option.
+    fn option_decision(option: []const u8) ?protocol.ApprovalDecision {
+        for (POLICY_OPTIONS, POLICY_DECISIONS) |item, decision| {
+            if (std.mem.eql(u8, item, option)) return decision;
+        }
+        return null;
+    }
+
+    /// The answer to a policy card: a `DialogResult` (a cancelled select is a deny) or a
+    /// decision name. Null: neither.
+    fn dialog_decision(arena: std.mem.Allocator, json: []const u8) ?protocol.ApprovalDecision {
+        if (codec.decode(protocol.ApprovalDecision, arena, json, null)) |decision| return decision else |_| {}
+        const Answer = struct { value: ?[]const u8 = null, cancelled: bool = false };
+        const answer = codec.decode(Answer, arena, json, null) catch return null;
+        if (answer.cancelled) return .deny;
+        return option_decision(answer.value orelse return null);
     }
 
     /// Resolves the open approval: `request.resolved`, the audit answer, then the agent goes
     /// on. Returns the event's seq.
     fn resolve_approval(runner: *Runner, decision: protocol.ApprovalDecision, author: protocol.Author, answer_agent: bool) !i64 {
         assert(runner.approval_request.items.len > 0);
-        var decision_buffer: [16]u8 = undefined;
-        const decision_json = std.fmt.bufPrint(&decision_buffer, "\"{s}\"", .{@tagName(decision)}) catch unreachable;
+        if (!runner.approval_dialog) assert(decision != .session and decision != .project);
+        // An approval resolves with the decision's name, a dialog with its `DialogResult`.
+        var decision_buffer: [64]u8 = undefined;
+        const decision_json = if (!runner.approval_dialog)
+            std.fmt.bufPrint(&decision_buffer, "\"{s}\"", .{@tagName(decision)}) catch unreachable
+        else if (decision == .cancel)
+            "{\"cancelled\":true}"
+        else
+            std.fmt.bufPrint(&decision_buffer, "{{\"value\":\"{s}\"}}", .{dialog_option(decision)}) catch unreachable;
         const seq = try runner.publish(.@"request.resolved", runner.turn_or_null(), null, author, protocol.RequestResolvedData{
             .request = runner.approval_request.items,
             .decision = .{ .json = decision_json },
@@ -855,6 +906,13 @@ pub const Runner = struct {
         }, null);
     }
 
+    fn dialog_option(decision: protocol.ApprovalDecision) []const u8 {
+        for (POLICY_OPTIONS, POLICY_DECISIONS) |item, known| {
+            if (known == decision) return item;
+        }
+        unreachable;
+    }
+
     /// The turn ends while its approval is open: the request resolves as cancelled. The
     /// agent's turn is already aborted, so it gets no answer.
     fn cancel_approval(runner: *Runner) !void {
@@ -881,9 +939,22 @@ pub const Runner = struct {
             _ = try runner.resolve_approval(.cancel, LOCAL_AUTHOR, true);
             return;
         }
+        if (runner.approval_dialog) {
+            // A select's answer: an option; any other value is a deny, as a cancelled select.
+            const Answer = struct { value: ?[]const u8 = null, cancelled: bool = false, author: ?protocol.Author = null };
+            const answer = codec.decode(Answer, arena, message.result.json, null) catch Answer{ .cancelled = true };
+            const decision = if (answer.value) |value| option_decision(value) orelse .deny else .deny;
+            _ = try runner.resolve_approval(decision, answer.author orelse LOCAL_AUTHOR, true);
+            return;
+        }
         const Answer = struct { decision: protocol.ApprovalDecision, author: ?protocol.Author = null };
         const answer = codec.decode(Answer, arena, message.result.json, null) catch Answer{ .decision = .cancel };
-        _ = try runner.resolve_approval(answer.decision, answer.author orelse LOCAL_AUTHOR, true);
+        // The mode's card offers no grant: a session or project answer is a deny.
+        const decision: protocol.ApprovalDecision = switch (answer.decision) {
+            .session, .project => .deny,
+            else => answer.decision,
+        };
+        _ = try runner.resolve_approval(decision, answer.author orelse LOCAL_AUTHOR, true);
     }
 
     // Requests
@@ -1181,9 +1252,19 @@ pub const Runner = struct {
             }
             return runner.reply_kind(message.id, .not_found, "no such open request");
         }
+        if (runner.approval_dialog) {
+            const decision = dialog_decision(arena, params.decision.json) orelse {
+                return runner.reply_kind(message.id, .invalid_params, "decision: an option of the select, or once, session, project, deny or cancel");
+            };
+            const seq = try runner.resolve_approval(decision, caller.author, true);
+            return runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+        }
         const decision = codec.decode(protocol.ApprovalDecision, arena, params.decision.json, null) catch {
-            return runner.reply_kind(message.id, .invalid_params, "decision: once, session, project, deny or cancel");
+            return runner.reply_kind(message.id, .invalid_params, "decision: once, deny or cancel");
         };
+        if (decision == .session or decision == .project) {
+            return runner.reply_kind(message.id, .invalid_params, "decision: once, deny or cancel");
+        }
         const seq = try runner.resolve_approval(decision, caller.author, true);
         try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
     }

@@ -96,6 +96,8 @@ const Item = struct {
     a: []u8 = &.{},
     b: []u8 = &.{},
     c: []u8 = &.{},
+    d: []u8 = &.{},
+    e: []u8 = &.{},
     flag: bool = false,
     audit: i64 = 0,
 
@@ -103,6 +105,8 @@ const Item = struct {
         gpa.free(item.a);
         gpa.free(item.b);
         gpa.free(item.c);
+        gpa.free(item.d);
+        gpa.free(item.e);
         item.* = undefined;
     }
 
@@ -113,7 +117,7 @@ const Item = struct {
             .message_end => .{ .message_end = item.a },
             .tool_start => .{ .tool_start = .{ .call_id = item.a, .name = item.b, .args = item.c } },
             .tool_end => .{ .tool_end = .{ .call_id = item.a, .output = item.b, .is_error = item.flag } },
-            .approval => .{ .approval = .{ .call_id = item.a, .question = item.b, .tool = item.c, .audit_id = item.audit } },
+            .approval => .{ .approval = .{ .call_id = item.a, .what = item.b, .tool = item.c, .policy = item.d, .asked = item.e, .audit_id = item.audit } },
             .failure => .{ .failure = item.a },
             .done => .done,
         };
@@ -709,8 +713,10 @@ pub const Native = struct {
                 try native.push(.{
                     .kind = .approval,
                     .a = try native.gpa.dupe(u8, approval.call_id),
-                    .b = try native.gpa.dupe(u8, approval.question),
+                    .b = try native.gpa.dupe(u8, approval.what),
                     .c = try native.gpa.dupe(u8, approval.tool),
+                    .d = try native.gpa.dupe(u8, approval.policy),
+                    .e = try native.gpa.dupe(u8, approval.asked),
                     .audit = approval.audit_id,
                 });
                 native.wake.call();

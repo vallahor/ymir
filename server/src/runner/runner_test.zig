@@ -314,7 +314,8 @@ test "runner: an ask opens request/approval; the first answer resolves it, a lat
     try testing.expectEqual(@as(usize, 1), count(opened, "\"type\":\"request.opened\""));
     try testing.expectEqual(@as(usize, 1), count(opened, "\"id\":1,\"method\":\"request/approval\""));
     // request.opened and request/approval carry the same request.
-    try testing.expectEqual(@as(usize, 2), count(opened, "\"available_decisions\":[\"once\",\"session\",\"project\",\"deny\"]"));
+    // The mode's card: the tool in the title, the path as message and reason, once or deny.
+    try testing.expectEqual(@as(usize, 2), count(opened, "\"kind\":\"tool\",\"reason\":\"out.txt\",\"title\":\"Allow write?\",\"message\":\"out.txt\",\"available_decisions\":[\"once\",\"deny\"]"));
     try testing.expectEqual(@as(usize, 0), count(opened, "\"type\":\"turn.completed\""));
     const request = try testing.allocator.dupe(u8, runner.open_request());
     defer testing.allocator.free(request);
@@ -358,11 +359,15 @@ test "runner: request/respond deny refuses the call; an interrupt cancels an ope
     defer runner.close();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
     try run_turn(&runner);
+    // The mode's card offers no grant: a session answer is refused and the card stays open.
+    try respond(&runner, 5, "session");
+    try testing.expect(runner.open_request().len > 0);
     var buffer: [256]u8 = undefined;
     try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"deny\"}}}}", .{runner.open_request()}));
     try run_turn(&runner);
     const denied = try fixture.take();
     defer testing.allocator.free(denied);
+    try testing.expectEqual(@as(usize, 1), count(denied, "\"id\":5,\"error\":{\"code\":-32602"));
     try testing.expectEqual(@as(usize, 1), count(denied, "\"id\":2,\"result\":{\"seq\":"));
     try testing.expect(count(denied, "fake tool refused: the user denied it") >= 1);
 
@@ -381,6 +386,12 @@ test "runner: request/respond deny refuses the call; an interrupt cancels an ope
 fn respond(runner: *Runner, id: u32, decision: []const u8) !void {
     var buffer: [256]u8 = undefined;
     try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"{s}\"}}}}", .{ id, runner.open_request(), decision }));
+}
+
+/// A `request/respond` whose decision is the JSON `decision`.
+fn respond_json(runner: *Runner, id: u32, decision: []const u8) !void {
+    var buffer: [256]u8 = undefined;
+    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{s}}}}}", .{ id, runner.open_request(), decision }));
 }
 
 fn start_turn(runner: *Runner, id: u32) !void {
@@ -406,13 +417,18 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     defer runner.close();
     gate.db = runner.writer.db;
 
-    // The card; the answer is "session": the call runs and the grant is stored.
+    // The rule's card is a select; the answer "Allow for this session": the call runs and
+    // the grant is stored.
     try start_turn(&runner, 1);
     try testing.expect(runner.open_request().len > 0);
-    try respond(&runner, 2, "session");
+    try respond_json(&runner, 2, "{\"value\":\"Allow for this session\"}");
     try run_turn(&runner);
     const granted = try fixture.take();
     defer testing.allocator.free(granted);
+    try testing.expectEqual(@as(usize, 1), count(granted, "\"method\":\"request/dialog\""));
+    try testing.expectEqual(@as(usize, 0), count(granted, "\"method\":\"request/approval\""));
+    try testing.expectEqual(@as(usize, 2), count(granted, "\"kind\":\"select\",\"title\":\"Allow bash?\\n\\ngit push\\n\\nThe global policy asks: ask exec git push *\",\"options\":[\"Allow once\",\"Allow for this session\",\"Allow for this project\",\"Deny\"]"));
+    try testing.expectEqual(@as(usize, 1), count(granted, "\"decision\":{\"value\":\"Allow for this session\"}"));
     try testing.expect(count(granted, "fake tool ran: bash") >= 1);
     try testing.expectEqual(@as(usize, 1), count(granted, "\"type\":\"settings.updated\""));
     const stored = try std.Io.Dir.cwd().readFileAlloc(testing.io, session_file, testing.allocator, .limited(4096));
@@ -433,14 +449,19 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     const card = try fixture.take();
     defer testing.allocator.free(card);
     try testing.expectEqual(@as(usize, 1), count(card, "\"type\":\"request.opened\""));
-    try testing.expect(count(card, "exec npm publish (rule") >= 1);
-    try testing.expectEqual(@as(usize, 0), count(card, "git push"));
-    try respond(&runner, 5, "deny");
+    try testing.expectEqual(@as(usize, 2), count(card, "The global policy asks: ask exec npm publish *"));
+    try testing.expectEqual(@as(usize, 0), count(card, "asks: ask exec git push"));
+    // The host's reply to the select: Deny.
+    var reply_buffer: [96]u8 = undefined;
+    try runner.handle_line(try std.fmt.bufPrint(&reply_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"value\":\"Deny\"}}}}", .{runner.approval_rpc}));
     try run_turn(&runner);
+    const refused_card = try fixture.take();
+    defer testing.allocator.free(refused_card);
+    try testing.expectEqual(@as(usize, 1), count(refused_card, "\"decision\":{\"value\":\"Deny\"}"));
+    try testing.expect(count(refused_card, "fake tool refused: the user denied it") >= 1);
 
     // The next refusal names the deny rule and leaves the granted action out.
     fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"rm a; git push\"}" };
-    testing.allocator.free(try fixture.take());
     try start_turn(&runner, 6);
     const refused = try fixture.take();
     defer testing.allocator.free(refused);

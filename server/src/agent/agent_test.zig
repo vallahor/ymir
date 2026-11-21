@@ -83,7 +83,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
             .tool_start => |start| try w.print("tool {s} {s}\n", .{ start.name, start.args }),
             .tool_end => |end| try w.print("result {s}{s}\n", .{ end.output, if (end.is_error) " (error)" else "" }),
             .approval => |approval| {
-                try w.print("approval {s}\n", .{approval.question});
+                try w.print("approval {s}\n", .{approval.what});
                 agent.answer(approval.call_id, answer orelse return);
             },
             .failure => |text| {
@@ -234,7 +234,7 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
         asks: bool,
         fn check(context: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
             const gate: *@This() = @ptrCast(@alignCast(context.?));
-            if (gate.asks) return .{ .ask = .{ .call_id = call.id, .question = "run bash?" } };
+            if (gate.asks) return .{ .ask = .{ .call_id = call.id, .what = "run bash?" } };
             return .{ .deny = "Blocked: no shell" };
         }
     };
@@ -269,7 +269,7 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
 test "agent core: an answer to another call id leaves the ask open" {
     const Gate = struct {
         fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
-            return .{ .ask = .{ .call_id = call.id, .question = "run bash?" } };
+            return .{ .ask = .{ .call_id = call.id, .what = "run bash?" } };
         }
     };
     const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "a" } } };
