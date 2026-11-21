@@ -1,5 +1,11 @@
 //! The native agent's turn tests against the fake provider: the tool loop, the fold, the
 //! cancel, the retry, the keepwarm timer, the cached prefix across turns and the tool payload.
+//!
+//! Flakes found and fixed (never retried in silence):
+//! - "agent core: the tool loop runs the call, sends its result and ends with the text": the
+//!   expected text assumed that the 2 deltas of the fake reply arrive as one delta output. The
+//!   agent gives each delta that is ready as it reads it, so a split across delta outputs is
+//!   valid. `pull` now writes a run of delta outputs as one line.
 
 const std = @import("std");
 const metric = @import("../metric.zig");
@@ -67,13 +73,22 @@ const Harness = struct {
     }
 };
 
-/// Pulls outputs until `done` or `failure` (or `limit_ms` passes) and writes one line each.
+/// Pulls outputs until `done` or `failure` (or `limit_ms` passes) and writes one line each. A
+/// run of delta outputs is one line: how the text splits into deltas depends on timing.
 fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
     const agent = native.agent();
     var waited: u32 = 0;
+    var in_delta = false;
+    const w = &out.writer;
     while (waited < 10_000) {
-        const output = agent.next() orelse return;
-        const w = &out.writer;
+        const output = agent.next() orelse {
+            if (in_delta) try w.writeAll("\n");
+            return;
+        };
+        if (in_delta and output != .delta and output != .pending) {
+            try w.writeAll("\n");
+            in_delta = false;
+        }
         switch (output) {
             .pending => {
                 waited += 1;
@@ -81,7 +96,11 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
                 continue;
             },
             .message_start => try w.writeAll("start\n"),
-            .delta => |text| try w.print("delta {s}\n", .{text}),
+            .delta => |text| {
+                if (!in_delta) try w.writeAll("delta ");
+                try w.writeAll(text);
+                in_delta = true;
+            },
             .message_end => |text| try w.print("end {s}\n", .{text}),
             .tool_start => |start| try w.print("tool {s} {s}\n", .{ start.name, start.args }),
             .tool_end => |end| try w.print("result {s}{s}\n", .{ end.output, if (end.is_error) " (error)" else "" }),
