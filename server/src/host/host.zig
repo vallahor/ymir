@@ -1,0 +1,1261 @@
+//! The session host: one per user. One loop thread accepts local clients on a Unix socket,
+//! answers `initialize`, starts one runner per active session and routes requests, replies
+//! and events between clients and runners. Event lines of a runner go to the subscribers as
+//! they came (only their leading `seq` is read). Snapshot and replay reads and session forks
+//! run on the pool, so a long read never stops the loop.
+//!
+//! Clients and runners live in fixed slot arrays. What outlives a request (a forwarded call, a
+//! backlog line, an ask, a pool job, a loop token) keeps a slot index and its generation, never
+//! a pointer, so a slot that was freed and used again is found stale.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const c = std.c;
+const loop_root = @import("../loop/root.zig");
+pub const Loop = loop_root.Loop;
+pub const Pool = loop_root.Pool;
+pub const Event = loop_root.Event;
+pub const Token = loop_root.Token;
+pub const fd_module = loop_root.fd;
+const unix_socket = loop_root.unix_socket;
+pub const frame = @import("../wire/frame.zig");
+pub const members_module = @import("../wire/members.zig");
+pub const Member = members_module.Member;
+const scan = @import("../wire/scan.zig");
+pub const methods = @import("../wire/methods.zig");
+const errors = @import("../wire/errors.zig");
+pub const session_module = @import("../session/session.zig");
+const project = @import("../platform/project.zig");
+pub const paths = @import("../platform/paths.zig");
+pub const process = @import("../process/root.zig");
+pub const Clock = @import("../clock.zig").Clock;
+pub const runners = @import("runners.zig");
+pub const work = @import("work.zig");
+pub const records = @import("records.zig");
+
+pub const Fd = c.fd_t;
+pub const ErrorKind = errors.ErrorKind;
+pub const Level = methods.Level;
+
+pub const VERSION = "0.1.0-dev";
+pub const PROTOCOL_VERSION: i64 = 1;
+/// `capabilities.limits.queue`: the prompts a session queues.
+pub const QUEUE: u32 = 64;
+pub const EVENT_PREFIX = session_module.EVENT_PREFIX;
+pub const SOCKET_FILE = "server.sock";
+
+pub const CLIENTS_MAX: u32 = 256;
+pub const RUNNERS_MAX: u32 = 256;
+pub const PROJECTS_MAX: u32 = 64;
+/// Sessions one client subscribes at once.
+pub const SUBS_MAX: u32 = 64;
+/// Top-level members of one message or of its params.
+pub const MEMBERS_MAX: u32 = 256;
+/// A client message with more top-level members gets invalid_request (01 §6.1).
+pub const TOP_MEMBERS_MAX: u32 = 32;
+pub const CALLS_MAX: u32 = 65536;
+/// Answers kept for `client_request_id` replays; past it new ones are not kept.
+pub const RETRIES_MAX: u32 = 4096;
+/// Asks kept; past it the resolved ones are dropped.
+pub const ASKS_MAX: u32 = 4096;
+pub const SESSION_ID_MAX: u32 = 128;
+
+const EVENTS_PER_WAIT = 64;
+const READS_PER_EVENT = 16;
+const WRITES_PER_FLUSH = 64;
+const ACCEPTS_PER_EVENT = 64;
+/// Shutdown: how long the host waits for its runners to exit after their sockets close.
+const CLOSE_DEADLINE_NS: u64 = 2 * std.time.ns_per_s;
+/// The idle check runs at least this often.
+pub const IDLE_CHECK_MAX_NS: u64 = 30 * std.time.ns_per_s;
+pub const IDLE_CHECK_MIN_NS: u64 = 100 * std.time.ns_per_ms;
+
+/// What a loop token names. The token holds the kind, a slot, its generation and a part.
+pub const Kind = enum(u4) {
+    none,
+    listener,
+    client,
+    runner_fd,
+    runner_child,
+    runner_timer,
+    pool_signal,
+    snapshot_job,
+    fork_job,
+    stop,
+    idle_check,
+    _,
+};
+
+const GEN_MASK: u32 = (1 << 28) - 1;
+const SLOT_MASK: u64 = (1 << 24) - 1;
+
+pub fn token(kind: Kind, slot: u32, gen: u32, part: u4) Token {
+    assert(slot <= SLOT_MASK);
+    return (@as(Token, @backingInt(kind)) << 56) | (@as(Token, slot) << 32) |
+        (@as(Token, gen & GEN_MASK) << 4) | part;
+}
+
+pub const Decoded = struct { kind: Kind, slot: u32, gen: u32, part: u4 };
+
+pub fn decode(value: Token) Decoded {
+    return .{
+        .kind = @fromBackingInt(@intCast(@as(u4, @truncate(value >> 56)))),
+        .slot = @intCast((value >> 32) & SLOT_MASK),
+        .gen = @intCast((value >> 4) & GEN_MASK),
+        .part = @truncate(value),
+    };
+}
+
+pub fn next_gen(gen: u32) u32 {
+    return (gen + 1) & GEN_MASK;
+}
+
+/// A slot and the generation it had when the reference was taken.
+pub const Ref = struct { slot: u32, gen: u32 };
+
+/// How a runner without a process of the host ended (a starter's own report).
+pub const Exit = struct { code: i64, signal: i64 };
+
+pub const StartRequest = struct {
+    gpa: std.mem.Allocator,
+    loop: *Loop,
+    root: []const u8,
+    session: []const u8,
+    /// A new session's backend; empty: the session's own.
+    backend: []const u8,
+    /// A new session's working folder below the root; empty: the root.
+    cwd: []const u8,
+    /// The runner slot's process. A starter that starts a process starts it here, with
+    /// `token_base`, so its exit reaches the host.
+    child: *process.Child,
+    token_base: Token,
+};
+
+pub const Started = struct {
+    /// The host's end of the runner's standard input and output: non-blocking, close-on-exec.
+    fd: Fd,
+    /// `child` holds a started process.
+    process: bool,
+};
+
+/// Starts runners. Production starts `ymir-server --run`; tests pass a starter of their own.
+pub const Starter = struct {
+    context: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// Null: the runner did not start (nothing is left to clean).
+        start: *const fn (context: *anyopaque, request: StartRequest) ?Started,
+        /// How the runner of `session` ended, for a runner without a process; null: not known.
+        exit: ?*const fn (context: *anyopaque, session: []const u8) ?Exit = null,
+    };
+};
+
+pub const ProjectRoot = struct {
+    id: []const u8,
+    root: []const u8,
+};
+
+pub const Config = struct {
+    /// The socket folder: `<listen_dir>/server.sock`; runner logs go here too.
+    listen_dir: []const u8,
+    projects: []const ProjectRoot = &.{},
+    starter: Starter,
+    clock: Clock,
+    build: []const u8,
+    version: []const u8 = VERSION,
+    /// Real paths; a project there is refused (`project.refused_root`).
+    home: []const u8 = "",
+    state_root: []const u8 = "",
+    /// The client author's name (USER).
+    user: []const u8 = "local",
+    /// Event bytes queued for one client before it resyncs.
+    out_limit: u32 = frame.OUTPUT_BYTES_MAX,
+    ready_timeout_ns: u64 = runners.READY_TIMEOUT_NS,
+    idle_exit_ns: u64 = runners.IDLE_EXIT_NS,
+    reap_grace_ns: u64 = runners.REAP_GRACE_NS,
+    /// The crash records folder of the host's children; empty: none.
+    records_dir: []const u8 = "",
+    /// Called once when the socket listens, before the first accept.
+    ready: ?*const fn (context: ?*anyopaque, socket_path: []const u8) void = null,
+    ready_context: ?*anyopaque = null,
+    pool_threads: u32 = 2,
+};
+
+pub const Sub = struct {
+    session: []u8,
+    /// The last durable seq sent to the client.
+    last: i64,
+    /// The snapshot cutoff the runner's events must reach before deltas go out again.
+    fence: ?i64 = null,
+};
+
+pub const Client = struct {
+    live: bool = false,
+    gen: u32 = 0,
+    fd: Fd = -1,
+    /// The API's client id (`c_<id>`): never reused, unlike a slot.
+    id: u64 = 0,
+    reader: frame.LineReader = undefined,
+    outbox: frame.Outbox = undefined,
+    write_watched: bool = false,
+    answered: bool = false,
+    initialized: bool = false,
+    /// A framing error: close when the queue is sent.
+    close_after: bool = false,
+    level: Level = .drive,
+    device: []u8 = &.{},
+    since: [24]u8 = undefined,
+    since_len: u8 = 0,
+    subs: std.ArrayList(Sub) = .empty,
+};
+
+pub const Call = struct {
+    client: Ref,
+    runner: Ref,
+    /// The client's id as JSON text.
+    id: []u8,
+    /// `session\nclient_request_id`; empty: none.
+    retry: []u8,
+};
+
+pub const Ask = struct {
+    session: []u8,
+    /// The runner's id as JSON text.
+    id: []u8,
+    /// The request line for a client; freed when resolved.
+    line: []u8,
+    sent: std.ArrayList(Ref) = .empty,
+    resolved: bool = false,
+};
+
+var stop_requested: std.atomic.Value(bool) = .init(false);
+var stop_loop: std.atomic.Value(?*Loop) = .init(null);
+var stop_signal_id: std.atomic.Value(u8) = .init(0);
+
+/// Thread-safe and safe in a signal handler: the running host stops after its current wake.
+pub fn request_stop() void {
+    stop_requested.store(true, .release);
+    if (stop_loop.load(.acquire)) |loop| loop.signal(@intCast(stop_signal_id.load(.acquire)));
+}
+
+pub const Host = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    loop: *Loop,
+    pool: *Pool,
+    config: Config,
+    listener: Fd = -1,
+    clients: []Client = &.{},
+    runners: []runners.Runner = &.{},
+    next_client_id: u64 = 0,
+    id: [18]u8 = undefined,
+    wire: [16]u8 = undefined,
+    started_ms: i64 = 0,
+    projects: std.ArrayList(ProjectRoot) = .empty,
+    calls: std.AutoHashMapUnmanaged(u64, Call) = .empty,
+    next_call: u64 = 0,
+    asks: std.AutoHashMapUnmanaged(u64, Ask) = .empty,
+    next_ask: u64 = 0,
+    retries: std.StringHashMapUnmanaged([]u8) = .empty,
+    jobs: [work.SNAPSHOT_JOBS]work.SnapshotJob = @splat(.{}),
+    forks: [work.FORK_JOBS]work.ForkJob = @splat(.{}),
+    live_bytes: usize = 0,
+    live_lines: usize = 0,
+    /// Builds one outgoing line; reused.
+    out: std.Io.Writer.Allocating,
+    /// Unescaped strings of the message being handled; reset per message.
+    arena: std.heap.ArenaAllocator,
+    stopping: bool = false,
+    failed: bool = false,
+
+    pub fn now_ms(h: *const Host) i64 {
+        return h.config.clock.wall_ms();
+    }
+
+    /// Starts a new outgoing line.
+    pub fn begin(h: *Host) *std.Io.Writer {
+        h.out.clearRetainingCapacity();
+        return &h.out.writer;
+    }
+
+    pub fn written(h: *Host) []const u8 {
+        return h.out.written();
+    }
+
+    pub fn client(h: *Host, ref: Ref) ?*Client {
+        if (ref.slot >= h.clients.len) return null;
+        const entry = &h.clients[ref.slot];
+        if (!entry.live or entry.gen != ref.gen) return null;
+        return entry;
+    }
+
+    pub fn client_ref(h: *Host, slot: u32) Ref {
+        return .{ .slot = slot, .gen = h.clients[slot].gen };
+    }
+};
+
+/// The wire id: the fnv64a hash of docs/api/schema-v1.json as 16 hex digits.
+pub fn wire_id() [16]u8 {
+    const schema = @embedFile("wire_schema");
+    const hash = std.hash.Fnv1a_64.hash(schema);
+    var out: [16]u8 = undefined;
+    _ = std.fmt.bufPrint(&out, "{x:0>16}", .{hash}) catch unreachable;
+    return out;
+}
+
+/// Runs the host until `request_stop`. 0: a clean stop; 1: a failure (written to stderr).
+pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
+    const socket_path = paths.join(gpa, .native, &.{ config.listen_dir, SOCKET_FILE }) catch return fail("out of memory");
+    defer gpa.free(socket_path);
+    unix_socket.check_path(socket_path) catch return fail("the socket path is too long for a Unix socket");
+    std.Io.Dir.cwd().createDirPath(io, config.listen_dir) catch return fail("cannot make the socket folder");
+    var dir_z: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (config.listen_dir.len < dir_z.len) {
+        @memcpy(dir_z[0..config.listen_dir.len], config.listen_dir);
+        dir_z[config.listen_dir.len] = 0;
+        _ = c.chmod(&dir_z, 0o700);
+    }
+    const listener = listen_socket(io, socket_path) orelse return 1;
+    var listener_open = true;
+    defer if (listener_open) fd_module.close(listener);
+
+    var loop = Loop.init(gpa, io, config.clock, .{}) catch return fail("no event loop");
+    defer loop.deinit();
+    var pool = Pool.init(gpa, io, &loop, token(.pool_signal, 0, 0, 0), .{
+        .threads = config.pool_threads,
+        .jobs_max = work.SNAPSHOT_JOBS + work.FORK_JOBS,
+    }) catch return fail("no pool");
+    defer pool.deinit();
+    pool.start() catch return fail("cannot start the pool threads");
+    const signal_id = loop.signal_register(token(.stop, 0, 0, 0)) catch return fail("no stop signal");
+    stop_signal_id.store(signal_id, .release);
+    stop_loop.store(&loop, .release);
+    defer stop_loop.store(null, .release);
+
+    var h: Host = .{
+        .gpa = gpa,
+        .io = io,
+        .loop = &loop,
+        .pool = &pool,
+        .config = config,
+        .listener = listener,
+        .out = .init(gpa),
+        .arena = .init(gpa),
+        .wire = wire_id(),
+        .started_ms = config.clock.wall_ms(),
+    };
+    defer h.out.deinit();
+    defer h.arena.deinit();
+    var id_bytes: [8]u8 = undefined;
+    io.random(&id_bytes);
+    _ = std.fmt.bufPrint(&h.id, "h_{x:0>16}", .{std.mem.readInt(u64, &id_bytes, .little)}) catch unreachable;
+    h.clients = gpa.alloc(Client, CLIENTS_MAX) catch return fail("out of memory");
+    defer gpa.free(h.clients);
+    for (h.clients) |*entry| entry.* = .{};
+    h.runners = gpa.alloc(runners.Runner, RUNNERS_MAX) catch return fail("out of memory");
+    defer gpa.free(h.runners);
+    for (h.runners) |*entry| entry.* = .{};
+    defer host_free(&h);
+    for (config.projects) |entry| {
+        add_project(&h, entry.id, entry.root) catch return fail("out of memory");
+    }
+
+    loop.watch_fd(listener, .{ .read = true }, token(.listener, 0, 0, 0)) catch return fail("cannot watch the listener");
+    records.start(gpa, io, config.records_dir);
+    if (config.ready) |ready| ready(config.ready_context, socket_path);
+    runners.arm_idle_check(&h);
+
+    var events: [EVENTS_PER_WAIT]Event = undefined;
+    while (!h.failed and !stop_requested.load(.acquire)) {
+        const ready_events = loop.wait(&events, null) catch {
+            h.failed = true;
+            break;
+        };
+        for (ready_events) |ev| {
+            dispatch(&h, ev);
+            if (h.stopping) break;
+        }
+        flush_all(&h);
+        if (h.stopping) break;
+    }
+
+    // Shutdown: no new client; the clients close; the runners read EOF and exit; a runner
+    // still running after the deadline is killed with its group.
+    loop.unwatch_fd(listener) catch {};
+    fd_module.close(listener);
+    listener_open = false;
+    std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
+    h.stopping = true;
+    for (h.clients, 0..) |*entry, slot| {
+        if (entry.live) client_close(&h, @intCast(slot));
+    }
+    for (h.runners, 0..) |*entry, slot| {
+        if (entry.state == .live) runners.gone(&h, @intCast(slot), "the host stopped", false);
+    }
+    work.cancel_all(&h);
+    const deadline = loop.now_ns() +| CLOSE_DEADLINE_NS;
+    var rounds: u32 = 0;
+    while (runners.any_process(&h) and rounds < 10_000) : (rounds += 1) {
+        const now = loop.now_ns();
+        if (now >= deadline) break;
+        const ready_events = loop.wait(&events, deadline - now) catch break;
+        for (ready_events) |ev| dispatch(&h, ev);
+    }
+    runners.release_all(&h);
+    work.wait_all(&h);
+    records.finish(gpa, io, config.records_dir);
+    return if (h.failed) 1 else 0;
+}
+
+fn fail(message: []const u8) u8 {
+    var buffer: [256]u8 = undefined;
+    var stderr = std.Io.File.stderr().writerStreaming(std.Options.debug_io, &buffer);
+    stderr.interface.print("ymir-server: {s}\n", .{message}) catch {};
+    stderr.interface.flush() catch {};
+    return 1;
+}
+
+/// Listens on `path`. A socket file that no host answers is stale and goes; one that a host
+/// answers is refused.
+fn listen_socket(io: std.Io, path: []const u8) ?Fd {
+    var attempt: u32 = 0;
+    while (attempt < 2) : (attempt += 1) {
+        const fd = unix_socket.listen(path) catch |err| switch (err) {
+            error.AddressInUse => {
+                if (unix_socket.connect(path)) |probe| {
+                    fd_module.close(probe);
+                    _ = fail("another host listens on the socket");
+                    return null;
+                } else |_| {}
+                std.Io.Dir.cwd().deleteFile(io, path) catch {};
+                continue;
+            },
+            else => {
+                _ = fail("cannot listen on the socket");
+                return null;
+            },
+        };
+        return fd;
+    }
+    _ = fail("cannot listen on the socket");
+    return null;
+}
+
+pub fn add_project(h: *Host, id: []const u8, root: []const u8) error{OutOfMemory}!void {
+    const id_copy = try h.gpa.dupe(u8, id);
+    errdefer h.gpa.free(id_copy);
+    const root_copy = try h.gpa.dupe(u8, root);
+    errdefer h.gpa.free(root_copy);
+    try h.projects.append(h.gpa, .{ .id = id_copy, .root = root_copy });
+}
+
+fn host_free(h: *Host) void {
+    var calls = h.calls.valueIterator();
+    while (calls.next()) |call| call_free(h, call.*);
+    h.calls.deinit(h.gpa);
+    var asks = h.asks.valueIterator();
+    while (asks.next()) |entry| ask_free(h, entry);
+    h.asks.deinit(h.gpa);
+    var retries = h.retries.iterator();
+    while (retries.next()) |entry| {
+        h.gpa.free(entry.key_ptr.*);
+        h.gpa.free(entry.value_ptr.*);
+    }
+    h.retries.deinit(h.gpa);
+    for (h.projects.items) |entry| {
+        h.gpa.free(entry.id);
+        h.gpa.free(entry.root);
+    }
+    h.projects.deinit(h.gpa);
+}
+
+pub fn call_free(h: *Host, call: Call) void {
+    h.gpa.free(call.id);
+    h.gpa.free(call.retry);
+}
+
+pub fn ask_free(h: *Host, entry: *Ask) void {
+    h.gpa.free(entry.session);
+    h.gpa.free(entry.id);
+    h.gpa.free(entry.line);
+    entry.sent.deinit(h.gpa);
+}
+
+fn dispatch(h: *Host, ev: Event) void {
+    const d = decode(ev.token);
+    switch (d.kind) {
+        .listener => accept_all(h),
+        .client => {
+            if (d.slot >= h.clients.len) return;
+            const entry = &h.clients[d.slot];
+            if (!entry.live or entry.gen != d.gen) return;
+            switch (ev.kind) {
+                .readable => client_readable(h, d.slot),
+                .writable => flush(h, d.slot),
+                else => {},
+            }
+        },
+        .runner_fd => runners.on_fd(h, d.slot, d.gen, ev),
+        .runner_child => runners.on_child(h, d.slot, d.gen, ev),
+        .runner_timer => runners.on_timer(h, d.slot, d.gen, d.part),
+        .pool_signal => work.on_pool(h),
+        .stop => h.stopping = true,
+        .idle_check => runners.on_idle_check(h),
+        else => {},
+    }
+}
+
+fn accept_all(h: *Host) void {
+    var count: u32 = 0;
+    while (count < ACCEPTS_PER_EVENT) : (count += 1) {
+        const fd = (unix_socket.accept(h.listener) catch {
+            // A failed accept (fds exhausted) drops that peer only; the listener stays.
+            return;
+        }) orelse return;
+        const slot = for (h.clients, 0..) |*entry, index| {
+            if (!entry.live) break @as(u32, @intCast(index));
+        } else {
+            fd_module.close(fd);
+            continue;
+        };
+        const reader = frame.LineReader.init(h.gpa, frame.MESSAGE_BYTES_MAX) catch {
+            fd_module.close(fd);
+            continue;
+        };
+        const entry = &h.clients[slot];
+        const gen = next_gen(entry.gen);
+        h.next_client_id += 1;
+        entry.* = .{
+            .live = true,
+            .gen = gen,
+            .fd = fd,
+            .id = h.next_client_id,
+            .reader = reader,
+            .outbox = .init(client_outbox_limit(h)),
+        };
+        h.loop.watch_fd(fd, .{ .read = true }, token(.client, slot, gen, 0)) catch {
+            client_close(h, slot);
+            continue;
+        };
+    }
+}
+
+/// Replies always go out; only events count against `out_limit`. The outbox bound is above
+/// it by two whole messages, so a reply never fails while events still fit.
+fn client_outbox_limit(h: *const Host) u32 {
+    const total: u64 = @as(u64, h.config.out_limit) + 2 * @as(u64, frame.MESSAGE_BYTES_MAX) + 64 * 1024;
+    return @intCast(@min(total, std.math.maxInt(u32)));
+}
+
+fn client_readable(h: *Host, slot: u32) void {
+    const gen = h.clients[slot].gen;
+    var reads: u32 = 0;
+    while (reads < READS_PER_EVENT) : (reads += 1) {
+        const entry = &h.clients[slot];
+        if (entry.close_after) break;
+        const space = entry.reader.writable();
+        const count = c.read(entry.fd, space.ptr, space.len);
+        if (count < 0) {
+            switch (c.errno(count)) {
+                .AGAIN => break,
+                .INTR => continue,
+                else => {
+                    client_close(h, slot);
+                    return;
+                },
+            }
+        }
+        if (count == 0) {
+            client_close(h, slot);
+            return;
+        }
+        entry.reader.commit(@intCast(count));
+        var lines: u32 = 0;
+        while (lines <= frame.MESSAGE_BYTES_MAX) : (lines += 1) {
+            const live = &h.clients[slot];
+            const next = live.reader.next();
+            switch (next.status) {
+                .more => break,
+                .too_long => {
+                    reply_error(h, .{ .slot = slot, .gen = gen }, "null", .invalid_request, "message too large");
+                    live.close_after = true;
+                    break;
+                },
+                .line => {
+                    if (is_blank(next.line)) continue;
+                    handle(h, .{ .slot = slot, .gen = gen }, next.line);
+                    // The line may have closed the client: its buffers are gone.
+                    if (h.client(.{ .slot = slot, .gen = gen }) == null) return;
+                },
+            }
+        }
+    }
+    flush(h, slot);
+}
+
+fn is_blank(line: []const u8) bool {
+    for (line) |byte| {
+        if (byte != ' ' and byte != '\t' and byte != '\r') return false;
+    }
+    return true;
+}
+
+/// Sends what the client's outbox holds; the rest waits for writable.
+pub fn flush(h: *Host, slot: u32) void {
+    const entry = &h.clients[slot];
+    if (!entry.live) return;
+    var writes: u32 = 0;
+    while (entry.outbox.pending_bytes() > 0 and writes < WRITES_PER_FLUSH) : (writes += 1) {
+        const pending = entry.outbox.pending();
+        const count = c.write(entry.fd, pending.ptr, pending.len);
+        if (count < 0) {
+            switch (c.errno(count)) {
+                .AGAIN => break,
+                .INTR => continue,
+                else => {
+                    client_close(h, slot);
+                    return;
+                },
+            }
+        }
+        entry.outbox.consume(@intCast(count));
+    }
+    const want_write = entry.outbox.pending_bytes() > 0;
+    if (want_write != entry.write_watched) {
+        h.loop.watch_fd(entry.fd, .{ .read = true, .write = want_write }, token(.client, slot, entry.gen, 0)) catch {
+            client_close(h, slot);
+            return;
+        };
+        entry.write_watched = want_write;
+    }
+    if (entry.close_after and !want_write) client_close(h, slot);
+}
+
+pub fn flush_all(h: *Host) void {
+    for (h.clients, 0..) |*entry, slot| {
+        if (entry.live and entry.outbox.pending_bytes() > 0 and !entry.write_watched) flush(h, @intCast(slot));
+    }
+}
+
+/// Closes the client: its pending snapshot jobs are cancelled and the other subscribers of
+/// its sessions get presence without it. Its slot is stale from here.
+pub fn client_close(h: *Host, slot: u32) void {
+    const entry = &h.clients[slot];
+    if (!entry.live) return;
+    work.snapshot_cancel(h, h.client_ref(slot), null, false);
+    h.loop.unwatch_fd(entry.fd) catch {};
+    fd_module.close(entry.fd);
+    entry.live = false;
+    entry.reader.deinit(h.gpa);
+    entry.outbox.deinit(h.gpa);
+    h.gpa.free(entry.device);
+    var subs = entry.subs;
+    entry.subs = .empty;
+    for (subs.items) |sub| presence_changed(h, sub.session);
+    for (subs.items) |sub| h.gpa.free(sub.session);
+    subs.deinit(h.gpa);
+    const gen = entry.gen;
+    entry.* = .{ .gen = gen };
+}
+
+/// Queues one line for the client. A client whose outbox is full of replies is too slow to
+/// keep: it is closed.
+pub fn push_line(h: *Host, ref: Ref, line: []const u8) void {
+    const entry = h.client(ref) orelse return;
+    entry.outbox.push(h.gpa, line) catch client_close(h, ref.slot);
+}
+
+// Message handling.
+
+/// One JSON-RPC message of a client. Only top-level members are read; params pass on as
+/// they came.
+pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
+    _ = h.arena.reset(.retain_capacity);
+    const entry = h.client(ref) orelse return;
+    var list_buffer: [TOP_MEMBERS_MAX]Member = undefined;
+    const list = members_module.members(line, &list_buffer) catch |err| {
+        switch (err) {
+            error.NotAnObject => if (is_json(line))
+                reply_error(h, ref, "null", .invalid_request, "not a JSON-RPC message")
+            else
+                reply_error(h, ref, "null", .parse, "not JSON"),
+            error.TooManyMembers => reply_error(h, ref, "null", .invalid_request, "too many members"),
+            else => reply_error(h, ref, "null", .parse, "not JSON"),
+        }
+        return;
+    };
+    var id: []const u8 = "null";
+    const id_member = members_module.find(list, "id");
+    if (id_member) |member| {
+        if (!(member.kind == .string or (member.kind == .number and is_integer(member.value)))) {
+            reply_error(h, ref, "null", .invalid_request, "id must be a string or an integer");
+            return;
+        }
+        id = member.value;
+    }
+    const method = string_member(h, list, "method") orelse {
+        if (members_module.find(list, "result") != null or members_module.find(list, "error") != null) {
+            if (id_member) |member| {
+                if (member.kind == .string) {
+                    const key = members_module.string(member, h.arena.allocator()) catch return;
+                    runners.answer(h, ref, key, list);
+                }
+            }
+            return;
+        }
+        reply_error(h, ref, id, .invalid_request, "no method");
+        return;
+    };
+    if (id_member == null) {
+        if (std.mem.eql(u8, method, "initialized") and entry.answered) entry.initialized = true;
+        return;
+    }
+    var params_buffer: [MEMBERS_MAX]Member = undefined;
+    const params = object_members(list, "params", &params_buffer);
+    if (std.mem.eql(u8, method, "initialize")) {
+        if (entry.answered) {
+            reply_error(h, ref, id, .invalid_request, "already initialized");
+            return;
+        }
+        const version = int_member(params, "protocol_version") orelse 0;
+        if (version < 1) {
+            reply_error(h, ref, id, .invalid_params, "protocol_version: an integer of at least 1");
+            return;
+        }
+        client_level(h, ref, params);
+        reply_initialize(h, ref, id, @min(version, PROTOCOL_VERSION));
+        if (h.client(ref)) |still| still.answered = true;
+        return;
+    }
+    if (!entry.initialized) {
+        reply_error(h, ref, id, .not_initialized, "send initialize and initialized first");
+        return;
+    }
+    // First: a client below the method's level registers no project root either.
+    if (!allowed(h, ref, id, method, params)) return;
+    if (methods.find(method)) |index| {
+        if (methods.get(index).served == .none) {
+            reply_unsupported(h, ref, id, method);
+            return;
+        }
+    }
+    var known: ?u32 = null;
+    if (string_member(h, params, "root")) |root| {
+        known = register_root(h, root) orelse {
+            reply_error(h, ref, id, .invalid_params, "root: not a project folder");
+            return;
+        };
+    }
+    if (std.mem.eql(u8, method, "session/create")) return create_session(h, ref, id, params, known);
+    const session = string_member(h, params, "session") orelse {
+        reply_error(h, ref, id, .method_not_found, method);
+        return;
+    };
+    if (std.mem.eql(u8, method, "session/fork")) return work.fork(h, ref, id, session, params, known);
+    if (std.mem.eql(u8, method, "session/unsubscribe")) return unsubscribe(h, ref, session, id);
+    if (std.mem.eql(u8, method, "participants/list")) return participants(h, ref, session, id);
+    if (std.mem.eql(u8, method, "session/close")) {
+        const force = members_module.find(params, "force");
+        return close_session(h, ref, session, id, force != null and force.?.kind == .true);
+    }
+    // Admission comes before any database read. A reader never starts a runner.
+    if (std.mem.eql(u8, method, "session/subscribe")) return work.subscribe(h, ref, session, id, params, known);
+    const slot = runner_for_request(h, session, params, known) orelse {
+        reply_error(h, ref, id, .not_found, "no such session");
+        return;
+    };
+    const runner = &h.runners[slot];
+    if (!runner.ready) {
+        runners.backlog_add(h, slot, ref, line);
+        return;
+    }
+    runners.forward(h, ref, slot, id, method, params);
+}
+
+fn is_json(text: []const u8) bool {
+    const start = scan.skip_whitespace(text, 0);
+    if (start >= text.len) return false;
+    const end = scan.value_end(text, start) catch return false;
+    return scan.skip_whitespace(text, end) == text.len;
+}
+
+fn is_integer(text: []const u8) bool {
+    for (text, 0..) |byte, index| {
+        if (byte == '-' and index == 0) continue;
+        if (byte < '0' or byte > '9') return false;
+    }
+    return text.len > 0;
+}
+
+/// A string member's text (unescaped into the message arena); null when absent or not a string.
+pub fn string_member(h: *Host, list: []const Member, name: []const u8) ?[]const u8 {
+    const member = members_module.find(list, name) orelse return null;
+    return members_module.string(member, h.arena.allocator()) catch null;
+}
+
+pub fn int_member(list: []const Member, name: []const u8) ?i64 {
+    const member = members_module.find(list, name) orelse return null;
+    return members_module.integer(member) catch null;
+}
+
+/// The members of an object member; empty when absent or not an object.
+pub fn object_members(list: []const Member, name: []const u8, out: []Member) []Member {
+    const member = members_module.find(list, name) orelse return out[0..0];
+    if (member.kind != .object) return out[0..0];
+    return members_module.members(member.value, out) catch out[0..0];
+}
+
+// Replies.
+
+pub fn quote(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    try std.json.Stringify.encodeJsonString(text, .{}, w);
+}
+
+pub fn write_at(h: *Host, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    var buffer: [24]u8 = undefined;
+    try w.writeByte('"');
+    try w.writeAll(session_module.rfc3339_ms(&buffer, h.now_ms()));
+    try w.writeByte('"');
+}
+
+pub fn reply_error(h: *Host, ref: Ref, id: []const u8, kind: ErrorKind, message: []const u8) void {
+    reply_error_extra(h, ref, id, kind, message, "");
+}
+
+/// `extra`: more `data` members as JSON text, each with its leading comma.
+pub fn reply_error_extra(h: *Host, ref: Ref, id: []const u8, kind: ErrorKind, message: []const u8, extra: []const u8) void {
+    const w = h.begin();
+    write_error(w, id, kind, message, extra) catch return;
+    push_line(h, ref, h.written());
+}
+
+pub fn write_error(w: *std.Io.Writer, id: []const u8, kind: ErrorKind, message: []const u8, extra: []const u8) std.Io.Writer.Error!void {
+    try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":", .{ id, kind.code() });
+    try quote(w, message);
+    try w.print(",\"data\":{{\"kind\":\"{s}\"{s}}}}}}}", .{ @tagName(kind), extra });
+}
+
+fn reply_unsupported(h: *Host, ref: Ref, id: []const u8, method: []const u8) void {
+    const w = h.begin();
+    (struct {
+        fn build(out: *std.Io.Writer, id_text: []const u8, name: []const u8) std.Io.Writer.Error!void {
+            try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":", .{ id_text, ErrorKind.unsupported.code() });
+            try quote(out, name);
+            try out.writeAll(",\"data\":{\"kind\":\"unsupported\",\"capability\":");
+            try quote(out, name);
+            try out.writeAll("}}}");
+        }
+    }).build(w, id, method) catch return;
+    push_line(h, ref, h.written());
+}
+
+pub fn reply_overloaded(h: *Host, ref: Ref, id: []const u8, message: []const u8) void {
+    var extra: [48]u8 = undefined;
+    const text = std.fmt.bufPrint(&extra, ",\"retry_after_ms\":{d}", .{work.RETRY_MS}) catch unreachable;
+    reply_error_extra(h, ref, id, .overloaded, message, text);
+}
+
+/// `{"jsonrpc":"2.0","id":ID,"KIND":VALUE}` with VALUE as JSON text.
+pub fn reply_raw(h: *Host, ref: Ref, id: []const u8, kind: []const u8, value: []const u8) void {
+    const w = h.begin();
+    w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"{s}\":{s}}}", .{ id, kind, value }) catch return;
+    push_line(h, ref, h.written());
+}
+
+pub fn reply_session(h: *Host, ref: Ref, id: []const u8, session: []const u8) void {
+    const w = h.begin();
+    (struct {
+        fn build(out: *std.Io.Writer, id_text: []const u8, name: []const u8) std.Io.Writer.Error!void {
+            try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"session\":", .{id_text});
+            try quote(out, name);
+            try out.writeAll("}}");
+        }
+    }).build(w, id, session) catch return;
+    push_line(h, ref, h.written());
+}
+
+pub fn write_author(h: *Host, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try w.writeAll("{\"id\":");
+    try w.writeAll("\"local:");
+    try std.json.Stringify.encodeJsonStringChars(h.config.user, .{}, w);
+    try w.writeAll("\",\"name\":");
+    try quote(w, h.config.user);
+    try w.writeAll(",\"via\":\"local\"}");
+}
+
+fn client_level(h: *Host, ref: Ref, params: []const Member) void {
+    const entry = h.client(ref) orelse return;
+    const level = string_member(h, params, "level") orelse "";
+    entry.level = if (std.mem.eql(u8, level, "view")) .view else .drive;
+    var info_buffer: [MEMBERS_MAX]Member = undefined;
+    const info = object_members(params, "client_info", &info_buffer);
+    const name = string_member(h, info, "name") orelse "";
+    h.gpa.free(entry.device);
+    entry.device = h.gpa.dupe(u8, name) catch &.{};
+    if (entry.since_len == 0) {
+        const text = session_module.rfc3339_ms(&entry.since, h.now_ms());
+        entry.since_len = @intCast(text.len);
+    }
+}
+
+fn reply_initialize(h: *Host, ref: Ref, id: []const u8, version: i64) void {
+    const entry = h.client(ref) orelse return;
+    const w = h.begin();
+    write_initialize(h, w, entry, id, version) catch return;
+    push_line(h, ref, h.written());
+}
+
+fn write_initialize(h: *Host, w: *std.Io.Writer, entry: *const Client, id: []const u8, version: i64) std.Io.Writer.Error!void {
+    try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocol_version\":{d},\"server_info\":{{\"name\":\"ymir-server\",\"version\":", .{ id, version });
+    try quote(w, h.config.version);
+    try w.writeAll(",\"backend\":\"ymir\",\"build\":");
+    try quote(w, h.config.build);
+    try w.print(",\"wire\":\"{s}\",\"pid\":{d},\"started\":{d}}},\"client\":{{\"id\":\"c_{d}\",\"author\":", .{ &h.wire, process_id(), h.started_ms, entry.id });
+    try write_author(h, w);
+    try w.print(",\"level\":\"{s}\"}},\"capabilities\":{{\"methods\":[", .{@tagName(entry.level)});
+    for (methods.advertised, 0..) |name, index| {
+        if (index > 0) try w.writeByte(',');
+        try quote(w, name);
+    }
+    try w.print("],\"events\":[],\"limits\":{{\"message_bytes\":{d},\"queue\":{d}}}}},\"host\":{{\"id\":\"{s}\",\"projects\":[", .{ frame.MESSAGE_BYTES_MAX, QUEUE, &h.id });
+    for (h.projects.items, 0..) |entry_project, index| {
+        if (index > 0) try w.writeByte(',');
+        try w.writeAll("{\"id\":");
+        try quote(w, entry_project.id);
+        try w.writeAll(",\"name\":");
+        try quote(w, std.fs.path.basename(entry_project.root));
+        try w.writeAll(",\"root\":");
+        try quote(w, entry_project.root);
+        try w.writeByte('}');
+    }
+    try w.writeAll("]}}}");
+}
+
+fn process_id() i64 {
+    if (builtin.os.tag == .windows) return 0;
+    return c.getpid();
+}
+
+/// False: the client's level is under the method's (forbidden sent). A method the API does
+/// not name passes: the runner answers method_not_found.
+fn allowed(h: *Host, ref: Ref, id: []const u8, method: []const u8, params: []const Member) bool {
+    const index = methods.find(method) orelse return true;
+    var level = methods.get(index).level;
+    // settings/write of the project or the global layer reaches other sessions: admin.
+    if (std.mem.eql(u8, method, "settings/write")) {
+        const scope = string_member(h, params, "scope") orelse "";
+        if (!std.mem.eql(u8, scope, "session")) level = .admin;
+    }
+    // A local drive client is the session's user: it may call the admin methods.
+    const need: Level = if (level == .admin) .drive else level;
+    const entry = h.client(ref) orelse return false;
+    if (@backingInt(entry.level) >= @backingInt(need)) return true;
+    var extra: [32]u8 = undefined;
+    const text = std.fmt.bufPrint(&extra, ",\"level\":\"{s}\"", .{@tagName(level)}) catch unreachable;
+    reply_error_extra(h, ref, id, .forbidden, "this client may only read the session", text);
+    return false;
+}
+
+/// The project of an absolute root, registered on first use so later initialize replies list
+/// it. Null: not an absolute folder, no project id can be made, or a refused folder (HOME
+/// itself, or the state folder or a folder in it), checked before project.json is made.
+fn register_root(h: *Host, root: []const u8) ?u32 {
+    if (!paths.is_absolute(.native, root)) return null;
+    const real = paths.real_path(h.gpa, h.io, root) catch return null;
+    defer h.gpa.free(real);
+    const probe_state: paths.FileSystemProbe = .{ .io = h.io };
+    const top = paths.project_root(h.gpa, .native, real, probe_state.probe()) catch return null;
+    defer h.gpa.free(top);
+    if (project.refused_root(top, h.config.home, h.config.state_root) != null) return null;
+    var resolved = project.resolve(h.gpa, h.io, root, true) catch return null;
+    defer resolved.deinit(h.gpa);
+    for (h.projects.items, 0..) |entry, index| {
+        if (std.mem.eql(u8, entry.id, &resolved.id) or std.mem.eql(u8, entry.root, resolved.root)) return @intCast(index);
+    }
+    if (h.projects.items.len >= PROJECTS_MAX) return null;
+    add_project(h, &resolved.id, resolved.root) catch return null;
+    return @intCast(h.projects.items.len - 1);
+}
+
+pub fn valid_session_id(id: []const u8) bool {
+    if (id.len == 0 or id.len > SESSION_ID_MAX) return false;
+    for (id) |byte| {
+        const ok = (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z') or
+            (byte >= '0' and byte <= '9') or byte == '_' or byte == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// The project that holds the session's session.db. `known`: the project the client named
+/// with `root`; else params.project (an id) narrows the search.
+pub fn session_project(h: *Host, session: []const u8, params: []const Member, known: ?u32) ?u32 {
+    if (!valid_session_id(session)) return null;
+    const hint = string_member(h, params, "project") orelse "";
+    for (h.projects.items, 0..) |entry, index| {
+        if (known) |k| {
+            if (k != index) continue;
+        } else if (hint.len > 0 and !std.mem.eql(u8, entry.id, hint)) continue;
+        const path = session_module.db_path(h.gpa, entry.root, session) catch continue;
+        defer h.gpa.free(path);
+        std.Io.Dir.cwd().access(h.io, path, .{}) catch continue;
+        return @intCast(index);
+    }
+    return null;
+}
+
+/// The runner of a session that one of the host's projects holds: the live one, else a new one.
+fn runner_for_request(h: *Host, session: []const u8, params: []const Member, known: ?u32) ?u32 {
+    if (runners.runner_of(h, session)) |slot| return slot;
+    const index = session_project(h, session, params, known) orelse return null;
+    return runners.runner_for(h, index, session, "", "");
+}
+
+/// params.cwd when it is a folder below root: the session's working folder; empty: the root.
+pub fn work_dir(h: *Host, params: []const Member, root: []const u8) []const u8 {
+    const cwd = string_member(h, params, "cwd") orelse return "";
+    if (!paths.is_absolute(.native, cwd)) return "";
+    if (!paths.is_inside(.native, cwd, root) or paths.equal(.native, cwd, root)) return "";
+    var dir = std.Io.Dir.cwd().openDir(h.io, cwd, .{}) catch return "";
+    dir.close(h.io);
+    return cwd;
+}
+
+/// session/create {project | root, backend}: a new session id; its runner starts now and makes
+/// session.db. Title and settings params are not applied here (session/update does that).
+fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, known: ?u32) void {
+    var want = string_member(h, params, "project") orelse "";
+    if (known) |index| want = h.projects.items[index].id;
+    const backend = string_member(h, params, "backend") orelse "";
+    if (backend.len > 0 and !std.mem.eql(u8, backend, "ymir") and !std.mem.eql(u8, backend, "claude-code")) {
+        reply_error(h, ref, id, .invalid_params, "backend: ymir or claude-code");
+        return;
+    }
+    for (h.projects.items, 0..) |entry, index| {
+        if (!std.mem.eql(u8, entry.id, want) and !(want.len == 0 and h.projects.items.len == 1)) continue;
+        var session_buffer: [18]u8 = undefined;
+        const session = new_session_id(h, &session_buffer, "s_");
+        _ = runners.runner_for(h, @intCast(index), session, backend, work_dir(h, params, entry.root)) orelse {
+            reply_error(h, ref, id, .internal, "the session runner did not start");
+            return;
+        };
+        reply_session(h, ref, id, session);
+        return;
+    }
+    reply_error(h, ref, id, .not_found, "no such project");
+}
+
+/// `<prefix><16 hex>` from random bytes.
+pub fn new_session_id(h: *Host, buffer: *[18]u8, prefix: []const u8) []const u8 {
+    assert(prefix.len == 2);
+    var bytes: [8]u8 = undefined;
+    h.io.random(&bytes);
+    return std.fmt.bufPrint(buffer, "{s}{x:0>16}", .{ prefix, std.mem.readInt(u64, &bytes, .little) }) catch unreachable;
+}
+
+/// session/close {session, force}: ends the session's runner so its writer lock goes. Without
+/// force only an idle one; else conflict with why. Force ends a busy one: its open requests
+/// are resolved as cancelled, its calls fail, its subscribers are told and unsubscribed.
+fn close_session(h: *Host, ref: Ref, session: []const u8, id: []const u8, force: bool) void {
+    const entry = h.client(ref) orelse return;
+    if (@backingInt(entry.level) < @backingInt(Level.drive)) {
+        reply_error(h, ref, id, .forbidden, "this client may only read the session");
+        return;
+    }
+    const slot = runners.runner_of(h, session) orelse {
+        work.snapshot_invalidate(h, session, null);
+        reply_raw(h, ref, id, "result", "{\"closed\":true}");
+        return;
+    };
+    if (runners.busy(h, ref, slot)) |why| {
+        if (!force) {
+            reply_error(h, ref, id, .conflict, why);
+            return;
+        }
+    }
+    work.snapshot_invalidate(h, session, null);
+    const runner = &h.runners[slot];
+    // Still starting: nothing of it to end in order.
+    if (!runner.ready and runner.has_process) runner.child.kill();
+    var asks = h.asks.valueIterator();
+    while (asks.next()) |ask_entry| {
+        if (ask_entry.resolved or !std.mem.eql(u8, ask_entry.session, session)) continue;
+        // The runner's own request.resolved goes nowhere now: the clients that show the
+        // request learn it here.
+        const w = h.begin();
+        write_cancelled(h, w, session, ask_entry.id) catch continue;
+        for (ask_entry.sent.items) |sent| push_line(h, sent, h.written());
+    }
+    runners.gone(h, slot, "the session was closed", false);
+    for (h.clients, 0..) |*other, other_slot| {
+        if (!other.live) continue;
+        _ = remove_sub(h, @intCast(other_slot), session);
+    }
+    reply_raw(h, ref, id, "result", "{\"closed\":true,\"ended\":true}");
+}
+
+fn write_cancelled(h: *Host, w: *std.Io.Writer, session: []const u8, request_id: []const u8) std.Io.Writer.Error!void {
+    try w.writeAll(EVENT_PREFIX ++ "{\"session\":");
+    try quote(w, session);
+    try w.writeAll(",\"type\":\"request.resolved\",\"at\":");
+    try write_at(h, w);
+    try w.print(",\"data\":{{\"request\":{s},\"decision\":\"cancel\"}}}}}}", .{request_id});
+}
+
+// Subscriptions, fan-out and presence.
+
+pub fn find_sub(h: *Host, slot: u32, session: []const u8) ?*Sub {
+    for (h.clients[slot].subs.items) |*sub| {
+        if (std.mem.eql(u8, sub.session, session)) return sub;
+    }
+    return null;
+}
+
+/// Sets the client's cursor of a session, subscribing it when needed. False: no room.
+pub fn set_sub(h: *Host, slot: u32, session: []const u8, last: i64) bool {
+    if (find_sub(h, slot, session)) |sub| {
+        sub.last = last;
+        return true;
+    }
+    const entry = &h.clients[slot];
+    if (entry.subs.items.len >= SUBS_MAX) return false;
+    const copy = h.gpa.dupe(u8, session) catch return false;
+    entry.subs.append(h.gpa, .{ .session = copy, .last = last }) catch {
+        h.gpa.free(copy);
+        return false;
+    };
+    return true;
+}
+
+/// Ends the client's subscription of a session; returns whether it had one.
+pub fn remove_sub(h: *Host, slot: u32, session: []const u8) bool {
+    const entry = &h.clients[slot];
+    for (entry.subs.items, 0..) |sub, index| {
+        if (!std.mem.eql(u8, sub.session, session)) continue;
+        h.gpa.free(sub.session);
+        _ = entry.subs.swapRemove(index);
+        return true;
+    }
+    return false;
+}
+
+/// Queues one event of a subscribed session. Over the output limit a non-durable event (seq
+/// < 0) is dropped; a durable one ends the subscription with `resync` at the last seq sent,
+/// and the other subscribers get presence. A durable event that goes out moves the cursor.
+/// False: the client resynced.
+pub fn queue_event(h: *Host, slot: u32, session: []const u8, line: []const u8, seq: i64) bool {
+    const entry = &h.clients[slot];
+    const used: u64 = entry.outbox.pending_bytes();
+    if (used == 0 or used + line.len + 1 <= h.config.out_limit) {
+        if (seq >= 0) {
+            if (find_sub(h, slot, session)) |sub| sub.last = seq;
+        }
+        push_line(h, h.client_ref(slot), line);
+        return true;
+    }
+    if (seq < 0) return true;
+    resync(h, slot, session);
+    return false;
+}
+
+/// Ends the subscription with `resync {reason: slow, last_seq}`; the client subscribes again
+/// from there.
+pub fn resync(h: *Host, slot: u32, session: []const u8) void {
+    const last = if (find_sub(h, slot, session)) |sub| sub.last else 0;
+    _ = remove_sub(h, slot, session);
+    const w = h.begin();
+    write_resync(h, w, session, last) catch return;
+    push_line(h, h.client_ref(slot), h.written());
+    presence_changed(h, session);
+}
+
+fn write_resync(h: *Host, w: *std.Io.Writer, session: []const u8, last: i64) std.Io.Writer.Error!void {
+    try w.writeAll(EVENT_PREFIX ++ "{\"session\":");
+    try quote(w, session);
+    try w.writeAll(",\"type\":\"resync\",\"at\":");
+    try write_at(h, w);
+    try w.print(",\"data\":{{\"reason\":\"slow\",\"last_seq\":{d}}}}}}}", .{last});
+}
+
+/// Sends one event line to every subscriber of the session; a durable one (seq >= 0) once per
+/// client, in seq order. A client with a snapshot read in flight gets it in its live bridge.
+pub fn fan_out(h: *Host, session: []const u8, line: []const u8, seq: i64) void {
+    for (h.clients, 0..) |*entry, index| {
+        if (!entry.live) continue;
+        const slot: u32 = @intCast(index);
+        if (work.snapshot_buffer(h, slot, session, line, seq)) continue;
+        const sub = find_sub(h, slot, session) orelse continue;
+        if (sub.fence) |fence| {
+            // The snapshot is ahead of the runner's delivery: old partial output.
+            if (seq < 0) continue;
+            if (seq >= fence) sub.fence = null;
+        }
+        if (seq >= 0 and seq <= sub.last) continue;
+        _ = queue_event(h, slot, session, line, seq);
+    }
+}
+
+fn write_presence(h: *Host, w: *std.Io.Writer, session: []const u8) std.Io.Writer.Error!void {
+    try w.writeByte('[');
+    var count: u32 = 0;
+    for (h.clients, 0..) |*entry, slot| {
+        if (!entry.live) continue;
+        if (find_sub(h, @intCast(slot), session) == null) continue;
+        if (count > 0) try w.writeByte(',');
+        count += 1;
+        try w.print("{{\"client\":\"c_{d}\",\"author\":", .{entry.id});
+        try write_author(h, w);
+        try w.print(",\"level\":\"{s}\",\"device\":", .{@tagName(entry.level)});
+        try quote(w, entry.device);
+        try w.writeAll(",\"since\":");
+        try quote(w, entry.since[0..entry.since_len]);
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
+}
+
+/// Sends presence.updated to the session's subscribers: a client subscribed, unsubscribed,
+/// resynced or left. The event has no seq and is not stored.
+pub fn presence_changed(h: *Host, session: []const u8) void {
+    const w = h.begin();
+    (struct {
+        fn build(host: *Host, out: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!void {
+            try out.writeAll(EVENT_PREFIX ++ "{\"session\":");
+            try quote(out, name);
+            try out.writeAll(",\"type\":\"presence.updated\",\"at\":");
+            try write_at(host, out);
+            try out.writeAll(",\"data\":");
+            try write_presence(host, out, name);
+            try out.writeAll("}}");
+        }
+    }).build(h, w, session) catch return;
+    // The line is copied: queue_event may build a resync line in the same buffer.
+    const line = h.gpa.dupe(u8, h.written()) catch return;
+    defer h.gpa.free(line);
+    for (h.clients, 0..) |*entry, index| {
+        if (!entry.live) continue;
+        const slot: u32 = @intCast(index);
+        if (find_sub(h, slot, session) == null) continue;
+        _ = queue_event(h, slot, session, line, -1);
+    }
+}
+
+fn participants(h: *Host, ref: Ref, session: []const u8, id: []const u8) void {
+    const w = h.begin();
+    (struct {
+        fn build(host: *Host, out: *std.Io.Writer, id_text: []const u8, name: []const u8) std.Io.Writer.Error!void {
+            try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"presence\":", .{id_text});
+            try write_presence(host, out, name);
+            try out.writeAll("}}");
+        }
+    }).build(h, w, id, session) catch return;
+    push_line(h, ref, h.written());
+}
+
+fn unsubscribe(h: *Host, ref: Ref, session: []const u8, id: []const u8) void {
+    work.snapshot_cancel(h, ref, session, true);
+    if (remove_sub(h, ref.slot, session)) presence_changed(h, session);
+    reply_raw(h, ref, id, "result", "{}");
+}

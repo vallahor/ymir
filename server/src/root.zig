@@ -41,6 +41,15 @@ pub const runner = struct {
     pub const process = @import("runner/process.zig");
 };
 
+/// The host: client connections, routing to the session runners, fan-out and subscribe reads.
+pub const host = struct {
+    pub const host = @import("host/host.zig");
+    pub const runners = @import("host/runners.zig");
+    pub const work = @import("host/work.zig");
+    pub const records = @import("host/records.zig");
+    pub const serve = @import("host/serve.zig");
+};
+
 test {
     _ = sqlite;
     _ = store;
