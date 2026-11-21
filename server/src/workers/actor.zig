@@ -582,6 +582,30 @@ pub const Actor = struct {
         return total;
     }
 
+    /// The totals of `index` and of every run under it (its children, their children, ...):
+    /// the subtree of the end notice.
+    pub fn subtree_usage(actor: *Actor, index: u32) run_module.Usage {
+        const id = actor.get(index).id;
+        var total: run_module.Usage = .{};
+        for (0..actor.entries.items.len) |i| {
+            var current: u32 = @intCast(i);
+            var depth: u32 = 0;
+            while (depth < DEPTH_MAX) : (depth += 1) {
+                if (current == index) {
+                    total.add(actor.get(@intCast(i)).usage());
+                    break;
+                }
+                const parent = actor.get(current).parent;
+                if (std.mem.eql(u8, parent, id)) {
+                    total.add(actor.get(@intCast(i)).usage());
+                    break;
+                }
+                current = actor.find(parent) orelse break;
+            }
+        }
+        return total;
+    }
+
     fn tree_max(actor: *const Actor, session: []const u8) ?u32 {
         for (actor.config.trees) |tree| {
             if (std.mem.eql(u8, tree.root, session)) return tree.max;

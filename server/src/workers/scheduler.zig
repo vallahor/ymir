@@ -109,14 +109,16 @@ pub const LIMIT_PREFIX = "[ymir limit] ";
 
 /// The end notice the parent reads (04 §2.4). Readers match the prefix `[ymir_worker ` and
 /// "(runId `": keep the text byte for byte. `answer` is the run's full last answer.
-pub fn end_text(gpa: std.mem.Allocator, run: *const Run, answer: []const u8, config: actor_module.Config) error{OutOfMemory}![]u8 {
+/// `subtree`: the totals of the run and every run under it; the token count and the
+/// subtree cost come from them, the own cost from the run.
+pub fn end_text(gpa: std.mem.Allocator, run: *const Run, subtree: run_module.Usage, answer: []const u8, config: actor_module.Config) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    end_text_write(&out.writer, run, answer, config) catch return error.OutOfMemory;
+    end_text_write(&out.writer, run, subtree, answer, config) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
-fn end_text_write(w: *std.Io.Writer, run: *const Run, answer: []const u8, config: actor_module.Config) std.Io.Writer.Error!void {
+fn end_text_write(w: *std.Io.Writer, run: *const Run, subtree: run_module.Usage, answer: []const u8, config: actor_module.Config) std.Io.Writer.Error!void {
     const head = switch (run.state) {
         .done => "completed",
         .cancelled => "cancelled",
@@ -138,10 +140,10 @@ fn end_text_write(w: *std.Io.Writer, run: *const Run, answer: []const u8, config
     };
     if (run.group.len != 0) try w.print("\n\nGroup \"{s}\" ({t}).", .{ run.group, run.strategy });
     const active_s = @divTrunc(@max(run.ended_ms - run.started_ms, 0), 1000);
-    try w.print("\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ", .{ run.turns, run.input + run.output, active_s });
+    try w.print("\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ", .{ run.turns, subtree.input + subtree.output, active_s });
     try cost_text(w, run.cost);
     try w.writeAll("; subtree: ");
-    try cost_text(w, run.cost);
+    try cost_text(w, subtree.cost);
     try w.writeAll(" (excludes summaries and keepwarm)");
     if (answer.len != 0) try w.print("\n\n{s}", .{answer});
 }
@@ -396,7 +398,7 @@ pub const Scheduler = struct {
         const recipient = run.parent;
         const answer = (try db_module.run_answer(scheduler.db, gpa, run.id)) orelse try gpa.dupe(u8, "");
         defer gpa.free(answer);
-        const text = try end_text(gpa, run, if (answer.len != 0) answer else run.result, scheduler.actor.config);
+        const text = try end_text(gpa, run, scheduler.actor.subtree_usage(index), if (answer.len != 0) answer else run.result, scheduler.actor.config);
         defer gpa.free(text);
         const now = scheduler.clock.wall_ms();
         // A consultant's answer is its caller's tool result: the notice is read history, and
@@ -572,6 +574,32 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqualStrings("ymir", mails[0].sender);
     try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
     try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\nUsage: 1 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+}
+
+test "workers scheduler: the end notice's subtree cost and tokens add the child runs; own is the run's" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const p = try s.start(try new_run("yw_p", "sup:s1", false));
+    const c = try s.start(try new_run("yw_c", "yw_p", false));
+    const g = try s.start(try new_run("yw_g", "yw_c", false));
+    const other = try s.start(try new_run("yw_o", "sup:s1", false));
+    try s.send(.{ .usage = .{ .run = p, .call = .{ .input = 10, .output = 5, .cost = 0.25, .calls = 1 } } });
+    try s.send(.{ .usage = .{ .run = c, .call = .{ .input = 100, .output = 20, .cost = 0.5, .calls = 1 } } });
+    try s.send(.{ .usage = .{ .run = g, .call = .{ .input = 1, .output = 1, .cost = 1.0, .calls = 1 } } });
+    try s.send(.{ .usage = .{ .run = other, .call = .{ .input = 1000, .output = 1000, .cost = 8.0, .calls = 1 } } });
+    try s.send(.{ .turn_ended = .{ .run = g, .end = .{ .done = "g" } } });
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "c" } } });
+    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .done = "p" } } });
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    // Own: the run's cost. Subtree: the run and its child and grandchild, not the sibling.
+    try testing.expect(std.mem.find(u8, mails[0].text, "answer cost own: reported $0.25;") != null);
+    try testing.expect(std.mem.find(u8, mails[0].text, "subtree: reported $1.75 (excludes summaries and keepwarm)") != null);
+    // The token count is the subtree's: 15 + 120 + 2.
+    try testing.expect(std.mem.find(u8, mails[0].text, "Usage: 1 turns, 137 tokens,") != null);
 }
 
 test "workers scheduler: a run's end lets its claims go; the next in line gets them" {
