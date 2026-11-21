@@ -215,7 +215,9 @@ steps:
 1. The source limit: a source over 1 MiB (`server/src/codemode/codemode.zig:SOURCE_MAX`) runs nothing.
 2. The syntax gate: a syntax error runs nothing. The result starts with `[syntax error: no code ran]`.
 3. The static check (`server/src/codemode/static_check.zig:check`): a call to a tool that the catalog does not
-   have runs nothing. At most 8 problems are shown (`server/src/codemode/static_check.zig:PROBLEMS_SHOWN`).
+   have runs nothing. A helper call with a literal field that the helper does not take runs nothing
+   (`server/src/codemode/static_check.zig:unknown_field`). `tools.NAME` of a helper name is that helper. At most 8
+   problems are shown (`server/src/codemode/static_check.zig:PROBLEMS_SHOWN`).
 4. The pre-run check of the policy (`server/src/policy/prerun.zig`): a call with literal arguments that the policy
    refuses stops the script before its first call.
 
@@ -268,6 +270,33 @@ call's item starts when the call runs.
 Both read and write through the catalog, so the policy applies to each file. `read_all(path)` gives the bytes of a
 file.
 
+**Helpers.** The helpers are native Zig built-ins in the global table (`server/src/codemode/helpers.zig:setup`); no Lua
+code runs before a script. `tools.NAME` of a helper is the same helper, unless a catalog tool has that name. The closed
+set of names is `server/src/codemode/helpers.zig:Helper`; the fields, the usage line and the return text of each helper
+are comptime tables (`server/src/codemode/helpers.zig:SPECS`). `signature(name)` gives the usage line, `contract(name)`
+the same as a table. An error of a helper called from the script names the line of that call
+(`[string "codemode"]:N:`). A named field one edit from a field that is not given is taken as that field (`pth` as
+`path`); another unknown field is an error that lists the fields. A text result of a helper prints as its `text`, and
+its methods are the string functions (`r:match(p)`).
+
+- Data: `pick`, `lines`, `read_lines`, `around`, `region`, `outline`, `refs`, `where`, `read_all`, `read_json`,
+  `jsonl`, `fmt`, `signature`, `contract`, `replace_all`, `edit_files`. `lines`, `read_lines`, `read_json` and `jsonl`
+  read the exact bytes of a file (a raw read). `region`, `outline`, `refs` and `where` raise "not available in this
+  server yet": the server has no code outline tool.
+- Processes and checks: `check`, `tests`, `gate`, `steps`, `tail`, `wait_for`, `procs`, `headless`. `steps`, `tail`,
+  `wait_for` and `procs` run `tools.bash`. `wait_for` waits for a match in a log (`path`) or in the output of a command
+  (`command`), or for a process to end (`pid`); `job` (an owned background job) raises "not available in this server
+  yet". `check`, `tests`, `gate` and `headless` call the tool of the same name and
+  raise "not available in this server yet" when the catalog has no such tool.
+- Flow: `parallel`, `await`, `outcome`. The calls of a script run in order: `parallel` calls each function and keeps
+  its first value. `outcome()` gives the details of the last call.
+- Coordination: `wait`, `start`, `plan`, `close`, `review`, `msg`, `query`, `me`, `parent`, `children`, `siblings`,
+  `db`, `transcript`. They bind through an interface passed in (`server/src/codemode/helpers.zig:Coordination`).
+  Without it each raises "NAME: not available in this server yet".
+
+A list of a helper result encodes as `[]` also when it is empty; `json.encode({})` gives `{}`. In the arguments of a
+tool call an empty table is an empty list (`accept={}` is sent as `"accept":[]`).
+
 **Scout.** `tools.scout` reads the project once and runs 1 to 8 queries over at most 4 roots
 (`server/src/scout/query.zig:QUERIES_MAX`, `server/src/scout/query.zig:ROOTS_MAX`). The ops are orient, files, symbols,
 body, occurrences, references and definition (`server/src/scout/packet.zig:Op`). A query can take the hits of an
@@ -295,6 +324,7 @@ grammar and no language server yet, so the block is empty today.
 The tests: `server/src/codemode/codemode_test.zig` "codemode: an unread structured failure stops the next call with an effect; reads still run",
 `server/src/codemode/codemode_test.zig` "codemode stream: reads start while the arguments stream; effects wait; a read after a write runs again",
 `server/src/codemode/file_helpers_test.zig` "file helpers: replace_all kinds keep code, comment or string matches",
+`server/src/codemode/helpers_test.zig` "codemode helpers: the coordination helpers bind through the interface passed in",
 `server/src/scout/scout_test.zig` "scout tool: a result starts with its recall id; recall checks the session and the files" and
 `server/src/agent/agent_test.zig` "agent core: a tooling change sends one notice and keeps the prefix".
 
