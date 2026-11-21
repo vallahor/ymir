@@ -17,6 +17,8 @@ const trace_module = @import("trace.zig");
 const cap = @import("../harness/cap.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const resume_module = @import("resume.zig");
+const explore = @import("../harness/explore.zig");
+const harness_files = @import("../harness/files.zig");
 
 pub const NAME = "codemode";
 
@@ -106,6 +108,19 @@ pub const AgentTool = struct {
         for (&tool.streams) |*slot| tool.end_stream(slot);
         tool.kept.deinit();
         tool.gpa.free(tool.explore.request);
+    }
+
+    /// The `<start_evidence>` section of a worker's start notice for the latest request (its
+    /// brief); `mapped`: the notice holds a <scout_map>. It takes the request's one block, so the
+    /// brief's first search gets no second one. "" when there is nothing to say.
+    pub fn start_evidence(tool: *AgentTool, arena: Allocator, mapped: bool, stop: *const std.atomic.Value(bool)) Allocator.Error![]const u8 {
+        const folder = tool.root();
+        var body: []const u8 = "";
+        if (folder.len > 0 and tool.explore.request.len > 0 and !tool.explore.done.swap(true, .acq_rel)) {
+            const context: harness_files.Context = .{ .io = tool.io, .root = folder, .finder = tool.explore.finder };
+            body = try explore.handoff_block(arena, &context, tool.explore.request, stop);
+        }
+        return explore.start_section(arena, body, mapped);
     }
 
     /// A new request: its first grep or scout gets the explore block. No memory: no block.

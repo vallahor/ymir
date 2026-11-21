@@ -500,11 +500,16 @@ pub fn first_block(arena: Allocator, context: *const files.Context, request: []c
     return block(arena, context, dir, names(request, &buffer), try folders(arena, context, request), stop, .next);
 }
 
-/// The `<start_evidence>` section of a worker's start notice for its brief; `mapped`: the notice
-/// holds a <scout_map>. "" when there is nothing to say.
-pub fn start_section(arena: Allocator, context: *const files.Context, brief: []const u8, mapped: bool, stop: Stop) Allocator.Error![]const u8 {
+/// The handoff block of a worker's brief: its definitions, read from the whole checkout.
+pub fn handoff_block(arena: Allocator, context: *const files.Context, brief: []const u8, stop: Stop) Allocator.Error![]const u8 {
     var buffer: [NAMES_MAX][]const u8 = undefined;
-    const body = try block(arena, context, ".", names(brief, &buffer), try folders(arena, context, brief), stop, .handoff);
+    return block(arena, context, ".", names(brief, &buffer), try folders(arena, context, brief), stop, .handoff);
+}
+
+/// The `<start_evidence>` section of a worker's start notice around `body` (handoff_block, or
+/// "" when the brief's block was shown); `mapped`: the notice holds a <scout_map>. "" when there
+/// is nothing to say.
+pub fn start_section(arena: Allocator, body: []const u8, mapped: bool) Allocator.Error![]const u8 {
     if (body.len == 0 and !mapped) return "";
     return std.mem.concat(arena, u8, &.{ HANDOFF_HEAD, if (mapped) HANDOFF_MAPPED else "", body, HANDOFF_END });
 }
@@ -854,6 +859,7 @@ test "harness explore: the start section holds the bodies, what they use, the te
     try fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
+    const body = try handoff_block(arena, &fixture.context, "Change add_two.", null);
     try testing.expectEqualStrings(HANDOFF_HEAD ++ HANDOFF_MAPPED ++ HEAD ++
         \\src/a/a.zig:3-5 function add_two (tests: src/a/a_test.zig)
         \\3: pub fn add_two(n: u32) u32 {
@@ -872,7 +878,12 @@ test "harness explore: the start section holds the bodies, what they use, the te
     ++ HANDOFF_NEXT ++
         \\text(refs{name="add_two",path="src/a"})
         \\
-    ++ HANDOFF_END, try start_section(arena, &fixture.context, "Change add_two.", true, null));
-    try testing.expectEqualStrings(HANDOFF_HEAD ++ HANDOFF_MAPPED ++ HANDOFF_END, try start_section(arena, &fixture.context, "Change nothing.", true, null));
-    try testing.expectEqualStrings("", try start_section(arena, &fixture.context, "Change nothing.", false, null));
+    ++ HANDOFF_END, try start_section(arena, body, true));
+    // Not mapped: no mapped line.
+    try testing.expect(std.mem.find(u8, try start_section(arena, body, false), HANDOFF_MAPPED) == null);
+    // An empty block in a mapped notice still says the map is current.
+    try testing.expectEqualStrings("", try handoff_block(arena, &fixture.context, "Change nothing.", null));
+    try testing.expectEqualStrings(HANDOFF_HEAD ++ HANDOFF_MAPPED ++ HANDOFF_END, try start_section(arena, "", true));
+    // An empty block and no map: no section.
+    try testing.expectEqualStrings("", try start_section(arena, "", false));
 }
