@@ -157,6 +157,8 @@ test "lsp config: a server from the table, a shared server id, and the reasons f
     try testing.expectEqualStrings("typescript-language-server", tsx.command[0]);
     // lsp_id is the language the server gets.
     try testing.expectEqualStrings("c", (try of_path(arena, &table, "x.h")).config.language);
+    // Without lsp_id, the server gets the entry id.
+    try testing.expectEqualStrings("odin", odin.language);
     // No lsp entry, and no language at all.
     try testing.expect(std.mem.find(u8, (try of_path(arena, &table, "build.zig")).missing, "no language server for zig") != null);
     try testing.expect(std.mem.find(u8, (try of_path(arena, &table, "notes.qqq")).missing, "no language in the language table") != null);
