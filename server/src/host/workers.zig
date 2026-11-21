@@ -20,6 +20,7 @@ const actor_module = @import("../workers/actor.zig");
 const wire = @import("../workers/wire.zig");
 const child_module = @import("../process/child.zig");
 const paths = @import("../platform/paths.zig");
+const pin_module = @import("../workers/pin.zig");
 
 const Scheduler = scheduler_module.Scheduler;
 const Run = run_module.Run;
@@ -67,6 +68,14 @@ pub const Project = struct {
     db: db_module.Db = undefined,
     scheduler: Scheduler = undefined,
     prep: prep_module.Prep = undefined,
+    /// The pinned worker runner binary of this host's build; empty: the unpinned path.
+    exe: [pin_module.PATH_MAX]u8 = undefined,
+    exe_len: u32 = 0,
+
+    /// The binary a worker runner of this project starts from.
+    fn runner_exe(project: *const Project) []const u8 {
+        return if (project.exe_len > 0) project.exe[0..project.exe_len] else project.h.config.worker_exe;
+    }
 };
 
 const RUNNERS: scheduler_module.Runners.VTable = .{ .spawn = spawn, .kill = kill };
@@ -123,10 +132,38 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
         .ring = .{ .context = project, .ring_fn = ring },
     });
     if (h.bell) |*bell| db_module.bell_put(db, bell.port(), requests.HOST, own_pid()) catch {};
+    pin_exe(h, project, root);
     _ = project.scheduler.recover() catch {};
     serve(project);
     start_pending(h);
     return true;
+}
+
+/// Pins the worker runner binary in `<root>/.ymir/local/bin/<build id>/`, so a worker that
+/// starts after a rebuild still runs this host's build. A failure writes one stderr line and
+/// leaves the unpinned path. With no other host on project.db, the older pins are removed.
+fn pin_exe(h: *Host, project: *Project, root: []const u8) void {
+    project.exe_len = 0;
+    const exe = h.config.worker_exe;
+    if (exe.len == 0) return;
+    const workers_dir = paths.project_file(h.gpa, .native, root, .state) catch return pin_failed(exe);
+    defer h.gpa.free(workers_dir);
+    const stat = std.Io.Dir.cwd().statFile(h.io, exe, .{}) catch return pin_failed(exe);
+    var id_buffer: [128]u8 = undefined;
+    const id = pin_module.build_id(&id_buffer, h.config.build, stat) catch return pin_failed(exe);
+    const pinned = pin_module.pin(h.io, &project.exe, workers_dir, exe, id, @intCast(@max(0, own_pid()))) catch return pin_failed(exe);
+    project.exe_len = @intCast(pinned.len);
+    if (h.bell == null) return;
+    var ports_buffer: [2]u16 = undefined;
+    const ports = db_module.bell_ports(project.db, requests.HOST, &ports_buffer) catch return;
+    if (ports.len == 1) _ = pin_module.prune(h.io, workers_dir, id);
+}
+
+fn pin_failed(exe: []const u8) void {
+    var buffer: [256]u8 = undefined;
+    var stderr = std.Io.File.stderr().writerStreaming(std.Options.debug_io, &buffer);
+    stderr.interface.print("ymir-server: the worker runner {s} was not pinned; workers start from it\n", .{exe}) catch {};
+    stderr.interface.flush() catch {};
 }
 
 fn close(h: *Host, project: *Project) void {
@@ -320,7 +357,7 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
         return;
     };
     const run = project.scheduler.actor.get(index);
-    if (h.config.worker_exe.len == 0) {
+    if (project.runner_exe().len == 0) {
         proc.start_error = "this host has no worker runner binary";
         proc.state = .ended;
         return;
@@ -345,7 +382,7 @@ fn start_options(arena: std.mem.Allocator, h: *Host, project: *Project, run: *co
     const session_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
     const cwd = if (run.worktree and run.wt_path.len > 0) run.wt_path else if (run.cwd.len > 0) run.cwd else root;
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ h.config.worker_exe, "--run", "--worker", "--session", run.id, "--cwd", cwd, "--session-db", session_db });
+    try argv.appendSlice(arena, &.{ project.runner_exe(), "--run", "--worker", "--session", run.id, "--cwd", cwd, "--session-db", session_db });
     if (run.model.len > 0) try argv.appendSlice(arena, &.{ "--model", run.model });
     var env: std.ArrayList([]const u8) = .empty;
     for (h.config.worker_env) |entry| {

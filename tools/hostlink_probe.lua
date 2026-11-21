@@ -4,7 +4,7 @@
 --
 -- BIN is the ymir-server binary under test. Each case starts `BIN fake-provider`, then a host with a private HOME
 -- and `--state` root under /tmp, connects to its socket and drives sessions with the wire methods. Nothing of the
--- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan workers (default: all). The other probe
+-- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan workers pin (default: all). The other probe
 -- cases need more workers (parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
 -- fallback, sidebar, endtrash, btw, fork, oracle, two, codemode, engine, order, stream); the script prints them as
 -- skipped. Prints `ok CASE` or `FAIL CASE: why`; exit 0 when every case passed, 1 when one failed, 2 on a usage error.
@@ -20,7 +20,7 @@ if path.sep == "\\" then
   os.exit(0)
 end
 
-local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers" }
+local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin" }
 local SKIPPED = {
   parallel = "needs workers (P7)",
   claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
@@ -53,10 +53,11 @@ end
 
 -- A host on a fresh HOME and state root of the case, with the fake provider as the model. `extra`: more
 -- environment for the host (nil: none).
-local function host_start(home, url, extra)
+-- `exe`: the host binary (nil: BIN).
+local function host_start(home, url, extra, exe)
   local env = { HOME = home, YMIR_PROVIDER_FAKE_URL = url, YMIR_PROVIDER_FAKE_MODELS = "m", YMIR_MODEL = "fake/m" }
   for k, v in pairs(extra or {}) do env[k] = v end
-  local host = assert(proc.spawn({ bin, "--host", "--listen", "unix:" .. path.join(home, "s"),
+  local host = assert(proc.spawn({ exe or bin, "--host", "--listen", "unix:" .. path.join(home, "s"),
     "--state", path.join(home, "state") }, { cwd = home, env = env }))
   local ready = host:read_line(10000)
   local socket = ready and ready:match("^ready unix:(%S+)$")
@@ -301,6 +302,47 @@ local function case_workers(home, project)
   print(("workers: workers/start reply %.1f ms; the worker's turn and its end notice through the host"):format(reply_ms))
 end
 
+-- The state and the result of run `run` once it ended (nil, nil after WAIT_MS).
+local function run_end(project, run)
+  local deadline = time.now() + WAIT_MS / 1000
+  while time.now() < deadline do
+    local rows = project_rows(project, ("SELECT state, data FROM run WHERE id = '%s'"):format(run))
+    local state = rows and rows[1] and rows[1][1]
+    if state == "done" or state == "failed" or state == "cancelled" then return state, rows[1][2] end
+    time.sleep(0.05)
+  end
+end
+
+-- pin: the host runs from a copy of BIN. Its first worker pins the binary in the project's .ymir/local/bin/<build
+-- id>/; the copy is then removed, and the next worker still starts, from the pin.
+local function case_pin(home, project)
+  local exe = path.join(home, "ymir-server")
+  local copied = proc.run({ "cp", bin, exe })
+  if not copied.ok then return "cp: " .. tostring(copied.error) end
+  local fake, url = fake_start({ "--text", "PINNED" })
+  local host, socket = host_start(home, url, nil, exe)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local first = c:call("workers/start", { session = session, task = "one" }).session
+  local first_state, first_data = run_end(project, first)
+  local pins = {}
+  local bin_dir = path.join(project, ".ymir", "local", "bin")
+  for _, id in ipairs(fs.list(bin_dir) or {}) do
+    if fs.exists(path.join(bin_dir, id, "ymir-server")) then pins[#pins + 1] = id end
+  end
+  fs.remove_tree(exe)
+  local second = c:call("workers/start", { session = session, task = "two" }).session
+  local second_state, second_data = run_end(project, second)
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if first_state ~= "done" then return "the first run is " .. tostring(first_state) .. ": " .. tostring(first_data) end
+  if #pins ~= 1 then return "pins in " .. bin_dir .. ": " .. #pins end
+  if second_state ~= "done" then
+    return "the run after the binary was removed is " .. tostring(second_state) .. ": " .. tostring(second_data)
+  end
+end
+
 -- The ymir-server processes (host and runners) whose command line names `state`.
 local function processes_of(state)
   local r = proc.run({ "pgrep", "-f", state })
@@ -342,7 +384,7 @@ end
 
 assert(fs.mkdir(base))
 local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan,
-  workers = case_workers }
+  workers = case_workers, pin = case_pin }
 for _, name in ipairs(CASES) do
   if want(name) then run_case(name, bodies[name]) end
 end
