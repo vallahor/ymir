@@ -99,6 +99,8 @@ pub const Request = struct {
     symbol: []const u8 = "",
     /// 1-based byte column on `line` when there is no symbol; 0: the first non-blank byte.
     column: u32 = 0,
+    /// The wait of this call at most, for a server start and for the request; 0: the client's.
+    within_ns: u64 = 0,
 };
 
 /// One row: a place and its text.
@@ -113,6 +115,10 @@ pub const Item = struct {
 
 pub const Source = enum { server, finder, none };
 
+/// Why a server did not answer: none is configured or installed, it did not start or
+/// initialize, it did not answer in time, or the call failed otherwise.
+pub const Outcome = enum { answered, unavailable, startup, timeout, failed };
+
 pub const Answer = struct {
     /// The text a model reads.
     text: []const u8,
@@ -122,7 +128,15 @@ pub const Answer = struct {
     failed: bool = false,
     /// Who answered: the language server, the definition finder, or nobody.
     source: Source = .none,
+    outcome: Outcome = .answered,
+    /// Unavailable: why no server answers, in a few words.
+    reason: []const u8 = "",
 };
+
+/// `limit` capped by a call's wait (0: no cap).
+fn capped(limit: u64, within_ns: u64) u64 {
+    return if (within_ns == 0) limit else @min(limit, within_ns);
+}
 
 pub const Options = struct {
     gpa: Allocator,
@@ -220,15 +234,16 @@ pub const Client = struct {
         };
         const root = try root_of(arena, client.options.io, client.options.workspace, absolute, config.markers);
         var notes: std.ArrayList(u8) = .empty;
-        const index = try client.session_of(arena, config, program, root, &notes) orelse {
+        const index = try client.session_of(arena, config, program, root, capped(client.options.init_ns, request.within_ns), &notes) orelse {
             if (IS_WINDOWS) return client.fallback(arena, request, absolute, data, "language servers do not run on Windows yet");
-            return .{ .text = notes.items, .failed = true };
+            return .{ .text = notes.items, .failed = true, .outcome = .startup };
         };
         var answer = client.exchange(arena, index, config, request, absolute, data) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Closed, error.Timeout, error.BadMessage => |broken_err| {
                 const line = try client.broken(arena, index, broken_err, METHODS.get(request.kind));
-                return .{ .text = try std.mem.concat(arena, u8, &.{ notes.items, line }), .failed = true };
+                const outcome: Outcome = if (broken_err == error.Timeout) .timeout else .failed;
+                return .{ .text = try std.mem.concat(arena, u8, &.{ notes.items, line }), .failed = true, .outcome = outcome };
             },
         };
         if (notes.items.len > 0) answer.text = try std.mem.concat(arena, u8, &.{ notes.items, answer.text });
@@ -245,7 +260,7 @@ pub const Client = struct {
 
     /// The session of (server, root), started and initialized when there is none. Null: it
     /// did not start; `notes` says why. A server that ended since the last call adds a line.
-    fn session_of(client: *Client, arena: Allocator, config: config_module.Config, program: []const u8, root: []const u8, notes: *std.ArrayList(u8)) Allocator.Error!?usize {
+    fn session_of(client: *Client, arena: Allocator, config: config_module.Config, program: []const u8, root: []const u8, init_ns: u64, notes: *std.ArrayList(u8)) Allocator.Error!?usize {
         const servers = client.options.servers;
         for (client.sessions.items, 0..) |*session, index| {
             if (!std.mem.eql(u8, session.server, config.server) or !std.mem.eql(u8, session.root, root)) continue;
@@ -279,7 +294,7 @@ pub const Client = struct {
         };
         client.sessions.appendAssumeCapacity(.{ .server = server, .root = root_copy, .id = started.id, .socket = started.socket });
         const index = client.sessions.items.len - 1;
-        client.initialize(arena, index, config) catch |err| switch (err) {
+        client.initialize(arena, index, config, init_ns) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Closed, error.Timeout, error.BadMessage => |broken_err| {
                 try notes.appendSlice(arena, try client.broken(arena, index, broken_err, "initialize"));
@@ -289,13 +304,13 @@ pub const Client = struct {
         return index;
     }
 
-    fn initialize(client: *Client, arena: Allocator, index: usize, config: config_module.Config) (Allocator.Error || Broken)!void {
+    fn initialize(client: *Client, arena: Allocator, index: usize, config: config_module.Config, init_ns: u64) (Allocator.Error || Broken)!void {
         const session = &client.sessions.items[index];
         const root_uri = try uri_of(arena, session.root);
         const params = try std.fmt.allocPrint(arena,
             \\{{"processId":null,"rootUri":{f},"rootPath":{f},"workspaceFolders":[{{"uri":{f},"name":{f}}}],"initializationOptions":{s},"capabilities":{{"textDocument":{{"synchronization":{{"didSave":false}},"definition":{{"linkSupport":true}},"references":{{}},"hover":{{"contentFormat":["plaintext","markdown"]}},"documentSymbol":{{"hierarchicalDocumentSymbolSupport":true}},"publishDiagnostics":{{"versionSupport":true}},"diagnostic":{{}}}},"workspace":{{"configuration":true,"workspaceFolders":true}}}}}}
         , .{ json_string(root_uri), json_string(session.root), json_string(root_uri), json_string(std.fs.path.basename(session.root)), config.init_json });
-        const deadline = client.options.clock.monotonic_ns() +| client.options.init_ns;
+        const deadline = client.options.clock.monotonic_ns() +| init_ns;
         const result = try client.call(arena, index, "initialize", params, deadline);
         if (field(result, "capabilities")) |capabilities| {
             if (field(capabilities, "diagnosticProvider")) |provider| client.sessions.items[index].pull = switch (provider) {
@@ -309,7 +324,7 @@ pub const Client = struct {
 
     /// Sends the file (open or changed), then asks the request's question.
     fn exchange(client: *Client, arena: Allocator, index: usize, config: config_module.Config, request: Request, absolute: []const u8, data: []const u8) (Allocator.Error || Broken)!Answer {
-        const deadline = client.options.clock.monotonic_ns() +| client.options.request_ns;
+        const deadline = client.options.clock.monotonic_ns() +| capped(client.options.request_ns, request.within_ns);
         const uri = try uri_of(arena, absolute);
         const synced = try client.sync(arena, index, config.language, uri, data, deadline);
         const shown = client.shown_path(absolute);
@@ -579,13 +594,13 @@ pub const Client = struct {
 
     fn fallback(client: *Client, arena: Allocator, request: Request, absolute: []const u8, data: []const u8, why: []const u8) Allocator.Error!Answer {
         const shown = client.shown_path(absolute);
-        const finder = client.options.fallback orelse return .{ .text = try std.fmt.allocPrint(arena, "lsp: {s}; no definition finder answers.\n", .{why}), .failed = true };
+        const finder = client.options.fallback orelse return .{ .text = try std.fmt.allocPrint(arena, "lsp: {s}; no definition finder answers.\n", .{why}), .failed = true, .outcome = .unavailable, .reason = why };
         var items: std.ArrayList(Item) = .empty;
         var cut = false;
         const lines = try line_finder.split_lines(arena, data);
         const name = last_part(request.symbol);
         switch (request.kind) {
-            .diagnostics => return .{ .text = try std.fmt.allocPrint(arena, "lsp: {s}; no diagnostics without a language server (use check{{}}).\n", .{why}), .failed = true },
+            .diagnostics => return .{ .text = try std.fmt.allocPrint(arena, "lsp: {s}; no diagnostics without a language server (use check{{}}).\n", .{why}), .failed = true, .outcome = .unavailable, .reason = why },
             .definition, .hover, .symbols => {
                 const defs = try finder.defs(arena, absolute, data) orelse &.{};
                 for (defs) |d| {
@@ -614,7 +629,7 @@ pub const Client = struct {
         }
         const head = try std.fmt.allocPrint(arena, "lsp: {s}; tree-sitter or the line finder answers, by syntax only.\n", .{why});
         const body = try render(arena, request.kind, shown, "syntax", items.items, cut);
-        return .{ .text = try std.mem.concat(arena, u8, &.{ head, body }), .items = items.items, .truncated = cut, .source = .finder };
+        return .{ .text = try std.mem.concat(arena, u8, &.{ head, body }), .items = items.items, .truncated = cut, .source = .finder, .outcome = .unavailable, .reason = why };
     }
 };
 

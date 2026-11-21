@@ -55,6 +55,7 @@ const Fixture = struct {
         try fixture.tmp.dir.writeFile(io, .{ .sub_path = "ws/m.lua", .data = "local function alpha()\n  return beta(alpha)\nend\n" });
         try fixture.tmp.dir.writeFile(io, .{ .sub_path = "ws/sub/fake.json", .data = "{}" });
         try fixture.tmp.dir.writeFile(io, .{ .sub_path = "ws/z.zig", .data = "fn alpha() void {\n    _ = alpha;\n}\n" });
+        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "ws/h.py", .data = "def alpha():\n    return alpha\n" });
         const base = try paths.real_path(arena, io, try fixture.tmp.dir.realPathFileAlloc(io, ".", arena));
         fixture.workspace = try std.fs.path.join(arena, &.{ base, "ws" });
         // The build gives a path relative to the build root; the servers start in the workspace.
@@ -67,8 +68,9 @@ const Fixture = struct {
             \\ {{"id":"fake-pull","extensions":[".fkp"],"lsp":{{"id":"fake-pull","command":[{f},"pull"]}}}},
             \\ {{"id":"fake-pull-fail","extensions":[".fkf"],"lsp":{{"id":"fake-pull-fail","command":[{f},"pull_fail"]}}}},
             \\ {{"id":"lua","lsp":{{"id":"lua-missing","command":["ymir-no-such-language-server"]}}}},
-            \\ {{"id":"zig","lsp":{{"id":"fake-zig","command":[{f},"serve"]}}}}]
-        , .{ fake, fake, fake, fake, fake, fake, fake })});
+            \\ {{"id":"zig","lsp":{{"id":"fake-zig","command":[{f},"serve"]}}}},
+            \\ {{"id":"python","lsp":{{"id":"fake-python-hang","command":[{f},"hang"]}}}}]
+        , .{ fake, fake, fake, fake, fake, fake, fake, fake })});
         try fixture.servers.start(.{
             .gpa = testing.allocator,
             .io = io,
@@ -253,7 +255,7 @@ test "lsp tool: codemode calls lsp{} and tools.lsp through the lsp catalog; a ba
     try expect_contains(result.text, "]:4: lsp: unknown action rename;");
 }
 
-test "lsp scout: references come from the language server; without one, syntax answers and says why" {
+test "lsp scout: a confirmed answer has no LSP row; an unavailable, late or spent server gives its row" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init(.{});
@@ -266,12 +268,31 @@ test "lsp scout: references come from the language server; without one, syntax a
     defer finder_state.deinit();
     var scout: scout_tool.Scout = .{ .io = testing.io, .tree = disk.tree(), .finder = finder_state.finder(), .store = null, .session = "", .semantic = lsp_tool.semantic() };
     const arena = fixture.arena_state.allocator();
+    // Confirmed rows: no LSP account line, and no text Odin does not have.
     const semantic = try scout.call(arena,
         \\{"path":"z.zig","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
     , false);
-    try expect_contains(semantic.text, query.SEMANTIC_LINE);
+    try testing.expect(std.mem.find(u8, semantic.text, "[LSP ") == null);
+    try testing.expect(std.mem.find(u8, semantic.text, "References from the language server.") == null);
+    try testing.expect(std.mem.find(u8, semantic.text, "semantic; references the language server resolved") == null);
+    // No server: the row `[LSP <path>: <status>; <detail>; <recovery>]`, and syntax answers.
     const syntax = try scout.call(arena,
         \\{"path":"m.lua","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
     , false);
-    try expect_contains(syntax.text, "lsp: the language server lua-missing is not installed");
+    try expect_contains(syntax.text, "  [LSP m.lua: unavailable; the language server lua-missing is not installed (ymir-no-such-language-server is not on PATH); read{path=\"m.lua\",outline=true}; retry lsp{action=\"symbols\",path=\"m.lua\"} after checking Settings → Code checks]\n");
+    try expect_contains(syntax.text, "  Uses of function alpha");
+    // A server that does not answer: 1 s, then `timeout`.
+    const clock = fixture.system.clock();
+    const started = clock.monotonic_ns();
+    const late = try scout.call(arena,
+        \\{"path":"h.py","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
+    , false);
+    try expect_contains(late.text, "  [LSP h.py: timeout; ");
+    try testing.expect(clock.monotonic_ns() - started < 3 * std.time.ns_per_s);
+    // At most 2 files per scout call: the third query gets no server.
+    const spent = try scout.call(arena,
+        \\{"path":".","queries":[{"id":"a","op":"references","path":"z.zig","symbol":"alpha"},{"id":"b","op":"references","path":"m.lua","symbol":"alpha"},{"id":"c","op":"references","path":"h.py","symbol":"alpha"}]}
+    , false);
+    try expect_contains(spent.text, "  semantic fanout or deadline exhausted; narrow queries\n");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, spent.text, "[LSP "));
 }
