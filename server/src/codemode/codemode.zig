@@ -33,6 +33,7 @@ const checks_config = @import("checks_config.zig");
 const tool_fields = @import("tool_fields.zig");
 const trace_module = @import("trace.zig");
 const failure_module = @import("failure.zig");
+const hint_module = @import("hint.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -178,7 +179,7 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
         const message = parser.err().message;
         const body = if (message.len > 0) message else "the script does not parse";
         var refused = try refusal(arena, "syntax error: no code ran", body, source.len);
-        refused.text = try with_excerpt(arena, refused.text, source, error_line(body));
+        refused.text = try syntax_text(arena, refused.text, source, body, catalog);
         return read_ahead(arena, refused, options.prefetched);
     }
     const tools = catalog.list();
@@ -296,7 +297,7 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
         const body = if (runner.err.len > 0) runner.err else "the script does not parse";
         if (s.end.statements == 0) {
             var refused = try refusal(arena, "syntax error: no code ran", body, source.len);
-            refused.text = try with_excerpt(arena, refused.text, source, error_line(body));
+            refused.text = try syntax_text(arena, refused.text, source, body, runner.catalog);
             return refused;
         }
         runner.failure_head = "syntax error: the statements before it ran";
@@ -1070,26 +1071,28 @@ fn part(w: *std.ArrayList(u8), arena: Allocator, head: []const u8, body: []const
     try w.appendSlice(arena, body);
 }
 
-/// The longest script line an excerpt quotes, in bytes.
-const EXCERPT_LINE_MAX: u32 = 160;
+/// The names `tools.NAME` may use.
+fn tool_names(arena: Allocator, catalog: Catalog) Allocator.Error![]const []const u8 {
+    const tools = catalog.list();
+    const names = try arena.alloc([]const u8, tools.len);
+    for (tools, names) |tool, *name| name.* = tool.name;
+    return names;
+}
 
-/// `text`, then line `line` of `source` marked with ">", as "> %4d | text": the model and the
-/// client see where the script failed. `text` alone when the source has no such line.
-fn with_excerpt(arena: Allocator, text: []const u8, source: []const u8, line: u32) Allocator.Error![]const u8 {
-    if (line == 0) return text;
-    var it = std.mem.splitScalar(u8, source, '\n');
-    var number: u32 = 0;
-    // The split gives at most source.len + 1 lines: the loop ends.
-    while (it.next()) |raw| {
-        number += 1;
-        if (number < line) continue;
-        const quoted = std.mem.trimEnd(u8, raw, "\r");
-        if (quoted.len <= EXCERPT_LINE_MAX) return std.fmt.allocPrint(arena, "{s}\n> {d:>4} | {s}", .{ text, line, quoted });
-        var cut: usize = EXCERPT_LINE_MAX;
-        while (cut > 0 and (quoted[cut] & 0xC0) == 0x80) cut -= 1;
-        return std.fmt.allocPrint(arena, "{s}\n> {d:>4} | {s}…", .{ text, line, quoted[0..cut] });
+/// The text of a script that did not parse: `text`, the hint, then the lines the error names
+/// (the line of a bracket left open, and the error's line): the model and the client see where.
+fn syntax_text(arena: Allocator, text: []const u8, source: []const u8, message: []const u8, catalog: Catalog) Allocator.Error![]const u8 {
+    const line = error_line(message);
+    var open: u32 = 0;
+    if (line > 0) {
+        if (hint_module.open_bracket(source, message)) |bracket| open = hint_module.line_at(source, bracket.at);
     }
-    return text;
+    var w: std.ArrayList(u8) = .empty;
+    try w.appendSlice(arena, text);
+    const hint = try hint_module.hint_for(arena, source, message, try tool_names(arena, catalog));
+    if (hint.len > 0) try w.print(arena, "\nhint: {s}", .{hint});
+    try w.appendSlice(arena, try hint_module.error_excerpt(arena, source, open, line));
+    return w.items;
 }
 
 /// The summary of a run that failed after calls ended in a known statement; null: the calls
@@ -1166,8 +1169,14 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
             } else {
                 line = error_line(runner.err);
                 try part(&w, arena, runner.failure_head, if (runner.err.len > 0) runner.err else "the script failed");
-                const quoted = try with_excerpt(arena, "", source, line);
-                try w.appendSlice(arena, quoted);
+            }
+            // A note of the error may hold its own hint and quote its line already.
+            if (std.mem.find(u8, runner.err, "\nhint: ") == null) {
+                const hint = try hint_module.hint_for(arena, source, runner.err, try tool_names(arena, runner.catalog));
+                if (hint.len > 0) try w.print(arena, "\nhint: {s}", .{hint});
+            }
+            if (line > 0 and std.mem.find(u8, runner.err, try std.fmt.allocPrint(arena, "\n> {d:>4} | ", .{line})) == null) {
+                try w.appendSlice(arena, try hint_module.error_excerpt(arena, source, 0, line));
             }
             if (try failure_of(runner, tool_failed)) |f| {
                 var out: std.Io.Writer.Allocating = .init(arena);
