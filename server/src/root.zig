@@ -161,6 +161,7 @@ test {
     _ = @import("codemode/codemode.zig");
     _ = @import("codemode/trace.zig");
     _ = @import("codemode/failure.zig");
+    _ = @import("codemode/executed.zig");
     _ = @import("codemode/hint.zig");
     _ = @import("codemode/name_check.zig");
     _ = @import("codemode/slip.zig");

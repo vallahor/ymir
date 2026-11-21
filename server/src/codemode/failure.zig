@@ -48,6 +48,8 @@ pub const Call = struct {
     read: bool = false,
     /// The index of its top-level statement.
     stmt: u32 = 0,
+    /// The run of its top-level statement, counted from 0 (a goto runs a statement again).
+    run: u32 = 0,
     /// Its `path` argument; "": none.
     path: []const u8 = "",
 };

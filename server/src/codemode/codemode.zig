@@ -34,6 +34,7 @@ const checks_config = @import("checks_config.zig");
 const tool_fields = @import("tool_fields.zig");
 const trace_module = @import("trace.zig");
 const failure_module = @import("failure.zig");
+const executed = @import("executed.zig");
 const hint_module = @import("hint.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
@@ -274,6 +275,13 @@ const Runner = struct {
     clock: Clock = .{},
     /// The top-level statements of the script, for the failure summary; empty: not known.
     statements: []const failure_module.Stmt = &.{},
+    /// The source bytes of each top-level statement, for the executed structure; empty: not
+    /// known.
+    top_spans: []const ast_module.TopSpan = &.{},
+    /// The index of each top-level statement run in order, at most executed.RUNS_MAX;
+    /// `top_started` counts them all.
+    top_ran: std.ArrayList(u32) = .empty,
+    top_started: u32 = 0,
     /// The navigation lines of the calls, each once, at most NAV_LINES_MAX: after the output.
     navs: std.ArrayList([]const u8) = .empty,
     /// The project's hint lines of the calls, each once, at most HINT_LINES_MAX: after the
@@ -332,7 +340,7 @@ fn run_parsed(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []cons
         const refused = try check.check(check.context, arena, calls);
         if (refused.len > 0) return read_ahead(arena, try refusal(arena, "", refused, source.len), options.prefetched);
     }
-    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source), .trace = trace_of(options), .clock = .start(options), .statements = try failure_module.statements(arena, &parser.ast, catalog) };
+    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source), .trace = trace_of(options), .clock = .start(options), .statements = try failure_module.statements(arena, &parser.ast, catalog), .top_spans = parser.ast.top_spans.items };
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
     const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner, .check = check_names, .notes = true }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -467,17 +475,20 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
     const runner = &s.runner;
     if (runner.write_failed) return error.OutOfMemory;
     runner.arena = arena;
+    // The whole parse gives the statements' bytes; a syntax error keeps those before it.
+    var parser: Parser = undefined;
+    parser.init(arena);
+    defer parser.deinit();
+    const parsed = try parser.parse(source, .{});
+    runner.top_spans = parser.ast.top_spans.items;
     if (s.end.syntax_error) {
         const body = if (runner.err.len > 0) runner.err else "the script does not parse";
         if (s.end.statements == 0) return syntax_refusal(arena, source, body, runner.catalog);
         runner.failure_head = "syntax error: the statements before it ran";
         const hint = try slip.hint(arena, source);
         if (hint.len > 0) runner.err = try std.fmt.allocPrint(arena, "{s}\nhint: {s}", .{ body, hint });
-    } else if (s.end.end == .failed) {
-        var parser: Parser = undefined;
-        parser.init(arena);
-        defer parser.deinit();
-        if (try parser.parse(source, .{})) runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
+    } else if (s.end.end == .failed and parsed) {
+        runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
     }
     return report(runner, s.end.end, source);
 }
@@ -593,6 +604,7 @@ fn runner_of(ev: *Eval) *Runner {
 /// Installs `tools`: one built-in per catalog tool.
 fn setup(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
+    ev.on_stmt = record_stmt;
     const table = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
@@ -683,6 +695,13 @@ fn entry_failed(ev: *Eval, helper: helpers.Helper, out: []const Value) bool {
     if (v.kind != .table) return false;
     const ok = value.raw_get_str(&ev.o, v.u.t, "ok");
     return ok.kind == .bool and !value.truthy(ok);
+}
+
+/// Records the top-level statement that starts, for the executed structure.
+fn record_stmt(ev: *Eval) LuaFailure!void {
+    const runner = runner_of(ev);
+    runner.top_started +|= 1;
+    if (runner.top_ran.items.len < executed.RUNS_MAX) try runner.top_ran.append(runner.arena, ev.stmt_index);
 }
 
 fn at_of(ev: *const Eval) trace_module.At {
@@ -810,6 +829,7 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
         .failed = result.failed,
         .read = effect == .read,
         .stmt = ev.stmt_index,
+        .run = runner.top_started -| 1,
         .path = try call_path(runner.arena, args_json),
     });
     const searched = std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "scout");
@@ -1548,7 +1568,13 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     text = try rewrite_note(runner, text);
     text = try with_lines(arena, text, runner.navs.items);
     text = try with_lines(arena, text, runner.hints.items);
-    const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d},\"open_line\":{d}}}", .{ runner.calls.items.len, code_bytes, text.len, line, open });
+    var executed_field: []const u8 = "";
+    if (runner.top_spans.len > 0) {
+        const record = try executed.sequential(arena, runner.top_spans, runner.top_ran.items, runner.top_started, runner.calls.items, runner.options.root);
+        const executed_text = try executed.text(arena, source, record, executed.TEXT_MAX);
+        executed_field = try std.fmt.allocPrint(arena, ",\"executed\":{s}", .{try std.json.Stringify.valueAlloc(arena, executed_text, .{})});
+    }
+    const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\"{s},\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d},\"open_line\":{d}}}", .{ executed_field, runner.calls.items.len, code_bytes, text.len, line, open });
     return .{ .text = text, .details_json = details, .failed = end != .done, .nested = runner.nested.items };
 }
 

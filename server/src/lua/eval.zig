@@ -125,6 +125,9 @@ pub const Eval = struct {
     /// The running top-level statement of the main chunk: its index in the chunk and its line.
     stmt_index: u32 = 0,
     stmt_line: u32 = 0,
+    /// Called before each top-level statement of the main chunk runs (codemode's record of
+    /// the statements as they ran).
+    on_stmt: ?*const fn (ev: *Eval) Error!void = null,
     /// The script library's exit ended the run with this code.
     exit_code: ?i64 = null,
     /// Called when the main chunk ends without error (the script library stores open files).
@@ -1475,6 +1478,7 @@ fn chunk_from(ev: *Eval, list: []const NodeId, lines: []const i32, start: usize,
     while (i < list.len) : (i += 1) {
         ev.stmt_index = @intCast(i);
         ev.stmt_line = @intCast(@max(lines[list[i]], 0));
+        if (ev.on_stmt) |on_stmt| try on_stmt(ev);
         switch (try exec_stmt(ev, list[i])) {
             .normal => {},
             .goto => {

@@ -115,6 +115,80 @@ test "codemode: a call returns its text, the args drop expect, prints come first
     try testing.expect(std.mem.find(u8, r.result.details_json, "\"calls\":1") != null);
 }
 
+/// The details' `executed` text of the last run.
+fn executed_of(r: *Run) ![]const u8 {
+    const Details = struct { executed: []const u8 = "" };
+    const details = try std.json.parseFromSliceLeaky(Details, r.arena.allocator(), r.result.details_json, .{ .ignore_unknown_fields = true });
+    return details.executed;
+}
+
+const EXECUTED_HEAD =
+    "-- executed structure: the statements as they ran, a blank line between groups\n" ++
+    "-- a group: the statements whose calls started between two waits for a result (approximate start times)\n";
+
+test "codemode executed: the details keep the statements as they ran, each call ends its group" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local a = tools.read{path="a.txt"}
+        \\local b = tools.read{path="b.txt"} local c = 1
+        \\print(a)
+        \\tools.write{path="a.txt", content="y"}
+        \\print("done", b, c)
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings(EXECUTED_HEAD ++
+        \\local a = tools.read{path="a.txt"}
+        \\
+        \\local b = tools.read{path="b.txt"}
+        \\
+        \\local c = 1
+        \\print(a)
+        \\tools.write{path="a.txt", content="y"}
+        \\
+        \\print("done", b, c)
+        \\
+    , try executed_of(&r));
+}
+
+test "codemode executed: a failed run shows the statements that ran and counts the others" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local a = tools.read{path="a.txt"}
+        \\error("stop")
+        \\print(a)
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings(EXECUTED_HEAD ++
+        \\local a = tools.read{path="a.txt"}
+        \\
+        \\error("stop")
+        \\-- not run: 1 statements
+        \\
+    , try executed_of(&r));
+}
+
+test "codemode executed: a top-level goto shows each run of a statement, the label once" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local n = 0
+        \\::again::
+        \\n = n + 1
+        \\if n < 2 then goto again end
+    , r.opts());
+    try testing.expectEqualStrings(EXECUTED_HEAD ++
+        \\local n = 0
+        \\::again::
+        \\n = n + 1
+        \\if n < 2 then goto again end
+        \\n = n + 1
+        \\if n < 2 then goto again end
+        \\
+    , try executed_of(&r));
+}
+
 test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool raises the discovery text" {
     const Want = struct { source: []const u8, text: []const u8 };
     const cases = [_]Want{
