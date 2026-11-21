@@ -288,12 +288,13 @@ pub const Scheduler = struct {
     }
 
     /// Publishes the usage event of `index` and asks the limit plugins; after a model call a
-    /// `stop` or `hold` goes to the actor.
+    /// `stop` or `hold` goes to the actor, and at the re-check of a held run a `stop` or a
+    /// `continue` (its release).
     fn usage(scheduler: *Scheduler, index: u32, point: actor_module.UsagePoint) Error!void {
         const run = scheduler.actor.get(index);
         const call: run_module.Usage = switch (point) {
             .call => scheduler.actor.entries.items[index].last_call,
-            .end => .{},
+            .end, .hold => .{},
         };
         const now = scheduler.clock.wall_ms();
         const data: protocol.UsageData = .{
@@ -305,6 +306,7 @@ pub const Scheduler = struct {
             .point = switch (point) {
                 .call => .call,
                 .end => .end,
+                .hold => .hold,
             },
             .call = count_of(call),
             .turns = run.turns,
@@ -321,9 +323,10 @@ pub const Scheduler = struct {
         const answers = try hook.ask(arena, input);
         const reasons = try scheduler.limit_record(arena, run.id, run.parent, .usage, answers);
         if (point == .end) return;
+        // A held run is released by a `continue` and stays held by a `hold`.
         const act: actor_module.LimitAct = switch (limit_module.strictest(answers)) {
-            .@"continue" => return,
-            .hold => .hold,
+            .@"continue" => if (point == .hold) .release else return,
+            .hold => if (point == .hold) return else .hold,
             .stop, .refuse => .stop,
         };
         try scheduler.send(.{ .limit = .{ .run = index, .act = act, .reason = reasons } });

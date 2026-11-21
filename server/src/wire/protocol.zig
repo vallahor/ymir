@@ -522,8 +522,9 @@ pub const StatsUpdatedData = struct {
     cost: f64,
 };
 
-/// Where a usage event comes from: one model call, or the end of the run.
-pub const UsagePoint = enum { call, end };
+/// Where a usage event comes from: one model call, the end of the run, or the periodic
+/// re-check of a run that a limit holds (its call is all zero).
+pub const UsagePoint = enum { call, end, hold };
 
 /// Tokens, calls and the provider-reported USD of one call or a sum of calls.
 pub const UsageCount = struct {

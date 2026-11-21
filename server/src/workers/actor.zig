@@ -41,6 +41,8 @@ pub const Wake = union(enum) {
     /// The run id that ended.
     worker_ended: []const u8,
     children_ended,
+    /// A limit plugin answered `continue` on a run it held.
+    limit_released,
 
     fn text(wake: Wake, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
         return switch (wake) {
@@ -50,6 +52,7 @@ pub const Wake = union(enum) {
             .time_limit => gpa.dupe(u8, WAKE_PREFIX ++ "waited until the time limit"),
             .worker_ended => |id| std.fmt.allocPrint(gpa, WAKE_PREFIX ++ "{s} ended", .{id}),
             .children_ended => gpa.dupe(u8, WAKE_PREFIX ++ "all your workers ended"),
+            .limit_released => gpa.dupe(u8, WAKE_PREFIX ++ "the limit hold ended; go on with your task"),
         };
     }
 };
@@ -73,6 +76,9 @@ pub const Config = struct {
     /// The tree limits that hold; the slice belongs to the caller and lives until the next
     /// change.
     trees: []const TreeSlots = &.{},
+    /// A run that a limit holds has no process and makes no usage: the limit plugins are
+    /// asked again after this time, and a `continue` lets it go on.
+    limit_recheck_ms: i64 = 60 * 1000,
 };
 
 /// How a runner's turn ended.
@@ -115,14 +121,16 @@ pub const Msg = union(enum) {
     /// The runner reported a model call (or the calls since its last report).
     usage: struct { run: u32, call: run_module.Usage },
     /// A limit plugin decided: `stop` ends the run cancelled with cause `limit`; `hold` ends
-    /// its process and it sleeps until a resume. `reason` goes in its `error`.
+    /// its process and it sleeps until a resume or a `release`; `release` wakes a held run.
+    /// `reason` goes in its `error`.
     limit: struct { run: u32, act: LimitAct, reason: []const u8 },
 };
 
-pub const LimitAct = enum { stop, hold };
+pub const LimitAct = enum { stop, hold, release };
 
-/// Where a usage event comes from: a model call, or the run's end.
-pub const UsagePoint = enum { call, end };
+/// Where a usage event comes from: a model call, the run's end, or the re-check of a run that
+/// a limit holds.
+pub const UsagePoint = enum { call, end, hold };
 
 pub const Effect = union(enum) {
     /// Write the run row.
@@ -210,6 +218,7 @@ pub const Actor = struct {
                 var owned = run;
                 // A start that a limit plugin holds sleeps at once, with no process.
                 owned.state = if (owned.wait_kind == .limit) .sleeping else .queued;
+                if (owned.wait_kind == .limit) owned.wait_until = now_ms + actor.config.limit_recheck_ms;
                 if (owned.created_ms == 0) owned.created_ms = now_ms;
                 actor.entries.append(actor.gpa, .{ .run = owned }) catch |err| {
                     owned.deinit(actor.gpa);
@@ -283,10 +292,15 @@ pub const Actor = struct {
                 try actor.wake_parent(t.run, out);
             },
             .tick => {
-                for (actor.entries.items, 0..) |entry, index| {
+                for (actor.entries.items, 0..) |*entry, index| {
                     const run = &entry.run;
                     if (run.state != .sleeping or run.wait_until == 0 or run.wait_until > now_ms) continue;
                     if (run.wait_kind == .paused) continue;
+                    if (run.wait_kind == .limit) {
+                        run.wait_until = now_ms + actor.config.limit_recheck_ms;
+                        try out.add(.{ .usage = .{ .run = @intCast(index), .point = .hold } });
+                        continue;
+                    }
                     try actor.wake(@intCast(index), if (run.wait_kind == .timer) .time else .time_limit, out);
                 }
             },
@@ -390,10 +404,15 @@ pub const Actor = struct {
                 if (run.state == .running) try out.add(.{ .kill = index });
                 run.state = .sleeping;
                 run.wait_kind = .limit;
-                run.wait_until = 0;
+                run.wait_until = now_ms + actor.config.limit_recheck_ms;
                 try run.set(actor.gpa, "wait_arg", "");
                 try run.set(actor.gpa, "error", reason);
                 try out.add(.{ .persist = index });
+            },
+            .release => {
+                if (run.state != .sleeping or run.wait_kind != .limit) return;
+                try run.set(actor.gpa, "error", "");
+                try actor.wake(index, .limit_released, out);
             },
         }
     }
@@ -909,6 +928,25 @@ test "workers actor: usage adds to the run and its tree; a limit stops or holds 
     try testing.expectEqual(WaitKind.limit, f.actor.get(c).wait_kind);
     try testing.expectEqualStrings("over 1 USD", f.actor.get(c).@"error");
     try f.send(.tick);
+    try testing.expectEqual(State.sleeping, f.state(c));
+    try testing.expect(!f.has(.{ .usage = .{ .run = c, .point = .hold } }));
+    // The re-check: after its time the plugins are asked again, once per period.
+    f.now_ms += f.actor.config.limit_recheck_ms;
+    try f.send(.tick);
+    try testing.expect(f.has(.{ .usage = .{ .run = c, .point = .hold } }));
+    try testing.expectEqual(State.sleeping, f.state(c));
+    try f.send(.tick);
+    try testing.expect(!f.has(.{ .usage = .{ .run = c, .point = .hold } }));
+    // A later `continue` releases the hold: the run goes on with no user resume.
+    try f.send(.{ .limit = .{ .run = c, .act = .release, .reason = "" } });
+    try testing.expectEqual(State.running, f.state(c));
+    try testing.expectEqualStrings("", f.actor.get(c).@"error");
+    try testing.expect(std.mem.startsWith(u8, f.actor.get(c).resume_text, WAKE_PREFIX));
+    // A release of a run that no limit holds changes nothing.
+    try f.send(.{ .limit = .{ .run = c, .act = .release, .reason = "" } });
+    try testing.expectEqual(State.running, f.state(c));
+    // A user resume ends a hold too.
+    try f.send(.{ .limit = .{ .run = c, .act = .hold, .reason = "over 1 USD" } });
     try testing.expectEqual(State.sleeping, f.state(c));
     try f.send(.{ .@"resume" = .{ .run = c, .text = "go on" } });
     try testing.expectEqual(State.running, f.state(c));

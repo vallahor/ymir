@@ -3053,7 +3053,7 @@
       "type": "object"
     },
     "Usage_Point": {
-      "enum": ["call", "end"],
+      "enum": ["call", "end", "hold"],
       "type": "string"
     },
     "User_Message_Data": {

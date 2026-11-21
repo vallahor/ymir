@@ -51,6 +51,20 @@ const TREE_SOURCE =
     \\end
 ;
 
+/// Holds a run after a call of 50 input tokens or more; its re-check answers `continue`.
+const ONCE_SOURCE =
+    \\return function(operation, input)
+    \\  if operation == "register" then
+    \\    return ymir.json.encode(ymir.json.array({{kind = "limit", id = "once"}}))
+    \\  end
+    \\  local r = ymir.json.decode(input)
+    \\  if r.request == "usage" and r.usage.point == "call" and r.usage.run_total.input >= 50 then
+    \\    return ymir.json.encode({decision = "hold", reason = "a pause after 50 tokens"})
+    \\  end
+    \\  return ymir.json.encode({decision = "continue"})
+    \\end
+;
+
 const PLUGINS_MAX = 2;
 
 /// What the usage sink saw: the counts, not the strings (they live for the call only).
@@ -271,6 +285,50 @@ test "workers limit route: a hold keeps no process until the user resumes" {
     const h = try s.start(try new_run("yw_h", "sup:s1", "hold me"));
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(h).state);
     try testing.expectEqual(@as(u32, 2), rig.spawned);
+}
+
+test "workers limit route: a held run is asked again after its period; a continue releases it" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    try rig.load("once", ONCE_SOURCE);
+    var s = rig.scheduler();
+    defer s.deinit();
+    const w = try s.start(try new_run("yw_w", "sup:s1", "work"));
+    try s.send(.{ .usage = .{ .run = w, .call = call(60) } });
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(w).state);
+    try testing.expectEqual(@as(u32, 1), rig.spawned);
+    // Before its period the held run is not asked again.
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 1), rig.seen.items.len);
+    rig.fake_clock.wall += s.actor.config.limit_recheck_ms;
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 2), rig.seen.items.len);
+    try testing.expectEqual(protocol.UsagePoint.hold, rig.seen.items[1].point);
+    try testing.expectEqual(@as(i64, 0), rig.seen.items[1].call_input);
+    try testing.expectEqual(@as(i64, 60), rig.seen.items[1].run_input);
+    // The answer was `continue`: the run goes on in a new process, with no user resume.
+    try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
+    try testing.expectEqual(@as(u32, 2), rig.spawned);
+    try testing.expectEqualStrings("", s.actor.get(w).@"error");
+    // The start, the call and the re-check: one audit row each.
+    try testing.expectEqual(@as(usize, 3), try rig.audit_count("yw_w"));
+}
+
+test "workers limit route: a re-check that still holds keeps the run asleep" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    try rig.load("cap", CAP_SOURCE);
+    var s = rig.scheduler();
+    defer s.deinit();
+    const w = try s.start(try new_run("yw_w", "sup:s1", "work"));
+    try s.send(.{ .usage = .{ .run = w, .call = call(60) } });
+    rig.fake_clock.wall += s.actor.config.limit_recheck_ms;
+    try s.send(.tick);
+    try testing.expectEqual(protocol.UsagePoint.hold, rig.seen.items[rig.seen.items.len - 1].point);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(w).state);
+    try testing.expectEqual(run_module.WaitKind.limit, s.actor.get(w).wait_kind);
+    try testing.expectEqual(@as(u32, 1), rig.spawned);
+    try testing.expectEqualStrings("cap/tokens hold: over 50 tokens", s.actor.get(w).@"error");
 }
 
 test "workers limit route: a failed limit call continues with an error line" {

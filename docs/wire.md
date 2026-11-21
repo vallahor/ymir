@@ -231,7 +231,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `presence.updated` | no | the list of the session's subscribers: `client`, `author`, `level`, `device`, `since` |
 | `status.updated` | no | `busy`, `status_line`, and `x-ymir/exit` when a runner ended |
 | `stats.updated` | no | StatsUpdatedData |
-| `usage` | no | UsageData: `run`, `session`, `parent`, `worker`, `model`, `point` (`call`, `end`), `call`, `turns`, `wall_ms`, `run_total`, `tree_total`; each count has `input`, `output`, `cache_read`, `cache_write`, `cost` (absent when no price is known), `calls` |
+| `usage` | no | UsageData: `run`, `session`, `parent`, `worker`, `model`, `point` (`call`, `end`, `hold`: the periodic re-check of a run that a limit holds), `call`, `turns`, `wall_ms`, `run_total`, `tree_total`; each count has `input`, `output`, `cache_read`, `cache_write`, `cost` (absent when no price is known), `calls` |
 | `resync` | no | `reason` ("slow"), `last_seq` |
 | `x-ymir/pty.output` | no | PtyOutputData |
 | `x-ymir/oracle` | no | XOracleData |
