@@ -1,6 +1,7 @@
 //! The codemode helpers against a fake catalog: one case per rule and per error text. Each
 //! case is a script, the text it gives and, when it matters, the calls it makes.
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const codemode = @import("codemode.zig");
@@ -484,6 +485,8 @@ test "codemode helpers: stacks takes a pid and refuses a process this server did
 }
 
 test "codemode helpers: stacks of this server's own process reads the stack through bash" {
+    // stacks refuses on Windows before it reads a pid.
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     const pid = std.c.getpid();
     const source = try std.fmt.allocPrint(testing.allocator, "return stacks({d})", .{pid});
     defer testing.allocator.free(source);
