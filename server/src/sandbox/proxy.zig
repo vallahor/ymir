@@ -7,6 +7,9 @@
 //! token names the shell for the decision and its audit row, and a process outside the
 //! sandbox cannot use the proxy without one. A name that resolves to an internal address is
 //! refused (DNS rebinding); an entry that names an address literally reaches it.
+//!
+//! On Linux the proxy also listens on a Unix socket: bwrap binds it into the network
+//! namespace, where `net-relay` forwards both ports to it.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -58,10 +61,18 @@ pub const Options = struct {
 
 const Kind = enum(u1) { http, socks };
 
+/// Where a connection comes in: one of the two ports, or the Unix socket of the relay.
+const Listener = enum(u2) { http, socks, unix };
+
+/// The first byte of a SOCKS5 greeting; an HTTP request starts with a letter.
+const SOCKS_VERSION: u8 = 5;
+
 pub const Proxy = struct {
     list: *const net.Allowlist,
     options: Options,
     servers: [2]Io.net.Server,
+    /// The Unix socket of the relay (Linux); null: none.
+    unix: ?Io.net.Server = null,
     http_port: u16,
     socks_port: u16,
     mutex: Io.Mutex = .init,
@@ -69,8 +80,8 @@ pub const Proxy = struct {
     live: [TOKENS_MAX]bool = @splat(false),
     connections: std.atomic.Value(u32) = .init(0),
     /// One group per accept loop: each loop is the only one that adds to its group.
-    groups: [2]Io.Group = .{ .init, .init },
-    accepting: [2]?Io.Future(void) = .{ null, null },
+    groups: [3]Io.Group = .{ .init, .init, .init },
+    accepting: [3]?Io.Future(void) = .{ null, null, null },
 
     /// Listens on two free ports of 127.0.0.1. `list` must outlive the proxy.
     pub fn init(io: Io, list: *const net.Allowlist, options: Options) !Proxy {
@@ -88,14 +99,25 @@ pub const Proxy = struct {
         };
     }
 
-    /// Starts the two accept loops. The proxy must not move until `deinit`.
-    pub fn start(proxy: *Proxy, io: Io) Io.ConcurrentError!void {
+    /// Also listens on a Unix socket at `path`, for the relay in a network namespace. The
+    /// first byte of a connection picks the protocol: SOCKS5 starts with its version, HTTP
+    /// with a letter. Call before `start`; the caller removes the file after `deinit`.
+    pub fn listen_unix(proxy: *Proxy, io: Io, path: []const u8) (Io.net.UnixAddress.InitError || Io.net.UnixAddress.ListenError)!void {
+        assert(proxy.unix == null);
         assert(proxy.accepting[0] == null);
-        proxy.accepting[0] = try io.concurrent(accept_loop, .{ proxy, io, Kind.http });
-        proxy.accepting[1] = try io.concurrent(accept_loop, .{ proxy, io, Kind.socks });
+        const address = try Io.net.UnixAddress.init(path);
+        proxy.unix = try address.listen(io, .{});
     }
 
-    /// Stops the loops, ends every open connection and closes the ports.
+    /// Starts the accept loops. The proxy must not move until `deinit`.
+    pub fn start(proxy: *Proxy, io: Io) Io.ConcurrentError!void {
+        assert(proxy.accepting[0] == null);
+        proxy.accepting[0] = try io.concurrent(accept_loop, .{ proxy, io, Listener.http });
+        proxy.accepting[1] = try io.concurrent(accept_loop, .{ proxy, io, Listener.socks });
+        if (proxy.unix != null) proxy.accepting[2] = try io.concurrent(accept_loop, .{ proxy, io, Listener.unix });
+    }
+
+    /// Stops the loops, ends every open connection and closes the ports and the socket.
     pub fn deinit(proxy: *Proxy, io: Io) void {
         for (&proxy.accepting) |*slot| {
             if (slot.*) |*future| future.cancel(io);
@@ -103,6 +125,7 @@ pub const Proxy = struct {
         }
         for (&proxy.groups) |*group| group.cancel(io);
         for (&proxy.servers) |*server| server.deinit(io);
+        if (proxy.unix) |*server| server.deinit(io);
         proxy.* = undefined;
     }
 
@@ -200,11 +223,16 @@ fn resolve(io: Io, host: []const u8, port: u16) error{ Internal, Failed }!IpAddr
     return first orelse error.Failed;
 }
 
-fn accept_loop(proxy: *Proxy, io: Io, kind: Kind) void {
-    const index = @backingInt(kind);
+fn accept_loop(proxy: *Proxy, io: Io, listener: Listener) void {
+    const index = @backingInt(listener);
+    const server = switch (listener) {
+        .http => &proxy.servers[0],
+        .socks => &proxy.servers[1],
+        .unix => &proxy.unix.?,
+    };
     var accepted: u64 = 0;
     while (accepted < ACCEPTS_MAX) : (accepted += 1) {
-        const stream = proxy.servers[index].accept(io) catch |err| switch (err) {
+        const stream = server.accept(io) catch |err| switch (err) {
             error.ConnectionAborted, error.WouldBlock => continue,
             error.SystemResources, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
                 // Out of descriptors: wait for connections to end instead of spinning.
@@ -218,14 +246,14 @@ fn accept_loop(proxy: *Proxy, io: Io, kind: Kind) void {
             stream.close(io);
             continue;
         }
-        proxy.groups[index].concurrent(io, serve_connection, .{ proxy, io, stream, kind }) catch {
+        proxy.groups[index].concurrent(io, serve_connection, .{ proxy, io, stream, listener }) catch {
             _ = proxy.connections.fetchSub(1, .monotonic);
             stream.close(io);
         };
     }
 }
 
-fn serve_connection(proxy: *Proxy, io: Io, client: Stream, kind: Kind) void {
+fn serve_connection(proxy: *Proxy, io: Io, client: Stream, listener: Listener) void {
     defer {
         client.close(io);
         _ = proxy.connections.fetchSub(1, .monotonic);
@@ -234,6 +262,11 @@ fn serve_connection(proxy: *Proxy, io: Io, client: Stream, kind: Kind) void {
     var out_buffer: [BUFFER_SIZE]u8 = undefined;
     var reader = client.reader(io, &in_buffer);
     var writer = client.writer(io, &out_buffer);
+    const kind: Kind = switch (listener) {
+        .http => .http,
+        .socks => .socks,
+        .unix => if ((reader.interface.peekByte() catch return) == SOCKS_VERSION) .socks else .http,
+    };
     const upstream = switch (kind) {
         .http => http_open(proxy, io, &reader.interface, &writer.interface),
         .socks => socks_open(proxy, io, &reader.interface, &writer.interface),
@@ -246,7 +279,7 @@ const PumpEnd = enum { ended, failed };
 
 /// Copies both ways until both sides end. The bytes the client sent after its request head
 /// are still in its reader and go first.
-fn relay(io: Io, client_reader: *Io.Reader, client_writer: *Io.Writer, client: Stream, upstream: Stream) void {
+pub fn relay(io: Io, client_reader: *Io.Reader, client_writer: *Io.Writer, client: Stream, upstream: Stream) void {
     var back = io.concurrent(pump_back, .{ io, upstream, client_writer, client }) catch return;
     var up_buffer: [BUFFER_SIZE]u8 = undefined;
     var up_writer = upstream.writer(io, &up_buffer);
@@ -459,7 +492,7 @@ fn socks_reply(writer: *Io.Writer, code: u8) bool {
 /// password is the shell's token. Only CONNECT.
 fn socks_open(proxy: *Proxy, io: Io, reader: *Io.Reader, writer: *Io.Writer) ?Stream {
     const version = reader.takeByte() catch return null;
-    if (version != 5) return null;
+    if (version != SOCKS_VERSION) return null;
     const count = reader.takeByte() catch return null;
     const methods = reader.take(count) catch return null;
     if (std.mem.findScalar(u8, methods, 2) == null) {
@@ -595,7 +628,11 @@ const Client = struct {
 
     fn open(client: *Client, io: Io, port: u16) !void {
         const address = try IpAddress.parseIp4("127.0.0.1", port);
-        client.stream = try address.connect(io, .{ .mode = .stream });
+        client.open_stream(io, try address.connect(io, .{ .mode = .stream }));
+    }
+
+    fn open_stream(client: *Client, io: Io, stream: Stream) void {
+        client.stream = stream;
         client.reader = client.stream.reader(io, &client.in_buffer);
         client.writer = client.stream.writer(io, &client.out_buffer);
     }
@@ -715,6 +752,65 @@ test "sandbox proxy: CONNECT through the allowlist, refusals and the token" {
         try testing.expectEqualStrings("HTTP/1.1 407 Proxy Authentication Required", try client.status(&status_buffer));
     }
     try testing.expectEqual(recorded, fake.recorded);
+}
+
+/// A fresh Unix socket path under /tmp: short enough for every system's limit (104 bytes on
+/// macOS), which a test folder in the worktree can pass.
+fn socket_path(io: Io, buffer: *[48]u8) []const u8 {
+    var bytes: [8]u8 = undefined;
+    io.random(&bytes);
+    return std.fmt.bufPrint(buffer, "/tmp/ymir-proxy-{s}.sock", .{std.fmt.bytesToHex(bytes, .lower)}) catch unreachable;
+}
+
+test "sandbox proxy: the Unix socket serves HTTP and SOCKS5 by the first byte" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var echo_address = try IpAddress.parseIp4("127.0.0.1", 0);
+    var echo = try echo_address.listen(io, .{});
+    defer echo.deinit(io);
+    const echo_port = echo.socket.address.getPort();
+    var echoing = try io.concurrent(echo_serve, .{ &echo, io, 2 });
+    defer echoing.cancel(io);
+
+    var list: net.Allowlist = .{};
+    defer list.deinit(gpa);
+    var entry_buffer: [32]u8 = undefined;
+    try list.add_texts(gpa, &.{try std.fmt.bufPrint(&entry_buffer, "127.0.0.1:{d}", .{echo_port})});
+    var proxy = try Proxy.init(io, &list, .{});
+    defer proxy.deinit(io);
+    var path_buffer: [48]u8 = undefined;
+    const path = socket_path(io, &path_buffer);
+    try proxy.listen_unix(io, path);
+    // The test owns the file; a failed removal leaves only a stale name in /tmp.
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    try proxy.start(io);
+    const shell = try proxy.add_token(io);
+    const address = try Io.net.UnixAddress.init(path);
+    {
+        var client: Client = .{ .stream = undefined };
+        client.open_stream(io, try address.connect(io));
+        defer client.close(io);
+        var auth_buffer: [128]u8 = undefined;
+        var request_buffer: [256]u8 = undefined;
+        var status_buffer: [256]u8 = undefined;
+        try client.send(try std.fmt.bufPrint(&request_buffer, "CONNECT 127.0.0.1:{d} HTTP/1.1\r\nProxy-Authorization: Basic {s}\r\n\r\n", .{ echo_port, authorization(&auth_buffer, &shell.token) }));
+        try testing.expectEqualStrings("HTTP/1.1 200 Connection established", try client.status(&status_buffer));
+        try client.send("ping\n");
+        try testing.expectEqualStrings("ping", try client.line());
+    }
+    {
+        var client: Client = .{ .stream = undefined };
+        client.open_stream(io, try address.connect(io));
+        defer client.close(io);
+        const port_bytes: [2]u8 = @bitCast(std.mem.nativeToBig(u16, echo_port));
+        try client.send(&.{ 5, 1, 2, 1, 4, 'y', 'm', 'i', 'r', TOKEN_LEN });
+        try client.send(&shell.token);
+        try testing.expectEqualSlices(u8, &.{ 5, 2, 1, 0 }, try client.reader.interface.take(4));
+        try client.send(&.{ 5, 1, 0, 1, 127, 0, 0, 1, port_bytes[0], port_bytes[1] });
+        try testing.expectEqual(@as(u8, SOCKS_SUCCEEDED), (try client.reader.interface.take(10))[1]);
+        try client.send("pong\n");
+        try testing.expectEqualStrings("pong", try client.line());
+    }
 }
 
 test "sandbox proxy: SOCKS5 with the token, the ask mode and a closed network" {

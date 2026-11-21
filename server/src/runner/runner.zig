@@ -34,6 +34,7 @@ const queue_module = @import("queue.zig");
 const agent_module = @import("agent.zig");
 const folders_module = @import("folders.zig");
 const audit = @import("../policy/audit.zig");
+const GRANTS_MAX = @import("../policy/check.zig").GRANTS_MAX;
 
 pub const Agent = agent_module.Agent;
 pub const Queue = queue_module.Queue;
@@ -56,6 +57,8 @@ const ID_BYTES = 48;
 /// The `client` of a user message: the text came through the local session API.
 const USER_CLIENT = "local";
 const PROJECT_FILE_BYTES_MAX = 4096;
+/// The settings key of the user's session and project grants.
+const GRANTS_KEY = "policy_grants";
 
 pub const OpenError = error{
     /// project.db could not be opened.
@@ -85,6 +88,8 @@ pub const Options = struct {
     agent: Agent,
     clock: Clock,
     lock_wait_ms: u32 = LOCK_WAIT_MS,
+    /// Where session and project answers go (the policy gate); none: they allow the call only.
+    grants: agent_module.GrantSink = .none,
 };
 
 /// A valid session id: 1 to 128 of `[A-Za-z0-9_-]`.
@@ -140,6 +145,7 @@ pub const Runner = struct {
     clock: Clock,
     out: *std.Io.Writer,
     agent: Agent,
+    grants: agent_module.GrantSink,
     writer: session.Writer,
     project_db: store.Db,
     session_id: []u8,
@@ -166,6 +172,9 @@ pub const Runner = struct {
     approval_call: std.ArrayList(u8) = .empty,
     approval_audit: i64 = 0,
     approval_rpc: u64 = 0,
+    /// The asked actions of the open approval, each ended by a 0 byte: a session or project
+    /// answer grants them.
+    approval_asked: std.ArrayList(u8) = .empty,
     /// The last resolved request: a later answer to it gets conflict.
     resolved_request: std.ArrayList(u8) = .empty,
     /// The ids of the runner's calls to the host.
@@ -224,6 +233,7 @@ pub const Runner = struct {
             .clock = options.clock,
             .out = out,
             .agent = options.agent,
+            .grants = options.grants,
             .writer = writer,
             .project_db = project_db,
             .session_id = session_id,
@@ -384,6 +394,7 @@ pub const Runner = struct {
         runner.open_tools.deinit(runner.gpa);
         runner.approval_request.deinit(runner.gpa);
         runner.approval_call.deinit(runner.gpa);
+        runner.approval_asked.deinit(runner.gpa);
         runner.resolved_request.deinit(runner.gpa);
         runner.writer.close();
         runner.project_db.close();
@@ -718,7 +729,7 @@ pub const Runner = struct {
 
     // Approvals
 
-    const APPROVAL_DECISIONS = [_]protocol.ApprovalDecision{ .once, .deny };
+    const APPROVAL_DECISIONS = [_]protocol.ApprovalDecision{ .once, .session, .project, .deny };
 
     /// Opens the user's card for a tool call: `request.opened`, then `request/approval` to the
     /// host, which sends it to the drive clients.
@@ -730,6 +741,12 @@ pub const Runner = struct {
         runner.approval_call.clearRetainingCapacity();
         try runner.approval_call.appendSlice(runner.gpa, approval.call_id);
         runner.approval_audit = approval.audit_id;
+        runner.approval_asked.clearRetainingCapacity();
+        for (approval.asked, 0..) |entry, index| {
+            if (index >= GRANTS_MAX) break;
+            try runner.approval_asked.appendSlice(runner.gpa, entry);
+            try runner.approval_asked.append(runner.gpa, 0);
+        }
         runner.rpc_count += 1;
         runner.approval_rpc = runner.rpc_count;
         const request: protocol.Request = .{
@@ -763,9 +780,63 @@ pub const Runner = struct {
         try runner.resolved_request.appendSlice(runner.gpa, runner.approval_request.items);
         runner.approval_request.clearRetainingCapacity();
         runner.approval_audit = 0;
+        if (decision == .session or decision == .project) try runner.store_grants(decision, author);
+        runner.approval_asked.clearRetainingCapacity();
         const allow = decision == .once or decision == .session or decision == .project;
         if (answer_agent) runner.agent.answer(runner.approval_call.items, allow);
         return seq;
+    }
+
+    /// A session or project answer: the asked actions go to the policy check at once, then to
+    /// `policy_grants` in the session or the project local settings file, so a later runner
+    /// keeps them. A file that does not load or write keeps the grants for this runner only.
+    fn store_grants(runner: *Runner, decision: protocol.ApprovalDecision, author: protocol.Author) !void {
+        assert(decision == .session or decision == .project);
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var asked: std.ArrayList([]const u8) = .empty;
+        var parts = std.mem.tokenizeScalar(u8, runner.approval_asked.items, 0);
+        while (parts.next()) |entry| {
+            if (asked.items.len >= GRANTS_MAX) break;
+            try runner.grants.grant(entry);
+            try asked.append(arena, entry);
+        }
+        if (asked.items.len == 0) return;
+        const layer: table.Layer = if (decision == .project) .project else .session;
+        const path = runner.settings_files.of(layer) orelse return;
+        const loaded = runner.load_settings(arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        // The layer's own list first, then the new entries, each once.
+        var own = layers.empty_stack();
+        own.set(layer, loaded.stack.get(layer));
+        var entries: std.ArrayList([]const u8) = .empty;
+        try entries.appendSlice(arena, try layers.grants_of(arena, &own, GRANTS_KEY));
+        for (asked.items) |entry| {
+            if (entries.items.len >= GRANTS_MAX) break;
+            var known = false;
+            for (entries.items) |item| known = known or std.mem.eql(u8, item, entry);
+            if (!known) try entries.append(arena, entry);
+        }
+        var json: std.Io.Writer.Allocating = .init(arena);
+        try json.writer.writeByte('[');
+        for (entries.items, 0..) |entry, index| {
+            if (index > 0) try json.writer.writeByte(',');
+            try codec.write_string(&json.writer, entry);
+        }
+        try json.writer.writeByte(']');
+        const pairs = [_]files.Pair{.{ .key = GRANTS_KEY, .value = json.written() }};
+        if (try files.write(arena, runner.io, std.Io.Dir.cwd(), path, layer, &pairs)) |_| return;
+        runner.settings_rev += 1;
+        _ = try runner.publish(.@"settings.updated", runner.turn_or_null(), null, author, protocol.SettingsUpdatedData{
+            .scope = if (layer == .project) .project else .session,
+            .key = GRANTS_KEY,
+            .value = .{ .json = json.written() },
+            .rev = runner.settings_rev,
+            .stored = true,
+        }, null);
     }
 
     /// The turn ends while its approval is open: the request resolves as cancelled. The

@@ -137,7 +137,7 @@ The backends (`server/src/sandbox/guard.zig:Kind`):
 | System | Backend | Confines |
 |---|---|---|
 | macOS | Seatbelt (`/usr/bin/sandbox-exec -p <profile>`) | writes, reads of hidden paths, the network, limits |
-| Linux | bwrap (`/usr/bin/bwrap`) | writes, reads of hidden paths, a closed network, limits |
+| Linux | bwrap (`/usr/bin/bwrap`) | writes, reads of hidden paths, the network (with the relay), limits |
 | Windows | pass-through: the command runs as it is, in a job object | limits and the process tree only |
 
 A backend that lacks a capability says so: `server/src/sandbox/guard.zig:Guard` gives a `Status` with the
@@ -153,8 +153,18 @@ Two cases do not confine:
   `already inside a sandbox (its rules apply)`.
 - Linux without bwrap: the status names the missing program.
 
-bwrap has no route from the network namespace to the proxy yet. With `sandbox_net` set to `allowlist`, a
-Linux process gets a closed network. This is stricter than the allowlist, so it needs no card.
+bwrap unshares the network for every mode but `on`: the namespace has only its own loopback. For
+`allowlist`, bwrap binds the proxy's Unix socket at the same path and runs the shell under
+`ymir-server net-relay --socket <path> --listen <http port>,<socks port> -- <command>`
+(`server/src/sandbox/relay.zig`). The relay brings up the namespace loopback, opens both ports on 127.0.0.1
+and forwards each connection to the proxy through the socket. The proxy reads the first byte to choose
+SOCKS5 or HTTP. The relay exits with the command's exit code. The proxy keys of the environment point at the
+relay's ports.
+
+Without the relay (the binary is missing, or its ports do not open) or without the socket, an `allowlist`
+on Linux gets a closed network with only the namespace loopback. This is stricter than the allowlist, so it
+needs no card. The session gets a warning that names the cause (`server/src/sandbox/guard.zig:net_warning`),
+on the same path as a proxy that did not start. `sandbox_net: on` stays open.
 
 The process limits come from the process layer (`server/src/process/child.zig:Limits`): `setrlimit` on POSIX
 (file size, CPU seconds, processes, address space) and the job object on Windows (CPU time, active

@@ -60,7 +60,7 @@ pub const Kind = enum {
     pub fn capabilities(kind: Kind) Capabilities {
         return switch (kind) {
             .seatbelt => .full,
-            // The proxy relay into the network namespace is not built: an allowlist is closed.
+            // `net_proxy_only` needs the relay into the network namespace: `Guard.relay_exe`.
             .bwrap => .initMany(&.{ .file_write, .file_read_deny, .net_block, .limits, .kill_tree }),
             // A process group (POSIX) or a job object (Windows) ends the tree and holds the limits.
             .passthrough => .initMany(&.{ .limits, .kill_tree }),
@@ -77,12 +77,19 @@ pub const Guard = struct {
     why: []const u8 = "",
     /// Answers the bwrap backend's existence questions.
     probe: ?bwrap.Probe = null,
+    /// The ymir-server binary that runs `net-relay` in a bwrap sandbox; empty: no relay, so an
+    /// allowlist is closed there.
+    relay_exe: []const u8 = "",
+    /// Why there is no relay, for the status and the warning; empty: the default text.
+    relay_why: []const u8 = "",
 
     /// The capabilities a profile gets here: the backend's when it works, else the
     /// pass-through's.
     pub fn capabilities(guard: *const Guard) Capabilities {
-        if (guard.available) return guard.kind.capabilities();
-        return Kind.passthrough.capabilities();
+        if (!guard.available) return Kind.passthrough.capabilities();
+        var have = guard.kind.capabilities();
+        if (guard.kind == .bwrap and guard.relay_exe.len > 0) have.insert(.net_proxy_only);
+        return have;
     }
 
     pub fn status(guard: *const Guard) Status {
@@ -95,14 +102,48 @@ pub const Guard = struct {
         };
     }
 
+    fn relay_reason(guard: *const Guard) []const u8 {
+        return if (guard.relay_why.len > 0) guard.relay_why else NET_CLOSED_NO_RELAY;
+    }
+
+    /// True when an allowlist profile reaches the proxy here: the proxy runs (both ports),
+    /// the backend can limit the network to it, and under bwrap the relay and the socket exist.
+    fn proxy_route(guard: *const Guard, profile: *const Profile) bool {
+        const net = profile.net;
+        if (net.http_port == 0 or net.socks_port == 0) return false;
+        const have = guard.capabilities();
+        if (have.contains(.net_block) and !have.contains(.net_proxy_only)) return false;
+        if (guard.available and guard.kind == .bwrap) return bwrap.relay_ready(guard.probe.?, profile, guard.relay_exe);
+        return true;
+    }
+
+    /// The session's warning when a profile asks for the allowlist and gets a closed network
+    /// instead: it names the cause. A proxy that did not start and a missing relay take this
+    /// one path. Null when the allowlist works or the profile does not ask for it; `on` stays
+    /// open and gets none.
+    pub fn net_warning(guard: *const Guard, profile: *const Profile) ?[]const u8 {
+        if (profile.net.mode != .allowlist) return null;
+        if (profile.net.http_port == 0 or profile.net.socks_port == 0) return NET_CLOSED_NO_PROXY;
+        if (guard.proxy_route(profile)) return null;
+        if (guard.available and guard.kind == .bwrap) {
+            if (guard.relay_exe.len == 0) return guard.relay_reason();
+            return NET_CLOSED_NO_SOCKET;
+        }
+        return null;
+    }
+
     fn kind_note(guard: *const Guard) []const u8 {
         return switch (guard.kind) {
             .seatbelt => "",
-            .bwrap => "the network allowlist needs the namespace relay, which is not built: the allowlist network is closed",
+            .bwrap => if (guard.relay_exe.len > 0) "" else guard.relay_reason(),
             .passthrough => "no OS sandbox on this system: commands run as they are, in a job object",
         };
     }
 };
+
+pub const NET_CLOSED_NO_PROXY = "the network proxy did not start: the allowlist network is closed (local addresses only)";
+pub const NET_CLOSED_NO_RELAY = "the network relay is missing: the allowlist network is closed (only the namespace loopback)";
+pub const NET_CLOSED_NO_SOCKET = "the proxy socket is missing: the allowlist network is closed (only the namespace loopback)";
 
 /// What `get_state` and the session header show: the backend, what it confines and what it
 /// does not, and why.
@@ -205,11 +246,11 @@ pub fn prepare(
     var options = start.options;
     const profile = start.profile orelse return options;
     const have = guard.capabilities();
-    // A backend that blocks the network but cannot route it to the proxy gets a closed
-    // network: stricter than the allowlist, so no card is needed, and an allowlist never
-    // becomes open by a missing piece.
+    // A backend that blocks the network but cannot route it to the proxy (no relay under
+    // bwrap) gets a closed network: stricter than the allowlist, so no card is needed, and an
+    // allowlist never becomes open by a missing piece. `net_warning` names the cause.
     var effective = profile.*;
-    if (effective.net.effective() == .allowlist and have.contains(.net_block) and !have.contains(.net_proxy_only)) {
+    if (effective.net.effective() == .allowlist and have.contains(.net_block) and !guard.proxy_route(profile)) {
         effective.net.http_port = 0;
         effective.net.socks_port = 0;
     }
@@ -223,7 +264,7 @@ pub fn prepare(
     if (guard.available) {
         options.argv = switch (guard.kind) {
             .seatbelt => try seatbelt.wrap(arena, &effective, options.argv),
-            .bwrap => try bwrap.wrap(arena, guard.probe.?, &effective, options.argv),
+            .bwrap => try bwrap.wrap(arena, guard.probe.?, &effective, options.argv, guard.relay_exe),
             .passthrough => options.argv,
         };
     }
@@ -543,6 +584,66 @@ test "sandbox guard: bwrap gets a closed network for an allowlist" {
     }
     try testing.expect(unshared);
     try testing.expectEqual(@as(usize, 0), options.env.len);
+}
+
+/// A probe that finds every path, as a file.
+const AllProbe = struct {
+    fn probe(self: *AllProbe) bwrap.Probe {
+        return .{ .context = self, .kind_fn = kind_of };
+    }
+
+    fn kind_of(context: *anyopaque, path: []const u8) bwrap.Probe.Kind {
+        _ = context;
+        _ = path;
+        return .file;
+    }
+};
+
+test "sandbox guard: bwrap with the relay routes an allowlist to the proxy; without it, closed with a warning" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var all: AllProbe = .{};
+    const profile: Profile = .{ .write_roots = &.{"/w"}, .net = .{ .mode = .allowlist, .http_port = 4100, .socks_port = 4101, .token = "t", .socket = "/run/p.sock" } };
+    var missing: Capabilities = .empty;
+
+    const relayed: Guard = .{ .kind = .bwrap, .available = true, .probe = all.probe(), .relay_exe = "/srv/ymir-server" };
+    try testing.expectEqualStrings("", relayed.status().why);
+    try testing.expectEqual(@as(?[]const u8, null), relayed.net_warning(&profile));
+    const options = try prepare(arena, &relayed, .{ .profile = &profile, .options = .{ .argv = &.{ "/bin/bash", "-s" }, .env = &.{} } }, &missing);
+    const argv = try std.mem.join(arena, " ", options.argv);
+    try testing.expect(std.mem.find(u8, argv, "--bind /run/p.sock /run/p.sock") != null);
+    try testing.expect(std.mem.endsWith(u8, argv, "/srv/ymir-server net-relay --socket /run/p.sock --listen 4100,4101 -- /bin/bash -s"));
+    // The proxy keys point at the relay's ports inside the namespace.
+    const env = try std.mem.join(arena, "\n", options.env);
+    try testing.expect(std.mem.find(u8, env, "HTTPS_PROXY=http://ymir:t@127.0.0.1:4100") != null);
+    try testing.expect(std.mem.find(u8, env, "ALL_PROXY=socks5h://ymir:t@127.0.0.1:4101") != null);
+
+    // No relay: closed, no proxy keys, and the warning names the cause.
+    const bare: Guard = .{ .kind = .bwrap, .available = true, .probe = all.probe() };
+    try testing.expectEqualStrings(NET_CLOSED_NO_RELAY, bare.net_warning(&profile).?);
+    try testing.expectEqualStrings(NET_CLOSED_NO_RELAY, bare.status().why);
+    const closed = try prepare(arena, &bare, .{ .profile = &profile, .options = .{ .argv = &.{"/bin/true"}, .env = &.{} } }, &missing);
+    try testing.expect(std.mem.find(u8, try std.mem.join(arena, " ", closed.argv), "net-relay") == null);
+    try testing.expectEqual(@as(usize, 0), closed.env.len);
+    const told: Guard = .{ .kind = .bwrap, .available = true, .probe = all.probe(), .relay_why = "the server binary is not readable: the allowlist network is closed" };
+    try testing.expectEqualStrings(told.relay_why, told.net_warning(&profile).?);
+    // A relay but no socket: closed with its own cause.
+    var no_socket = profile;
+    no_socket.net.socket = "";
+    try testing.expectEqualStrings(NET_CLOSED_NO_SOCKET, relayed.net_warning(&no_socket).?);
+    // The proxy did not start: the same warning path.
+    var no_proxy = profile;
+    no_proxy.net.http_port = 0;
+    try testing.expectEqualStrings(NET_CLOSED_NO_PROXY, relayed.net_warning(&no_proxy).?);
+    // `on` stays open: no namespace, no relay, no warning.
+    var open = profile;
+    open.net.mode = .on;
+    try testing.expectEqual(@as(?[]const u8, null), bare.net_warning(&open));
+    const open_options = try prepare(arena, &bare, .{ .profile = &open, .options = .{ .argv = &.{"/bin/true"}, .env = &.{} } }, &missing);
+    const open_argv = try std.mem.join(arena, " ", open_options.argv);
+    try testing.expect(std.mem.find(u8, open_argv, "--unshare-net") == null);
+    try testing.expect(std.mem.find(u8, open_argv, "net-relay") == null);
 }
 
 test "sandbox guard: the hint names the path and what refused it" {

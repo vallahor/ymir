@@ -9,6 +9,7 @@ const USAGE =
     \\       ymir-server provider-check FILE [--model M]
     \\       ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]
     \\       ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
+    \\       ymir-server net-relay --socket PATH --listen HTTP_PORT,SOCKS_PORT -- COMMAND [ARG...]
     \\
 ;
 
@@ -58,6 +59,13 @@ pub fn main(init: std.process.Init) !u8 {
             try err.writeAll("ymir-server: --host is not available on Windows yet\n");
             return 2;
         } else return ymir_server.host.serve.run(init, args[2..], out, err);
+    }
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "net-relay")) {
+        var stderr_buffer: [1024]u8 = undefined;
+        var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
+        const err = &stderr_file.interface;
+        defer err.flush() catch {};
+        return ymir_server.sandbox.relay.run(io, args[2..], err);
     }
     if (args.len == 2 and std.mem.eql(u8, args[1], "--version")) {
         try out.print("ymir-server {s} (sqlite {s})\n", .{
