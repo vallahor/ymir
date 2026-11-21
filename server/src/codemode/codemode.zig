@@ -87,8 +87,8 @@ const UNTIMED = std.StaticStringMap(void).initComptime(.{ .{"ask_user"}, .{"cons
 pub const SCRIPT_WAIT_CAP_MS: i64 = 10 * 60_000;
 /// The bytes of call arguments that may be live at once, and of results the script has not
 /// taken yet, as the run-limit text names them. The calls run one at a time and the JSON value
-/// limit (1 MiB) bounds the arguments of one call, so the call limit is the run limit that stops
-/// a run.
+/// limit (1 MiB) bounds the arguments of one call, so the arguments never reach it; a result
+/// larger than this stops the run before the script takes it.
 pub const JOB_BYTES: usize = 16 << 20;
 
 /// The fields of a structured result that read its outcome.
@@ -145,6 +145,8 @@ pub const Options = struct {
     prefetched: []Prefetched = &.{},
     mem_limit: usize = MEM_LIMIT,
     calls_max: u32 = CALLS_MAX,
+    /// The bytes of one result the script may take (JOB_BYTES).
+    job_bytes: usize = JOB_BYTES,
     /// The run, plan and mail helpers; null: each raises "not available in this server yet".
     coordination: ?helpers.Coordination = null,
     /// The test runners and the gate of checks.json, as the runner read them at its start.
@@ -299,6 +301,8 @@ const Runner = struct {
     stop: ?Stop = null,
     /// The run limit that stopped the run (`stop` run_limit), and where it stopped.
     limit_err: []const u8 = "",
+    /// The bytes of the result that the result limit refused (0: none).
+    refused_bytes: usize = 0,
     stop_at: []const u8 = "",
     clock: Clock = .{},
     /// The top-level statements of the script, for the failure summary; empty: not known.
@@ -993,7 +997,15 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     runner.gate_refused = false;
     const untimed_from = runner.clock.mark();
     const change = try runner.revert.before(runner.arena, name, try call_path(runner.arena, args_json), effect == .read);
-    const result = try call_catalog(ev, runner, name, args_json, structured);
+    var result = try call_catalog(ev, runner, name, args_json, structured);
+    const result_bytes = result.text.len + result.details_json.len;
+    if (runner.stop == null and result_bytes > runner.options.job_bytes) {
+        runner.limit_err = "Lua live result budget exhausted";
+        runner.stop = .run_limit;
+        runner.stop_at = try stop_position(runner.arena, runner.calls.items, name, args_json);
+        runner.refused_bytes = result_bytes;
+        result = .{ .text = "", .failed = true };
+    }
     try runner.revert.after(runner.arena, change);
     runner.last_change = change;
     if (UNTIMED.has(name)) runner.clock.add_untimed(runner.clock.since(untimed_from));
@@ -1020,6 +1032,8 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     const searched = std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "scout");
     if (searched and !result.failed) try explore_first(runner, name, args_json);
     try nested_record(runner, owned_name, args_json, if (result.failed or searched) result.text else "", result.failed);
+    // A refused result stops the script here: it never takes it.
+    try eval.check_stop(ev, 0);
     return result;
 }
 
@@ -1971,9 +1985,8 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
                 .steered => "steered: a message came for you; it joins your conversation now",
                 .timed_out => try std.fmt.allocPrint(arena, "timed out after {d} s (the script's limit; a call's own timeout=N or seconds=N extends it, up to 1 h)", .{runner.options.timeout_ms / 1000}),
                 .cancelled => "cancelled",
-                // The calls run one at a time: a result is taken when its call ends, so no
-                // result bytes wait.
-                .run_limit => try std.fmt.allocPrint(arena, "{s} (a limit of one run: {d} tool calls, {d} MiB of call arguments and {d} MiB of results the script has not taken yet; this run made {d} calls, with {d} KiB of results not taken; split the work into more runs)", .{ runner.limit_err, runner.options.calls_max, JOB_BYTES >> 20, JOB_BYTES >> 20, runner.calls.items.len, 0 }),
+                // The calls run one at a time: only a result the limit refused waits.
+                .run_limit => try std.fmt.allocPrint(arena, "{s} (a limit of one run: {d} tool calls, {d} MiB of call arguments and {d} MiB of results the script has not taken yet; this run made {d} calls, with {d} KiB of results not taken; split the work into more runs)", .{ runner.limit_err, runner.options.calls_max, JOB_BYTES >> 20, runner.options.job_bytes >> 20, runner.calls.items.len, runner.refused_bytes >> 10 }),
             });
             if (why == .run_limit and runner.stop_at.len > 0) try w.print(arena, "\n{s}", .{runner.stop_at});
             // A limit stopped the run: what was done and what was not.

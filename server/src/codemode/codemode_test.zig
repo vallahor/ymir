@@ -1630,3 +1630,19 @@ test "codemode wait cap: the waits of one script stop at the cap; the next scrip
     try testing.expectEqual(3, slow.count);
     try testing.expect(!r.result.failed);
 }
+
+test "codemode job bytes: a result past the limit stops the run before the script takes it" {
+    var r: Run = .init();
+    defer r.deinit();
+    var o = r.opts();
+    o.job_bytes = 30;
+    try r.go("print(tools.read{path='a'}); print(tools.read{path='a.txt.long.name'}); print('after')", o);
+    // The result within the limit is taken.
+    try testing.expect(std.mem.find(u8, r.result.text, "read {\"path\":\"a\"}") != null);
+    // The larger one stops the run with the limit text.
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "Lua live result budget exhausted (a limit of one run: ") != null);
+    // The script does not go on after it.
+    try testing.expect(std.mem.find(u8, r.result.text, "after") == null);
+    try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+}
