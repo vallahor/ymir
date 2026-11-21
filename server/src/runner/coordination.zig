@@ -17,6 +17,10 @@ const tools = @import("../workers/tools.zig");
 const run_module = @import("../workers/run.zig");
 const planner = @import("../workers/planner.zig");
 const server_db_module = @import("../store/server_db.zig");
+const sqlite = @import("../store/sqlite.zig");
+const schema = @import("../store/schema.zig");
+const paths = @import("../platform/paths.zig");
+const oracle_seed = @import("oracle_seed.zig");
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -31,6 +35,10 @@ pub const Options = struct {
     reply_timeout_ms: i64 = REPLY_TIMEOUT_MS,
     /// server.db, where decisions{} reads the user's earlier answers; null: none.
     server_db: ?[:0]const u8 = null,
+    /// The project root, where a run's folder is made (consult `context=full`).
+    root: []const u8 = "",
+    /// The caller's session.db: its context for a consult with `context=full`; empty: none.
+    session_db: []const u8 = "",
 };
 
 /// Must not move after `open`: the coordinator and the catalog point at it.
@@ -44,6 +52,8 @@ pub const Coordination = struct {
     server_db: ?db_module.Db,
     bell: bell_module.Bell,
     reply_timeout_ms: i64,
+    root: []const u8,
+    session_db: []const u8,
     coordinator: tools.Coordinator,
     coord: tools.CoordCatalog = undefined,
     coord_ready: bool = false,
@@ -72,10 +82,12 @@ pub const Coordination = struct {
             .server_db = server_db,
             .bell = bell,
             .reply_timeout_ms = options.reply_timeout_ms,
+            .root = options.root,
+            .session_db = options.session_db,
             .coordinator = .{
                 .db = db,
                 .planner_db = planner_db,
-                .control = .{ .context = coordination, .request_fn = request, .wait_fn = wait },
+                .control = .{ .context = coordination, .request_fn = request, .wait_fn = wait, .seed_fn = seed_context },
                 .clock = clock,
                 .caller = options.caller,
                 .seed = std.mem.readInt(u64, &seed, .little),
@@ -123,6 +135,7 @@ pub const Coordination = struct {
             .decide => coordination.decide(arena, args_json),
             .decisions => coordination.decisions(arena, args_json),
             .ask_user => ask_user(arena, args_json),
+            .consult => coordination.consult(arena, args_json, stop),
             else => .{ .text = try std.fmt.allocPrint(arena, "{t}: not available in this server yet", .{helper}), .failed = true },
         };
     }
@@ -221,6 +234,19 @@ pub const Coordination = struct {
 
     fn with_text(arena: Allocator, result: catalog_module.Result, details: anytype) Allocator.Error!catalog_module.Result {
         return .{ .text = result.text, .details_json = try std.json.Stringify.valueAlloc(arena, details, .{}) };
+    }
+
+    const ConsultArgs = struct { question: ?[]const u8 = null, handoff: []const u8 = "", context: []const u8 = "", model: []const u8 = "" };
+
+    /// consult{question, handoff?, context?, model?}: asks a read-only consultant and waits
+    /// for its answer (the consult tool); a stop cancels the consultant. The answer is the text.
+    fn consult(coordination: *Coordination, arena: Allocator, args_json: []const u8, stop: *const std.atomic.Value(bool)) Allocator.Error!catalog_module.Result {
+        const args = parse_args(ConsultArgs, arena, args_json) catch |err| return bad_args(arena, .consult, err);
+        const question = args.question orelse return .{ .text = "consult: question is required: consult{question=\"...\", handoff=\"...\"}", .failed = true };
+        const before = coordination.coordinator.stop;
+        coordination.coordinator.stop = stop;
+        defer coordination.coordinator.stop = before;
+        return coordination.forward(arena, .consult, .{ .question = question, .handoff = args.handoff, .context = args.context, .model = args.model });
     }
 
     /// A reviewer's run reviews: it starts no workers (the policy's spawn rule of a reviewer).
@@ -1015,6 +1041,26 @@ pub const Coordination = struct {
         _ = coordination.bell.wait(coordination.io, timeout_ms);
     }
 
+    /// Writes the caller's context (its session.db history) as the session.db of run `id`, in
+    /// the run's folder where the host starts its runner.
+    fn seed_context(context: *anyopaque, arena: Allocator, id: []const u8) anyerror!void {
+        const coordination: *Coordination = @ptrCast(@alignCast(context));
+        if (coordination.session_db.len == 0 or coordination.root.len == 0) return error.NoContext;
+        const folder = try paths.run_file(arena, .native, coordination.root, .run, id);
+        try std.Io.Dir.cwd().createDirPath(coordination.io, folder);
+        const target = try arena.dupeSentinel(u8, try paths.join(arena, .native, &.{ folder, "session.db" }), 0);
+        var source = try sqlite.Db.open(try arena.dupeSentinel(u8, coordination.session_db, 0), .read_only);
+        defer source.close();
+        var refusal: store.Refusal = .{};
+        var db = try store.open(.session, target, .read_write, &refusal);
+        defer db.close();
+        try store.ensure(db, schema.in_place.agent_message, &refusal);
+        try db.begin_immediate();
+        errdefer db.rollback();
+        _ = try oracle_seed.write_context(arena, source, db, coordination.clock.wall_ms());
+        try db.commit();
+    }
+
     /// Writes the request row, rings the host and waits for the reply row.
     fn request(context: *anyopaque, arena: Allocator, req: requests.Request) anyerror!requests.Reply {
         const coordination: *Coordination = @ptrCast(@alignCast(context));
@@ -1060,6 +1106,8 @@ const TestHost = struct {
     scheduler: scheduler_module.Scheduler = undefined,
     context: u8 = 0,
     stop: std.atomic.Value(bool) = .init(false),
+    /// Non-empty: each running consultant ends its turn with this answer.
+    answer: []const u8 = "",
 
     fn spawn(_: *anyopaque, _: *const run_module.Run) void {}
     fn kill(_: *anyopaque, _: *const run_module.Run) void {}
@@ -1076,6 +1124,12 @@ const TestHost = struct {
         var round: u32 = 0;
         while (round < 20_000 and !host.stop.load(.acquire)) : (round += 1) {
             _ = requests.serve(&host.scheduler) catch {};
+            if (host.answer.len > 0) {
+                for (host.scheduler.actor.entries.items, 0..) |entry, index| {
+                    if (entry.run.agent != .consultant or entry.run.state != .running) continue;
+                    host.scheduler.send(.{ .turn_ended = .{ .run = @intCast(index), .end = .{ .done = host.answer } } }) catch {};
+                }
+            }
             _ = host.bell.wait(testing.io, 1);
         }
     }
@@ -1184,4 +1238,105 @@ test "runner coordination: a stop ends wait{} at once" {
     const run_wait = try Coordination.helper_call(&coordination, arena.allocator(), .wait, "{\"ids\":[\"yw_c\"],\"seconds\":3600}", &stop);
     try testing.expect(clock.wall_ms() - run_started < Coordination.WAIT_SLICE_MS);
     try testing.expectEqualStrings("yw_c running\n", run_wait.text);
+}
+
+test "runner coordination: consult{} with context=full seeds the consultant with the caller's history and returns its answer" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const transcript = @import("../agent/transcript.zig");
+    const MessageLog = @import("message_log.zig").MessageLog;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.fmt.bufPrintSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.fmt.bufPrintSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var system_clock: clock_module.SystemClock = .init(io);
+
+    // The caller's history: two answered turns, then the assistant message of the consult call.
+    const caller_db = try std.fmt.allocPrintSentinel(arena, "{s}/caller.db", .{root}, 0);
+    {
+        var db = try sqlite.Db.open(caller_db, .read_write_create);
+        defer db.close();
+        try db.exec(schema.in_place.agent_message.sql);
+        var message_log: MessageLog = .{ .db = db };
+        const messages = [_]@import("../providers/types.zig").Message{
+            .{ .role = .user, .blocks = &.{.{ .text = "which db?" }} },
+            .{ .role = .assistant, .blocks = &.{.{ .text = "project.db" }} },
+            .{ .role = .user, .blocks = &.{.{ .text = "and the port?" }} },
+            .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{ .id = "c1", .name = "codemode", .args_json = "{}" } }} },
+        };
+        for (messages, 0..) |message, index| {
+            const calls: ?@import("../providers/types.zig").Message = if (index > 0 and messages[index - 1].role == .assistant) messages[index - 1] else null;
+            for (try transcript.rows_of(arena, message, calls, .{}, 1)) |row| _ = message_log.log().append_fn.?(&message_log, 1, row, 0) orelse return error.NotStored;
+        }
+    }
+
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(.project, project_db, .read_write, &refusal), .bell = try bell_module.Bell.open(io), .answer = "Use the bell." };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.HOST, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+        .root = root,
+        .session_db = caller_db,
+    });
+    defer coordination.deinit();
+    var empty: u8 = 0;
+    const catalog = try coordination.catalog(.{ .context = &empty, .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait } });
+    var stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{ .stop = &stop, .coordination = coordination.helpers() };
+
+    // Another context is refused before a run starts.
+    const bad = try codemode.run(gpa, arena, catalog, "local _, e = pcall(consult, {question='q', context='all'}) return e", options);
+    try testing.expectEqualStrings("[string \"codemode\"]:1: consult: context is handoff or full, not \"all\"", bad.text);
+    try testing.expectEqual(@as(usize, 0), host.scheduler.actor.entries.items.len);
+
+    const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    var joined = false;
+    defer if (!joined) {
+        host.stop.store(true, .release);
+        thread.join();
+    };
+    const got = try codemode.run(gpa, arena, catalog, "return consult{question='how do runners wake?', context='full'}", options);
+    host.stop.store(true, .release);
+    thread.join();
+    joined = true;
+    errdefer std.debug.print("consult output:\n{s}\n", .{got.text});
+
+    // The answer is the helper's text.
+    try testing.expect(!got.failed);
+    try testing.expect(std.mem.startsWith(u8, got.text, "Use the bell.\n\n[consultant "));
+    // The consultant's brief says its context is the caller's.
+    const run = host.scheduler.actor.get(0);
+    try testing.expectEqual(run_module.Agent.consultant, run.agent);
+    try testing.expect(std.mem.find(u8, run.task, " Your context above is the caller's own context up to this question.\n\nQuestion:\nhow do runners wake?") != null);
+    // Its session.db in its run folder holds the caller's paired history: the consult call's
+    // own assistant message is left out.
+    const seeded = try std.fmt.allocPrintSentinel(arena, "{s}/.ymir/local/runs/{s}/session.db", .{ root, run.id }, 0);
+    var db = try sqlite.Db.open(seeded, .read_only);
+    defer db.close();
+    var message_log: MessageLog = .{ .db = db };
+    var loader: transcript.Loader = .{ .arena = arena };
+    try message_log.log().newest_fn.?(&message_log, loader.visit());
+    const loaded = try loader.finish();
+    try testing.expectEqual(@as(usize, 3), loaded.messages.len);
+    try testing.expectEqualStrings("which db?", loaded.messages[0].blocks[0].text);
+    try testing.expectEqualStrings("and the port?", loaded.messages[2].blocks[0].text);
 }

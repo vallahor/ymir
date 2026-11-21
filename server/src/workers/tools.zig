@@ -37,7 +37,7 @@ pub const TOOLS = [_]Tool{
     .{ .name = "review", .description = "Write a review verdict on a step.", .schema_json = schema_of(Coordinator.ReviewArgs), .effect = .agents, .fields = &.{ "verdict", "text", "step" }, .strict = true },
     .{ .name = "msg", .description = "Send mail, a call or a reply.", .schema_json = schema_of(Coordinator.MsgArgs), .effect = .agents, .fields = &.{ "to", "text", "call", "reply", "urgent" }, .strict = true },
     .{ .name = "wait", .description = "End the turn and wait for workers or mail.", .schema_json = schema_of(Coordinator.WaitArgs), .effect = .agents, .fields = &.{ "ids", "mail", "seconds" }, .strict = true },
-    .{ .name = "consult", .description = "Ask a read-only consultant one question; its answer is this call's result. Blocks until it ends or you are stopped. No recursion.", .schema_json = schema_of(Coordinator.ConsultArgs), .effect = .agents, .fields = &.{ "question", "handoff", "model" }, .strict = true },
+    .{ .name = "consult", .description = "Ask a read-only consultant one question; its answer is this call's result. Blocks until it ends or you are stopped. No recursion.", .schema_json = schema_of(Coordinator.ConsultArgs), .effect = .agents, .fields = &.{ "question", "handoff", "context", "model" }, .strict = true },
     .{ .name = "query", .description = "Read runs, mail or plans.", .schema_json = schema_of(Coordinator.QueryArgs), .effect = .read, .fields = &.{ "from", "limit" }, .strict = true },
 };
 
@@ -82,6 +82,10 @@ pub const Control = struct {
     /// after it. Null: no blocking tools here.
     wait_fn: ?*const fn (context: *anyopaque, timeout_ms: i64) void = null,
 
+    /// Writes the caller's context as the history of run `id` before its start (consult
+    /// `context=full`). Null: the caller's context is not here.
+    seed_fn: ?*const fn (context: *anyopaque, arena: Allocator, id: []const u8) anyerror!void = null,
+
     fn request(control: Control, arena: Allocator, req: requests.Request) anyerror!requests.Reply {
         return control.request_fn(control.context, arena, req);
     }
@@ -92,7 +96,10 @@ pub const Role = enum { main, worker, reviewer, consultant, oracle };
 
 /// The brief at the head of a consultant's task.
 const CONSULT_BRIEF = "You are a read-only consultant. Another agent (the caller) waits for your answer in the same step. Your final message is the answer: make it direct and complete, with file paths and line numbers where they help. Read what you need, but do not edit or write files, do not start workers and do not ask another consultant.";
-/// A consultant reads only.
+/// The brief's addition when the consultant starts from the caller's context.
+const CONSULT_FULL = " Your context above is the caller's own context up to this question.";
+/// What a consultant starts from: the handoff text only, or the caller's context too.
+const ConsultContext = enum { handoff, full };
 /// The longest a consult waits for its consultant, and the reads of its row at most.
 const CONSULT_WAIT_MS: i64 = 2 * 60 * 60 * 1000;
 const CONSULT_ROUNDS_MAX: u32 = 100_000;
@@ -165,9 +172,10 @@ pub const Coordinator = struct {
         }
     }
 
-    const ConsultArgs = struct { question: []const u8, handoff: []const u8 = "", model: []const u8 = "" };
+    const ConsultArgs = struct { question: []const u8, handoff: []const u8 = "", context: []const u8 = "", model: []const u8 = "" };
 
-    /// Starts a read-only consultant run, waits for its end and returns its answer.
+    /// Starts a read-only consultant run, waits for its end and returns its answer. With
+    /// `context=full` the consultant's history is the caller's context, written before the start.
     fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) anyerror!Result {
         switch (coordinator.caller.role) {
             .oracle => return coordinator.refuse(arena, "consult: an oracle only answers the workers' calls", .{}),
@@ -176,12 +184,23 @@ pub const Coordinator = struct {
         }
         const question = std.mem.trim(u8, args.question, " \t\r\n");
         if (question.len == 0) return coordinator.refuse(arena, "consult: the question is empty", .{});
+        const mode: ConsultContext = if (args.context.len == 0) .handoff else std.meta.stringToEnum(ConsultContext, args.context) orelse
+            return coordinator.refuse(arena, "consult: context is handoff or full, not \"{s}\"", .{args.context});
         const wait_fn = coordinator.control.wait_fn orelse return coordinator.refuse(arena, "consult: no host to wait on here", .{});
         var task: std.Io.Writer.Allocating = .init(arena);
-        try task.writer.print(CONSULT_BRIEF ++ "\n\nQuestion:\n{s}", .{question});
+        try task.writer.writeAll(CONSULT_BRIEF);
+        if (mode == .full) try task.writer.writeAll(CONSULT_FULL);
+        try task.writer.print("\n\nQuestion:\n{s}", .{question});
         if (std.mem.trim(u8, args.handoff, " \t\r\n").len != 0) try task.writer.print("\n\nHandoff from the caller:\n{s}", .{args.handoff});
         var buffer: [19]u8 = undefined;
         const id = try arena.dupe(u8, coordinator.new_id(&buffer));
+        if (mode == .full) {
+            const seed_fn = coordinator.control.seed_fn orelse return coordinator.refuse(arena, "consult: the caller's context cannot be written for the consultant", .{});
+            seed_fn(coordinator.control.context, arena, id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return coordinator.refuse(arena, "consult: the caller's context cannot be written for the consultant ({t})", .{err}),
+            };
+        }
         const now = coordinator.clock.wall_ms();
         const run: Run = .{
             .id = id,
