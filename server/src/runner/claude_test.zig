@@ -509,7 +509,7 @@ test "runner claude: cancel wait: a child that does not end its turn within the 
     try testing.expectEqual(@as(usize, 2), starts(&fixture));
 }
 
-test "runner claude: crash warnings: each steer the ended child did not answer gets one warning" {
+test "runner claude: crash warnings: each steer the ended child did not answer gets one notify notice" {
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=slow", null);
@@ -523,9 +523,10 @@ test "runner claude: crash warnings: each steer the ended child did not answer g
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"DIE steer\"},\"mode\":\"steer\"}}");
     try run_turn(&runner);
     const lines = fixture.out.written();
-    try testing.expectEqual(@as(usize, 1), count(lines, "\"status_line\":\"Claude Code ended before it read this message; send it again: first steer\""));
-    try testing.expectEqual(@as(usize, 1), count(lines, "\"status_line\":\"Claude Code ended before it read this message; send it again: DIE steer\""));
-    try testing.expectEqual(@as(usize, 2), count(lines, "send it again"));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"data\":{\"level\":\"warning\",\"text\":\"Claude Code ended before it read this message; send it again: first steer\",\"code\":\"notify\"}"));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"data\":{\"level\":\"warning\",\"text\":\"Claude Code ended before it read this message; send it again: DIE steer\",\"code\":\"notify\"}"));
+    try testing.expectEqual(@as(usize, 2), count(lines, "\"kind\":\"notice\""));
+    try testing.expectEqual(@as(usize, 0), count(lines, "\"status_line\":\"Claude Code ended before it read"));
     try testing.expectEqual(@as(usize, 1), count(lines, "{\"status\":\"interrupted\""));
 }
 

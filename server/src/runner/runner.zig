@@ -777,6 +777,24 @@ pub const Runner = struct {
         _ = try runner.publish(.@"item.completed", runner.turn.items, id, null, item, item);
     }
 
+    /// The agent's warning as a completed `notice` item of the running turn: level warning,
+    /// code `notify`.
+    fn publish_warning_item(runner: *Runner, text: []const u8) !void {
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const id = runner.new_id(&id_buffer, "i");
+        var time_buffer: [24]u8 = undefined;
+        const Item = protocol.ItemOf(protocol.NoticeData);
+        const item: Item = .{
+            .id = id,
+            .turn = runner.turn.items,
+            .kind = .notice,
+            .status = .completed,
+            .at = runner.now_text(&time_buffer),
+            .data = .{ .level = .warning, .text = text, .code = "notify" },
+        };
+        _ = try runner.publish(.@"item.completed", runner.turn.items, id, null, item, item);
+    }
+
     fn publish_user_item(runner: *Runner, id: []const u8, text: []const u8, mode: protocol.TurnMode, author: protocol.Author) !void {
         var time_buffer: [24]u8 = undefined;
         const Item = protocol.ItemOf(protocol.UserMessageData);
@@ -983,12 +1001,7 @@ pub const Runner = struct {
             .tool_start => |start| try runner.tool_started(start),
             .tool_end => |end| try runner.tool_ended(end),
             .notice => |text| try runner.publish_notice_item(text),
-            .warning => |text| _ = try runner.publish(.@"status.updated", runner.turn.items, null, null, protocol.StatusUpdatedData{
-                .busy = true,
-                .status_line = text,
-                .@"x-ymir/status_key" = "agent",
-                .@"x-ymir/level" = .warning,
-            }, null),
+            .warning => |text| try runner.publish_warning_item(text),
             .failure, .ended => |text| {
                 runner.last_text.clearRetainingCapacity();
                 try runner.last_text.appendSlice(runner.gpa, text);
