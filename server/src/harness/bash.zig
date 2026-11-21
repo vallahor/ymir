@@ -177,11 +177,14 @@ fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, 
     const number = job_arg(args) orelse return files.fail(arena, "job must be a job number", .{});
     const id = shells.find_job(number) orelse return files.fail(arena, "no job {d}: it ended and was read, or never started", .{number});
     const kill = args.boolean("kill");
+    const status_only = args.boolean("status_only");
+    if (kill and status_only) return files.fail(arena, "status_only reads a job and kill=true ends it: give one of them", .{});
     if (kill) shells.cancel(id, .kill);
     const wait_s = seconds_arg(args, "wait", 0, WAIT_S_MAX) orelse 0;
     const wait_ns: u64 = if (kill) KILL_WAIT_NS else @as(u64, wait_s) * std.time.ns_per_s;
     const done = shells.wait(id, stop, wait_ns, false);
     if (!done and stop.load(.acquire)) return interrupted();
+    if (status_only) return status(arena, shells, id, number, structured);
     if (done) {
         const finished = try shells.take(id, arena);
         return ended(arena, spill, finished, 0, KILL_REASON, number, structured);
@@ -198,6 +201,36 @@ fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, 
             .ms = peek.ms,
             .output = preview.text,
             .truncated = preview.cut,
+            .spill = if (peek.spill.len > 0) peek.spill else null,
+            .job = try std.fmt.allocPrint(arena, "{d}", .{number}),
+        });
+    }
+    return .{ .text = out.written(), .details_json = details };
+}
+
+/// A job's state without taking it: an ended job stays readable by job=ID. The output is its
+/// last bytes; ms is the time since its start (to its end once it ended).
+fn status(arena: std.mem.Allocator, shells: *Procs, id: procs_module.SlotId, number: u32, structured: bool) error{OutOfMemory}!Result {
+    const peek = try shells.peek(id, arena);
+    var state: []const u8 = "running";
+    var exit: ?u32 = null;
+    if (peek.end) |end| {
+        const result = try outcome.of(arena, .{ .end = end, .stop = peek.stop, .stop_reason = KILL_REASON, .machine = peek.machine, .output = peek.tail }, NO_COUNTS);
+        state = @tagName(result.state);
+        if (end == .exited) exit = end.exited;
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    out.writer.print("job {d} {s} after {d} s", .{ number, state, peek.ms / std.time.ms_per_s }) catch return error.OutOfMemory;
+    if (exit) |code| out.writer.print(", exit {d}", .{code}) catch return error.OutOfMemory;
+    var details: []const u8 = "";
+    if (structured) {
+        const cleaned = try model_text.clean(arena, peek.tail);
+        details = try json(arena, .{
+            .exit = exit,
+            .state = state,
+            .ms = peek.ms,
+            .output = if (cleaned.binary) "" else cleaned.text,
+            .truncated = peek.total > peek.tail.len,
             .spill = if (peek.spill.len > 0) peek.spill else null,
             .job = try std.fmt.allocPrint(arena, "{d}", .{number}),
         });

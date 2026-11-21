@@ -70,6 +70,7 @@ const RULES = [_]Rule{
     .{ .name = "bash", .has = "ps -eo", .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30\n  303   101    00:01    64 ps -eo pid=,ppid=,etime=,rss=,args=", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "make fail", .text = "err1\nerr2", .details = "{\"exit\":2}", .failed = true },
     .{ .name = "bash", .has = "py-spy dump", .text = "Thread_0: main\n  frame 1", .details = "{\"exit\":0}" },
+    .{ .name = "bash", .has = "\"status_only\":true", .text = "job 1 passed after 0 s, exit 0", .details = "{\"state\":\"passed\",\"exit\":0,\"ms\":0,\"output\":\"start\\nready at 3\\n\",\"truncated\":false,\"job\":\"j1\"}" },
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 
@@ -341,9 +342,9 @@ test "codemode helpers: check runs the check tool, the others say they are not a
         .{ .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)", .text = "false", .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n" },
         .{ .source = "return select(2, pcall(check, 5))", .text = "check{...}: give a table with fields paths", .calls = "" },
         .{ .source = "return select(2, pcall(check, true))", .text = "check{...}: give a table with fields paths", .calls = "" },
-        .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: the project has no tests runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: lines)." },
-        .{ .source = "return select(2, pcall(gate, {}))", .text = "gate: not available in this server yet (no gate tool)" },
-        .{ .source = "return select(2, pcall(headless, {}))", .text = "headless: the project has no headless runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: lines)." },
+        .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: the project has no tests runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest)." },
+        .{ .source = "return select(2, pcall(gate, {}))", .text = "gate: the project has no \"gate\" in .ymir/checks.json, e.g. {\"gate\": [\"make\", \"tests\", \"headless\"]} (a runner id or a command each); steps{{name, command}, ...} runs any chain" },
+        .{ .source = "return select(2, pcall(headless, {}))", .text = "headless: the project has no headless runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest)." },
     });
 }
 
@@ -412,7 +413,7 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
         .{ .source = "return select(2, pcall(wait_for, {job='j1', match='x', progress=''}))", .text = "wait_for: progress is a regex with an integer capture" },
         .{ .source = "return select(2, pcall(wait_for, {job='j1', match='x', command='c'}))", .text = "wait_for: job is an owned background job id; command and pid cannot bind it" },
         .{ .source = "return select(2, pcall(wait_for, {job='j1'}))", .text = "wait_for: nonempty match is required with job" },
-        .{ .source = "return select(2, pcall(wait_for, {job='j1', match='ready'}))", .text = "wait_for: job is not available in this server yet (no owned background jobs)" },
+        .{ .source = "local r = wait_for{job='j1', match='ready'} return r.text..' | '..r.reason..' '..r.line", .text = "wait_for: matched after 0 s (job j1, passed, exit 0; 0 extensions)\nstart\nready at 3 | matched ready at 3" },
         .{
             .source = "local r = procs() return tostring(r)..' | '..#r.items..' '..r.items[2].rss_kb",
             .text = "    pid    ppid      elapsed       rss  command\n    101       1     01:02:03     2048 KB  /usr/bin/ymir --serve\n    202     101        00:05      512 KB  sleep 30 | 2 512",

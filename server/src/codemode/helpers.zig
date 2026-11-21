@@ -18,6 +18,7 @@ const check_items = @import("check_items.zig");
 const tool_fields = @import("tool_fields.zig");
 const checks_config = @import("checks_config.zig");
 const test_report = @import("test_report.zig");
+const lua_parsers = @import("lua_parsers.zig");
 const DefKind = @import("../scout/finder.zig").DefKind;
 
 const Eval = eval.Eval;
@@ -131,7 +132,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .edit_files = .{ .fields = null, .usage = "edit_files{paths or glob, steps, expect?, dry?}", .returns = "{files, changes, text}" },
     .check = .{ .fields = &.{"paths"}, .usage = "check{paths={\"src/a.zig\"}}", .returns = "ok, text, items" },
     .tests = .{ .fields = &.{ "packages", "names", "seconds" }, .usage = "tests{packages?, names?, seconds?}", .returns = "{ok, passed, failed, failures, log, text}" },
-    .gate = .{ .fields = &.{"seconds"}, .usage = "gate{seconds?}", .returns = "{ok, text}" },
+    .gate = .{ .fields = &.{ "seconds", "wait", "job" }, .usage = "gate{seconds?, wait?, job?}", .returns = "{ok, job, state, failed?, not_run, steps, text}" },
     .steps = .{ .fields = null, .usage = "steps{{\"build\", \"make\"}, {\"test\", \"make test\", seconds=600}, \"make lint\", seconds=N}", .returns = "{ok, failed?, not_run, steps={{name, command, ok, exit, tail}}, text}" },
     .tail = .{ .fields = &.{ "path", "n", "match", "regex" }, .usage = "tail{path=\"run.log\", n=30, match=\"ERROR\"}", .returns = "{items={{line, text}}, text, total?}" },
     .wait_for = .{ .fields = &.{ "path", "command", "pid", "match", "seconds", "every", "regex", "job", "fail", "progress", "idle_seconds", "max_seconds" }, .usage = "wait_for{path=\"/tmp/run.log\", match=\"EXIT\"}", .returns = "{found, line?, reason, seconds, tail, text}" },
@@ -290,7 +291,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .edit_files = null,
     .check = lua_check,
     .tests = lua_tests,
-    .gate = lua_by_tool,
+    .gate = lua_gate,
     .steps = lua_steps,
     .tail = lua_tail,
     .wait_for = lua_wait_for,
@@ -2002,7 +2003,7 @@ fn run_runner(c: Call, kind: checks_config.Kind, items_given: []const []const u8
     const arena = ev.arena;
     const r = c.context.checks.runner(@tagName(kind)) orelse return c.failf(
         "{s}: the project has no {s} runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: {s}).",
-        .{ c.name(), @tagName(kind), test_report.FORMAT_NAMES },
+        .{ c.name(), @tagName(kind), try lua_parsers.format_names(ev.arena, c.context.checks.parsers) },
     );
     const items = try arena.alloc([]const u8, items_given.len);
     for (items_given, items) |x, *y| y.* = if (kind == .tests) checks_config.package_name(r.dirs, x) else x;
@@ -2015,6 +2016,14 @@ fn run_runner(c: Call, kind: checks_config.Kind, items_given: []const []const u8
     try put_text(ev, bash_args, "command", command);
     try put(ev, bash_args, "timeout", if (seconds.kind == .int or seconds.kind == .float) seconds else value.int_value(default_s));
     const b = try c.call_tool("bash", value.table_value(bash_args), true);
+    return runner_report(c, kind, r, command, b);
+}
+
+/// The result of a runner's `command` from its bash result `b` (ok, exit, state, ms, output
+/// or text, spill): the counts, the failures and the report text of the runner's parser.
+fn runner_report(c: Call, kind: checks_config.Kind, r: *const checks_config.Runner, command: []const u8, b: Value) LuaFailure!TableId {
+    const ev = c.ev;
+    const arena = ev.arena;
     const exit_value = try get_field(ev, b, "exit");
     const state = try text_of(ev, try get_field(ev, b, "state"));
     const out = try new_table(ev);
@@ -2045,7 +2054,7 @@ fn run_runner(c: Call, kind: checks_config.Kind, items_given: []const []const u8
         .tests => "lines",
         .headless => "headless",
     };
-    var report = try test_report.parse(arena, test_report.format_of(format_name), output);
+    var report = try lua_parsers.parse(arena, c.context.checks.parsers, format_name, output, .{ .io = c.context.checks.io, .outer = ev.host });
     if (timed_out) report.timed_out = true;
     if (exit_code != 0 and report.failed == 0 and report.failures.len == 0) {
         const cause: []const u8 = if (!timed_out) "" else if (std.mem.eql(u8, state, "timed_out"))
@@ -2061,9 +2070,12 @@ fn run_runner(c: Call, kind: checks_config.Kind, items_given: []const []const u8
     try put(ev, out, "passed", value.int_value(report.passed));
     try put(ev, out, "failed", value.int_value(report.failed));
     try put(ev, out, "skipped", value.int_value(report.skipped));
+    try put(ev, out, "cached", value.int_value(report.cached));
     try put(ev, out, "timed_out", bool_value(report.timed_out));
     try put(ev, out, "exit_code", value.int_value(exit_code));
     try put(ev, out, "exit", value.int_value(exit_code));
+    // Packages that passed with no test count printed: passed=0 then is no "nothing ran".
+    if (report.ok_uncounted > 0) try put(ev, out, "uncounted", value.int_value(report.ok_uncounted));
     try put(ev, out, "ms", try get_field(ev, b, "ms"));
     if (report.not_ran.len > 0) try put_text(ev, out, "not_ran", report.not_ran);
     try put(ev, out, "ran", value.int_value(@as(i64, report.passed) + report.failed));
@@ -2080,12 +2092,65 @@ fn run_runner(c: Call, kind: checks_config.Kind, items_given: []const []const u8
         try put(ev, row, "frames", value.table_value(try new_list(ev)));
         try set_at(ev, failures, @intCast(i), value.table_value(row));
     }
+    if (kind == .headless) try put(ev, out, "results", value.table_value(try script_rows(c, report.scripts)));
     try put(ev, out, "failures", value.table_value(failures));
-    try put(ev, out, "leaks", value.table_value(try new_list(ev)));
+    const leaks = try new_list(ev);
+    for (report.leaks[0..@min(report.leaks.len, test_report.FAILURES_SHOWN_MAX)], 1..) |leak, i| {
+        const row = try new_table(ev);
+        try put_text(ev, row, "name", leak.name);
+        try put_text(ev, row, "pkg", leak.pkg);
+        try put_text(ev, row, "path", leak.path);
+        try put(ev, row, "line", value.int_value(leak.line));
+        try put_text(ev, row, "kind", @tagName(leak.kind));
+        try put(ev, row, "bytes", value.int_value(@intCast(@min(leak.bytes, std.math.maxInt(i64)))));
+        try set_at(ev, leaks, @intCast(i), value.table_value(row));
+    }
+    try put(ev, out, "leaks", value.table_value(leaks));
     if (timed_out) try put_text(ev, out, "error", try text_of(ev, try get_field(ev, b, "text")));
     try put_text(ev, out, "text", try test_report.report_text(arena, report, ok, kind, exit_code, test_report.FAILURES_SHOWN_MAX));
     if (spill.len > 0) try put_text(ev, out, "log", spill);
     return out;
+}
+
+/// The rows of a headless run's scripts. A failed one with a line also gets that line of the
+/// script (`expected`) and the last `shot FILE` at or before it (`screenshot`).
+fn script_rows(c: Call, scripts: []const test_report.ScriptResult) LuaFailure!TableId {
+    const ev = c.ev;
+    const rows = try new_list(ev);
+    for (scripts[0..@min(scripts.len, test_report.FAILURES_SHOWN_MAX)], 1..) |script, i| {
+        var expected: []const u8 = "";
+        var screenshot: []const u8 = "";
+        if (!script.ok and script.line > 0) {
+            const file = try c.context.read_file(ev, script.script);
+            if (file.err.len == 0 and !file.binary) {
+                var lines = std.mem.splitScalar(u8, file.content, '\n');
+                var n: u32 = 0;
+                while (lines.next()) |l| {
+                    n += 1;
+                    const t = std.mem.trim(u8, l, " \t\r");
+                    if (std.mem.startsWith(u8, t, "shot ")) {
+                        var words = std.mem.tokenizeAny(u8, t, " \t");
+                        _ = words.next();
+                        if (words.next()) |shot| screenshot = shot;
+                    }
+                    if (n == script.line) {
+                        expected = t;
+                        break;
+                    }
+                }
+            }
+        }
+        const row = try new_table(ev);
+        try put_text(ev, row, "script", script.script);
+        try put(ev, row, "ok", bool_value(script.ok));
+        try put_text(ev, row, "step", script.step);
+        try put(ev, row, "line", value.int_value(script.line));
+        try put_text(ev, row, "expected", expected);
+        try put_text(ev, row, "got", utf8_cut(script.got, EXCERPT_BYTES_MAX));
+        try put_text(ev, row, "screenshot", screenshot);
+        try set_at(ev, rows, @intCast(i), value.table_value(row));
+    }
+    return rows;
 }
 
 fn bool_value(b: bool) Value {
@@ -2121,13 +2186,343 @@ fn ms_text(arena: Allocator, ms: Value) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "{d:.1} s", .{n / std.time.ms_per_s});
 }
 
-/// gate: the structured result of the tool of the same name.
-fn lua_by_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+/// gate{seconds?, wait?, job?}: the checks.json "gate" chain as one background job. The result
+/// is steps{} data once the job ended, else the job id, the steps so far and how to wait again.
+fn lua_gate(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    try c.tool_for();
-    const t = lib.arg(args, 0);
-    if (t.kind != .nil) _ = try c.named(t);
-    return lib.ret1(ev, try c.call_tool(c.name(), t, true));
+    const given = lib.arg(args, 0);
+    const t = if (given.kind == .nil) try new_table(ev) else try c.named(given);
+    const seconds = get(ev, t, "seconds");
+    if (seconds.kind != .nil and number_of(seconds) == null) return c.fail("gate: seconds is a number of seconds");
+    const wait = number_of(either(get(ev, t, "wait"), value.int_value(GATE_WAIT_SECONDS))) orelse
+        return c.fail("gate: wait is a number of seconds (150)");
+    const list = try gate_list(c, seconds);
+    if (list.len == 0) return c.fail(NO_GATE);
+    const job = get(ev, t, "job");
+    if (value.truthy(job)) return gate_job(c, job, wait, list);
+    var limit: i64 = 0;
+    for (list) |s| limit +|= s.seconds;
+    const bash_args = try new_table(ev);
+    try put_text(ev, bash_args, "command", try gate_script(ev.arena, list));
+    try put(ev, bash_args, "background", value.TRUE);
+    try put(ev, bash_args, "timeout", value.int_value(limit));
+    const b = try c.call_tool("bash", value.table_value(bash_args), true);
+    const id = try get_field(ev, b, "job");
+    if (!value.truthy(id)) return c.failf("gate: the background job did not start: {s}", .{try text_of(ev, try get_field(ev, b, "text"))});
+    return gate_job(c, id, wait, list);
+}
+
+/// A gate command that is not a runner (a build): longer than bash's default.
+const GATE_STEP_SECONDS: i64 = 600;
+/// gate{} waits this long for its job by default: a script's run stops at 300 s.
+const GATE_WAIT_SECONDS: i64 = 150;
+/// The longest wait of one bash{job=, wait=} call of gate.
+const GATE_BG_WAIT_MAX: f64 = 120;
+const GATE_MARK = "@@ymir-gate";
+/// "-end <step> <exit> <seconds>".
+const GATE_END_FIELDS = 3;
+/// " <step> <kind> <log>", then the name.
+const GATE_START_FIELDS = 3;
+const NO_GATE = "gate: the project has no \"gate\" in .ymir/checks.json, e.g. {\"gate\": [\"make\", \"tests\", \"headless\"]} (a runner id or a command each); steps{{name, command}, ...} runs any chain";
+
+const GateStep = struct {
+    name: []const u8,
+    command: []const u8,
+    /// The runner of the step; null: a shell command.
+    runner: ?checks_config.Kind,
+    seconds: i64,
+};
+
+/// A number value as f64, or null.
+fn number_of(v: Value) ?f64 {
+    return switch (v.kind) {
+        .int => @floatFromInt(v.u.i),
+        .float => if (std.math.isFinite(v.u.f)) v.u.f else null,
+        else => null,
+    };
+}
+
+/// An int value when x is whole, else a float value.
+fn num_value(x: f64) Value {
+    if (@floor(x) == x and @abs(x) < 9.0e15) return value.int_value(@intFromFloat(x));
+    return value.float_value(x);
+}
+
+/// The steps of the checks.json gate: a runner id runs that runner's command, another entry is
+/// a shell command named by its program (or a shell's script).
+fn gate_list(c: Call, seconds: Value) LuaFailure![]const GateStep {
+    const ev = c.ev;
+    const given: ?i64 = if (number_of(seconds)) |s| @intFromFloat(@ceil(@max(s, 0))) else null;
+    var list: std.ArrayList(GateStep) = .empty;
+    for (c.context.checks.gate) |g| {
+        if (std.meta.stringToEnum(checks_config.Kind, g)) |kind| {
+            const r = c.context.checks.runner(g) orelse
+                return c.failf("gate: the gate names the {s} runner, but .ymir/checks.json has no runner with id {s}", .{ g, g });
+            const default_s: i64 = if (r.timeout_s > 0) r.timeout_s else switch (kind) {
+                .tests => TESTS_TIMEOUT_S,
+                .headless => HEADLESS_TIMEOUT_S,
+            };
+            try list.append(ev.arena, .{ .name = g, .command = try checks_config.words(ev.arena, r, &.{}, &.{}), .runner = kind, .seconds = given orelse default_s });
+            continue;
+        }
+        var words = std.mem.tokenizeAny(u8, g, &std.ascii.whitespace);
+        var name = gate_name(words.next() orelse g);
+        if (std.mem.eql(u8, name, "sh") or std.mem.eql(u8, name, "bash")) {
+            if (words.next()) |script| name = gate_name(script);
+        }
+        try list.append(ev.arena, .{ .name = name, .command = g, .runner = null, .seconds = given orelse GATE_STEP_SECONDS });
+    }
+    return list.items;
+}
+
+/// A gate command's step name: its program with no directory and no extension.
+fn gate_name(word: []const u8) []const u8 {
+    var base = word;
+    if (std.mem.findScalarLast(u8, word, '/')) |slash| {
+        if (slash + 1 < word.len) base = word[slash + 1 ..];
+    }
+    if (std.mem.findScalarLast(u8, base, '.')) |dot| {
+        if (dot + 1 < base.len) {
+            for (base[dot + 1 ..]) |ch| {
+                if (!std.ascii.isAlphanumeric(ch)) break;
+            } else base = base[0..dot];
+        }
+    }
+    return base;
+}
+
+/// The job's script: per step a start line, the step, an end line; it stops at a failure.
+fn gate_script(arena: Allocator, list: []const GateStep) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (list, 1..) |s, n| {
+        if (n > 1) try out.append(arena, '\n');
+        const kind = if (s.runner) |k| @tagName(k) else "command";
+        const mark = try std.fmt.allocPrint(arena, "{s} {d} {s} - {s}", .{ GATE_MARK, n, kind, s.name });
+        try out.print(arena, "echo {s}; t=$SECONDS\n(\n{s}\n)\nrc=$?\n", .{ try quote(arena, mark), s.command });
+        try out.print(arena, "echo; echo \"{s}-end {d} $rc $((SECONDS-t))\"; [ \"$rc\" = 0 ] || exit \"$rc\"", .{ GATE_MARK, n });
+    }
+    return out.items;
+}
+
+/// gate{job=ID, wait=N}: the job's state now (waiting up to N s, in calls of at most
+/// GATE_BG_WAIT_MAX s); the steps{} result once it ended, else the steps so far.
+fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep) LuaFailure![]const Value {
+    const ev = c.ev;
+    var left = wait;
+    var b = try gate_poll(c, id, left);
+    left -= GATE_BG_WAIT_MAX;
+    while (std.mem.eql(u8, try text_of(ev, try get_field(ev, b, "state")), "running") and left > 0) {
+        b = try gate_poll(c, id, left);
+        left -= GATE_BG_WAIT_MAX;
+    }
+    const state = try text_of(ev, try get_field(ev, b, "state"));
+    if (state.len == 0) return c.failf("gate: {s}", .{try text_of(ev, try get_field(ev, b, "text"))});
+    var output = try text_of(ev, try get_field(ev, b, "output"));
+    const spill = try get_field(ev, b, "spill");
+    if (spill.kind == .string) {
+        const whole = try c.context.read_file(ev, try text_of(ev, spill));
+        if (whole.err.len == 0 and !whole.binary) output = whole.content;
+    }
+    const rows = try new_list(ev);
+    const count = try gate_rows(c, rows, output, spill, state);
+    var failed: ?[]const u8 = null;
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const row = at(ev, rows, i).u.t;
+        if (failed == null and !value.truthy(get(ev, row, "ok")) and !value.truthy(get(ev, row, "running"))) failed = try text_of(ev, get(ev, row, "name"));
+    }
+    const id_text = try tostring(ev, id);
+    const out = try new_table(ev);
+    try put(ev, out, "job", id);
+    try put_text(ev, out, "state", state);
+    try put(ev, out, "steps", value.table_value(rows));
+    const not_run = try new_list(ev);
+    try put(ev, out, "not_run", value.table_value(not_run));
+    if (std.mem.eql(u8, state, "running")) {
+        var text: std.ArrayList(u8) = .empty;
+        try text.print(ev.arena, "gate: running (job {s}, {s}; {d} of {d} steps started", .{ id_text, try ms_text(ev.arena, try get_field(ev, b, "ms")), count, list.len });
+        if (count > 0) try text.print(ev.arena, ", now {s}", .{try tostring(ev, get(ev, at(ev, rows, count).u.t, "name"))});
+        try text.append(ev.arena, ')');
+        i = 1;
+        while (i <= count) : (i += 1) {
+            const row = at(ev, rows, i).u.t;
+            if (value.truthy(get(ev, row, "running"))) continue;
+            try text.print(ev.arena, "\n{s} {s} · exit {s} · {s}", .{ try tostring(ev, get(ev, row, "name")), if (value.truthy(get(ev, row, "ok"))) "ok" else "FAIL", try tostring(ev, get(ev, row, "exit")), try ms_text(ev.arena, get(ev, row, "ms")) });
+        }
+        const q = if (id.kind == .string) try std.fmt.allocPrint(ev.arena, "\"{s}\"", .{id_text}) else id_text;
+        try text.print(ev.arena, "\ngate{{job={s}}} waits for it again (wait=N, {d} s by default); bash{{job={s}, kill=true}} stops it", .{ q, GATE_WAIT_SECONDS, q });
+        if (failed) |name| try put_text(ev, out, "failed", name);
+        try put_text(ev, out, "text", text.items);
+        return lib.ret1(ev, text_result(ev, out));
+    }
+    const ended = std.mem.eql(u8, state, "passed") or std.mem.eql(u8, state, "failed");
+    if (!ended and failed == null) {
+        failed = if (count > 0) try text_of(ev, get(ev, at(ev, rows, count).u.t, "name")) else "gate";
+    }
+    const ok = std.mem.eql(u8, state, "passed") and failed == null;
+    if (!ok and failed == null) failed = "gate";
+    var not_run_names: std.ArrayList([]const u8) = .empty;
+    for (list) |s| {
+        var seen = false;
+        i = 1;
+        while (i <= count and !seen) : (i += 1) seen = std.mem.eql(u8, try text_of(ev, get(ev, at(ev, rows, i).u.t, "name")), s.name);
+        if (seen) continue;
+        try not_run_names.append(ev.arena, s.name);
+        try set_at(ev, not_run, @intCast(not_run_names.items.len), try value.str_copy(&ev.o, ev.arena, s.name));
+    }
+    var text = try steps_text(ev, "gate", failed, rows, count, not_run_names.items, list.len);
+    if (!ended) {
+        const nl = std.mem.findScalar(u8, text, '\n') orelse text.len;
+        text = try std.fmt.allocPrint(ev.arena, "{s}\nthe job {s}: {s}{s}", .{ text[0..nl], id_text, state, text[nl..] });
+    }
+    try put(ev, out, "ok", bool_value(ok));
+    if (failed) |name| try put_text(ev, out, "failed", name);
+    try put_text(ev, out, "text", text);
+    return lib.ret1(ev, text_result(ev, out));
+}
+
+/// One bash{job=, wait=} call of gate: at most GATE_BG_WAIT_MAX s.
+fn gate_poll(c: Call, id: Value, left: f64) LuaFailure!Value {
+    const bash_args = try new_table(c.ev);
+    try put(c.ev, bash_args, "job", id);
+    try put(c.ev, bash_args, "wait", num_value(@max(@min(left, GATE_BG_WAIT_MAX), 0)));
+    return c.call_tool("bash", value.table_value(bash_args), true);
+}
+
+/// The step that a start line opened and its output lines so far.
+const GateCur = struct { kind: []const u8, name: []const u8, command: []const u8 };
+
+/// The job's output as steps{} rows in `rows`: each started step with its output (its tail; a
+/// runner's parsed report), its exit and seconds; a step with no end line is the one running
+/// (state) or the one stopped. Returns the count of rows.
+fn gate_rows(c: Call, rows: TableId, output: []const u8, spill: Value, state: []const u8) LuaFailure!i64 {
+    const ev = c.ev;
+    var count: i64 = 0;
+    var cur: ?GateCur = null;
+    var buf: std.ArrayList([]const u8) = .empty;
+    var it: LineIter = .{ .s = output };
+    while (it.next()) |line| {
+        const mark = std.mem.find(u8, line, GATE_MARK);
+        const before = if (mark) |m| line[0..m] else line;
+        if (cur != null and (mark == null or before.len > 0)) try buf.append(ev.arena, before);
+        const m = mark orelse continue;
+        const rest = line[m + GATE_MARK.len ..];
+        if (std.mem.startsWith(u8, rest, "-end ")) {
+            const end = gate_end(rest["-end ".len..]) orelse continue;
+            const s = cur orelse continue;
+            if (buf.items.len > 0 and buf.items[buf.items.len - 1].len == 0) _ = buf.pop(); // the echo before the end line
+            count += 1;
+            try set_at(ev, rows, count, value.table_value(try gate_row(c, s, buf.items, spill, state, end)));
+            cur = null;
+            buf.clearRetainingCapacity();
+            continue;
+        }
+        const start = gate_start(rest) orelse continue;
+        const n = start.n;
+        const command = if (n >= 1 and n <= c.context.checks.gate.len) c.context.checks.gate[n - 1] else "";
+        cur = .{ .kind = start.kind, .name = start.name, .command = command };
+    }
+    if (cur) |s| {
+        count += 1;
+        try set_at(ev, rows, count, value.table_value(try gate_row(c, s, buf.items, spill, state, null)));
+    }
+    return count;
+}
+
+const GateEnd = struct { rc: i64, seconds: i64 };
+
+/// "<step> <exit> <seconds>" of an end line, or null.
+fn gate_end(s: []const u8) ?GateEnd {
+    var fields: [GATE_END_FIELDS][]const u8 = undefined;
+    var it = std.mem.splitScalar(u8, s, ' ');
+    for (&fields) |*x| x.* = it.next() orelse return null;
+    if (it.next() != null) return null;
+    _ = std.fmt.parseUnsigned(u32, fields[0], 10) catch return null;
+    if (fields[1].len == 0 or fields[1][0] == '+') return null;
+    return .{
+        .rc = std.fmt.parseInt(i64, fields[1], 10) catch return null,
+        .seconds = std.fmt.parseUnsigned(u32, fields[2], 10) catch return null,
+    };
+}
+
+const GateStart = struct { n: usize, kind: []const u8, name: []const u8 };
+
+/// " <step> <kind> <log> <name>" of a start line, or null.
+fn gate_start(s: []const u8) ?GateStart {
+    if (!std.mem.startsWith(u8, s, " ")) return null;
+    var w = s[1..];
+    var parts: [GATE_START_FIELDS][]const u8 = undefined;
+    for (&parts) |*part| {
+        const j = std.mem.findAny(u8, w, &std.ascii.whitespace) orelse return null;
+        if (j == 0 or w[j] != ' ') return null;
+        part.* = w[0..j];
+        w = w[j + 1 ..];
+    }
+    for (parts[0]) |ch| {
+        if (!std.ascii.isDigit(ch)) return null;
+    }
+    return .{ .n = std.fmt.parseUnsigned(usize, parts[0], 10) catch return null, .kind = parts[1], .name = w };
+}
+
+/// One step's row of gate: a runner step that ended gets its parsed report.
+fn gate_row(c: Call, s: GateCur, lines_of_step: []const []const u8, spill: Value, state: []const u8, end: ?GateEnd) LuaFailure!TableId {
+    const ev = c.ev;
+    const text = try std.mem.join(ev.arena, "\n", lines_of_step);
+    const runner = std.meta.stringToEnum(checks_config.Kind, s.kind);
+    const row = try new_table(ev);
+    try put_text(ev, row, "name", s.name);
+    try put_text(ev, row, "command", if (runner == null) s.command else s.kind);
+    try put(ev, row, "ok", bool_value(end != null and end.?.rc == 0));
+    try put(ev, row, "exit", value.int_value(if (end) |e| e.rc else -1));
+    if (end) |e| try put(ev, row, "ms", value.int_value(e.seconds * std.time.ms_per_s));
+    try put(ev, row, "timed_out", bool_value(end == null and std.mem.eql(u8, state, "timed_out")));
+    try put(ev, row, "spill", spill);
+    try put_text(ev, row, "tail", try last_lines(ev.arena, text, STEP_TAIL_LINES));
+    if (end == null and std.mem.eql(u8, state, "running")) try put(ev, row, "running", value.TRUE);
+    const kind = runner orelse return row;
+    const e = end orelse return row;
+    const r = c.context.checks.runner(s.kind) orelse return row;
+    const b = try new_table(ev);
+    try put(ev, b, "ok", bool_value(e.rc == 0));
+    try put(ev, b, "exit", value.int_value(e.rc));
+    try put_text(ev, b, "state", if (e.rc == 0) "passed" else "failed");
+    try put(ev, b, "ms", value.int_value(e.seconds * std.time.ms_per_s));
+    try put_text(ev, b, "output", text);
+    const t = try runner_report(c, kind, r, try checks_config.words(ev.arena, r, &.{}, &.{}), value.table_value(b));
+    try put_text(ev, row, "runner", s.kind);
+    const FIELDS = [_][2][]const u8{ .{ "ok", "ok" }, .{ "exit", "exit_code" }, .{ "failures", "failures" }, .{ "leaks", "leaks" }, .{ "results", "results" }, .{ "spill", "log" }, .{ "text", "text" }, .{ "error", "error" } };
+    for (FIELDS) |pair| try put(ev, row, pair[0], get(ev, t, pair[1]));
+    try put_text(ev, row, "tail", try last_lines(ev.arena, try text_of(ev, get(ev, t, "text")), STEP_TAIL_LINES));
+    return row;
+}
+
+/// The text of a steps{} or gate{} result: a head line, a line per row (a failed one with its
+/// detail), then the steps not run. `failed` null: every step passed.
+fn steps_text(ev: *Eval, who: []const u8, failed: ?[]const u8, rows: TableId, count: i64, not_run: []const []const u8, total: usize) LuaFailure![]const u8 {
+    var lines: std.ArrayList(u8) = .empty;
+    if (failed) |name| {
+        try lines.print(ev.arena, "{s}: FAIL at {s} ({d} of {d} steps ran)", .{ who, name, count, total });
+    } else {
+        try lines.print(ev.arena, "{s}: ok ({d} steps)", .{ who, count });
+    }
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const row = at(ev, rows, i).u.t;
+        const ok = value.truthy(get(ev, row, "ok"));
+        try lines.print(ev.arena, "\n{s} {s} · exit {s} · {s}", .{ try tostring(ev, get(ev, row, "name")), if (ok) "ok" else "FAIL", try tostring(ev, get(ev, row, "exit")), try ms_text(ev.arena, get(ev, row, "ms")) });
+        if (ok) continue;
+        const runner = get(ev, row, "runner").kind != .nil;
+        const text = get(ev, row, "text");
+        const detail = if (runner and text.kind == .string) try text_of(ev, text) else try last_lines(ev.arena, try text_of(ev, get(ev, row, "tail")), STEP_DETAIL_LINES);
+        var it: LineIter = .{ .s = detail };
+        while (it.next()) |line| try lines.print(ev.arena, "\n  {s}", .{line});
+        const spill = get(ev, row, "spill");
+        if (!runner and spill.kind == .string) try lines.print(ev.arena, "\n  whole output: {s} (lines(path) reads it)", .{try text_of(ev, spill)});
+        const note = get(ev, row, "note");
+        if (note.kind == .string) try lines.print(ev.arena, "\n  {s}", .{try text_of(ev, note)});
+    }
+    for (not_run) |name| try lines.print(ev.arena, "\n{s} not run", .{name});
+    return lines.items;
 }
 
 /// The first word of a command, or null.
@@ -2194,7 +2589,6 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     }
     const results = try new_list(ev);
     const not_run = try new_list(ev);
-    var lines: std.ArrayList(u8) = .empty;
     var failed: ?[]const u8 = null;
     var ran: i64 = 0;
     var skipped: i64 = 0;
@@ -2245,35 +2639,17 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         }
         ran += 1;
         try set_at(ev, results, ran, value.table_value(row));
-        const ok = value.truthy(get(ev, row, "ok"));
-        if (lines.items.len > 0) try lines.append(ev.arena, '\n');
-        try lines.print(ev.arena, "{s} {s} · exit {s} · {s}", .{ step.name, if (ok) "ok" else "FAIL", try tostring(ev, get(ev, row, "exit")), try ms_text(ev.arena, get(ev, row, "ms")) });
-        if (!ok) {
-            failed = step.name;
-            const text = get(ev, row, "text");
-            const detail = if (runner != null and text.kind == .string) try text_of(ev, text) else try last_lines(ev.arena, try text_of(ev, get(ev, row, "tail")), STEP_DETAIL_LINES);
-            var it: LineIter = .{ .s = detail };
-            while (it.next()) |line| try lines.print(ev.arena, "\n  {s}", .{line});
-            const spill = get(ev, row, "spill");
-            if (runner == null and spill.kind == .string) try lines.print(ev.arena, "\n  whole output: {s} (lines(path) reads it)", .{try text_of(ev, spill)});
-            const note = get(ev, row, "note");
-            if (note.kind == .string) try lines.print(ev.arena, "\n  {s}", .{try text_of(ev, note)});
-        }
+        if (!value.truthy(get(ev, row, "ok"))) failed = step.name;
     }
-    for (plan.items[@intCast(ran)..]) |step| {
-        if (lines.items.len > 0) try lines.append(ev.arena, '\n');
-        try lines.print(ev.arena, "{s} not run", .{step.name});
-    }
-    const title = if (failed) |name|
-        try std.fmt.allocPrint(ev.arena, "steps: FAIL at {s} ({d} of {d} steps ran)", .{ name, ran, plan.items.len })
-    else
-        try std.fmt.allocPrint(ev.arena, "steps: ok ({d} steps)", .{plan.items.len});
+    var not_run_names: std.ArrayList([]const u8) = .empty;
+    for (plan.items[@intCast(ran)..]) |step| try not_run_names.append(ev.arena, step.name);
+    const text = try steps_text(ev, "steps", failed, results, ran, not_run_names.items, plan.items.len);
     const out = try new_table(ev);
     try put(ev, out, "ok", bool_value(failed == null));
     if (failed) |name| try put_text(ev, out, "failed", name);
     try put(ev, out, "not_run", value.table_value(not_run));
     try put(ev, out, "steps", value.table_value(results));
-    try put_text(ev, out, "text", try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ title, lines.items }));
+    try put_text(ev, out, "text", text);
     return lib.ret1(ev, text_result(ev, out));
 }
 
@@ -2366,8 +2742,8 @@ fn wait_loop(arena: Allocator, test_text: []const u8, seconds: i64, every: []con
 }
 
 /// wait_for{path|command|pid, match, seconds, every, regex}: polls until the log or the output
-/// of the command holds match, or until the process ends. job (an owned background job) and its
-/// fields are checked, but this server has no owned jobs yet.
+/// of the command holds match, or until the process ends; job=ID waits on an owned background
+/// job (wait_job).
 fn lua_wait_for(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try c.named(lib.arg(args, 0));
@@ -2384,19 +2760,7 @@ fn lua_wait_for(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     const command = get(ev, t, "command");
     const pid = get(ev, t, "pid");
     const pattern = get(ev, t, "match");
-    const job = get(ev, t, "job");
-    if (job.kind != .nil) {
-        if (command.kind != .nil or pid.kind != .nil) return c.fail("wait_for: job is an owned background job id; command and pid cannot bind it");
-        if (pattern.kind != .string or pattern.n == 0) return c.fail("wait_for: nonempty match is required with job");
-        const progress = get(ev, t, "progress");
-        const max_seconds = get(ev, t, "max_seconds");
-        const idle = get(ev, t, "idle_seconds");
-        const max_ok = max_seconds.kind == .nil or (whole_seconds(max_seconds) != null and whole_seconds(max_seconds).? >= seconds.?);
-        const idle_ok = idle.kind == .nil or progress.kind != .nil or (whole_seconds(idle) orelse 1) == 0;
-        if (!max_ok or !idle_ok) return c.fail("wait_for: max_seconds is a whole count >= seconds; extensions and positive idle_seconds require progress (regex with an integer capture)");
-        if (progress.kind != .nil and (progress.kind != .string or progress.n == 0)) return c.fail("wait_for: progress is a regex with an integer capture");
-        return c.fail("wait_for: job is not available in this server yet (no owned background jobs)");
-    }
+    if (get(ev, t, "job").kind != .nil) return wait_job(c, t, seconds.?, every);
     for ([_][]const u8{ "fail", "progress", "idle_seconds", "max_seconds" }) |field| {
         if (get(ev, t, field).kind != .nil) return c.fail("wait_for: fail/progress/idle_seconds/max_seconds require an owned job");
     }
@@ -2465,6 +2829,262 @@ fn lua_wait_for(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     try put_text(ev, out, "tail", tail_lines);
     try put_text(ev, out, "text", text.items);
     return lib.ret1(ev, text_result(ev, out));
+}
+
+const WAIT_WINDOW_BYTES: usize = 65536;
+const WAIT_DIAG_BYTES: usize = 2048;
+const WAIT_DIAG_LINES: usize = 20;
+const WAIT_POLL_MAX: f64 = 120;
+const WAIT_SNAPSHOT_SECONDS: f64 = 5;
+const WAIT_MIN_SNAPSHOT_SECONDS: f64 = 0.05;
+/// The most status reads of one wait: each waits for the job up to `every` seconds.
+const WAIT_POLLS_MAX: u32 = 100_000;
+
+/// What the wait reads of an owned job's state.
+const JobState = enum { running, exited, failed, timeout, cancelled };
+
+fn job_state(state: []const u8) ?JobState {
+    const map = std.StaticStringMap(JobState).initComptime(.{
+        .{ "running", .running },       .{ "passed", .exited },        .{ "failed", .failed },
+        .{ "not_started", .failed },    .{ "machine_error", .failed }, .{ "timed_out", .timeout },
+        .{ "interrupted", .cancelled }, .{ "killed", .cancelled },
+    });
+    return map.get(state);
+}
+
+/// wait_for{job=ID, match, fail?, progress?, idle_seconds?, max_seconds?, path?}: the owned
+/// background job gives its identity, its end and its run time (bash{job=, status_only=true});
+/// its output (or the log at `path`) is read for match and fail. Progress counts only as the
+/// integer that the `progress` regex captures, and only when it grows.
+fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Value {
+    const ev = c.ev;
+    const id = get(ev, t, "job");
+    const pattern = get(ev, t, "match");
+    const fail_pattern = get(ev, t, "fail");
+    const progress = get(ev, t, "progress");
+    const id_ok = (id.kind == .string and id.n > 0) or id.kind == .int;
+    if (!id_ok or get(ev, t, "command").kind != .nil or get(ev, t, "pid").kind != .nil) return c.fail("wait_for: job is an owned background job id; command and pid cannot bind it");
+    if (pattern.kind != .string or pattern.n == 0) return c.fail("wait_for: nonempty match is required with job");
+    const secs: f64 = @floatFromInt(seconds);
+    const max_value = get(ev, t, "max_seconds");
+    const max_whole: ?i64 = if (max_value.kind == .nil) seconds else whole_seconds(max_value);
+    const max_secs: f64 = @floatFromInt(max_whole orelse 0);
+    const idle_value = get(ev, t, "idle_seconds");
+    const idle: ?f64 = if (idle_value.kind == .nil) null else number_of(idle_value);
+    const no_progress = progress.kind != .string or progress.n == 0;
+    const idle_bad = (idle_value.kind != .nil and idle == null) or (idle != null and !(idle.? > 0));
+    if (max_whole == null or max_secs < secs or idle_bad or ((secs < max_secs or idle != null) and no_progress) or (secs < max_secs and seconds == 0)) {
+        return c.fail("wait_for: max_seconds is a whole count >= seconds; extensions and positive idle_seconds require progress (regex with an integer capture)");
+    }
+    if (fail_pattern.kind != .nil and (fail_pattern.kind != .string or fail_pattern.n == 0)) return c.fail("wait_for: fail is nonempty explicit failure text (regex=true applies)");
+    if (progress.kind != .nil and no_progress) return c.fail("wait_for: progress is a regex with an integer capture");
+    const regex = value.truthy(get(ev, t, "regex"));
+    const match_text = try text_of(ev, pattern);
+    const fail_text: ?[]const u8 = if (fail_pattern.kind == .nil) null else try text_of(ev, fail_pattern);
+    const progress_text: ?[]const u8 = if (no_progress) null else try text_of(ev, progress);
+    // Invalid expressions fail before the wait, also when the log is absent.
+    if (regex) {
+        _ = try regex_find(c, "", match_text);
+        if (fail_text) |x| _ = try regex_find(c, "", x);
+    }
+    if (progress_text) |x| _ = try regex_find(c, "", x);
+    const path_value = get(ev, t, "path");
+    const path: ?[]const u8 = if (path_value.kind == .string and path_value.n > 0) try quote(ev.arena, try text_of(ev, path_value)) else null;
+
+    var job = try job_status(c, id, null);
+    const start_ms = number_of(try get_field(ev, job, "ms")) orelse return c.fail("wait_for: the job's status has no ms");
+    var elapsed: f64 = 0;
+    var deadline = secs;
+    var counter: ?i64 = null;
+    var checkpoint: ?i64 = null;
+    var last_progress: f64 = 0;
+    var extensions: i64 = 0;
+    var first = true;
+    var polls: u32 = 0;
+    while (true) : (polls += 1) {
+        elapsed = @max(elapsed, try seconds_since(c, job, start_ms));
+        var log = try job_log(c, path, job, max_secs, elapsed);
+        const observed = try job_status(c, id, null);
+        elapsed = @max(elapsed, try seconds_since(c, observed, start_ms));
+        const was_running = try job_state_of(c, job) == .running;
+        job = observed;
+        const state = try job_state_of(c, job);
+        // One more read after an end that raced the first one.
+        if (was_running and state != .running) log = try job_log(c, path, job, max_secs, elapsed);
+        // A line still being written is no match and no progress.
+        if (state == .running) log = log[0..if (std.mem.findScalarLast(u8, log, '\n')) |nl| nl + 1 else 0];
+        var line: ?[]const u8 = null;
+        var failure: ?[]const u8 = null;
+        var it: LineIter = .{ .s = log };
+        while (it.next()) |l| {
+            if (fail_text) |x| {
+                if (try holds(c, l, x, regex)) failure = utf8_cut(l, WAIT_DIAG_BYTES);
+            }
+            if (line == null and try holds(c, l, match_text, regex)) line = utf8_cut(l, WAIT_DIAG_BYTES);
+        }
+        const native_failure = state != .running and state != .exited;
+        if (progress_text) |x| {
+            if (!native_failure and failure == null) {
+                it = .{ .s = log };
+                while (it.next()) |l| {
+                    const n = try progress_of(c, l, x) orelse continue;
+                    if (counter == null) {
+                        counter = n;
+                        checkpoint = n;
+                    } else if (n > counter.?) {
+                        counter = n;
+                        last_progress = elapsed;
+                    }
+                }
+            }
+        }
+        // The log written before this wait is no progress of it.
+        if (first) {
+            checkpoint = counter;
+            first = false;
+        }
+        var reason: ?[]const u8 = switch (state) {
+            .cancelled => "producer_cancelled",
+            .timeout => "producer_timeout",
+            .failed => "producer_failed",
+            else => null,
+        };
+        if (reason == null) {
+            if (failure != null) {
+                reason = "failed_pattern";
+            } else if (line != null) {
+                reason = "matched";
+            } else if (state == .exited) {
+                reason = "producer_exited";
+            } else if (elapsed >= max_secs or polls >= WAIT_POLLS_MAX) {
+                reason = "timeout";
+            } else if (idle != null and elapsed - last_progress >= idle.?) {
+                reason = "idle";
+            } else if (elapsed >= deadline) {
+                if (counter != null and checkpoint != null and checkpoint.? < counter.?) {
+                    deadline = @min(max_secs, elapsed + secs);
+                    checkpoint = counter;
+                    extensions += 1;
+                } else reason = "timeout";
+            }
+        }
+        if (reason) |why| {
+            const tail_log = log[log.len -| WAIT_DIAG_BYTES..];
+            const tail_text = try last_lines(ev.arena, tail_log, WAIT_DIAG_LINES);
+            const exit_value = try get_field(ev, job, "exit");
+            const out = try new_table(ev);
+            try put(ev, out, "found", bool_value(std.mem.eql(u8, why, "matched")));
+            try put_text(ev, out, "reason", why);
+            try put(ev, out, "seconds", num_value(elapsed));
+            if (line) |l| try put_text(ev, out, "line", l);
+            try put_text(ev, out, "tail", tail_text);
+            try put(ev, out, "job", id);
+            try put(ev, out, "producer_state", try get_field(ev, job, "state"));
+            try put(ev, out, "exit", exit_value);
+            if (counter) |n| try put(ev, out, "counter", value.int_value(n));
+            try put(ev, out, "last_progress_seconds", num_value(last_progress));
+            try put(ev, out, "extensions", value.int_value(extensions));
+            try put(ev, out, "max_seconds", num_value(max_secs));
+            if (failure) |x| try put_text(ev, out, "evidence", x);
+            try put(ev, out, "window_bytes", value.int_value(WAIT_WINDOW_BYTES));
+            var text: std.ArrayList(u8) = .empty;
+            try text.print(ev.arena, "wait_for: {s} after {d} s (job {s}, {s}, exit {s}; {d} extensions)", .{ why, elapsed, try tostring(ev, id), try tostring(ev, try get_field(ev, job, "state")), try tostring(ev, exit_value), extensions });
+            if (tail_text.len > 0) try text.print(ev.arena, "\n{s}", .{tail_text});
+            try put_text(ev, out, "text", text.items);
+            return lib.ret1(ev, text_result(ev, out));
+        }
+        var delay = @min(@min(@min(every, WAIT_POLL_MAX), deadline - elapsed), max_secs - elapsed);
+        if (idle) |x| delay = @min(delay, x - (elapsed - last_progress));
+        job = try job_status(c, id, @max(0, delay));
+    }
+}
+
+/// bash{job=, wait=, status_only=true}: the job's state; it stays the job's owner's to read.
+fn job_status(c: Call, id: Value, wait: ?f64) LuaFailure!Value {
+    const ev = c.ev;
+    const bash_args = try new_table(ev);
+    try put(ev, bash_args, "job", id);
+    if (wait) |s| try put(ev, bash_args, "wait", num_value(s));
+    try put(ev, bash_args, "status_only", value.TRUE);
+    const r = try c.call_tool("bash", value.table_value(bash_args), true);
+    if (try job_state_or_null(c, r) == null) return c.failf("wait_for: {s}", .{try tostring(ev, either(try get_field(ev, r, "text"), try get_field(ev, r, "state")))});
+    return r;
+}
+
+fn job_state_or_null(c: Call, job: Value) LuaFailure!?JobState {
+    return job_state(try text_of(c.ev, try get_field(c.ev, job, "state")));
+}
+
+fn job_state_of(c: Call, job: Value) LuaFailure!JobState {
+    return try job_state_or_null(c, job) orelse c.failf("wait_for: unsupported producer state {s}", .{try tostring(c.ev, try get_field(c.ev, job, "state"))});
+}
+
+/// The seconds from the first status of the wait to this one, by the job's own clock.
+fn seconds_since(c: Call, job: Value, start_ms: f64) LuaFailure!f64 {
+    const ms = number_of(try get_field(c.ev, job, "ms")) orelse return c.fail("wait_for: the job's status has no ms");
+    return (ms - start_ms) / std.time.ms_per_s;
+}
+
+/// The last WAIT_WINDOW_BYTES of the log: the file at `path` (a shell word) when given, else
+/// the job's output in its status. A cut first line is dropped.
+fn job_log(c: Call, path: ?[]const u8, job: Value, max_secs: f64, elapsed: f64) LuaFailure![]const u8 {
+    const ev = c.ev;
+    var log: []const u8 = undefined;
+    var whole = true;
+    if (path) |p| {
+        // FIFOs, devices and folders are refused; the time limit also bounds a race after the test.
+        const command = try std.fmt.allocPrint(ev.arena, "if [ -e {s} ] && [ ! -f {s} ]; then echo \"wait_for: log is not a regular file\" >&2; exit 2; fi; if [ -f {s} ]; then tail -c {d} -- {s}; fi", .{ p, p, p, WAIT_WINDOW_BYTES + 1, p });
+        const timeout = @max(WAIT_MIN_SNAPSHOT_SECONDS, @min(WAIT_SNAPSHOT_SECONDS, max_secs - elapsed));
+        const bash_args = try new_table(ev);
+        try put_text(ev, bash_args, "command", command);
+        try put(ev, bash_args, "timeout", num_value(timeout));
+        const r = try c.call_tool("bash", value.table_value(bash_args), true);
+        const exit = try get_field(ev, r, "exit");
+        if (exit.kind != .int or exit.u.i != 0) return c.failf("wait_for: cannot read producer log: {s}", .{try text_of(ev, try get_field(ev, r, "text"))});
+        log = try text_of(ev, either(try get_field(ev, r, "output"), try get_field(ev, r, "text")));
+        const spill = try get_field(ev, r, "spill");
+        if (spill.kind == .string) {
+            const file = try c.context.read_file(ev, try text_of(ev, spill));
+            if (file.err.len == 0 and !file.binary) log = file.content;
+        }
+    } else {
+        log = try text_of(ev, try get_field(ev, job, "output"));
+        whole = !value.truthy(try get_field(ev, job, "truncated"));
+    }
+    if (log.len > WAIT_WINDOW_BYTES or !whole) {
+        log = log[log.len -| WAIT_WINDOW_BYTES..];
+        const nl = std.mem.findScalar(u8, log, '\n') orelse log.len -| 1;
+        log = log[@min(nl + 1, log.len)..];
+    }
+    return log;
+}
+
+/// re.find(subject, pattern) found a match.
+fn regex_find(c: Call, subject: []const u8, pattern: []const u8) LuaFailure![]const Value {
+    const ev = c.ev;
+    if (c.context.re_find.kind == .nil) return c.fail("wait_for: regex=true and progress need re.find");
+    const subject_value = try value.str_copy(&ev.o, ev.arena, subject);
+    const pattern_value = try value.str_copy(&ev.o, ev.arena, pattern);
+    return eval.call_value(ev, c.context.re_find, &.{ subject_value, pattern_value });
+}
+
+fn holds(c: Call, line: []const u8, pattern: []const u8, regex: bool) LuaFailure!bool {
+    if (!regex) return std.mem.find(u8, line, pattern) != null;
+    const found = try regex_find(c, line, pattern);
+    return found.len > 0 and found[0].kind != .nil;
+}
+
+/// The counter that the progress regex captures in a line; null: no match.
+fn progress_of(c: Call, line: []const u8, pattern: []const u8) LuaFailure!?i64 {
+    const found = try regex_find(c, line, pattern);
+    if (found.len == 0 or found[0].kind == .nil) return null;
+    const capture = if (found.len > 2 and found[2].kind == .string) try text_of(c.ev, found[2]) else "";
+    const bad = "wait_for: progress must capture a nonnegative integer counter";
+    if (capture.len == 0) return c.fail(bad);
+    for (capture) |ch| {
+        if (!std.ascii.isDigit(ch)) return c.fail(bad);
+    }
+    return std.fmt.parseInt(i64, capture, 10) catch c.fail(bad);
 }
 
 /// One row of ps: pid, ppid, elapsed time, resident KB and the command.

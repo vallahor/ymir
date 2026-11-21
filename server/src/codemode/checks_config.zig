@@ -36,10 +36,25 @@ pub const Runner = struct {
     dirs: []const []const u8 = &.{},
 };
 
+/// A user's test-output parser (the test_parsers setting): its format name and Lua source.
+pub const Parser = struct { name: []const u8, source: []const u8 };
+
 pub const Config = struct {
     runners: []const Runner = &.{},
     /// The delivery chain in order: a runner id (tests, headless) or a shell command each.
     gate: []const []const u8 = &.{},
+    /// The user's test-output parsers, from the settings (not from checks.json).
+    parsers: []const Parser = &.{},
+    /// The clock of the parsers' time limit; null: only the calling run's stop ends them.
+    io: ?std.Io = null,
+
+    /// The Lua source of the user's parser of that format; null: none.
+    pub fn parser(config: Config, name: []const u8) ?[]const u8 {
+        for (config.parsers) |p| {
+            if (std.mem.eql(u8, p.name, name)) return p.source;
+        }
+        return null;
+    }
 
     /// The runner with that id that has a command; null: the project configured none.
     pub fn runner(config: Config, id: []const u8) ?*const Runner {

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="1" tests="3" time="0.036" timestamp="2026-11-10T19:46:39.726548-03:00" hostname="Julianos-MacBook-Air.local"><testcase classname="py.test_calc" name="test_ok" time="0.000" /><testcase classname="py.test_calc" name="test_bad" time="0.001"><failure message="assert 2 == 3">def test_bad():
+        total = 1 + 1
+&gt;       assert total == 3
+E       assert 2 == 3
+
+py/test_calc.py:10: AssertionError</failure></testcase><testcase classname="py.test_calc" name="test_skip" time="0.000"><skipped type="pytest.skip" message="later">/private/tmp/yw6085/gen/py/test_calc.py:13: later</skipped></testcase></testsuite></testsuites>

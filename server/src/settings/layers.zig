@@ -482,6 +482,49 @@ pub fn tools_codemode(gpa: std.mem.Allocator, stack: *const Stack, model: []cons
     return std.mem.eql(u8, plain_string(mode.value.?).?, "codemode");
 }
 
+/// One name of the test_parsers setting: Lua source, or (`file`) the path of a .lua file that
+/// the global layer names.
+pub const TestParser = struct { name: []const u8, text: []const u8, file: bool };
+
+/// The user's test-output parsers now: each layer's test_parsers merges over the one below by
+/// name, and a null removes the name. A value that names a .lua file (absolute or `~/`, one
+/// line) is that file. Only the global layer (the user's own file) may name a file: a path in
+/// another layer (the repository's, or one the agent writes) is skipped, so it cannot read a
+/// file past the policy into a parser's error text. A layer whose value is not valid is
+/// skipped. The strings live in `arena`.
+pub fn test_parsers(arena: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error![]const TestParser {
+    var out: std.ArrayList(TestParser) = .empty;
+    const setting = table.find("test_parsers").?;
+    for ([_]Layer{ .global, .project_shared, .project, .session }) |layer| {
+        const text = stack.get(layer).get("test_parsers") orelse continue;
+        const document = Document.parse(arena, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (!valid_document(&document, setting)) continue;
+        for (0..document.len(.root)) |position| {
+            const entry = document.member(.root, @intCast(position));
+            const is_string = document.tag(entry.value) == .string;
+            const source = if (is_string) document.string(entry.value) else "";
+            const file = is_string and names_lua_file(source);
+            if (file and layer != .global) continue;
+            for (out.items, 0..) |known, i| {
+                if (std.mem.eql(u8, known.name, entry.name)) {
+                    _ = out.orderedRemove(i);
+                    break;
+                }
+            }
+            if (is_string) try out.append(arena, .{ .name = entry.name, .text = source, .file = file });
+        }
+    }
+    return out.items;
+}
+
+fn names_lua_file(text: []const u8) bool {
+    if (!std.mem.endsWith(u8, text, ".lua") or std.mem.findScalar(u8, text, '\n') != null) return false;
+    return std.mem.startsWith(u8, text, "/") or std.mem.startsWith(u8, text, "~/");
+}
+
 /// The `auto_download` setting: true when it is on.
 pub fn auto_download(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!bool {
     const merged = try merge(gpa, stack, "auto_download");
@@ -835,6 +878,24 @@ test "settings merge: languages values" {
     stack.set(.session, .{ .members = &.{.{ .key = "languages", .value = "[{\"id\":\"x\",\"extensions\":[\"noext\"]}]" }} });
     const value = try merge(gpa, &stack, "languages");
     try testing.expectEqual(Layer.global, value.from);
+}
+
+test "settings layers: test_parsers merge by name; a null removes one; only the global layer names a file" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var stack = empty_stack();
+    stack.set(.global, .{ .members = &.{.{ .key = "test_parsers", .value = "{\"a\":\"return 1\",\"b\":\"return 2\",\"f\":\"/tmp/p.lua\"}" }} });
+    stack.set(.project_shared, .{ .members = &.{.{ .key = "test_parsers", .value = "{\"repo\":\"/tmp/p.lua\"}" }} });
+    stack.set(.project, .{ .members = &.{.{ .key = "test_parsers", .value = "{\"a\":\"return 3\",\"b\":null,\"f\":\"/nowhere/other.lua\"}" }} });
+    stack.set(.session, .{ .members = &.{.{ .key = "test_parsers", .value = "{\"c\":\"\"}" }} });
+    const got = try test_parsers(arena_state.allocator(), &stack);
+    try testing.expectEqual(@as(usize, 2), got.len);
+    try testing.expectEqualStrings("f", got[0].name);
+    try testing.expectEqualStrings("/tmp/p.lua", got[0].text);
+    try testing.expect(got[0].file);
+    try testing.expectEqualStrings("a", got[1].name);
+    try testing.expectEqualStrings("return 3", got[1].text);
+    try testing.expect(!got[1].file);
 }
 
 test "settings merge: test_parsers values" {

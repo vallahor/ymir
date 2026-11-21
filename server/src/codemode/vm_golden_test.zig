@@ -171,6 +171,20 @@ fn ran(exit: u8, ms: u32, output: []const u8) Result {
     return .{ .text = output, .details_json = details, .failed = exit != 0 };
 }
 
+/// A headless run with one failed script.
+const HEADLESS_FAILED =
+    \\{"exit":1,"state":"failed","ms":900,"output":"FAIL testdata/headless/a.txt\n     script line 3: expect: \"Saved\" not drawn\nok   0 of 1 scripts\n"}
+;
+
+/// The gate job's output: build passed, then tests failed and ended the job.
+const GATE_ENDED =
+    \\{"exit":1,"state":"failed","ms":7000,"job":"g1","output":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\nFAIL t1\nmore detail\n\n@@ymir-gate-end 2 1 4\n"}
+;
+/// The gate job while it runs its third step.
+const GATE_RUNNING =
+    \\{"state":"running","ms":2500,"job":"g2","output":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\n3 passed\n\n@@ymir-gate-end 2 0 4\n@@ymir-gate 3 command - names_check\nchecking\n"}
+;
+
 fn has(args: []const u8, s: []const u8) bool {
     return std.mem.find(u8, args, s) != null;
 }
@@ -185,7 +199,12 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, s
     if (eql(u8, name, "bash") and has(args, "grep -n") and has(args, "run.log")) return .{ .text = "4:foo one\n9:foo two" };
     if (eql(u8, name, "bash") and has(args, "ps -eo")) return .{ .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30" };
     if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"fail now\"")) return .{ .text = "bash failed", .failed = true };
+    if (eql(u8, name, "bash") and structured and has(args, "\"status_only\":true")) return .{ .text = "job 1 passed after 0 s, exit 0", .details_json = "{\"state\":\"passed\",\"exit\":0,\"ms\":0,\"output\":\"start\\nready at 3\\n\",\"truncated\":false,\"job\":\"j1\"}" };
+    if (eql(u8, name, "bash") and structured and has(args, "\"background\":true")) return .{ .text = "job 1 started", .details_json = "{\"job\":\"g1\",\"state\":\"running\"}" };
+    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g2\"")) return .{ .text = "job 2 running", .details_json = GATE_RUNNING };
+    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g1\"")) return .{ .text = "job 1 ended", .details_json = GATE_ENDED, .failed = true };
     if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"./test.sh")) return ran(1, 40, "FAIL t1\nmore detail");
+    if (eql(u8, name, "bash") and structured and has(args, "headless_check.sh testdata")) return .{ .text = "FAIL testdata/headless/a.txt", .details_json = HEADLESS_FAILED, .failed = true };
     if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"make test\"")) return ran(0, 1200, "err1\nerr2");
     if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"make")) return ran(0, 40, "built");
     if (eql(u8, name, "lsp") and has(args, "lspok")) return .{ .text = "3 references in 2 files" };
