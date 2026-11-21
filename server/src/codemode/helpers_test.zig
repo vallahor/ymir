@@ -8,6 +8,7 @@ const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const helpers = @import("helpers.zig");
 const file_helpers = @import("file_helpers.zig");
+const checks_config = @import("checks_config.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -70,6 +71,7 @@ const RULES = [_]Rule{
     .{ .name = "bash", .has = "ps -eo", .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30\n  303   101    00:01    64 ps -eo pid=,ppid=,etime=,rss=,args=", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "make fail", .text = "err1\nerr2", .details = "{\"exit\":2}", .failed = true },
     .{ .name = "bash", .has = "py-spy dump", .text = "Thread_0: main\n  frame 1", .details = "{\"exit\":0}" },
+    .{ .name = "bash", .has = "\"status_only\":true", .text = "[job 1 · exit 0 · 0 ms]\n", .details = "{\"state\":\"ended\",\"exit\":0,\"ms\":0,\"output\":\"start\\nready at 3\\n\",\"truncated\":false,\"job\":\"j1\"}" },
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 
@@ -164,6 +166,29 @@ fn expect_cases(cases: []const Case) !void {
         });
     }
     try testing.expectEqual(@as(u32, 0), differ);
+}
+
+test "codemode helpers: each tests{} call reads checks.json again" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{runners: [{id: 'tests', run: ['first-runner'], format: 'lines'}]}" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" });
+    // The session's config: what the runner start read, and the file to read again.
+    const checks: checks_config.Config = .{ .io = testing.io, .files = &.{path} };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    _ = try codemode.run(testing.allocator, arena, fake.catalog(), "pcall(tests, {})", .{ .stop = &stop, .checks = checks });
+    try testing.expect(std.mem.find(u8, fake.calls.items, "first-runner") != null);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{runners: [{id: 'tests', run: ['second-runner'], format: 'lines'}]}" });
+    fake.calls.clearRetainingCapacity();
+    _ = try codemode.run(testing.allocator, arena, fake.catalog(), "pcall(tests, {})", .{ .stop = &stop, .checks = checks });
+    try testing.expect(std.mem.find(u8, fake.calls.items, "second-runner") != null);
+    try testing.expect(std.mem.find(u8, fake.calls.items, "first-runner") == null);
 }
 
 test "codemode helpers: pick keeps the fields of each item" {
@@ -341,9 +366,9 @@ test "codemode helpers: check runs the check tool, the others say they are not a
         .{ .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)", .text = "false", .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n" },
         .{ .source = "return select(2, pcall(check, 5))", .text = "check{...}: give a table with fields paths", .calls = "" },
         .{ .source = "return select(2, pcall(check, true))", .text = "check{...}: give a table with fields paths", .calls = "" },
-        .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: not available in this server yet (no tests tool)" },
-        .{ .source = "return select(2, pcall(gate, {}))", .text = "gate: not available in this server yet (no gate tool)" },
-        .{ .source = "return select(2, pcall(headless, {}))", .text = "headless: not available in this server yet (no headless tool)" },
+        .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: the project has no tests runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest)." },
+        .{ .source = "return select(2, pcall(gate, {}))", .text = "gate: the project has no \"gate\" in .ymir/checks.json, e.g. {\"gate\": [\"make\", \"tests\", \"headless\"]} (a runner id or a command each); steps{{name, command}, ...} runs any chain" },
+        .{ .source = "return select(2, pcall(headless, {}))", .text = "headless: the project has no headless runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest)." },
     });
 }
 
@@ -353,15 +378,15 @@ test "codemode helpers: steps runs each command until one fails" {
     try expect_cases(&.{
         .{
             .source = "return tostring(steps{{'build', 'make', seconds=60}, 'make lint'})",
-            .text = "steps: ok (2 steps)\nbuild ok · exit 0\nmake ok · exit 0",
+            .text = "steps: ok (2 steps)\nbuild ok · exit 0 · ?\nmake ok · exit 0 · ?",
             .calls = "bash {\"command\":\"make\",\"timeout\":60}\nbash {\"command\":\"make lint\"}\n",
         },
         .{
             .source = "local r = steps{{'t', 'make fail'}, 'make'} return tostring(r)..' | '..tostring(r.ok)..' '..r.failed..' '..r.not_run[1]",
-            .text = "steps: FAIL at t (1 of 2 steps ran)\nt FAIL · exit 2\n  err1\n  err2\nmake not run | false t make",
+            .text = "steps: FAIL at t (1 of 2 steps ran)\nt FAIL · exit 2 · ?\n  err1\n  err2\nmake not run | false t make",
             .calls = "bash {\"command\":\"make fail\"}\n",
         },
-        .{ .source = "return tostring(steps{{name='n', run='make'}})", .text = "steps: ok (1 steps)\nn ok · exit 0" },
+        .{ .source = "return tostring(steps{{name='n', run='make'}})", .text = "steps: ok (1 steps)\nn ok · exit 0 · ?" },
         .{ .source = "return select(2, pcall(steps, {}))", .text = STEPS_USAGE },
         .{ .source = "local s = {'make', zzz=1} return select(2, pcall(steps, s))", .text = "steps: unknown field zzz; " ++ STEPS_USAGE },
         .{ .source = "return select(2, pcall(steps, {{name='x'}}))", .text = "steps: step 1 has no command; " ++ STEPS_USAGE },
@@ -412,7 +437,7 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
         .{ .source = "return select(2, pcall(wait_for, {job='j1', match='x', progress=''}))", .text = "wait_for: progress is a regex with an integer capture" },
         .{ .source = "return select(2, pcall(wait_for, {job='j1', match='x', command='c'}))", .text = "wait_for: job is an owned background job id; command and pid cannot bind it" },
         .{ .source = "return select(2, pcall(wait_for, {job='j1'}))", .text = "wait_for: nonempty match is required with job" },
-        .{ .source = "return select(2, pcall(wait_for, {job='j1', match='ready'}))", .text = "wait_for: job is not available in this server yet (no owned background jobs)" },
+        .{ .source = "local r = wait_for{job='j1', match='ready'} return r.text..' | '..r.reason..' '..r.line", .text = "wait_for: matched after 0 s (job j1, ended, exit 0; 0 extensions)\nstart\nready at 3 | matched ready at 3" },
         .{
             .source = "local r = procs() return tostring(r)..' | '..#r.items..' '..r.items[2].rss_kb",
             .text = "    pid    ppid      elapsed       rss  command\n    101       1     01:02:03     2048 KB  /usr/bin/ymir --serve\n    202     101        00:05      512 KB  sleep 30 | 2 512",

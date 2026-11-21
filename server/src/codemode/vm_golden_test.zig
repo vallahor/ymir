@@ -10,6 +10,7 @@ const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const metric = @import("../metric.zig");
 const helpers = @import("helpers.zig");
+const checks_config = @import("checks_config.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -152,6 +153,43 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
     };
 }
 
+/// The runners and the gate of the golden's checks.json.
+const CHECKS: checks_config.Config = .{
+    .runners = &.{
+        .{ .id = "tests", .run = &.{ "./test.sh", "{args}" } },
+        .{ .id = "headless", .run = &.{ "sh", "tools/headless_check.sh", "{args}" } },
+    },
+    .gate = &.{ "./build.sh", "tests", "sh tools/names_check.sh" },
+};
+
+/// A structured bash answer: an ended command with its exit, its milliseconds and its output.
+fn ran(exit: u8, ms: u32, output: []const u8) Result {
+    const details = switch (exit) {
+        0 => if (ms == 40) "{\"exit\":0,\"state\":\"passed\",\"ms\":40,\"output\":\"built\"}" else "{\"exit\":0,\"state\":\"passed\",\"ms\":1200,\"output\":\"err1\\nerr2\"}",
+        else => "{\"exit\":1,\"state\":\"failed\",\"ms\":40,\"output\":\"FAIL t1\\nmore detail\"}",
+    };
+    return .{ .text = output, .details_json = details, .failed = exit != 0 };
+}
+
+/// A headless run with one failed script.
+const HEADLESS_FAILED =
+    \\{"exit":1,"state":"failed","ms":900,"output":"FAIL testdata/headless/a.txt\n     script line 3: expect: \"Saved\" not drawn\nok   0 of 1 scripts\n"}
+;
+
+/// The gate job's output: build passed, then tests failed and ended the job.
+const GATE_ENDED =
+    \\{"exit":1,"state":"ended","ms":7000,"job":"g1","output":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\nFAIL t1\nmore detail\n\n@@ymir-gate-end 2 1 4\n"}
+;
+/// The gate job while it runs its third step.
+const GATE_RUNNING =
+    \\{"state":"running","ms":2500,"job":"g2","output":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\n3 passed\n\n@@ymir-gate-end 2 0 4\n@@ymir-gate 3 command - names_check\nchecking\n"}
+;
+
+/// The gate job that hit its time limit in its first step.
+const GATE_TIMED_OUT =
+    \\{"state":"timeout","ms":9000,"job":"g3","output":"@@ymir-gate 1 command - build\nbuilding\n"}
+;
+
 fn has(args: []const u8, s: []const u8) bool {
     return std.mem.find(u8, args, s) != null;
 }
@@ -165,6 +203,17 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, s
     if (eql(u8, name, "bash") and has(args, "awk 'END") and has(args, "'run.log'")) return .{ .text = "12\nalpha\nbeta" };
     if (eql(u8, name, "bash") and has(args, "grep -n") and has(args, "run.log")) return .{ .text = "4:foo one\n9:foo two" };
     if (eql(u8, name, "bash") and has(args, "ps -eo")) return .{ .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30" };
+    if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"fail now\"")) return .{ .text = "bash failed", .failed = true };
+    if (eql(u8, name, "bash") and structured and has(args, "\"status_only\":true")) return .{ .text = "[job 1 · exit 0 · 0 ms]\n", .details_json = "{\"state\":\"ended\",\"exit\":0,\"ms\":0,\"output\":\"start\\nready at 3\\n\",\"truncated\":false,\"job\":\"j1\"}" };
+    if (eql(u8, name, "bash") and structured and has(args, "\"background\":true") and !has(args, "\"timeout\":3000")) return .{ .text = "bash is busy", .details_json = "{\"state\":\"running\"}" };
+    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g3\"")) return .{ .text = "job 3 timed out", .details_json = GATE_TIMED_OUT, .failed = true };
+    if (eql(u8, name, "bash") and structured and has(args, "\"background\":true")) return .{ .text = "job 1 started", .details_json = "{\"job\":\"g1\",\"state\":\"running\"}" };
+    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g2\"")) return .{ .text = "job 2 running", .details_json = GATE_RUNNING };
+    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g1\"")) return .{ .text = "job 1 ended", .details_json = GATE_ENDED, .failed = true };
+    if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"./test.sh")) return ran(1, 40, "FAIL t1\nmore detail");
+    if (eql(u8, name, "bash") and structured and has(args, "headless_check.sh testdata")) return .{ .text = "FAIL testdata/headless/a.txt", .details_json = HEADLESS_FAILED, .failed = true };
+    if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"make test\"")) return ran(0, 1200, "err1\nerr2");
+    if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"make")) return ran(0, 40, "built");
     if (eql(u8, name, "lsp") and has(args, "lspok")) return .{ .text = "3 references in 2 files" };
     if (eql(u8, name, "grep") and has(args, "near")) return .{ .text = "5:a\n6:b\r\n30:c\n" };
     // The grep tool gives its structured items in the details: the match rows, with the
@@ -345,7 +394,7 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, row.catalog), .files = row.files };
         var desk: Desk = .{ .fake = &fake };
         var stop: std.atomic.Value(bool) = .init(false);
-        const result = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, .{ .stop = &stop, .coordination = desk.coordination() });
+        const result = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS });
         const same_text = std.mem.eql(u8, row.text, result.text);
         const same_calls = std.mem.eql(u8, row.calls, fake.calls.items);
         if (same_text and same_calls) {
@@ -366,4 +415,17 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
     try metric.line("vm_golden: {d} passed, {d} failed, {d} not run, of {d}", .{ passed, failed, skipped, number });
     try testing.expectEqual(@as(u32, 60), number);
     try testing.expectEqual(@as(u32, 0), failed);
+}
+
+test "codemode vm_golden: gate names a job that did not start and the state of a job that did not end" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
+    var desk: Desk = .{ .fake = &fake };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const code = "text(select(2, pcall(gate, {seconds = 7}))) text(gate{job = 'g3'}.text)";
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS });
+    try testing.expect(std.mem.startsWith(u8, result.text, "gate: the background job did not start: bash is busy\n"));
+    try testing.expect(std.mem.find(u8, result.text, "\ngate: FAIL at build (1 of 3 steps ran)\nthe job g3: timeout\nbuild FAIL") != null);
 }

@@ -1,0 +1,32 @@
+   Compiling m v0.1.0 (/private/tmp/p713real/rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.67s
+     Running unittests src/lib.rs (target/debug/deps/m-d48c8cfbef2888d3)
+
+running 3 tests
+test tests::test_ok ... ok
+test tests::test_sum ... FAILED
+test tests::test_index ... FAILED
+
+failures:
+
+---- tests::test_sum stdout ----
+
+thread 'tests::test_sum' (38246994) panicked at src/lib.rs:11:9:
+assertion `left == right` failed
+  left: 3
+ right: 12
+
+---- tests::test_index stdout ----
+
+thread 'tests::test_index' (38246992) panicked at src/lib.rs:20:18:
+index out of bounds: the len is 1 but the index is 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::test_index
+    tests::test_sum
+
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`

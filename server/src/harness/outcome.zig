@@ -150,7 +150,7 @@ fn of_end(arena: std.mem.Allocator, run: Run, parser: Parser) error{OutOfMemory}
 
 /// What an exit that is not 0 says when the program did not run to its own end; null: a
 /// normal failure.
-fn exit_cause(arena: std.mem.Allocator, code: u32, output: []const u8) error{OutOfMemory}!?Outcome {
+pub fn exit_cause(arena: std.mem.Allocator, code: u32, output: []const u8) error{OutOfMemory}!?Outcome {
     assert(code != 0);
     const tail = output[output.len -| SIGN_TAIL_MAX..];
     if (machine_of_output(tail)) |sign| return .{ .state = .machine_error, .report = machine_report(sign) };

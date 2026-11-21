@@ -22,6 +22,7 @@ test {
     _ = cap;
     _ = spill;
     _ = procs;
+    _ = bash;
     _ = @import("procs_test.zig");
     _ = @import("harness_test.zig");
 }
