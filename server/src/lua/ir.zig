@@ -162,9 +162,9 @@ pub const Fn = struct {
     }
 };
 
-/// The bound of a function's instructions. A goto, a break or a return emits a close for each
-/// mark in scope, so the count has no static bound from the node count: a function over it is
-/// refused where the code comes in (a run, load, a plugin entry).
+/// The bound of a function's instructions. A goto or a break emits one close (to the outermost
+/// mark it leaves), but the count still has no proven bound from the node count: a function
+/// over it is refused where the code comes in (a run, load, a plugin entry).
 pub const INSTS_MAX = 8 * ast.NODES_MAX;
 
 pub const Error = error{ OutOfMemory, TooLarge };
@@ -650,13 +650,11 @@ const Lower = struct {
         return false;
     }
 
-    /// Closes the marks from `from` up, innermost first.
+    /// Closes the marks from `from` up: one close to the outermost of them closes the values
+    /// of the inner ones too, innermost first (`tbc_close`). The main block's mark is never
+    /// among them: a scope's marks start after it.
     fn close_marks(l: *Lower, from: usize, src: NodeId) Fail!void {
-        var i = l.marks.items.len;
-        while (i > from) {
-            i -= 1;
-            _ = try l.emit(.close, l.marks.items[i], 0, 0, src);
-        }
+        if (from < l.marks.items.len) _ = try l.emit(.close, l.marks.items[from], 0, 0, src);
     }
 
     /// A goto (manual §3.3.4): a label of the innermost block that has it. The blocks it leaves
@@ -846,10 +844,13 @@ const Lower = struct {
         const list = l.kids(id, .list);
         var marks: u32 = 0;
         if (l.marks.items.len > 0) {
+            // The outermost mark closes the values of the inner ones too. The second one is for
+            // a return of the main chunk, whose own mark (the first) closes at the run's end.
+            const kept = @min(l.marks.items.len, 2);
             marks = @intCast(l.extra.items.len);
-            try l.extra.append(l.arena, @intCast(l.marks.items.len));
+            try l.extra.append(l.arena, kept);
             // innermost first
-            var i = l.marks.items.len;
+            var i: usize = kept;
             while (i > 0) {
                 i -= 1;
                 try l.extra.append(l.arena, l.marks.items[i]);
@@ -1045,4 +1046,42 @@ test "lua ir: every function of a chunk is lowered" {
         }
     }
     try std.testing.expectEqual(@as(u32, @intCast(c.fns.len - 1)), lowered);
+}
+
+test "lua ir: a break or a goto out of nested close blocks emits one close" {
+    const parser = @import("parser.zig");
+    const gpa = std.testing.allocator;
+    var p: parser.Parser = undefined;
+    p.init(gpa);
+    defer p.deinit();
+    const source =
+        \\local function f()
+        \\  while true do
+        \\    local a <close> = nil
+        \\    do
+        \\      local b <close> = nil
+        \\      do local c <close> = nil break end
+        \\    end
+        \\  end
+        \\  do
+        \\    local a <close> = nil
+        \\    do local b <close> = nil goto out end
+        \\  end
+        \\  ::out::
+        \\end
+    ;
+    try std.testing.expect(try p.parse(source, .{}));
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var o = try value.Objects.init(arena);
+    const c = try eval_ast.code_init(&o, arena, p.ast);
+    for (c.fns, 0..) |f, i| {
+        // proto 0 is none
+        if (i == 0 or i == c.tree.main) continue;
+        var closes: u32 = 0;
+        for (f.tags) |t| closes += @intFromBool(t == .close);
+        // 5 block ends, 1 for the break and 1 for the goto (not 1 per block they leave)
+        try std.testing.expectEqual(@as(u32, 7), closes);
+    }
 }

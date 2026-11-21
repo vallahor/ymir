@@ -582,6 +582,49 @@ test "metamethods, <close>, goto and xpcall" {
     , 0);
 }
 
+test "a break, a goto or a return out of nested <close> blocks closes innermost first" {
+    try expect_run(
+        \\local function C(n) return setmetatable({}, {__close = function(_, e) print("close", n, e) end}) end
+        \\local function E(n) return setmetatable({}, {__close = function(_, e) print("close", n, e) error(n, 0) end}) end
+        \\print(pcall(function()
+        \\  while true do
+        \\    local a <close> = C("a")
+        \\    do
+        \\      local b <close> = E("b")
+        \\      do local c <close> = C("c") break end
+        \\    end
+        \\  end
+        \\end))
+        \\local function g()
+        \\  do
+        \\    local a <close> = C("a")
+        \\    do local b <close> = C("b") goto out end
+        \\  end
+        \\  ::out::
+        \\  return "g"
+        \\end
+        \\print(g())
+        \\local function h()
+        \\  local a <close> = C("a")
+        \\  do local b <close> = C("b") do local c <close> = C("c") return "h" end end
+        \\end
+        \\print(h())
+    ,
+        \\close c nil
+        \\close b nil
+        \\close a b
+        \\false b
+        \\close b nil
+        \\close a nil
+        \\g
+        \\close c nil
+        \\close b nil
+        \\close a nil
+        \\h
+        \\
+    , 0);
+}
+
 /// A source that grows by pieces: each `more` gives one more piece and notes the output so far.
 const Pieces = struct {
     text: []const u8,
