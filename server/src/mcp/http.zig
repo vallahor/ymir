@@ -178,10 +178,13 @@ pub const Channel = struct {
         while (true) {
             channel_state.finished.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(POLL_MS), .clock = .awake } }) catch {};
             if (channel_state.finished.isSet()) break;
-            if (stop) |flag| if (flag.load(.acquire)) {
-                ended = error.Interrupted;
-            };
-            if (ended == null and now_ns(io) >= deadline_ns) ended = error.Timeout;
+            // The deadline comes before the stop: at the startup deadline the start of the
+            // servers also sets the stop, and a late pass must read a timeout.
+            if (now_ns(io) >= deadline_ns) {
+                ended = error.Timeout;
+            } else if (stop) |flag| {
+                if (flag.load(.acquire)) ended = error.Interrupted;
+            }
             if (ended != null) {
                 channel_state.abort.set(io);
                 break;

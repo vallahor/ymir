@@ -282,7 +282,7 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     try testing.expectEqual(@as(u8, 0), code);
 }
 
-test "host: a socket path over the limit gets a message with the path and its length" {
+test "host: a socket path over the limit fails before listen with the path and its length" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -300,6 +300,26 @@ test "host: a socket path over the limit gets a message with the path and its le
     try testing.expect(std.mem.find(u8, message, socket_path) != null);
     try testing.expect(std.mem.find(u8, message, try std.fmt.bufPrint(&length_buffer, "{d} bytes", .{socket_path.len})) != null);
     try testing.expectEqual(@as(?[]const u8, null), host.socket_path_error(&message_buffer, "/tmp/y/server.sock"));
+
+    // The host stops before it makes the socket folder: no other path is tried. The failure
+    // line goes to the test's writer, not to stderr.
+    var error_buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
+    var errors: std.Io.Writer = .fixed(&error_buffer);
+    var stub: StubStarter = .{};
+    var system_clock: SystemClock = .init(io);
+    const code = host.run(gpa, io, .{
+        .listen_dir = listen_dir,
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .pool_threads = 1,
+        .error_out = &errors,
+    });
+    try testing.expectEqual(@as(u8, 1), code);
+    var line_buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&line_buffer, "ymir-server: {s}\n", .{message}), errors.buffered());
+    const base = listen_dir[0 .. "/tmp/yl_".len + 8];
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, base, .{}));
 }
 test "host workers: a start request row gets its reply row through the host's bell" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;

@@ -214,9 +214,18 @@ pub fn required(profile: *const Profile) Capabilities {
 /// The profile a start gets from the `sandbox` setting (its JSON text): null only when the
 /// setting is `"off"`. The mode does not enter: the sandbox is on in every mode.
 pub fn profile_for(sandbox_setting: []const u8, profile: *const Profile) ?*const Profile {
-    if (std.mem.eql(u8, sandbox_setting, "\"off\"")) return null;
-    return profile;
+    const text = sandbox_setting;
+    const quoted = text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"';
+    const word = if (quoted) text[1 .. text.len - 1] else "";
+    // Another value is on: the sandbox stays.
+    return switch (std.meta.stringToEnum(SandboxSwitch, word) orelse .on) {
+        .on => profile,
+        .off => null,
+    };
 }
+
+/// The words of the `sandbox` setting (`settings/table.zig` SANDBOX_VALUES).
+const SandboxSwitch = enum { on, off };
 
 pub const SpawnError = error{ CapabilityMissing, OutOfMemory };
 

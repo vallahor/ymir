@@ -30,6 +30,8 @@ pub const session_module = @import("../session/session.zig");
 const project = @import("../platform/project.zig");
 pub const paths = @import("../platform/paths.zig");
 pub const process = @import("../process/root.zig");
+/// The agent backends of a session; the tags are the wire names.
+pub const Backend = @import("../runner/claude.zig").Backend;
 pub const Clock = @import("../clock.zig").Clock;
 pub const runners = @import("runners.zig");
 pub const work = @import("work.zig");
@@ -135,8 +137,8 @@ pub const StartRequest = struct {
     loop: *Loop,
     root: []const u8,
     session: []const u8,
-    /// A new session's backend; empty: the session's own.
-    backend: []const u8,
+    /// A new session's backend; null: the session's own.
+    backend: ?Backend,
     /// A new session's working folder below the root; empty: the root.
     cwd: []const u8,
     /// The runner slot's process. A starter that starts a process starts it here, with
@@ -198,6 +200,8 @@ pub const Config = struct {
     worker_exe: []const u8 = "",
     /// The environment of a worker runner; the host adds the run's own entries.
     worker_env: []const []const u8 = &.{},
+    /// Where the host writes why it stopped with a failure; null: stderr.
+    error_out: ?*std.Io.Writer = null,
 };
 
 pub const Sub = struct {
@@ -329,33 +333,34 @@ pub fn wire_id() [16]u8 {
     return out;
 }
 
-/// Runs the host until `request_stop`. 0: a clean stop; 1: a failure (written to stderr).
+/// Runs the host until `request_stop`. 0: a clean stop; 1: a failure (written to
+/// `config.error_out`).
 pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
-    const socket_path = paths.join(gpa, .native, &.{ config.listen_dir, SOCKET_FILE }) catch return fail("out of memory");
+    const socket_path = paths.join(gpa, .native, &.{ config.listen_dir, SOCKET_FILE }) catch return fail(config.error_out, "out of memory");
     defer gpa.free(socket_path);
     // No fallback path: clients find the host only at this path.
     var path_error_buffer: [SOCKET_PATH_ERROR_BYTES]u8 = undefined;
-    if (socket_path_error(&path_error_buffer, socket_path)) |message| return fail(message);
-    std.Io.Dir.cwd().createDirPath(io, config.listen_dir) catch return fail("cannot make the socket folder");
+    if (socket_path_error(&path_error_buffer, socket_path)) |message| return fail(config.error_out, message);
+    std.Io.Dir.cwd().createDirPath(io, config.listen_dir) catch return fail(config.error_out, "cannot make the socket folder");
     var dir_z: [std.fs.max_path_bytes:0]u8 = undefined;
     if (config.listen_dir.len < dir_z.len) {
         @memcpy(dir_z[0..config.listen_dir.len], config.listen_dir);
         dir_z[config.listen_dir.len] = 0;
         _ = c.chmod(&dir_z, 0o700);
     }
-    const listener = listen_socket(io, socket_path) orelse return 1;
+    const listener = listen_socket(io, config.error_out, socket_path) orelse return 1;
     var listener_open = true;
     defer if (listener_open) fd_module.close(listener);
 
-    var loop = Loop.init(gpa, io, config.clock, .{}) catch return fail("no event loop");
+    var loop = Loop.init(gpa, io, config.clock, .{}) catch return fail(config.error_out, "no event loop");
     defer loop.deinit();
     var pool = Pool.init(gpa, io, &loop, token(.pool_signal, 0, 0, 0), .{
         .threads = config.pool_threads,
         .jobs_max = work.SNAPSHOT_JOBS + work.FORK_JOBS + 4 * prep_module.PREP_MAX,
-    }) catch return fail("no pool");
+    }) catch return fail(config.error_out, "no pool");
     defer pool.deinit();
-    pool.start() catch return fail("cannot start the pool threads");
-    const signal_id = loop.signal_register(token(.stop, 0, 0, 0)) catch return fail("no stop signal");
+    pool.start() catch return fail(config.error_out, "cannot start the pool threads");
+    const signal_id = loop.signal_register(token(.stop, 0, 0, 0)) catch return fail(config.error_out, "no stop signal");
     stop_signal_id.store(signal_id, .release);
     stop_loop.store(&loop, .release);
     defer stop_loop.store(null, .release);
@@ -377,27 +382,27 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     var id_bytes: [8]u8 = undefined;
     io.random(&id_bytes);
     _ = std.fmt.bufPrint(&h.id, "h_{x:0>16}", .{std.mem.readInt(u64, &id_bytes, .little)}) catch unreachable;
-    h.clients = gpa.alloc(Client, CLIENTS_MAX) catch return fail("out of memory");
+    h.clients = gpa.alloc(Client, CLIENTS_MAX) catch return fail(config.error_out, "out of memory");
     defer gpa.free(h.clients);
     for (h.clients) |*entry| entry.* = .{};
-    h.runners = gpa.alloc(runners.Runner, RUNNERS_MAX) catch return fail("out of memory");
+    h.runners = gpa.alloc(runners.Runner, RUNNERS_MAX) catch return fail(config.error_out, "out of memory");
     defer gpa.free(h.runners);
     for (h.runners) |*entry| entry.* = .{};
     defer host_free(&h);
-    h.workers = gpa.alloc(workers.Project, PROJECTS_MAX) catch return fail("out of memory");
+    h.workers = gpa.alloc(workers.Project, PROJECTS_MAX) catch return fail(config.error_out, "out of memory");
     defer gpa.free(h.workers);
     for (h.workers) |*entry| entry.* = .{};
-    h.worker_procs = gpa.alloc(workers.Proc, workers.PROCS_MAX) catch return fail("out of memory");
+    h.worker_procs = gpa.alloc(workers.Proc, workers.PROCS_MAX) catch return fail(config.error_out, "out of memory");
     defer gpa.free(h.worker_procs);
     for (h.worker_procs) |*entry| entry.* = .{};
     workers.start(&h);
     // After `work.wait_all`: no preparation job is left on the pool.
     defer workers.stop(&h);
     for (config.projects) |entry| {
-        add_project(&h, entry.id, entry.root) catch return fail("out of memory");
+        add_project(&h, entry.id, entry.root) catch return fail(config.error_out, "out of memory");
     }
 
-    loop.watch_fd(listener, .{ .read = true }, token(.listener, 0, 0, 0)) catch return fail("cannot watch the listener");
+    loop.watch_fd(listener, .{ .read = true }, token(.listener, 0, 0, 0)) catch return fail(config.error_out, "cannot watch the listener");
     records.start(gpa, io, config.records_dir);
     if (config.ready) |ready| ready(config.ready_context, socket_path);
     runners.arm_idle_check(&h);
@@ -463,31 +468,33 @@ pub fn socket_path_error(buffer: *[SOCKET_PATH_ERROR_BYTES]u8, path: []const u8)
     return null;
 }
 
-fn fail(message: []const u8) u8 {
+/// Writes `message` as one line to `error_out` (null: stderr). Returns the failure code 1.
+fn fail(error_out: ?*std.Io.Writer, message: []const u8) u8 {
     var buffer: [256]u8 = undefined;
     var stderr = std.Io.File.stderr().writerStreaming(std.Options.debug_io, &buffer);
-    stderr.interface.print("ymir-server: {s}\n", .{message}) catch {};
-    stderr.interface.flush() catch {};
+    const out = error_out orelse &stderr.interface;
+    out.print("ymir-server: {s}\n", .{message}) catch {};
+    out.flush() catch {};
     return 1;
 }
 
 /// Listens on `path`. A socket file that no host answers is stale and goes; one that a host
 /// answers is refused.
-fn listen_socket(io: std.Io, path: []const u8) ?Fd {
+fn listen_socket(io: std.Io, error_out: ?*std.Io.Writer, path: []const u8) ?Fd {
     var attempt: u32 = 0;
     while (attempt < 2) : (attempt += 1) {
         const fd = unix_socket.listen(path) catch |err| switch (err) {
             error.AddressInUse => {
                 if (unix_socket.connect(path)) |probe| {
                     fd_module.close(probe);
-                    _ = fail("another host listens on the socket");
+                    _ = fail(error_out, "another host listens on the socket");
                     return null;
                 } else |_| {}
                 std.Io.Dir.cwd().deleteFile(io, path) catch {};
                 continue;
             },
             else => {
-                _ = fail("cannot listen on the socket");
+                _ = fail(error_out, "cannot listen on the socket");
                 return null;
             },
         };
@@ -498,7 +505,7 @@ fn listen_socket(io: std.Io, path: []const u8) ?Fd {
         } else |_| {}
         return fd;
     }
-    _ = fail("cannot listen on the socket");
+    _ = fail(error_out, "cannot listen on the socket");
     return null;
 }
 
@@ -987,7 +994,11 @@ pub fn write_author(h: *Host, w: *std.Io.Writer) std.Io.Writer.Error!void {
 fn client_level(h: *Host, ref: Ref, params: []const Member) void {
     const entry = h.client(ref) orelse return;
     const level = string_member(h, params, "level") orelse "";
-    entry.level = if (std.mem.eql(u8, level, "view")) .view else .drive;
+    // Only view lowers the level; another word gets drive.
+    entry.level = switch (std.meta.stringToEnum(Level, level) orelse .drive) {
+        .view => .view,
+        .mail, .drive, .admin => .drive,
+    };
     var info_buffer: [MEMBERS_MAX]Member = undefined;
     const info = object_members(params, "client_info", &info_buffer);
     const name = string_member(h, info, "name") orelse "";
@@ -1114,7 +1125,7 @@ pub fn session_project(h: *Host, session: []const u8, params: []const Member, kn
 fn runner_for_request(h: *Host, session: []const u8, params: []const Member, known: ?u32) ?u32 {
     if (runners.runner_of(h, session)) |slot| return slot;
     const index = session_project(h, session, params, known) orelse return null;
-    return runners.runner_for(h, index, session, "", "");
+    return runners.runner_for(h, index, session, null, "");
 }
 
 /// params.cwd when it is a folder below root: the session's working folder; empty: the root.
@@ -1132,10 +1143,17 @@ pub fn work_dir(h: *Host, params: []const Member, root: []const u8) []const u8 {
 fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, known: ?u32) void {
     var want = string_member(h, params, "project") orelse "";
     if (known) |index| want = h.projects.items[index].id;
-    const backend = string_member(h, params, "backend") orelse "";
-    if (backend.len > 0 and !std.mem.eql(u8, backend, "ymir") and !std.mem.eql(u8, backend, "claude-code")) {
-        reply_error(h, ref, id, .invalid_params, "backend: ymir or claude-code");
-        return;
+    const backend_text = string_member(h, params, "backend") orelse "";
+    var backend: ?Backend = null;
+    if (backend_text.len > 0) {
+        // The fake backend is for tests only: a client cannot ask for it.
+        backend = switch (std.meta.stringToEnum(Backend, backend_text) orelse .fake) {
+            .ymir, .@"claude-code" => |wanted| wanted,
+            .fake => {
+                reply_error(h, ref, id, .invalid_params, "backend: ymir or claude-code");
+                return;
+            },
+        };
     }
     for (h.projects.items, 0..) |entry, index| {
         if (!std.mem.eql(u8, entry.id, want) and !(want.len == 0 and h.projects.items.len == 1)) continue;

@@ -351,6 +351,27 @@ test "mcp servers: one startup deadline for all servers; each request also stops
     }
 }
 
+test "mcp servers: a request past its deadline is a timeout, also when the stop is set" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // At the startup deadline the start also sets the stop of every request. A request whose
+    // thread wakes after that must still report the timeout, not an interrupt.
+    var system: SystemClock = .init(testing.io);
+    var pair: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer for (pair) |fd| {
+        _ = std.c.close(fd);
+    };
+    var line: stdio.LineChannel = .{ .gpa = testing.allocator, .clock = system.clock(), .fd = pair[0], .message_bytes = 1024 };
+    defer line.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const stop: std.atomic.Value(bool) = .init(true);
+    const channel = line.channel();
+    try testing.expectError(error.Timeout, channel.receive(arena_state.allocator(), 0, &stop));
+    // Before the deadline the stop ends the request.
+    try testing.expectError(error.Interrupted, channel.receive(arena_state.allocator(), std.math.maxInt(u64), &stop));
+}
+
 test "mcp servers: a stdio server that breaks the protocol or a bound is refused" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var system: SystemClock = .init(testing.io);

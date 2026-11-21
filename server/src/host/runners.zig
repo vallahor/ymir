@@ -97,7 +97,7 @@ pub fn live_runner(h: *Host, ref: Ref) ?*Runner {
 
 /// The runner of `session` in project `index`: the live one, else a new one. Null: it did not
 /// start. `backend` and `cwd`: a new session's.
-pub fn runner_for(h: *Host, index: u32, session: []const u8, backend: []const u8, cwd: []const u8) ?u32 {
+pub fn runner_for(h: *Host, index: u32, session: []const u8, backend: ?host.Backend, cwd: []const u8) ?u32 {
     if (runner_of(h, session)) |slot| return slot;
     if (h.stopping) return null;
     const slot = for (h.runners, 0..) |*entry, position| {
@@ -910,12 +910,15 @@ pub const ProcessStarter = struct {
             argv_buffer[argc] = arg;
             argc += 1;
         }
-        // "ymir" is the runner's own default backend.
-        if (request.backend.len > 0 and !std.mem.eql(u8, request.backend, "ymir")) {
-            argv_buffer[argc] = "--backend";
-            argv_buffer[argc + 1] = request.backend;
-            argc += 2;
-        }
+        // ymir is the runner's own default backend.
+        if (request.backend) |backend| switch (backend) {
+            .ymir => {},
+            .fake, .@"claude-code" => {
+                argv_buffer[argc] = "--backend";
+                argv_buffer[argc + 1] = @tagName(backend);
+                argc += 2;
+            },
+        };
         if (request.cwd.len > 0) {
             argv_buffer[argc] = "--cwd";
             argv_buffer[argc + 1] = request.cwd;

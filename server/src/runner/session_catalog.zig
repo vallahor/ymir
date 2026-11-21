@@ -390,7 +390,9 @@ const AgentTools = struct {
 
     fn run(context: *anyopaque, arena: Allocator, call: tools_module.Call, stop: *const std.atomic.Value(bool)) tools_module.Result {
         const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
-        if (std.mem.eql(u8, call.name, agent_tool.NAME)) return agent_tools.codemode.tools().run(arena, call, stop);
+        if (std.meta.stringToEnum(OwnTool, call.name)) |own| switch (own) {
+            .codemode => return agent_tools.codemode.tools().run(arena, call, stop),
+        };
         if (agent_tools.host) |host| {
             // The agent's gate has checked the call as the action `mcp <plugin>/<tool>`.
             if (plugin_registry.split_tool_name(call.name) != null) {
@@ -399,6 +401,12 @@ const AgentTools = struct {
             }
         }
         return agent_tools.inner.run(arena, call, stop);
+    }
+
+    /// The tools that `run` sends on itself; another name goes to the plugins or the harness.
+    const OwnTool = enum { codemode };
+    comptime {
+        assert(std.mem.eql(u8, @tagName(OwnTool.codemode), agent_tool.NAME));
     }
 
     /// Only codemode reads its arguments while they stream; it ignores other names.

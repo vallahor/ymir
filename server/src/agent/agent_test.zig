@@ -10,6 +10,11 @@
 //!   (host/host_test.zig): `reply_take` read the reply and marked it read with the read still
 //!   open. When the host wrote between the two, the upgrade to a write failed at once with
 //!   SQLITE_BUSY. The read now ends before the update, and the test waits up to 30 s, not 2 s.
+//! - "mcp servers: one startup deadline for all servers; each request also stops at its own
+//!   limit" (mcp/servers.zig): at the startup deadline the start sets the stop of every
+//!   request. A request thread that woke late under load saw the stop before its own expired
+//!   deadline and ended "interrupted", not with the timeout. The stdio and HTTP channels now
+//!   check the deadline before the stop.
 
 const std = @import("std");
 const metric = @import("../metric.zig");

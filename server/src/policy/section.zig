@@ -27,10 +27,12 @@ const INTRO_LIMIT = "Limit: this is the policy when the session started; a chang
 pub const GUIDE = "[ymir guide] If the task needs this action: the rule refuses it in every form (another tool, a script, a helper), so a retry fails too. Ask the user, or report the block and go on with the rest.";
 pub const GUIDE_WORKER = "[ymir guide] If the task needs this action: the rule refuses it in every form (another tool, a script, a helper), so a retry fails too. Your parent decides: report the block with done{} or send it to the parent with msg{}.";
 
+/// The words of the on/off switch `YMIR_POLICY_SECTION`; another word is on.
+const EnvSwitch = enum { @"0", @"1" };
+
 /// Is the block on? Only `YMIR_POLICY_SECTION=0` turns it off.
 pub fn enabled(env_value: ?[]const u8) bool {
-    const value = env_value orelse return true;
-    return !std.mem.eql(u8, value, "0");
+    return std.meta.stringToEnum(EnvSwitch, env_value orelse "1") != .@"0";
 }
 
 /// The kinds a role's tools can meet: a reviewer or a consultant writes no file and starts
