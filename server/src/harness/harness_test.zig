@@ -10,6 +10,7 @@ const Io = std.Io;
 const Harness = @import("harness.zig").Harness;
 const catalog = @import("catalog.zig");
 const outcome = @import("outcome.zig");
+const bash_module = @import("bash.zig");
 const agent_tools = @import("agent_tools.zig");
 const tools_module = @import("../agent/tools.zig");
 const guard = @import("../sandbox/guard.zig");
@@ -98,14 +99,24 @@ test "harness bash: output, exit, time limit and structured details" {
         \\{"command":"sleep 30","timeout":1}
     );
     try testing.expect(timed.failed);
-    try testing.expectEqualStrings("timed out: the limit of 1 s ran out\n", timed.text);
+    try testing.expectEqualStrings("timed out (the check's time limit passed)\n", timed.text);
 
+    // 100,000 lines (588,895 bytes): the line cap keeps 500 lines from the head (1,892 bytes)
+    // and 1,500 from the end (9,001 bytes); the cut line names the spill file.
     const long = fixture.bash(
         \\{"command":"seq 1 100000"}
     );
     try testing.expect(!long.failed);
-    try testing.expect(std.mem.endsWith(u8, long.text, "]\n"));
-    try testing.expect(std.mem.find(u8, long.text, "99999\n100000\n[output cut: 588895 bytes in all, the last shown; the whole output: ") != null);
+    try testing.expect(std.mem.startsWith(u8, long.text, "1\n2\n3\n"));
+    try testing.expect(std.mem.endsWith(u8, long.text, "\n99999\n100000\n"));
+    const note_start = std.mem.find(u8, long.text, "500\n[… 578,002 bytes cut (lines 501–98500); whole output: ").?;
+    try testing.expectEqual(@as(usize, 1892 - 4), note_start);
+    const note_end = std.mem.find(u8, long.text, " — read/grep it]\n98501\n").?;
+    const spill_path = long.text[std.mem.find(u8, long.text, "whole output: ").? + "whole output: ".len .. note_end];
+    const spilled = try Io.Dir.cwd().readFileAlloc(testing.io, spill_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(spilled);
+    try testing.expectEqual(@as(usize, 588895), spilled.len);
+    try testing.expectEqual(@as(usize, 2000), std.mem.count(u8, long.text, "\n") - 1);
 
     const missing = fixture.bash(
         \\{"timeout":5}
@@ -183,6 +194,37 @@ test "harness catalog: a call open at an interrupt ends failed with interrupted"
     try testing.expectError(error.UnknownTool, tools.start("scout", "{}", false, &fixture.no_stop));
 }
 
+/// Sets `flag` once the file `path` exists (at most 5 s).
+fn set_when_written(flag: *std.atomic.Value(bool), path: []const u8) void {
+    for (0..500) |_| {
+        if (Io.Dir.cwd().statFile(testing.io, path, .{})) |_| break else |_| {}
+        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    flag.store(true, .release);
+}
+
+test "harness catalog: a file change made before an interrupt stays and the call ends interrupted" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const tools = fixture.harness.tool_catalog();
+    const path = try std.fs.path.join(fixture.arena_state.allocator(), &.{ fixture.root, "done.txt" });
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const id = try tools.start("bash",
+        \\{"command":"echo kept > done.txt; sleep 30"}
+    , false, &stop);
+    const setter = try std.Thread.spawn(.{}, set_when_written, .{ &stop, path });
+    const result = try tools.wait(id, fixture.arena_state.allocator());
+    setter.join();
+    try testing.expect(result.failed);
+    try testing.expectEqualStrings(catalog.INTERRUPTED, result.text);
+    const kept = try Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(64));
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("kept\n", kept);
+}
+
 test "harness agent tools: schemas, lanes and calls through the seam" {
     try skip_windows();
     var fixture: Fixture = undefined;
@@ -215,29 +257,42 @@ test "harness check: each state that is not a normal end has its exact report" {
 
     const missing = try fixture.check("no-such-checker-ymir --all", 30, &fixture.no_stop);
     try testing.expectEqual(outcome.State.not_started, missing.state);
-    try testing.expectEqualStrings("did not start: command not found (exit 127)", missing.report);
+    try testing.expectEqualStrings("not started: command not found (exit 127)", missing.report);
     try testing.expectEqual(@as(?outcome.Counts, null), missing.counts);
+    try testing.expect(std.mem.endsWith(u8, missing.last_output, "no-such-checker-ymir: command not found"));
 
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "root/checker", .data = "#!/bin/sh\necho 1 passed\n" });
     const not_executable = try fixture.check("./checker", 30, &fixture.no_stop);
     try testing.expectEqual(outcome.State.not_started, not_executable.state);
-    try testing.expectEqualStrings("did not start: permission denied or not executable (exit 126)", not_executable.report);
+    try testing.expectEqualStrings("not started: permission denied or not executable (exit 126)", not_executable.report);
 
-    const killed = try fixture.check("echo 1 passed; kill -9 $$", 30, &fixture.no_stop);
+    // A kill keeps the last NOT_RAN_LINES lines of output, not its counts.
+    const killed = try fixture.check("seq 1 12; echo 1 passed; kill -9 $$", 30, &fixture.no_stop);
     try testing.expectEqual(outcome.State.killed, killed.state);
-    try testing.expectEqualStrings("killed: signal SIGKILL (9)", killed.report);
+    try testing.expectEqualStrings("killed by signal SIGKILL (exit 137)", killed.report);
     try testing.expectEqual(@as(?outcome.Counts, null), killed.counts);
+    try testing.expectEqual(@as(u32, 10), outcome.NOT_RAN_LINES);
+    try testing.expectEqualStrings("4\n5\n6\n7\n8\n9\n10\n11\n12\n1 passed", killed.last_output);
 
     const timed = try fixture.check("sleep 30", 1, &fixture.no_stop);
     try testing.expectEqual(outcome.State.timed_out, timed.state);
-    try testing.expectEqualStrings("timed out: the limit of 1 s ran out", timed.report);
+    try testing.expectEqualStrings("timed out (the check's time limit passed)", timed.report);
 
     var stop: std.atomic.Value(bool) = .init(false);
     const setter = try std.Thread.spawn(.{}, set_later, .{&stop});
     const interrupted = try fixture.check("sleep 30", 30, &stop);
     setter.join();
     try testing.expectEqual(outcome.State.interrupted, interrupted.state);
-    try testing.expectEqualStrings("interrupted by the user", interrupted.report);
+    try testing.expectEqualStrings("interrupted (cancelled by the user or a steer)", interrupted.report);
+
+    // After a check that timed out, the next ones are not launched.
+    var outcomes: [3]outcome.Outcome = undefined;
+    try bash_module.check_all(fixture.arena_state.allocator(), &fixture.harness.procs, &.{ "true", "sleep 30", "touch launched" }, 1, .words, &fixture.no_stop, &outcomes);
+    try testing.expectEqual(outcome.State.passed, outcomes[0].state);
+    try testing.expectEqualStrings("timed out (the check's time limit passed)", outcomes[1].report);
+    try testing.expectEqual(outcome.State.not_started, outcomes[2].state);
+    try testing.expectEqualStrings("not started: an earlier check timed out", outcomes[2].report);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, "root/launched", .{}));
 
     const empty = try fixture.check("echo building", 30, &fixture.no_stop);
     try testing.expectEqual(outcome.State.passed, empty.state);
@@ -269,5 +324,5 @@ test "harness check: a full disk on a small RAM volume is a machine problem" {
         return error.SkipZigTest;
     }
     try testing.expectEqual(outcome.State.machine_error, full.state);
-    try testing.expectEqualStrings("machine problem: disk full", full.report);
+    try testing.expectEqualStrings("machine problem: disk full (no space left on device)", full.report);
 }

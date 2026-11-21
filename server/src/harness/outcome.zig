@@ -78,42 +78,64 @@ pub const Outcome = struct {
     counts: ?Counts = null,
     /// One line: what happened. In the arena `of` got.
     report: []const u8,
+    /// For a run that did not run to its own end: the last NOT_RAN_LINES lines of its output.
+    last_output: []const u8 = "",
 };
 
+pub const INTERRUPTED = "interrupted (cancelled by the user or a steer)";
+pub const TIMED_OUT = "timed out (the check's time limit passed)";
+pub const NOT_WATCHED = "machine problem: the process could not be started or watched";
+/// The output lines a run that did not run to its own end shows under its report.
+pub const NOT_RAN_LINES: u32 = 10;
+/// The shell's exit for a command it did not find.
+const EXIT_NOT_FOUND: u32 = 127;
+/// The shell's exit for a command it found but could not run.
+const EXIT_NOT_EXECUTABLE: u32 = 126;
+/// The shell's exit for a program a signal ended: this plus the signal number.
+const EXIT_SIGNAL_BASE: u32 = 128;
+const SIGNAL_MAX: u32 = 64;
+
 /// The outcome of a run. The order of the causes: a stop by ymir, a machine problem, a failed
-/// start, the shell's own "did not start" exits, a signal or crash, then the exit code.
+/// start, a signal or crash, then for an exit that is not 0 its cause (a machine sign in the
+/// output, the shell's "not started" codes, a signal's exit code), then the exit code.
 pub fn of(arena: std.mem.Allocator, run: Run, parser: Parser) error{OutOfMemory}!Outcome {
+    var result = try of_end(arena, run, parser);
+    switch (result.state) {
+        .passed, .failed => {},
+        else => result.last_output = last_lines(run.output, NOT_RAN_LINES),
+    }
+    return result;
+}
+
+/// The outcome of a check that did not start because an earlier one of the same run stopped.
+pub fn not_launched(earlier: State) Outcome {
+    return .{ .state = .not_started, .report = switch (earlier) {
+        .timed_out => "not started: an earlier check timed out",
+        .interrupted => "not started: an earlier check was interrupted",
+        else => "not started: an earlier check failed",
+    } };
+}
+
+fn of_end(arena: std.mem.Allocator, run: Run, parser: Parser) error{OutOfMemory}!Outcome {
     switch (run.stop) {
-        .interrupt => return .{ .state = .interrupted, .report = "interrupted by the user" },
-        .timeout => return .{ .state = .timed_out, .report = try std.fmt.allocPrint(arena, "timed out: the limit of {d} s ran out", .{run.timeout_s}) },
+        .interrupt => return .{ .state = .interrupted, .report = INTERRUPTED },
+        .timeout => return .{ .state = .timed_out, .report = TIMED_OUT },
         .kill => return .{ .state = .killed, .report = try std.fmt.allocPrint(arena, "killed by ymir: {s}", .{if (run.stop_reason.len > 0) run.stop_reason else "stopped"}) },
         .none => {},
     }
     const machine = if (run.machine != .none) run.machine else machine_of_end(run.end);
     if (machine != .none) return .{ .state = .machine_error, .report = machine_report(machine) };
     switch (run.end) {
-        .failed_start => |failure| {
-            const why = switch (failure.reason) {
-                .not_found => "the program was not found",
-                .access_denied => "permission denied",
-                .not_executable => "the file is not executable",
-                .bad_argument => "an argument was refused",
-                .system_resources => "the system refused the start",
-            };
-            if (failure.code == 0) return .{ .state = .not_started, .report = try std.fmt.allocPrint(arena, "did not start: {s}", .{why}) };
-            return .{ .state = .not_started, .report = try std.fmt.allocPrint(arena, "did not start: {s} (OS error {d})", .{ why, failure.code }) };
+        .failed_start => |failure| return switch (failure.reason) {
+            .not_found => .{ .state = .not_started, .report = "not started: command not found" },
+            .access_denied, .not_executable => .{ .state = .not_started, .report = "not started: permission denied or not executable" },
+            .bad_argument, .system_resources => .{ .state = .machine_error, .report = NOT_WATCHED },
         },
-        .signaled => |signal| {
-            if (signal_name(signal)) |name| return .{ .state = .killed, .report = try std.fmt.allocPrint(arena, "killed: signal SIG{s} ({d})", .{ name, signal }) };
-            return .{ .state = .killed, .report = try std.fmt.allocPrint(arena, "killed: signal {d}", .{signal}) };
-        },
+        .signaled => |signal| return .{ .state = .killed, .report = try killed_by(arena, signal, EXIT_SIGNAL_BASE + signal) },
         .crashed => |code| return .{ .state = .killed, .report = try std.fmt.allocPrint(arena, "killed: crash 0x{X:0>8} ({s})", .{ code, crash_name(code) }) },
         .exited => |code| {
-            // The shell's own codes: 127 command not found, 126 found but not runnable.
-            if (code == 127) return .{ .state = .not_started, .report = "did not start: command not found (exit 127)" };
-            if (code == 126) return .{ .state = .not_started, .report = "did not start: permission denied or not executable (exit 126)" };
             if (code != 0) {
-                if (machine_of_output(run.output)) |sign| return .{ .state = .machine_error, .report = machine_report(sign) };
+                if (try exit_cause(arena, code, run.output)) |cause| return cause;
             }
             const state: State = if (code == 0) .passed else .failed;
             const counts = parser.parse(run.output);
@@ -126,10 +148,46 @@ pub fn of(arena: std.mem.Allocator, run: Run, parser: Parser) error{OutOfMemory}
     }
 }
 
+/// What an exit that is not 0 says when the program did not run to its own end; null: a
+/// normal failure.
+fn exit_cause(arena: std.mem.Allocator, code: u32, output: []const u8) error{OutOfMemory}!?Outcome {
+    assert(code != 0);
+    const tail = output[output.len -| SIGN_TAIL_MAX..];
+    if (machine_of_output(tail)) |sign| return .{ .state = .machine_error, .report = machine_report(sign) };
+    if (code == EXIT_NOT_FOUND) return .{ .state = .not_started, .report = "not started: command not found (exit 127)" };
+    if (code == EXIT_NOT_EXECUTABLE) {
+        // bash's exec of a path that does not exist.
+        if (std.ascii.findIgnoreCase(tail, "no such file") != null) return .{ .state = .not_started, .report = "not started: command not found (exit 126)" };
+        return .{ .state = .not_started, .report = "not started: permission denied or not executable (exit 126)" };
+    }
+    if (code > EXIT_SIGNAL_BASE and code <= EXIT_SIGNAL_BASE + SIGNAL_MAX) {
+        return .{ .state = .killed, .report = try killed_by(arena, code - EXIT_SIGNAL_BASE, code) };
+    }
+    return null;
+}
+
+fn killed_by(arena: std.mem.Allocator, signal: u32, exit: u32) error{OutOfMemory}![]const u8 {
+    if (signal_name(signal)) |name| return std.fmt.allocPrint(arena, "killed by signal SIG{s} (exit {d})", .{ name, exit });
+    return std.fmt.allocPrint(arena, "killed by signal signal {d} (exit {d})", .{ signal, exit });
+}
+
+/// The last `count` lines of `output`, its outer blank space trimmed.
+fn last_lines(output: []const u8, count: u32) []const u8 {
+    const text = std.mem.trim(u8, output, " \t\r\n");
+    var start = text.len;
+    var lines: u32 = 0;
+    while (start > 0) : (start -= 1) {
+        if (text[start - 1] != '\n') continue;
+        lines += 1;
+        if (lines == count) break;
+    }
+    return text[start..];
+}
+
 fn machine_report(machine: Machine) []const u8 {
     return switch (machine) {
         .none => unreachable,
-        .disk_full => "machine problem: disk full",
+        .disk_full => "machine problem: disk full (no space left on device)",
         .out_of_memory => "machine problem: out of memory",
         .too_many_processes => "machine problem: too many processes",
         .too_many_files => "machine problem: too many open files",
@@ -160,23 +218,27 @@ fn machine_of_end(end: End) Machine {
     return .none;
 }
 
-/// The texts the C library prints for a full disk or an exhausted resource.
+/// The texts programs print for a full disk or an exhausted resource, in the order they are
+/// looked for; the case does not count.
 const MACHINE_SIGNS = [_]struct { text: []const u8, machine: Machine }{
-    .{ .text = "No space left on device", .machine = .disk_full },
-    .{ .text = "Disk quota exceeded", .machine = .disk_full },
-    .{ .text = "There is not enough space on the disk", .machine = .disk_full },
-    .{ .text = "Cannot allocate memory", .machine = .out_of_memory },
-    .{ .text = "Too many open files", .machine = .too_many_files },
-    .{ .text = "fork: Resource temporarily unavailable", .machine = .too_many_processes },
+    .{ .text = "no space left on device", .machine = .disk_full },
+    .{ .text = "disk full", .machine = .disk_full },
+    .{ .text = "disk quota exceeded", .machine = .disk_full },
+    .{ .text = "there is not enough space on the disk", .machine = .disk_full },
+    .{ .text = "cannot allocate memory", .machine = .out_of_memory },
+    .{ .text = "out of memory", .machine = .out_of_memory },
+    .{ .text = "memoryerror", .machine = .out_of_memory },
+    .{ .text = "too many open files", .machine = .too_many_files },
+    .{ .text = "fork: resource temporarily unavailable", .machine = .too_many_processes },
 };
 
 /// The most output bytes searched for a machine sign: the end holds the error.
 const SIGN_TAIL_MAX: usize = 64 * 1024;
 
-fn machine_of_output(output: []const u8) ?Machine {
-    const tail = output[output.len -| SIGN_TAIL_MAX..];
+fn machine_of_output(tail: []const u8) ?Machine {
+    assert(tail.len <= SIGN_TAIL_MAX);
     for (MACHINE_SIGNS) |sign| {
-        if (std.mem.find(u8, tail, sign.text) != null) return sign.machine;
+        if (std.ascii.findIgnoreCase(tail, sign.text) != null) return sign.machine;
     }
     return null;
 }
@@ -196,7 +258,7 @@ fn signal_name(signal: u32) ?[]const u8 {
         13 => "PIPE",
         14 => "ALRM",
         15 => "TERM",
-        else => if (builtin.os.tag == .linux and signal == 7) "BUS" else if (builtin.os.tag != .linux and signal == 10) "BUS" else null,
+        else => null,
     };
 }
 
@@ -280,14 +342,42 @@ test "harness outcome: only passed and failed carry counts" {
     try expect_outcome(.passed, "passed (exit 0): no results found", null, .{ .end = .{ .exited = 0 }, .output = "ok\n" });
     try expect_outcome(.failed, "failed (exit 2): no results found", null, .{ .end = .{ .exited = 2 }, .output = "error: x\n" });
     // A stop wins over output that looks like counts.
-    try expect_outcome(.timed_out, "timed out: the limit of 5 s ran out", null, .{ .end = .{ .signaled = 9 }, .stop = .timeout, .timeout_s = 5, .output = "1 passed\n" });
-    try expect_outcome(.interrupted, "interrupted by the user", null, .{ .end = .{ .signaled = 15 }, .stop = .interrupt });
+    try expect_outcome(.timed_out, "timed out (the check's time limit passed)", null, .{ .end = .{ .signaled = 9 }, .stop = .timeout, .timeout_s = 5, .output = "1 passed\n" });
+    try expect_outcome(.interrupted, "interrupted (cancelled by the user or a steer)", null, .{ .end = .{ .signaled = 15 }, .stop = .interrupt });
     try expect_outcome(.killed, "killed by ymir: job kill", null, .{ .end = .{ .signaled = 15 }, .stop = .kill, .stop_reason = "job kill" });
-    try expect_outcome(.killed, "killed: signal SIGKILL (9)", null, .{ .end = .{ .signaled = 9 } });
+    try expect_outcome(.killed, "killed by signal SIGKILL (exit 137)", null, .{ .end = .{ .signaled = 9 } });
+    try expect_outcome(.killed, "killed by signal SIGKILL (exit 137)", null, .{ .end = .{ .exited = 137 } });
+    try expect_outcome(.killed, "killed by signal signal 7 (exit 135)", null, .{ .end = .{ .exited = 135 } });
     try expect_outcome(.killed, "killed: crash 0xC0000005 (access violation)", null, .{ .end = .{ .crashed = 0xC0000005 } });
-    try expect_outcome(.not_started, "did not start: command not found (exit 127)", null, .{ .end = .{ .exited = 127 } });
-    try expect_outcome(.not_started, "did not start: permission denied or not executable (exit 126)", null, .{ .end = .{ .exited = 126 } });
-    try expect_outcome(.not_started, "did not start: the program was not found (OS error 2)", null, .{ .end = .{ .failed_start = .{ .reason = .not_found, .code = 2 } } });
-    try expect_outcome(.machine_error, "machine problem: disk full", null, .{ .end = .{ .exited = 1 }, .output = "write: No space left on device\n" });
-    try expect_outcome(.machine_error, "machine problem: disk full", null, .{ .end = .{ .exited = 0 }, .machine = .disk_full });
+    try expect_outcome(.not_started, "not started: command not found (exit 127)", null, .{ .end = .{ .exited = 127 } });
+    try expect_outcome(.not_started, "not started: command not found (exit 126)", null, .{ .end = .{ .exited = 126 }, .output = "bash: ./gone: No such file or directory\n" });
+    try expect_outcome(.not_started, "not started: permission denied or not executable (exit 126)", null, .{ .end = .{ .exited = 126 } });
+    try expect_outcome(.not_started, "not started: command not found", null, .{ .end = .{ .failed_start = .{ .reason = .not_found, .code = 2 } } });
+    try expect_outcome(.not_started, "not started: permission denied or not executable", null, .{ .end = .{ .failed_start = .{ .reason = .access_denied, .code = 13 } } });
+    try expect_outcome(.machine_error, "machine problem: the process could not be started or watched", null, .{ .end = .{ .failed_start = .{ .reason = .bad_argument, .code = 0 } } });
+    try expect_outcome(.machine_error, "machine problem: disk full (no space left on device)", null, .{ .end = .{ .exited = 1 }, .output = "write: No space left on device\n" });
+    try expect_outcome(.machine_error, "machine problem: disk full (no space left on device)", null, .{ .end = .{ .exited = 0 }, .machine = .disk_full });
+    try expect_outcome(.machine_error, "machine problem: out of memory", null, .{ .end = .{ .exited = 1 }, .output = "Traceback\nMemoryError\n" });
+    try expect_outcome(.machine_error, "machine problem: out of memory", null, .{ .end = .{ .exited = 0 }, .machine = .out_of_memory });
+}
+
+test "harness outcome: a check after a stopped one is not launched" {
+    try testing.expectEqualStrings("not started: an earlier check timed out", not_launched(.timed_out).report);
+    try testing.expectEqualStrings("not started: an earlier check was interrupted", not_launched(.interrupted).report);
+    try testing.expectEqualStrings("not started: an earlier check failed", not_launched(.machine_error).report);
+    try testing.expectEqual(State.not_started, not_launched(.timed_out).state);
+}
+
+test "harness outcome: a run that did not end on its own keeps its last 10 output lines" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var output: std.ArrayList(u8) = .empty;
+    for (1..16) |n| try output.print(arena, "line {d}\n", .{n});
+    const timed = try of(arena, .{ .end = .{ .signaled = 9 }, .stop = .timeout, .output = output.items }, Parser.words);
+    try testing.expectEqual(NOT_RAN_LINES, @as(u32, @intCast(std.mem.countScalar(u8, timed.last_output, '\n') + 1)));
+    try testing.expect(std.mem.startsWith(u8, timed.last_output, "line 6\n"));
+    try testing.expect(std.mem.endsWith(u8, timed.last_output, "line 15"));
+    const passed = try of(arena, .{ .end = .{ .exited = 0 }, .output = output.items }, Parser.words);
+    try testing.expectEqualStrings("", passed.last_output);
 }

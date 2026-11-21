@@ -14,6 +14,7 @@ const Profile = profile_module.Profile;
 const net = @import("../sandbox/net.zig");
 const proxy_module = @import("../sandbox/proxy.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
+const FakeClock = @import("../clock.zig").FakeClock;
 const paths = @import("../platform/paths.zig");
 
 const WAIT_NS = 20 * std.time.ns_per_s;
@@ -128,6 +129,44 @@ test "harness procs: a time limit, an interrupt and a missing program" {
 
     const missing = try fixture.run(.{ .command = "no-such-program-ymir" });
     try testing.expectEqual(@as(u32, 127), missing.end.exited);
+}
+
+fn advance_later(fake: *FakeClock, ns: u64) void {
+    testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+    fake.advance_ns(ns);
+}
+
+test "harness procs: a wait with no limit gives up at WAIT_NS_MAX and kills the command" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    var fake: FakeClock = .{};
+    try fixture.procs.start(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = fake.clock(),
+        .guard = PLAIN,
+        .profiles = &.{null},
+        .root = fixture.root,
+        .env = fixture.env,
+        .spill_dir = fixture.spill,
+        .bash = BASH,
+    });
+    defer fixture.deinit();
+
+    const id = try fixture.procs.submit(.{ .command = "sleep 30" });
+    // One nanosecond short of the ceiling the wait goes on; at it, the wait gives up.
+    const setter = try std.Thread.spawn(.{}, advance_later, .{ &fake, procs_module.WAIT_NS_MAX - 1 });
+    const early = fixture.procs.wait(id, &fixture.no_stop, 300 * std.time.ns_per_ms, false);
+    setter.join();
+    try testing.expect(!early);
+    const ceiling = try std.Thread.spawn(.{}, advance_later, .{ &fake, procs_module.WAIT_NS_MAX });
+    try testing.expect(!fixture.procs.wait(id, &fixture.no_stop, null, true));
+    ceiling.join();
+    // The ceiling asked a kill: the command ends (the fake clock no longer moves).
+    try testing.expect(fixture.procs.wait(id, &fixture.no_stop, null, true));
+    const killed = try fixture.procs.take(id, fixture.arena_state.allocator());
+    try testing.expectEqual(procs_module.Stop.kill, killed.stop);
 }
 
 test "harness procs: a long output goes to a spill file with its tail in memory" {

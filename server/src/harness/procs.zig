@@ -31,6 +31,7 @@ const proxy_module = @import("../sandbox/proxy.zig");
 const Proxy = proxy_module.Proxy;
 const fd_module = @import("../loop/fd.zig");
 const outcome = @import("outcome.zig");
+const cap = @import("cap.zig");
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = if (IS_WINDOWS) i32 else std.c.fd_t;
@@ -43,12 +44,24 @@ pub const JOBS_MAX: u32 = 8;
 pub const PROFILES_MAX: u32 = 4;
 /// The longest command.
 pub const COMMAND_MAX: u32 = 64 * 1024;
-/// Output bytes kept in memory; past them the output goes to a spill file.
-pub const HEAD_MAX: u32 = 32 * 1024;
-/// The last output bytes kept in memory, for the preview of a cut output.
-pub const TAIL_MAX: u32 = 32 * 1024;
-/// The most bytes one spill file gets; the rest is counted, not kept.
+/// Output bytes kept in memory; past them the output goes to a spill file. A text up to the
+/// tool cap stays whole in memory.
+pub const HEAD_MAX: u32 = cap.CAP;
+/// The last output bytes kept in memory, for the end of a cut output.
+pub const TAIL_MAX: u32 = cap.CAP;
+/// The most bytes one spill file gets; the rest is counted, not kept. A bound on the disk one
+/// runaway command can fill.
 pub const SPILL_MAX: u64 = 256 << 20;
+
+comptime {
+    // A cut keeps CAP_HEAD bytes of the head and the rest of CAP, plus one byte, of the tail.
+    assert(HEAD_MAX >= cap.CAP_HEAD);
+    assert(TAIL_MAX > cap.CAP - cap.CAP_HEAD);
+}
+/// The longest a wait with no limit of its own lasts: the longest command time limit (the bash
+/// tool's 3,600 s) and a minute for the kill and the drain. A command still running then has a
+/// stuck watcher; the wait asks a kill and gives up.
+pub const WAIT_NS_MAX: u64 = (3600 + 60) * std.time.ns_per_s;
 /// Windows: the bytes captured per stream.
 const CAPTURE_MAX: u32 = 4 << 20;
 /// A cancel asks the group to stop, then kills it after this.
@@ -113,6 +126,8 @@ const Output = struct {
     head: std.ArrayList(u8) = .empty,
     tail: std.ArrayList(u8) = .empty,
     total: u64 = 0,
+    /// The '\n' bytes of the whole output.
+    newlines: u64 = 0,
     spill_file: ?Io.File = null,
     spill_path: std.ArrayList(u8) = .empty,
     spill_written: u64 = 0,
@@ -120,13 +135,16 @@ const Output = struct {
 
     fn append(output: *Output, procs: *Procs, bytes: []const u8) void {
         output.total += bytes.len;
+        output.newlines += std.mem.count(u8, bytes, "\n");
         keep_tail(&output.tail, procs.gpa, bytes);
-        if (output.spill_file == null and output.spill_path.items.len == 0 and output.head.items.len + bytes.len <= HEAD_MAX) {
-            output.head.appendSlice(procs.gpa, bytes) catch {};
-            return;
-        }
-        if (output.spill_file == null and output.spill_path.items.len == 0) output.open_spill(procs);
-        output.spill(procs, bytes);
+        const opened = output.spill_file != null or output.spill_path.items.len > 0;
+        // The head fills up to HEAD_MAX first; only then does a spill file open.
+        const room = if (opened) 0 else HEAD_MAX - output.head.items.len;
+        const first = bytes[0..@min(room, bytes.len)];
+        output.head.appendSlice(procs.gpa, first) catch {};
+        if (first.len == bytes.len) return;
+        if (!opened) output.open_spill(procs);
+        output.spill(procs, bytes[first.len..]);
     }
 
     fn open_spill(output: *Output, procs: *Procs) void {
@@ -235,8 +253,12 @@ pub const Finished = struct {
     missing: Capabilities,
     /// The whole output when it fit in memory; else its last bytes.
     output: []const u8,
+    /// When `cut`: the first output bytes; else empty.
+    head: []const u8,
     /// Every byte the command wrote.
     total: u64,
+    /// The '\n' bytes of the whole output.
+    newlines: u64,
     /// `output` is not the whole output.
     cut: bool,
     /// The file with the whole output; "" none.
@@ -249,7 +271,10 @@ pub const Peek = struct {
     running: bool,
     /// The last output bytes.
     tail: []const u8,
+    /// The first output bytes.
+    head: []const u8,
     total: u64,
+    newlines: u64,
     spill: []const u8,
     ms: u64,
 };
@@ -409,11 +434,12 @@ pub const Procs = struct {
     }
 
     /// Waits until the command ended. A `stop` that turns true cancels it (interrupted) when
-    /// `cancel_on_stop`, else ends the wait; `timeout_ns` (null: none) ends the wait, not the
-    /// command. True: it ended.
+    /// `cancel_on_stop`, else ends the wait; `timeout_ns` ends the wait, not the command. With
+    /// no `timeout_ns` the wait lasts at most WAIT_NS_MAX, then asks a kill and gives up.
+    /// True: it ended.
     pub fn wait(procs: *Procs, id: SlotId, stop: *const std.atomic.Value(bool), timeout_ns: ?u64, cancel_on_stop: bool) bool {
         const slot = &procs.slots[@backingInt(id)];
-        const deadline = if (timeout_ns) |ns| procs.clock.monotonic_ns() +| ns else std.math.maxInt(u64);
+        const deadline = procs.clock.monotonic_ns() +| @min(timeout_ns orelse WAIT_NS_MAX, WAIT_NS_MAX);
         var asked = false;
         while (true) {
             slot.done.waitTimeout(procs.io, .{ .duration = .{ .raw = .fromMilliseconds(POLL_MS), .clock = .awake } }) catch {};
@@ -423,7 +449,10 @@ pub const Procs = struct {
                 asked = true;
                 procs.cancel(id, .interrupt);
             }
-            if (procs.clock.monotonic_ns() >= deadline) return false;
+            if (procs.clock.monotonic_ns() >= deadline) {
+                if (timeout_ns == null) procs.cancel(id, .kill);
+                return false;
+            }
         }
     }
 
@@ -459,7 +488,9 @@ pub const Procs = struct {
             .machine = output.machine,
             .missing = slot.missing,
             .output = try arena.dupe(u8, bytes),
+            .head = if (cut) try arena.dupe(u8, output.head.items) else "",
             .total = output.total,
+            .newlines = output.newlines,
             .cut = cut,
             .spill = if (spilled) try arena.dupe(u8, output.spill_path.items) else "",
             .ms = (slot.ended_ns -| slot.started_ns) / std.time.ns_per_ms,
@@ -491,7 +522,9 @@ pub const Procs = struct {
         return .{
             .running = slot.phase != .ended,
             .tail = try arena.dupe(u8, output.tail.items[output.tail.items.len -| TAIL_MAX..]),
+            .head = try arena.dupe(u8, output.head.items),
             .total = output.total,
+            .newlines = output.newlines,
             .spill = if (output.has_spill()) try arena.dupe(u8, output.spill_path.items) else "",
             .ms = (until -| slot.started_ns) / std.time.ns_per_ms,
         };

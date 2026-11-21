@@ -7,15 +7,16 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const catalog = @import("catalog.zig");
 const model_text = @import("model_text.zig");
+const cap = @import("cap.zig");
 const pike = @import("../regex/pike.zig");
 const rules = @import("../policy/rules.zig");
 
 const Result = catalog.Result;
 
 /// Lines one read shows by default and at most.
-pub const READ_LINES_MAX: u32 = 2000;
+pub const READ_LINES_MAX: u32 = cap.OUT_LINES;
 /// Bytes of line text one read shows; a longer range ends early with a `next:` line.
-pub const READ_TEXT_MAX: usize = 50 * 1024;
+pub const READ_TEXT_MAX: usize = cap.READ_CAP;
 /// A longer line is cut in the text (the structured lines keep it whole).
 pub const LINE_BYTES_MAX: usize = 2000;
 /// The largest file read, edit and write load.

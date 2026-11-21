@@ -5,6 +5,8 @@ pub const catalog = @import("catalog.zig");
 pub const model_text = @import("model_text.zig");
 pub const files = @import("files.zig");
 pub const outcome = @import("outcome.zig");
+pub const cap = @import("cap.zig");
+pub const spill = @import("spill.zig");
 pub const procs = @import("procs.zig");
 pub const bash = @import("bash.zig");
 pub const agent_tools = @import("agent_tools.zig");
@@ -15,6 +17,8 @@ test {
     _ = model_text;
     _ = files;
     _ = outcome;
+    _ = cap;
+    _ = spill;
     _ = procs;
     _ = @import("procs_test.zig");
     _ = @import("harness_test.zig");

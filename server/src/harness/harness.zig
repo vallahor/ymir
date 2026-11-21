@@ -10,6 +10,7 @@ const bash = @import("bash.zig");
 const outcome = @import("outcome.zig");
 const procs_module = @import("procs.zig");
 const Procs = procs_module.Procs;
+const spill_module = @import("spill.zig");
 
 const Result = catalog.Result;
 
@@ -35,13 +36,20 @@ pub const Harness = struct {
     /// Started only when the machine has bash (`has_bash`); else the bash tool says so.
     procs: Procs = undefined,
     has_bash: bool = false,
+    /// Where a cut text that the process thread did not spill goes.
+    spill: spill_module.Spill,
     mutex: Io.Mutex = .init,
     calls: [CALLS_MAX]Call = @splat(.{}),
 
     /// Starts the process thread (when `options.bash` is not empty). `harness` must not move
     /// until `deinit`.
     pub fn init(harness: *Harness, options: procs_module.Options) error{ SystemResources, OutOfMemory }!void {
-        harness.* = .{ .gpa = options.gpa, .context = .{ .io = options.io, .root = options.root } };
+        harness.* = .{
+            .gpa = options.gpa,
+            .context = .{ .io = options.io, .root = options.root },
+            .spill = .{ .io = options.io, .dir = options.spill_dir, .run = options.spill_run },
+        };
+        _ = spill_module.remove_old(options.io, options.spill_dir, Io.Timestamp.now(options.io, .real));
         if (options.bash.len > 0) {
             try harness.procs.start(options);
             harness.has_bash = true;
@@ -72,7 +80,7 @@ pub const Harness = struct {
             .grep => files.grep(arena, context, args, structured),
             .find => files.find(arena, context, args, structured),
             .ls => files.ls(arena, context, args, structured),
-            .bash => bash.run(arena, harness.shells(), args, structured, stop),
+            .bash => bash.run(arena, harness.shells(), &harness.spill, args, structured, stop),
         } catch return .{ .text = OUT_OF_MEMORY, .failed = true };
         // The call was open at the interrupt (01 section 6.9).
         if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
@@ -81,7 +89,7 @@ pub const Harness = struct {
 
     /// Runs one check, test or gate command (07: in the sandbox, like every shell).
     pub fn check(harness: *Harness, arena: std.mem.Allocator, command: []const u8, timeout_s: u32, parser: outcome.Parser, stop: *const std.atomic.Value(bool)) (procs_module.RequestError || error{OutOfMemory})!outcome.Outcome {
-        const procs = harness.shells() orelse return .{ .state = .not_started, .report = "did not start: " ++ bash.NO_BASH };
+        const procs = harness.shells() orelse return .{ .state = .not_started, .report = "not started: " ++ bash.NO_BASH };
         return bash.check(arena, procs, command, timeout_s, parser, stop);
     }
 
