@@ -81,6 +81,9 @@ pub const Call = struct {
     /// The result text.
     text: []const u8 = "",
     failed: bool = false,
+    /// The gate refused the call (a deny, a denied ask): it ran nothing, so it is neither a
+    /// verification nor a mutation, and no hint reads it.
+    refused: bool = false,
 };
 
 /// A library root: a folder outside the project with a short name.
@@ -157,8 +160,16 @@ pub const Guide = struct {
     /// by a line feed. Empty: none. The text lives in `arena`.
     pub fn turn(guide: *Guide, arena: Allocator, context: Context, calls: []const Call, explored: bool) error{OutOfMemory}![]const u8 {
         assert(calls.len <= CALLS_MAX);
-        const line = try guide.hint(arena, context, calls, explored);
-        const edits = try guide.hint_edits(arena, context, calls, explored);
+        var ran_buffer: [CALLS_MAX]Call = undefined;
+        var ran_count: usize = 0;
+        for (calls) |call| {
+            if (call.refused) continue;
+            ran_buffer[ran_count] = call;
+            ran_count += 1;
+        }
+        const ran = ran_buffer[0..ran_count];
+        const line = try guide.hint(arena, context, ran, explored);
+        const edits = try guide.hint_edits(arena, context, ran, explored);
         var out: Writer.Allocating = .init(arena);
         const w = &out.writer;
         if (line.len > 0) w.print("{s}{s}", .{ PREFIX, line }) catch return error.OutOfMemory;
@@ -1169,6 +1180,28 @@ test "guide: a failed phase or an explored batch gets no hint" {
     guide.failed = true;
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &two));
     try testing.expectEqual(@as(u8, 0), guide.fired.get(.workers));
+}
+
+test "guide: a refused call is neither a verification nor a mutation" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io };
+    const refused = [_]Call{
+        .{ .name = "mcp__files__write", .args = "{\"path\":\"a.zig\"}", .text = "Blocked by the global policy rule", .failed = true, .refused = true },
+        .{ .name = "edit", .args = "{\"path\":\"a.zig\",\"oldText\":\"a\",\"newText\":\"b\"}", .text = "Blocked", .failed = true, .refused = true },
+        .{ .name = "bash", .args = "{\"command\":\"sleep 60\"}", .text = "Blocked", .failed = true, .refused = true },
+    };
+    try testing.expectEqualStrings("", try guide.turn(arena.allocator(), context, &refused, false));
+    try testing.expect(!guide.mutated);
+    try testing.expectEqual(@as(u8, 0), guide.fired.get(.wait));
+    // The same edit, run: a mutation.
+    var ran = refused[1];
+    ran.refused = false;
+    ran.failed = false;
+    _ = try guide.turn(arena.allocator(), context, &.{ran}, false);
+    try testing.expect(guide.mutated);
 }
 
 test "guide: test_file knows test names and folders" {

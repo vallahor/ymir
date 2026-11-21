@@ -39,17 +39,17 @@ pub const Name = struct {
     }
 };
 
-const TokenUser = struct {
+pub const TokenUser = struct {
     bytes: [TOKEN_USER_BYTES]u8 align(@alignOf(usize)) = undefined,
 
-    fn sid(token_user: *TokenUser) *anyopaque {
+    pub fn sid(token_user: *TokenUser) *anyopaque {
         const user: *win32.SID_AND_ATTRIBUTES = @ptrCast(&token_user.bytes);
         return user.Sid.?;
     }
 };
 
 /// The user of the process `process` (a handle with query rights).
-fn process_user(process: HANDLE, out: *TokenUser) Error!void {
+pub fn process_user(process: HANDLE, out: *TokenUser) Error!void {
     var token: ?HANDLE = null;
     if (win32.OpenProcessToken(process, win32.TOKEN_QUERY, &token) == 0) return error.SystemResources;
     defer _ = win32.CloseHandle(token.?);

@@ -254,7 +254,7 @@ pub const Abort = struct {
 
     /// The flag is set before the lock in `set` and read under it here: either `set` finds
     /// the stream or this finds the flag, so a cancel is never lost.
-    fn attach(abort: *Abort, io: std.Io, stream: std.Io.net.Stream) void {
+    pub fn attach(abort: *Abort, io: std.Io, stream: std.Io.net.Stream) void {
         abort.mutex.lockUncancelable(io);
         defer abort.mutex.unlock(io);
         assert(abort.stream == null);
@@ -262,7 +262,7 @@ pub const Abort = struct {
         if (abort.is_set()) shutdown(io, &abort.stream.?);
     }
 
-    fn detach(abort: *Abort, io: std.Io) void {
+    pub fn detach(abort: *Abort, io: std.Io) void {
         abort.mutex.lockUncancelable(io);
         defer abort.mutex.unlock(io);
         abort.stream = null;
@@ -664,7 +664,7 @@ const Target = struct {
     }
 };
 
-const Connected = union(enum) {
+pub const Connected = union(enum) {
     connection: *std.http.Client.Connection,
     cancelled,
     failed: anyerror,
@@ -672,7 +672,7 @@ const Connected = union(enum) {
 
 /// Connects for one attempt. A cancel ends the wait at once and leaves the connect task to
 /// end alone (see `ConnectJob`).
-fn connect(client: *std.http.Client, detached: *std.Io.Group, lookups: *Lookups, url: []const u8, abort: *Abort, timeout_ms: u32) Error!Connected {
+pub fn connect(client: *std.http.Client, detached: *std.Io.Group, lookups: *Lookups, url: []const u8, abort: *Abort, timeout_ms: u32) Error!Connected {
     const io = client.io;
     assert(url.len <= adapter.URL_BYTES_MAX);
     const target: Target = .of(client, try std.Uri.parse(url));

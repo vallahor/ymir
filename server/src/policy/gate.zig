@@ -283,3 +283,32 @@ test "policy gate: a worker's ask is a deny" {
     const result = gate.agent_gate().check(.{ .id = "c1", .name = "bash", .args = "{\"command\":\"git push\"}" });
     try testing.expect(std.mem.find(u8, result.deny, "the parent merges") != null);
 }
+
+test "policy gate: MCP tools allow, ask and deny by server and tool, each refusal audited" {
+    var clock: FakeClock = .{ .wall = 5 };
+    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"mcp notes/*\"},{\"ask\":\"mcp files/write\"},{\"deny\":\"mcp web/*\",\"why\":\"no web tools\"}]}"}, .{ .workspace = "/p", .project = "/p" });
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    for (@import("../store/schema.zig").of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
+    }
+    gate.db = db;
+    const seam = gate.agent_gate();
+    try testing.expect(seam.check(.{ .id = "m1", .name = "mcp__notes__list", .args = "{}" }) == .allow);
+    const asked = seam.check(.{ .id = "m2", .name = "mcp__files__write", .args = "{\"path\":\"a.txt\"}" });
+    try testing.expectEqualStrings("m2", asked.ask.call_id);
+    try testing.expectEqualStrings("mcp__files__write", asked.ask.tool);
+    try testing.expectEqualStrings("mcp files/write\x00", asked.ask.asked);
+    try testing.expect(asked.ask.audit_id > 0);
+    const denied = seam.check(.{ .id = "m3", .name = "mcp__web__fetch", .args = "{\"url\":\"https://a\"}" });
+    try testing.expect(std.mem.find(u8, denied.deny, "no web tools") != null);
+    // A name without its server, or arguments that are not an object, never reach a server.
+    try testing.expect(seam.check(.{ .id = "m4", .name = "mcp__notes", .args = "{}" }) == .deny);
+    try testing.expect(seam.check(.{ .id = "m5", .name = "mcp__notes__list", .args = "[1]" }) == .deny);
+    var statement = try db.prepare("SELECT count(*) FROM policy_event");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqual(@as(i64, 4), statement.column_int(0));
+}
