@@ -59,6 +59,7 @@ local docs = {
     headings = { "Policy", "Rules", "Layers and the floor", "Modes", "Asks", "Scripts", "The audit log", "The policy block",
       "OS sandbox", "Network allowlist and proxy" },
   },
+  { path = "docs/mcp.md", headings = { "Configuration", "Stdio servers", "HTTP servers", "Start and failures" } },
   {
     path = "docs/plugins.md",
     headings = { "What a plugin can add", "The C ABI", "Lua plugins", "Life cycle", "Policy", "Operations", "Provider",

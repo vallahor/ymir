@@ -66,6 +66,8 @@ pub const Host = struct {
     child_live: [SERVERS_MAX]bool = @splat(false),
     /// The caller's socket ends; -1: the server did not start.
     sockets: [SERVERS_MAX]Fd = @splat(-1),
+    /// The server did not start because its program was not found.
+    not_found: [SERVERS_MAX]bool = @splat(false),
 
     /// Starts every server and returns when each one started or failed. `host` must not move
     /// until `deinit`; `spawns` is read only during this call.
@@ -87,6 +89,11 @@ pub const Host = struct {
     pub fn socket(host: *const Host, index: usize) ?Fd {
         const fd = host.sockets[index];
         return if (fd < 0) null else fd;
+    }
+
+    /// Server `index` did not start because its program was not found.
+    pub fn program_not_found(host: *const Host, index: usize) bool {
+        return host.not_found[index];
     }
 
     /// Kills and reaps every server, then closes the socket ends.
@@ -155,7 +162,8 @@ pub const Host = struct {
         child.start(host.gpa, &host.loop, options, @intCast(index * process.child.TOKEN_SPAN));
         host.child_live[index] = true;
         fd_module.close(pair[1]);
-        if (child.end != null) {
+        if (child.end) |end| {
+            host.not_found[index] = end == .failed_start and end.failed_start.reason == .not_found;
             fd_module.close(pair[0]);
             return;
         }

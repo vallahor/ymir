@@ -25,6 +25,12 @@ const CLOSE_TIMEOUT_MS: u32 = 1_000;
 const POLL_MS = 10;
 const NONE: u32 = std.math.maxInt(u32);
 
+/// Why a stdio server whose command was not found did not start. A stdio server gets no PATH,
+/// so a command without a slash is searched only in /usr/bin and /bin.
+pub const NOT_FOUND_TEXT = "the MCP server did not start: its command was not found";
+pub const BARE_NOT_FOUND_TEXT = "the MCP server did not start: its command was not found. A stdio server gets no PATH, " ++
+    "so a bare command resolves only in /usr/bin:/bin; give the command's full path in the config";
+
 pub const State = enum { ready, failed };
 
 pub const Entry = struct {
@@ -110,7 +116,10 @@ pub const Servers = struct {
                     }
                     const fd = if (servers.host_live) servers.host.socket(spawn_of[index]) else null;
                     if (fd == null) {
-                        servers.fail(@intCast(index), "the MCP server did not start");
+                        const not_found = servers.host_live and servers.host.program_not_found(spawn_of[index]);
+                        const bare = std.mem.findScalar(u8, server.argv[0], '/') == null;
+                        const why = if (!not_found) "the MCP server did not start" else if (bare) BARE_NOT_FOUND_TEXT else NOT_FOUND_TEXT;
+                        servers.fail(@intCast(index), why);
                         continue;
                     }
                     entry.line = .{ .gpa = gpa, .clock = clock, .fd = fd.?, .message_bytes = limits.message_bytes };
@@ -298,7 +307,19 @@ test "mcp servers: the first failure stops the start of all: no catalog and no c
         try start_test(&servers, &system, &configs, .{}, STARTUP_TIMEOUT_MS, &stop);
         defer servers.deinit();
         try testing.expectEqualStrings("missing", servers.failure().?.id);
+        try testing.expectEqualStrings(NOT_FOUND_TEXT, servers.failure().?.why);
         try testing.expect(!servers.host_live);
+    }
+    // A bare command is searched only in /usr/bin:/bin: the stdio server gets no PATH.
+    {
+        const configs = [_]config.Server{
+            .{ .id = "bare", .transport = .stdio, .argv = &.{"ymir-no-such-mcp-server"}, .env = &.{} },
+        };
+        var servers: Servers = undefined;
+        try start_test(&servers, &system, &configs, .{}, STARTUP_TIMEOUT_MS, &stop);
+        defer servers.deinit();
+        try testing.expectEqualStrings("bare", servers.failure().?.id);
+        try testing.expectEqualStrings(BARE_NOT_FOUND_TEXT, servers.failure().?.why);
     }
 }
 
