@@ -205,6 +205,7 @@ fn tools_of(arena: Allocator, catalog_json: []const u8) ![]const Tool {
             .schema_json = try std.json.Stringify.valueAlloc(arena, o.get("schema") orelse .null, .{}),
             .effect = effect_of(name),
             .nested_refusal = if (nested) null else reason,
+            .strict = if (o.get("strict")) |s| s.bool else false,
         };
     }
     return out;

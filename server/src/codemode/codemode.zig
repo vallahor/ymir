@@ -29,6 +29,7 @@ const catalog_module = @import("catalog.zig");
 const static_check = @import("static_check.zig");
 const file_helpers = @import("file_helpers.zig");
 const helpers = @import("helpers.zig");
+const tool_fields = @import("tool_fields.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -387,6 +388,8 @@ const CallForm = struct {
     expect: Expect = .ok,
     explicit: bool = false,
     structured: bool = false,
+    /// What the field check of a strict tool took or ignored ("": none); after the text.
+    note: []const u8 = "",
 };
 
 /// tools.NAME(args, options): starts the call, waits for it and gives its result.
@@ -406,7 +409,13 @@ fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     } else if (extra.kind != .nil) {
         return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "tools.{s}: the second argument is the options table, as {{structured=true}}", .{tool.name}));
     }
-    const args_json = try call_args(ev, tool.name, fields, &form);
+    var dropped: []const []const u8 = &.{};
+    if (tool.strict) {
+        const fixed = try tool_fields.check(ev, tool.name, tool.schema_json, if (fields.kind == .table) fields.u.t else null);
+        form.note = fixed.note;
+        dropped = fixed.dropped;
+    }
+    const args_json = try call_args(ev, tool.name, fields, &form, dropped);
     if (tool.nested_refusal) |why| {
         return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "tools.{s}: {s}", .{ tool.name, why }));
     }
@@ -602,7 +611,7 @@ fn read_expect(ev: *Eval, name: []const u8, t: TableId, form: *CallForm) LuaFail
 }
 
 /// The arguments as one JSON object, without the codemode fields (expect, always).
-fn call_args(ev: *Eval, name: []const u8, fields: Value, form: *CallForm) LuaFailure![]const u8 {
+fn call_args(ev: *Eval, name: []const u8, fields: Value, form: *CallForm, dropped: []const []const u8) LuaFailure![]const u8 {
     if (fields.kind == .nil) return "{}";
     const t = fields.u.t;
     try read_expect(ev, name, t, form);
@@ -618,6 +627,7 @@ fn call_args(ev: *Eval, name: []const u8, fields: Value, form: *CallForm) LuaFai
         }
         const k = value.as_str(&ev.o, next.k);
         if (std.meta.stringToEnum(Option, k) != null) continue;
+        if (is_dropped(dropped, k)) continue;
         try value.raw_set(&ev.o, ev.arena, copy, next.k, try args_value(ev, next.v, 0));
         count += 1;
     }
@@ -625,6 +635,13 @@ fn call_args(ev: *Eval, name: []const u8, fields: Value, form: *CallForm) LuaFai
     const text = try json.encode(ev, &.{value.table_value(copy)});
     assert(text.len > 0 and text[0] == '{');
     return ev.arena.dupe(u8, text);
+}
+
+fn is_dropped(dropped: []const []const u8, key: []const u8) bool {
+    for (dropped) |d| {
+        if (std.mem.eql(u8, d, key)) return true;
+    }
+    return false;
 }
 
 /// The JSON form of an argument: an empty table with no JSON kind is an empty list ([]), as in
@@ -742,7 +759,9 @@ fn json_equal(a: std.json.Value, b: std.json.Value, depth: u32) bool {
 
 /// The call's value as its form asks, and its outcome.
 fn give_result(ev: *Eval, runner: *Runner, name: []const u8, result: Result, form: CallForm) LuaFailure![]const Value {
-    const v = if (form.structured) try structured_value(ev, result) else try value.str_copy(&ev.o, ev.arena, result.text);
+    const text = if (form.note.len > 0) try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ result.text, form.note }) else result.text;
+    const v = if (form.structured) try structured_value(ev, result) else try value.str_copy(&ev.o, ev.arena, text);
+    if (form.structured and form.note.len > 0) try value.raw_set_str(&ev.o, ev.arena, v.u.t, "note", try value.str_copy(&ev.o, ev.arena, form.note));
     if (result.failed and form.expect == .ok and !form.structured) {
         runner.failed_tool = try runner.arena.dupe(u8, name);
         runner.failed_err = try runner.arena.dupe(u8, result.text);

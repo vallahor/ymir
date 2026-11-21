@@ -1270,9 +1270,9 @@ fn lookup(c: Call, v: Value) LuaFailure!Named {
 }
 
 /// The fields of a tool schema, sorted, and its required fields; null: no properties object.
-const SchemaFields = struct { names: []const []const u8, required: []const []const u8, properties: std.json.ObjectMap };
+pub const SchemaFields = struct { names: []const []const u8, required: []const []const u8, properties: std.json.ObjectMap };
 
-fn schema_fields(arena: Allocator, schema_json: []const u8) Allocator.Error!?SchemaFields {
+pub fn schema_fields(arena: Allocator, schema_json: []const u8) Allocator.Error!?SchemaFields {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, schema_json, .{}) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,

@@ -16,6 +16,9 @@ pub const Tool = struct {
     fields: []const []const u8 = &.{},
     /// The tool takes a `path` argument inside the workspace.
     path_scoped: bool = false,
+    /// The schema lists every field: codemode takes typos, drops unknown fields and names
+    /// missing required ones before the call (tool_fields.zig).
+    strict: bool = false,
     /// Why codemode does not call this tool from a script (null: it may).
     nested_refusal: ?[]const u8 = null,
 };
