@@ -60,8 +60,8 @@ pub const Options = struct {
     /// on its writes; nothing is dropped. Needs `capture_max` over `STDOUT_BURST_MAX`.
     stdout_flow: bool = false,
     /// The child's standard streams on fds of the caller instead of captured pipes: fd 0 and 1
-    /// on `in_out` (one socket pair end), fd 2 on `err` (null: the null device). Nothing is
-    /// captured; only the exit is watched. POSIX only for now.
+    /// on `in_out` (one socket pair end), fd 2 on `err` (null: the null device), fd 3 on `fd3`
+    /// (null: closed). Nothing is captured; only the exit is watched. POSIX only for now.
     stdio: ?Stdio = null,
     /// Bounds on the child and what it starts; 0 is no bound. The sandbox layer sets them.
     limits: Limits = .{},
@@ -85,6 +85,8 @@ pub const Limits = struct {
 pub const Stdio = struct {
     in_out: std.c.fd_t,
     err: ?std.c.fd_t = null,
+    /// A side channel of the caller, such as a report the program writes at its end.
+    fd3: ?std.c.fd_t = null,
 };
 
 pub const StartFailure = struct {

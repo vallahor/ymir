@@ -89,9 +89,92 @@ fn parts_of(finished: procs_module.Finished) cap.Parts {
     return .{ .head = finished.head, .tail = finished.output, .total = finished.total, .newlines = finished.newlines };
 }
 
+fn stream_parts(stream: procs_module.Stream) cap.Parts {
+    if (!stream.cut) return .of_text(stream.output);
+    return .{ .head = stream.head, .tail = stream.output, .total = stream.total, .newlines = stream.newlines };
+}
+
+/// The lines of a stream as `cap` counts them.
+fn line_count(parts: cap.Parts) u64 {
+    if (parts.total == 0) return 0;
+    return parts.newlines + @intFromBool(parts.tail[parts.tail.len - 1] != '\n');
+}
+
+/// How a cap is shared by stdout and stderr: stderr keeps up to a quarter, stdout the rest, and
+/// a stream's unused share goes to the other.
+const Share = struct { out: u64, err: u64 };
+
+fn share(out: u64, err: u64, cap_max: u64) Share {
+    const err_max = @min(err, cap_max / 4);
+    if (out < cap_max - err_max) return .{ .out = out, .err = cap_max - out };
+    return .{ .out = cap_max - err_max, .err = err_max };
+}
+
+/// The line between stdout and the `[stderr]` part: a line end when stdout has text that does
+/// not end with one.
+fn stderr_sep(out: cap.Parts) []const u8 {
+    if (out.total == 0) return "";
+    return if (out.tail[out.tail.len - 1] == '\n') "" else "\n";
+}
+
+/// One stream cut to its share: a quarter head, the rest from its end. `line0`: the lines of the
+/// spill file before this stream.
+fn stream_text(arena: std.mem.Allocator, parts: cap.Parts, max: u64, lines_max: u64, path: []const u8, line0: u64) error{OutOfMemory}!?[]const u8 {
+    const bytes_max: u32 = @intCast(@min(max, cap.CAP));
+    const kept = (try cap.cut(arena, parts, bytes_max, bytes_max / 4, @intCast(@min(lines_max, cap.OUT_LINES)), path, line0)) orelse {
+        const cleaned = try model_text.clean(arena, parts.head);
+        if (cleaned.binary) return null;
+        return cleaned.text;
+    };
+    const head = try model_text.clean(arena, kept.head);
+    const tail = try model_text.clean(arena, kept.tail);
+    if (head.binary or tail.binary) return null;
+    return try std.mem.concat(arena, u8, &.{ head.text, kept.note, tail.text });
+}
+
+/// The output of a command with stderr apart: stdout, then `[stderr]` and stderr. Only both
+/// over the tool cap are cut: each stream keeps its share (`share`) of the bytes and of the
+/// lines, and the cut notes name the spill file with both streams. A spill file the process
+/// thread did not write (both under HEAD_MAX, too many lines) is written here.
+fn preview_split(arena: std.mem.Allocator, spill: *Spill, finished: procs_module.Finished) error{OutOfMemory}!Preview {
+    const out = parts_of(finished);
+    const err = stream_parts(finished.err);
+    if (err.total == 0) return preview_of(arena, spill, out, finished.spill);
+    const sep = stderr_sep(out);
+    const over = out.total + err.total > cap.CAP or line_count(out) + line_count(err) > cap.OUT_LINES;
+    var path: []const u8 = "";
+    if (over) {
+        path = finished.spill;
+        if (path.len == 0 and !finished.cut and !finished.err.cut) {
+            path = (try spill.write(arena, "out", try std.mem.concat(arena, u8, &.{ out.head, sep, "[stderr]\n", err.head }))) orelse "";
+        }
+    }
+    const bytes = share(out.total, err.total, cap.CAP);
+    const lines = share(line_count(out), line_count(err), cap.OUT_LINES);
+    const err_line0 = out.newlines + sep.len + 1;
+    const out_text = try stream_text(arena, out, bytes.out, lines.out, path, 0);
+    const err_text = try stream_text(arena, err, bytes.err, lines.err, path, err_line0);
+    const binary = "(binary output: {d} bytes)\n";
+    const out_shown = out_text orelse try std.fmt.allocPrint(arena, binary, .{out.total});
+    const err_shown = err_text orelse try std.fmt.allocPrint(arena, binary, .{err.total});
+    const shown_sep = if (out_text == null) "" else sep;
+    return .{
+        .text = try std.mem.concat(arena, u8, &.{ out_shown, shown_sep, "[stderr]\n", err_shown }),
+        .cut = over,
+    };
+}
+
+/// The folder a command ended in as its exit line shows it: null when it is unknown or the
+/// session's folder (`base`) itself; relative when it is under `base`.
+fn ended_in(cwd: []const u8, base: []const u8) ?[]const u8 {
+    if (cwd.len == 0 or std.mem.eql(u8, cwd, base)) return null;
+    if (cwd.len > base.len + 1 and std.mem.startsWith(u8, cwd, base) and cwd[base.len] == '/') return cwd[base.len + 1 ..];
+    return cwd;
+}
+
 /// One ended command as a result: the preview, then a cut note, then the end when it is not
 /// a plain success.
-fn ended(arena: std.mem.Allocator, spill: *Spill, finished: procs_module.Finished, timeout_s: u32, stop_reason: []const u8, job: ?u32, structured: bool) error{OutOfMemory}!Result {
+fn ended(arena: std.mem.Allocator, spill: *Spill, finished: procs_module.Finished, timeout_s: u32, stop_reason: []const u8, job: ?u32, structured: bool, base: []const u8) error{OutOfMemory}!Result {
     if (finished.stop == .interrupt) return interrupted();
     if (finished.missing.count() > 0) {
         return files.fail(arena, "the sandbox cannot start this command: it lacks {d} capabilities the profile needs", .{finished.missing.count()});
@@ -105,11 +188,13 @@ fn ended(arena: std.mem.Allocator, spill: *Spill, finished: procs_module.Finishe
         .output = finished.output,
     };
     const result = try outcome.of(arena, how, NO_COUNTS);
-    const preview = try preview_of(arena, spill, parts_of(finished), finished.spill);
+    const preview = try preview_split(arena, spill, finished);
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
-    write_text(writer, preview, result, exit, finished.ms, job) catch return error.OutOfMemory;
+    // A job's output is one file in write order, with no folder it ended in.
+    const cwd = if (job == null) ended_in(finished.cwd, base) else null;
+    write_text(writer, preview, result, exit, finished.ms, job, cwd) catch return error.OutOfMemory;
     var details: []const u8 = "";
     if (structured) {
         var job_buffer: [16]u8 = undefined;
@@ -127,7 +212,7 @@ fn ended(arena: std.mem.Allocator, spill: *Spill, finished: procs_module.Finishe
     return .{ .text = out.written(), .details_json = details, .failed = result.state != .passed };
 }
 
-fn write_text(writer: *std.Io.Writer, preview: Preview, result: outcome.Outcome, exit: ?u32, ms: u64, job: ?u32) std.Io.Writer.Error!void {
+fn write_text(writer: *std.Io.Writer, preview: Preview, result: outcome.Outcome, exit: ?u32, ms: u64, job: ?u32, cwd: ?[]const u8) std.Io.Writer.Error!void {
     if (job) |n| try writer.print("job {d} ended\n", .{n});
     try writer.writeAll(preview.text);
     if (preview.text.len > 0 and preview.text[preview.text.len - 1] != '\n') try writer.writeByte('\n');
@@ -136,6 +221,7 @@ fn write_text(writer: *std.Io.Writer, preview: Preview, result: outcome.Outcome,
         .failed => {
             try writer.print("[exit {d} · ", .{exit.?});
             try write_time(writer, ms);
+            if (cwd) |dir| try writer.print(" · ended in {s}", .{dir});
             try writer.writeAll("]\n");
         },
         else => try writer.print("{s}\n", .{result.report}),
@@ -173,6 +259,7 @@ pub fn run(arena: std.mem.Allocator, procs: ?*Procs, spill: *Spill, args: Args, 
         .command = command,
         .timeout_ns = if (background) 0 else @as(u64, timeout_s) * std.time.ns_per_s,
         .job = background,
+        .streams = if (background) .merged else .split,
     }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Busy => files.fail(arena, "bash is busy: too many shells and jobs run", .{}),
@@ -187,7 +274,7 @@ pub fn run(arena: std.mem.Allocator, procs: ?*Procs, spill: *Spill, args: Args, 
     }
     if (!shells.wait(id, stop, null, true)) return files.fail(arena, outcome.NOT_WATCHED, .{});
     const finished = try shells.take(id, arena);
-    return ended(arena, spill, finished, timeout_s, "", null, structured);
+    return ended(arena, spill, finished, timeout_s, "", null, structured, shells.root);
 }
 
 fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, structured: bool, stop: *const std.atomic.Value(bool)) error{OutOfMemory}!Result {
@@ -203,7 +290,7 @@ fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, 
     if (status_only) return status(arena, shells, id, number, structured);
     if (done) {
         const finished = try shells.take(id, arena);
-        return ended(arena, spill, finished, 0, KILL_REASON, number, structured);
+        return ended(arena, spill, finished, 0, KILL_REASON, number, structured, shells.root);
     }
     const peek = try shells.peek(id, arena);
     const parts: cap.Parts = if (peek.head.len == peek.total) .of_text(peek.head) else .{ .head = peek.head, .tail = peek.tail, .total = peek.total, .newlines = peek.newlines };
@@ -342,6 +429,91 @@ test "harness bash: killed is timeout or cancelled for a job that was ended, els
     defer arena_state.deinit();
     const details = try json(arena_state.allocator(), .{ .state = "ended", .killed = killed_of(.passed) });
     try testing.expectEqualStrings("{\"state\":\"ended\"}", details);
+}
+
+test "harness bash: the exit line names the folder the command ended in when it is not the base" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(?[]const u8, null), ended_in("", "/r"));
+    try testing.expectEqual(@as(?[]const u8, null), ended_in("/r", "/r"));
+    try testing.expectEqualStrings("sub/x", ended_in("/r/sub/x", "/r").?);
+    try testing.expectEqualStrings("/r2", ended_in("/r2", "/r").?);
+    try testing.expectEqualStrings("/", ended_in("/", "/r").?);
+    // The base as given, not cleaned: the shell's `$PWD` of a base with a doubled '/' differs.
+    try testing.expectEqualStrings("/t/r", ended_in("/t/r", "/t//r").?);
+    var buffer: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    const failed: outcome.Outcome = .{ .state = .failed, .report = "" };
+    try write_text(&writer, .{ .text = "out\n", .cut = false }, failed, 3, 12, null, ended_in("/r/sub", "/r"));
+    try testing.expectEqualStrings("out\n[exit 3 · 12 ms · ended in sub]\n", writer.buffered());
+    writer = .fixed(&buffer);
+    try write_text(&writer, .{ .text = "out\n", .cut = false }, failed, 3, 12, null, ended_in("/r", "/r"));
+    try testing.expectEqualStrings("out\n[exit 3 · 12 ms]\n", writer.buffered());
+}
+
+test "harness bash: stderr keeps up to a quarter of the cap; a stream's unused share goes to the other" {
+    const testing = std.testing;
+    try testing.expectEqual(Share{ .out = 100, .err = 900 }, share(100, 2000, 1000));
+    try testing.expectEqual(Share{ .out = 750, .err = 250 }, share(2000, 2000, 1000));
+    try testing.expectEqual(Share{ .out = 900, .err = 100 }, share(2000, 100, 1000));
+    try testing.expectEqual(Share{ .out = 0, .err = 1000 }, share(0, 2000, 1000));
+}
+
+fn split_finished(out: []const u8, err: []const u8, spill_path: []const u8) procs_module.Finished {
+    return .{
+        .end = .{ .exited = 1 },
+        .stop = .none,
+        .machine = .none,
+        .missing = .empty,
+        .output = out,
+        .head = "",
+        .total = out.len,
+        .newlines = std.mem.count(u8, out, "\n"),
+        .cut = false,
+        .err = .{ .output = err, .total = err.len, .newlines = std.mem.count(u8, err, "\n") },
+        .spill = spill_path,
+        .cwd = "",
+        .ms = 1,
+    };
+}
+
+test "harness bash: stdout, then [stderr] and stderr; both streams over the cap are cut apart" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var spill: Spill = .{ .io = testing.io, .dir = "", .run = 1 };
+
+    const small = try preview_split(arena, &spill, split_finished("out", "err\n", ""));
+    try testing.expectEqualStrings("out\n[stderr]\nerr\n", small.text);
+    try testing.expect(!small.cut);
+    const no_err = try preview_split(arena, &spill, split_finished("out\n", "", ""));
+    try testing.expectEqualStrings("out\n", no_err.text);
+
+    var out_text: std.ArrayList(u8) = .empty;
+    var err_text: std.ArrayList(u8) = .empty;
+    const lines = 8000;
+    for (0..lines) |i| {
+        try out_text.print(arena, "out {d:0>5}\n", .{i});
+        try err_text.print(arena, "err {d:0>5}\n", .{i});
+    }
+    const big = try preview_split(arena, &spill, split_finished(out_text.items, err_text.items, "/s/bash.log"));
+    try testing.expect(big.cut);
+    const at = std.mem.find(u8, big.text, "[stderr]\n").?;
+    const out_part = big.text[0..at];
+    const err_part = big.text[at + "[stderr]\n".len ..];
+    try testing.expect(std.mem.startsWith(u8, out_part, "out 00000\n"));
+    try testing.expect(std.mem.endsWith(u8, out_part, "out 07999\n"));
+    try testing.expect(std.mem.startsWith(u8, err_part, "err 00000\n"));
+    try testing.expect(std.mem.endsWith(u8, err_part, "err 07999\n"));
+    try testing.expect(std.mem.find(u8, out_part, "bytes cut") != null);
+    try testing.expect(std.mem.find(u8, err_part, "whole output: /s/bash.log") != null);
+    // Each stream keeps its share of the cap, notes aside.
+    try testing.expect(out_part.len < cap.CAP * 3 / 4 + 200);
+    try testing.expect(err_part.len < cap.CAP / 4 + 200);
+    // stderr's cut lines count from its place in the spill file: after stdout and [stderr].
+    const note = err_part[std.mem.find(u8, err_part, "(lines ").? + "(lines ".len ..];
+    const first = try std.fmt.parseInt(u64, note[0..std.mem.findScalar(u8, note, 0xE2).?], 10);
+    try testing.expect(first > lines + 1);
 }
 
 test "harness bash: a status read is one facts line: state or exit, time, whole output" {

@@ -209,6 +209,100 @@ test "harness procs: a long output goes to a spill file with its tail in memory"
     try testing.expect(std.mem.startsWith(u8, spilled, "1\n2\n3\n"));
 }
 
+test "harness procs: split streams keep stderr apart in order; merged keeps the write order" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+
+    const command = "echo out1; echo err1 >&2; echo out2; echo err2 >&2";
+    const split = try fixture.run(.{ .command = command, .streams = .split });
+    try testing.expectEqualStrings("out1\nout2\n", split.output);
+    try testing.expectEqualStrings("err1\nerr2\n", split.err.output);
+    try testing.expectEqual(@as(u64, 10), split.err.total);
+    try testing.expectEqual(@as(u64, 2), split.err.newlines);
+    try testing.expect(!split.cut);
+    try testing.expect(!split.err.cut);
+    try testing.expectEqualStrings("", split.spill);
+    const merged = try fixture.run(.{ .command = command });
+    try testing.expectEqualStrings("out1\nerr1\nout2\nerr2\n", merged.output);
+    try testing.expectEqual(@as(u64, 0), merged.err.total);
+}
+
+test "harness procs: split streams past HEAD_MAX are cut; the spill file holds stdout, [stderr], stderr" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+
+    // Both streams past HEAD_MAX: each keeps its head and its tail.
+    const both = try fixture.run(.{ .command = "seq 1 30000; seq 50001 80000 >&2", .streams = .split });
+    try testing.expect(both.cut);
+    try testing.expect(both.err.cut);
+    try testing.expect(both.total > procs_module.HEAD_MAX);
+    try testing.expect(both.err.total > procs_module.HEAD_MAX);
+    try testing.expectEqual(@as(usize, procs_module.HEAD_MAX), both.head.len);
+    try testing.expectEqual(@as(usize, procs_module.HEAD_MAX), both.err.head.len);
+    try testing.expect(std.mem.startsWith(u8, both.head, "1\n2\n"));
+    try testing.expect(std.mem.endsWith(u8, both.output, "29999\n30000\n"));
+    try testing.expect(std.mem.startsWith(u8, both.err.head, "50001\n"));
+    try testing.expect(std.mem.endsWith(u8, both.err.output, "79999\n80000\n"));
+    try testing.expect(both.output.len <= procs_module.TAIL_MAX);
+    try testing.expect(both.err.output.len <= procs_module.TAIL_MAX);
+    try testing.expect(both.spill.len > 0);
+    const spilled = try Io.Dir.cwd().readFileAlloc(testing.io, both.spill, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(spilled);
+    try testing.expectEqual(both.total + "[stderr]\n".len + both.err.total, spilled.len);
+    try testing.expect(std.mem.startsWith(u8, spilled, "1\n2\n"));
+    try testing.expect(std.mem.find(u8, spilled, "29999\n30000\n[stderr]\n50001\n") != null);
+    try testing.expect(std.mem.endsWith(u8, spilled, "79999\n80000\n"));
+    // stderr's own spill file is gone: one file per command.
+    var files: u32 = 0;
+    var folder = try Io.Dir.cwd().openDir(testing.io, fixture.spill, .{ .iterate = true });
+    defer folder.close(testing.io);
+    var entries = folder.iterate();
+    while (try entries.next(testing.io)) |_| files += 1;
+    try testing.expectEqual(@as(u32, 1), files);
+
+    // Only stderr past HEAD_MAX: stdout stays whole, the spill file still starts with it, and a
+    // line end comes before [stderr] when stdout has none.
+    const err_only = try fixture.run(.{ .command = "printf out; seq 1 30000 >&2", .streams = .split });
+    try testing.expect(!err_only.cut);
+    try testing.expectEqualStrings("out", err_only.output);
+    try testing.expect(err_only.err.cut);
+    try testing.expect(err_only.spill.len > 0);
+    const err_spilled = try Io.Dir.cwd().readFileAlloc(testing.io, err_only.spill, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(err_spilled);
+    try testing.expect(std.mem.startsWith(u8, err_spilled, "out\n[stderr]\n1\n2\n"));
+    try testing.expectEqual(3 + "\n[stderr]\n".len + err_only.err.total, err_spilled.len);
+}
+
+test "harness procs: the shell reports the folder the command ended in" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+
+    const stayed = try fixture.run(.{ .command = "true", .streams = .split });
+    try testing.expectEqualStrings(fixture.root, stayed.cwd);
+    const moved = try fixture.run(.{ .command = "cd locked; exit 3", .streams = .split });
+    try testing.expectEqual(@as(u32, 3), moved.end.exited);
+    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ fixture.root, "locked" }), moved.cwd);
+    // The command cannot write the channel: fd 3 is closed for it.
+    const forged = try fixture.run(.{ .command = "echo /forged >&3", .streams = .split });
+    try testing.expect(!forged.end.success());
+    try testing.expectEqualStrings(fixture.root, forged.cwd);
+    try testing.expect(std.mem.find(u8, forged.err.output, "Bad file descriptor") != null);
+    // A command that removes the exit trap leaves the folder unknown.
+    const untrapped = try fixture.run(.{ .command = "trap - EXIT; cd /", .streams = .split });
+    try testing.expect(untrapped.end.success());
+    try testing.expectEqualStrings("", untrapped.cwd);
+}
+
 test "harness procs: a background job runs in its own group and can be ended" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
