@@ -1,6 +1,6 @@
 //! The host's work off the loop, on the pool: subscribe reads (snapshot or replay, one
 //! read-only transaction each) and session forks (VACUUM INTO). The loop owns every job field
-//! except `result` and `ok`, which a pool thread writes before its token comes back, and
+//! except `result` and `outcome`, which a pool thread writes before its token comes back, and
 //! `cancelled`, which the loop sets while a replay runs.
 //!
 //! A subscribe read has a live bridge: events of its session that arrive while the read runs
@@ -37,7 +37,8 @@ const DONE_BATCH = 16;
 
 pub const State = enum { free, waiting_ready, running };
 
-pub const LiveEvent = struct { seq: i64, line: []u8 };
+/// `seq`: null for a non-durable event.
+pub const LiveEvent = struct { seq: ?i64, line: []u8 };
 
 pub const SnapshotJob = struct {
     state: State = .free,
@@ -64,6 +65,13 @@ pub const SnapshotJob = struct {
 
 pub const Side = enum { fork, btw, oracle };
 
+/// Why a fork was not written: a refusal before any file, or a failed step.
+pub const ForkError = store.OpenError || oracle_seed.WriteError || std.Io.Writer.Error ||
+    std.Io.Dir.CreateDirPathError || error{ NoSource, TargetExists, FolderExists, NoCapture };
+
+/// The end of a fork job on the pool.
+pub const ForkOutcome = union(enum) { written, failed: ForkError };
+
 /// The `side` words of session/fork; no `side` is a fork.
 const SIDE_BY_WORD = std.StaticStringMap(Side).initComptime(.{ .{ "btw", .btw }, .{ "oracle", .oracle } });
 
@@ -86,7 +94,8 @@ pub const ForkJob = struct {
     from: [:0]const u8 = "",
     to: [:0]const u8 = "",
     now_ms: i64 = 0,
-    ok: bool = false,
+    /// Null: the pool has not run the job yet.
+    outcome: ?ForkOutcome = null,
     /// The oracle generation of the seed of an oracle fork.
     generation: u32 = 0,
 };
@@ -272,7 +281,7 @@ fn snapshot_run(context: *anyopaque) void {
 
 /// An event for a client with a read in flight on the session: kept in the bridge. True: the
 /// event is handled (kept, or the read failed on a full bridge).
-pub fn snapshot_buffer(h: *Host, slot: u32, session: []const u8, line: []const u8, seq: i64) bool {
+pub fn snapshot_buffer(h: *Host, slot: u32, session: []const u8, line: []const u8, seq: ?i64) bool {
     const ref = h.client_ref(slot);
     for (&h.jobs) |*job| {
         if (!job.pending or !same_client(job.client, ref) or !std.mem.eql(u8, job.session, session)) continue;
@@ -323,9 +332,10 @@ pub fn on_pool(h: *Host) void {
 fn bridge_valid(job: *const SnapshotJob) bool {
     var last = job.result.last_seq;
     for (job.live.items) |event| {
-        if (event.seq < 0 or event.seq <= last) continue;
-        if (event.seq != last + 1) return false;
-        last = event.seq;
+        const seq = event.seq orelse continue;
+        if (seq <= last) continue;
+        if (seq != last + 1) return false;
+        last = seq;
     }
     return true;
 }
@@ -377,11 +387,13 @@ fn publish(h: *Host, job: *SnapshotJob) void {
     var observed = job.observed;
     for (job.live.items) |event| {
         if (h.client(job.client) == null) return;
-        if (event.seq >= 0) observed = @max(observed, event.seq);
+        if (event.seq) |seq| observed = @max(observed, seq);
         // Partial output before the durable cutoff: the snapshot has it.
-        if (event.seq < 0 and observed < result.last_seq) continue;
+        if (event.seq == null and observed < result.last_seq) continue;
         const sub = host.find_sub(h, slot, job.session) orelse return;
-        if (event.seq >= 0 and event.seq <= sub.last) continue;
+        if (event.seq) |seq| {
+            if (seq <= sub.last) continue;
+        }
         if (!host.queue_event(h, slot, job.session, event.line, event.seq)) return;
     }
     if (h.client(job.client) == null) return;
@@ -529,19 +541,23 @@ fn fork_done(h: *Host, job: *ForkJob) void {
         job.* = .{};
     }
     const live = !h.stopping and h.client(job.client) != null;
-    if (!job.ok) {
-        if (live) host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
-        return;
+    switch (job.outcome.?) {
+        .written => {},
+        .failed => |err| {
+            std.log.debug("host: the fork {s} was not written: {t}", .{ job.session, err });
+            if (live) host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
+            return;
+        },
     }
     // An end or a newer ask while the oracle was written: its generation is stale.
     if (job.side == .oracle and !runners.oracle_wanted(h, job.parent, job.generation)) {
-        std.Io.Dir.cwd().deleteTree(h.io, job.dir) catch {};
+        drop_dir(h.io, job.dir);
         if (live) host.reply_error(h, job.client, job.id, .invalid_params, "seed: not the current capture of the session");
         return;
     }
     if (!live or runners.runner_for(h, job.project, job.session, null, job.cwd) == null) {
         // No id went out: nobody can open it.
-        std.Io.Dir.cwd().deleteTree(h.io, job.dir) catch {};
+        drop_dir(h.io, job.dir);
         if (live) host.reply_error(h, job.client, job.id, .internal, "the session runner did not start");
         return;
     }
@@ -552,8 +568,17 @@ fn fork_done(h: *Host, job: *ForkJob) void {
 /// Runs on a pool thread: touches only the job and the files.
 fn fork_run(context: *anyopaque) void {
     const job: *ForkJob = @ptrCast(@alignCast(context));
-    job.ok = fork_write(job) catch false;
-    if (!job.ok) std.Io.Dir.cwd().deleteTree(job.io, job.dir) catch {};
+    fork_write(job) catch |err| {
+        job.outcome = .{ .failed = err };
+        drop_dir(job.io, job.dir);
+        return;
+    };
+    job.outcome = .written;
+}
+
+/// Removes a fork's folder; a failure leaves it and logs.
+fn drop_dir(io: std.Io, dir: []const u8) void {
+    std.Io.Dir.cwd().deleteTree(io, dir) catch |err| std.log.warn("host: the fork folder {s} was not removed: {t}", .{ dir, err });
 }
 
 /// The new session.db: a consistent copy of the parent's (VACUUM INTO, safe while the parent's
@@ -561,13 +586,14 @@ fn fork_run(context: *anyopaque) void {
 /// queued prompts, inbox or peers of the parent. An oracle's is a new one: the messages of
 /// the seed's capture as its `agent_message` rows, main's backend row and the setting row
 /// `x-ymir/oracle {seed, source, generation}`, in one transaction.
-fn fork_write(job: *ForkJob) !bool {
+fn fork_write(job: *ForkJob) ForkError!void {
     const cwd = std.Io.Dir.cwd();
-    cwd.access(job.io, job.from, .{}) catch return false;
-    if (cwd.access(job.io, job.to, .{})) |_| return false else |_| {}
+    // Any access failure means no readable parent: the fork is refused.
+    cwd.access(job.io, job.from, .{}) catch return error.NoSource;
+    if (cwd.access(job.io, job.to, .{})) |_| return error.TargetExists else |_| {}
     // Made here, so a failure may remove it whole.
-    if (cwd.access(job.io, job.dir, .{})) |_| return false else |_| {}
-    cwd.createDirPath(job.io, job.dir) catch return false;
+    if (cwd.access(job.io, job.dir, .{})) |_| return error.FolderExists else |_| {}
+    try cwd.createDirPath(job.io, job.dir);
     if (job.side != .oracle) {
         var source = try sqlite.Db.open(job.from, .read_only);
         defer source.close();
@@ -611,7 +637,7 @@ fn fork_write(job: *ForkJob) !bool {
             try insert.bind_int(2, backend.column_int(1));
             _ = try insert.step();
         }
-        const capture = oracle_seed.capture_of_file(job.io, job.seed, job.parent) orelse return false;
+        const capture = oracle_seed.capture_of_file(job.io, job.seed, job.parent) orelse return error.NoCapture;
         var arena_state: std.heap.ArenaAllocator = .init(job.gpa);
         defer arena_state.deinit();
         _ = try oracle_seed.write(arena_state.allocator(), source, db, capture.row, job.now_ms);
@@ -626,7 +652,6 @@ fn fork_write(job: *ForkJob) !bool {
         _ = try insert.step();
     }
     try db.commit();
-    return true;
 }
 
 // Shutdown.

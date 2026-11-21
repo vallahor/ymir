@@ -276,7 +276,8 @@ pub const Scheduler = struct {
             if (scheduler.actor.entries.items.len > index) {
                 var buffer: [64]u8 = undefined;
                 const text = std.fmt.bufPrint(&buffer, "the start was not admitted: {t}", .{err}) catch unreachable;
-                scheduler.send(.{ .start_failed = .{ .run = index, .@"error" = text } }) catch {};
+                scheduler.send(.{ .start_failed = .{ .run = index, .@"error" = text } }) catch |send_err|
+                    std.log.warn("workers: the start failure of run {d} was not sent: {t}", .{ index, send_err });
             }
             return err;
         };
@@ -711,6 +712,9 @@ test "workers scheduler: a start whose row is not written ends failed with cause
     var s = rig.scheduler(NoticeHook.none);
     defer s.deinit();
     // The run table is gone: the admission's row write fails after the actor took the run.
+    // The warning of the lost start failure is expected here: only errors go to the test output.
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
     try rig.t.db.exec("DROP TABLE run");
     try testing.expectError(error.Sqlite, s.start(try new_run("yw_w", "sup:s1", false)));
     // One owner: the actor keeps the run (its deinit frees it), and the run ended.
@@ -832,7 +836,7 @@ test "workers scheduler: a mail row wakes a sleeping run; worktrees are prepared
     const w = try s.start(try new_run("yw_w", "sup:s1", true));
     try testing.expectEqualSlices(u32, &.{w}, rig.preparer.begun.items);
     try testing.expectEqual(run_module.State.queued, s.actor.get(w).state);
-    try s.send(.{ .prepared = .{ .run = w, .ok = true, .path = "/wt", .branch = "ymir/yw_w" } });
+    try s.send(.{ .prepared = .{ .run = w, .outcome = .{ .ready = .{ .path = "/wt", .branch = "ymir/yw_w" } } } });
     try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
 }
 

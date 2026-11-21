@@ -57,8 +57,23 @@ const Catalog = struct {
         return true;
     }
 
+    /// Null: no file at `path` (most folders have none), or a file that does not read (logged).
     fn read(catalog: *Catalog, path: []const u8) ?[]const u8 {
-        return std.Io.Dir.cwd().readFileAlloc(catalog.io, path, catalog.arena, .limited(FILE_BYTES_MAX)) catch null;
+        return std.Io.Dir.cwd().readFileAlloc(catalog.io, path, catalog.arena, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => {
+                std.log.warn("skills: {s} did not read: {t}", .{ path, err });
+                return null;
+            },
+        };
+    }
+
+    /// The next entry of a folder; null at the end, or when the folder stops reading (logged).
+    fn next_entry(catalog: *Catalog, iterator: *std.Io.Dir.Iterator) ?std.Io.Dir.Entry {
+        return iterator.next(catalog.io) catch |err| {
+            std.log.warn("skills: a folder stopped reading: {t}", .{err});
+            return null;
+        };
     }
 
     fn scan_folders(catalog: *Catalog, folder: []const u8) !void {
@@ -74,7 +89,7 @@ const Catalog = struct {
         var dir = std.Io.Dir.cwd().openDir(catalog.io, folder, .{ .iterate = true }) catch return;
         defer dir.close(catalog.io);
         var iterator = dir.iterate();
-        while (iterator.next(catalog.io) catch null) |entry| {
+        while (catalog.next_entry(&iterator)) |entry| {
             if (entry.kind == .directory) {
                 if (entry.name[0] == '.' or std.mem.eql(u8, entry.name, "node_modules")) continue;
                 try catalog.scan(try std.fs.path.join(catalog.arena, &.{ folder, entry.name }), depth + 1);

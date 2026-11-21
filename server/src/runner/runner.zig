@@ -450,7 +450,9 @@ pub const Runner = struct {
         if (!valid_session_id(source)) return;
         var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
         // A failure leaves main's calls with main: the oracle has nothing to answer.
-        _ = worker_db.oracle_set(runner.project_db, recipient_of(&recipient_buffer, source), runner.session_id, "") catch null;
+        if (worker_db.oracle_set(runner.project_db, recipient_of(&recipient_buffer, source), runner.session_id, "")) |_| {} else |err| {
+            std.log.warn("runner: main's calls stay with main: {t}", .{err});
+        }
     }
 
     fn recipient_of(buffer: *[RECIPIENT_BYTES]u8, session_id: []const u8) []const u8 {
@@ -598,8 +600,8 @@ pub const Runner = struct {
     pub fn close(runner: *Runner) void {
         if (runner.turn.items.len > 0) {
             _ = runner.agent.abort();
-            runner.cancel_approval() catch {};
-            runner.end_turn(.interrupted, false) catch {};
+            runner.cancel_approval() catch |err| std.log.warn("runner: the approval was not cancelled at close: {t}", .{err});
+            runner.end_turn(.interrupted, false) catch |err| std.log.warn("runner: the turn did not end at close: {t}", .{err});
         }
         for (runner.open_tools.items) |*tool| tool.free(runner.gpa);
         runner.open_tools.deinit(runner.gpa);
@@ -610,7 +612,9 @@ pub const Runner = struct {
         // A closing oracle gives main's calls back; it cannot end a later oracle.
         if (runner.oracle_source.len > 0 and valid_session_id(runner.oracle_source)) {
             var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
-            _ = worker_db.oracle_set(runner.project_db, recipient_of(&recipient_buffer, runner.oracle_source), "", runner.session_id) catch null;
+            if (worker_db.oracle_set(runner.project_db, recipient_of(&recipient_buffer, runner.oracle_source), "", runner.session_id)) |_| {} else |err| {
+                std.log.warn("runner: main's calls were not given back: {t}", .{err});
+            }
         }
         runner.gpa.free(runner.oracle_source);
         runner.gpa.free(runner.oracle_import);
@@ -1355,7 +1359,7 @@ pub const Runner = struct {
         }, null);
         if (runner.approval_audit != 0) {
             // Best effort, as every audit write: a lost answer loses nothing else.
-            audit.write_answer(runner.writer.db, runner.approval_audit, audit_answer(decision), author.id, runner.clock.wall_ms()) catch {};
+            audit.write_answer(runner.writer.db, runner.approval_audit, audit_answer(decision), author.id, runner.clock.wall_ms()) catch |err| std.log.warn("runner: the audit answer was not written: {t}", .{err});
         }
         runner.resolved_request.clearRetainingCapacity();
         try runner.resolved_request.appendSlice(runner.gpa, runner.approval_request.items);

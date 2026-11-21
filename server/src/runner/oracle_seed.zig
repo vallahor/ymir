@@ -142,7 +142,7 @@ fn history_of(arena: Allocator, main_db: sqlite.Db, row: i64) WriteError!History
             if (!loader.visit().row(statement.column_int(0), statement.column_text(1))) break;
         }
     }
-    if (loader.failure) |failure| return failure;
+    if (loader.failure) |failure| return failure.err();
     return .{ .messages = (try loader.finish()).messages, .window = window };
 }
 

@@ -238,9 +238,37 @@ pub const Row = struct {
 
 pub const RowError = error{ OutOfMemory, BadRow };
 
-/// Reads one row's data. A refusal leaves the reason in `why`.
-pub fn parse_row(arena: Allocator, text: []const u8, why: *[]const u8) RowError!Row {
-    var reader: Reader = .{ .text = text, .arena = arena, .why = why };
+/// Why a row is not valid.
+pub const RowProblem = enum {
+    not_json,
+    role_unknown,
+    role_missing,
+    text_after,
+    not_string,
+    not_flag,
+    not_integer,
+
+    pub fn describe(problem: RowProblem) []const u8 {
+        return switch (problem) {
+            .not_json => "not JSON",
+            .role_unknown => "the role is not user, assistant or toolResult",
+            .role_missing => "the role is missing",
+            .text_after => "text after the message",
+            .not_string => "a text is not a string",
+            .not_flag => "a flag is not true or false",
+            .not_integer => "a row number is not an integer",
+        };
+    }
+};
+
+/// The detail of `error.BadRow`.
+pub const RowDiagnostics = struct {
+    problem: RowProblem = .not_json,
+};
+
+/// Reads one row's data. A refusal leaves the reason in `diagnostics`.
+pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnostics) RowError!Row {
+    var reader: Reader = .{ .text = text, .arena = arena, .diagnostics = diagnostics };
     try reader.take('{');
     var kind: ?Kind = null;
     var blocks: []const Block = &.{};
@@ -259,7 +287,7 @@ pub fn parse_row(arena: Allocator, text: []const u8, why: *[]const u8) RowError!
         switch (key) {
             .role => {
                 const role = try reader.string();
-                kind = ROLES.get(role) orelse return reader.fail("the role is not user, assistant or toolResult");
+                kind = ROLES.get(role) orelse return reader.fail(.role_unknown);
             },
             .content => blocks = try reader.content(),
             .tool_call_id => call_id = try reader.string(),
@@ -267,9 +295,9 @@ pub fn parse_row(arena: Allocator, text: []const u8, why: *[]const u8) RowError!
             .apart => apart = try reader.boolean(),
             .fold_keep => fold_keep = try reader.integer(),
         }
-    } else return reader.fail("not JSON");
-    if (reader.peek() != null) return reader.fail("text after the message");
-    const row_kind = kind orelse return reader.fail("the role is missing");
+    } else return reader.fail(.not_json);
+    if (reader.peek() != null) return reader.fail(.text_after);
+    const row_kind = kind orelse return reader.fail(.role_missing);
     if (row_kind != .tool_result) return .{ .kind = row_kind, .blocks = blocks, .apart = apart, .fold_keep = fold_keep };
     var parts: std.ArrayList(types.ResultPart) = .empty;
     for (blocks) |block| switch (block) {
@@ -334,10 +362,10 @@ const Reader = struct {
     text: []const u8,
     index: usize = 0,
     arena: Allocator,
-    why: *[]const u8,
+    diagnostics: ?*RowDiagnostics,
 
-    fn fail(reader: *Reader, why: []const u8) error{BadRow} {
-        reader.why.* = why;
+    fn fail(reader: *Reader, problem: RowProblem) error{BadRow} {
+        if (reader.diagnostics) |diagnostics| diagnostics.problem = problem;
         return error.BadRow;
     }
 
@@ -348,14 +376,14 @@ const Reader = struct {
     }
 
     fn take(reader: *Reader, byte: u8) error{BadRow}!void {
-        if (reader.peek() != byte) return reader.fail("not JSON");
+        if (reader.peek() != byte) return reader.fail(.not_json);
         reader.index += 1;
     }
 
     fn string(reader: *Reader) RowError![]const u8 {
-        if (reader.peek() != '"') return reader.fail("a text is not a string");
+        if (reader.peek() != '"') return reader.fail(.not_string);
         const start = reader.index;
-        const end = scan.string_end(reader.text, start) catch return reader.fail("not JSON");
+        const end = scan.string_end(reader.text, start) catch return reader.fail(.not_json);
         reader.index = end.end;
         const inner = reader.text[start + 1 .. end.end - 1];
         if (!end.escaped) return inner;
@@ -367,7 +395,7 @@ const Reader = struct {
     fn value(reader: *Reader) error{BadRow}![]const u8 {
         _ = reader.peek();
         const start = reader.index;
-        const end = scan.value_end(reader.text, start) catch return reader.fail("not JSON");
+        const end = scan.value_end(reader.text, start) catch return reader.fail(.not_json);
         reader.index = end;
         return reader.text[start..end];
     }
@@ -376,12 +404,12 @@ const Reader = struct {
         const text = try reader.value();
         if (std.mem.eql(u8, text, "true")) return true;
         if (std.mem.eql(u8, text, "false")) return false;
-        return reader.fail("a flag is not true or false");
+        return reader.fail(.not_flag);
     }
 
     fn integer(reader: *Reader) error{BadRow}!i64 {
         const text = try reader.value();
-        return std.fmt.parseInt(i64, text, 10) catch reader.fail("a row number is not an integer");
+        return std.fmt.parseInt(i64, text, 10) catch reader.fail(.not_integer);
     }
 
     /// The name of the next member of an object whose `{` was taken; null after its `}`.
@@ -424,7 +452,7 @@ const Reader = struct {
             if (!try reader.element(&first)) return blocks.items;
             if (try reader.block()) |one| try blocks.append(reader.arena, one);
         }
-        return reader.fail("not JSON");
+        return reader.fail(.not_json);
     }
 
     fn block(reader: *Reader) RowError!?Block {
@@ -464,7 +492,7 @@ const Reader = struct {
                 .data => data = try reader.string(),
                 .mime_type => mime = try reader.string(),
             }
-        } else return reader.fail("not JSON");
+        } else return reader.fail(.not_json);
         return switch (kind orelse return null) {
             .text => .{ .text = text },
             .image => .{ .image = .{ .media_type = mime, .data = data } },
@@ -516,6 +544,30 @@ pub fn assemble(arena: Allocator, note: ?Stored, rows: []const Stored) error{Out
     return .{ .messages = messages.items, .firsts = firsts.items };
 }
 
+pub const LoadError = error{ OutOfMemory, TooLarge, BadRow };
+
+/// The row `n` that is not valid, and why.
+pub const BadRow = struct {
+    n: i64,
+    problem: RowProblem,
+};
+
+/// Why a load stopped.
+pub const LoadFailure = union(enum) {
+    out_of_memory,
+    /// Over `ROWS_MAX` rows or `LOAD_BYTES_MAX` bytes.
+    too_large,
+    bad_row: BadRow,
+
+    pub fn err(failure: LoadFailure) LoadError {
+        return switch (failure) {
+            .out_of_memory => error.OutOfMemory,
+            .too_large => error.TooLarge,
+            .bad_row => error.BadRow,
+        };
+    }
+};
+
 /// Takes the rows of a load, the newest first, up to the last fold's kept rows.
 pub const Loader = struct {
     arena: Allocator,
@@ -525,10 +577,7 @@ pub const Loader = struct {
     note: ?Stored = null,
     count: u32 = 0,
     bytes: u64 = 0,
-    failure: ?error{ OutOfMemory, BadRow, TooLarge } = null,
-    /// The row that failed and why.
-    failed_n: i64 = 0,
-    why: []const u8 = "",
+    failure: ?LoadFailure = null,
 
     pub fn visit(loader: *Loader) Visit {
         return .{ .context = loader, .row_fn = take };
@@ -540,21 +589,23 @@ pub const Loader = struct {
             if (n < note.row.fold_keep.?) return false;
         }
         if (loader.count >= ROWS_MAX or loader.bytes + data.len > LOAD_BYTES_MAX) {
-            loader.failure = error.TooLarge;
-            loader.failed_n = n;
+            loader.failure = .too_large;
             return false;
         }
         loader.count += 1;
         loader.bytes += data.len;
-        const copy = loader.arena.dupe(u8, data) catch {
-            loader.failure = error.OutOfMemory;
-            return false;
+        const copy = loader.arena.dupe(u8, data) catch |err| switch (err) {
+            error.OutOfMemory => {
+                loader.failure = .out_of_memory;
+                return false;
+            },
         };
-        var why: []const u8 = "";
-        const row = parse_row(loader.arena, copy, &why) catch |err| {
-            loader.failure = err;
-            loader.failed_n = n;
-            loader.why = why;
+        var diagnostics: RowDiagnostics = .{};
+        const row = parse_row(loader.arena, copy, &diagnostics) catch |err| {
+            loader.failure = switch (err) {
+                error.OutOfMemory => .out_of_memory,
+                error.BadRow => .{ .bad_row = .{ .n = n, .problem = diagnostics.problem } },
+            };
             return false;
         };
         if (row.fold_keep != null) {
@@ -562,9 +613,11 @@ pub const Loader = struct {
             if (loader.note == null) loader.note = .{ .n = n, .row = row };
             return true;
         }
-        loader.rows.append(loader.arena, .{ .n = n, .row = row }) catch {
-            loader.failure = error.OutOfMemory;
-            return false;
+        loader.rows.append(loader.arena, .{ .n = n, .row = row }) catch |err| switch (err) {
+            error.OutOfMemory => {
+                loader.failure = .out_of_memory;
+                return false;
+            },
         };
         return true;
     }
@@ -682,10 +735,9 @@ test "agent transcript: a fold row keeps its kept rows; an older note goes; a ba
     var bad: Loader = .{ .arena = arena };
     const bad_rows = [_][]const u8{ rows.items[0], "{\"role\":\"user\",\"content\":[" };
     load_rows(&bad, &bad_rows);
-    try testing.expectEqual(@as(?@TypeOf(bad.failure.?), error.BadRow), bad.failure);
-    try testing.expectEqual(@as(i64, 2), bad.failed_n);
-    try testing.expectEqualStrings("not JSON", bad.why);
-    var why: []const u8 = "";
-    try testing.expectError(error.BadRow, parse_row(arena, "{\"role\":\"system\"}", &why));
-    try testing.expectEqualStrings("the role is not user, assistant or toolResult", why);
+    try testing.expectEqual(@as(i64, 2), bad.failure.?.bad_row.n);
+    try testing.expectEqualStrings("not JSON", bad.failure.?.bad_row.problem.describe());
+    var diagnostics: RowDiagnostics = .{};
+    try testing.expectError(error.BadRow, parse_row(arena, "{\"role\":\"system\"}", &diagnostics));
+    try testing.expectEqualStrings("the role is not user, assistant or toolResult", diagnostics.problem.describe());
 }

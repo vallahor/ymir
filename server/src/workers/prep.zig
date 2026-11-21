@@ -13,6 +13,7 @@ const std = @import("std");
 const Io = std.Io;
 const run_module = @import("run.zig");
 const scheduler_module = @import("scheduler.zig");
+const actor_module = @import("actor.zig");
 const pool_module = @import("../loop/pool.zig");
 const Token = @import("../loop/loop.zig").Token;
 
@@ -77,10 +78,10 @@ const Job = struct {
     branch_buffer: [ID_MAX + BRANCH_PREFIX.len]u8 = undefined,
     branch: []const u8 = "",
     error_buffer: [ERROR_MAX]u8 = undefined,
-    @"error": []const u8 = "",
-    ok: bool = false,
     notice_buffer: [NOTICE_MAX]u8 = undefined,
     notice: []const u8 = "",
+    /// Null until the job ends; its texts live in the job's buffers.
+    outcome: ?actor_module.Prepared = null,
 
     fn id(job: *const Job) []const u8 {
         return job.id_buffer[0..job.id_len];
@@ -132,22 +133,31 @@ pub const Prep = struct {
         const slot = for (&prep.jobs, 0..) |*job, i| {
             if (!job.used) break i;
         } else {
-            prep.waiting.append(prep.gpa, index) catch {};
+            prep.wait(index);
             return;
         };
         const job = &prep.jobs[slot];
         job.* = .{ .used = true, .io = prep.io, .index = index, .root = prep.root, .private_list = prep.private_list, .memory = prep.memory[slot * JOB_MEMORY ..][0..JOB_MEMORY] };
         if (id.len > ID_MAX) {
-            job.@"error" = "the run id is too long";
+            job.outcome = .{ .failed = "the run id is too long" };
             job.used = true;
         } else {
             @memcpy(job.id_buffer[0..id.len], id);
             job.id_len = id.len;
         }
-        prep.executor.submit(.{ .run = run_job, .context = job, .token = prep.token_base + slot }) catch {
-            job.* = .{};
-            prep.waiting.append(prep.gpa, index) catch {};
+        prep.executor.submit(.{ .run = run_job, .context = job, .token = prep.token_base + slot }) catch |err| switch (err) {
+            error.QueueFull, error.Stopping => {
+                job.* = .{};
+                prep.wait(index);
+            },
         };
+    }
+
+    /// Puts run `index` in the wait list. Without memory for it the run stays queued with no
+    /// tree, and the log says so.
+    fn wait(prep: *Prep, index: u32) void {
+        prep.waiting.append(prep.gpa, index) catch |err|
+            std.log.warn("workers: run {d} lost its place in the worktree queue: {t}", .{ index, err });
     }
 
     /// Answers whether `token` belongs to this Prep.
@@ -161,7 +171,8 @@ pub const Prep = struct {
         const job = &prep.jobs[@intCast(token - prep.token_base)];
         std.debug.assert(job.used);
         defer job.* = .{};
-        try scheduler.send(.{ .prepared = .{ .run = job.index, .ok = job.ok, .path = job.path, .branch = job.branch, .@"error" = job.@"error", .notice = job.notice } });
+        // `run_job` sets the outcome on every path.
+        try scheduler.send(.{ .prepared = .{ .run = job.index, .outcome = job.outcome.? } });
         prep.retry(scheduler);
     }
 
@@ -204,11 +215,13 @@ pub fn private_list_path(gpa: std.mem.Allocator, state_root: []const u8, root: [
 /// Runs on a pool thread: touches only the job, git and the files.
 fn run_job(context: *anyopaque) void {
     const job: *Job = @ptrCast(@alignCast(context));
-    if (job.@"error".len != 0) return;
+    if (job.outcome != null) return;
     const sep = std.fs.path.sep_str;
-    job.path = std.fmt.bufPrint(&job.path_buffer, "{s}" ++ sep ++ TREES_DIR ++ sep ++ "{s}", .{ job.root, job.id() }) catch {
-        job.@"error" = "the worktree path is too long";
-        return;
+    job.path = std.fmt.bufPrint(&job.path_buffer, "{s}" ++ sep ++ TREES_DIR ++ sep ++ "{s}", .{ job.root, job.id() }) catch |err| switch (err) {
+        error.NoSpaceLeft => {
+            job.outcome = .{ .failed = "the worktree path is too long" };
+            return;
+        },
     };
     job.branch = std.fmt.bufPrint(&job.branch_buffer, BRANCH_PREFIX ++ "{s}", .{job.id()}) catch unreachable;
     var fixed: std.heap.FixedBufferAllocator = .init(job.memory);
@@ -218,16 +231,16 @@ fn run_job(context: *anyopaque) void {
         .stderr_limit = .limited(OUTPUT_MAX),
         .timeout = git_deadline(job.io),
     }) catch |err| {
-        job.@"error" = std.fmt.bufPrint(&job.error_buffer, "git did not run: {t}", .{err}) catch "git did not run";
+        job.outcome = .{ .failed = std.fmt.bufPrint(&job.error_buffer, "git did not run: {t}", .{err}) catch "git did not run" };
         return;
     };
     if (result.term.success()) {
-        job.ok = true;
         include_copy(job);
+        job.outcome = .{ .ready = .{ .path = job.path, .branch = job.branch, .notice = job.notice } };
         return;
     }
     const first = std.mem.sliceTo(std.mem.trim(u8, result.stderr, " \r\n"), '\n');
-    job.@"error" = std.fmt.bufPrint(&job.error_buffer, "git worktree add failed: {s}", .{first[0..@min(first.len, ERROR_MAX - 40)]}) catch "git worktree add failed";
+    job.outcome = .{ .failed = std.fmt.bufPrint(&job.error_buffer, "git worktree add failed: {s}", .{first[0..@min(first.len, ERROR_MAX - 40)]}) catch "git worktree add failed" };
 }
 
 /// Copies the paths of both lists from the project into the new tree. The repository list is
@@ -251,12 +264,12 @@ fn include_copy(job: *Job) void {
         var matches: std.ArrayList([]const u8) = .empty;
         if (!inside(line)) {
             // A path that leaves the project would also leave the tree: it is not copied.
-            skipped.append(scratch, line) catch {};
+            list_add(scratch, &skipped, line);
             continue;
         }
         expand(job.io, scratch, job.root, line, &matches);
         if (matches.items.len == 0) {
-            skipped.append(scratch, line) catch {};
+            list_add(scratch, &skipped, line);
             continue;
         }
         for (matches.items) |relative| {
@@ -264,26 +277,40 @@ fn include_copy(job: *Job) void {
             if (cwd.access(job.io, target, .{})) |_| continue else |_| {}
             const source = std.fs.path.join(scratch, &.{ job.root, relative }) catch continue;
             if (cwd.access(job.io, source, .{})) |_| {} else |_| {
-                skipped.append(scratch, relative) catch {};
+                list_add(scratch, &skipped, relative);
                 continue;
             }
             copy_path(job.io, scratch, source, target) catch |err| {
                 const entry = std.fmt.allocPrint(scratch, "{s}: {t}", .{ relative, err }) catch relative;
-                failed.append(scratch, entry) catch {};
+                list_add(scratch, &failed, entry);
             };
         }
     }
     var notice: Io.Writer = .fixed(&job.notice_buffer);
     if (skipped.items.len > 0) list_write(&notice, "skipped missing inputs: ", skipped.items);
     if (failed.items.len > 0) {
-        if (skipped.items.len > 0) notice.writeAll("; ") catch {};
+        if (skipped.items.len > 0) notice_write(&notice, "; ");
         list_write(&notice, "copy failed: ", failed.items);
     }
     if (dropped) {
-        if (notice.end != 0) notice.writeAll("; ") catch {};
-        notice.print("more than {d} lines: the rest was not read", .{LINES_MAX}) catch {};
+        if (notice.end != 0) notice_write(&notice, "; ");
+        notice_write(&notice, std.fmt.comptimePrint("more than {d} lines: the rest was not read", .{LINES_MAX}));
     }
     job.notice = notice.buffered();
+}
+
+/// Adds `item` to a notice list in the job memory. Past that memory the notice lists what fit.
+fn list_add(scratch: std.mem.Allocator, list: *std.ArrayList([]const u8), item: []const u8) void {
+    list.append(scratch, item) catch |err| switch (err) {
+        error.OutOfMemory => {},
+    };
+}
+
+/// Writes `text` to the notice. Past `NOTICE_MAX` the notice is cut.
+fn notice_write(notice: *Io.Writer, text: []const u8) void {
+    notice.writeAll(text) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
 }
 
 /// Adds the lines of the list at `path` that `lines` does not have yet. A missing file adds
@@ -322,7 +349,7 @@ fn has_meta(text: []const u8) bool {
 /// wildcard names itself, present or not; a glob names only what exists.
 fn expand(io: Io, scratch: std.mem.Allocator, root: []const u8, pattern: []const u8, matches: *std.ArrayList([]const u8)) void {
     if (!has_meta(pattern)) {
-        matches.append(scratch, pattern) catch {};
+        list_add(scratch, matches, pattern);
         return;
     }
     const cwd = Io.Dir.cwd();
@@ -344,6 +371,7 @@ fn expand(io: Io, scratch: std.mem.Allocator, root: []const u8, pattern: []const
             var dir = cwd.openDir(io, folder, .{ .iterate = true }) catch continue;
             defer dir.close(io);
             var it = dir.iterate();
+            // A folder that fails part way gives the matches read before the failure.
             while (it.next(io) catch null) |entry| {
                 if (!segment_match(segment, entry.name)) continue;
                 if (next.items.len >= MATCHES_MAX) break;

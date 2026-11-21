@@ -15,6 +15,8 @@ const db_module = @import("db.zig");
 const planner = @import("planner.zig");
 const requests = @import("requests.zig");
 const scheduler_module = @import("scheduler.zig");
+const store = @import("../store/store.zig");
+const paths = @import("../platform/paths.zig");
 
 const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
@@ -74,9 +76,18 @@ fn value_schema(comptime T: type) []const u8 {
 
 /// Sends a request to the scheduler and returns its reply: in the host process directly,
 /// in a runner process through request rows (`requests.zig`).
+/// The failures of a request: its rows, its reply, or no reply in time.
+pub const RequestError = db_module.Error || scheduler_module.Scheduler.Error || ArgsError || error{NoReply};
+/// The failures of a context seed: no caller context here, its folder, or its session.db.
+pub const SeedError = store.OpenError || paths.Error || std.Io.Dir.CreateDirPathError || error{ NoContext, BadRow, TooLarge };
+/// The failures of the JSON arguments of a call.
+const ArgsError = std.json.ParseError(std.json.Scanner);
+/// The failures of one call; `call` makes the result text of each.
+const CallError = RequestError || SeedError || planner.Error || std.Io.Writer.Error || error{Refused};
+
 pub const Control = struct {
     context: *anyopaque,
-    request_fn: *const fn (context: *anyopaque, arena: Allocator, request: requests.Request) anyerror!requests.Reply,
+    request_fn: *const fn (context: *anyopaque, arena: Allocator, request: requests.Request) RequestError!requests.Reply,
 
     /// Sleeps until a ring or `timeout_ms`; a blocking tool (consult) reads its rows again
     /// after it. Null: no blocking tools here.
@@ -84,9 +95,9 @@ pub const Control = struct {
 
     /// Writes the caller's context as the history of run `id` before its start (consult
     /// `context=full`). Null: the caller's context is not here.
-    seed_fn: ?*const fn (context: *anyopaque, arena: Allocator, id: []const u8) anyerror!void = null,
+    seed_fn: ?*const fn (context: *anyopaque, arena: Allocator, id: []const u8) SeedError!void = null,
 
-    fn request(control: Control, arena: Allocator, req: requests.Request) anyerror!requests.Reply {
+    fn request(control: Control, arena: Allocator, req: requests.Request) RequestError!requests.Reply {
         return control.request_fn(control.context, arena, req);
     }
 };
@@ -144,16 +155,17 @@ pub const Coordinator = struct {
             error.OutOfMemory => error.OutOfMemory,
             error.Refused => .{ .text = coordinator.last_refusal, .failed = true },
             error.UnknownField, error.MissingField, error.UnexpectedToken, error.InvalidCharacter, error.Overflow, error.InvalidNumber, error.InvalidEnumTag, error.SyntaxError, error.UnexpectedEndOfInput, error.DuplicateField, error.LengthMismatch => .{ .text = try std.fmt.allocPrint(arena, "{s} refused: bad arguments ({t})", .{ @tagName(name), err }), .failed = true },
+            // Every other failure is named by its error.
             else => .{ .text = try std.fmt.allocPrint(arena, "{s} failed: {t}", .{ @tagName(name), err }), .failed = true },
         };
     }
 
-    fn refuse(coordinator: *Coordinator, arena: Allocator, comptime format: []const u8, args: anytype) anyerror {
+    fn refuse(coordinator: *Coordinator, arena: Allocator, comptime format: []const u8, args: anytype) error{ Refused, OutOfMemory } {
         coordinator.last_refusal = try std.fmt.allocPrint(arena, format, args);
         return error.Refused;
     }
 
-    fn dispatch(coordinator: *Coordinator, arena: Allocator, name: Name, args_json: []const u8) anyerror!Result {
+    fn dispatch(coordinator: *Coordinator, arena: Allocator, name: Name, args_json: []const u8) CallError!Result {
         return switch (name) {
             .start, .worker_start => coordinator.start(arena, try parse(StartArgs, arena, args_json)),
             .plan => coordinator.plan(arena, try parse(PlanArgs, arena, args_json)),
@@ -167,7 +179,7 @@ pub const Coordinator = struct {
     }
 
     /// Refuses a start of workers by a caller that may not start them.
-    fn may_start(coordinator: *Coordinator, arena: Allocator) anyerror!void {
+    fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfMemory }!void {
         switch (coordinator.caller.role) {
             .consultant => return coordinator.refuse(arena, "start refused: a consultant starts no workers", .{}),
             .oracle => return coordinator.refuse(arena, "start refused: an oracle only answers the workers' calls; the main session starts workers", .{}),
@@ -179,7 +191,7 @@ pub const Coordinator = struct {
 
     /// Starts a read-only consultant run, waits for its end and returns its answer. With
     /// `context=full` the consultant's history is the caller's context, written before the start.
-    fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) anyerror!Result {
+    fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallError!Result {
         switch (coordinator.caller.role) {
             .oracle => return coordinator.refuse(arena, "consult: an oracle only answers the workers' calls", .{}),
             .consultant => return coordinator.refuse(arena, "consult: a consultant asks no consultant (no recursion)", .{}),
@@ -223,7 +235,8 @@ pub const Coordinator = struct {
         var round: u32 = 0;
         while (round < CONSULT_ROUNDS_MAX and coordinator.clock.wall_ms() - now < CONSULT_WAIT_MS) : (round += 1) {
             if (coordinator.stop) |stop| if (stop.load(.acquire)) {
-                _ = coordinator.control.request(arena, .{ .kind = .cancel, .id = id }) catch {};
+                _ = coordinator.control.request(arena, .{ .kind = .cancel, .id = id }) catch |err|
+                    std.log.warn("coordination: the cancel of consultant {s} failed: {t}", .{ id, err });
                 return coordinator.refuse(arena, "consult: cancelled, the caller was stopped (consultant {s})", .{id});
             };
             if (try consult_end(coordinator.db, arena, id)) |result| return result;
@@ -256,7 +269,7 @@ pub const Coordinator = struct {
         return run_module.new_id(buffer, hasher.final());
     }
 
-    fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) anyerror!Result {
+    fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError!Result {
         try coordinator.may_start(arena);
         if (std.mem.trim(u8, args.task, " \t\r\n").len == 0) return coordinator.refuse(arena, "start needs a task", .{});
         if (args.step == 0 and args.name.len == 0)
@@ -312,7 +325,7 @@ pub const Coordinator = struct {
         brief: []const u8 = "",
     };
 
-    fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) anyerror!Result {
+    fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!Result {
         const now = coordinator.clock.wall_ms();
         if (args.steps.len != 0) {
             try coordinator.may_start(arena);
@@ -357,7 +370,7 @@ pub const Coordinator = struct {
     const CheckArg = struct { n: u32, pass: bool, note: []const u8 = "" };
     const CloseArgs = struct { step: u32, checks: []const CheckArg = &.{} };
 
-    fn close(coordinator: *Coordinator, arena: Allocator, args: CloseArgs) anyerror!Result {
+    fn close(coordinator: *Coordinator, arena: Allocator, args: CloseArgs) CallError!Result {
         const id = coordinator.caller.plan;
         if (id == 0) return coordinator.refuse(arena, "close needs a plan", .{});
         const checks = try arena.alloc(planner.Check, args.checks.len);
@@ -370,7 +383,7 @@ pub const Coordinator = struct {
 
     const ReviewArgs = struct { verdict: []const u8, text: []const u8, step: u32 = 0 };
 
-    fn review(coordinator: *Coordinator, arena: Allocator, args: ReviewArgs) anyerror!Result {
+    fn review(coordinator: *Coordinator, arena: Allocator, args: ReviewArgs) CallError!Result {
         const verdict = std.meta.stringToEnum(planner.Verdict, args.verdict) orelse
             return coordinator.refuse(arena, "verdict is approve or changes", .{});
         if (verdict == .none) return coordinator.refuse(arena, "verdict is approve or changes", .{});
@@ -384,7 +397,7 @@ pub const Coordinator = struct {
 
     const MsgArgs = struct { to: []const u8 = "", text: []const u8, call: bool = false, reply: i64 = 0, urgent: bool = false };
 
-    fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) anyerror!Result {
+    fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Result {
         var to = args.to;
         var asked: ?Call = null;
         if (args.reply != 0) {
@@ -425,7 +438,7 @@ pub const Coordinator = struct {
 
     /// Ends the turn in a wait: the runner reads `details_json` and ends with it; the run
     /// sleeps without a process.
-    fn wait(coordinator: *Coordinator, arena: Allocator, args: WaitArgs) anyerror!Result {
+    fn wait(coordinator: *Coordinator, arena: Allocator, args: WaitArgs) CallError!Result {
         const kind: run_module.WaitKind = if (args.mail) .message else if (args.ids.len == 1) .worker else if (args.seconds > 0 and args.ids.len == 0) .timer else .children;
         const arg = if (kind == .worker) args.ids[0] else "";
         const until = if (args.seconds > 0) coordinator.clock.wall_ms() + args.seconds * 1000 else 0;
@@ -438,7 +451,7 @@ pub const Coordinator = struct {
     const From = enum { runs, mail, plans };
     const QueryArgs = struct { from: []const u8, limit: u32 = 20 };
 
-    fn query(coordinator: *Coordinator, arena: Allocator, args: QueryArgs) anyerror!Result {
+    fn query(coordinator: *Coordinator, arena: Allocator, args: QueryArgs) CallError!Result {
         const from = std.meta.stringToEnum(From, args.from) orelse return coordinator.refuse(arena, "from is runs, mail or plans", .{});
         const limit = @min(args.limit, 200);
         var out: std.Io.Writer.Allocating = .init(arena);
@@ -492,7 +505,7 @@ pub const Coordinator = struct {
 const Call = struct { sender: []const u8, text: []const u8 };
 
 /// The call row `call_id`: who asked and what.
-fn call_of(db: db_module.Db, arena: Allocator, call_id: i64) anyerror!?Call {
+fn call_of(db: db_module.Db, arena: Allocator, call_id: i64) db_module.Error!?Call {
     var statement = try db.prepare("SELECT sender, text FROM mail WHERE id = ?1 AND call = 1");
     defer statement.finalize();
     try statement.bind_int(1, call_id);
@@ -501,7 +514,7 @@ fn call_of(db: db_module.Db, arena: Allocator, call_id: i64) anyerror!?Call {
 }
 
 /// The parent of run `id`; null for a session or an unknown run.
-fn parent_of(db: db_module.Db, arena: Allocator, id: []const u8) anyerror!?[]const u8 {
+fn parent_of(db: db_module.Db, arena: Allocator, id: []const u8) db_module.Error!?[]const u8 {
     var statement = try db.prepare("SELECT parent FROM run WHERE id = ?1 AND parent <> ''");
     defer statement.finalize();
     try statement.bind_text(1, id);
@@ -510,7 +523,7 @@ fn parent_of(db: db_module.Db, arena: Allocator, id: []const u8) anyerror!?[]con
 }
 
 /// Run `id` is a child of `parent` that ended done: a send to it resumes it.
-fn ended_child(db: db_module.Db, arena: Allocator, id: []const u8, parent: []const u8) anyerror!bool {
+fn ended_child(db: db_module.Db, arena: Allocator, id: []const u8, parent: []const u8) db_module.Error!bool {
     var statement = try db.prepare("SELECT data FROM run WHERE id = ?1");
     defer statement.finalize();
     try statement.bind_text(1, id);
@@ -520,7 +533,7 @@ fn ended_child(db: db_module.Db, arena: Allocator, id: []const u8, parent: []con
 }
 
 /// The consultant's end as the consult result; null while it runs.
-fn consult_end(db: db_module.Db, arena: Allocator, id: []const u8) anyerror!?Result {
+fn consult_end(db: db_module.Db, arena: Allocator, id: []const u8) (db_module.Error || std.Io.Writer.Error)!?Result {
     var statement = try db.prepare("SELECT data, answer FROM run WHERE id = ?1");
     defer statement.finalize();
     try statement.bind_text(1, id);
@@ -537,14 +550,14 @@ fn consult_end(db: db_module.Db, arena: Allocator, id: []const u8) anyerror!?Res
     return .{ .text = try std.fmt.allocPrint(arena, "consult: the consultant {s} ended {t}: {s}\n{s}", .{ id, run.state, why, footer.written() }), .failed = true };
 }
 
-fn parse(comptime T: type, arena: Allocator, args_json: []const u8) anyerror!T {
+fn parse(comptime T: type, arena: Allocator, args_json: []const u8) ArgsError!T {
     const text = if (args_json.len == 0) "{}" else args_json;
     return std.json.parseFromSliceLeaky(T, arena, text, .{ .ignore_unknown_fields = false, .allocate = .alloc_always });
 }
 
 /// Joins two worker-chain policies: the rules of both, so the result is never wider
 /// than either. Each text is `{"rules":[...]}` or empty.
-pub fn chain_policy(arena: Allocator, parent: []const u8, own: []const u8) anyerror![]const u8 {
+pub fn chain_policy(arena: Allocator, parent: []const u8, own: []const u8) ArgsError![]const u8 {
     if (own.len == 0) return parent;
     if (parent.len == 0) return own;
     const Layer = struct { rules: []const std.json.Value = &.{} };

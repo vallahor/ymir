@@ -33,6 +33,8 @@ pub const Bell = struct {
     pub fn wait(bell: *Bell, io: std.Io, timeout_ms: i64) bool {
         var buffer: [16]u8 = undefined;
         const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(@max(timeout_ms, 0)), .clock = .awake } };
+        // A timeout is the normal "no ring"; a socket failure answers the same, because the
+        // caller reads its row again after each wait.
         _ = bell.socket.receiveTimeout(io, &buffer, timeout) catch return false;
         // Drain what is already there without a wait.
         var drained: u32 = 0;
@@ -46,21 +48,23 @@ pub const Bell = struct {
     /// reader's slice reads the row anyway.
     pub fn ring(bell: *const Bell, io: std.Io, to_port: u16) void {
         const address = net.IpAddress.parseIp4("127.0.0.1", to_port) catch unreachable;
-        bell.socket.send(io, &address, "r") catch {};
+        bell.socket.send(io, &address, "r") catch |err|
+            std.log.debug("bell: the ring to port {d} failed: {t}", .{ to_port, err });
     }
 };
 
 /// Waits for a row: calls `found` until it gives a value, between bell waits of at most
 /// `SLICE_MS`, until `timeout_ms` passes. This one helper replaces every reply polling loop.
-/// `found` is `fn (context) anyerror!?T`.
+/// `found` is `fn (context) E!?T`.
 pub fn await_row(
     comptime T: type,
+    comptime E: type,
     io: std.Io,
     bell: *Bell,
     timeout_ms: i64,
     context: anytype,
-    comptime found: fn (@TypeOf(context)) anyerror!?T,
-) anyerror!?T {
+    comptime found: fn (@TypeOf(context)) E!?T,
+) E!?T {
     const start = std.Io.Timestamp.now(io, .awake);
     const rounds_max: u64 = @intCast(@divFloor(@max(timeout_ms, 0), 1) + 2);
     var round: u64 = 0;
@@ -94,7 +98,7 @@ test "workers bell: a ring wakes a wait; no ring times out" {
 const Box = struct {
     value: std.atomic.Value(u32) = .init(0),
 
-    fn get(box: *Box) anyerror!?u32 {
+    fn get(box: *Box) error{}!?u32 {
         const value = box.value.load(.acquire);
         return if (value == 0) null else value;
     }
@@ -113,9 +117,9 @@ test "workers bell: await_row returns the row after a ring, null after the timeo
     var bell = try Bell.open(io);
     defer bell.close(io);
     var box: Box = .{};
-    try testing.expectEqual(@as(?u32, null), try await_row(u32, io, &bell, 20, &box, Box.get));
+    try testing.expectEqual(@as(?u32, null), try await_row(u32, error{}, io, &bell, 20, &box, Box.get));
     const thread = try std.Thread.spawn(.{}, set_and_ring, .{ &box, bell.port() });
-    const got = try await_row(u32, io, &bell, 5000, &box, Box.get);
+    const got = try await_row(u32, error{}, io, &bell, 5000, &box, Box.get);
     thread.join();
     try testing.expectEqual(@as(?u32, 7), got);
 }

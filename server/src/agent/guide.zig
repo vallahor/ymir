@@ -627,6 +627,8 @@ fn quote(w: *Writer, text: []const u8) Writer.Error!void {
     try w.writeByte('"');
 }
 
+/// The object of `text`; null for text that is not a JSON object. No memory gives no guide
+/// either: the guide is optional.
 fn parse(arena: Allocator, text: []const u8) ?Value {
     const value = std.json.parseFromSliceLeaky(Value, arena, text, .{}) catch return null;
     if (value != .object) return null;

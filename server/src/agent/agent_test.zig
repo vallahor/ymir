@@ -726,7 +726,7 @@ test "agent core: the pin record survives in the pin store" {
     try pull(&h.native, &out, null);
     try h.finish();
     try testing.expect(std.mem.startsWith(u8, store.value, "{\"v\":2,\"model\":\"m\""));
-    var pin = prompt.Pin.of_record(testing.allocator, store.value).?;
+    var pin = (try prompt.Pin.of_record(testing.allocator, store.value)).?;
     defer pin.deinit();
     try testing.expectEqualStrings(prompt.HEAD_MAIN, pin.head);
 }

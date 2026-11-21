@@ -213,15 +213,19 @@ fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun)
 /// Opens the coordination tools of the runner: always for a worker, for a session when its
 /// project has project.db (the host serves the requests of a project whose scheduler is
 /// open). An oracle session acts for its main session (`sup:<main>`) with the oracle role:
-/// its replies come from main and main hears them. False: the runner has none; a failure is
-/// logged. `own_db` is the runner's session.db: the caller's context of a consult with
-/// `context=full`.
-fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, layout: *const paths.StateLayout, root: []const u8, launch: []const u8, session_id: []const u8, own_db: []const u8, worker_run: ?WorkerRun) bool {
+/// its replies come from main and main hears them. False: a session's project has no
+/// project.db, so the runner has none. `own_db` is the runner's session.db: the caller's
+/// context of a consult with `context=full`.
+fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, layout: *const paths.StateLayout, root: []const u8, launch: []const u8, session_id: []const u8, own_db: []const u8, worker_run: ?WorkerRun) OpenCoordinationError!bool {
     const os = paths.Os.native;
-    const project_db = paths.project_file(arena, os, root, .project_db) catch return false;
-    if (worker_run == null) std.Io.Dir.cwd().access(io, project_db, .{}) catch return false;
-    const planner_db = layout.file(arena, os, "planner.db") catch return false;
-    std.Io.Dir.cwd().createDirPath(io, layout.root) catch {};
+    const project_db = try paths.project_file(arena, os, root, .project_db);
+    if (worker_run == null) std.Io.Dir.cwd().access(io, project_db, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => |other| return other,
+    };
+    const planner_db = try layout.file(arena, os, "planner.db");
+    // The open of planner.db below reports a folder that is not there.
+    std.Io.Dir.cwd().createDirPath(io, layout.root) catch |err| std.log.warn("coordination: the state folder was not made: {t}", .{err});
     const caller: worker_tools.Caller = if (worker_run) |run_row| .{
         .id = run_row.id,
         .session = session_id,
@@ -230,32 +234,32 @@ fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: st
         .role = caller_role_of(run_row.agent),
         .plan = run_row.plan,
     } else if (oracle_source_of(arena, root, session_id)) |source| .{
-        .id = std.fmt.allocPrint(arena, "sup:{s}", .{source}) catch return false,
+        .id = try std.fmt.allocPrint(arena, "sup:{s}", .{source}),
         .session = session_id,
         .cwd = root,
         .role = .oracle,
     } else .{
-        .id = std.fmt.allocPrint(arena, "sup:{s}", .{session_id}) catch return false,
+        .id = try std.fmt.allocPrint(arena, "sup:{s}", .{session_id}),
         .session = session_id,
         .cwd = root,
     };
-    coordination.open(gpa, io, clock, .{
-        .project_db = arena.dupeSentinel(u8, project_db, 0) catch return false,
-        .planner_db = arena.dupeSentinel(u8, planner_db, 0) catch return false,
-        .server_db = arena.dupeSentinel(u8, layout.file(arena, os, server_db.FILE_NAME) catch return false, 0) catch return false,
+    try coordination.open(gpa, io, clock, .{
+        .project_db = try arena.dupeSentinel(u8, project_db, 0),
+        .planner_db = try arena.dupeSentinel(u8, planner_db, 0),
+        .server_db = try arena.dupeSentinel(u8, try layout.file(arena, os, server_db.FILE_NAME), 0),
         .caller = caller,
         .root = root,
         .session_db = own_db,
-    }) catch |err| {
-        std.log.warn("coordination: the tools did not open: {t}", .{err});
-        return false;
-    };
+    });
     return true;
 }
+
+const OpenCoordinationError = paths.Error || std.mem.Allocator.Error || std.Io.Dir.AccessError || Coordination.OpenError;
 
 /// Main's session id when session `session_id` is an oracle; null: it is not, or its
 /// session.db does not open yet.
 fn oracle_source_of(arena: std.mem.Allocator, root: []const u8, session_id: []const u8) ?[]const u8 {
+    // A path that does not form names no session.db: the session is no oracle yet.
     const db_path = session.db_path(arena, root, session_id) catch return null;
     const source = oracle_seed.source_of(arena, db_path) orelse return null;
     if (!runner_module.valid_session_id(source)) return null;
@@ -302,7 +306,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const launch = if (parsed.cwd) |cwd| paths.absolute(arena, os, current, cwd) catch return fail.send(out, session_id, "the session runner did not open: Project") else root;
     // A worker's run row: its prompt, its policy chain, its security mode and its role.
     const worker_run: ?WorkerRun = if (parsed.worker)
-        (worker_run_of(arena, root, session_id) catch null) orelse return fail.send(out, session_id, "the worker runner did not open: the run is not in project.db")
+        (worker_run_of(arena, root, session_id) catch |err| no_run: {
+            std.log.warn("runner: the run row did not read: {t}", .{err});
+            break :no_run null;
+        }) orelse return fail.send(out, session_id, "the worker runner did not open: the run is not in project.db")
     else
         null;
     const session_db: ?[]const u8 = if (parsed.session_db) |path| paths.absolute(arena, os, current, path) catch return fail.send(out, session_id, "the worker runner did not open: Session") else null;
@@ -376,7 +383,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .root = root,
         .environ = shell_env,
         .session_tools = &session_tools,
-    }, &mcp_stop);
+    }, &mcp_stop) catch |err| no_mcp: {
+        std.log.warn("mcp: no MCP server starts: {t}", .{err});
+        break :no_mcp null;
+    };
     defer if (mcp_servers) |servers| {
         servers.deinit();
         gpa.destroy(servers);
@@ -400,7 +410,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // The coordination tools; they outlive the session's catalog, which points at them.
     var coordination: Coordination = undefined;
     const own_db = session_db orelse try session.db_path(arena, root, session_id);
-    const coordinated = open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, launch, session_id, own_db, worker_run);
+    const coordinated = open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, launch, session_id, own_db, worker_run) catch |err| no_tools: {
+        std.log.warn("coordination: the tools did not open: {t}", .{err});
+        break :no_tools false;
+    };
     defer if (coordinated) coordination.deinit();
     // The test runners and the gate: the user's checks.json, then the project's, key by key.
     const checks_files = [_][]const u8{
@@ -539,7 +552,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     backend_agent.backend = runner.backend;
     var claude_session: ClaudeSession = .{ .db = runner.writer.db, .clock = system_clock.clock() };
     if (runner.backend == .@"claude-code") {
-        if (claude_session.load(arena)) |id| try claude_agent.set_session(id);
+        const stored_id = claude_session.load(arena) catch |err| no_id: {
+            std.log.warn("claude: the stored session id did not read: {t}", .{err});
+            break :no_id null;
+        };
+        if (stored_id) |id| try claude_agent.set_session(id);
         claude_agent.keep = claude_session.keep();
         claude_agent.set_settings(try claude_settings.build(gpa, &gate.policy));
         claude_agent.set_mode(gate.policy.mode);
@@ -698,7 +715,9 @@ fn owner_gone() void {
 fn wake_loop(context: ?*anyopaque) void {
     const loop: *loop_module.Loop = @ptrCast(@alignCast(context.?));
     // A full queue already wakes the loop; the poll timeout covers the lost token.
-    loop.post(AGENT_TOKEN) catch {};
+    loop.post(AGENT_TOKEN) catch |err| switch (err) {
+        error.QueueFull => {},
+    };
 }
 
 const ModelConfig = struct {
@@ -1078,7 +1097,7 @@ const Models = struct {
             models.native.pins = models.pins;
             models.native.log = models.log;
             // No memory for the block: the agent runs without it.
-            models.native.set_tooling_block(models.tooling_text) catch {};
+            models.native.set_tooling_block(models.tooling_text) catch |err| std.log.warn("runner: the tooling block is left out: {t}", .{err});
             if (models.tooling_source) |source| models.native.set_tooling_source(source);
             models.native_ready = true;
         }
@@ -1179,17 +1198,20 @@ const McpInputs = struct {
 /// Starts the trusted and enabled MCP servers of `root` from `<state>/mcp.db`, under the
 /// session's sandbox. Null: no store, no server, the store is not safe to use, or one server
 /// did not start (logged; then no server runs and the session goes on without MCP tools).
-fn start_mcp(gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, inputs: McpInputs, stop: *const std.atomic.Value(bool)) ?*mcp.servers.Servers {
-    const path = inputs.layout.file(arena, inputs.os, mcp.config.STORE_FILE) catch return null;
-    std.Io.Dir.cwd().access(io, path, .{}) catch return null;
-    const path_z = arena.dupeSentinel(u8, path, 0) catch return null;
+fn start_mcp(gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, inputs: McpInputs, stop: *const std.atomic.Value(bool)) StartMcpError!?*mcp.servers.Servers {
+    const path = try inputs.layout.file(arena, inputs.os, mcp.config.STORE_FILE);
+    std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => |other| return other,
+    };
+    const path_z = try arena.dupeSentinel(u8, path, 0);
     var refusal: store.Refusal = .{};
     var db = mcp.config.open_store(path_z, &refusal) catch |err| {
         std.log.warn("mcp: the store {s} is not used: {t}", .{ path, err });
         return null;
     };
     defer db.close();
-    const rows = mcp.config.load_enabled(arena, db, inputs.root) catch return null;
+    const rows = try mcp.config.load_enabled(arena, db, inputs.root);
     if (rows.len == 0) return null;
     var configs: [mcp.config.CONFIGS_MAX]mcp.config.Server = undefined;
     var count: usize = 0;
@@ -1200,16 +1222,14 @@ fn start_mcp(gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Al
         };
         count += 1;
     }
-    const servers = gpa.create(mcp.servers.Servers) catch return null;
+    const servers = try gpa.create(mcp.servers.Servers);
+    errdefer gpa.destroy(servers);
     const session_tools = inputs.session_tools;
     const sandbox: mcp.stdio.Sandbox = .{
         .guard = &session_tools.guard,
         .profile = if (session_tools.profiles[0]) |*profile| profile else null,
     };
-    servers.start(gpa, io, clock, configs[0..count], sandbox, .{}, mcp.servers.STARTUP_TIMEOUT_MS, stop) catch {
-        gpa.destroy(servers);
-        return null;
-    };
+    try servers.start(gpa, io, clock, configs[0..count], sandbox, .{}, mcp.servers.STARTUP_TIMEOUT_MS, stop);
     if (servers.failure()) |failed| {
         std.log.warn("mcp: no MCP server starts: the server {s} did not start: {s}", .{ failed.id, failed.why });
         servers.deinit();
@@ -1218,6 +1238,8 @@ fn start_mcp(gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Al
     }
     return servers;
 }
+
+const StartMcpError = paths.Error || std.mem.Allocator.Error || std.Io.Dir.AccessError || sqlite.Error;
 
 /// The most environment entries a shell gets.
 const ENV_MAX = 4096;
@@ -1395,13 +1417,12 @@ const ClaudeSession = struct {
     }
 
     /// The stored id; null: none.
-    fn load(claude_session: *ClaudeSession, arena: std.mem.Allocator) ?[]const u8 {
-        var statement = claude_session.db.prepare("SELECT value FROM setting WHERE key = ?") catch return null;
+    fn load(claude_session: *ClaudeSession, arena: std.mem.Allocator) (sqlite.Error || std.mem.Allocator.Error)!?[]const u8 {
+        var statement = try claude_session.db.prepare("SELECT value FROM setting WHERE key = ?");
         defer statement.finalize();
-        statement.bind_text(1, CLAUDE_SESSION_KEY) catch return null;
-        const row = statement.step() catch return null;
-        if (!row) return null;
-        const text = arena.dupe(u8, statement.column_text(0)) catch return null;
+        try statement.bind_text(1, CLAUDE_SESSION_KEY);
+        if (!try statement.step()) return null;
+        const text = try arena.dupe(u8, statement.column_text(0));
         return settings_layers.plain_string(text);
     }
 
@@ -1410,13 +1431,18 @@ const ClaudeSession = struct {
         const claude_session: *ClaudeSession = @ptrCast(@alignCast(context.?));
         var buffer: [512]u8 = undefined;
         var text: std.Io.Writer = .fixed(&buffer);
+        // An id too long for the buffer is not a Claude id: nothing is kept.
         codec.write_string(&text, id) catch return;
-        var statement = claude_session.db.prepare("INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)") catch return;
+        claude_session.write_id(text.buffered()) catch |err| std.log.warn("claude: the session id was not stored: {t}", .{err});
+    }
+
+    fn write_id(claude_session: *ClaudeSession, value: []const u8) sqlite.Error!void {
+        var statement = try claude_session.db.prepare("INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)");
         defer statement.finalize();
-        statement.bind_text(1, CLAUDE_SESSION_KEY) catch return;
-        statement.bind_text(2, text.buffered()) catch return;
-        statement.bind_int(3, claude_session.clock.wall_ms()) catch return;
-        _ = statement.step() catch {};
+        try statement.bind_text(1, CLAUDE_SESSION_KEY);
+        try statement.bind_text(2, value);
+        try statement.bind_int(3, claude_session.clock.wall_ms());
+        _ = try statement.step();
     }
 };
 
@@ -1428,6 +1454,7 @@ const PinKv = struct {
         return .{ .context = kv, .get_fn = get, .put_fn = put };
     }
 
+    /// Null: no record. A failed read is a miss too: the next request is a cold prefix.
     fn get(context: ?*anyopaque, gpa: std.mem.Allocator, key: []const u8) ?[]u8 {
         const kv: *PinKv = @ptrCast(@alignCast(context.?));
         var statement = kv.db.prepare("SELECT value FROM kv WHERE key = ?") catch return null;
@@ -1441,11 +1468,15 @@ const PinKv = struct {
     /// Best effort: a lost record costs one cold prefix in the next process.
     fn put(context: ?*anyopaque, key: []const u8, value: []const u8) void {
         const kv: *PinKv = @ptrCast(@alignCast(context.?));
-        var statement = kv.db.prepare("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value") catch return;
+        kv.write(key, value) catch |err| std.log.warn("runner: the pin record was not stored: {t}", .{err});
+    }
+
+    fn write(kv: *PinKv, key: []const u8, value: []const u8) sqlite.Error!void {
+        var statement = try kv.db.prepare("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value");
         defer statement.finalize();
-        statement.bind_text(1, key) catch return;
-        statement.bind_text(2, value) catch return;
-        _ = statement.step() catch {};
+        try statement.bind_text(1, key);
+        try statement.bind_text(2, value);
+        _ = try statement.step();
     }
 };
 
@@ -1501,7 +1532,7 @@ const Input = struct {
     }
 
     fn deinit(input: *Input, gpa: std.mem.Allocator) void {
-        if (!IS_WINDOWS and !input.seekable) input.loop.unwatch_fd(0) catch {};
+        if (!IS_WINDOWS and !input.seekable) input.loop.unwatch_fd(0) catch |err| std.log.warn("runner: stdin was not unwatched: {t}", .{err});
         // On Windows the detached thread may still hold the buffer: the process ends next.
         if (!IS_WINDOWS) input.pending.deinit(gpa);
     }
@@ -1522,8 +1553,10 @@ const Input = struct {
         std.mem.copyForwards(u8, input.pending.items[0 .. input.pending.items.len - taken], input.pending.items[taken..]);
         input.pending.shrinkRetainingCapacity(input.pending.items.len - taken);
         if (taken > 0) input.room.signal(input.io);
-        // Bytes left over wait for the next post.
-        if (input.pending.items.len > 0) input.loop.post(STDIN_TOKEN) catch {};
+        // Bytes left over wait for the next post; a full queue already wakes the loop.
+        if (input.pending.items.len > 0) input.loop.post(STDIN_TOKEN) catch |err| switch (err) {
+            error.QueueFull => {},
+        };
         return input.eof and input.pending.items.len == 0;
     }
 
@@ -1543,7 +1576,10 @@ const Input = struct {
                 const moved = @min(room, count - offset);
                 input.pending.appendSliceAssumeCapacity(buffer[offset .. offset + moved]);
                 offset += moved;
-                input.loop.post(STDIN_TOKEN) catch {};
+                // A full queue already wakes the loop.
+                input.loop.post(STDIN_TOKEN) catch |err| switch (err) {
+                    error.QueueFull => {},
+                };
                 if (offset == count) break;
                 input.room.waitUncancelable(input.io, &input.mutex);
             }
@@ -1576,14 +1612,14 @@ test "runner process: the coordination caller has the role of the run's agent; a
     };
     for (cases) |case| {
         var coordination: Coordination = undefined;
-        try testing.expect(open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, root, "yw_1", "", .{ .id = "yw_1", .agent = case.agent }));
+        try testing.expect(try open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, root, "yw_1", "", .{ .id = "yw_1", .agent = case.agent }));
         defer coordination.deinit();
         try testing.expectEqual(case.role, coordination.coordinator.caller.role);
         try testing.expectEqualStrings("yw_1", coordination.coordinator.caller.id);
     }
     // A session runner calls as `sup:<session>`, with the role of main.
     var coordination: Coordination = undefined;
-    try testing.expect(open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, root, "s_1", "", null));
+    try testing.expect(try open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, root, "s_1", "", null));
     defer coordination.deinit();
     try testing.expectEqual(worker_tools.Role.main, coordination.coordinator.caller.role);
     try testing.expectEqualStrings("sup:s_1", coordination.coordinator.caller.id);
@@ -2093,7 +2129,7 @@ const CoordinationRig = struct {
         rig.home = try std.fs.path.join(arena, &.{ rig.base, "home" });
         rig.layout = .{ .root = try std.fs.path.join(arena, &.{ rig.base, "state" }), .settings_file = "" };
         rig.session_id = run_row.id;
-        if (!open_coordination(&rig.coordination, testing.allocator, io, rig.system_clock.clock(), arena, &rig.layout, rig.root, rig.root, rig.session_id, "", run_row)) return error.NoCoordination;
+        if (!try open_coordination(&rig.coordination, testing.allocator, io, rig.system_clock.clock(), arena, &rig.layout, rig.root, rig.root, rig.session_id, "", run_row)) return error.NoCoordination;
     }
 
     fn deinit(rig: *CoordinationRig) void {
