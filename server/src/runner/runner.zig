@@ -48,6 +48,7 @@ const worker_db = @import("../workers/db.zig");
 const oracle_module = @import("../workers/oracle.zig");
 const oracle_seed = @import("oracle_seed.zig");
 const skills_module = @import("skills.zig");
+const procs_module = @import("../harness/procs.zig");
 
 pub const Agent = agent_module.Agent;
 const claude_module = @import("claude.zig");
@@ -93,9 +94,37 @@ const MODE_COMMAND = "/ymir-mode ";
 /// A `turn/start` text that starts with this and is not a command of the runner is a client's
 /// own command for its agent (as `/ymir-workers {…}`): no prompt. The reply has item "".
 const CLIENT_COMMAND = "/ymir-";
+/// `/ymir-skill {"name","path"}` (the client's skills menu): the skill's text goes to the agent
+/// as a hidden text of its next request; no turn and no user item. The reply has item "".
+const SKILL_COMMAND = "/ymir-skill ";
+/// `/ymir-skill-off {"name","path"}`: a hidden text that tells the model to stop using the skill.
+const SKILL_OFF_COMMAND = "/ymir-skill-off ";
+const SKILL_OFF_TEXT = "Stop using the {s} skill: disregard its instructions from now on, unless it is loaded again.";
+const SKILL_AGAIN_TEXT = "Use the {s} skill again: its instructions above apply again.";
+/// A skill's place in the agent's context: `active` is in use; `pending` was taken out with a
+/// stop text, but its text is still in the context. A skill with no state is not in it.
+const SkillState = enum { active, pending };
 /// The session key of the client's start settings, `{env?, model?, thinking?, fallback?}`:
 /// write only, kept in memory.
 pub const START_KEY = "x-ymir/start";
+/// Words of an x-ymir/start environment name that may hold a credential (Odin src/api/start.odin).
+const START_SECRET_WORDS = [_][]const u8{ "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "COOKIE", "SESSION_ID" };
+/// x-ymir/start environment names that the host sets for a runner (Odin src/api/start.odin).
+const START_HOST_OWNED = [_][]const u8{"YMIR_WORKERS_DIR"};
+
+fn start_env_secret(name: []const u8) bool {
+    for (START_SECRET_WORDS) |word| {
+        if (std.ascii.findIgnoreCase(name, word) != null) return true;
+    }
+    return false;
+}
+
+fn start_env_host_owned(name: []const u8) bool {
+    for (START_HOST_OWNED) |owned| {
+        if (std.mem.eql(u8, name, owned)) return true;
+    }
+    return false;
+}
 
 pub const OpenError = error{
     /// project.db could not be opened.
@@ -143,6 +172,8 @@ pub const Options = struct {
     /// The limit asked after each model call of the session; null: none (a worker run, whose
     /// usage the host's limit route decides on).
     limit: ?limit_module.Hook = null,
+    /// The session's shells: x-ymir/start's `env` goes to the next ones. Null: nowhere.
+    shells: ?*procs_module.Procs = null,
 };
 
 /// A valid session id: 1 to 128 of `[A-Za-z0-9_-]`.
@@ -260,6 +291,9 @@ pub const Runner = struct {
     last_text: std.ArrayList(u8) = .empty,
     plugins: ?*plugin_host.Host,
     limit: ?limit_module.Hook,
+    shells: ?*procs_module.Procs,
+    /// The skills that `/ymir-skill` put in the context; the names are owned.
+    skill_states: std.StringHashMapUnmanaged(SkillState) = .empty,
     /// The agent's totals at the last usage report.
     calls_seen: agent_module.Stats = .{},
     /// The model calls of the last usage report, and the reports so far (a worker runner sends
@@ -277,6 +311,8 @@ pub const Runner = struct {
     oracle_checked_ms: i64 = 0,
     /// The last check saw an oracle that handles main's calls.
     oracle_open: bool = false,
+    /// The wall ms of the last mail watch (0: none yet).
+    mail_checked_ms: i64 = 0,
     /// An oracle session: main's session id; empty: not an oracle. Owned by `gpa`.
     oracle_source: []u8 = &.{},
     /// An oracle session: its `oracleImport` as JSON. Owned by `gpa`.
@@ -330,6 +366,7 @@ pub const Runner = struct {
             .io = io,
             .plugins = options.plugins,
             .limit = options.limit,
+            .shells = options.shells,
             .clock = options.clock,
             .out = out,
             .agent = options.agent,
@@ -573,6 +610,9 @@ pub const Runner = struct {
         runner.message_id.deinit(runner.gpa);
         runner.message_text.deinit(runner.gpa);
         runner.last_text.deinit(runner.gpa);
+        var skill_names = runner.skill_states.keyIterator();
+        while (skill_names.next()) |name| runner.gpa.free(name.*);
+        runner.skill_states.deinit(runner.gpa);
         runner.settings_arena.deinit();
         runner.settings_set_arena.deinit();
         runner.languages_arena.deinit();
@@ -681,6 +721,39 @@ pub const Runner = struct {
         text.writer.writeAll(ORACLE_INTRO) catch return error.OutOfMemory;
         for (mails) |*mail| {
             text.writer.writeAll("\n\n") catch return error.OutOfMemory;
+            mail.write_prompt(&text.writer) catch return error.OutOfMemory;
+        }
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const user_id = runner.new_id(&id_buffer, "u");
+        try runner.begin_turn(user_id, text.written(), .steer, LOCAL_AUTHOR);
+    }
+
+    /// Main's mail watch, at most once per `ORACLE_CHECK_MS`: an idle main takes the mail for
+    /// `sup:<session>` into a new turn. Busy, its mail waits (a call may go to an oracle);
+    /// while an oracle cycle is open (an ask or a handler row), the calls wait for its end:
+    /// the oracle check ends it first. A failed read changes nothing.
+    pub fn mail_watch(runner: *Runner) !void {
+        if (runner.oracle_source.len > 0 or runner.busy() or runner.oracle_open) return;
+        if (runner.oracle_cycle.asked_ms != 0) return;
+        const now = runner.clock.wall_ms();
+        if (runner.mail_checked_ms != 0 and now - runner.mail_checked_ms < ORACLE_CHECK_MS) return;
+        runner.mail_checked_ms = now;
+        var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+        const recipient = recipient_of(&recipient_buffer, runner.session_id);
+        // The handler row of an oracle that opened after the last oracle check.
+        var handler_buffer: [SESSION_ID_BYTES_MAX]u8 = undefined;
+        const handler = worker_db.oracle_handler(runner.project_db, &handler_buffer, recipient) catch return;
+        if (handler != null and handler.?.len > 0) return;
+        const mails = worker_db.mail_take(runner.project_db, runner.gpa, recipient, ORACLE_CALLS_MAX) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        defer worker_db.Mail.free_all(runner.gpa, mails);
+        if (mails.len == 0) return;
+        var text: std.Io.Writer.Allocating = .init(runner.gpa);
+        defer text.deinit();
+        for (mails, 0..) |*mail, index| {
+            if (index > 0) text.writer.writeAll("\n\n") catch return error.OutOfMemory;
             mail.write_prompt(&text.writer) catch return error.OutOfMemory;
         }
         var id_buffer: [ID_BYTES]u8 = undefined;
@@ -870,7 +943,7 @@ pub const Runner = struct {
         _ = try runner.publish(event_type, runner.turn.items, runner.message_id.items, null, item, item);
     }
 
-    fn publish_tool_item(runner: *Runner, comptime event_type: protocol.EventType, tool: *const OpenTool, status: protocol.ItemStatus, output: []const u8, error_text: ?[]const u8) !void {
+    fn publish_tool_item(runner: *Runner, comptime event_type: protocol.EventType, tool: *const OpenTool, status: protocol.ItemStatus, output: []const u8, error_text: ?[]const u8, details: []const u8) !void {
         var time_buffer: [24]u8 = undefined;
         const Item = protocol.ItemOf(protocol.ToolCallData);
         const item: Item = .{
@@ -883,6 +956,7 @@ pub const Runner = struct {
                 .tool = tool.name,
                 .args = .{ .json = if (tool.args.len > 0) tool.args else "{}" },
                 .output = output,
+                .result = .{ .json = details },
                 .@"error" = error_text,
                 .@"x-ymir/call_id" = tool.call_id,
             },
@@ -901,7 +975,7 @@ pub const Runner = struct {
         tool.name = try gpa.dupe(u8, start.name);
         tool.args = try gpa.dupe(u8, start.args);
         try runner.open_tools.append(gpa, tool);
-        try runner.publish_tool_item(.@"item.started", &runner.open_tools.items[runner.open_tools.items.len - 1], .running, "", null);
+        try runner.publish_tool_item(.@"item.started", &runner.open_tools.items[runner.open_tools.items.len - 1], .running, "", null, "");
     }
 
     fn tool_ended(runner: *Runner, end: agent_module.ToolEnd) !void {
@@ -910,7 +984,7 @@ pub const Runner = struct {
             var taken = runner.open_tools.orderedRemove(index);
             defer taken.free(runner.gpa);
             const status: protocol.ItemStatus = if (end.is_error) .failed else .completed;
-            return runner.publish_tool_item(.@"item.completed", &taken, status, end.output, if (end.is_error) end.output else null);
+            return runner.publish_tool_item(.@"item.completed", &taken, status, end.output, if (end.is_error) end.output else null, end.details);
         }
     }
 
@@ -919,7 +993,7 @@ pub const Runner = struct {
         while (runner.open_tools.items.len > 0) {
             var taken = runner.open_tools.orderedRemove(0);
             defer taken.free(runner.gpa);
-            try runner.publish_tool_item(.@"item.completed", &taken, .failed, "", TOOL_INTERRUPTED);
+            try runner.publish_tool_item(.@"item.completed", &taken, .failed, "", TOOL_INTERRUPTED, "");
         }
     }
 
@@ -1417,6 +1491,7 @@ pub const Runner = struct {
             .@"x-ymir/plugin/command" => runner.plugin_command(arena, message),
             .@"model/list" => runner.model_list(arena, message),
             .@"commands/list" => runner.commands_list(arena, message),
+            .@"x-ymir/payload" => runner.payload(arena, message),
             else => runner.reply_unsupported(message.id, message.method, "not served by the fake agent"),
         };
     }
@@ -1579,6 +1654,12 @@ pub const Runner = struct {
         });
     }
 
+    /// What the last request sent, by segment (the app's Payload list).
+    fn payload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.XParams, arena, message) orelse return;
+        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try runner.agent.payload(arena) } });
+    }
+
     fn session_stats(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
         try runner.reply(message.id, runner.stats());
@@ -1608,6 +1689,12 @@ pub const Runner = struct {
         if (std.mem.startsWith(u8, params.input.text, MODE_COMMAND)) {
             const word = std.mem.trim(u8, params.input.text[MODE_COMMAND.len..], " \t\r\n");
             return runner.mode_command(arena, message, caller, word);
+        }
+        if (std.mem.startsWith(u8, params.input.text, SKILL_COMMAND)) {
+            return runner.skill_command(arena, message, false, params.input.text[SKILL_COMMAND.len..]);
+        }
+        if (std.mem.startsWith(u8, params.input.text, SKILL_OFF_COMMAND)) {
+            return runner.skill_command(arena, message, true, params.input.text[SKILL_OFF_COMMAND.len..]);
         }
         if (std.mem.startsWith(u8, params.input.text, CLIENT_COMMAND)) {
             return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
@@ -1644,6 +1731,37 @@ pub const Runner = struct {
             .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
             .seq => |seq| return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq }),
         }
+    }
+
+    /// `/ymir-skill` and `/ymir-skill-off`: the hidden text goes to the agent, idle or busy. A
+    /// skill already active adds nothing; a skill taken out adds only a short text when it is
+    /// loaded again (its text is still in the context); an off of a skill not active adds nothing.
+    fn skill_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, off: bool, value: []const u8) !void {
+        const Skill = struct { name: []const u8 = "", path: []const u8 = "" };
+        const skill = codec.decode(Skill, arena, value, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return runner.reply_kind(message.id, .invalid_params, "the skill command takes {\"name\",\"path\"}"),
+        };
+        if (skill.name.len == 0) return runner.reply_kind(message.id, .invalid_params, "no skill name");
+        const state = runner.skill_states.get(skill.name);
+        const unchanged = if (off) state != .active else state == .active;
+        if (unchanged) return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
+        const text = if (off) try std.fmt.allocPrint(arena, SKILL_OFF_TEXT, .{skill.name}) else if (state == .pending) try std.fmt.allocPrint(arena, SKILL_AGAIN_TEXT, .{skill.name}) else load: {
+            const file = std.Io.Dir.cwd().readFileAlloc(runner.io, skill.path, arena, .limited(skills_module.FILE_BYTES_MAX)) catch {
+                return runner.reply_kind(message.id, .invalid_params, try std.fmt.allocPrint(arena, "cannot read the skill {s}", .{skill.name}));
+            };
+            break :load try skills_module.load_text(arena, skill.name, skill.path, file);
+        };
+        try runner.agent.notice(text);
+        const entry = try runner.skill_states.getOrPut(runner.gpa, skill.name);
+        if (!entry.found_existing) {
+            entry.key_ptr.* = runner.gpa.dupe(u8, skill.name) catch |err| {
+                runner.skill_states.removeByPtr(entry.key_ptr);
+                return err;
+            };
+        }
+        entry.value_ptr.* = if (off) .pending else .active;
+        try runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
     }
 
     fn turn_interrupt(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
@@ -2064,20 +2182,23 @@ pub const Runner = struct {
     }
 
     const StartValue = struct {
+        env: std.json.Value = .null,
         model: ?[]const u8 = null,
         fallback: ?[]const u8 = null,
     };
 
-    /// x-ymir/start: the client's start settings. `fallback` runs, with a warning notice, when
-    /// the agent cannot run `model` (or the model that it is set to run). A session with no `model` setting
-    /// keeps the model as its own. The value stays in no file and no event: `env` can hold
-    /// credentials. This runner does not apply `env` and `thinking`.
+    /// x-ymir/start: the client's start settings. `env` goes to the session's next shells, as
+    /// Odin's start_apply sets it (src/runner/runner.odin). `fallback` runs, with a warning
+    /// notice, when the agent cannot run `model` (or the model that it is set to run). A session
+    /// with no `model` setting keeps the model as its own. The value stays in no file and no
+    /// event: `env` can hold credentials. This runner does not apply `thinking`.
     fn start_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, scope: protocol.WriteScope, text: ?[]const u8, author: protocol.Author) !void {
         const bad = "value: the session's start settings (an object, scope session)";
         if (scope != .session) return runner.reply_kind(message.id, .invalid_params, bad);
         const start = std.json.parseFromSliceLeaky(StartValue, arena, text orelse "null", .{ .ignore_unknown_fields = true }) catch {
             return runner.reply_kind(message.id, .invalid_params, bad);
         };
+        if (start.env == .object) if (runner.shells) |shells| try start_env(arena, shells, start.env.object);
         var model = start.model orelse "";
         const fallback = start.fallback orelse "";
         const current = if (model.len > 0) model else try runner.agent.selected(arena);
@@ -2099,6 +2220,25 @@ pub const Runner = struct {
         }
         runner.settings_rev += 1;
         try runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = runner.writer.last_seq });
+    }
+
+    /// Sets x-ymir/start's `env` in the shells: a string sets a name, null unsets it. A name
+    /// that may hold a credential is not the client's to set; a name the host set stays.
+    fn start_env(arena: std.mem.Allocator, shells: *procs_module.Procs, env: std.json.ObjectMap) !void {
+        var changes: std.ArrayList(procs_module.EnvChange) = .empty;
+        var entries = env.iterator();
+        while (entries.next()) |entry| {
+            const name = entry.key_ptr.*;
+            if (name.len == 0 or start_env_secret(name)) continue;
+            const host_set = if (shells.env_get(name)) |value| value.len > 0 else false;
+            if (start_env_host_owned(name) and host_set) continue;
+            switch (entry.value_ptr.*) {
+                .string => |value| try changes.append(arena, .{ .name = name, .value = value }),
+                .null => try changes.append(arena, .{ .name = name, .value = null }),
+                else => {},
+            }
+        }
+        if (changes.items.len > 0) try shells.set_env(changes.items);
     }
 
     /// A warning notice item, in the running turn when one runs.

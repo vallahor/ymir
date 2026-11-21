@@ -110,6 +110,25 @@ test "harness procs: output, exit code and the warm shell" {
     try testing.expectEqualStrings("", second.output);
 }
 
+test "harness procs: a new environment reaches the next shell; the warm shell of the old one goes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+
+    try fixture.wait_warm(1);
+    try fixture.procs.set_env(&.{ .{ .name = "YMIR_PROBE", .value = "a" }, .{ .name = "HOME", .value = null } });
+    try testing.expectEqualStrings("a", fixture.procs.env_get("YMIR_PROBE").?);
+    try testing.expect(fixture.procs.env_get("HOME") == null);
+    const set = try fixture.run(.{ .command = "echo \"$YMIR_PROBE ${HOME-unset}\"" });
+    try testing.expectEqualStrings("a unset\n", set.output);
+    // A later change keeps the earlier ones; null unsets.
+    try fixture.procs.set_env(&.{.{ .name = "YMIR_PROBE", .value = null }});
+    const unset = try fixture.run(.{ .command = "echo \"${YMIR_PROBE-unset} ${PATH:+path}\"" });
+    try testing.expectEqualStrings("unset path\n", unset.output);
+}
+
 test "harness procs: a time limit, an interrupt and a missing program" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;

@@ -456,11 +456,15 @@ test "codemode helpers: the coordination helpers bind through the interface pass
     var stop: std.atomic.Value(bool) = .init(false);
     try testing.expectEqual(names.len, helpers.COORDINATION.len);
     for (names) |name| {
+        // msg is a tool of the fake: it serves the helper (below).
+        if (std.mem.eql(u8, name, "msg")) continue;
         var fake: Fake = .{ .arena = arena };
         const source = try std.fmt.allocPrint(arena, "return select(2, pcall({s}, {{}}))", .{name});
         const result = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{ .stop = &stop });
-        // a built-in helper names the script line that called it
-        try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "[string \"codemode\"]:1: {s}: not available in this server yet", .{name}), result.text);
+        // a built-in helper names the script line that called it; the arguments are checked
+        // before the call, as Odin's coord helpers do (cm_lib control.odin: fields, then the tool)
+        const expected = if (std.mem.eql(u8, name, "claim")) helpers.CLAIM_USAGE else try std.fmt.allocPrint(arena, "{s}: not available in this server yet", .{name});
+        try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "[string \"codemode\"]:1: {s}", .{expected}), result.text);
     }
     var desk: Desk = .{ .arena = arena };
     var fake: Fake = .{ .arena = arena };
@@ -468,6 +472,17 @@ test "codemode helpers: the coordination helpers bind through the interface pass
     try testing.expectEqualStrings("3 queued {\"id\":3,\"state\":\"queued\"}", result.text);
     try testing.expectEqualStrings("msg {\"text\":\"hi\",\"to\":\"w1\"}", desk.seen);
     try testing.expectEqualStrings("", fake.calls.items);
+    // Without the interface, the catalog's tool of the same name serves the helper.
+    {
+        var tools_fake: Fake = .{ .arena = arena };
+        const served = try codemode.run(testing.allocator, arena, tools_fake.catalog(), "return msg{to='w1', text='hi'}", .{ .stop = &stop });
+        try testing.expect(std.mem.find(u8, served.text, "not available") == null);
+        try testing.expect(std.mem.find(u8, tools_fake.calls.items, "msg {\"text\":\"hi\",\"to\":\"w1\"}") != null);
+    }
+    // start{} takes the name a start without a step needs.
+    const named = try codemode.run(testing.allocator, arena, fake.catalog(), "return start{task='build it', name='builder', model='m/x', worktree=false, lessons='off'}.run", .{ .stop = &stop, .coordination = desk.coordination() });
+    try testing.expect(std.mem.find(u8, named.text, "unknown field") == null);
+    try testing.expectEqualStrings("start {\"lessons\":\"off\",\"model\":\"m/x\",\"name\":\"builder\",\"task\":\"build it\",\"worktree\":false}", desk.seen);
 }
 
 test "codemode helpers: an empty list of a helper is [], a plain empty table is {}" {

@@ -270,6 +270,41 @@ test "workers tools: plan, close and review keep the acceptance gate" {
     try testing.expect(std.mem.find(u8, last.text, "the plan ended") != null);
 }
 
+test "workers tools: msg to an ended child resumes it; to a running one it is mail" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    _ = try rig.go("return tools.start{task=\"build it\", name=\"builder\"}");
+    const id = try rig.arena.allocator().dupe(u8, rig.scheduler.actor.get(0).id);
+    const script = try std.fmt.allocPrint(rig.arena.allocator(), "return tools.msg{{to=\"{s}\", text=\"one more line\"}}", .{id});
+    // "supervisor" is the caller's parent; a session has none.
+    const no_parent = try rig.go("return tools.msg({to=\"supervisor\", text=\"hi\"}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, no_parent.text, "has no supervisor") != null);
+    rig.coordinator.caller.id = id;
+    const up = try rig.go("return tools.msg{to=\"supervisor\", text=\"which color?\", call=true}");
+    try testing.expect(std.mem.find(u8, up.text, "queued to sup:s1") != null);
+    rig.coordinator.caller.id = "sup:s1";
+    // Running: plain mail.
+    const sent = try rig.go(script);
+    try testing.expect(std.mem.startsWith(u8, sent.text, "message ") and std.mem.find(u8, sent.text, " queued to ") != null);
+    // Its turn ends (its task asks for no report{}, so no nudge): done.
+    try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .done = "a" } } });
+    try testing.expectEqual(run_module.State.done, rig.scheduler.actor.get(0).state);
+    const resumed = try rig.go(try std.fmt.allocPrint(rig.arena.allocator(), "local t = tools.msg{{to=\"{s}\", text=\"one more line\"}} return t..'|'..json.encode(outcome())", .{id}));
+    try testing.expect(!resumed.failed);
+    // Odin's bytes (coord.odin msg): the text, then the details {resumed, text}.
+    const line = try std.fmt.allocPrint(rig.arena.allocator(), "{s} had ended: resumed with the message. Done: resume {s}.", .{ id, id });
+    try testing.expectEqualStrings(try std.fmt.allocPrint(rig.arena.allocator(), "{s}|{{\"resumed\":\"{s}\",\"text\":\"{s}\"}}", .{ line, id, line }), resumed.text);
+    try testing.expectEqual(run_module.State.running, rig.scheduler.actor.get(0).state);
+    try testing.expectEqualStrings("one more line", rig.scheduler.actor.get(0).resume_text);
+    // Another caller's ended run is not resumed: plain mail.
+    try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .done = "c" } } });
+    rig.coordinator.caller.id = "sup:s2";
+    const other = try rig.go(script);
+    try testing.expect(std.mem.startsWith(u8, other.text, "message ") and std.mem.find(u8, other.text, " queued to ") != null);
+    try testing.expectEqual(run_module.State.done, rig.scheduler.actor.get(0).state);
+}
+
 test "workers tools: msg call and reply; wait ends the turn with its kind; query reads rows" {
     var rig: Rig = undefined;
     try rig.init();

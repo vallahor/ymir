@@ -127,6 +127,25 @@ pub fn field(arena: std.mem.Allocator, text: []const u8, key: []const u8) ![]con
     return "";
 }
 
+/// A SKILL.md's text after its frontmatter, trimmed.
+pub fn body(text: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, text, "---")) return std.mem.trim(u8, text, " \t\r\n");
+    const end = std.mem.find(u8, text[3..], "\n---") orelse return std.mem.trim(u8, text, " \t\r\n");
+    var rest = text[3 + end + 4 ..];
+    // The rest of the closing `---` line.
+    if (std.mem.findScalar(u8, rest, '\n')) |newline| {
+        if (std.mem.trim(u8, rest[0..newline], " \t\r").len == 0) rest = rest[newline + 1 ..];
+    }
+    return std.mem.trim(u8, rest, " \t\r\n");
+}
+
+/// The text that loads a skill into the model's context: its name, its file, the folder that
+/// its references are relative to, and its body. In `arena`.
+pub fn load_text(arena: std.mem.Allocator, name: []const u8, path: []const u8, file: []const u8) error{OutOfMemory}![]const u8 {
+    const folder = std.fs.path.dirname(path) orelse ".";
+    return std.fmt.allocPrint(arena, "<skill name=\"{s}\" location=\"{s}\">\nReferences are relative to {s}.\n\n{s}\n</skill>", .{ name, path, folder, body(file) });
+}
+
 const testing = std.testing;
 
 fn put(dir: std.Io.Dir, path: []const u8, data: []const u8) !void {
@@ -144,6 +163,15 @@ test "skills field: plain, quoted, folded and missing values" {
     try testing.expectEqualStrings("x", try field(arena, text, "names"));
     try testing.expectEqualStrings("", try field(arena, text, "missing"));
     try testing.expectEqualStrings("", try field(arena, "name: no frontmatter\n", "name"));
+}
+
+test "skills load text: the body after the frontmatter, with the name, the file and its folder" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("BODY\nmore", body("---\nname: x\n---\n\nBODY\nmore\n"));
+    try testing.expectEqualStrings("plain", body("  plain\n"));
+    try testing.expectEqualStrings("<skill name=\"x\" location=\"/s/x/SKILL.md\">\nReferences are relative to /s/x.\n\nBODY\n</skill>", try load_text(arena, "x", "/s/x/SKILL.md", "---\nname: x\n---\nBODY\n"));
 }
 
 test "skills list: project folders up to .git, then home; the nearer name wins; groups; hidden and deep folders skipped" {

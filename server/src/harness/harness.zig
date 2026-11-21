@@ -63,7 +63,7 @@ pub const Harness = struct {
         harness.* = undefined;
     }
 
-    fn shells(harness: *Harness) ?*Procs {
+    pub fn shells(harness: *Harness) ?*Procs {
         if (harness.has_bash) return &harness.procs;
         return null;
     }

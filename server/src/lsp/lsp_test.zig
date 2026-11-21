@@ -135,6 +135,8 @@ test "lsp client: definition, references, hover, symbols and diagnostics" {
     const references = try fixture.ask(.{ .kind = .references, .path = "a.fk", .symbol = "alpha" });
     try testing.expectEqual(@as(usize, 2), references.items.len);
     try testing.expectEqual(@as(u32, 8), references.items[1].column);
+    // Odin's first line (src/checks/lsp.odin write_references): count, files, server.
+    try testing.expect(std.mem.startsWith(u8, references.text, "2 references in 1 file ("));
     const hover = try fixture.ask(.{ .kind = .hover, .path = "a.fk", .line = 2, .symbol = "beta" });
     try expect_contains(hover.text, "fake hover at 1:2");
     const symbols = try fixture.ask(.{ .kind = .symbols, .path = "a.fk" });
