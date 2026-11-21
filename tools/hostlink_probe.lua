@@ -4,8 +4,8 @@
 --
 -- BIN is the ymir-server binary under test. Each case starts `BIN fake-provider`, then a host with a private HOME
 -- and `--state` root under /tmp, connects to its socket and drives sessions with the wire methods. Nothing of the
--- user's ~/.ymir is read or written. Cases: turn stop reopen (default: all). The other probe cases need approvals
--- (approve), workers (workers, parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
+-- user's ~/.ymir is read or written. Cases: turn stop reopen approve (default: all). The other probe cases need
+-- workers (workers, parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
 -- fallback, sidebar, endtrash, btw, fork, oracle, two, codemode, engine, order, stream); the script prints them as
 -- skipped. Prints `ok CASE` or `FAIL CASE: why`; exit 0 when every case passed, 1 when one failed, 2 on a usage error.
 
@@ -20,9 +20,9 @@ if path.sep == "\\" then
   os.exit(0)
 end
 
-local CASES = { "turn", "stop", "reopen" }
+local CASES = { "turn", "stop", "reopen", "approve" }
 local SKIPPED = {
-  approve = "needs approvals (P5)", workers = "needs workers (P7)", parallel = "needs workers (P7)",
+  workers = "needs workers (P7)", parallel = "needs workers (P7)",
   claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
   sidebar = "needs a client", endtrash = "needs a client", btw = "needs a client", fork = "needs a client",
   oracle = "needs workers (P7)", two = "needs a client", codemode = "needs the tool runtime",
@@ -64,12 +64,14 @@ local function host_start(home, url)
   return host, socket
 end
 
--- A wire client: requests with ids, the events kept in order.
-local function connect(socket)
-  local c = { conn = assert(sock.connect(socket)), id = 0, events = {} }
+-- A wire client: requests with ids, the events and the server's requests kept in order.
+-- `capabilities`: the initialize capabilities (nil: none).
+local function connect(socket, capabilities)
+  local c = { conn = assert(sock.connect(socket)), id = 0, events = {}, requests = {} }
   function c:take(line)
     local m = json.decode(line)
-    if m.method == "event" then self.events[#self.events + 1] = m.params end
+    if m.method == "event" then self.events[#self.events + 1] = m.params
+    elseif m.method and m.id ~= nil then self.requests[#self.requests + 1] = m end
     return m
   end
   function c:call(method, params)
@@ -108,7 +110,8 @@ local function connect(socket)
     for _, e in ipairs(self.events) do parts[#parts + 1] = json.encode(e) end
     return table.concat(parts, "\n")
   end
-  c:call("initialize", { protocol_version = 1, client_info = { name = "hostlink_probe", version = "0" } })
+  c:call("initialize", { protocol_version = 1, client_info = { name = "hostlink_probe", version = "0" },
+    capabilities = capabilities })
   c:notify("initialized")
   return c
 end
@@ -217,8 +220,46 @@ local function case_reopen(home, project)
   if second.data.status ~= "completed" then return "second turn " .. tostring(second.data.status) end
 end
 
+-- approve: `/ymir-mode ask` sets the session mode; the model's bash call opens a request; the client's answer
+-- (once) resolves it and the turn ends with the model's text. No tool runtime yet (P6): the call itself does not run.
+local function case_approve(home, project)
+  local fake, url = fake_start({ "--tool", "echo approved > probe.txt", "--text", "DONE" })
+  local host, socket = host_start(home, url)
+  local c = connect(socket, { requests = { "approval", "dialog" } })
+  local session = session_of(c:call("session/create", { root = project }))
+  c:call("session/subscribe", { session = session, after_seq = 0 })
+  local mode = c:call("turn/start", { session = session, input = { text = "/ymir-mode ask" } })
+  local set = c:wait(function(e) return e.type == "settings.updated" and e.data.key == "mode" end)
+  c:call("turn/start", { session = session, input = { text = "make the file" } })
+  local opened = c:wait(function(e) return e.session == session and e.type == "request.opened" end)
+  for _ = 1, LINES_MAX do
+    if #c.requests > 0 then break end
+    local line = c.conn:recv(WAIT_MS)
+    if not line then break end
+    c:take(line)
+  end
+  local asked = c.requests[1]
+  if asked then
+    assert(c.conn:send(json.encode({ jsonrpc = "2.0", id = asked.id, result = { decision = "once" } })))
+  end
+  local resolved = c:wait(function(e) return e.type == "request.resolved" end)
+  local done = completed(c, session)
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if mode.item ~= "" then return "/ymir-mode started a turn: " .. json.encode(mode) end
+  if not set or set.data.value ~= "ask" then return "no settings.updated of mode ask" end
+  if not opened then return "no request.opened" end
+  if opened.data.title ~= "Allow bash?" then return "request title " .. tostring(opened.data.title) end
+  if not asked or asked.method ~= "request/approval" then return "no request/approval" end
+  if not resolved or resolved.data.decision ~= "once" then return "the request did not resolve once" end
+  if not done then return "no turn.completed" end
+  if done.data.status ~= "completed" then return "turn " .. tostring(done.data.status) end
+  if not c:text():find("DONE", 1, true) then return "no DONE in the events" end
+end
+
 assert(fs.mkdir(base))
-local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen }
+local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve }
 for _, name in ipairs(CASES) do
   if want(name) then run_case(name, bodies[name]) end
 end
