@@ -121,7 +121,7 @@ pub const table = [_]Method{
     entry("x-ymir/plugin/inspect", .view, .client, experimental, .runner),
     entry("x-ymir/plugin/reload", .drive, .client, mutating_experimental, .runner),
     entry("x-ymir/plugin/command", .drive, .client, mutating_experimental, .runner),
-    entry("x-ymir/settings/reload", .drive, .client, mutating_experimental, .none),
+    entry("x-ymir/settings/reload", .drive, .client, mutating_experimental, .runner),
     entry("x-ymir/payload", .view, .client, experimental, .runner),
     entry("x-ymir/oracle", .drive, .client, experimental, .none),
     entry("x-ymir/continue_at", .drive, .client, experimental, .none),
@@ -183,7 +183,8 @@ test "methods: table lookups and the advertised list" {
     try testing.expect(find("turn/steer") == null);
     try testing.expect(find("nope/never") == null);
     try testing.expectEqual(Served.none, get(find("session/items").?).served);
-    try testing.expectEqual(@as(usize, 30), advertised.len);
+    try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
+    try testing.expectEqual(@as(usize, 31), advertised.len);
     try testing.expectEqualStrings("initialize", advertised[0]);
     for (advertised) |name| {
         try testing.expect(!std.mem.eql(u8, name, "initialized"));

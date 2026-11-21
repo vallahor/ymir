@@ -198,7 +198,9 @@ pub fn value_errors(
 ) std.mem.Allocator.Error!void {
     for (values.members) |entry| {
         if (table.is_own_key(entry.key)) continue;
-        const check = try layers.write_check(arena, layer, entry.key, entry.value);
+        // A layer's values are compact JSON already: only a known setting's value needs its check.
+        const value: ?[]const u8 = if (table.find(entry.key) != null) entry.value else null;
+        const check = try layers.write_check(arena, layer, entry.key, value);
         if (check == .ok) continue;
         try out.append(arena, try refusal_text(arena, path, layer, entry.key, check));
     }
@@ -243,43 +245,97 @@ pub fn stamps_equal(a: *const Stamps, b: *const Stamps) bool {
     return true;
 }
 
+/// Every layer as its file says, before any narrowing.
+pub const Raw = struct {
+    values: layers.Stack = layers.empty_stack(),
+    /// The failure of each layer whose file could not be read or parsed.
+    failures: std.EnumArray(Layer, ?[]const u8) = .initFill(null),
+    stamps: Stamps = .initFill(.{}),
+
+    /// A copy whose strings live in `arena`.
+    pub fn copy(raw: *const Raw, arena: std.mem.Allocator) std.mem.Allocator.Error!Raw {
+        var out: Raw = .{ .stamps = raw.stamps };
+        for (std.enums.values(Layer)) |layer| {
+            if (raw.failures.get(layer)) |failure| out.failures.set(layer, try arena.dupe(u8, failure));
+            const members = raw.values.get(layer).members;
+            const copied = try arena.alloc(Member, members.len);
+            for (members, copied) |member, *to| {
+                to.* = .{ .key = try arena.dupe(u8, member.key), .value = try arena.dupe(u8, member.value) };
+            }
+            out.values.set(layer, .{ .members = copied });
+        }
+        return out;
+    }
+};
+
 /// Every layer read from its files.
 pub const Loaded = struct {
     /// The layers as they apply: the shared layer after its narrowing.
     stack: layers.Stack,
     /// The file failures, the refused values and the ignored shared keys, in layer order.
     errors: []const []const u8,
+    /// The file failures and the refused values only: what a reload does not accept.
+    bad: []const []const u8,
     /// The layers whose file failed: their policy fails closed.
     broken: table.Layers,
     stamps: Stamps,
+    /// The layers as read, to build again after one layer changes.
+    raw: Raw,
 };
+
+/// Reads every layer's file as it is. Strings live in `arena`.
+pub fn read_all(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, files: Files) Error!Raw {
+    var raw: Raw = .{ .stamps = try stamps_of(io, dir, files) };
+    for ([_]Layer{ .global, .project_shared, .project, .session }) |layer| {
+        const path = files.of(layer) orelse continue;
+        const read = try read_layer(arena, io, dir, path);
+        raw.failures.set(layer, read.failure);
+        raw.values.set(layer, read.values);
+    }
+    return raw;
+}
 
 /// Reads every layer's file. The shared layer is narrowed against the default and global
 /// layers; `untrusted`: the working tree is not trusted, so the shared file gives only its
 /// security keys. Strings live in `arena`.
 pub fn load(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, files: Files, untrusted: bool) Error!Loaded {
+    return build(arena, try read_all(arena, io, dir, files), files, untrusted);
+}
+
+/// The layers as they apply from the layers as read: the same rules as `load`, with no file
+/// read. Strings live in `arena` or in `raw`.
+pub fn build(arena: std.mem.Allocator, raw: Raw, files: Files, untrusted: bool) std.mem.Allocator.Error!Loaded {
     var stack = layers.empty_stack();
     var errors: std.ArrayList([]const u8) = .empty;
+    var rejected: std.ArrayList([]const u8) = .empty;
     var broken: table.Layers = .{};
-    const stamps = try stamps_of(io, dir, files);
     for ([_]Layer{ .global, .project_shared, .project, .session }) |layer| {
         const path = files.of(layer) orelse continue;
-        const read = try read_layer(arena, io, dir, path);
-        if (read.failure) |failure| {
+        if (raw.failures.get(layer)) |failure| {
             try errors.append(arena, failure);
+            try rejected.append(arena, failure);
             broken.insert(layer);
             continue;
         }
-        var values = read.values;
+        var values = raw.values.get(layer);
         if (layer == .project_shared) {
             var ignored: std.ArrayList([]const u8) = .empty;
             values = try layers.shared_narrow(arena, values, &stack, &ignored, untrusted);
             for (ignored.items) |item| try errors.append(arena, try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, item }));
         }
+        const refused_start = errors.items.len;
         try value_errors(arena, path, layer, values, &errors);
+        try rejected.appendSlice(arena, errors.items[refused_start..]);
         stack.set(layer, values);
     }
-    return .{ .stack = stack, .errors = try errors.toOwnedSlice(arena), .broken = broken, .stamps = stamps };
+    return .{
+        .stack = stack,
+        .errors = try errors.toOwnedSlice(arena),
+        .bad = try rejected.toOwnedSlice(arena),
+        .broken = broken,
+        .stamps = raw.stamps,
+        .raw = raw,
+    };
 }
 
 /// One key to write: JSON text, or null to remove the key.
@@ -304,19 +360,57 @@ pub fn write(
         const check = try layers.write_check(arena, layer, pair.key, pair.value);
         if (check != .ok) return try refusal_text(arena, path, layer, pair.key, check);
     }
+    var compact_pairs: std.ArrayList(Pair) = .empty;
+    for (pairs) |pair| {
+        // write_check proved the text is JSON.
+        const value = if (pair.value) |text| compact(arena, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => unreachable,
+        } else null;
+        try compact_pairs.append(arena, .{ .key = pair.key, .value = value });
+    }
+    return switch (try write_checked(arena, io, dir, path, compact_pairs.items, null)) {
+        .refused => |text| text,
+        .unchanged, .written => null,
+    };
+}
+
+/// What `write_checked` did.
+pub const Written = union(enum) {
+    /// The refusal text: a file that does not parse, too many keys, or the I/O failure.
+    refused: []const u8,
+    /// The file already held these values: nothing was written.
+    unchanged,
+    /// The file's members as written.
+    written: []const Member,
+};
+
+/// `write` for pairs that passed `layers.write_check`, each value compact JSON: no second check
+/// and no second compaction. `current`: the file's members when the caller knows them (its
+/// stamp did not move since they were read), so the file is not read again.
+pub fn write_checked(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    pairs: []const Pair,
+    current: ?[]const Member,
+) Error!Written {
     var members: std.ArrayList(Member) = .empty;
-    if (dir.readFileAlloc(io, path, arena, .limited(FILE_BYTES_MAX))) |text| {
+    if (current) |known| {
+        try members.appendSlice(arena, known);
+    } else if (dir.readFileAlloc(io, path, arena, .limited(FILE_BYTES_MAX))) |text| {
         switch (try parse_members(arena, text)) {
             .members => |got| try members.appendSlice(arena, got),
-            .failed => |failed| return try std.fmt.allocPrint(
+            .failed => |failed| return .{ .refused = try std.fmt.allocPrint(
                 arena,
                 "{s}:{d}: {s} (not written: fix the file first)",
                 .{ path, failed.line, failed.why },
-            ),
+            ) },
         }
     } else |err| switch (err) {
         error.FileNotFound => {},
-        else => return try io_failure(arena, err, path, "not readable"),
+        else => return .{ .refused = try io_failure(arena, err, path, "not readable") },
     }
     var changed = false;
     for (pairs) |pair| {
@@ -324,17 +418,12 @@ pub fn write(
         for (members.items, 0..) |entry, position| {
             if (std.mem.eql(u8, entry.key, pair.key)) found = position;
         }
-        const text = pair.value orelse {
+        const value = pair.value orelse {
             if (found) |position| {
                 _ = members.orderedRemove(position);
                 changed = true;
             }
             continue;
-        };
-        // write_check proved the text is JSON.
-        const value = compact(arena, text) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => unreachable,
         };
         if (found) |position| {
             if (!std.mem.eql(u8, members.items[position].value, value)) {
@@ -343,26 +432,24 @@ pub fn write(
             }
         } else {
             if (members.items.len == layers.MEMBERS_MAX) {
-                return try std.fmt.allocPrint(arena, "{s}: more than {d} keys (not written)", .{ path, layers.MEMBERS_MAX });
+                return .{ .refused = try std.fmt.allocPrint(arena, "{s}: more than {d} keys (not written)", .{ path, layers.MEMBERS_MAX }) };
             }
             try members.append(arena, .{ .key = pair.key, .value = value });
             changed = true;
         }
     }
-    if (!changed) return null;
+    if (!changed) return .unchanged;
     const content = try pretty_file(arena, members.items);
-    return write_atomic(io, dir, path, content) catch |err| return try io_failure(arena, err, path, "not written");
+    write_atomic(io, dir, path, content) catch |err| return .{ .refused = try io_failure(arena, err, path, "not written") };
+    return .{ .written = members.items };
 }
 
-fn write_atomic(io: std.Io, dir: std.Io.Dir, path: []const u8, content: []const u8) !?[]const u8 {
+fn write_atomic(io: std.Io, dir: std.Io.Dir, path: []const u8, content: []const u8) !void {
     var atomic = try dir.createFileAtomic(io, path, .{ .make_path = true, .replace = true });
     defer atomic.deinit(io);
-    var buffer: [4096]u8 = undefined;
-    var writer = atomic.file.writer(io, &buffer);
-    try writer.interface.writeAll(content);
-    try writer.interface.flush();
+    // One write of the whole text: the file is new, so no buffer is needed between.
+    try atomic.file.writeStreamingAll(io, content);
     try atomic.replace(io);
-    return null;
 }
 
 /// The file text: one member per line, values indented by two spaces per level.
@@ -384,6 +471,11 @@ fn write_pretty_file(arena: std.mem.Allocator, w: *std.Io.Writer, members: []con
         try w.writeAll(if (position > 0) ",\n  " else "\n  ");
         try codec.write_string(w, entry.key);
         try w.writeAll(": ");
+        // A compact scalar is already its pretty form.
+        if (entry.value.len > 0 and entry.value[0] != '{' and entry.value[0] != '[') {
+            try w.writeAll(entry.value);
+            continue;
+        }
         var document = try Document.parse(arena, entry.value);
         defer document.deinit(arena);
         try write_pretty(w, &document, 1);

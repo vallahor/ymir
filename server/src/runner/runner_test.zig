@@ -484,3 +484,135 @@ test "runner: session_start picks the working folder; session/read reports it an
     }
     fixture.out.clearRetainingCapacity();
 }
+
+/// Opens the runner with a project local and a session settings file in the fixture's root.
+fn open_with_files(fixture: *Fixture, local: []const u8, session_file: []const u8) !Runner {
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .local = local, .session = session_file };
+    return Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+}
+
+fn settings_paths(fixture: *Fixture) ![2][]u8 {
+    const local = try std.fs.path.join(testing.allocator, &.{ fixture.root, "local.json" });
+    errdefer testing.allocator.free(local);
+    const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "session.json" });
+    return .{ local, session_file };
+}
+
+fn put(fixture: *Fixture, name: []const u8, data: []const u8) !void {
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = data });
+}
+
+const RELOAD = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"x-ymir/settings/reload\",\"params\":{\"session\":\"s_1\"}}";
+
+fn layer_value(runner: *const Runner, layer: @import("../settings/table.zig").Layer, key: []const u8) ?[]const u8 {
+    return runner.settings.stack.get(layer).get(key);
+}
+
+test "runner: a user language stays after a runner restart and after a reload; no change, same table" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    const languages_value = "[{\"id\":\"zq\",\"extensions\":[\".zq\"]}]";
+    try put(fixture, "local.json", "{\"languages\":" ++ languages_value ++ "}");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const expected = try @import("../settings/languages.zig").merge(arena_state.allocator(), &.{languages_value});
+    {
+        var runner = try open_with_files(fixture, names[0], names[1]);
+        defer runner.close();
+        try testing.expect(runner.languages.find("zq") != null);
+    }
+    var runner = try open_with_files(fixture, names[0], names[1]);
+    defer runner.close();
+    // After a runner restart.
+    try testing.expectEqual(@as(?u32, 0), runner.languages.find("zq"));
+    try runner.handle_line(RELOAD);
+    const reply = try fixture.take();
+    defer testing.allocator.free(reply);
+    try testing.expect(count(reply, "\"result\":{\"value\":{\"rev\":0,\"changed\":false}}") == 1);
+    // After a reload.
+    try testing.expectEqual(@as(?u32, 0), runner.languages.find("zq"));
+    // A reload with no file change gives the same table.
+    try testing.expect(runner.languages.equal(&expected));
+    try testing.expect(runner.languages.find("go") != null);
+}
+
+test "runner: a reload with one bad layer changes nothing; a good one changes all layers" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    try put(fixture, "local.json", "{\"mode\":\"ask\"}");
+    try put(fixture, "session.json", "{\"model\":\"a/b\"}");
+    var runner = try open_with_files(fixture, names[0], names[1]);
+    defer runner.close();
+
+    // One bad layer: the error names the file and the error; no layer changes.
+    try put(fixture, "local.json", "{\"mode\":\"full\"}");
+    try put(fixture, "session.json", "{\"model\":\n");
+    try runner.handle_line(RELOAD);
+    const refused = try fixture.take();
+    defer testing.allocator.free(refused);
+    try testing.expect(count(refused, "\"id\":9,\"error\":") == 1);
+    try testing.expect(count(refused, "session.json:2: ") == 1);
+    try testing.expectEqualStrings("\"ask\"", layer_value(&runner, .project, "mode").?);
+    try testing.expectEqualStrings("\"a/b\"", layer_value(&runner, .session, "model").?);
+    try testing.expectEqual(@as(i64, 0), runner.settings_rev);
+
+    // A refused value is a bad layer too.
+    try put(fixture, "session.json", "{\"model\":\"no-slash\"}");
+    try runner.handle_line(RELOAD);
+    const bad_value = try fixture.take();
+    defer testing.allocator.free(bad_value);
+    try testing.expect(count(bad_value, "session.json: \\\"model\\\"") == 1);
+    try testing.expectEqualStrings("\"ask\"", layer_value(&runner, .project, "mode").?);
+
+    // Good files: every layer changes at once.
+    try put(fixture, "session.json", "{\"model\":\"c/d\"}");
+    try runner.handle_line(RELOAD);
+    const good = try fixture.take();
+    defer testing.allocator.free(good);
+    try testing.expect(count(good, "\"rev\":1,\"changed\":true") == 1);
+    try testing.expectEqualStrings("\"full\"", layer_value(&runner, .project, "mode").?);
+    try testing.expectEqualStrings("\"c/d\"", layer_value(&runner, .session, "model").?);
+}
+
+test "runner: a turn that runs during a reload reads the old set or the new set, never a mix" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    try put(fixture, "local.json", "{\"mode\":\"ask\"}");
+    try put(fixture, "session.json", "{\"model\":\"a/b\"}");
+    var runner = try open_with_files(fixture, names[0], names[1]);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try testing.expect(runner.busy());
+    try runner.step();
+    const read = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/read\",\"params\":{\"session\":\"s_1\",\"keys\":[\"mode\",\"model\"]}}";
+
+    // The files change one after the other; the turn still reads the old set.
+    try put(fixture, "local.json", "{\"mode\":\"full\"}");
+    fixture.out.clearRetainingCapacity();
+    try runner.handle_line(read);
+    const between = try fixture.take();
+    defer testing.allocator.free(between);
+    try testing.expect(count(between, "\"ask\"") >= 1);
+    try testing.expect(count(between, "\"a/b\"") >= 1);
+    try put(fixture, "session.json", "{\"model\":\"c/d\"}");
+
+    try runner.handle_line(RELOAD);
+    try testing.expect(runner.busy());
+    fixture.out.clearRetainingCapacity();
+    try runner.handle_line(read);
+    const after = try fixture.take();
+    defer testing.allocator.free(after);
+    try testing.expectEqual(@as(usize, 0), count(after, "\"ask\""));
+    try testing.expectEqual(@as(usize, 0), count(after, "\"a/b\""));
+    try testing.expect(count(after, "\"full\"") >= 1);
+    try testing.expect(count(after, "\"c/d\"") >= 1);
+    try run_turn(&runner);
+    try testing.expect(!runner.busy());
+}

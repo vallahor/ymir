@@ -11,6 +11,8 @@ const session_module = @import("../session/session.zig");
 const paths = @import("../platform/paths.zig");
 const unix_socket = @import("../loop/root.zig").unix_socket;
 const SystemClock = @import("../clock.zig").SystemClock;
+const project = @import("../platform/project.zig");
+const codec = @import("../wire/codec.zig");
 
 const WAIT_MS: c_int = 5000;
 const LINES_MAX = 32;
@@ -139,13 +141,17 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
         writer.close();
     }
 
+    // The project id as the host resolves it: project.json is made under the root.
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
     var stub: StubStarter = .{};
     var ready: Ready = .{};
     var system_clock: SystemClock = .init(io);
     var code: u8 = 99;
     const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
         .listen_dir = listen_dir,
-        .projects = &.{.{ .id = "p_test", .root = root }},
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
         .starter = stub.starter(),
         .clock = system_clock.clock(),
         .build = "test",
@@ -197,6 +203,23 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     try client.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/subscribe\",\"params\":{\"session\":\"s_1\",\"after_seq\":0,\"snapshot\":\"none\"}}\n");
     const subscribed = try client.expect("\"id\":4,");
     try testing.expect(std.mem.find(u8, subscribed, "\"result\"") != null);
+    try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
+
+    // Golden case: the snapshot's project id is the id in project.json.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"session/subscribe\",\"params\":{\"session\":\"s_1\",\"snapshot\":\"full\"}}\n");
+    const snapshot_line = try client.expect("\"id\":41,");
+    {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const file_path = try paths.join(arena, .native, &.{ root, ".ymir", "local", project.FILE });
+        const file_text = try std.Io.Dir.cwd().readFileAlloc(io, file_path, arena, .limited(4096));
+        const file = try codec.decode(struct { id: []const u8, version: i64 }, arena, file_text, null);
+        const Reply = struct { result: struct { snapshot: struct { session: struct { project: []const u8 } } } };
+        const reply = try codec.decode(Reply, arena, snapshot_line, null);
+        try testing.expect(file.id.len > 0);
+        try testing.expectEqualStrings(file.id, reply.result.snapshot.session.project);
+    }
     try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
 
     // A runner method: the runner starts and gets the request under a host id.

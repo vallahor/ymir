@@ -14,6 +14,7 @@ pub const settings = struct {
     pub const table = @import("settings/table.zig");
     pub const layers = @import("settings/layers.zig");
     pub const files = @import("settings/files.zig");
+    pub const languages = @import("settings/languages.zig");
     pub const doc = @import("settings/doc.zig");
 };
 
@@ -116,6 +117,7 @@ test {
     _ = settings.table;
     _ = settings.layers;
     _ = settings.files;
+    _ = settings.languages;
     _ = settings.doc;
     _ = providers;
     _ = session;

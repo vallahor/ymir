@@ -26,8 +26,7 @@ folder, or a file in a worktree). Without one, the working folder is the root.
 A value that is not valid for its setting, or that sits in a layer the setting does not allow,
 is refused: ymir names the file and the key, and the layer below gives the value. A file that is
 not valid JSON is an empty layer; ymir names the file and the line, and that layer's policy
-denies everything until the file is fixed. ymir reads a file again when its modification time or
-size changes.
+denies everything until the file is fixed.
 
 Two settings add up instead of replacing: every layer keeps its `policy` rules (lowest layer
 first), and the `secret_grants` and `policy_grants` lists of the project and session layers join.
@@ -35,6 +34,26 @@ first), and the `secret_grants` and `policy_grants` lists of the project and ses
 The setting `workers_budget` was removed: ymir does not read it and refuses to write it.
 
 Keys that start with `x-ymir/` belong to the server: `settings/write` refuses them.
+
+## Reload
+
+A session reads every layer's file when it starts. It then works with that set until a reload
+(`/reload_settings`, the wire method `x-ymir/settings/reload`) or its own `settings/write`. An
+edit of a file by hand takes effect at the next reload.
+
+A reload is atomic. ymir first reads and checks every layer. When a file is not valid JSON, or a
+value is refused, the reload fails: the error names each file and its error, and all the old
+settings stay in force. When every file is good, all the layers change at once. A turn that
+runs during the reload sees the old set or the new set, never a mix.
+
+`settings/write` changes one layer the same way: the new set replaces the old one whole. It
+reads the file again only when the file's modification time or size changed since the last
+read.
+
+The language table (the `languages` setting over the built-in list) comes from the layers on
+every load: at session start, on a reload and after a write. A language that a settings file
+adds stays after a restart and after a reload; a reload with no file change gives the same
+table.
 
 ## Settings
 

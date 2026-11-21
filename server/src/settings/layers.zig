@@ -19,6 +19,8 @@ pub const Layers = table.Layers;
 
 /// The most members a layer holds; a file with more is refused.
 pub const MEMBERS_MAX: u32 = 1024;
+/// The most entries of one layer's `languages` value; a longer value is refused.
+pub const LANGUAGE_ENTRIES_MAX: u32 = 256;
 
 pub const Member = struct {
     key: []const u8,
@@ -184,6 +186,7 @@ fn is_host(text: []const u8) bool {
 fn valid_languages(document: *const Document) bool {
     const root: Index = .root;
     if (document.tag(root) != .array) return false;
+    if (document.len(root) > LANGUAGE_ENTRIES_MAX) return false;
     for (0..document.len(root)) |position| {
         const entry = document.element(root, @intCast(position));
         if (document.tag(entry) != .object) return false;

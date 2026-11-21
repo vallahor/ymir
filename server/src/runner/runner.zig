@@ -29,6 +29,7 @@ const paths = @import("../platform/paths.zig");
 const table = @import("../settings/table.zig");
 const layers = @import("../settings/layers.zig");
 const files = @import("../settings/files.zig");
+const languages = @import("../settings/languages.zig");
 const Clock = @import("../clock.zig").Clock;
 const queue_module = @import("queue.zig");
 const agent_module = @import("agent.zig");
@@ -156,6 +157,15 @@ pub const Runner = struct {
     settings_files: files.Files,
     settings_arena: std.heap.ArenaAllocator,
     settings_rev: i64 = 0,
+    /// The settings in force. A reload or a write builds a whole new set in a new arena and
+    /// swaps it in, so every reader (a turn too) sees the old set or the new one, never a mix.
+    settings: files.Loaded,
+    settings_set_arena: std.heap.ArenaAllocator,
+    /// The language table of `settings`, built from the layers on every load. It is built again
+    /// only when the layers' `languages` values change: `languages_texts` holds them.
+    languages: languages.Table = .{},
+    languages_texts: languages.Texts = .{},
+    languages_arena: std.heap.ArenaAllocator,
     queue: Queue = .{},
     /// The running turn's id; empty when idle.
     turn: std.ArrayList(u8) = .empty,
@@ -242,10 +252,25 @@ pub const Runner = struct {
             .project_id = project_id,
             .settings_files = .{},
             .settings_arena = .init(gpa),
+            .settings = undefined,
+            .settings_set_arena = .init(gpa),
+            .languages_arena = .init(gpa),
             .id_epoch = now_ms,
         };
         errdefer runner.settings_arena.deinit();
+        errdefer runner.settings_set_arena.deinit();
+        errdefer runner.languages_arena.deinit();
         runner.settings_files = try copy_files(runner.settings_arena.allocator(), options.settings_files);
+        {
+            var read_arena: std.heap.ArenaAllocator = .init(gpa);
+            defer read_arena.deinit();
+            const raw = files.read_all(read_arena.allocator(), io, std.Io.Dir.cwd(), runner.settings_files) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Session,
+            };
+            // The first set: a bad file or value is named by the set and refused per value.
+            runner.settings = try runner.build_settings(&runner.settings_set_arena, &raw, true);
+        }
         runner.work = try runner.settle_folders(options.launch_folder);
         errdefer gpa.free(runner.work);
         runner.turns = runner.count_turns() catch return error.Session;
@@ -335,11 +360,7 @@ pub const Runner = struct {
             if (layers.plain_string(text)) |path| return runner.gpa.dupe(u8, path);
         }
         if (runner.writer.last_seq > 0) return runner.gpa.dupe(u8, runner.root);
-        const loaded = files.load(arena, runner.io, std.Io.Dir.cwd(), runner.settings_files, false) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => return error.Session,
-        };
-        const start = folders_module.SessionStart.of((try layers.merge(arena, &loaded.stack, "session_start")).value);
+        const start = folders_module.SessionStart.of((try layers.merge(arena, &runner.settings.stack, "session_start")).value);
         const work = if (start == .git_root) runner.root else launch_folder;
         runner.store_setting_row(arena, WORK_DIR_KEY, work) catch return error.Session;
         runner.store_setting_row(arena, PROJECT_ROOT_KEY, runner.root) catch return error.Session;
@@ -403,6 +424,8 @@ pub const Runner = struct {
         runner.message_id.deinit(runner.gpa);
         runner.message_text.deinit(runner.gpa);
         runner.settings_arena.deinit();
+        runner.settings_set_arena.deinit();
+        runner.languages_arena.deinit();
         runner.gpa.free(runner.session_id);
         runner.gpa.free(runner.root);
         runner.gpa.free(runner.work);
@@ -805,13 +828,9 @@ pub const Runner = struct {
         if (asked.items.len == 0) return;
         const layer: table.Layer = if (decision == .project) .project else .session;
         const path = runner.settings_files.of(layer) orelse return;
-        const loaded = runner.load_settings(arena) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return,
-        };
         // The layer's own list first, then the new entries, each once.
         var own = layers.empty_stack();
-        own.set(layer, loaded.stack.get(layer));
+        own.set(layer, runner.settings.stack.get(layer));
         var entries: std.ArrayList([]const u8) = .empty;
         try entries.appendSlice(arena, try layers.grants_of(arena, &own, GRANTS_KEY));
         for (asked.items) |entry| {
@@ -828,7 +847,10 @@ pub const Runner = struct {
         }
         try json.writer.writeByte(']');
         const pairs = [_]files.Pair{.{ .key = GRANTS_KEY, .value = json.written() }};
-        if (try files.write(arena, runner.io, std.Io.Dir.cwd(), path, layer, &pairs)) |_| return;
+        switch (try files.write_checked(arena, runner.io, std.Io.Dir.cwd(), path, &pairs, null)) {
+            .refused, .unchanged => return,
+            .written => |members| try runner.settings_written(layer, path, members),
+        }
         runner.settings_rev += 1;
         _ = try runner.publish(.@"settings.updated", runner.turn_or_null(), null, author, protocol.SettingsUpdatedData{
             .scope = if (layer == .project) .project else .session,
@@ -905,6 +927,7 @@ pub const Runner = struct {
         if (std.mem.eql(u8, name, "request/respond")) return runner.request_respond(arena, message, caller);
         if (std.mem.eql(u8, name, "settings/read")) return runner.settings_read(arena, message);
         if (std.mem.eql(u8, name, "settings/write")) return runner.settings_write(arena, message, caller);
+        if (std.mem.eql(u8, name, "x-ymir/settings/reload")) return runner.settings_reload(arena, message);
         return runner.reply_unsupported(message.id, name, "not served by the fake agent");
     }
 
@@ -1183,13 +1206,109 @@ pub const Runner = struct {
         return .{ .json = text orelse "" };
     }
 
-    fn load_settings(runner: *Runner, arena: std.mem.Allocator) !files.Loaded {
-        return files.load(arena, runner.io, std.Io.Dir.cwd(), runner.settings_files, false);
+    /// Builds the set of `raw` in `set_arena` (reset first) with its language table: a new
+    /// table only when the `languages` values changed (or `first`).
+    fn build_settings(runner: *Runner, set_arena: *std.heap.ArenaAllocator, raw: *const files.Raw, first: bool) !files.Loaded {
+        const arena = set_arena.allocator();
+        const loaded = try files.build(arena, try raw.copy(arena), runner.settings_files, false);
+        const texts = try languages.texts_of(arena, &loaded.stack);
+        if (first or !same_texts(&texts, &runner.languages_texts)) {
+            var next: std.heap.ArenaAllocator = .init(runner.gpa);
+            errdefer next.deinit();
+            const languages_arena = next.allocator();
+            var kept: languages.Texts = .{ .len = texts.len };
+            for (texts.slice(), 0..) |text, index| kept.items[index] = try languages_arena.dupe(u8, text);
+            const table_of = try languages.merge(languages_arena, kept.slice());
+            errdefer comptime unreachable;
+            runner.languages_arena.deinit();
+            runner.languages_arena = next;
+            runner.languages = table_of;
+            runner.languages_texts = kept;
+        }
+        return loaded;
+    }
+
+    fn same_texts(a: *const languages.Texts, b: *const languages.Texts) bool {
+        if (a.len != b.len) return false;
+        for (a.slice(), b.slice()) |x, y| {
+            if (!std.mem.eql(u8, x, y)) return false;
+        }
+        return true;
+    }
+
+    /// Builds the set of `raw` in a new arena and swaps it in whole.
+    fn install_settings(runner: *Runner, raw: *const files.Raw) !void {
+        var next: std.heap.ArenaAllocator = .init(runner.gpa);
+        errdefer next.deinit();
+        const loaded = try runner.build_settings(&next, raw, false);
+        errdefer comptime unreachable;
+        runner.settings_set_arena.deinit();
+        runner.settings_set_arena = next;
+        runner.settings = loaded;
+    }
+
+    /// The file of `layer` now holds `members`: the set in force takes them, with no file read.
+    fn settings_written(runner: *Runner, layer: table.Layer, path: []const u8, members: []const layers.Member) !void {
+        var raw = runner.settings.raw;
+        raw.values.set(layer, .{ .members = members });
+        raw.failures.set(layer, null);
+        raw.stamps.set(layer, try files.stamp(runner.io, std.Io.Dir.cwd(), path));
+        try runner.install_settings(&raw);
+    }
+
+    /// The members of `layer` in force when its file did not change since they were read; null:
+    /// read the file again.
+    fn layer_in_force(runner: *Runner, layer: table.Layer, path: []const u8) !?[]const layers.Member {
+        const raw = &runner.settings.raw;
+        if (raw.failures.get(layer) != null) return null;
+        const now = try files.stamp(runner.io, std.Io.Dir.cwd(), path);
+        const then = raw.stamps.get(layer);
+        if (now.mtime_ns != then.mtime_ns or now.size != then.size) return null;
+        return raw.values.get(layer).members;
+    }
+
+    fn same_raw(a: *const files.Raw, b: *const files.Raw) bool {
+        for (std.enums.values(table.Layer)) |layer| {
+            const fa = a.failures.get(layer);
+            const fb = b.failures.get(layer);
+            if ((fa == null) != (fb == null)) return false;
+            if (fa != null and !std.mem.eql(u8, fa.?, fb.?)) return false;
+            const ma = a.values.get(layer).members;
+            const mb = b.values.get(layer).members;
+            if (ma.len != mb.len) return false;
+            for (ma, mb) |x, y| {
+                if (!std.mem.eql(u8, x.key, y.key) or !std.mem.eql(u8, x.value, y.value)) return false;
+            }
+        }
+        return true;
+    }
+
+    /// x-ymir/settings/reload: reads and checks every layer first. A file that does not parse
+    /// or a refused value keeps the whole set in force and names the file and the error; else
+    /// the new set replaces the old one at once.
+    fn settings_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        const raw = try files.read_all(arena, runner.io, std.Io.Dir.cwd(), runner.settings_files);
+        const checked = try files.build(arena, raw, runner.settings_files, false);
+        if (checked.bad.len > 0) {
+            var text: std.Io.Writer.Allocating = .init(arena);
+            try text.writer.writeAll("settings not reloaded, the settings in force stay: ");
+            for (checked.bad, 0..) |item, index| {
+                if (index > 0) try text.writer.writeAll("; ");
+                try text.writer.writeAll(item);
+            }
+            return runner.reply_kind(message.id, .invalid_params, text.written());
+        }
+        const changed = !same_raw(&raw, &runner.settings.raw);
+        try runner.install_settings(&raw);
+        if (changed) runner.settings_rev += 1;
+        const value = try std.fmt.allocPrint(arena, "{{\"rev\":{d},\"changed\":{}}}", .{ runner.settings_rev, changed });
+        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = value } });
     }
 
     fn settings_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         const params = try runner.params_of(protocol.SettingsReadParams, arena, message) orelse return;
-        const loaded = try runner.load_settings(arena);
+        const loaded = &runner.settings;
         var out: std.ArrayList(protocol.SettingValue) = .empty;
         if (params.scope) |scope| {
             var members: std.ArrayList(layers.Member) = .empty;
@@ -1262,27 +1381,32 @@ pub const Runner = struct {
             if (table.is_own_key(pair.key)) {
                 return runner.reply_kind(message.id, .setting_scope, try std.fmt.allocPrint(arena, "{s}: the runner's own key", .{pair.key}));
             }
-            const check = try layers.write_check(arena, layer, pair.key, pair.value);
+            // Compact once: the file, the set in force and the event take this text. A text that
+            // does not compact is not JSON, so only a known setting's value needs its check.
+            var check = try layers.write_check(arena, layer, pair.key, null);
+            if (check == .ok) {
+                if (pair.value) |text| {
+                    if (files.compact(arena, text)) |compact_text| {
+                        pair.value = compact_text;
+                        if (table.find(pair.key) != null) check = try layers.write_check(arena, layer, pair.key, compact_text);
+                    } else |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => check = .bad_value,
+                    }
+                }
+            }
             if (check == .ok) continue;
             var text: std.Io.Writer.Allocating = .init(arena);
             try layers.write_refusal(&text.writer, layer, pair.key, check);
             return runner.reply_kind(message.id, if (check == .scope) .setting_scope else .invalid_params, text.written());
         }
-        const loaded = try runner.load_settings(arena);
-        const own = loaded.stack.get(layer);
-        var same = true;
-        for (pairs.items) |pair| {
-            const old = own.get(pair.key);
-            if (pair.value) |text| {
-                if (old == null or !std.mem.eql(u8, old.?, try files.compact(arena, text))) same = false;
-            } else if (old != null) same = false;
-        }
-        if (same) return runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = runner.writer.last_seq });
         const path = runner.settings_files.of(layer) orelse {
             return runner.reply_kind(message.id, .unsupported, "no settings file of this scope here");
         };
-        if (try files.write(arena, runner.io, std.Io.Dir.cwd(), path, layer, pairs.items)) |refusal| {
-            return runner.reply_kind(message.id, .internal, refusal);
+        switch (try files.write_checked(arena, runner.io, std.Io.Dir.cwd(), path, pairs.items, try runner.layer_in_force(layer, path))) {
+            .refused => |refusal| return runner.reply_kind(message.id, .internal, refusal),
+            .unchanged => return runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = runner.writer.last_seq }),
+            .written => |members| try runner.settings_written(layer, path, members),
         }
         var seq = runner.writer.last_seq;
         for (pairs.items) |pair| {
@@ -1290,7 +1414,7 @@ pub const Runner = struct {
             seq = try runner.publish(.@"settings.updated", runner.turn_or_null(), null, caller.author, protocol.SettingsUpdatedData{
                 .scope = params.scope,
                 .key = pair.key,
-                .value = raw_or_null(if (pair.value) |text| try files.compact(arena, text) else null),
+                .value = raw_or_null(pair.value),
                 .rev = runner.settings_rev,
                 .stored = true,
             }, null);
