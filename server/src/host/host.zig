@@ -437,6 +437,11 @@ fn listen_socket(io: std.Io, path: []const u8) ?Fd {
                 return null;
             },
         };
+        // Clients accept only a private socket: owner read and write, nothing else.
+        var path_z: [std.fs.max_path_bytes:0]u8 = undefined;
+        if (std.fmt.bufPrintSentinel(&path_z, "{s}", .{path}, 0)) |text| {
+            if (builtin.os.tag != .windows) _ = c.chmod(text, 0o600);
+        } else |_| {}
         return fd;
     }
     _ = fail("cannot listen on the socket");
