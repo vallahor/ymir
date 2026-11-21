@@ -157,8 +157,15 @@ fn is_zero(value: anytype) bool {
 /// U+2029 too (JavaScript line ends), and each byte that is not part of valid UTF-8 becomes
 /// U+FFFD. The output never holds a raw line end, so a message stays on one line.
 pub fn write_string(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
-    const hex = "0123456789abcdef";
     try w.writeByte('"');
+    try write_string_inner(w, text);
+    try w.writeByte('"');
+}
+
+/// Writes the escaped bytes of a JSON string without its quotes, so one string can be written
+/// from several parts.
+pub fn write_string_inner(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    const hex = "0123456789abcdef";
     var start: usize = 0;
     var index: usize = 0;
     while (index < text.len) {
@@ -201,7 +208,6 @@ pub fn write_string(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!voi
         start = index;
     }
     try w.writeAll(text[start..]);
-    try w.writeByte('"');
 }
 
 /// The code point at the start of `bytes` (its first byte is 0x80 or more) and its width.
