@@ -27,6 +27,8 @@ pub const Kind = enum {
     trust,
     mcp,
     plugins,
+    /// `<state>/server.db`: the server's own global data (kv, ask_log, model_price).
+    server,
 };
 
 pub const Schema = struct {
@@ -48,6 +50,7 @@ pub fn of(kind: Kind) Schema {
         .trust => .{ .objects = &trust, .version = 0, .versioned = false },
         .mcp => .{ .objects = &mcp, .version = 0, .versioned = false },
         .plugins => .{ .objects = &plugins, .version = 0, .versioned = false },
+        .server => .{ .objects = &server, .version = 1, .versioned = true },
     };
 }
 
@@ -274,6 +277,22 @@ const session = [_]Object{
 };
 
 const run_session = [_]Object{ in_place.agent_message, setting_table, policy_event_table };
+
+// The text of these tables keeps the tab indent of the same tables in the client's ymir.db.
+const server = [_]Object{
+    .{ .name = "kv", .sql = "CREATE TABLE kv (key TEXT PRIMARY KEY, value BLOB NOT NULL, at INTEGER NOT NULL)" },
+    .{ .name = "ask_log", .sql = "CREATE TABLE ask_log (at INTEGER NOT NULL, cwd TEXT NOT NULL, session TEXT NOT NULL, key TEXT NOT NULL,\n" ++
+        "\tquestion TEXT NOT NULL, answer TEXT NOT NULL)" },
+    .{ .name = "ask_log_key", .sql = "CREATE INDEX ask_log_key ON ask_log (cwd, key)" },
+    .{ .name = "model_price", .sql = "CREATE TABLE model_price (\n" ++
+        "\tprovider TEXT NOT NULL, model TEXT NOT NULL,\n" ++
+        "\tkind TEXT NOT NULL CHECK(kind IN ('manual','fetched')),\n" ++
+        "\tsource_url TEXT NOT NULL, currency TEXT NOT NULL CHECK(currency='USD'),\n" ++
+        "\tunit TEXT NOT NULL CHECK(unit='per_million_tokens'), fetched_at INTEGER NOT NULL CHECK(fetched_at>=0),\n" ++
+        "\tstate TEXT NOT NULL CHECK(state IN ('valid','estimated')), snapshot TEXT NOT NULL,\n" ++
+        "\tPRIMARY KEY(provider,model,kind,source_url),\n" ++
+        "\tCHECK((kind='manual' AND source_url='') OR (kind='fetched' AND source_url!='')))" },
+};
 
 const planner = [_]Object{
     .{ .name = "plan", .sql =

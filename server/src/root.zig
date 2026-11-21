@@ -3,6 +3,12 @@
 pub const build_id: []const u8 = @import("build_options").build_id;
 pub const sqlite = @import("store/sqlite.zig");
 pub const store = @import("store/store.zig");
+/// server.db: the server's own global kv, answer log and model prices.
+pub const server_db = @import("store/server_db.zig");
+/// Spend: model prices and the cost of a call.
+pub const spend = struct {
+    pub const prices = @import("spend/prices.zig");
+};
 pub const clock = @import("clock.zig");
 pub const loop = @import("loop/root.zig");
 pub const process = @import("process/root.zig");
@@ -91,6 +97,8 @@ pub const host = struct {
 test {
     _ = sqlite;
     _ = store;
+    _ = server_db;
+    _ = spend.prices;
     _ = wire.scan;
     _ = @import("host/host_test.zig");
     _ = wire.codec;
