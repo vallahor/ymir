@@ -115,9 +115,14 @@ pub fn account_of(arena: std.mem.Allocator, token: []const u8) std.mem.Allocator
     if (parts.next() != null) return "";
     const decoder = std.base64.url_safe_no_pad.Decoder;
     const trimmed = std.mem.trimEnd(u8, payload, "=");
-    const size = decoder.calcSizeForSlice(trimmed) catch return "";
+    // A payload that does not decode names no account: the request goes without the header.
+    const size = decoder.calcSizeForSlice(trimmed) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidPadding, error.NoSpaceLeft => return "",
+    };
     const bytes = try arena.alloc(u8, size);
-    decoder.decode(bytes, trimmed) catch return "";
+    decoder.decode(bytes, trimmed) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidPadding, error.NoSpaceLeft => return "",
+    };
     var doc = document.Document.parse(arena, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return "",
