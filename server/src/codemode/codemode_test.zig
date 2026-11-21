@@ -322,6 +322,28 @@ test "codemode: the call limit lists the calls that ran, counted per tool past i
     try testing.expect(std.mem.find(u8, r.result.text, "already ran 11 calls: read 10 ok; bash 1 failed. The last 8: read f4 ok;") != null);
 }
 
+test "codemode: an argument error before any call names the calls of a straight-line script that did not run" {
+    var r: Run = .init();
+    defer r.deinit();
+    // No call ended: no summary; the lists name the calls after the one that raised.
+    try r.go("tools.read('a')\ntools.write{path='c'}\ntools.bash{command='x'}", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(0, r.fake.calls.items.len);
+    try testing.expect(std.mem.endsWith(u8, r.result.text, "\ndid not run: tools.write{path='c'}; tools.bash{command='x'}"));
+    // A loop: the calls the script did not make cannot be told from its source.
+    try r.go("tools.read('a')\nfor i = 1, 2 do tools.read{path='f' .. i} end", r.opts());
+    try testing.expect(std.mem.find(u8, r.result.text, "did not run") == null);
+}
+
+test "codemode: a syntax error quotes the line of the bracket it left open and names it in the details" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("text(tools.read{path='a'}\nlocal b = 1", r.opts());
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[syntax error: no code ran]\n"));
+    try testing.expect(std.mem.endsWith(u8, r.result.text, "\n     1 | text(tools.read{path='a'}\n>    2 | local b = 1"));
+    try testing.expect(std.mem.find(u8, r.result.details_json, "\"error_line\":2,\"open_line\":1") != null);
+}
+
 const agent_tool = @import("agent_tool.zig");
 const agent_tools = @import("../agent/tools.zig");
 const agent_seam = @import("../runner/agent.zig");

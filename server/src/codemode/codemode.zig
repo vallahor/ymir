@@ -191,9 +191,7 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
     if (!try parser.parse(source, .{})) {
         const message = parser.err().message;
         const body = if (message.len > 0) message else "the script does not parse";
-        var refused = try refusal(arena, "syntax error: no code ran", body, source.len);
-        refused.text = try syntax_text(arena, refused.text, source, body, catalog);
-        return read_ahead(arena, refused, options.prefetched);
+        return read_ahead(arena, try syntax_refusal(arena, source, body, catalog), options.prefetched);
     }
     const tools = catalog.list();
     const names = try arena.alloc([]const u8, tools.len);
@@ -330,11 +328,7 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
     runner.arena = arena;
     if (s.end.syntax_error) {
         const body = if (runner.err.len > 0) runner.err else "the script does not parse";
-        if (s.end.statements == 0) {
-            var refused = try refusal(arena, "syntax error: no code ran", body, source.len);
-            refused.text = try syntax_text(arena, refused.text, source, body, runner.catalog);
-            return refused;
-        }
+        if (s.end.statements == 0) return syntax_refusal(arena, source, body, runner.catalog);
         runner.failure_head = "syntax error: the statements before it ran";
         const hint = try slip.hint(arena, source);
         if (hint.len > 0) runner.err = try std.fmt.allocPrint(arena, "{s}\nhint: {s}", .{ body, hint });
@@ -352,6 +346,23 @@ fn refusal(arena: Allocator, head: []const u8, body: []const u8, code_bytes: usi
     const text = if (head.len > 0) try std.fmt.allocPrint(arena, "[{s}]\n{s}", .{ head, body }) else body;
     const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":0,\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d}}}", .{ code_bytes, text.len, error_line(body) });
     return .{ .text = text, .details_json = details, .failed = true };
+}
+
+/// A script that does not parse: the error, the hint and the lines it names. The details name
+/// the error's line and the line of a bracket it left open.
+fn syntax_refusal(arena: Allocator, source: []const u8, body: []const u8, catalog: Catalog) Allocator.Error!Result {
+    const line = error_line(body);
+    const open = open_line(source, body, line);
+    const text = try syntax_text(arena, try std.fmt.allocPrint(arena, "[syntax error: no code ran]\n{s}", .{body}), source, body, open, line, catalog);
+    const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":0,\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d},\"open_line\":{d}}}", .{ source.len, text.len, line, open });
+    return .{ .text = text, .details_json = details, .failed = true };
+}
+
+/// The line of the `{` or `(` a syntax error at line `line` left open; 0: none.
+fn open_line(source: []const u8, message: []const u8, line: u32) u32 {
+    if (line == 0) return 0;
+    const bracket = hint_module.open_bracket(source, message) orelse return 0;
+    return hint_module.line_at(source, bracket.at);
 }
 
 /// A refused script whose reads started while its arguments streamed: the text names them.
@@ -1145,12 +1156,7 @@ fn tool_names(arena: Allocator, catalog: Catalog) Allocator.Error![]const []cons
 
 /// The text of a script that did not parse: `text`, the hint, then the lines the error names
 /// (the line of a bracket left open, and the error's line): the model and the client see where.
-fn syntax_text(arena: Allocator, text: []const u8, source: []const u8, message: []const u8, catalog: Catalog) Allocator.Error![]const u8 {
-    const line = error_line(message);
-    var open: u32 = 0;
-    if (line > 0) {
-        if (hint_module.open_bracket(source, message)) |bracket| open = hint_module.line_at(source, bracket.at);
-    }
+fn syntax_text(arena: Allocator, text: []const u8, source: []const u8, message: []const u8, open: u32, line: u32, catalog: Catalog) Allocator.Error![]const u8 {
     var w: std.ArrayList(u8) = .empty;
     try w.appendSlice(arena, text);
     // A slip hint is proven by the fixed script; the other rules read the message and the text.
@@ -1224,15 +1230,18 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
         try part(&w, arena, "", try std.fmt.allocPrint(arena, "[outcome] line {d}: {s}", .{ miss.line, miss.text }));
     }
     var line: u32 = 0;
+    var open: u32 = 0;
     var ending: trace_module.Ending = .{ .why = why_not_run(end) };
     switch (end) {
         .done, .exited => {},
         .failed => {
             const tool_failed = runner.failed_tool.len > 0 and std.mem.eql(u8, runner.err, runner.failed_err);
+            const syntax = std.mem.startsWith(u8, runner.failure_head, "syntax error");
             if (tool_failed) {
                 try part(&w, arena, try std.fmt.allocPrint(arena, "tool error: {s}", .{runner.failed_tool}), runner.err);
             } else {
                 line = error_line(runner.err);
+                if (syntax) open = open_line(source, runner.err, line);
                 const message = try support_json.valid_utf8(arena, runner.err) orelse runner.err;
                 try part(&w, arena, runner.failure_head, if (message.len > 0) message else "the script failed");
             }
@@ -1242,7 +1251,7 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
                 if (hint.len > 0) try w.print(arena, "\nhint: {s}", .{hint});
             }
             if (line > 0 and std.mem.find(u8, runner.err, try std.fmt.allocPrint(arena, "\n> {d:>4} | ", .{line})) == null) {
-                try w.appendSlice(arena, try hint_module.error_excerpt(arena, source, 0, line));
+                try w.appendSlice(arena, try hint_module.error_excerpt(arena, source, open, line));
             }
             if (try failure_of(runner, tool_failed)) |f| {
                 var out: std.Io.Writer.Allocating = .init(arena);
@@ -1257,6 +1266,8 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
             } else {
                 const ran = try ran_list(arena, runner.calls.items);
                 if (ran.len > 0) try w.print(arena, "\n{s}", .{ran});
+                const not_run = try failure_module.not_run_line(arena, source, runner.err, runner.calls.items.len, tool_failed, RAN_MAX);
+                if (!syntax and not_run.len > 0) try w.print(arena, "\n{s}", .{not_run});
             }
         },
         .stopped => try part(&w, arena, "stopped", "cancelled"),
@@ -1268,6 +1279,6 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
         const navs = try std.mem.join(arena, "\n", runner.navs.items);
         text = try std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, text, "\n"), "\n", navs });
     }
-    const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d}}}", .{ runner.calls.items.len, code_bytes, text.len, line });
+    const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d},\"open_line\":{d}}}", .{ runner.calls.items.len, code_bytes, text.len, line, open });
     return .{ .text = text, .details_json = details, .failed = end != .done, .nested = runner.nested.items };
 }

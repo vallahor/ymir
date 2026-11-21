@@ -13,6 +13,7 @@ const prerun = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
 const Helper = @import("helpers.zig").Helper;
 const trace_module = @import("trace.zig");
+const hint_module = @import("hint.zig");
 
 /// The calls the summary lists before it counts the rest.
 pub const CALLS_SHOWN: u32 = 16;
@@ -230,6 +231,143 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
     }
 }
 
+/// A tool call as the script wrote it: its tool name and its source text.
+pub const Site = struct {
+    name: []const u8,
+    text: []const u8,
+};
+
+/// The longest source text of a site; a longer one keeps its first SITE_TEXT_KEPT bytes and "…".
+const SITE_TEXT_MAX: usize = 100;
+const SITE_TEXT_KEPT: usize = 97;
+
+/// The helpers that make one call each: a site of their own name.
+const ONE_CALL = std.StaticStringMap(void).initComptime(.{ .{"git"}, .{"git_data"}, .{"read_all"}, .{"read_json"} });
+/// The words after which the order of the calls cannot be told from the source: a branch, a
+/// loop, a function, or a helper that makes many calls.
+const MANY = std.StaticStringMap(void).initComptime(.{
+    .{"for"},         .{"while"},     .{"repeat"}, .{"function"}, .{"goto"},         .{"if"},         .{"and"},
+    .{"or"},          .{"pcall"},     .{"xpcall"}, .{"around"},   .{"replace_all"},  .{"edit_files"}, .{"tests"},
+    .{"headless"},    .{"steps"},     .{"gate"},   .{"jsonl"},    .{"wait_workers"}, .{"wait_mail"},  .{"worker_start"},
+    .{"plan_create"}, .{"step_done"}, .{"claim"},  .{"check"},
+});
+
+fn is_word(c: u8) bool {
+    return c == '_' or std.ascii.isAlphanumeric(c);
+}
+
+/// The index after the `{...}` or `(...)` at `i` (spaces first); null when none starts there
+/// or it does not close.
+fn args_end(code: []const u8, i: usize) ?usize {
+    var j = i;
+    while (j < code.len and (code[j] == ' ' or code[j] == '\t')) j += 1;
+    if (j >= code.len or (code[j] != '{' and code[j] != '(')) return null;
+    var depth: usize = 0;
+    // Each pass moves `j` forward by at least one byte.
+    while (j < code.len) {
+        const skipped = hint_module.lua_skip(code, j);
+        if (skipped != j) {
+            j = skipped;
+            continue;
+        }
+        switch (code[j]) {
+            '{', '(', '[' => depth += 1,
+            '}', ')', ']' => depth -|= 1,
+            else => {},
+        }
+        j += 1;
+        if (depth == 0) return j;
+    }
+    return null;
+}
+
+/// The tool calls of a straight-line script in source order, in `arena`. Null when the order of
+/// the calls cannot be told from the source: a loop, a function or a helper that makes many calls.
+pub fn call_sites(arena: Allocator, code: []const u8) Allocator.Error!?[]const Site {
+    var sites: std.ArrayList(Site) = .empty;
+    var i: usize = 0;
+    // Each pass moves `i` forward by at least one byte.
+    while (i < code.len) {
+        const skipped = hint_module.lua_skip(code, i);
+        if (skipped != i) {
+            i = skipped;
+            continue;
+        }
+        if (!is_word(code[i]) or (i > 0 and is_word(code[i - 1]))) {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        while (i < code.len and is_word(code[i])) i += 1;
+        const word = code[start..i];
+        const after_dot = start > 0 and (code[start - 1] == '.' or code[start - 1] == ':');
+        if (after_dot) continue;
+        if (MANY.has(word)) return null;
+        var name: []const u8 = "";
+        if (std.mem.eql(u8, word, "tools") and i + 1 < code.len and code[i] == '.') {
+            var j = i + 1;
+            while (j < code.len and is_word(code[j])) j += 1;
+            name = code[i + 1 .. j];
+            if (std.mem.startsWith(u8, name, "mcp__ymir__")) name = name["mcp__ymir__".len..];
+            if (std.mem.startsWith(u8, name, "ymir__")) name = name["ymir__".len..];
+            i = j;
+        } else if (ONE_CALL.has(word)) {
+            name = word;
+        }
+        if (name.len == 0) continue;
+        const end = args_end(code, i) orelse continue;
+        const whole = code[start..end];
+        var text = whole;
+        if (whole.len > SITE_TEXT_MAX) {
+            var kept: usize = SITE_TEXT_KEPT;
+            while (kept > 0 and (whole[kept] & 0xC0) == 0x80) kept -= 1;
+            text = try std.fmt.allocPrint(arena, "{s}…", .{whole[0..kept]});
+        }
+        try sites.append(arena, .{ .name = name, .text = text });
+        i = end;
+    }
+    return sites.items;
+}
+
+/// The error is the argument error of the call `name`, raised before the call was made: after
+/// its `[string "codemode"]:N: ` place, it starts with "tools.NAME:" or "NAME:".
+fn names_call(err: []const u8, name: []const u8) bool {
+    var rest = err;
+    if (std.mem.startsWith(u8, rest, "[string ")) {
+        const place_end = std.mem.find(u8, rest, ": ") orelse return false;
+        rest = rest[place_end + 2 ..];
+    }
+    if (std.mem.startsWith(u8, rest, "tools.")) rest = rest["tools.".len..];
+    return std.mem.startsWith(u8, rest, name) and rest.len > name.len and rest[name.len] == ':';
+}
+
+/// "did not run: tools.x{...}; git{}": the calls a straight-line script wrote after the one that
+/// failed, so a retry sends only them; "" when that is not known. `started`: the calls the
+/// script made; `tool_failed`: the last of them raised the error, else `err` may be one call's
+/// argument error raised before it was made. At most `shown` calls, then "; N more".
+pub fn not_run_line(arena: Allocator, code: []const u8, err: []const u8, started: usize, tool_failed: bool, shown: usize) Allocator.Error![]const u8 {
+    assert(shown > 0);
+    const sites = (try call_sites(arena, code)) orelse return "";
+    if (started > sites.len) return "";
+    var from: usize = 0;
+    if (tool_failed and started > 0) {
+        from = started;
+    } else if (started < sites.len and names_call(err, sites[started].name)) {
+        from = started + 1;
+    } else return "";
+    if (from >= sites.len) return "";
+    var w: std.ArrayList(u8) = .empty;
+    for (sites[from..], 0..) |site, k| {
+        if (k == shown) {
+            try w.print(arena, "; {d} more", .{sites.len - from - shown});
+            break;
+        }
+        try w.appendSlice(arena, if (k == 0) "did not run: " else "; ");
+        try w.appendSlice(arena, site.text);
+    }
+    return w.items;
+}
+
 const testing = std.testing;
 
 fn rendered(f: Failure) ![]const u8 {
@@ -296,4 +434,42 @@ test "codemode failure: a statement's head is its first line, cut with a mark" {
     const cut = try head(testing.allocator, &long, 1, 0);
     defer testing.allocator.free(cut);
     try testing.expectEqual(STMT_TEXT_MAX + "…".len, cut.len);
+}
+
+test "codemode failure: call sites of a straight-line script; a loop or a helper of many calls gives none" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sites = (try call_sites(a, "local r = tools.read{path='a(b'}\ntext(r)\ntools.mcp__ymir__edit {path='x'} git{}\nx.git(1)")).?;
+    try testing.expectEqual(3, sites.len);
+    try testing.expectEqualStrings("read", sites[0].name);
+    try testing.expectEqualStrings("tools.read{path='a(b'}", sites[0].text);
+    try testing.expectEqualStrings("edit", sites[1].name);
+    try testing.expectEqualStrings("tools.mcp__ymir__edit {path='x'}", sites[1].text);
+    try testing.expectEqualStrings("git{}", sites[2].text);
+    try testing.expectEqual(null, try call_sites(a, "for i = 1, 2 do tools.read{path=i} end"));
+    try testing.expectEqual(null, try call_sites(a, "tools.read{path='a'} check{}"));
+    // A comment or a string that names a call is no site.
+    try testing.expectEqual(0, (try call_sites(a, "-- tools.read{path='a'}\nlocal s = 'tools.read{}'")).?.len);
+    const xs: [100]u8 = @splat('x');
+    const long = (try call_sites(a, "tools.write{content='" ++ xs ++ "'}")).?;
+    try testing.expectEqualStrings("tools.write{content='" ++ xs[0..76] ++ "…", long[0].text);
+}
+
+test "codemode failure: the did-not-run line after a tool error, after an argument error, and past its limit" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const code = "tools.read{path='a'}\ntools.write{path='b'}\ngit{}";
+    try testing.expectEqualStrings("did not run: tools.write{path='b'}; git{}", try not_run_line(a, code, "x", 1, true, 8));
+    // The argument error of the next call, with and without its place and its table.
+    try testing.expectEqualStrings("did not run: git{}", try not_run_line(a, code, "write: missing required field", 1, false, 8));
+    try testing.expectEqualStrings("did not run: git{}", try not_run_line(a, code, "[string \"codemode\"]:2: tools.write: the arguments are a table", 1, false, 8));
+    // Another error: the calls after it are not known.
+    try testing.expectEqualStrings("", try not_run_line(a, code, "boom", 1, false, 8));
+    // The last call failed: nothing after it.
+    try testing.expectEqualStrings("", try not_run_line(a, code, "x", 3, true, 8));
+    try testing.expectEqualStrings("did not run: tools.write{path='b'}; 1 more", try not_run_line(a, code, "x", 1, true, 1));
+    // A loop: the order is not known.
+    try testing.expectEqualStrings("", try not_run_line(a, "for i = 1, 2 do tools.read{path=i} end", "x", 1, true, 8));
 }

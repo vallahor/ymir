@@ -378,7 +378,7 @@ fn syntax_line(code: []const u8, msg: []const u8) ?NamedLine {
 }
 
 /// The index after a Lua string or comment that starts at `i`; `i` when none starts there.
-fn lua_skip(code: []const u8, i: usize) usize {
+pub fn lua_skip(code: []const u8, i: usize) usize {
     if (std.mem.startsWith(u8, code[i..], "--")) {
         if (i + 2 < code.len and code[i + 2] == '[') {
             const e = long_end(code, i + 2);
