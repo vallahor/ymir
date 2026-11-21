@@ -98,6 +98,16 @@ Before a codemode script runs, each call whose argument is a table of literals i
 statement of the script runs, and the refusal names every refused call (five, then a count) and each rule once,
 also each deny rule of a bash command line, so one rewrite fixes them all. A call with a computed argument is checked when it runs.
 
+## User shell lines
+
+`command/exec` runs the user's shell line itself, in the session's working folder; it does not go to the agent's
+bash tool. A `!cmd` line takes the route of the agent's bash: the hard locks and the policy check of the parsed
+command line, then a shell of the session's main sandbox profile whose network goes through the allowlist proxy. A
+deny ends the `command` item failed with the rule and its layer; an ask opens a card first, and a deny on the card
+ends the item failed. The output streams as `item.delta` and the item keeps the text of the bash tool, within its
+cap. While a turn runs, `command/exec` and `command/interrupt` get `conflict`; a prompt that comes while a line runs
+waits in the queue.
+
 ## The audit log
 
 Every deny and every ask writes one row in the session's `policy_event` table: the time, the tool, the action, the

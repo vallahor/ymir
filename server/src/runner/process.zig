@@ -77,6 +77,8 @@ const AGENT_TOKEN: loop_module.Token = 2;
 /// While the turn waits for the agent's thread, the loop also looks again after this long, so
 /// a lost wake costs at most this delay.
 const AGENT_POLL_NS: u64 = 100 * std.time.ns_per_ms;
+/// How often a user's shell line sends its new output.
+const COMMAND_POLL_NS: u64 = 50 * std.time.ns_per_ms;
 /// The loop wakes this often while the runner has an oracle check to make.
 const ORACLE_CHECK_NS: u64 = @as(u64, runner_module.ORACLE_CHECK_MS) * std.time.ns_per_ms;
 const EVENTS_MAX = 16;
@@ -547,6 +549,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .home = folders.home,
         .limit = if (worker_run == null) limit_route.hook() else null,
         .shells = session_tools.harness.shells(),
+        .gate = gate.agent_gate(),
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {
@@ -623,6 +626,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
                 timeout = @as(u64, @intCast(wait_ms)) * std.time.ns_per_ms;
             };
         }
+        // A user's shell line streams its output: poll it.
+        if (runner.command_runs()) timeout = @min(timeout orelse COMMAND_POLL_NS, COMMAND_POLL_NS);
         // An idle main watches its mail too: the same period.
         if (runner.oracle_wants_check() or !runner.busy()) timeout = @min(timeout orelse ORACLE_CHECK_NS, ORACLE_CHECK_NS);
         for (try loop.wait(&events, timeout)) |ready| {
@@ -639,6 +644,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         if (runner.wants_step()) runner.step() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             // The runner already sent the failure as an error status.
+            else => {},
+        };
+        runner.command_poll() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
             else => {},
         };
         runner.oracle_check() catch |err| switch (err) {
