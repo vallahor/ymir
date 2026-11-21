@@ -1,6 +1,6 @@
 //! The session's production tools. The agent gets the harness tools, the MCP tools and
-//! `codemode{code}`. A codemode script calls the harness tools, scout, lsp and the MCP tools
-//! through one catalog; codemode checks each nested call with the policy gate on its final
+//! `codemode{code}`. A codemode script calls the harness tools, scout, lsp, the MCP tools and
+//! the plugin tools through one catalog; codemode checks each nested call with the policy gate on its final
 //! arguments before it starts.
 //!
 //! Definitions come from the tree-sitter finder: a user grammar of the grammar store first,
@@ -36,6 +36,8 @@ const languages = @import("../settings/languages.zig");
 const mcp = @import("../mcp/root.zig");
 const guard_module = @import("../sandbox/guard.zig");
 const profile_module = @import("../sandbox/profile.zig");
+const plugin_host = @import("../plugin/host.zig");
+const plugin_registry = @import("../plugin/registry.zig");
 
 const Tools = tools_module.Tools;
 const Catalog = catalog_module.Catalog;
@@ -66,6 +68,8 @@ pub const Inputs = struct {
     /// The sandbox profile of the language servers; null: the sandbox is off.
     profile: ?*const profile_module.Profile,
     session: []const u8,
+    /// The session's plugins; it outlives the catalog. Null: no plugin tools.
+    plugins: ?*plugin_host.Host = null,
 };
 
 /// The production catalog of one session. It must not move after `start`.
@@ -90,6 +94,7 @@ pub const SessionCatalog = struct {
     lsp: lsp_tool.LspTool,
     lsp_catalog: lsp_tool.LspCatalog,
     mcp_catalog: McpCatalog,
+    plugin_catalog: PluginCatalog,
     codemode: agent_tool.AgentTool,
     agent_tools: AgentTools,
     probe: tooling.SystemProbe,
@@ -156,7 +161,9 @@ pub const SessionCatalog = struct {
         errdefer session.lsp_catalog.deinit();
         session.mcp_catalog = try .init(gpa, session.lsp_catalog.catalog(), inputs.mcp_set);
         errdefer session.mcp_catalog.deinit();
-        session.codemode = .{ .gpa = gpa, .catalog = session.mcp_catalog.catalog(), .gate = inputs.gate };
+        session.plugin_catalog = .init(gpa, session.mcp_catalog.catalog(), inputs.plugins);
+        errdefer session.plugin_catalog.deinit();
+        session.codemode = .{ .gpa = gpa, .catalog = session.plugin_catalog.catalog(), .gate = inputs.gate };
         errdefer session.codemode.deinit();
         session.agent_tools = try .init(gpa, inputs.mcp_set.tools(), &session.codemode);
         errdefer comptime unreachable;
@@ -172,6 +179,7 @@ pub const SessionCatalog = struct {
         session.probe.deinit();
         session.agent_tools.deinit(session.gpa);
         session.codemode.deinit();
+        session.plugin_catalog.deinit();
         session.mcp_catalog.deinit();
         session.lsp_catalog.deinit();
         session.scout_catalog.deinit();
@@ -406,6 +414,118 @@ const McpCatalog = struct {
     }
 };
 
+/// Plugin call ids carry this bit; the inner catalogs never use it.
+const PLUGIN_BIT: u32 = 1 << 28;
+
+/// A tool catalog plus the published plugin tools `plugin__<plugin>__<tool>`. Codemode has
+/// passed the policy gate on the final arguments before a call starts; the call runs when it
+/// starts, and its result waits in a slot. The list follows the host's published set: a
+/// reload happens at an idle point only, so no script holds the old list.
+const PluginCatalog = struct {
+    gpa: Allocator,
+    inner: Catalog,
+    host: ?*plugin_host.Host,
+    /// The inner tools, then the plugin tools of `generation`.
+    tools: []const Tool = &.{},
+    /// Holds `tools` and the plugin tool names.
+    memory: std.heap.ArenaAllocator,
+    /// The host generation `tools` was made from; null: not made yet.
+    generation: ?u32 = null,
+    slots: [PENDING_MAX]Slot,
+
+    const Slot = struct {
+        used: bool = false,
+        memory: std.heap.ArenaAllocator,
+        result: Result = .{ .text = "" },
+    };
+
+    const VTABLE: Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
+
+    fn init(gpa: Allocator, inner: Catalog, host: ?*plugin_host.Host) PluginCatalog {
+        var out: PluginCatalog = .{ .gpa = gpa, .inner = inner, .host = host, .memory = .init(gpa), .slots = undefined };
+        for (&out.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
+        return out;
+    }
+
+    fn deinit(plugin_catalog: *PluginCatalog) void {
+        for (&plugin_catalog.slots) |*slot| slot.memory.deinit();
+        plugin_catalog.memory.deinit();
+        plugin_catalog.* = undefined;
+    }
+
+    fn catalog(plugin_catalog: *PluginCatalog) Catalog {
+        return .{ .context = plugin_catalog, .vtable = &VTABLE };
+    }
+
+    fn list(context: *anyopaque) []const Tool {
+        const plugin_catalog: *PluginCatalog = @ptrCast(@alignCast(context));
+        const host = plugin_catalog.host orelse return plugin_catalog.inner.list();
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        if (plugin_catalog.generation == host.registry.generation) return plugin_catalog.tools;
+        // Out of memory keeps the old list: a call to a tool gone since is refused by name.
+        plugin_catalog.tools = make_tools(plugin_catalog, host) catch return plugin_catalog.tools;
+        plugin_catalog.generation = host.registry.generation;
+        return plugin_catalog.tools;
+    }
+
+    fn make_tools(plugin_catalog: *PluginCatalog, host: *plugin_host.Host) Allocator.Error![]const Tool {
+        var next: std.heap.ArenaAllocator = .init(plugin_catalog.gpa);
+        errdefer next.deinit();
+        const arena = next.allocator();
+        const inner_tools = plugin_catalog.inner.list();
+        const entries = host.tool_entries();
+        var out: std.ArrayList(Tool) = try .initCapacity(arena, inner_tools.len + entries.len);
+        out.appendSliceAssumeCapacity(inner_tools);
+        for (entries) |entry| {
+            if (entry.descriptor != .tool) continue;
+            const tool = entry.descriptor.tool;
+            out.appendAssumeCapacity(.{
+                .name = try std.fmt.allocPrint(arena, "{s}{s}{s}{s}", .{ plugin_registry.TOOL_PREFIX, entry.plugin, plugin_registry.SEPARATOR, tool.id }),
+                .description = try arena.dupe(u8, tool.description),
+                .schema_json = try arena.dupe(u8, tool.input_schema),
+                // A plugin tool is not read-only: it counts as an effect.
+                .effect = .process,
+            });
+        }
+        errdefer comptime unreachable;
+        plugin_catalog.memory.deinit();
+        plugin_catalog.memory = next;
+        return out.items;
+    }
+
+    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+        const plugin_catalog: *PluginCatalog = @ptrCast(@alignCast(context));
+        const host = plugin_catalog.host orelse return plugin_catalog.inner.start(name, args_json, structured, stop);
+        if (plugin_registry.split_tool_name(name) == null) {
+            const id = try plugin_catalog.inner.start(name, args_json, structured, stop);
+            assert(@backingInt(id) & PLUGIN_BIT == 0);
+            return id;
+        }
+        for (&plugin_catalog.slots, 0..) |*slot, index| {
+            if (slot.used) continue;
+            _ = slot.memory.reset(.retain_capacity);
+            const outcome = try host.call_tool(slot.memory.allocator(), name, args_json);
+            slot.result = .{ .text = outcome.text, .failed = outcome.is_error };
+            slot.used = true;
+            return @fromBackingInt(PLUGIN_BIT | @as(u32, @intCast(index)));
+        }
+        return error.OutOfMemory;
+    }
+
+    fn wait(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Result {
+        const plugin_catalog: *PluginCatalog = @ptrCast(@alignCast(context));
+        const raw: u32 = @backingInt(id);
+        if (raw & PLUGIN_BIT == 0) return plugin_catalog.inner.wait(id, arena);
+        const index = raw & ~PLUGIN_BIT;
+        assert(index < PENDING_MAX);
+        const slot = &plugin_catalog.slots[index];
+        assert(slot.used);
+        slot.used = false;
+        return .{ .text = try arena.dupe(u8, slot.result.text), .failed = slot.result.failed };
+    }
+};
+
 /// The agent's gate as codemode's gate: "" allows the call.
 const InstallGate = struct {
     gate: seam.Gate,
@@ -496,4 +616,107 @@ test "session catalog: MCP calls in a codemode script pass the policy gate on th
     }
     // Only the allowed call reached the catalog.
     try testing.expectEqual(@as(u32, 1), echo.count);
+}
+const PLUGIN_MANIFEST = "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
+/// Three tools; each call answers with its operation and its arguments.
+const PLUGIN_ENTRY =
+    \\return function(operation, input)
+    \\  if operation == "register" then
+    \\    return ymir.json.encode(ymir.json.array({
+    \\      {kind = "tool", id = "greet", description = "Greets", input_schema = "{}"},
+    \\      {kind = "tool", id = "write", description = "Writes", input_schema = "{}"},
+    \\      {kind = "tool", id = "fetch", description = "Fetches", input_schema = "{}"}}))
+    \\  end
+    \\  return ymir.json.encode({ran = operation, args = ymir.json.decode(input)})
+    \\end
+;
+
+test "session catalog: plugin calls in a codemode script pass the policy gate on their final arguments" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.createDirPath(testing.io, "source");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
+    var host: plugin_host.Host = try .init(testing.allocator, testing.io, .{
+        .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
+        .root = base,
+    });
+    defer host.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" })));
+    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .trust));
+    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .enable));
+    try testing.expectEqual(@as(?[]const u8, null), try host.reload(arena));
+
+    var clock: FakeClock = .{ .wall = 5 };
+    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"mcp demo/greet\"},{\"ask\":\"mcp demo/write\"},{\"deny\":\"mcp demo/fetch\",\"why\":\"no web tools\"}]}"}, .{ .workspace = "/p", .project = "/p" });
+    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
+    defer echo.arena.deinit();
+    var plugins: PluginCatalog = .init(testing.allocator, echo.catalog(), &host);
+    defer plugins.deinit();
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .catalog = plugins.catalog(), .gate = gate.agent_gate() };
+    defer tool.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const Case = struct { code: []const u8, failed: bool, part: []const u8, absent: []const u8 };
+    const cases = [_]Case{
+        // Allow: the script builds the arguments; the gate and the plugin see the same JSON.
+        .{ .code = "local n = \"A\" .. \"da\"; return tools.plugin__demo__greet{name=n}", .failed = false, .part = "{\"args\":{\"name\":\"Ada\"},\"ran\":\"tool.greet\"}", .absent = "Blocked" },
+        // Ask: a script cannot ask, so the call is blocked before it runs.
+        .{ .code = "local p = \"a\" .. \".txt\"; return tools.plugin__demo__write{path=p}", .failed = true, .part = "Blocked: the policy asks before plugin__demo__write", .absent = "tool.write" },
+        // Deny: the rule's reason, and the plugin does not run.
+        .{ .code = "return tools.plugin__demo__fetch{url=\"https://a\"}", .failed = true, .part = "no web tools", .absent = "tool.fetch" },
+        // An inner tool still goes to the inner catalog.
+        .{ .code = "return tools.mcp__notes__list{limit=2}", .failed = false, .part = "ran mcp__notes__list {\"limit\":2}", .absent = "Blocked" },
+    };
+    for (cases) |case| {
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .code = case.code }, .{});
+        const result = tool.tools().run(arena, .{ .id = "c1", .name = agent_tool.NAME, .args_json = args }, &stop);
+        try testing.expectEqual(case.failed, result.is_error);
+        if (std.mem.find(u8, result.text, case.part) == null or std.mem.find(u8, result.text, case.absent) != null) {
+            std.debug.print("expected \"{s}\" and no \"{s}\" in:\n{s}\n", .{ case.part, case.absent, result.text });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // The inner catalog got only its own call.
+    try testing.expectEqual(@as(u32, 1), echo.count);
+}
+
+test "session catalog: the plugin tool list follows a reload" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.createDirPath(testing.io, "source");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
+    var host: plugin_host.Host = try .init(testing.allocator, testing.io, .{
+        .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
+        .root = base,
+    });
+    defer host.deinit();
+    var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
+    defer echo.arena.deinit();
+    var plugins: PluginCatalog = .init(testing.allocator, echo.catalog(), &host);
+    defer plugins.deinit();
+    const catalog = plugins.catalog();
+    try testing.expectEqual(EchoCatalog.TOOLS.len, catalog.list().len);
+    try testing.expectEqual(@as(?[]const u8, null), try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" })));
+    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .trust));
+    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .enable));
+    try testing.expectEqual(@as(?[]const u8, null), try host.reload(arena));
+    const listed = catalog.list();
+    try testing.expectEqual(EchoCatalog.TOOLS.len + 3, listed.len);
+    try testing.expectEqualStrings("plugin__demo__greet", listed[EchoCatalog.TOOLS.len].name);
+    try testing.expectEqual(catalog_module.Effect.process, listed[EchoCatalog.TOOLS.len].effect);
 }

@@ -160,7 +160,8 @@ without one of them. Counts are nonnegative integers. `examples/plugins/custom_w
 The descriptor: `{"kind":"tool","id","description","input_schema"}`. `input_schema` is the text of a JSON Schema
 object, inside a JSON string.
 
-1. The model or codemode calls `plugin__<plugin>__<id>` with arguments.
+1. A codemode script calls `tools.plugin__<plugin>__<id>{...}` (`server/src/runner/session_catalog.zig:PluginCatalog`).
+   The model's own tool list does not have plugin tools yet.
 2. The policy check decides on the action `mcp <plugin>/<id>` with the final arguments: allow, ask or deny.
 3. On allow, `tool.<id>` gets the final arguments as its input.
 4. Its JSON text is the tool result. A failure is an error. An `is_error` member in the result is plain data.

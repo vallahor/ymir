@@ -329,6 +329,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .guard = session_tools.guard,
         .profile = if (session_tools.profiles[0]) |*profile| profile else null,
         .session = session_id,
+        .plugins = &plugins,
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_catalog.deinit();
     {
