@@ -9,6 +9,7 @@ const agent_tools = @import("../agent/tools.zig");
 const seam = @import("../runner/agent.zig");
 const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
+const stream_module = @import("stream.zig");
 
 pub const NAME = "codemode";
 
@@ -27,18 +28,80 @@ pub const ARGS_ERROR = "codemode takes one argument: code, the Lua source as a s
 
 pub const OUT_OF_MEMORY = "codemode ran out of memory; no more calls ran";
 
-/// The codemode tool over `catalog`, gated by `gate`. Lives as long as the agent uses it.
+/// Calls whose arguments stream at once at most; past it the oldest stream ends.
+pub const STREAMS_MAX: u32 = 8;
+/// The longest call id a stream keeps.
+const CALL_ID_MAX: u32 = 128;
+
+/// The codemode tool over `catalog`, gated by `gate`. Lives as long as the agent uses it;
+/// `deinit` ends the streams whose call never ran.
 pub const AgentTool = struct {
     gpa: Allocator,
     catalog: catalog_module.Catalog,
     gate: seam.Gate = .none,
     prerun: ?codemode.Prerun = null,
+    /// The calls whose arguments stream. The agent sends the deltas of one answer before it
+    /// runs the answer's calls, on one thread at a time: no lock.
+    streams: [STREAMS_MAX]Streaming = @splat(.{}),
+    /// Orders the streams: the oldest ends first when all are in use.
+    serial: u32 = 0,
+
+    const Streaming = struct {
+        stream: ?*stream_module.Stream = null,
+        id: [CALL_ID_MAX]u8 = undefined,
+        id_len: u32 = 0,
+        serial: u32 = 0,
+    };
 
     const SCHEMAS = [_]types.ToolSchema{.{ .name = NAME, .description = DESCRIPTION, .schema = SCHEMA }};
-    const VTABLE: agent_tools.Tools.VTable = .{ .schemas = schemas, .lane = lane, .run = run };
+    const VTABLE: agent_tools.Tools.VTable = .{ .schemas = schemas, .lane = lane, .run = run, .stream = stream };
 
     pub fn tools(tool: *AgentTool) agent_tools.Tools {
         return .{ .context = tool, .vtable = &VTABLE };
+    }
+
+    pub fn deinit(tool: *AgentTool) void {
+        for (&tool.streams) |*slot| tool.end_stream(slot);
+    }
+
+    fn end_stream(_: *AgentTool, slot: *Streaming) void {
+        if (slot.stream) |s| s.destroy();
+        slot.* = .{};
+    }
+
+    fn find_stream(tool: *AgentTool, id: []const u8) ?*Streaming {
+        for (&tool.streams) |*slot| {
+            if (slot.stream != null and std.mem.eql(u8, slot.id[0..slot.id_len], id)) return slot;
+        }
+        return null;
+    }
+
+    /// A delta of a codemode call's arguments: reads of the script start early (stream.zig).
+    fn stream(context: *anyopaque, call: agent_tools.Call) void {
+        const tool: *AgentTool = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, call.name, NAME) or call.id.len > CALL_ID_MAX) return;
+        const slot = tool.find_stream(call.id) orelse tool.open_stream(call.id) orelse return;
+        // No memory for the early reads: the call still runs whole at its end.
+        slot.stream.?.feed(call.args_json) catch tool.end_stream(slot);
+    }
+
+    fn open_stream(tool: *AgentTool, id: []const u8) ?*Streaming {
+        var pick = &tool.streams[0];
+        for (&tool.streams) |*slot| {
+            if (slot.stream == null) {
+                pick = slot;
+                break;
+            }
+            if (slot.serial < pick.serial) pick = slot;
+        }
+        tool.end_stream(pick);
+        const gate: ?codemode.Gate = .{ .context = tool, .check = gate_check };
+        pick.stream = stream_module.Stream.create(tool.gpa, tool.catalog, gate) catch return null;
+        @memcpy(pick.id[0..id.len], id);
+        pick.id_len = @intCast(id.len);
+        tool.serial += 1;
+        pick.serial = tool.serial;
+        return pick;
     }
 
     fn schemas(_: *anyopaque) []const types.ToolSchema {
@@ -57,10 +120,13 @@ pub const AgentTool = struct {
             error.OutOfMemory => return .{ .text = OUT_OF_MEMORY, .is_error = true },
             else => return .{ .text = ARGS_ERROR, .is_error = true },
         };
+        const streamed = tool.find_stream(call.id);
+        defer if (streamed) |slot| tool.end_stream(slot);
         const result = codemode.run(tool.gpa, arena, tool.catalog, args.code, .{
             .stop = stop,
             .prerun = tool.prerun,
             .gate = .{ .context = tool, .check = gate_check },
+            .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
         }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
         return .{ .text = result.text, .is_error = result.failed };
     }

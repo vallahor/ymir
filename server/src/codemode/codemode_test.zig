@@ -300,3 +300,60 @@ test "codemode: replace_all finds, reads raw and writes through the catalog; rea
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.find(u8, r.result.text, "edit_files{paths=") != null);
 }
+
+test "codemode stream: reads start while the arguments stream; effects wait; a read after a write runs again" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .catalog = r.fake.catalog() };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args =
+        \\{"code":"local a = tools.read{path=\"a.txt\"}\ntools.write{path=\"b.txt\", content=\"x\"}\nlocal c = tools.read{path=\"c.txt\"}\nprint(a)\nprint(c)\n"}
+    ;
+    var index: usize = 0;
+    while (index < args.len) : (index += 4) {
+        tools.stream(.{ .id = "s1", .name = "codemode", .args_json = args[index..@min(args.len, index + 4)] });
+    }
+    // Both literal reads started early; the write waits for the run.
+    try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+    try testing.expectEqualStrings("read {\"path\":\"a.txt\"}", r.fake.calls.items[0]);
+    try testing.expectEqualStrings("read {\"path\":\"c.txt\"}", r.fake.calls.items[1]);
+    const result = tools.run(r.arena.allocator(), .{ .id = "s1", .name = "codemode", .args_json = args }, &r.stop);
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("read {\"path\":\"a.txt\"}\nread {\"path\":\"c.txt\"}", result.text);
+    // The first read came from the stream; the write ran; the read after the write ran again.
+    try testing.expectEqual(@as(usize, 4), r.fake.calls.items.len);
+    try testing.expectEqualStrings("write {\"content\":\"x\",\"path\":\"b.txt\"}", r.fake.calls.items[2]);
+    try testing.expectEqualStrings("read {\"path\":\"c.txt\"}", r.fake.calls.items[3]);
+}
+
+test "codemode stream: a script that does not parse at its end names the reads that ran early" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .catalog = r.fake.catalog() };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args =
+        \\{"code":"local a = tools.read{path=\"a.txt\"}\nif a then\n"}
+    ;
+    var index: usize = 0;
+    while (index < args.len) : (index += 4) {
+        tools.stream(.{ .id = "s2", .name = "codemode", .args_json = args[index..@min(args.len, index + 4)] });
+    }
+    // Another call's stream and a call that never runs: deinit ends it.
+    tools.stream(.{ .id = "s3", .name = "codemode", .args_json = "{\"code\":\"tools.read{path=\\\"z\\\"}\\n" });
+    const result = tools.run(r.arena.allocator(), .{ .id = "s2", .name = "codemode", .args_json = args }, &r.stop);
+    try testing.expect(result.is_error);
+    try testing.expect(std.mem.startsWith(u8, result.text, "[syntax error: no code ran]\n"));
+    try testing.expect(std.mem.endsWith(u8, result.text, "\nRead while the arguments streamed (no effect ran): read a.txt"));
+}
+
+test "codemode: same_args leaves out expect, always and nulls, and compares numbers by value" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expect(try codemode.same_args(a, "{\"path\":\"a\",\"limit\":2}", "{\"limit\":2.0,\"path\":\"a\",\"expect\":\"any\",\"x\":null}"));
+    try testing.expect(!try codemode.same_args(a, "{\"path\":\"a\"}", "{\"path\":\"b\"}"));
+    try testing.expect(!try codemode.same_args(a, "{\"path\":\"a\"}", "{\"path\":\"a\",\"raw\":true}"));
+    try testing.expect(try codemode.same_args(a, "{\"q\":[{\"id\":\"h\"}]}", "{\"q\":[{\"id\":\"h\"}]}"));
+}

@@ -70,11 +70,24 @@ pub const Gate = struct {
     check: *const fn (context: *anyopaque, arena: Allocator, name: []const u8, args_json: []const u8) Allocator.Error![]const u8,
 };
 
+/// A read call that started while the arguments of the codemode call streamed (stream.zig).
+/// The run takes its result for the first equal call, while no call with an effect ran yet.
+pub const Prefetched = struct {
+    name: []const u8,
+    args_json: []const u8,
+    id: catalog_module.CallId,
+    /// The run took the result; else the owner of the stream waits for it.
+    used: bool = false,
+};
+
 pub const Options = struct {
     /// True: the run ends now (a cancel or a steer). Each call gets it too.
     stop: *const std.atomic.Value(bool),
     prerun: ?Prerun = null,
     gate: ?Gate = null,
+    /// The reads started while the arguments streamed. Their results are taken, not waited
+    /// for twice; the slice lives as long as the run.
+    prefetched: []Prefetched = &.{},
     mem_limit: usize = MEM_LIMIT,
     calls_max: u32 = CALLS_MAX,
 };
@@ -115,6 +128,8 @@ const Runner = struct {
     failed_err: []const u8 = "",
     miss: Miss = .{},
     write_failed: bool = false,
+    /// A call with an effect started: a read after it does not take a prefetched result.
+    effect_ran: bool = false,
 };
 
 /// Runs one script. The result's text and details live in `arena`; nothing else outlives the
@@ -128,18 +143,18 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
     defer parser.deinit();
     if (!try parser.parse(source, .{})) {
         const message = parser.err().message;
-        return refusal(arena, "syntax error: no code ran", if (message.len > 0) message else "the script does not parse", source.len);
+        return read_ahead(arena, try refusal(arena, "syntax error: no code ran", if (message.len > 0) message else "the script does not parse", source.len), options.prefetched);
     }
     const tools = catalog.list();
     const names = try arena.alloc([]const u8, tools.len);
     for (tools, names) |tool, *name| name.* = tool.name;
     if (try static_check.check(arena, &parser.ast, names)) |problems| {
-        return refusal(arena, "script error: no code ran", problems, source.len);
+        return read_ahead(arena, try refusal(arena, "script error: no code ran", problems, source.len), options.prefetched);
     }
     if (options.prerun) |check| {
         const calls = try prerun_module.literal_calls(arena, &parser.ast);
         const refused = try check.check(check.context, arena, calls);
-        if (refused.len > 0) return refusal(arena, "", refused, source.len);
+        if (refused.len > 0) return read_ahead(arena, try refusal(arena, "", refused, source.len), options.prefetched);
     }
     var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools };
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
@@ -159,6 +174,21 @@ fn refusal(arena: Allocator, head: []const u8, body: []const u8, code_bytes: usi
     const text = if (head.len > 0) try std.fmt.allocPrint(arena, "[{s}]\n{s}", .{ head, body }) else body;
     const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":0,\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d}}}", .{ code_bytes, text.len, error_line(body) });
     return .{ .text = text, .details_json = details, .failed = true };
+}
+
+/// A refused script whose reads started while its arguments streamed: the text names them.
+fn read_ahead(arena: Allocator, result: Result, prefetched: []const Prefetched) Allocator.Error!Result {
+    if (prefetched.len == 0) return result;
+    var w: std.ArrayList(u8) = .empty;
+    try w.appendSlice(arena, result.text);
+    try w.appendSlice(arena, "\nRead while the arguments streamed (no effect ran): ");
+    for (prefetched, 0..) |call, i| {
+        if (i > 0) try w.appendSlice(arena, "; ");
+        const what = try call_what(arena, call.args_json);
+        try w.appendSlice(arena, call.name);
+        if (what.len > 0) try w.print(arena, " {s}", .{what});
+    }
+    return .{ .text = w.items, .details_json = result.details_json, .failed = result.failed };
 }
 
 // ---- the host
@@ -251,7 +281,10 @@ fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
 /// One catalog call of the script or of a helper: the outcome gate before an effect, the call
 /// limit, the stop, the call, and its line in the "already ran" list.
 fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool, effect: catalog_module.Effect) LuaFailure!Result {
-    if (effect != .read) try outcome_gate(ev, runner, name);
+    if (effect != .read) {
+        try outcome_gate(ev, runner, name);
+        runner.effect_ran = true;
+    }
     if (runner.calls.items.len >= runner.options.calls_max) {
         ev.unsupported = true;
         return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "the run made {d} tool calls, the limit of one run; split the work into more runs", .{runner.calls.items.len}));
@@ -407,11 +440,87 @@ fn call_catalog(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const
         const refused = try gate.check(gate.context, ev.arena, name, args_json);
         if (refused.len > 0) return .{ .text = refused, .failed = true };
     }
+    if (!runner.effect_ran) {
+        for (runner.options.prefetched) |*call| {
+            if (call.used or !std.mem.eql(u8, call.name, name)) continue;
+            if (!try same_args(ev.arena, call.args_json, args_json)) continue;
+            call.used = true;
+            return runner.catalog.wait(call.id, ev.arena);
+        }
+    }
     const id = runner.catalog.start(name, args_json, structured, runner.options.stop) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnknownTool => return .{ .text = try std.fmt.allocPrint(ev.arena, "no tool named {s}", .{name}), .failed = true },
     };
     return runner.catalog.wait(id, ev.arena);
+}
+
+/// The deepest JSON value `same_args` compares; deeper is not the same.
+const ARGS_DEPTH_MAX: u32 = 16;
+
+/// Two argument objects ask for the same call: equal values, with the codemode fields
+/// (expect, always) and null fields left out, and numbers compared by value.
+pub fn same_args(arena: Allocator, a_json: []const u8, b_json: []const u8) Allocator.Error!bool {
+    if (std.mem.eql(u8, a_json, b_json)) return true;
+    const a = std.json.parseFromSliceLeaky(std.json.Value, arena, a_json, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    const b = std.json.parseFromSliceLeaky(std.json.Value, arena, b_json, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return json_equal(a, b, 0);
+}
+
+fn number_of(v: std.json.Value) ?f64 {
+    return switch (v) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        else => null,
+    };
+}
+
+fn skipped_field(key: []const u8, v: std.json.Value) bool {
+    return v == .null or std.mem.eql(u8, key, "expect") or std.mem.eql(u8, key, "always");
+}
+
+fn json_equal(a: std.json.Value, b: std.json.Value, depth: u32) bool {
+    if (depth > ARGS_DEPTH_MAX) return false;
+    if (number_of(a)) |x| {
+        const y = number_of(b) orelse return false;
+        return x == y;
+    }
+    switch (a) {
+        .null => return b == .null,
+        .bool => |x| return b == .bool and b.bool == x,
+        .string, .number_string => |x| return (b == .string and std.mem.eql(u8, b.string, x)) or (b == .number_string and std.mem.eql(u8, b.number_string, x)),
+        .array => |x| {
+            if (b != .array or b.array.items.len != x.items.len) return false;
+            for (x.items, b.array.items) |p, q| {
+                if (!json_equal(p, q, depth + 1)) return false;
+            }
+            return true;
+        },
+        .object => |x| {
+            if (b != .object) return false;
+            var count_a: usize = 0;
+            var it = x.iterator();
+            while (it.next()) |entry| {
+                if (skipped_field(entry.key_ptr.*, entry.value_ptr.*)) continue;
+                count_a += 1;
+                const other = b.object.get(entry.key_ptr.*) orelse return false;
+                if (!json_equal(entry.value_ptr.*, other, depth + 1)) return false;
+            }
+            var count_b: usize = 0;
+            var it_b = b.object.iterator();
+            while (it_b.next()) |entry| {
+                if (!skipped_field(entry.key_ptr.*, entry.value_ptr.*)) count_b += 1;
+            }
+            return count_a == count_b;
+        },
+        .integer, .float => unreachable,
+    }
 }
 
 /// The call's value as its form asks, and its outcome.
