@@ -180,6 +180,8 @@ test "runner: each model call publishes one usage event; a limit stop ends the t
         try testing.expectEqual(@as(usize, 2), count(lines, "\"point\":\"call\",\"call\":{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls\":1}"));
         try testing.expectEqual(@as(usize, 1), count(lines, "\"run_total\":{\"input\":20,\"output\":4,"));
         try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\""));
+        // turn.completed carries the usage of the turn's two calls.
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\":{\"input\":20,\"output\":4,\"cache_read\":0,\"cache_write\":0,"));
         // The last call is reported before its turn ends.
         try testing.expect(std.mem.lastIndexOf(u8, lines, "\"type\":\"usage\"").? < std.mem.find(u8, lines, "\"type\":\"turn.completed\"").?);
     }
@@ -195,6 +197,8 @@ test "runner: each model call publishes one usage event; a limit stop ends the t
         // The stop comes after the first call: the answer's call never runs.
         try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"usage\""));
         try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"interrupted\",\"usage\""));
+        // The usage of this turn only: its one call, not the session's total.
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"interrupted\",\"usage\":{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5}"));
         try testing.expectEqual(@as(usize, 1), count(lines, "[ymir limit] cap/tokens stop: over"));
         try testing.expectEqual(@as(usize, 0), count(lines, "fake tool ran: ls"));
     }

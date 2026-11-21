@@ -244,6 +244,8 @@ pub const Runner = struct {
     last_call: protocol.UsageCount = .{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .calls = 0 },
     call_reports: u32 = 0,
     turn_started_ms: i64 = 0,
+    /// The agent's totals when the running turn began: `turn.completed` reports the difference.
+    turn_from: agent_module.Stats = .{},
 
     /// A tool item that runs: its item id and what its events repeat. Owned by `gpa`.
     const OpenTool = struct {
@@ -749,6 +751,7 @@ pub const Runner = struct {
         }, null);
         runner.turns += 1;
         runner.turn_started_ms = runner.clock.wall_ms();
+        runner.turn_from = runner.agent.stats();
         try runner.publish_busy();
         _ = try runner.publish_queue(arena_state.allocator());
         try runner.publish_user_item(user_id, text, mode, author);
@@ -770,7 +773,7 @@ pub const Runner = struct {
         @memcpy(turn, runner.turn.items);
         runner.turn.clearRetainingCapacity();
         runner.last_status = status;
-        _ = try runner.publish(.@"turn.completed", turn, null, null, protocol.TurnCompletedData{ .status = status, .usage = zero_usage }, null);
+        _ = try runner.publish(.@"turn.completed", turn, null, null, protocol.TurnCompletedData{ .status = status, .usage = runner.turn_usage() }, null);
         try runner.publish_busy();
         if (!drain) return;
         var entry = runner.queue.take(null) orelse return;
@@ -1229,6 +1232,19 @@ pub const Runner = struct {
             .status = if (runner.busy()) .running else .idle,
             .settings_rev = runner.settings_rev,
             .last_seq = runner.writer.last_seq,
+        };
+    }
+
+    /// The tokens and cost of the model calls since the running turn began.
+    fn turn_usage(runner: *Runner) protocol.Usage {
+        const of = runner.agent.stats();
+        const from = runner.turn_from;
+        return .{
+            .input = of.input - from.input,
+            .output = of.output - from.output,
+            .cache_read = of.cache_read - from.cache_read,
+            .cache_write = of.cache_write - from.cache_write,
+            .cost = of.cost - from.cost,
         };
     }
 
