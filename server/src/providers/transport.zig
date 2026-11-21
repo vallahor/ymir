@@ -867,8 +867,10 @@ fn cancel_early(sink: Sink, outcome: *Outcome) Attempt {
 }
 
 /// `err` is the error of the step: each step has its own std error set.
-fn transport_failure(arena: std.mem.Allocator, step: []const u8, err: anytype) std.mem.Allocator.Error!Attempt {
-    comptime assert(@typeInfo(@TypeOf(err)) == .error_set);
+/// The errors of one attempt's connect, send, head and body.
+const TransportError = ConnectFailure || std.Io.Writer.Error || std.http.Client.Request.ReceiveHeadError || std.http.Client.Connection.ReadError || std.http.Reader.BodyError;
+
+fn transport_failure(arena: std.mem.Allocator, step: []const u8, err: TransportError) std.mem.Allocator.Error!Attempt {
     return .{ .failure = .{
         .class = .retryable,
         .message = try std.fmt.allocPrint(arena, "transport failure ({s}): {t}", .{ step, err }),

@@ -4,7 +4,6 @@
 //! `Coordination.catalog` puts the tools on top of the session's own catalog for codemode.
 
 const std = @import("std");
-const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const catalog_module = @import("../codemode/catalog.zig");
 const helpers_module = @import("../codemode/helpers.zig");
@@ -244,8 +243,10 @@ pub const Coordination = struct {
         return std.json.parseFromSliceLeaky(T, arena, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     }
 
-    fn bad_args(arena: Allocator, helper: helpers_module.Helper, err: anytype) Allocator.Error!catalog_module.Result {
-        comptime assert(@typeInfo(@TypeOf(err)) == .error_set);
+    /// The errors of the argument parse: the JSON text, or one value of it.
+    const ArgsError = std.json.ParseError(std.json.Scanner) || std.json.ParseFromValueError;
+
+    fn bad_args(arena: Allocator, helper: helpers_module.Helper, err: ArgsError) Allocator.Error!catalog_module.Result {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .text = try std.fmt.allocPrint(arena, "{t} refused: bad arguments ({t}); {s}", .{ helper, err, helpers_module.SPECS.get(helper).usage }), .failed = true };
     }
@@ -1080,8 +1081,10 @@ pub const Coordination = struct {
         for (ports) |port| coordination.bell.ring(coordination.io, port);
     }
 
-    fn failed(arena: Allocator, name: []const u8, err: anytype) Allocator.Error!catalog_module.Result {
-        comptime assert(@typeInfo(@TypeOf(err)) == .error_set);
+    /// The errors of the stores and the host requests that a helper call meets.
+    const FailError = tools.RequestError || planner.Error;
+
+    fn failed(arena: Allocator, name: []const u8, err: FailError) Allocator.Error!catalog_module.Result {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .text = try std.fmt.allocPrint(arena, "{s} failed: {t}", .{ name, err }), .failed = true };
     }
@@ -1095,8 +1098,10 @@ pub const Coordination = struct {
         return std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, cwd, "/"), rest });
     }
 
-    fn claim_failed(arena: Allocator, err: anytype) Allocator.Error!catalog_module.Result {
-        comptime assert(@typeInfo(@TypeOf(err)) == .error_set);
+    /// The errors of `db_module.claim_take`.
+    const ClaimFailError = db_module.Error || bus_module.ClaimError;
+
+    fn claim_failed(arena: Allocator, err: ClaimFailError) Allocator.Error!catalog_module.Result {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.TooManyClaims) return .{ .text = try std.fmt.allocPrint(arena, "claim refused: the project has {d} claims (holds and wants), the most it keeps; release claims you are done with", .{bus_module.CLAIMS_MAX}), .failed = true };
         if (err == error.PatternTooLong) return .{ .text = try std.fmt.allocPrint(arena, "claim refused: a path longer than {d} bytes", .{bus_module.PATTERN_BYTES_MAX}), .failed = true };
