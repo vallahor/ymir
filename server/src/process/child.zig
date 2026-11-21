@@ -33,6 +33,9 @@ pub const PART_GRACE = 3;
 
 pub const ARGV_MAX = 4096;
 pub const ENV_MAX = 4096;
+/// The most stdin bytes a child gets. They go into the pipe before the program starts, so the
+/// bound stays within the smallest pipe buffer (16 KiB on macOS) and the write never waits.
+pub const STDIN_MAX: u32 = 16 * 1024;
 /// Default capture bound per stream.
 pub const CAPTURE_MAX_DEFAULT: u32 = 1 << 20;
 
@@ -42,6 +45,9 @@ pub const Options = struct {
     /// "NAME=value" entries; the child gets exactly these.
     env: []const []const u8,
     cwd: ?[]const u8 = null,
+    /// Bytes the child reads on its stdin, then the end of the stream; empty: the null device.
+    /// At most `STDIN_MAX`; not with `stdio`.
+    stdin: []const u8 = "",
     /// Bytes kept per stream; the rest is read and counted, not kept.
     capture_max: u32 = CAPTURE_MAX_DEFAULT,
     /// The child's standard streams on fds of the caller instead of captured pipes: fd 0 and 1
@@ -129,7 +135,9 @@ pub const Child = struct {
             .stdout = .{ .max = options.capture_max },
             .stderr = .{ .max = options.capture_max },
         };
-        if (options.argv.len == 0 or options.argv.len > ARGV_MAX or options.env.len > ENV_MAX) {
+        if (options.argv.len == 0 or options.argv.len > ARGV_MAX or options.env.len > ENV_MAX or
+            options.stdin.len > STDIN_MAX or (options.stdio != null and options.stdin.len > 0))
+        {
             self.end = .{ .failed_start = .{ .reason = .bad_argument, .code = 0 } };
             return;
         }
@@ -357,6 +365,21 @@ test "process child: the child gets exactly the given environment and folder" {
     var cwd = try run_for_test(.{ .argv = &.{"/bin/pwd"}, .env = &TEST_ENV, .cwd = "/" }, null);
     defer cwd.deinit(testing.allocator);
     try testing.expectEqualStrings("/\n", cwd.stdout);
+}
+
+test "process child: the child reads the given stdin bytes, then the end of the stream" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    var output = try run_for_test(.{ .argv = &.{"/bin/cat"}, .env = &TEST_ENV, .stdin = "line 1\nline 2\n" }, null);
+    defer output.deinit(testing.allocator);
+    try testing.expectEqual(End{ .exited = 0 }, output.end);
+    try testing.expectEqualStrings("line 1\nline 2\n", output.stdout);
+
+    const too_big = try testing.allocator.alloc(u8, STDIN_MAX + 1);
+    defer testing.allocator.free(too_big);
+    @memset(too_big, 'x');
+    var refused = try run_for_test(.{ .argv = &.{"/bin/cat"}, .env = &TEST_ENV, .stdin = too_big }, null);
+    defer refused.deinit(testing.allocator);
+    try testing.expectEqual(StartFailure.Reason.bad_argument, refused.end.failed_start.reason);
 }
 
 test "process child: capture stops at its bound and counts the rest" {

@@ -12,6 +12,19 @@ print("exit", r.ok, r.exit, r.stdout)
 r = proc.run({ "ymir-no-such-program" })
 print("missing", r.started, r.ok, r.exit, type(r.error))
 print("argv", pcall(proc.run, {}))
+-- proc.run with stdin bytes and added environment variables
+r = proc.run({ "sort" }, { stdin = "two\none\n" })
+print("stdin", r.ok, (r.stdout:gsub("\r\n", "\n")))
+r = proc.run({ bin, "script", "stdin_env.lua" }, { env = { YMIR_SCRIPT_TEST = "set", YMIR_SCRIPT_N = 7 } })
+print("env", r.ok, r.stdout)
+print("stdin max", pcall(proc.run, { bin }, { stdin = ("x"):rep(16 * 1024 + 1) }))
+print("env name", pcall(proc.run, { bin }, { env = { ["A=B"] = "x" } }))
+
+-- sqlite.read: rows and column names of one statement, read-only
+local rows, cols = sqlite.read(":memory:", "SELECT 1 AS i, 2.5 AS f, 'a' AS t, NULL AS n")
+print("sqlite", #rows, table.concat(cols, ","), rows[1][1], rows[1][2], rows[1][3], rows[1][4])
+print("sqlite missing", sqlite.read("library_none.db", "SELECT 1"))
+print("sqlite bad", select(2, sqlite.read(":memory:", "SELEC 1")))
 
 -- path
 print(path.join("a", "b/", "c.lua"), path.join("a", "/abs"), path.dir("a/b/c.lua"), path.dir("c.lua"))

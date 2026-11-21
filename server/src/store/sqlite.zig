@@ -81,6 +81,7 @@ const c = struct {
         destructor: isize,
     ) c_int;
     extern fn sqlite3_column_count(statement: *sqlite3_stmt) c_int;
+    extern fn sqlite3_column_name(statement: *sqlite3_stmt, column: c_int) ?[*:0]const u8;
     extern fn sqlite3_column_type(statement: *sqlite3_stmt, column: c_int) c_int;
     extern fn sqlite3_column_int64(statement: *sqlite3_stmt, column: c_int) i64;
     extern fn sqlite3_column_double(statement: *sqlite3_stmt, column: c_int) f64;
@@ -341,6 +342,17 @@ pub const Statement = struct {
             @intCast(bytes.len),
             c.TRANSIENT,
         ));
+    }
+
+    /// The number of columns of a result row.
+    pub fn column_count(statement: Statement) u32 {
+        return @intCast(c.sqlite3_column_count(statement.handle));
+    }
+
+    /// The name of a result column, valid until the statement is finalized.
+    pub fn column_name(statement: Statement, index: u32) []const u8 {
+        const name = c.sqlite3_column_name(statement.handle, statement.column(index)) orelse return "";
+        return std.mem.span(name);
     }
 
     fn column(statement: Statement, index: u32) c_int {

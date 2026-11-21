@@ -183,6 +183,39 @@ fn output_pipe(arena: std.mem.Allocator, part: u32) ?[2]win32.HANDLE {
     return .{ server, client };
 }
 
+/// A named pipe that already holds `bytes`: the inheritable client end the child reads, or
+/// null. The server end does not wait (PIPE_NOWAIT) and its buffer is `child.STDIN_MAX`, so a
+/// short write fails the start instead of waiting. The server end closes after the write; the
+/// child reads the bytes, then the end of the stream.
+fn input_pipe(arena: std.mem.Allocator, bytes: []const u8) ?win32.HANDLE {
+    std.debug.assert(bytes.len <= child_module.STDIN_MAX);
+    const number = pipe_counter.fetchAdd(1, .monotonic);
+    const own_pid = windows.GetCurrentProcessId();
+    const name = std.fmt.allocPrint(arena, "\\\\.\\pipe\\ymir-child-{d}-{d}-in", .{ own_pid, number }) catch return null;
+    const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, name) catch return null;
+    const server = win32.CreateNamedPipeW(
+        wide,
+        win32.PIPE_ACCESS_OUTBOUND | win32.FILE_FLAG_FIRST_PIPE_INSTANCE,
+        win32.PIPE_TYPE_BYTE | win32.PIPE_READMODE_BYTE | win32.PIPE_NOWAIT | win32.PIPE_REJECT_REMOTE_CLIENTS,
+        1,
+        child_module.STDIN_MAX,
+        0,
+        0,
+        null,
+    );
+    if (server == win32.INVALID_HANDLE_VALUE) return null;
+    defer _ = win32.CloseHandle(server);
+    var inherit: win32.SECURITY_ATTRIBUTES = .{ .nLength = @sizeOf(win32.SECURITY_ATTRIBUTES), .lpSecurityDescriptor = null, .bInheritHandle = 1 };
+    const client = win32.CreateFileW(wide, win32.GENERIC_READ, 0, &inherit, win32.OPEN_EXISTING, 0, null);
+    if (client == win32.INVALID_HANDLE_VALUE) return null;
+    var written: win32.DWORD = 0;
+    if (win32.WriteFile(server, bytes.ptr, @intCast(bytes.len), &written, null) == 0 or written != bytes.len) {
+        _ = win32.CloseHandle(client);
+        return null;
+    }
+    return client;
+}
+
 pub fn start(child: *Child, options: Options) ?StartFailure {
     // Caller-owned standard streams are not wired on Windows yet (the host does not run there).
     if (options.stdio != null) return .{ .reason = .bad_argument, .code = 0 };
@@ -201,6 +234,10 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     const nul = win32.CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral("NUL"), win32.GENERIC_READ, win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE, &inherit, win32.OPEN_EXISTING, 0, null);
     if (nul == win32.INVALID_HANDLE_VALUE) return last_failure();
     defer _ = win32.CloseHandle(nul);
+    const input = if (options.stdin.len > 0) (input_pipe(arena, options.stdin) orelse return last_failure()) else nul;
+    defer if (input != nul) {
+        _ = win32.CloseHandle(input);
+    };
     const out = output_pipe(arena, 0) orelse return last_failure();
     child.os.pipes[0] = out[0];
     defer _ = win32.CloseHandle(out[1]);
@@ -209,7 +246,7 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     defer _ = win32.CloseHandle(err[1]);
 
     // Only the three standard handles reach the child, even when another thread spawns too.
-    var handles = [3]win32.HANDLE{ nul, out[1], err[1] };
+    var handles = [3]win32.HANDLE{ input, out[1], err[1] };
     var list_size: usize = 0;
     _ = win32.InitializeProcThreadAttributeList(null, 1, 0, &list_size);
     const list_memory = arena.alignedAlloc(u8, .of(usize), list_size) catch return system_failure();
@@ -225,7 +262,7 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     };
     startup.StartupInfo.cb = @sizeOf(win32.STARTUPINFOEXW);
     startup.StartupInfo.dwFlags = win32.STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = nul;
+    startup.StartupInfo.hStdInput = input;
     startup.StartupInfo.hStdOutput = out[1];
     startup.StartupInfo.hStdError = err[1];
     var info: windows.PROCESS.INFORMATION = undefined;
