@@ -2,6 +2,7 @@
 
 pub const build_id: []const u8 = @import("build_options").build_id;
 pub const sqlite = @import("store/sqlite.zig");
+pub const store = @import("store/store.zig");
 
 /// The wire: framing, the JSON codec, the raw member scanner, the writers and the tables.
 pub const wire = struct {
@@ -19,6 +20,7 @@ pub const wire = struct {
 
 test {
     _ = sqlite;
+    _ = store;
     _ = wire.scan;
     _ = wire.codec;
     _ = wire.document;

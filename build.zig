@@ -20,8 +20,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     server.addOptions("build_options", options);
-    // The system SQLite: on macOS the SDK's library, so A/B runs measure the same library.
-    server.linkSystemLibrary("sqlite3", .{});
+    link_sqlite(b, server, target);
 
     const exe = b.addExecutable(.{
         .name = "ymir-server",
@@ -48,4 +47,37 @@ pub fn build(b: *std.Build) void {
     const check = b.step("check", "Type check the server and its tests");
     check.dependOn(&check_exe.step);
     check.dependOn(&check_tests.step);
+}
+
+/// macOS links the system SQLite (the SDK's library), so A/B runs against other builds on the
+/// same machine measure the same library. Linux and Windows compile the official amalgamation
+/// of the same release (build.zig.zon), so every target has the same SQLite features.
+fn link_sqlite(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    if (target.result.os.tag == .macos) {
+        module.linkSystemLibrary("sqlite3", .{});
+        return;
+    }
+    const source = b.lazyDependency("sqlite", .{}) orelse return;
+    const library = b.addLibrary(.{
+        .name = "sqlite3",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = target,
+            // SQLite is tested upstream; an optimized build keeps the server's debug tests fast.
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+        }),
+    });
+    library.root_module.addCSourceFile(.{
+        .file = source.path("sqlite3.c"),
+        .flags = &.{
+            // Serialized mode: connections open with SQLITE_OPEN_FULLMUTEX anyway.
+            "-DSQLITE_THREADSAFE=1",
+            // The project search index is an FTS5 table.
+            "-DSQLITE_ENABLE_FTS5",
+            // The server loads no SQLite extension; this also drops the libdl dependency.
+            "-DSQLITE_OMIT_LOAD_EXTENSION",
+        },
+    });
+    module.linkLibrary(library);
 }

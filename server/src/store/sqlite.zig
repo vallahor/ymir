@@ -87,6 +87,9 @@ const c = struct {
     extern fn sqlite3_column_text(statement: *sqlite3_stmt, column: c_int) ?[*]const u8;
     extern fn sqlite3_column_blob(statement: *sqlite3_stmt, column: c_int) ?[*]const u8;
     extern fn sqlite3_column_bytes(statement: *sqlite3_stmt, column: c_int) c_int;
+    extern fn sqlite3_db_mutex(db: *sqlite3) ?*anyopaque;
+    extern fn sqlite3_mutex_enter(mutex: ?*anyopaque) void;
+    extern fn sqlite3_mutex_leave(mutex: ?*anyopaque) void;
 };
 
 /// One error per primary result code that a caller can act on; the rest is `Sqlite`.
@@ -214,6 +217,42 @@ pub const Db = struct {
         const version = statement.column_int(0);
         if (version < 0) return error.Mismatch;
         return std.math.cast(u32, version) orelse error.Mismatch;
+    }
+
+    /// Takes the connection's own mutex, the one every SQLite call on it takes. In full
+    /// mutex mode it is recursive, so the holder's own calls go on while another thread's
+    /// calls wait: hold it around a multi-statement transaction, so that no statement of
+    /// another thread lands inside it and its ROLLBACK undoes none of theirs.
+    pub fn lock(db: Db) void {
+        c.sqlite3_mutex_enter(c.sqlite3_db_mutex(db.handle));
+    }
+
+    pub fn unlock(db: Db) void {
+        c.sqlite3_mutex_leave(c.sqlite3_db_mutex(db.handle));
+    }
+
+    /// Locks the connection and starts a write transaction. End it with `commit` or
+    /// `rollback`, which unlock.
+    pub fn begin_immediate(db: Db) Error!void {
+        db.lock();
+        db.exec("BEGIN IMMEDIATE") catch |err| {
+            db.unlock();
+            return err;
+        };
+    }
+
+    pub fn commit(db: Db) Error!void {
+        defer db.unlock();
+        db.exec("COMMIT") catch |err| {
+            db.exec("ROLLBACK") catch {};
+            return err;
+        };
+    }
+
+    pub fn rollback(db: Db) void {
+        defer db.unlock();
+        // A failed statement may already have ended the transaction; nothing is left then.
+        db.exec("ROLLBACK") catch {};
     }
 
     pub fn set_user_version(db: Db, version: u32) Error!void {

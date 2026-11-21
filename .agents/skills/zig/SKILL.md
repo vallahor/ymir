@@ -24,6 +24,10 @@ description: Zig version, std APIs and build commands of this repository. Load i
 
 ## C libraries
 
-- SQLite: the system library (`linkSystemLibrary("sqlite3")`), bound by hand in `server/src/store/sqlite.zig`
-  (no header, no translate-c). Add a C function there with its exact C signature.
+- SQLite: on macOS the system library (`linkSystemLibrary("sqlite3")`); on Linux and Windows the official
+  amalgamation of the same release (`build.zig.zon` dependency `sqlite`, compiled by `link_sqlite` in `build.zig`).
+  Bound by hand in `server/src/store/sqlite.zig` (no header, no translate-c). Add a C function there with its exact
+  C signature.
+- Cross-compile checks: `zig build check -Dtarget=x86_64-linux-gnu` and `-Dtarget=x86_64-windows-gnu`; `check`
+  does not link, so `zig build -Dtarget=... --prefix DIR` proves the link.
 - Connections open in full mutex mode: the system SQLite is built with `SQLITE_THREADSAFE=2`.
