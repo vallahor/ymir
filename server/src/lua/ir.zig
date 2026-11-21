@@ -1,0 +1,763 @@
+//! The linear IR of a Lua function and its lowering from the syntax tree (docs/lua-ir.md).
+//! One `Fn` per proto: a flat list of instructions in SoA form. The registers are the frame's
+//! slots: the locals first (`Var.slot`), then the temporaries. Each instruction keeps the node
+//! it comes from (`src`), so the error texts, lines and names read the same nodes as before.
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const ast = @import("ast.zig");
+const value = @import("value.zig");
+const eval_ast = @import("eval_ast.zig");
+
+const Code = eval_ast.Code;
+const NodeId = ast.NodeId;
+const Value = value.Value;
+
+/// The instruction kinds. `a`, `b` and `c` are registers unless the comment says otherwise.
+pub const Tag = enum(u8) {
+    /// R[a .. a+b] = nil.
+    nil,
+    true,
+    false,
+    /// R[a] = consts[b].
+    konst,
+    /// R[a .. a+b] = the first b varargs, nil padded.
+    vararg_n,
+    /// The open list = the varargs.
+    vararg_open,
+    /// R[a] = a closure of proto b.
+    closure,
+    /// R[a] = R[b].
+    move,
+    /// R[a] = the captured local var b.
+    get_var,
+    /// R[a] = upvalue b.
+    get_upval,
+    /// R[a] = the global of node src.
+    get_global,
+    /// R[a] = R[b][string c] (StrId), R[a] = R[b][R[c]]: src is the index node.
+    get_field,
+    get_index,
+    /// R[a] = a new table with room for b items.
+    new_table,
+    /// Table constructor items: R[a][string b] = R[c]; R[a][R[b]] = R[c] (src: the key node);
+    /// R[a][c] = R[b] (c: the position); R[a][b + i] = the open list's value i (from 1).
+    init_field,
+    init_index,
+    init_pos,
+    init_list,
+    /// R[a] = R[a+1][name b]: a method call's function.
+    self,
+    /// A call of R[a] with the arguments R[a+1 ..] (b: their count, with the ARGS_OPEN and
+    /// CALL_TAIL bits). c results to R[a ..], nil padded; c = OPEN: they are the open list.
+    call,
+    /// Return R[a .. a+n] then the open list (b: n with RET_OPEN, RET_DIRECT); c: the index in
+    /// `extra` of the marks to close (a count, then the registers).
+    ret,
+    // R[a] = R[b] op R[c]; src is the binary node.
+    add,
+    sub,
+    mul,
+    div,
+    idiv,
+    mod,
+    pow,
+    concat,
+    eq,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+    band,
+    bor,
+    bxor,
+    shl,
+    shr,
+    // R[a] = op R[b]; src is the unary node.
+    neg,
+    not,
+    len,
+    bnot,
+    /// pc = a.
+    jump,
+    /// pc = b when R[a] is true (jump_if) or false (jump_if_not).
+    jump_if,
+    jump_if_not,
+    /// A loop's next iteration: the tick at the line of src, then pc = a.
+    loop,
+    /// The captured local var a gets R[b]: in a new cell (c = 0), else in its cell.
+    bind,
+    /// The assignment target node src gets R[a] (a captured local, an upvalue or a global).
+    assign,
+    /// R[a][string b] = R[c]; R[a][R[b]] = R[c]: src is the index node.
+    set_field,
+    set_index,
+    /// The numeric for at R[a ..]: start, limit, step. for_prep checks them and jumps to b when
+    /// the loop does not run; for_loop ticks and jumps to b while it runs.
+    for_prep,
+    for_loop,
+    /// The generic for at R[a ..]: function, state, control, closing value, then b results.
+    /// Calls the function; a nil first result jumps to c.
+    gfor_call,
+    /// The generic for's closing value R[a] goes to the `<close>` list.
+    tbc_for,
+    /// R[a] = the length of the `<close>` list; close: close the values above R[a].
+    mark,
+    close,
+    /// The running line is the line of the statement src.
+    line,
+};
+
+pub const Inst = struct {
+    tag: Tag,
+    a: u32 = 0,
+    b: u32 = 0,
+    c: u32 = 0,
+    src: NodeId = 0,
+};
+
+/// A call's results are the open list; a call's argument count bits.
+pub const OPEN: u32 = std.math.maxInt(u32);
+pub const ARGS_OPEN: u32 = 1 << 31;
+pub const CALL_TAIL: u32 = 1 << 30;
+pub const COUNT_MASK: u32 = CALL_TAIL - 1;
+pub const RET_OPEN: u32 = 1 << 31;
+/// The open list is a call's results that the return gives as they are.
+pub const RET_DIRECT: u32 = 1 << 30;
+
+/// The instructions of one function, SoA. No instruction: the function runs on the tree.
+pub const Fn = struct {
+    tags: []const Tag = &.{},
+    a: []const u32 = &.{},
+    b: []const u32 = &.{},
+    c: []const u32 = &.{},
+    src: []const NodeId = &.{},
+    consts: []const Value = &.{},
+    extra: []const u32 = &.{},
+    /// The frame size: the locals, then the temporaries.
+    nregs: u32 = 0,
+
+    pub fn lowered(f: *const Fn) bool {
+        return f.tags.len > 0;
+    }
+};
+
+/// The bound of a function's instructions.
+const INSTS_MAX = 8 * ast.NODES_MAX;
+
+const Fail = error{ OutOfMemory, Unsupported };
+
+/// The IR of each proto of `c` but the main one; a proto with a construct the lowering does
+/// not take yet has none.
+pub fn lower_all(arena: Allocator, c: *const Code) Allocator.Error![]const Fn {
+    const protos = c.tree.protos.items;
+    const fns = try arena.alloc(Fn, protos.len);
+    @memset(fns, .{});
+    for (fns, 0..) |*f, i| {
+        if (i == 0 or i == c.tree.main) continue;
+        f.* = lower_proto(arena, c, @intCast(i)) catch |e| switch (e) {
+            error.Unsupported => .{},
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+    return fns;
+}
+
+fn lower_proto(arena: Allocator, c: *const Code, pid: ast.ProtoId) Fail!Fn {
+    const p = eval_ast.proto_of(c, pid);
+    const nslots: u32 = @intCast(p.nslots);
+    var l: Lower = .{ .arena = arena, .c = c, .nslots = nslots, .top = nslots, .max = nslots };
+    try l.extra.append(arena, 0); // c = 0: no marks
+    try l.block(p.body);
+    _ = try l.emit(.ret, 0, 0, 0, p.body);
+    const s = l.insts.slice();
+    return .{
+        .tags = s.items(.tag),
+        .a = s.items(.a),
+        .b = s.items(.b),
+        .c = s.items(.c),
+        .src = s.items(.src),
+        .consts = l.consts.items,
+        .extra = l.extra.items,
+        .nregs = l.max,
+    };
+}
+
+const Lower = struct {
+    arena: Allocator,
+    c: *const Code,
+    insts: std.MultiArrayList(Inst) = .empty,
+    consts: std.ArrayList(Value) = .empty,
+    extra: std.ArrayList(u32) = .empty,
+    nslots: u32,
+    /// The next free register and the most used.
+    top: u32,
+    max: u32,
+    /// The pending breaks (jump pcs), and where each running loop's ones start.
+    breaks: std.ArrayList(u32) = .empty,
+    /// The mark registers of the generic fors in scope, outermost first.
+    marks: std.ArrayList(u32) = .empty,
+
+    fn emit(l: *Lower, tag: Tag, a: u32, b: u32, c: u32, src: NodeId) Fail!u32 {
+        const pc: u32 = @intCast(l.insts.len);
+        if (pc >= INSTS_MAX) return error.Unsupported;
+        try l.insts.append(l.arena, .{ .tag = tag, .a = a, .b = b, .c = c, .src = src });
+        return pc;
+    }
+
+    fn here(l: *const Lower) u32 {
+        return @intCast(l.insts.len);
+    }
+
+    fn alloc(l: *Lower, n: u32) u32 {
+        const r = l.top;
+        l.top += n;
+        l.max = @max(l.max, l.top);
+        return r;
+    }
+
+    fn konst(l: *Lower, dst: u32, v: Value, src: NodeId) Fail!void {
+        const k: u32 = @intCast(l.consts.items.len);
+        try l.consts.append(l.arena, v);
+        _ = try l.emit(.konst, dst, k, 0, src);
+    }
+
+    fn kind(l: *const Lower, id: NodeId) ast.NodeKind {
+        return l.c.nodes.items(.kind)[id];
+    }
+
+    fn data(l: *const Lower, id: NodeId) ast.Data {
+        return l.c.nodes.items(.data)[id];
+    }
+
+    fn kids(l: *const Lower, id: NodeId, comptime f: ast.Field) []const NodeId {
+        return eval_ast.kids(l.c, eval_ast.field(l.c, id, f));
+    }
+
+    fn var_of(l: *const Lower, v: ast.VarId) *const ast.Var {
+        return eval_ast.var_of(l.c, v);
+    }
+
+    /// An uncaptured local's register, else null.
+    fn plain_local(l: *const Lower, id: NodeId) ?u32 {
+        if (l.kind(id) != .local) return null;
+        const v = l.var_of(l.data(id).lhs);
+        if (v.flags.captured) return null;
+        return @intCast(v.slot);
+    }
+
+    fn is_multi(l: *const Lower, id: NodeId) bool {
+        const k = l.kind(id);
+        return k == .call or k == .method_call or k == .vararg;
+    }
+
+    // ---- expressions
+
+    /// The register that holds the value of id: an uncaptured local's own, else a new one.
+    fn operand(l: *Lower, id: NodeId) Fail!u32 {
+        var e = id;
+        while (l.kind(e) == .paren) e = l.data(e).lhs;
+        if (l.plain_local(e)) |r| return r;
+        const r = l.alloc(1);
+        try l.expr(e, r);
+        return r;
+    }
+
+    /// The value of id in register dst.
+    fn expr(l: *Lower, id: NodeId, dst: u32) Fail!void {
+        const c = l.c;
+        const d = l.data(id);
+        const mark = l.top;
+        defer l.top = mark;
+        switch (l.kind(id)) {
+            .nil => _ = try l.emit(.nil, dst, 1, 0, id),
+            .true => _ = try l.emit(.true, dst, 0, 0, id),
+            .false => _ = try l.emit(.false, dst, 0, 0, id),
+            .int => try l.konst(dst, value.int_value(eval_ast.int_of(eval_ast.field(c, id, .v))), id),
+            .float => try l.konst(dst, value.float_value(eval_ast.float_of(eval_ast.field(c, id, .v))), id),
+            .string => try l.konst(dst, eval_ast.str_of(c, @intCast(d.lhs)), id),
+            .vararg => _ = try l.emit(.vararg_n, dst, 1, 0, id),
+            .function => _ = try l.emit(.closure, dst, d.lhs, 0, id),
+            .local => {
+                const v = l.var_of(d.lhs);
+                if (v.flags.captured) {
+                    _ = try l.emit(.get_var, dst, d.lhs, 0, id);
+                } else if (@as(u32, @intCast(v.slot)) != dst) {
+                    _ = try l.emit(.move, dst, @intCast(v.slot), 0, id);
+                }
+            },
+            .upvalue => _ = try l.emit(.get_upval, dst, d.lhs, 0, id),
+            .global => {
+                if (d.lhs != 0) return error.Unsupported;
+                _ = try l.emit(.get_global, dst, 0, 0, id);
+            },
+            .index => {
+                const t = try l.operand(d.lhs);
+                if (l.kind(d.rhs) == .string) {
+                    _ = try l.emit(.get_field, dst, t, l.data(d.rhs).lhs, id);
+                } else {
+                    const k = try l.operand(d.rhs);
+                    _ = try l.emit(.get_index, dst, t, k, id);
+                }
+            },
+            .call, .method_call => try l.call(id, dst, 1, false),
+            .paren => try l.expr(d.lhs, dst),
+            .table => try l.table(id, dst),
+            .binary => {
+                const op = c.nodes.items(.op)[id];
+                if (op == .@"and" or op == .@"or") {
+                    try l.expr(d.lhs, dst);
+                    const j = try l.emit(if (op == .@"and") .jump_if_not else .jump_if, dst, 0, 0, id);
+                    try l.expr(d.rhs, dst);
+                    l.insts.items(.b)[j] = l.here();
+                    return;
+                }
+                const x = try l.operand(d.lhs);
+                const y = try l.operand(d.rhs);
+                _ = try l.emit(op_tag(op), dst, x, y, id);
+            },
+            .unary => {
+                const x = try l.operand(d.lhs);
+                _ = try l.emit(op_tag(c.nodes.items(.op)[id]), dst, x, 0, id);
+            },
+            else => return error.Unsupported,
+        }
+    }
+
+    /// The expression writes dst only at its end, after it read every operand: it may go
+    /// straight to the register of a local it reads.
+    fn simple(l: *const Lower, id: NodeId) bool {
+        return switch (l.kind(id)) {
+            .table => false,
+            .binary => switch (l.c.nodes.items(.op)[id]) {
+                .@"and", .@"or" => false,
+                else => true,
+            },
+            .paren => l.simple(l.data(id).lhs),
+            else => true,
+        };
+    }
+
+    /// A call. dst null: the results go nowhere or to the open list (want OPEN). want > 1:
+    /// dst is the first of `want` registers at the top.
+    fn call(l: *Lower, id: NodeId, dst: ?u32, want: u32, tail: bool) Fail!void {
+        const d = l.data(id);
+        const list = l.kids(id, .list);
+        const mark = l.top;
+        var base: u32 = undefined;
+        if (dst != null and dst.? >= l.nslots and want != OPEN and dst.? + @max(want, 1) == l.top) {
+            base = dst.?;
+            l.top = base + 1; // the result registers hold nothing yet
+        } else {
+            if (want > 1 and want != OPEN) assert(dst == null);
+            base = l.alloc(1);
+        }
+        var nargs: u32 = 0;
+        if (l.kind(id) == .method_call) {
+            try l.expr(d.lhs, l.alloc(1));
+            _ = try l.emit(.self, base, eval_ast.field(l.c, id, .name), 0, id);
+            nargs = 1;
+        } else {
+            try l.expr(d.lhs, base);
+        }
+        var flags: u32 = if (tail) CALL_TAIL else 0;
+        for (list, 0..) |e, i| {
+            if (i == list.len - 1 and l.is_multi(e)) {
+                try l.open(e);
+                flags |= ARGS_OPEN;
+                break;
+            }
+            const r = l.alloc(1);
+            assert(r == base + 1 + nargs);
+            try l.expr(e, r);
+            nargs += 1;
+        }
+        _ = try l.emit(.call, base, nargs | flags, want, id);
+        l.top = mark;
+        if (dst) |r| {
+            if (r != base and want == 1) _ = try l.emit(.move, r, base, 0, id);
+        }
+    }
+
+    /// The values of a call or `...` as the open list.
+    fn open(l: *Lower, id: NodeId) Fail!void {
+        if (l.kind(id) == .vararg) {
+            _ = try l.emit(.vararg_open, 0, 0, 0, id);
+        } else {
+            try l.call(id, null, OPEN, false);
+        }
+    }
+
+    /// The values of `list` in the n registers from `at` (the top registers), nil padded; the
+    /// expressions past n run for their effects.
+    fn list_into(l: *Lower, list: []const NodeId, at: u32, n: u32) Fail!void {
+        assert(at + n == l.top);
+        for (list, 0..) |e, i_| {
+            const i: u32 = @intCast(i_);
+            if (i == list.len - 1 and l.is_multi(e)) {
+                const want = if (i < n) n - i else 0;
+                if (l.kind(e) == .vararg) {
+                    if (want > 0) _ = try l.emit(.vararg_n, at + i, want, 0, e);
+                } else {
+                    try l.call(e, if (want > 0) at + i else null, want, false);
+                }
+                return;
+            }
+            if (i < n) {
+                try l.expr(e, at + i);
+            } else {
+                const mark = l.top;
+                try l.expr(e, l.alloc(1));
+                l.top = mark;
+            }
+        }
+        if (list.len < n) _ = try l.emit(.nil, at + @as(u32, @intCast(list.len)), n - @as(u32, @intCast(list.len)), 0, 0);
+    }
+
+    fn table(l: *Lower, id: NodeId, dst: u32) Fail!void {
+        const vals = l.kids(id, .list);
+        const keys = l.kids(id, .list2);
+        _ = try l.emit(.new_table, dst, @intCast(vals.len), 0, id);
+        var pos: u32 = 0;
+        for (vals, keys, 0..) |v, k, i| {
+            const mark = l.top;
+            defer l.top = mark;
+            if (k != 0) {
+                if (l.kind(k) == .string) {
+                    const r = try l.operand(v);
+                    _ = try l.emit(.init_field, dst, l.data(k).lhs, r, id);
+                } else {
+                    const kr = try l.operand(k);
+                    const r = try l.operand(v);
+                    _ = try l.emit(.init_index, dst, kr, r, k);
+                }
+            } else if (i == vals.len - 1 and l.is_multi(v)) {
+                try l.open(v);
+                _ = try l.emit(.init_list, dst, pos, 0, id);
+            } else {
+                const r = try l.operand(v);
+                pos += 1;
+                _ = try l.emit(.init_pos, dst, r, pos, id);
+            }
+        }
+    }
+
+    // ---- statements
+
+    fn block(l: *Lower, b: NodeId) Fail!void {
+        for (l.kids(b, .list)) |s| try l.stmt(s);
+    }
+
+    /// Var v (a new binding) gets R[r].
+    fn bind(l: *Lower, v: ast.VarId, r: u32, src: NodeId) Fail!void {
+        const lv = l.var_of(v);
+        if (lv.flags.captured) {
+            _ = try l.emit(.bind, v, r, 0, src);
+        } else if (@as(u32, @intCast(lv.slot)) != r) {
+            _ = try l.emit(.move, @intCast(lv.slot), r, 0, src);
+        }
+    }
+
+    fn stmt(l: *Lower, id: NodeId) Fail!void {
+        const d = l.data(id);
+        const mark = l.top;
+        defer l.top = mark;
+        _ = try l.emit(.line, 0, 0, 0, id);
+        switch (l.kind(id)) {
+            .local_decl => {
+                const vars = l.kids(id, .vars);
+                const list = l.kids(id, .list);
+                for (vars) |v| {
+                    if (l.var_of(v).attrib == .close) return error.Unsupported;
+                }
+                const n: u32 = @intCast(vars.len);
+                if (n == 1 and list.len == 1 and !l.var_of(vars[0]).flags.captured) {
+                    return l.expr(list[0], @intCast(l.var_of(vars[0]).slot));
+                }
+                const at = l.alloc(n);
+                try l.list_into(list, at, n);
+                for (vars, 0..) |v, i| try l.bind(v, at + @as(u32, @intCast(i)), id);
+            },
+            .local_function => {
+                const v = l.kids(id, .vars)[0];
+                const lv = l.var_of(v);
+                if (!lv.flags.captured) {
+                    _ = try l.emit(.closure, @intCast(lv.slot), d.lhs, 0, id);
+                    return;
+                }
+                // The function sees its own variable: a new cell first, then the closure.
+                const r = l.alloc(1);
+                _ = try l.emit(.nil, r, 1, 0, id);
+                _ = try l.emit(.bind, v, r, 0, id);
+                _ = try l.emit(.closure, r, d.lhs, 0, id);
+                try l.assign_to(lv_node_none, v, r, id);
+            },
+            .assign => try l.assign(id),
+            .call_stmt => try l.call(d.lhs, null, 0, false),
+            .do_stmt => try l.block(d.lhs),
+            .while_stmt => {
+                const start = l.here();
+                const cond = try l.operand(d.lhs);
+                const j = try l.emit(.jump_if_not, cond, 0, 0, id);
+                l.top = mark;
+                const breaks = l.breaks.items.len;
+                try l.block(d.rhs);
+                _ = try l.emit(.loop, start, 0, 0, id);
+                l.insts.items(.b)[j] = l.here();
+                l.patch_breaks(breaks);
+            },
+            .repeat_stmt => {
+                const start = l.here();
+                const breaks = l.breaks.items.len;
+                try l.block(d.rhs);
+                const cond = try l.operand(d.lhs);
+                const j = try l.emit(.jump_if, cond, 0, 0, id);
+                _ = try l.emit(.loop, start, 0, 0, id);
+                l.insts.items(.b)[j] = l.here();
+                l.patch_breaks(breaks);
+            },
+            .if_stmt => {
+                const blocks = l.kids(id, .list2);
+                const else_block = eval_ast.field(l.c, id, .d);
+                var ends: std.ArrayList(u32) = .empty;
+                for (l.kids(id, .list), blocks) |cond_node, b| {
+                    const cond = try l.operand(cond_node);
+                    const j = try l.emit(.jump_if_not, cond, 0, 0, id);
+                    l.top = mark;
+                    try l.block(b);
+                    try ends.append(l.arena, try l.emit(.jump, 0, 0, 0, id));
+                    l.insts.items(.b)[j] = l.here();
+                }
+                if (else_block != 0) try l.block(else_block);
+                for (ends.items) |j| l.insts.items(.a)[j] = l.here();
+            },
+            .num_for => {
+                const base = l.alloc(3);
+                try l.expr(d.lhs, base);
+                try l.expr(eval_ast.field(l.c, id, .b), base + 1);
+                const step = eval_ast.field(l.c, id, .c);
+                if (step != 0) {
+                    try l.expr(step, base + 2);
+                } else {
+                    try l.konst(base + 2, value.int_value(1), id);
+                }
+                const prep = try l.emit(.for_prep, base, 0, 0, id);
+                const body = l.here();
+                try l.bind(l.kids(id, .vars)[0], base, id);
+                const breaks = l.breaks.items.len;
+                try l.block(eval_ast.field(l.c, id, .d));
+                _ = try l.emit(.for_loop, base, body, 0, id);
+                l.insts.items(.b)[prep] = l.here();
+                l.patch_breaks(breaks);
+            },
+            .gen_for => {
+                const m = l.alloc(1);
+                _ = try l.emit(.mark, m, 0, 0, id);
+                const vars = l.kids(id, .vars);
+                const base = l.alloc(4);
+                try l.list_into(l.kids(id, .list), base, 4);
+                const res = l.alloc(@intCast(vars.len));
+                assert(res == base + 4);
+                _ = try l.emit(.tbc_for, base + 3, 0, 0, id);
+                const start = try l.emit(.gfor_call, base, @intCast(vars.len), 0, id);
+                for (vars, 0..) |v, i| try l.bind(v, res + @as(u32, @intCast(i)), id);
+                try l.marks.append(l.arena, m);
+                const breaks = l.breaks.items.len;
+                try l.block(eval_ast.field(l.c, id, .d));
+                _ = try l.emit(.loop, start, 0, 0, id);
+                _ = l.marks.pop();
+                l.insts.items(.c)[start] = l.here();
+                l.patch_breaks(breaks);
+                _ = try l.emit(.close, m, 0, 0, id);
+            },
+            .return_stmt => try l.ret(id),
+            .break_stmt => try l.breaks.append(l.arena, try l.emit(.jump, 0, 0, 0, id)),
+            else => return error.Unsupported,
+        }
+    }
+
+    fn patch_breaks(l: *Lower, from: usize) void {
+        for (l.breaks.items[from..]) |j| l.insts.items(.a)[j] = l.here();
+        l.breaks.shrinkRetainingCapacity(from);
+    }
+
+    fn ret(l: *Lower, id: NodeId) Fail!void {
+        const list = l.kids(id, .list);
+        var marks: u32 = 0;
+        if (l.marks.items.len > 0) {
+            marks = @intCast(l.extra.items.len);
+            try l.extra.append(l.arena, @intCast(l.marks.items.len));
+            // innermost first
+            var i = l.marks.items.len;
+            while (i > 0) {
+                i -= 1;
+                try l.extra.append(l.arena, l.marks.items[i]);
+            }
+        }
+        if (list.len == 1 and (l.kind(list[0]) == .call or l.kind(list[0]) == .method_call)) {
+            try l.call(list[0], null, OPEN, true);
+            _ = try l.emit(.ret, 0, RET_OPEN | RET_DIRECT, marks, id);
+            return;
+        }
+        const base = l.top;
+        var n: u32 = 0;
+        var flags: u32 = 0;
+        for (list, 0..) |e, i| {
+            if (i == list.len - 1 and l.is_multi(e)) {
+                try l.open(e);
+                flags = RET_OPEN;
+                break;
+            }
+            try l.expr(e, l.alloc(1));
+            n += 1;
+        }
+        _ = try l.emit(.ret, base, n | flags, marks, id);
+    }
+
+    /// Lua evaluates the tables and keys of the targets, then the values, then assigns from the
+    /// last target to the first.
+    fn assign(l: *Lower, id: NodeId) Fail!void {
+        const targets = l.kids(id, .list2);
+        const list = l.kids(id, .list);
+        if (targets.len == 1 and list.len == 1) {
+            const t = targets[0];
+            const e = list[0];
+            switch (l.kind(t)) {
+                .index => {
+                    const td = l.data(t);
+                    const tr = try l.operand(td.lhs);
+                    if (l.kind(td.rhs) == .string) {
+                        const r = try l.operand(e);
+                        _ = try l.emit(.set_field, tr, l.data(td.rhs).lhs, r, t);
+                    } else {
+                        const kr = try l.operand(td.rhs);
+                        const r = try l.operand(e);
+                        _ = try l.emit(.set_index, tr, kr, r, t);
+                    }
+                },
+                .local => {
+                    const v = l.data(t).lhs;
+                    if (l.plain_local(t)) |slot| {
+                        if (l.simple(e)) return l.expr(e, slot);
+                    }
+                    try l.assign_to(t, v, try l.operand(e), t);
+                },
+                .upvalue, .global => try l.assign_to(t, 0, try l.operand(e), t),
+                else => return error.Unsupported,
+            }
+            return;
+        }
+        const places = try l.arena.alloc([2]u32, targets.len);
+        for (targets, places) |t, *p| {
+            p.* = .{ 0, 0 };
+            if (l.kind(t) != .index) continue;
+            const td = l.data(t);
+            p[0] = l.alloc(1);
+            try l.expr(td.lhs, p[0]);
+            if (l.kind(td.rhs) != .string) {
+                p[1] = l.alloc(1);
+                try l.expr(td.rhs, p[1]);
+            }
+        }
+        const n: u32 = @intCast(targets.len);
+        const at = l.alloc(n);
+        try l.list_into(list, at, n);
+        var i = targets.len;
+        while (i > 0) {
+            i -= 1;
+            const t = targets[i];
+            const r = at + @as(u32, @intCast(i));
+            switch (l.kind(t)) {
+                .index => {
+                    const td = l.data(t);
+                    if (l.kind(td.rhs) == .string) {
+                        _ = try l.emit(.set_field, places[i][0], l.data(td.rhs).lhs, r, t);
+                    } else {
+                        _ = try l.emit(.set_index, places[i][0], places[i][1], r, t);
+                    }
+                },
+                .local => try l.assign_to(t, l.data(t).lhs, r, t),
+                .upvalue, .global => try l.assign_to(t, 0, r, t),
+                else => return error.Unsupported,
+            }
+        }
+    }
+
+    /// Target node t (or var v when t is none) gets R[r]: a plain local by a move, else by the
+    /// assign instruction.
+    fn assign_to(l: *Lower, t: NodeId, v: ast.VarId, r: u32, src: NodeId) Fail!void {
+        if (t != lv_node_none) {
+            if (l.kind(t) == .global and l.data(t).lhs != 0) return error.Unsupported;
+            if (l.kind(t) == .local) {
+                const lv = l.var_of(v);
+                if (!lv.flags.captured) {
+                    if (@as(u32, @intCast(lv.slot)) != r) _ = try l.emit(.move, @intCast(lv.slot), r, 0, src);
+                    return;
+                }
+            }
+            _ = try l.emit(.assign, r, 0, 0, t);
+            return;
+        }
+        // a local function's captured variable: its cell gets the closure
+        _ = try l.emit(.bind, v, r, 1, src);
+    }
+};
+
+/// assign_to without a target node.
+const lv_node_none: NodeId = 0;
+
+fn op_tag(op: ast.Op) Tag {
+    return switch (op) {
+        .@"and", .@"or" => unreachable,
+        inline else => |o| @field(Tag, @tagName(o)),
+    };
+}
+
+test "lua ir: the functions of a chunk are lowered, the main chunk and a goto are not" {
+    const parser = @import("parser.zig");
+    const gpa = std.testing.allocator;
+    var p: parser.Parser = undefined;
+    p.init(gpa);
+    defer p.deinit();
+    const source =
+        \\local function f(t, ...)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  for k, v in pairs(t) do if k == 'x' then return v end end
+        \\  while s > 10 do s = s - 1 end
+        \\  repeat s = s + 1 until s > 3
+        \\  local a, b = ..., {1, 2, x = 3, [4] = 5, ...}
+        \\  a, b.y = b, a and s or -s
+        \\  return t:m(s, ...)
+        \\end
+        \\local function g() ::top:: goto top end
+        \\return f, g
+    ;
+    try std.testing.expect(try p.parse(source, .{}));
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var o = try value.Objects.init(arena);
+    const c = try eval_ast.code_init(&o, arena, p.ast);
+    try std.testing.expectEqual(p.ast.protos.items.len, c.fns.len);
+    var lowered: u32 = 0;
+    for (c.fns, 0..) |f, i| {
+        if (!f.lowered()) continue;
+        lowered += 1;
+        try std.testing.expect(i != c.tree.main);
+        try std.testing.expectEqual(Tag.ret, f.tags[f.tags.len - 1]);
+        try std.testing.expect(f.nregs >= c.tree.protos.items[i].nslots);
+        // every jump stays in the function
+        for (f.tags, f.a, f.b, f.c) |t, a, b, cc| {
+            const target: ?u32 = switch (t) {
+                .jump, .loop => a,
+                .jump_if, .jump_if_not, .for_prep, .for_loop => b,
+                .gfor_call => cc,
+                else => null,
+            };
+            if (target) |x| try std.testing.expect(x <= f.tags.len);
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 1), lowered);
+}

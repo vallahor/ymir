@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const value = @import("value.zig");
+const ir = @import("ir.zig");
 
 pub const Node = ast.Node;
 pub const NodeId = ast.NodeId;
@@ -42,6 +43,8 @@ pub const Code = struct {
     str_hashes: []const u64,
     /// An _ENV upvalue of this chunk may hold another table than the globals.
     env_moved: bool = false,
+    /// The IR of each proto, by ProtoId (ir.zig); a proto without one runs on the tree.
+    fns: []const ir.Fn = &.{},
 };
 
 /// The Code of a parse: its source, decoded strings and names go to the byte store once.
@@ -59,7 +62,7 @@ pub fn code_init(o: *value.Objects, arena: Allocator, tree: ast.Ast) Allocator.E
     assert(name_env != 0);
     const str_hashes = try arena.alloc(u64, tree.strs.items.len);
     hash_strs(tree, str_hashes, 0);
-    return .{
+    var c: Code = .{
         .tree = tree,
         .nodes = tree.nodes.slice(),
         .name_env = name_env,
@@ -68,6 +71,8 @@ pub fn code_init(o: *value.Objects, arena: Allocator, tree: ast.Ast) Allocator.E
         .names = names,
         .str_hashes = str_hashes,
     };
+    c.fns = try ir.lower_all(arena, &c);
+    return c;
 }
 
 /// The hash of each string literal of `tree` from `from`. StrId 0 is no literal.

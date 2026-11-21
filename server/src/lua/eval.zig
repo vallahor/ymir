@@ -30,6 +30,7 @@ const coroutine = @import("coroutine.zig");
 const grow = @import("grow.zig");
 const host = @import("host.zig");
 const origin = @import("origin.zig");
+const ir = @import("ir.zig");
 
 const Value = value.Value;
 const NIL = value.NIL;
@@ -216,6 +217,8 @@ pub const Eval = struct {
     note: origin.Note = .{},
     cs: CallStack = .{},
     ret: []const Value = &.{},
+    /// The values of the last call or `...` of an IR list, for the next instruction (ir.zig).
+    open: []const Value = &.{},
     depth: u32 = 0,
     ticks: u64 = 0,
     main: FuncId = .none,
@@ -843,12 +846,13 @@ pub fn call_function(ev: *Eval, f: FuncId, args: []const Value) Error![]const Va
     defer ev.code = saved;
     const c = ev.cur();
     const p = eval_ast.proto_of(c, pid);
+    const code_ir: ir.Fn = if (pid < c.fns.len) c.fns[pid] else .{};
     const params = eval_ast.kids(c, p.params);
     const vars = c.tree.vars.items;
     const va = if (p.vararg and args.len > params.len) args[params.len..] else &.{};
     try push_frame(ev, .{
         .func = f,
-        .nslots = @intCast(p.nslots),
+        .nslots = if (code_ir.lowered()) code_ir.nregs else @intCast(p.nslots),
         .line = p.line,
         .site = site,
         .from_lua = from_lua,
@@ -859,6 +863,15 @@ pub fn call_function(ev: *Eval, f: FuncId, args: []const Value) Error![]const Va
         try set_local(ev, &vars[v], if (i < args.len) args[i] else NIL, true);
     }
     ev.ret = &.{};
+    if (code_ir.lowered()) {
+        const r = run_ir(ev, code_ir) catch |e| {
+            @branchHint(.cold);
+            if (e == error.LuaError and ev.msgh.items.len > 0) try xpcall.msgh_raise(ev);
+            return e;
+        };
+        ev.ret = &.{};
+        return r;
+    }
     const flow = exec_block(ev, p.body) catch |e| {
         @branchHint(.cold);
         // xpcall.zig: the handler runs while this function's frame is there
@@ -1119,6 +1132,11 @@ fn eval_unary(ev: *Eval, id: NodeId) Error!Value {
     const c = ev.cur();
     const op = c.nodes.items(.op)[id];
     const x = try eval_expr(ev, c.nodes.items(.data)[id].lhs);
+    return unary_op(ev, op, x, id);
+}
+
+/// A unary operator's value; id is the unary node.
+fn unary_op(ev: *Eval, op: Op, x: Value, id: NodeId) Error!Value {
     switch (op) {
         .not => return value.bool_value(!value.truthy(x)),
         .len => switch (x.kind) {
@@ -1146,7 +1164,7 @@ fn eval_unary(ev: *Eval, id: NodeId) Error!Value {
         },
         else => {
             @branchHint(.cold);
-            return rt_error(ev, c.nodes.items(.line)[id], "native engine: unsupported operator");
+            return rt_error(ev, ev.cur().nodes.items(.line)[id], "native engine: unsupported operator");
         },
     }
 }
@@ -1410,41 +1428,8 @@ fn exec_num_for(ev: *Eval, id: NodeId) Error!Flow {
     const st = try for_number(ev, step, "step", line);
     if (init.kind == .int and st.kind == .int) {
         if (st.u.i == 0) return rt_error(ev, line, "'for' step is zero");
-        // the limit as an integer (forlimit), then the iteration count (forprep)
-        var lim: i64 = 0;
-        var skip = false;
-        if (limit.kind == .int) {
-            lim = limit.u.i;
-        } else {
-            const f = limit.u.f;
-            if (std.math.isNan(f)) {
-                skip = true;
-            } else if (st.u.i > 0) {
-                const fl = @floor(f);
-                if (fl >= value.TWO_63) {
-                    lim = std.math.maxInt(i64);
-                } else if (fl < -value.TWO_63) {
-                    skip = true;
-                } else {
-                    lim = @intFromFloat(fl);
-                }
-            } else {
-                const cl = @ceil(f);
-                if (cl < -value.TWO_63) {
-                    lim = std.math.minInt(i64);
-                } else if (cl >= value.TWO_63) {
-                    skip = true;
-                } else {
-                    lim = @intFromFloat(cl);
-                }
-            }
-        }
-        if (skip or (st.u.i > 0 and init.u.i > lim) or (st.u.i < 0 and init.u.i < lim)) return .normal;
         const si = st.u.i;
-        var count: u64 = if (si > 0)
-            (@as(u64, @bitCast(lim)) -% @as(u64, @bitCast(init.u.i))) / @as(u64, @intCast(si))
-        else
-            (@as(u64, @bitCast(init.u.i)) -% @as(u64, @bitCast(lim))) / (@as(u64, @intCast(-(si + 1))) + 1);
+        var count = for_count(init.u.i, limit, si) orelse return .normal;
         var i = init.u.i;
         // Bounded by count (at most 2^64 - 1 iterations).
         while (true) {
@@ -1472,6 +1457,41 @@ fn exec_num_for(ev: *Eval, id: NodeId) Error!Flow {
         try tick(ev, line);
     }
     return .normal;
+}
+
+/// The iterations after the first of an integer for loop: the limit as an integer (forlimit),
+/// then the count (forprep). Null: the loop does not run.
+fn for_count(init: i64, limit: Value, si: i64) ?u64 {
+    assert(si != 0);
+    var lim: i64 = 0;
+    if (limit.kind == .int) {
+        lim = limit.u.i;
+    } else {
+        const f = limit.u.f;
+        if (std.math.isNan(f)) return null;
+        if (si > 0) {
+            const fl = @floor(f);
+            if (fl >= value.TWO_63) {
+                lim = std.math.maxInt(i64);
+            } else if (fl < -value.TWO_63) {
+                return null;
+            } else {
+                lim = @intFromFloat(fl);
+            }
+        } else {
+            const cl = @ceil(f);
+            if (cl < -value.TWO_63) {
+                lim = std.math.minInt(i64);
+            } else if (cl >= value.TWO_63) {
+                return null;
+            } else {
+                lim = @intFromFloat(cl);
+            }
+        }
+    }
+    if ((si > 0 and init > lim) or (si < 0 and init < lim)) return null;
+    if (si > 0) return (@as(u64, @bitCast(lim)) -% @as(u64, @bitCast(init))) / @as(u64, @intCast(si));
+    return (@as(u64, @bitCast(init)) -% @as(u64, @bitCast(lim))) / (@as(u64, @intCast(-(si + 1))) + 1);
 }
 
 /// The loop's closing value (its fourth) closes when the
@@ -1631,6 +1651,268 @@ pub fn stream_fail(ev: *Eval) Error!void {
     defer pop_frame(ev);
     _ = try close.tbc_end(ev, &.{}, true);
     return error.LuaError;
+}
+
+// ---- the IR (ir.zig)
+
+/// The running frame's registers (its slots). Read again after anything that can call: a
+/// call grows the slot array.
+inline fn regs_of(ev: *Eval) []Value {
+    return ev.cs.slots.items[ev.cs.base..];
+}
+
+inline fn site_at(lines: []const i32, datas: []const ast.Data, src: NodeId) Site {
+    return .{ .line = lines[src], .a = datas[src].lhs };
+}
+
+/// Runs the running frame's function from its IR: its returned values, valid until the next
+/// push of the value stack.
+fn run_ir(ev: *Eval, f: ir.Fn) Error![]const Value {
+    const cs = &ev.cs;
+    const entry_vtop = cs.vtop;
+    defer cs.vtop = entry_vtop;
+    // The tree does not grow while a function runs (a streamed batch grows it between runs).
+    const nodes = ev.cur().nodes;
+    const lines = nodes.items(.line);
+    const datas = nodes.items(.data);
+    var pc: u32 = 0;
+    // Bounded by the script: each backward jump ticks (loop, for_loop, the calls).
+    while (true) {
+        assert(pc < f.tags.len);
+        const a = f.a[pc];
+        const b = f.b[pc];
+        const c = f.c[pc];
+        const src = f.src[pc];
+        const tag = f.tags[pc];
+        pc += 1;
+        const r = regs_of(ev);
+        switch (tag) {
+            .nil => @memset(r[a..][0..b], NIL),
+            .true => r[a] = value.TRUE,
+            .false => r[a] = value.FALSE,
+            .konst => r[a] = f.consts[b],
+            .vararg_n => {
+                const va = varargs(ev);
+                for (r[a..][0..b], 0..) |*x, i| x.* = if (i < va.len) va[i] else NIL;
+            },
+            .vararg_open => ev.open = varargs(ev),
+            .closure => {
+                const v = try make_closure(ev, b);
+                regs_of(ev)[a] = v;
+            },
+            .move => r[a] = r[b],
+            .get_var => r[a] = get_local(ev, eval_ast.var_of(ev.cur(), b)),
+            .get_upval => r[a] = ev.o.cells.items[@backingInt(upvals(ev)[b])],
+            .get_global => {
+                const v = try eval_global(ev, src);
+                regs_of(ev)[a] = v;
+            },
+            .get_field => {
+                const v = try index_key(ev, r[b], eval_ast.str_key(ev.cur(), c), site_at(lines, datas, src));
+                regs_of(ev)[a] = v;
+            },
+            .get_index => {
+                const v = try index_value(ev, r[b], r[c], site_at(lines, datas, src));
+                regs_of(ev)[a] = v;
+            },
+            .new_table => {
+                const t = try value.new_table(&ev.o, ev.arena, b, .none);
+                regs_of(ev)[a] = value.table_value(t);
+            },
+            .init_field => try value.raw_set_key(&ev.o, ev.arena, r[a].u.t, eval_ast.str_key(ev.cur(), b), r[c]),
+            .init_index => {
+                const k = r[b];
+                if (k.kind == .nil) return rt_error(ev, lines[src], "table index is nil");
+                if (k.kind == .float and std.math.isNan(k.u.f)) return rt_error(ev, lines[src], "table index is NaN");
+                try value.raw_set(&ev.o, ev.arena, r[a].u.t, k, r[c]);
+            },
+            .init_pos => try value.raw_set(&ev.o, ev.arena, r[a].u.t, value.int_value(c), r[b]),
+            .init_list => for (ev.open, 0..) |x, i| {
+                const pos = @as(i64, b) + @as(i64, @intCast(i)) + 1;
+                try value.raw_set(&ev.o, ev.arena, r[a].u.t, value.int_value(pos), x);
+            },
+            .self => {
+                const v = try index_key(ev, r[a + 1], eval_ast.name_key(ev.cur(), b), site_at(lines, datas, src));
+                regs_of(ev)[a] = v;
+            },
+            .call => try ir_call(ev, a, b, c, src, lines[src]),
+            .ret => {
+                ev.ret = try ir_values(ev, a, b);
+                if (c != 0) {
+                    // the `<close>` values of the blocks it leaves, innermost first
+                    for (f.extra[c + 1 ..][0..f.extra[c]]) |m| {
+                        const base: usize = @intCast(regs_of(ev)[m].u.i);
+                        if (cs.tbc.items.len > base) _ = try close.tbc_leave(ev, base, .ret);
+                    }
+                }
+                return ev.ret;
+            },
+            inline .add, .sub, .mul, .div, .idiv, .mod, .pow, .concat, .eq, .ne, .lt, .le, .gt, .ge, .band, .bor, .bxor, .shl, .shr => |t| {
+                const v = try binary_op(ev, @field(Op, @tagName(t)), r[b], r[c], src);
+                regs_of(ev)[a] = v;
+            },
+            inline .neg, .not, .len, .bnot => |t| {
+                const v = try unary_op(ev, @field(Op, @tagName(t)), r[b], src);
+                regs_of(ev)[a] = v;
+            },
+            .jump => pc = a,
+            .jump_if => if (value.truthy(r[a])) {
+                pc = b;
+            },
+            .jump_if_not => if (!value.truthy(r[a])) {
+                pc = b;
+            },
+            .loop => {
+                try tick(ev, lines[src]);
+                pc = a;
+            },
+            .bind => try set_local(ev, eval_ast.var_of(ev.cur(), a), r[b], c == 0),
+            .assign => try assign_target(ev, src, r[a]),
+            .set_field => try set_key(ev, r[a], eval_ast.str_key(ev.cur(), b), r[c], site_at(lines, datas, src)),
+            .set_index => try set_index(ev, r[a], r[b], r[c], site_at(lines, datas, src)),
+            .for_prep => if (!try for_prep(ev, r[a..][0..3], lines[src])) {
+                pc = b;
+            },
+            .for_loop => {
+                try tick(ev, lines[src]);
+                if (for_next(regs_of(ev)[a..][0..3])) pc = b;
+            },
+            .gfor_call => if (!try gfor_call(ev, a, b, lines[src])) {
+                pc = c;
+            },
+            .tbc_for => try close.tbc_push(ev, r[a], "(for state)", lines[src]),
+            .mark => r[a] = value.int_value(@intCast(cs.tbc.items.len)),
+            .close => {
+                const base: usize = @intCast(r[a].u.i);
+                if (cs.tbc.items.len > base) _ = try close.tbc_leave(ev, base, .normal);
+            },
+            .line => cs.line = lines[src],
+        }
+    }
+}
+
+/// A call instruction: the function in R[a], the arguments after it and the open list.
+fn ir_call(ev: *Eval, a: u32, b: u32, want: u32, src: NodeId, line: i32) Error!void {
+    const cs = &ev.cs;
+    const n = b & ir.COUNT_MASK;
+    const rest: []const Value = if (b & ir.ARGS_OPEN != 0) ev.open else &.{};
+    const mark = cs.vtop;
+    defer cs.vtop = mark;
+    var args: []const Value = &.{};
+    if (n + rest.len > 0) {
+        const out = try vals_push(ev, n + rest.len);
+        // rest may be a call's results above the top: @memmove takes the overlap
+        @memmove(out[n..], rest);
+        @memcpy(out[0..n], regs_of(ev)[a + 1 ..][0..n]);
+        args = out;
+    }
+    const fv = regs_of(ev)[a];
+    if (cs.top != .none) cs.line = line;
+    var f: FuncId = undefined;
+    if (fv.kind == .function) {
+        f = fv.u.func;
+    } else {
+        const t = try meta.call_target(ev, fv, args) orelse return call_error(ev, src, fv);
+        f = t.f;
+        args = t.args;
+    }
+    try tick(ev, line);
+    ev.lua_call = true;
+    ev.call_site = src;
+    ev.tail_call = b & ir.CALL_TAIL != 0;
+    const out = try call_function(ev, f, args);
+    if (want == ir.OPEN) {
+        ev.open = out;
+        return;
+    }
+    for (regs_of(ev)[a..][0..want], 0..) |*x, i| x.* = if (i < out.len) out[i] else NIL;
+}
+
+/// A return's values: R[a ..] then the open list, on the value stack above its top.
+fn ir_values(ev: *Eval, a: u32, b: u32) Error![]const Value {
+    if (b & ir.RET_DIRECT != 0) return ev.open;
+    const n = b & ir.COUNT_MASK;
+    const rest: []const Value = if (b & ir.RET_OPEN != 0) ev.open else &.{};
+    if (n + rest.len == 0) return &.{};
+    const mark = ev.cs.vtop;
+    defer ev.cs.vtop = mark;
+    const out = try vals_push(ev, n + rest.len);
+    @memmove(out[n..], rest);
+    @memcpy(out[0..n], regs_of(ev)[a..][0..n]);
+    return out;
+}
+
+/// lvm.c forprep on r (start, limit, step): false when the loop does not run. An integer loop
+/// keeps the count of the iterations left in r[1].
+fn for_prep(ev: *Eval, r: []Value, line: i32) Error!bool {
+    const init = try for_number(ev, r[0], "initial value", line);
+    const limit = try for_number(ev, r[1], "limit", line);
+    const st = try for_number(ev, r[2], "step", line);
+    if (init.kind == .int and st.kind == .int) {
+        if (st.u.i == 0) return rt_error(ev, line, "'for' step is zero");
+        const count = for_count(init.u.i, limit, st.u.i) orelse return false;
+        r[0] = init;
+        r[1] = value.int_value(@bitCast(count));
+        r[2] = st;
+        return true;
+    }
+    const fi = value.to_float(init);
+    const fl = value.to_float(limit);
+    const fs = value.to_float(st);
+    if (fs == 0) return rt_error(ev, line, "'for' step is zero");
+    if (!((fs > 0 and fi <= fl) or (fs < 0 and fi >= fl))) return false;
+    r[0] = value.float_value(fi);
+    r[1] = value.float_value(fl);
+    r[2] = value.float_value(fs);
+    return true;
+}
+
+/// The next iteration of a numeric for: false at its end.
+fn for_next(r: []Value) bool {
+    if (r[2].kind == .int) {
+        const count: u64 = @bitCast(r[1].u.i);
+        if (count == 0) return false;
+        r[1] = value.int_value(@bitCast(count - 1));
+        r[0] = value.int_value(r[0].u.i +% r[2].u.i);
+        return true;
+    }
+    const x = r[0].u.f + r[2].u.f;
+    const fl = r[1].u.f;
+    const fs = r[2].u.f;
+    r[0] = value.float_value(x);
+    return (fs > 0 and x <= fl) or (fs < 0 and x >= fl);
+}
+
+/// One call of a generic for's function at R[a]: false when its first result is nil, else the
+/// control value and the nvars results from R[a+4] are set.
+fn gfor_call(ev: *Eval, a: u32, nvars: u32, line: i32) Error!bool {
+    const cs = &ev.cs;
+    cs.line = line;
+    const mark = cs.vtop;
+    defer cs.vtop = mark;
+    const args = try vals_push(ev, 2);
+    const r = regs_of(ev);
+    args[0] = r[a + 1];
+    args[1] = r[a + 2];
+    const f = r[a];
+    var fid: FuncId = undefined;
+    var call_args: []const Value = args;
+    if (f.kind == .function) {
+        fid = f.u.func;
+    } else {
+        const t = try meta.call_target(ev, f, args) orelse
+            return rt_errorf(ev, line, "attempt to call a {s} value (for iterator 'for iterator')", .{value.type_name(f)});
+        fid = t.f;
+        call_args = t.args;
+    }
+    ev.lua_call = true;
+    const out = try call_function_named(ev, fid, call_args, "for iterator");
+    const first = if (out.len > 0) out[0] else NIL;
+    if (first.kind == .nil) return false;
+    const after = regs_of(ev);
+    after[a + 2] = first;
+    for (after[a + 4 ..][0..nvars], 0..) |*x, i| x.* = if (i < out.len) out[i] else NIL;
+    return true;
 }
 
 // ---- arith helpers
