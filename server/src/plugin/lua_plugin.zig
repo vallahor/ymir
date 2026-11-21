@@ -7,13 +7,15 @@
 //!
 //! The entry returns its dispatch function `function(operation, input, config)`, which returns
 //! JSON text. `ymir.provider(descriptor, request, stream)` makes the dispatch function of a
-//! direct provider. Each invoke runs the chunk in a fresh run: no state lives between calls.
+//! direct provider. The plugin keeps one evaluator for its life (lua/kept.zig): the libraries
+//! are set up once, and each invoke runs the chunk from a copy of that state, so no state lives
+//! between calls.
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ast_module = @import("../lua/ast.zig");
 const Parser = @import("../lua/parser.zig").Parser;
-const engine = @import("../lua/engine.zig");
+const Kept = @import("../lua/kept.zig").Kept;
 const lua_host = @import("../lua/host.zig");
 const value = @import("../lua/value.zig");
 const eval = @import("../lua/eval.zig");
@@ -61,6 +63,8 @@ pub const LuaPlugin = struct {
     chunk: []u8,
     config: []u8,
     parser: Parser,
+    /// The evaluator of every invoke; calls are serialized per plugin.
+    kept: Kept,
     harness: ?Harness,
     mem_limit: usize = MEM_LIMIT,
     calls_max: u32 = CALLS_MAX,
@@ -83,24 +87,39 @@ pub const LuaPlugin = struct {
         errdefer gpa.free(chunk);
         const owned_config = try gpa.dupe(u8, config);
         errdefer gpa.free(owned_config);
-        plugin.* = .{ .gpa = gpa, .source = owned_source, .chunk = chunk, .config = owned_config, .parser = undefined, .harness = harness };
+        plugin.* = .{ .gpa = gpa, .source = owned_source, .chunk = chunk, .config = owned_config, .parser = undefined, .kept = undefined, .harness = harness };
         plugin.parser.init(gpa);
         errdefer plugin.parser.deinit();
-        if (!try plugin.parser.parse(owned_source, .{ .chunk = chunk })) {
+        const refused: ?[]const u8 = if (!try plugin.parser.parse(owned_source, .{ .chunk = chunk })) why: {
             const message = plugin.parser.err().message;
-            const why = try std.fmt.allocPrint(scratch, "{s}", .{if (message.len > 0) message else "the entry does not parse"});
-            plugin.deinit();
+            break :why try std.fmt.allocPrint(scratch, "{s}", .{if (message.len > 0) message else "the entry does not parse"});
+        } else if (try removed_call(scratch, &plugin.parser.ast, entry)) |why|
+            why
+        else if (plugin.parser.ast.nodes.len > ast_module.NODES_MAX)
+            try std.fmt.allocPrint(scratch, "{s}: the entry is over {d} syntax nodes", .{ entry, ast_module.NODES_MAX })
+        else
+            null;
+        if (refused) |why| {
+            plugin.parser.deinit();
+            plugin.free_texts();
             return why;
         }
-        if (try removed_call(scratch, &plugin.parser.ast, entry)) |why| {
-            plugin.deinit();
-            return why;
-        }
+        const idle: lua_host.Host = .{ .ctx = plugin, .vtable = &IDLE_VTABLE };
+        plugin.kept.init(gpa, idle, plugin.parser.ast, plugin.chunk, setup) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // The libraries and the `ymir` table neither throw nor write.
+            error.LuaError, error.WriteFailed => unreachable,
+        };
         return null;
     }
 
     pub fn deinit(plugin: *LuaPlugin) void {
+        plugin.kept.deinit();
         plugin.parser.deinit();
+        plugin.free_texts();
+    }
+
+    fn free_texts(plugin: *LuaPlugin) void {
         plugin.gpa.free(plugin.source);
         plugin.gpa.free(plugin.chunk);
         plugin.gpa.free(plugin.config);
@@ -118,16 +137,10 @@ pub const LuaPlugin = struct {
 
     /// One call: the entry runs, then its dispatch function with the operation, the input and
     /// the configuration. Texts live in `arena`.
-    pub fn invoke(lua: *const LuaPlugin, arena: Allocator, operation: []const u8, input: []const u8) Allocator.Error!Outcome {
+    pub fn invoke(lua: *LuaPlugin, arena: Allocator, operation: []const u8, input: []const u8) Allocator.Error!Outcome {
         var call: Invocation = .{ .plugin = lua, .arena = arena, .operation = operation, .input = input };
         const host: lua_host.Host = .{ .ctx = &call, .vtable = &HOST_VTABLE };
-        const end = engine.run_tree(lua.gpa, host, lua.parser.ast, .{
-            .chunk = lua.chunk,
-            .mem_limit = lua.mem_limit,
-            .setup = setup,
-            .lib_ctx = &call,
-            .on_return = dispatch,
-        }) catch |err| switch (err) {
+        const end = lua.kept.run(host, &call, lua.mem_limit, dispatch) catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
             // The engine reports a Lua error as an error output.
             error.LuaError => unreachable,
@@ -195,6 +208,20 @@ fn invocation_of(ev: *Eval) *Invocation {
 }
 
 const HOST_VTABLE: lua_host.Host.VTable = .{ .out = host_out, .stop = host_stop };
+/// The host of the kept evaluator's setup, which writes nothing.
+const IDLE_VTABLE: lua_host.Host.VTable = .{ .out = idle_out, .stop = idle_stop };
+
+fn idle_out(context: *anyopaque, kind: lua_host.Kind, text: []const u8) std.Io.Writer.Error!void {
+    _ = context;
+    _ = kind;
+    _ = text;
+    unreachable;
+}
+
+fn idle_stop(context: *anyopaque) bool {
+    _ = context;
+    return false;
+}
 
 fn host_out(context: *anyopaque, kind: lua_host.Kind, text: []const u8) std.Io.Writer.Error!void {
     const call: *Invocation = @ptrCast(@alignCast(context));
@@ -460,6 +487,48 @@ test "lua plugin: a plugin keeps no state between calls" {
     defer plugin.deinit();
     _ = try plugin.invoke(arena.allocator(), "register", "{}");
     try testing.expectEqualStrings("1", (try plugin.invoke(arena.allocator(), "register", "{}")).text);
+}
+
+/// Two calls of one loaded plugin: the second call's text.
+fn second_call(arena: Allocator, source: []const u8) ![]const u8 {
+    var plugin: LuaPlugin = undefined;
+    try testing.expectEqual(@as(?[]const u8, null), try plugin.load(testing.allocator, arena, "plugin.lua", source, "{}", null));
+    defer plugin.deinit();
+    const first = try plugin.invoke(arena, "register", "{}");
+    try testing.expect(!first.is_error);
+    return (try plugin.invoke(arena, "register", "{}")).text;
+}
+
+test "lua plugin: a library table changed in one call is whole in the next" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const source = "return function() local was = tostring(math.pi == 3 or string.upper == nil); math.pi = 3; string.upper = nil; return was end";
+    try testing.expectEqualStrings("false", try second_call(arena.allocator(), source));
+}
+
+test "lua plugin: an upvalue changed in one call starts again in the next" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const source = "local n = 0\nlocal function step() n = n + 1; return n end\nreturn function() return tostring(step()) end";
+    try testing.expectEqualStrings("1", try second_call(arena.allocator(), source));
+}
+
+test "lua plugin: the random state starts the same at each call" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var plugin: LuaPlugin = undefined;
+    const source = "return function() return tostring(math.random(1, 1000000)) end";
+    try testing.expectEqual(@as(?[]const u8, null), try plugin.load(testing.allocator, arena.allocator(), "plugin.lua", source, "{}", null));
+    defer plugin.deinit();
+    const first = try plugin.invoke(arena.allocator(), "register", "{}");
+    try testing.expectEqualStrings(first.text, (try plugin.invoke(arena.allocator(), "register", "{}")).text);
+}
+
+test "lua plugin: a string metatable changed in one call is whole in the next" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const source = "return function() local was = ('a'):upper(); getmetatable('').__index = {}; return was end";
+    try testing.expectEqualStrings("A", try second_call(arena.allocator(), source));
 }
 
 /// A gate and a catalog that count the calls that reach them.

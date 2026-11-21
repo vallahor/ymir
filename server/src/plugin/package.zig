@@ -46,19 +46,13 @@ pub const Package = struct {
             // Fails closed: the reparse-safe traversal for Windows is not built yet.
             return "plugin packages do not load on Windows yet";
         }
-        const manifest_text = try read_file(scratch, io, dir, MANIFEST_NAME, manifest_module.MANIFEST_BYTES_MAX) orelse
-            return try std.fmt.allocPrint(scratch, "{s}: no readable " ++ MANIFEST_NAME ++ " of at most 64 KiB", .{root});
         package.arena = .init(gpa);
         errdefer package.arena.deinit();
-        const manifest = switch (try manifest_module.parse(package.arena.allocator(), manifest_text)) {
-            .manifest => |manifest| manifest,
-            .refused => |why| return try refuse(package, scratch, "{s}: {s}", .{ root, why }),
+        const manifest = switch (try read_manifest(package.arena.allocator(), scratch, io, dir, root)) {
+            .manifest => |read| read.manifest,
+            .refused => |why| return try refuse(package, scratch, "{s}", .{why}),
         };
         package.manifest = manifest;
-        if (try path_refusal(scratch, io, dir, manifest.entry)) |why| return try refuse(package, scratch, "{s}: entry {s}: {s}", .{ root, manifest.entry, why });
-        for (manifest.modules) |module| {
-            if (try path_refusal(scratch, io, dir, module)) |why| return try refuse(package, scratch, "{s}: module {s}: {s}", .{ root, module, why });
-        }
         switch (manifest.runtime) {
             .lua => {
                 const source = try read_file(scratch, io, dir, manifest.entry, SOURCE_BYTES_MAX) orelse
@@ -95,6 +89,32 @@ pub const Package = struct {
         };
     }
 };
+
+/// A manifest whose paths passed, with its text; or why the package is refused.
+pub const Read = union(enum) {
+    manifest: struct { text: []const u8, manifest: manifest_module.Manifest },
+    refused: []const u8,
+};
+
+/// Reads the manifest in `dir` and checks every path of it; runs no plugin code. The
+/// manifest's strings live in `arena`; a refusal in `scratch`.
+pub fn read_manifest(arena: Allocator, scratch: Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8) Allocator.Error!Read {
+    const text = try read_file(scratch, io, dir, MANIFEST_NAME, manifest_module.MANIFEST_BYTES_MAX) orelse
+        return .{ .refused = try std.fmt.allocPrint(scratch, "{s}: no readable " ++ MANIFEST_NAME ++ " of at most 64 KiB", .{root}) };
+    const manifest = switch (try manifest_module.parse(arena, text)) {
+        .manifest => |manifest| manifest,
+        .refused => |why| return .{ .refused = try std.fmt.allocPrint(scratch, "{s}: {s}", .{ root, why }) },
+    };
+    if (try path_refusal(scratch, io, dir, manifest.entry)) |why| {
+        return .{ .refused = try std.fmt.allocPrint(scratch, "{s}: entry {s}: {s}", .{ root, manifest.entry, why }) };
+    }
+    for (manifest.modules) |module| {
+        if (try path_refusal(scratch, io, dir, module)) |why| {
+            return .{ .refused = try std.fmt.allocPrint(scratch, "{s}: module {s}: {s}", .{ root, module, why }) };
+        }
+    }
+    return .{ .manifest = .{ .text = text, .manifest = manifest } };
+}
 
 fn refuse(package: *Package, scratch: Allocator, comptime format: []const u8, args: anytype) Allocator.Error![]const u8 {
     const why = try std.fmt.allocPrint(scratch, format, args);

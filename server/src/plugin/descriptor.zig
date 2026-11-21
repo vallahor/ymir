@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const sse = @import("../providers/sse.zig");
 const mcp_names = @import("../mcp/names.zig");
+const service_module = @import("service.zig");
 
 pub const Kind = enum { provider, tool, context, command, limit };
 /// The wire of a provider descriptor. `custom` is the direct provider API: the plugin builds
@@ -14,6 +15,12 @@ pub const Wire = enum { anthropic, responses, openai, custom };
 pub const Framing = sse.Framing;
 pub const ProviderHook = enum { response };
 pub const ContextHook = enum { before_request, fold };
+/// A provider's credential strategy instead of `credential_env`. `claude_subscription`
+/// (`"claude-subscription"`): the host's Claude login reader and its renewal.
+pub const CredentialStrategy = enum { claude_subscription };
+const CREDENTIAL_STRATEGIES = std.StaticStringMap(CredentialStrategy).initComptime(.{
+    .{ "claude-subscription", .claude_subscription },
+});
 
 /// The most descriptors one registration returns.
 pub const DESCRIPTORS_MAX: u32 = 256;
@@ -36,6 +43,8 @@ pub const Provider = struct {
     base: []const u8,
     /// The one environment variable the host reads the credential from ("" for none).
     credential_env: []const u8 = "",
+    /// null: the credential comes from `credential_env`.
+    credential_strategy: ?CredentialStrategy = null,
     models: []const Model = &.{},
     hook: ?ProviderHook = null,
     /// The custom wire's framing; the host owns HTTP and splits the frames.
@@ -50,6 +59,8 @@ pub const Tool = struct {
     description: []const u8,
     /// JSON Schema object text.
     input_schema: []const u8,
+    /// A service tool: the host sends its requests (service.zig). Null: a plain tool.
+    service: ?service_module.Service = null,
 };
 
 pub const Context = struct {
@@ -133,8 +144,8 @@ fn parse_one(arena: Allocator, item: std.json.Value) Allocator.Error!One {
 /// The fields of each kind; `kind` is read already.
 fn FieldsOf(comptime kind: Kind) type {
     return switch (kind) {
-        .provider => enum { kind, id, wire, base, credential_env, models, hook, provider_api, framing, description, override },
-        .tool => enum { kind, id, description, input_schema },
+        .provider => enum { kind, id, wire, base, credential_env, credential_strategy, models, hook, provider_api, framing, description, override },
+        .tool => enum { kind, id, description, input_schema, service_version, base, key_env },
         .context => enum { kind, id, hook },
         .command => enum { kind, id, description },
         .limit => enum { kind, id, description },
@@ -164,7 +175,20 @@ fn fields_of(arena: Allocator, comptime kind: Kind, object: std.json.ObjectMap) 
                 else => return one_refused(arena, "tool {s}: input_schema is not JSON object text", .{id}),
             };
             if (parsed != .object) return one_refused(arena, "tool {s}: input_schema is not JSON object text", .{id});
-            return .{ .descriptor = .{ .tool = .{ .id = id, .description = description, .input_schema = schema } } };
+            var tool: Tool = .{ .id = id, .description = description, .input_schema = schema };
+            const version = object.get("service_version");
+            if (version != null or object.get("base") != null or object.get("key_env") != null) {
+                if (version == null or version.? != .integer or version.?.integer != service_module.VERSION) {
+                    return one_refused(arena, "tool {s}: service_version is not 1", .{id});
+                }
+                const base = text_field(object, "base") orelse "";
+                const origin = service_module.origin_of(base) orelse
+                    return one_refused(arena, "tool {s}: base is not one HTTP(S) origin (scheme, host, port)", .{id});
+                const key_env = text_field(object, "key_env") orelse "";
+                if (!service_module.valid_key_env(key_env)) return one_refused(arena, "tool {s}: key_env is not an environment variable name", .{id});
+                tool.service = .{ .base = origin, .key_env = key_env };
+            }
+            return .{ .descriptor = .{ .tool = tool } };
         },
         .context => {
             const hook_value = object.get("hook") orelse return one_refused(arena, "context {s}: hook is missing", .{id});
@@ -183,6 +207,10 @@ fn provider_of(arena: Allocator, id: []const u8, object: std.json.ObjectMap) All
     if (provider.base.len == 0) return one_refused(arena, "provider {s}: base is not a nonempty string", .{id});
     provider.credential_env = text_field(object, "credential_env") orelse "";
     provider.description = text_field(object, "description") orelse "";
+    if (object.get("credential_strategy")) |v| {
+        const text = if (v == .string) v.string else "";
+        provider.credential_strategy = CREDENTIAL_STRATEGIES.get(text) orelse return one_refused(arena, "provider {s}: credential_strategy is not \"claude-subscription\"", .{id});
+    }
     if (object.get("override")) |v| {
         if (v != .bool) return one_refused(arena, "provider {s}: override is not a boolean", .{id});
         provider.override = v.bool;
@@ -294,6 +322,36 @@ test "plugin descriptor: a custom wire needs provider_api 1" {
     try testing.expect(try parse_test("[{\"kind\":\"provider\",\"id\":\"a\",\"wire\":\"custom\",\"base\":\"http://x\"}]") == .refused);
 }
 
+test "plugin descriptor: a provider with the claude-subscription strategy registers it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const parsed = try parse_batch(arena_state.allocator(), "[{\"kind\":\"provider\",\"id\":\"claude-native\",\"wire\":\"anthropic\",\"base\":\"https://api.anthropic.com\",\"credential_strategy\":\"claude-subscription\"}]");
+    try testing.expectEqual(@as(?CredentialStrategy, .claude_subscription), parsed.descriptors[0].provider.credential_strategy);
+}
+
+test "plugin descriptor: an unknown credential strategy is refused" {
+    try testing.expect(try parse_test("[{\"kind\":\"provider\",\"id\":\"a\",\"wire\":\"anthropic\",\"base\":\"http://x\",\"credential_strategy\":\"oauth\"}]") == .refused);
+}
+
 test "plugin descriptor: a registration that is not an array is refused" {
     try testing.expect(try parse_test("{}") == .refused);
+}
+test "plugin descriptor: a service tool registers its origin and credential name" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const parsed = try parse_batch(arena_state.allocator(),
+        \\[{"kind":"tool","id":"search","description":"","input_schema":"{}","service_version":1,"base":"https://jira.example/","key_env":"YMIR_JIRA_PAT"}]
+    );
+    const service = parsed.descriptors[0].tool.service.?;
+    try testing.expectEqualStrings("https://jira.example", service.base);
+    try testing.expectEqualStrings("YMIR_JIRA_PAT", service.key_env);
+}
+
+test "plugin descriptor: a service tool needs version 1, an origin and a variable name" {
+    const head = "[{\"kind\":\"tool\",\"id\":\"s\",\"description\":\"\",\"input_schema\":\"{}\",";
+    try testing.expect(try parse_test(head ++ "\"service_version\":2,\"base\":\"https://a.example\",\"key_env\":\"K\"}]") == .refused);
+    try testing.expect(try parse_test(head ++ "\"base\":\"https://a.example\",\"key_env\":\"K\"}]") == .refused);
+    try testing.expect(try parse_test(head ++ "\"service_version\":1,\"base\":\"https://a.example/rest\",\"key_env\":\"K\"}]") == .refused);
+    try testing.expect(try parse_test(head ++ "\"service_version\":1,\"base\":\"https://a.example\",\"key_env\":\"not a name\"}]") == .refused);
+    try testing.expect(try parse_test(head ++ "\"service_version\":1,\"base\":\"https://a.example\"}]") == .refused);
 }
