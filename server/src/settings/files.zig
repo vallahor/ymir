@@ -9,6 +9,7 @@ const table = @import("table.zig");
 const layers = @import("layers.zig");
 const paths = @import("../platform/paths.zig");
 const scan = @import("../wire/scan.zig");
+const json5 = @import("json5.zig");
 const codec = @import("../wire/codec.zig");
 const document_module = @import("../wire/document.zig");
 const Document = document_module.Document;
@@ -64,85 +65,47 @@ pub const Parsed = union(enum) {
     failed: struct { line: u32, why: []const u8 },
 };
 
-/// The top-level members of `text` in file order, each value as compact JSON text. Strings
-/// live in `arena`.
+/// The top-level members of `text` (JSON5: comments, trailing commas, unquoted keys and the
+/// rest that `json5.parse` reads) in file order, each value as compact JSON text. Strings live
+/// in `arena`.
 pub fn parse_members(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!Parsed {
-    var why: []const u8 = "";
-    var at: usize = 0;
-    const members = members_at(arena, text, &at, &why) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Bad => {
-            const line = 1 + std.mem.count(u8, text[0..@min(at, text.len)], "\n");
-            return .{ .failed = .{ .line = @intCast(@min(line, std.math.maxInt(u32))), .why = why } };
-        },
+    var diagnostics: json5.Diagnostics = .{};
+    // The values go through `compact`, so they nest no deeper than a wire document.
+    const options: json5.Options = .{ .bytes_max = FILE_BYTES_MAX, .depth_max = scan.DEPTH_MAX, .non_finite = false };
+    const value = json5.parse(arena, text, options, &diagnostics) catch |err| {
+        const why = switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.DuplicateKey => try std.fmt.allocPrint(arena, "the key {s} twice", .{try quoted(arena, diagnostics.key)}),
+            else => json5.describe(err),
+        };
+        return .{ .failed = .{ .line = diagnostics.line, .why = why } };
     };
+    // The members are checked after the parse, so their own lines are not known: line 1.
+    if (value != .object) return .{ .failed = .{ .line = 1, .why = "not a JSON object" } };
+    const object = value.object;
+    if (object.count() > layers.MEMBERS_MAX) {
+        return .{ .failed = .{ .line = 1, .why = try std.fmt.allocPrint(arena, "more than {d} keys", .{layers.MEMBERS_MAX}) } };
+    }
+    const members = try arena.alloc(Member, object.count());
+    for (object.keys(), object.values(), members) |key, member_value, *member| {
+        const json = std.json.Stringify.valueAlloc(arena, member_value, .{}) catch return error.OutOfMemory;
+        // `compact` gives the server's own form of the value; it refuses a number out of f64.
+        const compact_value = compact(arena, json) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .failed = .{
+                .line = 1,
+                .why = try std.fmt.allocPrint(arena, "the key {s}: not a JSON value", .{try quoted(arena, key)}),
+            } },
+        };
+        member.* = .{ .key = key, .value = compact_value };
+    }
     return .{ .members = members };
 }
 
-fn members_at(arena: std.mem.Allocator, text: []const u8, at: *usize, why: *[]const u8) error{ OutOfMemory, Bad }![]const Member {
-    var out: std.ArrayList(Member) = .empty;
-    var index: usize = if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) 3 else 0;
-    index = scan.skip_whitespace(text, index);
-    if (index >= text.len or text[index] != '{') return bad(at, why, index, "not a JSON object");
-    index = scan.skip_whitespace(text, index + 1);
-    if (index < text.len and text[index] == '}') {
-        index += 1;
-    } else {
-        // Each pass reads one member and moves forward, so text.len passes bound the loop.
-        var pass: usize = 0;
-        while (pass <= text.len) : (pass += 1) {
-            if (index >= text.len or text[index] != '"') return bad(at, why, index, "a key (a JSON string) expected");
-            const key_end = scan.string_end(text, index) catch return bad(at, why, index, "not a valid key");
-            const key = try unescaped(arena, text[index + 1 .. key_end.end - 1], key_end.escaped);
-            const key_at = index;
-            index = scan.skip_whitespace(text, key_end.end);
-            if (index >= text.len or text[index] != ':') return bad(at, why, index, "':' expected");
-            index = scan.skip_whitespace(text, index + 1);
-            if (index >= text.len or scan.kind_of(text[index]) == null) return bad(at, why, index, "a value expected");
-            const value_end = scan.value_end(text, index) catch |err| {
-                return bad(at, why, index, try std.fmt.allocPrint(arena, "not a JSON value ({s})", .{@errorName(err)}));
-            };
-            for (out.items) |entry| {
-                if (std.mem.eql(u8, entry.key, key)) {
-                    var quoted: std.Io.Writer.Allocating = .init(arena);
-                    codec.write_string(&quoted.writer, key) catch return error.OutOfMemory;
-                    return bad(at, why, key_at, try std.fmt.allocPrint(arena, "the key {s} twice", .{quoted.written()}));
-                }
-            }
-            if (out.items.len == layers.MEMBERS_MAX) {
-                return bad(at, why, key_at, try std.fmt.allocPrint(arena, "more than {d} keys", .{layers.MEMBERS_MAX}));
-            }
-            const value = compact(arena, text[index..value_end]) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return bad(at, why, index, "not a JSON value"),
-            };
-            try out.append(arena, .{ .key = key, .value = value });
-            index = scan.skip_whitespace(text, value_end);
-            if (index < text.len and text[index] == ',') {
-                index = scan.skip_whitespace(text, index + 1);
-                continue;
-            }
-            if (index < text.len and text[index] == '}') {
-                index += 1;
-                break;
-            }
-            return bad(at, why, index, "',' or '}' expected");
-        }
-    }
-    if (scan.skip_whitespace(text, index) < text.len) return bad(at, why, index, "text after the object");
-    return out.toOwnedSlice(arena);
-}
-
-fn bad(at: *usize, why: *[]const u8, index: usize, text: []const u8) error{Bad} {
-    at.* = index;
-    why.* = text;
-    return error.Bad;
-}
-
-fn unescaped(arena: std.mem.Allocator, inner: []const u8, escaped: bool) std.mem.Allocator.Error![]const u8 {
-    if (!escaped) return arena.dupe(u8, inner);
-    const out = try arena.alloc(u8, inner.len);
-    return out[0..scan.unescape(inner, out)];
+fn quoted(arena: std.mem.Allocator, key: []const u8) std.mem.Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    codec.write_string(&out.writer, key) catch return error.OutOfMemory;
+    return out.written();
 }
 
 /// One JSON value as compact text.
@@ -679,25 +642,30 @@ test "settings files: a bad file" {
     try put_file(tmp.dir, "home/settings.json", bad_text);
     const loaded = try load(arena, testing.io, tmp.dir, .{ .global = "home/settings.json" }, false);
     try testing.expectEqual(@as(usize, 1), loaded.errors.len);
-    try testing.expectEqualStrings("home/settings.json:3: a key (a JSON string) expected", loaded.errors[0]);
+    try testing.expectEqualStrings("home/settings.json:3: a key expected", loaded.errors[0]);
     try testing.expectEqual(@as(usize, 0), loaded.stack.get(.global).members.len);
     // The layer's policy fails closed: the caller denies all for a broken layer.
     try testing.expect(loaded.broken.contains(.global));
     // No write over it.
     const refused = (try write(arena, testing.io, tmp.dir, "home/settings.json", .global, &.{.{ .key = "mode", .value = "\"full\"" }})).?;
-    try testing.expectEqualStrings("home/settings.json:3: a key (a JSON string) expected (not written: fix the file first)", refused);
+    try testing.expectEqualStrings("home/settings.json:3: a key expected (not written: fix the file first)", refused);
     const after = try read_file(tmp.dir, "home/settings.json");
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(bad_text, after);
     const cases = [_][2][]const u8{
         .{ "[1]", "1: not a JSON object" },
+        .{ "'x'", "1: not a JSON object" },
         .{ "{\"a\" 1}", "1: ':' expected" },
-        .{ "{\"a\": tru}", "1: not a JSON value (SyntaxError)" },
-        .{ "{\"a\": }", "1: a value expected" },
-        .{ "{\"a\": 1, \"a\": 2}", "1: the key \"a\" twice" },
-        .{ "{\"a\": 1 \"b\": 2}", "1: ',' or '}' expected" },
-        .{ "{}\n{}", "1: text after the object" },
-        .{ "", "1: not a JSON object" },
+        .{ "{\"a\": tru}", "1: unexpected token" },
+        .{ "{\"a\": }", "1: unexpected token" },
+        .{ "{\"a\": 1, a: 2}", "1: the key \"a\" twice" },
+        .{ "{\"a\": 1 \"b\": 2}", "1: unexpected token" },
+        .{ "{}\n{}", "2: unexpected token" },
+        .{ "", "1: unexpected token" },
+        .{ "{\"a\": 01}", "1: not a valid number" },
+        .{ "{\"a\": 'x\n'}", "1: not a valid string" },
+        .{ "{\n\"a\": [NaN]}", "2: not a valid number" },
+        .{ "{\"a\": [1e400]}", "1: the key \"a\": not a JSON value" },
     };
     for (cases) |case| {
         switch (try parse_members(arena, case[0])) {
@@ -711,6 +679,50 @@ test "settings files: a bad file" {
     // A byte-order mark and escaped keys are read.
     const parsed = try parse_members(arena, "\xef\xbb\xbf{\"a\\u0062\": \"x\"}");
     try testing.expectEqualStrings("ab", parsed.members[0].key);
+}
+
+test "settings files: JSON5 files are read and written back as JSON" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, "home");
+    const text =
+        \\// The user's settings.
+        \\{
+        \\  mode: 'ask', /* a block comment */
+        \\  "policy": {rules: [{deny: 'exec rm *',},],},
+        \\  limit: 0x10, ratio: .5,
+        \\}
+    ;
+    try put_file(tmp.dir, "home/settings.json", text);
+    const loaded = try load(arena, testing.io, tmp.dir, .{ .global = "home/settings.json" }, false);
+    try testing.expectEqual(@as(usize, 0), loaded.errors.len);
+    const layer = loaded.stack.get(.global);
+    try testing.expectEqualStrings("\"ask\"", layer.get("mode").?);
+    try testing.expectEqualStrings("{\"rules\":[{\"deny\":\"exec rm *\"}]}", layer.get("policy").?);
+    try testing.expectEqualStrings("16", layer.get("limit").?);
+    try testing.expectEqualStrings("0.5", layer.get("ratio").?);
+    // A write keeps every key and writes plain JSON.
+    try testing.expect((try write(arena, testing.io, tmp.dir, "home/settings.json", .global, &.{.{ .key = "mode", .value = "\"full\"" }})) == null);
+    const after = try read_file(tmp.dir, "home/settings.json");
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(
+        \\{
+        \\  "mode": "full",
+        \\  "policy": {
+        \\    "rules": [
+        \\      {
+        \\        "deny": "exec rm *"
+        \\      }
+        \\    ]
+        \\  },
+        \\  "limit": 16,
+        \\  "ratio": 0.5
+        \\}
+        \\
+    , after);
 }
 
 test "settings files: bad values name the file and the key" {

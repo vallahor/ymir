@@ -23,6 +23,8 @@ pub const settings = struct {
     pub const files = @import("settings/files.zig");
     pub const languages = @import("settings/languages.zig");
     pub const doc = @import("settings/doc.zig");
+    /// The JSON5 reader of the config files that the user writes.
+    pub const json5 = @import("settings/json5.zig");
 };
 
 /// The wire: framing, the JSON codec, the raw member scanner, the writers and the tables.
@@ -179,6 +181,8 @@ test {
     _ = settings.files;
     _ = settings.languages;
     _ = settings.doc;
+    _ = settings.json5;
+    _ = @import("settings/json5_test.zig");
     _ = providers;
     _ = harness;
     _ = mcp;
