@@ -23,6 +23,7 @@ const lexer = @import("../lua/lexer.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
 const codemode = @import("codemode.zig");
+const trace_module = @import("trace.zig");
 const helpers = @import("helpers.zig");
 const checks_config = @import("checks_config.zig");
 
@@ -74,6 +75,8 @@ pub const Config = struct {
     /// The folder where a gate runner step writes its log and exit file: the session's spill
     /// folder, whose files go after SPILL_DAYS. "": a runner step has no log of its own.
     log_dir: []const u8 = "",
+    /// The workspace files the run's trace reads; null: no trace.
+    files: ?trace_module.Files = null,
 };
 
 /// The JSON `{"code":"..."}` of a codemode call, decoded as its bytes arrive.
@@ -342,7 +345,7 @@ pub const Stream = struct {
     fn run_main(stream: *Stream) void {
         const source: lexer.Source = .{ .context = stream, .more = more };
         const hold: codemode.Hold = .{ .context = stream, .check = held, .reads = held_reads };
-        const options: codemode.Options = .{ .stop = &stream.stop, .prerun = stream.config.prerun, .gate = stream.config.gate, .coordination = stream.config.coordination, .checks = stream.config.checks, .log_dir = stream.config.log_dir };
+        const options: codemode.Options = .{ .stop = &stream.stop, .prerun = stream.config.prerun, .gate = stream.config.gate, .coordination = stream.config.coordination, .checks = stream.config.checks, .log_dir = stream.config.log_dir, .files = stream.config.files };
         codemode.stream_run(stream.gpa, stream.run_memory.allocator(), stream.catalog, source, options, hold, &stream.run) catch |e| switch (e) {
             error.OutOfMemory => stream.run_failed = true,
         };

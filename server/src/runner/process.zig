@@ -2229,6 +2229,11 @@ const CoordinationRig = struct {
     }
 };
 
+/// The trace a coordination script's result ends with: `count` rows, `rows` one per line.
+fn trace_tail(comptime count: u32, comptime rows: []const u8) []const u8 {
+    return std.fmt.comptimePrint("\n\ntrace[{d}]{{line,call,outcome,effect:raw}}:\n{s}\nnet: no file changed\nverified: none in this run", .{ count, rows });
+}
+
 test "runner process: claim{} in a worker's codemode call claims through kv bus, after the field check" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -2256,7 +2261,7 @@ test "runner process: claim{} in a worker's codemode call claims through kv bus,
     // pths is a typo of paths: claim takes it. zz is no field: one error names it and the
     // fields, and b is not claimed. expect and always are call options: they are not sent.
     // d is busy: the claim raises its busy line and waits in line.
-    try testing.expectEqualStrings("true|[string \"codemode\"]:3: claim: unknown field zz; fields: paths, priority|true|[string \"codemode\"]:5: busy: d held by yw_2; a mail comes when granted", output.text);
+    try testing.expectEqualStrings("true|[string \"codemode\"]:3: claim: unknown field zz; fields: paths, priority|true|[string \"codemode\"]:5: busy: d held by yw_2; a mail comes when granted" ++ comptime trace_tail(4, "  1,claim,ok,-\n  3,claim,failed,-\n  4,claim,ok,-\n  5,claim,failed,-"), output.text);
     // kv bus: yw_2 holds d, the worker holds a and c (under its cwd) and waits for d.
     var bus = try worker_db.bus_load(coordination.db, arena);
     try testing.expectEqual(@as(usize, 3), bus.holds.items.len);
@@ -2292,7 +2297,7 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     const output = try rig.run(script);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
-    try testing.expectEqualStrings("message 2 queued to sup:s_1|call 3 queued to yw_9|queued reply 4 queued to yw_2|[string \"codemode\"]:4: msg: text is required: msg{to=\"yw_...\", text=\"...\"}", output.text);
+    try testing.expectEqualStrings("message 2 queued to sup:s_1|call 3 queued to yw_9|queued reply 4 queued to yw_2|[string \"codemode\"]:4: msg: text is required: msg{to=\"yw_...\", text=\"...\"}" ++ comptime trace_tail(4, "  1,msg,ok,-\n  2,msg,ok,-\n  3,msg,ok,-\n  4,msg,failed,-"), output.text);
     const Expected = struct { to: []const u8, text: []const u8 };
     for ([_]Expected{ .{ .to = "sup:s_1", .text = "hello" }, .{ .to = "yw_9", .text = "why?" } }) |expected| {
         const mails = try worker_db.mail_take(db, gpa, expected.to, 4);
@@ -2340,13 +2345,13 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
         \\  2 test [todo]  0/2 criteria passed
         \\|[string "codemode"]:3: start: name is required without step=. Think of a short name (2-5 words) that describes the task: start{task="...", name="fix login timeout", scout_skip="..."}|[string "codemode"]:4: plan: a step closes with close{step=1, checks={{n=1, pass=true}}}, not state="done".|approve review of step 1: approve
         \\Approve records the verdict; it does not close the step: its owner closes it with close{step=1}.|[string "codemode"]:6: close: step 2 is your own work; its owner closes it. End your work with done{status="pass", summary="...", checks={{cmd="...", exit=0}}}.|[string "codemode"]:7: close: step 1 has 1 open criteria; give one check per criterion, checks={{n=1, pass=true, note="..."}} (n: the number), or checks="claimed": 1 "it builds";|false P1 step 1 closed
-    , output.text);
+    ++ comptime trace_tail(8, "  1,plan,ok,-\n  2,plan,ok,-\n  3,start,failed,-\n  4,plan,failed,-\n  5,review,ok,-\n  6,close,failed,-\n  7,close,failed,-\n  8,close,ok,-"), output.text);
 
     var reviewer: CoordinationRig = undefined;
     try reviewer.init(.{ .id = "yw_r", .agent = .reviewer });
     defer reviewer.deinit();
     const refused = try reviewer.run("local _, e = pcall(start, {task='x', name='y'}) return e");
-    try testing.expectEqualStrings("[string \"codemode\"]:1: start refused: a reviewer starts no workers; it reviews and reports", refused.text);
+    try testing.expectEqualStrings("[string \"codemode\"]:1: start refused: a reviewer starts no workers; it reviews and reports" ++ comptime trace_tail(1, "  1,start,failed,-"), refused.text);
 }
 
 test "runner process: wait{} in a worker's codemode call gives an ended child's state, ends a run wait on mail and takes the mail" {
@@ -2375,7 +2380,7 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     // An ended child answers at once with the first line of its answer. A live child, named:
     // the unread mail ends the wait at once. wait{mail=true} takes the mail; then no mail
     // comes: nil and the text.
-    try testing.expectEqualStrings("done all good|yw_c2 running 1 mail came while you waited: read it with wait{mail=true}|#1 from sup:s_1:\nstop|nil No mail after 0 s.", output.text);
+    try testing.expectEqualStrings("done all good|yw_c2 running 1 mail came while you waited: read it with wait{mail=true}|#1 from sup:s_1:\nstop|nil No mail after 0 s." ++ comptime trace_tail(4, "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-\n  4,wait,ok,-"), output.text);
 }
 
 test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {
@@ -2435,7 +2440,7 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     try testing.expect(!output.failed);
     // A child resolves by name. A run of another parent is not cancelled; a child's cancel goes
     // to the host as a request row.
-    try testing.expectEqualStrings("done yw_c1 · done\n\nfixed|fix the login|[string \"codemode\"]:3: worker cancel: yw_o is not a run you started|[string \"codemode\"]:4: worker: the session host's worker scheduler did not answer|[string \"codemode\"]:5: worker: no worker yw_zz|[string \"codemode\"]:6: worker: id is required: worker{id=\"yw_...\", cancel=true}", output.text);
+    try testing.expectEqualStrings("done yw_c1 · done\n\nfixed|fix the login|[string \"codemode\"]:3: worker cancel: yw_o is not a run you started|[string \"codemode\"]:4: worker: the session host's worker scheduler did not answer|[string \"codemode\"]:5: worker: no worker yw_zz|[string \"codemode\"]:6: worker: id is required: worker{id=\"yw_...\", cancel=true}" ++ comptime trace_tail(6, "  1,worker,ok,-\n  2,worker,ok,-\n  3,worker,failed,-\n  4,worker,failed,-\n  5,worker,failed,-\n  6,worker,failed,-"), output.text);
     var statement = try db.prepare("SELECT count(*) FROM mail WHERE sender = 'yw_1' AND recipient = ?1 AND text LIKE '%\"cancel\"%yw_c1%'");
     defer statement.finalize();
     try statement.bind_text(1, @import("../workers/requests.zig").HOST);
@@ -2473,7 +2478,7 @@ test "runner process: done{} in a worker's codemode call checks the result as re
         "|[string \"codemode\"]:3: report{}: check \"make test\" exited 2, so this is not a pass: fix it and run it again, or report status=\"issues\" with the failure in issues." ++
         "|[string \"codemode\"]:4: report{}: status \"blocked\" needs the reason in summary=\"...\": what stops you and what you need." ++
         "|[string \"codemode\"]:5: report{}: check \"make\" has no exit: give the exit status you read, as {cmd=\"make\", exit=0}. Form: " ++ FORM ++
-        "|[string \"codemode\"]:6: report{}: the host did not take the result (NoReply); call done{} again.", output.text);
+        "|[string \"codemode\"]:6: report{}: the host did not take the result (NoReply); call done{} again." ++ comptime trace_tail(6, "  1,done,failed,-\n  2,done,failed,-\n  3,done,failed,-\n  4,done,failed,-\n  5,done,failed,-\n  6,done,failed,-"), output.text);
     var statement = try db.prepare("SELECT text FROM mail WHERE sender = 'yw_1' AND recipient = ?1");
     defer statement.finalize();
     try statement.bind_text(1, @import("../workers/requests.zig").HOST);
@@ -2487,7 +2492,7 @@ test "runner process: done{} in a worker's codemode call checks the result as re
     defer main.deinit();
     main.coordination.coordinator.caller.role = .main;
     const main_output = try main.run("return select(2, pcall(done, {status='pass', checks={'make exit 0'}}))");
-    try testing.expectEqualStrings("[string \"codemode\"]:1: report{}: only a worker run reports a result; this session is not one.", main_output.text);
+    try testing.expectEqualStrings("[string \"codemode\"]:1: report{}: only a worker run reports a result; this session is not one." ++ comptime trace_tail(1, "  1,done,failed,-"), main_output.text);
 }
 
 test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemode call keep a plan decision, read the user's earlier answers and refuse the card" {
@@ -2535,7 +2540,7 @@ test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemod
         \\A: "Postgres"
         \\|[string "codemode"]:8: decisions: id is not built in this server yet; fields: query, limit|[string "codemode"]:9: ask_user: no questions|[string "codemode"]:10: ask_user: the questions could not be read (each needs question and options or a kind)|[string "codemode"]:11: ask_user: the user's question card is not built in this server yet; ask in your final answer.
     , .{ today, two_days });
-    try testing.expectEqualStrings(expected, output.text);
+    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ expected, trace_tail(1, "  2,plan,ok,-") }), output.text);
 
     var statement = try rig.coordination.planner_db.prepare("SELECT n, what, why, evidence, result, author FROM decision");
     defer statement.finalize();

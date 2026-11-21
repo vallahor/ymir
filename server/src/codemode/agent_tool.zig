@@ -13,6 +13,7 @@ const catalog_module = @import("catalog.zig");
 const stream_module = @import("stream.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const checks_config = @import("checks_config.zig");
+const trace_module = @import("trace.zig");
 
 pub const NAME = "codemode";
 
@@ -59,6 +60,8 @@ pub const AgentTool = struct {
     /// folder, whose files go after SPILL_DAYS. "": a runner step has no log of its own.
     /// The string outlives the tool.
     log_dir: []const u8 = "",
+    /// The workspace a run's trace reads; null: the results have no trace.
+    workspace: ?trace_module.Workspace = null,
     /// The calls whose arguments stream. The agent sends the deltas of one answer before it
     /// runs the answer's calls, on one thread at a time: no lock.
     streams: [STREAMS_MAX]Streaming = @splat(.{}),
@@ -124,6 +127,7 @@ pub const AgentTool = struct {
             .coordination = tool.coordination,
             .checks = tool.checks,
             .log_dir = tool.log_dir,
+            .files = tool.files(),
         };
         pick.stream = stream_module.Stream.create(tool.gpa, tool.io, tool.catalog, config) catch return null;
         @memcpy(pick.id[0..id.len], id);
@@ -131,6 +135,11 @@ pub const AgentTool = struct {
         tool.serial += 1;
         pick.serial = tool.serial;
         return pick;
+    }
+
+    fn files(tool: *AgentTool) ?trace_module.Files {
+        if (tool.workspace) |*workspace| return workspace.files();
+        return null;
     }
 
     fn schemas(_: *anyopaque) []const types.ToolSchema {
@@ -169,6 +178,7 @@ pub const AgentTool = struct {
             .checks = tool.checks,
             .log_dir = tool.log_dir,
             .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
+            .files = tool.files(),
         }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
         return .{ .text = result.text, .is_error = result.failed, .details = result.details_json };
     }

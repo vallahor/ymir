@@ -121,6 +121,9 @@ pub const Eval = struct {
     unsupported: bool = false,
     /// The host's stop ended the run (check_stop).
     stopped: bool = false,
+    /// The running top-level statement of the main chunk: its index in the chunk and its line.
+    stmt_index: u32 = 0,
+    stmt_line: u32 = 0,
     /// The script library's exit ended the run with this code.
     exit_code: ?i64 = null,
     /// Called when the main chunk ends without error (the script library stores open files).
@@ -1465,6 +1468,8 @@ fn chunk_stmts(ev: *Eval, list: []const NodeId, lines: []const i32) Error![]cons
 fn chunk_from(ev: *Eval, list: []const NodeId, lines: []const i32, start: usize, tbase: usize) Error!?[]const Value {
     var i: usize = start;
     while (i < list.len) : (i += 1) {
+        ev.stmt_index = @intCast(i);
+        ev.stmt_line = @intCast(@max(lines[list[i]], 0));
         switch (try exec_stmt(ev, list[i])) {
             .normal => {},
             .goto => {
