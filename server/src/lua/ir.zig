@@ -100,8 +100,14 @@ pub const Tag = enum(u8) {
     /// The generic for at R[a ..]: function, state, control, closing value, then b results.
     /// Calls the function; a nil first result jumps to c.
     gfor_call,
-    /// The generic for's closing value R[a] goes to the `<close>` list.
-    tbc_for,
+    /// R[a] goes to the `<close>` list: the value of the `<close>` var b, or of a generic for
+    /// (b = 0). src is the declaration.
+    tbc,
+    /// R[a] = R[b][name], R[a][name] = R[b]: the global node src with an _ENV expression.
+    get_env,
+    set_env,
+    /// The tick of a taken goto.
+    tick,
     /// R[a] = the length of the `<close>` list; close: close the values above R[a].
     mark,
     close,
@@ -196,8 +202,15 @@ const Lower = struct {
     max: u32,
     /// The pending breaks (jump pcs), and where each running loop's ones start.
     breaks: std.ArrayList(u32) = .empty,
-    /// The mark registers of the generic fors in scope, outermost first.
+    /// The mark registers of the generic fors and of the blocks with `<close>` locals in scope,
+    /// outermost first.
     marks: std.ArrayList(u32) = .empty,
+    /// The length of `marks` at the body of each loop in scope: a break closes the ones above.
+    loop_marks: std.ArrayList(u32) = .empty,
+    /// The blocks in scope, the labels lowered in them, and the gotos waiting for a label.
+    scopes: std.ArrayList(Scope) = .empty,
+    labels: std.ArrayList(Label) = .empty,
+    gotos: std.ArrayList(Label) = .empty,
 
     fn emit(l: *Lower, tag: Tag, a: u32, b: u32, c: u32, src: NodeId) Fail!u32 {
         const pc: u32 = @intCast(l.insts.len);
@@ -289,8 +302,12 @@ const Lower = struct {
             },
             .upvalue => _ = try l.emit(.get_upval, dst, d.lhs, 0, id),
             .global => {
-                if (d.lhs != 0) return error.Unsupported;
-                _ = try l.emit(.get_global, dst, 0, 0, id);
+                if (d.lhs != 0) {
+                    const env = try l.operand(d.lhs);
+                    _ = try l.emit(.get_env, dst, env, 0, id);
+                } else {
+                    _ = try l.emit(.get_global, dst, 0, 0, id);
+                }
             },
             .index => {
                 const t = try l.operand(d.lhs);
@@ -445,8 +462,97 @@ const Lower = struct {
 
     // ---- statements
 
+    /// A block that declares `<close>` locals closes them at its end (and at a break, goto or
+    /// return out of it) down to the length its mark register keeps.
     fn block(l: *Lower, b: NodeId) Fail!void {
-        for (l.kids(b, .list)) |s| try l.stmt(s);
+        const list = l.kids(b, .list);
+        var mark: ?u32 = null;
+        if (l.has_close(list)) {
+            const m = l.alloc(1);
+            _ = try l.emit(.mark, m, 0, 0, b);
+            try l.marks.append(l.arena, m);
+            mark = m;
+        }
+        const scope: u32 = @intCast(l.scopes.items.len);
+        try l.scopes.append(l.arena, .{ .list = list, .marks_len = @intCast(l.marks.items.len) });
+        const labels_len = l.labels.items.len;
+        for (list) |s| {
+            if (l.kind(s) != .label) {
+                try l.stmt(s);
+                continue;
+            }
+            // A goto lands on the mark, past the line: the walk did not set it again either.
+            _ = try l.emit(.line, 0, 0, 0, s);
+            const r = l.alloc(1);
+            const label: Label = .{ .name = l.data(s).rhs, .scope = scope, .pc = l.here(), .mark = r };
+            _ = try l.emit(.mark, r, 0, 0, s);
+            try l.labels.append(l.arena, label);
+            var kept: usize = 0;
+            for (l.gotos.items) |g| {
+                if (g.scope == scope and g.name == label.name) {
+                    l.insts.items(.a)[g.pc] = label.pc;
+                } else {
+                    l.gotos.items[kept] = g;
+                    kept += 1;
+                }
+            }
+            l.gotos.shrinkRetainingCapacity(kept);
+        }
+        for (l.gotos.items) |g| assert(g.scope < scope); // the parser checked every label
+        l.labels.shrinkRetainingCapacity(labels_len);
+        _ = l.scopes.pop();
+        if (mark) |m| {
+            _ = l.marks.pop();
+            _ = try l.emit(.close, m, 0, 0, b);
+        }
+    }
+
+    fn has_close(l: *const Lower, list: []const NodeId) bool {
+        for (list) |s| {
+            if (l.kind(s) != .local_decl) continue;
+            for (l.kids(s, .vars)) |v| {
+                if (l.var_of(v).attrib == .close) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Closes the marks from `from` up, innermost first.
+    fn close_marks(l: *Lower, from: usize, src: NodeId) Fail!void {
+        var i = l.marks.items.len;
+        while (i > from) {
+            i -= 1;
+            _ = try l.emit(.close, l.marks.items[i], 0, 0, src);
+        }
+    }
+
+    /// A goto (manual §3.3.4): a label of the innermost block that has it. The blocks it leaves
+    /// close their values; a backward goto closes the ones declared after the label.
+    fn goto(l: *Lower, id: NodeId) Fail!void {
+        const name = l.data(id).rhs;
+        var si = l.scopes.items.len;
+        while (si > 0) {
+            si -= 1;
+            if (l.label_in(l.scopes.items[si].list, name)) break;
+        }
+        const scope: u32 = @intCast(si);
+        try l.close_marks(l.scopes.items[si].marks_len, id);
+        _ = try l.emit(.tick, 0, 0, 0, id);
+        for (l.labels.items) |label| {
+            if (label.scope != scope or label.name != name) continue;
+            _ = try l.emit(.close, label.mark, 0, 0, id);
+            _ = try l.emit(.jump, label.pc, 0, 0, id);
+            return;
+        }
+        const pc = try l.emit(.jump, 0, 0, 0, id);
+        try l.gotos.append(l.arena, .{ .name = name, .scope = scope, .pc = pc, .mark = 0 });
+    }
+
+    fn label_in(l: *const Lower, list: []const NodeId, name: ast.NameId) bool {
+        for (list) |s| {
+            if (l.kind(s) == .label and l.data(s).rhs == name) return true;
+        }
+        return false;
     }
 
     /// Var v (a new binding) gets R[r].
@@ -468,16 +574,20 @@ const Lower = struct {
             .local_decl => {
                 const vars = l.kids(id, .vars);
                 const list = l.kids(id, .list);
-                for (vars) |v| {
-                    if (l.var_of(v).attrib == .close) return error.Unsupported;
-                }
                 const n: u32 = @intCast(vars.len);
+                var at: u32 = undefined;
                 if (n == 1 and list.len == 1 and !l.var_of(vars[0]).flags.captured) {
-                    return l.expr(list[0], @intCast(l.var_of(vars[0]).slot));
+                    at = @intCast(l.var_of(vars[0]).slot);
+                    try l.expr(list[0], at);
+                } else {
+                    at = l.alloc(n);
+                    try l.list_into(list, at, n);
                 }
-                const at = l.alloc(n);
-                try l.list_into(list, at, n);
-                for (vars, 0..) |v, i| try l.bind(v, at + @as(u32, @intCast(i)), id);
+                for (vars, 0..) |v, i| {
+                    const r = at + @as(u32, @intCast(i));
+                    try l.bind(v, r, id);
+                    if (l.var_of(v).attrib == .close) _ = try l.emit(.tbc, r, v, 0, id);
+                }
             },
             .local_function => {
                 const v = l.kids(id, .vars)[0];
@@ -501,7 +611,7 @@ const Lower = struct {
                 const cond = try l.operand(d.lhs);
                 const j = try l.emit(.jump_if_not, cond, 0, 0, id);
                 l.top = mark;
-                const breaks = l.breaks.items.len;
+                const breaks = try l.loop_enter();
                 try l.block(d.rhs);
                 _ = try l.emit(.loop, start, 0, 0, id);
                 l.insts.items(.b)[j] = l.here();
@@ -509,7 +619,7 @@ const Lower = struct {
             },
             .repeat_stmt => {
                 const start = l.here();
-                const breaks = l.breaks.items.len;
+                const breaks = try l.loop_enter();
                 try l.block(d.rhs);
                 const cond = try l.operand(d.lhs);
                 const j = try l.emit(.jump_if, cond, 0, 0, id);
@@ -545,7 +655,7 @@ const Lower = struct {
                 const prep = try l.emit(.for_prep, base, 0, 0, id);
                 const body = l.here();
                 try l.bind(l.kids(id, .vars)[0], base, id);
-                const breaks = l.breaks.items.len;
+                const breaks = try l.loop_enter();
                 try l.block(eval_ast.field(l.c, id, .d));
                 _ = try l.emit(.for_loop, base, body, 0, id);
                 l.insts.items(.b)[prep] = l.here();
@@ -559,11 +669,11 @@ const Lower = struct {
                 try l.list_into(l.kids(id, .list), base, 4);
                 const res = l.alloc(@intCast(vars.len));
                 assert(res == base + 4);
-                _ = try l.emit(.tbc_for, base + 3, 0, 0, id);
+                _ = try l.emit(.tbc, base + 3, 0, 0, id);
                 const start = try l.emit(.gfor_call, base, @intCast(vars.len), 0, id);
                 for (vars, 0..) |v, i| try l.bind(v, res + @as(u32, @intCast(i)), id);
                 try l.marks.append(l.arena, m);
-                const breaks = l.breaks.items.len;
+                const breaks = try l.loop_enter();
                 try l.block(eval_ast.field(l.c, id, .d));
                 _ = try l.emit(.loop, start, 0, 0, id);
                 _ = l.marks.pop();
@@ -572,14 +682,26 @@ const Lower = struct {
                 _ = try l.emit(.close, m, 0, 0, id);
             },
             .return_stmt => try l.ret(id),
-            .break_stmt => try l.breaks.append(l.arena, try l.emit(.jump, 0, 0, 0, id)),
+            .break_stmt => {
+                try l.close_marks(l.loop_marks.items[l.loop_marks.items.len - 1], id);
+                try l.breaks.append(l.arena, try l.emit(.jump, 0, 0, 0, id));
+            },
+            .goto_stmt => try l.goto(id),
             else => return error.Unsupported,
         }
     }
 
+    /// A loop body starts: its breaks from the returned index, its marks from here.
+    fn loop_enter(l: *Lower) Fail!usize {
+        try l.loop_marks.append(l.arena, @intCast(l.marks.items.len));
+        return l.breaks.items.len;
+    }
+
+    /// A loop ends at the next instruction: its breaks jump there.
     fn patch_breaks(l: *Lower, from: usize) void {
         for (l.breaks.items[from..]) |j| l.insts.items(.a)[j] = l.here();
         l.breaks.shrinkRetainingCapacity(from);
+        _ = l.loop_marks.pop();
     }
 
     fn ret(l: *Lower, id: NodeId) Fail!void {
@@ -688,7 +810,12 @@ const Lower = struct {
     /// assign instruction.
     fn assign_to(l: *Lower, t: NodeId, v: ast.VarId, r: u32, src: NodeId) Fail!void {
         if (t != lv_node_none) {
-            if (l.kind(t) == .global and l.data(t).lhs != 0) return error.Unsupported;
+            if (l.kind(t) == .global and l.data(t).lhs != 0) {
+                // the _ENV expression is read when the assignment happens
+                const env = try l.operand(l.data(t).lhs);
+                _ = try l.emit(.set_env, env, r, 0, t);
+                return;
+            }
             if (l.kind(t) == .local) {
                 const lv = l.var_of(v);
                 if (!lv.flags.captured) {
@@ -704,6 +831,20 @@ const Lower = struct {
     }
 };
 
+const Scope = struct {
+    list: []const NodeId,
+    /// The marks of the enclosing blocks and loops, and the block's own one.
+    marks_len: u32,
+};
+
+/// A label lowered in a scope (pc: its mark), or a goto waiting for one (pc: its jump).
+const Label = struct {
+    name: ast.NameId,
+    scope: u32,
+    pc: u32,
+    mark: u32,
+};
+
 /// assign_to without a target node.
 const lv_node_none: NodeId = 0;
 
@@ -714,7 +855,7 @@ fn op_tag(op: ast.Op) Tag {
     };
 }
 
-test "lua ir: the functions of a chunk are lowered, the main chunk and a goto are not" {
+test "lua ir: the functions of a chunk are lowered, the main chunk is not" {
     const parser = @import("parser.zig");
     const gpa = std.testing.allocator;
     var p: parser.Parser = undefined;
@@ -732,7 +873,7 @@ test "lua ir: the functions of a chunk are lowered, the main chunk and a goto ar
         \\  return t:m(s, ...)
         \\end
         \\local function g() ::top:: goto top end
-        \\return f, g
+        \\return f, g, _ENV
     ;
     try std.testing.expect(try p.parse(source, .{}));
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -759,5 +900,5 @@ test "lua ir: the functions of a chunk are lowered, the main chunk and a goto ar
             if (target) |x| try std.testing.expect(x <= f.tags.len);
         }
     }
-    try std.testing.expectEqual(@as(u32, 1), lowered);
+    try std.testing.expectEqual(@as(u32, 2), lowered);
 }

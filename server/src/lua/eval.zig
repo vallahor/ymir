@@ -1780,7 +1780,17 @@ fn run_ir(ev: *Eval, f: ir.Fn) Error![]const Value {
             .gfor_call => if (!try gfor_call(ev, a, b, lines[src])) {
                 pc = c;
             },
-            .tbc_for => try close.tbc_push(ev, r[a], "(for state)", lines[src]),
+            .tbc => {
+                const name = if (b == 0) "(for state)" else eval_ast.name_text(ev.cur(), eval_ast.var_of(ev.cur(), b).name);
+                try close.tbc_push(ev, r[a], name, lines[src]);
+            },
+            .get_env => {
+                const key = eval_ast.name_value(ev.cur(), datas[src].rhs);
+                const v = try index_value(ev, r[b], key, site_at(lines, datas, src));
+                regs_of(ev)[a] = v;
+            },
+            .set_env => try set_index(ev, r[a], eval_ast.name_value(ev.cur(), datas[src].rhs), r[b], site_at(lines, datas, src)),
+            .tick => try tick(ev, lines[src]),
             .mark => r[a] = value.int_value(@intCast(cs.tbc.items.len)),
             .close => {
                 const base: usize = @intCast(r[a].u.i);
