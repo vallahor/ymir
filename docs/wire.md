@@ -132,8 +132,8 @@ later `initialize` replies.
 | `x-ymir/plugin/reload` | drive | runner | `session` | `{value}` |
 | `x-ymir/plugin/command` | drive | runner | `session`, `plugin`, `command`, `args` | `{value}` |
 | `x-ymir/payload` | view | runner | `session`, `value` | `{value}` |
+| `session/policy_log` | view | runner | `session`, `limit` | `{events}` |
 | `session/items` | view | unsupported | `session`, `before`, `limit`, `kinds` | `{items, next}` |
-| `session/policy_log` | view | unsupported | `session`, `limit` | `{events}` |
 | `session/end` | admin | unsupported | `session` | `{}` |
 | `project/sessions` | view | unsupported | `project`, `limit`, `before` | `{sessions, next}` |
 | `skills/set` | admin | unsupported | `session`, `name`, `on` | `{seq}` |

@@ -63,7 +63,7 @@ pub const table = [_]Method{
     entry("session/items", .view, .client, .{}, .none),
     entry("session/update", .admin, .client, mutating, .runner),
     entry("session/stats", .view, .client, .{}, .runner),
-    entry("session/policy_log", .view, .client, .{}, .none),
+    entry("session/policy_log", .view, .client, .{}, .runner),
     entry("session/end", .admin, .client, .{}, .none),
     entry("project/sessions", .view, .client, .{}, .none),
     entry("session/create", .admin, .client, mutating, .host),
@@ -192,7 +192,7 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.none, get(find("session/items").?).served);
     try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
-    try testing.expectEqual(@as(usize, 32), advertised.len);
+    try testing.expectEqual(@as(usize, 33), advertised.len);
     try testing.expectEqualStrings("initialize", advertised[0]);
     for (advertised) |name| {
         try testing.expect(!std.mem.eql(u8, name, "initialized"));

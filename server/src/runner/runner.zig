@@ -254,6 +254,8 @@ const Forwarded = struct {
 /// The author and level the host appended to a forwarded request.
 const Caller = struct {
     author: protocol.Author,
+    /// The request named its author; false: `author` is `LOCAL_AUTHOR` by default.
+    named: bool,
     /// Null: not through the host; the runner alone trusts its caller.
     level: ?methods.Level,
 
@@ -393,6 +395,8 @@ pub const Runner = struct {
         exclude: bool,
         /// `!!`: a plain child, no policy check; it gets a `user_bypass` audit row.
         bypass: bool,
+        /// The id of its `user_bypass` row; 0: none.
+        bypass_row: i64 = 0,
         /// The running command; null while its card waits.
         slot: ?procs_module.SlotId = null,
         /// The output bytes that went out as `item.delta`.
@@ -1594,13 +1598,18 @@ pub const Runner = struct {
             return runner.reply_unsupported(message.id, message.method, "not served by the runner");
         }
         const forwarded = codec.decode(Forwarded, arena, if (message.params.json.len == 0) "{}" else message.params.json, null) catch Forwarded{};
-        const caller: Caller = .{ .author = forwarded.author orelse LOCAL_AUTHOR, .level = forwarded.level };
+        const caller: Caller = .{
+            .author = forwarded.author orelse LOCAL_AUTHOR,
+            .named = forwarded.author != null,
+            .level = forwarded.level,
+        };
         return switch (index) {
             .@"session/read" => runner.session_read(arena, message),
             .@"session/stats" => runner.session_stats(arena, message),
             .@"session/update" => runner.session_update(arena, message),
             .@"turn/start" => runner.turn_start(arena, message, caller),
             .@"turn/interrupt" => runner.turn_interrupt(arena, message, caller),
+            .@"session/policy_log" => runner.policy_log(arena, message),
             .@"command/exec" => runner.command_exec(arena, message, caller),
             .@"command/interrupt" => runner.command_interrupt(arena, message),
             .@"queue/list" => runner.queue_list(arena, message),
@@ -1784,6 +1793,33 @@ pub const Runner = struct {
         try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try runner.agent.payload(arena) } });
     }
 
+    /// `session/policy_log`: the audit rows of the session, newest first: the policy's deny and
+    /// ask rows and the `!!` lines (decision `user_bypass`), merged by time.
+    fn policy_log(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const params = try runner.params_of(protocol.PolicyLogParams, arena, message) orelse return;
+        const asked = params.limit orelse audit.READ_LIMIT_DEFAULT;
+        if (asked < 1) return runner.reply_kind(message.id, .invalid_params, "limit: at least 1");
+        const limit: u32 = @intCast(@min(asked, audit.READ_LIMIT_MAX));
+        const rows = try audit.read_log(arena, runner.writer.db, limit);
+        const events = try arena.alloc(protocol.PolicyEvent, rows.len);
+        for (rows, events) |row, *out| out.* = .{
+            .id = row.id,
+            .at = row.at,
+            .run = row.run,
+            .call_id = row.call_id,
+            .tool = row.tool,
+            .action = row.action,
+            .decision = @tagName(row.decision),
+            .rule = row.rule,
+            .layer = row.layer,
+            .answer = row.answer,
+            .answered_by = row.answered_by,
+            .answered_at = row.answered_at,
+            .note = row.note,
+        };
+        try runner.reply(message.id, protocol.PolicyLogResult{ .events = events });
+    }
+
     fn session_stats(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
         try runner.reply(message.id, runner.stats());
@@ -1916,7 +1952,11 @@ pub const Runner = struct {
     fn command_exec(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
         const params = try runner.params_of(protocol.CommandExecParams, arena, message) orelse return;
         const bypass = params.@"x-ymir/bypass";
-        // A share must not give an unsandboxed shell on the host.
+        // A share must not give an unsandboxed shell on the host; a line with no author is
+        // not known to be local.
+        if (bypass and !caller.named) {
+            return runner.reply_kind(message.id, .forbidden, "a !! shell line needs its author");
+        }
         if (bypass and !std.mem.eql(u8, caller.author.via, LOCAL_AUTHOR.via)) {
             return runner.reply_kind(message.id, .forbidden, "a !! shell line needs a local client");
         }
@@ -1926,7 +1966,13 @@ pub const Runner = struct {
         if (runner.shells == null) return runner.reply_unsupported(message.id, message.method, "this runner has no shell");
         var id_buffer: [ID_BYTES]u8 = undefined;
         const item = runner.new_id(&id_buffer, "c");
+        // Fail closed: no audit row, no run.
+        const bypass_row = if (bypass) runner.audit_bypass(item, params.command, caller.author) catch |err| {
+            const text = try std.fmt.allocPrint(arena, "the !! line did not run: its user_bypass audit row was not written ({t})", .{err});
+            return runner.reply_kind(message.id, .internal, text);
+        } else 0;
         try runner.begin_command(item, params.command, params.exclude, bypass, caller.author);
+        runner.user_command.?.bypass_row = bypass_row;
         try runner.publish_command_item(.@"item.started", .running, "", null);
         if (bypass) {
             try runner.start_command();
@@ -2027,7 +2073,11 @@ pub const Runner = struct {
     /// then the line is gone even when the publish failed.
     fn finish_command(runner: *Runner, status: protocol.ItemStatus, output: []const u8, exit: ?i64) !void {
         defer runner.drop_command();
-        if (runner.user_command.?.bypass) runner.audit_bypass(exit);
+        const bypass_row = runner.user_command.?.bypass_row;
+        if (bypass_row != 0) {
+            // Best effort, as every audit write: the row of the start is there.
+            audit.end_bypass(runner.writer.db, bypass_row, exit, runner.clock.wall_ms()) catch |err| std.log.warn("runner: the end of a user_bypass row was not written: {t}", .{err});
+        }
         try runner.keep_command_context(output);
         try runner.publish_command_item(.@"item.completed", status, output, exit);
     }
@@ -2049,23 +2099,20 @@ pub const Runner = struct {
         context.appendAssumeCapacity('\n');
     }
 
-    /// Best effort, as every audit write: a lost row loses nothing else.
-    fn audit_bypass(runner: *Runner, exit: ?i64) void {
-        const command = &runner.user_command.?;
+    /// Writes the `user_bypass` row of a `!!` line before it starts, and makes the table at
+    /// the session's first one. The id of the row.
+    fn audit_bypass(runner: *Runner, item: []const u8, command: []const u8, author: protocol.Author) store.OpenError!i64 {
         const db = runner.writer.db;
         var refusal: store.Refusal = .{};
-        store.ensure(db, @import("../store/schema.zig").in_place.user_bypass, &refusal) catch |err| {
-            std.log.warn("runner: the user_bypass table is not there: {t}", .{err});
-            return;
-        };
-        audit.write_bypass(db, .{
+        try store.ensure(db, @import("../store/schema.zig").in_place.user_bypass, &refusal);
+        return audit.write_bypass(db, .{
             .at_ms = runner.clock.wall_ms(),
-            .item = command.item,
-            .command = command.command,
-            .author = command.author_id,
-            .via = command.author_via,
-            .exit = exit,
-        }) catch |err| std.log.warn("runner: the user_bypass row was not written: {t}", .{err});
+            .item = item,
+            .author = author.id,
+            .client = author.via,
+            .cwd = runner.work,
+            .command = command,
+        });
     }
 
     /// A user's shell line runs: the loop calls `command_poll` until it ends.
