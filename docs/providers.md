@@ -101,6 +101,12 @@ URL, the body and the headers other than the credential stay the same.
 - **Auth renew.** A complete 401 before any frame on a host-managed login renews the login once
   and sends the same request again.
 - **Fatal** errors (an invalid request, a refusal, a missing terminal event) end the call.
+- **DNS.** A free pooled connection needs no lookup. Else a host name is looked up once per host at a
+  time: a call for a host whose lookup is pending waits for that lookup and starts no thread, so a
+  stalled resolver never adds threads. A cancel ends the wait at once. There is no DNS cache:
+  `server/src/providers/transport.zig` "transport: calls to a host whose lookup stalls share one lookup and start no task".
+- **Connect limit.** The TCP connect and the TLS handshake end after 10 s. A cancel during the connect
+  ends the call at once and leaves the connect to end alone.
 
 A login without a renewal strategy gets no retry.
 

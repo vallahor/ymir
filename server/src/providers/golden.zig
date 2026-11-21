@@ -785,11 +785,12 @@ fn call_fake(
     defer client.deinit();
     var detached: std.Io.Group = .init;
     defer detached.cancel(io);
+    var lookups: transport.Lookups = .{};
     var url_buffer: [64]u8 = undefined;
     var call_options = options;
     call_options.base_url = server.url(&url_buffer);
     const request = request_of(entry, FIXTURES[1]);
-    const outcome = try transport.call(&client, &detached, gpa, &request, entry, .{ .secret = "test-key" }, &collector.abort, collector.sink(), call_options);
+    const outcome = try transport.call(&client, &detached, &lookups, gpa, &request, entry, .{ .secret = "test-key" }, &collector.abort, collector.sink(), call_options);
     // The client keeps the connection open: close it so the server's last read ends.
     try detached.await(io);
     try detached.await(io);
@@ -914,7 +915,9 @@ const CallFuture = std.Io.Future(transport.Error!transport.Outcome);
 /// One call of FIXTURES[1], as a request task runs it.
 fn call_task(client: *std.http.Client, detached: *std.Io.Group, entry: *const Descriptor, collector: *Collector, options: transport.Options) transport.Error!transport.Outcome {
     const request = request_of(entry, FIXTURES[1]);
-    return transport.call(client, detached, testing.allocator, &request, entry, .{ .secret = "test-key" }, &collector.abort, collector.sink(), options);
+    // The fake server's URL is an IP address: no lookup task starts, so the table may end here.
+    var lookups: transport.Lookups = .{};
+    return transport.call(client, detached, &lookups, testing.allocator, &request, entry, .{ .secret = "test-key" }, &collector.abort, collector.sink(), options);
 }
 
 /// Cancels a call from this thread when `ready` is set and checks that the call ends within

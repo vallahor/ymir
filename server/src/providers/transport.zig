@@ -4,9 +4,16 @@
 //! Threads: each call is one blocking `std.http.Client` request, run by the request task on
 //! its own thread. There is no poll loop and no timer: the task blocks in the socket read.
 //!
-//! The connect (the DNS lookup, the TCP connect and the TLS handshake) runs in a connect task
-//! in the caller's `detached` group, because a blocked connect or lookup cannot be
-//! interrupted from another thread. The caller waits for the task or for its abort flag. On a
+//! DNS: a host name is looked up once per host at a time (`Lookups`). The first call for a host
+//! starts one lookup task in the caller's `detached` group; a call for a host whose lookup is
+//! pending waits for that lookup and starts no task, so a stalled resolver never adds threads.
+//! A lookup cannot be cancelled (the system resolver ends at its own timeout); a cancel ends
+//! the caller's wait at once and leaves the task. The result goes to the calls that wait and
+//! is then dropped: there is no DNS cache. A free pooled connection needs no lookup.
+//!
+//! The connect (the TCP connect to the addresses and the TLS handshake) runs in a connect task
+//! in the caller's `detached` group, because a blocked connect cannot be interrupted from
+//! another thread. The caller waits for the task or for its abort flag. On a
 //! cancel the caller sends `stop cancelled` at once and leaves the task: the task ends when
 //! the connect returns or at the connect timeout (CONNECT_TIMEOUT_MS), closes the connection
 //! without giving it back to the pool and sends no event. `ConnectJob` says who frees what.
@@ -49,6 +56,178 @@ pub const CHUNK_BYTES: u32 = 16 * 1024;
 /// The longest connect (with the DNS lookup and the TLS handshake). It also bounds the life of
 /// a connect task that a cancel left.
 pub const CONNECT_TIMEOUT_MS: u32 = 10_000;
+/// The most hosts with a DNS lookup in flight at once.
+pub const FLIGHTS_MAX: u32 = 16;
+/// The most calls that wait for a DNS lookup at once.
+pub const WAITERS_MAX: u32 = 64;
+/// The addresses of one lookup that a connect tries, in order.
+pub const ADDRESSES_MAX: u32 = 8;
+/// The results the system resolver may queue before they are read.
+const LOOKUP_QUEUE: u32 = 32;
+/// "xxxx:" eight times: the longest IPv6 text without a zone.
+const ADDRESS_TEXT_MAX: u32 = 40;
+
+const HostName = std.Io.net.HostName;
+const IpAddress = std.Io.net.IpAddress;
+pub const LookupError = HostName.LookupError;
+
+pub const Addresses = struct {
+    items: [ADDRESSES_MAX]IpAddress = undefined,
+    len: u32 = 0,
+
+    pub fn slice(addresses: *const Addresses) []const IpAddress {
+        return addresses.items[0..addresses.len];
+    }
+
+    pub fn add(addresses: *Addresses, address: IpAddress) void {
+        if (addresses.len >= ADDRESSES_MAX) return;
+        addresses.items[addresses.len] = address;
+        addresses.len += 1;
+    }
+};
+
+/// The DNS lookup of a host name. `system` asks the system resolver; a test passes its own.
+pub const Resolver = struct {
+    context: ?*anyopaque,
+    function: *const fn (context: ?*anyopaque, io: std.Io, host: []const u8, port: u16, out: *Addresses) LookupError!void,
+
+    pub const system: Resolver = .{ .context = null, .function = system_lookup };
+};
+
+fn system_lookup(context: ?*anyopaque, io: std.Io, host: []const u8, port: u16, out: *Addresses) LookupError!void {
+    _ = context;
+    var buffer: [LOOKUP_QUEUE]HostName.LookupResult = undefined;
+    var queue: std.Io.Queue(HostName.LookupResult) = .init(&buffer);
+    const name: HostName = .{ .bytes = host };
+    // The lookup closes the queue when it returns; it runs next to this reader, so a host with
+    // more results than the queue holds never blocks it.
+    var lookup = io.async(HostName.lookup, .{ name, io, &queue, .{ .port = port } });
+    defer lookup.cancel(io) catch {};
+    out.len = 0;
+    // Each pass takes one result; the lookup ends and closes the queue.
+    while (queue.getOne(io)) |result| switch (result) {
+        .address => |address| out.add(address),
+        .canonical_name => {},
+    } else |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Closed => {},
+    }
+    try lookup.await(io);
+    if (out.len == 0) return error.NoAddressReturned;
+}
+
+/// The DNS lookups in flight, one per host (single flight). The host owns one next to the
+/// client and awaits the `detached` group before it goes, because a lookup task reads it.
+/// Slots are indices: a flight holds the host, a waiter holds one call's wait and result.
+pub const Lookups = struct {
+    resolver: Resolver = .system,
+    mutex: std.Io.Mutex = .init,
+    flights: [FLIGHTS_MAX]Flight = @splat(.{}),
+    waiters: [WAITERS_MAX]Waiter = @splat(.{}),
+
+    const Flight = struct {
+        active: bool = false,
+        port: u16 = 0,
+        host_len: u8 = 0,
+        host_buffer: [HostName.max_len]u8 = undefined,
+
+        fn host(flight: *const Flight) []const u8 {
+            return flight.host_buffer[0..flight.host_len];
+        }
+    };
+
+    const Waiter = struct {
+        active: bool = false,
+        /// The lookup returned and wrote `result`.
+        done: bool = false,
+        flight: u32 = 0,
+        /// Set by the lookup task when it is done, or by the caller's abort flag.
+        wake: std.Io.Event = .unset,
+        result: LookupError!Addresses = error.Canceled,
+    };
+
+    const Resolved = union(enum) {
+        addresses: Addresses,
+        cancelled,
+        failed: anyerror,
+    };
+
+    /// The addresses of `host`. Joins the host's lookup in flight, or starts one. A cancel ends
+    /// the wait at once; the lookup task ends alone.
+    fn resolve(lookups: *Lookups, io: std.Io, detached: *std.Io.Group, host: []const u8, port: u16, abort: *Abort) error{Canceled}!Resolved {
+        assert(host.len <= HostName.max_len);
+        lookups.mutex.lockUncancelable(io);
+        var joined: ?u32 = null;
+        var free_flight: ?u32 = null;
+        for (&lookups.flights, 0..) |*flight, index| {
+            if (!flight.active) {
+                if (free_flight == null) free_flight = @intCast(index);
+            } else if (flight.port == port and std.ascii.eqlIgnoreCase(flight.host(), host)) {
+                joined = @intCast(index);
+                break;
+            }
+        }
+        var free_waiter: ?u32 = null;
+        for (&lookups.waiters, 0..) |*waiter, index| {
+            if (!waiter.active) {
+                free_waiter = @intCast(index);
+                break;
+            }
+        }
+        const flight_index = joined orelse free_flight;
+        if (flight_index == null or free_waiter == null) {
+            lookups.mutex.unlock(io);
+            return .{ .failed = error.TooManyLookups };
+        }
+        const start = joined == null;
+        if (start) {
+            const flight = &lookups.flights[flight_index.?];
+            flight.* = .{ .active = true, .port = port, .host_len = @intCast(host.len) };
+            @memcpy(flight.host_buffer[0..host.len], host);
+        }
+        const waiter = &lookups.waiters[free_waiter.?];
+        waiter.* = .{ .active = true, .flight = flight_index.? };
+        lookups.mutex.unlock(io);
+
+        if (start) {
+            detached.concurrent(io, lookup_task, .{ lookups, io, flight_index.? }) catch {
+                // No task can start: the lookup runs here, where a cancel waits for it.
+                lookup_task(lookups, io, flight_index.?);
+            };
+        }
+        abort.attach_wake(io, &waiter.wake);
+        const waited = waiter.wake.wait(io);
+        abort.detach_wake(io);
+        lookups.mutex.lockUncancelable(io);
+        const done = waiter.done;
+        const result = waiter.result;
+        waiter.* = .{};
+        lookups.mutex.unlock(io);
+        try waited;
+        if (abort.is_set()) return .cancelled;
+        // Without a cancel only the lookup task sets `wake`, after it wrote the result.
+        assert(done);
+        const addresses = result catch |err| return .{ .failed = err };
+        return .{ .addresses = addresses };
+    }
+
+    /// One lookup, then its result to every call that still waits, then the flight goes.
+    fn lookup_task(lookups: *Lookups, io: std.Io, index: u32) void {
+        const flight = &lookups.flights[index];
+        // Only this task ends the flight, so its host stays as it is without the lock.
+        var addresses: Addresses = .{};
+        const result: LookupError!Addresses = if (lookups.resolver.function(lookups.resolver.context, io, flight.host(), flight.port, &addresses)) addresses else |err| err;
+        lookups.mutex.lockUncancelable(io);
+        defer lookups.mutex.unlock(io);
+        for (&lookups.waiters) |*waiter| {
+            if (!waiter.active or waiter.done or waiter.flight != index) continue;
+            waiter.result = result;
+            waiter.done = true;
+            waiter.wake.set(io);
+        }
+        flight.* = .{};
+    }
+};
 
 /// The turn's abort flag and the socket that `set` shuts down. Not copied after the first call.
 pub const Abort = struct {
@@ -198,6 +377,7 @@ fn backoff_ms(options: Options, retry: u32) u32 {
 pub fn call(
     client: *std.http.Client,
     detached: *std.Io.Group,
+    lookups: *Lookups,
     gpa: std.mem.Allocator,
     request: *const Request,
     descriptor: *const Descriptor,
@@ -228,7 +408,7 @@ pub fn call(
         outcome.attempts += 1;
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        const result = try attempt(client, detached, arena.allocator(), gpa, &sent, &target, credential, url, uri, options.connect_timeout_ms, body, abort, sink, start, &outcome);
+        const result = try attempt(client, detached, lookups, arena.allocator(), gpa, &sent, &target, credential, url, uri, options.connect_timeout_ms, body, abort, sink, start, &outcome);
         switch (result) {
             .done => break,
             .failure => |failure| {
@@ -276,6 +456,7 @@ const Attempt = union(enum) {
 fn attempt(
     client: *std.http.Client,
     detached: *std.Io.Group,
+    lookups: *Lookups,
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
     request: *const Request,
@@ -301,7 +482,7 @@ fn attempt(
         extra_buffer[extra_count] = header;
         extra_count += 1;
     }
-    const connection = switch (try connect(client, detached, url, abort, connect_timeout_ms)) {
+    const connection = switch (try connect(client, detached, lookups, url, abort, connect_timeout_ms)) {
         .connection => |connection| connection,
         .cancelled => return cancel_early(sink, outcome),
         .failed => |err| return transport_failure(arena, "connect", err),
@@ -425,6 +606,9 @@ const ConnectJob = struct {
     url_buffer: [adapter.URL_BYTES_MAX]u8,
     url_len: u32,
     timeout_ms: u32,
+    target: Target,
+    /// The lookup's addresses when `target.by_name`.
+    addresses: Addresses,
     state: std.atomic.Value(State) = .init(.running),
     refs: std.atomic.Value(u8) = .init(2),
     /// Set when the connect returned: ends the task's timeout wait.
@@ -444,6 +628,42 @@ const ConnectJob = struct {
     }
 };
 
+/// Where a URL connects to.
+const Target = struct {
+    host_buffer: [HostName.max_len]u8 = undefined,
+    host_len: u8 = 0,
+    port: u16 = 0,
+    protocol: std.http.Client.Protocol = .plain,
+    /// A host name without a proxy: the transport looks it up and connects to its addresses.
+    /// Else (an IP address, a proxy, a URL that std rejects) the client connects as it is.
+    by_name: bool = false,
+
+    fn of(client: *const std.http.Client, uri: std.Uri) Target {
+        var target: Target = .{};
+        const protocol = std.http.Client.Protocol.fromUri(uri) orelse return target;
+        const name = HostName.fromUri(uri, &target.host_buffer) catch return target;
+        if (IpAddress.parse(name.bytes, 0)) |_| return target else |_| {}
+        const proxy = switch (protocol) {
+            .plain => client.http_proxy,
+            .tls => client.https_proxy,
+        };
+        if (proxy != null) return target;
+        if (name.bytes.ptr != &target.host_buffer) @memcpy(target.host_buffer[0..name.bytes.len], name.bytes);
+        target.host_len = @intCast(name.bytes.len);
+        target.protocol = protocol;
+        target.port = uri.port orelse switch (protocol) {
+            .plain => 80,
+            .tls => 443,
+        };
+        target.by_name = true;
+        return target;
+    }
+
+    fn host(target: *const Target) []const u8 {
+        return target.host_buffer[0..target.host_len];
+    }
+};
+
 const Connected = union(enum) {
     connection: *std.http.Client.Connection,
     cancelled,
@@ -452,9 +672,20 @@ const Connected = union(enum) {
 
 /// Connects for one attempt. A cancel ends the wait at once and leaves the connect task to
 /// end alone (see `ConnectJob`).
-fn connect(client: *std.http.Client, detached: *std.Io.Group, url: []const u8, abort: *Abort, timeout_ms: u32) Error!Connected {
+fn connect(client: *std.http.Client, detached: *std.Io.Group, lookups: *Lookups, url: []const u8, abort: *Abort, timeout_ms: u32) Error!Connected {
     const io = client.io;
     assert(url.len <= adapter.URL_BYTES_MAX);
+    const target: Target = .of(client, try std.Uri.parse(url));
+    var addresses: Addresses = .{};
+    if (target.by_name) {
+        const criteria: std.http.Client.ConnectionPool.Criteria = .{ .host = .{ .bytes = target.host() }, .port = target.port, .protocol = target.protocol };
+        if (try client.connection_pool.findConnection(io, criteria)) |connection| return connected(client, abort, connection, false);
+        switch (try lookups.resolve(io, detached, target.host(), target.port, abort)) {
+            .addresses => |found| addresses = found,
+            .cancelled => return .cancelled,
+            .failed => |err| return .{ .failed = err },
+        }
+    }
     const job = try client.allocator.create(ConnectJob);
     job.* = .{
         .client = client,
@@ -463,6 +694,8 @@ fn connect(client: *std.http.Client, detached: *std.Io.Group, url: []const u8, a
         .url_buffer = undefined,
         .url_len = @intCast(url.len),
         .timeout_ms = timeout_ms,
+        .target = target,
+        .addresses = addresses,
     };
     @memcpy(job.url_buffer[0..url.len], url);
     detached.concurrent(io, connect_task, .{job}) catch {
@@ -533,10 +766,78 @@ fn connect_task(job: *ConnectJob) void {
 /// over through `RequestOptions.connection`, so this request needs no `deinit`.
 fn connect_attempt(job: *ConnectJob) ConnectJob.Result {
     defer job.returned.set(job.io);
+    if (job.target.by_name) return connect_addresses(job);
     // The caller parsed the same URL before it started the task.
     const uri = std.Uri.parse(job.url()) catch unreachable;
     const request = try job.client.request(.POST, uri, .{ .redirect_behavior = .not_allowed });
     return request.connection.?;
+}
+
+/// Connects to the lookup's addresses in order. The connection keeps the host name: TLS checks
+/// the certificate for it and the pool finds the connection by it.
+fn connect_addresses(job: *ConnectJob) ConnectJob.Result {
+    const client = job.client;
+    const target = &job.target;
+    if (target.protocol == .tls) try load_ca_bundle(client);
+    const host: HostName = .{ .bytes = target.host() };
+    var last: std.http.Client.RequestError = error.UnknownHostName;
+    for (job.addresses.slice()) |address| {
+        var text_buffer: [ADDRESS_TEXT_MAX]u8 = undefined;
+        return client.connectTcpOptions(.{
+            .host = .{ .bytes = address_text(&text_buffer, address) },
+            .port = target.port,
+            .protocol = target.protocol,
+            .proxied_host = host,
+            .proxied_port = target.port,
+        }) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => {
+                last = err;
+                continue;
+            },
+        };
+    }
+    return last;
+}
+
+/// The address without its port, as text that connects without a lookup.
+fn address_text(buffer: *[ADDRESS_TEXT_MAX]u8, address: IpAddress) []const u8 {
+    return switch (address) {
+        .ip4 => |ip4| std.fmt.bufPrint(buffer, "{d}.{d}.{d}.{d}", .{ ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3] }) catch unreachable,
+        .ip6 => |ip6| text: {
+            var length: usize = 0;
+            for (0..8) |group| {
+                const value = std.mem.readInt(u16, ip6.bytes[group * 2 ..][0..2], .big);
+                const part = std.fmt.bufPrint(buffer[length..], "{s}{x}", .{ if (group == 0) "" else ":", value }) catch unreachable;
+                length += part.len;
+            }
+            break :text buffer[0..length];
+        },
+    };
+}
+
+/// Loads the CA bundle once, as `std.http.Client.request` does before a TLS connect: the TLS
+/// handshake of `connectTcpOptions` needs it.
+fn load_ca_bundle(client: *std.http.Client) std.http.Client.RequestError!void {
+    if (std.http.Client.disable_tls) return;
+    const io = client.io;
+    {
+        try client.ca_bundle_lock.lockShared(io);
+        defer client.ca_bundle_lock.unlockShared(io);
+        if (client.now != null) return;
+    }
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(client.allocator);
+    const now = std.Io.Clock.real.now(io);
+    bundle.rescan(client.allocator, io, now) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return error.CertificateBundleLoadFailure,
+    };
+    try client.ca_bundle_lock.lock(io);
+    defer client.ca_bundle_lock.unlock(io);
+    if (client.now != null) return;
+    client.now = now;
+    std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
 }
 
 /// Closes a connection after a cancel: shut down, never given back to the pool.
@@ -564,4 +865,97 @@ fn transport_failure(arena: std.mem.Allocator, step: []const u8, err: anyerror) 
         .class = .retryable,
         .message = try std.fmt.allocPrint(arena, "transport failure ({s}): {t}", .{ step, err }),
     } };
+}
+
+const testing = std.testing;
+
+/// A resolver that waits until `release`, then fails: a stalled system resolver.
+const StallResolver = struct {
+    calls: std.atomic.Value(u32) = .init(0),
+    release: std.Io.Event = .unset,
+
+    fn resolver(stall: *StallResolver) Resolver {
+        return .{ .context = stall, .function = lookup };
+    }
+
+    fn lookup(context: ?*anyopaque, io: std.Io, host: []const u8, port: u16, out: *Addresses) LookupError!void {
+        _ = host;
+        _ = port;
+        _ = out;
+        const stall: *StallResolver = @ptrCast(@alignCast(context.?));
+        _ = stall.calls.fetchAdd(1, .acq_rel);
+        try stall.release.wait(io);
+        return error.UnknownHostName;
+    }
+};
+
+const STALL_CALLS: u32 = 8;
+const STALL_URL = "https://stalled.example/v1/messages";
+/// The longest wait for the calls to reach the lookup, so a failing test ends.
+const STALL_READY_MS_MAX: u32 = 5_000;
+const STALL_CANCEL_NS_MAX: u64 = 100 * std.time.ns_per_ms;
+
+test "transport: calls to a host whose lookup stalls share one lookup and start no task" {
+    const io = testing.io;
+    var client: std.http.Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+    var detached: std.Io.Group = .init;
+    defer detached.cancel(io);
+    var stall: StallResolver = .{};
+    defer stall.release.set(io);
+    var lookups: Lookups = .{ .resolver = stall.resolver() };
+    var aborts: [STALL_CALLS]Abort = @splat(.{});
+    var futures: [STALL_CALLS]std.Io.Future(Error!Connected) = undefined;
+    var started: u32 = 0;
+    defer for (futures[0..started]) |*future| {
+        _ = future.cancel(io) catch {};
+    };
+    for (&futures, &aborts) |*future, *abort| {
+        future.* = try io.concurrent(connect, .{ &client, &detached, &lookups, STALL_URL, abort, CONNECT_TIMEOUT_MS });
+        started += 1;
+    }
+
+    // Every call waits on the one flight of the host.
+    var waiting: u32 = 0;
+    var flights: u32 = 0;
+    var waited_ms: u32 = 0;
+    while (waited_ms < STALL_READY_MS_MAX) : (waited_ms += 5) {
+        lookups.mutex.lockUncancelable(io);
+        waiting = 0;
+        flights = 0;
+        for (lookups.waiters) |waiter| waiting += @intFromBool(waiter.active);
+        for (lookups.flights) |flight| flights += @intFromBool(flight.active);
+        lookups.mutex.unlock(io);
+        if (waiting == STALL_CALLS) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expectEqual(STALL_CALLS, waiting);
+    try testing.expectEqual(@as(u32, 1), flights);
+    try testing.expectEqual(@as(u32, 1), stall.calls.load(.acquire));
+
+    // A cancel ends one wait at once; the lookup goes on for the others.
+    const cancel_start = std.Io.Timestamp.now(io, .awake);
+    aborts[0].set(io);
+    try testing.expectEqual(Connected.cancelled, try futures[0].await(io));
+    const cancel_ns: u64 = @intCast(@max(0, cancel_start.untilNow(io, .awake).toNanoseconds()));
+    try testing.expect(cancel_ns <= STALL_CANCEL_NS_MAX);
+
+    // The lookup fails: every other call gets its error, and no second lookup started.
+    stall.release.set(io);
+    for (futures[1..]) |*future| {
+        const result = try future.await(io);
+        try testing.expectEqual(@as(anyerror, error.UnknownHostName), result.failed);
+    }
+    try detached.await(io);
+    try testing.expectEqual(@as(u32, 1), stall.calls.load(.acquire));
+    lookups.mutex.lockUncancelable(io);
+    defer lookups.mutex.unlock(io);
+    for (lookups.flights) |flight| try testing.expect(!flight.active);
+    for (lookups.waiters) |waiter| try testing.expect(!waiter.active);
+}
+
+test "transport: an address connects as text without a lookup" {
+    var buffer: [ADDRESS_TEXT_MAX]u8 = undefined;
+    try testing.expectEqualStrings("10.0.0.7", address_text(&buffer, try IpAddress.parse("10.0.0.7", 443)));
+    try testing.expectEqualStrings("2001:db8:0:0:0:0:0:1", address_text(&buffer, try IpAddress.parse("2001:db8::1", 443)));
 }

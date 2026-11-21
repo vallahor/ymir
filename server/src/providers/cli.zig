@@ -147,6 +147,7 @@ pub fn provider_check(init: std.process.Init, args: []const []const u8, out: *Wr
     defer client.deinit();
     var detached: std.Io.Group = .init;
     defer detached.cancel(io);
+    var lookups: transport.Lookups = .{};
     var abort: transport.Abort = .{};
     var collector: Collector = .{ .out = out };
     const sink: transport.Sink = .{ .context = &collector, .function = Collector.receive };
@@ -166,7 +167,7 @@ pub fn provider_check(init: std.process.Init, args: []const []const u8, out: *Wr
         .cache_key = "provider-check",
     };
     try out.writeAll("turn 1\n");
-    _ = try transport.call(&client, &detached, gpa, &request, &entry, credential, &abort, sink, options);
+    _ = try transport.call(&client, &detached, &lookups, gpa, &request, &entry, credential, &abort, sink, options);
     const tool_turn = stopped_with(&collector, .tool_use);
 
     const second = [_]types.Message{
@@ -177,7 +178,7 @@ pub fn provider_check(init: std.process.Init, args: []const []const u8, out: *Wr
     request.messages = &second;
     collector.last = null;
     try out.writeAll("turn 2\n");
-    _ = try transport.call(&client, &detached, gpa, &request, &entry, credential, &abort, sink, options);
+    _ = try transport.call(&client, &detached, &lookups, gpa, &request, &entry, credential, &abort, sink, options);
     const text_turn = stopped_with(&collector, .end_turn);
     // The server's last read ends when the client closes the connection.
     try detached.await(io);
