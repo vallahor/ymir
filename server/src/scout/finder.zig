@@ -14,6 +14,8 @@ pub const Def = struct {
     kind: DefKind,
     first: u32,
     last: u32,
+    /// The comment lines right above `first` that document it.
+    doc: u32 = 0,
 };
 
 pub const RefKind = enum { call, ref, comment };

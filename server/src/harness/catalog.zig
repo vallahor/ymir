@@ -124,12 +124,12 @@ pub const TOOLS = [KIND_COUNT]Tool{
     },
     .{
         .name = "grep",
-        .description = "Search file contents with a regex (RE2-like) or a literal. path: a file or folder; glob: file filter; limit: matches shown; expand=\"definition\": each match's enclosing definition.",
+        .description = "Search file contents with a regex (RE2-like) or a literal. path: a file or folder; glob: file filter; limit: matches shown; context: lines around each match; expand=\"definition\": each match's enclosing definition.",
         .schema_json =
-        \\{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"literal":{"type":"boolean"},"ignore_case":{"type":"boolean"},"limit":{"type":"integer"},"expand":{"type":"string","enum":["definition","none"]}},"required":["pattern"]}
+        \\{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"literal":{"type":"boolean"},"ignore_case":{"type":"boolean"},"limit":{"type":"integer"},"context":{"type":"integer"},"expand":{"type":"string","enum":["definition","none"]}},"required":["pattern"]}
         ,
         .effect = .read,
-        .fields = &.{ "pattern", "path", "glob", "literal", "ignore_case", "limit", "expand" },
+        .fields = &.{ "pattern", "path", "glob", "literal", "ignore_case", "limit", "context", "expand" },
         .path_scoped = true,
     },
     .{

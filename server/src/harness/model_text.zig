@@ -12,6 +12,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Writer = std.Io.Writer;
+const Role = @import("hit_role.zig").Role;
 
 /// A primitive cell as TOON writes it with the comma delimiter: quoted when it is empty, has
 /// outer blanks, holds a delimiter, a quote, a bracket or a control byte, starts with `-`, or
@@ -93,13 +94,22 @@ pub const Hit = struct {
     path: []const u8,
     line: u32,
     text: []const u8,
-    /// Written as it is after the text: grep's `  [in Name first-last: signature]`.
-    suffix: []const u8 = "",
+    /// How the match uses the name; null: unknown.
+    role: ?Role = null,
+    /// The name of the innermost definition that holds the line; "": none or unknown.
+    enclosing: []const u8 = "",
 };
 
-/// grep: summary, shown, then the hits grouped per file with `{line,text:raw}`. The rows carry
-/// no column: the structured items keep it. `shown`: the matches within the limit, rows and others.
+/// grep: summary, shown, then the hits grouped per file with `{line,role,enclosing,text:raw}`;
+/// a column unknown in every row is left out. The rows carry no byte column: the structured
+/// items keep it. `shown`: the matches within the limit.
 pub fn grep(w: *Writer, pattern: []const u8, total: u64, files: u64, hits: []const Hit, shown: usize) Writer.Error!void {
+    var has_role = false;
+    var has_enclosing = false;
+    for (hits) |hit| {
+        has_role = has_role or hit.role != null;
+        has_enclosing = has_enclosing or hit.enclosing.len > 0;
+    }
     try w.print("summary: {d} {s} of ", .{ total, plural(total, "occurrence", "occurrences") });
     try raw(w, pattern);
     try w.print(" in {d} {s}\n", .{ files, plural(files, "file", "files") });
@@ -112,12 +122,24 @@ pub fn grep(w: *Writer, pattern: []const u8, total: u64, files: u64, hits: []con
             while (index + count < hits.len and std.mem.eql(u8, hits[index + count].path, hit.path)) count += 1;
             try key(w, hit.path);
             try w.print("[{d}]", .{count});
-            if (index == 0) try w.writeAll("{line,text:raw}");
+            if (index == 0) {
+                try w.writeAll("{line");
+                if (has_role) try w.writeAll(",role");
+                if (has_enclosing) try w.writeAll(",enclosing");
+                try w.writeAll(",text:raw}");
+            }
             try w.writeAll(":\n");
         }
         try w.print("  {d},", .{hit.line});
+        if (has_role) {
+            if (hit.role) |role| try w.writeAll(@tagName(role));
+            try w.writeByte(',');
+        }
+        if (has_enclosing) {
+            try cell(w, hit.enclosing);
+            try w.writeByte(',');
+        }
         try raw(w, hit.text);
-        try w.writeAll(hit.suffix);
         try w.writeByte('\n');
     }
 }
@@ -305,6 +327,20 @@ test "harness model text: grep rows have no column" {
         .{ .path = "a.zig", .line = 7, .text = "main();" },
         .{ .path = "b/c.zig", .line = 1, .text = "// main" },
     };
+    const known = [_]Hit{
+        .{ .path = "a.zig", .line = 3, .text = "fn main() void {", .role = .def, .enclosing = "main" },
+        .{ .path = "a.zig", .line = 9, .text = "// main", .role = .comment },
+    };
+    const both = try render(grep, .{ "main", @as(u64, 2), @as(u64, 1), &known, known.len });
+    defer testing.allocator.free(both);
+    try testing.expectEqualStrings(
+        \\summary: 2 occurrences of main in 1 file
+        \\shown: all
+        \\"a.zig"[2]{line,role,enclosing,text:raw}:
+        \\  3,def,main,fn main() void {
+        \\  9,comment,"",// main
+        \\
+    , both);
     const text = try render(grep, .{ "main", @as(u64, 4), @as(u64, 2), &hits, hits.len });
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(

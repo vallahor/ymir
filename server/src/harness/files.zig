@@ -14,6 +14,7 @@ const read_defs = @import("read_defs.zig");
 const finder_module = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 const missing_path = @import("missing.zig");
+const hit_role = @import("hit_role.zig");
 
 const Result = catalog.Result;
 
@@ -42,8 +43,8 @@ const GREP_OUTSIDE_MAX: u32 = 20;
 pub const FIND_SHOWN_DEFAULT: u32 = 200;
 pub const LS_SHOWN_DEFAULT: u32 = 500;
 pub const SHOWN_MAX: u32 = 5000;
-/// Bytes of a hit line in the text.
-const HIT_BYTES_MAX: usize = 300;
+/// Bytes of a hit line in the text; a longer line is cut and ends with "…".
+const HIT_BYTES_MAX: usize = 500;
 /// The memory one regex run may take.
 const REGEX_BYTES_MAX: usize = 16 << 20;
 /// The most replacements of one edit call.
@@ -473,15 +474,234 @@ const Matcher = struct {
     }
 };
 
+/// How grep writes its matches. `model`: the rows grouped per file with their roles and
+/// enclosing definitions (no expand). `plain`: `path:line:text` lines (expand=none or false, or
+/// a context). `definition`: the plain lines with their enclosing definitions (expand=definition
+/// or true).
+const GrepForm = enum { model, plain, definition };
+
+/// The match lines that a grep with a context names the definition of.
+const NAV_TAG_HITS: u32 = 50;
+/// The files whose tree one grep reads for the rows' definitions; later files get the line
+/// finder's guesses, because a parse costs more than the scan.
+const TREE_FILES_MAX: u32 = 20;
+/// The context lines grep shows on each side of a match at most.
+const CONTEXT_MAX: u32 = 1000;
+const NO_MATCHES = "No matches";
+const LITERAL_HINT = "literal=true searched these characters as text (| ( * \\ are not regex here): drop literal for a regex.";
+
+/// One line of the plain forms: `path:line:text` for a match, `path-line-text` for context.
+const PlainLine = struct {
+    path: []const u8,
+    line: u32,
+    context: bool,
+    /// A `--` line goes before it: it does not follow the line before.
+    separated: bool,
+    text: []const u8,
+    /// Written after the text: `  [in Name first-last...]`.
+    suffix: []const u8,
+};
+
+/// One match as the structured result gives it.
+const GrepItem = struct { path: []const u8, line: u32, col: u32, text: []const u8, def: ?read_defs.Enclosing = null };
+
+/// A matched line of one file: its index (from 0) and the byte column of the match.
+const Match = struct { index: u32, column: u32 };
+
+/// One searched file with matches.
+const GrepFile = struct {
+    full: []const u8,
+    shown: []const u8,
+    data: []const u8,
+    lines: []const []const u8,
+    matches: []const Match,
+    /// A grammar reads the file.
+    grammar: bool,
+};
+
+/// What one grep gathers over its files.
+const GrepRun = struct {
+    arena: std.mem.Allocator,
+    finder: finder_module.Finder,
+    /// The line finder, for the files past `TREE_FILES_MAX`.
+    guesses: finder_module.Finder,
+    form: GrepForm,
+    /// The plain lines with a context name their definitions (no expand).
+    nav: bool,
+    context_lines: u32,
+    limit: u32,
+    rows: std.ArrayList(model_text.Hit) = .empty,
+    plain: std.ArrayList(PlainLine) = .empty,
+    items: std.ArrayList(GrepItem) = .empty,
+    /// expand: the shown matches outside every definition, as "path:line:text".
+    outside: std.ArrayList([]const u8) = .empty,
+    outside_count: u32 = 0,
+    /// expand: the files with a match whose references refs cannot read (read_defs.refs_skip).
+    unparsed: std.ArrayList([]const u8) = .empty,
+    total: u64 = 0,
+    files: u64 = 0,
+    /// The plain lines: matches and their context, shown or not.
+    line_total: u64 = 0,
+    trees: u32 = 0,
+    named: u32 = 0,
+    /// The match lines with a context not named after `NAV_TAG_HITS` or `TREE_FILES_MAX`.
+    left: u32 = 0,
+    /// The shown match lines in files that a grammar reads.
+    code_hits: u32 = 0,
+
+    /// The definitions of `file`: from its tree while the budget lasts, else guessed from lines.
+    fn defs_of(run: *GrepRun, scratch: std.mem.Allocator, file: GrepFile) error{OutOfMemory}!?read_defs.FileDefs {
+        const use_tree = !file.grammar or run.trees < TREE_FILES_MAX;
+        if (file.grammar and use_tree) run.trees += 1;
+        return read_defs.file_defs(scratch, if (use_tree) run.finder else run.guesses, file.full, file.data);
+    }
+
+    /// The model rows of `file`'s matches, each with its role and enclosing definition.
+    fn add_rows(run: *GrepRun, scratch: std.mem.Allocator, file: GrepFile) error{OutOfMemory}!void {
+        var defs: ?read_defs.FileDefs = null;
+        for (file.matches, 0..) |match, index| {
+            if (run.rows.items.len >= run.limit) return;
+            if (index == 0) defs = try run.defs_of(scratch, file);
+            const line = match.index + 1;
+            const text = std.mem.trimEnd(u8, file.lines[match.index], "\r");
+            const entries: []const read_defs.Entry = if (defs) |found| found.entries else &.{};
+            const enclosing = if (read_defs.innermost(entries, line, false)) |entry| entry.name else "";
+            const shown_text = try hit_text(run.arena, text);
+            try run.rows.append(run.arena, .{
+                .path = file.shown,
+                .line = line,
+                .text = shown_text,
+                .role = hit_role.of(file.shown, text, match.column, entries, enclosing, line),
+                .enclosing = try run.arena.dupe(u8, enclosing),
+            });
+            try run.items.append(run.arena, .{ .path = file.shown, .line = line, .col = match.column + 1, .text = shown_text });
+            if (file.grammar) run.code_hits += 1;
+        }
+    }
+
+    /// The plain lines of `file`: each match with `context_lines` around it, a `--` between the
+    /// groups when there is a context.
+    fn add_lines(run: *GrepRun, scratch: std.mem.Allocator, file: GrepFile) error{OutOfMemory}!void {
+        const matched = try scratch.alloc(bool, file.lines.len);
+        @memset(matched, false);
+        for (file.matches) |match| matched[match.index] = true;
+        var defs: ?read_defs.FileDefs = null;
+        var defs_read = false;
+        var next: usize = 0;
+        for (file.matches) |match| {
+            const start = @max(next, match.index -| run.context_lines);
+            const end = @min(file.lines.len, @as(usize, match.index) + run.context_lines + 1);
+            for (start..end) |index| {
+                run.line_total += 1;
+                if (run.plain.items.len >= run.limit) continue;
+                const line: u32 = @intCast(index + 1);
+                const context = !matched[index];
+                var suffix: []const u8 = "";
+                var definition: ?read_defs.Enclosing = null;
+                if (!context and run.form == .definition) {
+                    if (!defs_read) {
+                        defs_read = true;
+                        defs = try read_defs.file_defs(scratch, run.finder, file.full, file.data);
+                    }
+                    if (defs) |found| {
+                        if (try read_defs.enclosing(run.arena, found, line)) |expanded| {
+                            suffix = expanded.suffix;
+                            definition = expanded.def;
+                        }
+                    }
+                } else if (!context and run.nav and file.grammar) {
+                    if (run.named == NAV_TAG_HITS or (!defs_read and run.trees == TREE_FILES_MAX)) {
+                        run.left += 1;
+                    } else {
+                        if (!defs_read) {
+                            defs_read = true;
+                            run.trees += 1;
+                            defs = try read_defs.file_defs(scratch, run.finder, file.full, file.data);
+                        }
+                        if (defs) |found| suffix = (try read_defs.nav_tag(run.arena, found, line)) orelse "";
+                        run.named += 1;
+                    }
+                }
+                const previous: ?PlainLine = if (run.plain.items.len > 0) run.plain.items[run.plain.items.len - 1] else null;
+                const separated = if (previous) |last| run.context_lines > 0 and (!std.mem.eql(u8, last.path, file.shown) or line > last.line + 1) else false;
+                const text = try hit_text(run.arena, file.lines[index]);
+                try run.plain.append(run.arena, .{ .path = file.shown, .line = line, .context = context, .separated = separated, .text = text, .suffix = suffix });
+                if (context) continue;
+                if (file.grammar) run.code_hits += 1;
+                if (run.form == .definition and definition == null) {
+                    run.outside_count += 1;
+                    if (run.outside.items.len < GREP_OUTSIDE_MAX) try run.outside.append(run.arena, try std.fmt.allocPrint(run.arena, "{s}:{d}:{s}", .{ file.shown, line, text }));
+                    continue;
+                }
+                try run.items.append(run.arena, .{ .path = file.shown, .line = line, .col = matched_column(file.matches, index) + 1, .text = text, .def = definition });
+            }
+            next = end;
+        }
+    }
+};
+
+/// The byte column of the match on line `index` (from 0).
+fn matched_column(matches: []const Match, index: usize) u32 {
+    for (matches) |match| {
+        if (match.index == index) return match.column;
+    }
+    return 0;
+}
+
+/// A hit's text: without its line end, cut at `HIT_BYTES_MAX` with a last "…".
+fn hit_text(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}![]const u8 {
+    const text = std.mem.trimEnd(u8, line, "\r");
+    if (text.len <= HIT_BYTES_MAX) return arena.dupe(u8, text);
+    return std.mem.concat(arena, u8, &.{ utf8_prefix(text, HIT_BYTES_MAX), "…" });
+}
+
+/// A pattern that searches text, not a name: it holds a byte outside names and no regex syntax.
+fn text_search(pattern: []const u8, literal: bool) bool {
+    if (!literal and std.mem.findAny(u8, pattern, "\\^$.|?*+()[]{}") != null) return false;
+    for (pattern) |byte| {
+        if (!(byte == '_' or std.ascii.isAlphanumeric(byte) or byte >= 0x80)) return true;
+    }
+    return false;
+}
+
+/// `hint: codemode where{text="..."}: the definitions that hold it`.
+fn where_hint(w: *Io.Writer, pattern: []const u8) Io.Writer.Error!void {
+    try w.writeAll("hint: codemode where{text=");
+    try model_text.key(w, pattern);
+    try w.writeAll("}: the definitions that hold it\n");
+}
+
+/// The plain lines; when cut, the cut is said first and last, so a reader of either end sees it.
+fn write_plain(w: *Io.Writer, run: *const GrepRun, one: bool) Io.Writer.Error!void {
+    const shown = run.plain.items.len;
+    if (run.line_total > shown) try w.print("[cut: {d} of {d} lines shown; the last line says more]\n", .{ shown, run.line_total });
+    for (run.plain.items) |line| {
+        if (line.separated) try w.writeAll("--\n");
+        const mark: u8 = if (line.context) '-' else ':';
+        if (!one) try w.print("{s}{c}", .{ line.path, mark });
+        try w.print("{d}{c}{s}{s}\n", .{ line.line, mark, line.text, line.suffix });
+    }
+    if (run.line_total > shown) try w.print("[{d} more lines: {d} of {d} lines shown ({d} matching lines in {d} files); narrow the pattern or the path, or raise limit]\n", .{ run.line_total - shown, shown, run.line_total, run.total, run.files });
+}
+
 pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, structured: bool) error{OutOfMemory}!Result {
     const pattern = args.string("pattern") orelse return fail(arena, "grep needs pattern", .{});
     if (pattern.len == 0) return fail(arena, "grep needs a pattern that is not empty", .{});
     const limit = count_arg(args, "limit", GREP_SHOWN_DEFAULT, SHOWN_MAX);
     const glob = args.string("glob");
-    const expand: read_defs.Expand = if (args.string("expand")) |text|
-        std.meta.stringToEnum(read_defs.Expand, text) orelse return fail(arena, "unknown expand \"{s}\"; expand: definition, none", .{text})
-    else
-        .none;
+    var form: GrepForm = switch (args.get("expand") orelse .null) {
+        .bool => |on| if (on) .definition else .plain,
+        .string => |text| if (text.len == 0) .model else switch (std.meta.stringToEnum(read_defs.Expand, text) orelse
+            return fail(arena, "unknown expand \"{s}\"; expand: definition, none", .{text})) {
+            .none => .plain,
+            .definition => .definition,
+        },
+        else => .model,
+    };
+    const context_lines: u32 = @intCast(std.math.clamp(args.int("context") orelse 0, 0, CONTEXT_MAX));
+    // A context shows the plain lines; without expand they name their definitions.
+    const nav = form == .model and context_lines > 0;
+    if (nav) form = .plain;
     var lines_state: line_finder.LineFinder = .{};
     const finder = context.finder orelse lines_state.finder();
     var matcher: Matcher = .{ .literal = null, .ignore_case = args.boolean("ignore_case") };
@@ -513,16 +733,7 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
         files = &single;
     }
 
-    var hits: std.ArrayList(model_text.Hit) = .empty;
-    var columns: std.ArrayList(u32) = .empty;
-    var definitions: std.ArrayList(?read_defs.Enclosing) = .empty;
-    // expand: the shown matches outside every definition, as "path:line:text".
-    var outside: std.ArrayList([]const u8) = .empty;
-    var outside_count: u32 = 0;
-    // expand: the files with a match whose references refs cannot read (read_defs.refs_skip).
-    var unparsed: std.ArrayList([]const u8) = .empty;
-    var total: u64 = 0;
-    var file_count: u64 = 0;
+    var run: GrepRun = .{ .arena = arena, .finder = finder, .guesses = lines_state.finder(), .form = form, .nav = nav, .context_lines = context_lines, .limit = limit };
     for (files) |file| {
         if (glob) |g| {
             if (!glob_matches(g, file)) continue;
@@ -534,81 +745,71 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
         const bytes = load(scratch, context, file_full, GREP_FILE_BYTES_MAX) catch continue;
         if (bytes.len > GREP_FILE_BYTES_MAX) continue;
         if (std.mem.findScalar(u8, bytes[0..@min(bytes.len, BINARY_PROBE)], 0) != null) continue;
-        var in_file = false;
-        // The file's definitions, read at its first shown row (expand only).
-        var file_defs: ?read_defs.FileDefs = null;
-        var defs_read = false;
-        var line_number: u32 = 0;
+        var lines: std.ArrayList([]const u8) = .empty;
+        var matches: std.ArrayList(Match) = .empty;
         var rest: []const u8 = bytes;
-        while (rest.len > 0 and line_number < LINES_MAX) {
-            line_number += 1;
+        while (rest.len > 0 and lines.items.len < LINES_MAX) {
             const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
             const line = rest[0..end];
             rest = if (end < rest.len) rest[end + 1 ..] else rest[rest.len..];
-            const column = matcher.find(scratch, line) orelse continue;
-            total += 1;
-            if (!in_file) {
-                in_file = true;
-                file_count += 1;
-                if (expand == .definition) {
-                    if (try read_defs.refs_skip(scratch, context, finder, file_full) != null) {
-                        try unparsed.append(arena, if (kind == .directory) try std.mem.concat(arena, u8, &.{ prefix, file }) else file);
-                    }
-                }
+            // The machine keeps the lists it grows: they take the call's arena, not the file's.
+            if (matcher.find(arena, line)) |column| {
+                try matches.append(scratch, .{ .index = @intCast(lines.items.len), .column = @intCast(@min(column, std.math.maxInt(u32))) });
             }
-            if (hits.items.len + outside_count >= limit) continue;
-            const shown_path = if (kind == .directory) try std.mem.concat(arena, u8, &.{ prefix, file }) else file;
-            const cut = try arena.dupe(u8, utf8_prefix(std.mem.trimEnd(u8, line, "\r"), HIT_BYTES_MAX));
-            var suffix: []const u8 = "";
-            var definition: ?read_defs.Enclosing = null;
-            if (expand == .definition) {
-                if (!defs_read) {
-                    defs_read = true;
-                    file_defs = try read_defs.file_defs(scratch, finder, file_full, bytes);
-                }
-                if (file_defs) |defs| {
-                    if (try read_defs.enclosing(arena, defs, line_number)) |found| {
-                        suffix = found.suffix;
-                        definition = found.def;
-                    }
-                }
-                if (definition == null) {
-                    outside_count += 1;
-                    if (outside.items.len < GREP_OUTSIDE_MAX) try outside.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}:{s}", .{ shown_path, line_number, cut }));
-                    continue;
-                }
-            }
-            try hits.append(arena, .{ .path = shown_path, .line = line_number, .text = cut, .suffix = suffix });
-            try columns.append(arena, @intCast(@min(column + 1, std.math.maxInt(u32))));
-            try definitions.append(arena, definition);
+            try lines.append(scratch, line);
+        }
+        if (matches.items.len == 0) continue;
+        run.total += matches.items.len;
+        run.files += 1;
+        const shown_path = if (kind == .directory) try std.mem.concat(arena, u8, &.{ prefix, file }) else file;
+        if (form == .definition) {
+            if (try read_defs.refs_skip(scratch, context, finder, file_full) != null) try run.unparsed.append(arena, shown_path);
+        }
+        const searched: GrepFile = .{
+            .full = file_full,
+            .shown = shown_path,
+            .data = bytes,
+            .lines = lines.items,
+            .matches = matches.items,
+            .grammar = finder.language(file_full) != null,
+        };
+        switch (form) {
+            .model => try run.add_rows(scratch, searched),
+            .plain, .definition => try run.add_lines(scratch, searched),
         }
     }
-    if (total == 0) {
-        const text = try std.fmt.allocPrint(arena, "summary: no match of {s} in {d} {s}\n", .{ pattern, files.len, if (files.len == 1) "file" else "files" });
+    if (run.total == 0) {
+        const hint = args.boolean("literal") and std.mem.findAny(u8, pattern, "|*+?()[]\\") != null;
         const details = if (structured) try json(arena, .{ .items = &[_]u8{}, .truncated = truncated }) else "";
-        return .{ .text = text, .details_json = details };
+        return .{ .text = if (hint) NO_MATCHES ++ ". " ++ LITERAL_HINT else NO_MATCHES, .details_json = details };
     }
     var out: Io.Writer.Allocating = .init(arena);
-    model_text.grep(&out.writer, pattern, total, file_count, hits.items, hits.items.len + outside_count) catch return error.OutOfMemory;
-    if (outside_count > 0) {
-        const w = &out.writer;
-        w.print("[{d} matches outside every definition]\n", .{outside_count}) catch return error.OutOfMemory;
-        for (outside.items) |line| w.print("{s}\n", .{line}) catch return error.OutOfMemory;
-        if (outside_count > outside.items.len) w.print("[{d} more]\n", .{outside_count - outside.items.len}) catch return error.OutOfMemory;
+    const w = &out.writer;
+    const searches_text = text_search(pattern, args.boolean("literal"));
+    switch (form) {
+        .model => {
+            model_text.grep(w, pattern, run.total, run.files, run.rows.items, run.rows.items.len) catch return error.OutOfMemory;
+            if (searches_text and run.code_hits > 0) where_hint(w, pattern) catch return error.OutOfMemory;
+        },
+        .plain, .definition => {
+            write_plain(w, &run, kind != .directory) catch return error.OutOfMemory;
+            if (nav and run.code_hits > 0) {
+                if (run.left > 0) w.print("hint: {d} more hits not named; expand=\"definition\" names them all\n", .{run.left}) catch return error.OutOfMemory;
+                if (searches_text) where_hint(w, pattern) catch return error.OutOfMemory;
+            }
+        },
     }
-    if (truncated) out.writer.print("note: the search stopped at {d} files\n", .{WALK_FILES_MAX}) catch return error.OutOfMemory;
+    if (truncated) w.print("note: the search stopped at {d} files\n", .{WALK_FILES_MAX}) catch return error.OutOfMemory;
     var details: []const u8 = "";
     if (structured) {
-        const Item = struct { path: []const u8, line: u32, col: u32, text: []const u8, def: ?read_defs.Enclosing = null };
-        const items = try arena.alloc(Item, hits.items.len);
-        for (hits.items, columns.items, definitions.items, items) |hit, column, definition, *item| {
-            item.* = .{ .path = hit.path, .line = hit.line, .col = column, .text = hit.text, .def = definition };
-        }
-        const shown_all = hits.items.len + outside_count >= total;
-        details = if (expand == .definition)
-            std.json.Stringify.valueAlloc(arena, .{ .items = items, .outside = outside.items, .unparsed = unparsed.items, .truncated = truncated or !shown_all }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory
+        const shown_all = switch (form) {
+            .model => run.rows.items.len >= run.total,
+            .plain, .definition => run.plain.items.len >= run.line_total,
+        };
+        details = if (form == .definition)
+            std.json.Stringify.valueAlloc(arena, .{ .items = run.items.items, .outside = run.outside.items, .unparsed = run.unparsed.items, .truncated = truncated or !shown_all }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory
         else
-            std.json.Stringify.valueAlloc(arena, .{ .items = items, .truncated = truncated or !shown_all }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
+            std.json.Stringify.valueAlloc(arena, .{ .items = run.items.items, .truncated = truncated or !shown_all }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
     }
     return .{ .text = out.written(), .details_json = details };
 }
@@ -777,7 +978,7 @@ test "harness files: write makes folders, edit needs one match" {
     try testing.expectEqualStrings("a = 2\nb = 3\n", try fixture.tmp.dir.readFile(testing.io, "d/e/f.txt", &buffer));
 }
 
-test "harness files: grep rows carry no column, find and ls group their names" {
+test "harness files: grep rows carry a role and an enclosing definition, find and ls group their names" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -790,14 +991,28 @@ test "harness files: grep rows carry no column, find and ls group their names" {
     try testing.expectEqualStrings(
         \\summary: 2 occurrences of ma[i]n\b in 1 file
         \\shown: all
-        \\"src/a.zig"[2]{line,text:raw}:
-        \\  1,fn main() void {}
-        \\  2,const x = main;
+        \\"src/a.zig"[2]{line,role,enclosing,text:raw}:
+        \\  1,def,main,fn main() void {}
+        \\  2,ref,x,const x = main;
         \\
     , hits.text);
     try testing.expectEqualStrings("{\"items\":[{\"path\":\"src/a.zig\",\"line\":1,\"col\":4,\"text\":\"fn main() void {}\"},{\"path\":\"src/a.zig\",\"line\":2,\"col\":11,\"text\":\"const x = main;\"}],\"truncated\":false}", hits.details_json);
     const bad = try fixture.call(grep, "{\"pattern\":\"(a\"}", false);
     try testing.expect(bad.failed);
+    const none = try fixture.call(grep, "{\"pattern\":\"qqq\"}", false);
+    try testing.expectEqualStrings("No matches", none.text);
+    const literal = try fixture.call(grep, "{\"pattern\":\"a|b\",\"literal\":true}", false);
+    try testing.expectEqualStrings("No matches. literal=true searched these characters as text (| ( * \\ are not regex here): drop literal for a regex.", literal.text);
+    const plain = try fixture.call(grep, "{\"pattern\":\"main\",\"path\":\"src\",\"expand\":\"none\"}", false);
+    try testing.expectEqualStrings("src/a.zig:1:fn main() void {}\nsrc/a.zig:2:const x = main;\nsrc/b.txt:1:main here\n", plain.text);
+    const one = try fixture.call(grep, "{\"pattern\":\"main\",\"path\":\"src/b.txt\",\"expand\":false}", false);
+    try testing.expectEqualStrings("1:main here\n", one.text);
+    try fixture.put("src/c.txt", "a1\nb\nc\nd\na2\n");
+    const around = try fixture.call(grep, "{\"pattern\":\"a\\\\d\",\"path\":\"src\",\"context\":1}", false);
+    try testing.expectEqualStrings("src/c.txt:1:a1\nsrc/c.txt-2-b\n--\nsrc/c.txt-4-d\nsrc/c.txt:5:a2\n", around.text);
+    const cut = try fixture.call(grep, "{\"pattern\":\"a\\\\d\",\"path\":\"src\",\"context\":1,\"limit\":2}", true);
+    try testing.expectEqualStrings("[cut: 2 of 4 lines shown; the last line says more]\nsrc/c.txt:1:a1\nsrc/c.txt-2-b\n[2 more lines: 2 of 4 lines shown (2 matching lines in 1 files); narrow the pattern or the path, or raise limit]\n", cut.text);
+    try testing.expect(std.mem.endsWith(u8, cut.details_json, "\"truncated\":true}"));
     const found = try fixture.call(find, "{\"pattern\":\"*.zig\",\"limit\":5}", true);
     try testing.expectEqualStrings("summary: 1 file in 1 folder\n\"src/\"[1]: a.zig\n", found.text);
     const listed = try fixture.call(ls, "{}", false);

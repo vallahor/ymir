@@ -61,6 +61,8 @@ pub const Entry = struct {
     depth: u32,
     /// The index of its file in the caller's source list.
     source: u32 = 0,
+    /// The comment lines right above `first` that document it.
+    doc: u32 = 0,
 };
 
 /// One file with its lines and definitions.
@@ -134,6 +136,7 @@ fn entries_of(arena: Allocator, shown: []const u8, defs: []const Def, source: u3
             .last = d.last,
             .depth = depth,
             .source = source,
+            .doc = d.doc,
         };
         if (depth < DEPTH_MAX) {
             stack[depth] = @intCast(index);
@@ -179,11 +182,12 @@ pub fn signature(lines: []const []const u8, first: u32) []const u8 {
     return files.utf8_prefix(text, SIGNATURE_BYTES_MAX);
 }
 
-/// The innermost definition that holds `line`, or null.
-fn innermost(entries: []const Entry, line: u32) ?Entry {
+/// The innermost definition that holds `line`, or null. `with_doc`: its doc comment holds it too.
+pub fn innermost(entries: []const Entry, line: u32, with_doc: bool) ?Entry {
     var found: ?Entry = null;
     for (entries) |entry| {
-        if (entry.first > line or line > entry.last) continue;
+        const first = if (with_doc) entry.first - @min(entry.doc, entry.first) else entry.first;
+        if (first > line or line > entry.last) continue;
         if (found) |f| {
             if (entry.first >= f.first and entry.last <= f.last) found = entry;
         } else found = entry;
@@ -396,7 +400,7 @@ fn write_folder_outline(w: *Writer, shown_dir: []const u8, groups: []const []con
 
 fn region_answer(arena: Allocator, source: Source, line: i64, structured: bool) Allocator.Error!Result {
     const at: u32 = if (line < 1) 0 else @intCast(@min(line, std.math.maxInt(u32)));
-    const found = innermost(source.entries, at);
+    const found = innermost(source.entries, at, false);
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     if (found) |entry| {
@@ -720,7 +724,7 @@ fn find_callers(arena: Allocator, context: *const files.Context, finder: Finder,
         for (refs) |ref| {
             if (ref.kind != .call) continue;
             found.calls += 1;
-            const at = innermost(entries, ref.line);
+            const at = innermost(entries, ref.line, false);
             const group = for (list.items) |*caller| {
                 if (!std.mem.eql(u8, caller.path, path)) continue;
                 if (at) |entry| {
@@ -829,9 +833,9 @@ pub const Enclosing = struct { name: []const u8, kind: DefKind, first: u32, last
 pub const Expanded = struct { suffix: []const u8, def: Enclosing };
 
 /// The row suffix `  [in Name first-last: signature]` of a match line and its definition;
-/// null: the line is outside every definition.
+/// null: the line is outside every definition and its doc comment.
 pub fn enclosing(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?Expanded {
-    const entry = innermost(defs.entries, line) orelse return null;
+    const entry = innermost(defs.entries, line, true) orelse return null;
     var name: Io.Writer.Allocating = .init(arena);
     write_qualified(&name.writer, entry) catch return error.OutOfMemory;
     const qualified = name.written();
@@ -841,6 +845,16 @@ pub fn enclosing(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?E
     else
         try std.fmt.allocPrint(arena, "  [in {s} {d}-{d}]", .{ qualified, entry.first, entry.last });
     return .{ .suffix = suffix, .def = .{ .name = qualified, .kind = entry.kind, .first = entry.first, .last = entry.last, .signature = try arena.dupe(u8, text) } };
+}
+
+/// The row suffix `  [in Name first-last]` of a match line; null: the line is outside every
+/// definition and its doc comment.
+pub fn nav_tag(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?[]const u8 {
+    const entry = innermost(defs.entries, line, true) orelse return null;
+    var out: Io.Writer.Allocating = .init(arena);
+    write_qualified(&out.writer, entry) catch return error.OutOfMemory;
+    out.writer.print(" {d}-{d}]", .{ entry.first, entry.last }) catch return error.OutOfMemory;
+    return try std.mem.concat(arena, u8, &.{ "  [in ", out.written() });
 }
 
 const testing = std.testing;
@@ -1023,19 +1037,15 @@ test "read defs: grep expand=definition ends each row with its enclosing definit
     defer fixture.deinit();
     const result = try fixture.call(files.grep, "{\"pattern\":\"run(\",\"literal\":true,\"expand\":\"definition\"}", true);
     try testing.expectEqualStrings(
-        \\summary: 3 occurrences of run( in 2 files
-        \\shown: all
-        \\"src/a.zig"[2]{line,text:raw}:
-        \\  3,pub fn run(a: u32) u32 {  [in run 3-5: pub fn run(a: u32) u32]
-        \\  9,return run(1);  [in S.go 8-10: fn go() u32]
-        \\"src/b.zig"[1]:
-        \\  2,_ = run(2);  [in caller 1-3: fn caller() void]
+        \\src/a.zig:3:pub fn run(a: u32) u32 {  [in run 3-5: pub fn run(a: u32) u32]
+        \\src/a.zig:9:        return run(1);  [in S.go 8-10: fn go() u32]
+        \\src/b.zig:2:    _ = run(2);  [in caller 1-3: fn caller() void]
         \\
     , result.text);
     try testing.expect(std.mem.find(u8, result.details_json, "\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":8,\"last\":10,\"signature\":\"fn go() u32\"}") != null);
 }
 
-test "read defs: grep expand=definition lists 20 matches outside every definition, then the count of the rest" {
+test "read defs: grep expand=definition writes a match outside every definition without a tag, its JSON lists 20" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1045,14 +1055,13 @@ test "read defs: grep expand=definition lists 20 matches outside every definitio
     for (0..22) |_| try text.appendSlice(testing.allocator, "// mark\n");
     try fixture.put("src/m.zig", text.items);
     const result = try fixture.call(files.grep, "{\"pattern\":\"mark\",\"literal\":true,\"path\":\"src/m.zig\",\"expand\":\"definition\"}", true);
-    // The match inside a definition is a row; the 22 outside follow it.
-    try testing.expect(std.mem.find(u8, result.text, "shown: all\n") != null);
-    try testing.expect(std.mem.find(u8, result.text, "  2,// mark  [in inside 1-3: fn inside() void]\n") != null);
-    try testing.expect(std.mem.find(u8, result.text, "[22 matches outside every definition]\nsrc/m.zig:4:// mark\n") != null);
-    try testing.expectEqual(@as(usize, 20), std.mem.count(u8, result.text, "src/m.zig:"));
-    try testing.expect(std.mem.endsWith(u8, result.text, "src/m.zig:23:// mark\n[2 more]\n"));
-    // JSON: an outside array next to items.
+    // One file: the lines carry no path; only the match inside a definition has a tag.
+    try testing.expect(std.mem.startsWith(u8, result.text, "2:    // mark  [in inside 1-3: fn inside() void]\n4:// mark\n"));
+    try testing.expectEqual(@as(usize, 23), std.mem.count(u8, result.text, "// mark"));
+    try testing.expect(std.mem.endsWith(u8, result.text, "\n25:// mark\n"));
+    // JSON: an outside array of 20 next to items.
     try testing.expect(std.mem.find(u8, result.details_json, "\"outside\":[\"src/m.zig:4:// mark\",") != null);
+    try testing.expectEqual(@as(usize, 20), std.mem.count(u8, result.details_json, "\"src/m.zig:"));
 }
 
 /// A finder that knows the language of every file but whose parse always fails.
