@@ -108,6 +108,7 @@ pub const Coordination = struct {
             .wait => coordination.wait_helper(arena, args_json),
             .query => coordination.query(arena, args_json),
             .me, .parent, .children, .siblings => coordination.runs_of(arena, helper),
+            .worker => coordination.worker(arena, args_json),
             else => .{ .text = try std.fmt.allocPrint(arena, "{t}: not available in this server yet", .{helper}), .failed = true },
         };
     }
@@ -457,6 +458,56 @@ pub const Coordination = struct {
         }
         if (one) return .{ .text = if (count == 0) "no run" else text.written(), .details_json = if (count == 0) "null" else rows.written() };
         return .{ .text = if (count == 0) "no runs" else text.written(), .details_json = try std.fmt.allocPrint(arena, "[{s}]", .{rows.written()}) };
+    }
+
+    const WorkerArgs = struct { id: []const u8 = "", cancel: bool = false, model: ?[]const u8 = null, effort: ?[]const u8 = null, brief: bool = false };
+
+    /// worker{id, cancel?|model?|brief?}: the status of run `id` (an id, or the name of the
+    /// caller's child) by default; cancel=true cancels a run the caller started; brief=true
+    /// gives its task. A live model change is not built.
+    fn worker(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
+        const args = parse_args(WorkerArgs, arena, args_json) catch |err| return bad_args(arena, .worker, err);
+        if (args.id.len == 0) return .{ .text = "worker: id is required: worker{id=\"yw_...\", cancel=true}", .failed = true };
+        if (args.cancel and coordination.coordinator.caller.role == .consultant) return .{ .text = "worker cancel: a consultant starts and commands no workers", .failed = true };
+        if (!args.cancel and (args.model != null or args.effort != null)) return .{ .text = "worker model: a live model change is not built in this server yet", .failed = true };
+        const found = coordination.run_state(arena, args.id) catch |err| return failed(arena, "worker", err);
+        if (found.state.len == 0) return .{ .text = try std.fmt.allocPrint(arena, "worker: no worker {s}", .{args.id}), .failed = true };
+        if (args.cancel) {
+            if (!(coordination.is_child(found.id) catch |err| return failed(arena, "worker", err)))
+                return .{ .text = try std.fmt.allocPrint(arena, "worker cancel: {s} is not a run you started", .{found.id}), .failed = true };
+            const reply = request(coordination, arena, .{ .kind = .cancel, .id = found.id }) catch |err| switch (err) {
+                error.NoReply => return .{ .text = "worker: the session host's worker scheduler did not answer", .failed = true },
+                else => return failed(arena, "worker", err),
+            };
+            if (!reply.ok) return .{ .text = try std.fmt.allocPrint(arena, "worker cancel: {s}", .{reply.@"error"}), .failed = true };
+            const text = try std.fmt.allocPrint(arena, "Done: cancel {s}.", .{found.id});
+            return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = found.id, .state = "cancelled", .text = text }, .{}) };
+        }
+        if (args.brief) {
+            const task = coordination.task_of(arena, found.id) catch |err| return failed(arena, "worker", err);
+            return .{ .text = task, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = found.id, .state = found.state, .text = task }, .{}) };
+        }
+        const text = try std.fmt.allocPrint(arena, "{s} · {s}{s}{s}", .{ found.id, found.state, if (found.text.len > 0) "\n\n" else "", found.text });
+        return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = found.id, .state = found.state, .text = text }, .{}) };
+    }
+
+    /// Run `id` has the caller as its parent.
+    fn is_child(coordination: *Coordination, id: []const u8) !bool {
+        var statement = try coordination.db.prepare("SELECT 1 FROM run WHERE id = ?1 AND parent = ?2");
+        defer statement.finalize();
+        try statement.bind_text(1, id);
+        try statement.bind_text(2, coordination.coordinator.caller.id);
+        return statement.step();
+    }
+
+    /// The task of run `id`.
+    fn task_of(coordination: *Coordination, arena: Allocator, id: []const u8) ![]const u8 {
+        var statement = try coordination.db.prepare("SELECT data FROM run WHERE id = ?1");
+        defer statement.finalize();
+        try statement.bind_text(1, id);
+        if (!try statement.step()) return "";
+        const run = try run_module.Run.decode(arena, statement.column_text(0));
+        return arena.dupe(u8, run.task);
     }
 
     const RunState = struct { id: []const u8, state: []const u8, text: []const u8 };

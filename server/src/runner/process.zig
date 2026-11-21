@@ -2278,6 +2278,42 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
     try testing.expectEqualStrings("yw_1 running|yw_p|1 fixer 1 2|1 yw_s|1 true 1|2 false|[string \"codemode\"]:4: query: where is not built in this server yet; fields: from, limit|[string \"codemode\"]:5: from is runs, mail or plans", output.text);
 }
 
+test "runner process: worker{} in a worker's codemode call gives a child's status and brief and sends its cancel to the host" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    // No host serves the requests here: the cancel request row is written, then the wait ends.
+    rig.coordination.reply_timeout_ms = 100;
+    const db = rig.coordination.db;
+    try worker_db.run_put(db, gpa, &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running }, "s_1", null);
+    try worker_db.run_put(db, gpa, &.{ .id = "yw_c1", .parent = "yw_1", .name = "fixer", .task = "fix the login", .state = .done }, "s_1", "fixed\nmore");
+    try worker_db.run_put(db, gpa, &.{ .id = "yw_o", .parent = "sup:s_1", .state = .running }, "s_1", null);
+
+    const SCRIPT =
+        \\local s = worker{id='fixer'}
+        \\local b = worker{id='yw_c1', brief=true}
+        \\local _, e = pcall(worker, {id='yw_o', cancel=true})
+        \\local _, f = pcall(worker, {id='yw_c1', cancel=true})
+        \\local _, g = pcall(worker, {id='yw_zz'})
+        \\local _, h = pcall(worker, {cancel=true})
+        \\return s.state .. ' ' .. s.text .. '|' .. b.text .. '|' .. tostring(e) .. '|' .. tostring(f) .. '|' .. tostring(g) .. '|' .. tostring(h)
+    ;
+    const output = try rig.run(SCRIPT);
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expect(!output.failed);
+    // A child resolves by name. A run of another parent is not cancelled; a child's cancel goes
+    // to the host as a request row.
+    try testing.expectEqualStrings("done yw_c1 · done\n\nfixed|fix the login|[string \"codemode\"]:3: worker cancel: yw_o is not a run you started|[string \"codemode\"]:4: worker: the session host's worker scheduler did not answer|[string \"codemode\"]:5: worker: no worker yw_zz|[string \"codemode\"]:6: worker: id is required: worker{id=\"yw_...\", cancel=true}", output.text);
+    var statement = try db.prepare("SELECT count(*) FROM mail WHERE sender = 'yw_1' AND recipient = ?1 AND text LIKE '%\"cancel\"%yw_c1%'");
+    defer statement.finalize();
+    try statement.bind_text(1, @import("../workers/requests.zig").HOST);
+    _ = try statement.step();
+    try testing.expectEqual(@as(i64, 1), statement.column_int(0));
+}
+
 test "runner process: a codemode script with a literal denied call is refused before any statement runs, with one audit row" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
