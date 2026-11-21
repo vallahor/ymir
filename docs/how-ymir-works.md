@@ -254,7 +254,7 @@ saves is at least 0.05 USD), stops while an approval waits, and stops 60 minutes
 
 **Payload ceilings.** The tool set is part of every request, so its size has a ceiling. The estimate of a tool is
 its name, description and schema in bytes, divided by 4 (`server/src/agent/agent.zig:tool_payload`). The ceilings
-are 3,748 for the main session and 3,942 with the default outcome pieces
+are 3,748 estimated tokens for the main session and 3,942 with the default outcome pieces
 (`server/src/agent/agent.zig:TOOL_PAYLOAD_CEILING`). The test `server/src/agent/agent_test.zig`
 "agent core: the tool payload stays under its ceilings" fails above them.
 
