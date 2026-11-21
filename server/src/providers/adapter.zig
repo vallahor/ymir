@@ -1,0 +1,246 @@
+//! The adapter interface: one request in, the URL, headers and body out; stream frames in,
+//! normalized events out; an HTTP failure in, an error class out. Pure: no network, no clock.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const types = @import("types.zig");
+const descriptor_mod = @import("descriptor.zig");
+const sse = @import("sse.zig");
+const stream = @import("stream.zig");
+const anthropic = @import("anthropic.zig");
+const chat = @import("chat.zig");
+const responses = @import("responses.zig");
+const document = @import("../wire/document.zig");
+
+const Descriptor = descriptor_mod.Descriptor;
+const Request = types.Request;
+const Event = types.Event;
+
+pub const Header = std.http.Header;
+
+/// The most headers of one request.
+pub const HEADERS_MAX: u32 = 12;
+/// The most bytes of a URL.
+pub const URL_BYTES_MAX: u32 = 2048;
+
+/// The secret that the host resolved for the descriptor's auth: an API key or a login token.
+pub const Credential = struct {
+    secret: []const u8 = "",
+};
+
+pub const BuildError = anthropic.BuildError || chat.BuildError || responses.BuildError ||
+    error{ CustomWire, UrlTooLong };
+
+/// Writes the request body for the descriptor's wire.
+pub fn build_body(
+    w: *std.Io.Writer,
+    scratch: std.mem.Allocator,
+    request: *const Request,
+    descriptor: *const Descriptor,
+) BuildError!void {
+    switch (descriptor.wire) {
+        .anthropic => try anthropic.build_body(w, scratch, request),
+        .responses => try responses.build_body(w, scratch, request, descriptor),
+        .chat => try chat.build_body(w, scratch, request, descriptor),
+        .custom => return error.CustomWire,
+    }
+}
+
+/// The body as one allocation of `gpa`.
+pub fn body_alloc(gpa: std.mem.Allocator, request: *const Request, descriptor: *const Descriptor) BuildError![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    build_body(&out.writer, scratch.allocator(), request, descriptor) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |other| return other,
+    };
+    return out.toOwnedSlice();
+}
+
+/// The endpoint: the base URL and the wire's path.
+pub fn url(buffer: []u8, descriptor: *const Descriptor) error{UrlTooLong}![]const u8 {
+    return std.fmt.bufPrint(buffer, "{s}{s}", .{ descriptor.base_url, descriptor_mod.path_of(descriptor.wire) }) catch
+        error.UrlTooLong;
+}
+
+/// The request headers, in a fixed order. Strings that are not constants live in `arena`.
+pub fn headers(
+    arena: std.mem.Allocator,
+    out: *[HEADERS_MAX]Header,
+    request: *const Request,
+    descriptor: *const Descriptor,
+    credential: Credential,
+) std.mem.Allocator.Error![]const Header {
+    var list: std.ArrayList(Header) = .initBuffer(out);
+    list.appendAssumeCapacity(.{ .name = "content-type", .value = "application/json" });
+    list.appendAssumeCapacity(.{ .name = "accept", .value = "text/event-stream" });
+    const secret = credential.secret;
+    switch (descriptor.auth) {
+        .api_key_header => list.appendAssumeCapacity(.{ .name = "x-api-key", .value = secret }),
+        .bearer, .subscription => if (secret.len > 0) {
+            const value = try std.fmt.allocPrint(arena, "Bearer {s}", .{secret});
+            list.appendAssumeCapacity(.{ .name = "authorization", .value = value });
+        },
+        .none => {},
+    }
+    if (descriptor.wire == .anthropic) {
+        list.appendAssumeCapacity(.{ .name = "anthropic-version", .value = anthropic.VERSION });
+    }
+    if (descriptor.quirks.router_headers) {
+        list.appendAssumeCapacity(.{ .name = "HTTP-Referer", .value = "https://github.com/vallahor/ymir" });
+        list.appendAssumeCapacity(.{ .name = "X-Title", .value = "ymir" });
+    }
+    if (descriptor.quirks.codex_headers) {
+        list.appendAssumeCapacity(.{ .name = "OpenAI-Beta", .value = "responses=experimental" });
+        list.appendAssumeCapacity(.{ .name = "originator", .value = "ymir" });
+        const account = try account_of(arena, secret);
+        if (account.len > 0) list.appendAssumeCapacity(.{ .name = "ChatGPT-Account-Id", .value = account });
+    }
+    if (descriptor.quirks.session_header and request.cache_key.len > 0) {
+        list.appendAssumeCapacity(.{ .name = "session_id", .value = request.cache_key });
+    }
+    return list.items;
+}
+
+/// The ChatGPT account id in a login token (a JWT): the payload's
+/// `https://api.openai.com/auth`.`chatgpt_account_id`; "" when absent.
+pub fn account_of(arena: std.mem.Allocator, token: []const u8) std.mem.Allocator.Error![]const u8 {
+    var parts = std.mem.splitScalar(u8, token, '.');
+    _ = parts.next() orelse return "";
+    const payload = parts.next() orelse return "";
+    const signature = parts.next() orelse return "";
+    _ = signature;
+    if (parts.next() != null) return "";
+    const decoder = std.base64.url_safe_no_pad.Decoder;
+    const trimmed = std.mem.trimEnd(u8, payload, "=");
+    const size = decoder.calcSizeForSlice(trimmed) catch return "";
+    const bytes = try arena.alloc(u8, size);
+    decoder.decode(bytes, trimmed) catch return "";
+    var doc = document.Document.parse(arena, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
+    const auth = stream.get(&doc, .root, "https://api.openai.com/auth");
+    return stream.string(&doc, stream.get(&doc, auth, "chatgpt_account_id"));
+}
+
+/// The parser of one response stream: bytes in, normalized events out.
+pub const Parser = struct {
+    wire: descriptor_mod.Wire,
+    framer: sse.Framer,
+    state: stream.State,
+    finished: bool = false,
+
+    pub const Error = stream.Error || sse.Error || error{CustomWire};
+
+    pub fn init(gpa: std.mem.Allocator, wire: descriptor_mod.Wire) Parser {
+        return .{ .wire = wire, .framer = .init(.sse), .state = .init(gpa) };
+    }
+
+    pub fn deinit(parser: *Parser) void {
+        parser.framer.deinit(parser.state.gpa);
+        parser.state.deinit();
+        parser.* = undefined;
+    }
+
+    pub fn push(parser: *Parser, bytes: []const u8) sse.Error!void {
+        try parser.framer.push(parser.state.gpa, bytes);
+    }
+
+    /// The events of the next frame that has any, valid until the next call; null when the
+    /// bytes so far hold no complete frame.
+    pub fn next(parser: *Parser) Error!?[]const Event {
+        // Each pass consumes one frame; the framer's input bounds the loop.
+        while (try parser.framer.next(parser.state.gpa)) |data| {
+            if (parser.state.terminal) continue;
+            try parser.parse_frame(data);
+            if (parser.state.events.items.len > 0) return parser.state.events.items;
+        }
+        return null;
+    }
+
+    /// One complete frame's data.
+    pub fn parse_frame(parser: *Parser, data: []const u8) Error!void {
+        try parser.state.begin();
+        switch (parser.wire) {
+            .anthropic => try anthropic.parse(&parser.state, data),
+            .responses => try responses.parse(&parser.state, data),
+            .chat => try chat.parse(&parser.state, data),
+            .custom => return error.CustomWire,
+        }
+    }
+
+    /// The end of the bytes: the events of the last frames are read with `next` first. A
+    /// stream that ends without a stop or an error gets a fatal error.
+    pub fn finish(parser: *Parser) Error![]const Event {
+        assert(!parser.finished);
+        parser.finished = true;
+        try parser.state.begin();
+        if (parser.wire == .chat) try chat.finish_stop(&parser.state);
+        if (!parser.state.terminal) {
+            try parser.state.fail(.fatal, "the stream ended without a terminal event");
+        }
+        return parser.state.events.items;
+    }
+
+    /// Ends the stream on the host's cancel: one `stop cancelled`, then nothing.
+    pub fn cancel(parser: *Parser) Error![]const Event {
+        try parser.state.begin();
+        try parser.state.emit(.{ .stop = .cancelled });
+        return parser.state.events.items;
+    }
+
+    pub fn end_input(parser: *Parser) void {
+        parser.framer.end();
+    }
+};
+
+/// The most bytes of an error body that the host reads.
+pub const ERROR_BODY_BYTES_MAX: u32 = 64 * 1024;
+/// The most bytes of an error message kept from a body that is not JSON.
+pub const MESSAGE_BYTES_MAX: u32 = 400;
+
+/// The class of an HTTP failure. `auth_renew` only for a complete 401 before any stream frame
+/// with a host-managed login: the host renews once and sends the same request again.
+pub fn class_of_status(status: u16, auth: descriptor_mod.Auth) types.ErrorClass {
+    if (status == 401 and auth == .subscription) return .auth_renew;
+    return switch (status) {
+        408, 409, 425, 429 => .retryable,
+        500...599 => .retryable,
+        else => .fatal,
+    };
+}
+
+/// The message of an error body: `error.message`, `error` as a string or `message`; else the
+/// body's first bytes. Lives in `arena` or in `body`.
+pub fn message_of(arena: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error![]const u8 {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    const fallback = trimmed[0..@min(trimmed.len, MESSAGE_BYTES_MAX)];
+    var doc = document.Document.parse(arena, trimmed) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return fallback,
+    };
+    const failure = stream.get(&doc, .root, "error");
+    if (stream.is_string(&doc, failure)) return stream.string(&doc, failure);
+    const nested = stream.string(&doc, stream.get(&doc, failure, "message"));
+    if (nested.len > 0) return nested;
+    const top = stream.string(&doc, stream.get(&doc, .root, "message"));
+    if (top.len > 0) return top;
+    return fallback;
+}
+
+/// An HTTP failure as a normalized error.
+pub fn failure_of(
+    arena: std.mem.Allocator,
+    status: u16,
+    body: []const u8,
+    auth: descriptor_mod.Auth,
+) std.mem.Allocator.Error!types.Failure {
+    const message = try message_of(arena, body);
+    return .{
+        .class = class_of_status(status, auth),
+        .message = try std.fmt.allocPrint(arena, "HTTP {d}: {s}", .{ status, message }),
+    };
+}

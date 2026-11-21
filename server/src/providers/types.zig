@@ -1,0 +1,217 @@
+//! The normalized provider types: one shape for every wire family.
+//!
+//! The agent loop builds a `Request` from `Message`s; a wire adapter turns it into body bytes
+//! and turns the provider's stream frames back into `Event`s. Nothing here owns memory: the
+//! strings are views that the caller keeps alive for the call.
+
+const std = @import("std");
+
+pub const Role = enum { user, assistant };
+
+pub const Image = struct {
+    media_type: []const u8,
+    /// Base64 bytes.
+    data: []const u8,
+};
+
+/// A part of a tool result: text or an image.
+pub const ResultPart = union(enum) {
+    text: []const u8,
+    image: Image,
+};
+
+pub const ToolCall = struct {
+    id: []const u8,
+    name: []const u8,
+    /// The arguments as JSON object text; empty means `{}`.
+    args_json: []const u8,
+};
+
+pub const ToolResult = struct {
+    call_id: []const u8,
+    parts: []const ResultPart,
+    is_error: bool = false,
+};
+
+pub const Thinking = struct {
+    text: []const u8,
+    /// Kept as the bytes that came: Anthropic's signature, or the Responses reasoning item.
+    /// Empty when the thinking came from a provider that does not sign it.
+    signature: []const u8 = "",
+};
+
+pub const Block = union(enum) {
+    text: []const u8,
+    thinking: Thinking,
+    redacted_thinking: []const u8,
+    tool_call: ToolCall,
+    tool_result: ToolResult,
+    image: Image,
+};
+
+pub const Message = struct {
+    role: Role,
+    blocks: []const Block,
+};
+
+/// Thinking is adaptive (the model decides) or off. Side calls (fold summary, plugin model,
+/// advisor) send off. There is no level to pick.
+pub const ThinkingMode = enum { adaptive, off };
+
+/// Set only by the effort escalation; null sends no effort (the provider's default).
+pub const Effort = enum { low, medium, high, xhigh };
+
+pub const ToolSchema = struct {
+    name: []const u8,
+    description: []const u8,
+    /// JSON Schema object text, written as it is.
+    schema: []const u8,
+    /// The tool may go strict where the wire supports it and the schema allows it.
+    strict: bool = false,
+};
+
+/// The system text in two parts: the head is the same in every session (the cache
+/// breakpoint goes after it); the tail differs per session.
+pub const System = struct {
+    head: []const u8 = "",
+    tail: []const u8 = "",
+
+    pub fn is_empty(system: System) bool {
+        return system.head.len == 0 and system.tail.len == 0;
+    }
+};
+
+pub const Request = struct {
+    /// The provider's model id (no `provider/` part).
+    model: []const u8,
+    system: System = .{},
+    messages: []const Message = &.{},
+    tools: []const ToolSchema = &.{},
+    /// Null takes the wire's default.
+    max_output: ?u32 = null,
+    thinking: ThinkingMode = .adaptive,
+    effort: ?Effort = null,
+    /// Indices of messages that get a cache breakpoint after them (explicit-cache wires use
+    /// at most `CACHE_MARKS_MAX`).
+    cache_marks: []const u32 = &.{},
+    /// The breakpoints live one hour (a long session).
+    cache_long: bool = false,
+    /// The session key: implicit-cache wires route one key to one cache.
+    cache_key: []const u8 = "",
+};
+
+/// The most message breakpoints a request sets (the last block takes one more).
+pub const CACHE_MARKS_MAX: u32 = 2;
+
+/// Which usage fields the provider reported (a missing field differs from zero).
+pub const Reported = packed struct(u8) {
+    input: bool = false,
+    output: bool = false,
+    cache_read: bool = false,
+    cache_write: bool = false,
+    _: u4 = 0,
+};
+
+/// Token counts of one call. `input` never includes cached tokens on any wire, so spend and
+/// the cache ratio use one formula.
+pub const Usage = struct {
+    input: u64 = 0,
+    output: u64 = 0,
+    cache_read: u64 = 0,
+    cache_write: u64 = 0,
+    /// Of `cache_write`, the tokens written with a one hour lifetime.
+    cache_write_1h: u64 = 0,
+    /// The provider's own cost in US$, when it reports one.
+    cost: ?f64 = null,
+    reported: Reported = .{},
+};
+
+pub const StopReason = enum { end_turn, tool_use, length, cancelled };
+
+pub const ErrorClass = enum {
+    /// The host may send the call again with backoff.
+    retryable,
+    /// A complete 401 before any frame: the host renews a host-managed login once.
+    auth_renew,
+    fatal,
+};
+
+pub const Failure = struct {
+    class: ErrorClass,
+    message: []const u8,
+};
+
+pub const ToolStart = struct {
+    index: u32,
+    id: []const u8,
+    name: []const u8,
+};
+
+pub const ToolArgs = struct {
+    index: u32,
+    text: []const u8,
+};
+
+/// One normalized stream event. Strings are views valid until the parser's next call.
+pub const Event = union(enum) {
+    text_delta: []const u8,
+    /// A new thinking block starts (its signature stays apart from the one before).
+    thinking_start,
+    thinking_delta: []const u8,
+    signature: []const u8,
+    redacted_thinking: []const u8,
+    tool_start: ToolStart,
+    tool_args_delta: ToolArgs,
+    /// The final argument text of a call, once.
+    tool_end: ToolArgs,
+    usage: Usage,
+    stop: StopReason,
+    @"error": Failure,
+
+    /// Text, thinking or a tool call: the caller has seen part of an answer.
+    pub fn is_content(event: Event) bool {
+        return switch (event) {
+            .text_delta, .thinking_start, .thinking_delta, .signature, .redacted_thinking => true,
+            .tool_start, .tool_args_delta, .tool_end => true,
+            .usage, .stop, .@"error" => false,
+        };
+    }
+
+    /// One line of text for tests and replays: the kind and its fields.
+    pub fn format(event: Event, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const codec = @import("../wire/codec.zig");
+        try w.writeAll(@tagName(event));
+        switch (event) {
+            .thinking_start => {},
+            .text_delta, .thinking_delta, .signature, .redacted_thinking => |text| {
+                try w.writeByte(' ');
+                try codec.write_string(w, text);
+            },
+            .tool_start => |start| {
+                try w.print(" {d} ", .{start.index});
+                try codec.write_string(w, start.id);
+                try w.writeByte(' ');
+                try codec.write_string(w, start.name);
+            },
+            .tool_args_delta, .tool_end => |args| {
+                try w.print(" {d} ", .{args.index});
+                try codec.write_string(w, args.text);
+            },
+            .usage => |usage| {
+                try w.print(" input={d} output={d} cache_read={d} cache_write={d} cache_write_1h={d}", .{
+                    usage.input, usage.output, usage.cache_read, usage.cache_write, usage.cache_write_1h,
+                });
+                if (usage.cost) |cost| try w.print(" cost={d}", .{cost});
+            },
+            .stop => |reason| try w.print(" {t}", .{reason}),
+            .@"error" => |failure| {
+                try w.print(" {t} ", .{failure.class});
+                try codec.write_string(w, failure.message);
+            },
+        }
+    }
+};
+
+/// The events of one frame go into a list with a fixed capacity.
+pub const EVENTS_PER_FRAME_MAX: u32 = 64;
+pub const EventList = std.ArrayList(Event);

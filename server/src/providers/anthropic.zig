@@ -1,0 +1,488 @@
+//! The Anthropic Messages wire: the request body and the stream events.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const types = @import("types.zig");
+const stream = @import("stream.zig");
+const codec = @import("../wire/codec.zig");
+const document = @import("../wire/document.zig");
+
+const Request = types.Request;
+const Block = types.Block;
+const Writer = std.Io.Writer;
+
+pub const VERSION = "2023-06-01";
+
+/// The most tools sent strict: strict tools cut the first byte from a median of 2,524 ms to
+/// 899 ms, and the API takes 20 at most.
+pub const STRICT_TOOLS_MAX: u32 = 4;
+/// The thinking budget of a budget model when no effort is set.
+pub const BUDGET_DEFAULT: u32 = 10_000;
+pub const OUTPUT_ADAPTIVE: u32 = 64_000;
+pub const OUTPUT_BUDGET_MODEL: u32 = 16_384;
+/// A budget model's output limit is at least the budget plus this.
+pub const OUTPUT_OVER_BUDGET: u32 = 8_192;
+/// The most messages, blocks and parts of one request body.
+pub const PARTS_MAX: u32 = 1 << 20;
+
+const ADAPTIVE_PREFIXES = [_][]const u8{
+    "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8",  "claude-sonnet-4-6",
+    "claude-opus-5",   "claude-sonnet-5", "claude-haiku-5-5", "claude-fable-5",
+};
+
+fn has_prefix_in(model: []const u8, prefixes: []const []const u8) bool {
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, model, prefix)) return true;
+    }
+    return false;
+}
+
+/// The model thinks adaptively (else it takes a thinking budget).
+pub fn adaptive(model: []const u8) bool {
+    return has_prefix_in(model, &ADAPTIVE_PREFIXES);
+}
+
+/// The context window in tokens.
+pub fn window(model: []const u8) u32 {
+    return if (adaptive(model)) 1_000_000 else 200_000;
+}
+
+/// The model takes strict tools, `eager_input_streaming` and `display:"summarized"`.
+pub fn current(model: []const u8) bool {
+    const older = [_][]const u8{ "claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5" };
+    return adaptive(model) or has_prefix_in(model, &older);
+}
+
+/// Whether an effort change keeps the cache: a budget change invalidates the message
+/// breakpoints; adaptive models are listed as safe until the probe runs.
+pub fn effort_cache_safe(model: []const u8) bool {
+    return adaptive(model);
+}
+
+fn budget_of(effort: ?types.Effort) u32 {
+    const level = effort orelse return BUDGET_DEFAULT;
+    return switch (level) {
+        .low => 4_096,
+        .medium => BUDGET_DEFAULT,
+        .high => 24_000,
+        .xhigh => 48_000,
+    };
+}
+
+pub const BuildError = Writer.Error || std.mem.Allocator.Error || error{TooManyParts};
+
+const CACHE_SHORT = ",\"cache_control\":{\"type\":\"ephemeral\"}";
+const CACHE_LONG = ",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}";
+
+/// One content block of a turn: a block of a message, or the `(empty)` text of an empty turn.
+const Part = struct {
+    message: u32,
+    block: u32,
+    const EMPTY: u32 = std.math.maxInt(u32);
+};
+
+const Turn = struct { user: bool, first: u32, count: u32 };
+
+/// Whether a block goes on the wire, and as which part.
+fn sent(role: types.Role, block: Block) bool {
+    return switch (block) {
+        .text => |text| text.len > 0,
+        .image => role == .user,
+        .tool_result => role == .user,
+        .tool_call => role == .assistant,
+        .thinking => |thinking| role == .assistant and thinking.signature.len > 0,
+        .redacted_thinking => role == .assistant,
+    };
+}
+
+fn is_thinking(block: Block) bool {
+    return switch (block) {
+        .thinking, .redacted_thinking => true,
+        else => false,
+    };
+}
+
+/// Writes the request body in one pass, in a fixed member order: the same request gives the
+/// same bytes. `scratch` holds the turn layout and the strict schemas.
+pub fn build_body(w: *Writer, scratch: std.mem.Allocator, request: *const Request) BuildError!void {
+    const model = request.model;
+    const is_adaptive = adaptive(model);
+    const budget: u32 = if (is_adaptive or request.thinking == .off) 0 else budget_of(request.effort);
+    var max_tokens: u32 = request.max_output orelse (if (is_adaptive) OUTPUT_ADAPTIVE else OUTPUT_BUDGET_MODEL);
+    if (budget > 0) max_tokens = @max(request.max_output orelse 0, budget + OUTPUT_OVER_BUDGET);
+
+    try w.writeAll("{\"model\":");
+    try codec.write_string(w, model);
+    try w.print(",\"max_tokens\":{d},\"stream\":true", .{max_tokens});
+    const display = if (current(model)) ",\"display\":\"summarized\"" else "";
+    if (is_adaptive and request.thinking == .adaptive) {
+        try w.print(",\"thinking\":{{\"type\":\"adaptive\"{s}}}", .{display});
+        if (request.effort) |effort| try w.print(",\"output_config\":{{\"effort\":\"{t}\"}}", .{effort});
+    } else if (budget > 0) {
+        try w.print(",\"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":{d}{s}}}", .{ budget, display });
+    }
+    const cache = if (request.cache_long) CACHE_LONG else CACHE_SHORT;
+    try write_system(w, request.system, cache);
+    try write_tools(w, scratch, request, cache);
+    try write_messages(w, scratch, request, cache);
+    try w.writeByte('}');
+}
+
+fn write_system(w: *Writer, system: types.System, cache: []const u8) Writer.Error!void {
+    if (system.is_empty()) return;
+    // The breakpoint ends the stable head: the tail differs per session, and a breakpoint
+    // after it would give every new session a full cache write.
+    try w.writeAll(",\"system\":[");
+    if (system.head.len > 0) {
+        try w.writeAll("{\"type\":\"text\",\"text\":");
+        try codec.write_string(w, system.head);
+        try w.writeAll(cache);
+        try w.writeByte('}');
+        if (system.tail.len > 0) try w.writeByte(',');
+    }
+    if (system.tail.len > 0) {
+        try w.writeAll("{\"type\":\"text\",\"text\":");
+        try codec.write_string(w, system.tail);
+        if (system.head.len == 0) try w.writeAll(cache);
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
+}
+
+fn write_tools(w: *Writer, scratch: std.mem.Allocator, request: *const Request, cache: []const u8) BuildError!void {
+    if (request.tools.len == 0) return;
+    const model_strict = current(request.model);
+    const eager = if (current(request.model)) "\"eager_input_streaming\":true," else "";
+    var strict_count: u32 = 0;
+    try w.writeAll(",\"tools\":[");
+    for (request.tools, 0..) |tool, index| {
+        if (index > 0) try w.writeByte(',');
+        var schema = tool.schema;
+        var strict = false;
+        if (model_strict and tool.strict and strict_count < STRICT_TOOLS_MAX) {
+            if (try strict_schema(scratch, tool.schema)) |out| {
+                schema = out;
+                strict = true;
+                strict_count += 1;
+            }
+        }
+        try w.writeAll("{\"name\":");
+        try codec.write_string(w, tool.name);
+        try w.writeAll(",\"description\":");
+        try codec.write_string(w, tool.description);
+        try w.print(",{s}{s}\"input_schema\":", .{ eager, if (strict) "\"strict\":true," else "" });
+        try w.writeAll(schema);
+        // With no system the last tool ends the stable prefix.
+        if (index == request.tools.len - 1 and request.system.is_empty()) try w.writeAll(cache);
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
+}
+
+fn write_messages(w: *Writer, scratch: std.mem.Allocator, request: *const Request, cache: []const u8) BuildError!void {
+    // Lay out the turns first: one message per role turn, so the marks can name a part.
+    var parts: std.ArrayList(Part) = .empty;
+    defer parts.deinit(scratch);
+    var turns: std.ArrayList(Turn) = .empty;
+    defer turns.deinit(scratch);
+    var marks: [types.CACHE_MARKS_MAX]u32 = undefined;
+    var mark_count: u32 = 0;
+    if (request.messages.len > PARTS_MAX) return error.TooManyParts;
+    for (request.messages, 0..) |message, message_index| {
+        const user = message.role == .user;
+        if (turns.items.len == 0 or turns.items[turns.items.len - 1].user != user) {
+            try turns.append(scratch, .{ .user = user, .first = @intCast(parts.items.len), .count = 0 });
+        }
+        const turn = &turns.items[turns.items.len - 1];
+        if (message.blocks.len > PARTS_MAX - parts.items.len) return error.TooManyParts;
+        for (message.blocks, 0..) |block, block_index| {
+            if (!sent(message.role, block)) continue;
+            try parts.append(scratch, .{ .message = @intCast(message_index), .block = @intCast(block_index) });
+            turn.count += 1;
+        }
+        const marked = std.mem.findScalar(u32, request.cache_marks, @intCast(message_index)) != null;
+        if (marked and mark_count < types.CACHE_MARKS_MAX and turn.count > 0) {
+            const last = parts.items[parts.items.len - 1];
+            // A breakpoint on a thinking block is refused.
+            if (!is_thinking(request.messages[last.message].blocks[last.block])) {
+                marks[mark_count] = @intCast(parts.items.len - 1);
+                mark_count += 1;
+            }
+        }
+    }
+    try w.writeAll(",\"messages\":[");
+    for (turns.items, 0..) |turn, turn_index| {
+        if (turn_index > 0) try w.writeByte(',');
+        try w.writeAll(if (turn.user) "{\"role\":\"user\",\"content\":[" else "{\"role\":\"assistant\",\"content\":[");
+        const last_turn = turn_index == turns.items.len - 1;
+        if (turn.count == 0) {
+            try w.writeAll("{\"type\":\"text\",\"text\":\"(empty)\"");
+            if (last_turn) try w.writeAll(cache);
+            try w.writeByte('}');
+        }
+        for (0..turn.count) |offset| {
+            if (offset > 0) try w.writeByte(',');
+            const part_index: u32 = turn.first + @as(u32, @intCast(offset));
+            const part = parts.items[part_index];
+            const message = request.messages[part.message];
+            var marked = last_turn and offset == turn.count - 1;
+            if (std.mem.findScalar(u32, marks[0..mark_count], part_index) != null) marked = true;
+            try write_block(w, message.blocks[part.block], if (marked) cache else "");
+        }
+        try w.writeAll("]}");
+    }
+    try w.writeByte(']');
+}
+
+/// An image block without its closing brace.
+fn write_image_open(w: *Writer, image: types.Image) Writer.Error!void {
+    try w.writeAll("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":");
+    try codec.write_string(w, image.media_type);
+    try w.writeAll(",\"data\":");
+    try codec.write_string(w, image.data);
+    try w.writeByte('}');
+}
+
+fn write_image(w: *Writer, image: types.Image) Writer.Error!void {
+    try write_image_open(w, image);
+    try w.writeByte('}');
+}
+
+/// One content block; `cache` goes before its closing brace.
+fn write_block(w: *Writer, block: Block, cache: []const u8) Writer.Error!void {
+    switch (block) {
+        .text => |text| {
+            try w.writeAll("{\"type\":\"text\",\"text\":");
+            try codec.write_string(w, text);
+        },
+        .image => |image| try write_image_open(w, image),
+        .thinking => |thinking| {
+            try w.writeAll("{\"type\":\"thinking\",\"thinking\":");
+            try codec.write_string(w, thinking.text);
+            try w.writeAll(",\"signature\":");
+            try codec.write_string(w, thinking.signature);
+        },
+        .redacted_thinking => |data| {
+            try w.writeAll("{\"type\":\"redacted_thinking\",\"data\":");
+            try codec.write_string(w, data);
+        },
+        .tool_call => |call| {
+            try w.writeAll("{\"type\":\"tool_use\",\"id\":");
+            try codec.write_string(w, call.id);
+            try w.writeAll(",\"name\":");
+            try codec.write_string(w, call.name);
+            try w.writeAll(",\"input\":");
+            try w.writeAll(if (call.args_json.len > 0) call.args_json else "{}");
+        },
+        .tool_result => |result| {
+            try w.writeAll("{\"type\":\"tool_result\",\"tool_use_id\":");
+            try codec.write_string(w, result.call_id);
+            try w.writeAll(",\"content\":[");
+            for (result.parts, 0..) |part, index| {
+                if (index > 0) try w.writeByte(',');
+                switch (part) {
+                    .text => |text| {
+                        try w.writeAll("{\"type\":\"text\",\"text\":");
+                        try codec.write_string(w, if (text.len > 0) text else "(no output)");
+                        try w.writeByte('}');
+                    },
+                    .image => |image| try write_image(w, image),
+                }
+            }
+            if (result.parts.len == 0) try w.writeAll("{\"type\":\"text\",\"text\":\"(no output)\"}");
+            try w.writeByte(']');
+            if (result.is_error) try w.writeAll(",\"is_error\":true");
+        },
+    }
+    try w.writeAll(cache);
+    try w.writeByte('}');
+}
+
+/// The schema as a strict tool's input schema, or null when it is not strict as it is: the
+/// root an object whose properties are all required scalars (or arrays of them), with no
+/// keyword that strict mode refuses. It gets `"additionalProperties":false` by a text edit,
+/// so the same schema gives the same bytes.
+pub fn strict_schema(scratch: std.mem.Allocator, schema: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    const text = std.mem.trim(u8, schema, " \t\r\n");
+    if (text.len < 2 or text[0] != '{') return null;
+    var doc = document.Document.parse(scratch, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer doc.deinit(scratch);
+    const root: document.Index = .root;
+    if (!std.mem.eql(u8, stream.string(&doc, stream.get(&doc, root, "type")), "object")) return null;
+    if (!keys_ok(&doc, root, true)) return null;
+    const required = stream.get(&doc, root, "required");
+    if (stream.get(&doc, root, "properties")) |properties| {
+        if (doc.tag(properties) != .object) return null;
+        for (0..doc.len(properties)) |position| {
+            const property = doc.member(properties, @intCast(position));
+            if (!listed(&doc, required, property.name)) return null;
+            if (doc.tag(property.value) != .object or !keys_ok(&doc, property.value, false)) return null;
+            const kind = stream.string(&doc, stream.get(&doc, property.value, "type"));
+            if (std.mem.eql(u8, kind, "array")) {
+                const items = stream.get(&doc, property.value, "items") orelse return null;
+                if (doc.tag(items) != .object or !keys_ok(&doc, items, false)) return null;
+                if (!scalar(stream.string(&doc, stream.get(&doc, items, "type")))) return null;
+            } else if (!scalar(kind)) return null;
+        }
+    }
+    if (stream.get(&doc, root, "additionalProperties")) |extra| {
+        if (doc.tag(extra) != .false) return null;
+        return text;
+    }
+    const inner = std.mem.trim(u8, text[1..], " \t\r\n");
+    if (inner.len <= 1) return "{\"additionalProperties\":false}";
+    return try std.mem.concat(scratch, u8, &.{ "{\"additionalProperties\":false,", text[1..] });
+}
+
+fn scalar(kind: []const u8) bool {
+    const names = [_][]const u8{ "string", "integer", "number", "boolean" };
+    for (names) |name| {
+        if (std.mem.eql(u8, kind, name)) return true;
+    }
+    return false;
+}
+
+fn listed(doc: *const document.Document, list: ?document.Index, name: []const u8) bool {
+    const index = list orelse return false;
+    if (doc.tag(index) != .array) return false;
+    for (0..doc.len(index)) |position| {
+        if (std.mem.eql(u8, stream.string(doc, doc.element(index, @intCast(position))), name)) return true;
+    }
+    return false;
+}
+
+const REFUSED_KEYS = [_][]const u8{
+    "minimum",           "maximum",          "exclusiveMinimum", "exclusiveMaximum",      "multipleOf",
+    "maxItems",          "uniqueItems",      "minContains",      "maxContains",           "minProperties",
+    "maxProperties",     "minLength",        "maxLength",        "pattern",               "format",
+    "$ref",              "$defs",            "definitions",      "allOf",                 "anyOf",
+    "oneOf",             "not",              "if",               "then",                  "else",
+    "patternProperties", "dependentSchemas", "dependencies",     "unevaluatedProperties", "propertyNames",
+    "contains",          "prefixItems",      "const",            "default",
+};
+
+/// A schema node that strict mode takes: no refused keyword, nested objects only at the root.
+fn keys_ok(doc: *const document.Document, node: document.Index, root: bool) bool {
+    for (0..doc.len(node)) |position| {
+        const entry = doc.member(node, @intCast(position));
+        for (REFUSED_KEYS) |key| {
+            if (std.mem.eql(u8, entry.name, key)) return false;
+        }
+        if (std.mem.eql(u8, entry.name, "minItems")) {
+            const value = stream.integer(doc, entry.value) orelse return false;
+            if (value > 1) return false;
+        }
+        const nested = std.mem.eql(u8, entry.name, "properties") or
+            std.mem.eql(u8, entry.name, "required") or
+            std.mem.eql(u8, entry.name, "additionalProperties");
+        if (nested and !root) return false;
+    }
+    return true;
+}
+
+// Stream events
+
+fn stop_of(reason: []const u8) types.StopReason {
+    if (std.mem.eql(u8, reason, "tool_use")) return .tool_use;
+    if (std.mem.eql(u8, reason, "max_tokens")) return .length;
+    if (std.mem.eql(u8, reason, "model_context_window_exceeded")) return .length;
+    return .end_turn;
+}
+
+/// One SSE frame's data into events.
+pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
+    const doc = (try state.parse(frame)) orelse return;
+    const root: document.Index = .root;
+    const kind = stream.string(&doc, stream.get(&doc, root, "type"));
+    if (std.mem.eql(u8, kind, "message_start")) {
+        const usage = stream.get(&doc, stream.get(&doc, root, "message"), "usage");
+        state.usage = usage_of(&doc, usage);
+        try state.emit(.{ .usage = state.usage });
+    } else if (std.mem.eql(u8, kind, "content_block_start")) {
+        const block = stream.get(&doc, root, "content_block");
+        const block_kind = stream.string(&doc, stream.get(&doc, block, "type"));
+        if (std.mem.eql(u8, block_kind, "tool_use")) {
+            const index = stream.small_index(&doc, stream.get(&doc, root, "index")) orelse return;
+            const id = stream.string(&doc, stream.get(&doc, block, "id"));
+            const name = stream.string(&doc, stream.get(&doc, block, "name"));
+            try state.tool_start(index, id, name);
+        } else if (std.mem.eql(u8, block_kind, "thinking")) {
+            try state.emit(.thinking_start);
+        } else if (std.mem.eql(u8, block_kind, "redacted_thinking")) {
+            try state.emit(.{ .redacted_thinking = stream.string(&doc, stream.get(&doc, block, "data")) });
+        }
+    } else if (std.mem.eql(u8, kind, "content_block_delta")) {
+        const delta = stream.get(&doc, root, "delta");
+        const delta_kind = stream.string(&doc, stream.get(&doc, delta, "type"));
+        // Empty deltas (progress markers) carry nothing.
+        if (std.mem.eql(u8, delta_kind, "text_delta")) {
+            const text = stream.string(&doc, stream.get(&doc, delta, "text"));
+            if (text.len > 0) try state.emit(.{ .text_delta = text });
+        } else if (std.mem.eql(u8, delta_kind, "thinking_delta")) {
+            const text = stream.string(&doc, stream.get(&doc, delta, "thinking"));
+            if (text.len > 0) try state.emit(.{ .thinking_delta = text });
+        } else if (std.mem.eql(u8, delta_kind, "signature_delta")) {
+            try state.emit(.{ .signature = stream.string(&doc, stream.get(&doc, delta, "signature")) });
+        } else if (std.mem.eql(u8, delta_kind, "input_json_delta")) {
+            const index = stream.small_index(&doc, stream.get(&doc, root, "index")) orelse return;
+            try state.tool_args(index, stream.string(&doc, stream.get(&doc, delta, "partial_json")));
+        }
+    } else if (std.mem.eql(u8, kind, "content_block_stop")) {
+        const index = stream.small_index(&doc, stream.get(&doc, root, "index")) orelse return;
+        try state.tool_end(index, null);
+    } else if (std.mem.eql(u8, kind, "message_delta")) {
+        const usage = stream.get(&doc, root, "usage");
+        if (stream.integer(&doc, stream.get(&doc, usage, "output_tokens"))) |_| {
+            state.usage.output = stream.count(&doc, stream.get(&doc, usage, "output_tokens"));
+            state.usage.reported.output = true;
+            try state.emit(.{ .usage = state.usage });
+        }
+        const delta = stream.get(&doc, root, "delta");
+        const reason = stream.string(&doc, stream.get(&doc, delta, "stop_reason"));
+        if (reason.len == 0) return;
+        // A refusal is an error, not a stop.
+        if (std.mem.eql(u8, reason, "refusal")) {
+            const why = stream.string(&doc, stream.get(&doc, stream.get(&doc, delta, "stop_details"), "explanation"));
+            const text = if (why.len > 0) why else "the model refused to complete the request";
+            try state.fail(.fatal, try state.print("refusal: {s}", .{text}));
+        } else if (std.mem.eql(u8, reason, "sensitive")) {
+            try state.fail(.fatal, "sensitive: the provider stopped the answer (content flagged by its safety filters)");
+        } else {
+            try state.tool_end_all();
+            try state.emit(.{ .stop = stop_of(reason) });
+        }
+    } else if (std.mem.eql(u8, kind, "error")) {
+        const failure = stream.get(&doc, root, "error");
+        const error_kind = stream.string(&doc, stream.get(&doc, failure, "type"));
+        const message = stream.string(&doc, stream.get(&doc, failure, "message"));
+        try state.fail(class_of_kind(error_kind), try state.print("{s}: {s}", .{ error_kind, message }));
+    }
+}
+
+/// The class of an `error` event by its type.
+fn class_of_kind(kind: []const u8) types.ErrorClass {
+    const retryable = [_][]const u8{ "overloaded_error", "rate_limit_error", "api_error", "timeout_error" };
+    for (retryable) |name| {
+        if (std.mem.eql(u8, kind, name)) return .retryable;
+    }
+    return .fatal;
+}
+
+/// The usage of `message_start`: `input_tokens` is already the uncached part.
+pub fn usage_of(doc: *const document.Document, usage: ?document.Index) types.Usage {
+    var out: types.Usage = .{};
+    out.input = stream.count(doc, stream.get(doc, usage, "input_tokens"));
+    out.output = stream.count(doc, stream.get(doc, usage, "output_tokens"));
+    out.cache_read = stream.count(doc, stream.get(doc, usage, "cache_read_input_tokens"));
+    out.cache_write = stream.count(doc, stream.get(doc, usage, "cache_creation_input_tokens"));
+    const creation = stream.get(doc, usage, "cache_creation");
+    out.cache_write_1h = @min(stream.count(doc, stream.get(doc, creation, "ephemeral_1h_input_tokens")), out.cache_write);
+    out.reported.input = stream.integer(doc, stream.get(doc, usage, "input_tokens")) != null;
+    out.reported.output = stream.integer(doc, stream.get(doc, usage, "output_tokens")) != null;
+    out.reported.cache_read = stream.integer(doc, stream.get(doc, usage, "cache_read_input_tokens")) != null;
+    out.reported.cache_write = stream.integer(doc, stream.get(doc, usage, "cache_creation_input_tokens")) != null;
+    return out;
+}
