@@ -111,7 +111,7 @@ fn run(arena: Allocator, files: []const File, request: []const u8, bounds: query
             return error.TestUnexpectedResult;
         },
     };
-    const result = switch (try query.run(arena, memory.tree(), finder_state.finder(), parsed, bounds)) {
+    const result = switch (try query.run(arena, memory.tree(), finder_state.finder(), parsed, bounds, null)) {
         .packet => |p| p,
         .failure => |f| {
             std.debug.print("run failure: {s}\n", .{f});

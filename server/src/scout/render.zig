@@ -444,6 +444,11 @@ fn render_query(
         try w.writeAll(q.note.message());
         try w.writeAll(".\n");
     }
+    if (q.lsp_line.len > 0) {
+        try w.writeAll("  ");
+        try w.writeAll(q.lsp_line);
+        try w.writeByte('\n');
+    }
     const ok = q.status == .ok or q.status == .no_match;
     if (!noted and (q.partial or !ok)) {
         try w.writeAll("  ");

@@ -21,6 +21,7 @@ pub const Coverage = enum {
     files,
     text,
     references,
+    semantic,
     unresolved,
     unavailable,
 
@@ -32,6 +33,7 @@ pub const Coverage = enum {
             .files => "bounded file metadata; pattern is a literal path substring, not a glob",
             .text => "text; literal line occurrences, not semantic references",
             .references => "syntax; uses of the defined name by line, not semantic references",
+            .semantic => "semantic; references the language server resolved",
             .unresolved => "dependency has no resolved targets; inspect its status and partial coverage",
             .unavailable => "partial syntax coverage; no definition finder for selected files; use explicit text occurrences or narrow paths",
         };
@@ -133,6 +135,8 @@ pub const QueryResult = struct {
     note: Note = .none,
     /// References: the definition whose uses the rows are.
     seed: ?Symbol = null,
+    /// References: the language server's line, or why it did not answer; "": no server asked.
+    lsp_line: []const u8 = "",
     /// Occurrences: hits counted and files with hits.
     hits: u32 = 0,
     hit_files: u32 = 0,
@@ -177,6 +181,7 @@ const QueryOut = struct {
     hit_files: u32,
     stop: []const u8,
     note: []const u8,
+    lsp: []const u8,
     groups: []const GroupOut,
 };
 
@@ -207,6 +212,7 @@ pub fn details(arena: Allocator, packet: *const Packet, recall: []const u8) Allo
             .hit_files = q.hit_files,
             .stop = try q.stop.text(arena),
             .note = q.note.message(),
+            .lsp = q.lsp_line,
             .groups = groups,
         };
     }

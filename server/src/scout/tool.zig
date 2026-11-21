@@ -58,6 +58,8 @@ pub const Scout = struct {
     /// The session the store checks a recall against.
     session: []const u8,
     bounds: query.Bounds = .{},
+    /// The language server's references; null: syntax answers.
+    semantic: ?query.Semantic = null,
 
     fn now_ms(scout: *const Scout) i64 {
         return std.Io.Timestamp.now(scout.io, .awake).toMilliseconds();
@@ -74,7 +76,7 @@ pub const Scout = struct {
             .request => |r| r,
             .failure => |text| return failure(text),
         };
-        const result = switch (try query.run(arena, scout.tree, scout.finder, parsed, scout.bounds)) {
+        const result = switch (try query.run(arena, scout.tree, scout.finder, parsed, scout.bounds, scout.semantic)) {
             .packet => |p| p,
             .failure => |text| return failure(text),
         };
