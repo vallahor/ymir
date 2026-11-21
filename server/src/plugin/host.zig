@@ -320,9 +320,11 @@ pub const Host = struct {
             var dir = Io.Dir.cwd().openDir(host.io, path, .{}) catch
                 return try std.fmt.allocPrint(scratch, "plugin {s}: the folder does not open", .{item.id});
             defer dir.close(host.io);
-            if (try next[loaded].load(host.gpa, scratch, host.io, dir, path, item.config, host.harness)) |why| {
-                return try std.fmt.allocPrint(scratch, "plugin {s}: {s}", .{ item.id, why });
-            }
+            var load_refused: package_module.Diagnostics = .{};
+            next[loaded].load(host.gpa, scratch, host.io, dir, path, item.config, host.harness, &load_refused) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |refusal| return try std.fmt.allocPrint(scratch, "plugin {s}: {s}", .{ item.id, try package_module.describe(scratch, refusal, load_refused) }),
+            };
             loaded += 1;
             const descriptors = switch (try package_module.register(scratch, next[loaded - 1].as_plugin())) {
                 .descriptors => |descriptors| descriptors,

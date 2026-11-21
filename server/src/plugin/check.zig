@@ -84,7 +84,11 @@ pub fn check(
     out: *Writer,
 ) (Allocator.Error || Writer.Error)!?[]const u8 {
     var package: package_module.Package = undefined;
-    if (try package.load(gpa, scratch, io, dir, root, options.config, null)) |why| return why;
+    var load_refused: package_module.Diagnostics = .{};
+    package.load(gpa, scratch, io, dir, root, options.config, null, &load_refused) catch |load_error| switch (load_error) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |refusal| return try package_module.describe(scratch, refusal, load_refused),
+    };
     defer package.deinit();
     const manifest = package.manifest;
     try out.print("load: {s} {s} ({t})\n", .{ manifest.id, manifest.version, manifest.runtime });

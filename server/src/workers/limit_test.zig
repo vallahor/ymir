@@ -111,11 +111,15 @@ const Rig = struct {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = package_module.MANIFEST_NAME, .data = manifest });
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "plugin.lua", .data = source });
         const root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-        if (try rig.packages[slot].load(testing.allocator, arena, testing.io, tmp.dir, root, "{}", null)) |why| {
-            tmp.cleanup();
-            std.log.err("load: {s}", .{why});
-            return error.PluginRefused;
-        }
+        var refused: package_module.Diagnostics = .{};
+        rig.packages[slot].load(testing.allocator, arena, testing.io, tmp.dir, root, "{}", null, &refused) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |refusal| {
+                tmp.cleanup();
+                std.log.err("load: {s}", .{try package_module.describe(arena, refusal, refused)});
+                return error.PluginRefused;
+            },
+        };
         rig.count += 1;
         var batches: [PLUGINS_MAX]registry_module.Batch = undefined;
         var named: [PLUGINS_MAX]limit_module.Named = undefined;
