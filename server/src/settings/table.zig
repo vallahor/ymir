@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const Mode = @import("../policy/layers.zig").Mode;
 
 /// The settings layers, lowest first: a later layer overrides an earlier one.
 pub const Layer = enum(u8) {
@@ -103,7 +104,13 @@ const NO_SESSION: Layers = .initMany(&.{ .global, .project });
 const PROJECT_TOO: Layers = .initMany(&.{ .global, .project_shared, .project });
 const PROJECT_AND_SESSION: Layers = .initMany(&.{ .project, .session });
 
-pub const MODES = [_][]const u8{ "read-only", "ask", "auto", "full" };
+/// The words of the security modes, from the strictest (the order of `Mode`).
+pub const MODES = words: {
+    const modes = std.enums.values(Mode);
+    var words: [modes.len][]const u8 = undefined;
+    for (modes, &words) |mode, *word| word.* = mode.text();
+    break :words words;
+};
 pub const SANDBOX_VALUES = [_][]const u8{ "on", "off" };
 pub const SANDBOX_NET_VALUES = [_][]const u8{ "off", "localhost", "allowlist", "on" };
 pub const SANDBOX_BASH_VALUES = [_][]const u8{ "ask", "read", "all" };

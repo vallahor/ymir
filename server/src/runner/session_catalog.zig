@@ -42,6 +42,7 @@ const Coordination = @import("coordination.zig").Coordination;
 const stream_module = @import("../codemode/stream.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const PolicyGate = @import("../policy/gate.zig").PolicyGate;
+const prompt = @import("../agent/prompt.zig");
 
 const Tools = tools_module.Tools;
 const Catalog = catalog_module.Catalog;
@@ -185,7 +186,7 @@ pub const SessionCatalog = struct {
             session.codemode.probe = session.policy_hooks.probe();
         }
         errdefer session.codemode.deinit();
-        session.agent_tools = try .init(gpa, inputs.mcp_set.tools(), &session.codemode);
+        session.agent_tools = try .init(gpa, inputs.mcp_set.tools(), &session.codemode, inputs.plugins);
         errdefer comptime unreachable;
         session.probe = .init(gpa, io, &EMPTY_TABLE, inputs.path_env);
         session.probe.store = &session.store;
@@ -215,7 +216,7 @@ pub const SessionCatalog = struct {
         session.* = undefined;
     }
 
-    /// The agent's tools: the harness and MCP tools, then codemode.
+    /// The agent's tools: the harness and MCP tools, the plugin tools, then codemode.
     pub fn tools(session: *SessionCatalog) Tools {
         return session.agent_tools.tools();
     }
@@ -304,22 +305,65 @@ const HarnessView = struct {
     }
 };
 
-/// The agent's tool seam: the inner tools, then the codemode tool.
+/// The agent's tool seam: the inner tools, the published plugin tools `plugin__<plugin>__<tool>`,
+/// then the codemode tool. The plugin tools follow the host's published set: the schemas are
+/// made again when its generation changes. Only the agent asks for the schemas, before a
+/// request, and a reload happens at an idle point, so no request holds the old list.
 const AgentTools = struct {
+    gpa: Allocator,
     inner: Tools,
     codemode: *agent_tool.AgentTool,
-    schemas: []const types.ToolSchema,
+    /// The session's plugins; null: no plugin tools.
+    host: ?*plugin_host.Host,
+    schemas: []const types.ToolSchema = &.{},
+    /// Holds `schemas` and the plugin tool texts.
+    memory: std.heap.ArenaAllocator,
+    /// The host generation `schemas` was made from; null: not made from the host yet.
+    generation: ?u32 = null,
 
     const VTABLE: Tools.VTable = .{ .schemas = schemas_of, .lane = lane, .run = run, .stream = stream };
 
-    fn init(gpa: Allocator, inner: Tools, codemode: *agent_tool.AgentTool) Allocator.Error!AgentTools {
-        const schemas = try std.mem.concat(gpa, types.ToolSchema, &.{ inner.schemas(), codemode.tools().schemas() });
-        return .{ .inner = inner, .codemode = codemode, .schemas = schemas };
+    fn init(gpa: Allocator, inner: Tools, codemode: *agent_tool.AgentTool, host: ?*plugin_host.Host) Allocator.Error!AgentTools {
+        var out: AgentTools = .{ .gpa = gpa, .inner = inner, .codemode = codemode, .host = host, .memory = .init(gpa) };
+        errdefer out.memory.deinit();
+        try out.make_schemas(&.{});
+        return out;
     }
 
     fn deinit(agent_tools: *AgentTools, gpa: Allocator) void {
-        gpa.free(agent_tools.schemas);
+        assert(agent_tools.gpa.ptr == gpa.ptr);
+        agent_tools.memory.deinit();
         agent_tools.* = undefined;
+    }
+
+    /// The inner schemas, the plugin tools of `entries`, then codemode's. The pin holds
+    /// `PIN_TOOLS_MAX` tools at most: plugin tools past it are left out.
+    fn make_schemas(agent_tools: *AgentTools, entries: []const plugin_registry.Entry) Allocator.Error!void {
+        var next: std.heap.ArenaAllocator = .init(agent_tools.gpa);
+        errdefer next.deinit();
+        const arena = next.allocator();
+        const inner = agent_tools.inner.schemas();
+        const last = agent_tools.codemode.tools().schemas();
+        const room = @as(usize, prompt.PIN_TOOLS_MAX) -| (inner.len + last.len);
+        var out: std.ArrayList(types.ToolSchema) = try .initCapacity(arena, inner.len + @min(entries.len, room) + last.len);
+        out.appendSliceAssumeCapacity(inner);
+        var plugin_tools: usize = 0;
+        for (entries) |entry| {
+            if (entry.descriptor != .tool) continue;
+            if (plugin_tools == room) break;
+            const tool = entry.descriptor.tool;
+            out.appendAssumeCapacity(.{
+                .name = try plugin_registry.tool_name(arena, entry.plugin, tool.id),
+                .description = try arena.dupe(u8, tool.description),
+                .schema = try arena.dupe(u8, tool.input_schema),
+            });
+            plugin_tools += 1;
+        }
+        out.appendSliceAssumeCapacity(last);
+        errdefer comptime unreachable;
+        agent_tools.memory.deinit();
+        agent_tools.memory = next;
+        agent_tools.schemas = out.items;
     }
 
     fn tools(agent_tools: *AgentTools) Tools {
@@ -328,6 +372,13 @@ const AgentTools = struct {
 
     fn schemas_of(context: *anyopaque) []const types.ToolSchema {
         const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
+        const host = agent_tools.host orelse return agent_tools.schemas;
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        if (agent_tools.generation == host.registry.generation) return agent_tools.schemas;
+        // Out of memory keeps the old list: a call to a tool gone since is refused by name.
+        agent_tools.make_schemas(host.tool_entries()) catch return agent_tools.schemas;
+        agent_tools.generation = host.registry.generation;
         return agent_tools.schemas;
     }
 
@@ -340,6 +391,13 @@ const AgentTools = struct {
     fn run(context: *anyopaque, arena: Allocator, call: tools_module.Call, stop: *const std.atomic.Value(bool)) tools_module.Result {
         const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
         if (std.mem.eql(u8, call.name, agent_tool.NAME)) return agent_tools.codemode.tools().run(arena, call, stop);
+        if (agent_tools.host) |host| {
+            // The agent's gate has checked the call as the action `mcp <plugin>/<tool>`.
+            if (plugin_registry.split_tool_name(call.name) != null) {
+                const outcome = host.call_tool(arena, call.name, call.args_json) catch return .{ .text = "out of memory", .is_error = true };
+                return .{ .text = outcome.text, .is_error = outcome.is_error };
+            }
+        }
         return agent_tools.inner.run(arena, call, stop);
     }
 
@@ -765,4 +823,74 @@ test "session catalog: the plugin tool list follows a reload" {
     try testing.expectEqual(EchoCatalog.TOOLS.len + 3, listed.len);
     try testing.expectEqualStrings("plugin__demo__greet", listed[EchoCatalog.TOOLS.len].name);
     try testing.expectEqual(catalog_module.Effect.process, listed[EchoCatalog.TOOLS.len].effect);
+}
+
+fn schema_names(arena: Allocator, schemas: []const types.ToolSchema) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (schemas) |schema| {
+        try out.appendSlice(arena, schema.name);
+        try out.append(arena, ' ');
+    }
+    return out.items;
+}
+
+test "session catalog: a direct plugin call joins the model's tools and passes the policy gate as mcp plugin/tool" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.createDirPath(testing.io, "source");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
+    var host: plugin_host.Host = try .init(testing.allocator, testing.io, .{
+        .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
+        .root = base,
+    });
+    defer host.deinit();
+
+    var clock: FakeClock = .{ .wall = 5 };
+    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"mcp demo/greet\"},{\"ask\":\"mcp demo/write\"},{\"deny\":\"mcp demo/fetch\",\"why\":\"no web tools\"}]}"}, .{ .workspace = "/p", .project = "/p" });
+    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
+    defer echo.arena.deinit();
+    var codemode: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = echo.catalog(), .gate = gate.agent_gate() };
+    defer codemode.deinit();
+    var agent_tools: AgentTools = try .init(testing.allocator, Tools.none, &codemode, &host);
+    defer agent_tools.deinit(testing.allocator);
+    const tools = agent_tools.tools();
+    try testing.expectEqualStrings("codemode ", try schema_names(arena, tools.schemas()));
+
+    // The reload that publishes the plugin adds its tools before codemode.
+    try testing.expectEqual(@as(?[]const u8, null), try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" })));
+    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .trust));
+    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .enable));
+    try testing.expectEqual(@as(?[]const u8, null), try host.reload(arena));
+    try testing.expectEqualStrings("plugin__demo__greet plugin__demo__write plugin__demo__fetch codemode ", try schema_names(arena, tools.schemas()));
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const agent_gate = gate.agent_gate();
+    // Allow: the call runs with the arguments the gate checked.
+    const greet: tools_module.Call = .{ .id = "d1", .name = "plugin__demo__greet", .args_json = "{\"name\":\"Ada\"}" };
+    try testing.expect(agent_gate.check(.{ .id = greet.id, .name = greet.name, .args = greet.args_json }) == .allow);
+    const ran = tools.run(arena, greet, &stop);
+    try testing.expect(!ran.is_error);
+    try testing.expectEqualStrings("{\"args\":{\"name\":\"Ada\"},\"ran\":\"tool.greet\"}", ran.text);
+    // Ask: the approval names the action mcp demo/write.
+    const asked = agent_gate.check(.{ .id = "d2", .name = "plugin__demo__write", .args = "{\"path\":\"a.txt\"}" });
+    try testing.expectEqualStrings("mcp demo/write\x00", asked.ask.asked);
+    // Deny: the rule's reason.
+    const denied = agent_gate.check(.{ .id = "d3", .name = "plugin__demo__fetch", .args = "{}" });
+    try testing.expect(std.mem.find(u8, denied.deny, "no web tools") != null);
+    // A direct call never reaches codemode's catalog.
+    try testing.expectEqual(@as(u32, 0), echo.count);
+
+    // The reload that drops the plugin drops its tools.
+    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .disable));
+    try testing.expectEqual(@as(?[]const u8, null), try host.reload(arena));
+    try testing.expectEqualStrings("codemode ", try schema_names(arena, tools.schemas()));
 }

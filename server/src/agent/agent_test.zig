@@ -6,6 +6,10 @@
 //!   expected text assumed that the 2 deltas of the fake reply arrive as one delta output. The
 //!   agent gives each delta that is ready as it reads it, so a split across delta outputs is
 //!   valid. `pull` now writes a run of delta outputs as one line.
+//! - "host workers: a start request row gets its reply row through the host's bell"
+//!   (host/host_test.zig): `reply_take` read the reply and marked it read with the read still
+//!   open. When the host wrote between the two, the upgrade to a write failed at once with
+//!   SQLITE_BUSY. The read now ends before the update, and the test waits up to 30 s, not 2 s.
 
 const std = @import("std");
 const metric = @import("../metric.zig");
@@ -109,6 +113,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
                 agent.answer(approval.call_id, answer orelse return);
             },
             .notice => |text| try w.print("notice {s}\n", .{text}),
+            .warning => |text| try w.print("warning {s}\n", .{text}),
             .failure, .ended => |text| {
                 try w.print("failure {s}\n", .{text});
                 return;

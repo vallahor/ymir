@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const metric = @import("../metric.zig");
 const testing = std.testing;
 const Io = std.Io;
 const procs_module = @import("procs.zig");
@@ -328,7 +329,7 @@ test "harness procs: shell call cost, warm and cold" {
     const plain = [_]?Profile{null};
     const plain_warm = try call_cost(&fixture, PLAIN, &plain, true, calls);
     const plain_cold = try call_cost(&fixture, PLAIN, &plain, false, calls);
-    std.debug.print("\nshell call cost ({d} calls, {s}): no sandbox: warm {d} us, cold {d} us\n", .{ calls, @tagName(builtin.mode), plain_warm / 1000, plain_cold / 1000 });
+    try metric.line("shell call cost ({d} calls, {s}): no sandbox: warm {d} us, cold {d} us\n", .{ calls, @tagName(builtin.mode), plain_warm / 1000, plain_cold / 1000 });
     if (builtin.os.tag != .macos) return;
     const seatbelt = guard.detect(testing.allocator, testing.io, fixture.system.clock(), .seatbelt);
     if (!seatbelt.available) return;
@@ -337,5 +338,5 @@ test "harness procs: shell call cost, warm and cold" {
     const boxed = [_]?Profile{profile};
     const boxed_warm = try call_cost(&fixture, seatbelt, &boxed, true, calls);
     const boxed_cold = try call_cost(&fixture, seatbelt, &boxed, false, calls);
-    std.debug.print("shell call cost ({d} calls, {s}): seatbelt: warm {d} us, cold {d} us\n", .{ calls, @tagName(builtin.mode), boxed_warm / 1000, boxed_cold / 1000 });
+    try metric.line("shell call cost ({d} calls, {s}): seatbelt: warm {d} us, cold {d} us\n", .{ calls, @tagName(builtin.mode), boxed_warm / 1000, boxed_cold / 1000 });
 }
