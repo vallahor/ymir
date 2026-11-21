@@ -1475,3 +1475,174 @@ test "codemode resume: the refusals run nothing and name why" {
     try go_kept(&r, &slot, "resume{run=\"r1\", code=[[n = 1]]}");
     try expect_has(r.result.text, "run r1 is gone (a later codemode call dropped it); send the whole script again");
 }
+
+/// A catalog of grep and scout: each call gives "NAME ok"; fail=true fails it.
+const Searches = struct {
+    pending: std.ArrayList(Result) = .empty,
+
+    const TOOLS = [_]Tool{
+        .{ .name = "grep", .description = "", .schema_json = "{}", .effect = .read, .path_scoped = true },
+        .{ .name = "scout", .description = "", .schema_json = "{}", .effect = .read, .path_scoped = true },
+    };
+
+    fn catalog(searches: *Searches) catalog_module.Catalog {
+        return .{ .context = searches, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+    }
+
+    fn list(_: *anyopaque) []const Tool {
+        return &TOOLS;
+    }
+
+    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, _: bool, _: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+        const searches: *Searches = @ptrCast(@alignCast(context));
+        const failed = std.mem.find(u8, args_json, "\"fail\":true") != null;
+        const text = if (std.mem.eql(u8, name, "grep")) "grep ok" else "scout ok";
+        try searches.pending.append(testing.allocator, .{ .text = text, .failed = failed });
+        return @fromBackingInt(@intCast(searches.pending.items.len - 1));
+    }
+
+    fn wait(context: *anyopaque, id: CallId, _: std.mem.Allocator) error{OutOfMemory}!Result {
+        const searches: *Searches = @ptrCast(@alignCast(context));
+        return searches.pending.items[@backingInt(id)];
+    }
+};
+
+test "codemode explore: the first grep or scout of a request ends the result with the explore block" {
+    const explore_module = @import("../harness/explore.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.zig", .data = "pub fn add_two() void {}\n" });
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    var searches: Searches = .{};
+    defer searches.pending.deinit(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var explore: codemode.Explore = .{ .request = "Make add_two add three." };
+    const options: codemode.Options = .{ .stop = &stop, .io = testing.io, .root = root, .explore = &explore };
+    const run = struct {
+        fn go(a: std.mem.Allocator, s: *Searches, source: []const u8, o: codemode.Options) ![]const u8 {
+            return (try codemode.run(testing.allocator, a, s.catalog(), source, o)).text;
+        }
+    }.go;
+    const head = "grep ok\n" ++ explore_module.HEAD ++ "src/a.zig:1-1 function add_two\n1: pub fn add_two() void {}\n";
+    // A failed grep gets no block and leaves it for the next search.
+    try testing.expectEqualStrings("scout ok", try run(arena, &searches, "text(tools.scout{path='src', fail=true, expect='any'})", options));
+    // A scout with no path shows earlier evidence: no block.
+    try testing.expectEqualStrings("scout ok", try run(arena, &searches, "text(tools.scout{recall='s1'})", options));
+    // The first search of the request: the block is the last note, after one line end.
+    try testing.expect(std.mem.startsWith(u8, try run(arena, &searches, "text(tools.grep{pattern='x', path='src'})", options), head));
+    // Once per request.
+    try testing.expectEqualStrings("grep ok", try run(arena, &searches, "text(tools.grep{pattern='x', path='src'})", options));
+    // A new request gets its own block.
+    explore.done.store(false, .release);
+    try testing.expect(std.mem.startsWith(u8, try run(arena, &searches, "text(tools.grep{pattern='x'})", options), head));
+    // A request that names no definition gives no block.
+    explore = .{ .request = "Fix the bug." };
+    try testing.expectEqualStrings("grep ok", try run(arena, &searches, "text(tools.grep{pattern='x'})", options));
+}
+
+test "codemode explore: the agent tool keeps the latest request and opens its block again" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog() };
+    defer tool.deinit();
+    tool.explore.done.store(true, .release);
+    tool.tools().request("first add_two");
+    tool.tools().request("then add_three");
+    try testing.expectEqualStrings("then add_three", tool.explore.request);
+    try testing.expect(!tool.explore.done.load(.acquire));
+}
+
+test "codemode explore: the start evidence takes the brief's one block; its first search gets none" {
+    const explore_module = @import("../harness/explore.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.zig", .data = "pub fn add_two() void {}\n" });
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    var searches: Searches = .{};
+    defer searches.pending.deinit(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = searches.catalog(), .workspace = .{ .io = testing.io, .root = root } };
+    defer tool.deinit();
+    tool.tools().request("Change add_two.");
+    const first = try tool.start_evidence(arena, false, &stop);
+    try testing.expect(std.mem.startsWith(u8, first, explore_module.HANDOFF_HEAD ++ explore_module.HEAD ++ "a.zig:1-1 function add_two\n"));
+    try testing.expect(std.mem.endsWith(u8, first, explore_module.HANDOFF_END));
+    // The brief's first search gets no second block.
+    const options: codemode.Options = .{ .stop = &stop, .io = testing.io, .root = root, .explore = &tool.explore };
+    try testing.expectEqualStrings("grep ok", (try codemode.run(testing.allocator, arena, searches.catalog(), "text(tools.grep{pattern='x'})", options)).text);
+    // The block was shown: a mapped notice keeps the map line, an unmapped one gets no section.
+    try testing.expectEqualStrings(explore_module.HANDOFF_HEAD ++ explore_module.HANDOFF_MAPPED ++ explore_module.HANDOFF_END, try tool.start_evidence(arena, true, &stop));
+    try testing.expectEqualStrings("", try tool.start_evidence(arena, false, &stop));
+}
+
+/// A coordination whose wait{} takes 600 ms and keeps its arguments.
+const SlowWaits = struct {
+    args: [4][]const u8 = @splat(""),
+    count: u32 = 0,
+
+    fn deinit(slow: *SlowWaits) void {
+        for (slow.args) |kept| testing.allocator.free(kept);
+    }
+
+    fn coordination(slow: *SlowWaits) helpers_module.Coordination {
+        return .{ .context = slow, .call = call };
+    }
+
+    fn call(context: *anyopaque, arena: std.mem.Allocator, _: helpers_module.Helper, args_json: []const u8, _: *const std.atomic.Value(bool)) std.mem.Allocator.Error!Result {
+        const slow: *SlowWaits = @ptrCast(@alignCast(context));
+        _ = arena;
+        if (slow.count < slow.args.len) slow.args[slow.count] = try testing.allocator.dupe(u8, args_json);
+        slow.count += 1;
+        testing.io.sleep(.fromMilliseconds(600), .awake) catch {};
+        return .{ .text = "waited" };
+    }
+};
+const helpers_module = @import("helpers.zig");
+
+test "codemode wait cap: the waits of one script stop at the cap; the next script waits again" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slow: SlowWaits = .{};
+    defer slow.deinit();
+    var o = r.opts();
+    o.io = testing.io;
+    o.coordination = slow.coordination();
+    o.script_wait_cap_ms = 1000;
+    try r.go("wait{mail=true}; wait{mail=true, seconds=5}; wait{mail=true}", o);
+    // The first wait gets the cap, not the default 30 s.
+    try testing.expectEqualStrings("{\"mail\":true,\"seconds\":1}", slow.args[0]);
+    // The second gets what is left (less than 0.5 s).
+    try testing.expect(std.mem.startsWith(u8, slow.args[1], "{\"mail\":true,\"seconds\":0."));
+    // The third raises: the script has waited its cap.
+    try testing.expectEqual(2, slow.count);
+    try testing.expect(std.mem.find(u8, r.result.text, "this script waited 1s in all: end it; wait waits longer and wakes on mail") != null);
+    // A new script starts with no time waited.
+    try r.go("wait{mail=true}", o);
+    try testing.expectEqual(3, slow.count);
+    try testing.expect(!r.result.failed);
+}
+
+test "codemode job bytes: a result past the limit stops the run before the script takes it" {
+    var r: Run = .init();
+    defer r.deinit();
+    var o = r.opts();
+    o.job_bytes = 30;
+    try r.go("print(tools.read{path='a'}); print(tools.read{path='a.txt.long.name'}); print('after')", o);
+    // The result within the limit is taken.
+    try testing.expect(std.mem.find(u8, r.result.text, "read {\"path\":\"a\"}") != null);
+    // The larger one stops the run with the limit text.
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "Lua live result budget exhausted (a limit of one run: ") != null);
+    // The script does not go on after it.
+    try testing.expect(std.mem.find(u8, r.result.text, "after") == null);
+    try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+}

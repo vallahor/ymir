@@ -11,6 +11,7 @@ const outcome = @import("outcome.zig");
 const procs_module = @import("procs.zig");
 const Procs = procs_module.Procs;
 const spill_module = @import("spill.zig");
+const shell_hints = @import("shell_hints.zig");
 
 const Result = catalog.Result;
 
@@ -40,6 +41,8 @@ pub const Harness = struct {
     spill: spill_module.Spill,
     mutex: Io.Mutex = .init,
     calls: [CALLS_MAX]Call = @splat(.{}),
+    /// The bash calls' habit lines shown and the log files they wrote.
+    shell: shell_hints.Shell = .{},
 
     /// Starts the process thread (when `options.bash` is not empty). `harness` must not move
     /// until `deinit`.
@@ -77,7 +80,7 @@ pub const Harness = struct {
         if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
         const args = files.Args.parse(arena, args_json);
         const context = &harness.context;
-        const result = switch (kind) {
+        var result = switch (kind) {
             .read => files.read(arena, context, args, structured),
             .write => files.write(arena, context, args, structured),
             .edit => files.edit(arena, context, args, structured),
@@ -88,7 +91,17 @@ pub const Harness = struct {
         } catch return .{ .text = OUT_OF_MEMORY, .failed = true };
         // The call was open at the interrupt (01 section 6.9).
         if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
+        if (kind == .bash) result.nav = harness.bash_hint(arena, args, result.failed) catch return .{ .text = OUT_OF_MEMORY, .failed = true };
         return result;
+    }
+
+    /// The hint lines of a bash command's result. A command that writes to the spill folder is
+    /// a helper's runner (tests{}, gate{}): it gets none.
+    fn bash_hint(harness: *Harness, arena: std.mem.Allocator, args: files.Args, failed: bool) error{OutOfMemory}![]const u8 {
+        if (args.get("job") != null) return "";
+        const command = args.string("command") orelse return "";
+        if (harness.spill.dir.len > 0 and std.mem.find(u8, command, harness.spill.dir) != null) return "";
+        return harness.shell.hint(harness.context.io, arena, command, failed);
     }
 
     /// Runs one check, test or gate command (07: in the sandbox, like every shell).

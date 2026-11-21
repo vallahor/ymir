@@ -42,6 +42,9 @@ const slip = @import("slip.zig");
 const repair = @import("repair.zig");
 const resume_module = @import("resume.zig");
 const project_notes = @import("../harness/project_notes.zig");
+const explore_module = @import("../harness/explore.zig");
+const harness_files = @import("../harness/files.zig");
+const finder_module = @import("../scout/finder.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -78,11 +81,14 @@ const UNTIMED_MAX_MS: i64 = 3_600_000;
 const COVER_MIN_MS: i64 = 60_000;
 const CALL_GRACE_MS: i64 = 30_000;
 /// The calls whose wait for a person or a worker adds to the run's time.
-const UNTIMED = std.StaticStringMap(void).initComptime(.{ .{"ask_user"}, .{"consult"}, .{"worker"}, .{"msg"}, .{"plan"} });
+const UNTIMED = std.StaticStringMap(void).initComptime(.{ .{"ask_user"}, .{"consult"}, .{"worker"}, .{"msg"}, .{"plan"}, .{"wait"} });
+/// The time of all the waits of one script (wait{} for runs or mail): a longer wait belongs to
+/// the next script. Each wait gets at most what is left.
+pub const SCRIPT_WAIT_CAP_MS: i64 = 10 * 60_000;
 /// The bytes of call arguments that may be live at once, and of results the script has not
 /// taken yet, as the run-limit text names them. The calls run one at a time and the JSON value
-/// limit (1 MiB) bounds the arguments of one call, so the call limit is the run limit that stops
-/// a run.
+/// limit (1 MiB) bounds the arguments of one call, so the arguments never reach it; a result
+/// larger than this stops the run before the script takes it.
 pub const JOB_BYTES: usize = 16 << 20;
 
 /// The fields of a structured result that read its outcome.
@@ -113,6 +119,16 @@ pub const Prefetched = struct {
     used: bool = false,
 };
 
+/// The request whose first grep or scout gets the explore block (harness/explore.zig).
+pub const Explore = struct {
+    /// The request's text; "" none. Set between runs.
+    request: []const u8 = "",
+    /// The first search of the request ran: the request gets no other block.
+    done: std.atomic.Value(bool) = .init(false),
+    /// The definitions; null: the line finder.
+    finder: ?finder_module.Finder = null,
+};
+
 pub const Options = struct {
     /// True: the run ends now (a cancel). Each call gets it too.
     stop: *const std.atomic.Value(bool),
@@ -129,6 +145,8 @@ pub const Options = struct {
     prefetched: []Prefetched = &.{},
     mem_limit: usize = MEM_LIMIT,
     calls_max: u32 = CALLS_MAX,
+    /// The bytes of one result the script may take (JOB_BYTES).
+    job_bytes: usize = JOB_BYTES,
     /// The run, plan and mail helpers; null: each raises "not available in this server yet".
     coordination: ?helpers.Coordination = null,
     /// The test runners and the gate of checks.json, as the runner read them at its start.
@@ -147,6 +165,11 @@ pub const Options = struct {
     /// The session's kept run (resume.zig): a failed run may stay for a resume{} call. Null:
     /// no run is kept.
     kept: ?*resume_module.Slot = null,
+    /// The request's explore state: its first grep or scout ends the result with the
+    /// definitions the request names. Null, no `io` or "" `root`: no block.
+    explore: ?*Explore = null,
+    /// The time of all the waits of the run (SCRIPT_WAIT_CAP_MS; tests make it short).
+    script_wait_cap_ms: i64 = SCRIPT_WAIT_CAP_MS,
 };
 
 /// A call that ended, for the failure summary or the "already ran" list.
@@ -278,6 +301,8 @@ const Runner = struct {
     stop: ?Stop = null,
     /// The run limit that stopped the run (`stop` run_limit), and where it stopped.
     limit_err: []const u8 = "",
+    /// The bytes of the result that the result limit refused (0: none).
+    refused_bytes: usize = 0,
     stop_at: []const u8 = "",
     clock: Clock = .{},
     /// The top-level statements of the script, for the failure summary; empty: not known.
@@ -294,6 +319,16 @@ const Runner = struct {
     /// The project's hint lines of the calls, each once, at most HINT_LINES_MAX: after the
     /// navigation lines.
     hints: std.ArrayList([]const u8) = .empty,
+    /// The explore block of the request's first search: the last note of the result.
+    explore_block: []const u8 = "",
+    /// The mail texts the script's waits took, at most MAIL_KEPT_MAX: what the output does not
+    /// show joins the result, so a script that drops a wait's result loses no message.
+    mail: std.ArrayList([]const u8) = .empty,
+    /// The confirmation line of the report the script filed (REPORT_FILED and the result's
+    /// line); empty: none.
+    filed: []const u8 = "",
+    /// The time the run's waits took so far (Options.script_wait_cap_ms).
+    waited_ms: i64 = 0,
     /// The file changes the script can undo (mark, revert).
     revert: revert_module.Revert,
     /// The change of the last call when it was an edit or write; null: another call.
@@ -306,6 +341,10 @@ const Runner = struct {
 const NAV_LINES_MAX: usize = 4;
 /// The project's hint lines one run shows.
 const HINT_LINES_MAX: usize = 4;
+/// The mail texts one run keeps for its result.
+const MAIL_KEPT_MAX: usize = 16;
+/// The head of the line that confirms a filed report.
+pub const REPORT_FILED = "report filed: ";
 
 /// The bytes store takes in one run, keys and values.
 const STORE_BYTES_MAX: usize = 4 << 20;
@@ -767,7 +806,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    try helpers.setup(ev, table, runner.tools, read_file, read_page, runner.catalog_global, runner.options.checks, runner.options.log_dir, runner.options.coordination, runner.options.stop);
+    try helpers.setup(ev, table, runner.tools, read_file, read_page, amend_record, runner.catalog_global, runner.options.checks, runner.options.log_dir, runner.options.coordination, runner.options.stop);
     if (runner.trace != null) try trace_helpers(ev, table);
 }
 
@@ -930,6 +969,19 @@ fn rewrite_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(runner.arena, "{s}\n\nnote: this script rewrote {d} existing files whole. For one change in many files, replace_all{{find=..., with=..., glob={{\"src/**/*.c\",\"docs/**/*.md\"}}, regex=true, expect=N}} finds them, checks the count and writes only the changed ones; a moved folder: git mv first.", .{ text, n });
 }
 
+/// Keeps the explore block of the request's first grep or scout for the end of the run, once
+/// per request. A scout with no path shows earlier evidence: it gets no block.
+fn explore_first(runner: *Runner, name: []const u8, args_json: []const u8) Allocator.Error!void {
+    const state = runner.options.explore orelse return;
+    const io = runner.options.io orelse return;
+    if (runner.options.root.len == 0 or state.request.len == 0) return;
+    const path = try call_path(runner.arena, args_json);
+    if (path.len == 0 and std.mem.eql(u8, name, "scout")) return;
+    if (state.done.swap(true, .acq_rel)) return;
+    const context: harness_files.Context = .{ .io = io, .root = runner.options.root, .finder = state.finder };
+    runner.explore_block = try explore_module.first_block(runner.arena, &context, state.request, path, runner.options.stop);
+}
+
 /// One catalog call of the script or of a helper: the outcome gate before an effect, the call
 /// limit, the stop, the call, and its line in the "already ran" list.
 fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool, effect: catalog_module.Effect, expect: Expect) LuaFailure!Result {
@@ -955,7 +1007,15 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     runner.gate_refused = false;
     const untimed_from = runner.clock.mark();
     const change = try runner.revert.before(runner.arena, name, try call_path(runner.arena, args_json), effect == .read);
-    const result = try call_catalog(ev, runner, name, args_json, structured);
+    var result = try call_catalog(ev, runner, name, args_json, structured);
+    const result_bytes = result.text.len + result.details_json.len;
+    if (runner.stop == null and result_bytes > runner.options.job_bytes) {
+        runner.limit_err = "Lua live result budget exhausted";
+        runner.stop = .run_limit;
+        runner.stop_at = try stop_position(runner.arena, runner.calls.items, name, args_json);
+        runner.refused_bytes = result_bytes;
+        result = .{ .text = "", .failed = true };
+    }
     try runner.revert.after(runner.arena, change);
     runner.last_change = change;
     if (UNTIMED.has(name)) runner.clock.add_untimed(runner.clock.since(untimed_from));
@@ -980,7 +1040,10 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
         .path = try call_path(runner.arena, args_json),
     });
     const searched = std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "scout");
+    if (searched and !result.failed) try explore_first(runner, name, args_json);
     try nested_record(runner, owned_name, args_json, if (result.failed or searched) result.text else "", result.failed);
+    // A refused result stops the script here: it never takes it.
+    try eval.check_stop(ev, 0);
     return result;
 }
 
@@ -1014,6 +1077,19 @@ fn nested_record(runner: *Runner, name: []const u8, args_json: []const u8, text:
         .failed = failed,
         .refused = runner.gate_refused,
     });
+}
+
+/// A helper's call in place of the last `replaced` bash calls it made (helpers.Amend); it stops
+/// at a record of another tool.
+fn amend_record(ev: *Eval, replaced: u32, name: []const u8, args_json: []const u8, text: []const u8, failed: bool) LuaFailure!void {
+    const runner = runner_of(ev);
+    var left = replaced;
+    while (left > 0 and runner.nested.items.len > 0) : (left -= 1) {
+        if (!std.mem.eql(u8, runner.nested.items[runner.nested.items.len - 1].name, "bash")) break;
+        const last = runner.nested.pop().?;
+        runner.nested_bytes -|= last.args_json.len + last.text.len;
+    }
+    try nested_record(runner, name, args_json, text, failed);
 }
 
 /// The fields of a JSON object whose values have at most NESTED_FIELD_MAX bytes of JSON.
@@ -1337,16 +1413,27 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     const args_json = if (fields.kind == .nil) "{}" else try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, fields, 0)}));
     // Without a Coordination interface, the catalog's coordination tool of the same name
     // (a session runner's start, msg, wait, ...) serves the helper, through the gate.
+    var call_json = args_json;
+    if (helper == .wait) {
+        const cap_ms = runner.options.script_wait_cap_ms;
+        if (runner.waited_ms >= cap_ms) return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "this script waited {s} in all: end it; wait waits longer and wakes on mail", .{try duration_text(ev.arena, cap_ms)}));
+        call_json = try wait_within(ev.arena, args_json, cap_ms - runner.waited_ms);
+    }
     const untimed_from = runner.clock.mark();
     const result = if (runner.options.coordination) |link|
-        try link.call(link.context, ev.arena, helper, args_json, runner.options.stop)
+        try link.call(link.context, ev.arena, helper, call_json, runner.options.stop)
     else if (runner.catalog.find(name) != null)
-        try call_catalog(ev, runner, name, args_json, true)
+        try call_catalog(ev, runner, name, call_json, true)
     else
         return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "{s}: not available in this server yet", .{name}));
-    if (UNTIMED.has(name)) runner.clock.add_untimed(runner.clock.since(untimed_from));
+    const took_ms = runner.clock.since(untimed_from);
+    if (UNTIMED.has(name)) runner.clock.add_untimed(took_ms);
+    if (helper == .wait) runner.waited_ms += took_ms;
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     if (result.failed) return eval.throw_at_caller(ev, result.text);
+    // A wait that took mail gives its text; the run's result shows it when the output does not.
+    if (helper == .wait and result.details_json.len == 0 and runner.mail.items.len < MAIL_KEPT_MAX) try runner.mail.append(runner.arena, try runner.arena.dupe(u8, result.text));
+    if (helper == .done) runner.filed = try filed_line(runner.arena, result.details_json);
     if (helper == .claim) return claim_result(ev, result);
     // wait{mail=true} that no mail ended: nil and the text.
     if (helper == .wait and std.mem.eql(u8, result.details_json, "{\"outcome\":\"timeout\"}")) return lib.ret2(ev, NIL, try value.str_copy(&ev.o, ev.arena, result.text));
@@ -1354,6 +1441,94 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     if (std.mem.eql(u8, result.details_json, "null")) return lib.ret1(ev, NIL);
     if (result.details_json.len > 0) return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json)));
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+}
+
+/// REPORT_FILED and the line of a filed report's result; empty when the details have none.
+fn filed_line(arena: Allocator, details_json: []const u8) Allocator.Error![]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, details_json, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
+    if (parsed != .object) return "";
+    const line = parsed.object.get("line") orelse return "";
+    if (line != .string or line.string.len == 0) return "";
+    return std.mem.concat(arena, u8, &.{ REPORT_FILED, line.string });
+}
+
+/// `text` and the mail the script's waits took that it does not show.
+fn mail_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (runner.mail.items) |mail| {
+        if (std.mem.find(u8, text, mail) != null) continue;
+        if (out.items.len == 0) try out.appendSlice(runner.arena, "\n\n[mail this script took and did not show]");
+        try out.appendSlice(runner.arena, "\n\n");
+        try out.appendSlice(runner.arena, mail);
+    }
+    if (out.items.len == 0) return text;
+    return std.mem.concat(runner.arena, u8, &.{ text, out.items });
+}
+
+/// `text` with the filed report's line: in place of "(no output)", else on a new line when the
+/// text does not hold it yet.
+fn report_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
+    if (runner.filed.len == 0) return text;
+    const empty = text.len == 0 or std.mem.eql(u8, text, "(no output)");
+    if (empty) return runner.filed;
+    if (std.mem.find(u8, text, runner.filed[REPORT_FILED.len..]) != null) return text;
+    return std.mem.concat(runner.arena, u8, &.{ text, "\n", runner.filed });
+}
+
+/// The arguments of a wait{} that waits at most `left_ms`: a longer `seconds` (or `timeout`, or
+/// the default) becomes `left_ms`.
+fn wait_within(arena: Allocator, args_json: []const u8, left_ms: i64) Allocator.Error![]const u8 {
+    assert(left_ms > 0);
+    var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return args_json,
+    };
+    if (parsed != .object) return args_json;
+    var asked_ms: f64 = @floatFromInt(helpers.WAIT_DEFAULT_MS);
+    for ([_][]const u8{ "seconds", "timeout" }) |key| {
+        const field = parsed.object.get(key) orelse continue;
+        asked_ms = switch (field) {
+            .integer => |i| @as(f64, @floatFromInt(i)) * 1000,
+            .float => |f| f * 1000,
+            else => continue,
+        };
+        break;
+    }
+    const left: f64 = @floatFromInt(left_ms);
+    if (asked_ms <= left) return args_json;
+    _ = parsed.object.orderedRemove("timeout");
+    try parsed.object.put(arena, "seconds", .{ .float = left / 1000 });
+    return std.json.Stringify.valueAlloc(arena, parsed, .{});
+}
+
+/// A time in whole seconds, as 1h2m3s, 10m0s or 45s.
+fn duration_text(arena: Allocator, ms: i64) Allocator.Error![]const u8 {
+    const total: u64 = @intCast(@divFloor(@max(ms, 0) + 500, 1000));
+    const hours = total / 3600;
+    const minutes = total % 3600 / 60;
+    const seconds = total % 60;
+    if (hours > 0) return std.fmt.allocPrint(arena, "{d}h{d}m{d}s", .{ hours, minutes, seconds });
+    if (minutes > 0) return std.fmt.allocPrint(arena, "{d}m{d}s", .{ minutes, seconds });
+    return std.fmt.allocPrint(arena, "{d}s", .{seconds});
+}
+
+test "codemode wait cap: a wait gets at most what is left; the cap reads in whole units" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("10m0s", try duration_text(arena, SCRIPT_WAIT_CAP_MS));
+    try testing.expectEqualStrings("1s", try duration_text(arena, 1000));
+    try testing.expectEqualStrings("1h2m3s", try duration_text(arena, 3_723_000));
+    // A wait within what is left keeps its arguments.
+    try testing.expectEqualStrings("{\"mail\":true,\"seconds\":5}", try wait_within(arena, "{\"mail\":true,\"seconds\":5}", 10_000));
+    // A longer one waits what is left.
+    try testing.expectEqualStrings("{\"mail\":true,\"seconds\":2.5}", try wait_within(arena, "{\"mail\":true,\"timeout\":60}", 2_500));
+    // The default (30 s) counts too.
+    try testing.expectEqualStrings("{\"ids\":[\"yw_a\"],\"seconds\":1}", try wait_within(arena, "{\"ids\":[\"yw_a\"]}", 1_000));
 }
 
 /// claim's result: true when the outcome is granted; else its busy lines (or its text) raise,
@@ -1871,9 +2046,8 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
                 .steered => "steered: a message came for you; it joins your conversation now",
                 .timed_out => try std.fmt.allocPrint(arena, "timed out after {d} s (the script's limit; a call's own timeout=N or seconds=N extends it, up to 1 h)", .{runner.options.timeout_ms / 1000}),
                 .cancelled => "cancelled",
-                // The calls run one at a time: a result is taken when its call ends, so no
-                // result bytes wait.
-                .run_limit => try std.fmt.allocPrint(arena, "{s} (a limit of one run: {d} tool calls, {d} MiB of call arguments and {d} MiB of results the script has not taken yet; this run made {d} calls, with {d} KiB of results not taken; split the work into more runs)", .{ runner.limit_err, runner.options.calls_max, JOB_BYTES >> 20, JOB_BYTES >> 20, runner.calls.items.len, 0 }),
+                // The calls run one at a time: only a result the limit refused waits.
+                .run_limit => try std.fmt.allocPrint(arena, "{s} (a limit of one run: {d} tool calls, {d} MiB of call arguments and {d} MiB of results the script has not taken yet; this run made {d} calls, with {d} KiB of results not taken; split the work into more runs)", .{ runner.limit_err, runner.options.calls_max, JOB_BYTES >> 20, runner.options.job_bytes >> 20, runner.calls.items.len, runner.refused_bytes >> 10 }),
             });
             if (why == .run_limit and runner.stop_at.len > 0) try w.print(arena, "\n{s}", .{runner.stop_at});
             // A limit stopped the run: what was done and what was not.
@@ -1892,9 +2066,15 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     // The trace comes before the navigation lines: they point past the run.
     if (runner.trace) |*t| try part(&w, arena, "", try t.text(arena, ending));
     var text: []const u8 = if (w.items.len == 0) "(no output)" else w.items;
+    text = try mail_note(runner, text);
     text = try rewrite_note(runner, text);
+    text = try report_note(runner, text);
     text = try with_lines(arena, text, runner.navs.items);
     text = try with_lines(arena, text, runner.hints.items);
+    if (runner.explore_block.len > 0) {
+        const body = std.mem.trimEnd(u8, text, "\n");
+        text = try std.mem.concat(arena, u8, &.{ body, if (body.len > 0) "\n" else "", std.mem.trimEnd(u8, runner.explore_block, "\n") });
+    }
     var executed_field: []const u8 = "";
     if (runner.top_spans.len > 0) {
         const record = try executed.sequential(arena, runner.top_spans, runner.top_ran.items, runner.top_started, runner.calls.items, runner.options.root);

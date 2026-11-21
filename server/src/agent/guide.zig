@@ -695,6 +695,15 @@ fn ops_of(arena: Allocator, context: Context, calls: []const Call) error{OutOfMe
                     op.loc = own.loc;
                     op.locs = own.locs;
                 }
+                // tests{} and headless{} keep their report: its first failure is the place.
+                if (op.kind == .verify and (eql(nested.name, "tests") or eql(nested.name, "headless"))) {
+                    op.report = nested.text;
+                    const at = if (op.failed) try report_loc(arena, nested.text, context.cwd) else "";
+                    if (at.len > 0) {
+                        op.loc = at;
+                        op.locs = at;
+                    }
+                }
                 try ops.append(arena, op);
             }
             if (call.failed and ops.items.len == 1) {
@@ -710,6 +719,18 @@ fn ops_of(arena: Allocator, context: Context, calls: []const Call) error{OutOfMe
         try ops.append(arena, op);
     }
     return ops;
+}
+
+/// "path:line" of a runner report's first failure, the path relative to the working folder;
+/// empty when it names none.
+fn report_loc(arena: Allocator, report: []const u8, cwd: []const u8) error{OutOfMemory}![]const u8 {
+    const value = parse(arena, report) orelse return "";
+    const failures = array_of(value, "failures");
+    if (failures.len == 0) return "";
+    const path = relative(text_of(failures[0], "path"), cwd);
+    const line = field(failures[0], "line") orelse return "";
+    if (path.len == 0 or line != .integer or line.integer <= 0) return "";
+    return std.fmt.allocPrint(arena, "{s}:{d}", .{ path, line.integer });
 }
 
 /// The project declares its checks: .ymir/checks.json is in the working folder.
@@ -1436,6 +1457,26 @@ test "guide: a hint replaces the phase line; a refused nested call is no change"
     _ = try guide.turn(arena.allocator(), context, &blocked, false);
     try testing.expect(!guide.mutated);
     try testing.expectEqual(phase_module.Phase.explore, guide.phase.phase);
+}
+
+test "guide: a script's failed tests{} call is a declared verification placed at its report's first failure" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io, .cwd = "/p", .revert = true };
+    const edit = [_]Call{.{ .name = "edit", .args = "{\"path\":\"/p/src/a.zig\"}" }};
+    _ = try guide.turn(arena.allocator(), context, &edit, false);
+    const report = "{\"ok\":false,\"failures\":[{\"name\":\"t\",\"pkg\":\"a_test\",\"path\":\"/p/src/a_test.zig\",\"line\":7,\"message\":\"x\",\"frames\":[{\"path\":\"/p/src/a.zig\",\"line\":2,\"symbol\":\"check\"},{\"path\":\"/p/src/a_test.zig\",\"line\":7,\"symbol\":\"test.t\"}]}]}";
+    const run = [_]Call{.{ .name = "tests", .args = "{\"packages\":[\"src\"]}", .text = report, .failed = true }};
+    const script = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"tests{packages={'src'}}\"}", .nested = &run }};
+    var texts = [_][]const u8{"1 failed"};
+    const line = try guide.turn(arena.allocator(), .{ .io = testing.io, .cwd = "/p", .revert = true, .results = &texts }, &script, false);
+    // The place is the report's first failure, relative to the working folder.
+    try testing.expect(std.mem.startsWith(u8, line, PREFIX ++ "The verification failed at src/a_test.zig:7 after the edits of src/a.zig."));
+    // The report's frames give C2: the assertion, then the code under test by its symbol.
+    try testing.expect(std.mem.find(u8, line, "text(tools.read{path=\"src/a_test.zig\", offset=2, limit=11})\ntext(tools.read{path=\"src/a.zig\", symbol=\"check\"})") != null);
+    try testing.expect(guide.failed);
 }
 
 test "guide: test_file knows test names and folders" {

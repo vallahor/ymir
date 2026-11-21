@@ -1,7 +1,7 @@
 //! A user's test-output parsers (the test_parsers setting): a Lua chunk per format name that
 //! returns function(text) -> report. It runs on the evaluator with no tools, files or modules,
 //! and it stops after TEXT_FN_SECONDS and at the run's memory limit. A user's parser wins over
-//! the bundled one of the same name (cargo, gotest, odin, pytest); the generic formats (tap,
+//! the bundled one of the same name (cargo, gotest, odin, pytest, zig); the generic formats (tap,
 //! junit, lines, headless) are not replaced. The helpers a parser sees (report, lines_of,
 //! starts, loc_of …) are native functions.
 //!
@@ -53,7 +53,7 @@ pub const Limits = struct {
 pub fn parse(arena: Allocator, parsers: []const checks_config.Parser, format_name: []const u8, text: []const u8, limits: Limits) Allocator.Error!Report {
     const generic = if (std.meta.stringToEnum(test_report.Format, format_name)) |format| switch (format) {
         .tap, .junit, .lines, .headless => true,
-        .cargo, .gotest, .odin, .pytest => false,
+        .cargo, .gotest, .odin, .pytest, .zig => false,
     } else false;
     if (!generic) {
         for (parsers) |parser| {
@@ -66,7 +66,7 @@ pub fn parse(arena: Allocator, parsers: []const checks_config.Parser, format_nam
 /// The format names known now: the generic ones, then the bundled and the user's in name order.
 pub fn format_names(arena: Allocator, parsers: []const checks_config.Parser) Allocator.Error![]const u8 {
     var extra: std.ArrayList([]const u8) = .empty;
-    try extra.appendSlice(arena, &.{ "cargo", "gotest", "odin", "pytest" });
+    try extra.appendSlice(arena, &.{ "cargo", "gotest", "odin", "pytest", "zig" });
     for (parsers) |parser| {
         const known = for (extra.items) |name| {
             if (std.mem.eql(u8, name, parser.name)) break true;
@@ -476,7 +476,7 @@ test "lua parsers: a user's parser is a format, wins over a bundled one, never o
         .{ .name = "files", .source = "return function(text) return {passed = (io == nil and os == nil and load == nil and tools == nil) and 1 or 0} end" },
     };
     try testing.expect(std.mem.find(u8, try format_names(arena, &parsers), "mine") != null);
-    try testing.expectEqualStrings("tap, junit, lines, headless, cargo, gotest, odin, pytest", try format_names(arena, &.{}));
+    try testing.expectEqualStrings("tap, junit, lines, headless, cargo, gotest, odin, pytest, zig", try format_names(arena, &.{}));
     const mine = try parse(arena, &parsers, "mine", "GOOD a\nBAD b\n", .{});
     try testing.expectEqual(@as(u32, 1), mine.passed);
     try testing.expectEqual(@as(u32, 1), mine.failed);

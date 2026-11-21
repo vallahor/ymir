@@ -192,6 +192,7 @@ pub const SessionCatalog = struct {
         // The coordination owns its layer: its deinit frees it.
         const top = if (inputs.coordination) |coordination| try coordination.catalog(inner) else inner;
         session.codemode = .{ .gpa = gpa, .io = io, .catalog = top, .gate = inputs.gate, .mode = inputs.stream_mode, .checks = inputs.checks, .log_dir = inputs.harness.spill.dir, .secrets = inputs.harness.spill.secrets, .workspace = .{ .io = io, .root = inputs.root } };
+        session.codemode.explore.finder = session.trees.finder();
         if (inputs.coordination) |coordination| session.codemode.coordination = coordination.helpers();
         if (inputs.policy) |policy| {
             session.policy_hooks = .{ .gate = policy };
@@ -389,7 +390,7 @@ const AgentTools = struct {
     /// Holds `codemode_text`.
     texts: std.heap.ArenaAllocator,
 
-    const VTABLE: Tools.VTable = .{ .schemas = schemas_of, .lane = lane, .run = run, .stream = stream, .folded = folded };
+    const VTABLE: Tools.VTable = .{ .schemas = schemas_of, .lane = lane, .run = run, .stream = stream, .folded = folded, .request = request };
 
     fn init(gpa: Allocator, mcp_set: *mcp.tools.Set, codemode: *agent_tool.AgentTool, host: ?*plugin_host.Host) Allocator.Error!AgentTools {
         var out: AgentTools = .{ .gpa = gpa, .inner = mcp_set.tools(), .mcp_count = mcp_set.entries.len, .codemode = codemode, .host = host, .memory = .init(gpa), .texts = .init(gpa) };
@@ -549,6 +550,11 @@ const AgentTools = struct {
     fn folded(context: *anyopaque) void {
         const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
         agent_tools.codemode.tools().folded();
+    }
+
+    fn request(context: *anyopaque, text: []const u8) void {
+        const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
+        agent_tools.codemode.tools().request(text);
     }
 };
 

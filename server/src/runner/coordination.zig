@@ -452,8 +452,7 @@ pub const Coordination = struct {
         return with_text(arena, result, .{ .verdict = verdict, .text = result.text });
     }
 
-    /// How long wait{} waits by default, per run or for mail.
-    const WAIT_DEFAULT_MS: i64 = 30_000;
+    const WAIT_DEFAULT_MS = helpers_module.WAIT_DEFAULT_MS;
     /// The longest one bell wait of wait{}: then the rows are read again.
     const WAIT_SLICE_MS: i64 = 500;
 

@@ -70,6 +70,9 @@ pub const Tools = struct {
         /// A fold dropped calls of the history (codemode drops its kept run). Null: nothing
         /// to do.
         folded: ?*const fn (context: *anyopaque) void = null,
+        /// A new request (a user prompt or a worker's brief) starts: codemode's explore block
+        /// follows its first search. Null: nothing to do.
+        request: ?*const fn (context: *anyopaque, text: []const u8) void = null,
     };
 
     pub fn schemas(tools: Tools) []const types.ToolSchema {
@@ -90,6 +93,10 @@ pub const Tools = struct {
 
     pub fn folded(tools: Tools) void {
         if (tools.vtable.folded) |folded_fn| folded_fn(tools.context);
+    }
+
+    pub fn request(tools: Tools, text: []const u8) void {
+        if (tools.vtable.request) |request_fn| request_fn(tools.context, text);
     }
 
     /// No tools: the request sends none, and a call the model makes anyway gets an error.

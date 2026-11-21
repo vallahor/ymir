@@ -172,6 +172,9 @@ pub fn helper_of(name: []const u8) ?Helper {
     return std.meta.stringToEnum(Helper, name);
 }
 
+/// How long wait{} waits by default, per run or for mail.
+pub const WAIT_DEFAULT_MS: i64 = 30_000;
+
 /// The coordination calls of a server: the run, plan, mail and claim helpers. A run without
 /// one (no project coordination) raises "not available in this server yet" for each helper.
 pub const Coordination = struct {
@@ -263,6 +266,10 @@ pub const ReadFile = *const fn (ev: *Eval, path: []const u8) LuaFailure!file_hel
 pub const Page = struct { content: []const u8 = "", next: i64 = 0, next_byte: i64 = 0, binary: bool = false, err: []const u8 = "" };
 /// The read of the page that starts at line `first`; `byte` > 0 is where that line starts.
 pub const ReadPage = *const fn (ev: *Eval, path: []const u8, first: i64, byte: i64) LuaFailure!Page;
+/// Puts the helper's own call in the guide's record in place of the last `replaced` bash calls
+/// it made: the guide reads a tests{} or gate{} call with its report, not the bash calls that
+/// ran its command and looked at its job.
+pub const Amend = *const fn (ev: *Eval, replaced: u32, name: []const u8, args_json: []const u8, text: []const u8, failed: bool) LuaFailure!void;
 
 /// What the native helpers reach: the script's tools table, the catalog's tools, the read of a
 /// file's exact bytes and re.find. One per run, in the run arena; each helper holds it as its
@@ -278,6 +285,8 @@ const Context = struct {
     checks: checks_config.Config,
     /// Where a gate runner step writes its log; "": nowhere (codemode.Options.log_dir).
     log_dir: []const u8,
+    /// Null: the guide has no record of the calls.
+    amend: ?Amend,
     /// search{}, lessons{} and lesson{} call it; null: they raise "not available in this
     /// server yet".
     coordination: ?Coordination,
@@ -344,7 +353,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets
 /// `tools.NAME` to the global helper of each helper name that no catalog tool has. Call it after
 /// the other helpers are bound.
-pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, read_page: ReadPage, with_catalog: bool, checks: checks_config.Config, log_dir: []const u8, coordination: ?Coordination, stop: *const std.atomic.Value(bool)) LuaFailure!void {
+pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, read_page: ReadPage, amend: ?Amend, with_catalog: bool, checks: checks_config.Config, log_dir: []const u8, coordination: ?Coordination, stop: *const std.atomic.Value(bool)) LuaFailure!void {
     const context = try ev.arena.create(Context);
     const re = value.raw_get_str(&ev.o, ev.globals, "re");
     context.* = .{
@@ -355,6 +364,7 @@ pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.To
         .re_find = if (re.kind == .table) value.raw_get_str(&ev.o, re.u.t, "find") else NIL,
         .checks = checks,
         .log_dir = log_dir,
+        .amend = amend,
         .coordination = coordination,
         .stop = stop,
     };
@@ -2218,12 +2228,38 @@ fn run_runner(c: Call, kind: checks_config.Kind, items_given: []const []const u8
     try put_text(ev, bash_args, "command", command);
     try put(ev, bash_args, "timeout", if (seconds.kind == .int or seconds.kind == .float) seconds else value.int_value(default_s));
     const b = try c.call_tool("bash", value.table_value(bash_args), true);
-    return runner_report(c, kind, r, command, b);
+    const ran = try runner_report(c, kind, r, command, b);
+    if (c.context.amend) |amend| {
+        const list: ?[]const []const u8 = if (items_given.len > 0) items_given else null;
+        const call: RunnerCall = .{
+            .packages = if (kind == .tests) list else null,
+            .scripts = if (kind == .headless) list else null,
+            .names = if (names.len > 0) names else null,
+        };
+        const args_json = try std.json.Stringify.valueAlloc(arena, call, .{ .emit_null_optional_fields = false });
+        const kept = ran.failures[0..@min(ran.failures.len, GUIDE_FAILURES_MAX)];
+        const report_json = try std.json.Stringify.valueAlloc(arena, .{ .ok = ran.ok, .failures = kept }, .{});
+        try amend(ev, 1, @tagName(kind), args_json, report_json, !ran.ok);
+    }
+    return ran.table;
 }
+
+/// The failures of a runner's report the guide's record keeps: its composites read the first.
+const GUIDE_FAILURES_MAX = 3;
+
+/// The arguments of a tests{} or headless{} call in the guide's record.
+const RunnerCall = struct {
+    packages: ?[]const []const u8 = null,
+    scripts: ?[]const []const u8 = null,
+    names: ?[]const []const u8 = null,
+};
+
+/// A runner's report: its result table, and for the guide whether it passed and its failures.
+const Ran = struct { table: TableId, ok: bool, failures: []const test_report.Failure = &.{} };
 
 /// The result of a runner's `command` from its bash result `b` (ok, exit, state, ms, output
 /// or text, spill): the counts, the failures and the report text of the runner's parser.
-fn runner_report(c: Call, kind: checks_config.Kind, r: *const checks_config.Runner, command: []const u8, b: Value) LuaFailure!TableId {
+fn runner_report(c: Call, kind: checks_config.Kind, r: *const checks_config.Runner, command: []const u8, b: Value) LuaFailure!Ran {
     const ev = c.ev;
     const arena = ev.arena;
     const exit_value = try get_field(ev, b, "exit");
@@ -2242,7 +2278,7 @@ fn runner_report(c: Call, kind: checks_config.Kind, r: *const checks_config.Runn
         try put(ev, out, "leaks", value.table_value(try new_list(ev)));
         try put_text(ev, out, "error", why);
         try put_text(ev, out, "text", try std.mem.concat(arena, u8, &.{ "FAIL: ", why }));
-        return out;
+        return .{ .table = out, .ok = false };
     }
     var output = try text_of(ev, either(try get_field(ev, b, "output"), try get_field(ev, b, "text")));
     const spill = try text_of(ev, try get_field(ev, b, "spill"));
@@ -2291,7 +2327,15 @@ fn runner_report(c: Call, kind: checks_config.Kind, r: *const checks_config.Runn
         if (failure.line > 0) try put(ev, row, "line", value.int_value(failure.line));
         if (failure.message.len > 0) try put_text(ev, row, "message", utf8_cut(failure.message, EXCERPT_BYTES_MAX));
         if (failure.log_excerpt.len > 0) try put_text(ev, row, "log_excerpt", utf8_cut(failure.log_excerpt, EXCERPT_BYTES_MAX));
-        try put(ev, row, "frames", value.table_value(try new_list(ev)));
+        const frames = try new_list(ev);
+        for (failure.frames, 1..) |frame, k| {
+            const frame_row = try new_table(ev);
+            try put_text(ev, frame_row, "path", frame.path);
+            if (frame.line > 0) try put(ev, frame_row, "line", value.int_value(frame.line));
+            if (frame.symbol.len > 0) try put_text(ev, frame_row, "symbol", frame.symbol);
+            try set_at(ev, frames, @intCast(k), value.table_value(frame_row));
+        }
+        try put(ev, row, "frames", value.table_value(frames));
         try set_at(ev, failures, @intCast(i), value.table_value(row));
     }
     if (kind == .headless) try put(ev, out, "results", value.table_value(try script_rows(c, report.scripts)));
@@ -2311,7 +2355,7 @@ fn runner_report(c: Call, kind: checks_config.Kind, r: *const checks_config.Runn
     if (timed_out) try put_text(ev, out, "error", try text_of(ev, try get_field(ev, b, "text")));
     try put_text(ev, out, "text", try test_report.report_text(arena, report, ok, kind, exit_code, test_report.FAILURES_SHOWN_MAX));
     if (spill.len > 0) try put_text(ev, out, "log", spill);
-    return out;
+    return .{ .table = out, .ok = ok, .failures = report.failures };
 }
 
 /// The rows of a headless run's scripts. A failed one with a line also gets that line of the
@@ -2402,7 +2446,7 @@ fn lua_gate(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const list = try gate_list(c, seconds);
     if (list.len == 0) return c.fail(NO_GATE);
     const job = get(ev, t, "job");
-    if (value.truthy(job)) return gate_job(c, job, wait, list);
+    if (value.truthy(job)) return gate_job(c, job, wait, list, 0);
     var limit: i64 = 0;
     for (list) |s| limit +|= s.seconds;
     if (c.context.log_dir.len == 0) {
@@ -2415,7 +2459,7 @@ fn lua_gate(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const b = try c.call_tool("bash", value.table_value(bash_args), true);
     const id = try get_field(ev, b, "job");
     if (!value.truthy(id)) return c.failf("gate: the background job did not start: {s}", .{try text_of(ev, try get_field(ev, b, "text"))});
-    return gate_job(c, id, wait, list);
+    return gate_job(c, id, wait, list, 1);
 }
 
 /// A gate command that is not a runner (a build): longer than bash's default.
@@ -2426,7 +2470,8 @@ const GATE_WAIT_SECONDS: i64 = 150;
 const GATE_BG_WAIT_MAX: f64 = 120;
 /// gate's error when a runner step has no private folder for its log: then no step runs.
 const NO_LOG_FOLDER = "test_run: no private folder for the log";
-const GATE_MARK = "@@ymir-gate";
+/// The mark of gate's background script and of its step lines.
+pub const GATE_MARK = "@@ymir-gate";
 /// "-end <step> <exit> <seconds>".
 const GATE_END_FIELDS = 3;
 /// " <step> <kind> <log>", then the name.
@@ -2542,14 +2587,17 @@ fn run_state(text: []const u8) ?RunState {
 
 /// gate{job=ID, wait=N}: the job's state now (waiting up to N s, in calls of at most
 /// GATE_BG_WAIT_MAX s); the steps{} result once it ended, else the steps so far.
-fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep) LuaFailure![]const Value {
+fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep, started: u32) LuaFailure![]const Value {
     const ev = c.ev;
     var left = wait;
     var b = try gate_poll(c, id, left);
     left -= GATE_BG_WAIT_MAX;
+    // The bash calls of this gate call: its start, then each look at the job.
+    var calls: u32 = started + 1;
     while (run_state(try text_of(ev, try get_field(ev, b, "state"))) == .running and left > 0) {
         b = try gate_poll(c, id, left);
         left -= GATE_BG_WAIT_MAX;
+        calls += 1;
     }
     const state = try text_of(ev, try get_field(ev, b, "state"));
     if (state.len == 0) return c.failf("gate: {s}", .{try text_of(ev, try get_field(ev, b, "text"))});
@@ -2591,6 +2639,8 @@ fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep) LuaFailure![]
         try text.print(ev.arena, "\ngate{{job={s}}} waits for it again (wait=N, {d} s by default); bash{{job={s}, kill=true}} stops it", .{ q, GATE_WAIT_SECONDS, q });
         if (failed) |name| try put_text(ev, out, "failed", name);
         try put_text(ev, out, "text", text.items);
+        // A job still running verifies nothing yet.
+        if (c.context.amend) |amend| try amend(ev, calls, "gate", "{\"running\":true}", text.items, false);
         return lib.ret1(ev, text_result(ev, out));
     }
     const ended = run_state(state) == .ended;
@@ -2617,6 +2667,7 @@ fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep) LuaFailure![]
     try put(ev, out, "ok", bool_value(ok));
     if (failed) |name| try put_text(ev, out, "failed", name);
     try put_text(ev, out, "text", text);
+    if (c.context.amend) |amend| try amend(ev, calls, "gate", "{}", text, !ok);
     return lib.ret1(ev, text_result(ev, out));
 }
 
@@ -2730,7 +2781,7 @@ fn gate_row(c: Call, s: GateCur, lines_of_step: []const []const u8, spill: Value
     try put(ev, b, "ms", value.int_value(e.seconds * std.time.ms_per_s));
     try put_text(ev, b, "output", text);
     if (!std.mem.eql(u8, s.log, "-")) try put_text(ev, b, "spill", s.log);
-    const t = try runner_report(c, kind, r, try checks_config.words(ev.arena, r, &.{}, &.{}), value.table_value(b));
+    const t = (try runner_report(c, kind, r, try checks_config.words(ev.arena, r, &.{}, &.{}), value.table_value(b))).table;
     try put_text(ev, row, "runner", s.kind);
     const FIELDS = [_][2][]const u8{ .{ "ok", "ok" }, .{ "exit", "exit_code" }, .{ "failures", "failures" }, .{ "leaks", "leaks" }, .{ "results", "results" }, .{ "spill", "log" }, .{ "text", "text" }, .{ "error", "error" } };
     for (FIELDS) |pair| try put(ev, row, pair[0], get(ev, t, pair[1]));
