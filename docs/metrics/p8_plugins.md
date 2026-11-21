@@ -13,13 +13,18 @@ The time of one plugin call through the server's call path (`server/src/plugin/i
 | Runtime | Calls per run | ns per call, runs 1 to 3 |
 |---|---|---|
 | native (C) | 100000 | 529, 346, 349 |
-| Lua | 20000 | 679283, 681325, 693169 |
+| Lua, a fresh evaluator per call (before) | 20000 | 679283, 681325, 693169 |
+| Lua, one kept evaluator per plugin (after) | 20000 | 57728, 57509, 57991 |
 
 Notes:
 
 - A native call is one indirect C call, the emit callback and one copy of the result.
-- A Lua call runs the entry chunk in a fresh evaluator run (no state lives between calls), then the dispatch function,
-  then `json.decode` and `json.encode`. The fresh run is most of the cost: the libraries and the `ymir` table are set
-  up again for each call.
+- Before: a Lua call ran the entry chunk in a fresh evaluator run, then the dispatch function, then `json.decode` and
+  `json.encode`. The fresh run was most of the cost: the libraries and the `ymir` table were set up again for each
+  call.
+- After: the plugin keeps one evaluator for its life (`server/src/lua/kept.zig:Kept`). The libraries, the `ymir`
+  table and the code of the entry are made once, in a template. Each call starts from a copy of the template in the
+  call's arena, so no state lives between calls (the tests "lua plugin: ... is whole in the next" in
+  `server/src/plugin/lua_plugin.zig`). The copy and the run of the entry and the dispatch function are the cost now.
 - These are Debug numbers. A speed claim needs a ReleaseFast measurement; none was made here.
 - No earlier number exists to compare with.
