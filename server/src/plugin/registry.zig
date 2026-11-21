@@ -175,6 +175,10 @@ fn copy(arena: Allocator, descriptor: Descriptor) Allocator.Error!Descriptor {
             .id = try arena.dupe(u8, tool.id),
             .description = try arena.dupe(u8, tool.description),
             .input_schema = try arena.dupe(u8, tool.input_schema),
+            .service = if (tool.service) |service| .{
+                .base = try arena.dupe(u8, service.base),
+                .key_env = try arena.dupe(u8, service.key_env),
+            } else null,
         } },
         .context => |context| return .{ .context = .{ .id = try arena.dupe(u8, context.id), .hook = context.hook } },
         .command => |command| return .{ .command = .{ .id = try arena.dupe(u8, command.id), .description = try arena.dupe(u8, command.description) } },

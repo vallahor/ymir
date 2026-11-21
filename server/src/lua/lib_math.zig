@@ -16,7 +16,7 @@ const ret1 = lib.ret1;
 
 /// xoshiro256** state: the built-in state of math.random and
 /// math.randomseed, allocated once in the run arena.
-const Rng = [4]u64;
+pub const Rng = [4]u64;
 
 /// The global `math`.
 pub fn setup(ev: *Eval) Error!void {

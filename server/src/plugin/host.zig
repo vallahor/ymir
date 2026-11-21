@@ -1,0 +1,962 @@
+//! The plugins of one working tree: install, trust, enable, discovery, reload and calls.
+//!
+//! Packages live in the user's plugin folder (`<state>/plugins/<id>/`); install copies a
+//! package there and runs none of its code. Consent is the user's: `plugins.db` (consent.zig)
+//! keys it by the working-tree root and the plugin id. Trust names the fingerprint of the
+//! installed content (the manifest, the entry and the modules); enable needs the trust of the
+//! current content. Only trusted and enabled server plugins load.
+//!
+//! A reload loads, registers and publishes every selected plugin as one set: when one step
+//! fails, the old set and its loaded plugins stay. Inspect and disable run no plugin code.
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const sqlite = @import("../store/sqlite.zig");
+const store = @import("../store/store.zig");
+const consent = @import("consent.zig");
+const manifest_module = @import("manifest.zig");
+const package_module = @import("package.zig");
+const registry_module = @import("registry.zig");
+const descriptor_module = @import("descriptor.zig");
+const invoke_module = @import("invoke.zig");
+const lua_plugin = @import("lua_plugin.zig");
+const service_module = @import("service.zig");
+
+const Package = package_module.Package;
+const Registry = registry_module.Registry;
+const Outcome = invoke_module.Outcome;
+
+pub const PLUGINS_FOLDER = "plugins";
+const PLUGINS_MAX = registry_module.PLUGINS_MAX;
+/// The most bytes of one file of a package (a native library is the largest).
+pub const FILE_BYTES_MAX: u32 = 256 << 20;
+/// A fingerprint: the SHA-256 of the package content, in lower-case hex.
+pub const Fingerprint = [64]u8;
+
+pub const Options = struct {
+    /// `<state>/plugins`: the installed packages.
+    plugins_dir: []const u8,
+    /// `<state>/plugins.db`: the consent store.
+    store_path: []const u8,
+    /// The canonical working-tree root: the key of the consent.
+    root: []const u8,
+    built_in_providers: []const []const u8 = &.{},
+    /// The transport and credentials of service tools; null: a service tool call fails.
+    services: ?service_module.Services = null,
+};
+
+/// One installed package as the discovery saw it.
+pub const Found = struct {
+    id: []const u8,
+    version: []const u8 = "",
+    runtime: ?manifest_module.Runtime = null,
+    roles: ?manifest_module.Roles = null,
+    /// Trusted for the current content.
+    trusted: bool = false,
+    enabled: bool = false,
+    active: bool = false,
+    config: []const u8 = "{}",
+    /// Why the package cannot load ("" for none).
+    @"error": []const u8 = "",
+
+    fn selected(found: Found) bool {
+        return found.@"error".len == 0 and found.trusted and found.enabled and found.roles.? != .client;
+    }
+};
+
+pub const Change = enum { trust, enable, disable };
+
+pub const Host = struct {
+    gpa: Allocator,
+    io: Io,
+    plugins_dir: []u8,
+    store_path: [:0]u8,
+    root: []u8,
+    /// The harness a Lua plugin's `ymir.call` reaches; null: the call is refused.
+    harness: ?lua_plugin.Harness = null,
+    services: ?service_module.Services,
+    registry: Registry,
+    /// The loaded packages of the published set, in plugin id order. The slice never moves
+    /// while it is published: a reload makes a new one.
+    active: []Package = &.{},
+    /// Active plugins the user disabled since the last reload: their calls are refused.
+    revoked: std.StaticBitSet(PLUGINS_MAX) = .empty,
+    /// Calls, controls and reloads take turns: a plugin's evaluator runs one call at a time.
+    mutex: Io.Mutex = .init,
+
+    pub fn init(gpa: Allocator, io: Io, options: Options) Allocator.Error!Host {
+        const plugins_dir = try gpa.dupe(u8, options.plugins_dir);
+        errdefer gpa.free(plugins_dir);
+        const store_path = try gpa.dupeSentinel(u8, options.store_path, 0);
+        errdefer gpa.free(store_path);
+        const root = try gpa.dupe(u8, options.root);
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .plugins_dir = plugins_dir,
+            .store_path = store_path,
+            .root = root,
+            .services = options.services,
+            .registry = .init(gpa, options.built_in_providers),
+        };
+    }
+
+    pub fn deinit(host: *Host) void {
+        unload(host.gpa, host.active);
+        host.registry.deinit();
+        host.gpa.free(host.root);
+        host.gpa.free(host.store_path);
+        host.gpa.free(host.plugins_dir);
+        host.* = undefined;
+    }
+
+    /// Copies the package in `source` to `<plugins>/<id>/`: the manifest, the entry and the
+    /// modules only. Runs no plugin code and enables nothing. Null when installed; else why.
+    pub fn install(host: *Host, scratch: Allocator, source: []const u8) Allocator.Error!?[]const u8 {
+        if (builtin.os.tag == .windows) return "plugin packages do not install on Windows yet";
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        const io = host.io;
+        var source_dir = Io.Dir.cwd().openDir(io, source, .{}) catch
+            return try std.fmt.allocPrint(scratch, "{s}: the folder does not open", .{source});
+        defer source_dir.close(io);
+        const read = switch (try package_module.read_manifest(scratch, scratch, io, source_dir, source)) {
+            .manifest => |read| read,
+            .refused => |why| return why,
+        };
+        const id = read.manifest.id;
+        Io.Dir.cwd().createDirPath(io, host.plugins_dir) catch return "the plugin folder cannot be made";
+        if (try folder_refusal(scratch, io, host.plugins_dir)) |why| return why;
+        var plugins = Io.Dir.cwd().openDir(io, host.plugins_dir, .{}) catch return "the plugin folder does not open";
+        defer plugins.close(io);
+        if (plugins.statFile(io, id, .{ .follow_symlinks = false })) |_| {
+            return try std.fmt.allocPrint(scratch, "the plugin {s} is already installed", .{id});
+        } else |_| {}
+        var tag: [8]u8 = undefined;
+        io.random(&tag);
+        for (&tag) |*c| c.* = 'a' + c.* % 26;
+        const stage = try std.fmt.allocPrint(scratch, ".install-{s}", .{&tag});
+        plugins.createDir(io, stage, .default_dir) catch return "the install stage cannot be made";
+        var published = false;
+        defer if (!published) plugins.deleteTree(io, stage) catch {};
+        {
+            var stage_dir = plugins.openDir(io, stage, .{}) catch return "the install stage does not open";
+            defer stage_dir.close(io);
+            stage_dir.writeFile(io, .{ .sub_path = package_module.MANIFEST_NAME, .data = read.text }) catch return "the manifest cannot be written";
+            if (try copy_file(scratch, io, source_dir, stage_dir, read.manifest.entry)) |why| return why;
+            for (read.manifest.modules) |module| {
+                if (try copy_file(scratch, io, source_dir, stage_dir, module)) |why| return why;
+            }
+        }
+        plugins.rename(stage, plugins, id, io) catch return "the package cannot be published";
+        published = true;
+        return null;
+    }
+
+    /// Trusts the installed content of `id`, enables it, or disables it for this root. Enable
+    /// needs the trust of the current content. Disable stops the active plugin's calls at once
+    /// and runs no plugin code. Null when done; else why.
+    pub fn set(host: *Host, scratch: Allocator, id: []const u8, change: Change) Allocator.Error!?[]const u8 {
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        return host.policy_change(scratch, id, .{ .flag = change });
+    }
+
+    /// Sets the configuration object of `id` for this root; the next reload passes it.
+    pub fn configure(host: *Host, scratch: Allocator, id: []const u8, config: []const u8) Allocator.Error!?[]const u8 {
+        if (!try consent.valid_config(scratch, config)) return "the configuration is not one JSON object of at most 1 MiB";
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        return host.policy_change(scratch, id, .{ .config = config });
+    }
+
+    const Edit = union(enum) { flag: Change, config: []const u8 };
+
+    fn policy_change(host: *Host, scratch: Allocator, id: []const u8, edit: Edit) Allocator.Error!?[]const u8 {
+        if (!manifest_module.valid_id(id)) return "the plugin id is not valid";
+        var refusal: store.Refusal = .{};
+        var db = consent.open_store(host.store_path, &refusal) catch |err|
+            return try std.fmt.allocPrint(scratch, "the plugin consent store does not open: {t}", .{err});
+        defer db.close();
+        db.begin_immediate() catch return "the plugin consent store is busy";
+        var committed = false;
+        defer if (!committed) db.rollback();
+        var policy = consent.read(scratch, db, host.root, id) catch return "the plugin consent store cannot be read";
+        switch (edit) {
+            .config => |config| policy.config = config,
+            .flag => |change| switch (change) {
+                .disable => policy.enabled = false,
+                .trust, .enable => {
+                    const found = try host.find(scratch, id);
+                    if (found.@"error".len > 0) return found.@"error";
+                    const print = try host.fingerprint_of(scratch, id) orelse return "the package content cannot be read";
+                    if (change == .trust) {
+                        policy.trusted = try scratch.dupe(u8, &print);
+                    } else {
+                        if (!std.mem.eql(u8, policy.trusted, &print)) return "enable needs the trust of the current plugin content";
+                        policy.enabled = true;
+                    }
+                },
+            },
+        }
+        consent.write(scratch, db, host.root, id, policy) catch return "the plugin consent cannot be written";
+        db.commit() catch return "the plugin consent cannot be committed";
+        committed = true;
+        if (edit == .flag and edit.flag == .disable) {
+            if (host.active_index(id)) |index| host.revoked.set(index);
+        }
+        return null;
+    }
+
+    /// Every installed package with its consent, in id order. Runs no plugin code and makes no
+    /// consent store.
+    pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
+        const io = host.io;
+        var plugins = Io.Dir.cwd().openDir(io, host.plugins_dir, .{ .iterate = true }) catch return &.{};
+        defer plugins.close(io);
+        var ids: std.ArrayList([]const u8) = .empty;
+        var it = plugins.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (ids.items.len == PLUGINS_MAX) break;
+            // A link, a file and a stage are not packages.
+            if (entry.kind != .directory or !manifest_module.valid_id(entry.name)) continue;
+            try ids.append(arena, try arena.dupe(u8, entry.name));
+        }
+        std.mem.sortUnstable([]const u8, ids.items, {}, less);
+        const found = try arena.alloc(Found, ids.items.len);
+        var db: ?sqlite.Db = null;
+        var store_error: []const u8 = "";
+        if (Io.Dir.cwd().access(io, host.store_path, .{})) |_| {
+            var refusal: store.Refusal = .{};
+            db = consent.open_store(host.store_path, &refusal) catch |err| blk: {
+                store_error = try std.fmt.allocPrint(arena, "the plugin consent store is not used: {t}", .{err});
+                break :blk null;
+            };
+        } else |_| {}
+        defer if (db) |*open| open.close();
+        for (ids.items, found) |id, *slot| {
+            slot.* = try host.find(arena, id);
+            slot.active = host.active_index(id) != null;
+            if (slot.@"error".len > 0) continue;
+            if (store_error.len > 0) {
+                slot.@"error" = store_error;
+                continue;
+            }
+            const open = db orelse continue;
+            const policy = consent.read(arena, open, host.root, id) catch {
+                slot.@"error" = "the plugin consent store cannot be read";
+                continue;
+            };
+            const print = try host.fingerprint_of(arena, id) orelse {
+                slot.@"error" = "the package content cannot be read";
+                continue;
+            };
+            slot.trusted = std.mem.eql(u8, policy.trusted, &print);
+            slot.enabled = policy.enabled;
+            slot.config = policy.config;
+        }
+        return found;
+    }
+
+    /// The installed package `id`: its manifest, or why it cannot load.
+    fn find(host: *Host, arena: Allocator, id: []const u8) Allocator.Error!Found {
+        const io = host.io;
+        const path = try std.fs.path.join(arena, &.{ host.plugins_dir, id });
+        var dir = Io.Dir.cwd().openDir(io, path, .{}) catch return .{ .id = id, .@"error" = "the plugin is not installed" };
+        defer dir.close(io);
+        const read = switch (try package_module.read_manifest(arena, arena, io, dir, path)) {
+            .manifest => |read| read,
+            .refused => |why| return .{ .id = id, .@"error" = why },
+        };
+        const manifest = read.manifest;
+        var found: Found = .{ .id = id, .version = manifest.version, .runtime = manifest.runtime, .roles = manifest.roles };
+        if (!std.mem.eql(u8, manifest.id, id)) found.@"error" = "the manifest id is not the folder name";
+        return found;
+    }
+
+    /// The fingerprint of the installed content of `id`, or null when a file does not read.
+    fn fingerprint_of(host: *Host, scratch: Allocator, id: []const u8) Allocator.Error!?Fingerprint {
+        const io = host.io;
+        const path = try std.fs.path.join(scratch, &.{ host.plugins_dir, id });
+        var dir = Io.Dir.cwd().openDir(io, path, .{}) catch return null;
+        defer dir.close(io);
+        const read = switch (try package_module.read_manifest(scratch, scratch, io, dir, path)) {
+            .manifest => |read| read,
+            .refused => return null,
+        };
+        var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+        feed_part(&hash, package_module.MANIFEST_NAME, read.text.len);
+        hash.update(read.text);
+        if (!hash_file(&hash, io, dir, read.manifest.entry)) return null;
+        for (read.manifest.modules) |module| {
+            if (!hash_file(&hash, io, dir, module)) return null;
+        }
+        return std.fmt.bytesToHex(hash.finalResult(), .lower);
+    }
+
+    /// Loads, registers and publishes every trusted and enabled server plugin as one set.
+    /// Null when published; else why, and the old set stays in force.
+    pub fn reload(host: *Host, scratch: Allocator) Allocator.Error!?[]const u8 {
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        const found = try host.discover(scratch);
+        var count: usize = 0;
+        for (found) |item| {
+            if (item.selected()) count += 1;
+        }
+        const next = try host.gpa.alloc(Package, count);
+        var loaded: usize = 0;
+        var published = false;
+        defer if (!published) {
+            for (next[0..loaded]) |*package| package.deinit();
+            host.gpa.free(next);
+        };
+        const batches = try scratch.alloc(registry_module.Batch, count);
+        for (found) |item| {
+            if (!item.selected()) continue;
+            const path = try std.fs.path.join(scratch, &.{ host.plugins_dir, item.id });
+            var dir = Io.Dir.cwd().openDir(host.io, path, .{}) catch
+                return try std.fmt.allocPrint(scratch, "plugin {s}: the folder does not open", .{item.id});
+            defer dir.close(host.io);
+            if (try next[loaded].load(host.gpa, scratch, host.io, dir, path, item.config, host.harness)) |why| {
+                return try std.fmt.allocPrint(scratch, "plugin {s}: {s}", .{ item.id, why });
+            }
+            loaded += 1;
+            const descriptors = switch (try package_module.register(scratch, next[loaded - 1].as_plugin())) {
+                .descriptors => |descriptors| descriptors,
+                .refused => |why| return try std.fmt.allocPrint(scratch, "plugin {s}: {s}", .{ item.id, why }),
+            };
+            batches[loaded - 1] = .{ .plugin = item.id, .descriptors = descriptors };
+        }
+        assert(loaded == count);
+        if (try host.registry.publish(scratch, batches)) |why| return why;
+        published = true;
+        unload(host.gpa, host.active);
+        host.active = next;
+        host.revoked = .empty;
+        return null;
+    }
+
+    /// The installed plugins and the published set as JSON:
+    /// `{"generation":N,"plugins":[{id,version,runtime,roles,trusted,enabled,active,error}]}`.
+    /// Runs no plugin code.
+    pub fn inspect(host: *Host, arena: Allocator) Allocator.Error![]const u8 {
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        const found = try host.discover(arena);
+        const Item = struct {
+            id: []const u8,
+            version: []const u8,
+            runtime: ?manifest_module.Runtime,
+            roles: ?manifest_module.Roles,
+            trusted: bool,
+            enabled: bool,
+            active: bool,
+            @"error": []const u8,
+        };
+        const items = try arena.alloc(Item, found.len);
+        for (found, items) |item, *out| out.* = .{
+            .id = item.id,
+            .version = item.version,
+            .runtime = item.runtime,
+            .roles = item.roles,
+            .trusted = item.trusted,
+            .enabled = item.enabled,
+            .active = item.active,
+            .@"error" = item.@"error",
+        };
+        return std.json.Stringify.valueAlloc(arena, .{ .generation = host.registry.generation, .plugins = items }, .{});
+    }
+
+    /// Calls the published tool `plugin__<plugin>__<tool>` with its final arguments. The
+    /// caller has passed the policy gate. A service tool's requests go out here, and only here;
+    /// other calls wait for them.
+    pub fn call_tool(host: *Host, arena: Allocator, name: []const u8, args_json: []const u8) Allocator.Error!Outcome {
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        const entry = host.registry.find_tool(name) orelse
+            return .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "no plugin tool {s}", .{name}) };
+        const tool = entry.descriptor.tool;
+        if (tool.service) |service| {
+            const services = host.services orelse return .{ .is_error = true, .text = "this server sends no service requests for plugin tools" };
+            const plugin = switch (try host.active_plugin(arena, entry.plugin)) {
+                .plugin => |plugin| plugin,
+                .refused => |outcome| return outcome,
+            };
+            return service_module.call(arena, plugin, tool.id, service, args_json, services);
+        }
+        const operation = try std.fmt.allocPrint(arena, "tool.{s}", .{tool.id});
+        return host.call(arena, entry.plugin, operation, args_json);
+    }
+
+    /// Runs the published command `command` of `plugin` with `args`.
+    pub fn command(host: *Host, arena: Allocator, plugin: []const u8, name: []const u8, args_json: []const u8) Allocator.Error!Outcome {
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        for (host.registry.entries) |entry| {
+            if (entry.descriptor != .command) continue;
+            if (!std.mem.eql(u8, entry.plugin, plugin) or !std.mem.eql(u8, entry.descriptor.command.id, name)) continue;
+            const operation = try std.fmt.allocPrint(arena, "command.{s}", .{name});
+            return host.call(arena, plugin, operation, args_json);
+        }
+        return .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "the plugin {s} has no command {s}", .{ plugin, name }) };
+    }
+
+    fn call(host: *Host, arena: Allocator, plugin: []const u8, operation: []const u8, input: []const u8) Allocator.Error!Outcome {
+        return switch (try host.active_plugin(arena, plugin)) {
+            .plugin => |active| active.invoke(arena, operation, input),
+            .refused => |outcome| outcome,
+        };
+    }
+
+    const Active = union(enum) { plugin: invoke_module.Plugin, refused: Outcome };
+
+    /// The active, not disabled plugin `plugin`, or the error outcome of a call to it.
+    fn active_plugin(host: *Host, arena: Allocator, plugin: []const u8) Allocator.Error!Active {
+        const index = host.active_index(plugin) orelse
+            return .{ .refused = .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "the plugin {s} is not active", .{plugin}) } };
+        if (host.revoked.isSet(index)) {
+            return .{ .refused = .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "the plugin {s} is disabled", .{plugin}) } };
+        }
+        return .{ .plugin = host.active[index].as_plugin() };
+    }
+
+    /// The published tools: the entries of kind tool, in plugin id order.
+    pub fn tool_entries(host: *Host) []const registry_module.Entry {
+        return host.registry.entries;
+    }
+
+    fn active_index(host: *const Host, id: []const u8) ?usize {
+        for (host.active, 0..) |*package, index| {
+            if (std.mem.eql(u8, package.manifest.id, id)) return index;
+        }
+        return null;
+    }
+};
+
+fn unload(gpa: Allocator, packages: []Package) void {
+    for (packages) |*package| package.deinit();
+    gpa.free(packages);
+}
+
+fn less(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// Why the plugin folder may not take packages: a link, or not a folder. Null when it may.
+fn folder_refusal(scratch: Allocator, io: Io, path: []const u8) Allocator.Error!?[]const u8 {
+    const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return "the plugin folder cannot be read";
+    if (stat.kind != .directory) return try std.fmt.allocPrint(scratch, "{s} is not a folder (a link is refused)", .{path});
+    return null;
+}
+
+/// Copies `path` of the package into the stage, with its folders.
+fn copy_file(scratch: Allocator, io: Io, from: Io.Dir, to: Io.Dir, path: []const u8) Allocator.Error!?[]const u8 {
+    const bytes = from.readFileAlloc(io, path, scratch, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try std.fmt.allocPrint(scratch, "{s} is not readable or over 256 MiB", .{path}),
+    };
+    if (std.fs.path.dirname(path)) |folder| {
+        to.createDirPath(io, folder) catch return try std.fmt.allocPrint(scratch, "{s} cannot be made", .{folder});
+    }
+    to.writeFile(io, .{ .sub_path = path, .data = bytes }) catch return try std.fmt.allocPrint(scratch, "{s} cannot be written", .{path});
+    return null;
+}
+
+/// A part's name and length go before its bytes, so two packages hash the same only when
+/// every part is the same.
+fn feed_part(hash: *std.crypto.hash.sha2.Sha256, name: []const u8, length: u64) void {
+    var header: [8]u8 = undefined;
+    std.mem.writeInt(u64, &header, name.len, .little);
+    hash.update(&header);
+    hash.update(name);
+    std.mem.writeInt(u64, &header, length, .little);
+    hash.update(&header);
+}
+
+fn hash_file(hash: *std.crypto.hash.sha2.Sha256, io: Io, dir: Io.Dir, path: []const u8) bool {
+    const file = dir.openFile(io, path, .{}) catch return false;
+    defer file.close(io);
+    const stat = file.stat(io) catch return false;
+    if (stat.size > FILE_BYTES_MAX) return false;
+    feed_part(hash, path, stat.size);
+    var buffer: [16 * 1024]u8 = undefined;
+    var reader = file.readerStreaming(io, &.{});
+    var total: u64 = 0;
+    while (total <= FILE_BYTES_MAX) {
+        const count = reader.interface.readSliceShort(&buffer) catch return false;
+        if (count == 0) break;
+        hash.update(buffer[0..count]);
+        total += count;
+    }
+    return total == stat.size;
+}
+const testing = std.testing;
+
+const MANIFEST = "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
+const ENTRY =
+    \\return function(operation, input, config)
+    \\  if operation == "register" then
+    \\    return ymir.json.encode(ymir.json.array({
+    \\      {kind = "tool", id = "greet", description = "Greets", input_schema = "{}"},
+    \\      {kind = "command", id = "hello", description = "Says hello"}}))
+    \\  end
+    \\  local args = ymir.json.decode(input)
+    \\  return ymir.json.encode({text = operation .. " " .. (args.name or "") .. " " .. config})
+    \\end
+;
+/// Registers a tool twice: the batch is refused.
+const BAD_ENTRY =
+    \\return function()
+    \\  return ymir.json.encode(ymir.json.array({
+    \\    {kind = "tool", id = "greet", description = "", input_schema = "{}"},
+    \\    {kind = "tool", id = "greet", description = "", input_schema = "{}"}}))
+    \\end
+;
+
+/// A private state folder, a package source and a scratch arena.
+const Fixture = struct {
+    tmp: testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    base: []const u8,
+
+    fn init(fixture: *Fixture) !void {
+        fixture.tmp = testing.tmpDir(.{});
+        fixture.arena_state = .init(testing.allocator);
+        var real: [std.fs.max_path_bytes]u8 = undefined;
+        const length = try fixture.tmp.dir.realPath(testing.io, &real);
+        fixture.base = try fixture.arena().dupe(u8, real[0..length]);
+        try fixture.tmp.dir.createDirPath(testing.io, "state");
+        try fixture.tmp.dir.createDirPath(testing.io, "source");
+        try fixture.write_source(MANIFEST, ENTRY);
+    }
+
+    fn deinit(fixture: *Fixture) void {
+        fixture.arena_state.deinit();
+        fixture.tmp.cleanup();
+    }
+
+    fn arena(fixture: *Fixture) Allocator {
+        return fixture.arena_state.allocator();
+    }
+
+    fn write_source(fixture: *Fixture, manifest: []const u8, entry: []const u8) !void {
+        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = manifest });
+        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = entry });
+    }
+
+    fn path(fixture: *Fixture, name: []const u8) ![]const u8 {
+        return std.fs.path.join(fixture.arena(), &.{ fixture.base, name });
+    }
+
+    fn host(fixture: *Fixture, root: []const u8) !Host {
+        return fixture.host_with(root, null);
+    }
+
+    fn host_with(fixture: *Fixture, root: []const u8, services: ?service_module.Services) !Host {
+        return .init(testing.allocator, testing.io, .{
+            .plugins_dir = try fixture.path("state/plugins"),
+            .store_path = try fixture.path("state/plugins.db"),
+            .root = root,
+            .services = services,
+        });
+    }
+
+    /// Installs the source, trusts and enables it, and reloads.
+    fn activate(fixture: *Fixture, host_state: *Host) !void {
+        try expect_done(try host_state.install(fixture.arena(), try fixture.path("source")));
+        try expect_done(try host_state.set(fixture.arena(), "demo", .trust));
+        try expect_done(try host_state.set(fixture.arena(), "demo", .enable));
+        try expect_done(try host_state.reload(fixture.arena()));
+    }
+};
+
+fn expect_done(why: ?[]const u8) !void {
+    if (why) |text| {
+        std.debug.print("refused: {s}\n", .{text});
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn expect_refused(why: ?[]const u8, part: []const u8) !void {
+    const text = why orelse return error.TestUnexpectedResult;
+    if (std.mem.find(u8, text, part) == null) {
+        std.debug.print("expected \"{s}\" in: {s}\n", .{ part, text });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn skip_on_windows() !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+}
+
+test "plugin host: install copies the package and enables nothing" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try expect_done(try host.install(fixture.arena(), try fixture.path("source")));
+    try expect_done(try host.reload(fixture.arena()));
+    try testing.expectEqual(@as(usize, 0), host.tool_entries().len);
+}
+
+test "plugin host: an installed package is a copy in the plugin folder" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try expect_done(try host.install(fixture.arena(), try fixture.path("source")));
+    const copied = try fixture.tmp.dir.readFileAlloc(testing.io, "state/plugins/demo/plugin.lua", fixture.arena(), .limited(1 << 16));
+    try testing.expectEqualStrings(ENTRY, copied);
+}
+
+test "plugin host: a manifest with an unknown field does not install" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.write_source("{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\",\"extra\":1}", ENTRY);
+    try expect_refused(try host.install(fixture.arena(), try fixture.path("source")), "unknown field");
+}
+
+test "plugin host: an entry behind a symbolic link does not install" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "outside.lua", .data = ENTRY });
+    try fixture.tmp.dir.deleteFile(testing.io, "source/plugin.lua");
+    try fixture.tmp.dir.symLink(testing.io, "../outside.lua", "source/plugin.lua", .{});
+    try expect_refused(try host.install(fixture.arena(), try fixture.path("source")), "symbolic link");
+}
+
+test "plugin host: a second install of one id is refused" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try expect_done(try host.install(fixture.arena(), try fixture.path("source")));
+    try expect_refused(try host.install(fixture.arena(), try fixture.path("source")), "already installed");
+}
+
+test "plugin host: enable needs trust" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try expect_done(try host.install(fixture.arena(), try fixture.path("source")));
+    try expect_refused(try host.set(fixture.arena(), "demo", .enable), "needs the trust");
+}
+
+test "plugin host: a trusted and enabled plugin loads and its tool runs" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.activate(&host);
+    const outcome = try host.call_tool(fixture.arena(), "plugin__demo__greet", "{\"name\":\"Ada\"}");
+    try testing.expectEqualStrings("{\"text\":\"tool.greet Ada {}\"}", outcome.text);
+}
+
+test "plugin host: a command runs command.<id> with its arguments" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.activate(&host);
+    const outcome = try host.command(fixture.arena(), "demo", "hello", "{\"name\":\"Bo\"}");
+    try testing.expectEqualStrings("{\"text\":\"command.hello Bo {}\"}", outcome.text);
+}
+
+test "plugin host: the configuration goes to each call" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try expect_done(try host.install(fixture.arena(), try fixture.path("source")));
+    try expect_done(try host.configure(fixture.arena(), "demo", "{\"k\":1}"));
+    try expect_done(try host.set(fixture.arena(), "demo", .trust));
+    try expect_done(try host.set(fixture.arena(), "demo", .enable));
+    try expect_done(try host.reload(fixture.arena()));
+    const outcome = try host.call_tool(fixture.arena(), "plugin__demo__greet", "{}");
+    try testing.expectEqualStrings("{\"text\":\"tool.greet  {\\\"k\\\":1}\"}", outcome.text);
+}
+
+test "plugin host: a configuration that is not an object is refused" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try expect_refused(try host.configure(fixture.arena(), "demo", "[1]"), "JSON object");
+}
+
+test "plugin host: a content change drops the trust" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try expect_done(try host.install(fixture.arena(), try fixture.path("source")));
+    try expect_done(try host.set(fixture.arena(), "demo", .trust));
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/plugins/demo/plugin.lua", .data = ENTRY ++ "\n" });
+    try expect_refused(try host.set(fixture.arena(), "demo", .enable), "needs the trust");
+}
+
+test "plugin host: a changed package does not load at the next reload" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.activate(&host);
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/plugins/demo/plugin.lua", .data = ENTRY ++ "\n" });
+    try expect_done(try host.reload(fixture.arena()));
+    try testing.expectEqual(@as(usize, 0), host.tool_entries().len);
+}
+
+test "plugin host: consent is kept for each working-tree root" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.activate(&host);
+    var other = try fixture.host("/p/linked");
+    defer other.deinit();
+    try expect_done(try other.reload(fixture.arena()));
+    try testing.expectEqual(@as(usize, 0), other.tool_entries().len);
+}
+
+test "plugin host: a failed reload keeps the old set and its plugins" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.activate(&host);
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/plugins/demo/plugin.lua", .data = BAD_ENTRY });
+    try expect_done(try host.set(fixture.arena(), "demo", .trust));
+    try expect_refused(try host.reload(fixture.arena()), "twice");
+    const outcome = try host.call_tool(fixture.arena(), "plugin__demo__greet", "{\"name\":\"Ada\"}");
+    try testing.expect(!outcome.is_error);
+}
+
+test "plugin host: a disabled plugin's tool runs no more" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.activate(&host);
+    try expect_done(try host.set(fixture.arena(), "demo", .disable));
+    const outcome = try host.call_tool(fixture.arena(), "plugin__demo__greet", "{}");
+    try testing.expectEqualStrings("the plugin demo is disabled", outcome.text);
+}
+
+test "plugin host: inspect lists the consent and makes no consent store" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try expect_done(try host.install(fixture.arena(), try fixture.path("source")));
+    const report = try host.inspect(fixture.arena());
+    try testing.expect(std.mem.find(u8, report, "\"id\":\"demo\",\"version\":\"1\",\"runtime\":\"lua\",\"roles\":\"server\",\"trusted\":false,\"enabled\":false,\"active\":false") != null);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "state/plugins.db", .{}));
+}
+
+test "plugin host: inspect shows an active plugin" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.activate(&host);
+    const report = try host.inspect(fixture.arena());
+    try testing.expect(std.mem.find(u8, report, "\"trusted\":true,\"enabled\":true,\"active\":true") != null);
+}
+/// A service tool: `tool.search` builds two GET requests from the arguments, and
+/// `tool.search.response` returns what it got.
+const SERVICE_ENTRY =
+    \\return function(operation, input)
+    \\  if operation == "register" then
+    \\    return ymir.json.encode(ymir.json.array({
+    \\      {kind = "tool", id = "search", description = "Searches", input_schema = "{}",
+    \\       service_version = 1, base = "https://jira.example/", key_env = "YMIR_TEST_KEY"},
+    \\      {kind = "tool", id = "bad", description = "Escapes", input_schema = "{}",
+    \\       service_version = 1, base = "https://jira.example", key_env = "YMIR_TEST_KEY"}}))
+    \\  end
+    \\  if operation == "tool.search" then
+    \\    local q = ymir.json.decode(input).q
+    \\    return ymir.json.encode({kind = "http", timeout_ms = 5000, requests = ymir.json.array({
+    \\      {method = "GET", path = "/rest/search?q=" .. q},
+    \\      {method = "POST", path = "/rest/issue", body = "{}", headers = ymir.json.array({{name = "Content-Type", value = "application/json"}})}})})
+    \\  end
+    \\  if operation == "tool.bad" then
+    \\    return ymir.json.encode({kind = "http", requests = ymir.json.array({{method = "GET", path = "//evil.example/x"}})})
+    \\  end
+    \\  if operation == "tool.search.response" then return ymir.json.encode({got = input}) end
+    \\  error("no operation " .. operation)
+    \\end
+;
+
+/// Records each send and answers 200 with the request path, or fails every send.
+const FakeTransport = struct {
+    sends: u32 = 0,
+    fail: bool = false,
+    url: [128]u8 = undefined,
+    url_len: usize = 0,
+    authorization: [64]u8 = undefined,
+    authorization_len: usize = 0,
+
+    fn transport(fake: *FakeTransport) service_module.Transport {
+        return .{ .context = fake, .send_fn = send };
+    }
+
+    fn send(context: *anyopaque, arena: Allocator, request: service_module.Send) service_module.Transport.Error!service_module.Response {
+        const fake: *FakeTransport = @ptrCast(@alignCast(context));
+        fake.sends += 1;
+        if (fake.fail) return error.Transport;
+        fake.url_len = @min(request.url.len, fake.url.len);
+        @memcpy(fake.url[0..fake.url_len], request.url[0..fake.url_len]);
+        fake.authorization_len = @min(request.authorization.len, fake.authorization.len);
+        @memcpy(fake.authorization[0..fake.authorization_len], request.authorization[0..fake.authorization_len]);
+        return .{ .status = if (request.method == .POST) 201 else 200, .body = try arena.dupe(u8, request.url[request.origin.len..]) };
+    }
+};
+
+/// The credential `YMIR_TEST_KEY`, or none.
+fn test_credential(context: *const anyopaque, name: []const u8) ?[]const u8 {
+    const set: *const bool = @ptrCast(@alignCast(context));
+    if (!set.* or !std.mem.eql(u8, name, "YMIR_TEST_KEY")) return null;
+    return "secret-token";
+}
+
+const CREDENTIAL_SET: bool = true;
+const CREDENTIAL_UNSET: bool = false;
+
+fn service_host(fixture: *Fixture, fake: *FakeTransport, credential: *const bool) !Host {
+    try fixture.write_source(MANIFEST, SERVICE_ENTRY);
+    var host_state = try fixture.host_with(fixture.base, .{
+        .transport = fake.transport(),
+        .credentials = .{ .context = credential, .get_fn = test_credential },
+    });
+    errdefer host_state.deinit();
+    try fixture.activate(&host_state);
+    return host_state;
+}
+
+test "plugin host: a service tool sends its requests with the credential and maps the responses" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var fake: FakeTransport = .{};
+    var host_state = try service_host(&fixture, &fake, &CREDENTIAL_SET);
+    defer host_state.deinit();
+    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a%20b\"}");
+    try testing.expect(!outcome.is_error);
+    try testing.expectEqual(@as(u32, 2), fake.sends);
+    try testing.expectEqualStrings("https://jira.example/rest/issue", fake.url[0..fake.url_len]);
+    try testing.expectEqualStrings("Bearer secret-token", fake.authorization[0..fake.authorization_len]);
+    // The response callback gets the statuses and bodies in request order, never the credential.
+    try testing.expect(std.mem.find(u8, outcome.text, "{\\\"status\\\":200,\\\"body\\\":\\\"/rest/search?q=a%20b\\\"},{\\\"status\\\":201") != null);
+    try testing.expect(std.mem.find(u8, outcome.text, "secret-token") == null);
+}
+
+test "plugin host: a service envelope that leaves the origin sends nothing" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var fake: FakeTransport = .{};
+    var host_state = try service_host(&fixture, &fake, &CREDENTIAL_SET);
+    defer host_state.deinit();
+    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__bad", "{}");
+    try testing.expect(outcome.is_error);
+    try testing.expect(std.mem.find(u8, outcome.text, "the path starts with //") != null);
+    try testing.expectEqual(@as(u32, 0), fake.sends);
+}
+
+test "plugin host: a service tool with no credential sends nothing" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var fake: FakeTransport = .{};
+    var host_state = try service_host(&fixture, &fake, &CREDENTIAL_UNSET);
+    defer host_state.deinit();
+    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a\"}");
+    try testing.expect(outcome.is_error);
+    try testing.expect(std.mem.find(u8, outcome.text, "the credential variable YMIR_TEST_KEY is not set") != null);
+    try testing.expectEqual(@as(u32, 0), fake.sends);
+}
+
+test "plugin host: a failed service request stops the operation and is not sent again" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var fake: FakeTransport = .{ .fail = true };
+    var host_state = try service_host(&fixture, &fake, &CREDENTIAL_SET);
+    defer host_state.deinit();
+    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a\"}");
+    try testing.expect(outcome.is_error);
+    try testing.expect(std.mem.find(u8, outcome.text, "request 1 failed (Transport)") != null);
+    try testing.expectEqual(@as(u32, 1), fake.sends);
+}
+
+test "plugin host: a command call of a service plugin sends nothing" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var fake: FakeTransport = .{};
+    var host_state = try service_host(&fixture, &fake, &CREDENTIAL_SET);
+    defer host_state.deinit();
+    _ = try host_state.command(fixture.arena(), "demo", "search", "{}");
+    try testing.expectEqual(@as(u32, 0), fake.sends);
+}
+
+test "plugin host: a service tool on a host with no service I/O fails" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.write_source(MANIFEST, SERVICE_ENTRY);
+    var host_state = try fixture.host(fixture.base);
+    defer host_state.deinit();
+    try fixture.activate(&host_state);
+    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a\"}");
+    try testing.expect(outcome.is_error);
+    try testing.expectEqualStrings("this server sends no service requests for plugin tools", outcome.text);
+}

@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const sse = @import("../providers/sse.zig");
 const mcp_names = @import("../mcp/names.zig");
+const service_module = @import("service.zig");
 
 pub const Kind = enum { provider, tool, context, command, limit };
 /// The wire of a provider descriptor. `custom` is the direct provider API: the plugin builds
@@ -50,6 +51,8 @@ pub const Tool = struct {
     description: []const u8,
     /// JSON Schema object text.
     input_schema: []const u8,
+    /// A service tool: the host sends its requests (service.zig). Null: a plain tool.
+    service: ?service_module.Service = null,
 };
 
 pub const Context = struct {
@@ -134,7 +137,7 @@ fn parse_one(arena: Allocator, item: std.json.Value) Allocator.Error!One {
 fn FieldsOf(comptime kind: Kind) type {
     return switch (kind) {
         .provider => enum { kind, id, wire, base, credential_env, models, hook, provider_api, framing, description, override },
-        .tool => enum { kind, id, description, input_schema },
+        .tool => enum { kind, id, description, input_schema, service_version, base, key_env },
         .context => enum { kind, id, hook },
         .command => enum { kind, id, description },
         .limit => enum { kind, id, description },
@@ -164,7 +167,20 @@ fn fields_of(arena: Allocator, comptime kind: Kind, object: std.json.ObjectMap) 
                 else => return one_refused(arena, "tool {s}: input_schema is not JSON object text", .{id}),
             };
             if (parsed != .object) return one_refused(arena, "tool {s}: input_schema is not JSON object text", .{id});
-            return .{ .descriptor = .{ .tool = .{ .id = id, .description = description, .input_schema = schema } } };
+            var tool: Tool = .{ .id = id, .description = description, .input_schema = schema };
+            const version = object.get("service_version");
+            if (version != null or object.get("base") != null or object.get("key_env") != null) {
+                if (version == null or version.? != .integer or version.?.integer != service_module.VERSION) {
+                    return one_refused(arena, "tool {s}: service_version is not 1", .{id});
+                }
+                const base = text_field(object, "base") orelse "";
+                const origin = service_module.origin_of(base) orelse
+                    return one_refused(arena, "tool {s}: base is not one HTTP(S) origin (scheme, host, port)", .{id});
+                const key_env = text_field(object, "key_env") orelse "";
+                if (!service_module.valid_key_env(key_env)) return one_refused(arena, "tool {s}: key_env is not an environment variable name", .{id});
+                tool.service = .{ .base = origin, .key_env = key_env };
+            }
+            return .{ .descriptor = .{ .tool = tool } };
         },
         .context => {
             const hook_value = object.get("hook") orelse return one_refused(arena, "context {s}: hook is missing", .{id});
@@ -296,4 +312,23 @@ test "plugin descriptor: a custom wire needs provider_api 1" {
 
 test "plugin descriptor: a registration that is not an array is refused" {
     try testing.expect(try parse_test("{}") == .refused);
+}
+test "plugin descriptor: a service tool registers its origin and credential name" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const parsed = try parse_batch(arena_state.allocator(),
+        \\[{"kind":"tool","id":"search","description":"","input_schema":"{}","service_version":1,"base":"https://jira.example/","key_env":"YMIR_JIRA_PAT"}]
+    );
+    const service = parsed.descriptors[0].tool.service.?;
+    try testing.expectEqualStrings("https://jira.example", service.base);
+    try testing.expectEqualStrings("YMIR_JIRA_PAT", service.key_env);
+}
+
+test "plugin descriptor: a service tool needs version 1, an origin and a variable name" {
+    const head = "[{\"kind\":\"tool\",\"id\":\"s\",\"description\":\"\",\"input_schema\":\"{}\",";
+    try testing.expect(try parse_test(head ++ "\"service_version\":2,\"base\":\"https://a.example\",\"key_env\":\"K\"}]") == .refused);
+    try testing.expect(try parse_test(head ++ "\"base\":\"https://a.example\",\"key_env\":\"K\"}]") == .refused);
+    try testing.expect(try parse_test(head ++ "\"service_version\":1,\"base\":\"https://a.example/rest\",\"key_env\":\"K\"}]") == .refused);
+    try testing.expect(try parse_test(head ++ "\"service_version\":1,\"base\":\"https://a.example\",\"key_env\":\"not a name\"}]") == .refused);
+    try testing.expect(try parse_test(head ++ "\"service_version\":1,\"base\":\"https://a.example\"}]") == .refused);
 }

@@ -47,6 +47,7 @@ const policy_action = @import("../policy/action.zig");
 const mcp = @import("../mcp/root.zig");
 const store = @import("../store/store.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
+const plugin = @import("../plugin/root.zig");
 const codec = @import("../wire/codec.zig");
 const worker_db = @import("../workers/db.zig");
 const worker_wire = @import("../workers/wire.zig");
@@ -345,6 +346,20 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     };
     var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), if (mcp_servers) |servers| try servers.listed(arena) else &.{});
     for (mcp_set.refused) |line| std.log.warn("mcp: a tool is left out: {s}", .{line});
+    // The plugins the user trusted and enabled for this root. They outlive the catalog and
+    // the runner, which call them.
+    const built_in = try arena.alloc([]const u8, descriptor_module.BUILT_IN.len);
+    for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
+    var service_http: plugin.service.HttpTransport = .init(gpa, io);
+    defer service_http.deinit();
+    var plugins: plugin.host.Host = try .init(gpa, io, .{
+        .plugins_dir = try layout.file(arena, os, plugin.host.PLUGINS_FOLDER),
+        .store_path = try layout.file(arena, os, plugin.consent.STORE_FILE),
+        .root = root,
+        .built_in_providers = built_in,
+        .services = .{ .transport = service_http.transport(), .credentials = .of_environ(init.environ_map) },
+    });
+    defer plugins.deinit();
     // The coordination tools; they outlive the session's catalog, which points at them.
     var coordination: Coordination = undefined;
     const coordinated = open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, launch, session_id, worker_run);
@@ -367,11 +382,17 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .guard = session_tools.guard,
         .profile = if (session_tools.profiles[0]) |*profile| profile else null,
         .session = session_id,
+        .plugins = &plugins,
         .coordination = if (coordinated) &coordination else null,
         .stream_mode = try settings_layers.codemode_stream(arena, &loaded.stack, init.environ_map.get("YMIR_CODEMODE_STREAM")),
         .policy = &gate,
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_catalog.deinit();
+    {
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        if (try plugins.reload(scratch.allocator())) |why| std.log.warn("plugins: no plugin loads: {s}", .{why});
+    }
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
     const wants_fake = backend == .fake;
@@ -413,6 +434,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .grants = gate.grant_sink(),
         .policy = policy_feed.sink(),
         .db_path = session_db,
+        .plugins = &plugins,
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {

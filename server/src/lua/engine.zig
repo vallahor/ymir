@@ -146,11 +146,18 @@ fn run_tree_in(arena: Allocator, h: host.Host, tree: ast.Ast, options: Options) 
     try lib.setup(&ev);
     if (options.setup) |setup| try setup(&ev);
     ev.main = try chunk_func(&ev, tree, options.chunk);
-    finish_run(&ev, options.on_return) catch |e| switch (e) {
+    return run_main(&ev, options.on_return);
+}
+
+/// Runs the main chunk of an evaluator its embedder set up (`ev.main` is set) to the end of
+/// the run: the end hooks, the returned values, and an error as one error output.
+pub fn run_main(ev: *Eval, on_return: ?*const fn (ev: *Eval, results: []const Value) Error!void) Error!End {
+    assert(ev.main != .none);
+    finish_run(ev, on_return) catch |e| switch (e) {
         error.LuaError => {
             if (ev.exit_code) |code| return .{ .exited = code };
             const msg = if (ev.err.kind == .string) value.as_str(&ev.o, ev.err) else "Lua failed";
-            _ = try fail(h, msg);
+            _ = try fail(ev.host, msg);
             return if (ev.stopped) .stopped else .failed;
         },
         else => |x| return x,
@@ -164,7 +171,7 @@ fn fail(h: host.Host, msg: []const u8) Error!End {
 }
 
 /// The main proto's function, named `chunk`; its _ENV upvalue holds the globals.
-fn chunk_func(ev: *Eval, tree: ast.Ast, chunk: []const u8) Error!value.FuncId {
+pub fn chunk_func(ev: *Eval, tree: ast.Ast, chunk: []const u8) Error!value.FuncId {
     const code = try eval_ast.code_init(&ev.o, ev.arena, tree);
     return main_func(ev, code, chunk, eval_ast.proto_of(&code, tree.main).upvals.len);
 }
