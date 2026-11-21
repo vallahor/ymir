@@ -57,6 +57,7 @@ const store = @import("../store/store.zig");
 const server_db = @import("../store/server_db.zig");
 const prices = @import("../spend/prices.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
+const AgentTool = @import("../codemode/agent_tool.zig").AgentTool;
 const installer = @import("../syntax/installer.zig");
 const tooling = @import("../codemode/tooling.zig");
 const checks_config = @import("../codemode/checks_config.zig");
@@ -216,6 +217,16 @@ fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun)
         try mail.write_prompt(&text.writer);
     }
     return text.written();
+}
+
+/// A worker's prompt; its first one is its start notice, with the `<start_evidence>` of its
+/// brief (`AgentTool.start_notice`). A resumed or woken worker's prompt is a plain request.
+fn worker_start_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun, tool: *AgentTool) ![]const u8 {
+    const text = try worker_prompt(arena, root, run_row);
+    if (run_row.resume_text.len > 0) return text;
+    // The evidence reads are bounded; nothing stops the start before the turn.
+    var stop: std.atomic.Value(bool) = .init(false);
+    return tool.start_notice(arena, text, &stop);
 }
 
 /// Opens the coordination tools of the runner: always for a worker, for a session when its
@@ -643,7 +654,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     if (worker_run) |run_row| {
         models.set_wake(.{ .context = &loop, .function = wake_loop });
         defer models.halt();
-        const text = try worker_prompt(arena, root, run_row);
+        const text = try worker_start_prompt(arena, root, run_row, &session_catalog.codemode);
         return worker_turn(gpa, &runner, &loop, session_id, text, out);
     }
     var reader = try frame.LineReader.init(gpa, frame.MESSAGE_BYTES_MAX);
@@ -2165,6 +2176,113 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     try testing.expect(std.mem.find(u8, output, "summary: 3 definitions in a.zig (7 lines, zig)\nshown: all\n") != null);
     // lsp: the fake language server answers the hover.
     try testing.expect(std.mem.find(u8, output, "fake hover at 0:3") != null);
+}
+
+test "runner process: a worker's first prompt carries the start evidence; its first search gets no second block" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fake = @import("../providers/fake.zig");
+    const explore = @import("../harness/explore.zig");
+    var system_clock: SystemClock = .init(io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/.ymir/local");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/a.zig", .data = "fn alpha_two() void {}\n" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+
+    var stack = settings_layers.empty_stack();
+    const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
+    var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .main, null);
+    defer policy.deinit();
+    var session_tools: SessionTools = undefined;
+    try session_tools.start(gpa, io, system_clock.clock(), arena, .{
+        .root = root,
+        .home = home,
+        .temp = base,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .policy = &policy,
+        .stack = &stack,
+        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+        .spill_run = 1,
+        .guard = .{ .kind = .passthrough, .available = false },
+        .bash = "",
+    });
+    defer session_tools.deinit(gpa, io);
+    var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), &.{});
+    var session_catalog: SessionCatalog = undefined;
+    try session_catalog.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = system_clock.clock(),
+        .harness = &session_tools.harness,
+        .mcp_set = &mcp_set,
+        .gate = .none,
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", GRAMMARS_FOLDER }),
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .path_env = "/usr/bin:/bin",
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profile = null,
+        .session = "yw_1",
+    });
+    defer session_catalog.deinit();
+
+    const task = "Change alpha_two.";
+    const notice = try worker_start_prompt(arena, root, .{ .id = "yw_1", .task = task }, &session_catalog.codemode);
+    errdefer std.debug.print("notice:\n{s}\n", .{notice});
+    try testing.expect(std.mem.startsWith(u8, notice, task ++ "\n\n" ++ explore.HANDOFF_HEAD ++ explore.HEAD ++ "a.zig:1-1 function alpha_two\n"));
+    try testing.expect(std.mem.endsWith(u8, notice, explore.HANDOFF_END));
+    // A resumed worker's prompt is a plain request.
+    try testing.expectEqualStrings("go on", try worker_start_prompt(arena, root, .{ .id = "yw_1", .task = task, .resume_text = "go on" }, &session_catalog.codemode));
+    _ = try worker_start_prompt(arena, root, .{ .id = "yw_1", .task = task }, &session_catalog.codemode);
+
+    const code = "text(tools.grep{pattern=\"alpha_two\",path=\".\"})";
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = code, .tool_name = "codemode", .tool_arg = "code", .text = "done" } }, .{ .script = .{ .text = "done" } } };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving_provider.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url_buffer: [64]u8 = undefined;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url_buffer));
+    var models: Models = .init(gpa, io, system_clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "yw_1",
+        .parts = .{ .cwd = root, .date = "2026-11-21" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    models.tools = session_catalog.tools();
+    const agent = models.agent();
+    try agent.select_model("fake/m");
+    try agent.prompt(notice);
+    var result_text: ?[]const u8 = null;
+    var waited: u32 = 0;
+    while (waited < 30_000) {
+        const output = agent.next() orelse break;
+        switch (output) {
+            .pending => {
+                waited += 1;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            },
+            .tool_end => |end| result_text = try arena.dupe(u8, end.output),
+            .done, .failure => break,
+            else => {},
+        }
+    }
+    const output = result_text.?;
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output});
+    try testing.expect(std.mem.find(u8, output, "a.zig") != null);
+    try testing.expect(std.mem.find(u8, output, explore.HEAD) == null);
 }
 
 /// A runner's codemode call through the production path: the session catalog gets the

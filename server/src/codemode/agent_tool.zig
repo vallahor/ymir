@@ -123,9 +123,30 @@ pub const AgentTool = struct {
         return explore.start_section(arena, body, mapped);
     }
 
-    /// A new request: its first grep or scout gets the explore block. No memory: no block.
+    /// A worker's start notice: `prompt` (its brief and mail) and, after one blank line, its
+    /// `<start_evidence>` section. The notice becomes the latest request with its block shown:
+    /// when the agent sends it, the brief's first search gets no second block.
+    pub fn start_notice(tool: *AgentTool, arena: Allocator, prompt: []const u8, stop: *const std.atomic.Value(bool)) Allocator.Error![]const u8 {
+        tool.set_request(prompt);
+        const section = try tool.start_evidence(arena, false, stop);
+        if (section.len == 0) return prompt;
+        const gap = if (prompt.len == 0 or std.mem.endsWith(u8, prompt, "\n\n")) "" else "\n\n";
+        const notice = try std.mem.concat(arena, u8, &.{ prompt, gap, section });
+        tool.set_request(notice);
+        tool.explore.done.store(true, .release);
+        return notice;
+    }
+
+    /// A new request: its first grep or scout gets the explore block. The same text again
+    /// (a start notice that `start_notice` made) keeps its state. No memory: no block.
     fn request(context: *anyopaque, text: []const u8) void {
         const tool: *AgentTool = @ptrCast(@alignCast(context));
+        const kept = text[0..@min(text.len, REQUEST_BYTES_MAX)];
+        if (std.mem.eql(u8, kept, tool.explore.request)) return;
+        tool.set_request(kept);
+    }
+
+    fn set_request(tool: *AgentTool, text: []const u8) void {
         tool.gpa.free(tool.explore.request);
         tool.explore.request = tool.gpa.dupe(u8, text[0..@min(text.len, REQUEST_BYTES_MAX)]) catch "";
         tool.explore.done.store(false, .release);
