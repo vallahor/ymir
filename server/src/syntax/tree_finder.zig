@@ -86,6 +86,7 @@ pub const TreeFinder = struct {
         .refs_many = refs_many_entry,
         .note = note_entry,
         .language = language_entry,
+        .knows = knows_entry,
     };
 
     pub fn deinit(tree_finder: *TreeFinder) void {
@@ -267,6 +268,17 @@ pub const TreeFinder = struct {
         const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
         const grammar = tree_finder.grammar_of(path) orelse return null;
         return grammar.name;
+    }
+
+    /// A grammar is known for the extension (built in, pinned or installed in the store), or the
+    /// line finder reads the file.
+    fn knows_entry(context: *anyopaque, path: []const u8) bool {
+        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+        if (line_finder.syntax_of(path) != null) return true;
+        const extension = grammars.extension_of(path);
+        if (grammars.known_of_extension(extension) != null) return true;
+        const store = tree_finder.store orelse return false;
+        return store.has_installed(extension);
     }
 
     fn note_entry(context: *anyopaque, path: []const u8) ?[]const u8 {

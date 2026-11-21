@@ -36,7 +36,8 @@ const RULES = [_]Rule{
     .{ .name = "grep", .has = "none", .text = "No matches", .details = "{\"items\":[]}" },
     .{ .name = "read", .has = "\"region\":6", .text = "function alpha · a.zig:5-7 · 3 lines", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
     .{ .name = "read", .has = "\"region\":90", .text = "a.zig:90 is outside every definition", .failed = true },
-    .{ .name = "read", .has = "\"outline\":true", .text = "path: a.zig\nsummary: 3 definitions, 7 lines (zig)", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"S\",\"kind\":\"struct\",\"first\":1,\"last\":3,\"depth\":0},{\"path\":\"a.zig\",\"name\":\"go\",\"kind\":\"method\",\"first\":2,\"last\":2,\"depth\":1},{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
+    .{ .name = "read", .has = "\"path\":\"src\"", .text = "summary: 2 definitions in 2 files under src", .details = "{\"path\":\"src\",\"items\":[{\"path\":\"src/a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0},{\"path\":\"src/b.zig\",\"name\":\"beta\",\"kind\":\"function\",\"first\":1,\"last\":3,\"depth\":0}]}" },
+    .{ .name = "read", .has = "\"outline\":true", .text = "summary: 3 definitions in a.zig (7 lines, zig)", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"S\",\"kind\":\"struct\",\"first\":1,\"last\":3,\"depth\":0},{\"path\":\"a.zig\",\"name\":\"go\",\"kind\":\"method\",\"first\":2,\"last\":2,\"depth\":1},{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
     .{ .name = "grep", .has = "\\\\bS\\\\.go\\\\b", .text = "a.zig:6: S.go();  [in alpha 5-7: fn alpha() void {]", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"S.go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}}]}" },
     .{ .name = "grep", .has = "\"literal\":true", .text = "3 hits", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"go\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}},{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}},{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"truncated\":false}" },
     .{ .name = "check", .has = "a.zig", .text = "1 error", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":1}]}", .failed = true },
@@ -204,9 +205,11 @@ test "codemode helpers: region reads the definition that holds the line" {
 
 test "codemode helpers: outline lists the definitions and keeps the kinds asked for" {
     try expect_cases(&.{
-        .{ .source = "local r = outline{path='a.zig'} return tostring(r)..' | '..#r.items", .text = "path: a.zig\nsummary: 3 definitions, 7 lines (zig) | 3", .calls = "read {\"outline\":true,\"path\":\"a.zig\"}\n" },
+        .{ .source = "local r = outline{path='a.zig'} return tostring(r)..' | '..#r.items", .text = "summary: 3 definitions in a.zig (7 lines, zig) | 3", .calls = "read {\"outline\":true,\"path\":\"a.zig\"}\n" },
         .{ .source = "local r = outline{path='a.zig', kinds={'function','method'}} return tostring(r)..'|'..#r.items", .text = "\"a.zig\"[2]{lines,kind,name}:\n  2-2,method,go\n  5-7,function,alpha\n|2" },
         .{ .source = "return tostring(outline{path='a.zig', kinds='test'})", .text = "a.zig: no definition of those kinds\n" },
+        // Only the first group has the field header.
+        .{ .source = "return tostring(outline{path='src', kinds='function'})", .text = "\"src/a.zig\"[1]{lines,kind,name}:\n  5-7,function,alpha\n\"src/b.zig\"[1]:\n  1-3,function,beta\n" },
         .{ .source = "return select(2, pcall(outline, {path='a.zig', kinds='fn'}))", .text = "outline: unknown kind fn; kinds: function, method, procedure, type, class, constant, test, module, macro, heading, struct, enum, union, interface, variable, section" },
     });
 }

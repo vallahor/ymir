@@ -89,7 +89,7 @@ fn ending_of(syntax: Syntax) Ending {
 }
 
 pub const LineFinder = struct {
-    const VTABLE: Finder.VTable = .{ .defs = defs_entry, .refs = refs_entry };
+    const VTABLE: Finder.VTable = .{ .defs = defs_entry, .refs = refs_entry, .knows = knows_entry };
 
     pub fn finder(line_finder: *LineFinder) Finder {
         return .{ .context = line_finder, .vtable = &VTABLE };
@@ -105,6 +105,11 @@ pub const LineFinder = struct {
         _ = context;
         const syntax = syntax_of(path) orelse return null;
         return try refs(arena, syntax, data, name);
+    }
+
+    fn knows_entry(context: *anyopaque, path: []const u8) bool {
+        _ = context;
+        return syntax_of(path) != null;
     }
 };
 

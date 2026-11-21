@@ -1117,6 +1117,7 @@ fn lua_outline(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
     var group: std.ArrayList(u8) = .empty;
     var group_path: []const u8 = "";
     var group_count: u32 = 0;
+    var groups: u32 = 0;
     var kept_count: i64 = 0;
     const count: i64 = if (items.kind == .table) value.raw_len(&ev.o, items.u.t) else 0;
     var i: i64 = 1;
@@ -1128,7 +1129,8 @@ fn lua_outline(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
         if (!kinds.contains(kind)) continue;
         const item_path = try text_of(ev, get(ev, item.u.t, "path"));
         if (group_count > 0 and !std.mem.eql(u8, item_path, group_path)) {
-            try text.print(ev.arena, "\"{s}\"[{d}]{{lines,kind,name}}:\n{s}", .{ group_path, group_count, group.items });
+            try write_group(ev.arena, &text, group_path, group_count, groups == 0, group.items);
+            groups += 1;
             group.clearRetainingCapacity();
             group_count = 0;
         }
@@ -1140,9 +1142,14 @@ fn lua_outline(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
         kept_count += 1;
         try set_at(ev, kept, kept_count, item);
     }
-    if (group_count > 0) try text.print(ev.arena, "\"{s}\"[{d}]{{lines,kind,name}}:\n{s}", .{ group_path, group_count, group.items });
+    if (group_count > 0) try write_group(ev.arena, &text, group_path, group_count, groups == 0, group.items);
     if (kept_count == 0) try text.print(ev.arena, "{s}: no definition of those kinds\n", .{try text_of(ev, path)});
     return answer_of(c, try value.str_copy(&ev.o, ev.arena, text.items), value.table_value(kept));
+}
+
+/// One file's rows as a folder outline shows them: only the first group has the field header.
+fn write_group(arena: Allocator, text: *std.ArrayList(u8), path: []const u8, count: u32, first: bool, rows: []const u8) Allocator.Error!void {
+    try text.print(arena, "\"{s}\"[{d}]{s}:\n{s}", .{ path, count, if (first) "{lines,kind,name}" else "", rows });
 }
 
 fn kind_of(c: Call, v: Value) LuaFailure!DefKind {

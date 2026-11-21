@@ -318,13 +318,10 @@ fn outline_file(arena: Allocator, source: Source, structured: bool) Allocator.Er
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     const count = source.entries.len;
-    w.print("path: {s}\nsummary: {d} {s}, {d} lines ({s})\n", .{
-        source.shown, count, if (count == 1) "definition" else "definitions", source.lines.len, source.language orelse NO_GRAMMAR_LABEL,
-    }) catch return error.OutOfMemory;
-    if (count > 0) {
-        w.print("symbols[{d}]{{lines,kind,name}}:\n", .{count}) catch return error.OutOfMemory;
-        write_rows(w, source.entries) catch return error.OutOfMemory;
-    }
+    w.print("summary: {d} {s} in {s} (", .{ count, if (count == 1) "definition" else "definitions", source.shown }) catch return error.OutOfMemory;
+    if (source.lines.len > 0) w.print("{d} lines, ", .{source.lines.len}) catch return error.OutOfMemory;
+    w.print("{s})\nshown: all\nsymbols[{d}]{{lines,kind,name}}:\n", .{ source.language orelse NO_GRAMMAR_LABEL, count }) catch return error.OutOfMemory;
+    write_rows(w, source.entries) catch return error.OutOfMemory;
     const details = if (structured) try to_json(arena, .{ .path = source.shown, .items = try items_of(arena, source.entries) }) else "";
     return .{ .text = out.written(), .details_json = details };
 }
@@ -335,10 +332,15 @@ fn folder_outline(arena: Allocator, context: *const files.Context, finder: Finde
     var shown_files: std.ArrayList([]const Entry) = .empty;
     var all: std.ArrayList(Entry) = .empty;
     var bytes: usize = 0;
-    var stopped = walked.truncated;
-    for (walked.files.items) |relative| {
-        if (shown_files.items.len >= OUTLINE_FILES_MAX or bytes > files.READ_TEXT_MAX) {
-            stopped = true;
+    // The code files read, and all the code files under the folder (more when a cap cut the list).
+    var read_count: usize = 0;
+    var code_total: usize = 0;
+    for (walked.files.items, 0..) |relative, index| {
+        if (read_count >= OUTLINE_FILES_MAX or bytes > files.READ_TEXT_MAX) {
+            code_total = read_count;
+            for (walked.files.items[index..]) |rest| {
+                if (finder.knows(rest)) code_total += 1;
+            }
             break;
         }
         var scratch_state: std.heap.ArenaAllocator = .init(arena);
@@ -348,6 +350,7 @@ fn folder_outline(arena: Allocator, context: *const files.Context, finder: Finde
         const data = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX) catch continue;
         if (data.len > files.GREP_FILE_BYTES_MAX or files.has_nul(data)) continue;
         const defs = (try finder.defs(scratch, file_full, data)) orelse continue;
+        read_count += 1;
         if (defs.len == 0) continue;
         const shown = try std.mem.concat(arena, u8, &.{ prefix, relative });
         const entries = try entries_of(scratch, shown, defs, 0);
@@ -366,16 +369,20 @@ fn folder_outline(arena: Allocator, context: *const files.Context, finder: Finde
     const shown_dir = files.display(context, full);
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    write_folder_outline(w, shown_dir, shown_files.items, all.items.len, stopped) catch return error.OutOfMemory;
-    const details = if (structured) try to_json(arena, .{ .path = shown_dir, .items = try items_of(arena, all.items), .truncated = stopped }) else "";
+    write_folder_outline(w, shown_dir, shown_files.items, all.items.len, read_count, code_total) catch return error.OutOfMemory;
+    const details = if (structured) try to_json(arena, .{ .path = shown_dir, .items = try items_of(arena, all.items), .truncated = walked.truncated or code_total > read_count }) else "";
     return .{ .text = out.written(), .details_json = details };
 }
 
-fn write_folder_outline(w: *Writer, shown_dir: []const u8, groups: []const []const Entry, total: usize, stopped: bool) Writer.Error!void {
+/// `read_count`: the code files read; `code_total`: the code files under the folder when a cap
+/// stopped the reads, else 0.
+fn write_folder_outline(w: *Writer, shown_dir: []const u8, groups: []const []const Entry, total: usize, read_count: usize, code_total: usize) Writer.Error!void {
     try w.print("summary: {d} {s} in {d} {s} under {s}\n", .{
         total, if (total == 1) "definition" else "definitions", groups.len, if (groups.len == 1) "file" else "files", shown_dir,
     });
-    if (stopped) try w.print("note: the outline stopped at {d} files; a narrower path lists the rest\n", .{groups.len});
+    if (code_total > read_count) {
+        try w.print("shown: {d} of {d} code files (path= a subfolder or a file narrows)\n", .{ read_count, code_total });
+    } else try w.writeAll("shown: all\n");
     for (groups, 0..) |entries, index| {
         try model_text.key(w, entries[0].path);
         try w.print("[{d}]", .{entries.len});
@@ -867,8 +874,8 @@ test "read defs: outline=true lists a file's definitions, nested by depth" {
     defer fixture.deinit();
     const result = try fixture.call(files.read, "{\"path\":\"src/a.zig\",\"outline\":true}", false);
     try testing.expectEqualStrings(
-        \\path: src/a.zig
-        \\summary: 4 definitions, 11 lines (zig)
+        \\summary: 4 definitions in src/a.zig (11 lines, zig)
+        \\shown: all
         \\symbols[4]{lines,kind,name}:
         \\  1-1,variable,std
         \\  3-5,function,run
@@ -885,6 +892,7 @@ test "read defs: outline=true on a folder groups the definitions per file" {
     const result = try fixture.call(files.read, "{\"path\":\"src\",\"outline\":true}", false);
     try testing.expectEqualStrings(
         \\summary: 5 definitions in 2 files under src
+        \\shown: all
         \\"src/a.zig"[4]{lines,kind,name}:
         \\  1-1,variable,std
         \\  3-5,function,run
@@ -894,6 +902,20 @@ test "read defs: outline=true on a folder groups the definitions per file" {
         \\  1-3,function,caller
         \\
     , result.text);
+    // A file with no definitions is read but has no group.
+    try fixture.put("src/c.zig", "\n");
+    const empty = try fixture.call(files.read, "{\"path\":\"src/c.zig\",\"outline\":true}", false);
+    try testing.expectEqualStrings("summary: 0 definitions in src/c.zig (1 lines, zig)\nshown: all\nsymbols[0]{lines,kind,name}:\n", empty.text);
+    // Past 20 code files: the files read of all the code files, and no group for a file the
+    // finder does not read.
+    for (0..22) |index| {
+        var path_buffer: [32]u8 = undefined;
+        try fixture.put(try std.fmt.bufPrint(&path_buffer, "src/d{d:0>2}.zig", .{index}), "fn d() void {}\n");
+    }
+    try fixture.put("src/notes.bin", "x\n");
+    const capped = try fixture.call(files.read, "{\"path\":\"src\",\"outline\":true}", false);
+    try testing.expect(std.mem.startsWith(u8, capped.text, "summary: 22 definitions in 19 files under src\nshown: 20 of 25 code files (path= a subfolder or a file narrows)\n\"src/a.zig\"[4]{lines,kind,name}:\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, capped.text, "{lines,kind,name}"));
 }
 
 test "read defs: symbol= shows the definition's numbered lines" {

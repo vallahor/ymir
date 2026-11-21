@@ -1830,7 +1830,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     // scout: the definition of alpha from the tree-sitter finder.
     try testing.expect(std.mem.find(u8, output, "5-7,function,alpha") != null);
     // read outline=true: the file's definitions, the method nested in its struct.
-    try testing.expect(std.mem.find(u8, output, "summary: 3 definitions, 7 lines (zig)") != null);
+    try testing.expect(std.mem.find(u8, output, "summary: 3 definitions in a.zig (7 lines, zig)\nshown: all\n") != null);
     // lsp: the fake language server answers the hover.
     try testing.expect(std.mem.find(u8, output, "fake hover at 0:3") != null);
 }
