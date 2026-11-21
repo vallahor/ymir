@@ -41,7 +41,7 @@ header cannot differ.
   server refuses the library before any other call when `struct_size` is smaller than its own `sizeof(ymir_plugin_api)`,
   when `abi_major` is not `YMIR_PLUGIN_ABI_MAJOR`, when `abi_minor` is later than the minor it reads, when
   `contract_major` is not `YMIR_PLUGIN_CONTRACT_MAJOR`, or when a function is NULL
-  (`server/src/plugin/native_plugin.zig:api_refusal`). A later minor only appends fields.
+  (`server/src/plugin/native_plugin.zig:check_api`). A later minor only appends fields.
 - **Functions.** `create(config, &plugin_ctx)` makes your private context from the configuration (a JSON object).
   `invoke(plugin_ctx, operation, input, config, emit, emit_ctx)` runs one operation. `destroy(plugin_ctx)` frees the
   context. Return 0 on success.
@@ -81,7 +81,7 @@ limit of 64 MiB and at most 256 harness calls.
 1. **Package.** A package is a folder with `plugin.json` at its root:
    `{"id","version","contract":1,"experimental":true,"runtime":"lua"|"native","entry","modules","roles"}`.
    `modules` is for Lua only. A manifest with an unknown field is refused. Every path stays inside the package; a
-   symbolic link in a path is refused (`server/src/plugin/package.zig:path_refusal`). On Windows, packages do not
+   symbolic link in a path is refused (`server/src/plugin/package.zig:check_path`). On Windows, packages do not
    load yet: the server refuses them.
 2. **Install, trust and enable.** A package runs only after the user trusts and enables it for the working tree.
    Opening a repository never runs its plugin files (`server/src/plugin/host.zig`).
