@@ -343,6 +343,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // The session's tools: every shell in the OS sandbox, its network through the proxy. It
     // outlives the agent (its defer runs after the one of `models`).
     const shell_env = try env_of(arena, init.environ_map);
+    var sandbox_guard = guard_module.detect(gpa, io, system_clock.clock(), .native());
+    try guard_module.add_ps(&sandbox_guard, arena, gpa, io, system_clock.clock(), folders.home);
     var session_tools: SessionTools = undefined;
     session_tools.start(gpa, io, system_clock.clock(), arena, .{
         .root = if (worker_run != null) launch else root,
@@ -353,7 +355,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .stack = &loaded.stack,
         .spill_dir = try std.fs.path.join(arena, &.{ session_folder, "spill" }),
         .spill_run = @intCast(@max(system_clock.clock().wall_ms(), 0)),
-        .guard = guard_module.detect(gpa, io, system_clock.clock(), .native()),
+        .guard = sandbox_guard,
         .bash = try procs_module.find_bash(arena, io, shell_env) orelse "",
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_tools.deinit(gpa, io);

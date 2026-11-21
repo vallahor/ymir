@@ -19,6 +19,13 @@ pub const REFUSED = "Operation not permitted";
 /// name lookups. The proxy resolves names.
 const DNS_SERVICE = "com.apple.mDNSResponder";
 const DNS_SOCKET = "/private/var/run/mDNSResponder";
+/// Seatbelt refuses to exec a setuid program from inside a sandbox, and no profile rule allows
+/// it. `/bin/ps` is one, and scripts need it (process groups, start times). Inside the sandbox a
+/// command finds an ad hoc signed copy first on PATH: without the setuid bit it sees the user's
+/// own processes. The copy is made once, in this folder of the user's home.
+pub const PS_FOLDER = [_][]const u8{ "Library", "Caches", "ymir", "sandbox-bin" };
+/// The shell line that puts its `$0` first on PATH, then runs the command.
+const PATH_FIRST = "PATH=\"$0:$PATH\" exec \"$@\"";
 
 /// Writes the SBPL text of a profile.
 pub fn write_profile(w: *Writer, profile: *const Profile) Writer.Error!void {
@@ -101,15 +108,18 @@ fn write_siblings(w: *Writer, path: []const u8) Writer.Error!void {
     try w.writeAll("\\.[^/]*$\")");
 }
 
-/// The argv that runs `argv` under the profile.
-pub fn wrap(arena: std.mem.Allocator, profile: *const Profile, argv: []const []const u8) error{OutOfMemory}![]const []const u8 {
+/// The argv that runs `argv` under the profile. `ps_dir` (empty: none) goes first on PATH.
+pub fn wrap(arena: std.mem.Allocator, profile: *const Profile, argv: []const []const u8, ps_dir: []const u8) error{OutOfMemory}![]const []const u8 {
     var text: Writer.Allocating = .init(arena);
     write_profile(&text.writer, profile) catch return error.OutOfMemory;
-    const out = try arena.alloc([]const u8, argv.len + 3);
+    const path_first = [_][]const u8{ "/bin/bash", "-c", PATH_FIRST, ps_dir };
+    const extra: usize = if (ps_dir.len > 0) path_first.len else 0;
+    const out = try arena.alloc([]const u8, argv.len + 3 + extra);
     out[0] = SANDBOX_EXEC;
     out[1] = "-p";
     out[2] = text.written();
-    @memcpy(out[3..], argv);
+    @memcpy(out[3..][0..extra], path_first[0..extra]);
+    @memcpy(out[3 + extra ..], argv);
     return out;
 }
 
@@ -186,11 +196,21 @@ test "sandbox seatbelt: quoting and the wrapped argv" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const profile: Profile = .{ .write_roots = &.{"/w"}, .net = .{ .mode = .off } };
-    const argv = try wrap(arena_state.allocator(), &profile, &.{ "/bin/bash", "-s" });
+    const argv = try wrap(arena_state.allocator(), &profile, &.{ "/bin/bash", "-s" }, "");
     try testing.expectEqual(@as(usize, 5), argv.len);
     try testing.expectEqualStrings(SANDBOX_EXEC, argv[0]);
     try testing.expectEqualStrings("-p", argv[1]);
     try testing.expect(std.mem.startsWith(u8, argv[2], "(version 1)"));
     try testing.expectEqualStrings("/bin/bash", argv[3]);
     try testing.expectEqualStrings("-s", argv[4]);
+
+    // With the ps folder: a shell puts it first on PATH and runs the command in its place.
+    const with_ps = try wrap(arena_state.allocator(), &profile, &.{ "/bin/bash", "-s" }, "/h/ps");
+    try testing.expectEqual(@as(usize, 9), with_ps.len);
+    try testing.expectEqualStrings("/bin/bash", with_ps[3]);
+    try testing.expectEqualStrings("-c", with_ps[4]);
+    try testing.expectEqualStrings("PATH=\"$0:$PATH\" exec \"$@\"", with_ps[5]);
+    try testing.expectEqualStrings("/h/ps", with_ps[6]);
+    try testing.expectEqualStrings("/bin/bash", with_ps[7]);
+    try testing.expectEqualStrings("-s", with_ps[8]);
 }
