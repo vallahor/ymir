@@ -185,6 +185,11 @@ const GATE_RUNNING =
     \\{"state":"running","ms":2500,"job":"g2","output":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\n3 passed\n\n@@ymir-gate-end 2 0 4\n@@ymir-gate 3 command - names_check\nchecking\n"}
 ;
 
+/// The gate job whose runner step wrote its own log: the start line names it.
+const GATE_LOG =
+    \\{"exit":1,"state":"ended","ms":5000,"job":"g4","output":"@@ymir-gate 1 tests /tmp/g4.log tests\nFAIL t1\n\n@@ymir-gate-end 1 1 4\n"}
+;
+
 /// The gate job that hit its time limit in its first step.
 const GATE_TIMED_OUT =
     \\{"state":"timeout","ms":9000,"job":"g3","output":"@@ymir-gate 1 command - build\nbuilding\n"}
@@ -211,6 +216,7 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, s
     if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g3\"")) return .{ .text = "job 3 timed out", .details_json = GATE_TIMED_OUT, .failed = true };
     if (eql(u8, name, "bash") and structured and has(args, "\"background\":true")) return .{ .text = "job 1 started", .details_json = "{\"job\":\"g1\",\"state\":\"running\"}" };
     if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g2\"")) return .{ .text = "job 2 running", .details_json = GATE_RUNNING };
+    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g4\"")) return .{ .text = "job 4 ended", .details_json = GATE_LOG, .failed = true };
     if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g1\"")) return .{ .text = "job 1 ended", .details_json = GATE_ENDED, .failed = true };
     if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"./test.sh")) return ran(1, 40, "FAIL t1\nmore detail");
     if (eql(u8, name, "bash") and structured and has(args, "headless_check.sh testdata")) return .{ .text = "FAIL testdata/headless/a.txt", .details_json = HEADLESS_FAILED, .failed = true };
@@ -430,4 +436,19 @@ test "codemode vm_golden: gate names a job that did not start and the state of a
     const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS });
     try testing.expect(std.mem.startsWith(u8, result.text, "gate: the background job did not start: bash is busy\n"));
     try testing.expect(std.mem.find(u8, result.text, "\ngate: FAIL at build (1 of 3 steps ran)\nthe job g3: timeout\nbuild FAIL") != null);
+}
+
+test "codemode vm_golden: a gate runner step reads its report from the log its start line names" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"/tmp/g4.log\":\"FAIL t9\\nwhole detail\\n\"}", .{});
+    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, ""), .files = files };
+    var desk: Desk = .{ .fake = &fake };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const code = "local s = gate{job = 'g4'}.steps[1] text(s.spill) text(s.exit) text(s.tail)";
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS });
+    try testing.expect(std.mem.startsWith(u8, result.text, "/tmp/g4.log\n1\n"));
+    try testing.expect(std.mem.find(u8, result.text, "t9") != null);
+    try testing.expect(std.mem.find(u8, fake.calls.items, "/tmp/g4.log") != null);
 }
