@@ -44,6 +44,8 @@ const net = @import("../sandbox/net.zig");
 const proxy_module = @import("../sandbox/proxy.zig");
 const policy_layers = @import("../policy/layers.zig");
 const policy_action = @import("../policy/action.zig");
+const mcp = @import("../mcp/root.zig");
+const store = @import("../store/store.zig");
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]\n";
 const IS_WINDOWS = builtin.os.tag == .windows;
@@ -167,6 +169,22 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .bash = try procs_module.find_bash(arena, io, shell_env) orelse "",
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_tools.deinit(gpa, io);
+    // The MCP servers the user trusted for this project. They outlive the agent, which calls
+    // their tools (the defer of `models` runs first).
+    var mcp_stop: std.atomic.Value(bool) = .init(false);
+    const mcp_servers = start_mcp(gpa, io, system_clock.clock(), arena, .{
+        .layout = &layout,
+        .os = os,
+        .root = root,
+        .environ = shell_env,
+        .session_tools = &session_tools,
+    }, &mcp_stop);
+    defer if (mcp_servers) |servers| {
+        servers.deinit();
+        gpa.destroy(servers);
+    };
+    var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), if (mcp_servers) |servers| try servers.listed(arena) else &.{});
+    for (mcp_set.refused) |line| std.log.warn("mcp: a tool is left out: {s}", .{line});
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
     const wants_fake = if (parsed.backend) |backend| std.mem.eql(u8, backend, "fake") else false;
@@ -183,7 +201,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .keepwarm = !std.mem.eql(u8, init.environ_map.get("YMIR_KEEPWARM") orelse "1", "0"),
     });
     defer models.deinit();
-    models.tools = session_tools.tools();
+    models.tools = mcp_set.tools();
     models.set_gate(gate.agent_gate());
     // The model at the start; the runner gives the model in force again before each turn.
     {
@@ -504,6 +522,54 @@ const Models = struct {
     }
 };
 
+const McpInputs = struct {
+    layout: *const paths.StateLayout,
+    os: paths.Os,
+    root: []const u8,
+    environ: []const []const u8,
+    session_tools: *SessionTools,
+};
+
+/// Starts the trusted and enabled MCP servers of `root` from `<state>/mcp.db`, under the
+/// session's sandbox. Null: no store, no server, or the store is not safe to use. A server
+/// that does not start is logged and left out; the session goes on.
+fn start_mcp(gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, inputs: McpInputs, stop: *const std.atomic.Value(bool)) ?*mcp.servers.Servers {
+    const path = inputs.layout.file(arena, inputs.os, mcp.config.STORE_FILE) catch return null;
+    std.Io.Dir.cwd().access(io, path, .{}) catch return null;
+    const path_z = arena.dupeSentinel(u8, path, 0) catch return null;
+    var refusal: store.Refusal = .{};
+    var db = mcp.config.open_store(path_z, &refusal) catch |err| {
+        std.log.warn("mcp: the store {s} is not used: {t}", .{ path, err });
+        return null;
+    };
+    defer db.close();
+    const rows = mcp.config.load_enabled(arena, db, inputs.root) catch return null;
+    if (rows.len == 0) return null;
+    var configs: [mcp.config.CONFIGS_MAX]mcp.config.Server = undefined;
+    var count: usize = 0;
+    for (rows) |row| {
+        configs[count] = mcp.config.parse(arena, row.id, row.config, inputs.environ) catch |err| {
+            std.log.warn("mcp: the server {s} is not started: {s}", .{ row.id, mcp.protocol.error_text(err) });
+            continue;
+        };
+        count += 1;
+    }
+    const servers = gpa.create(mcp.servers.Servers) catch return null;
+    const session_tools = inputs.session_tools;
+    const sandbox: mcp.stdio.Sandbox = .{
+        .guard = &session_tools.guard,
+        .profile = if (session_tools.profiles[0]) |*profile| profile else null,
+    };
+    servers.start(gpa, io, clock, configs[0..count], sandbox, .{}, stop) catch {
+        gpa.destroy(servers);
+        return null;
+    };
+    for (servers.entries[0..servers.count]) |entry| {
+        if (entry.state != .ready) std.log.warn("mcp: the server {s} did not start: {s}", .{ entry.id, entry.why });
+    }
+    return servers;
+}
+
 /// The most environment entries a shell gets.
 const ENV_MAX = 4096;
 
@@ -529,6 +595,8 @@ const SessionTools = struct {
     proxy: proxy_module.Proxy,
     proxy_on: bool,
     profiles: [1]?profile_module.Profile,
+    /// The sandbox of the MCP stdio servers too.
+    guard: guard_module.Guard,
     harness: Harness,
 
     const Inputs = struct {
@@ -582,6 +650,7 @@ const SessionTools = struct {
         });
         const sandbox = (try settings_layers.merge(arena, inputs.stack, "sandbox")).value orelse "\"on\"";
         session_tools.profiles = .{if (guard_module.profile_for(sandbox, &profile) != null) profile else null};
+        session_tools.guard = inputs.guard;
         try session_tools.harness.init(.{
             .gpa = gpa,
             .io = io,
