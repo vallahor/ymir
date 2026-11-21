@@ -31,6 +31,22 @@ pub const Approval = struct {
     question: []const u8,
     /// The audit row of the ask (0: none): the runner records the answer there.
     audit_id: i64 = 0,
+    /// The asked actions as `<kind> <target>`: what a session or project answer grants.
+    asked: []const []const u8 = &.{},
+};
+
+/// Where the user's session and project grants go: the policy check that the next calls
+/// meet. `none` keeps nothing, so such an answer allows only the asked call.
+pub const GrantSink = struct {
+    context: ?*anyopaque = null,
+    grant_fn: ?*const fn (context: ?*anyopaque, entry: []const u8) error{OutOfMemory}!void = null,
+
+    pub const none: GrantSink = .{};
+
+    pub fn grant(sink: GrantSink, entry: []const u8) error{OutOfMemory}!void {
+        const grant_fn = sink.grant_fn orelse return;
+        return grant_fn(sink.context, entry);
+    }
 };
 
 /// A tool call as the model makes it.

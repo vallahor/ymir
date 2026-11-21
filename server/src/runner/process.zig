@@ -21,6 +21,7 @@ const errors = @import("../wire/errors.zig");
 const loop_module = @import("../loop/loop.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const policy_gate = @import("../policy/gate.zig");
+const settings_layers = @import("../settings/layers.zig");
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]\n";
 const IS_WINDOWS = builtin.os.tag == .windows;
@@ -110,6 +111,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const policy = try policy_gate.load_settings(gpa, &loaded.stack, roots, init.environ_map.get("YMIR_SECURITY"), .main);
     var gate: policy_gate.PolicyGate = .init(gpa, policy, .main, system_clock.clock());
     defer gate.deinit();
+    // The grants of earlier session and project answers hold from the start.
+    for (try settings_layers.grants_of(arena, &loaded.stack, "policy_grants")) |entry| try gate.grant(entry);
     var fake: FakeAgent = .init(gpa);
     defer fake.deinit();
     fake.gate = gate.agent_gate();
@@ -120,6 +123,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .settings_files = settings_files,
         .agent = fake.agent(),
         .clock = system_clock.clock(),
+        .grants = gate.grant_sink(),
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {

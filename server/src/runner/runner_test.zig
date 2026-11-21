@@ -314,7 +314,7 @@ test "runner: an ask opens request/approval; the first answer resolves it, a lat
     try testing.expectEqual(@as(usize, 1), count(opened, "\"type\":\"request.opened\""));
     try testing.expectEqual(@as(usize, 1), count(opened, "\"id\":1,\"method\":\"request/approval\""));
     // request.opened and request/approval carry the same request.
-    try testing.expectEqual(@as(usize, 2), count(opened, "\"available_decisions\":[\"once\",\"deny\"]"));
+    try testing.expectEqual(@as(usize, 2), count(opened, "\"available_decisions\":[\"once\",\"session\",\"project\",\"deny\"]"));
     try testing.expectEqual(@as(usize, 0), count(opened, "\"type\":\"turn.completed\""));
     const request = try testing.allocator.dupe(u8, runner.open_request());
     defer testing.allocator.free(request);
@@ -376,6 +376,76 @@ test "runner: request/respond deny refuses the call; an interrupt cancels an ope
     try testing.expectEqual(@as(usize, 1), count(cancelled, "\"status\":\"interrupted\""));
     try testing.expect(!runner.busy());
     try testing.expectEqualStrings("", runner.open_request());
+}
+
+fn respond(runner: *Runner, id: u32, decision: []const u8) !void {
+    var buffer: [256]u8 = undefined;
+    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"{s}\"}}}}", .{ id, runner.open_request(), decision }));
+}
+
+fn start_turn(runner: *Runner, id: u32) !void {
+    var buffer: [160]u8 = undefined;
+    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"go\"}}}}}}", .{id}));
+    try run_turn(runner);
+}
+
+test "runner: an allow_session answer leaves that action out of the next refusal and the next card" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec git push *\"},{\"ask\":\"exec npm publish *\"},{\"deny\":\"exec rm *\"}]}"}, .{ .project = fixture.root, .workspace = fixture.root });
+    var gate: policy_gate.PolicyGate = .init(testing.allocator, policy, .main, fixture.clock.clock());
+    defer gate.deinit();
+    fixture.fake.gate = gate.agent_gate();
+    fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"git push\"}" };
+    const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "session.json" });
+    defer testing.allocator.free(session_file);
+    var options = fixture.options(fixture.root, null);
+    options.settings_files.session = session_file;
+    options.grants = gate.grant_sink();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    gate.db = runner.writer.db;
+
+    // The card; the answer is "session": the call runs and the grant is stored.
+    try start_turn(&runner, 1);
+    try testing.expect(runner.open_request().len > 0);
+    try respond(&runner, 2, "session");
+    try run_turn(&runner);
+    const granted = try fixture.take();
+    defer testing.allocator.free(granted);
+    try testing.expect(count(granted, "fake tool ran: bash") >= 1);
+    try testing.expectEqual(@as(usize, 1), count(granted, "\"type\":\"settings.updated\""));
+    const stored = try std.Io.Dir.cwd().readFileAlloc(testing.io, session_file, testing.allocator, .limited(4096));
+    defer testing.allocator.free(stored);
+    try testing.expect(std.mem.find(u8, stored, "\"policy_grants\"") != null);
+    try testing.expect(std.mem.find(u8, stored, "\"exec git push\"") != null);
+
+    // The same call again: no card.
+    try start_turn(&runner, 3);
+    const again = try fixture.take();
+    defer testing.allocator.free(again);
+    try testing.expectEqual(@as(usize, 0), count(again, "\"type\":\"request.opened\""));
+    try testing.expect(count(again, "fake tool ran: bash") >= 1);
+
+    // The next card names only the other asked action.
+    fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"git push && npm publish\"}" };
+    try start_turn(&runner, 4);
+    const card = try fixture.take();
+    defer testing.allocator.free(card);
+    try testing.expectEqual(@as(usize, 1), count(card, "\"type\":\"request.opened\""));
+    try testing.expect(count(card, "exec npm publish (rule") >= 1);
+    try testing.expectEqual(@as(usize, 0), count(card, "git push"));
+    try respond(&runner, 5, "deny");
+    try run_turn(&runner);
+
+    // The next refusal names the deny rule and leaves the granted action out.
+    fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"rm a; git push\"}" };
+    testing.allocator.free(try fixture.take());
+    try start_turn(&runner, 6);
+    const refused = try fixture.take();
+    defer testing.allocator.free(refused);
+    try testing.expect(count(refused, "deny exec rm *") >= 1);
+    try testing.expectEqual(@as(usize, 0), count(refused, "git push"));
 }
 
 test "runner: session_start picks the working folder; session/read reports it and the root" {

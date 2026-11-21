@@ -28,24 +28,50 @@ pub const PolicyGate = struct {
     /// The worker id of the audit rows; empty for the main session.
     run: []const u8 = "",
     resolver: check_module.Resolver = .{},
-    /// The asked actions the user allowed for the session or the project; the default has none.
-    grants: check_module.Grants = .{},
+    /// The asked actions the user allowed for the session or the project (`policy_grants`
+    /// entries, `<kind> <target>`), each once, at most `check_module.GRANTS_MAX`. The list and
+    /// its strings live in `grant_arena`.
+    granted: std.ArrayList([]const u8) = .empty,
+    grant_arena: std.heap.ArenaAllocator,
     /// The texts of the last check.
     arena: std.heap.ArenaAllocator,
 
     /// Takes `policy`; `deinit` frees it.
     pub fn init(gpa: std.mem.Allocator, policy: Policy, session: check_module.Session, clock: Clock) PolicyGate {
-        return .{ .policy = policy, .session = session, .clock = clock, .arena = .init(gpa) };
+        return .{ .policy = policy, .session = session, .clock = clock, .grant_arena = .init(gpa), .arena = .init(gpa) };
     }
 
     pub fn deinit(gate: *PolicyGate) void {
         gate.arena.deinit();
+        gate.grant_arena.deinit();
         gate.policy.deinit();
         gate.* = undefined;
     }
 
     pub fn agent_gate(gate: *PolicyGate) agent_module.Gate {
         return .{ .context = gate, .check_fn = check_call };
+    }
+
+    /// Adds one grant for the next checks. At `GRANTS_MAX` the grant is not kept: the action
+    /// keeps asking, the safe side.
+    pub fn grant(gate: *PolicyGate, entry: []const u8) std.mem.Allocator.Error!void {
+        for (gate.granted.items) |item| {
+            if (std.mem.eql(u8, item, entry)) return;
+        }
+        if (gate.granted.items.len >= check_module.GRANTS_MAX) return;
+        const arena = gate.grant_arena.allocator();
+        try gate.granted.ensureUnusedCapacity(arena, 1);
+        gate.granted.appendAssumeCapacity(try arena.dupe(u8, entry));
+    }
+
+    /// The seam the runner gives a session or project answer to.
+    pub fn grant_sink(gate: *PolicyGate) agent_module.GrantSink {
+        return .{ .context = gate, .grant_fn = grant_entry };
+    }
+
+    fn grant_entry(context: ?*anyopaque, entry: []const u8) std.mem.Allocator.Error!void {
+        const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+        return gate.grant(entry);
     }
 
     fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
@@ -58,12 +84,19 @@ pub const PolicyGate = struct {
         _ = gate.arena.reset(.retain_capacity);
         const arena = gate.arena.allocator();
         const call: check_module.Call = .{ .tool = tool_call.name, .args = tool_call.args, .id = tool_call.id };
-        const outcome = try check_module.check(arena, &gate.policy, call, gate.session, gate.resolver, gate.grants);
+        const list: check_module.GrantList = .{ .items = gate.granted.items };
+        const outcome = try check_module.check(arena, &gate.policy, call, gate.session, gate.resolver, list.grants());
         if (outcome.decision == .allow) return .allow;
         const audit_id = try gate.write_audit(arena, call, &outcome);
         if (outcome.decision == .deny) return .{ .deny = outcome.text };
         assert(gate.session == .main);
-        return .{ .ask = .{ .call_id = tool_call.id, .question = outcome.text, .audit_id = audit_id } };
+        assert(outcome.verdicts.len == outcome.actions.len);
+        var asked: std.ArrayList([]const u8) = .empty;
+        for (outcome.actions, outcome.verdicts) |item, verdict| {
+            if (verdict.decision != .ask) continue;
+            try asked.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ action.kind_word(item.kind), item.target }));
+        }
+        return .{ .ask = .{ .call_id = tool_call.id, .question = outcome.text, .audit_id = audit_id, .asked = asked.items } };
     }
 
     /// Best effort: a failed insert loses the row and nothing else.
