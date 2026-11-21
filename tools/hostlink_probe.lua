@@ -4,7 +4,7 @@
 --
 -- BIN is the ymir-server binary under test. Each case starts `BIN fake-provider`, then a host with a private HOME
 -- and `--state` root under /tmp, connects to its socket and drives sessions with the wire methods. Nothing of the
--- user's ~/.ymir is read or written. Cases: turn stop reopen approve (default: all). The other probe cases need
+-- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan (default: all). The other probe cases need
 -- workers (workers, parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
 -- fallback, sidebar, endtrash, btw, fork, oracle, two, codemode, engine, order, stream); the script prints them as
 -- skipped. Prints `ok CASE` or `FAIL CASE: why`; exit 0 when every case passed, 1 when one failed, 2 on a usage error.
@@ -20,7 +20,7 @@ if path.sep == "\\" then
   os.exit(0)
 end
 
-local CASES = { "turn", "stop", "reopen", "approve" }
+local CASES = { "turn", "stop", "reopen", "approve", "orphan" }
 local SKIPPED = {
   workers = "needs workers (P7)", parallel = "needs workers (P7)",
   claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
@@ -51,13 +51,13 @@ local function fake_start(args)
   return fake, url
 end
 
--- A host on a fresh HOME and state root of the case, with the fake provider as the model.
-local function host_start(home, url)
+-- A host on a fresh HOME and state root of the case, with the fake provider as the model. `extra`: more
+-- environment for the host (nil: none).
+local function host_start(home, url, extra)
+  local env = { HOME = home, YMIR_PROVIDER_FAKE_URL = url, YMIR_PROVIDER_FAKE_MODELS = "m", YMIR_MODEL = "fake/m" }
+  for k, v in pairs(extra or {}) do env[k] = v end
   local host = assert(proc.spawn({ bin, "--host", "--listen", "unix:" .. path.join(home, "s"),
-    "--state", path.join(home, "state") }, {
-    cwd = home,
-    env = { HOME = home, YMIR_PROVIDER_FAKE_URL = url, YMIR_PROVIDER_FAKE_MODELS = "m", YMIR_MODEL = "fake/m" },
-  }))
+    "--state", path.join(home, "state") }, { cwd = home, env = env }))
   local ready = host:read_line(10000)
   local socket = ready and ready:match("^ready unix:(%S+)$")
   assert(socket, "the host did not start: " .. tostring(ready) .. " " .. host:stderr())
@@ -251,6 +251,9 @@ local function case_approve(home, project)
   if not set or set.data.value ~= "ask" then return "no settings.updated of mode ask" end
   if not opened then return "no request.opened" end
   if opened.data.title ~= "Allow bash?" then return "request title " .. tostring(opened.data.title) end
+  if opened.data.message ~= "echo approved > probe.txt" or opened.data.reason ~= opened.data.message then
+    return "request message " .. tostring(opened.data.message) .. ", reason " .. tostring(opened.data.reason)
+  end
   if not asked or asked.method ~= "request/approval" then return "no request/approval" end
   if not resolved or resolved.data.decision ~= "once" then return "the request did not resolve once" end
   if not done then return "no turn.completed" end
@@ -258,8 +261,47 @@ local function case_approve(home, project)
   if not c:text():find("DONE", 1, true) then return "no DONE in the events" end
 end
 
+-- The ymir-server processes (host and runners) whose command line names `state`.
+local function processes_of(state)
+  local r = proc.run({ "pgrep", "-f", state })
+  local n = 0
+  for _ in (r.stdout or ""):gmatch("%d+") do n = n + 1 end
+  return n
+end
+
+-- orphan: the host runs with YMIR_PROC_HARNESS set to a stand-in harness, as a headless run starts it. When the
+-- harness is gone, with no stop from the client, the host exits 0 and its runner ends with it: no ymir-server
+-- process of the case's state root stays.
+local function case_orphan(home, project)
+  local harness = assert(proc.spawn({ "/bin/sleep", "60" }))
+  local fake, url = fake_start({ "--text", "PONG" })
+  local host, socket = host_start(home, url, { YMIR_PROC_HARNESS = tostring(harness.pid) })
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  c:call("session/subscribe", { session = session, after_seq = 0 })
+  c:call("turn/start", { session = session, input = { text = "ping" } })
+  local done = completed(c, session)
+  local state = path.join(home, "state")
+  local before = processes_of(state)
+  harness:kill()
+  local code, why = host:wait(5000)
+  local left = processes_of(state)
+  for _ = 1, 30 do
+    if left == 0 then break end
+    time.sleep(0.1)
+    left = processes_of(state)
+  end
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if not done then return "no turn.completed" end
+  if before < 2 then return "a host and a runner should run before the harness ends; saw " .. before end
+  if code ~= 0 then return "the host did not exit 0 after the harness ended: " .. tostring(code or why) end
+  if left > 0 then return left .. " ymir-server processes of the state root remain" end
+end
+
 assert(fs.mkdir(base))
-local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve }
+local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan }
 for _, name in ipairs(CASES) do
   if want(name) then run_case(name, bodies[name]) end
 end

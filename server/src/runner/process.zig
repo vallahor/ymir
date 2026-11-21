@@ -2,6 +2,8 @@
 //! session runner process. Its stdin and stdout are one end of the host's socket pair (the
 //! lifeline): the host's lines come in on stdin, the runner's lines go out on stdout. The end
 //! of stdin ends the runner: a running turn ends interrupted and the writer lock is released.
+//! The runner also ends (exit 1) when its host (`lifeline.OWNER_ENV`) or a test harness
+//! (`lifeline.HARNESS_ENV`) is gone.
 //!
 //! stdin is read on the event loop, never by a blocking read on the loop thread: on macOS
 //! and Linux the loop watches fd 0; on Windows a reader thread blocks on the handle and posts
@@ -28,6 +30,7 @@ const loop_module = @import("../loop/loop.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const policy_gate = @import("../policy/gate.zig");
 const settings_layers = @import("../settings/layers.zig");
+const lifeline = @import("../platform/lifeline.zig");
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]\n";
 const IS_WINDOWS = builtin.os.tag == .windows;
@@ -92,6 +95,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const io = init.io;
     const arena = init.arena.allocator();
     const os = paths.Os.native;
+    lifeline.watch(io, lifeline.owners_of(io, init.environ_map, true), owner_gone) catch {
+        try err_out.writeAll("ymir-server --run: cannot start the lifeline thread\n");
+        return 1;
+    };
 
     var message_buffer: [512]u8 = undefined;
     const fail = struct {
@@ -216,6 +223,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         out.flush() catch return 1;
     }
     return 0;
+}
+
+/// The host or the harness is gone: nobody reads this runner any more. The exit releases the
+/// writer lock; the next runner ends the stale turn.
+fn owner_gone() void {
+    std.process.exit(1);
 }
 
 fn wake_loop(context: ?*anyopaque) void {
