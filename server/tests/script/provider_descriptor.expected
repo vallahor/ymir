@@ -1,0 +1,15 @@
+descriptor example-compat: wire chat, auth bearer, endpoint https://api.example.com/v1/chat/completions
+turn 1
+tool_start 0 "call_fake_1" "bash"
+tool_args_delta 0 "{\"command\":\"ls\"}"
+tool_end 0 "{\"command\":\"ls\"}"
+usage input=100 output=12 cache_read=0 cache_write=0 cache_write_1h=0
+stop tool_use
+turn 2
+text_delta "done"
+usage input=100 output=1 cache_read=0 cache_write=0 cache_write_1h=0
+stop end_turn
+body 1: {"model":"some-model","stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":8192,"tools":[{"type":"function","function":{"name":"bash","description":"Run a shell command.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}],"messages":[{"role":"system","content":"You are a coding agent.\n"},{"role":"user","content":"List the files."}]}
+body 2: {"model":"some-model","stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":8192,"tools":[{"type":"function","function":{"name":"bash","description":"Run a shell command.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}],"messages":[{"role":"system","content":"You are a coding agent.\n"},{"role":"user","content":"List the files."},{"role":"assistant","content":"","tool_calls":[{"id":"call_fake_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]},{"role":"tool","tool_call_id":"call_fake_1","content":"a.txt"}]}
+provider-check: pass
+--exit 0

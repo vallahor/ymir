@@ -31,6 +31,13 @@ local docs = {
   -- Its settings table is compared with the settings table by the test
   -- server/src/settings/doc.zig "settings doc: docs/configuration.md matches the table".
   { path = "docs/configuration.md", headings = { "Layers", "Settings" } },
+  {
+    path = "docs/providers.md",
+    headings = {
+      "The provider library", "Normalized types", "Wire adapters", "Descriptors", "Quirks",
+      "Host transport", "Golden tests", "The fake provider", "Add an OpenAI-compatible provider",
+    },
+  },
 }
 
 -- Words the docs must not use: code is described in its own terms, never as derived from
