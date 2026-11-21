@@ -99,6 +99,7 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     const devnull = c.open("/dev/null", .{ .CLOEXEC = true });
     if (devnull < 0) return failure_from_errno(errno_now());
     defer fd_module.close(devnull);
+    if (options.stdio) |stdio| return start_with_stdio(child, path, argv, envp, cwd, stdio.in_out, stdio.err orelse devnull);
     const out = fd_module.pipe_cloexec() catch return failure_from_errno(errno_now());
     const err_pipe = fd_module.pipe_cloexec() catch {
         fd_module.close_pair(out);
@@ -152,6 +153,58 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
         close_streams(child);
         return system_failure();
     }
+    return null;
+}
+
+/// Reads the errno of a failed execve from the report pipe; null when the execve succeeded.
+fn read_report(report_fd: c.fd_t) ?c.E {
+    var code_bytes: [4]u8 = undefined;
+    var got: usize = 0;
+    while (got < code_bytes.len) {
+        const n = c.read(report_fd, code_bytes[got..].ptr, code_bytes.len - got);
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno_now() == .INTR) continue;
+            break;
+        }
+        got += @intCast(n);
+    }
+    if (got < code_bytes.len) return null;
+    const code: u32 = @bitCast(code_bytes);
+    return @fromBackingInt(@as(u16, @intCast(code)));
+}
+
+/// The start with the caller's fds as the standard streams: no pipes, only the exit watch.
+fn start_with_stdio(
+    child: *Child,
+    path: [*:0]const u8,
+    argv: [*:null]const ?[*:0]const u8,
+    envp: [*:null]const ?[*:0]const u8,
+    cwd: ?[*:0]const u8,
+    in_out: c.fd_t,
+    err_fd: c.fd_t,
+) ?StartFailure {
+    const report = fd_module.pipe_cloexec() catch return failure_from_errno(errno_now());
+    const pid = c.fork();
+    if (pid == 0) exec_in_child(path, argv, envp, cwd, in_out, in_out, err_fd, report[1]);
+    fd_module.close(report[1]);
+    if (pid < 0) {
+        const code = errno_now();
+        fd_module.close(report[0]);
+        return failure_from_errno(code);
+    }
+    const failed = read_report(report[0]);
+    fd_module.close(report[0]);
+    child.os = .{ .pid = pid, .reaped = false };
+    if (failed) |code| {
+        reap_blocking(child);
+        return failure_from_errno(code);
+    }
+    child.os.watch = child.loop.watch_process(pid, child.token_base + child_module.PART_EXIT) catch {
+        kill_group(child);
+        reap_blocking(child);
+        return system_failure();
+    };
     return null;
 }
 

@@ -22,6 +22,8 @@ pub fn build(b: *std.Build) void {
     server.addOptions("build_options", options);
     // The settings doc test compares docs/configuration.md with the settings table.
     server.addAnonymousImport("configuration_doc", .{ .root_source_file = b.path("docs/configuration.md") });
+    // server_info.wire is the fnv64a hash of the wire schema text.
+    server.addAnonymousImport("wire_schema", .{ .root_source_file = b.path("docs/api/schema-v1.json") });
     link_sqlite(b, server, target);
 
     const exe = b.addExecutable(.{

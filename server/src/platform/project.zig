@@ -1,0 +1,161 @@
+//! Project identity: the root of the project a folder belongs to and its id.
+//!
+//! The root follows `paths.project_root`. The id is not a path hash: `<root>/.ymir/local/project.json`
+//! holds `{"id": "<128 random bits, hex>", "version": 1}`, made once, so the id survives a move or
+//! a rename of the project. The file is written under a temporary name and linked into place; a
+//! link never replaces a file that another process made first.
+
+const std = @import("std");
+const paths = @import("paths.zig");
+
+pub const FILE = "project.json";
+pub const FILE_VERSION = 1;
+/// Hex digits of the 128-bit id.
+pub const ID_LEN = 32;
+const FILE_BYTES_MAX = 4096;
+
+pub const Error = error{
+    /// The folder is not absolute or does not exist.
+    NotFound,
+    /// `create` is false and the project has no project.json yet.
+    NoId,
+    /// project.json exists but is not a valid version 1 file; it is never overwritten.
+    BadFile,
+    /// project.json could not be written (a read-only folder, for one).
+    Io,
+    OutOfMemory,
+};
+
+pub const Resolved = struct {
+    root: []u8,
+    id: [ID_LEN]u8,
+
+    pub fn deinit(resolved: *Resolved, gpa: std.mem.Allocator) void {
+        gpa.free(resolved.root);
+        resolved.* = undefined;
+    }
+};
+
+/// The project of `folder` (absolute): its root (links resolved) and its id. `create` makes
+/// project.json when it is missing.
+pub fn resolve(gpa: std.mem.Allocator, io: std.Io, folder: []const u8, create: bool) Error!Resolved {
+    if (!paths.is_absolute(.native, folder)) return error.NotFound;
+    const real = paths.real_path(gpa, io, folder) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.NotFound,
+    };
+    defer gpa.free(real);
+    const probe_state: paths.FileSystemProbe = .{ .io = io };
+    const root = paths.project_root(gpa, .native, real, probe_state.probe()) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.NotFound,
+    };
+    errdefer gpa.free(root);
+    var resolved: Resolved = .{ .root = root, .id = undefined };
+    if (try read_id(gpa, io, root, &resolved.id)) return resolved;
+    if (!create) return error.NoId;
+    try make_id(gpa, io, root, &resolved.id);
+    return resolved;
+}
+
+pub fn valid_id(id: []const u8) bool {
+    if (id.len != ID_LEN) return false;
+    for (id) |c| {
+        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
+    }
+    return true;
+}
+
+/// Why `root` (a real path) must not be a project; null when it may. HOME itself would make a
+/// project of all the user's files; the state folder or a folder in it would put sessions in
+/// the state folder. `home` and `state` are real paths or empty.
+pub fn refused_root(root: []const u8, home: []const u8, state: []const u8) ?[]const u8 {
+    if (home.len > 0 and paths.equal(.native, root, home)) return "the home folder itself";
+    if (state.len > 0 and (paths.equal(.native, root, state) or paths.is_inside(.native, root, state))) {
+        return "ymir's state folder";
+    }
+    return null;
+}
+
+fn file_path(gpa: std.mem.Allocator, root: []const u8) Error![]u8 {
+    return paths.join(gpa, .native, &.{ root, paths.STATE_FOLDER, "local", FILE }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.NotFound,
+    };
+}
+
+/// True when root's project.json holds a valid id (copied to `out`); false when there is none.
+fn read_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8, out: *[ID_LEN]u8) Error!bool {
+    const path = try file_path(gpa, root);
+    defer gpa.free(path);
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadFile,
+    };
+    defer gpa.free(data);
+    const File = struct { id: []const u8, version: i64 };
+    const parsed = std.json.parseFromSlice(File, gpa, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadFile,
+    };
+    defer parsed.deinit();
+    if (parsed.value.version != FILE_VERSION or !valid_id(parsed.value.id)) return error.BadFile;
+    @memcpy(out, parsed.value.id);
+    return true;
+}
+
+fn make_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8, out: *[ID_LEN]u8) Error!void {
+    var raw: [ID_LEN / 2]u8 = undefined;
+    io.random(&raw);
+    out.* = std.fmt.bytesToHex(raw, .lower);
+    const dir_path = paths.join(gpa, .native, &.{ root, paths.STATE_FOLDER, "local" }) catch return error.Io;
+    defer gpa.free(dir_path);
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(io, dir_path) catch return error.Io;
+    var dir = cwd.openDir(io, dir_path, .{}) catch return error.Io;
+    defer dir.close(io);
+    // Sessions, databases and worktrees stay out of the user's git status.
+    dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "*\n" }) catch {};
+    var name_buffer: [64]u8 = undefined;
+    const temp_name = std.fmt.bufPrint(&name_buffer, ".{s}.{x}.tmp", .{ FILE, std.mem.readInt(u64, raw[0..8], .little) }) catch unreachable;
+    var body_buffer: [80]u8 = undefined;
+    const body = std.fmt.bufPrint(&body_buffer, "{{\"id\": \"{s}\", \"version\": {d}}}\n", .{ out, FILE_VERSION }) catch unreachable;
+    dir.writeFile(io, .{ .sub_path = temp_name, .data = body }) catch return error.Io;
+    defer dir.deleteFile(io, temp_name) catch {};
+    dir.hardLink(temp_name, dir, FILE, io, .{}) catch |err| switch (err) {
+        // Another process made it first: its id wins.
+        error.PathAlreadyExists => {
+            if (try read_id(gpa, io, root, out)) return;
+            return error.BadFile;
+        },
+        else => return error.Io,
+    };
+}
+
+const testing = std.testing;
+
+test "project: the id is made once and read again" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(folder);
+    try testing.expectError(error.NoId, resolve(testing.allocator, testing.io, folder, false));
+    var first = try resolve(testing.allocator, testing.io, folder, true);
+    defer first.deinit(testing.allocator);
+    try testing.expect(valid_id(&first.id));
+    var second = try resolve(testing.allocator, testing.io, folder, false);
+    defer second.deinit(testing.allocator);
+    try testing.expectEqualStrings(&first.id, &second.id);
+    try testing.expectEqualStrings(first.root, second.root);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/local/project.json", .data = "{\"id\":\"x\",\"version\":1}" });
+    try testing.expectError(error.BadFile, resolve(testing.allocator, testing.io, folder, true));
+    try testing.expectError(error.NotFound, resolve(testing.allocator, testing.io, "relative", true));
+}
+
+test "project: home and the state folder are refused" {
+    try testing.expectEqualStrings("the home folder itself", refused_root("/h", "/h", "/h/.ymir").?);
+    try testing.expectEqualStrings("ymir's state folder", refused_root("/h/.ymir", "/h", "/h/.ymir").?);
+    try testing.expectEqualStrings("ymir's state folder", refused_root("/h/.ymir/x", "/h", "/h/.ymir").?);
+    try testing.expect(refused_root("/h/code", "/h", "/h/.ymir") == null);
+}

@@ -7,6 +7,7 @@ pub const clock = @import("clock.zig");
 pub const loop = @import("loop/root.zig");
 pub const process = @import("process/root.zig");
 pub const paths = @import("platform/paths.zig");
+pub const project = @import("platform/project.zig");
 pub const settings = struct {
     pub const table = @import("settings/table.zig");
     pub const layers = @import("settings/layers.zig");
@@ -73,6 +74,7 @@ test {
     _ = @import("regex/pike.zig");
     _ = @import("lua/support/regex.zig");
     _ = paths;
+    _ = project;
     _ = settings.table;
     _ = settings.layers;
     _ = settings.files;

@@ -1,0 +1,4277 @@
+{
+  "$defs": {
+    "Agent_Message_Data": {
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "x-ymir/error": {
+          "type": "string"
+        }
+      },
+      "required": ["text"],
+      "type": "object"
+    },
+    "Approval_Result": {
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/Decision"
+        }
+      },
+      "required": ["decision"],
+      "type": "object"
+    },
+    "Attach_Params": {
+      "properties": {
+        "range": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Seq_Range"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ref": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "boolean"
+        }
+      },
+      "required": ["session", "ref"],
+      "type": "object"
+    },
+    "Auth": {
+      "properties": {
+        "token": {
+          "type": "string"
+        }
+      },
+      "required": ["token"],
+      "type": "object"
+    },
+    "Author": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "via": {
+          "type": "string"
+        }
+      },
+      "required": ["id", "name", "via"],
+      "type": "object"
+    },
+    "Byte_Range": {
+      "properties": {
+        "length": {
+          "type": "integer"
+        },
+        "offset": {
+          "type": "integer"
+        }
+      },
+      "required": ["offset", "length"],
+      "type": "object"
+    },
+    "Client_Capabilities": {
+      "properties": {
+        "experimental": {
+          "type": "boolean"
+        },
+        "images": {
+          "type": "boolean"
+        },
+        "opt_out_events": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "requests": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Client_Ident": {
+      "properties": {
+        "author": {
+          "$ref": "#/$defs/Author"
+        },
+        "id": {
+          "type": "string"
+        },
+        "level": {
+          "$ref": "#/$defs/Level"
+        }
+      },
+      "required": ["id", "author", "level"],
+      "type": "object"
+    },
+    "Client_Info": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": ["name", "version"],
+      "type": "object"
+    },
+    "Command_Data": {
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "exclude": {
+          "type": "boolean"
+        },
+        "exit": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output": {
+          "type": "string"
+        }
+      },
+      "required": ["command"],
+      "type": "object"
+    },
+    "Command_Exec_Params": {
+      "properties": {
+        "client_request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "command": {
+          "type": "string"
+        },
+        "exclude": {
+          "type": "boolean"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "command"],
+      "type": "object"
+    },
+    "Command_Info": {
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": ["name"],
+      "type": "object"
+    },
+    "Command_Interrupt_Params": {
+      "properties": {
+        "item": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "item"],
+      "type": "object"
+    },
+    "Commands_List_Result": {
+      "properties": {
+        "commands": {
+          "items": {
+            "$ref": "#/$defs/Command_Info"
+          },
+          "type": "array"
+        },
+        "skills": {
+          "items": {
+            "$ref": "#/$defs/Skill_Info"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Compaction_Data": {
+      "properties": {
+        "summary": {
+          "type": "string"
+        },
+        "tokens_after": {
+          "type": "integer"
+        },
+        "tokens_before": {
+          "type": "integer"
+        },
+        "x-ymir/aborted": {
+          "type": "boolean"
+        },
+        "x-ymir/error": {
+          "type": "string"
+        },
+        "x-ymir/quiet": {
+          "type": "boolean"
+        },
+        "x-ymir/reason": {
+          "type": "string"
+        },
+        "x-ymir/reduction_kind": {
+          "type": "string"
+        }
+      },
+      "required": ["summary", "tokens_before", "tokens_after"],
+      "type": "object"
+    },
+    "Cost_Accounting": {
+      "properties": {
+        "cache_read_usd": {
+          "type": "number"
+        },
+        "cache_write_usd": {
+          "type": "number"
+        },
+        "estimated": {
+          "type": "number"
+        },
+        "estimates": {
+          "type": "integer"
+        },
+        "input_usd": {
+          "type": "number"
+        },
+        "known": {
+          "type": "integer"
+        },
+        "output_usd": {
+          "type": "number"
+        },
+        "reported": {
+          "type": "number"
+        },
+        "unknown": {
+          "type": "integer"
+        }
+      },
+      "required": ["reported", "estimated", "known", "estimates", "unknown", "input_usd", "output_usd", "cache_read_usd", "cache_write_usd"],
+      "type": "object"
+    },
+    "Decision": {
+      "enum": ["once", "session", "project", "deny", "cancel"],
+      "type": "string"
+    },
+    "Dialog_Result": {
+      "properties": {
+        "cancelled": {
+          "type": "boolean"
+        },
+        "value": {}
+      },
+      "type": "object"
+    },
+    "Empty": {
+      "properties": {},
+      "type": "object"
+    },
+    "Error_Data": {
+      "properties": {
+        "capability": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/Error_Kind"
+        },
+        "last_seq": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "method": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "need": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Level"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retry_after_ms": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["kind"],
+      "type": "object"
+    },
+    "Error_Kind": {
+      "enum": ["parse", "invalid_request", "method_not_found", "invalid_params", "internal", "overloaded", "not_initialized", "forbidden", "unsupported", "cursor_gone", "conflict", "setting_scope", "not_found", "unauthorized"],
+      "type": "string"
+    },
+    "Event": {
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "author": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Author"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "data": {
+          "description": "open data; its shape is given by the item kind or event type"
+        },
+        "item": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seq": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        },
+        "turn": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "type": {
+          "$ref": "#/$defs/Event_Type"
+        }
+      },
+      "required": ["session", "type", "at", "data"],
+      "type": "object"
+    },
+    "Event_Type": {
+      "enum": ["session.updated", "turn.started", "turn.completed", "item.started", "item.delta", "item.updated", "item.completed", "queue.updated", "request.opened", "request.resolved", "settings.updated", "inbox.updated", "worker.updated", "presence.updated", "status.updated", "stats.updated", "resync", "x-ymir/pty.output", "x-ymir/oracle"],
+      "type": "string"
+    },
+    "File_Change_Data": {
+      "properties": {
+        "diff": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/File_Change_Kind"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": ["path", "kind", "diff"],
+      "type": "object"
+    },
+    "File_Change_Kind": {
+      "enum": ["add", "modify", "delete", "rename"],
+      "type": "string"
+    },
+    "Fork_Params": {
+      "properties": {
+        "before_item": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seed": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        },
+        "side": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "through_turn": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Fs_Entry": {
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/Fs_Kind"
+        },
+        "path": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer"
+        }
+      },
+      "required": ["path", "kind", "size"],
+      "type": "object"
+    },
+    "Fs_Kind": {
+      "enum": ["file", "dir", "link"],
+      "type": "string"
+    },
+    "Fs_List_Params": {
+      "properties": {
+        "glob": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "path"],
+      "type": "object"
+    },
+    "Fs_List_Result": {
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/Fs_Entry"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Fs_Read_Params": {
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "range": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Byte_Range"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "path"],
+      "type": "object"
+    },
+    "Fs_Read_Result": {
+      "properties": {
+        "base64": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "size": {
+          "type": "integer"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["size"],
+      "type": "object"
+    },
+    "Fs_Write_Params": {
+      "properties": {
+        "base64": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "path", "base64"],
+      "type": "object"
+    },
+    "Host_Info": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "projects": {
+          "items": {
+            "$ref": "#/$defs/Project_Ref"
+          },
+          "type": "array"
+        }
+      },
+      "required": ["id"],
+      "type": "object"
+    },
+    "Image": {
+      "properties": {
+        "base64": {
+          "type": "string"
+        },
+        "mime_type": {
+          "type": "string"
+        }
+      },
+      "required": ["mime_type", "base64"],
+      "type": "object"
+    },
+    "Inbox_Release_Params": {
+      "properties": {
+        "ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Inbox_Result": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/Mail_Entry"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Inbox_Updated_Data": {
+      "properties": {
+        "count": {
+          "type": "integer"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/$defs/Mail_Entry"
+          },
+          "type": "array"
+        }
+      },
+      "required": ["count"],
+      "type": "object"
+    },
+    "Initialize_Params": {
+      "properties": {
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Auth"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capabilities": {
+          "$ref": "#/$defs/Client_Capabilities"
+        },
+        "client_info": {
+          "$ref": "#/$defs/Client_Info"
+        },
+        "protocol_version": {
+          "type": "integer"
+        }
+      },
+      "required": ["protocol_version", "client_info"],
+      "type": "object"
+    },
+    "Initialize_Result": {
+      "properties": {
+        "capabilities": {
+          "$ref": "#/$defs/Server_Capabilities"
+        },
+        "client": {
+          "$ref": "#/$defs/Client_Ident"
+        },
+        "host": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Host_Info"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "protocol_version": {
+          "type": "integer"
+        },
+        "server_info": {
+          "$ref": "#/$defs/Server_Info"
+        }
+      },
+      "required": ["protocol_version", "server_info", "client", "capabilities"],
+      "type": "object"
+    },
+    "Input": {
+      "properties": {
+        "images": {
+          "items": {
+            "$ref": "#/$defs/Image"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": ["text"],
+      "type": "object"
+    },
+    "Item": {
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "author": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Author"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "data": {
+          "description": "open data; its shape is given by the item kind or event type"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/Item_Kind"
+        },
+        "status": {
+          "$ref": "#/$defs/Item_Status"
+        },
+        "turn": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["id", "kind", "status", "at", "data"],
+      "type": "object"
+    },
+    "Item_Delta_Data": {
+      "properties": {
+        "field": {
+          "type": "string"
+        },
+        "item": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": ["item", "field", "offset", "text"],
+      "type": "object"
+    },
+    "Item_Kind": {
+      "enum": ["user_message", "agent_message", "reasoning", "tool_call", "command", "file_change", "request", "notice", "mail", "compaction", "reference", "worker", "x-ymir/custom"],
+      "type": "string"
+    },
+    "Item_Result": {
+      "properties": {
+        "item": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer"
+        }
+      },
+      "required": ["item", "seq"],
+      "type": "object"
+    },
+    "Item_Status": {
+      "enum": ["running", "completed", "failed"],
+      "type": "string"
+    },
+    "Item_Updated_Data": {
+      "properties": {
+        "item": {
+          "type": "string"
+        },
+        "progress": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status_text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "x-ymir/lua_display": {}
+      },
+      "required": ["item"],
+      "type": "object"
+    },
+    "Items_Params": {
+      "properties": {
+        "before": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kinds": {
+          "items": {
+            "$ref": "#/$defs/Item_Kind"
+          },
+          "type": "array"
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Items_Result": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/Item"
+          },
+          "type": "array"
+        },
+        "next": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Level": {
+      "enum": ["view", "mail", "drive", "admin"],
+      "type": "string"
+    },
+    "Limits": {
+      "properties": {
+        "message_bytes": {
+          "type": "integer"
+        },
+        "queue": {
+          "type": "integer"
+        }
+      },
+      "required": ["message_bytes", "queue"],
+      "type": "object"
+    },
+    "Link_Info": {
+      "properties": {
+        "created_at": {
+          "type": "string"
+        },
+        "expires_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "from_seq": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "level": {
+          "$ref": "#/$defs/Level"
+        }
+      },
+      "required": ["id", "label", "level", "created_at"],
+      "type": "object"
+    },
+    "Mail_Call_Result": {
+      "properties": {
+        "reply": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Mail_Entry"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timeout": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "Mail_Data": {
+      "properties": {
+        "chain": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "from": {
+          "type": "string"
+        },
+        "hops": {
+          "type": "integer"
+        },
+        "refs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": ["from", "hops", "text"],
+      "type": "object"
+    },
+    "Mail_Entry": {
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "hops": {
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "refs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": ["id", "from", "text", "at"],
+      "type": "object"
+    },
+    "Mail_Id_Result": {
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": ["id"],
+      "type": "object"
+    },
+    "Mail_Reply_Params": {
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "to", "text"],
+      "type": "object"
+    },
+    "Mail_Send_Params": {
+      "properties": {
+        "chain": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "hops": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "refs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "session": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "to", "text"],
+      "type": "object"
+    },
+    "Model_Info": {
+      "properties": {
+        "context_window": {
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        }
+      },
+      "required": ["provider", "id", "name", "context_window"],
+      "type": "object"
+    },
+    "Model_List_Result": {
+      "properties": {
+        "models": {
+          "items": {
+            "$ref": "#/$defs/Model_Info"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Mutate_Params": {
+      "properties": {
+        "client_request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Notice_Data": {
+      "properties": {
+        "code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "level": {
+          "$ref": "#/$defs/Notice_Level"
+        },
+        "text": {
+          "type": "string"
+        },
+        "x-ymir/args": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": ["level", "text"],
+      "type": "object"
+    },
+    "Notice_Level": {
+      "enum": ["info", "warning", "error"],
+      "type": "string"
+    },
+    "Parent_Ref": {
+      "properties": {
+        "item": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "item"],
+      "type": "object"
+    },
+    "Plan": {
+      "properties": {
+        "id": {
+          "type": "integer"
+        },
+        "state": {
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/Plan_Step"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": ["id", "title", "state"],
+      "type": "object"
+    },
+    "Plan_Read_Params": {
+      "properties": {
+        "plan": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project": {
+          "type": "string"
+        }
+      },
+      "required": ["project"],
+      "type": "object"
+    },
+    "Plan_Read_Result": {
+      "properties": {
+        "plans": {
+          "items": {
+            "$ref": "#/$defs/Plan"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Plan_Step": {
+      "properties": {
+        "state": {
+          "type": "string"
+        },
+        "step": {
+          "type": "integer"
+        },
+        "title": {
+          "type": "string"
+        },
+        "worker": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["step", "title", "state"],
+      "type": "object"
+    },
+    "Plugin_Command_Params": {
+      "properties": {
+        "args": {},
+        "command": {
+          "type": "string"
+        },
+        "plugin": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "plugin", "command"],
+      "type": "object"
+    },
+    "Policy_Event": {
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "answer": {
+          "type": "string"
+        },
+        "answered_at": {
+          "type": "integer"
+        },
+        "answered_by": {
+          "type": "string"
+        },
+        "at": {
+          "type": "integer"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "decision": {
+          "type": "string"
+        },
+        "id": {
+          "type": "integer"
+        },
+        "layer": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "run": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        }
+      },
+      "required": ["id", "at", "run", "call_id", "tool", "action", "decision", "rule", "layer", "answer", "answered_by", "answered_at", "note"],
+      "type": "object"
+    },
+    "Policy_Log_Params": {
+      "properties": {
+        "limit": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Policy_Log_Result": {
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/$defs/Policy_Event"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Presence": {
+      "properties": {
+        "author": {
+          "$ref": "#/$defs/Author"
+        },
+        "client": {
+          "type": "string"
+        },
+        "device": {
+          "type": "string"
+        },
+        "last_input": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "level": {
+          "$ref": "#/$defs/Level"
+        },
+        "since": {
+          "type": "string"
+        }
+      },
+      "required": ["client", "author", "level", "device", "since"],
+      "type": "object"
+    },
+    "Presence_Result": {
+      "properties": {
+        "presence": {
+          "items": {
+            "$ref": "#/$defs/Presence"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Project_Ref": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      },
+      "required": ["id", "name"],
+      "type": "object"
+    },
+    "Project_Sessions_Params": {
+      "properties": {
+        "before": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project": {
+          "type": "string"
+        }
+      },
+      "required": ["project"],
+      "type": "object"
+    },
+    "Project_Sessions_Result": {
+      "properties": {
+        "next": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/Session_Summary"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Pty_Open_Params": {
+      "properties": {
+        "cols": {
+          "type": "integer"
+        },
+        "command": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rows": {
+          "type": "integer"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "cols", "rows"],
+      "type": "object"
+    },
+    "Pty_Open_Result": {
+      "properties": {
+        "pty": {
+          "type": "string"
+        }
+      },
+      "required": ["pty"],
+      "type": "object"
+    },
+    "Pty_Output_Data": {
+      "properties": {
+        "base64": {
+          "type": "string"
+        },
+        "pty": {
+          "type": "string"
+        }
+      },
+      "required": ["pty", "base64"],
+      "type": "object"
+    },
+    "Pty_Resize_Params": {
+      "properties": {
+        "cols": {
+          "type": "integer"
+        },
+        "pty": {
+          "type": "string"
+        },
+        "rows": {
+          "type": "integer"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "pty", "cols", "rows"],
+      "type": "object"
+    },
+    "Pty_Write_Params": {
+      "properties": {
+        "base64": {
+          "type": "string"
+        },
+        "pty": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "pty", "base64"],
+      "type": "object"
+    },
+    "Queue_Cancel_Params": {
+      "properties": {
+        "client_request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "id"],
+      "type": "object"
+    },
+    "Queue_Clear_Result": {
+      "properties": {
+        "seq": {
+          "type": "integer"
+        },
+        "withdrawn": {
+          "items": {
+            "$ref": "#/$defs/Queue_Entry"
+          },
+          "type": "array"
+        }
+      },
+      "required": ["seq"],
+      "type": "object"
+    },
+    "Queue_Entry": {
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "author": {
+          "$ref": "#/$defs/Author"
+        },
+        "id": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/Turn_Mode"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": ["id", "author", "text", "mode", "at"],
+      "type": "object"
+    },
+    "Queue_Result": {
+      "properties": {
+        "queue": {
+          "items": {
+            "$ref": "#/$defs/Queue_Entry"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Reasoning_Data": {
+      "properties": {
+        "redacted": {
+          "type": "boolean"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": ["text"],
+      "type": "object"
+    },
+    "Reference_Data": {
+      "properties": {
+        "range": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Seq_Range"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ref": {
+          "type": "string"
+        },
+        "summary": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["ref"],
+      "type": "object"
+    },
+    "Request": {
+      "properties": {
+        "available_decisions": {
+          "items": {
+            "$ref": "#/$defs/Decision"
+          },
+          "type": "array"
+        },
+        "default": {},
+        "item": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/Request_Kind"
+        },
+        "message": {
+          "type": "string"
+        },
+        "options": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "request": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "x-ymir/timeout_ms": {
+          "type": "integer"
+        }
+      },
+      "required": ["request", "session", "kind"],
+      "type": "object"
+    },
+    "Request_Data": {
+      "properties": {
+        "answer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Request_Resolved_Data"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request": {
+          "$ref": "#/$defs/Request"
+        }
+      },
+      "required": ["request"],
+      "type": "object"
+    },
+    "Request_Kind": {
+      "enum": ["tool", "command", "file_change", "select", "confirm", "input", "editor"],
+      "type": "string"
+    },
+    "Request_Resolved_Data": {
+      "properties": {
+        "author": {
+          "$ref": "#/$defs/Author"
+        },
+        "decision": {},
+        "request": {
+          "type": "string"
+        }
+      },
+      "required": ["request", "decision", "author"],
+      "type": "object"
+    },
+    "Respond_Params": {
+      "properties": {
+        "decision": {},
+        "request": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "request", "decision"],
+      "type": "object"
+    },
+    "Resync_Data": {
+      "properties": {
+        "last_seq": {
+          "type": "integer"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": ["reason", "last_seq"],
+      "type": "object"
+    },
+    "Retry_Status": {
+      "properties": {
+        "attempt": {
+          "type": "integer"
+        },
+        "delay_ms": {
+          "type": "integer"
+        },
+        "max": {
+          "type": "integer"
+        },
+        "x-ymir/cause": {
+          "type": "string"
+        },
+        "x-ymir/error": {
+          "type": "string"
+        }
+      },
+      "required": ["attempt", "max", "delay_ms"],
+      "type": "object"
+    },
+    "Revert_Params": {
+      "properties": {
+        "client_request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        },
+        "to_item": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "to_item"],
+      "type": "object"
+    },
+    "Rpc_Error": {
+      "properties": {
+        "code": {
+          "type": "integer"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Error_Data"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": ["code", "message"],
+      "type": "object"
+    },
+    "Run_Info": {
+      "properties": {
+        "plan": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "type": "string"
+        },
+        "step": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "supervisor": {
+          "type": "string"
+        }
+      },
+      "required": ["supervisor", "state"],
+      "type": "object"
+    },
+    "Seq_Range": {
+      "properties": {
+        "from_seq": {
+          "type": "integer"
+        },
+        "to_seq": {
+          "type": "integer"
+        }
+      },
+      "required": ["from_seq", "to_seq"],
+      "type": "object"
+    },
+    "Seq_Result": {
+      "properties": {
+        "seq": {
+          "type": "integer"
+        }
+      },
+      "required": ["seq"],
+      "type": "object"
+    },
+    "Server_Capabilities": {
+      "properties": {
+        "events": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "limits": {
+          "$ref": "#/$defs/Limits"
+        },
+        "methods": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": ["methods", "events", "limits"],
+      "type": "object"
+    },
+    "Server_Info": {
+      "properties": {
+        "backend": {
+          "type": "string"
+        },
+        "build": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "started": {
+          "type": "integer"
+        },
+        "version": {
+          "type": "string"
+        },
+        "wire": {
+          "type": "string"
+        }
+      },
+      "required": ["name", "version", "backend"],
+      "type": "object"
+    },
+    "Session": {
+      "properties": {
+        "created_at": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "last_seq": {
+          "type": "integer"
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Parent_Ref"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project": {
+          "type": "string"
+        },
+        "run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Run_Info"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settings_rev": {
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/Session_Status"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": ["id", "project", "title", "created_at", "status", "settings_rev", "last_seq"],
+      "type": "object"
+    },
+    "Session_Close_Params": {
+      "properties": {
+        "force": {
+          "type": "boolean"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Session_Close_Result": {
+      "properties": {
+        "closed": {
+          "type": "boolean"
+        },
+        "ended": {
+          "type": "boolean"
+        }
+      },
+      "required": ["closed"],
+      "type": "object"
+    },
+    "Session_Create_Params": {
+      "properties": {
+        "backend": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "client_request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project": {
+          "type": "string"
+        },
+        "settings": {},
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["project"],
+      "type": "object"
+    },
+    "Session_Id_Result": {
+      "properties": {
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Session_Params": {
+      "properties": {
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Session_Read_Result": {
+      "properties": {
+        "session": {
+          "$ref": "#/$defs/Session"
+        },
+        "settings": {
+          "items": {
+            "$ref": "#/$defs/Setting_Value"
+          },
+          "type": "array"
+        },
+        "stats": {
+          "$ref": "#/$defs/Session_Stats"
+        }
+      },
+      "required": ["session", "stats"],
+      "type": "object"
+    },
+    "Session_Stats": {
+      "properties": {
+        "cache_read": {
+          "type": "integer"
+        },
+        "cache_write": {
+          "type": "integer"
+        },
+        "context_tokens": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "context_window": {
+          "type": "integer"
+        },
+        "cost": {
+          "type": "number"
+        },
+        "cost_accounting": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Cost_Accounting"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input": {
+          "type": "integer"
+        },
+        "output": {
+          "type": "integer"
+        },
+        "tokens": {
+          "type": "integer"
+        },
+        "turns": {
+          "type": "integer"
+        }
+      },
+      "required": ["tokens", "cost", "context_window"],
+      "type": "object"
+    },
+    "Session_Status": {
+      "enum": ["idle", "running", "interrupted"],
+      "type": "string"
+    },
+    "Session_Summary": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "last_active": {
+          "type": "string"
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Parent_Ref"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/Session_Status"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": ["id", "title", "last_active", "status"],
+      "type": "object"
+    },
+    "Session_Update_Params": {
+      "properties": {
+        "client_request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Session_Update_Result": {
+      "properties": {
+        "seq": {
+          "type": "integer"
+        },
+        "session": {
+          "$ref": "#/$defs/Session"
+        }
+      },
+      "required": ["session", "seq"],
+      "type": "object"
+    },
+    "Session_Updated_Data": {
+      "properties": {
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Parent_Ref"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Session_Status"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Setting_Layer": {
+      "enum": ["default", "global", "project_shared", "project", "session"],
+      "type": "string"
+    },
+    "Setting_Layer_Value": {
+      "properties": {
+        "refused": {
+          "type": "boolean"
+        },
+        "scope": {
+          "$ref": "#/$defs/Setting_Layer"
+        },
+        "value": {}
+      },
+      "required": ["scope", "value"],
+      "type": "object"
+    },
+    "Setting_Schema": {
+      "properties": {
+        "default": {},
+        "key": {
+          "type": "string"
+        },
+        "scopes": {
+          "items": {
+            "$ref": "#/$defs/Setting_Layer"
+          },
+          "type": "array"
+        },
+        "type": {
+          "$ref": "#/$defs/Setting_Type"
+        }
+      },
+      "required": ["key", "type", "scopes"],
+      "type": "object"
+    },
+    "Setting_Type": {
+      "enum": ["string", "integer", "number", "boolean", "array", "object"],
+      "type": "string"
+    },
+    "Setting_Value": {
+      "properties": {
+        "chain": {
+          "items": {
+            "$ref": "#/$defs/Setting_Layer_Value"
+          },
+          "type": "array"
+        },
+        "key": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/Setting_Layer"
+        },
+        "value": {}
+      },
+      "required": ["key", "value", "scope"],
+      "type": "object"
+    },
+    "Settings_Read_Params": {
+      "properties": {
+        "keys": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Setting_Layer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Settings_Read_Result": {
+      "properties": {
+        "settings": {
+          "items": {
+            "$ref": "#/$defs/Setting_Value"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Settings_Schema_Result": {
+      "properties": {
+        "settings": {
+          "items": {
+            "$ref": "#/$defs/Setting_Schema"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Settings_Updated_Data": {
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "rev": {
+          "type": "integer"
+        },
+        "scope": {
+          "$ref": "#/$defs/Write_Scope"
+        },
+        "stored": {
+          "type": "boolean"
+        },
+        "value": {}
+      },
+      "required": ["scope", "key", "value", "rev"],
+      "type": "object"
+    },
+    "Settings_Write_Params": {
+      "properties": {
+        "client_request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/Write_Scope"
+        },
+        "session": {
+          "type": "string"
+        },
+        "value": {},
+        "values": {}
+      },
+      "required": ["session", "scope"],
+      "type": "object"
+    },
+    "Settings_Write_Result": {
+      "properties": {
+        "rev": {
+          "type": "integer"
+        },
+        "seq": {
+          "type": "integer"
+        }
+      },
+      "required": ["rev", "seq"],
+      "type": "object"
+    },
+    "Share_Create_Params": {
+      "properties": {
+        "expires_in": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "from_now": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "level": {
+          "$ref": "#/$defs/Level"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "level", "label"],
+      "type": "object"
+    },
+    "Share_Create_Result": {
+      "properties": {
+        "link": {
+          "$ref": "#/$defs/Link_Info"
+        },
+        "token": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": ["link", "url", "token"],
+      "type": "object"
+    },
+    "Share_List_Result": {
+      "properties": {
+        "links": {
+          "items": {
+            "$ref": "#/$defs/Link_Info"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Share_Revoke_Params": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "id"],
+      "type": "object"
+    },
+    "Skill_Info": {
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "on": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": ["name", "on"],
+      "type": "object"
+    },
+    "Skills_Set_Params": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "on": {
+          "type": "boolean"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "name", "on"],
+      "type": "object"
+    },
+    "Snapshot": {
+      "properties": {
+        "history_cursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "items": {
+          "items": {
+            "$ref": "#/$defs/Item"
+          },
+          "type": "array"
+        },
+        "presence": {
+          "items": {
+            "$ref": "#/$defs/Presence"
+          },
+          "type": "array"
+        },
+        "queue": {
+          "items": {
+            "$ref": "#/$defs/Queue_Entry"
+          },
+          "type": "array"
+        },
+        "requests": {
+          "items": {
+            "$ref": "#/$defs/Request"
+          },
+          "type": "array"
+        },
+        "session": {
+          "$ref": "#/$defs/Session"
+        },
+        "settings": {
+          "items": {
+            "$ref": "#/$defs/Setting_Value"
+          },
+          "type": "array"
+        },
+        "snapshot_seq": {
+          "type": "integer"
+        },
+        "turn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Turn"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "workers": {
+          "items": {
+            "$ref": "#/$defs/Worker_Info"
+          },
+          "type": "array"
+        },
+        "x-ymir/skills": {
+          "items": {
+            "$ref": "#/$defs/Snapshot_Skill"
+          },
+          "type": "array"
+        }
+      },
+      "required": ["snapshot_seq", "session"],
+      "type": "object"
+    },
+    "Snapshot_Mode": {
+      "enum": ["auto", "full", "none"],
+      "type": "string"
+    },
+    "Snapshot_Skill": {
+      "properties": {
+        "drop": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "off": {
+          "type": "boolean"
+        }
+      },
+      "required": ["name", "off", "drop"],
+      "type": "object"
+    },
+    "Stats_Updated_Data": {
+      "properties": {
+        "context_tokens": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "context_window": {
+          "type": "integer"
+        },
+        "cost": {
+          "type": "number"
+        }
+      },
+      "required": ["context_window", "cost"],
+      "type": "object"
+    },
+    "Status_Updated_Data": {
+      "properties": {
+        "busy": {
+          "type": "boolean"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Retry_Status"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status_line": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "widgets": {},
+        "x-ymir/editor_text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "x-ymir/exit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/X_Exit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "x-ymir/level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Notice_Level"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "x-ymir/running": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "x-ymir/status_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["busy"],
+      "type": "object"
+    },
+    "Subscribe_Params": {
+      "properties": {
+        "after_seq": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/Snapshot_Mode"
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Subscribe_Result": {
+      "properties": {
+        "last_seq": {
+          "type": "integer"
+        },
+        "snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Snapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["last_seq"],
+      "type": "object"
+    },
+    "Tool_Call_Data": {
+      "properties": {
+        "args": {},
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output": {
+          "type": "string"
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "result": {},
+        "tool": {
+          "type": "string"
+        },
+        "x-ymir/call_id": {
+          "type": "string"
+        },
+        "x-ymir/message": {
+          "type": "boolean"
+        },
+        "x-ymir/nested": {},
+        "x-ymir/no_id": {
+          "type": "boolean"
+        },
+        "x-ymir/pending": {
+          "type": "boolean"
+        }
+      },
+      "required": ["tool", "args"],
+      "type": "object"
+    },
+    "Turn": {
+      "properties": {
+        "author": {
+          "$ref": "#/$defs/Author"
+        },
+        "ended_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "input_item": {
+          "type": "string"
+        },
+        "started_at": {
+          "type": "string"
+        },
+        "started_seq": {
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/Turn_Status"
+        }
+      },
+      "required": ["id", "started_seq", "status", "input_item", "author", "started_at"],
+      "type": "object"
+    },
+    "Turn_Completed_Data": {
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/Turn_Status"
+        },
+        "usage": {
+          "$ref": "#/$defs/Usage"
+        }
+      },
+      "required": ["status", "usage"],
+      "type": "object"
+    },
+    "Turn_Interrupt_Params": {
+      "properties": {
+        "client_request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        },
+        "then": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Input"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Turn_Mode": {
+      "enum": ["steer", "queue"],
+      "type": "string"
+    },
+    "Turn_Start_Params": {
+      "properties": {
+        "client_request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input": {
+          "$ref": "#/$defs/Input"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Turn_Mode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "input"],
+      "type": "object"
+    },
+    "Turn_Start_Result": {
+      "properties": {
+        "item": {
+          "type": "string"
+        },
+        "queued": {
+          "type": "boolean"
+        },
+        "seq": {
+          "type": "integer"
+        }
+      },
+      "required": ["item", "queued", "seq"],
+      "type": "object"
+    },
+    "Turn_Status": {
+      "enum": ["running", "completed", "interrupted", "failed"],
+      "type": "string"
+    },
+    "Usage": {
+      "properties": {
+        "cache_read": {
+          "type": "integer"
+        },
+        "cache_write": {
+          "type": "integer"
+        },
+        "cost": {
+          "type": "number"
+        },
+        "input": {
+          "type": "integer"
+        },
+        "output": {
+          "type": "integer"
+        }
+      },
+      "required": ["input", "output", "cache_read", "cache_write", "cost"],
+      "type": "object"
+    },
+    "User_Message_Data": {
+      "properties": {
+        "client": {
+          "type": "string"
+        },
+        "images": {
+          "items": {
+            "$ref": "#/$defs/Image"
+          },
+          "type": "array"
+        },
+        "mode": {
+          "$ref": "#/$defs/Turn_Mode"
+        },
+        "text": {
+          "type": "string"
+        },
+        "x-ymir/mention-original-bytes": {
+          "type": "integer"
+        },
+        "x-ymir/notice": {
+          "type": "boolean"
+        }
+      },
+      "required": ["text", "mode", "client"],
+      "type": "object"
+    },
+    "Vcs_Change": {
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": ["path", "status"],
+      "type": "object"
+    },
+    "Vcs_Diff_Params": {
+      "properties": {
+        "against": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Vcs_Diff_Result": {
+      "properties": {
+        "diff": {
+          "type": "string"
+        }
+      },
+      "required": ["diff"],
+      "type": "object"
+    },
+    "Vcs_Kind": {
+      "enum": ["git", "jj"],
+      "type": "string"
+    },
+    "Vcs_Status_Result": {
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "changes": {
+          "items": {
+            "$ref": "#/$defs/Vcs_Change"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/Vcs_Kind"
+        }
+      },
+      "required": ["kind", "branch"],
+      "type": "object"
+    },
+    "Worker_Data": {
+      "properties": {
+        "plan": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        },
+        "step": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "Worker_Info": {
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "plan": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "step": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["session", "state"],
+      "type": "object"
+    },
+    "Worker_Updated_Data": {
+      "properties": {
+        "plan": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "step": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["session", "state"],
+      "type": "object"
+    },
+    "Workers_List_Result": {
+      "properties": {
+        "workers": {
+          "items": {
+            "$ref": "#/$defs/Worker_Info"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Workers_Start_Params": {
+      "properties": {
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "plan": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "type": "string"
+        },
+        "step": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "task": {
+          "type": "string"
+        }
+      },
+      "required": ["session", "task"],
+      "type": "object"
+    },
+    "Write_Scope": {
+      "enum": ["session", "project", "global"],
+      "type": "string"
+    },
+    "X_Custom_Data": {
+      "properties": {
+        "custom_type": {
+          "type": "string"
+        },
+        "details": {},
+        "display": {
+          "type": "boolean"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": ["custom_type"],
+      "type": "object"
+    },
+    "X_Exit": {
+      "properties": {
+        "code": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "signal": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "X_Oracle_Data": {
+      "properties": {
+        "asking": {
+          "type": "boolean"
+        },
+        "calls": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "end": {
+          "type": "boolean"
+        },
+        "generation": {
+          "type": "integer"
+        },
+        "seed": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": ["end", "session", "seed", "generation", "asking", "calls"],
+      "type": "object"
+    },
+    "X_Params": {
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "value": {}
+      },
+      "required": ["session"],
+      "type": "object"
+    },
+    "X_Result": {
+      "properties": {
+        "value": {}
+      },
+      "type": "object"
+    }
+  },
+  "$id": "https://ymir.dev/schema/session-api-v1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Ymir session API, protocol version 1 (docs/design/session-api.md)",
+  "x-errors": {
+    "conflict": -32006,
+    "cursor_gone": -32005,
+    "forbidden": -32003,
+    "internal": -32603,
+    "invalid_params": -32602,
+    "invalid_request": -32600,
+    "method_not_found": -32601,
+    "not_found": -32008,
+    "not_initialized": -32002,
+    "overloaded": -32001,
+    "parse": -32700,
+    "setting_scope": -32007,
+    "unauthorized": -32009,
+    "unsupported": -32004
+  },
+  "x-events": {
+    "inbox.updated": {
+      "data": {
+        "$ref": "#/$defs/Inbox_Updated_Data"
+      },
+      "durable": true
+    },
+    "item.completed": {
+      "data": {
+        "$ref": "#/$defs/Item"
+      },
+      "durable": true
+    },
+    "item.delta": {
+      "data": {
+        "$ref": "#/$defs/Item_Delta_Data"
+      },
+      "durable": false
+    },
+    "item.started": {
+      "data": {
+        "$ref": "#/$defs/Item"
+      },
+      "durable": true
+    },
+    "item.updated": {
+      "data": {
+        "$ref": "#/$defs/Item_Updated_Data"
+      },
+      "durable": false
+    },
+    "presence.updated": {
+      "data": {
+        "items": {
+          "$ref": "#/$defs/Presence"
+        },
+        "type": "array"
+      },
+      "durable": false
+    },
+    "queue.updated": {
+      "data": {
+        "items": {
+          "$ref": "#/$defs/Queue_Entry"
+        },
+        "type": "array"
+      },
+      "durable": true
+    },
+    "request.opened": {
+      "data": {
+        "$ref": "#/$defs/Request"
+      },
+      "durable": true
+    },
+    "request.resolved": {
+      "data": {
+        "$ref": "#/$defs/Request_Resolved_Data"
+      },
+      "durable": true
+    },
+    "resync": {
+      "data": {
+        "$ref": "#/$defs/Resync_Data"
+      },
+      "durable": false
+    },
+    "session.updated": {
+      "data": {
+        "$ref": "#/$defs/Session_Updated_Data"
+      },
+      "durable": true
+    },
+    "settings.updated": {
+      "data": {
+        "$ref": "#/$defs/Settings_Updated_Data"
+      },
+      "durable": true
+    },
+    "stats.updated": {
+      "data": {
+        "$ref": "#/$defs/Stats_Updated_Data"
+      },
+      "durable": false
+    },
+    "status.updated": {
+      "data": {
+        "$ref": "#/$defs/Status_Updated_Data"
+      },
+      "durable": false
+    },
+    "turn.completed": {
+      "data": {
+        "$ref": "#/$defs/Turn_Completed_Data"
+      },
+      "durable": true
+    },
+    "turn.started": {
+      "data": {
+        "$ref": "#/$defs/Turn"
+      },
+      "durable": true
+    },
+    "worker.updated": {
+      "data": {
+        "$ref": "#/$defs/Worker_Updated_Data"
+      },
+      "durable": true
+    },
+    "x-ymir/oracle": {
+      "data": {
+        "$ref": "#/$defs/X_Oracle_Data"
+      },
+      "durable": false
+    },
+    "x-ymir/pty.output": {
+      "data": {
+        "$ref": "#/$defs/Pty_Output_Data"
+      },
+      "durable": false
+    }
+  },
+  "x-item-kinds": {
+    "agent_message": {
+      "$ref": "#/$defs/Agent_Message_Data"
+    },
+    "command": {
+      "$ref": "#/$defs/Command_Data"
+    },
+    "compaction": {
+      "$ref": "#/$defs/Compaction_Data"
+    },
+    "file_change": {
+      "$ref": "#/$defs/File_Change_Data"
+    },
+    "mail": {
+      "$ref": "#/$defs/Mail_Data"
+    },
+    "notice": {
+      "$ref": "#/$defs/Notice_Data"
+    },
+    "reasoning": {
+      "$ref": "#/$defs/Reasoning_Data"
+    },
+    "reference": {
+      "$ref": "#/$defs/Reference_Data"
+    },
+    "request": {
+      "$ref": "#/$defs/Request_Data"
+    },
+    "tool_call": {
+      "$ref": "#/$defs/Tool_Call_Data"
+    },
+    "user_message": {
+      "$ref": "#/$defs/User_Message_Data"
+    },
+    "worker": {
+      "$ref": "#/$defs/Worker_Data"
+    },
+    "x-ymir/custom": {
+      "$ref": "#/$defs/X_Custom_Data"
+    }
+  },
+  "x-methods": {
+    "command/exec": {
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Command_Exec_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Item_Result"
+      }
+    },
+    "command/interrupt": {
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Command_Interrupt_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Seq_Result"
+      }
+    },
+    "commands/list": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Commands_List_Result"
+      }
+    },
+    "context/attach": {
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Attach_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Item_Result"
+      }
+    },
+    "context/compact": {
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Mutate_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Item_Result"
+      }
+    },
+    "context/fold": {
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Mutate_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Item_Result"
+      }
+    },
+    "event": {
+      "from": "server",
+      "level": "view",
+      "notification": true,
+      "params": {
+        "$ref": "#/$defs/Event"
+      }
+    },
+    "fs/list": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Fs_List_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Fs_List_Result"
+      }
+    },
+    "fs/read": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Fs_Read_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Fs_Read_Result"
+      }
+    },
+    "fs/write": {
+      "from": "client",
+      "level": "drive",
+      "params": {
+        "$ref": "#/$defs/Fs_Write_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "inbox/list": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Inbox_Result"
+      }
+    },
+    "inbox/release": {
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Inbox_Release_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Seq_Result"
+      }
+    },
+    "initialize": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Initialize_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Initialize_Result"
+      }
+    },
+    "initialized": {
+      "from": "client",
+      "level": "view",
+      "notification": true,
+      "params": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "mail/call": {
+      "from": "client",
+      "level": "mail",
+      "params": {
+        "$ref": "#/$defs/Mail_Send_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Mail_Call_Result"
+      }
+    },
+    "mail/reply": {
+      "from": "client",
+      "level": "mail",
+      "params": {
+        "$ref": "#/$defs/Mail_Reply_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Mail_Id_Result"
+      }
+    },
+    "mail/send": {
+      "from": "client",
+      "level": "mail",
+      "params": {
+        "$ref": "#/$defs/Mail_Send_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Mail_Id_Result"
+      }
+    },
+    "model/list": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Model_List_Result"
+      }
+    },
+    "participants/list": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Presence_Result"
+      }
+    },
+    "plan/read": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Plan_Read_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Plan_Read_Result"
+      }
+    },
+    "project/sessions": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Project_Sessions_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Project_Sessions_Result"
+      }
+    },
+    "queue/cancel": {
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Queue_Cancel_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Seq_Result"
+      }
+    },
+    "queue/clear": {
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Mutate_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Queue_Clear_Result"
+      }
+    },
+    "queue/list": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Queue_Result"
+      }
+    },
+    "request/approval": {
+      "from": "server",
+      "level": "drive",
+      "params": {
+        "$ref": "#/$defs/Request"
+      },
+      "result": {
+        "$ref": "#/$defs/Approval_Result"
+      }
+    },
+    "request/dialog": {
+      "from": "server",
+      "level": "drive",
+      "params": {
+        "$ref": "#/$defs/Request"
+      },
+      "result": {
+        "$ref": "#/$defs/Dialog_Result"
+      }
+    },
+    "request/respond": {
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Respond_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Seq_Result"
+      }
+    },
+    "session/close": {
+      "from": "client",
+      "level": "drive",
+      "params": {
+        "$ref": "#/$defs/Session_Close_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Session_Close_Result"
+      }
+    },
+    "session/create": {
+      "from": "client",
+      "level": "admin",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Session_Create_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Session_Id_Result"
+      }
+    },
+    "session/end": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "session/fork": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Fork_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Session_Id_Result"
+      }
+    },
+    "session/items": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Items_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Items_Result"
+      }
+    },
+    "session/policy_log": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Policy_Log_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Policy_Log_Result"
+      }
+    },
+    "session/read": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Session_Read_Result"
+      }
+    },
+    "session/revert": {
+      "from": "client",
+      "level": "admin",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Revert_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Seq_Result"
+      }
+    },
+    "session/stats": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Session_Stats"
+      }
+    },
+    "session/subscribe": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Subscribe_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Subscribe_Result"
+      }
+    },
+    "session/unrevert": {
+      "from": "client",
+      "level": "admin",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Mutate_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Seq_Result"
+      }
+    },
+    "session/unsubscribe": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "session/update": {
+      "from": "client",
+      "level": "admin",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Session_Update_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Session_Update_Result"
+      }
+    },
+    "settings/read": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Settings_Read_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Settings_Read_Result"
+      }
+    },
+    "settings/schema": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Settings_Schema_Result"
+      }
+    },
+    "settings/write": {
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Settings_Write_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Settings_Write_Result"
+      }
+    },
+    "share/create": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Share_Create_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Share_Create_Result"
+      }
+    },
+    "share/list": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Share_List_Result"
+      }
+    },
+    "share/revoke": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Share_Revoke_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "skills/set": {
+      "from": "client",
+      "level": "admin",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Skills_Set_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Seq_Result"
+      }
+    },
+    "turn/interrupt": {
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Turn_Interrupt_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Seq_Result"
+      }
+    },
+    "turn/start": {
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Turn_Start_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Turn_Start_Result"
+      }
+    },
+    "vcs/diff": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Vcs_Diff_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Vcs_Diff_Result"
+      }
+    },
+    "vcs/status": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Vcs_Status_Result"
+      }
+    },
+    "workers/cancel": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "workers/discard": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "workers/list": {
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Workers_List_Result"
+      }
+    },
+    "workers/pause": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "workers/resume": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "workers/start": {
+      "from": "client",
+      "level": "admin",
+      "params": {
+        "$ref": "#/$defs/Workers_Start_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Session_Id_Result"
+      }
+    },
+    "x-ymir/continuation": {
+      "experimental": true,
+      "from": "client",
+      "level": "drive",
+      "params": {
+        "$ref": "#/$defs/X_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/X_Result"
+      }
+    },
+    "x-ymir/continue_at": {
+      "experimental": true,
+      "from": "client",
+      "level": "drive",
+      "params": {
+        "$ref": "#/$defs/X_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/X_Result"
+      }
+    },
+    "x-ymir/mcp/inspect": {
+      "experimental": true,
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/X_Result"
+      }
+    },
+    "x-ymir/mcp/reload": {
+      "experimental": true,
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/X_Result"
+      }
+    },
+    "x-ymir/oracle": {
+      "experimental": true,
+      "from": "client",
+      "level": "drive",
+      "params": {
+        "$ref": "#/$defs/X_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/X_Result"
+      }
+    },
+    "x-ymir/payload": {
+      "experimental": true,
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/X_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/X_Result"
+      }
+    },
+    "x-ymir/plugin/command": {
+      "experimental": true,
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Plugin_Command_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/X_Result"
+      }
+    },
+    "x-ymir/plugin/inspect": {
+      "experimental": true,
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/X_Result"
+      }
+    },
+    "x-ymir/plugin/reload": {
+      "experimental": true,
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/X_Result"
+      }
+    },
+    "x-ymir/pty/open": {
+      "experimental": true,
+      "from": "client",
+      "level": "drive",
+      "params": {
+        "$ref": "#/$defs/Pty_Open_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Pty_Open_Result"
+      }
+    },
+    "x-ymir/pty/resize": {
+      "experimental": true,
+      "from": "client",
+      "level": "drive",
+      "params": {
+        "$ref": "#/$defs/Pty_Resize_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "x-ymir/pty/write": {
+      "experimental": true,
+      "from": "client",
+      "level": "drive",
+      "params": {
+        "$ref": "#/$defs/Pty_Write_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "x-ymir/settings/reload": {
+      "experimental": true,
+      "from": "client",
+      "level": "drive",
+      "mutating": true,
+      "params": {
+        "$ref": "#/$defs/Session_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/X_Result"
+      }
+    },
+    "x-ymir/usage": {
+      "experimental": true,
+      "from": "client",
+      "level": "view",
+      "params": {
+        "$ref": "#/$defs/X_Params"
+      },
+      "result": {
+        "$ref": "#/$defs/X_Result"
+      }
+    }
+  },
+  "x-notice-codes": ["message_error", "cut_off", "extension_error", "notify", "retry_ok", "retry_exhausted"],
+  "x-protocol-version": 1,
+  "x-setting-keys": ["x-ymir/start", "x-ymir/state"]
+}

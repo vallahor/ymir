@@ -184,6 +184,8 @@ fn output_pipe(arena: std.mem.Allocator, part: u32) ?[2]win32.HANDLE {
 }
 
 pub fn start(child: *Child, options: Options) ?StartFailure {
+    // Caller-owned standard streams are not wired on Windows yet (the host does not run there).
+    if (options.stdio != null) return .{ .reason = .bad_argument, .code = 0 };
     var arena_state: std.heap.ArenaAllocator = .init(child.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
