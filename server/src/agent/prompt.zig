@@ -203,24 +203,36 @@ pub const Pin = struct {
     }
 
     /// The pin of a stored record; null: a missing, old or bad record (no pin).
-    pub fn of_record(gpa: std.mem.Allocator, text: []const u8) ?Pin {
+    pub fn of_record(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?Pin {
         if (text.len > PIN_BYTES_MAX) return null;
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
-        const record = codec.decode(Record, scratch.allocator(), text, null) catch return null;
+        const record = codec.decode(Record, scratch.allocator(), text, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SyntaxError,
+            error.TooDeep,
+            error.MissingMember,
+            error.WrongKind,
+            error.UnknownName,
+            error.OutOfRange,
+            error.TrailingData,
+            => return null,
+        };
         if (record.v != PIN_VERSION or record.user.len != 2 * Sha256.digest_length) return null;
         if (record.tools.len > PIN_TOOLS_MAX) return null;
         var user: [Sha256.digest_length]u8 = undefined;
-        _ = std.fmt.hexToBytes(&user, record.user) catch return null;
+        _ = std.fmt.hexToBytes(&user, record.user) catch |err| switch (err) {
+            error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return null,
+        };
         var tools_buffer: [PIN_TOOLS_MAX]types.ToolSchema = undefined;
         for (record.tools, 0..) |tool, index| tools_buffer[index] = .{ .name = tool.name, .description = tool.description, .schema = tool.schema };
-        return Pin.of(gpa, .{
+        return try Pin.of(gpa, .{
             .model = record.model,
             .user = user,
             .head = record.head,
             .tail = record.system,
             .tools = tools_buffer[0..record.tools.len],
-        }) catch null;
+        });
     }
 };
 
@@ -305,12 +317,12 @@ test "agent prompt: the pin keeps code text changes and adopts the six causes" {
     defer out.deinit();
     try pin.write_record(&out.writer);
     try testing.expect(std.mem.startsWith(u8, out.written(), "{\"v\":2,\"model\":\"m\",\"user\":\""));
-    var loaded = Pin.of_record(testing.allocator, out.written()).?;
+    var loaded = (try Pin.of_record(testing.allocator, out.written())).?;
     defer loaded.deinit();
     try testing.expectEqualStrings("H", loaded.head);
     try testing.expectEqualStrings("T", loaded.tail);
     try testing.expectEqualStrings("bash", loaded.tools[0].name);
     try testing.expect(decide(&loaded, fresh, .{}) == null);
-    try testing.expect(Pin.of_record(testing.allocator, "{\"v\":1}") == null);
-    try testing.expect(Pin.of_record(testing.allocator, "not json") == null);
+    try testing.expect(try Pin.of_record(testing.allocator, "{\"v\":1}") == null);
+    try testing.expect(try Pin.of_record(testing.allocator, "not json") == null);
 }

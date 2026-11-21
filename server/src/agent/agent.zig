@@ -322,11 +322,19 @@ pub const Native = struct {
         const native = from(context);
         assert(!native.running);
         _ = native.end_task();
-        var why_buffer: [160]u8 = undefined;
-        if (try native.load_history(&why_buffer)) |why| {
+        var bad_row: transcript.BadRow = undefined;
+        native.load_history(&bad_row) catch |err| {
+            var why_buffer: [160]u8 = undefined;
+            const why = switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.LogFailed => "the history could not be read from session.db",
+                error.TooLarge => "the history in session.db is too large to load",
+                error.BadRow => std.fmt.bufPrint(&why_buffer, "the history row {d} in session.db is not valid: {s}", .{ bad_row.n, bad_row.problem.describe() }) catch
+                    "the history in session.db has a row that is not valid",
+            };
             native.running = true;
             return native.push_text(.failure, why) catch error.OutOfMemory;
-        }
+        };
         native.history.append_text(.user, text) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.HistoryFull => {
@@ -487,31 +495,35 @@ pub const Native = struct {
 
     // The log
 
+    const HistoryError = error{ OutOfMemory, LogFailed, TooLarge, BadRow };
+
     /// Reads the history from the log before the first request. A refusal leaves the history
-    /// empty and returns why; the next prompt tries again.
-    fn load_history(native: *Native, buffer: []u8) error{OutOfMemory}!?[]const u8 {
-        if (native.history_loaded) return null;
+    /// empty; the next prompt tries again. `error.BadRow` leaves the row in `bad_row`.
+    fn load_history(native: *Native, bad_row: ?*transcript.BadRow) HistoryError!void {
+        if (native.history_loaded) return;
         const newest = native.log.newest_fn orelse {
             native.history_loaded = true;
-            return null;
+            return;
         };
         // A history made before the log was set stays as it is.
         if (native.history.items().len > 0) {
             native.history_loaded = true;
-            return null;
+            return;
         }
         var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
         defer arena_state.deinit();
         var loader: transcript.Loader = .{ .arena = arena_state.allocator() };
-        newest(native.log.context, loader.visit()) catch return "the history could not be read from session.db";
+        try newest(native.log.context, loader.visit());
         if (loader.failure) |failure| switch (failure) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.TooLarge => return "the history in session.db is too large to load",
-            error.BadRow => return std.fmt.bufPrint(buffer, "the history row {d} in session.db is not valid: {s}", .{ loader.failed_n, loader.why }) catch
-                "the history in session.db has a row that is not valid",
+            .out_of_memory => return error.OutOfMemory,
+            .too_large => return error.TooLarge,
+            .bad_row => |bad| {
+                if (bad_row) |out| out.* = bad;
+                return error.BadRow;
+            },
         };
         const loaded = try loader.finish();
-        if (loaded.messages.len > history_module.MESSAGES_MAX) return "the history in session.db is too large to load";
+        if (loaded.messages.len > history_module.MESSAGES_MAX) return error.TooLarge;
         errdefer {
             native.history.deinit();
             native.history = .init(native.gpa);
@@ -527,7 +539,6 @@ pub const Native = struct {
         native.saved_messages = @intCast(messages.len);
         native.saved_blocks = if (messages.len > 0) @intCast(messages[messages.len - 1].blocks.len) else 0;
         native.history_loaded = true;
-        return null;
     }
 
     /// Writes the rows of the history that the log does not hold yet. Best effort: a row the
@@ -678,12 +689,16 @@ pub const Native = struct {
                         error.OutOfMemory => "the agent ran out of memory",
                         error.HistoryFull => "the history is full: fold or start a new session",
                         error.QueueFull => "the agent's output queue is full",
-                    }) catch {};
+                    }) catch |push_err| switch (push_err) {
+                        error.OutOfMemory, error.QueueFull => std.log.warn("agent: the turn failure was not queued: {t}", .{push_err}),
+                    };
                     native.wake.call();
                     return;
                 };
                 native.hooks.vtable.turn_end(native.hooks.context);
-                if (!native.stopped()) native.push(.{ .kind = .done }) catch {};
+                if (!native.stopped()) native.push(.{ .kind = .done }) catch |err| switch (err) {
+                    error.OutOfMemory, error.QueueFull => std.log.warn("agent: the turn end was not queued: {t}", .{err}),
+                };
                 native.wake.call();
             },
         }
@@ -758,7 +773,7 @@ pub const Native = struct {
             if (native.pins.get_fn) |get| {
                 if (get(native.pins.context, native.gpa, key)) |text| {
                     defer native.gpa.free(text);
-                    native.pin = prompt.Pin.of_record(native.gpa, text);
+                    native.pin = try prompt.Pin.of_record(native.gpa, text);
                 }
             }
         }
@@ -1102,8 +1117,8 @@ pub const Native = struct {
         var threads: [CALLS_MAX]?std.Thread = @splat(null);
         for (order, 0..) |index, k| {
             if (!slots[index].allowed or native.stopped()) continue;
+            // No thread: the read runs here; the spawn error needs no other handling.
             threads[k] = std.Thread.spawn(.{}, run_read, .{ native, &slots[index] }) catch null;
-            // No thread: the read runs here.
             if (threads[k] == null) run_read(native, &slots[index]);
         }
         for (order, 0..) |index, k| {
@@ -1184,7 +1199,10 @@ pub const Native = struct {
             _ = native.end_task();
         }
         if (!native.keepwarm.fire(now_ms, false)) return false;
-        native.start_task(.ping) catch return false;
+        native.start_task(.ping) catch |err| {
+            std.log.warn("agent: the keep-warm ping did not start: {t}", .{err});
+            return false;
+        };
         return true;
     }
 
@@ -1207,7 +1225,7 @@ pub const Native = struct {
         const outcome = transport.call(&native.client, &native.detached, &native.lookups, native.gpa, &sent, native.config.descriptor, native.config.credential, &native.abort_call, collect.sink(), native.options(.ping));
         const ok = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
         const usage = collect.usage orelse types.Usage{};
-        native.count(collect.usage) catch {};
+        native.count(collect.usage) catch |err| switch (err) {};
         native.keepwarm.pinged(native.clock.wall_ms(), ok and collect.failure == null, usage.cache_read);
     }
 };

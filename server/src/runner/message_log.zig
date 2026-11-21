@@ -74,7 +74,7 @@ fn memory_db(with_table: bool) !sqlite.Db {
 fn load(arena: std.mem.Allocator, message_log: *MessageLog) !transcript.Assembled {
     var loader: transcript.Loader = .{ .arena = arena };
     try message_log.log().newest_fn.?(message_log, loader.visit());
-    if (loader.failure) |failure| return failure;
+    if (loader.failure) |failure| return failure.err();
     return loader.finish();
 }
 
