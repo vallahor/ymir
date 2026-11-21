@@ -10,6 +10,9 @@ const model_text = @import("model_text.zig");
 const cap = @import("cap.zig");
 const pike = @import("../regex/pike.zig");
 const rules = @import("../policy/rules.zig");
+const read_defs = @import("read_defs.zig");
+const finder_module = @import("../scout/finder.zig");
+const line_finder = @import("../scout/line_finder.zig");
 
 const Result = catalog.Result;
 
@@ -24,13 +27,13 @@ pub const FILE_BYTES_MAX: usize = 64 << 20;
 /// The largest exact-bytes read (`raw=true`).
 pub const RAW_BYTES_MAX: usize = 8 << 20;
 /// Bytes at the start of a file that decide whether it is binary.
-const BINARY_PROBE: usize = 8192;
+pub const BINARY_PROBE: usize = 8192;
 /// The most files one grep or find walks.
 pub const WALK_FILES_MAX: u32 = 50_000;
 /// The most folders one walk opens.
 const WALK_FOLDERS_MAX: u32 = 20_000;
 /// The largest file grep searches; a larger one is skipped.
-const GREP_FILE_BYTES_MAX: usize = 4 << 20;
+pub const GREP_FILE_BYTES_MAX: usize = 4 << 20;
 /// The hits, paths and entries shown by default and at most.
 pub const GREP_SHOWN_DEFAULT: u32 = 100;
 pub const FIND_SHOWN_DEFAULT: u32 = 200;
@@ -53,6 +56,9 @@ pub const Context = struct {
     io: Io,
     /// The working folder: an absolute path without a trailing separator.
     root: []const u8,
+    /// The definitions and references of read's and grep's definition forms; null: the line
+    /// finder's guesses. It must be safe to call from several threads.
+    finder: ?finder_module.Finder = null,
 };
 
 /// The arguments of one call: a JSON object.
@@ -135,7 +141,7 @@ pub fn display(context: *const Context, full: []const u8) []const u8 {
     return full;
 }
 
-fn file_error(arena: std.mem.Allocator, path: []const u8, err: anyerror) error{OutOfMemory}!Result {
+pub fn file_error(arena: std.mem.Allocator, path: []const u8, err: anyerror) error{OutOfMemory}!Result {
     return switch (err) {
         error.FileNotFound => fail(arena, "{s}: no such file", .{path}),
         error.IsDir => fail(arena, "{s} is a folder: use ls", .{path}),
@@ -148,8 +154,13 @@ fn file_error(arena: std.mem.Allocator, path: []const u8, err: anyerror) error{O
     };
 }
 
-fn load(arena: std.mem.Allocator, context: *const Context, full: []const u8, max: usize) anyerror![]u8 {
+pub fn load(arena: std.mem.Allocator, context: *const Context, full: []const u8, max: usize) anyerror![]u8 {
     return Io.Dir.cwd().readFileAlloc(context.io, full, arena, .limited(max + 1));
+}
+
+/// A NUL in the first bytes.
+pub fn has_nul(bytes: []const u8) bool {
+    return std.mem.findScalar(u8, bytes[0..@min(bytes.len, BINARY_PROBE)], 0) != null;
 }
 
 /// A NUL in the first bytes, or mostly invalid text.
@@ -169,6 +180,7 @@ fn json(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 
 
 pub fn read(arena: std.mem.Allocator, context: *const Context, args: Args, structured: bool) error{OutOfMemory}!Result {
     const path = args.string("path") orelse return fail(arena, "read needs path", .{});
+    if (read_defs.wanted(args)) return read_defs.read(arena, context, args, structured);
     const full = try resolve(arena, context, path);
     const shown_path = display(context, full);
     const raw = args.boolean("raw");
@@ -222,7 +234,7 @@ pub fn read(arena: std.mem.Allocator, context: *const Context, args: Args, struc
 }
 
 /// The longest prefix of `text` within `max` bytes that ends on a UTF-8 boundary.
-fn utf8_prefix(text: []const u8, max: usize) []const u8 {
+pub fn utf8_prefix(text: []const u8, max: usize) []const u8 {
     if (text.len <= max) return text;
     var end = max;
     var steps: u32 = 0;
@@ -302,7 +314,7 @@ pub fn edit(arena: std.mem.Allocator, context: *const Context, args: Args, struc
 
 // walks --------------------------------------------------------------------------------------
 
-const Walk = struct {
+pub const Walk = struct {
     /// Paths relative to the walk's start, in name order (depth first).
     files: std.ArrayList([]const u8) = .empty,
     truncated: bool = false,
@@ -322,7 +334,7 @@ fn less_than(_: void, a: []const u8, b: []const u8) bool {
 
 /// The files under `start` (a folder), depth first in name order, without recursion: the
 /// pending folders are a stack.
-fn walk(arena: std.mem.Allocator, io: Io, start: []const u8) error{OutOfMemory}!Walk {
+pub fn walk(arena: std.mem.Allocator, io: Io, start: []const u8) error{OutOfMemory}!Walk {
     var result: Walk = .{};
     var stack: std.ArrayList([]const u8) = .empty;
     try stack.append(arena, "");
@@ -374,13 +386,13 @@ fn walk(arena: std.mem.Allocator, io: Io, start: []const u8) error{OutOfMemory}!
 
 /// The display prefix of the walk's files: the start's display path and a `/`, or "" at the
 /// root.
-fn walk_prefix(arena: std.mem.Allocator, context: *const Context, start: []const u8) error{OutOfMemory}![]const u8 {
+pub fn walk_prefix(arena: std.mem.Allocator, context: *const Context, start: []const u8) error{OutOfMemory}![]const u8 {
     const shown = display(context, start);
     if (std.mem.eql(u8, shown, ".")) return "";
     return std.fmt.allocPrint(arena, "{s}/", .{shown});
 }
 
-fn kind_of_path(io: Io, full: []const u8) ?Io.File.Kind {
+pub fn kind_of_path(io: Io, full: []const u8) ?Io.File.Kind {
     const stat = Io.Dir.cwd().statFile(io, full, .{}) catch return null;
     return stat.kind;
 }
@@ -411,6 +423,12 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
     if (pattern.len == 0) return fail(arena, "grep needs a pattern that is not empty", .{});
     const limit = count_arg(args, "limit", GREP_SHOWN_DEFAULT, SHOWN_MAX);
     const glob = args.string("glob");
+    const expand: read_defs.Expand = if (args.string("expand")) |text|
+        std.meta.stringToEnum(read_defs.Expand, text) orelse return fail(arena, "unknown expand \"{s}\"; expand: definition, none", .{text})
+    else
+        .none;
+    var lines_state: line_finder.LineFinder = .{};
+    const finder = context.finder orelse lines_state.finder();
     var matcher: Matcher = .{ .literal = null, .ignore_case = args.boolean("ignore_case") };
     if (args.boolean("literal")) {
         matcher.literal = pattern;
@@ -442,6 +460,7 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
 
     var hits: std.ArrayList(model_text.Hit) = .empty;
     var columns: std.ArrayList(u32) = .empty;
+    var definitions: std.ArrayList(?read_defs.Enclosing) = .empty;
     var total: u64 = 0;
     var file_count: u64 = 0;
     for (files) |file| {
@@ -456,6 +475,9 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
         if (bytes.len > GREP_FILE_BYTES_MAX) continue;
         if (std.mem.findScalar(u8, bytes[0..@min(bytes.len, BINARY_PROBE)], 0) != null) continue;
         var in_file = false;
+        // The file's definitions, read at its first shown row (expand only).
+        var file_defs: ?read_defs.FileDefs = null;
+        var defs_read = false;
         var line_number: u32 = 0;
         var rest: []const u8 = bytes;
         while (rest.len > 0 and line_number < LINES_MAX) {
@@ -472,8 +494,23 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
             if (hits.items.len >= limit) continue;
             const shown_path = if (kind == .directory) try std.mem.concat(arena, u8, &.{ prefix, file }) else file;
             const cut = try arena.dupe(u8, utf8_prefix(std.mem.trimEnd(u8, line, "\r"), HIT_BYTES_MAX));
-            try hits.append(arena, .{ .path = shown_path, .line = line_number, .text = cut });
+            var suffix: []const u8 = "";
+            var definition: ?read_defs.Enclosing = null;
+            if (expand == .definition) {
+                if (!defs_read) {
+                    defs_read = true;
+                    file_defs = try read_defs.file_defs(scratch, finder, file_full, bytes);
+                }
+                if (file_defs) |defs| {
+                    if (try read_defs.enclosing(arena, defs, line_number)) |found| {
+                        suffix = found.suffix;
+                        definition = found.def;
+                    }
+                }
+            }
+            try hits.append(arena, .{ .path = shown_path, .line = line_number, .text = cut, .suffix = suffix });
             try columns.append(arena, @intCast(@min(column + 1, std.math.maxInt(u32))));
+            try definitions.append(arena, definition);
         }
     }
     if (total == 0) {
@@ -486,10 +523,12 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
     if (truncated) out.writer.print("note: the search stopped at {d} files\n", .{WALK_FILES_MAX}) catch return error.OutOfMemory;
     var details: []const u8 = "";
     if (structured) {
-        const Item = struct { path: []const u8, line: u32, col: u32, text: []const u8 };
+        const Item = struct { path: []const u8, line: u32, col: u32, text: []const u8, def: ?read_defs.Enclosing = null };
         const items = try arena.alloc(Item, hits.items.len);
-        for (hits.items, columns.items, items) |hit, column, *item| item.* = .{ .path = hit.path, .line = hit.line, .col = column, .text = hit.text };
-        details = try json(arena, .{ .items = items, .truncated = truncated or hits.items.len < total });
+        for (hits.items, columns.items, definitions.items, items) |hit, column, definition, *item| {
+            item.* = .{ .path = hit.path, .line = hit.line, .col = column, .text = hit.text, .def = definition };
+        }
+        details = std.json.Stringify.valueAlloc(arena, .{ .items = items, .truncated = truncated or hits.items.len < total }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
     }
     return .{ .text = out.written(), .details_json = details };
 }

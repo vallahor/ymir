@@ -4,6 +4,7 @@
 pub const catalog = @import("catalog.zig");
 pub const model_text = @import("model_text.zig");
 pub const files = @import("files.zig");
+pub const read_defs = @import("read_defs.zig");
 pub const outcome = @import("outcome.zig");
 pub const cap = @import("cap.zig");
 pub const spill = @import("spill.zig");
@@ -16,6 +17,7 @@ test {
     _ = catalog;
     _ = model_text;
     _ = files;
+    _ = read_defs;
     _ = outcome;
     _ = cap;
     _ = spill;

@@ -93,6 +93,8 @@ pub const Hit = struct {
     path: []const u8,
     line: u32,
     text: []const u8,
+    /// Written as it is after the text: grep's `  [in Name first-last: signature]`.
+    suffix: []const u8 = "",
 };
 
 /// grep: summary, shown, then the hits grouped per file with `{line,text:raw}`. The rows carry
@@ -115,6 +117,7 @@ pub fn grep(w: *Writer, pattern: []const u8, total: u64, files: u64, hits: []con
         }
         try w.print("  {d},", .{hit.line});
         try raw(w, hit.text);
+        try w.writeAll(hit.suffix);
         try w.writeByte('\n');
     }
 }

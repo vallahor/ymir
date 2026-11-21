@@ -418,6 +418,8 @@ fn kind_of(arena: Allocator, kinds: *KindMemo, declaration: ts.Node) Allocator.E
     const count = @min(ts.ts_node_named_child_count(declaration), 8);
     for (0..count) |index| {
         const child = ts.ts_node_named_child(declaration, @intCast(index));
+        // A builtin call (`@import("std")`) is a value, not a function definition.
+        if (std.mem.startsWith(u8, ts.kind(child), "builtin_")) continue;
         const child_kind = try kinds.of(arena, child);
         switch (child_kind) {
             .@"struct", .@"enum", .@"union", .class, .interface, .type, .function => return child_kind,

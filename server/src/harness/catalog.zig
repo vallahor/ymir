@@ -87,12 +87,12 @@ pub const INTERRUPTED = agent_tools.INTERRUPTED;
 pub const TOOLS = [KIND_COUNT]Tool{
     .{
         .name = "read",
-        .description = "Read a text file; every line is numbered. offset: first line (1-based); limit: lines (at most 2000). raw=true: the exact bytes.",
+        .description = "Read a text file; every line is numbered. offset: first line (1-based); limit: lines (at most 2000). raw=true: the exact bytes. symbol or symbols: definitions by name (a folder path searches it); outline=true: the definitions; region=N: the one holding line N; callers=true: who calls symbol.",
         .schema_json =
-        \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"raw":{"type":"boolean"}},"required":["path"]}
+        \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"raw":{"type":"boolean"},"symbol":{"type":"string"},"symbols":{"type":"array","items":{"type":"string"}},"outline":{"type":"boolean"},"region":{"type":"integer"},"callers":{"type":"boolean"}},"required":["path"]}
         ,
         .effect = .read,
-        .fields = &.{ "path", "offset", "limit", "raw" },
+        .fields = &.{ "path", "offset", "limit", "raw", "symbol", "symbols", "outline", "region", "callers" },
         .path_scoped = true,
     },
     .{
@@ -124,12 +124,12 @@ pub const TOOLS = [KIND_COUNT]Tool{
     },
     .{
         .name = "grep",
-        .description = "Search file contents with a regex (RE2-like) or a literal. path: a file or folder; glob: file filter; limit: matches shown.",
+        .description = "Search file contents with a regex (RE2-like) or a literal. path: a file or folder; glob: file filter; limit: matches shown; expand=\"definition\": each match's enclosing definition.",
         .schema_json =
-        \\{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"literal":{"type":"boolean"},"ignore_case":{"type":"boolean"},"limit":{"type":"integer"}},"required":["pattern"]}
+        \\{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"literal":{"type":"boolean"},"ignore_case":{"type":"boolean"},"limit":{"type":"integer"},"expand":{"type":"string","enum":["definition","none"]}},"required":["pattern"]}
         ,
         .effect = .read,
-        .fields = &.{ "pattern", "path", "glob", "literal", "ignore_case", "limit" },
+        .fields = &.{ "pattern", "path", "glob", "literal", "ignore_case", "limit", "expand" },
         .path_scoped = true,
     },
     .{
