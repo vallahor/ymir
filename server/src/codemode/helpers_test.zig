@@ -39,7 +39,8 @@ const RULES = [_]Rule{
     .{ .name = "read", .has = "\"region\":6", .text = "function alpha · a.zig:5-7 · 3 lines", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
     .{ .name = "read", .has = "\"region\":90", .text = "a.zig:90 is outside every definition", .failed = true },
     .{ .name = "read", .has = "\"outline\":true", .text = "path: a.zig\nsummary: 3 definitions, 7 lines (zig)", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"S\",\"kind\":\"struct\",\"first\":1,\"last\":3,\"depth\":0},{\"path\":\"a.zig\",\"name\":\"go\",\"kind\":\"method\",\"first\":2,\"last\":2,\"depth\":1},{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
-    .{ .name = "grep", .has = "\\\\bS\\\\.go\\\\b", .text = "a.zig:6: S.go();  [in alpha 5-7: fn alpha() void {]", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"S.go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}}]}" },
+    .{ .name = "grep", .has = "\\\\bgo\\\\b", .text = "a.zig:2: fn go() void {}  [in go 2-2]", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":4,\"text\":\"fn go() void {}\",\"def\":{\"name\":\"go\",\"kind\":\"method\",\"first\":2,\"last\":2}},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    S.go ();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}},{\"path\":\"b.zig\",\"line\":4,\"col\":9,\"text\":\"const f = go;\"},{\"path\":\"c.zig\",\"line\":1,\"col\":1,\"text\":\"go(); ago(); go;\"},{\"path\":\"b.zig\",\"line\":5,\"col\":1,\"text\":\"go_on(); go\"}]}" },
+    .{ .name = "grep", .has = "\\\\bm\\\\$\\\\b", .text = "No matches", .details = "{\"items\":[]}" },
     .{ .name = "grep", .has = "\"literal\":true", .text = "3 hits", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"go\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}},{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}},{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"truncated\":false}" },
     .{ .name = "check", .has = "a.zig", .text = "1 error", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":1}]}", .failed = true },
     .{ .name = "bash", .has = "-ge 1 ]", .text = "__TIMEOUT__ 1\nlog a", .details = "{\"exit\":0}" },
@@ -234,8 +235,20 @@ test "codemode helpers: outline lists the definitions and keeps the kinds asked 
 }
 
 test "codemode helpers: refs finds the name as a word with the definition of each use" {
+    const kinds = "local r = refs{name='go', path='src'} local k = {} for _, it in ipairs(r.items) do k[#k+1] = it.kind end return ";
     try expect_cases(&.{
-        .{ .source = "local r = refs{name='S.go', path='src'} return tostring(r)..' | '..r.items[1].def.name", .text = "a.zig:6: S.go();  [in alpha 5-7: fn alpha() void {] | alpha", .calls = "grep {\"expand\":\"definition\",\"path\":\"src\",\"pattern\":\"\\\\bS\\\\.go\\\\b\"}\n" },
+        // One grep call: the name as a word, with the definitions.
+        .{ .source = "return tostring(refs{name='go', path='src'})", .text = "a.zig:2: fn go() void {}  [in go 2-2]", .calls = "grep {\"expand\":\"definition\",\"path\":\"src\",\"pattern\":\"\\\\bgo\\\\b\"}\n" },
+        // The kind of each hit: the definition of the name on its first line; "(" after the
+        // name (spaces between) is a call; else a use; a longer word holds no use of the name.
+        .{ .source = kinds ++ "table.concat(k, ',')", .text = "definition,call,use,call,use" },
+        // by_file: the counts per file, most first, then by path.
+        .{ .source = kinds ++ "json.encode(r.by_file)", .text = "[{\"call\":1,\"definition\":1,\"path\":\"a.zig\",\"total\":2,\"use\":0},{\"call\":0,\"definition\":0,\"path\":\"b.zig\",\"total\":2,\"use\":2},{\"call\":1,\"definition\":0,\"path\":\"c.zig\",\"total\":1,\"use\":0}]" },
+        // summary and source.
+        .{ .source = kinds ++ "r.summary..' | '..r.source", .text = "5 references of go in 3 files (tree-sitter): a.zig 2 (1 def, 1 call, 0 use); b.zig 2 (0 def, 0 call, 2 use); c.zig 1 (0 def, 1 call, 0 use) | tree-sitter" },
+        // No hit: no file in the summary.
+        .{ .source = "local r = refs{name='m$'} return r.summary..' '..#r.by_file", .text = "0 references of m$ in 0 files (tree-sitter) 0", .calls = "grep {\"expand\":\"definition\",\"pattern\":\"\\\\bm\\\\$\\\\b\"}\n" },
+        .{ .source = "return select(2, pcall(refs, {name='a b'}))", .text = "refs{name=\"old_name\", path=\"src\"}: name is one identifier", .calls = "" },
         .{ .source = "return select(2, pcall(refs, {path='src'}))", .text = "refs: name is required; fields: name, path" },
     });
 }

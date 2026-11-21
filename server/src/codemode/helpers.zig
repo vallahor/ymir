@@ -1209,24 +1209,101 @@ const KIND_TEXT = blk: {
     break :blk text;
 };
 
-/// refs{name, path}: each use of the name as a word, with the definition that holds it (grep
-/// expand=definition).
+/// The files the refs summary names; the rest are counted.
+const REFS_FILES_SHOWN: usize = 10;
+
+const RefKind = enum { definition, call, use };
+
+const RefsFile = struct { path: []const u8, total: u32 = 0, counts: std.EnumArray(RefKind, u32) = .initFill(0) };
+
+/// refs{name, path}: each use of the name as a word (grep expand=definition), each with its kind:
+/// the definition of that name on its first line, a call when "(" follows the name, else a use.
+/// The result adds by_file (the counts per file, most first), summary and source.
 fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try structure_args(c, lib.arg(args, 0));
     const name = try text_of(ev, try text_field(c, t, "name"));
-    var pattern: std.ArrayList(u8) = .empty;
-    try pattern.appendSlice(ev.arena, "\\b");
     for (name) |ch| {
-        if (std.mem.findScalar(u8, "\\.+*?()|[]{}^$", ch) != null) try pattern.append(ev.arena, '\\');
-        try pattern.append(ev.arena, ch);
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '$') return c.failf("{s}: name is one identifier", .{SPECS.get(.refs).usage});
     }
-    try pattern.appendSlice(ev.arena, "\\b");
+    const escaped = try std.mem.replaceOwned(u8, ev.arena, name, "$", "\\$");
     const grep_args = try new_table(ev);
-    try put_text(ev, grep_args, "pattern", pattern.items);
+    try put_text(ev, grep_args, "pattern", try std.fmt.allocPrint(ev.arena, "\\b{s}\\b", .{escaped}));
     try put(ev, grep_args, "path", get(ev, t, "path"));
     try put_text(ev, grep_args, "expand", "definition");
-    return structure_answer(c, try c.call_tool("grep", value.table_value(grep_args), true));
+    const found = try c.call_tool("grep", value.table_value(grep_args), true);
+    if (!value.truthy(try get_field(ev, found, "ok"))) return c.failf("refs: {s}", .{try tostring(ev, try get_field(ev, found, "text"))});
+    const hits = try get_field(ev, found, "items");
+    const count: i64 = if (hits.kind == .table) value.raw_len(&ev.o, hits.u.t) else 0;
+    var files: std.ArrayList(RefsFile) = .empty;
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const hit = at(ev, hits.u.t, i);
+        if (!is_table(ev, hit)) continue;
+        const kind = try ref_kind(ev, name, hit.u.t);
+        try put_text(ev, hit.u.t, "kind", @tagName(kind));
+        const path = try text_of(ev, get(ev, hit.u.t, "path"));
+        const file = for (files.items) |*file| {
+            if (std.mem.eql(u8, file.path, path)) break file;
+        } else blk: {
+            try files.append(ev.arena, .{ .path = path });
+            break :blk &files.items[files.items.len - 1];
+        };
+        file.total += 1;
+        file.counts.getPtr(kind).* += 1;
+    }
+    std.mem.sort(RefsFile, files.items, {}, struct {
+        fn less(_: void, a: RefsFile, b: RefsFile) bool {
+            return if (a.total != b.total) a.total > b.total else std.mem.order(u8, a.path, b.path) == .lt;
+        }
+    }.less);
+    var summary: std.ArrayList(u8) = .empty;
+    try summary.print(ev.arena, "{d} references of {s} in {d} files (tree-sitter)", .{ count, name, files.items.len });
+    const by_file = try new_list(ev);
+    for (files.items, 1..) |file, n| {
+        if (n <= REFS_FILES_SHOWN) try summary.print(ev.arena, "{s}{s} {d} ({d} def, {d} call, {d} use)", .{
+            if (n == 1) ": " else "; ", file.path, file.total, file.counts.get(.definition), file.counts.get(.call), file.counts.get(.use),
+        });
+        const row = try new_table(ev);
+        try put_text(ev, row, "path", file.path);
+        try put(ev, row, "total", value.int_value(file.total));
+        inline for (comptime std.enums.values(RefKind)) |kind| try put(ev, row, @tagName(kind), value.int_value(file.counts.get(kind)));
+        try set_at(ev, by_file, @intCast(n), value.table_value(row));
+    }
+    if (files.items.len > REFS_FILES_SHOWN) try summary.print(ev.arena, "; {d} more files", .{files.items.len - REFS_FILES_SHOWN});
+    const out = try new_table(ev);
+    try put(ev, out, "text", try get_field(ev, found, "text"));
+    try put(ev, out, "items", if (hits.kind == .table) hits else value.table_value(try new_list(ev)));
+    try put_text(ev, out, "source", "tree-sitter");
+    try put(ev, out, "by_file", value.table_value(by_file));
+    try put_text(ev, out, "summary", summary.items);
+    return lib.ret1(ev, text_result(ev, out));
+}
+
+/// The kind of one refs hit: its definition holds the name and starts on its line, "(" follows
+/// the first whole-word use of the name, or else a use.
+fn ref_kind(ev: *Eval, name: []const u8, hit: TableId) LuaFailure!RefKind {
+    const def = get(ev, hit, "def");
+    if (is_table(ev, def)) {
+        const first = get(ev, def.u.t, "first");
+        const line = get(ev, hit, "line");
+        if (first.kind == .int and line.kind == .int and first.u.i == line.u.i and std.mem.eql(u8, try text_of(ev, get(ev, def.u.t, "name")), name)) return .definition;
+    }
+    const text = try text_of(ev, get(ev, hit, "text"));
+    var from: usize = 0;
+    while (std.mem.findPos(u8, text, from, name)) |start| {
+        const end = start + name.len;
+        from = end;
+        if (start > 0 and is_word_byte(text[start - 1])) continue;
+        if (end < text.len and is_word_byte(text[end])) continue;
+        const rest = std.mem.trimStart(u8, text[end..], " \t");
+        return if (rest.len > 0 and rest[0] == '(') .call else .use;
+    }
+    return .use;
+}
+
+fn is_word_byte(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_';
 }
 
 const Holder = struct { path: []const u8, name: []const u8, kind: []const u8, first: i64, last: i64 };

@@ -27,14 +27,14 @@ const Row = struct {
     files: ?std.json.Value = null,
 };
 
-/// The tools of the golden catalog when a case gives none.
-const TOOL_NAMES = [_][]const u8{ "read", "write", "find", "bash", "grep", "plan", "msg", "worker", "claim", "git_state", "search_index", "lesson_store", "proc_stack", "code_outline", "check", "lsp", "worker_look", "db_query" };
+/// The tools of the golden catalog when a case gives none: the public tools of this server.
+const TOOL_NAMES = [_][]const u8{ "read", "write", "edit", "find", "ls", "bash", "grep", "plan", "msg", "worker", "claim", "check", "lsp" };
 
 fn effect_of(name: []const u8) catalog_module.Effect {
-    const Name = enum { write, claim, lesson_store, bash, check, plan, msg, worker };
+    const Name = enum { write, edit, claim, bash, check, plan, msg, worker };
     const known = std.meta.stringToEnum(Name, name) orelse return .read;
     return switch (known) {
-        .write, .claim, .lesson_store => .write,
+        .write, .edit, .claim => .write,
         .bash, .check => .process,
         .plan, .msg, .worker => .agents,
     };
@@ -103,18 +103,26 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, s
     if (eql(u8, name, "bash") and has(args, "awk 'END") and has(args, "'run.log'")) return .{ .text = "12\nalpha\nbeta" };
     if (eql(u8, name, "bash") and has(args, "grep -n") and has(args, "run.log")) return .{ .text = "4:foo one\n9:foo two" };
     if (eql(u8, name, "bash") and has(args, "ps -eo")) return .{ .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30" };
-    if (eql(u8, name, "code_outline") and has(args, "\"refs\"")) {
-        const py = if (has(args, "mixed")) ",{\"path\":\"c.py\",\"line\":1,\"kind\":\"use\"}" else "";
-        return .{ .text = try std.fmt.allocPrint(arena, "{{\"items\":[{{\"path\":\"a.odin\",\"line\":3,\"kind\":\"definition\"}},{{\"path\":\"b.odin\",\"line\":5,\"kind\":\"call\"}},{{\"path\":\"a.odin\",\"line\":9,\"kind\":\"use\"}}{s}],\"text\":\"outline {d}\"}}", .{ py, number }) };
-    }
     if (eql(u8, name, "lsp") and has(args, "lspok")) return .{ .text = "3 references in 2 files" };
-    if (eql(u8, name, "git_state") or eql(u8, name, "search_index") or eql(u8, name, "lesson_store") or eql(u8, name, "code_outline")) {
-        return .{ .text = try std.fmt.allocPrint(arena, "{{\"text\":\"{s} result {d}\",\"args\":{s},\"items\":[1,2]}}", .{ name, number, args }) };
-    }
     if (eql(u8, name, "grep") and has(args, "near")) return .{ .text = "5:a\n6:b\r\n30:c\n" };
-    if (eql(u8, name, "grep") and has(args, "ctxmulti")) return .{ .text = "a.odin-3-x\na.odin:4:ctxmulti y\na.odin-5-z\na.odin-9-far\n--\nb:c.odin:9:Q\nb:c.odin-10-w\r\n[12 more lines; 40 of 52 shown]\n" };
-    if (eql(u8, name, "grep") and has(args, "ctxone")) return .{ .text = "2-pre\n3:one ctxone\n4-mid\n5:two\n6-post\n--\n20:three\nNo matches\n[more lines]\n" };
-    if (eql(u8, name, "grep") and has(args, "hit")) return .{ .text = "a.odin:12:x\n7: y\n:3:z\nb:c:9:w\n99999999999999999999:q" };
+    // The grep tool gives its structured items in the details: the match rows, with the
+    // definition that holds each one when expand=definition.
+    if (eql(u8, name, "grep") and has(args, "ctxmulti")) return .{
+        .text = "a.odin-3-x\na.odin:4:ctxmulti y\na.odin-5-z\na.odin-9-far\n--\nb:c.odin:9:Q\nb:c.odin-10-w\r\n[12 more lines; 40 of 52 shown]\n",
+        .details_json = if (structured) "{\"items\":[{\"path\":\"a.odin\",\"line\":4,\"col\":1,\"text\":\"ctxmulti y\"},{\"path\":\"b:c.odin\",\"line\":9,\"col\":1,\"text\":\"Q\"}],\"truncated\":true}" else "",
+    };
+    if (eql(u8, name, "grep") and has(args, "ctxone")) return .{
+        .text = "2-pre\n3:one ctxone\n4-mid\n5:two\n6-post\n--\n20:three\nNo matches\n[more lines]\n",
+        .details_json = if (structured) "{\"items\":[{\"path\":\"a.odin\",\"line\":3,\"col\":5,\"text\":\"one ctxone\"},{\"path\":\"a.odin\",\"line\":5,\"col\":1,\"text\":\"two\"},{\"path\":\"a.odin\",\"line\":20,\"col\":1,\"text\":\"three\"}],\"truncated\":true}" else "",
+    };
+    if (eql(u8, name, "grep") and structured and has(args, "\"pattern\":\"\\\\b")) return refs_grep(arena, args);
+    if (eql(u8, name, "grep") and has(args, "hit")) return .{
+        .text = "a.odin:12:x\n7: y\n:3:z\nb:c:9:w\n99999999999999999999:q",
+        .details_json = if (!structured) "" else if (has(args, "\"expand\":\"definition\""))
+            "{\"items\":[{\"path\":\"a.odin\",\"line\":12,\"col\":1,\"text\":\"x\",\"def\":{\"name\":\"hit_fn\",\"kind\":\"function\",\"first\":10,\"last\":14}},{\"path\":\"a.odin\",\"line\":13,\"col\":1,\"text\":\"y\",\"def\":{\"name\":\"hit_fn\",\"kind\":\"function\",\"first\":10,\"last\":14}},{\"path\":\"b:c\",\"line\":9,\"col\":1,\"text\":\"w\"}],\"truncated\":false}"
+        else
+            "{\"items\":[{\"path\":\"a.odin\",\"line\":12,\"col\":1,\"text\":\"x\"},{\"path\":\"a.odin\",\"line\":13,\"col\":1,\"text\":\"y\"},{\"path\":\"b:c\",\"line\":9,\"col\":1,\"text\":\"w\"}],\"truncated\":false}",
+    };
     if (eql(u8, name, "check") and has(args, "none")) return .{ .text = "no check for: a.txt" };
     if (eql(u8, name, "check") and has(args, "diag")) return .{ .text = CHECK_TEXT };
     if (eql(u8, name, "find") and has(args, "many")) return .{ .text = "summary: 10001 files in 1 folder\nshown: 1 of 10001 files (limit=10001 shows all)\n\"src/\"[1]: a.txt", .details_json = if (structured) "{\"paths\":[\"src/a.txt\"],\"total\":10001,\"truncated\":true}" else "" };
@@ -124,6 +132,20 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, s
     if (control(name, args)) |r| return r;
     if (eql(u8, name, "grep") and structured) return .{ .text = try std.fmt.allocPrint(arena, "grep result {d}: {s}\nline two", .{ number, args }), .details_json = "{\"items\":[],\"truncated\":false}" };
     return .{ .text = try std.fmt.allocPrint(arena, "{s} result {d}: {s}\nline two", .{ name, number, args }) };
+}
+
+/// A word grep of refs: the definition of the name, a call and a use, in two files.
+fn refs_grep(arena: Allocator, args: []const u8) Allocator.Error!Result {
+    const Args = struct { pattern: []const u8 };
+    const parsed = std.json.parseFromSliceLeaky(Args, arena, args, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => Args{ .pattern = "\\bx\\b" },
+    };
+    const word = parsed.pattern[2 .. parsed.pattern.len - 2];
+    return .{
+        .text = try std.fmt.allocPrint(arena, "a.odin:3:{0s} :: proc() {{  [in {0s} 3-8]\nb.odin:5:  {0s}(1)\na.odin:9:x := {0s}  [in other 9-12]", .{word}),
+        .details_json = try std.fmt.allocPrint(arena, "{{\"items\":[{{\"path\":\"a.odin\",\"line\":3,\"col\":1,\"text\":\"{0s} :: proc() {{\",\"def\":{{\"name\":\"{0s}\",\"kind\":\"proc\",\"first\":3,\"last\":8}}}},{{\"path\":\"b.odin\",\"line\":5,\"col\":3,\"text\":\"  {0s}(1)\"}},{{\"path\":\"a.odin\",\"line\":9,\"col\":6,\"text\":\"x := {0s}\",\"def\":{{\"name\":\"other\",\"kind\":\"proc\",\"first\":9,\"last\":12}}}}],\"truncated\":false}}", .{word}),
+    };
 }
 
 /// The exact bytes a raw read (`raw=true`) gives, by path.
@@ -182,12 +204,6 @@ fn control(name: []const u8, args: []const u8) ?Result {
     if (eql(u8, name, "plan") and has(args, "\"action\":\"create\"")) return .{ .text = "plan P7", .details_json = "{\"plan\":7}" };
     if (eql(u8, name, "plan") and has(args, "\"action\":\"decide\"")) return .{ .text = "decision D3", .details_json = "{\"decision\":3}" };
     if (eql(u8, name, "plan") and has(args, "\"state\":\"done\"")) return .{ .text = "step done", .details_json = "{\"ended\":true,\"next_step\":2,\"next_owner\":\"\",\"plan\":7}" };
-    if (eql(u8, name, "worker_look") and has(args, "\"action\":\"result\"") and has(args, "yw_r1")) return .{ .text = "{\"result\":{\"status\":\"pass\",\"summary\":\"s\"}}" };
-    if (eql(u8, name, "worker_look") and has(args, "\"action\":\"result\"")) return .{ .text = "no result", .failed = true };
-    if (eql(u8, name, "worker_look") and has(args, "\"action\":\"report\"")) return .{ .text = "{\"line\":\"pass: s\",\"status\":\"pass\",\"issues\":null}" };
-    if (eql(u8, name, "worker_look")) return .{ .text = "{\"text\":\"look\",\"id\":null,\"n\":1}" };
-    if (eql(u8, name, "db_query") and has(args, "bad")) return .{ .text = "not json" };
-    if (eql(u8, name, "db_query")) return .{ .text = "{\"columns\":[\"n\",\"role\",\"tool\",\"text\",\"at\"],\"rows\":[{\"n\":1,\"role\":\"user\",\"tool\":\"\",\"text\":\"hi\\nthere\",\"at\":null},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"count\":2,\"more\":false,\"text\":\"n role\\n1 user\"}" };
     return null;
 }
 
