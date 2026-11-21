@@ -110,7 +110,7 @@ pub const Services = struct {
 };
 
 /// The origin of `base` without a trailing `/`, or null when `base` is not one exact HTTP(S)
-/// origin: a scheme, a host and a port only, with no user, path, query or fragment.
+/// origin: a scheme, a host and a port number only, with no user, path, query or fragment.
 pub fn origin_of(base: []const u8) ?[]const u8 {
     if (base.len == 0 or base.len > BASE_BYTES_MAX) return null;
     for (base) |byte| {
@@ -462,7 +462,7 @@ fn gets(comptime count: u32) []const u8 {
     return text;
 }
 
-test "plugin service: an origin is a scheme, a host and a port only" {
+test "plugin service: an origin is a scheme, a host and a port number only" {
     try testing.expectEqualStrings("https://jira.example", origin_of("https://jira.example/").?);
     try testing.expectEqualStrings("http://127.0.0.1:8080", origin_of("http://127.0.0.1:8080").?);
     try testing.expectEqual(@as(?[]const u8, null), origin_of("https://jira.example/rest"));

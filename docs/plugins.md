@@ -167,7 +167,7 @@ object, inside a JSON string.
 4. Its JSON text is the tool result. A failure is an error. An `is_error` member in the result is plain data.
 
 A service tool adds `"service_version":1`, `"base"` and `"key_env"` to the descriptor (`server/src/plugin/service.zig`).
-`base` is one HTTP(S) origin: a scheme, a host and a port, with no user, path, query or fragment. `key_env` is the
+`base` is one HTTP(S) origin: a scheme, a host and an optional port number, with no user, path, query or fragment. `key_env` is the
 name of the environment variable that holds a bearer credential; the plugin never sees the credential.
 
 1. After the policy check, `tool.<id>` gets the final arguments and returns a request envelope:
