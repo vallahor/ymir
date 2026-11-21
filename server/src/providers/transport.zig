@@ -1,10 +1,25 @@
 //! The host transport: one HTTP client, one request builder with modes, the native SSE path,
 //! cancellation, retries with backoff and the renewal of a host-managed login.
 //!
-//! Cancellation has two paths. The turn's abort flag is read after every chunk and every
-//! event: when it is set the call sends one `stop cancelled` and no event after it. A task
-//! that runs the call with `io.concurrent` can also be canceled through its future: the next
-//! read returns `error.Canceled` and the call returns it with no event.
+//! Threads: each call is one blocking `std.http.Client` request, run by the request task on
+//! its own thread. There is no poll loop and no timer: the task blocks in the socket read.
+//!
+//! The connection pool: the host owns one `std.http.Client` for the whole process. It creates
+//! the client at startup with a thread-safe allocator, every request task passes the same
+//! pointer to `call`, and the host calls `deinit` after the last task ended. All calls share
+//! the client's one `ConnectionPool`: its lists are guarded by `ConnectionPool.mutex` (a
+//! `std.Io.Mutex`), which `findConnection`, `addUsed` and `release` take, so calls on
+//! different threads can find, use and give back connections at the same time. A reused
+//! connection needs no new TCP connect and no new TLS handshake.
+//!
+//! Cancellation: `Abort.set` may be called from any thread. It sets the flag and shuts the
+//! socket of the call's connection down in both directions, from the cancelling thread, so a
+//! blocked read or write returns at once. The call then sends one `stop cancelled` and no
+//! event after it, and marks the connection as closing: a connection that was shut down
+//! never goes back to the pool. The flag is also read after every chunk and every event, and
+//! it ends a retry backoff at once. A task that runs the call with `io.concurrent` can also
+//! be canceled through its future: the next read returns `error.Canceled` and the call
+//! returns it with no event.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -23,7 +38,55 @@ pub const BACKOFF_MS_MAX: u32 = 8_000;
 /// The bytes read from the connection at a time.
 pub const CHUNK_BYTES: u32 = 16 * 1024;
 
-pub const Abort = std.atomic.Value(bool);
+/// The turn's abort flag and the socket that `set` shuts down. Not copied after the first call.
+pub const Abort = struct {
+    event: std.Io.Event = .unset,
+    /// Guards `stream`: `set` never shuts down a socket that the call already gave back.
+    mutex: std.Io.Mutex = .init,
+    /// The socket of the call's connection while a request is in flight.
+    stream: ?std.Io.net.Stream = null,
+
+    /// Cancels the call. Any thread; more than one call has no further effect.
+    pub fn set(abort: *Abort, io: std.Io) void {
+        abort.event.set(io);
+        abort.mutex.lockUncancelable(io);
+        defer abort.mutex.unlock(io);
+        if (abort.stream) |*stream| shutdown(io, stream);
+    }
+
+    pub fn is_set(abort: *const Abort) bool {
+        return abort.event.isSet();
+    }
+
+    /// The flag is set before the lock in `set` and read under it here: either `set` finds
+    /// the stream or this finds the flag, so a cancel is never lost.
+    fn attach(abort: *Abort, io: std.Io, stream: std.Io.net.Stream) void {
+        abort.mutex.lockUncancelable(io);
+        defer abort.mutex.unlock(io);
+        assert(abort.stream == null);
+        abort.stream = stream;
+        if (abort.is_set()) shutdown(io, &abort.stream.?);
+    }
+
+    fn detach(abort: *Abort, io: std.Io) void {
+        abort.mutex.lockUncancelable(io);
+        defer abort.mutex.unlock(io);
+        abort.stream = null;
+    }
+
+    /// Waits `ms` or until the flag is set, whichever comes first.
+    fn wait_ms(abort: *Abort, io: std.Io, ms: u32) error{Canceled}!void {
+        abort.event.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => return error.Canceled,
+        };
+    }
+};
+
+fn shutdown(io: std.Io, stream: *const std.Io.net.Stream) void {
+    // A socket that the peer already closed may refuse the shutdown: the read ends anyway.
+    stream.shutdown(io, .both) catch |err| std.log.debug("transport: shutdown: {t}", .{err});
+}
 
 pub const Mode = enum {
     /// A turn.
@@ -106,7 +169,7 @@ pub fn call(
     request: *const Request,
     descriptor: *const Descriptor,
     credential_first: adapter.Credential,
-    abort: *const Abort,
+    abort: *Abort,
     sink: Sink,
     options: Options,
 ) Error!Outcome {
@@ -125,9 +188,8 @@ pub fn call(
     const start = std.Io.Timestamp.now(io, .awake);
     // Each pass is one attempt; the retry limit and one renewal bound the loop.
     while (outcome.attempts <= options.retry_max + 1) {
-        if (abort.load(.acquire)) {
-            outcome.cancelled = true;
-            sink.send(.{ .stop = .cancelled });
+        if (abort.is_set()) {
+            _ = cancel_early(sink, &outcome);
             break;
         }
         outcome.attempts += 1;
@@ -151,9 +213,8 @@ pub fn call(
                 const may_retry = options.renew != null or descriptor.auth != .subscription;
                 if (failure.class == .retryable and may_retry) {
                     if (retries_used < options.retry_max) {
-                        io.sleep(.fromMilliseconds(backoff_ms(options, retries_used + 1)), .awake) catch |err| switch (err) {
-                            error.Canceled => return error.Canceled,
-                        };
+                        // A cancel ends the wait at once; the next pass sends the stop.
+                        try abort.wait_ms(io, backoff_ms(options, retries_used + 1));
                         continue;
                     }
                 }
@@ -188,7 +249,7 @@ fn attempt(
     credential: adapter.Credential,
     uri: std.Uri,
     body: []u8,
-    abort: *const Abort,
+    abort: *Abort,
     sink: Sink,
     start: std.Io.Timestamp,
     outcome: *Outcome,
@@ -212,15 +273,29 @@ fn attempt(
         error.Canceled => return error.Canceled,
         else => return transport_failure(arena, "connect", err),
     };
-    defer http_request.deinit();
+    // Redirects are not allowed: the request keeps this connection to the end.
+    const connection = http_request.connection.?;
+    abort.attach(io, connection.stream_reader.stream);
+    defer {
+        abort.detach(io);
+        // A connection that was shut down never goes back to the pool.
+        if (abort.is_set()) connection.closing = true;
+        http_request.deinit();
+    }
     // Streams are read as they come: no compression.
     http_request.accept_encoding = @splat(false);
     http_request.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
-    http_request.sendBodyComplete(body) catch |err| return transport_failure(arena, "send", err);
+    http_request.sendBodyComplete(body) catch |err| {
+        if (abort.is_set()) return cancel_early(sink, outcome);
+        return transport_failure(arena, "send", err);
+    };
     var redirect_buffer: [0]u8 = undefined;
-    var response = http_request.receiveHead(&redirect_buffer) catch |err| switch (err) {
-        error.ReadFailed => return transport_failure(arena, "receive", http_request.connection.?.getReadError() orelse error.ReadFailed),
-        else => return transport_failure(arena, "receive", err),
+    var response = http_request.receiveHead(&redirect_buffer) catch |err| {
+        if (abort.is_set()) return cancel_early(sink, outcome);
+        return switch (err) {
+            error.ReadFailed => transport_failure(arena, "receive", connection.getReadError() orelse error.ReadFailed),
+            else => transport_failure(arena, "receive", err),
+        };
     };
     if (outcome.head_ns == 0) outcome.head_ns = elapsed(io, start);
     const status: u16 = @backingInt(response.head.status);
@@ -231,6 +306,7 @@ fn attempt(
             error.OutOfMemory => return error.OutOfMemory,
             error.ReadFailed, error.StreamTooLong => "",
         };
+        if (abort.is_set()) return cancel_early(sink, outcome);
         return .{ .failure = try adapter.failure_of(arena, status, text, descriptor.auth) };
     }
     var parser: adapter.Parser = .init(gpa, descriptor.wire);
@@ -238,11 +314,15 @@ fn attempt(
     var forwarded: u32 = 0;
     // Each pass reads at least one byte or ends; the stream limit of the framer bounds it.
     while (true) {
-        if (abort.load(.acquire)) return cancel(&parser, sink, outcome);
+        if (abort.is_set()) return cancel(&parser, sink, outcome);
         const chunk = reader.peekGreedy(1) catch |err| switch (err) {
-            error.EndOfStream => break,
+            error.EndOfStream => {
+                // A socket that was shut down reads as the end of the stream.
+                if (abort.is_set()) return cancel(&parser, sink, outcome);
+                break;
+            },
             error.ReadFailed => {
-                if (abort.load(.acquire)) return cancel(&parser, sink, outcome);
+                if (abort.is_set()) return cancel(&parser, sink, outcome);
                 const cause = response.bodyErr() orelse error.ReadFailed;
                 if (forwarded == 0) return transport_failure(arena, "read", cause);
                 sink.send(.{ .@"error" = .{ .class = .fatal, .message = "the connection failed during the stream" } });
@@ -254,7 +334,7 @@ fn attempt(
         reader.toss(chunk.len);
         while (try parser.next()) |events| {
             for (events) |event| {
-                if (abort.load(.acquire)) return cancel(&parser, sink, outcome);
+                if (abort.is_set()) return cancel(&parser, sink, outcome);
                 if (event.is_content() and outcome.first_delta_ns == 0) outcome.first_delta_ns = elapsed(io, start);
                 if (event == .@"error") outcome.failed = true;
                 sink.send(event);
@@ -280,6 +360,13 @@ fn attempt(
 fn cancel(parser: *adapter.Parser, sink: Sink, outcome: *Outcome) Error!Attempt {
     outcome.cancelled = true;
     for (try parser.cancel()) |event| sink.send(event);
+    return .done;
+}
+
+/// A cancel before the stream's first frame: one `stop cancelled`.
+fn cancel_early(sink: Sink, outcome: *Outcome) Attempt {
+    outcome.cancelled = true;
+    sink.send(.{ .stop = .cancelled });
     return .done;
 }
 

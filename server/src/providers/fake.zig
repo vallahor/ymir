@@ -77,6 +77,9 @@ pub const Reply = union(enum) {
     recorded: []const u8,
     /// A failure: the status and its body.
     status: struct { code: u16, body: []const u8 },
+    /// No answer: the server reads the request, sets `hanging` and reads until the client
+    /// closes the connection (a blocked read on the client, for cancel tests).
+    hang,
 };
 
 /// The most bytes of a request body that the server reads.
@@ -93,6 +96,10 @@ pub const Server = struct {
     /// The bodies of the requests served, in order (owned by `gpa`).
     bodies: std.ArrayList([]u8) = .empty,
     served: u32 = 0,
+    /// The connections accepted (each one is a TCP connect of the client).
+    accepted: u32 = 0,
+    /// Set when the server got a `hang` request and sends nothing.
+    hanging: std.Io.Event = .unset,
 
     /// Listens on 127.0.0.1 (port 0: any free port).
     pub fn init(io: std.Io, port: u16, replies: []const Reply) !Server {
@@ -122,6 +129,7 @@ pub const Server = struct {
         while (server.more() and (server.forever or connections <= server.replies.len * 2)) : (connections += 1) {
             const connection = try server.listener.accept(io);
             defer connection.close(io);
+            server.accepted += 1;
             // A client that stops reading (a cancel) ends its connection, not the server.
             server.serve_connection(io, gpa, connection) catch |err| switch (err) {
                 error.WriteFailed => {},
@@ -180,6 +188,13 @@ pub const Server = struct {
                     .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
                 });
             },
+            .hang => {
+                server.hanging.set(io);
+                // The end of the stream or a read failure: the client closed or shut down.
+                _ = request.server.reader.in.discardRemaining() catch |err| switch (err) {
+                    error.ReadFailed => {},
+                };
+            },
             .script, .recorded => {
                 var stream_bytes: std.Io.Writer.Allocating = .init(gpa);
                 defer stream_bytes.deinit();
@@ -189,7 +204,7 @@ pub const Server = struct {
                         try write_script(&stream_bytes.writer, script, has_result);
                         break :blk stream_bytes.written();
                     },
-                    .status => unreachable,
+                    .status, .hang => unreachable,
                 };
                 var send_buffer: [4096]u8 = undefined;
                 var out = try request.respondStreaming(&send_buffer, .{ .respond_options = .{
