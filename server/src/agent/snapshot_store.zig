@@ -331,12 +331,32 @@ pub const Store = struct {
                 return .{ .restored = &.{}, .conflicts = conflicts.items };
             }
         }
-        var restored: std.ArrayList([]const u8) = .empty;
+        // A failed write puts the paths back to `now`: an error restores nothing.
+        const existed = try arena.alloc(bool, backs.len);
+        for (backs, existed) |back, *was| was.* = try store.exists(arena, back.path);
+        store.write_backs(arena, backs) catch |err| {
+            store.roll_back(arena, backs, existed, now);
+            return err;
+        };
+        const restored = try arena.alloc([]const u8, backs.len);
+        for (backs, restored) |back, *path| path.* = back.path;
+        std.mem.sort([]const u8, restored, {}, path_less);
+        return .{ .restored = restored, .conflicts = &.{} };
+    }
+
+    /// A path of the work tree is there now (a dangling link counts).
+    fn exists(store: *const Store, arena: Allocator, path: []const u8) error{OutOfMemory}!bool {
+        const full = try std.fs.path.join(arena, &.{ store.root, path });
+        _ = Io.Dir.cwd().statFile(store.io, full, .{ .follow_symlinks = false }) catch return false;
+        return true;
+    }
+
+    /// Writes each path of `backs`: a remove, or its content in its base.
+    fn write_backs(store: *Store, arena: Allocator, backs: []const Back) Error!void {
         // One checkout per base: the bases in first-seen order, each with its paths.
         var bases: std.ArrayList(TreeId) = .empty;
         var lists: std.ArrayList(std.ArrayList(u8)) = .empty;
         for (backs) |back| {
-            try restored.append(arena, back.path);
             switch (back.status) {
                 .added => {
                     const full = try std.fs.path.join(arena, &.{ store.root, back.path });
@@ -362,8 +382,49 @@ pub const Store = struct {
             const spec = try std.fmt.allocPrint(arena, "--pathspec-from-file={s}", .{store.input});
             _ = try store.run_ok(arena, &.{ "checkout", &base, spec, "--pathspec-file-nul" }, null);
         }
-        std.mem.sort([]const u8, restored.items, {}, path_less);
-        return .{ .restored = restored.items, .conflicts = &.{} };
+    }
+
+    /// After a failed write: each path of `backs` takes its state in `now` again, and a path
+    /// that was not there is removed. A file in no snapshot (left out by size) stays as it is.
+    /// The reason of the failure stays; a failed rollback adds its own.
+    fn roll_back(store: *Store, arena: Allocator, backs: []const Back, existed: []const bool, now: TreeId) void {
+        var reason_buffer: [WHY_BYTES_MAX]u8 = undefined;
+        const reason = reason_buffer[0..store.why_len];
+        @memcpy(reason, store.why());
+        store.put_now(arena, backs, existed, now) catch {
+            var second_buffer: [WHY_BYTES_MAX]u8 = undefined;
+            const second = second_buffer[0..store.why_len];
+            @memcpy(second, store.why());
+            store.set_why("{s}; some files may be restored: the rollback failed: {s}", .{ reason, second });
+            return;
+        };
+        store.set_why("{s}", .{reason});
+    }
+
+    fn put_now(store: *Store, arena: Allocator, backs: []const Back, existed: []const bool, now: TreeId) Error!void {
+        const listed = try store.run_ok(arena, &.{ "ls-tree", "-r", "-z", "--name-only", "--full-tree", &now }, null);
+        var in_now: std.StringHashMapUnmanaged(void) = .empty;
+        var names = std.mem.splitScalar(u8, listed, 0);
+        while (names.next()) |name| {
+            if (name.len > 0) try in_now.put(arena, name, {});
+        }
+        var again: std.ArrayList(u8) = .empty;
+        for (backs, existed) |back, was| {
+            if (was and in_now.contains(back.path)) try append_path(arena, &again, back.path);
+        }
+        if (again.items.len > 0) {
+            try store.write_input(again.items);
+            const spec = try std.fmt.allocPrint(arena, "--pathspec-from-file={s}", .{store.input});
+            _ = try store.run_ok(arena, &.{ "checkout", &now, spec, "--pathspec-file-nul" }, null);
+        }
+        for (backs, existed) |back, was| {
+            if (was) continue;
+            const full = try std.fs.path.join(arena, &.{ store.root, back.path });
+            Io.Dir.cwd().deleteFile(store.io, full) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return store.fail(error.FileSystem, "cannot remove {s}: {t}", .{ back.path, err }),
+            };
+        }
     }
 
     /// Keeps `data` as a blob object of the store: its id (a ref must keep it).
@@ -597,13 +658,18 @@ pub const Store = struct {
 
     /// Keeps the reason (cut at the buffer) and returns `err`.
     fn fail(store: *Store, err: Error, comptime format: []const u8, args: anytype) Error {
+        store.set_why(format, args);
+        return err;
+    }
+
+    /// Keeps the reason, cut at the buffer.
+    fn set_why(store: *Store, comptime format: []const u8, args: anytype) void {
         var w: Io.Writer = .fixed(&store.why_buffer);
         w.print(format, args) catch |write_err| switch (write_err) {
             // The reason is cut at the buffer's end.
             error.WriteFailed => {},
         };
         store.why_len = @intCast(w.end);
-        return err;
     }
 };
 
@@ -996,6 +1062,33 @@ test "snapshot store: restore_each puts each path back to its own base and stops
     try testing.expectEqualStrings("a1\n", try f.get("a.txt"));
     try testing.expectEqualStrings("b1\n", try f.get("b.txt"));
     try testing.expect(!f.exists("c.txt"));
+}
+
+test "snapshot store: a write that fails in a restore puts the paths written before it back" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.put("a.txt", "one\n");
+    try f.put("gone.txt", "gone\n");
+    var store = try f.store("s_1", .{});
+    defer store.deinit();
+    const before = try store.take(f.arena());
+    try f.tmp.dir.deleteFile(testing.io, "gone.txt");
+    try f.put("a.txt", "two\n");
+    try f.put("new.txt", "new\n");
+    // new.txt is removed and gone.txt made again, then the checkout of a tree that does not
+    // exist fails.
+    const missing: TreeId = @splat('0');
+    const backs = [_]Back{
+        .{ .path = "new.txt", .base = before, .status = .added },
+        .{ .path = "gone.txt", .base = before, .status = .deleted },
+        .{ .path = "a.txt", .base = missing, .status = .modified },
+    };
+    try testing.expectError(error.GitFailed, store.restore_each(f.arena(), &backs, null, false));
+    try testing.expect(std.mem.indexOf(u8, store.why(), "checkout") != null);
+    try testing.expectEqualStrings("new\n", try f.get("new.txt"));
+    try testing.expect(!f.exists("gone.txt"));
+    try testing.expectEqualStrings("two\n", try f.get("a.txt"));
 }
 
 test "snapshot store: drop removes the named refs of the key only" {
