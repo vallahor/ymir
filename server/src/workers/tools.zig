@@ -26,17 +26,51 @@ pub const Name = enum { start, worker_start, plan, close, review, msg, wait, con
 
 const START_FIELDS = [_][]const u8{ "task", "name", "step", "of", "policy", "model", "worktree", "copy", "group", "scout", "scout_skip", "lessons" };
 
+/// Each schema comes from the struct that the call parses, so the two stay in step; strict:
+/// codemode takes a typo of a field, drops an unknown field and fails a missing required one
+/// before the call (codemode/tool_fields.zig).
 pub const TOOLS = [_]Tool{
-    .{ .name = "start", .description = "Start a worker run. Without a step it needs a name.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &START_FIELDS },
-    .{ .name = "worker_start", .description = "Start a worker run (the agent tool form of start).", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &START_FIELDS },
-    .{ .name = "plan", .description = "Create a plan, change a step, or show the plan.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "title", "summary", "steps", "step", "state", "brief" } },
-    .{ .name = "close", .description = "Close a step with one check per criterion.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "step", "checks" } },
-    .{ .name = "review", .description = "Write a review verdict on a step.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "verdict", "text", "step" } },
-    .{ .name = "msg", .description = "Send mail, a call or a reply.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "to", "text", "call", "reply", "urgent" } },
-    .{ .name = "wait", .description = "End the turn and wait for workers or mail.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "ids", "mail", "seconds" } },
-    .{ .name = "consult", .description = "Ask a read-only consultant one question; its answer is this call's result. Blocks until it ends or you are stopped. No recursion.", .schema_json = "{\"type\":\"object\"}", .effect = .agents, .fields = &.{ "question", "handoff", "model" } },
-    .{ .name = "query", .description = "Read runs, mail or plans.", .schema_json = "{\"type\":\"object\"}", .effect = .read, .fields = &.{ "from", "limit" } },
+    .{ .name = "start", .description = "Start a worker run. Without a step it needs a name.", .schema_json = schema_of(Coordinator.StartArgs), .effect = .agents, .fields = &START_FIELDS, .strict = true },
+    .{ .name = "worker_start", .description = "Start a worker run (the agent tool form of start).", .schema_json = schema_of(Coordinator.StartArgs), .effect = .agents, .fields = &START_FIELDS, .strict = true },
+    .{ .name = "plan", .description = "Create a plan, change a step, or show the plan.", .schema_json = schema_of(Coordinator.PlanArgs), .effect = .agents, .fields = &.{ "title", "summary", "steps", "step", "state", "brief" }, .strict = true },
+    .{ .name = "close", .description = "Close a step with one check per criterion.", .schema_json = schema_of(Coordinator.CloseArgs), .effect = .agents, .fields = &.{ "step", "checks" }, .strict = true },
+    .{ .name = "review", .description = "Write a review verdict on a step.", .schema_json = schema_of(Coordinator.ReviewArgs), .effect = .agents, .fields = &.{ "verdict", "text", "step" }, .strict = true },
+    .{ .name = "msg", .description = "Send mail, a call or a reply.", .schema_json = schema_of(Coordinator.MsgArgs), .effect = .agents, .fields = &.{ "to", "text", "call", "reply", "urgent" }, .strict = true },
+    .{ .name = "wait", .description = "End the turn and wait for workers or mail.", .schema_json = schema_of(Coordinator.WaitArgs), .effect = .agents, .fields = &.{ "ids", "mail", "seconds" }, .strict = true },
+    .{ .name = "consult", .description = "Ask a read-only consultant one question; its answer is this call's result. Blocks until it ends or you are stopped. No recursion.", .schema_json = schema_of(Coordinator.ConsultArgs), .effect = .agents, .fields = &.{ "question", "handoff", "model" }, .strict = true },
+    .{ .name = "query", .description = "Read runs, mail or plans.", .schema_json = schema_of(Coordinator.QueryArgs), .effect = .read, .fields = &.{ "from", "limit" }, .strict = true },
 };
+
+/// The JSON schema of the arguments struct `T`: one property per field, and a field with no
+/// default is required.
+fn schema_of(comptime T: type) []const u8 {
+    comptime {
+        const info = @typeInfo(T).@"struct";
+        var properties: []const u8 = "";
+        var required: []const u8 = "";
+        for (info.field_names, info.field_types, info.field_attrs) |name, field_type, attrs| {
+            if (properties.len > 0) properties = properties ++ ",";
+            properties = properties ++ "\"" ++ name ++ "\":" ++ value_schema(field_type);
+            if (attrs.default_value_ptr != null) continue;
+            if (required.len > 0) required = required ++ ",";
+            required = required ++ "\"" ++ name ++ "\"";
+        }
+        const tail = if (required.len > 0) ",\"required\":[" ++ required ++ "]" else "";
+        return "{\"type\":\"object\",\"properties\":{" ++ properties ++ "}" ++ tail ++ "}";
+    }
+}
+
+/// The schema of one field type; an optional `std.json.Value` takes any JSON.
+fn value_schema(comptime T: type) []const u8 {
+    return switch (@typeInfo(T)) {
+        .bool => "{\"type\":\"boolean\"}",
+        .int => "{\"type\":\"integer\"}",
+        .optional => "{}",
+        .pointer => |pointer| if (pointer.child == u8) "{\"type\":\"string\"}" else "{\"type\":\"array\",\"items\":" ++ value_schema(pointer.child) ++ "}",
+        .@"struct" => schema_of(T),
+        else => @compileError("no schema for the field type " ++ @typeName(T)),
+    };
+}
 
 /// Sends a request to the scheduler and returns its reply: in the host process directly,
 /// in a runner process through request rows (`requests.zig`).

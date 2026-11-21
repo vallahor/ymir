@@ -127,14 +127,40 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     const run = rig.scheduler.actor.get(0);
     try testing.expectEqualStrings("builder", run.name);
     try testing.expectEqual(run_module.State.running, run.state);
-    // An unknown field is refused before any effect.
-    const unknown = try rig.go("return tools.start({task=\"x\", name=\"y\", budget=3}, {expect=\"fail\"})");
-    try testing.expect(std.mem.find(u8, unknown.text, "bad arguments (UnknownField)") != null);
-    try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
+    // An unknown field is dropped with a note that names the fields; the call runs.
+    const unknown = try rig.go("return tools.start{task=\"x\", name=\"y\", budget=3}");
+    try testing.expect(!unknown.failed);
+    try testing.expect(std.mem.find(u8, unknown.text, "(ignored unknown field budget; fields: copy, group,") != null);
+    try testing.expectEqual(@as(usize, 2), rig.scheduler.actor.entries.items.len);
     // The copy option names the files for the new worktree, one per line on the run.
     const copier = try rig.go("return tools.start{task=\"x\", name=\"copier\", worktree=true, copy={\"local.env\", \"conf/dev.json\"}}");
     try testing.expect(!copier.failed);
-    try testing.expectEqualStrings("local.env\nconf/dev.json", rig.scheduler.actor.get(1).copy);
+    try testing.expectEqualStrings("local.env\nconf/dev.json", rig.scheduler.actor.get(2).copy);
+}
+
+test "workers tools: the coordination tools are strict: a misspelt field is taken, a missing required one fails" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    for (tools.TOOLS) |tool| try testing.expect(tool.strict);
+    // `txet` is one swap from the required `text`: the call takes it as text.
+    const fixed = try rig.go("return tools.msg{to=\"yw_x\", txet=\"why?\"}");
+    try testing.expect(!fixed.failed);
+    try testing.expect(std.mem.find(u8, fixed.text, "message 1 queued to yw_x") != null);
+    try testing.expect(std.mem.find(u8, fixed.text, "(took txet as text)") != null);
+    const mails = try db_module.mail_take(rig.db, testing.allocator, "yw_x", 4);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqualStrings("why?", mails[0].text);
+    // `tsak` for start's required `task`.
+    const started = try rig.go("return tools.start{tsak=\"build it\", name=\"builder\"}");
+    try testing.expect(!started.failed);
+    try testing.expectEqualStrings("build it", rig.scheduler.actor.get(0).task);
+    // A missing required field fails before the call, and names the field.
+    const missing = try rig.go("return tools.review({verdict=\"approve\", step=1}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, missing.text, "review: text is required") != null);
+    const no_question = try rig.go("return tools.consult({handoff=\"x\"}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, no_question.text, "consult: question is required") != null);
+    try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
 }
 
 test "workers tools: consult starts a read-only consultant and returns its answer" {
