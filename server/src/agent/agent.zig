@@ -38,6 +38,7 @@ const transcript = @import("transcript.zig");
 const prices = @import("../spend/prices.zig");
 const payload_module = @import("payload.zig");
 const secret_mask = @import("secret_mask.zig");
+const notes_module = @import("notes.zig");
 
 const History = history_module.History;
 const Tools = tools_module.Tools;
@@ -173,6 +174,8 @@ pub const Native = struct {
     config: Config,
     tools: Tools = .none,
     hooks: Hooks = .none,
+    /// The notes after a batch that need the project, the lessons or the workers.
+    notes: notes_module.Sources = .none,
     gate: seam.Gate = .none,
     wake: seam.Wake = .none,
     pins: PinStore = .none,
@@ -205,6 +208,8 @@ pub const Native = struct {
     context_tokens: u64 = 0,
     keepwarm: keepwarm_module.Keepwarm = .{},
     guide: guide_module.Guide,
+    /// The previous request's one direct call, for the chain hint.
+    chain: notes_module.Chain = .{},
     /// The policy block in force: `set_policy_block` changes it (under `mutex`). The caller
     /// keeps the text until the next change.
     policy_now: []const u8,
@@ -1013,6 +1018,8 @@ pub const Native = struct {
         allowed: bool = false,
         /// The gate refused the call: for the guide it ran nothing.
         refused: bool = false,
+        /// What `check_args` decided about the call's arguments; "" when nothing.
+        args_note: []const u8 = "",
         arena: std.heap.ArenaAllocator,
     };
 
@@ -1037,6 +1044,9 @@ pub const Native = struct {
                 .lane = if (catalog.kind_of(call.name)) |kind| native.tools.lane(kind) else .bash,
                 .arena = .init(native.gpa),
             };
+            const args = try notes_module.check_args(slots[count_calls].arena.allocator(), slots[count_calls].call.args_json);
+            slots[count_calls].call.args_json = args.json;
+            slots[count_calls].args_note = args.note;
             lanes[count_calls] = slots[count_calls].lane;
             count_calls += 1;
         }
@@ -1082,16 +1092,52 @@ pub const Native = struct {
         var answer: std.ArrayList([]const u8) = .empty;
         for (last.blocks) |block| if (block == .text) try answer.append(arena, block.text);
         const context: guide_module.Context = .{ .io = native.io, .cwd = native.config.parts.cwd, .answer = answer.items };
-        const hint = if (native.stopped()) "" else try native.guide.turn(arena, context, guide_calls[0..count_calls], false);
+        const guide_line = if (native.stopped()) "" else try native.guide.turn(arena, context, guide_calls[0..count_calls], false);
+        var note_calls: [CALLS_MAX]notes_module.Call = undefined;
+        for (slots[0..count_calls], note_calls[0..count_calls]) |slot, *call| call.* = .{
+            .name = slot.call.name,
+            .args_json = slot.call.args_json,
+            .text = slot.result.text,
+            .is_error = slot.result.is_error,
+        };
+        const end_lines = try native.batch_lines(arena, note_calls[0..count_calls], guide_line);
         const blocks = try arena.alloc(types.Block, count_calls);
         for (slots[0..count_calls], blocks, 0..) |slot, *block, index| {
+            const last_lines = if (index + 1 == count_calls) end_lines else "";
+            const notes = try native.result_notes(arena, note_calls[index], count_calls, slot.args_note, last_lines);
             var text = slot.result.text;
-            if (hint.len > 0 and index + 1 == count_calls) text = try std.mem.concat(arena, u8, &.{ text, "\n", hint });
+            if (notes.len > 0) text = try std.mem.concat(arena, u8, &.{ text, "\n", notes });
             const parts = try arena.alloc(types.ResultPart, 1);
             parts[0] = .{ .text = text };
             block.* = .{ .tool_result = .{ .call_id = slot.call.id, .parts = parts, .is_error = slot.result.is_error } };
         }
         try native.history.append(.{ .role = .user, .blocks = blocks });
+    }
+
+    /// The lines the last result of a batch ends with: the status lines, the focus note and
+    /// the guide line.
+    fn batch_lines(native: *Native, arena: Allocator, calls: []const notes_module.Call, guide_line: []const u8) error{OutOfMemory}![]const u8 {
+        const sources = native.notes;
+        const status = try sources.vtable.status(sources.context, arena);
+        const focus = try sources.vtable.focus(sources.context, arena, calls);
+        return notes_module.join(arena, &.{ status, focus, guide_line });
+    }
+
+    /// The notes after one result, in their order: the argument notes, the chain hint, the
+    /// navigation hint, the lesson hint, the project hint, the sleep hint for bash, then
+    /// `last_lines` (the last result only).
+    fn result_notes(native: *Native, arena: Allocator, call: notes_module.Call, calls: usize, args_note: []const u8, last_lines: []const u8) error{OutOfMemory}![]const u8 {
+        const sources = native.notes;
+        const chain = try native.chain.next(arena, call, calls);
+        const nav = try sources.vtable.nav(sources.context, arena, call);
+        const lesson = try sources.vtable.lesson(sources.context, arena, call);
+        const project = try sources.vtable.project(sources.context, arena, call);
+        var sleep: []const u8 = "";
+        if (catalog.kind_of(call.name) == .bash) {
+            const command = try notes_module.command_of(arena, call.args_json);
+            if (notes_module.is_sleep_poll(command)) sleep = try notes_module.sleep_hint(arena, command, sources.vtable.live_children(sources.context));
+        }
+        return notes_module.join(arena, &.{ args_note, chain, nav, lesson, project, sleep, last_lines });
     }
 
     /// The gate's answer for one call; an ask waits for the user. False: the call does not run
