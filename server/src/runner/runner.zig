@@ -1163,10 +1163,10 @@ pub const Runner = struct {
             .turns = runner.turns,
         };
         if (of.model.len > 0) out.cost_accounting = .{
-            .reported = of.cost,
-            .estimated = 0,
+            .reported = of.cost - of.estimated,
+            .estimated = of.estimated,
             .known = of.reported,
-            .estimates = 0,
+            .estimates = of.estimates,
             .unknown = of.unknown,
             .input_usd = 0,
             .output_usd = 0,

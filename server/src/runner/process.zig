@@ -49,6 +49,8 @@ const policy_layers = @import("../policy/layers.zig");
 const policy_action = @import("../policy/action.zig");
 const mcp = @import("../mcp/root.zig");
 const store = @import("../store/store.zig");
+const server_db = @import("../store/server_db.zig");
+const prices = @import("../spend/prices.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
 const plugin = @import("../plugin/root.zig");
 const codec = @import("../wire/codec.zig");
@@ -398,6 +400,16 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         defer scratch.deinit();
         if (try plugins.reload(scratch.allocator())) |why| std.log.warn("plugins: no plugin loads: {s}", .{why});
     }
+    // server.db's model_price prices a call whose provider reports no cost; with no file the
+    // cost of such a call stays unknown.
+    var price_refusal: store.Refusal = .{};
+    var price_db: ?store.Db = server_db.open(io, gpa, os, &layout, &price_refusal) catch |err| no_prices: {
+        std.log.warn("prices: server.db did not open: {t}", .{err});
+        break :no_prices null;
+    };
+    defer if (price_db) |*db| db.close();
+    var db_pricer: prices.DbPricer = undefined;
+    if (price_db) |db| db_pricer = .{ .db = db, .gpa = gpa };
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
     const wants_fake = backend == .fake;
@@ -412,6 +424,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         },
         .policy_block = try policy_section.text(arena, &gate.policy, section_on),
         .keepwarm = std.meta.stringToEnum(EnvSwitch, init.environ_map.get("YMIR_KEEPWARM") orelse "1") != .@"0",
+        .pricer = if (price_db != null) db_pricer.pricer() else .none,
     });
     defer models.deinit();
     models.registry = &plugins.registry;

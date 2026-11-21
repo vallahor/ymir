@@ -35,6 +35,7 @@ const guide_module = @import("guide.zig");
 const policy_section = @import("../policy/section.zig");
 const tooling = @import("../codemode/tooling.zig");
 const transcript = @import("transcript.zig");
+const prices = @import("../spend/prices.zig");
 
 const History = history_module.History;
 const Tools = tools_module.Tools;
@@ -90,6 +91,8 @@ pub const Config = struct {
     transport: transport.Options = .{},
     /// Cache keepwarm (the descriptor must offer it too).
     keepwarm: bool = true,
+    /// Prices a call whose provider reports no cost (server.db's model_price).
+    pricer: prices.Pricer = .none,
 };
 
 const Kind = enum { message_start, delta, message_end, tool_start, tool_end, approval, failure, done, notice };
@@ -811,6 +814,13 @@ pub const Native = struct {
 
     fn count(native: *Native, usage: ?types.Usage) error{}!void {
         const got = usage orelse return;
+        // Outside the lock: the pricer reads server.db. The model changes only between turns.
+        const estimate: ?f64 = if (got.cost == null) native.config.pricer.cost(native.config.descriptor.id, native.config.model, .{
+            .input = got.input,
+            .output = got.output,
+            .cache_read = got.cache_read,
+            .cache_write = got.cache_write,
+        }) else null;
         native.lock();
         defer native.unlock();
         const t = &native.totals;
@@ -822,6 +832,10 @@ pub const Native = struct {
         if (got.cost) |cost| {
             t.cost += cost;
             t.reported += 1;
+        } else if (estimate) |cost| {
+            t.cost += cost;
+            t.estimated += cost;
+            t.estimates += 1;
         } else t.unknown += 1;
     }
 

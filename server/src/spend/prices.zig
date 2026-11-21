@@ -312,6 +312,43 @@ pub const Tokens = struct {
     cache_write: u64 = 0,
 };
 
+/// Prices the tokens of one call whose provider reports no cost. `none` prices nothing.
+pub const Pricer = struct {
+    context: ?*anyopaque = null,
+    cost_fn: ?*const fn (context: ?*anyopaque, provider: []const u8, model: []const u8, tokens: Tokens) ?f64 = null,
+
+    pub const none: Pricer = .{};
+
+    pub fn cost(pricer: Pricer, provider: []const u8, model: []const u8, tokens: Tokens) ?f64 {
+        const function = pricer.cost_fn orelse return null;
+        return function(pricer.context, provider, model, tokens);
+    }
+};
+
+/// The pricer over `model_price`: the manual row, else the newest fetched one. The
+/// connection must outlive the pricer; it may be called from another thread (full mutex).
+pub const DbPricer = struct {
+    db: Db,
+    gpa: Allocator,
+
+    pub fn pricer(db_pricer: *DbPricer) Pricer {
+        return .{ .context = db_pricer, .cost_fn = cost };
+    }
+
+    /// Null (the cost stays unknown) when no row prices the model, when a used token class
+    /// has no rate, or when the read fails.
+    fn cost(context: ?*anyopaque, provider: []const u8, model: []const u8, tokens: Tokens) ?f64 {
+        const db_pricer: *DbPricer = @ptrCast(@alignCast(context.?));
+        var arena: std.heap.ArenaAllocator = .init(db_pricer.gpa);
+        defer arena.deinit();
+        const price = get(db_pricer.db, arena.allocator(), provider, model) catch |err| {
+            std.log.warn("prices: the price of {s}/{s} did not read: {t}", .{ provider, model, err });
+            return null;
+        } orelse return null;
+        return cost_of(arena.allocator(), price.snapshot, tokens) catch null;
+    }
+};
+
 /// The USD cost of `tokens` at `snapshot`, or null when the snapshot is malformed or a used
 /// token class has no rate. The tier is chosen by the prompt size (input and cache tokens).
 pub fn cost_of(arena: Allocator, snapshot: []const u8, tokens: Tokens) Allocator.Error!?f64 {
@@ -427,4 +464,21 @@ test "spend prices: the cost of a call follows the tier and never prices an unkn
     try testing.expectApproxEqAbs(@as(f64, 0.615), (try cost_of(arena.allocator(), snapshot, .{ .input = 200_000, .output = 1_000 })).?, 1e-9);
     try testing.expectApproxEqAbs(@as(f64, 1.8 + 0.0225), (try cost_of(arena.allocator(), snapshot, .{ .input = 300_000, .output = 1_000 })).?, 1e-9);
     try testing.expectEqual(@as(?f64, null), try cost_of(arena.allocator(), snapshot, .{ .input = 10, .cache_write = 10 }));
+}
+
+test "spend prices: the server.db pricer prices each token class from model_price" {
+    var t = try server_db.TestHome.init();
+    defer t.deinit();
+    var db = try t.open_db();
+    defer db.close();
+    try put_manual(db, .{ .provider = "anthropic", .model = "claude-x", .kind = .manual, .source_url = "", .fetched_at = 0, .snapshot = "{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3,\"cache_write\":3.75}}" });
+    var db_pricer: DbPricer = .{ .db = db, .gpa = testing.allocator };
+    const pricer = db_pricer.pricer();
+    // 1000 tokens of each class: 3 + 15 + 0.3 + 3.75 US$ per million.
+    const all: Tokens = .{ .input = 1_000, .output = 1_000, .cache_read = 1_000, .cache_write = 1_000 };
+    try testing.expectApproxEqAbs(@as(f64, 0.02205), pricer.cost("anthropic", "claude-x", all).?, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 0.0003), pricer.cost("anthropic", "claude-x", .{ .cache_read = 1_000 }).?, 1e-12);
+    // A model with no row, and the none pricer, leave the cost unknown.
+    try testing.expectEqual(@as(?f64, null), pricer.cost("anthropic", "claude-z", all));
+    try testing.expectEqual(@as(?f64, null), Pricer.none.cost("anthropic", "claude-x", all));
 }

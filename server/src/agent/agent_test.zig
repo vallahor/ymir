@@ -25,6 +25,8 @@ const catalog = @import("../harness/catalog.zig");
 const history_module = @import("history.zig");
 const prompt = @import("prompt.zig");
 const transcript = @import("transcript.zig");
+const server_db = @import("../store/server_db.zig");
+const prices = @import("../spend/prices.zig");
 
 const Native = native_module.Native;
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
@@ -228,6 +230,38 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     try testing.expectEqual(@as(i64, 2), stats.unknown);
     try h.finish();
     try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
+}
+
+test "agent core: a call with no reported cost is priced from model_price in server.db" {
+    var home = try server_db.TestHome.init();
+    defer home.deinit();
+    var db = try home.open_db();
+    defer db.close();
+    try prices.put_manual(db, .{ .provider = "fake", .model = "m", .kind = .manual, .source_url = "", .fetched_at = 0, .snapshot = "{\"rates\":{\"input\":3,\"output\":15}}" });
+    var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
+    // The tool call reports no cost; the answer reports its own, which wins over the price.
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "done", .cost = 0.25 } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.config.pricer = db_pricer.pricer();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("list the files");
+    try pull(&h.native, &out, null);
+    const stats = h.native.agent().stats();
+    try testing.expectEqual(@as(i64, 1), stats.reported);
+    try testing.expectEqual(@as(i64, 1), stats.estimates);
+    try testing.expectEqual(@as(i64, 0), stats.unknown);
+    // The first call: 100 prompt tokens at 3 US$ and its output at 15 US$ per million.
+    try testing.expect(stats.estimated >= 100.0 * 3.0 / 1_000_000.0);
+    try testing.expect(stats.estimated <= @as(f64, @floatFromInt(stats.input * 3 + stats.output * 15)) / 1_000_000.0);
+    try testing.expectApproxEqAbs(0.25 + stats.estimated, stats.cost, 1e-12);
+    try h.finish();
 }
 
 test "agent core: writes batch with a hook before and after, bash alone, reads last" {
