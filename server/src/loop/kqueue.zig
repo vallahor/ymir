@@ -49,7 +49,9 @@ pub const Backend = struct {
             .udata = 0,
         };
         // A failed trigger means the kqueue is gone; the owner is shutting down.
-        apply(self.kq, &.{change}) catch {};
+        apply(self.kq, &.{change}) catch |err| switch (err) {
+            error.SystemResources => {},
+        };
     }
 
     pub fn watch_fd(
@@ -70,8 +72,12 @@ pub const Backend = struct {
     }
 
     pub fn unwatch_fd(self: *Backend, fd: c.fd_t) void {
-        apply(self.kq, &.{fd_change(fd, c.EVFILT.READ, c.EV.DELETE, 0)}) catch {};
-        apply(self.kq, &.{fd_change(fd, c.EVFILT.WRITE, c.EV.DELETE, 0)}) catch {};
+        // A filter that was never added fails with ENOENT; a closed fd has no filters left.
+        for ([_]i16{ c.EVFILT.READ, c.EVFILT.WRITE }) |filter| {
+            apply(self.kq, &.{fd_change(fd, filter, c.EV.DELETE, 0)}) catch |err| switch (err) {
+                error.SystemResources => {},
+            };
+        }
     }
 
     /// error.ProcessGone: the process was already reaped or never existed.
@@ -109,7 +115,9 @@ pub const Backend = struct {
             .udata = 0,
         };
         // ENOENT after the one-shot exit event fired is expected.
-        apply(self.kq, &.{change}) catch {};
+        apply(self.kq, &.{change}) catch |err| switch (err) {
+            error.SystemResources => {},
+        };
     }
 
     /// Waits for kernel events. `timeout_ns` null waits until an event or a wake.
