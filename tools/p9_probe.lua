@@ -70,22 +70,16 @@ idle
   },
 }
 
--- workers, btw, oracle: the fake provider's rules call the agent tools `worker`, `consult` and `msg`. No server
+-- btw, oracle: the fake provider's rules call the agent tools `worker` and `msg`. No server
 -- offers them as agent tools now (the Odin server neither): the coordination calls are codemode helpers. Each rule
 -- becomes a codemode call of the same helper.
-local COORDINATION = "workers, btw, oracle: the fake provider's rules call the agent tools worker, consult and msg. "
+local COORDINATION = "btw, oracle: the fake provider's rules call the agent tools worker and msg. "
   .. "No server offers them as agent tools (the Odin server neither); they are codemode calls: start and msg are "
-  .. "helpers, consult is tools.consult. The change makes each rule a codemode call of the same action (a start with a "
+  .. "helpers. The change makes each rule a codemode call of the same action (a start with a "
   .. "scout_skip, which the Odin server needs), and the "
   .. "checks follow: the named btw worker, and the oracle's reply id (the Zig server keeps the host's request rows "
   .. "in the mail table, so the call is mail 3 there and mail 1 on the Odin server)."
 for _, rule in ipairs({
-  { [=[Q7START${TAB}worker${TAB}{"action":"start","task":"WTASKA: answer with one line"}]=],
-    [=[Q7START${TAB}codemode${TAB}{"code":"text(start{name='wa',scout_skip='probe rule',task='WTASKA: answer with one line'})"}]=] },
-  { [=[Q7RESUME${TAB}worker${TAB}{"action":"resume","id":"{{ID}}","text":"WRESUMEB: one more line"}]=],
-    [=[Q7RESUME${TAB}codemode${TAB}{"code":"text(msg{to='{{ID}}',text='WRESUMEB: one more line'})"}]=] },
-  { [=[Q7CONSULT${TAB}consult${TAB}{"question":"CQUESTIONC: is it fine?"}]=],
-    [=[Q7CONSULT${TAB}codemode${TAB}{"code":"text(tools.consult{question='CQUESTIONC: is it fine?'})"}]=] },
   { [=[BTWSTART${TAB}worker${TAB}{"action":"start","task":"WBTWTASK: answer with one line"}]=],
     [=[BTWSTART${TAB}codemode${TAB}{"code":"text(start{name='wb',scout_skip='probe rule',task='WBTWTASK: answer with one line'})"}]=] },
   { [=[answer its workers${TAB}msg${TAB}{"action":"reply","id":1,"text":"ORANSWER blue"}]=],
@@ -136,15 +130,6 @@ CHANGES[#CHANGES + 1] = {
   old = [=[grep -rlaE "x-ymir/start|\"YMIR_SECURITY\":" "$H"]=],
   new = [=[grep -rlaE --exclude-dir=bin "x-ymir/start|\"YMIR_SECURITY\":" "$H"]=],
 }
-CHANGES[#CHANGES + 1] = {
-  file = "hostlink_probe.sh",
-  why = "workers: the check reads project.db with sqlite3 right after host_stop, which kills the host and its "
-    .. "runners without a wait. sqlite3 has no busy timeout, so a lock of a runner that still ends gives no rows. The "
-    .. "change gives that read a 5 s busy timeout.",
-  old = [=[sqlite3 "$P/.ymir/local/project.db" "SELECT COUNT(*) FROM run WHERE supervisor <> ]=],
-  new = [=[sqlite3 -cmd ".timeout 5000" "$P/.ymir/local/project.db" "SELECT COUNT(*) FROM run WHERE supervisor <> ]=],
-}
-
 CHANGES[#CHANGES + 1] = {
   file = "hostlink_probe.sh",
   why = "claude, order: the claude case sets EXTRA_ENV=PATH=... on its app calls and does not unset it (sh keeps "
