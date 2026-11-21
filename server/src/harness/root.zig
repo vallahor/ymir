@@ -12,6 +12,7 @@ pub const procs = @import("procs.zig");
 pub const bash = @import("bash.zig");
 pub const agent_tools = @import("agent_tools.zig");
 pub const project_notes = @import("project_notes.zig");
+pub const shell_hints = @import("shell_hints.zig");
 pub const Harness = @import("harness.zig").Harness;
 
 test {
