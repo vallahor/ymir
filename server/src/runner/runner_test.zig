@@ -1449,9 +1449,9 @@ fn plugin_fixture(fixture: *Fixture, arena: std.mem.Allocator) !plugin_host.Host
         .root = fixture.root,
     });
     errdefer host.deinit();
-    try testing.expectEqual(@as(?[]const u8, null), try host.install(arena, try std.fs.path.join(arena, &.{ fixture.root, "source" })));
-    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .trust));
-    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .enable));
+    try host.install(arena, try std.fs.path.join(arena, &.{ fixture.root, "source" }), null);
+    try host.set(arena, "demo", .trust, null);
+    try host.set(arena, "demo", .enable, null);
     return host;
 }
 
@@ -1524,7 +1524,7 @@ test "runner: a plugin command returns its value" {
     defer arena_state.deinit();
     var host = try plugin_fixture(fixture, arena_state.allocator());
     defer host.deinit();
-    try testing.expectEqual(@as(?[]const u8, null), try host.reload(arena_state.allocator()));
+    try host.reload(arena_state.allocator(), null);
     var runner = try plugin_runner(fixture, &host);
     defer runner.close();
     try runner.handle_line(PLUGIN_COMMAND);
