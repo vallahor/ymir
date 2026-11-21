@@ -34,6 +34,16 @@ const policy_gate = @import("../policy/gate.zig");
 const settings_layers = @import("../settings/layers.zig");
 const Clock = @import("../clock.zig").Clock;
 const lifeline = @import("../platform/lifeline.zig");
+const Harness = @import("../harness/harness.zig").Harness;
+const agent_tools = @import("../harness/agent_tools.zig");
+const procs_module = @import("../harness/procs.zig");
+const tools_module = @import("../agent/tools.zig");
+const guard_module = @import("../sandbox/guard.zig");
+const profile_module = @import("../sandbox/profile.zig");
+const net = @import("../sandbox/net.zig");
+const proxy_module = @import("../sandbox/proxy.zig");
+const policy_layers = @import("../policy/layers.zig");
+const policy_action = @import("../policy/action.zig");
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]\n";
 const IS_WINDOWS = builtin.os.tag == .windows;
@@ -140,6 +150,23 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     gate.mode_override = mode_override;
     // The grants of earlier session and project answers hold from the start.
     for (try settings_layers.grants_of(arena, &loaded.stack, "policy_grants")) |entry| try gate.grant(entry);
+    // The session's tools: every shell in the OS sandbox, its network through the proxy. It
+    // outlives the agent (its defer runs after the one of `models`).
+    const shell_env = try env_of(arena, init.environ_map);
+    var session_tools: SessionTools = undefined;
+    session_tools.start(gpa, io, system_clock.clock(), arena, .{
+        .root = root,
+        .home = folders.home,
+        .temp = tmp,
+        .env = shell_env,
+        .policy = &gate.policy,
+        .stack = &loaded.stack,
+        .spill_dir = try std.fs.path.join(arena, &.{ session_folder, "spill" }),
+        .spill_run = @intCast(@max(system_clock.clock().wall_ms(), 0)),
+        .guard = guard_module.detect(gpa, io, system_clock.clock(), .native()),
+        .bash = try procs_module.find_bash(arena, io, shell_env) orelse "",
+    }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
+    defer session_tools.deinit(gpa, io);
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
     const wants_fake = if (parsed.backend) |backend| std.mem.eql(u8, backend, "fake") else false;
@@ -156,6 +183,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .keepwarm = !std.mem.eql(u8, init.environ_map.get("YMIR_KEEPWARM") orelse "1", "0"),
     });
     defer models.deinit();
+    models.tools = session_tools.tools();
     models.set_gate(gate.agent_gate());
     // The model at the start; the runner gives the model in force again before each turn.
     {
@@ -323,6 +351,8 @@ const Models = struct {
     /// The policy block of the last policy change (owned); empty: the one in `base`.
     policy_text: []u8 = &.{},
     gate: agent_module.Gate = .none,
+    /// The tools of the native agent; set before the first `select`.
+    tools: tools_module.Tools = .none,
     wake: agent_module.Wake = .none,
     pins: native_module.PinStore = .none,
     log: transcript.Log = .none,
@@ -415,6 +445,7 @@ const Models = struct {
             native_config.model = config.model;
             models.native = .init(models.gpa, models.io, models.clock, native_config);
             models.native.gate = models.gate;
+            models.native.tools = models.tools;
             models.native.wake = models.wake;
             models.native.pins = models.pins;
             models.native.log = models.log;
@@ -470,6 +501,137 @@ const Models = struct {
 
     fn vt_select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
         return from(context).select(model);
+    }
+};
+
+/// The most environment entries a shell gets.
+const ENV_MAX = 4096;
+
+/// The runner's environment as `KEY=VALUE` texts for the shells (the sandbox keeps the keys
+/// its profile allows).
+fn env_of(arena: std.mem.Allocator, map: *const std.process.Environ.Map) error{OutOfMemory}![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    var entries = map.iterator();
+    while (entries.next()) |entry| {
+        if (list.items.len == ENV_MAX) break;
+        try list.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
+    }
+    return list.items;
+}
+
+/// The session's tools: the harness behind the OS sandbox and the network proxy. Every bash
+/// call, warm shell and background job starts through `guard.prepare` with the profile built
+/// here: the policy's file deny rules lowered to the sandbox, and the network of the
+/// `sandbox_net` setting (the allowlist by default: the default hosts and each layer's
+/// `net_allow`, through the proxy). Must not move after `start`.
+const SessionTools = struct {
+    allowlist: net.Allowlist,
+    proxy: proxy_module.Proxy,
+    proxy_on: bool,
+    profiles: [1]?profile_module.Profile,
+    harness: Harness,
+
+    const Inputs = struct {
+        root: []const u8,
+        home: []const u8,
+        temp: []const u8,
+        env: []const []const u8,
+        policy: *const policy_layers.Policy,
+        stack: *const settings_layers.Stack,
+        spill_dir: []const u8,
+        spill_run: u64,
+        guard: guard_module.Guard,
+        /// Empty: no bash on this machine (the bash tool says so).
+        bash: []const u8,
+    };
+
+    /// The profile and the list live in `arena` and `gpa`; `arena` must outlive the tools.
+    fn start(session_tools: *SessionTools, gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, inputs: Inputs) !void {
+        session_tools.allowlist = try .init_default(gpa);
+        errdefer session_tools.allowlist.deinit(gpa);
+        // The list only grows: each layer's `net_allow` adds to the defaults.
+        for (inputs.stack.values) |values| {
+            const json = values.get("net_allow") orelse continue;
+            const texts = std.json.parseFromSliceLeaky([]const []const u8, arena, json, .{}) catch continue;
+            try session_tools.allowlist.add_texts(gpa, texts);
+        }
+        const mode = net_mode_of(try settings_layers.merge(arena, inputs.stack, "sandbox_net"));
+        session_tools.proxy_on = false;
+        if (mode == .allowlist) {
+            // No proxy: the allowlist becomes the closed `localhost` network (Net.effective).
+            if (proxy_module.Proxy.init(io, &session_tools.allowlist, .{})) |proxy| {
+                session_tools.proxy = proxy;
+                session_tools.proxy_on = true;
+                session_tools.proxy.start(io) catch {
+                    session_tools.proxy.deinit(io);
+                    session_tools.proxy_on = false;
+                };
+            } else |_| {}
+        }
+        errdefer if (session_tools.proxy_on) session_tools.proxy.deinit(io);
+        const profile = try profile_module.build(arena, io, .{
+            .write = &.{inputs.root},
+            .home = inputs.home,
+            .temp = inputs.temp,
+            .deny = try deny_of(arena, inputs.policy),
+            .net = .{
+                .mode = mode,
+                .http_port = if (session_tools.proxy_on) session_tools.proxy.http_port else 0,
+                .socks_port = if (session_tools.proxy_on) session_tools.proxy.socks_port else 0,
+            },
+        });
+        const sandbox = (try settings_layers.merge(arena, inputs.stack, "sandbox")).value orelse "\"on\"";
+        session_tools.profiles = .{if (guard_module.profile_for(sandbox, &profile) != null) profile else null};
+        try session_tools.harness.init(.{
+            .gpa = gpa,
+            .io = io,
+            .clock = clock,
+            .guard = inputs.guard,
+            .profiles = &session_tools.profiles,
+            .proxy = if (session_tools.proxy_on) &session_tools.proxy else null,
+            .root = inputs.root,
+            .env = inputs.env,
+            .spill_dir = inputs.spill_dir,
+            .spill_run = inputs.spill_run,
+            .bash = inputs.bash,
+        });
+    }
+
+    fn deinit(session_tools: *SessionTools, gpa: std.mem.Allocator, io: std.Io) void {
+        session_tools.harness.deinit();
+        if (session_tools.proxy_on) session_tools.proxy.deinit(io);
+        session_tools.allowlist.deinit(gpa);
+        session_tools.* = undefined;
+    }
+
+    fn tools(session_tools: *SessionTools) tools_module.Tools {
+        return agent_tools.of(&session_tools.harness);
+    }
+
+    /// The `sandbox_net` setting as a mode; the default is the allowlist.
+    fn net_mode_of(value: settings_layers.Value) profile_module.NetMode {
+        const json = value.value orelse return .allowlist;
+        const text = settings_layers.plain_string(json) orelse return .allowlist;
+        return profile_module.NetMode.parse(text) orelse .allowlist;
+    }
+
+    /// The policy's `deny file.write` and `deny file.read` paths; the profile keeps the ones
+    /// that name a tree, the code check keeps the rest.
+    fn deny_of(arena: std.mem.Allocator, policy: *const policy_layers.Policy) error{OutOfMemory}![]const profile_module.DenyPattern {
+        var paths_denied: std.ArrayList(policy_layers.DenyPath) = .empty;
+        var out: std.ArrayList(profile_module.DenyPattern) = .empty;
+        inline for (.{ policy_action.Kind.file_write, policy_action.Kind.file_read }) |kind| {
+            paths_denied.clearRetainingCapacity();
+            try policy.deny_paths(arena, kind, &paths_denied);
+            for (paths_denied.items) |denied| {
+                try out.append(arena, .{
+                    .pattern = denied.glob,
+                    .read = kind == .file_read,
+                    .why = try std.fmt.allocPrint(arena, "the {t} policy rule \"deny {s} {s}\"", .{ denied.layer, policy_action.KIND_WORDS.get(kind), denied.glob }),
+                });
+            }
+        }
+        return out.items;
     }
 };
 
@@ -691,4 +853,124 @@ test "runner process: the model in force picks the agent and its provider model"
     // A model that is not usable here: the fake agent answers.
     try agent.select_model("nowhere/x");
     try testing.expectEqualStrings("", agent.stats().provider);
+}
+
+/// Serves `count` HTTP requests with `ok`.
+fn http_serve(server: *std.Io.net.Server, io: std.Io, count: u32) void {
+    for (0..count) |_| {
+        const stream = server.accept(io) catch return;
+        defer stream.close(io);
+        var in_buffer: [4096]u8 = undefined;
+        var out_buffer: [256]u8 = undefined;
+        var reader = stream.reader(io, &in_buffer);
+        var writer = stream.writer(io, &out_buffer);
+        for (0..64) |_| {
+            const line = reader.interface.takeDelimiterInclusive('\n') catch return;
+            if (std.mem.trimEnd(u8, line, "\r\n").len == 0) break;
+        }
+        writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch return;
+        writer.interface.flush() catch return;
+    }
+}
+
+test "runner process: a session's bash call runs in the sandbox and its network goes through the proxy" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fake = @import("../providers/fake.zig");
+    var system_clock: SystemClock = .init(io);
+    const sandbox_guard = guard_module.detect(gpa, io, system_clock.clock(), .seatbelt);
+    if (!sandbox_guard.available) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/locked");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+
+    // A local host on the allowlist (the global `net_allow`) and a port next to it that is not.
+    var address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var http = try address.listen(io, .{});
+    defer http.deinit(io);
+    const port = http.socket.address.getPort();
+    var serving_http = try io.concurrent(http_serve, .{ &http, io, 1 });
+    defer serving_http.cancel(io);
+
+    var stack = settings_layers.empty_stack();
+    stack.set(.global, .{ .members = &.{.{ .key = "net_allow", .value = try std.fmt.allocPrint(arena, "[\"127.0.0.1:{d}\"]", .{port}) }} });
+    stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = try std.fmt.allocPrint(arena, "{{\"rules\":[{{\"deny\":\"file.write {s}/locked/**\"}}]}}", .{root}) }} });
+    const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
+    var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .main);
+    defer policy.deinit();
+
+    var session_tools: SessionTools = undefined;
+    try session_tools.start(gpa, io, system_clock.clock(), arena, .{
+        .root = root,
+        .home = home,
+        .temp = base,
+        .env = &.{ "PATH=/usr/bin:/bin", try std.fmt.allocPrint(arena, "HOME={s}", .{home}) },
+        .policy = &policy,
+        .stack = &stack,
+        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+        .spill_run = 1,
+        .guard = sandbox_guard,
+        .bash = "/bin/bash",
+    });
+    defer session_tools.deinit(gpa, io);
+    try testing.expect(session_tools.proxy_on);
+
+    // One bash call: a curl off the list, a curl to the listed host, then a denied write.
+    const command = try std.fmt.allocPrint(arena, "curl -s --max-time 15 --noproxy '' -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{d}/; echo; " ++
+        "curl -sS --max-time 15 --noproxy '' http://127.0.0.1:{d}/; echo; touch locked/x", .{ port +% 1, port });
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = command, .text = "done" } }, .{ .script = .{ .text = "done" } } };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving_provider.cancel(io) catch {};
+    var url_buffer: [64]u8 = undefined;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url_buffer));
+
+    var models: Models = .init(gpa, io, system_clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = root, .date = "2026-11-21" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    models.tools = session_tools.tools();
+    const agent = models.agent();
+    try agent.select_model("fake/m");
+    try agent.prompt("run it");
+    // The texts of an output live until the next `next`: keep copies.
+    var result_text: ?[]const u8 = null;
+    var result_error = false;
+    var waited: u32 = 0;
+    while (waited < 30_000) {
+        const output = agent.next() orelse break;
+        switch (output) {
+            .pending => {
+                waited += 1;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            },
+            .tool_end => |end| {
+                result_text = try arena.dupe(u8, end.output);
+                result_error = end.is_error;
+            },
+            .done, .failure => break,
+            else => {},
+        }
+    }
+    const output = result_text.?;
+    try testing.expect(result_error);
+    try testing.expect(std.mem.startsWith(u8, output, "403\nok\n"));
+    try testing.expect(std.mem.find(u8, output, "locked/x: Operation not permitted") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/locked/x", .{}));
 }
