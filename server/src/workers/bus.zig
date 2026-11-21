@@ -16,6 +16,13 @@ const Allocator = std.mem.Allocator;
 
 /// One priority level per minute of waiting.
 pub const AGE_MS: i64 = 60_000;
+/// The most holds and wants of a project together: the kv `bus` JSON stays bounded. A new
+/// want past it is refused; a want already in the line and a hold of the claimer pass.
+pub const CLAIMS_MAX: usize = 1024;
+/// The longest claim pattern, in bytes (PATH_MAX of Linux).
+pub const PATTERN_BYTES_MAX: usize = 4096;
+
+pub const ClaimError = Allocator.Error || error{ TooManyClaims, PatternTooLong };
 
 pub const Hold = struct {
     pattern: []const u8,
@@ -84,12 +91,16 @@ pub const Bus = struct {
     /// `who` wants `pattern` with priority `prio`. Granted at once when `who` holds it, or
     /// holds a pattern that covers a plain path. Otherwise the want waits (once per pattern)
     /// and the queue is granted again; the result says whether it is `who`'s now.
-    pub fn claim(bus: *Bus, who: []const u8, pattern: []const u8, prio: i64, now_ms: i64) Allocator.Error!ClaimResult {
+    /// A new want past CLAIMS_MAX, or a pattern past PATTERN_BYTES_MAX, is an error and
+    /// changes nothing.
+    pub fn claim(bus: *Bus, who: []const u8, pattern: []const u8, prio: i64, now_ms: i64) ClaimError!ClaimResult {
+        if (pattern.len > PATTERN_BYTES_MAX) return error.PatternTooLong;
         for (bus.holds.items) |h| {
             if (eql(h.who, who) and (eql(h.pattern, pattern) or !wild(pattern) and covers(h.pattern, pattern))) return .{ .granted = true };
         }
         const queued = bus.want_of(who, pattern) != null;
         if (!queued) {
+            if (bus.holds.items.len + bus.wants.items.len >= CLAIMS_MAX) return error.TooManyClaims;
             try bus.wants.append(bus.arena, .{ .pattern = try bus.arena.dupe(u8, pattern), .who = try bus.arena.dupe(u8, who), .prio = prio, .since = now_ms });
             // The holder learns that someone waits.
             if (bus.held_by_other(who, pattern)) |holder| {
@@ -391,6 +402,29 @@ test "workers bus: a busy claim waits; release grants it with an urgent note; th
     try testing.expectEqualStrings("Your turn: src/a.zig is yours now. Release it (claim release) when you are done; it goes by itself when your run ends.", again.notes.items[0].text);
     try testing.expect(again.notes.items[0].urgent);
     try testing.expectEqual(@as(u32, 0), try again.release("yw_a", "", 7));
+}
+
+test "workers bus: the holds and wants together stop at CLAIMS_MAX; a long pattern is refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var bus: Bus = try .decode(arena, "");
+    for (0..CLAIMS_MAX - 1) |index| {
+        try testing.expect((try bus.claim("yw_a", try std.fmt.allocPrint(arena, "f{d}", .{index}), 0, 1)).granted);
+    }
+    // One place left: yw_b's want takes it.
+    try testing.expect(!(try bus.claim("yw_b", "f0", 0, 2)).granted);
+    try testing.expectEqual(CLAIMS_MAX, bus.holds.items.len + bus.wants.items.len);
+    // A new claim past the cap is refused and changes nothing.
+    try testing.expectError(error.TooManyClaims, bus.claim("yw_c", "g", 0, 3));
+    try testing.expectEqual(CLAIMS_MAX, bus.holds.items.len + bus.wants.items.len);
+    // The same want again and the claimer's own hold still pass.
+    try testing.expect(!(try bus.claim("yw_b", "f0", 0, 4)).granted);
+    try testing.expect((try bus.claim("yw_a", "f1", 0, 5)).granted);
+    // A pattern longer than PATTERN_BYTES_MAX is refused.
+    const long = try arena.alloc(u8, PATTERN_BYTES_MAX + 1);
+    @memset(long, 'a');
+    try testing.expectError(error.PatternTooLong, bus.claim("yw_b", long, 0, 6));
 }
 
 test "workers bus: a higher priority goes first; age catches up" {

@@ -603,7 +603,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     // Without a Coordination interface, the catalog's coordination tool of the same name
     // (a session runner's start, msg, wait, ...) serves the helper, through the gate.
     const result = if (runner.options.coordination) |link|
-        try link.call(link.context, ev.arena, helper, args_json)
+        try link.call(link.context, ev.arena, helper, args_json, runner.options.stop)
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, args_json, true)
     else

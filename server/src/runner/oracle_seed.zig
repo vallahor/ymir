@@ -4,6 +4,9 @@
 //! id; `session/fork {side: oracle, seed: id}` writes the messages of the capture as the
 //! oracle's `agent_message` rows and the setting row `x-ymir/oracle`, in one transaction. The
 //! oracle's runner reads the setting and its own rows; it never reads the seed again.
+//!
+//! A consultant with `context=full` is seeded the same way from its caller's whole history
+//! (`write_context`): its runner reads the rows as its own history.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -46,6 +49,54 @@ pub const WriteError = sqlite.Error || error{ OutOfMemory, BadRow, TooLarge };
 /// `agent_message` rows of the oracle (`oracle_db`, in its open transaction): `at` = `now_ms`,
 /// an answer's `ctx_window` is main's. Rows after the capture are not in it.
 pub fn write(arena: Allocator, main_db: sqlite.Db, oracle_db: sqlite.Db, row: i64, now_ms: i64) WriteError!u32 {
+    const history = try history_of(arena, main_db, row);
+    return insert_messages(arena, oracle_db, history.messages, history.window, now_ms);
+}
+
+/// Writes the caller's whole history (`caller_db`) as the `agent_message` rows of a
+/// consultant (`consultant_db`, in its open transaction). A trailing assistant message with a
+/// tool call that has no result yet (the consult call and its batch) is left out, so the
+/// history stays paired.
+pub fn write_context(arena: Allocator, caller_db: sqlite.Db, consultant_db: sqlite.Db, now_ms: i64) WriteError!u32 {
+    const history = try history_of(arena, caller_db, std.math.maxInt(i64));
+    return insert_messages(arena, consultant_db, history.messages[0..paired_end(history.messages)], history.window, now_ms);
+}
+
+/// The end of the paired history: before the last assistant message when one of its tool
+/// calls has no result after it; else all of `messages`.
+pub fn paired_end(messages: []const Message) usize {
+    var index = messages.len;
+    while (index > 0) {
+        index -= 1;
+        if (messages[index].role != .assistant) continue;
+        for (messages[index].blocks) |block| {
+            switch (block) {
+                .tool_call => |call| if (!answered(messages[index + 1 ..], call.id)) return index,
+                else => {},
+            }
+        }
+        break;
+    }
+    return messages.len;
+}
+
+fn answered(later: []const Message, call_id: []const u8) bool {
+    for (later) |message| {
+        for (message.blocks) |block| {
+            switch (block) {
+                .tool_result => |result| if (std.mem.eql(u8, result.call_id, call_id)) return true,
+                else => {},
+            }
+        }
+    }
+    return false;
+}
+
+const History = struct { messages: []const Message, window: i64 };
+
+/// The messages of the history in `db` up to row `row` (after the last fold), and the largest
+/// `ctx_window` of the rows read.
+fn history_of(arena: Allocator, main_db: sqlite.Db, row: i64) WriteError!History {
     var loader: transcript.Loader = .{ .arena = arena };
     var window: i64 = 0;
     {
@@ -61,20 +112,24 @@ pub fn write(arena: Allocator, main_db: sqlite.Db, oracle_db: sqlite.Db, row: i6
         }
     }
     if (loader.failure) |failure| return failure;
-    const messages = (try loader.finish()).messages;
-    var insert = try oracle_db.prepare("INSERT INTO agent_message (at, data, ctx_window) VALUES (?1, ?2, ?3)");
-    defer insert.finalize();
+    return .{ .messages = (try loader.finish()).messages, .window = window };
+}
+
+/// Writes `messages` as rows of `target_db`: `at` = `now_ms`, an answer's `ctx_window` is `window`.
+fn insert_messages(arena: Allocator, target_db: sqlite.Db, messages: []const Message, window: i64, now_ms: i64) WriteError!u32 {
+    var statement = try target_db.prepare("INSERT INTO agent_message (at, data, ctx_window) VALUES (?1, ?2, ?3)");
+    defer statement.finalize();
     var count: u32 = 0;
     for (messages, 0..) |message, index| {
         const apart = message.role == .user and index > 0 and messages[index - 1].role == .user;
         const calls: ?Message = if (index > 0 and messages[index - 1].role == .assistant) messages[index - 1] else null;
         const rows = try transcript.rows_of(arena, message, calls, .{ .apart = apart }, now_ms);
         for (rows) |data| {
-            try insert.bind_int(1, now_ms);
-            try insert.bind_text(2, data);
-            try insert.bind_int(3, if (message.role == .assistant) window else 0);
-            _ = try insert.step();
-            insert.reset();
+            try statement.bind_int(1, now_ms);
+            try statement.bind_text(2, data);
+            try statement.bind_int(3, if (message.role == .assistant) window else 0);
+            _ = try statement.step();
+            statement.reset();
             count += 1;
         }
     }
@@ -194,6 +249,15 @@ test "oracle seed: the oracle's rows are the messages up to the capture row, wit
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 9), statement.column_int(0));
     try testing.expectEqual(@as(i64, 200_000), statement.column_int(1));
+}
+
+test "oracle seed: a consultant's history ends before an assistant call with no result; an answered call stays" {
+    const call: Message = .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{ .id = "c1", .name = "read", .args_json = "{}" } }} };
+    const result: Message = .{ .role = .user, .blocks = &.{.{ .tool_result = .{ .call_id = "c1", .parts = &.{} } }} };
+    const question: Message = .{ .role = .user, .blocks = &.{.{ .text = "q" }} };
+    try testing.expectEqual(@as(usize, 1), paired_end(&.{ question, call }));
+    try testing.expectEqual(@as(usize, 3), paired_end(&.{ question, call, result }));
+    try testing.expectEqual(@as(usize, 1), paired_end(&.{question}));
 }
 
 test "oracle seed: the setting is {seed, source, generation}; no row or invalid JSON is not an oracle" {

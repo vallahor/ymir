@@ -141,7 +141,7 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
     defer h.gpa.free(path_z);
     var refusal: store.Refusal = undefined;
     const db = store.open(.project, path_z, .read_write, &refusal) catch return false;
-    var prep = prep_module.Prep.init(h.gpa, h.io, .of_pool(h.pool), root, host.token(.worker_prep, index, 0, 0)) catch {
+    var prep = prep_module.Prep.init(h.gpa, h.io, .of_pool(h.pool), root, h.config.state_root, host.token(.worker_prep, index, 0, 0)) catch {
         var unused = db;
         unused.close();
         return false;
@@ -293,9 +293,10 @@ pub fn project_of_session(h: *Host, session: []const u8) ?u32 {
     return null;
 }
 
-/// Admits a run that session `session` starts with `task` in project `index`. The run id goes
+/// Admits a run that session `session` starts with `task` (and `model`; empty: the default)
+/// in project `index`. The run id goes
 /// in `buffer`; null: the project has no workers or the run was not admitted.
-pub fn start_run(h: *Host, index: u32, session: []const u8, task: []const u8, plan: i64, step: u32, buffer: *[19]u8) ?[]const u8 {
+pub fn start_run(h: *Host, index: u32, session: []const u8, task: []const u8, model: []const u8, plan: i64, step: u32, buffer: *[19]u8) ?[]const u8 {
     if (!open(h, index, true)) return null;
     const project = &h.workers[index];
     var bytes: [8]u8 = undefined;
@@ -310,6 +311,7 @@ pub fn start_run(h: *Host, index: u32, session: []const u8, task: []const u8, pl
     run.parent = parent;
     run.set(h.gpa, "id", run_id) catch return null;
     run.set(h.gpa, "task", task) catch return null;
+    run.set(h.gpa, "model", model) catch return null;
     run.set(h.gpa, "cwd", h.projects.items[index].root) catch return null;
     taken = true;
     _ = project.scheduler.start(run) catch return null;
@@ -526,13 +528,31 @@ fn finish(h: *Host, proc: *Proc) void {
     const output = child.stdout.data.items;
     const msg: actor_module.Msg = if (wire.find_end(arena, output)) |line| switch (line.status) {
         .completed => .{ .turn_ended = .{ .run = index, .end = .{ .done = line.text }, .usage = line.usage } },
-        .interrupted => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .cancelled, .@"error" = clip(line.text) } }, .usage = line.usage } },
-        .failed => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .provider, .@"error" = clip(line.text) } }, .usage = line.usage } },
+        // An interrupted turn is no cause by itself: a cancel ended the run already, so
+        // here the agent went away, a death.
+        .interrupted => interrupted: {
+            if (line.usage.calls > 0) project.scheduler.send(.{ .usage = .{ .run = index, .call = line.usage } }) catch {};
+            break :interrupted .{ .exited = .{ .run = index, .why = clip(line.text) } };
+        },
+        .failed => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = run_module.cause_of_text(line.text, .provider), .@"error" = clip(line.text) } }, .usage = line.usage } },
     } else if (wire.find_failed(arena, output)) |text|
         .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = clip(text) } } } }
     else
-        .{ .exited = .{ .run = index } };
+        .{ .exited = .{ .run = index, .why = exit_why(arena, child) } };
     project.scheduler.send(msg) catch {};
+}
+
+/// Why a runner went away: "killed by signal N", then " · " and its last stderr line.
+fn exit_why(arena: std.mem.Allocator, child: *const child_module.Child) []const u8 {
+    const stderr = std.mem.trimEnd(u8, child.stderr.data.items, " \t\r\n");
+    const last = std.mem.trim(u8, stderr[if (std.mem.findLast(u8, stderr, "\n")) |at| at + 1 else 0..], " \t\r");
+    return switch (child.end.?) {
+        .signaled => |signal| if (last.len > 0)
+            std.fmt.allocPrint(arena, "killed by signal {d} · {s}", .{ signal, clip(last) }) catch last
+        else
+            std.fmt.allocPrint(arena, "killed by signal {d}", .{signal}) catch "",
+        else => clip(last),
+    };
 }
 
 /// Sends each usage line the runner wrote so far to the scheduler, as one model call: a limit

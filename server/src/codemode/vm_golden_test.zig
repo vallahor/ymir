@@ -102,7 +102,7 @@ const Desk = struct {
         return .{ .context = desk, .call = call };
     }
 
-    fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8) Allocator.Error!Result {
+    fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8, _: *const std.atomic.Value(bool)) Allocator.Error!Result {
         _ = arena;
         const desk: *Desk = @ptrCast(@alignCast(context));
         try desk.fake.calls.print(desk.fake.arena, "{s} {s}\n", .{ @tagName(helper), args_json });
@@ -145,6 +145,7 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
         .done => .{ .text = "pass · s", .details_json = "{\"status\":\"pass\",\"summary\":\"s\",\"line\":\"pass · s\"}" },
         .worker => .{ .text = "w1 · cancelled", .details_json = "{\"id\":\"w1\",\"state\":\"cancelled\",\"text\":\"w1 · cancelled\"}" },
         .decisions => .{ .text = "No earlier answers match." },
+        .consult => .{ .text = "Use the bell." },
         .ask_user => .{ .text = "ask_user: the user's question card is not built in this server yet; ask in your final answer.", .failed = true },
         .transcript => .{ .text = "#1 user: hi there\n#2 assistant [read,bash]: ok", .details_json = "{\"items\":[{\"n\":1,\"role\":\"user\",\"text\":\"hi\\nthere\"},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"more\":false}" },
         else => .{ .text = "not a coordination helper", .failed = true },

@@ -79,6 +79,55 @@ pub fn cause_of_failure(failure: provider_types.Failure) EndCause {
     };
 }
 
+/// The keys of `cause_of_text`, in match order: the first class with a key in the text wins.
+const CAUSE_KEYS = [_]struct { cause: EndCause, keys: []const []const u8 }{
+    .{ .cause = .quota, .keys = &.{ "[quota:", "usage limit", "usage_limit", "insufficient_quota", "quota", "credit balance" } },
+    .{ .cause = .login, .keys = &.{ "credential", "access token", "sign in", "log in", "login", "oauth", "unauthorized", "authentication", "401", "credentials", "api key" } },
+    .{ .cause = .context_limit, .keys = &.{ "prompt is too long", "context window", "context length", "context_length", "maximum context", "too many tokens", "exceeds the context" } },
+    .{ .cause = .overload, .keys = &.{ "overloaded", "rate limit", "rate_limit", "too many requests", "429", "529", "capacity" } },
+    .{ .cause = .connection, .keys = &.{ "connection", "network", "timed out", "timeout", "econnreset", "econnrefused", "socket", "fetch failed", "unreachable", "dns", "502", "503", "504", "stream ended", "unexpected eof" } },
+    .{ .cause = .tool, .keys = &.{ "tool_use", "tool use", "tool call", "tool result", "tool_result" } },
+};
+
+/// The cause of a failed turn from the provider's or the agent's error text, without case:
+/// quota, login, context_limit, overload, connection, tool, in this order; `fallback` when
+/// no key matches.
+pub fn cause_of_text(text: []const u8, fallback: EndCause) EndCause {
+    for (CAUSE_KEYS) |class| {
+        for (class.keys) |key| {
+            if (std.ascii.findIgnoreCase(text, key) != null) return class.cause;
+        }
+    }
+    return fallback;
+}
+
+/// The cause of a runner that went away: the text match with fallback `crash`; a match of
+/// `other`, `tool` or `context_limit` is a death too, not a refused request.
+pub fn cause_of_death(why: []const u8) EndCause {
+    return switch (cause_of_text(why, .crash)) {
+        .other, .tool, .context_limit => .crash,
+        else => |cause| cause,
+    };
+}
+
+test "workers run: end causes from a text follow the match order; a death keeps crash" {
+    try std.testing.expectEqual(EndCause.quota, cause_of_text("You have hit your USAGE LIMIT", .provider));
+    try std.testing.expectEqual(EndCause.login, cause_of_text("OAuth token has expired", .provider));
+    try std.testing.expectEqual(EndCause.context_limit, cause_of_text("prompt is too long: 210000 tokens", .provider));
+    try std.testing.expectEqual(EndCause.overload, cause_of_text("HTTP 529: Overloaded", .provider));
+    try std.testing.expectEqual(EndCause.connection, cause_of_text("ECONNRESET while streaming", .provider));
+    try std.testing.expectEqual(EndCause.tool, cause_of_text("a tool_result block is missing", .provider));
+    try std.testing.expectEqual(EndCause.provider, cause_of_text("HTTP 400: bad request", .provider));
+    // First match wins: quota before overload ("429").
+    try std.testing.expectEqual(EndCause.quota, cause_of_text("HTTP 429: quota exceeded", .provider));
+    // First match wins: login before connection ("401" and "timeout").
+    try std.testing.expectEqual(EndCause.login, cause_of_text("401 after a timeout", .provider));
+    try std.testing.expectEqual(EndCause.crash, cause_of_death(""));
+    try std.testing.expectEqual(EndCause.connection, cause_of_death("killed by signal 9 · socket closed"));
+    try std.testing.expectEqual(EndCause.crash, cause_of_death("tool call panicked"));
+    try std.testing.expectEqual(EndCause.crash, cause_of_death("context window full"));
+}
+
 test "workers run: a provider 429 is the quota cause; other failures keep their class" {
     try std.testing.expectEqual(EndCause.quota, cause_of_failure(.{ .class = .retryable, .message = "HTTP 429: slow down" }));
     try std.testing.expectEqual(EndCause.overload, cause_of_failure(.{ .class = .retryable, .message = "HTTP 529: Overloaded" }));
@@ -187,11 +236,13 @@ pub const CleanupWhy = struct {
     pub const WAITS = "cleanup waits for approval: ";
     pub const KEPT = "kept by you";
     pub const DISCARDED = "discarded by you";
+    /// A person's discard is under way: the next check removes the tree with force.
+    pub const DISCARDING = "discard: removing its worktree and branch";
 };
 
 /// A decision on a cleanup that waits: the parent approves; a person approves, keeps the
-/// tree, or has it checked again as approved.
-pub const CleanupHow = enum { approve, keep, retry };
+/// tree, has it checked again as approved, or discards it (forced removal).
+pub const CleanupHow = enum { approve, keep, retry, discard };
 
 /// The asks of a cleanup to the parent before a person decides.
 pub const CLEANUP_ASKS: u32 = 2;
@@ -272,10 +323,7 @@ pub const Run = struct {
     /// The security mode of its agent.
     security: Security = .default,
     worktree: bool = false,
-    /// Files copied from the project into its new worktree: one path per line, relative to
-    /// the project root (files git does not track, such as a local config).
-    copy: []const u8 = "",
-    /// What the copy skipped or could not do; its first prompt says it. Empty: all copied.
+    /// What the worktree-include copy skipped or could not do; its first prompt says it. Empty: all copied.
     wt_notice: []const u8 = "",
     wt_path: []const u8 = "",
     wt_branch: []const u8 = "",

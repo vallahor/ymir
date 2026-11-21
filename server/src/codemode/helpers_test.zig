@@ -126,7 +126,7 @@ const Desk = struct {
         return .{ .context = desk, .call = call };
     }
 
-    fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8) Allocator.Error!Result {
+    fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8, _: *const std.atomic.Value(bool)) Allocator.Error!Result {
         const desk: *Desk = @ptrCast(@alignCast(context));
         desk.seen = try std.fmt.allocPrint(desk.arena, "{s} {s}", .{ @tagName(helper), args_json });
         if (helper == .claim) {
@@ -449,7 +449,7 @@ test "codemode helpers: tools.NAME of a helper is the helper; a tool keeps its n
 }
 
 test "codemode helpers: the coordination helpers bind through the interface passed in" {
-    const names = [_][]const u8{ "wait", "start", "plan", "close", "review", "msg", "query", "me", "parent", "children", "siblings", "db", "transcript", "claim", "worker", "done", "decide", "decisions", "ask_user" };
+    const names = [_][]const u8{ "wait", "start", "plan", "close", "review", "msg", "query", "me", "parent", "children", "siblings", "db", "transcript", "claim", "worker", "done", "decide", "decisions", "ask_user", "consult" };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

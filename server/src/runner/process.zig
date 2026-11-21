@@ -212,8 +212,9 @@ fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun)
 /// project has project.db (the host serves the requests of a project whose scheduler is
 /// open). An oracle session acts for its main session (`sup:<main>`) with the oracle role:
 /// its replies come from main and main hears them. False: the runner has none; a failure is
-/// logged.
-fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, layout: *const paths.StateLayout, root: []const u8, launch: []const u8, session_id: []const u8, worker_run: ?WorkerRun) bool {
+/// logged. `own_db` is the runner's session.db: the caller's context of a consult with
+/// `context=full`.
+fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, layout: *const paths.StateLayout, root: []const u8, launch: []const u8, session_id: []const u8, own_db: []const u8, worker_run: ?WorkerRun) bool {
     const os = paths.Os.native;
     const project_db = paths.project_file(arena, os, root, .project_db) catch return false;
     if (worker_run == null) std.Io.Dir.cwd().access(io, project_db, .{}) catch return false;
@@ -241,6 +242,8 @@ fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: st
         .planner_db = arena.dupeSentinel(u8, planner_db, 0) catch return false,
         .server_db = arena.dupeSentinel(u8, layout.file(arena, os, server_db.FILE_NAME) catch return false, 0) catch return false,
         .caller = caller,
+        .root = root,
+        .session_db = own_db,
     }) catch |err| {
         std.log.warn("coordination: the tools did not open: {t}", .{err});
         return false;
@@ -394,7 +397,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     defer plugins.deinit();
     // The coordination tools; they outlive the session's catalog, which points at them.
     var coordination: Coordination = undefined;
-    const coordinated = open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, launch, session_id, worker_run);
+    const own_db = session_db orelse try session.db_path(arena, root, session_id);
+    const coordinated = open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, launch, session_id, own_db, worker_run);
     defer if (coordinated) coordination.deinit();
     // The agent's tools: the harness and MCP tools, and codemode over them plus scout, lsp and
     // the coordination tools. They outlive the agent (the defer of `models` runs first).
@@ -1534,14 +1538,14 @@ test "runner process: the coordination caller has the role of the run's agent; a
     };
     for (cases) |case| {
         var coordination: Coordination = undefined;
-        try testing.expect(open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, root, "yw_1", .{ .id = "yw_1", .agent = case.agent }));
+        try testing.expect(open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, root, "yw_1", "", .{ .id = "yw_1", .agent = case.agent }));
         defer coordination.deinit();
         try testing.expectEqual(case.role, coordination.coordinator.caller.role);
         try testing.expectEqualStrings("yw_1", coordination.coordinator.caller.id);
     }
     // A session runner calls as `sup:<session>`, with the role of main.
     var coordination: Coordination = undefined;
-    try testing.expect(open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, root, "s_1", null));
+    try testing.expect(open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, root, "s_1", "", null));
     defer coordination.deinit();
     try testing.expectEqual(worker_tools.Role.main, coordination.coordinator.caller.role);
     try testing.expectEqualStrings("sup:s_1", coordination.coordinator.caller.id);
@@ -2051,7 +2055,7 @@ const CoordinationRig = struct {
         rig.home = try std.fs.path.join(arena, &.{ rig.base, "home" });
         rig.layout = .{ .root = try std.fs.path.join(arena, &.{ rig.base, "state" }), .settings_file = "" };
         rig.session_id = run_row.id;
-        if (!open_coordination(&rig.coordination, testing.allocator, io, rig.system_clock.clock(), arena, &rig.layout, rig.root, rig.root, rig.session_id, run_row)) return error.NoCoordination;
+        if (!open_coordination(&rig.coordination, testing.allocator, io, rig.system_clock.clock(), arena, &rig.layout, rig.root, rig.root, rig.session_id, "", run_row)) return error.NoCoordination;
     }
 
     fn deinit(rig: *CoordinationRig) void {

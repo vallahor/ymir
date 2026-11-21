@@ -130,12 +130,11 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     // An unknown field is dropped with a note that names the fields; the call runs.
     const unknown = try rig.go("return tools.start{task=\"x\", name=\"y\", budget=3}");
     try testing.expect(!unknown.failed);
-    try testing.expect(std.mem.find(u8, unknown.text, "(ignored unknown field budget; fields: copy, group,") != null);
+    try testing.expect(std.mem.find(u8, unknown.text, "(ignored unknown field budget; fields: group,") != null);
     try testing.expectEqual(@as(usize, 2), rig.scheduler.actor.entries.items.len);
-    // The copy option names the files for the new worktree, one per line on the run.
-    const copier = try rig.go("return tools.start{task=\"x\", name=\"copier\", worktree=true, copy={\"local.env\", \"conf/dev.json\"}}");
-    try testing.expect(!copier.failed);
-    try testing.expectEqualStrings("local.env\nconf/dev.json", rig.scheduler.actor.get(2).copy);
+    // start has no copy field: the worktree-include files name the copies.
+    const copier = try rig.go("return tools.start{task=\"x\", name=\"copier\", worktree=true, copy={\"local.env\"}}");
+    try testing.expect(std.mem.find(u8, copier.text, "(ignored unknown field copy;") != null);
 }
 
 test "workers tools: the coordination tools are strict: a misspelt field is taken, a missing required one fails" {

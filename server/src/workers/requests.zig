@@ -2,6 +2,10 @@
 //! mail row to `HOST`, the answer is a reply row. The bell only wakes the reader; the rows
 //! survive a restart of either side. Delivery is not an answer: the caller waits for the
 //! reply row, never for the delivered flag.
+//!
+//! A process with no wire (the app, the command line) writes a `request` table row instead:
+//! op `cleanup_resolve`, sender `user`, the run id, body `keep`, `discard` or `retry`, and a
+//! reply key. Its answer is a `reply` row under that key: "ok", else why not.
 
 const std = @import("std");
 const run_module = @import("run.zig");
@@ -19,6 +23,16 @@ pub const HOST = "host";
 pub const SERVE_MAX: u32 = 64;
 
 pub const Kind = enum { start, cancel, @"resume", cleanup, report };
+
+/// The ops of the `request` table that the scheduler serves.
+pub const RowOp = enum { cleanup_resolve };
+
+/// A person's decisions on a `cleanup_resolve` row.
+const RESOLVE_HOWS = std.StaticStringMap(run_module.CleanupHow).initComptime(.{
+    .{ "keep", .keep },
+    .{ "discard", .discard },
+    .{ "retry", .retry },
+});
 
 pub const Request = struct {
     kind: Kind,
@@ -60,7 +74,36 @@ pub fn serve(scheduler: *scheduler_module.Scheduler) scheduler_module.Scheduler.
         _ = try db_module.mail_send(scheduler.db, .{ .sender = HOST, .recipient = mail.sender, .text = text, .reply_to = mail.id }, scheduler.clock.wall_ms());
         if (scheduler.options.ring) |r| r.ring_fn(r.context, mail.sender);
     }
-    return @intCast(mails.len);
+    return @as(u32, @intCast(mails.len)) + try serve_rows(scheduler);
+}
+
+/// Takes the `request` table rows and answers each that has a reply key.
+fn serve_rows(scheduler: *scheduler_module.Scheduler) scheduler_module.Scheduler.Error!u32 {
+    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rows = try db_module.request_rows_take(scheduler.db, arena, SERVE_MAX);
+    for (rows) |row| {
+        const why = try handle_row(scheduler, arena, row);
+        if (row.reply.len == 0) continue;
+        try db_module.reply_row_put(scheduler.db, row.reply, if (why.len == 0) "ok" else why, scheduler.clock.wall_ms());
+        if (scheduler.options.ring) |r| r.ring_fn(r.context, row.sender);
+    }
+    return @intCast(rows.len);
+}
+
+/// One `request` row: "" when done, else why not.
+fn handle_row(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, row: db_module.RequestRow) scheduler_module.Scheduler.Error![]const u8 {
+    const op = std.meta.stringToEnum(RowOp, row.op) orelse return std.fmt.allocPrint(arena, "unknown request {s}", .{row.op});
+    switch (op) {
+        .cleanup_resolve => {
+            const how = RESOLVE_HOWS.get(row.body) orelse return std.fmt.allocPrint(arena, "unknown \"{s}\": keep, discard or retry", .{row.body});
+            const index = scheduler.actor.find(row.run) orelse return std.fmt.allocPrint(arena, "no worker \"{s}\"", .{row.run});
+            if (cleanup.refusal(scheduler.actor.get(index), row.sender, how)) |why| return why;
+            try scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = how } });
+            return "";
+        },
+    }
 }
 
 fn handle(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, sender: []const u8, text: []const u8) scheduler_module.Scheduler.Error!Reply {

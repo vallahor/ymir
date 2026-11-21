@@ -1169,7 +1169,7 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
     reply_error(h, ref, id, .not_found, "no such project");
 }
 
-/// workers/start {session, task, plan?, step?}: a run of the session's project that the session
+/// workers/start {session, task, plan?, step?, model?}: a run of the session's project that the session
 /// started; the reply's `session` is the run id. The run is admitted before the reply; its
 /// worktree and its runner come later, off the request path.
 fn start_worker(h: *Host, ref: Ref, id: []const u8, session: []const u8, params: []const Member) void {
@@ -1189,7 +1189,8 @@ fn start_worker(h: *Host, ref: Ref, id: []const u8, session: []const u8, params:
         return;
     };
     var run_buffer: [19]u8 = undefined;
-    const run_id = workers.start_run(h, project_index, session, task, plan, @intCast(step), &run_buffer) orelse {
+    const model = string_member(h, params, "model") orelse "";
+    const run_id = workers.start_run(h, project_index, session, task, model, plan, @intCast(step), &run_buffer) orelse {
         reply_error(h, ref, id, .internal, "the run did not start");
         return;
     };

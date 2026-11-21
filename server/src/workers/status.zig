@@ -88,7 +88,9 @@ pub fn report_expected(run: *const Run) bool {
 
 pub fn status_of(run: *const Run, facts: Facts) Status {
     return switch (run.state) {
-        .queued => if (facts.preparing)
+        .queued => if (run.wait_kind == .limit)
+            .{ .phase = .queued, .reason = .limit_hold }
+        else if (facts.preparing)
             .{ .phase = .queued, .reason = .preparing }
         else if (run.nudged)
             .{ .phase = .queued, .reason = .report_nudge }
