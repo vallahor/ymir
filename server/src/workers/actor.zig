@@ -224,8 +224,9 @@ pub const Actor = struct {
                     return error.RunsFull;
                 }
                 var owned = run;
-                // A start that a limit plugin holds sleeps at once, with no process.
-                owned.state = if (owned.wait_kind == .limit) .sleeping else .queued;
+                // A start that a limit plugin holds stays queued, with no process, until a
+                // re-check answers `continue` or the user resumes it.
+                owned.state = .queued;
                 if (owned.wait_kind == .limit) owned.wait_until = now_ms + actor.config.limit_recheck_ms;
                 if (owned.created_ms == 0) owned.created_ms = now_ms;
                 actor.entries.append(actor.gpa, .{ .run = owned }) catch |err| {
@@ -286,7 +287,11 @@ pub const Actor = struct {
                         actor.requeue(r.run);
                         try out.add(.{ .persist = r.run });
                     },
-                    .queued, .running, .failed, .cancelled, .died => {},
+                    .queued => if (run.wait_kind == .limit) {
+                        try actor.limit_clear(r.run);
+                        try out.add(.{ .persist = r.run });
+                    },
+                    .running, .failed, .cancelled, .died => {},
                 }
             },
             .mail => |m| {
@@ -308,7 +313,9 @@ pub const Actor = struct {
             .tick => {
                 for (actor.entries.items, 0..) |*entry, index| {
                     const run = &entry.run;
-                    if (run.state != .sleeping or run.wait_until == 0 or run.wait_until > now_ms) continue;
+                    if (run.wait_until == 0 or run.wait_until > now_ms) continue;
+                    const held_start = run.state == .queued and run.wait_kind == .limit;
+                    if (run.state != .sleeping and !held_start) continue;
                     if (run.wait_kind == .paused) continue;
                     if (run.wait_kind == .limit) {
                         run.wait_until = now_ms + actor.config.limit_recheck_ms;
@@ -426,7 +433,7 @@ pub const Actor = struct {
                 try actor.end(index, .cancelled, .limit, reason, now_ms, out);
             },
             .hold => {
-                if (run.state == .sleeping and run.wait_kind == .limit) return;
+                if (run.wait_kind == .limit and (run.state == .sleeping or run.state == .queued)) return;
                 if (run.state == .running) try out.add(.{ .kill = index });
                 run.state = .sleeping;
                 run.wait_kind = .limit;
@@ -436,11 +443,31 @@ pub const Actor = struct {
                 try out.add(.{ .persist = index });
             },
             .release => {
-                if (run.state != .sleeping or run.wait_kind != .limit) return;
-                try run.set(actor.gpa, "error", "");
-                try actor.wake(index, .limit_released, out);
+                if (run.wait_kind != .limit) return;
+                switch (run.state) {
+                    // A held start has not run yet: it takes a slot with its own task.
+                    .queued => {
+                        try actor.limit_clear(index);
+                        try out.add(.{ .persist = index });
+                    },
+                    .sleeping => {
+                        try run.set(actor.gpa, "error", "");
+                        try actor.wake(index, .limit_released, out);
+                    },
+                    .running, .done, .failed, .cancelled, .died => {},
+                }
             },
         }
+    }
+
+    /// Ends the limit hold of a queued start: its reason goes, and it may take a slot.
+    fn limit_clear(actor: *Actor, index: u32) error{OutOfMemory}!void {
+        const run = actor.get(index);
+        assert(run.state == .queued);
+        assert(run.wait_kind == .limit);
+        run.wait_kind = .none;
+        run.wait_until = 0;
+        try run.set(actor.gpa, "error", "");
     }
 
     fn died(actor: *Actor, index: u32, cause: EndCause, why: []const u8, now_ms: i64, out: *Effects) Error!void {
@@ -650,6 +677,7 @@ pub const Actor = struct {
             const index: u32 = @intCast(i);
             const run = &entry.run;
             if (run.state != .queued or entry.preparing) continue;
+            if (run.wait_kind == .limit) continue;
             if (run.worktree and run.wt_path.len == 0) {
                 entry.preparing = true;
                 try out.add(.{ .prepare = index });

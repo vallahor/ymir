@@ -12,7 +12,9 @@
 //!   call to the host. The host's reply (or a `request/respond`) resolves it: `request.resolved`,
 //!   the answer in the ask's audit row, then the agent goes on. A later answer gets conflict.
 //! - After each model call the next step publishes one `usage` event and asks the session's
-//!   limit: a `hold`, `stop` or `refuse` ends the turn as interrupted after that call.
+//!   limit: a `hold`, `stop` or `refuse` ends the turn as interrupted after that call. After a
+//!   `hold`, the next turn asks the limit again (a `usage` event of point `hold`) before its
+//!   first model call.
 //! - `close` ends a running turn as interrupted, then releases the writer lock.
 //!
 //! Every output line goes to `out` with its LF; the caller flushes it.
@@ -264,6 +266,8 @@ pub const Runner = struct {
     /// each one to the host).
     last_call: protocol.UsageCount = .{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .calls = 0 },
     call_reports: u32 = 0,
+    /// A limit `hold` ended a turn: the next turn asks the limit again before its first call.
+    limit_held: bool = false,
     turn_started_ms: i64 = 0,
     /// The agent's totals when the running turn began: `turn.completed` reports the difference.
     turn_from: agent_module.Stats = .{},
@@ -978,6 +982,9 @@ pub const Runner = struct {
     /// boundary first.
     pub fn step(runner: *Runner) !void {
         if (!runner.busy()) return;
+        // A held session asks its limit again before the turn's first model call.
+        if (runner.limit_held) try runner.recheck_limit();
+        if (!runner.busy()) return;
         // The calls before this output: a limit may end the turn here.
         try runner.report_calls();
         if (!runner.busy()) return;
@@ -1088,18 +1095,56 @@ pub const Runner = struct {
             .tree_total = total,
         };
         _ = try runner.publish(.@"x-ymir/usage", runner.turn_or_null(), null, null, data, null);
-        const hook = runner.limit orelse return;
+        try runner.ask_limit(&data, now);
+    }
+
+    /// The re-check of a held session at the start of a turn: one `usage` event of point
+    /// `hold` with a zero call. `continue` lets the turn go on; another decision ends it.
+    fn recheck_limit(runner: *Runner) !void {
+        assert(runner.limit_held);
+        const of = runner.agent.stats();
+        const now = runner.clock.wall_ms();
+        var run_buffer: [SESSION_PREFIX.len + SESSION_ID_BYTES_MAX]u8 = undefined;
+        const run_id = std.fmt.bufPrint(&run_buffer, SESSION_PREFIX ++ "{s}", .{runner.session_id}) catch unreachable;
+        const total = count_of(of);
+        const data: protocol.UsageData = .{
+            .run = run_id,
+            .session = runner.session_id,
+            .parent = "",
+            .worker = "",
+            .model = of.model,
+            .point = .hold,
+            .call = .{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .calls = 0 },
+            .turns = runner.turns,
+            .wall_ms = 0,
+            .run_total = total,
+            .tree_total = total,
+        };
+        _ = try runner.publish(.@"x-ymir/usage", runner.turn_or_null(), null, null, data, null);
+        try runner.ask_limit(&data, now);
+    }
+
+    /// Asks the session's limit about `data` and writes one audit row per answer. `continue`
+    /// does nothing; `hold`, `stop` or `refuse` ends the running turn as interrupted with the
+    /// reasons in a notice, and only `hold` makes the next turn ask again.
+    fn ask_limit(runner: *Runner, data: *const protocol.UsageData, now: i64) !void {
+        const hook = runner.limit orelse {
+            runner.limit_held = false;
+            return;
+        };
         var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const answers = try hook.ask(arena, try limit_module.input_of(arena, .usage, null, &data));
+        const answers = try hook.ask(arena, try limit_module.input_of(arena, .usage, null, data));
         for (answers) |answer| {
-            limit_module.audit_write(runner.project_db, arena, now, run_id, .usage, answer) catch |err| switch (err) {
+            limit_module.audit_write(runner.project_db, arena, now, data.run, .usage, answer) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => std.log.warn("limit: the audit row of {s} was not written: {t}", .{ run_id, err }),
+                else => std.log.warn("limit: the audit row of {s} was not written: {t}", .{ data.run, err }),
             };
         }
-        switch (limit_module.strictest(answers)) {
+        const decision = limit_module.strictest(answers);
+        runner.limit_held = decision == .hold;
+        switch (decision) {
             .@"continue" => return,
             .hold, .stop, .refuse => {},
         }

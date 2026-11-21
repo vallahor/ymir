@@ -26,6 +26,7 @@ const CAP_SOURCE =
     \\  local r = ymir.json.decode(input)
     \\  if r.request ~= "usage" then
     \\    if r.start.task == "refuse me" then return ymir.json.encode({decision = "refuse", reason = "no starts today"}) end
+    \\    if r.start.task == "stop me" then return ymir.json.encode({decision = "stop", reason = "no runs now"}) end
     \\    if r.start.task == "hold me" then return ymir.json.encode({decision = "hold", reason = "wait for the budget"}) end
     \\    return ymir.json.encode({decision = "continue"})
     \\  end
@@ -281,10 +282,35 @@ test "workers limit route: a hold keeps no process until the user resumes" {
     try testing.expectEqual(@as(u32, 1), rig.spawned);
     try s.send(.{ .@"resume" = .{ .run = w, .text = "go on" } });
     try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
-    // A held start sleeps from its admission: no process at all.
+}
+
+test "workers limit route: a hold at a start keeps the run queued; only a stop at a start is a refuse" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    try rig.load("cap", CAP_SOURCE);
+    var s = rig.scheduler();
+    defer s.deinit();
+    // `stop` at a start: the run does not start, as for `refuse`.
+    try testing.expectError(error.LimitRefused, s.start(try new_run("yw_s", "sup:s1", "stop me")));
+    try testing.expectEqual(@as(?u32, null), s.actor.find("yw_s"));
+    try testing.expectEqualStrings("cap/tokens stop: no runs now", s.refused());
+    // `hold` at a start: the run is admitted queued, with no process.
     const h = try s.start(try new_run("yw_h", "sup:s1", "hold me"));
-    try testing.expectEqual(run_module.State.sleeping, s.actor.get(h).state);
-    try testing.expectEqual(@as(u32, 2), rig.spawned);
+    try testing.expectEqual(run_module.State.queued, s.actor.get(h).state);
+    try testing.expectEqual(run_module.WaitKind.limit, s.actor.get(h).wait_kind);
+    try testing.expectEqual(@as(u32, 0), rig.spawned);
+    try testing.expectEqualStrings("cap/tokens hold: wait for the budget", s.actor.get(h).@"error");
+    // Before its period it is not asked again and stays queued.
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 0), rig.seen.items.len);
+    try testing.expectEqual(run_module.State.queued, s.actor.get(h).state);
+    // The re-check is a usage event of point `hold`; its `continue` starts the run.
+    rig.fake_clock.wall += s.actor.config.limit_recheck_ms;
+    try s.send(.tick);
+    try testing.expectEqual(protocol.UsagePoint.hold, rig.seen.items[0].point);
+    try testing.expectEqual(run_module.State.running, s.actor.get(h).state);
+    try testing.expectEqual(@as(u32, 1), rig.spawned);
+    try testing.expectEqualStrings("", s.actor.get(h).@"error");
 }
 
 test "workers limit route: a held run is asked again after its period; a continue releases it" {

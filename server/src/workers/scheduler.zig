@@ -226,7 +226,8 @@ pub const Scheduler = struct {
     /// owns `run` from here, on an error too. A run the actor took whose admission failed
     /// ends failed with cause `start`: it never runs without its reply.
     /// Each limit plugin first decides: `refuse` (or `stop`) frees the run and returns
-    /// `error.LimitRefused` (the reasons: `refused`); `hold` admits it asleep, with no process.
+    /// `error.LimitRefused` (the reasons: `refused`); `hold` admits it queued, with no process,
+    /// asked again every `limit_recheck_ms` as a held run is.
     pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
         var gated = run;
         scheduler.start_gate(&gated) catch |err| {
@@ -266,7 +267,7 @@ pub const Scheduler = struct {
     }
 
     /// Asks the limit plugins about a start. A run its session starts is `run_start`; a run
-    /// that another run starts is `worker_start`.
+    /// that another run starts is `worker_start`. A `stop` at a start is a `refuse`.
     fn start_gate(scheduler: *Scheduler, run: *Run) Error!void {
         const hook = scheduler.options.limit orelse return;
         var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
