@@ -64,6 +64,9 @@ const RULES = [_]Rule{
     // definition.
     .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"nest\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"signature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":5,\"col\":19,\"text\":\"fn alpha() void { go(); }\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":5,\"signature\":\"fn alpha() void\"}}],\"outside\":[],\"unparsed\":[],\"truncated\":false}" },
     .{ .name = "grep", .has = "\"limit\":5000,\"path\":\"nest\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\"},{\"path\":\"a.zig\",\"line\":5,\"col\":19,\"text\":\"fn alpha() void { go(); }\"}],\"truncated\":false}" },
+    // refs{name='go', path='words'}: no hit file parses.
+    .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"words\"", .details = "{\"items\":[{\"path\":\"a.txt\",\"line\":1,\"col\":1,\"text\":\"go(1)\"},{\"path\":\"b.md\",\"line\":2,\"col\":3,\"text\":\"a go\"}],\"outside\":[],\"unparsed\":[\"a.txt\",\"b.md\"],\"truncated\":false}" },
+    .{ .name = "grep", .has = "\"limit\":5000,\"path\":\"words\"", .details = "{\"items\":[{\"path\":\"a.txt\",\"line\":1,\"col\":1,\"text\":\"go(1)\"},{\"path\":\"b.md\",\"line\":2,\"col\":3,\"text\":\"a go\"}],\"truncated\":false}" },
     // refs{name='go'}: the word grep, then the same grep with expand=definition.
     .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"signature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    S.go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"signature\":\"fn alpha() void\"}}],\"outside\":[\"b.zig:1:const x = go;\"],\"truncated\":false}" },
     .{ .name = "grep", .has = "\"limit\":5000", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\"},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    S.go();\"},{\"path\":\"b.zig\",\"line\":1,\"col\":11,\"text\":\"const x = go;\"}],\"truncated\":false}" },
@@ -352,6 +355,15 @@ test "codemode helpers: refs names the files it cannot parse and leaves out thei
             .source = "return tostring(refs{name='go', path='one'})",
             .text = "refs of go (tree-sitter, by name): 1 in 1 of 2 files; reference scan unavailable, not searched: bin.zig; partial search, not proof of absent references; use a configured LSP for semantic navigation\na.zig:3:5 use: go",
         },
+    });
+}
+
+test "codemode helpers: refs answers from the word grep when no hit file parses" {
+    try expect_cases(&.{
+        // The head names grep, and a name before ( is a use too.
+        .{ .source = "return tostring(refs{name='go', path='words'})", .text = "refs of go (grep, by name): 2 in 2 of 2 files\na.txt:1:1 use: go(1)\nb.md:2:3 use: a go" },
+        .{ .source = "local r = refs{name='go', path='words'} return r.source..' '..r.items[1].kind..' '..#r.skipped..' '..tostring(r.partial)", .text = "grep use 0 false" },
+        .{ .source = "return refs{name='go', path='words'}.summary", .text = "2 references of go in 2 files (grep): a.txt 1 (0 def, 0 call, 1 use); b.md 1 (0 def, 0 call, 1 use)" },
     });
 }
 

@@ -1526,7 +1526,8 @@ fn refs_file_less(_: void, a: RefsFile, b: RefsFile) bool {
 /// expand=definition gives the definition around each. A use on its definition's first line is
 /// the definition, a use an opening parenthesis follows is a call, any other a use. When a
 /// definition is found, every hit file has its extension and a language server answers the lsp
-/// tool, the server's answer is the text and the source is lsp.
+/// tool, the server's answer is the text and the source is lsp. When no hit file parses, the
+/// word grep answers alone: the head and the source name grep, and every row is a use.
 fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try structure_args(c, lib.arg(args, 0));
@@ -1555,6 +1556,10 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         unparsed = try strings_of(ev, try get_field(ev, expanded, "unparsed"));
     }
     var partial = value.truthy(try get_field(ev, plain, "truncated"));
+    // No hit file parses: the word grep answers alone, and every row is a use.
+    const grep_only = for (hits) |hit| {
+        if (!contains_text(unparsed, hit.path)) break false;
+    } else hits.len > 0;
 
     const items = try new_list(ev);
     // The files with a row and the files whose references cannot be read, in hit order.
@@ -1568,7 +1573,7 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         const file = for (files.items) |*file| {
             if (std.mem.eql(u8, file.path, hit.path)) break file;
         } else blk: {
-            if (contains_text(unparsed, hit.path)) {
+            if (!grep_only and contains_text(unparsed, hit.path)) {
                 try skipped.append(ev.arena, hit.path);
                 continue;
             }
@@ -1579,10 +1584,12 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
             partial = true;
             continue;
         }
-        const def = defs.get(try hit_key(ev.arena, hit.path, hit.line));
+        const def = if (grep_only) null else defs.get(try hit_key(ev.arena, hit.path, hit.line));
         const after_start: usize = @intCast(@min(@max(hit.col - 1, 0) + @as(i64, @intCast(name.len)), @as(i64, @intCast(hit.text.len))));
         const after = std.mem.trimStart(u8, hit.text[after_start..], " \t");
-        const kind: []const u8 = if (def != null and def.?.first == hit.line and std.mem.eql(u8, last_part(def.?.name), name))
+        const kind: []const u8 = if (grep_only)
+            "use"
+        else if (def != null and def.?.first == hit.line and std.mem.eql(u8, last_part(def.?.name), name))
             "definition"
         else if (std.mem.startsWith(u8, after, "("))
             "call"
@@ -1615,8 +1622,9 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     }
     if (row_count > REFS_TEXT_MAX) try rows.print(ev.arena, "\n… {d} more (structured=true or path= narrows)", .{row_count - REFS_TEXT_MAX});
     if (skipped.items.len > 0) partial = true;
+    var source: []const u8 = if (grep_only) "grep" else "tree-sitter";
     var text: std.ArrayList(u8) = .empty;
-    try text.print(ev.arena, "refs of {s} (tree-sitter, by name): {d} in {d} of {d} files", .{ name, row_count, files.items.len, files.items.len + skipped.items.len });
+    try text.print(ev.arena, "refs of {s} ({s}, by name): {d} in {d} of {d} files", .{ name, source, row_count, files.items.len, files.items.len + skipped.items.len });
     if (skipped.items.len > 0) {
         try text.appendSlice(ev.arena, "; reference scan unavailable, not searched: ");
         for (skipped.items[0..@min(skipped.items.len, REFS_SKIPPED_SHOWN)], 0..) |skipped_path, index| {
@@ -1627,7 +1635,6 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     }
     if (partial) try text.appendSlice(ev.arena, "; partial search, not proof of absent references; use a configured LSP for semantic navigation");
     try text.appendSlice(ev.arena, rows.items);
-    var source: []const u8 = "tree-sitter";
     if (definition) |index| {
         if (try lsp_references(c, hits, hits[index], name)) |lsp_text| {
             text.clearRetainingCapacity();
