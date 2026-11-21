@@ -15,6 +15,7 @@ const run_module = @import("run.zig");
 const actor_module = @import("actor.zig");
 const db_module = @import("db.zig");
 const limit_module = @import("limit.zig");
+const cleanup_module = @import("cleanup.zig");
 const protocol = @import("../wire/protocol.zig");
 
 const Actor = actor_module.Actor;
@@ -168,6 +169,13 @@ pub fn down_text(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}![]u
     return std.fmt.allocPrint(gpa, "[ymir down] {s} ({t}) ended: {t} — {s}", .{ run.id, run.agent, run.state, run.@"error" });
 }
 
+/// The error of a running row that no entry held when the scheduler adopted it: no process
+/// of this host runs it, so its agent is gone.
+pub const LOST = "no scheduler held it (its record was lost); its agent is gone";
+
+/// How often the live rows are compared with the run table in memory: the tree check interval.
+pub const ADOPT_CHECK_MS: i64 = cleanup_module.CHECK_MS;
+
 /// The head of the mail that asks a parent to approve a cleanup.
 pub const CLEANUP_ASK_PREFIX = "[ymir cleanup] ";
 
@@ -199,6 +207,8 @@ pub const Scheduler = struct {
     usage_arena: std.heap.ArenaAllocator,
     /// A usage event uses `usage_arena` now; a nested one takes its own arena.
     usage_arena_busy: bool = false,
+    /// The wall time of the next adoption check (`ADOPT_CHECK_MS`).
+    adopt_at_ms: i64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, db: Db, clock: clock_module.Clock, options: Options) Scheduler {
         return .{ .gpa = gpa, .actor = .init(gpa, options.config), .db = db, .clock = clock, .options = options, .usage_arena = .init(gpa) };
@@ -220,9 +230,12 @@ pub const Scheduler = struct {
 
     /// Takes one message and runs its effects; effects may feed more messages (a told
     /// notice), which run before this returns. A tick first writes again the rows that did
-    /// not reach project.db.
+    /// not reach project.db, and adopts the lost live rows when the check is due.
     pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
-        if (msg == .tick) scheduler.save_unsaved();
+        if (msg == .tick) {
+            scheduler.save_unsaved();
+            scheduler.adopt_due();
+        }
         // The full last answer goes on the row before the end notice reads it.
         if (msg == .turn_ended and msg.turn_ended.end == .done) {
             try db_module.run_answer_put(scheduler.db, scheduler.actor.get(msg.turn_ended.run).id, msg.turn_ended.end.done);
@@ -548,6 +561,62 @@ pub const Scheduler = struct {
         }
     }
 
+    /// Every `ADOPT_CHECK_MS`: adopts the live rows that no entry holds.
+    fn adopt_due(scheduler: *Scheduler) void {
+        const now = scheduler.clock.wall_ms();
+        if (now < scheduler.adopt_at_ms) return;
+        scheduler.adopt_at_ms = now + ADOPT_CHECK_MS;
+        if (scheduler.adopt()) |_| {} else |err| std.log.warn("workers: the live rows were not adopted: {t}", .{err});
+    }
+
+    /// The entry of run `id`. A live row that no entry holds is adopted first, so a cancel or
+    /// a resume finds it. Null: no live run has this id.
+    pub fn find_or_adopt(scheduler: *Scheduler, id: []const u8) Error!?u32 {
+        if (scheduler.actor.find(id)) |index| return index;
+        _ = try scheduler.adopt();
+        return scheduler.actor.find(id);
+    }
+
+    /// Adopts each live row (`queued`, `running`, `sleeping`) that no entry holds: an entry
+    /// that was never loaded, or a row that another writer left live. Each adoption writes an
+    /// `adopted` event. A running one has no process here: it exits with `LOST` (cause
+    /// `crash`), and its parent gets the end notice. A queued or sleeping one goes on as an
+    /// entry. Returns how many rows it adopted.
+    pub fn adopt(scheduler: *Scheduler) Error!u32 {
+        const gpa = scheduler.gpa;
+        const rows = try db_module.run_load(scheduler.db, gpa, true);
+        defer gpa.free(rows);
+        var taken: usize = 0;
+        errdefer for (rows[taken..]) |*row| row.deinit(gpa);
+        const now = scheduler.clock.wall_ms();
+        var adopted: u32 = 0;
+        for (rows) |*row| {
+            if (!row.state.live() or scheduler.actor.find(row.id) != null) {
+                row.deinit(gpa);
+                taken += 1;
+                continue;
+            }
+            if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
+            try scheduler.actor.entries.append(gpa, .{ .run = row.* });
+            taken += 1;
+            adopted += 1;
+            const index: u32 = @intCast(scheduler.actor.entries.items.len - 1);
+            const run = scheduler.actor.get(index);
+            var buffer: [64]u8 = undefined;
+            const text = std.fmt.bufPrint(&buffer, "no scheduler held its live row ({t})", .{run.state}) catch unreachable;
+            db_module.event_add(scheduler.db, now, run.id, .adopted, text) catch |err| {
+                std.log.warn("workers: the adopted event of run {s} was not written: {t}", .{ run.id, err });
+            };
+            if (run.state == .running) scheduler.send_end(.{ .exited = .{ .run = index, .why = LOST } });
+        }
+        if (adopted == 0) return 0;
+        // Queued runs take free slots; timers that passed end.
+        var effects: Effects = .{};
+        try scheduler.actor.receive(.tick, now, &effects);
+        try scheduler.run_effects(&effects);
+        return adopted;
+    }
+
     /// Loads the live runs after a restart. A run that was running lost its process with
     /// the old host: it is queued again with the cause `host_restart`. Sleeping runs keep
     /// sleeping (they have no process); queued runs take slots again.
@@ -857,6 +926,62 @@ test "workers scheduler: a row write that fails keeps the change; a later tick w
     try testing.expect(!s.actor.entries.items[w].unsaved);
     try testing.expectEqual(run_module.State.cancelled, try row_state(rig.t.db, "yw_w"));
     try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "sup:s1"));
+}
+
+/// Writes a live row that no entry holds, as a lost run table leaves it.
+fn lost_row(db: Db, id: []const u8, state: run_module.State) !void {
+    var run = try new_run(id, "sup:s1", false);
+    defer run.deinit(testing.allocator);
+    run.state = state;
+    run.restart = .temporary;
+    run.created_ms = 1;
+    if (state == .sleeping) run.wait_kind = .message;
+    try db_module.run_put(db, testing.allocator, &run, "s1", null);
+}
+
+fn adopted_events(db: Db) !i64 {
+    var statement = try db.prepare("SELECT count(*) FROM event WHERE kind = 'adopted'");
+    defer statement.finalize();
+    _ = try statement.step();
+    return statement.column_int(0);
+}
+
+test "workers scheduler: a tick adopts the live rows that no entry holds; a running one dies with cause crash" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    try lost_row(rig.t.db, "yw_r", .running);
+    try lost_row(rig.t.db, "yw_q", .queued);
+    try lost_row(rig.t.db, "yw_s", .sleeping);
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 3), s.actor.entries.items.len);
+    try testing.expectEqual(@as(i64, 3), try adopted_events(rig.t.db));
+    // The running one lost its agent: it died, its row says so, and its parent heard it.
+    const r = s.actor.get(s.actor.find("yw_r").?);
+    try testing.expectEqual(run_module.State.died, r.state);
+    try testing.expectEqual(run_module.EndCause.crash, r.cause);
+    try testing.expectEqualStrings(LOST, r.@"error");
+    try testing.expectEqual(run_module.State.died, try row_state(rig.t.db, "yw_r"));
+    {
+        const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+        defer db_module.Mail.free_all(testing.allocator, mails);
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker FAILED] **worker** (runId `yw_r`, exit 1) (died: no scheduler held it (its record was lost); its agent is gone) · cause crash"));
+    }
+    // The queued one runs; the sleeping one sleeps on.
+    try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_q").?).state);
+    try testing.expectEqual(@as(usize, 1), rig.runners.spawned.items.len);
+    try testing.expectEqualStrings("yw_q", rig.runners.spawned.items[0]);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(s.actor.find("yw_s").?).state);
+    // The next check comes `ADOPT_CHECK_MS` later.
+    try lost_row(rig.t.db, "yw_l", .queued);
+    try s.send(.tick);
+    try testing.expectEqual(@as(?u32, null), s.actor.find("yw_l"));
+    rig.fake_clock.wall += ADOPT_CHECK_MS;
+    try s.send(.tick);
+    try testing.expect(s.actor.find("yw_l") != null);
+    try testing.expectEqual(@as(i64, 4), try adopted_events(rig.t.db));
 }
 
 test "workers scheduler: a monitor gets the down notice; there is no other end text" {

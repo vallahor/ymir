@@ -131,7 +131,8 @@ fn handle(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, send
             return .{ .ok = true, .id = run.id };
         },
         .cancel, .@"resume" => {
-            const index = scheduler.actor.find(request.id) orelse return .{ .ok = false, .@"error" = "no such run" };
+            // A live row that no entry holds is adopted first, not refused.
+            const index = (try scheduler.find_or_adopt(request.id)) orelse return .{ .ok = false, .@"error" = "no such run" };
             if (request.kind == .cancel)
                 try scheduler.send(.{ .cancel = .{ .run = index } })
             else
@@ -186,6 +187,44 @@ test "workers requests: a reply row with an unknown member still reads" {
     const reply = try parse_reply(arena.allocator(), "{\"ok\":true,\"id\":\"yw_1\",\"error\":\"\",\"later\":1}");
     try testing.expect(reply.ok);
     try testing.expectEqualStrings("yw_1", reply.id);
+}
+
+/// Writes a live row of `id` that no scheduler entry holds.
+fn live_row(db: Db, id: []const u8, state: run_module.State) !void {
+    var run: Run = .{ .state = state, .created_ms = 1 };
+    defer run.deinit(testing.allocator);
+    try run.set(testing.allocator, "id", id);
+    try run.set(testing.allocator, "parent", "yw_p");
+    try run.set(testing.allocator, "task", "do");
+    if (state == .sleeping) run.wait_kind = .message;
+    try db_module.run_put(db, testing.allocator, &run, "", null);
+}
+
+test "workers requests: a cancel or a resume of a live row that no entry holds adopts it first" {
+    const gpa = testing.allocator;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var context: u8 = 0;
+    var s: scheduler_module.Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+    });
+    defer s.deinit();
+    try live_row(t.db, "yw_c", .queued);
+    const cancel = try send(t.db, gpa, "yw_p", .{ .kind = .cancel, .id = "yw_c" }, 1);
+    try testing.expectEqual(@as(u32, 1), try serve(&s));
+    var cancelled = (try db_module.reply_take(t.db, gpa, cancel)).?;
+    defer cancelled.deinit(gpa);
+    try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_c\",\"error\":\"\"}", cancelled.text);
+    try testing.expectEqual(run_module.State.cancelled, s.actor.get(s.actor.find("yw_c").?).state);
+    try live_row(t.db, "yw_s", .sleeping);
+    const resumed = try send(t.db, gpa, "yw_p", .{ .kind = .@"resume", .id = "yw_s", .text = "go on" }, 2);
+    try testing.expectEqual(@as(u32, 1), try serve(&s));
+    var reply = (try db_module.reply_take(t.db, gpa, resumed)).?;
+    defer reply.deinit(gpa);
+    try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_s\",\"error\":\"\"}", reply.text);
+    try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_s").?).state);
 }
 
 test "workers requests: a start request survives until served and gets a reply row" {
