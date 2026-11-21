@@ -147,12 +147,12 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
     },
 });
 
-/// A grammar ready to parse: its language and its outline query.
-pub const Grammar = struct { language: *const ts.Language, outline: []const u8 };
+/// A grammar ready to parse: its id (a store folder name), its language and its outline query.
+pub const Grammar = struct { name: []const u8, language: *const ts.Language, outline: []const u8 };
 
 pub fn builtin_grammar(builtin: Builtin) Grammar {
     const entry = BUILTINS.get(builtin);
-    return .{ .language = entry.language(), .outline = entry.outline };
+    return .{ .name = @tagName(builtin), .language = entry.language(), .outline = entry.outline };
 }
 
 /// The id of a known grammar: built in or downloaded.

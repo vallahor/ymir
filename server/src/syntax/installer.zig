@@ -241,7 +241,7 @@ pub const Store = struct {
     fn ready(store: *Store, index: u32) ?Grammar {
         const slot = &store.slots[index];
         switch (slot.state) {
-            .ready => return .{ .language = slot.language.?, .outline = slot.outline },
+            .ready => return .{ .name = slot.id, .language = slot.language.?, .outline = slot.outline },
             .failed => return null,
             .unknown => {},
         }
@@ -256,7 +256,7 @@ pub const Store = struct {
             return null;
         }
         slot.state = .ready;
-        return .{ .language = slot.language.?, .outline = slot.outline };
+        return .{ .name = slot.id, .language = slot.language.?, .outline = slot.outline };
     }
 
     /// The folders `<root>/<id>/local/`: a known id reads its known extensions; meta.json may

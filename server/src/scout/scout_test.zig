@@ -102,7 +102,8 @@ const Run = struct {
 /// test with its text.
 fn run(arena: Allocator, files: []const File, request: []const u8, bounds: query.Bounds) !Run {
     var memory: MemoryTree = .{ .files = files };
-    var finder_state: tree_finder.TreeFinder = .{};
+    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, request, .{});
     const parsed = switch (try query.parse(arena, value)) {
         .request => |r| r,
@@ -344,7 +345,8 @@ test "scout tool: a result starts with its recall id; recall checks the session 
     const arena = state.allocator();
     var files = FILES;
     var memory: MemoryTree = .{ .files = &files };
-    var finder_state: tree_finder.TreeFinder = .{};
+    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
     var store: store_module.Store = .init(testing.allocator, "ab".*);
     defer store.deinit();
     var scout: tool.Scout = .{ .io = testing.io, .tree = memory.tree(), .finder = finder_state.finder(), .store = &store, .session = "s1" };
@@ -377,7 +379,8 @@ test "scout tool: codemode calls scout through the scout catalog, text and struc
     defer state.deinit();
     const arena = state.allocator();
     var memory: MemoryTree = .{ .files = &FILES };
-    var finder_state: tree_finder.TreeFinder = .{};
+    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
     var store: store_module.Store = .init(testing.allocator, "cd".*);
     defer store.deinit();
     var scout: tool.Scout = .{ .io = testing.io, .tree = memory.tree(), .finder = finder_state.finder(), .store = &store, .session = "s1" };

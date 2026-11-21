@@ -247,7 +247,8 @@ test "lsp scout: references come from the language server; without one, syntax a
     var root = try Io.Dir.cwd().openDir(testing.io, fixture.workspace, .{ .iterate = true });
     defer root.close(testing.io);
     var disk: DiskTree = .{ .io = testing.io, .root = root };
-    var finder_state: TreeFinder = .{};
+    var finder_state: TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
     var scout: scout_tool.Scout = .{ .io = testing.io, .tree = disk.tree(), .finder = finder_state.finder(), .store = null, .session = "", .semantic = lsp_tool.semantic() };
     const arena = fixture.arena_state.allocator();
     const semantic = try scout.call(arena,

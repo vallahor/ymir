@@ -54,6 +54,7 @@ pub const QueryError = enum(c_int) { none = 0, syntax, node_type, field, capture
 pub extern fn ts_parser_new() ?*Parser;
 pub extern fn ts_parser_delete(self: *Parser) void;
 pub extern fn ts_parser_set_language(self: *Parser, language: *const Language) bool;
+pub extern fn ts_parser_reset(self: *Parser) void;
 pub extern fn ts_parser_parse_string(self: *Parser, old_tree: ?*const Tree, string: [*]const u8, length: u32) ?*Tree;
 pub extern fn ts_tree_delete(self: *Tree) void;
 pub extern fn ts_tree_root_node(self: *const Tree) Node;

@@ -39,6 +39,12 @@ pub const Finder = struct {
         /// failed, a library that did not load), so the line finder answered; null otherwise.
         /// The text lives as long as the finder.
         note: ?*const fn (context: *anyopaque, path: []const u8) ?[]const u8 = null,
+        /// The uses of each of `names`, one list per name in the same order, from one read of
+        /// the file; null as `refs`. A finder without it answers name by name.
+        refs_many: ?*const fn (context: *anyopaque, arena: Allocator, path: []const u8, data: []const u8, names: []const []const u8) Allocator.Error!?[]const []const Ref = null,
+        /// The id of the grammar that reads the file (`zig`, `json`, a user grammar); null:
+        /// the finder guesses from lines.
+        language: ?*const fn (context: *anyopaque, path: []const u8) ?[]const u8 = null,
     };
 
     pub fn defs(finder: Finder, arena: Allocator, path: []const u8, data: []const u8) Allocator.Error!?[]const Def {
@@ -52,6 +58,18 @@ pub const Finder = struct {
     pub fn note(finder: Finder, path: []const u8) ?[]const u8 {
         const note_fn = finder.vtable.note orelse return null;
         return note_fn(finder.context, path);
+    }
+
+    pub fn refs_many(finder: Finder, arena: Allocator, path: []const u8, data: []const u8, names: []const []const u8) Allocator.Error!?[]const []const Ref {
+        if (finder.vtable.refs_many) |refs_many_fn| return refs_many_fn(finder.context, arena, path, data, names);
+        const out = try arena.alloc([]const Ref, names.len);
+        for (names, out) |name, *found| found.* = try finder.refs(arena, path, data, name) orelse return null;
+        return out;
+    }
+
+    pub fn language(finder: Finder, path: []const u8) ?[]const u8 {
+        const language_fn = finder.vtable.language orelse return null;
+        return language_fn(finder.context, path);
     }
 };
 

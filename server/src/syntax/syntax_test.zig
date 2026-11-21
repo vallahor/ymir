@@ -17,7 +17,9 @@ const DefKind = finder_module.DefKind;
 
 /// The definition of `name` in `source`, read by a built-in grammar.
 fn def_named(arena: Allocator, builtin_grammar: grammars.Builtin, source: []const u8, name: []const u8) !Def {
-    const found = (try tree_finder.defs(arena, grammars.builtin_grammar(builtin_grammar), source)) orelse return error.ParseFailed;
+    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
+    const found = (try finder_state.grammar_defs(arena, grammars.builtin_grammar(builtin_grammar), source)) orelse return error.ParseFailed;
     for (found) |d| {
         if (std.mem.eql(u8, d.name, name)) return d;
     }
@@ -87,7 +89,9 @@ test "syntax refs: a call, a use, a comment; strings, longer words and the defin
         \\const f = run;
         \\
     ;
-    const found = (try tree_finder.refs(state.allocator(), grammars.builtin_grammar(.zig), source, "run")).?;
+    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
+    const found = (try finder_state.grammar_refs(state.allocator(), grammars.builtin_grammar(.zig), source, "run")).?;
     const expected = [_]finder_module.Ref{
         .{ .line = 2, .kind = .comment },
         .{ .line = 3, .kind = .call },
@@ -96,12 +100,45 @@ test "syntax refs: a call, a use, a comment; strings, longer words and the defin
     try testing.expectEqualSlices(finder_module.Ref, &expected, found);
 }
 
+test "syntax refs: many names come from one walk, each list as one name's own" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const source = "fn run() void {}\nfn stop() void {}\nconst x = run();\nconst y = stop;\n// run, then stop\n";
+    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
+    const finder = finder_state.finder();
+    const many = (try finder.refs_many(arena, "a.zig", source, &.{ "run", "S.stop", "none" })).?;
+    try testing.expectEqual(@as(usize, 3), many.len);
+    try testing.expectEqualSlices(finder_module.Ref, (try finder.refs(arena, "a.zig", source, "run")).?, many[0]);
+    try testing.expectEqualSlices(finder_module.Ref, (try finder.refs(arena, "a.zig", source, "stop")).?, many[1]);
+    try testing.expectEqual(@as(usize, 0), many[2].len);
+}
+
+test "syntax finder: the outline query compiles once per grammar and the parsers are reused" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
+    const finder = finder_state.finder();
+    _ = try finder.defs(arena, "a.zig", "fn a() void {}\n");
+    _ = try finder.defs(arena, "b.zig", "fn b() void {}\n");
+    _ = try finder.refs(arena, "c.zig", "fn c() void {}\n", "c");
+    try testing.expectEqual(@as(u32, 1), finder_state.compiles);
+    _ = try finder.defs(arena, "d.lua", "function d() end\n");
+    try testing.expectEqual(@as(u32, 2), finder_state.compiles);
+    // Each call ended: its parser waits for the next one.
+    try testing.expectEqual(@as(u32, 1), finder_state.idle_count);
+}
+
 test "syntax finder: a language with no grammar gets the line finder's definitions" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
     const source = "package p\ntarget :: proc() -> int {\n\treturn 1\n}\n";
-    var finder_state: tree_finder.TreeFinder = .{};
+    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
     var lines: line_finder.LineFinder = .{};
     const from_tree = (try finder_state.finder().defs(arena, "a/p.odin", source)).?;
     const from_lines = (try lines.finder().defs(arena, "a/p.odin", source)).?;
@@ -177,17 +214,18 @@ const StoreFixture = struct {
     tmp: std.testing.TmpDir,
     root: []const u8,
     store: installer.Store = undefined,
-    finder: tree_finder.TreeFinder = .{},
+    finder: tree_finder.TreeFinder = undefined,
 
     fn init(fixture: *StoreFixture, arena: Allocator, network: installer.Network, compiler: installer.Compiler) !void {
         fixture.tmp = testing.tmpDir(.{});
         const base = try fixture.tmp.dir.realPathFileAlloc(testing.io, ".", arena);
         fixture.root = try std.fs.path.join(arena, &.{ base, "grammars" });
         try fixture.store.init(.{ .gpa = testing.allocator, .io = testing.io, .root = fixture.root, .network = network, .compiler = compiler });
-        fixture.finder = .{ .store = &fixture.store };
+        fixture.finder = .{ .io = testing.io, .store = &fixture.store };
     }
 
     fn deinit(fixture: *StoreFixture) void {
+        fixture.finder.deinit();
         fixture.store.deinit();
         fixture.tmp.cleanup();
     }
@@ -305,7 +343,8 @@ test "syntax store: a user grammar of the same id wins over the pinned download"
     var store: installer.Store = undefined;
     try store.init(.{ .gpa = testing.allocator, .io = testing.io, .root = root, .network = network.network(), .compiler = compiler.compiler() });
     defer store.deinit();
-    var finder_state: tree_finder.TreeFinder = .{ .store = &store };
+    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io, .store = &store };
+    defer finder_state.deinit();
     const found = (try finder_state.finder().defs(arena, "a.json", "{\n  \"name\": 42\n}\n")).?;
     try testing.expectEqualDeep(@as([]const Def, &.{.{ .name = "42", .kind = .variable, .first = 2, .last = 2 }}), found);
 }
@@ -322,25 +361,51 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
         try source.print(testing.allocator, "pub fn f{d}(a: u32) u32 {{\n    // add one\n    const b = a + {d};\n    return b;\n}}\n\nconst S{d} = struct {{\n    x: u32,\n}};\n\n", .{ index, index, index });
     }
     const runs = 5;
+    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
     var tree_ns: u64 = std.math.maxInt(u64);
+    var parse_ns: u64 = std.math.maxInt(u64);
+    var match_ns: u64 = std.math.maxInt(u64);
     var line_ns: u64 = std.math.maxInt(u64);
     var tree_count: usize = 0;
     var line_count: usize = 0;
     for (0..runs) |_| {
         _ = state.reset(.retain_capacity);
         const begin = Io.Timestamp.now(testing.io, .awake);
-        tree_count = (try tree_finder.defs(state.allocator(), grammars.builtin_grammar(.zig), source.items)).?.len;
+        tree_count = (try finder_state.grammar_defs(state.allocator(), grammars.builtin_grammar(.zig), source.items)).?.len;
         tree_ns = @min(tree_ns, @as(u64, @intCast(begin.untilNow(testing.io, .awake).toNanoseconds())));
+        // The parse alone: the rest of defs is the query matches and the nesting.
+        const parse_begin = Io.Timestamp.now(testing.io, .awake);
+        const parser = ts.ts_parser_new().?;
+        _ = ts.ts_parser_set_language(parser, grammars.builtin_grammar(.zig).language);
+        const tree = ts.ts_parser_parse_string(parser, null, source.items.ptr, @intCast(source.items.len)).?;
+        defer ts.ts_tree_delete(tree);
+        ts.ts_parser_delete(parser);
+        parse_ns = @min(parse_ns, @as(u64, @intCast(parse_begin.untilNow(testing.io, .awake).toNanoseconds())));
+        // The query matches alone, on that tree.
+        const zig_grammar = grammars.builtin_grammar(.zig);
+        var error_offset: u32 = 0;
+        var error_type: ts.QueryError = .none;
+        const query = ts.ts_query_new(zig_grammar.language, zig_grammar.outline.ptr, @intCast(zig_grammar.outline.len), &error_offset, &error_type).?;
+        defer ts.ts_query_delete(query);
+        const cursor = ts.ts_query_cursor_new().?;
+        defer ts.ts_query_cursor_delete(cursor);
+        const match_begin = Io.Timestamp.now(testing.io, .awake);
+        ts.ts_query_cursor_exec(cursor, query, ts.ts_tree_root_node(tree));
+        var match: ts.QueryMatch = undefined;
+        while (ts.ts_query_cursor_next_match(cursor, &match)) {}
+        match_ns = @min(match_ns, @as(u64, @intCast(match_begin.untilNow(testing.io, .awake).toNanoseconds())));
         const middle = Io.Timestamp.now(testing.io, .awake);
         line_count = (try line_finder.defs(state.allocator(), .zig, source.items)).len;
         line_ns = @min(line_ns, @as(u64, @intCast(middle.untilNow(testing.io, .awake).toNanoseconds())));
     }
-    std.debug.print("\nsyntax metric: {d} lines; tree-sitter {d} defs in {d} us; line finder {d} defs in {d} us (best of {d})\n", .{
-        std.mem.count(u8, source.items, "\n"), tree_count, tree_ns / 1000, line_count, line_ns / 1000, runs,
+    std.debug.print("\nsyntax metric: {d} lines; tree-sitter {d} defs in {d} us (parse alone {d} us, query matches alone {d} us); line finder {d} defs in {d} us (best of {d})\n", .{
+        std.mem.count(u8, source.items, "\n"), tree_count, tree_ns / 1000, parse_ns / 1000, match_ns / 1000, line_count, line_ns / 1000, runs,
     });
     try testing.expect(tree_count >= line_count);
-    // Per built-in grammar on its test sample: the outline query compile alone, and all of defs
-    // (parse, query compile, matches, nesting).
+    // Per built-in grammar on its test sample: the outline query compile alone; the first defs
+    // (parse, query compile, matches, nesting), on a new finder; and the best later defs, whose
+    // query is cached.
     const SAMPLES = std.EnumArray(grammars.Builtin, []const u8).init(.{
         .lua = "local x = 1\nfunction M.greet(name)\n  return name\nend\n",
         .go = "package main\n\nfunc (s *S) Run() {\n}\n",
@@ -357,7 +422,10 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
         const grammar = grammars.builtin_grammar(id);
         var query_ns: u64 = std.math.maxInt(u64);
         var best_ns: u64 = std.math.maxInt(u64);
-        for (0..runs) |_| {
+        var first_ns: u64 = 0;
+        var sample_finder: tree_finder.TreeFinder = .{ .io = testing.io };
+        defer sample_finder.deinit();
+        for (0..runs) |run| {
             const query_begin = Io.Timestamp.now(testing.io, .awake);
             var error_offset: u32 = 0;
             var error_type: ts.QueryError = .none;
@@ -366,9 +434,10 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
             query_ns = @min(query_ns, @as(u64, @intCast(query_begin.untilNow(testing.io, .awake).toNanoseconds())));
             _ = state.reset(.retain_capacity);
             const begin = Io.Timestamp.now(testing.io, .awake);
-            _ = (try tree_finder.defs(state.allocator(), grammar, SAMPLES.get(id))).?;
-            best_ns = @min(best_ns, @as(u64, @intCast(begin.untilNow(testing.io, .awake).toNanoseconds())));
+            _ = (try sample_finder.grammar_defs(state.allocator(), grammar, SAMPLES.get(id))).?;
+            const elapsed: u64 = @intCast(begin.untilNow(testing.io, .awake).toNanoseconds());
+            if (run == 0) first_ns = elapsed else best_ns = @min(best_ns, elapsed);
         }
-        std.debug.print("syntax metric: {s} sample: defs {d} us, of which the query compile {d} us\n", .{ @tagName(id), best_ns / 1000, query_ns / 1000 });
+        std.debug.print("syntax metric: {s} sample: first defs {d} us (query compile {d} us), later defs {d} us\n", .{ @tagName(id), first_ns / 1000, query_ns / 1000, best_ns / 1000 });
     }
 }

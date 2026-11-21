@@ -5,6 +5,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
 const installer = @import("installer.zig");
@@ -32,16 +33,197 @@ const DEPTH_MAX: u32 = 64;
 const CLIMB_MAX: u32 = 16;
 /// Captures of one match read at most.
 const CAPTURES_MAX: u32 = 64;
+/// Grammars whose compiled outline query the finder keeps; a grammar past them gets the line
+/// finder.
+const QUERIES_MAX: u32 = 64;
+/// Idle parsers the finder keeps for reuse; a parser past them is deleted after its parse.
+const WORKERS_MAX: u32 = 16;
+/// Capture roles kept per outline query; a later capture has no role.
+const ROLES_MAX: u32 = 64;
+/// Names one reference walk looks for at most; more names take more walks.
+pub const NAMES_MAX: u32 = 64;
 
+/// One grammar's outline query, compiled once and then shared by every thread: a query is read
+/// only after its compile. `query` null: the compile failed, and it is not tried again.
+const Compiled = struct {
+    language: *const ts.Language,
+    outline: []const u8,
+    query: ?*ts.Query,
+    roles: [ROLES_MAX]Role,
+    role_count: u32,
+};
+
+/// A parser and a query cursor; one thread uses them at a time.
+const Worker = struct {
+    language: *const ts.Language,
+    parser: *ts.Parser,
+    cursor: *ts.QueryCursor,
+
+    fn close(worker: Worker) void {
+        ts.ts_query_cursor_delete(worker.cursor);
+        ts.ts_parser_delete(worker.parser);
+    }
+};
+
+/// The syntax finder. It keeps one compiled outline query per grammar and the idle parsers of
+/// earlier calls; it must not move after its first call, and `deinit` frees them.
 pub const TreeFinder = struct {
+    io: Io,
     line: line_finder.LineFinder = .{},
     /// Downloaded and user grammars; null: the built-ins only.
     store: ?*installer.Store = null,
+    mutex: Io.Mutex = .init,
+    compiled: [QUERIES_MAX]Compiled = undefined,
+    compiled_count: u32 = 0,
+    idle: [WORKERS_MAX]Worker = undefined,
+    idle_count: u32 = 0,
+    /// Outline query compiles so far: at most one per grammar.
+    compiles: u32 = 0,
 
-    const VTABLE: Finder.VTable = .{ .defs = defs_entry, .refs = refs_entry, .note = note_entry };
+    const VTABLE: Finder.VTable = .{
+        .defs = defs_entry,
+        .refs = refs_entry,
+        .refs_many = refs_many_entry,
+        .note = note_entry,
+        .language = language_entry,
+    };
+
+    pub fn deinit(tree_finder: *TreeFinder) void {
+        for (tree_finder.compiled[0..tree_finder.compiled_count]) |compiled| {
+            if (compiled.query) |query| ts.ts_query_delete(query);
+        }
+        for (tree_finder.idle[0..tree_finder.idle_count]) |worker| worker.close();
+        tree_finder.* = undefined;
+    }
 
     pub fn finder(tree_finder: *TreeFinder) Finder {
         return .{ .context = tree_finder, .vtable = &VTABLE };
+    }
+
+    /// The outline query of a grammar, compiled on its first use; null: it does not compile,
+    /// or the cache is full.
+    fn outline_query(tree_finder: *TreeFinder, grammar: Grammar) ?*const Compiled {
+        tree_finder.mutex.lockUncancelable(tree_finder.io);
+        defer tree_finder.mutex.unlock(tree_finder.io);
+        for (tree_finder.compiled[0..tree_finder.compiled_count]) |*compiled| {
+            if (compiled.language != grammar.language) continue;
+            if (compiled.outline.ptr != grammar.outline.ptr or compiled.outline.len != grammar.outline.len) continue;
+            return if (compiled.query != null) compiled else null;
+        }
+        if (tree_finder.compiled_count == QUERIES_MAX) return null;
+        const compiled = &tree_finder.compiled[tree_finder.compiled_count];
+        compiled.* = .{ .language = grammar.language, .outline = grammar.outline, .query = null, .roles = @splat(.none), .role_count = 0 };
+        tree_finder.compiled_count += 1;
+        tree_finder.compiles += 1;
+        if (grammar.outline.len > std.math.maxInt(u32)) return null;
+        var error_offset: u32 = 0;
+        var error_type: ts.QueryError = .none;
+        const query = ts.ts_query_new(grammar.language, grammar.outline.ptr, @intCast(grammar.outline.len), &error_offset, &error_type) orelse return null;
+        compiled.query = query;
+        compiled.role_count = @min(ts.ts_query_capture_count(query), ROLES_MAX);
+        for (compiled.roles[0..compiled.role_count], 0..) |*role, index| {
+            var length: u32 = 0;
+            const name = ts.ts_query_capture_name_for_id(query, @intCast(index), &length);
+            role.* = ROLES.get(name[0..length]) orelse .none;
+        }
+        return compiled;
+    }
+
+    /// An idle parser and cursor, one of the same language first; else new ones. Null: tree-
+    /// sitter could not make them or the language does not load.
+    fn take(tree_finder: *TreeFinder, language: *const ts.Language) ?Worker {
+        const reused: ?Worker = blk: {
+            tree_finder.mutex.lockUncancelable(tree_finder.io);
+            defer tree_finder.mutex.unlock(tree_finder.io);
+            if (tree_finder.idle_count == 0) break :blk null;
+            var at: u32 = tree_finder.idle_count - 1;
+            for (tree_finder.idle[0..tree_finder.idle_count], 0..) |worker, index| {
+                if (worker.language == language) {
+                    at = @intCast(index);
+                    break;
+                }
+            }
+            const worker = tree_finder.idle[at];
+            tree_finder.idle_count -= 1;
+            tree_finder.idle[at] = tree_finder.idle[tree_finder.idle_count];
+            break :blk worker;
+        };
+        if (reused) |worker| {
+            if (worker.language == language) return worker;
+            if (ts.ts_parser_set_language(worker.parser, language)) return .{ .language = language, .parser = worker.parser, .cursor = worker.cursor };
+            worker.close();
+            return null;
+        }
+        const parser = ts.ts_parser_new() orelse return null;
+        const cursor = ts.ts_query_cursor_new() orelse {
+            ts.ts_parser_delete(parser);
+            return null;
+        };
+        const worker: Worker = .{ .language = language, .parser = parser, .cursor = cursor };
+        if (!ts.ts_parser_set_language(parser, language)) {
+            worker.close();
+            return null;
+        }
+        return worker;
+    }
+
+    fn give(tree_finder: *TreeFinder, worker: Worker) void {
+        tree_finder.mutex.lockUncancelable(tree_finder.io);
+        defer tree_finder.mutex.unlock(tree_finder.io);
+        if (tree_finder.idle_count == WORKERS_MAX) return worker.close();
+        tree_finder.idle[tree_finder.idle_count] = worker;
+        tree_finder.idle_count += 1;
+    }
+
+    /// One parse of `data`; null when a step fails.
+    fn open(tree_finder: *TreeFinder, grammar: Grammar, data: []const u8) ?Parsed {
+        if (data.len > SOURCE_BYTES_MAX) return null;
+        const compiled = tree_finder.outline_query(grammar) orelse return null;
+        const worker = tree_finder.take(grammar.language) orelse return null;
+        const tree = ts.ts_parser_parse_string(worker.parser, null, data.ptr, @intCast(data.len)) orelse {
+            ts.ts_parser_reset(worker.parser);
+            tree_finder.give(worker);
+            return null;
+        };
+        return .{ .worker = worker, .tree = tree, .query = compiled.query.?, .roles = compiled.roles[0..compiled.role_count] };
+    }
+
+    fn close(tree_finder: *TreeFinder, parsed: Parsed) void {
+        ts.ts_tree_delete(parsed.tree);
+        tree_finder.give(parsed.worker);
+    }
+
+    /// The definitions of `data` with `grammar`, in source order; null: the parse or the query
+    /// failed.
+    pub fn grammar_defs(tree_finder: *TreeFinder, arena: Allocator, grammar: Grammar, data: []const u8) Allocator.Error!?[]const Def {
+        const parsed = tree_finder.open(grammar, data) orelse return null;
+        defer tree_finder.close(parsed);
+        const items = try outline(arena, parsed, data) orelse return null;
+        return try nest(arena, items, data);
+    }
+
+    /// The uses of `name` (its last part after `.` or `:`) in `data`, one per line in line
+    /// order: identifier leaves outside strings, a word in a comment as `comment`, a callee as
+    /// `call`. The names of the definitions are left out. Null: the parse failed.
+    pub fn grammar_refs(tree_finder: *TreeFinder, arena: Allocator, grammar: Grammar, data: []const u8, name: []const u8) Allocator.Error!?[]const Ref {
+        const found = try tree_finder.grammar_refs_many(arena, grammar, data, &.{name}) orelse return null;
+        return found[0];
+    }
+
+    /// The uses of each of `names` in `data`, one list per name in the same order, from one
+    /// parse and one walk per `NAMES_MAX` names. Null: the parse failed.
+    pub fn grammar_refs_many(tree_finder: *TreeFinder, arena: Allocator, grammar: Grammar, data: []const u8, names: []const []const u8) Allocator.Error!?[]const []const Ref {
+        const out = try arena.alloc([]const Ref, names.len);
+        if (names.len == 0) return out;
+        const parsed = tree_finder.open(grammar, data) orelse return null;
+        defer tree_finder.close(parsed);
+        const items = try outline(arena, parsed, data) orelse return null;
+        var from: usize = 0;
+        while (from < names.len) : (from += NAMES_MAX) {
+            const end = @min(names.len, from + NAMES_MAX);
+            try walk_refs(arena, parsed, items, data, names[from..end], out[from..end]);
+        }
+        return out;
     }
 
     /// The grammar of a path, or null: the line finder answers.
@@ -60,7 +242,7 @@ pub const TreeFinder = struct {
     fn defs_entry(context: *anyopaque, arena: Allocator, path: []const u8, data: []const u8) Allocator.Error!?[]const Def {
         const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
         if (tree_finder.grammar_of(path)) |grammar| {
-            if (try defs(arena, grammar, data)) |found| return found;
+            if (try tree_finder.grammar_defs(arena, grammar, data)) |found| return found;
         }
         return tree_finder.line.finder().defs(arena, path, data);
     }
@@ -68,9 +250,23 @@ pub const TreeFinder = struct {
     fn refs_entry(context: *anyopaque, arena: Allocator, path: []const u8, data: []const u8, name: []const u8) Allocator.Error!?[]const Ref {
         const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
         if (tree_finder.grammar_of(path)) |grammar| {
-            if (try refs(arena, grammar, data, name)) |found| return found;
+            if (try tree_finder.grammar_refs(arena, grammar, data, name)) |found| return found;
         }
         return tree_finder.line.finder().refs(arena, path, data, name);
+    }
+
+    fn refs_many_entry(context: *anyopaque, arena: Allocator, path: []const u8, data: []const u8, names: []const []const u8) Allocator.Error!?[]const []const Ref {
+        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+        if (tree_finder.grammar_of(path)) |grammar| {
+            if (try tree_finder.grammar_refs_many(arena, grammar, data, names)) |found| return found;
+        }
+        return tree_finder.line.finder().refs_many(arena, path, data, names);
+    }
+
+    fn language_entry(context: *anyopaque, path: []const u8) ?[]const u8 {
+        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+        const grammar = tree_finder.grammar_of(path) orelse return null;
+        return grammar.name;
     }
 
     fn note_entry(context: *anyopaque, path: []const u8) ?[]const u8 {
@@ -80,37 +276,16 @@ pub const TreeFinder = struct {
     }
 };
 
-/// One parse: the parser, its tree and the outline query. `open` gives null when a step fails.
+/// One parse: the worker that made it, its tree and the grammar's shared outline query.
 const Parsed = struct {
-    parser: *ts.Parser,
+    worker: Worker,
     tree: *ts.Tree,
-    query: *ts.Query,
+    query: *const ts.Query,
+    /// The role of each capture id; an id past the end has none.
+    roles: []const Role,
 
-    fn open(grammar: Grammar, data: []const u8) ?Parsed {
-        if (data.len > SOURCE_BYTES_MAX) return null;
-        const parser = ts.ts_parser_new() orelse return null;
-        if (!ts.ts_parser_set_language(parser, grammar.language)) {
-            ts.ts_parser_delete(parser);
-            return null;
-        }
-        const tree = ts.ts_parser_parse_string(parser, null, data.ptr, @intCast(data.len)) orelse {
-            ts.ts_parser_delete(parser);
-            return null;
-        };
-        var error_offset: u32 = 0;
-        var error_type: ts.QueryError = .none;
-        const query = ts.ts_query_new(grammar.language, grammar.outline.ptr, @intCast(grammar.outline.len), &error_offset, &error_type) orelse {
-            ts.ts_tree_delete(tree);
-            ts.ts_parser_delete(parser);
-            return null;
-        };
-        return .{ .parser = parser, .tree = tree, .query = query };
-    }
-
-    fn close(parsed: Parsed) void {
-        ts.ts_query_delete(parsed.query);
-        ts.ts_tree_delete(parsed.tree);
-        ts.ts_parser_delete(parsed.parser);
+    fn role(parsed: Parsed, capture: u32) Role {
+        return if (capture < parsed.roles.len) parsed.roles[capture] else .none;
     }
 };
 
@@ -136,38 +311,24 @@ const Item = struct {
     }
 };
 
-/// The definitions of `data` with `grammar`, in source order; null: the parse or the query failed.
-pub fn defs(arena: Allocator, grammar: Grammar, data: []const u8) Allocator.Error!?[]const Def {
-    const parsed = Parsed.open(grammar, data) orelse return null;
-    defer parsed.close();
-    const items = try outline(arena, parsed, data) orelse return null;
-    return try nest(arena, items, data);
-}
-
 /// The outline items of a parse, sorted, each once; null: no query cursor.
 fn outline(arena: Allocator, parsed: Parsed, data: []const u8) Allocator.Error!?[]const Item {
     const query = parsed.query;
-    const roles = try arena.alloc(Role, ts.ts_query_capture_count(query));
-    for (roles, 0..) |*role, index| {
-        var length: u32 = 0;
-        const name = ts.ts_query_capture_name_for_id(query, @intCast(index), &length);
-        role.* = ROLES.get(name[0..length]) orelse .none;
-    }
-    const cursor = ts.ts_query_cursor_new() orelse return null;
-    defer ts.ts_query_cursor_delete(cursor);
+    const cursor = parsed.worker.cursor;
     ts.ts_query_cursor_exec(cursor, query, ts.ts_tree_root_node(parsed.tree));
 
     var items: std.ArrayList(Item) = .empty;
+    var kinds: KindMemo = .{};
     var match: ts.QueryMatch = undefined;
     var matches: u32 = 0;
     while (matches < MATCHES_MAX and ts.ts_query_cursor_next_match(cursor, &match)) : (matches += 1) {
         if (!predicates_pass(query, match, data)) continue;
         const captures = match.captures[0..@min(match.capture_count, CAPTURES_MAX)];
         var item_count: u32 = 0;
-        for (captures) |capture| item_count += @intFromBool(roles[capture.index] == .item);
+        for (captures) |capture| item_count += @intFromBool(parsed.role(capture.index) == .item);
         for (captures, 0..) |capture, at| {
-            if (roles[capture.index] != .item) continue;
-            if (item_of(captures, roles, at, item_count)) |item| try items.append(arena, item);
+            if (parsed.role(capture.index) != .item) continue;
+            if (try item_of(arena, &kinds, captures, parsed, at, item_count)) |item| try items.append(arena, item);
         }
     }
     std.mem.sort(Item, items.items, {}, Item.before);
@@ -186,17 +347,17 @@ fn outline(arena: Allocator, parsed: Parsed, data: []const u8) Allocator.Error!?
 
 /// The item of capture `at` with the names it owns (each name goes to its smallest holding item
 /// of the match); null: it owns no name.
-fn item_of(captures: []const ts.QueryCapture, roles: []const Role, at: usize, item_count: u32) ?Item {
+fn item_of(arena: Allocator, kinds: *KindMemo, captures: []const ts.QueryCapture, parsed: Parsed, at: usize, item_count: u32) Allocator.Error!?Item {
     var name_start: u32 = std.math.maxInt(u32);
     var name_end: u32 = 0;
     for (captures) |name| {
-        if (roles[name.index] != .name) continue;
+        if (parsed.role(name.index) != .name) continue;
         const start = ts.ts_node_start_byte(name.node);
         const end = ts.ts_node_end_byte(name.node);
         var owner: ?usize = null;
         var size: u32 = std.math.maxInt(u32);
         for (captures, 0..) |item, index| {
-            if (roles[item.index] != .item) continue;
+            if (parsed.role(item.index) != .item) continue;
             const item_start = ts.ts_node_start_byte(item.node);
             const item_end = ts.ts_node_end_byte(item.node);
             if (item_start <= start and item_end >= end and item_end - item_start < size) {
@@ -230,7 +391,7 @@ fn item_of(captures: []const ts.QueryCapture, roles: []const Role, at: usize, it
         .name_end = name_end,
         .first_row = start_point.row,
         .last_row = last_row,
-        .kind = kind_of(declaration),
+        .kind = try kind_of(arena, kinds, declaration),
     };
 }
 
@@ -251,13 +412,13 @@ fn declaration_of(node: ts.Node) ts.Node {
 
 /// The kind of a declaration; a constant or a variable that holds a type or a function takes
 /// the kind of its value (`const Point = struct {...}`, `const f = () => {}`).
-fn kind_of(declaration: ts.Node) DefKind {
-    const kind = grammars.kind_of_node_type(ts.kind(declaration));
+fn kind_of(arena: Allocator, kinds: *KindMemo, declaration: ts.Node) Allocator.Error!DefKind {
+    const kind = try kinds.of(arena, declaration);
     if (kind != .constant and kind != .variable) return kind;
     const count = @min(ts.ts_node_named_child_count(declaration), 8);
     for (0..count) |index| {
         const child = ts.ts_node_named_child(declaration, @intCast(index));
-        const child_kind = grammars.kind_of_node_type(ts.kind(child));
+        const child_kind = try kinds.of(arena, child);
         switch (child_kind) {
             .@"struct", .@"enum", .@"union", .class, .interface, .type, .function => return child_kind,
             else => {},
@@ -265,6 +426,20 @@ fn kind_of(declaration: ts.Node) DefKind {
     }
     return kind;
 }
+
+/// The kind of each node type met in one outline, so a type's name is classified once, not
+/// once per item. The key is the address of the type's name: tree-sitter returns the same
+/// static string for every node of a type.
+const KindMemo = struct {
+    map: std.AutoHashMapUnmanaged(usize, DefKind) = .empty,
+
+    fn of(memo: *KindMemo, arena: Allocator, node: ts.Node) Allocator.Error!DefKind {
+        const name = ts.ts_node_type(node);
+        const entry = try memo.map.getOrPut(arena, @intFromPtr(name));
+        if (!entry.found_existing) entry.value_ptr.* = grammars.kind_of_node_type(std.mem.span(name));
+        return entry.value_ptr.*;
+    }
+};
 
 /// One open item while the items nest: `kept` false is a dropped local, and what it holds is
 /// dropped too.
@@ -376,35 +551,42 @@ fn capture_text(match: ts.QueryMatch, id: u32, data: []const u8) ?[]const u8 {
     return null;
 }
 
-/// The uses of `name` (its last part after `.` or `:`) in `data`, one per line in line order:
-/// identifier leaves outside strings, a word in a comment as `comment`, a callee as `call`. The
-/// names of the definitions are left out. Null: the parse failed.
-pub fn refs(arena: Allocator, grammar: Grammar, data: []const u8, name: []const u8) Allocator.Error!?[]const Ref {
-    var word = name;
-    if (std.mem.findLastAny(u8, word, ".:")) |cut| word = word[cut + 1 ..];
-    var out: std.ArrayList(Ref) = .empty;
-    if (word.len == 0) return out.items;
-    const parsed = Parsed.open(grammar, data) orelse return null;
-    defer parsed.close();
-    const items = try outline(arena, parsed, data) orelse return null;
-
+/// One walk of the tree for at most `NAMES_MAX` names: `out[k]` gets the uses of `names[k]`.
+fn walk_refs(arena: Allocator, parsed: Parsed, items: []const Item, data: []const u8, names: []const []const u8, out: [][]const Ref) Allocator.Error!void {
+    assert(names.len == out.len and names.len <= NAMES_MAX);
+    var words_buffer: [NAMES_MAX][]const u8 = undefined;
+    var lists_buffer: [NAMES_MAX]std.ArrayList(Ref) = undefined;
+    const words = words_buffer[0..names.len];
+    const lists = lists_buffer[0..names.len];
+    for (names, words, lists) |name, *word, *list| {
+        word.* = name;
+        if (std.mem.findLastAny(u8, name, ".:")) |cut| word.* = name[cut + 1 ..];
+        list.* = .empty;
+    }
     var cursor = ts.ts_tree_cursor_new(ts.ts_tree_root_node(parsed.tree));
     defer ts.ts_tree_cursor_delete(&cursor);
     var visited: u32 = 0;
-    walk: while (visited < NODES_MAX and out.items.len < REFS_MAX) : (visited += 1) {
+    walk: while (visited < NODES_MAX) : (visited += 1) {
         const node = ts.ts_tree_cursor_current_node(&cursor);
         const node_type = ts.kind(node);
         var descend = true;
         if (std.mem.find(u8, node_type, "comment") != null) {
             descend = false;
-            try comment_refs(arena, &out, node, data, word);
+            for (words, lists) |word, *list| {
+                if (word.len > 0) try comment_refs(arena, list, node, data, word);
+            }
         } else if (std.mem.find(u8, node_type, "string") != null or std.mem.eql(u8, node_type, "heredoc_body")) {
             descend = false;
         } else if (ts.ts_node_child_count(node) == 0) {
             descend = false;
-            if (ts.ts_node_is_named(node) and std.mem.eql(u8, ts.text(node, data), word) and !is_definition_name(items, ts.ts_node_start_byte(node))) {
-                const kind: RefKind = if (is_callee(node, data)) .call else .ref;
-                try add_ref(arena, &out, ts.ts_node_start_point(node).row + 1, kind);
+            if (ts.ts_node_is_named(node)) {
+                const leaf = ts.text(node, data);
+                for (words, lists) |word, *list| {
+                    if (word.len == 0 or !std.mem.eql(u8, leaf, word)) continue;
+                    if (is_definition_name(items, ts.ts_node_start_byte(node))) break;
+                    const kind: RefKind = if (is_callee(node, data)) .call else .ref;
+                    try add_ref(arena, list, ts.ts_node_start_point(node).row + 1, kind);
+                }
             }
         }
         if (descend and ts.ts_tree_cursor_goto_first_child(&cursor)) continue;
@@ -412,7 +594,7 @@ pub fn refs(arena: Allocator, grammar: Grammar, data: []const u8, name: []const 
             if (!ts.ts_tree_cursor_goto_parent(&cursor)) break :walk;
         }
     }
-    return out.items;
+    for (out, lists) |*found, list| found.* = list.items;
 }
 
 fn is_definition_name(items: []const Item, start: u32) bool {
