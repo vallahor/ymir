@@ -16,6 +16,9 @@
   from and why.
 - Scripts are Lua, never sh: every project script (checks, smoke runs, bench, release, conformance) is a `tools/*.lua`
   file run by `ymir-server script FILE`, the same native evaluator as codemode, so it runs on macOS, Linux and Windows.
+- Lua files are only auxiliary scripts: project scripts (`tools/*.lua`) and test or bench data. Server behavior is Zig:
+  codemode helpers, preludes and built-in tools are native Zig functions, never embedded Lua (no `@embedFile` of a Lua
+  prelude).
 - Lua is the main extension path. One evaluator: codemode, scripts and Lua plugins. Never add a C Lua VM, or `io`,
   `os`, `require` or FFI for plugins: a plugin's only effects are harness API calls through the policy check.
 - Closed sets are enums: a string with a closed set of values (kinds, states, modes, decisions, method names, error
