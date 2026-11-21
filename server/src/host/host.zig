@@ -33,6 +33,9 @@ pub const Clock = @import("../clock.zig").Clock;
 pub const runners = @import("runners.zig");
 pub const work = @import("work.zig");
 pub const records = @import("records.zig");
+pub const workers = @import("workers.zig");
+const bell_module = @import("../workers/bell.zig");
+const prep_module = @import("../workers/prep.zig");
 
 pub const Fd = c.fd_t;
 pub const ErrorKind = errors.ErrorKind;
@@ -84,6 +87,12 @@ pub const Kind = enum(u4) {
     fork_job,
     stop,
     idle_check,
+    /// The workers' bell: a ring for new request or mail rows.
+    bell,
+    /// The workers' slice timer.
+    workers_slice,
+    /// A worktree preparation job; the slot is the project, the part the job.
+    worker_prep,
     _,
 };
 
@@ -264,6 +273,9 @@ pub const Host = struct {
     retries: std.StringHashMapUnmanaged([]u8) = .empty,
     jobs: [work.SNAPSHOT_JOBS]work.SnapshotJob = @splat(.{}),
     forks: [work.FORK_JOBS]work.ForkJob = @splat(.{}),
+    /// The workers of each project, by project index; `PROJECTS_MAX` slots that never move.
+    workers: []workers.Project = &.{},
+    bell: ?bell_module.Bell = null,
     live_bytes: usize = 0,
     live_lines: usize = 0,
     /// Builds one outgoing line; reused.
@@ -330,7 +342,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     defer loop.deinit();
     var pool = Pool.init(gpa, io, &loop, token(.pool_signal, 0, 0, 0), .{
         .threads = config.pool_threads,
-        .jobs_max = work.SNAPSHOT_JOBS + work.FORK_JOBS,
+        .jobs_max = work.SNAPSHOT_JOBS + work.FORK_JOBS + 4 * prep_module.PREP_MAX,
     }) catch return fail("no pool");
     defer pool.deinit();
     pool.start() catch return fail("cannot start the pool threads");
@@ -363,6 +375,12 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     defer gpa.free(h.runners);
     for (h.runners) |*entry| entry.* = .{};
     defer host_free(&h);
+    h.workers = gpa.alloc(workers.Project, PROJECTS_MAX) catch return fail("out of memory");
+    defer gpa.free(h.workers);
+    for (h.workers) |*entry| entry.* = .{};
+    workers.start(&h);
+    // After `work.wait_all`: no preparation job is left on the pool.
+    defer workers.stop(&h);
     for (config.projects) |entry| {
         add_project(&h, entry.id, entry.root) catch return fail("out of memory");
     }
@@ -476,6 +494,8 @@ pub fn add_project(h: *Host, id: []const u8, root: []const u8) error{OutOfMemory
     const root_copy = try h.gpa.dupe(u8, root);
     errdefer h.gpa.free(root_copy);
     try h.projects.append(h.gpa, .{ .id = id_copy, .root = root_copy });
+    // A project that has project.db gets its scheduler now, so its live runs go on.
+    _ = workers.open(h, @intCast(h.projects.items.len - 1), false);
 }
 
 fn host_free(h: *Host) void {
@@ -530,6 +550,8 @@ fn dispatch(h: *Host, ev: Event) void {
         .pool_signal => work.on_pool(h),
         .stop => h.stopping = true,
         .idle_check => runners.on_idle_check(h),
+        .bell => workers.on_bell(h),
+        .workers_slice => workers.on_slice(h),
         else => {},
     }
 }

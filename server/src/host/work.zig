@@ -305,6 +305,7 @@ pub fn on_pool(h: *Host) void {
             switch (d.kind) {
                 .snapshot_job => if (d.slot < SNAPSHOT_JOBS) snapshot_done(h, &h.jobs[d.slot]),
                 .fork_job => if (d.slot < FORK_JOBS) fork_done(h, &h.forks[d.slot]),
+                .worker_prep => host.workers.prepared(h, d.slot, token),
                 else => {},
             }
         }
@@ -599,5 +600,5 @@ pub fn wait_all(h: *Host) void {
 fn any_running(h: *Host) bool {
     for (&h.jobs) |*job| if (job.state == .running) return true;
     for (&h.forks) |*job| if (job.state == .running) return true;
-    return false;
+    return host.workers.any_preparing(h);
 }
