@@ -19,6 +19,9 @@ const Db = db_module.Db;
 
 /// The recipient of every request row.
 pub const HOST = "host";
+/// The bell name of the host's worker scheduler, which serves the request rows. The app reads
+/// its bell row: a running run whose scheduler has no live bell row shows as stopped.
+pub const SCHEDULER_BELL = "scheduler";
 /// Requests one serve call takes at most.
 pub const SERVE_MAX: u32 = 64;
 

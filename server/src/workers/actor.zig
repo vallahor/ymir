@@ -401,7 +401,7 @@ pub const Actor = struct {
                 try actor.end(index, .done, .done, "", now_ms, out);
             },
             .failed => |f| {
-                const slot = &run.retries[@backingInt(f.cause)];
+                const slot = &run.retries.counts[@backingInt(f.cause)];
                 if (transient(f.cause) and slot.* < actor.config.retry_max) {
                     slot.* += 1;
                     run.cause = f.cause;

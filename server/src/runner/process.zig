@@ -40,6 +40,7 @@ const lifeline = @import("../platform/lifeline.zig");
 const Harness = @import("../harness/harness.zig").Harness;
 const agent_tools = @import("../harness/agent_tools.zig");
 const procs_module = @import("../harness/procs.zig");
+const spill_module = @import("../harness/spill.zig");
 const tools_module = @import("../agent/tools.zig");
 const guard_module = @import("../sandbox/guard.zig");
 const profile_module = @import("../sandbox/profile.zig");
@@ -360,7 +361,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .env = shell_env,
         .policy = &gate.policy,
         .stack = &loaded.stack,
-        .spill_dir = try std.fs.path.join(arena, &.{ session_folder, "spill" }),
+        .spill_dir = try spill_module.session_folder(arena, try spill_module.root_of(arena, io, tmp), session_id),
         .spill_run = @intCast(@max(system_clock.clock().wall_ms(), 0)),
         .guard = sandbox_guard,
         .bash = try procs_module.find_bash(arena, io, shell_env) orelse "",

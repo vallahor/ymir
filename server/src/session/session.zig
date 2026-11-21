@@ -406,12 +406,14 @@ fn snapshot(gpa: std.mem.Allocator, db: Db, request: SubscribeRead, seq: i64, w:
     var turn: []const u8 = "";
     {
         var statement = try db.prepare("SELECT type, seq, json_extract(data, '$.data'), length(CAST(json_extract(data, '$.data') AS BLOB)) " ++
-            "FROM event WHERE type IN ('turn.started', 'turn.completed') ORDER BY seq DESC LIMIT 1");
+            "FROM event WHERE type IN ('turn.started', 'turn.completed') AND seq <= ? ORDER BY seq DESC LIMIT 1");
         defer statement.finalize();
+        try statement.bind_int(1, seq);
         // A sleeping session (no runner) is idle, even when its last turn did not end.
         if (try statement.step()) {
             running = request.runner_ready and std.mem.eql(u8, statement.column_text(0), "turn.started");
-            if (running and statement.column_int(1) <= seq) {
+            if (running) {
+                assert(statement.column_int(1) <= seq);
                 if (statement.column_int(3) > SNAPSHOT_BYTES) return .limit;
                 const data = statement.column_text(2);
                 if (std.mem.startsWith(u8, data, "{")) turn = try arena.dupe(u8, data);

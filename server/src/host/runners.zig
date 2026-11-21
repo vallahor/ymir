@@ -80,10 +80,10 @@ pub const Runner = struct {
     /// that its end cancelled: an ask at or below either is dropped.
     oracle_asked: u32 = 0,
     oracle_cancelled: u32 = 0,
-    /// The seed (capture id) of the asked generation while it is current: the one seed that
-    /// session/fork side oracle takes.
-    oracle_seed: [oracle_seed.ID_BYTES_MAX]u8 = undefined,
-    oracle_seed_len: u8 = 0,
+    /// The seed (the seed file's path) of the asked generation while it is current: the one
+    /// seed that session/fork side oracle takes.
+    oracle_seed: [oracle_seed.SEED_PATH_BYTES_MAX]u8 = undefined,
+    oracle_seed_len: u16 = 0,
     /// The oracle session whose runner the host started for this main, and its generation:
     /// the end of that generation stops it.
     oracle_session: [18]u8 = undefined,

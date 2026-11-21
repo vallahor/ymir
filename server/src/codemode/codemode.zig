@@ -98,6 +98,9 @@ pub const Options = struct {
     coordination: ?helpers.Coordination = null,
     /// The test runners and the gate of checks.json, as the runner read them at its start.
     checks: checks_config.Config = .{},
+    /// The folder where a gate runner step writes its log and exit file: the session's spill
+    /// folder, whose files go after SPILL_DAYS. "": a runner step has no log of its own.
+    log_dir: []const u8 = "",
 };
 
 /// A call that ended, for the "already ran" list.
@@ -391,7 +394,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    try helpers.setup(ev, table, runner.tools, read_file, runner.catalog_global, runner.options.checks);
+    try helpers.setup(ev, table, runner.tools, read_file, runner.catalog_global, runner.options.checks, runner.options.log_dir);
 }
 
 /// How one call was asked for.

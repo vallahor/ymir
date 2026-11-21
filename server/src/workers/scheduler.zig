@@ -131,7 +131,7 @@ fn end_text_write(w: *std.Io.Writer, run: *const Run, subtree: run_module.Usage,
     if (run.attempts > 1) try w.print(" · attempt {d}", .{run.attempts});
     if (run.state != .done and run.cause != .none and run.cause != .cancelled) {
         try w.print(" · cause {t}", .{run.cause});
-        const n = run.retries[@backingInt(run.cause)];
+        const n = run.retries.counts[@backingInt(run.cause)];
         if (n > 0) try w.print(", {d} automatic retr{s} spent", .{ n, if (n == 1) "y" else "ies" });
     }
     if (run.state == .died) switch (run.restart) {

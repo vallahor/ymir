@@ -154,6 +154,9 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
 }
 
 /// The runners and the gate of the golden's checks.json.
+/// The session's spill folder, where a gate runner step writes its log.
+const LOG_DIR = "/s/spill";
+
 const CHECKS: checks_config.Config = .{
     .runners = &.{
         .{ .id = "tests", .run = &.{ "./test.sh", "{args}" } },
@@ -190,6 +193,11 @@ const GATE_LOG =
     \\{"exit":1,"state":"ended","ms":5000,"job":"g4","output":"@@ymir-gate 1 tests /tmp/g4.log tests\nFAIL t1\n\n@@ymir-gate-end 1 1 4\n"}
 ;
 
+/// The gate job whose script made no log: no step ran.
+const GATE_NO_LOG =
+    \\{"exit":1,"state":"ended","ms":10,"job":"g5","output":"test_run: no private folder for the log\n"}
+;
+
 /// The gate job that hit its time limit in its first step.
 const GATE_TIMED_OUT =
     \\{"state":"timeout","ms":9000,"job":"g3","output":"@@ymir-gate 1 command - build\nbuilding\n"}
@@ -216,6 +224,7 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, s
     if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g3\"")) return .{ .text = "job 3 timed out", .details_json = GATE_TIMED_OUT, .failed = true };
     if (eql(u8, name, "bash") and structured and has(args, "\"background\":true")) return .{ .text = "job 1 started", .details_json = "{\"job\":\"g1\",\"state\":\"running\"}" };
     if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g2\"")) return .{ .text = "job 2 running", .details_json = GATE_RUNNING };
+    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g5\"")) return .{ .text = "job 5 ended", .details_json = GATE_NO_LOG, .failed = true };
     if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g4\"")) return .{ .text = "job 4 ended", .details_json = GATE_LOG, .failed = true };
     if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g1\"")) return .{ .text = "job 1 ended", .details_json = GATE_ENDED, .failed = true };
     if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"./test.sh")) return ran(1, 40, "FAIL t1\nmore detail");
@@ -402,7 +411,7 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, row.catalog), .files = row.files };
         var desk: Desk = .{ .fake = &fake };
         var stop: std.atomic.Value(bool) = .init(false);
-        const result = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS });
+        const result = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
         const same_text = std.mem.eql(u8, row.text, result.text);
         const same_calls = std.mem.eql(u8, row.calls, fake.calls.items);
         if (same_text and same_calls) {
@@ -433,7 +442,7 @@ test "codemode vm_golden: gate names a job that did not start and the state of a
     var desk: Desk = .{ .fake = &fake };
     var stop: std.atomic.Value(bool) = .init(false);
     const code = "text(select(2, pcall(gate, {seconds = 7}))) text(gate{job = 'g3'}.text)";
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS });
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
     try testing.expect(std.mem.startsWith(u8, result.text, "gate: the background job did not start: bash is busy\n"));
     try testing.expect(std.mem.find(u8, result.text, "\ngate: FAIL at build (1 of 3 steps ran)\nthe job g3: timeout\nbuild FAIL") != null);
 }
@@ -447,8 +456,43 @@ test "codemode vm_golden: a gate runner step reads its report from the log its s
     var desk: Desk = .{ .fake = &fake };
     var stop: std.atomic.Value(bool) = .init(false);
     const code = "local s = gate{job = 'g4'}.steps[1] text(s.spill) text(s.exit) text(s.tail)";
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS });
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
     try testing.expect(std.mem.startsWith(u8, result.text, "/tmp/g4.log\n1\n"));
     try testing.expect(std.mem.find(u8, result.text, "t9") != null);
     try testing.expect(std.mem.find(u8, fake.calls.items, "/tmp/g4.log") != null);
+    // The log stays in the spill folder: gate removes nothing.
+    try testing.expect(std.mem.find(u8, fake.calls.items, "rm ") == null);
+}
+
+test "codemode vm_golden: the gate script makes each runner step's log in the log folder before the first step" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
+    var desk: Desk = .{ .fake = &fake };
+    _ = try codemode.run(testing.allocator, arena, fake.catalog(), "text(gate{wait = 0}.text)", .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+    const prelude = "\"command\":\"mkdir -p -m 700 '/s/spill' && log2=$(mktemp '/s/spill/gate-XXXXXX') || { echo 'test_run: no private folder for the log'; exit 1; }\\necho '@@ymir-gate 1 command - build'";
+    try testing.expect(std.mem.find(u8, fake.calls.items, prelude) != null);
+    // A runner whose exit file is missing ends its step with 127.
+    try testing.expect(std.mem.find(u8, fake.calls.items, "rc=$(cat \\\"$log2.rc\\\" 2>/dev/null || echo 127)") != null);
+}
+
+test "codemode vm_golden: with no private folder for the log the whole gate fails and no step runs" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    // No log folder: gate fails before its job starts.
+    var bare: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
+    var bare_desk: Desk = .{ .fake = &bare };
+    const bare_result = try codemode.run(testing.allocator, arena, bare.catalog(), "text(select(2, pcall(gate)))", .{ .stop = &stop, .coordination = bare_desk.coordination(), .checks = CHECKS });
+    try testing.expect(std.mem.find(u8, bare_result.text, "test_run: no private folder for the log") != null);
+    try testing.expectEqualStrings("", bare.calls.items);
+    // The folder did not open when the job ran: the job ran no step, and gate fails the same way.
+    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
+    var desk: Desk = .{ .fake = &fake };
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), "text(select(2, pcall(gate, {job = 'g5'})))", .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+    try testing.expect(std.mem.find(u8, result.text, "test_run: no private folder for the log") != null);
+    try testing.expect(std.mem.find(u8, result.text, "steps ran") == null);
 }

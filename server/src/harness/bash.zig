@@ -235,10 +235,7 @@ fn status(arena: std.mem.Allocator, shells: *Procs, id: procs_module.SlotId, num
         const result = try outcome.of(arena, .{ .end = end, .stop = peek.stop, .stop_reason = KILL_REASON, .machine = peek.machine, .output = peek.tail }, NO_COUNTS);
         state = JOB_STATE_WORDS.get(result.state);
         if (end == .exited) exit = end.exited;
-        killed = switch (result.state) {
-            .killed, .timed_out, .interrupted => state,
-            .passed, .failed, .not_started, .machine_error => null,
-        };
+        killed = killed_of(result.state);
     }
     var out: std.Io.Writer.Allocating = .init(arena);
     write_status(&out.writer, number, state, exit, peek.ms, peek.spill) catch return error.OutOfMemory;
@@ -254,6 +251,15 @@ fn status(arena: std.mem.Allocator, shells: *Procs, id: procs_module.SlotId, num
         });
     }
     return .{ .text = out.written(), .details_json = details };
+}
+
+/// The `killed` member of a status read: `timeout` or `cancelled` when the job was ended by its
+/// time limit or by a kill; null for any other end, so the member is absent (never null).
+fn killed_of(state: outcome.State) ?[]const u8 {
+    return switch (state) {
+        .killed, .timed_out, .interrupted => JOB_STATE_WORDS.get(state),
+        .passed, .failed, .not_started, .machine_error => null,
+    };
 }
 
 /// The facts line of a status read: the running, timeout and cancelled states by their word, an
@@ -315,6 +321,21 @@ pub fn check_all(arena: std.mem.Allocator, shells: *Procs, commands: []const []c
             else => {},
         }
     }
+}
+
+test "harness bash: killed is timeout or cancelled for a job that was ended, else absent" {
+    const testing = std.testing;
+    try testing.expectEqualStrings("timeout", killed_of(.timed_out).?);
+    try testing.expectEqualStrings("cancelled", killed_of(.killed).?);
+    try testing.expectEqualStrings("cancelled", killed_of(.interrupted).?);
+    for ([_]outcome.State{ .passed, .failed, .not_started, .machine_error }) |state| {
+        try testing.expectEqual(@as(?[]const u8, null), killed_of(state));
+    }
+    // A null member is left out of the details.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const details = try json(arena_state.allocator(), .{ .state = "ended", .killed = killed_of(.passed) });
+    try testing.expectEqualStrings("{\"state\":\"ended\"}", details);
 }
 
 test "harness bash: a status read is one facts line: state or exit, time, whole output" {

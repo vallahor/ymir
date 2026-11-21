@@ -270,6 +270,8 @@ const Context = struct {
     /// The checks config of the last tests{}, headless{}, steps{} or gate{} call: each one reads
     /// the checks.json files again.
     checks: checks_config.Config,
+    /// Where a gate runner step writes its log; "": nowhere (codemode.Options.log_dir).
+    log_dir: []const u8,
 };
 
 /// The native function of each helper; null: the helper is bound elsewhere (the file helpers,
@@ -333,7 +335,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets
 /// `tools.NAME` to the global helper of each helper name that no catalog tool has. Call it after
 /// the other helpers are bound.
-pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, with_catalog: bool, checks: checks_config.Config) LuaFailure!void {
+pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, with_catalog: bool, checks: checks_config.Config, log_dir: []const u8) LuaFailure!void {
     const context = try ev.arena.create(Context);
     const re = value.raw_get_str(&ev.o, ev.globals, "re");
     context.* = .{
@@ -342,6 +344,7 @@ pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.To
         .read_file = read_file,
         .re_find = if (re.kind == .table) value.raw_get_str(&ev.o, re.u.t, "find") else NIL,
         .checks = checks,
+        .log_dir = log_dir,
     };
     for (std.enums.values(Helper)) |helper| {
         const native = NATIVES.get(helper) orelse continue;
@@ -2207,8 +2210,11 @@ fn lua_gate(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     if (value.truthy(job)) return gate_job(c, job, wait, list);
     var limit: i64 = 0;
     for (list) |s| limit +|= s.seconds;
+    if (c.context.log_dir.len == 0) {
+        for (list) |s| if (s.runner != null) return c.fail(NO_LOG_FOLDER);
+    }
     const bash_args = try new_table(ev);
-    try put_text(ev, bash_args, "command", try gate_script(ev.arena, list));
+    try put_text(ev, bash_args, "command", try gate_script(ev.arena, list, c.context.log_dir));
     try put(ev, bash_args, "background", value.TRUE);
     try put(ev, bash_args, "timeout", value.int_value(limit));
     const b = try c.call_tool("bash", value.table_value(bash_args), true);
@@ -2223,6 +2229,8 @@ const GATE_STEP_SECONDS: i64 = 600;
 const GATE_WAIT_SECONDS: i64 = 150;
 /// The longest wait of one bash{job=, wait=} call of gate.
 const GATE_BG_WAIT_MAX: f64 = 120;
+/// gate's error when a runner step has no private folder for its log: then no step runs.
+const NO_LOG_FOLDER = "test_run: no private folder for the log";
 const GATE_MARK = "@@ymir-gate";
 /// "-end <step> <exit> <seconds>".
 const GATE_END_FIELDS = 3;
@@ -2297,18 +2305,30 @@ fn gate_name(word: []const u8) []const u8 {
 }
 
 /// The job's script: per step a start line, the step, an end line; it stops at a failure. A
-/// runner step writes its output to its own log file (a new temp file) and its exit to LOG.rc,
-/// and its start line names LOG; tee keeps its output in the job's output too. A command step
-/// has no log: its start line has `-`.
-fn gate_script(arena: Allocator, list: []const GateStep) Allocator.Error![]const u8 {
+/// runner step writes its output to its own log file in `log_dir` (the session's spill folder)
+/// and its exit to LOG.rc, and its start line names LOG; tee keeps its output in the job's output
+/// too. The script makes every log before the first step: when one does not open it prints
+/// NO_LOG_FOLDER and no step runs. A runner step whose exit file is missing ends with 127. A
+/// command step has no log: its start line has `-`.
+fn gate_script(arena: Allocator, list: []const GateStep, log_dir: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    var logs: u32 = 0;
+    for (list, 1..) |s, n| {
+        if (s.runner == null) continue;
+        assert(log_dir.len > 0);
+        if (logs == 0) try out.print(arena, "mkdir -p -m 700 {s}", .{try quote(arena, log_dir)});
+        const template = try std.fmt.allocPrint(arena, "{s}{c}gate-XXXXXX", .{ log_dir, std.fs.path.sep });
+        try out.print(arena, " && log{d}=$(mktemp {s})", .{ n, try quote(arena, template) });
+        logs += 1;
+    }
+    if (logs > 0) try out.print(arena, " || {{ echo {s}; exit 1; }}\n", .{try quote(arena, NO_LOG_FOLDER)});
     for (list, 1..) |s, n| {
         if (n > 1) try out.append(arena, '\n');
         if (s.runner) |runner| {
             const head = try std.fmt.allocPrint(arena, "{s} {d} {s} ", .{ GATE_MARK, n, @tagName(runner) });
             const name = try std.fmt.allocPrint(arena, " {s}", .{s.name});
-            try out.print(arena, "log=$(mktemp) || log=-\necho {s}\"$log\"{s}; t=$SECONDS\n", .{ try quote(arena, head), try quote(arena, name) });
-            try out.print(arena, "rc=127; if [ \"$log\" != - ]; then {{ (\n{s}\n) 2>&1; echo $? > \"$log.rc\"; }} | tee \"$log\"; rc=$(cat \"$log.rc\" 2>/dev/null || echo 127); fi\n", .{s.command});
+            try out.print(arena, "echo {s}\"$log{d}\"{s}; t=$SECONDS\n", .{ try quote(arena, head), n, try quote(arena, name) });
+            try out.print(arena, "{{ (\n{s}\n) 2>&1; echo $? > \"$log{d}.rc\"; }} | tee \"$log{d}\"; rc=$(cat \"$log{d}.rc\" 2>/dev/null || echo 127)\n", .{ s.command, n, n, n });
         } else {
             const mark = try std.fmt.allocPrint(arena, "{s} {d} command - {s}", .{ GATE_MARK, n, s.name });
             try out.print(arena, "echo {s}; t=$SECONDS\n(\n{s}\n)\nrc=$?\n", .{ try quote(arena, mark), s.command });
@@ -2339,6 +2359,8 @@ fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep) LuaFailure![]
     }
     const rows = try new_list(ev);
     const count = try gate_rows(c, rows, output, spill, state);
+    // The script made no log: no step ran.
+    if (count == 0 and std.mem.find(u8, output, NO_LOG_FOLDER) != null) return c.fail(NO_LOG_FOLDER);
     var failed: ?[]const u8 = null;
     var i: i64 = 1;
     while (i <= count) : (i += 1) {

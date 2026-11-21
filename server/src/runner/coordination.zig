@@ -209,7 +209,7 @@ pub const Coordination = struct {
         // The reply's recipient is the caller of call `reply`: its text names it last.
         const to = if (args.reply != 0) result.text[(std.mem.findLast(u8, result.text, " ") orelse 0) + 1 ..] else args.to;
         coordination.ring_of(to);
-        coordination.ring_of(requests.HOST);
+        coordination.ring_of(requests.SCHEDULER_BELL);
         const queued = read_details(Queued, arena, result.details_json) orelse return result;
         return .{ .text = result.text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = queued.id, .state = queued.state, .text = result.text }, .{}) };
     }
@@ -1076,7 +1076,7 @@ pub const Coordination = struct {
         const coordination: *Coordination = @ptrCast(@alignCast(context));
         const call = try requests.send(coordination.db, arena, coordination.coordinator.caller.id, req, coordination.clock.wall_ms());
         var ports_buffer: [HOST_PORTS_MAX]u16 = undefined;
-        const ports = db_module.bell_ports(coordination.db, requests.HOST, &ports_buffer) catch ports_buffer[0..0];
+        const ports = db_module.bell_ports(coordination.db, requests.SCHEDULER_BELL, &ports_buffer) catch ports_buffer[0..0];
         for (ports) |port| coordination.bell.ring(coordination.io, port);
         var reply = (try requests.await_reply(coordination.db, arena, coordination.io, &coordination.bell, call, coordination.reply_timeout_ms)) orelse
             return error.NoReply;
@@ -1160,7 +1160,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     var host: TestHost = .{ .db = try store.open(.project, project_db, .read_write, &refusal), .bell = try bell_module.Bell.open(io) };
     defer host.db.close();
     defer host.bell.close(io);
-    try db_module.bell_put(host.db, host.bell.port(), requests.HOST, own_pid());
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
     host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
         .runners = .{ .context = &host.context, .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill } },
         .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
@@ -1306,7 +1306,7 @@ test "runner coordination: consult{} with context=full seeds the consultant with
     var host: TestHost = .{ .db = try store.open(.project, project_db, .read_write, &refusal), .bell = try bell_module.Bell.open(io), .answer = "Use the bell." };
     defer host.db.close();
     defer host.bell.close(io);
-    try db_module.bell_put(host.db, host.bell.port(), requests.HOST, own_pid());
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
     host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
         .runners = .{ .context = &host.context, .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill } },
         .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },

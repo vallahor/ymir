@@ -161,7 +161,7 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
         .usage = .{ .context = project, .publish_fn = publish_usage },
         .limit = if (project.plugins_open) project.limit_route.hook() else null,
     });
-    if (h.bell) |*bell| db_module.bell_put(db, bell.port(), requests.HOST, own_pid()) catch {};
+    if (h.bell) |*bell| db_module.bell_put(db, bell.port(), requests.SCHEDULER_BELL, own_pid()) catch {};
     pin_exe(h, project, root);
     _ = project.scheduler.recover() catch {};
     serve(project);
@@ -185,7 +185,7 @@ fn pin_exe(h: *Host, project: *Project, root: []const u8) void {
     project.exe_len = @intCast(pinned.len);
     if (h.bell == null) return;
     var ports_buffer: [2]u16 = undefined;
-    const ports = db_module.bell_ports(project.db, requests.HOST, &ports_buffer) catch return;
+    const ports = db_module.bell_ports(project.db, requests.SCHEDULER_BELL, &ports_buffer) catch return;
     if (ports.len == 1) _ = pin_module.prune(h.io, workers_dir, id);
 }
 

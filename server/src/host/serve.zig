@@ -12,6 +12,7 @@ const runners = @import("runners.zig");
 const paths = @import("../platform/paths.zig");
 const project = @import("../platform/project.zig");
 const lifeline = @import("../platform/lifeline.zig");
+const spill = @import("../harness/spill.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 
 pub const USAGE = "usage: ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]\n";
@@ -96,6 +97,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     defer layout.deinit(gpa);
     const listen_dir = if (listen) |dir| try paths.absolute(arena, os, current, dir) else try paths.join(arena, os, &.{ layout.root, "run", "host" });
     const records_dir = try paths.join(arena, os, &.{ listen_dir, "procs" });
+    // The spill folders of sessions not used for SPILL_DAYS go. No temp folder: nothing spills.
+    if (paths.temp_folder(arena, os, init.environ_map, folders)) |temp| {
+        _ = spill.prune(io, try spill.root_of(arena, io, temp), std.Io.Timestamp.now(io, .real));
+    } else |_| {}
     const home_real = paths.real_path(arena, io, folders.home) catch folders.home;
     const state_real = paths.real_path(arena, io, layout.root) catch layout.root;
 

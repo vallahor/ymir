@@ -66,6 +66,45 @@ pub const EndCause = enum {
 
 pub const END_CAUSE_COUNT = @typeInfo(EndCause).@"enum".field_names.len;
 
+/// Automatic retries spent per end cause. In the row it is an object keyed by the cause name
+/// (`{"none":0,"done":0,...}`): the app reads the row and decodes that form. A string of
+/// counts (rows written before) still decodes.
+pub const Retries = struct {
+    counts: [END_CAUSE_COUNT]u8 = @splat(0),
+
+    pub fn jsonStringify(retries: Retries, writer: anytype) !void {
+        try writer.beginObject();
+        for (std.enums.values(EndCause)) |cause| {
+            try writer.objectField(@tagName(cause));
+            try writer.write(retries.counts[@backingInt(cause)]);
+        }
+        try writer.endObject();
+    }
+
+    pub fn jsonParse(arena: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Retries {
+        var retries: Retries = .{};
+        switch (try std.json.innerParse(std.json.Value, arena, source, options)) {
+            .object => |object| {
+                var entries = object.iterator();
+                while (entries.next()) |entry| {
+                    const cause = std.meta.stringToEnum(EndCause, entry.key_ptr.*) orelse return error.InvalidEnumTag;
+                    const count = switch (entry.value_ptr.*) {
+                        .integer => |n| std.math.cast(u8, n) orelse return error.Overflow,
+                        else => return error.UnexpectedToken,
+                    };
+                    retries.counts[@backingInt(cause)] = count;
+                }
+            },
+            .string => |counts| {
+                if (counts.len > END_CAUSE_COUNT) return error.LengthMismatch;
+                @memcpy(retries.counts[0..counts.len], counts);
+            },
+            else => return error.UnexpectedToken,
+        }
+        return retries;
+    }
+};
+
 /// The end cause of a provider failure that reached the host (the provider client retried
 /// it first). A 429 is the provider's own refusal: it ends the call with `quota` and its
 /// message, which the end notice and the run row carry to clients; the host does not retry
@@ -386,7 +425,7 @@ pub const Run = struct {
     step: u32 = 0,
     cause: EndCause = .none,
     /// Automatic retries spent per cause.
-    retries: [END_CAUSE_COUNT]u8 = @splat(0),
+    retries: Retries = .{},
     /// The report{} status of the current attempt.
     report: Report = .none,
     /// The end notice was sent to the parent (or held and then sent).
@@ -498,18 +537,25 @@ test "workers run: the row round trips with enum names, an unknown name is refus
     run.state = .sleeping;
     run.wait_kind = .reply;
     run.cause = .overload;
-    run.retries[@backingInt(EndCause.overload)] = 1;
+    run.retries.counts[@backingInt(EndCause.overload)] = 1;
     defer run.deinit(gpa);
     const data = try run.encode(gpa);
     defer gpa.free(data);
     try testing.expect(std.mem.find(u8, data, "\"state\":\"sleeping\"") != null);
     try testing.expect(std.mem.find(u8, data, "\"wait_kind\":\"reply\"") != null);
+    // The retries are an object keyed by the cause name, the form the app decodes.
+    try testing.expect(std.mem.find(u8, data, "\"retries\":{\"none\":0,\"done\":0,\"login\":0,\"connection\":0,\"overload\":1,") != null);
     var back = try Run.decode(gpa, data);
     defer back.deinit(gpa);
     try testing.expectEqual(State.sleeping, back.state);
     try testing.expectEqual(WaitKind.reply, back.wait_kind);
     try testing.expectEqualStrings("do it", back.task);
-    try testing.expectEqual(@as(u8, 1), back.retries[@backingInt(EndCause.overload)]);
+    try testing.expectEqual(@as(u8, 1), back.retries.counts[@backingInt(EndCause.overload)]);
+    // A row written with a string of counts still decodes.
+    var old = try Run.decode(gpa, "{\"retries\":\"\\u0000\\u0000\\u0000\\u0000\\u0002\"}");
+    defer old.deinit(gpa);
+    try testing.expectEqual(@as(u8, 2), old.retries.counts[@backingInt(EndCause.overload)]);
+    try testing.expectError(error.BadRow, Run.decode(gpa, "{\"retries\":{\"sleepy\":1}}"));
     try testing.expectEqual(Security.default, back.security);
     // The security mode is the `mode` word in the row; "" is the default.
     var consultant: Run = .{ .security = .read_only };

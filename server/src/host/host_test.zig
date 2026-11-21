@@ -264,7 +264,12 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
         var db = try store.open(.project, db_path_z, .read_write, &refusal);
         defer db.close();
         var ports_buffer: [4]u16 = undefined;
-        try testing.expectEqual(@as(usize, 1), (try db_module.bell_ports(db, requests.HOST, &ports_buffer)).len);
+        try testing.expectEqual(@as(usize, 1), (try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer)).len);
+        // The app takes a running scheduler from the bell row named "scheduler" with a live pid.
+        var statement = try db.prepare("SELECT pid FROM bell WHERE who = 'scheduler'");
+        defer statement.finalize();
+        try testing.expect(try statement.step());
+        try testing.expect(statement.column_int(0) > 0);
     }
 
     // An ask: the subscriber gets it under "h1"; the first answer reaches the runner with the
@@ -408,7 +413,7 @@ test "host workers: a start request row gets its reply row through the host's be
 
     // The host's bell is in project.db.
     var ports_buffer: [4]u16 = undefined;
-    const ports = try db_module.bell_ports(db, requests.HOST, &ports_buffer);
+    const ports = try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer);
     try testing.expectEqual(@as(usize, 1), ports.len);
 
     var run: Run = .{};
@@ -437,14 +442,13 @@ test "host workers: a start request row gets its reply row through the host's be
     joined = true;
     try testing.expectEqual(@as(u8, 0), code);
     // A stopped host takes its bell row away.
-    try testing.expectEqual(@as(usize, 0), (try db_module.bell_ports(db, requests.HOST, &ports_buffer)).len);
+    try testing.expectEqual(@as(usize, 0), (try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer)).len);
 }
 
-/// A main runner's `x-ymir/oracle` ask of `generation` (one digit) whose seed is the capture
-/// of history row `row`.
-fn oracle_ask(comptime generation: []const u8, comptime row: []const u8) []const u8 {
-    return "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"type\":\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{\"end\":false,\"session\":\"s_1\",\"seed\":\"s_1#" ++
-        generation ++ "@" ++ row ++ "\",\"generation\":" ++ generation ++ ",\"asking\":false,\"calls\":[7]}}}";
+/// A main runner's `x-ymir/oracle` ask of `generation` whose seed is the seed file `seed`, in
+/// `buffer`, with its newline.
+fn oracle_ask(buffer: []u8, generation: u32, seed: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"s_1\",\"type\":\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{{\"end\":false,\"session\":\"s_1\",\"seed\":\"{s}\",\"generation\":{d},\"asking\":false,\"calls\":[7]}}}}}}\n", .{ seed, generation });
 }
 
 /// A main runner's `x-ymir/oracle` end of `generation` (one digit).
@@ -453,9 +457,18 @@ fn oracle_end(comptime generation: []const u8) []const u8 {
         generation ++ ",\"asking\":false,\"calls\":[]}}}";
 }
 
-/// The app's session/fork side oracle of main with `seed`, request `id`.
-fn oracle_fork(comptime id: []const u8, comptime seed: []const u8) []const u8 {
-    return "{\"jsonrpc\":\"2.0\",\"id\":" ++ id ++ ",\"method\":\"session/fork\",\"params\":{\"session\":\"s_1\",\"side\":\"oracle\",\"seed\":\"" ++ seed ++ "\"}}\n";
+/// The app's session/fork side oracle of main with `seed`, request `id`, in `buffer`.
+fn oracle_fork(buffer: []u8, id: u32, seed: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/fork\",\"params\":{{\"session\":\"s_1\",\"side\":\"oracle\",\"seed\":\"{s}\"}}}}\n", .{ id, seed });
+}
+
+/// Writes a seed file at `<root>/seeds/<name>` that holds capture id `id`; its path in `arena`.
+fn seed_file(arena: std.mem.Allocator, io: std.Io, root: []const u8, name: []const u8, id: []const u8) ![]const u8 {
+    const folder = try paths.join(arena, .native, &.{ root, "seeds" });
+    try std.Io.Dir.cwd().createDirPath(io, folder);
+    const path = try paths.join(arena, .native, &.{ folder, name });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = id });
+    return path;
 }
 
 /// Waits until the stub started `count` runners; false after about 30 s.
@@ -483,7 +496,7 @@ fn expect_seed_refused(client: *LineIn, comptime id: []const u8) !void {
     try testing.expect(std.mem.find(u8, line, "seed: not the current capture") != null);
 }
 
-test "host oracle: the app forks main's current capture; a stale, repeated or cancelled seed is refused; an end stops the oracle's runner" {
+test "host oracle: the app forks main's current capture from its seed file; a stale, repeated or cancelled seed is refused; an end stops the oracle's runner" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -524,6 +537,14 @@ test "host oracle: the app forks main's current capture; a stale, repeated or ca
             for (rows) |row| try testing.expect(message_log.log().append_fn.?(&message_log, 1, row, 0) != null);
         }
     }
+    // The seed files main's runner writes: generation 1 of row 1 and of row 2, generation 2
+    // of row 1.
+    var seeds_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer seeds_arena.deinit();
+    const seed_1_1 = try seed_file(seeds_arena.allocator(), io, root, "g1r1", "s_1#1@1");
+    const seed_1_2 = try seed_file(seeds_arena.allocator(), io, root, "g1r2", "s_1#1@2");
+    const seed_2_1 = try seed_file(seeds_arena.allocator(), io, root, "g2r1", "s_1#2@1");
+    var line_buffer: [2048]u8 = undefined;
     var resolved = try project.resolve(gpa, io, root, true);
     defer resolved.deinit(gpa);
 
@@ -585,23 +606,25 @@ test "host oracle: the app forks main's current capture; a stale, repeated or ca
     _ = try client.expect("\"id\":3,");
 
     // A fork with no ask: no current capture.
-    try client.send(comptime oracle_fork("10", "s_1#1@1"));
+    try client.send(try oracle_fork(&line_buffer, 10, seed_1_1));
     try expect_seed_refused(&client, "10");
 
     // The ask: the subscriber gets the event; the host forks nothing by itself.
-    const ask = comptime oracle_ask("1", "1");
-    try main.send(ask ++ "\n");
-    try testing.expectEqualStrings(ask, try client.expect("x-ymir/oracle"));
+    var ask_buffer: [2048]u8 = undefined;
+    const ask = try oracle_ask(&ask_buffer, 1, seed_1_1);
+    try main.send(ask);
+    try testing.expectEqualStrings(std.mem.trimEnd(u8, ask, "\n"), try client.expect("x-ymir/oracle"));
     sleep_ms(300);
     try testing.expectEqual(@as(u32, 1), stub.starts.load(.acquire));
 
     // A seed that is not the current capture gets invalid_params.
-    try client.send(comptime oracle_fork("11", "s_1#1@2"));
+    try client.send(try oracle_fork(&line_buffer, 11, seed_1_2));
     try expect_seed_refused(&client, "11");
 
-    // The app forks the current capture: the host writes the oracle and starts its runner.
+    // The app forks the current capture: the host reads the id in the seed file, writes the
+    // oracle and starts its runner.
     const sent = std.Io.Clock.awake.now(io);
-    try client.send(comptime oracle_fork("12", "s_1#1@1"));
+    try client.send(try oracle_fork(&line_buffer, 12, seed_1_1));
     const forked = try client.expect("\"id\":12,");
     try testing.expect(std.mem.find(u8, forked, "\"result\":{\"session\":\"o_") != null);
     try testing.expect(starts_reach(&stub, 2));
@@ -625,7 +648,8 @@ test "host oracle: the app forks main's current capture; a stale, repeated or ca
         try statement.bind_text(1, "x-ymir/oracle");
         try testing.expect(try statement.step());
         // The setting row: the seed, the source and the generation.
-        try testing.expectEqualStrings("{\"seed\":\"s_1#1@1\",\"source\":\"s_1\",\"generation\":1}", statement.column_text(0));
+        const setting = try std.fmt.allocPrint(arena, "{{\"seed\":\"{s}\",\"source\":\"s_1\",\"generation\":1}}", .{seed_1_1});
+        try testing.expectEqualStrings(setting, statement.column_text(0));
         statement.reset();
         try statement.bind_text(1, "backend");
         try testing.expect(try statement.step());
@@ -639,13 +663,13 @@ test "host oracle: the app forks main's current capture; a stale, repeated or ca
     }
 
     // A second fork of the same seed: its oracle already started.
-    try client.send(comptime oracle_fork("13", "s_1#1@1"));
+    try client.send(try oracle_fork(&line_buffer, 13, seed_1_1));
     try expect_seed_refused(&client, "13");
 
     // The same generation again with another seed: dropped, the first seed stays current.
-    try main.send(comptime oracle_ask("1", "2") ++ "\n");
+    try main.send(try oracle_ask(&line_buffer, 1, seed_1_2));
     _ = try client.expect("x-ymir/oracle");
-    try client.send(comptime oracle_fork("14", "s_1#1@2"));
+    try client.send(try oracle_fork(&line_buffer, 14, seed_1_2));
     try expect_seed_refused(&client, "14");
 
     // The end cancels generation 1 and stops the oracle's runner at once: its socket closes.
@@ -654,23 +678,23 @@ test "host oracle: the app forks main's current capture; a stale, repeated or ca
     try testing.expectEqualStrings(end, try client.expect("x-ymir/oracle"));
     try testing.expect(runner_closed(oracle_fd));
     // A cancelled generation's ask is dropped.
-    try main.send(ask ++ "\n");
+    try main.send(ask);
     _ = try client.expect("x-ymir/oracle");
-    try client.send(comptime oracle_fork("15", "s_1#1@1"));
+    try client.send(try oracle_fork(&line_buffer, 15, seed_1_1));
     try expect_seed_refused(&client, "15");
 
     // Generation 2 forks.
-    try main.send(comptime oracle_ask("2", "1") ++ "\n");
+    try main.send(try oracle_ask(&line_buffer, 2, seed_2_1));
     _ = try client.expect("x-ymir/oracle");
-    try client.send(comptime oracle_fork("16", "s_1#2@1"));
+    try client.send(try oracle_fork(&line_buffer, 16, seed_2_1));
     _ = try client.expect("\"id\":16,\"result\"");
     try testing.expect(starts_reach(&stub, 3));
     const second_fd = stub.runner_fd.load(.acquire);
     defer host.fd_module.close(second_fd);
     // A lower generation after a higher one is dropped.
-    try main.send(comptime oracle_ask("1", "2") ++ "\n");
+    try main.send(try oracle_ask(&line_buffer, 1, seed_1_2));
     _ = try client.expect("x-ymir/oracle");
-    try client.send(comptime oracle_fork("17", "s_1#1@2"));
+    try client.send(try oracle_fork(&line_buffer, 17, seed_1_2));
     try expect_seed_refused(&client, "17");
     try testing.expectEqual(@as(u32, 3), stub.starts.load(.acquire));
     // An end of generation 2 stops the second oracle.

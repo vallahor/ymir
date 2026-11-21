@@ -681,12 +681,10 @@ pub const Runner = struct {
             .none => return,
             .ask => {
                 const generation = runner.oracle_cycle.generation + 1;
-                // The seed is the capture of the last provider request, by its id. No request
-                // yet: no oracle; the cycle waits ORACLE_AGAIN_MS.
-                const row = runner.agent.capture();
-                var seed_buffer: [oracle_seed.ID_BYTES_MAX]u8 = undefined;
-                const seed_id: ?[]const u8 = if (row > 0) oracle_seed.capture_id(&seed_buffer, runner.session_id, .{ .generation = generation, .row = row }) catch null else null;
-                if (seed_id) |seed| {
+                // The seed is the file that names the capture of the last provider request.
+                // No request yet, or no file: no oracle; the cycle waits ORACLE_AGAIN_MS.
+                var seed_buffer: [oracle_seed.SEED_PATH_BYTES_MAX]u8 = undefined;
+                if (runner.oracle_seed_file(&seed_buffer, generation)) |seed| {
                     _ = try runner.publish(.@"x-ymir/oracle", null, null, null, protocol.XOracleData{
                         .end = false,
                         .session = runner.session_id,
@@ -712,6 +710,17 @@ pub const Runner = struct {
             },
         }
         runner.oracle_cycle = oracle_module.apply(runner.oracle_cycle, decision, now);
+    }
+
+    /// Writes the seed file of the capture of main's last provider request for cycle
+    /// `generation`, in main's session folder; its path in `buffer`. Null: no request yet, or
+    /// the file was not written.
+    fn oracle_seed_file(runner: *Runner, buffer: *[oracle_seed.SEED_PATH_BYTES_MAX]u8, generation: u32) ?[]const u8 {
+        const row = runner.agent.capture();
+        if (row <= 0) return null;
+        const folder = paths.run_file(runner.gpa, .native, runner.root, .session, runner.session_id) catch return null;
+        defer runner.gpa.free(folder);
+        return oracle_seed.write_seed_file(runner.io, buffer, folder, runner.session_id, .{ .generation = generation, .row = row }) catch null;
     }
 
     /// An idle oracle takes the calls that wait for main (only calls, only while it is their

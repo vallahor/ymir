@@ -308,6 +308,37 @@ test "session: snapshot shape, cut, turn and queue only when running, read while
     try testing.expect(!at.more);
 }
 
+test "session: the snapshot has a turn only when its turn.started is at most the snapshot seq; a later one comes as an event" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    _ = try writer.append(T0, raw_event(.@"turn.started", "t_1", "{\"id\":\"t_1\"}"), null);
+    _ = try writer.append(T0, raw_event(.@"turn.completed", "t_1", "{}"), null);
+
+    var before = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "p_1", .runner_ready = true });
+    defer before.deinit(testing.allocator);
+    try testing.expectEqual(session.Failure.none, before.failure);
+    try testing.expectEqual(@as(i64, 2), before.cursor);
+    try testing.expect(std.mem.find(u8, before.snapshot, "\"turn\"") == null);
+
+    // The next turn starts after the snapshot: the client gets it as an event after its cursor.
+    _ = try writer.append(T0, raw_event(.@"turn.started", "t_2", "{\"id\":\"t_2\"}"), null);
+    var replay = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "p_1", .runner_ready = true, .after_seq = before.cursor });
+    defer replay.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), replay.events.len);
+    try testing.expectEqual(@as(i64, 3), replay.events[0].seq);
+    try testing.expect(std.mem.find(u8, replay.events[0].line, "\"type\":\"turn.started\"") != null);
+
+    // A snapshot at or past that seq has the turn.
+    var after = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "p_1", .runner_ready = true });
+    defer after.deinit(testing.allocator);
+    try testing.expect(std.mem.find(u8, after.snapshot, "\"snapshot_seq\":3,") != null);
+    try testing.expect(std.mem.find(u8, after.snapshot, "\"turn\":{\"id\":\"t_2\"}") != null);
+}
+
 test "session: a missing file reads as a read failure and is not created" {
     var dir = try TestDir.init();
     defer dir.deinit();

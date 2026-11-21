@@ -1668,9 +1668,14 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     try testing.expectEqualStrings("s_1", asked.params.data.session);
     try testing.expectEqual(@as(i64, 1), asked.params.data.generation);
     try testing.expectEqualSlices(i64, &.{call}, asked.params.data.calls);
-    // The seed is the id of the capture, not the messages.
+    // The seed is the path of a file in its own folder of main's session folder; the file
+    // holds the id of the capture, not the messages. The app starts an oracle only from a
+    // seed file that exists.
+    const separator = [_]u8{std.fs.path.sep};
+    try testing.expect(std.mem.endsWith(u8, asked.params.data.seed, separator ++ "s_1" ++ separator ++ "oracle-1" ++ separator ++ "seed"));
     var seed_buffer: [32]u8 = undefined;
-    try testing.expectEqualStrings(try std.fmt.bufPrint(&seed_buffer, "s_1#1@{d}", .{fixture.fake.capture_row}), asked.params.data.seed);
+    var id_buffer: [32]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&seed_buffer, "s_1#1@{d}", .{fixture.fake.capture_row}), try std.Io.Dir.cwd().readFile(testing.io, asked.params.data.seed, &id_buffer));
     fixture.out.clearRetainingCapacity();
     // No second ask while the first waits for its oracle.
     fixture.clock.advance_ns(std.time.ns_per_s);
@@ -1689,7 +1694,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
         defer db.close();
         try store.ensure(db, schema.in_place.agent_message, &refusal);
         try db.begin_immediate();
-        const capture = oracle_seed.capture_of(asked.params.data.seed, "s_1").?;
+        const capture = oracle_seed.capture_of_file(testing.io, asked.params.data.seed, "s_1").?;
         try testing.expectEqual(@as(u32, 1), try oracle_seed.write(arena, main.writer.db, db, capture.row, T0));
         var value: std.Io.Writer.Allocating = .init(arena);
         try oracle_seed.write_setting(&value.writer, asked.params.data.seed, "s_1", 1);

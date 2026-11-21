@@ -49,7 +49,6 @@ pub const Harness = struct {
             .context = .{ .io = options.io, .root = options.root },
             .spill = .{ .io = options.io, .dir = options.spill_dir, .run = options.spill_run },
         };
-        _ = spill_module.remove_old(options.io, options.spill_dir, Io.Timestamp.now(options.io, .real));
         if (options.bash.len > 0) {
             try harness.procs.start(options);
             harness.has_bash = true;

@@ -1,9 +1,12 @@
 //! The seed of an oracle: the capture of main's last provider request. Main's agent keeps
 //! the capture in memory as the newest `agent_message` row of that request (its history is
-//! the rows up to it, after the last fold). Main publishes `x-ymir/oracle` with the capture's
-//! id; `session/fork {side: oracle, seed: id}` writes the messages of the capture as the
-//! oracle's `agent_message` rows and the setting row `x-ymir/oracle`, in one transaction. The
-//! oracle's runner reads the setting and its own rows; it never reads the seed again.
+//! the rows up to it, after the last fold). Main writes the capture's id in a seed file of its
+//! own folder in main's session folder and publishes `x-ymir/oracle` with the file's path: the
+//! app starts an oracle only from a seed file that exists, and removes the file and its folder
+//! after the oracle's import. `session/fork {side: oracle, seed: path}` reads the id and
+//! writes the messages of the capture as the oracle's `agent_message` rows and the setting row
+//! `x-ymir/oracle`, in one transaction. The oracle's runner reads the setting and its own rows;
+//! it never reads the seed again.
 //!
 //! A consultant with `context=full` is seeded the same way from its caller's whole history
 //! (`write_context`): its runner reads the rows as its own history.
@@ -19,6 +22,10 @@ const Message = @import("../providers/types.zig").Message;
 pub const SETTING_KEY = "x-ymir/oracle";
 /// The most bytes of a capture id: `<source>#<generation>@<row>`.
 pub const ID_BYTES_MAX = 80;
+/// The most bytes of a seed file's path.
+pub const SEED_PATH_BYTES_MAX = 1024;
+/// The name of a seed file; its folder is `oracle-<generation>` in main's session folder.
+pub const SEED_FILE = "seed";
 
 /// A capture of main's history: the generation of the oracle cycle and the newest row of the
 /// last request.
@@ -41,6 +48,30 @@ pub fn capture_of(id: []const u8, source: []const u8) ?Capture {
     const row = std.fmt.parseInt(i64, rest[at + 1 ..], 10) catch return null;
     if (generation == 0 or row <= 0) return null;
     return .{ .generation = generation, .row = row };
+}
+
+pub const SeedFileError = error{ TooLong, Unwritable };
+
+/// Writes the seed file of capture `capture` of main session `source`:
+/// `<session_folder>/oracle-<generation>/seed`, which holds the capture id. Returns its path
+/// in `buffer`.
+pub fn write_seed_file(io: std.Io, buffer: *[SEED_PATH_BYTES_MAX]u8, session_folder: []const u8, source: []const u8, capture: Capture) SeedFileError![]const u8 {
+    var id_buffer: [ID_BYTES_MAX]u8 = undefined;
+    const id = capture_id(&id_buffer, source, capture) catch return error.TooLong;
+    const separator = std.fs.path.sep;
+    const path = std.fmt.bufPrint(buffer, "{s}{c}oracle-{d}{c}" ++ SEED_FILE, .{ session_folder, separator, capture.generation, separator }) catch return error.TooLong;
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(io, std.fs.path.dirname(path).?) catch return error.Unwritable;
+    cwd.writeFile(io, .{ .sub_path = path, .data = id }) catch return error.Unwritable;
+    return path;
+}
+
+/// The capture that the seed file at `path` names for main session `source`. Null: no such
+/// file, or its text is not a capture id of `source`.
+pub fn capture_of_file(io: std.Io, path: []const u8, source: []const u8) ?Capture {
+    var buffer: [ID_BYTES_MAX]u8 = undefined;
+    const id = std.Io.Dir.cwd().readFile(io, path, &buffer) catch return null;
+    return capture_of(id, source);
 }
 
 pub const WriteError = sqlite.Error || error{ OutOfMemory, BadRow, TooLarge };
@@ -221,6 +252,23 @@ test "oracle seed: a capture id names its source, generation and row; another se
     try testing.expectEqual(@as(?Capture, null), capture_of(id, "s_other"));
     try testing.expectEqual(@as(?Capture, null), capture_of("s_main#0@42", "s_main"));
     try testing.expectEqual(@as(?Capture, null), capture_of("s_main#3", "s_main"));
+}
+
+test "oracle seed: a seed file in its own folder of the session folder holds the capture id" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var folder_buffer: [64]u8 = undefined;
+    const folder = try std.fmt.bufPrint(&folder_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var path_buffer: [SEED_PATH_BYTES_MAX]u8 = undefined;
+    const path = try write_seed_file(testing.io, &path_buffer, folder, "s_main", .{ .generation = 2, .row = 7 });
+    try testing.expect(std.mem.endsWith(u8, path, "oracle-2" ++ [_]u8{std.fs.path.sep} ++ SEED_FILE));
+    var text_buffer: [ID_BYTES_MAX]u8 = undefined;
+    try testing.expectEqualStrings("s_main#2@7", try tmp.dir.readFile(testing.io, "oracle-2/" ++ SEED_FILE, &text_buffer));
+    try testing.expectEqual(Capture{ .generation = 2, .row = 7 }, capture_of_file(testing.io, path, "s_main").?);
+    // Another session's file, or no file: no capture.
+    try testing.expectEqual(@as(?Capture, null), capture_of_file(testing.io, path, "s_other"));
+    try tmp.dir.deleteFile(testing.io, "oracle-2/" ++ SEED_FILE);
+    try testing.expectEqual(@as(?Capture, null), capture_of_file(testing.io, path, "s_main"));
 }
 
 test "oracle seed: the oracle's rows are the messages up to the capture row, with main's window" {

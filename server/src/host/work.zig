@@ -395,8 +395,8 @@ fn publish(h: *Host, job: *SnapshotJob) void {
 // Forks.
 
 /// session/fork {session, root?, side?, seed?, cwd?}: a new session from the history of
-/// `session` (fork, btw), or for side oracle one whose history is the capture that `seed`
-/// names (main's current one), written off the loop before its runner starts. `before_item` "" is the whole history, as no `before_item`; another
+/// `session` (fork, btw), or for side oracle one whose history is the capture that the seed
+/// file `seed` names (main's current one), written off the loop before its runner starts. `before_item` "" is the whole history, as no `before_item`; another
 /// value and `through_turn` are not served yet.
 pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []const Member, known: ?u32) void {
     const side_name = host.string_member(h, params, "side") orelse "";
@@ -611,7 +611,7 @@ fn fork_write(job: *ForkJob) !bool {
             try insert.bind_int(2, backend.column_int(1));
             _ = try insert.step();
         }
-        const capture = oracle_seed.capture_of(job.seed, job.parent) orelse return false;
+        const capture = oracle_seed.capture_of_file(job.io, job.seed, job.parent) orelse return false;
         var arena_state: std.heap.ArenaAllocator = .init(job.gpa);
         defer arena_state.deinit();
         _ = try oracle_seed.write(arena_state.allocator(), source, db, capture.row, job.now_ms);

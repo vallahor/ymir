@@ -52,6 +52,10 @@ pub const AgentTool = struct {
     coordination: ?helpers.Coordination = null,
     /// The test runners and the gate of checks.json; the strings outlive the tool.
     checks: checks_config.Config = .{},
+    /// The folder where a gate runner step writes its log and exit file: the session's spill
+    /// folder, whose files go after SPILL_DAYS. "": a runner step has no log of its own.
+    /// The string outlives the tool.
+    log_dir: []const u8 = "",
     /// The calls whose arguments stream. The agent sends the deltas of one answer before it
     /// runs the answer's calls, on one thread at a time: no lock.
     streams: [STREAMS_MAX]Streaming = @splat(.{}),
@@ -116,6 +120,7 @@ pub const AgentTool = struct {
             .probe = tool.probe,
             .coordination = tool.coordination,
             .checks = tool.checks,
+            .log_dir = tool.log_dir,
         };
         pick.stream = stream_module.Stream.create(tool.gpa, tool.io, tool.catalog, config) catch return null;
         @memcpy(pick.id[0..id.len], id);
@@ -158,6 +163,7 @@ pub const AgentTool = struct {
             .gate = .{ .context = tool, .check = gate_check },
             .coordination = tool.coordination,
             .checks = tool.checks,
+            .log_dir = tool.log_dir,
             .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
         }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
         return .{ .text = result.text, .is_error = result.failed, .details = result.details_json };

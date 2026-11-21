@@ -10,6 +10,7 @@ const store = @import("store.zig");
 const sqlite = @import("sqlite.zig");
 const private_windows = @import("private_windows.zig");
 
+const assert = std.debug.assert;
 const IS_WINDOWS = builtin.os.tag == .windows;
 const IS_LINUX = builtin.os.tag == .linux;
 
@@ -55,6 +56,14 @@ pub fn ensure_private(path: [:0]const u8) error{Unsafe}!void {
         if (fd < 0) return error.Unsafe;
         _ = c.close(fd);
     }
+}
+
+/// True when `path` is a folder, not a link, of this user and closed to group and others. POSIX
+/// only.
+pub fn own_closed_folder(path: [*:0]const u8) bool {
+    comptime assert(!IS_WINDOWS);
+    const meta = meta_of(path) orelse return false;
+    return meta.mode & std.c.S.IFMT == std.c.S.IFDIR and meta.uid == std.c.getuid() and meta.mode & 0o077 == 0;
 }
 
 const Meta = struct { mode: u32, uid: u32 };
