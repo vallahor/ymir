@@ -450,10 +450,10 @@ fn resume_run(gpa: Allocator, arena: Allocator, catalog: Catalog, slot: *resume_
     return result;
 }
 
-/// A refused resume: the run stays kept.
+/// A refused resume: the run stays kept while its memory is at most KEEP_ARENA_MAX.
 fn keep_refused(arena: Allocator, slot: *resume_module.Slot, k: *resume_module.Kept, head: []const u8, body: []const u8, code_bytes: usize) Allocator.Error!Result {
     const result = try refusal(arena, head, body, code_bytes);
-    slot.put(k);
+    slot.put_back(k);
     return result;
 }
 
@@ -464,7 +464,8 @@ fn keep_refused(arena: Allocator, slot: *resume_module.Slot, k: *resume_module.K
 fn keep_run(runner: *Runner, k: *resume_module.Kept, slot: *resume_module.Slot, end: engine.End, tree: *const ast_module.Ast, result: *Result) Allocator.Error!void {
     if (end != .failed or runner.stop != null) return;
     const slots = k.ev.kept_slots orelse return;
-    if (k.guard.over or k.guard.used > resume_module.KEEP_ARENA_MAX) return;
+    // The capacity counts the parses in the kept memory too, not only the evaluator's.
+    if (k.guard.over or k.memory.queryCapacity() > resume_module.KEEP_ARENA_MAX) return;
     const spans = tree.top_spans.items;
     const point = k.ev.stmt_index;
     if (point >= spans.len) return;

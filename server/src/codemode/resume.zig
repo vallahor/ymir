@@ -51,6 +51,7 @@ pub const Why = enum {
     ttl,
     done,
     stop,
+    memory,
 
     pub fn text(why: Why) []const u8 {
         return switch (why) {
@@ -61,6 +62,7 @@ pub const Why = enum {
             .ttl => "10 minutes passed since the stop",
             .done => "its resume ran to the end",
             .stop => "its resume stopped where it cannot resume",
+            .memory => "its memory passed 64 MiB",
         };
     }
 };
@@ -128,6 +130,17 @@ pub const Slot = struct {
         assert(slot.kept == null);
         assert(k.id > 0);
         slot.kept = k;
+    }
+
+    /// A taken run whose resume was refused goes back, unless the parses of refused resumes
+    /// took its memory over KEEP_ARENA_MAX: then it goes.
+    pub fn put_back(slot: *Slot, k: *Kept) void {
+        if (k.memory.queryCapacity() > KEEP_ARENA_MAX) {
+            k.destroy();
+            slot.why = .memory;
+            return;
+        }
+        slot.put(k);
     }
 
     pub fn next_id(slot: *Slot) u32 {
@@ -577,6 +590,28 @@ test "codemode resume: a fold, the session's end and the TTL drop the kept run w
     slot.put(third);
     slot.deinit();
     try testing.expectEqual(Why.end, slot.why);
+}
+
+test "codemode resume: a refused resume puts the run back, unless its memory passed KEEP_ARENA_MAX" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var slot: Slot = .{};
+    defer slot.deinit();
+    const small = try Kept.create(testing.allocator, 1 << 20);
+    small.id = slot.next_id();
+    slot.put(small);
+    const taken = (try slot.take(arena, 1, null)).kept;
+    slot.put_back(taken);
+    try testing.expect(slot.kept == taken);
+    slot.drop(.call);
+    const big = try Kept.create(testing.allocator, 1 << 20);
+    big.id = slot.next_id();
+    _ = try big.memory.allocator().alloc(u8, KEEP_ARENA_MAX + 1);
+    slot.put(big);
+    slot.put_back((try slot.take(arena, 2, null)).kept);
+    try testing.expect(slot.kept == null);
+    try testing.expectEqualStrings("run r2 is gone (its memory passed 64 MiB); send the whole script again", (try slot.take(arena, 2, null)).refused);
 }
 
 test "codemode resume: a script that starts with the resume call waits for its whole arguments" {
