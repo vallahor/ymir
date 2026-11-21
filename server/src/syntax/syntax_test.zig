@@ -158,15 +158,14 @@ const FakeNetwork = struct {
         return .{ .context = fake, .fetch = fetch };
     }
 
-    fn fetch(context: *anyopaque, arena: Allocator, url: []const u8, path: []const u8, bytes_max: u32) Allocator.Error!?[]const u8 {
+    fn fetch(context: *anyopaque, arena: Allocator, url: []const u8, path: []const u8, bytes_max: u32, diagnostics: ?*installer.ToolDiagnostics) installer.ToolCallError!void {
         _ = bytes_max;
         const fake: *FakeNetwork = @ptrCast(@alignCast(context));
         fake.fetches += 1;
         if (fake.fetches == 1) fake.first_path = try testing.allocator.dupe(u8, path);
-        const data = (try serve(fake, url)) orelse return "404";
+        const data = (try serve(fake, url)) orelse return tool_failed(diagnostics, "404");
         _ = arena;
-        Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = data }) catch return "cannot write";
-        return null;
+        Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = data }) catch return tool_failed(diagnostics, "cannot write");
     }
 
     fn deinit(fake: *FakeNetwork) void {
@@ -212,7 +211,7 @@ const FakeCompiler = struct {
         };
     }
 
-    fn run(context: *anyopaque, arena: Allocator, argv: []const []const u8, writable: []const u8) Allocator.Error!?[]const u8 {
+    fn run(context: *anyopaque, arena: Allocator, argv: []const []const u8, writable: []const u8, diagnostics: ?*installer.ToolDiagnostics) installer.ToolCallError!void {
         const fake: *FakeCompiler = @ptrCast(@alignCast(context));
         fake.runs += 1;
         @memcpy(fake.writable[0..writable.len], writable);
@@ -222,16 +221,21 @@ const FakeCompiler = struct {
         }
         switch (fake.mode) {
             .none => unreachable,
-            .failing => return "parser.c:1:1: error: expected identifier\nparser.c:2:1: error: more",
+            .failing => return tool_failed(diagnostics, "parser.c:1:1: error: expected identifier\nparser.c:2:1: error: more"),
             .real => {},
         }
-        const result = std.process.run(arena, testing.io, .{ .argv = argv }) catch |err| return try std.fmt.allocPrint(arena, "{t}", .{err});
-        return switch (result.term) {
-            .exited => |code| if (code == 0) null else result.stderr,
-            else => "the compiler did not end normally",
-        };
+        const result = std.process.run(arena, testing.io, .{ .argv = argv }) catch |err| return tool_failed(diagnostics, try std.fmt.allocPrint(arena, "{t}", .{err}));
+        switch (result.term) {
+            .exited => |code| if (code != 0) return tool_failed(diagnostics, result.stderr),
+            else => return tool_failed(diagnostics, "the compiler did not end normally"),
+        }
     }
 };
+
+fn tool_failed(diagnostics: ?*installer.ToolDiagnostics, line: []const u8) installer.ToolError {
+    if (diagnostics) |detail| detail.line = line;
+    return error.Failed;
+}
 
 const StoreFixture = struct {
     tmp: std.testing.TmpDir,
@@ -376,8 +380,10 @@ test "syntax store: the outline query is checked against the built parser" {
     defer state.deinit();
     const arena = state.allocator();
     const zig_grammar = grammars.builtin_grammar(.zig);
-    try testing.expectEqual(@as(?[]const u8, null), try installer.query_failure(arena, zig_grammar.language, zig_grammar.outline));
-    try testing.expectEqualStrings("queries/outline.scm does not compile with the built parser (node_type error at byte 1); it is not installed", (try installer.query_failure(arena, zig_grammar.language, "(no_such_node) @item\n")).?);
+    try installer.check_query(zig_grammar.language, zig_grammar.outline, null);
+    var diagnostics: installer.Diagnostics = .{};
+    try testing.expectError(error.QueryFailed, installer.check_query(zig_grammar.language, "(no_such_node) @item\n", &diagnostics));
+    try testing.expectEqualStrings("queries/outline.scm does not compile with the built parser (node_type error at byte 1); it is not installed", try installer.describe(arena, error.QueryFailed, diagnostics));
 }
 
 test "syntax store: only an installed grammar with an outline query counts as installed" {
