@@ -293,9 +293,10 @@ pub fn project_of_session(h: *Host, session: []const u8) ?u32 {
     return null;
 }
 
-/// Admits a run that session `session` starts with `task` in project `index`. The run id goes
+/// Admits a run that session `session` starts with `task` (and `model`; empty: the default)
+/// in project `index`. The run id goes
 /// in `buffer`; null: the project has no workers or the run was not admitted.
-pub fn start_run(h: *Host, index: u32, session: []const u8, task: []const u8, plan: i64, step: u32, buffer: *[19]u8) ?[]const u8 {
+pub fn start_run(h: *Host, index: u32, session: []const u8, task: []const u8, model: []const u8, plan: i64, step: u32, buffer: *[19]u8) ?[]const u8 {
     if (!open(h, index, true)) return null;
     const project = &h.workers[index];
     var bytes: [8]u8 = undefined;
@@ -310,6 +311,7 @@ pub fn start_run(h: *Host, index: u32, session: []const u8, task: []const u8, pl
     run.parent = parent;
     run.set(h.gpa, "id", run_id) catch return null;
     run.set(h.gpa, "task", task) catch return null;
+    run.set(h.gpa, "model", model) catch return null;
     run.set(h.gpa, "cwd", h.projects.items[index].root) catch return null;
     taken = true;
     _ = project.scheduler.start(run) catch return null;
