@@ -31,6 +31,7 @@ const prompt = @import("prompt.zig");
 const tools_module = @import("tools.zig");
 const keepwarm_module = @import("keepwarm.zig");
 const guide_module = @import("guide.zig");
+const policy_section = @import("../policy/section.zig");
 
 const History = history_module.History;
 const Tools = tools_module.Tools;
@@ -146,6 +147,16 @@ pub const Native = struct {
     context_tokens: u64 = 0,
     keepwarm: keepwarm_module.Keepwarm = .{},
     guide: guide_module.Guide,
+    /// The policy block in force: `set_policy_block` changes it (under `mutex`). The caller
+    /// keeps the text until the next change.
+    policy_now: []const u8,
+    /// The block that goes after the pin: the one in force when the pin adopted. A policy
+    /// change keeps it, so the cached bytes stay; the model gets a notice instead.
+    policy_sent: std.ArrayList(u8) = .empty,
+    /// The block the model knows: the one sent with the pin, or the last notice's.
+    policy_known: std.ArrayList(u8) = .empty,
+    /// This process has set `policy_sent` once.
+    policy_pinned: bool = false,
     /// The last fold's id (0: none).
     fold_id: u64 = 0,
     folds: u32 = 0,
@@ -174,6 +185,7 @@ pub const Native = struct {
             .io = io,
             .clock = clock,
             .config = config,
+            .policy_now = config.policy_block,
             .client = .{ .allocator = gpa, .io = io },
             .history = .init(gpa),
             .guide = .init(gpa),
@@ -197,6 +209,8 @@ pub const Native = struct {
         if (native.pin) |*pin| pin.deinit();
         native.guide.deinit();
         native.history.deinit();
+        native.policy_sent.deinit(native.gpa);
+        native.policy_known.deinit(native.gpa);
         native.* = undefined;
     }
 
@@ -323,6 +337,31 @@ pub const Native = struct {
         native.totals.provider = descriptor.id;
     }
 
+    /// The policy block in force from now on. The next request sends one `[ymir policy]`
+    /// notice when the model does not know it; the block after the pin changes only when the
+    /// pin adopts a fresh prefix (a fold, a rewind, a model change, a cold cache). `text` must
+    /// live until the next call.
+    pub fn set_policy_block(native: *Native, text: []const u8) void {
+        native.lock();
+        defer native.unlock();
+        native.policy_now = text;
+    }
+
+    fn policy_current(native: *Native, arena: Allocator) error{OutOfMemory}![]const u8 {
+        native.lock();
+        defer native.unlock();
+        return arena.dupe(u8, native.policy_now);
+    }
+
+    /// A policy block the model does not know yet goes into the history as one notice.
+    fn policy_notice(native: *Native, arena: Allocator) TurnError!void {
+        const now = try native.policy_current(arena);
+        const change = try policy_section.change_notice(arena, native.policy_known.items, now) orelse return;
+        native.policy_known.clearRetainingCapacity();
+        try native.policy_known.appendSlice(native.gpa, now);
+        try native.append_user_text(change);
+    }
+
     /// A mid-session change for the model (a setting, a policy change): it goes into the next
     /// request as a text after the pin, never into the cached head.
     pub fn notice(native: *Native, text: []const u8) error{OutOfMemory}!void {
@@ -430,15 +469,18 @@ pub const Native = struct {
     fn take_steers(native: *Native) TurnError!void {
         native.lock();
         defer native.unlock();
-        for (native.steers.items) |text| {
-            const messages = native.history.items();
-            if (messages.len > 0 and messages[messages.len - 1].role == .user) {
-                try native.history.add_to_last(text);
-            } else {
-                try native.history.append_text(.user, text);
-            }
-        }
+        for (native.steers.items) |text| try native.append_user_text(text);
         native.clear_steers();
+    }
+
+    /// One more text in the last user message, or a new user message after an answer.
+    fn append_user_text(native: *Native, text: []const u8) TurnError!void {
+        const messages = native.history.items();
+        if (messages.len > 0 and messages[messages.len - 1].role == .user) {
+            try native.history.add_to_last(text);
+        } else {
+            try native.history.append_text(.user, text);
+        }
     }
 
     /// Every call of the last answer gets a result (a cancel between the answer and its calls).
@@ -448,10 +490,10 @@ pub const Native = struct {
 
     // Requests
 
-    /// The system tail after the pin: the pinned tail, then the policy block.
+    /// The system tail after the pin: the pinned tail, then the policy block of the pin.
     fn system_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{OutOfMemory}!types.System {
-        if (native.config.policy_block.len == 0) return .{ .head = pin.head, .tail = pin.tail };
-        return .{ .head = pin.head, .tail = try std.mem.concat(arena, u8, &.{ pin.tail, native.config.policy_block }) };
+        if (native.policy_sent.items.len == 0) return .{ .head = pin.head, .tail = pin.tail };
+        return .{ .head = pin.head, .tail = try std.mem.concat(arena, u8, &.{ pin.tail, native.policy_sent.items }) };
     }
 
     fn pin_key(native: *const Native, buffer: []u8) []const u8 {
@@ -482,7 +524,17 @@ pub const Native = struct {
         };
         const since: ?i64 = if (native.last_request_ms) |last| native.clock.wall_ms() - last else null;
         const held: ?*const prompt.Pin = if (native.pin) |*pin| pin else null;
-        if (prompt.decide(held, fresh, .{ .rewritten = native.rewritten, .since_last_ms = since }) != null) {
+        const adopts = prompt.decide(held, fresh, .{ .rewritten = native.rewritten, .since_last_ms = since }) != null;
+        if (adopts or !native.policy_pinned) {
+            // The fresh block goes out with a fresh prefix; the model knows it from then on.
+            const now = try native.policy_current(arena);
+            native.policy_sent.clearRetainingCapacity();
+            try native.policy_sent.appendSlice(native.gpa, now);
+            native.policy_known.clearRetainingCapacity();
+            try native.policy_known.appendSlice(native.gpa, now);
+            native.policy_pinned = true;
+        }
+        if (adopts) {
             const next = try prompt.Pin.of(native.gpa, fresh);
             if (native.pin) |*pin| pin.deinit();
             native.pin = next;
@@ -529,6 +581,7 @@ pub const Native = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const pin = try native.prefix(arena);
+        try native.policy_notice(arena);
         const sent = try native.request_of(arena, pin);
         var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
         const outcome = transport.call(&native.client, &native.detached, &native.lookups, native.gpa, &sent, native.config.descriptor, native.config.credential, &native.abort_call, collect.sink(), native.options(.normal));

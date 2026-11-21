@@ -423,7 +423,7 @@ test "agent core: N turns keep the cached prefix byte-equal; the policy goes aft
     var t: TestTools = .{};
     defer t.runs.deinit(testing.allocator);
     h.native.tools = t.tools();
-    h.native.config.policy_block = "\n<policy>no network</policy>\n";
+    h.native.set_policy_block("\n<policy>no network</policy>\n");
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     const texts = [_][]const u8{ "one", "two", "three", "four" };
@@ -447,6 +447,44 @@ test "agent core: N turns keep the cached prefix byte-equal; the policy goes aft
     const policy = std.mem.find(u8, head, "no network").?;
     try testing.expect(policy > std.mem.find(u8, head, "Working directory").?);
     try testing.expect(std.mem.find(u8, head, "another head") == null);
+    // No policy change: no notice.
+    for (bodies) |body| try testing.expect(std.mem.find(u8, body, "[ymir policy]") == null);
+}
+
+test "agent core: a policy change sends one notice and keeps the prefix; a model change sends the new block" {
+    const replies = [_]fake.Reply{ .{ .script = .{ .text = "a" } }, .{ .script = .{ .text = "b" } }, .{ .script = .{ .text = "c" } }, .{ .script = .{ .text = "d" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.set_policy_block("\n<security_policy>\ndeny exec rm *\n</security_policy>\n");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const texts = [_][]const u8{ "one", "two", "three", "four" };
+    for (texts, 0..) |text, index| {
+        // Mid-session: a new policy before the second turn, a new model before the fourth.
+        if (index == 1) h.native.set_policy_block("\n<security_policy>\ndeny exec curl *\n</security_policy>\n");
+        if (index == 3) h.native.set_model(&h.descriptor, .{ .secret = "test-key" }, "m2");
+        h.clock.set_wall_ms(h.clock.clock().wall_ms() + 60_000);
+        try h.native.agent().prompt(text);
+        try pull(&h.native, &out, null);
+    }
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 4), bodies.len);
+    const notice = "[ymir policy] The security policy changed; this list replaces the one in the system prompt.";
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, bodies[0], notice));
+    // The same prefix bytes after the change; the notice is in the history once.
+    try testing.expectEqualStrings(head_of(bodies[0]), head_of(bodies[1]));
+    try testing.expectEqualStrings(head_of(bodies[0]), head_of(bodies[2]));
+    try testing.expect(std.mem.find(u8, head_of(bodies[1]), "exec rm *") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bodies[1], notice));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bodies[2], notice));
+    // The model change adopts a fresh prefix with the new block, and no new notice.
+    const fourth = head_of(bodies[3]);
+    try testing.expect(std.mem.find(u8, fourth, "\"model\":\"m2\"") != null);
+    try testing.expect(std.mem.find(u8, fourth, "exec curl *") != null);
+    try testing.expect(std.mem.find(u8, fourth, "exec rm *") == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bodies[3], notice));
 }
 
 test "agent core: a cold cache, a new model or a fold adopt a fresh prefix" {

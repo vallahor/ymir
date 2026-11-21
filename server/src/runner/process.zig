@@ -132,6 +132,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // The grants of earlier session and project answers hold from the start.
     for (try settings_layers.grants_of(arena, &loaded.stack, "policy_grants")) |entry| try gate.grant(entry);
     var date_buffer: [24]u8 = undefined;
+    const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
     const wants_fake = if (parsed.backend) |backend| std.mem.eql(u8, backend, "fake") else false;
     var models: Models = .init(gpa, io, system_clock.clock(), init.environ_map, wants_fake, .{
         .descriptor = undefined,
@@ -142,7 +143,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             .date = (try arena.dupe(u8, session.rfc3339_ms(&date_buffer, system_clock.clock().wall_ms())))[0..10],
             .instructions = try instructions_of(arena, io, launch),
         },
-        .policy_block = try policy_section.text(arena, &gate.policy, policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"))),
+        .policy_block = try policy_section.text(arena, &gate.policy, section_on),
         .keepwarm = !std.mem.eql(u8, init.environ_map.get("YMIR_KEEPWARM") orelse "1", "0"),
     });
     defer models.deinit();
@@ -153,6 +154,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         const text = if (value.value) |json| settings_layers.plain_string(json) orelse "" else "";
         try models.select(text);
     }
+    var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on };
     var runner = Runner.open(gpa, io, out, .{
         .root = root,
         .session = session_id,
@@ -161,7 +163,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .agent = models.agent(),
         .clock = system_clock.clock(),
         .grants = gate.grant_sink(),
-        .policy = gate.policy_sink(),
+        .policy = policy_feed.sink(),
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {
@@ -253,6 +255,28 @@ fn model_of(arena: std.mem.Allocator, full: []const u8, env: *const std.process.
     return .{ .descriptor = found.*, .model = model, .secret = secret };
 }
 
+/// The runner's policy seam: each new set of settings builds the gate's policy and its block
+/// first, then puts both in force. The agent sends the new block as a notice.
+const PolicyFeed = struct {
+    gate: *policy_gate.PolicyGate,
+    models: *Models,
+    section_on: bool,
+
+    fn sink(feed: *PolicyFeed) agent_module.PolicySink {
+        return .{ .context = feed, .swap_fn = swap };
+    }
+
+    fn swap(context: ?*anyopaque, stack: *const settings_layers.Stack) error{OutOfMemory}!void {
+        const feed: *PolicyFeed = @ptrCast(@alignCast(context.?));
+        var next = try feed.gate.build(stack);
+        errdefer next.deinit();
+        const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
+        errdefer comptime unreachable;
+        feed.gate.put(next);
+        feed.models.set_policy_block(block);
+    }
+};
+
 /// The session's agent: the native agent with the model in force, or the fake agent when no
 /// model is usable. The `model` setting names the model; when it is not set, `YMIR_MODEL`
 /// does. The runner gives the model before each turn. The native agent starts at the first
@@ -278,6 +302,8 @@ const Models = struct {
     model_arena: std.heap.ArenaAllocator,
     /// The model text in force (`provider/model`); empty: none.
     selected: std.ArrayList(u8) = .empty,
+    /// The policy block of the last policy change (owned); empty: the one in `base`.
+    policy_text: []u8 = &.{},
     gate: agent_module.Gate = .none,
     wake: agent_module.Wake = .none,
     pins: native_module.PinStore = .none,
@@ -291,7 +317,16 @@ const Models = struct {
         models.fake.deinit();
         models.model_arena.deinit();
         models.selected.deinit(models.gpa);
+        models.gpa.free(models.policy_text);
         models.* = undefined;
+    }
+
+    /// Takes `block` (owned by `gpa`): the policy block in force from now on.
+    fn set_policy_block(models: *Models, block: []u8) void {
+        if (models.native_ready) models.native.set_policy_block(block);
+        models.base.policy_block = block;
+        models.gpa.free(models.policy_text);
+        models.policy_text = block;
     }
 
     fn set_gate(models: *Models, gate: agent_module.Gate) void {

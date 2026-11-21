@@ -49,6 +49,10 @@ settings stay in force. When every file is good, all the layers change at once. 
 runs during the reload sees the old set or the new set, never a mix.
 
 The policy check follows the set in force: each new set builds its policy in the same step.
+The policy block of the system prompt stays as it is, so the cached prompt stays: the next
+request carries one `[ymir policy]` notice with the new rules. The new block goes into the
+system prompt when a fresh prompt goes out anyway: after a fold, a rewind, a model change or
+a cold cache.
 Each turn runs the `model` in force; when no layer sets `model`, the environment variable
 `YMIR_MODEL` gives it.
 

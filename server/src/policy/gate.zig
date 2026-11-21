@@ -97,7 +97,18 @@ pub const PolicyGate = struct {
     /// Builds the policy of `stack` first, then puts it in force at once: the next check meets
     /// the new policy. Out of memory keeps the old one.
     pub fn swap_settings(gate: *PolicyGate, stack: *const settings_layers.Stack) std.mem.Allocator.Error!void {
-        var next = try load_settings(gate.gpa, stack, gate.roots, gate.mode_override, gate.policy.role);
+        gate.put(try gate.build(stack));
+    }
+
+    /// The policy of `stack` with the gate's roots, mode override and role; nothing in force
+    /// changes. The caller owns it.
+    pub fn build(gate: *PolicyGate, stack: *const settings_layers.Stack) std.mem.Allocator.Error!Policy {
+        return load_settings(gate.gpa, stack, gate.roots, gate.mode_override, gate.policy.role);
+    }
+
+    /// Puts `policy` in force at once and frees the old one.
+    pub fn put(gate: *PolicyGate, policy: Policy) void {
+        var next = policy;
         gate.mutex.lockUncancelable(gate.io);
         std.mem.swap(Policy, &gate.policy, &next);
         gate.mutex.unlock(gate.io);
