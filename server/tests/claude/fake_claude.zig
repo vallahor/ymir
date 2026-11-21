@@ -12,6 +12,7 @@
 //!   `reply` answer;
 //! - `tool`: asks `can_use_tool` for a Bash call first (the command is the user text) and
 //!   replies with the behavior of the answer.
+//! Each start adds a line `start` to `starts.txt` in the working folder.
 const std = @import("std");
 
 const Mode = enum { reply, args, settings, hang, crash, slow, tool };
@@ -34,6 +35,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, arg, "--settings")) settings_path = args[index + 1];
     }
     const argv_text = try std.mem.join(arena, " ", args[1..]);
+    try append_line(io, arena, "starts.txt", "start");
 
     var in_buffer: [LINE_BYTES_MAX]u8 = undefined;
     var in_file = std.Io.File.stdin().reader(io, &in_buffer);
@@ -60,7 +62,7 @@ pub fn main(init: std.process.Init) !u8 {
             .slow => if (!std.mem.startsWith(u8, text, "quick")) {
                 if (working) {
                     if (std.mem.startsWith(u8, text, "DIE")) return 3;
-                    try append_steer(io, a, text);
+                    try append_line(io, a, "steers.txt", text);
                     continue;
                 }
                 working = true;
@@ -102,11 +104,11 @@ fn ask_tool(out: *std.Io.Writer, in: *std.Io.Reader, a: std.mem.Allocator, comma
     return error.EndOfStream;
 }
 
-/// Adds `text` and a newline to `steers.txt` in the working folder.
-fn append_steer(io: std.Io, a: std.mem.Allocator, text: []const u8) !void {
-    const old = std.Io.Dir.cwd().readFileAlloc(io, "steers.txt", a, .limited(LINE_BYTES_MAX)) catch "";
+/// Adds `text` and a newline to the file `name` in the working folder.
+fn append_line(io: std.Io, a: std.mem.Allocator, name: []const u8, text: []const u8) !void {
+    const old = std.Io.Dir.cwd().readFileAlloc(io, name, a, .limited(LINE_BYTES_MAX)) catch "";
     const data = try std.mem.concat(a, u8, &.{ old, text, "\n" });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "steers.txt", .data = data });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = name, .data = data });
 }
 
 fn send(out: *std.Io.Writer, a: std.mem.Allocator, comptime format: []const u8, values: anytype) !void {

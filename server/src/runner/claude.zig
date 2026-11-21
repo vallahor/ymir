@@ -8,8 +8,10 @@
 //!   deny or an allow answers at once, an ask opens the user's card;
 //! - the child starts under the shells' sandbox profile, with the network on and Claude's own
 //!   config trees writable.
-//! Claude's session id is kept (the `SessionKeep` seam) and given back with `--resume` to the
-//! next child: a crash or an abort ends the child, and the next prompt starts a new one.
+//! The child starts at the session's open; a start failure is kept, and the first prompt fails
+//! with it. Claude's session id is kept (the `SessionKeep` seam) and given back with
+//! `--resume` to the next child: a crash or an abort ends the child, and the next prompt
+//! starts a new one.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -131,16 +133,24 @@ pub const BackendAgent = struct {
         return .{ .context = backend_agent, .vtable = &vtable };
     }
 
-    /// Settles the route on the published plugin set: at the start, and at the first turn
-    /// after a plugin reload published a new generation. The runner reloads at an idle point
-    /// on its own thread, so no turn runs here. A move to the native route ends the idle
-    /// claude child.
-    pub fn refresh(backend_agent: *BackendAgent) void {
-        const registry = backend_agent.registry orelse return;
-        if (backend_agent.generation == registry.generation) return;
-        backend_agent.generation = registry.generation;
-        backend_agent.route = route_of(registry.entries);
-        if (backend_agent.route == .native) backend_agent.claude.close();
+    /// Settles the route on the published plugin set: at the session's open, and at each turn
+    /// start, where a plugin reload may have published a new generation. The runner reloads
+    /// at an idle point on its own thread, so no turn runs here. On the child route of a
+    /// claude-code session the child starts here; on the native route the idle child ends.
+    pub fn refresh(backend_agent: *BackendAgent) error{OutOfMemory}!void {
+        if (backend_agent.registry) |registry| {
+            if (backend_agent.generation != registry.generation) {
+                backend_agent.generation = registry.generation;
+                backend_agent.route = route_of(registry.entries);
+            }
+        }
+        switch (backend_agent.backend) {
+            .ymir, .fake => {},
+            .@"claude-code" => switch (backend_agent.route) {
+                .native => backend_agent.claude.close(),
+                .child => try backend_agent.claude.open(),
+            },
+        }
     }
 
     const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model };
@@ -186,8 +196,8 @@ pub const BackendAgent = struct {
     /// The runner gives the model at the start of each turn: the route settles first.
     fn forward_select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
         const backend_agent = from(context);
-        backend_agent.refresh();
-        return backend_agent.current().select_model(model);
+        try backend_agent.current().select_model(model);
+        return backend_agent.refresh();
     }
 };
 
@@ -239,6 +249,8 @@ pub const ClaudeAgent = struct {
     session_id: std.ArrayList(u8) = .empty,
     host: stdio.Host = undefined,
     live: bool = false,
+    /// The failure text of the start at `open`, kept for the first prompt; null: none.
+    start_failure: ?[]const u8 = null,
     fd: Fd = -1,
     /// Bytes read past the last whole line.
     pending: std.ArrayList(u8) = .empty,
@@ -302,6 +314,13 @@ pub const ClaudeAgent = struct {
         claude.send(line) catch {};
     }
 
+    /// Starts the child when none runs and no start failure waits for a prompt. A start that
+    /// fails is kept: the next prompt fails with its text.
+    pub fn open(claude: *ClaudeAgent) error{OutOfMemory}!void {
+        if (claude.live or claude.start_failure != null) return;
+        claude.start_failure = try claude.start_child();
+    }
+
     /// Ends the child when no turn runs: the session moved to the native route.
     pub fn close(claude: *ClaudeAgent) void {
         if (claude.running) return;
@@ -320,8 +339,17 @@ pub const ClaudeAgent = struct {
         // Claude's, so Claude keeps its own.
         const prefix = PROVIDER ++ "/";
         const id = if (std.mem.startsWith(u8, model, prefix)) model[prefix.len..] else "";
+        if (std.mem.eql(u8, id, claude.model.items)) return;
         claude.model.clearRetainingCapacity();
         try claude.model.appendSlice(claude.gpa, id);
+        // The child started at the open: it takes the new model now. A write that fails
+        // shows at the next turn. Claude's own default model has no name, so an empty id
+        // waits for the next child.
+        if (!claude.live or id.len == 0) return;
+        var line: std.Io.Writer.Allocating = .init(claude.gpa);
+        defer line.deinit();
+        line.writer.print("{{\"type\":\"control_request\",\"request_id\":\"ymir-model-{d}\",\"request\":{{\"subtype\":\"set_model\",\"model\":{f}}}}}", .{ claude.clock.wall_ms(), std.json.fmt(id, .{}) }) catch return error.OutOfMemory;
+        claude.send(line.written()) catch {};
     }
 
     fn stats(context: *anyopaque) agent_module.Stats {
@@ -336,8 +364,16 @@ pub const ClaudeAgent = struct {
         claude.outstanding = 0;
         claude.message_open = false;
         claude.clear_outputs();
+        if (claude.live) {
+            // A child that ended while idle: a new one takes the prompt.
+            try claude.read_available();
+            if (claude.closed) claude.stop_child();
+        }
         if (!claude.live) {
-            if (try claude.start_child()) |failure| return claude.fail(failure);
+            const kept = claude.start_failure;
+            claude.start_failure = null;
+            const failure = if (kept) |why| why else try claude.start_child();
+            if (failure) |why| return claude.fail(why);
         }
         try claude.send_user(text);
     }

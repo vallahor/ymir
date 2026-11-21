@@ -345,7 +345,7 @@ fn route_turn(fixture: *Fixture, fake: *agent_module.FakeAgent, registry: *const
     var runner = try fixture.open_agent(backend_agent.agent(), .@"claude-code", null);
     defer runner.close();
     backend_agent.backend = runner.backend;
-    backend_agent.refresh();
+    try backend_agent.refresh();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try run_turn(&runner);
 }
@@ -418,7 +418,7 @@ test "runner claude: route reload: a plugin reload that enables a claude-subscri
     var runner = try fixture.open_agent(backend_agent.agent(), .@"claude-code", &host);
     defer runner.close();
     backend_agent.backend = runner.backend;
-    backend_agent.refresh();
+    try backend_agent.refresh();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try run_turn(&runner);
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/plugin/reload\",\"params\":{\"session\":\"s_1\"}}");
@@ -428,4 +428,42 @@ test "runner claude: route reload: a plugin reload that enables a claude-subscri
     // Before the reload Claude answers; after it ymir's agent does, and the child is gone.
     try testing.expect(count(lines, "\"generation\":1,") == 1);
     try testing.expect(count(lines, "\"text\":\"fake claude: hi\"") >= 1 and count(lines, "\"text\":\"fake reply: again\"") >= 1 and !fixture.claude.live);
+}
+
+/// The fake's starts so far: the lines of its `starts.txt`.
+fn starts(fixture: *Fixture) usize {
+    var buffer: [4096]u8 = undefined;
+    const text = fixture.tmp.dir.readFile(testing.io, "starts.txt", &buffer) catch "";
+    return count(text, "start\n");
+}
+
+test "runner claude: open: the child starts at the session's open, and the first prompt goes to it" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var fake: agent_module.FakeAgent = .init(testing.allocator);
+    defer fake.deinit();
+    var backend_agent: claude_module.BackendAgent = .{ .native = fake.agent(), .claude = &fixture.claude };
+    var runner = try fixture.open_agent(backend_agent.agent(), .@"claude-code", null);
+    defer runner.close();
+    backend_agent.backend = runner.backend;
+    try backend_agent.refresh();
+    try testing.expect(fixture.claude.live);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try run_turn(&runner);
+    try testing.expect(count(fixture.out.written(), "\"text\":\"fake claude: hi\"") >= 1);
+    try testing.expectEqual(@as(usize, 1), starts(&fixture));
+}
+
+test "runner claude: open missing: a start failure at the open fails the first prompt with its text" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", "claude");
+    defer fixture.deinit();
+    try fixture.claude.open();
+    try testing.expect(!fixture.claude.live);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings(claude_module.MISSING_TEXT, try agent_turn(&fixture.claude, arena_state.allocator(), "hi"));
 }

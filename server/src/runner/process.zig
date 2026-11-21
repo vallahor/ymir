@@ -418,16 +418,13 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     models.tools = session_catalog.tools();
     models.set_gate(gate.agent_gate());
     // The model at the start; the runner gives the model in force again before each turn.
-    if (parsed.model) |model| {
-        try models.select(model);
-    } else {
+    const start_model = parsed.model orelse start_model: {
         const value = try settings_layers.merge(arena, &loaded.stack, "model");
-        const text = if (value.value) |json| settings_layers.plain_string(json) orelse "" else "";
-        try models.select(text);
-    }
-    // The Claude Code backend: on the child route its child starts at the first prompt of a
-    // claude-code session, under the shells' sandbox with the network on and Claude's own
-    // trees writable.
+        break :start_model if (value.value) |json| settings_layers.plain_string(json) orelse "" else "";
+    };
+    try models.select(start_model);
+    // The Claude Code backend: on the child route its child starts at the session's open,
+    // under the shells' sandbox with the network on and Claude's own trees writable.
     const claude_own = try claude_settings.own_trees(arena, folders.home, init.environ_map.get("CLAUDE_CONFIG_DIR") orelse "");
     var claude_profile: ?profile_module.Profile = if (session_tools.profiles[0]) |profile| claude_settings.sandbox_profile(profile, claude_own) else null;
     var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
@@ -481,9 +478,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         claude_agent.keep = claude_session.keep();
         claude_agent.set_settings(try claude_settings.build(gpa, &gate.policy));
         claude_agent.set_mode(gate.policy.mode);
+        try claude_agent.agent().select_model(start_model);
         policy_feed.claude = &claude_agent;
     }
-    backend_agent.refresh();
+    try backend_agent.refresh();
     session_catalog.set_table(&runner.languages);
     {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
