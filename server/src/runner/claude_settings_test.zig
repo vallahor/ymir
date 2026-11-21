@@ -69,6 +69,34 @@ test "claude settings: bash entries: alternatives give one entry each, a glob wo
     try testing.expect(std.mem.eql(u8, "Bash(git push:*) Bash(git pull:*)", joined) and globbed.items.len == 0);
 }
 
+test "claude settings: bash limit: an exec rule with 16 Bash entries is written" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var entries: std.ArrayList([]const u8) = .empty;
+    try claude_settings.bash_entries(arena_state.allocator(), "a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p *", &entries);
+    try testing.expectEqual(@as(usize, 16), entries.items.len);
+}
+
+test "claude settings: bash limit: an exec rule past 16 Bash entries is left out" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var entries: std.ArrayList([]const u8) = .empty;
+    try claude_settings.bash_entries(arena_state.allocator(), "a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q *", &entries);
+    try testing.expectEqual(@as(usize, 0), entries.items.len);
+}
+
+test "claude settings: rule forms: Read(//<abs glob>), Edit(//<abs glob>) and Bash(<cmd>)" {
+    var settings = try settings_of("{\"rules\":[{\"deny\":\"file.read /p/secret/**\"},{\"deny\":\"file.write /p/gen/**\"},{\"deny\":\"exec make clean\"}]}", null);
+    defer settings.deinit(testing.allocator);
+    try testing.expect(try has(settings, "deny", "Read(//p/secret/**)") and try has(settings, "deny", "Edit(//p/gen/**)") and try has(settings, "deny", "Bash(make clean)"));
+}
+
+test "claude settings: left out: a path glob with a class or braces" {
+    var settings = try settings_of("{\"rules\":[{\"deny\":\"file.read /p/[ab]/**\"},{\"deny\":\"file.read /p/{a,b}/**\"}]}", null);
+    defer settings.deinit(testing.allocator);
+    try testing.expect(!try has(settings, "deny", "Read(//p/[ab]/**)") and !try has(settings, "deny", "Read(//p/{a,b}/**)"));
+}
+
 test "claude settings: sandbox profile: the network is on and Claude's own trees are writable" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

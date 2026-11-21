@@ -243,8 +243,8 @@ pub const Config = struct {
 /// The line types of Claude's stream-json output that the backend reads; others are skipped.
 const LineType = enum { system, assistant, user, result, stream_event, control_request };
 const BlockType = enum { text, tool_use, tool_result };
-/// Claude's tools whose calls the policy check knows.
-const ClaudeTool = enum { Bash, Read, Edit, MultiEdit, Write, NotebookEdit, Glob, Grep, LS };
+/// Claude's tools that have a name in ymir. Another tool (NotebookEdit too) keeps its own name.
+const ClaudeTool = enum { Bash, Read, Edit, MultiEdit, Write, Glob, Grep, LS, Task, Agent };
 
 pub const ClaudeAgent = struct {
     gpa: std.mem.Allocator,
@@ -727,8 +727,8 @@ pub const ClaudeAgent = struct {
         const tool_name = string_of(request.get("tool_name")) orelse "";
         const tool_use_id = string_of(request.get("tool_use_id")) orelse request_id;
         const input = if (request.get("input")) |value| try std.json.Stringify.valueAlloc(arena, value, .{}) else "{}";
-        const call = try tool_call_of(arena, tool_name, tool_use_id, request.get("input") orelse .null);
-        const result: agent_module.GateResult = if (call) |known| claude.gate.check(known) else .{ .ask = .{ .call_id = tool_use_id, .tool = tool_name, .what = input } };
+        const mapped = try tool_call_of(arena, tool_name, tool_use_id, request.get("input") orelse .null);
+        const result: agent_module.GateResult = if (mapped.checked) claude.gate.check(mapped.call) else .{ .ask = .{ .call_id = tool_use_id, .tool = mapped.call.name, .what = mapped.call.args } };
         switch (result) {
             .allow => try claude.send_permission(request_id, .allow, input, ""),
             .deny => |why| try claude.send_permission(request_id, .deny, input, why),
@@ -866,21 +866,76 @@ fn string_of(value: ?std.json.Value) ?[]const u8 {
     };
 }
 
-/// The policy check's form of a Claude tool call: ymir's tool name and its arguments. Null:
-/// a tool the check does not know (Claude's own prompt, so the user's card).
-fn tool_call_of(arena: std.mem.Allocator, name: []const u8, id: []const u8, input: std.json.Value) error{OutOfMemory}!?agent_module.ToolCall {
-    const tool = std.meta.stringToEnum(ClaudeTool, name) orelse return null;
-    const fields = object_of(input) orelse return null;
+/// A Claude tool call in ymir's form. `checked`: the policy check knows the tool and decides
+/// it; else no rule applies and the user's card asks.
+const Mapped = struct { call: agent_module.ToolCall, checked: bool };
+
+/// The ymir form of a Claude tool call: Read, Write, Edit, MultiEdit, Bash, Grep, Glob and LS
+/// become ymir's tools for the policy check; Task and Agent become `subagent`; any other tool
+/// keeps Claude's name and raw input.
+fn tool_call_of(arena: std.mem.Allocator, name: []const u8, id: []const u8, input: std.json.Value) error{OutOfMemory}!Mapped {
+    const raw: Mapped = .{ .call = .{ .id = id, .name = name, .args = try std.json.Stringify.valueAlloc(arena, input, .{}) }, .checked = false };
+    const tool = std.meta.stringToEnum(ClaudeTool, name) orelse return raw;
+    const fields = object_of(input) orelse return raw;
     const ymir_name: []const u8, const key: []const u8, const value: []const u8 = switch (tool) {
-        .Bash => .{ "bash", "command", string_of(fields.get("command")) orelse return null },
-        .Read => .{ "read", "path", string_of(fields.get("file_path")) orelse return null },
-        .Edit, .MultiEdit => .{ "edit", "path", string_of(fields.get("file_path")) orelse return null },
-        .NotebookEdit => .{ "edit", "path", string_of(fields.get("notebook_path")) orelse return null },
-        .Write => .{ "write", "path", string_of(fields.get("file_path")) orelse return null },
+        .Bash => .{ "bash", "command", string_of(fields.get("command")) orelse return raw },
+        .Read => .{ "read", "path", string_of(fields.get("file_path")) orelse return raw },
+        .Edit, .MultiEdit => .{ "edit", "path", string_of(fields.get("file_path")) orelse return raw },
+        .Write => .{ "write", "path", string_of(fields.get("file_path")) orelse return raw },
         .Glob => .{ "find", "path", string_of(fields.get("path")) orelse "." },
         .Grep => .{ "grep", "path", string_of(fields.get("path")) orelse "." },
         .LS => .{ "ls", "path", string_of(fields.get("path")) orelse "." },
+        .Task, .Agent => {
+            // Claude's subagents are not ymir's workers: no rule applies to them.
+            const args = try std.fmt.allocPrint(arena, "{{\"task\":{f},\"agent\":{f}}}", .{ std.json.fmt(string_of(fields.get("prompt")) orelse "", .{}), std.json.fmt(string_of(fields.get("subagent_type")) orelse "", .{}) });
+            return .{ .call = .{ .id = id, .name = "subagent", .args = args }, .checked = false };
+        },
     };
     const args = try std.fmt.allocPrint(arena, "{{\"{s}\":{f}}}", .{ key, std.json.fmt(value, .{}) });
-    return .{ .id = id, .name = ymir_name, .args = args };
+    return .{ .call = .{ .id = id, .name = ymir_name, .args = args }, .checked = true };
+}
+
+/// The mapped call of Claude's tool `name` with input `input_json`, as "name args checked".
+fn mapped_test(arena: std.mem.Allocator, name: []const u8, input_json: []const u8) ![]const u8 {
+    const input = try std.json.parseFromSliceLeaky(std.json.Value, arena, input_json, .{});
+    const mapped = try tool_call_of(arena, name, "t1", input);
+    return std.fmt.allocPrint(arena, "{s} {s} {}", .{ mapped.call.name, mapped.call.args, mapped.checked });
+}
+
+test "runner claude: tool map: Task becomes subagent with its task and agent" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectEqualStrings("subagent {\"task\":\"find x\",\"agent\":\"Explore\"} false", try mapped_test(arena_state.allocator(), "Task", "{\"prompt\":\"find x\",\"subagent_type\":\"Explore\"}"));
+}
+
+test "runner claude: tool map: Agent becomes subagent" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectEqualStrings("subagent {\"task\":\"go\",\"agent\":\"\"} false", try mapped_test(arena_state.allocator(), "Agent", "{\"prompt\":\"go\"}"));
+}
+
+test "runner claude: tool map: NotebookEdit is not mapped: it keeps its name and raw input" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectEqualStrings("NotebookEdit {\"notebook_path\":\"/p/a.ipynb\"} false", try mapped_test(arena_state.allocator(), "NotebookEdit", "{\"notebook_path\":\"/p/a.ipynb\"}"));
+}
+
+test "runner claude: tool map: another tool keeps its name and raw input" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectEqualStrings("WebFetch {\"url\":\"https://a\"} false", try mapped_test(arena_state.allocator(), "WebFetch", "{\"url\":\"https://a\"}"));
+}
+
+test "runner claude: tool map: Read, Write, Edit, MultiEdit, Bash, Grep, Glob and LS go to the policy check" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("read {\"path\":\"/p/a\"} true", try mapped_test(arena, "Read", "{\"file_path\":\"/p/a\"}"));
+    try std.testing.expectEqualStrings("write {\"path\":\"/p/a\"} true", try mapped_test(arena, "Write", "{\"file_path\":\"/p/a\"}"));
+    try std.testing.expectEqualStrings("edit {\"path\":\"/p/a\"} true", try mapped_test(arena, "Edit", "{\"file_path\":\"/p/a\"}"));
+    try std.testing.expectEqualStrings("edit {\"path\":\"/p/a\"} true", try mapped_test(arena, "MultiEdit", "{\"file_path\":\"/p/a\"}"));
+    try std.testing.expectEqualStrings("bash {\"command\":\"ls\"} true", try mapped_test(arena, "Bash", "{\"command\":\"ls\"}"));
+    try std.testing.expectEqualStrings("grep {\"path\":\".\"} true", try mapped_test(arena, "Grep", "{\"pattern\":\"x\"}"));
+    try std.testing.expectEqualStrings("find {\"path\":\"/p\"} true", try mapped_test(arena, "Glob", "{\"path\":\"/p\"}"));
+    try std.testing.expectEqualStrings("ls {\"path\":\"/p\"} true", try mapped_test(arena, "LS", "{\"path\":\"/p\"}"));
 }
