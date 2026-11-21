@@ -571,7 +571,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
                 timeout = @as(u64, @intCast(wait_ms)) * std.time.ns_per_ms;
             };
         }
-        if (runner.oracle_wants_check()) timeout = @min(timeout orelse ORACLE_CHECK_NS, ORACLE_CHECK_NS);
+        // An idle main watches its mail too: the same period.
+        if (runner.oracle_wants_check() or !runner.busy()) timeout = @min(timeout orelse ORACLE_CHECK_NS, ORACLE_CHECK_NS);
         for (try loop.wait(&events, timeout)) |ready| {
             if (ready.token != STDIN_TOKEN) continue;
             ended = try input.read(&reader);
@@ -588,6 +589,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             else => {},
         };
         runner.oracle_check() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            else => {},
+        };
+        runner.mail_watch() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
         };

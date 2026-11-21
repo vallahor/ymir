@@ -273,6 +273,8 @@ pub const Runner = struct {
     oracle_checked_ms: i64 = 0,
     /// The last check saw an oracle that handles main's calls.
     oracle_open: bool = false,
+    /// The wall ms of the last mail watch (0: none yet).
+    mail_checked_ms: i64 = 0,
     /// An oracle session: main's session id; empty: not an oracle. Owned by `gpa`.
     oracle_source: []u8 = &.{},
     /// An oracle session: its `oracleImport` as JSON. Owned by `gpa`.
@@ -677,6 +679,33 @@ pub const Runner = struct {
         text.writer.writeAll(ORACLE_INTRO) catch return error.OutOfMemory;
         for (mails) |*mail| {
             text.writer.writeAll("\n\n") catch return error.OutOfMemory;
+            mail.write_prompt(&text.writer) catch return error.OutOfMemory;
+        }
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const user_id = runner.new_id(&id_buffer, "u");
+        try runner.begin_turn(user_id, text.written(), .steer, LOCAL_AUTHOR);
+    }
+
+    /// Main's mail watch, at most once per `ORACLE_CHECK_MS`: an idle main takes the mail for
+    /// `sup:<session>` into a new turn. Busy, its mail waits (a call may go to an oracle);
+    /// while an oracle handles main's calls, they stay its. A failed read changes nothing.
+    pub fn mail_watch(runner: *Runner) !void {
+        if (runner.oracle_source.len > 0 or runner.busy() or runner.oracle_open) return;
+        const now = runner.clock.wall_ms();
+        if (runner.mail_checked_ms != 0 and now - runner.mail_checked_ms < ORACLE_CHECK_MS) return;
+        runner.mail_checked_ms = now;
+        var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+        const recipient = recipient_of(&recipient_buffer, runner.session_id);
+        const mails = worker_db.mail_take(runner.project_db, runner.gpa, recipient, ORACLE_CALLS_MAX) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        defer worker_db.Mail.free_all(runner.gpa, mails);
+        if (mails.len == 0) return;
+        var text: std.Io.Writer.Allocating = .init(runner.gpa);
+        defer text.deinit();
+        for (mails, 0..) |*mail, index| {
+            if (index > 0) text.writer.writeAll("\n\n") catch return error.OutOfMemory;
             mail.write_prompt(&text.writer) catch return error.OutOfMemory;
         }
         var id_buffer: [ID_BYTES]u8 = undefined;

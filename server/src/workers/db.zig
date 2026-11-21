@@ -20,8 +20,9 @@ pub const HOPS_MAX: u32 = 8;
 /// The `data` column of a run row up to this size encodes on the stack; a longer one allocates.
 const RUN_DATA_STACK_BYTES = 4096;
 
-/// Writes the whole run row. `session` and `supervisor` are the session at the root of the
-/// run's tree (empty when unknown); `answer` is the full last answer, or null to keep it.
+/// Writes the whole run row. `session` and `supervisor` are the session id at the root of the
+/// run's tree (empty when unknown): the app finds a session's working runs by `supervisor`.
+/// `answer` is the full last answer, or null to keep it.
 pub fn run_put(db: Db, gpa: std.mem.Allocator, run: *const Run, session: []const u8, answer: ?[]const u8) Error!void {
     // Each model call writes the row: a row that fits encodes on the stack, with no allocation.
     var buffer: [RUN_DATA_STACK_BYTES]u8 = undefined;
@@ -48,7 +49,7 @@ pub fn run_put(db: Db, gpa: std.mem.Allocator, run: *const Run, session: []const
     try statement.bind_text(7, data);
     if (answer) |text| try statement.bind_text(8, text) else try statement.bind_null(8);
     try statement.bind_text(9, session);
-    try statement.bind_text(10, if (session.len == 0) "" else run.parent);
+    try statement.bind_text(10, session);
     var plan_buffer: [24]u8 = undefined;
     const plan = if (run.plan == 0) "" else std.fmt.bufPrint(&plan_buffer, "{d}", .{run.plan}) catch unreachable;
     try statement.bind_text(11, plan);
@@ -841,6 +842,11 @@ test "workers db: a run row survives a reopen and loads live runs only" {
         gpa.free(all);
     }
     try testing.expectEqual(@as(usize, 2), all.len);
+    // The supervisor is the root session's id, not the parent's mail name.
+    var statement = try t.db.prepare("SELECT supervisor FROM run WHERE id = 'yw_a'");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqualStrings("s1", statement.column_text(0));
 }
 
 test "workers db: a run row longer than the stack buffer is written whole" {

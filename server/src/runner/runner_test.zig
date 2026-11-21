@@ -1377,6 +1377,48 @@ test "runner: the plugin methods of a runner with no plugins are unsupported" {
     try testing.expect(count(reply, "this runner has no plugins") == 1);
 }
 
+test "runner mail: an idle main takes its mail into a turn; a busy main leaves it" {
+    const worker_db = @import("../workers/db.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var main = try fixture.open();
+    defer main.close();
+    // Idle with no mail: no turn.
+    try main.mail_watch();
+    try testing.expect(!main.busy());
+    // Mail for a worker or another session is not main's.
+    _ = try worker_db.mail_send(main.project_db, .{ .sender = "ymir", .recipient = "yw_a", .text = "not main's" }, T0);
+    _ = try worker_db.mail_send(main.project_db, .{ .sender = "ymir", .recipient = "sup:s_2", .text = "not main's" }, T0);
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expect(!main.busy());
+    // Busy: the mail waits.
+    try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
+    const notice = try worker_db.mail_send(main.project_db, .{ .sender = "ymir", .recipient = "sup:s_1", .text = "[ymir_worker completed] wa" }, T0);
+    const call = try worker_db.mail_send(main.project_db, .{ .sender = "yw_a", .recipient = "sup:s_1", .text = "which db?", .call = true }, T0);
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expectEqual(@as(u32, 2), try worker_db.mail_unread(main.project_db, "sup:s_1"));
+    try run_turn(&main);
+    try testing.expect(!main.busy());
+    fixture.out.clearRetainingCapacity();
+    // Idle: one turn with both rows, in id order; the call says how to answer.
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expect(main.busy());
+    try testing.expectEqual(@as(u32, 0), try worker_db.mail_unread(main.project_db, "sup:s_1"));
+    var buffer: [128]u8 = undefined;
+    const notice_head = try std.fmt.bufPrint(&buffer, "#{d} from ymir:\\n[ymir_worker completed] wa", .{notice});
+    try testing.expect(count(fixture.out.written(), notice_head) > 0);
+    const call_head = try std.fmt.bufPrint(&buffer, "#{d} from yw_a (a call: answer with msg reply id {d}):\\nwhich db?", .{ call, call });
+    try testing.expect(count(fixture.out.written(), call_head) > 0);
+    try run_turn(&main);
+    // Taken mail is not taken twice.
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expect(!main.busy());
+}
+
 test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; main ends the cycle" {
     const gpa = testing.allocator;
     const worker_db = @import("../workers/db.zig");

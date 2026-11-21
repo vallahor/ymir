@@ -152,6 +152,14 @@ pub fn cost_text(w: *std.Io.Writer, cost: f64) std.Io.Writer.Error!void {
     try w.print("reported ${d:.2}", .{cost});
 }
 
+/// The parent's notice of a nudge (04 §2.4): the end notice's header form, the status, what
+/// the parent can do, and the run's last text.
+pub fn nudge_text(gpa: std.mem.Allocator, run: *const Run, last: []const u8) error{OutOfMemory}![]u8 {
+    const name_space: []const u8 = if (run.name.len != 0) " " else "";
+    return std.fmt.allocPrint(gpa, "[ymir_worker no_report] **{t}** (runId `{s}`){s}{s}\n\nStatus: queued: report_nudge\n" ++
+        "Its turn ended without report{{}}; the host asked it once to call report{{}}. Next: wait for its end (it comes next), or steer or cancel it.\n\nLast text:\n{s}", .{ run.agent, run.id, name_space, run.name, last });
+}
+
 /// The mail a `monitor` link sends when the watched run ends.
 pub fn down_text(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}![]u8 {
     if (run.@"error".len == 0) return std.fmt.allocPrint(gpa, "[ymir down] {s} ({t}) ended: {t}", .{ run.id, run.agent, run.state });
@@ -256,6 +264,7 @@ pub const Scheduler = struct {
                     .hold => try scheduler.held.append(scheduler.gpa, index),
                 }
             },
+            .nudge_notice => |index| try scheduler.tell_nudge(index),
             .cleanup_ask => |index| try scheduler.ask_cleanup(index),
             .usage => |u| try scheduler.usage(u.run, u.point),
         }
@@ -406,6 +415,20 @@ pub const Scheduler = struct {
             }
         }
         try scheduler.send(.{ .told = .{ .run = index } });
+    }
+
+    /// Sends the nudge notice of `index` to its parent as mail from `ymir` and rings it. Not
+    /// urgent: the nudged turn may settle it.
+    fn tell_nudge(scheduler: *Scheduler, index: u32) Error!void {
+        const gpa = scheduler.gpa;
+        const run = scheduler.actor.get(index);
+        const answer = (try db_module.run_answer(scheduler.db, gpa, run.id)) orelse try gpa.dupe(u8, "");
+        defer gpa.free(answer);
+        const trimmed = std.mem.trim(u8, answer, " \t\r\n");
+        const text = try nudge_text(gpa, run, if (trimmed.len != 0) trimmed else "(no answer text)");
+        defer gpa.free(text);
+        _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = run.parent, .text = text }, scheduler.clock.wall_ms());
+        if (scheduler.options.ring) |r| r.ring(run.parent);
     }
 
     /// Sends a notice the hook held. False when it is not held.
@@ -561,6 +584,31 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqualStrings("ymir", mails[0].sender);
     try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
     try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\nUsage: 1 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+}
+
+test "workers scheduler: a turn without report tells the parent its last text, then its end" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    var run = try new_run("yw_w", "sup:s1", false);
+    run.report = .none;
+    try run.set(testing.allocator, "name", "wa");
+    const w = try s.start(run);
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .done = "REPORT ALPHA\n" } } });
+    {
+        const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+        defer db_module.Mail.free_all(testing.allocator, mails);
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
+        try testing.expectEqualStrings("[ymir_worker no_report] **worker** (runId `yw_w`) wa\n\nStatus: queued: report_nudge\nIts turn ended without report{}; the host asked it once to call report{}. Next: wait for its end (it comes next), or steer or cancel it.\n\nLast text:\nREPORT ALPHA", mails[0].text);
+    }
+    // The nudged turn ends: the end notice follows; no second nudge.
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .done = "ok" } } });
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker completed] **worker** (runId `yw_w`, exit 0) wa"));
 }
 
 test "workers scheduler: a start whose row is not written ends failed with cause start; nothing leaks" {

@@ -100,6 +100,9 @@ const CONSULT_SLICE_MS: i64 = 500;
 /// The head of the notice that tells main what its oracle answered.
 pub const ORACLE_PREFIX = "[ymir oracle] ";
 
+/// The msg recipient that names the caller's parent.
+const SUPERVISOR = "supervisor";
+
 /// Who calls the tools.
 pub const Caller = struct {
     /// The caller's run id, or `sup:<session>` for a session.
@@ -373,6 +376,20 @@ pub const Coordinator = struct {
             to = asked.?.sender;
         }
         if (to.len == 0) return coordinator.refuse(arena, "msg needs to= or reply=", .{});
+        // "supervisor" is the caller's parent; a session has none (04: msg recipients).
+        if (std.mem.eql(u8, to, SUPERVISOR)) {
+            to = (try parent_of(coordinator.db, arena, coordinator.caller.id)) orelse return coordinator.refuse(arena, "msg: {s} has no supervisor", .{coordinator.caller.id});
+        }
+        // A send to an ended child of the caller resumes it with the text (04: msg).
+        if (!args.call and args.reply == 0 and try ended_child(coordinator.db, arena, to, coordinator.caller.id)) {
+            try coordinator.may_start(arena);
+            const reply = try coordinator.control.request(arena, .{ .kind = .@"resume", .id = to, .text = args.text });
+            if (!reply.ok) return coordinator.refuse(arena, "resume refused: {s}", .{reply.@"error"});
+            return .{
+                .text = try std.fmt.allocPrint(arena, "{s} had ended: resumed with the message", .{to}),
+                .details_json = try std.fmt.allocPrint(arena, "{{\"resumed\":\"{s}\"}}", .{to}),
+            };
+        }
         const now = coordinator.clock.wall_ms();
         const id = try db_module.mail_send(coordinator.db, .{ .sender = coordinator.caller.id, .recipient = to, .text = args.text, .call = args.call, .reply_to = args.reply, .urgent = args.urgent }, now);
         if (coordinator.ring) |ring| ring(to);
@@ -448,6 +465,25 @@ fn call_of(db: db_module.Db, arena: Allocator, call_id: i64) anyerror!?Call {
     try statement.bind_int(1, call_id);
     if (!try statement.step()) return null;
     return .{ .sender = try arena.dupe(u8, statement.column_text(0)), .text = try arena.dupe(u8, statement.column_text(1)) };
+}
+
+/// The parent of run `id`; null for a session or an unknown run.
+fn parent_of(db: db_module.Db, arena: Allocator, id: []const u8) anyerror!?[]const u8 {
+    var statement = try db.prepare("SELECT parent FROM run WHERE id = ?1 AND parent <> ''");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return null;
+    return try arena.dupe(u8, statement.column_text(0));
+}
+
+/// Run `id` is a child of `parent` that ended done: a send to it resumes it.
+fn ended_child(db: db_module.Db, arena: Allocator, id: []const u8, parent: []const u8) anyerror!bool {
+    var statement = try db.prepare("SELECT data FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return false;
+    const run = try Run.decode(arena, statement.column_text(0));
+    return run.state == .done and std.mem.eql(u8, run.parent, parent);
 }
 
 /// The consultant's end as the consult result; null while it runs.
