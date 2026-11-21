@@ -129,10 +129,11 @@ pub const Proxy = struct {
         proxy.* = undefined;
     }
 
-    /// A new shell token; the shell keeps the slot until `remove_token`.
-    pub fn add_token(proxy: *Proxy, io: Io) error{ TooManyTokens, Canceled }!struct { shell: u32, token: [TOKEN_LEN]u8 } {
+    /// A new shell token; the shell keeps the slot until `remove_token`. With no secure entropy
+    /// there is no token (fail closed): the caller keeps the shell's network closed.
+    pub fn add_token(proxy: *Proxy, io: Io) (error{TooManyTokens} || Io.RandomSecureError)!struct { shell: u32, token: [TOKEN_LEN]u8 } {
         var bytes: [TOKEN_LEN / 2]u8 = undefined;
-        io.randomSecure(&bytes) catch io.random(&bytes);
+        try io.randomSecure(&bytes);
         const token = std.fmt.bytesToHex(bytes, .lower);
         try proxy.mutex.lock(io);
         defer proxy.mutex.unlock(io);
