@@ -243,7 +243,9 @@ const RunnerNote = enum { @"runner/ready", @"runner/failed", event };
 fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     const entry = &h.runners[slot];
     if (std.mem.startsWith(u8, line, host.EVENT_PREFIX)) {
-        if (event_line_type(h, line) == .@"request.resolved") ask_resolved(h, entry.session, line);
+        const kind = event_line_type(h, line);
+        if (kind == .@"request.resolved") ask_resolved(h, entry.session, line);
+        if (kind == .@"x-ymir/oracle") oracle_event(h, entry.session, line);
         const seq = event_seq(line[host.EVENT_PREFIX.len..]);
         if (seq >= 0) entry.observed = @max(entry.observed, seq);
         host.fan_out(h, entry.session, line, seq);
@@ -278,7 +280,9 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     if (note == .event) {
         const params = host.object_members(list, "params", &params_buffer);
         const seq = host.int_member(params, "seq") orelse -1;
-        if (event_type(h, params) == .@"request.resolved") ask_resolved(h, entry.session, line);
+        const kind = event_type(h, params);
+        if (kind == .@"request.resolved") ask_resolved(h, entry.session, line);
+        if (kind == .@"x-ymir/oracle") oracle_event(h, entry.session, line);
         if (seq >= 0) entry.observed = @max(entry.observed, seq);
         host.fan_out(h, entry.session, line, seq);
         return;
@@ -286,6 +290,22 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     const id_member = members_module.find(list, "id") orelse return;
     const params_value = if (members_module.find(list, "params")) |params| params.value else "null";
     ask(h, slot, id_member.value, method, params_value);
+}
+
+/// `x-ymir/oracle` of a main session: an ask (`end: false`) forks its oracle; the clients get
+/// the event too. An end needs nothing of the host: main's runner gave the calls back, and
+/// the oracle's runner ends at the idle check.
+fn oracle_event(h: *Host, session: []const u8, line: []const u8) void {
+    var list_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const list = members_module.members(line, &list_buffer) catch return;
+    var params_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const params = host.object_members(list, "params", &params_buffer);
+    var data_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const data = host.object_members(params, "data", &data_buffer);
+    const end = members_module.find(data, "end") orelse return;
+    if (end.kind != .false) return;
+    const seed = host.string_member(h, data, "seed") orelse return;
+    work.fork_oracle(h, session, seed);
 }
 
 /// The type of an event's params; null: no type, or one the protocol does not know.

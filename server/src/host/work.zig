@@ -85,6 +85,8 @@ pub const ForkJob = struct {
     to: [:0]const u8 = "",
     now_ms: i64 = 0,
     ok: bool = false,
+    /// The host's own fork (an oracle that main asked for): no client waits for a reply.
+    internal: bool = false,
 };
 
 fn same_client(job_client: Ref, ref: Ref) bool {
@@ -423,10 +425,46 @@ pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []co
         return;
     };
     const index = known orelse from_index;
+    fork_submit(h, ref, id, .{
+        .parent = parent,
+        .side = side,
+        .seed = seed,
+        .index = index,
+        .from_index = from_index,
+        .cwd = host.work_dir(h, params, h.projects.items[index].root),
+    });
+}
+
+/// `x-ymir/oracle {end: false}` of a main session's runner: the host forks the oracle (side
+/// oracle, with the seed) and starts its runner. The oracle takes main's calls itself; no
+/// client gets a reply. A failure leaves the calls with main, which asks again later.
+pub fn fork_oracle(h: *Host, parent: []const u8, seed: []const u8) void {
+    if (seed.len == 0) return;
+    const index = host.session_project(h, parent, &.{}, null) orelse return;
+
+    fork_submit(h, null, "", .{ .parent = parent, .side = .oracle, .seed = seed, .index = index, .from_index = index, .cwd = "" });
+}
+
+const ForkOrder = struct {
+    parent: []const u8,
+    side: Side,
+    seed: []const u8,
+    /// The project of the fork and the one of its parent.
+    index: u32,
+    from_index: u32,
+    cwd: []const u8,
+};
+
+/// Starts the fork job of `order`. `ref` null: the host's own fork, with no reply.
+fn fork_submit(h: *Host, ref: ?Ref, id: []const u8, order: ForkOrder) void {
+    const side = order.side;
+    const seed = order.seed;
+    const parent = order.parent;
+    const index = order.index;
     const job = for (&h.forks) |*entry| {
         if (entry.state == .free) break entry;
     } else {
-        overloaded(h, ref, id, "fork executor is full");
+        if (ref) |client| overloaded(h, client, id, "fork executor is full");
         return;
     };
     var session_buffer: [18]u8 = undefined;
@@ -437,12 +475,12 @@ pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []co
     };
     const session = host.new_session_id(h, &session_buffer, prefix);
     const root = h.projects.items[index].root;
-    const from = session_module.db_path(h.gpa, h.projects.items[from_index].root, parent) catch return;
+    const from = session_module.db_path(h.gpa, h.projects.items[order.from_index].root, parent) catch return;
     defer h.gpa.free(from);
     const to = session_module.db_path(h.gpa, root, session) catch return;
     defer h.gpa.free(to);
     const dir = std.fs.path.dirname(to) orelse return;
-    const cwd = host.work_dir(h, params, root);
+    const cwd = order.cwd;
     const parts = [_][]const u8{ id, parent, session, seed, cwd, dir, from, to };
     var size: usize = 2;
     for (parts) |part| size += part.len;
@@ -464,7 +502,8 @@ pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []co
         .pending = true,
         .gpa = h.gpa,
         .io = h.io,
-        .client = ref,
+        .client = ref orelse .{ .slot = 0, .gen = 0 },
+        .internal = ref == null,
         .project = index,
         .side = side,
         .buffer = buffer,
@@ -482,7 +521,7 @@ pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []co
     h.pool.submit(.{ .run = fork_run, .context = job, .token = host.token(.fork_job, job_slot, 0, 0) }) catch {
         h.gpa.free(job.buffer);
         job.* = .{};
-        overloaded(h, ref, id, "fork executor is full");
+        if (ref) |client| overloaded(h, client, id, "fork executor is full");
     };
 }
 
@@ -491,18 +530,20 @@ fn fork_done(h: *Host, job: *ForkJob) void {
         h.gpa.free(job.buffer);
         job.* = .{};
     }
-    const live = !h.stopping and h.client(job.client) != null;
+    const live = !h.stopping and (job.internal or h.client(job.client) != null);
+
+    const replies = live and !job.internal;
     if (!job.ok) {
-        if (live) host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
+        if (replies) host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
         return;
     }
     if (!live or runners.runner_for(h, job.project, job.session, null, job.cwd) == null) {
         // No id went out: nobody can open it.
         std.Io.Dir.cwd().deleteTree(h.io, job.dir) catch {};
-        if (live) host.reply_error(h, job.client, job.id, .internal, "the session runner did not start");
+        if (replies) host.reply_error(h, job.client, job.id, .internal, "the session runner did not start");
         return;
     }
-    host.reply_session(h, job.client, job.id, job.session);
+    if (replies) host.reply_session(h, job.client, job.id, job.session);
 }
 
 /// Runs on a pool thread: touches only the job and the files.
@@ -552,6 +593,18 @@ fn fork_write(job: *ForkJob) !bool {
     }
     try db.exec("DELETE FROM queue; DELETE FROM inbox; DELETE FROM peer;");
     if (job.side == .oracle) {
+        // The oracle runs on main's agent backend (the runner's `x-ymir/backend` row).
+        var source = try sqlite.Db.open(job.from, .read_only);
+        defer source.close();
+        var backend = try source.prepare("SELECT value, at FROM setting WHERE key = 'x-ymir/backend'");
+        defer backend.finalize();
+        if (try backend.step()) {
+            var insert = try db.prepare("INSERT OR REPLACE INTO setting (key, value, at) VALUES ('x-ymir/backend', ?, ?)");
+            defer insert.finalize();
+            try insert.bind_text(1, backend.column_text(0));
+            try insert.bind_int(2, backend.column_int(1));
+            _ = try insert.step();
+        }
         var value: std.Io.Writer.Allocating = .init(job.gpa);
         defer value.deinit();
         try value.writer.writeAll("{\"seed\":");
