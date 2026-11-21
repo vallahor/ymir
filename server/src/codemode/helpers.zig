@@ -277,7 +277,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets
 /// `tools.NAME` to the global helper of each helper name that no catalog tool has. Call it after
 /// the other helpers are bound.
-pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile) LuaFailure!void {
+pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, with_catalog: bool) LuaFailure!void {
     const context = try ev.arena.create(Context);
     const re = value.raw_get_str(&ev.o, ev.globals, "re");
     context.* = .{
@@ -302,6 +302,40 @@ pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.To
         const global = value.raw_get_str(&ev.o, ev.globals, name);
         if (global.kind == .function) try value.raw_set_str(&ev.o, ev.arena, tools, name, global);
     }
+    try catalog_globals(ev, catalog_tools, with_catalog);
+}
+
+/// ALL_TOOLS: the names of the tools a script may call, in catalog order. TOOL_CATALOG (when
+/// `with_catalog`: the script names it): one table per catalog tool, {name, description, schema,
+/// nested, reason, strict, fields}, its schema decoded once for the run.
+fn catalog_globals(ev: *Eval, catalog_tools: []const catalog_module.Tool, with_catalog: bool) LuaFailure!void {
+    const all = try new_list(ev);
+    var n: i64 = 0;
+    for (catalog_tools) |t| {
+        if (t.nested_refusal != null) continue;
+        n += 1;
+        try set_at(ev, all, n, try value.str_copy(&ev.o, ev.arena, t.name));
+    }
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "ALL_TOOLS", value.table_value(all));
+    if (!with_catalog) return;
+    const list = try new_list(ev);
+    for (catalog_tools, 1..) |t, i| {
+        const row = try new_table(ev);
+        try put_text(ev, row, "name", t.name);
+        try put_text(ev, row, "description", t.description);
+        const schema_json = try value.str_copy(&ev.o, ev.arena, t.schema_json);
+        const schema = switch (try json.decode_text(ev, schema_json, schema_json.n)) {
+            .ok => |v| v,
+            .err => NIL,
+        };
+        try put(ev, row, "schema", schema);
+        try put(ev, row, "nested", value.bool_value(t.nested_refusal == null));
+        try put_text(ev, row, "reason", t.nested_refusal orelse "");
+        try put(ev, row, "strict", value.bool_value(t.strict));
+        try put(ev, row, "fields", value.bool_value(t.fields.len > 0));
+        try set_at(ev, list, @intCast(i), value.table_value(row));
+    }
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "TOOL_CATALOG", value.table_value(list));
 }
 
 /// read_all's error for a path that is the last line of a tools.bash result.
@@ -1270,23 +1304,34 @@ fn lua_where(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
 }
 
 /// The tool or helper a name means.
-const Named = union(enum) { tool: catalog_module.Tool, helper: Helper };
+const Named = union(enum) { tool: catalog_module.Tool, helper: Helper, none };
 
-fn lookup(c: Call, v: Value) LuaFailure!Named {
-    const ev = c.ev;
-    if (v.kind != .string) return c.failf("{s}(\"read\"): give a tool or helper name", .{c.name()});
-    const name = try text_of(ev, v);
-    const tool_name = if (std.mem.startsWith(u8, name, "tools.")) name["tools.".len..] else name;
-    for (c.context.catalog) |t| {
-        if (tool_name.len < name.len and std.mem.eql(u8, t.name, tool_name)) return .{ .tool = t };
-    }
+/// NAME of tools.NAME or async.NAME, else the name itself.
+fn tool_part(name: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, name, "tools.") or std.mem.startsWith(u8, name, "async.")) return name["tools.".len..];
+    return name;
+}
+
+/// tools.NAME and async.NAME name a catalog tool; a bare name a helper, else a catalog tool.
+fn lookup(c: Call, name: []const u8) Named {
+    const tool_name = tool_part(name);
     if (tool_name.len == name.len) {
         if (helper_of(name)) |helper| return .{ .helper = helper };
-        for (c.context.catalog) |t| {
-            if (std.mem.eql(u8, t.name, name)) return .{ .tool = t };
-        }
     }
-    return c.failf("{s}({s}): no tool or helper of that name", .{ c.name(), name });
+    for (c.context.catalog) |t| {
+        if (std.mem.eql(u8, t.name, tool_name)) return .{ .tool = t };
+    }
+    return .none;
+}
+
+/// The error of a name that is no tool or helper; a name with "model" in it also says where the
+/// model ids are. It has no position: a script that catches it reads the same text.
+fn unknown_tool(ev: *Eval, name: []const u8) LuaFailure {
+    const models = if (std.ascii.findIgnoreCase(name, "model") != null)
+        " No tool lists models: worker_start{model=\"provider/id\"} refuses an unknown id and names the connected ones."
+    else
+        "";
+    return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "unknown tool: {s}; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas.{s} This is a runtime discovery miss; do not replay earlier effects.", .{ name, models }));
 }
 
 /// The fields of a tool schema, sorted, and its required fields; null: no properties object.
@@ -1339,11 +1384,24 @@ fn schema_text(arena: Allocator, schema_json: []const u8) Allocator.Error![]cons
 /// signature(name): the call form of a tool or helper.
 fn lua_signature(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const text = switch (try lookup(c, lib.arg(args, 0))) {
-        .tool => |t| try std.fmt.allocPrint(ev.arena, "tools.{s}{s}{s}{s}", .{ t.name, try schema_text(ev.arena, t.schema_json), if (t.description.len > 0) ": " else "", t.description }),
-        .helper => |h| try std.fmt.allocPrint(ev.arena, "{s} -> {s}", .{ SPECS.get(h).usage, SPECS.get(h).returns }),
+    const v = lib.arg(args, 0);
+    if (v.kind != .string) return unknown_tool(ev, try text_of(ev, try meta.tostring_value(ev, v)));
+    const name = try text_of(ev, v);
+    const named = lookup(c, name);
+    if (named == .none) return unknown_tool(ev, tool_part(name));
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, try signature_text(ev.arena, named)));
+}
+
+/// The signature of a tool or helper: its call form, or why a script cannot call the tool.
+fn signature_text(arena: Allocator, named: Named) Allocator.Error![]const u8 {
+    return switch (named) {
+        .tool => |t| if (t.nested_refusal) |why|
+            try std.fmt.allocPrint(arena, "{s}: {s}", .{ t.name, why })
+        else
+            try std.fmt.allocPrint(arena, "tools.{s}{s}{s}{s}", .{ t.name, try schema_text(arena, t.schema_json), if (t.description.len > 0) ": " else "", t.description }),
+        .helper => |h| try std.fmt.allocPrint(arena, "{s} -> {s}", .{ SPECS.get(h).usage, SPECS.get(h).returns }),
+        .none => unreachable,
     };
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, text));
 }
 
 fn text_list(ev: *Eval, texts: []const []const u8) LuaFailure!Value {
@@ -1352,11 +1410,26 @@ fn text_list(ev: *Eval, texts: []const []const u8) LuaFailure!Value {
     return value.table_value(list);
 }
 
-/// contract(name): the fields and texts of a tool or helper as a table.
+/// contract(name): the fields and texts of a tool or helper as a table; its text is the signature.
 fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
+    const v = lib.arg(args, 0);
+    if (v.kind != .string) return c.failf("{s}(\"read\"): give a tool or helper name", .{c.name()});
+    const name = try text_of(ev, v);
     const out = try new_table(ev);
-    switch (try lookup(c, lib.arg(args, 0))) {
+    const named = lookup(c, name);
+    const callable = switch (named) {
+        .tool => |t| t.nested_refusal == null,
+        .helper => true,
+        .none => false,
+    };
+    if (!callable) {
+        const tool_name = tool_part(name);
+        if (tool_name.len < name.len) return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "contract: unknown tool tools.{s}; ALL_TOOLS lists the tools", .{tool_name}));
+        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "contract: unknown tool or helper {s}; ALL_TOOLS lists the tools, signature(NAME) the helpers", .{name}));
+    }
+    switch (named) {
+        .none => unreachable,
         .tool => |t| {
             const fields = try schema_fields(ev.arena, t.schema_json);
             try put_text(ev, out, "name", try std.fmt.allocPrint(ev.arena, "tools.{s}", .{t.name}));
@@ -1375,7 +1448,8 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
             try put_text(ev, out, "returns", spec.returns);
         },
     }
-    return lib.ret1(ev, value.table_value(out));
+    try put_text(ev, out, "text", try signature_text(ev.arena, named));
+    return lib.ret1(ev, text_result(ev, out));
 }
 
 // ---- processes and checks

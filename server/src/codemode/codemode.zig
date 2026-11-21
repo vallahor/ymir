@@ -143,6 +143,8 @@ const Runner = struct {
     stored: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// The bytes of the keys and values store took in this run.
     stored_bytes: usize = 0,
+    /// The script may name TOOL_CATALOG: setup decodes the catalog for it.
+    catalog_global: bool = true,
 };
 
 /// The bytes store takes in one run, keys and values.
@@ -178,7 +180,7 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
         const refused = try check.check(check.context, arena, calls);
         if (refused.len > 0) return read_ahead(arena, try refusal(arena, "", refused, source.len), options.prefetched);
     }
-    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools };
+    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source) };
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
     const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -189,6 +191,12 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
     };
     if (runner.write_failed) return error.OutOfMemory;
     return report(&runner, end, source);
+}
+
+/// The source names TOOL_CATALOG, or _G that can reach it. A streamed run does not know its whole
+/// source and always decodes the catalog.
+fn names_catalog(source: []const u8) bool {
+    return std.mem.find(u8, source, "TOOL_CATALOG") != null or std.mem.find(u8, source, "_G") != null;
 }
 
 /// True while a policy layer is set: the statements of a streamed run not run yet wait for the
@@ -380,7 +388,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    try helpers.setup(ev, table, runner.tools, read_file);
+    try helpers.setup(ev, table, runner.tools, read_file, runner.catalog_global);
 }
 
 /// How one call was asked for.

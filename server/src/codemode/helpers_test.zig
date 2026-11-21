@@ -258,12 +258,30 @@ test "codemode helpers: fmt, signature and contract" {
         .{ .source = "return signature('pick')", .text = helpers.PICK_USAGE ++ " -> {items, shown, text, total?, truncated}" },
         .{ .source = "return signature('read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
         .{ .source = "return signature('tools.read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
-        .{ .source = "return select(2, pcall(signature, 5))", .text = "signature(\"read\"): give a tool or helper name" },
-        .{ .source = "return select(2, pcall(signature, 'nope'))", .text = "signature(nope): no tool or helper of that name" },
+        .{ .source = "return select(2, pcall(signature, 5))", .text = "unknown tool: 5; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
+        .{ .source = "return select(2, pcall(signature, 'nope'))", .text = "unknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
         .{ .source = "local c = contract('tail') return c.kind..' '..table.concat(c.fields, ',')..' '..tostring(c.positional)", .text = "helper path,n,match,regex false" },
         .{ .source = "local c = contract('lines') return c.kind..' '..#c.fields..' '..tostring(c.positional)", .text = "helper 0 true" },
         .{ .source = "local c = contract('read') return c.kind..' '..c.name..' '..table.concat(c.fields, ',')..' '..table.concat(c.required, ',')", .text = "tool tools.read offset,path path" },
         .{ .source = "return select(2, pcall(contract))", .text = "contract(\"read\"): give a tool or helper name" },
+    });
+}
+
+test "codemode helpers: signature and contract name an unknown tool with the exact discovery text" {
+    try expect_cases(&.{
+        // tools.NAME and async.NAME name the catalog tool; the error shows NAME without the prefix.
+        .{ .source = "return signature('async.read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
+        .{ .source = "return select(2, pcall(signature, 'tools.nope'))", .text = "unknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
+        .{ .source = "return select(2, pcall(signature, 'tools.pick'))", .text = "unknown tool: pick; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
+        // A value that is no string shows as tostring gives it.
+        .{ .source = "return select(2, pcall(signature))", .text = "unknown tool: nil; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
+        // A name with "model" in it, in any case, adds the models sentence.
+        .{ .source = "return select(2, pcall(signature, 'list_Models'))", .text = "unknown tool: list_Models; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. No tool lists models: worker_start{model=\"provider/id\"} refuses an unknown id and names the connected ones. This is a runtime discovery miss; do not replay earlier effects." },
+        // contract has its own miss texts.
+        .{ .source = "return select(2, pcall(contract, 'nope'))", .text = "contract: unknown tool or helper nope; ALL_TOOLS lists the tools, signature(NAME) the helpers" },
+        .{ .source = "return select(2, pcall(contract, 'async.nope'))", .text = "contract: unknown tool tools.nope; ALL_TOOLS lists the tools" },
+        // A contract's text is the signature.
+        .{ .source = "return tostring(contract('read')) == signature('read') and tostring(contract('tail')) == signature('tail')", .text = "true" },
     });
 }
 
@@ -364,7 +382,7 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
 test "codemode helpers: parallel is an unknown name, await and outcome" {
     try expect_cases(&.{
         .{ .source = "return type(parallel)..' '..type(_G.parallel)", .text = "nil nil" },
-        .{ .source = "return select(2, pcall(signature, 'parallel'))", .text = "signature(parallel): no tool or helper of that name" },
+        .{ .source = "return select(2, pcall(signature, 'parallel'))", .text = "unknown tool: parallel; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
         .{ .source = "return select(2, pcall(function() return parallel{} end))", .text = "[string \"codemode\"]:1: attempt to call a nil value (global 'parallel')" },
         .{ .source = "return await(5)..' '..await(function() return 6 end)", .text = "5 6" },
         .{ .source = "return tostring(outcome())", .text = "nil" },

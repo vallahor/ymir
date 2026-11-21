@@ -225,7 +225,6 @@ fn not_run(text: []const u8) bool {
         "attempt to call a nil value (global '",
         "bad argument #1 to 'pcall' (function expected, got nil)",
         "is no tool (field '",
-        "no tool or helper of that name",
     };
     for (MISSING) |m| {
         if (has(text, m)) return true;
