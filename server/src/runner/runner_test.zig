@@ -2169,6 +2169,8 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     var main = try fixture.open();
     defer main.close();
     const schema = @import("../store/schema.zig");
+    const oracle_seed = @import("oracle_seed.zig");
+    const paths = @import("../platform/paths.zig");
     // Main's history: its last request sent these rows (the capture); a later row is not in it.
     {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -2204,20 +2206,32 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    // First the host's note of the capture, then the event for the clients.
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, fixture.out.written(), "\n"), '\n');
+    const Note = struct { method: []const u8, params: oracle_seed.Note };
+    const note = try std.json.parseFromSliceLeaky(Note, arena, lines.next().?, .{ .ignore_unknown_fields = true });
     const Line = struct { params: struct { data: protocol.XOracleData } };
-    const asked = try std.json.parseFromSliceLeaky(Line, arena, std.mem.trimEnd(u8, fixture.out.written(), "\n"), .{ .ignore_unknown_fields = true });
+    const asked = try std.json.parseFromSliceLeaky(Line, arena, lines.next().?, .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(@as(?[]const u8, null), lines.next());
     try testing.expect(!asked.params.data.end);
     try testing.expectEqualStrings("s_1", asked.params.data.session);
     try testing.expectEqual(@as(i64, 1), asked.params.data.generation);
     try testing.expectEqualSlices(i64, &.{call}, asked.params.data.calls);
-    // The seed is the path of a file in its own folder of main's session folder; the file
-    // holds the id of the capture, not the messages. The app starts an oracle only from a
-    // seed file that exists.
-    const separator = [_]u8{std.fs.path.sep};
-    try testing.expect(std.mem.endsWith(u8, asked.params.data.seed, separator ++ "s_1" ++ separator ++ "oracle-1" ++ separator ++ "seed"));
-    var seed_buffer: [32]u8 = undefined;
-    var id_buffer: [32]u8 = undefined;
-    try testing.expectEqualStrings(try std.fmt.bufPrint(&seed_buffer, "s_1#1@{d}", .{fixture.fake.capture_row}), try std.Io.Dir.cwd().readFile(testing.io, asked.params.data.seed, &id_buffer));
+    // The seed is the capture's id, a UUID; the note gives the host the same id with the
+    // generation and the capture row.
+    try testing.expect(oracle_seed.valid_id(asked.params.data.seed));
+    try testing.expectEqualStrings("runner/oracle", note.method);
+    try testing.expectEqualStrings(asked.params.data.seed, note.params.seed);
+    try testing.expectEqual(@as(u32, 1), note.params.generation);
+    try testing.expectEqual(fixture.fake.capture_row, note.params.row);
+    // No file holds the seed: main's session folder has no seed folder.
+    {
+        const folder = try paths.run_file(gpa, .native, fixture.root, .session, "s_1");
+        defer gpa.free(folder);
+        const old_seed = try std.fs.path.join(gpa, &.{ folder, "oracle-1" });
+        defer gpa.free(old_seed);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, old_seed, .{}));
+    }
     fixture.out.clearRetainingCapacity();
     // No second ask while the first waits for its oracle.
     fixture.clock.advance_ns(std.time.ns_per_s);
@@ -2226,7 +2240,6 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
 
     // The fork, as session/fork side oracle writes it: the capture's rows and the setting row.
     {
-        const oracle_seed = @import("oracle_seed.zig");
         const path = try session.db_path(gpa, fixture.root, "o_1");
         defer gpa.free(path);
         var writer = try session.Writer.open(gpa, testing.io, path, "o_1", T0);
@@ -2236,8 +2249,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
         defer db.close();
         try store.ensure(db, schema.in_place.agent_message, &refusal);
         try db.begin_immediate();
-        const capture = oracle_seed.capture_of_file(testing.io, asked.params.data.seed, "s_1").?;
-        try testing.expectEqual(@as(u32, 1), try oracle_seed.write(arena, main.writer.db, db, capture.row, T0));
+        try testing.expectEqual(@as(u32, 1), try oracle_seed.write(arena, main.writer.db, db, note.params.row, T0));
         var value: std.Io.Writer.Allocating = .init(arena);
         try oracle_seed.write_setting(&value.writer, asked.params.data.seed, "s_1", 1);
         var insert = try db.prepare("INSERT INTO setting (key, value, at) VALUES ('x-ymir/oracle', ?1, 1)");
@@ -2295,7 +2307,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     const second = try worker_db.mail_send(main.project_db, .{ .sender = "yw_b", .recipient = "sup:s_1", .text = "which port?", .call = true }, fixture.clock.wall);
     fixture.clock.advance_ns(30 * std.time.ns_per_s);
     try main.oracle_check();
-    try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"generation\":2"));
+    try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"generation\":2,\"asking\""));
     try testing.expectEqual(@as(?u32, 0), try worker_db.oracle_set(main.project_db, "sup:s_1", "o_1", ""));
     fixture.clock.advance_ns(std.time.ns_per_s);
     try oracle.oracle_check();

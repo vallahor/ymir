@@ -80,10 +80,10 @@ pub const Runner = struct {
     /// that its end cancelled: an ask at or below either is dropped.
     oracle_asked: u32 = 0,
     oracle_cancelled: u32 = 0,
-    /// The seed (the seed file's path) of the asked generation while it is current: the one
-    /// seed that session/fork side oracle takes.
-    oracle_seed: [oracle_seed.SEED_PATH_BYTES_MAX]u8 = undefined,
-    oracle_seed_len: u16 = 0,
+    /// The capture of the asked generation while it is current: its id, the one seed that
+    /// session/fork side oracle takes, and its row in main's history (0: no current capture).
+    oracle_seed: oracle_seed.Id = undefined,
+    oracle_row: i64 = 0,
     /// The oracle session whose runner the host started for this main, and its generation:
     /// the end of that generation stops it.
     oracle_session: [18]u8 = undefined,
@@ -258,7 +258,11 @@ fn send(h: *Host, slot: u32, line: []const u8) bool {
 }
 
 /// The notifications a runner sends to the host.
-const RunnerNote = enum { @"runner/ready", @"runner/failed", event };
+const RunnerNote = enum { @"runner/ready", @"runner/failed", @"runner/oracle", event };
+
+comptime {
+    std.debug.assert(std.mem.eql(u8, @tagName(RunnerNote.@"runner/oracle"), oracle_seed.NOTE_METHOD));
+}
 
 /// One line of the runner: an event, runner/ready, runner/failed, a reply to a forwarded
 /// request, or a request for the clients.
@@ -299,6 +303,10 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
         }
         return;
     }
+    if (note == .@"runner/oracle") {
+        oracle_note(h, slot, host.object_members(list, "params", &params_buffer));
+        return;
+    }
     if (note == .event) {
         const params = host.object_members(list, "params", &params_buffer);
         // A negative seq is no seq: the event is not durable.
@@ -315,9 +323,28 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     ask(h, slot, id_member.value, method, params_value);
 }
 
-/// `x-ymir/oracle` of a main session (runner `slot`): an ask (`end: false`) of a new
-/// generation makes its seed the current capture, which the app forks with session/fork side
-/// oracle; an end cancels its generation and stops its oracle. The clients get the event.
+/// `runner/oracle {seed, generation, row}` of a main session (runner `slot`): the capture of
+/// an ask of a new generation is the current one, which the app forks with session/fork side
+/// oracle. It replaces the capture of an older ask. An ask at or below an earlier ask or end
+/// is dropped.
+fn oracle_note(h: *Host, slot: u32, params: []const Member) void {
+    const seed = host.string_member(h, params, "seed") orelse return;
+    if (!oracle_seed.valid_id(seed)) return;
+    const generation_value = host.int_member(params, "generation") orelse return;
+    if (generation_value < 1 or generation_value > std.math.maxInt(u32)) return;
+    const generation: u32 = @intCast(generation_value);
+    const row = host.int_member(params, "row") orelse return;
+    if (row < 1) return;
+    const entry = &h.runners[slot];
+    if (generation <= entry.oracle_asked or generation <= entry.oracle_cancelled) return;
+    entry.oracle_asked = generation;
+    @memcpy(&entry.oracle_seed, seed);
+    entry.oracle_row = row;
+}
+
+/// `x-ymir/oracle` of a main session (runner `slot`): an end cancels its generation and stops
+/// its oracle. An ask (`end: false`) changes nothing here: its capture came in the note before
+/// it. The clients get the event.
 fn oracle_event(h: *Host, slot: u32, line: []const u8) void {
     var list_buffer: [host.MEMBERS_MAX]Member = undefined;
     const list = members_module.members(line, &list_buffer) catch return;
@@ -326,42 +353,30 @@ fn oracle_event(h: *Host, slot: u32, line: []const u8) void {
     var data_buffer: [host.MEMBERS_MAX]Member = undefined;
     const data = host.object_members(params, "data", &data_buffer);
     const end = members_module.find(data, "end") orelse return;
+    if (end.kind != .true) return;
     const generation_value = host.int_member(data, "generation") orelse return;
     if (generation_value < 1 or generation_value > std.math.maxInt(u32)) return;
     const generation: u32 = @intCast(generation_value);
     const entry = &h.runners[slot];
-    switch (end.kind) {
-        .true => {
-            entry.oracle_cancelled = @max(entry.oracle_cancelled, generation);
-            if (entry.oracle_asked <= entry.oracle_cancelled) entry.oracle_seed_len = 0;
-            // Main's runner gave the unanswered calls back before this event: the oracle
-            // stops now, not at the idle check.
-            if (entry.oracle_session_len == 0 or entry.oracle_generation > generation) return;
-            const oracle = entry.oracle_session[0..entry.oracle_session_len];
-            entry.oracle_session_len = 0;
-            if (runner_of(h, oracle)) |oracle_slot| gone(h, oracle_slot, "the oracle ended", false);
-        },
-        .false => {
-            if (generation <= entry.oracle_asked or generation <= entry.oracle_cancelled) return;
-            const seed = host.string_member(h, data, "seed") orelse return;
-            if (seed.len == 0 or seed.len > entry.oracle_seed.len) return;
-            entry.oracle_asked = generation;
-            @memcpy(entry.oracle_seed[0..seed.len], seed);
-            entry.oracle_seed_len = @intCast(seed.len);
-        },
-        else => {},
-    }
+    entry.oracle_cancelled = @max(entry.oracle_cancelled, generation);
+    if (entry.oracle_asked <= entry.oracle_cancelled) entry.oracle_row = 0;
+    // Main's runner gave the unanswered calls back before this event: the oracle stops now,
+    // not at the idle check.
+    if (entry.oracle_session_len == 0 or entry.oracle_generation > generation) return;
+    const oracle = entry.oracle_session[0..entry.oracle_session_len];
+    entry.oracle_session_len = 0;
+    if (runner_of(h, oracle)) |oracle_slot| gone(h, oracle_slot, "the oracle ended", false);
 }
 
-/// The generation of `seed` when it is main's current capture: main's runner is live, its
-/// last ask published `seed`, no end cancelled it and no oracle of it started. Null: the
-/// fork gets `invalid_params`.
-pub fn oracle_capture(h: *Host, main: []const u8, seed: []const u8) ?u32 {
+/// The capture of `seed` when it is main's current one: main's runner is live, its last ask
+/// named `seed`, no end cancelled it and no oracle of it started. Null: the fork gets
+/// `invalid_params`.
+pub fn oracle_capture(h: *Host, main: []const u8, seed: []const u8) ?oracle_seed.Capture {
     const slot = runner_of(h, main) orelse return null;
     const entry = &h.runners[slot];
-    if (entry.oracle_seed_len == 0 or !std.mem.eql(u8, entry.oracle_seed[0..entry.oracle_seed_len], seed)) return null;
+    if (entry.oracle_row == 0 or !std.mem.eql(u8, &entry.oracle_seed, seed)) return null;
     if (!oracle_wanted(h, main, entry.oracle_asked)) return null;
-    return entry.oracle_asked;
+    return .{ .generation = entry.oracle_asked, .row = entry.oracle_row };
 }
 
 /// The oracle fork of `generation` may start: main's runner is live, `generation` is its

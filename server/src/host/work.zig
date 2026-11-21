@@ -67,7 +67,7 @@ pub const Side = enum { fork, btw, oracle };
 
 /// Why a fork was not written: a refusal before any file, or a failed step.
 pub const ForkError = store.OpenError || oracle_seed.WriteError || std.Io.Writer.Error ||
-    std.Io.Dir.CreateDirPathError || error{ NoSource, TargetExists, FolderExists, NoCapture };
+    std.Io.Dir.CreateDirPathError || error{ NoSource, TargetExists, FolderExists };
 
 /// The end of a fork job on the pool.
 pub const ForkOutcome = union(enum) { written, failed: ForkError };
@@ -96,8 +96,10 @@ pub const ForkJob = struct {
     now_ms: i64 = 0,
     /// Null: the pool has not run the job yet.
     outcome: ?ForkOutcome = null,
-    /// The oracle generation of the seed of an oracle fork.
+    /// The oracle generation of the seed of an oracle fork, and the row of its capture in
+    /// main's history.
     generation: u32 = 0,
+    row: i64 = 0,
 };
 
 fn same_client(job_client: Ref, ref: Ref) bool {
@@ -407,8 +409,8 @@ fn publish(h: *Host, job: *SnapshotJob) void {
 // Forks.
 
 /// session/fork {session, root?, side?, seed?, cwd?}: a new session from the history of
-/// `session` (fork, btw), or for side oracle one whose history is the capture that the seed
-/// file `seed` names (main's current one), written off the loop before its runner starts. `before_item` "" is the whole history, as no `before_item`; another
+/// `session` (fork, btw), or for side oracle one whose history is the capture with id `seed`
+/// (main's current one), written off the loop before its runner starts. `before_item` "" is the whole history, as no `before_item`; another
 /// value and `through_turn` are not served yet.
 pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []const Member, known: ?u32) void {
     const side_name = host.string_member(h, params, "side") orelse "";
@@ -439,10 +441,10 @@ pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []co
         return;
     };
     const index = known orelse from_index;
-    const generation: u32 = if (side == .oracle) runners.oracle_capture(h, parent, seed) orelse {
+    const capture: oracle_seed.Capture = if (side == .oracle) runners.oracle_capture(h, parent, seed) orelse {
         host.reply_error(h, ref, id, .invalid_params, "seed: not the current capture of the session");
         return;
-    } else 0;
+    } else .{ .generation = 0, .row = 0 };
     fork_submit(h, ref, id, .{
         .parent = parent,
         .side = side,
@@ -450,7 +452,8 @@ pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []co
         .index = index,
         .from_index = from_index,
         .cwd = host.work_dir(h, params, h.projects.items[index].root),
-        .generation = generation,
+        .generation = capture.generation,
+        .row = capture.row,
     });
 }
 
@@ -463,6 +466,7 @@ const ForkOrder = struct {
     from_index: u32,
     cwd: []const u8,
     generation: u32 = 0,
+    row: i64 = 0,
 };
 
 /// Starts the fork job of `order`.
@@ -514,6 +518,7 @@ fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
         .io = h.io,
         .client = ref,
         .generation = order.generation,
+        .row = order.row,
         .project = index,
         .side = side,
         .buffer = buffer,
@@ -637,10 +642,11 @@ fn fork_write(job: *ForkJob) ForkError!void {
             try insert.bind_int(2, backend.column_int(1));
             _ = try insert.step();
         }
-        const capture = oracle_seed.capture_of_file(job.io, job.seed, job.parent) orelse return error.NoCapture;
+        // oracle_capture gave a row of main's history.
+        std.debug.assert(job.row > 0);
         var arena_state: std.heap.ArenaAllocator = .init(job.gpa);
         defer arena_state.deinit();
-        _ = try oracle_seed.write(arena_state.allocator(), source, db, capture.row, job.now_ms);
+        _ = try oracle_seed.write(arena_state.allocator(), source, db, job.row, job.now_ms);
         var value: std.Io.Writer.Allocating = .init(job.gpa);
         defer value.deinit();
         try oracle_seed.write_setting(&value.writer, job.seed, job.parent, job.generation);

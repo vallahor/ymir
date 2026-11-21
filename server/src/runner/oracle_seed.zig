@@ -1,12 +1,12 @@
 //! The seed of an oracle: the capture of main's last provider request. Main's agent keeps
 //! the capture in memory as the newest `agent_message` row of that request (its history is
-//! the rows up to it, after the last fold). Main writes the capture's id in a seed file of its
-//! own folder in main's session folder and publishes `x-ymir/oracle` with the file's path: the
-//! app starts an oracle only from a seed file that exists, and removes the file and its folder
-//! after the oracle's import. `session/fork {side: oracle, seed: path}` reads the id and
-//! writes the messages of the capture as the oracle's `agent_message` rows and the setting row
-//! `x-ymir/oracle`, in one transaction. The oracle's runner reads the setting and its own rows;
-//! it never reads the seed again.
+//! the rows up to it, after the last fold: the request as it was built, stubs included). At
+//! an ask, main's runner gives the capture a new id (a version 4 UUID), sends the host the
+//! note `runner/oracle {seed, generation, row}` and then publishes `x-ymir/oracle` with the id
+//! as `seed`. The host keeps main's newest capture in memory; no file holds a seed.
+//! `session/fork {side: oracle, seed: id}` takes that capture and writes its messages as the
+//! oracle's `agent_message` rows and the setting row `x-ymir/oracle`, in one transaction. The
+//! oracle's runner reads the setting and its own rows; it never reads the seed again.
 //!
 //! A consultant with `context=full` is seeded the same way from its caller's whole history
 //! (`write_context`): its runner reads the rows as its own history.
@@ -20,12 +20,9 @@ const Message = @import("../providers/types.zig").Message;
 
 /// The setting row of an oracle session: `{seed, source, generation}`.
 pub const SETTING_KEY = "x-ymir/oracle";
-/// The most bytes of a capture id: `<source>#<generation>@<row>`.
-pub const ID_BYTES_MAX = 80;
-/// The most bytes of a seed file's path.
-pub const SEED_PATH_BYTES_MAX = 1024;
-/// The name of a seed file; its folder is `oracle-<generation>` in main's session folder.
-pub const SEED_FILE = "seed";
+/// The bytes of a capture id: the text of a UUID.
+pub const ID_BYTES = 36;
+pub const Id = [ID_BYTES]u8;
 
 /// A capture of main's history: the generation of the oracle cycle and the newest row of the
 /// last request.
@@ -34,44 +31,59 @@ pub const Capture = struct {
     row: i64,
 };
 
-/// The id of capture `capture` of main session `source`, in `buffer`.
-pub fn capture_id(buffer: *[ID_BYTES_MAX]u8, source: []const u8, capture: Capture) error{NoSpaceLeft}![]const u8 {
-    return std.fmt.bufPrint(buffer, "{s}#{d}@{d}", .{ source, capture.generation, capture.row });
+/// The id of a new capture: the text of a version 4 UUID made from `random`.
+pub fn capture_id(random: [16]u8) Id {
+    var bytes = random;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = "0123456789abcdef";
+    var id: Id = undefined;
+    var at: usize = 0;
+    for (bytes, 0..) |byte, index| {
+        if (index == 4 or index == 6 or index == 8 or index == 10) {
+            id[at] = '-';
+            at += 1;
+        }
+        id[at] = hex[byte >> 4];
+        id[at + 1] = hex[byte & 0x0f];
+        at += 2;
+    }
+    std.debug.assert(at == ID_BYTES);
+    return id;
 }
 
-/// The capture of id `id` of main session `source`; null: not an id of `source`.
-pub fn capture_of(id: []const u8, source: []const u8) ?Capture {
-    if (id.len <= source.len + 1 or !std.mem.startsWith(u8, id, source) or id[source.len] != '#') return null;
-    const rest = id[source.len + 1 ..];
-    const at = std.mem.findScalar(u8, rest, '@') orelse return null;
-    const generation = std.fmt.parseInt(u32, rest[0..at], 10) catch return null;
-    const row = std.fmt.parseInt(i64, rest[at + 1 ..], 10) catch return null;
-    if (generation == 0 or row <= 0) return null;
-    return .{ .generation = generation, .row = row };
+/// True when `text` has the form of a capture id: UUID text in lowercase hex.
+pub fn valid_id(text: []const u8) bool {
+    if (text.len != ID_BYTES) return false;
+    for (text, 0..) |char, index| {
+        const dash = index == 8 or index == 13 or index == 18 or index == 23;
+        if (dash) {
+            if (char != '-') return false;
+        } else switch (char) {
+            '0'...'9', 'a'...'f' => {},
+            else => return false,
+        }
+    }
+    return true;
 }
 
-pub const SeedFileError = error{ TooLong, Unwritable };
+/// The method of the note that tells the host of a new capture of main. Only the host reads
+/// it; the clients get `x-ymir/oracle`.
+pub const NOTE_METHOD = "runner/oracle";
 
-/// Writes the seed file of capture `capture` of main session `source`:
-/// `<session_folder>/oracle-<generation>/seed`, which holds the capture id. Returns its path
-/// in `buffer`.
-pub fn write_seed_file(io: std.Io, buffer: *[SEED_PATH_BYTES_MAX]u8, session_folder: []const u8, source: []const u8, capture: Capture) SeedFileError![]const u8 {
-    var id_buffer: [ID_BYTES_MAX]u8 = undefined;
-    const id = capture_id(&id_buffer, source, capture) catch return error.TooLong;
-    const separator = std.fs.path.sep;
-    const path = std.fmt.bufPrint(buffer, "{s}{c}oracle-{d}{c}" ++ SEED_FILE, .{ session_folder, separator, capture.generation, separator }) catch return error.TooLong;
-    const cwd = std.Io.Dir.cwd();
-    cwd.createDirPath(io, std.fs.path.dirname(path).?) catch return error.Unwritable;
-    cwd.writeFile(io, .{ .sub_path = path, .data = id }) catch return error.Unwritable;
-    return path;
-}
+/// The params of the note: the capture id, the generation of the ask and the capture row.
+pub const Note = struct {
+    seed: []const u8,
+    generation: u32,
+    row: i64,
+};
 
-/// The capture that the seed file at `path` names for main session `source`. Null: no such
-/// file, or its text is not a capture id of `source`.
-pub fn capture_of_file(io: std.Io, path: []const u8, source: []const u8) ?Capture {
-    var buffer: [ID_BYTES_MAX]u8 = undefined;
-    const id = std.Io.Dir.cwd().readFile(io, path, &buffer) catch return null;
-    return capture_of(id, source);
+/// Writes the note of `note`, with its LF.
+pub fn write_note(w: *std.Io.Writer, note: Note) codec.EncodeError!void {
+    std.debug.assert(valid_id(note.seed));
+    try w.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"" ++ NOTE_METHOD ++ "\",\"params\":");
+    try codec.encode(w, note);
+    try w.writeAll("}\n");
 }
 
 pub const WriteError = sqlite.Error || error{ OutOfMemory, BadRow, TooLarge };
@@ -244,31 +256,24 @@ fn put_setting(db: sqlite.Db, value: []const u8) !void {
     _ = try statement.step();
 }
 
-test "oracle seed: a capture id names its source, generation and row; another session's id is refused" {
-    var buffer: [ID_BYTES_MAX]u8 = undefined;
-    const id = try capture_id(&buffer, "s_main", .{ .generation = 3, .row = 42 });
-    try testing.expectEqualStrings("s_main#3@42", id);
-    try testing.expectEqual(Capture{ .generation = 3, .row = 42 }, capture_of(id, "s_main").?);
-    try testing.expectEqual(@as(?Capture, null), capture_of(id, "s_other"));
-    try testing.expectEqual(@as(?Capture, null), capture_of("s_main#0@42", "s_main"));
-    try testing.expectEqual(@as(?Capture, null), capture_of("s_main#3", "s_main"));
+test "oracle seed: a capture id is the text of a version 4 UUID" {
+    const zeros = capture_id(@splat(0));
+    try testing.expectEqualStrings("00000000-0000-4000-8000-000000000000", &zeros);
+    const ones = capture_id(@splat(0xff));
+    try testing.expectEqualStrings("ffffffff-ffff-4fff-bfff-ffffffffffff", &ones);
+    try testing.expect(valid_id(&ones));
+    // Not the form of an id: another length, an upper-case digit, a dash out of place.
+    try testing.expect(!valid_id("s_main#3@42"));
+    try testing.expect(!valid_id("FFFFFFFF-ffff-4fff-bfff-ffffffffffff"));
+    try testing.expect(!valid_id("ffffffff0ffff-4fff-bfff-ffffffffffff"));
 }
 
-test "oracle seed: a seed file in its own folder of the session folder holds the capture id" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var folder_buffer: [64]u8 = undefined;
-    const folder = try std.fmt.bufPrint(&folder_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    var path_buffer: [SEED_PATH_BYTES_MAX]u8 = undefined;
-    const path = try write_seed_file(testing.io, &path_buffer, folder, "s_main", .{ .generation = 2, .row = 7 });
-    try testing.expect(std.mem.endsWith(u8, path, "oracle-2" ++ [_]u8{std.fs.path.sep} ++ SEED_FILE));
-    var text_buffer: [ID_BYTES_MAX]u8 = undefined;
-    try testing.expectEqualStrings("s_main#2@7", try tmp.dir.readFile(testing.io, "oracle-2/" ++ SEED_FILE, &text_buffer));
-    try testing.expectEqual(Capture{ .generation = 2, .row = 7 }, capture_of_file(testing.io, path, "s_main").?);
-    // Another session's file, or no file: no capture.
-    try testing.expectEqual(@as(?Capture, null), capture_of_file(testing.io, path, "s_other"));
-    try tmp.dir.deleteFile(testing.io, "oracle-2/" ++ SEED_FILE);
-    try testing.expectEqual(@as(?Capture, null), capture_of_file(testing.io, path, "s_main"));
+test "oracle seed: the note tells the host the capture id, the generation and the row" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const seed = capture_id(@splat(0));
+    try write_note(&out.writer, .{ .seed = &seed, .generation = 2, .row = 7 });
+    try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"runner/oracle\",\"params\":{\"seed\":\"00000000-0000-4000-8000-000000000000\",\"generation\":2,\"row\":7}}\n", out.written());
 }
 
 test "oracle seed: the oracle's rows are the messages up to the capture row, with main's window" {
@@ -313,8 +318,9 @@ test "oracle seed: the setting is {seed, source, generation}; no row or invalid 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var value: std.Io.Writer.Allocating = .init(arena);
-    try write_setting(&value.writer, "s_main#2@7", "s_main", 2);
-    try testing.expectEqualStrings("{\"seed\":\"s_main#2@7\",\"source\":\"s_main\",\"generation\":2}", value.written());
+    const seed = "00000000-0000-4000-8000-000000000000";
+    try write_setting(&value.writer, seed, "s_main", 2);
+    try testing.expectEqualStrings("{\"seed\":\"" ++ seed ++ "\",\"source\":\"s_main\",\"generation\":2}", value.written());
     var db = try memory_db();
     defer db.close();
     try testing.expectEqual(@as(?Import, null), try setting_of(arena, db));
@@ -323,7 +329,7 @@ test "oracle seed: the setting is {seed, source, generation}; no row or invalid 
     try put_setting(db, value.written());
     const report = (try setting_of(arena, db)).?;
     try testing.expect(report.ok);
-    try testing.expectEqualStrings("s_main#2@7", report.seed);
+    try testing.expectEqualStrings(seed, report.seed);
     try testing.expectEqualStrings("s_main", report.source);
     try testing.expectEqual(@as(i64, 2), report.generation);
 }
