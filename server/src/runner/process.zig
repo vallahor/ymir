@@ -59,6 +59,7 @@ const worker_wire = @import("../workers/wire.zig");
 const limit_module = @import("../workers/limit.zig");
 const WorkerRun = @import("../workers/run.zig").Run;
 const Coordination = @import("coordination.zig").Coordination;
+const oracle_seed = @import("oracle_seed.zig");
 const worker_tools = @import("../workers/tools.zig");
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend ymir|claude-code|fake] [--cwd DIR] [--state DIR]\n";
@@ -71,6 +72,8 @@ const AGENT_TOKEN: loop_module.Token = 2;
 /// While the turn waits for the agent's thread, the loop also looks again after this long, so
 /// a lost wake costs at most this delay.
 const AGENT_POLL_NS: u64 = 100 * std.time.ns_per_ms;
+/// The loop wakes this often while the runner has an oracle check to make.
+const ORACLE_CHECK_NS: u64 = @as(u64, runner_module.ORACLE_CHECK_MS) * std.time.ns_per_ms;
 const EVENTS_MAX = 16;
 /// The head of what the worktree copy skipped, in a worker's first prompt.
 const WORKTREE_NOTICE_PREFIX = "[ymir worktree] not copied: ";
@@ -205,7 +208,9 @@ fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun)
 
 /// Opens the coordination tools of the runner: always for a worker, for a session when its
 /// project has project.db (the host serves the requests of a project whose scheduler is
-/// open). False: the runner has none; a failure is logged.
+/// open). An oracle session acts for its main session (`sup:<main>`) with the oracle role:
+/// its replies come from main and main hears them. False: the runner has none; a failure is
+/// logged.
 fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, layout: *const paths.StateLayout, root: []const u8, launch: []const u8, session_id: []const u8, worker_run: ?WorkerRun) bool {
     const os = paths.Os.native;
     const project_db = paths.project_file(arena, os, root, .project_db) catch return false;
@@ -219,6 +224,11 @@ fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: st
         .policy = run_row.policy,
         .role = caller_role_of(run_row.agent),
         .plan = run_row.plan,
+    } else if (oracle_source_of(arena, root, session_id)) |source| .{
+        .id = std.fmt.allocPrint(arena, "sup:{s}", .{source}) catch return false,
+        .session = session_id,
+        .cwd = root,
+        .role = .oracle,
     } else .{
         .id = std.fmt.allocPrint(arena, "sup:{s}", .{session_id}) catch return false,
         .session = session_id,
@@ -233,6 +243,15 @@ fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: st
         return false;
     };
     return true;
+}
+
+/// Main's session id when session `session_id` is an oracle; null: it is not, or its
+/// session.db does not open yet.
+fn oracle_source_of(arena: std.mem.Allocator, root: []const u8, session_id: []const u8) ?[]const u8 {
+    const db_path = session.db_path(arena, root, session_id) catch return null;
+    const source = oracle_seed.source_of(arena, db_path) orelse return null;
+    if (!runner_module.valid_session_id(source)) return null;
+    return source;
 }
 
 /// Runs the runner until stdin ends. `args` follow `--run`. Returns the exit code.
@@ -542,6 +561,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
                 timeout = @as(u64, @intCast(wait_ms)) * std.time.ns_per_ms;
             };
         }
+        if (runner.oracle_wants_check()) timeout = @min(timeout orelse ORACLE_CHECK_NS, ORACLE_CHECK_NS);
         for (try loop.wait(&events, timeout)) |ready| {
             if (ready.token != STDIN_TOKEN) continue;
             ended = try input.read(&reader);
@@ -555,6 +575,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         if (runner.wants_step()) runner.step() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             // The runner already sent the failure as an error status.
+            else => {},
+        };
+        runner.oracle_check() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
             else => {},
         };
         out.flush() catch return 1;

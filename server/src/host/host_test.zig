@@ -76,6 +76,9 @@ const LineIn = struct {
 const StubStarter = struct {
     runner_fd: std.atomic.Value(c.fd_t) = .init(-1),
     starts: std.atomic.Value(u32) = .init(0),
+    /// The session of the last start; read after `starts` changes.
+    session: [32]u8 = undefined,
+    session_len: usize = 0,
 
     const vtable: host.Starter.VTable = .{ .start = start };
 
@@ -91,7 +94,9 @@ const StubStarter = struct {
         host.fd_module.set_cloexec(pair[0]) catch return null;
         const ready = "{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":{\"session\":\"s_1\",\"last_seq\":0}}\n";
         _ = c.write(pair[1], ready, ready.len);
-        _ = request;
+        const length = @min(request.session.len, self.session.len);
+        @memcpy(self.session[0..length], request.session[0..length]);
+        self.session_len = length;
         self.runner_fd.store(pair[1], .release);
         _ = self.starts.fetchAdd(1, .acq_rel);
         return .{ .fd = pair[0], .process = false };
@@ -411,4 +416,142 @@ test "host workers: a start request row gets its reply row through the host's be
     try testing.expectEqual(@as(u8, 0), code);
     // A stopped host takes its bell row away.
     try testing.expectEqual(@as(usize, 0), (try db_module.bell_ports(db, requests.HOST, &ports_buffer)).len);
+}
+
+test "host oracle: a main's ask forks its oracle with the seed and starts its runner; the end only fans out" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const store = @import("../store/store.zig");
+    const metric = @import("../metric.zig");
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yo_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const root = try paths.real_path(gpa, io, base);
+    defer gpa.free(root);
+    const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
+    defer gpa.free(listen_dir);
+
+    // Main's session file, with the backend row its runner writes at the first open.
+    {
+        const path = try session_module.db_path(gpa, root, SESSION);
+        defer gpa.free(path);
+        var writer = try session_module.Writer.open(gpa, io, path, SESSION, 1);
+        writer.close();
+        var refusal: store.Refusal = .{};
+        var db = try store.open(.session, path, .read_write, &refusal);
+        defer db.close();
+        try db.exec("INSERT INTO setting (key, value, at) VALUES ('x-ymir/backend', '\"fake\"', 1)");
+    }
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n");
+    _ = try client.expect("\"id\":1,");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/subscribe\",\"params\":{\"session\":\"s_1\",\"after_seq\":0,\"snapshot\":\"none\"}}\n");
+    _ = try client.expect("\"id\":2,");
+
+    // Main's runner starts for a request.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}\n");
+    for (0..500) |_| {
+        if (stub.runner_fd.load(.acquire) >= 0) break;
+        sleep_ms(10);
+    }
+    var main: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
+    try testing.expect(main.fd >= 0);
+    defer host.fd_module.close(main.fd);
+    const forwarded = try main.expect("\"method\":\"session/read\"");
+    const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
+    var id_end = id_start;
+    while (id_end < forwarded.len and forwarded[id_end] >= '0' and forwarded[id_end] <= '9') id_end += 1;
+    var reply_buffer: [128]u8 = undefined;
+    try main.send(try std.fmt.bufPrint(&reply_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{forwarded[id_start..id_end]}));
+    _ = try client.expect("\"id\":3,");
+
+    // The ask: the subscriber gets the event; the host forks the oracle and starts its runner.
+    const seed = "{\"type\":\"session\",\"oracleSeedVersion\":1,\"source\":\"s_1\",\"generation\":1,\"id\":\"s_1#1\",\"messages\":[]}";
+    const ask = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"type\":\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{\"end\":false,\"session\":\"s_1\",\"seed\":" ++
+        "\"{\\\"type\\\":\\\"session\\\",\\\"oracleSeedVersion\\\":1,\\\"source\\\":\\\"s_1\\\",\\\"generation\\\":1,\\\"id\\\":\\\"s_1#1\\\",\\\"messages\\\":[]}\"" ++
+        ",\"generation\":1,\"asking\":false,\"calls\":[7]}}}";
+    const sent = std.Io.Clock.awake.now(io);
+    try main.send(ask ++ "\n");
+    try testing.expectEqualStrings(ask, try client.expect("x-ymir/oracle"));
+    for (0..6000) |_| {
+        if (stub.starts.load(.acquire) >= 2) break;
+        sleep_ms(5);
+    }
+    try testing.expectEqual(@as(u32, 2), stub.starts.load(.acquire));
+    const started_ns = sent.durationTo(std.Io.Clock.awake.now(io)).nanoseconds;
+    try metric.line("[metric] oracle fork: from the ask event to the oracle's runner start {d:.3} us", .{@as(f64, @floatFromInt(started_ns)) / 1000.0});
+    const oracle_fd = stub.runner_fd.load(.acquire);
+    defer host.fd_module.close(oracle_fd);
+    const oracle_session = stub.session[0..stub.session_len];
+    try testing.expect(std.mem.startsWith(u8, oracle_session, "o_"));
+    {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const path = try session_module.db_path(arena, root, oracle_session);
+        var refusal: store.Refusal = .{};
+        var db = try store.open(.session, path, .read_write, &refusal);
+        defer db.close();
+        var statement = try db.prepare("SELECT value FROM setting WHERE key = ?1");
+        defer statement.finalize();
+        try statement.bind_text(1, "x-ymir/oracle");
+        try testing.expect(try statement.step());
+        const Setting = struct { seed: []const u8, source: []const u8 };
+        const setting = try std.json.parseFromSliceLeaky(Setting, arena, statement.column_text(0), .{});
+        try testing.expectEqualStrings(seed, setting.seed);
+        try testing.expectEqualStrings("s_1", setting.source);
+        statement.reset();
+        try statement.bind_text(1, "x-ymir/backend");
+        try testing.expect(try statement.step());
+        try testing.expectEqualStrings("\"fake\"", statement.column_text(0));
+    }
+
+    // The end: the subscriber gets it; the host forks nothing.
+    const end = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"type\":\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:01.000Z\",\"data\":{\"end\":true,\"session\":\"s_1\",\"seed\":\"\",\"generation\":1,\"asking\":false,\"calls\":[]}}}";
+    try main.send(end ++ "\n");
+    try testing.expectEqualStrings(end, try client.expect("x-ymir/oracle"));
+    sleep_ms(50);
+    try testing.expectEqual(@as(u32, 2), stub.starts.load(.acquire));
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
 }

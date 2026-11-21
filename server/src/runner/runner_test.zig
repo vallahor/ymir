@@ -1365,3 +1365,139 @@ test "runner: the plugin methods of a runner with no plugins are unsupported" {
     defer testing.allocator.free(reply);
     try testing.expect(count(reply, "this runner has no plugins") == 1);
 }
+
+test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; main ends the cycle" {
+    const gpa = testing.allocator;
+    const worker_db = @import("../workers/db.zig");
+    const transcript = @import("../agent/transcript.zig");
+    const MessageLog = @import("message_log.zig").MessageLog;
+    const store = @import("../store/store.zig");
+    const metric = @import("../metric.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var main = try fixture.open();
+    defer main.close();
+    // Main's history: the seed of the oracle.
+    {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        var refusal: store.Refusal = .{};
+        try store.ensure(main.writer.db, @import("../store/schema.zig").in_place.agent_message, &refusal);
+        var message_log: MessageLog = .{ .db = main.writer.db };
+        const rows = try transcript.rows_of(arena_state.allocator(), .{ .role = .user, .blocks = &.{.{ .text = "use project.db for the runs" }} }, null, .{}, 1);
+        for (rows) |row| try testing.expect(message_log.log().append_fn.?(&message_log, T0, row, 0) != null);
+    }
+    // A turn runs: main is busy (the test does not step it).
+    try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
+    try testing.expect(main.busy());
+    const call = try worker_db.mail_send(main.project_db, .{ .sender = "yw_a", .recipient = "sup:s_1", .text = "which db?", .call = true }, T0);
+    fixture.out.clearRetainingCapacity();
+
+    // Before the 30 s mark: no ask.
+    try main.oracle_check();
+    fixture.clock.advance_ns(29 * std.time.ns_per_s);
+    try main.oracle_check();
+    try testing.expectEqual(@as(usize, 0), count(fixture.out.written(), "x-ymir/oracle"));
+
+    // At the mark: one ask with the seed and the call.
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    const mark = std.Io.Clock.awake.now(testing.io);
+    try main.oracle_check();
+    const asked_ns = mark.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Line = struct { params: struct { data: protocol.XOracleData } };
+    const asked = try std.json.parseFromSliceLeaky(Line, arena, std.mem.trimEnd(u8, fixture.out.written(), "\n"), .{ .ignore_unknown_fields = true });
+    try testing.expect(!asked.params.data.end);
+    try testing.expectEqualStrings("s_1", asked.params.data.session);
+    try testing.expectEqual(@as(i64, 1), asked.params.data.generation);
+    try testing.expectEqualSlices(i64, &.{call}, asked.params.data.calls);
+    fixture.out.clearRetainingCapacity();
+    // No second ask while the first waits for its oracle.
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.oracle_check();
+    try testing.expectEqual(@as(usize, 0), count(fixture.out.written(), "x-ymir/oracle"));
+
+    // The fork: an empty session with the seed row, as session/fork side oracle writes it.
+    {
+        const path = try session.db_path(gpa, fixture.root, "o_1");
+        defer gpa.free(path);
+        var writer = try session.Writer.open(gpa, testing.io, path, "o_1", T0);
+        writer.close();
+        var refusal: store.Refusal = .{};
+        var db = try store.open(.session, path, .read_write, &refusal);
+        defer db.close();
+        var value: std.Io.Writer.Allocating = .init(arena);
+        try std.json.Stringify.value(.{ .seed = asked.params.data.seed, .source = "s_1" }, .{}, &value.writer);
+        var insert = try db.prepare("INSERT INTO setting (key, value, at) VALUES ('x-ymir/oracle', ?1, 1)");
+        defer insert.finalize();
+        try insert.bind_text(1, value.written());
+        _ = try insert.step();
+    }
+    var oracle_fake: FakeAgent = .init(gpa);
+    defer oracle_fake.deinit();
+    var oracle_out: std.Io.Writer.Allocating = .init(gpa);
+    defer oracle_out.deinit();
+    var oracle_options = fixture.options(fixture.root, null);
+    oracle_options.session = "o_1";
+    oracle_options.agent = oracle_fake.agent();
+    var oracle = try Runner.open(gpa, testing.io, &oracle_out.writer, oracle_options);
+    defer oracle.close();
+    const forked_ns = mark.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds;
+    try metric.line("[metric] oracle from the 30 s mark (fake clock): ask {d:.3} us, oracle open with its handler row {d:.3} us", .{ @as(f64, @floatFromInt(asked_ns)) / 1000.0, @as(f64, @floatFromInt(forked_ns)) / 1000.0 });
+    // The oracle imported main's history and handles main's calls.
+    try testing.expect(std.mem.find(u8, oracle.oracle_import, "\"ok\":true") != null);
+    try testing.expect(std.mem.find(u8, oracle.oracle_import, "\"source\":\"s_1\"") != null);
+    try testing.expectEqualStrings("s_1", oracle.oracle_source);
+    {
+        var statement = try oracle.writer.db.prepare("SELECT count(*) FROM agent_message");
+        defer statement.finalize();
+        _ = try statement.step();
+        try testing.expectEqual(@as(i64, 1), statement.column_int(0));
+    }
+    var handler_buffer: [64]u8 = undefined;
+    try testing.expectEqualStrings("o_1", (try worker_db.oracle_handler(main.project_db, &handler_buffer, "sup:s_1")).?);
+
+    // The oracle takes the call into a turn; main sees it routed, not waiting.
+    try oracle.oracle_check();
+    try testing.expect(oracle.busy());
+    try testing.expect(std.mem.find(u8, oracle_out.written(), "[ymir oracle] Main is busy") != null);
+    try testing.expect(std.mem.find(u8, oracle_out.written(), "from yw_a (a call: answer with msg reply id") != null);
+    try run_turn(&oracle);
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.oracle_check();
+    try testing.expectEqual(@as(usize, 0), count(fixture.out.written(), "x-ymir/oracle"));
+
+    // The oracle's reply answers the call: nothing is left for it, the cycle ends.
+    _ = try worker_db.mail_send(main.project_db, .{ .sender = "sup:s_1", .recipient = "yw_a", .text = "project.db", .reply_to = call }, T0);
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.oracle_check();
+    try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"type\":\"x-ymir/oracle\""));
+    try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"end\":true"));
+    try testing.expectEqual(@as(?[]const u8, null), try worker_db.oracle_handler(main.project_db, &handler_buffer, "sup:s_1"));
+    fixture.out.clearRetainingCapacity();
+
+    // A second cycle: the oracle takes a new call, then main goes idle. The end gives the
+    // unanswered call back to main.
+    const second = try worker_db.mail_send(main.project_db, .{ .sender = "yw_b", .recipient = "sup:s_1", .text = "which port?", .call = true }, fixture.clock.wall);
+    fixture.clock.advance_ns(30 * std.time.ns_per_s);
+    try main.oracle_check();
+    try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"generation\":2"));
+    try testing.expectEqual(@as(?u32, 0), try worker_db.oracle_set(main.project_db, "sup:s_1", "o_1", ""));
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try oracle.oracle_check();
+    try testing.expect(oracle.busy());
+    try run_turn(&oracle);
+    var ids: [4]i64 = undefined;
+    try testing.expectEqual(@as(usize, 0), (try worker_db.calls_waiting(main.project_db, "sup:s_1", &ids)).ids.len);
+    try run_turn(&main);
+    try testing.expect(!main.busy());
+    fixture.out.clearRetainingCapacity();
+    try testing.expect(main.oracle_wants_check());
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.oracle_check();
+    try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"end\":true"));
+    try testing.expectEqualSlices(i64, &.{second}, (try worker_db.calls_waiting(main.project_db, "sup:s_1", &ids)).ids);
+    try testing.expect(!main.oracle_wants_check());
+}

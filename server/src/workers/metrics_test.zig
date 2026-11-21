@@ -72,6 +72,25 @@ test "workers metrics: mail send and take round trip" {
     try metric.line("[metric] mail round trip p50 {d:.3} us, p99 {d:.3} us, max {d:.3} us", .{ samples.p(50), samples.p(99), samples.p(100) });
 }
 
+test "workers metrics: an oracle's take of calls only, with plain mail beside them" {
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    const main = "sup:s1";
+    try testing.expectEqual(@as(?u32, 0), try db_module.oracle_set(t.db, main, "o_1", ""));
+    // Plain mail for main stays unread: the filter skips it on every take.
+    for (0..100) |_| _ = try db_module.mail_send(t.db, .{ .sender = "yw_a", .recipient = main, .text = "a note" }, 1);
+    var samples: Samples = .{};
+    for (0..Samples.ROUNDS) |_| {
+        _ = try db_module.mail_send(t.db, .{ .sender = "yw_a", .recipient = main, .text = "which db?", .call = true }, 1);
+        const start = now();
+        const mails = try db_module.oracle_take(t.db, testing.allocator, main, "o_1", 8);
+        samples.add(start);
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        db_module.Mail.free_all(testing.allocator, mails);
+    }
+    try metric.line("[metric] oracle mail take p50 {d:.3} us, p99 {d:.3} us, max {d:.3} us", .{ samples.p(50), samples.p(99), samples.p(100) });
+}
+
 test "workers metrics: review pair at 100 slots, actor and store parts" {
     const SLOTS = 100;
     const config: actor_module.Config = .{ .slots_max = SLOTS + 8, .session_slots_max = SLOTS + 8 };

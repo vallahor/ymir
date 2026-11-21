@@ -5,9 +5,9 @@
 -- BIN is the ymir-server binary under test. Each case starts `BIN fake-provider`, then a host with a private HOME
 -- and `--state` root under /tmp, connects to its socket and drives sessions with the wire methods. Nothing of the
 -- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan workers pin policy restart cleanup
--- consult parentstart startpolicy (default: all). The other probe
+-- consult parentstart startpolicy oracle (default: all). The other probe
 -- cases need more workers (parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
--- fallback, sidebar, endtrash, btw, fork, oracle, two, codemode, engine, order, stream); the script prints them as
+-- fallback, sidebar, endtrash, btw, fork, two, codemode, engine, order, stream); the script prints them as
 -- skipped. Prints `ok CASE` or `FAIL CASE: why`; exit 0 when every case passed, 1 when one failed, 2 on a usage error.
 
 local bin = arg[1]
@@ -22,12 +22,12 @@ if path.sep == "\\" then
 end
 
 local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin", "policy", "restart", "cleanup", "consult",
-  "parentstart", "startpolicy" }
+  "parentstart", "startpolicy", "oracle" }
 local SKIPPED = {
   parallel = "needs workers (P7)",
   claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
   sidebar = "needs a client", endtrash = "needs a client", btw = "needs a client", fork = "needs a client",
-  oracle = "needs workers (P7)", two = "needs a client", codemode = "needs the tool runtime",
+  two = "needs a client", codemode = "needs the tool runtime",
   engine = "needs the tool runtime", order = "needs the tool runtime", stream = "needs the tool runtime",
 }
 local WAIT_MS = 20000
@@ -696,11 +696,71 @@ local function case_orphan(home, project)
   if left > 0 then return left .. " ymir-server processes of the state root remain" end
 end
 
+-- oracle: a call waits on a busy main. Host 1 runs a first worker, so project.db is there when main's runner opens.
+-- Host 2 streams slowly, so main's turn runs on; a call from the worker to main waits. After 30 s main publishes
+-- x-ymir/oracle {end false}; the host forks the oracle, which becomes the handler of main's calls and takes the
+-- call. An interrupt makes main idle: main publishes {end true}, and the call is main's again (no handler, unread).
+local function case_oracle(home, project)
+  local fake, url = fake_start({ "--text", "DONE" })
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local run = c:call("workers/start", { session = session, task = "first" }).session
+  local first = run_end(project, run)
+  c.conn:close()
+  host:kill()
+  host:wait(5000)
+  fake:kill()
+  if first ~= "done" then return "the first worker is " .. tostring(first) end
+
+  fake, url = fake_start({ "--deltas", "300", "--delay", "200", "--text", "tok " })
+  host, socket = host_start(home, url)
+  c = connect(socket)
+  c:call("session/subscribe", { session = session, after_seq = 0, root = project })
+  c:call("turn/start", { session = session, input = { text = "talk long" } })
+  local delta = c:wait(function(e) return e.type == "item.delta" end)
+  local question = "which db holds the runs?"
+  local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, '%s', 'sup:%s', '%s', 1)")
+    :format(math.floor(time.now() * 1000), run, session, question)
+  local inserted = proc.run({ "sqlite3", "-cmd", ".timeout 5000", path.join(project, ".ymir", "local", "project.db"), sql })
+  local started = time.now()
+  local ask = inserted.ok and c:wait(function(e) return e.type == "x-ymir/oracle" and e.data["end"] == false end, 45000)
+  local ask_s = time.now() - started
+  local handler
+  local deadline = time.now() + WAIT_MS / 1000
+  while ask and time.now() < deadline do
+    local rows = project_rows(project, ("SELECT value FROM kv WHERE key = 'oracle_handler:sup:%s'"):format(session))
+    handler = rows and rows[1] and rows[1][1]
+    if handler and handler:find("^o_") then break end
+    time.sleep(0.05)
+  end
+  local ended
+  if ask then
+    c:call("turn/interrupt", { session = session })
+    ended = c:wait(function(e) return e.type == "x-ymir/oracle" and e.data["end"] == true end)
+  end
+  local after = project_rows(project, ("SELECT value FROM kv WHERE key = 'oracle_handler:sup:%s'"):format(session))
+  local call = project_rows(project, ("SELECT read FROM mail WHERE text = '%s'"):format(question))
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if not delta then return "main's turn streams no delta" end
+  if not inserted.ok then return "sqlite3: " .. tostring(inserted.error) end
+  if not ask then return "no x-ymir/oracle ask: " .. c:text():sub(-600) end
+  if ask.data.generation ~= 1 then return "the ask: " .. json.encode(ask.data) end
+  if not (handler and handler:find("^o_")) then return "no oracle handles main's calls: " .. tostring(handler) end
+  if not ended then return "no x-ymir/oracle end after the interrupt" end
+  local left = after and after[1] and after[1][1]
+  if left and left ~= "" then return "the handler stays after the end: " .. tostring(left) end
+  if not (call and call[1] and tostring(call[1][1]) == "0") then return "the call is not main's again: " .. json.encode(call) end
+  print(("oracle: from the call row to the ask %.1f s"):format(ask_s))
+end
+
 assert(fs.mkdir(base))
 local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan,
   workers = case_workers, pin = case_pin, policy = case_policy, restart = case_restart,
   cleanup = case_cleanup, consult = case_consult,
-  parentstart = case_parentstart, startpolicy = case_startpolicy }
+  parentstart = case_parentstart, startpolicy = case_startpolicy, oracle = case_oracle }
 for _, name in ipairs(CASES) do
   if want(name) then run_case(name, bodies[name]) end
 end
