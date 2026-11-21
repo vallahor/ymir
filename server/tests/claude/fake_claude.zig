@@ -1,6 +1,6 @@
 //! A fake `claude` for the Claude Code backend tests: stream-json user lines on stdin,
-//! stream-json lines on stdout. For each user line it prints an init line with its session id,
-//! one text delta, the assistant message and a result. `FAKE_CLAUDE_MODE` picks the behavior:
+//! stream-json lines on stdout. For each user line it prints an init line with its session id
+//! (and the model `sonnet`, except in `slow`), one text delta, the assistant message and a result. `FAKE_CLAUDE_MODE` picks the behavior:
 //! - `reply` (the default): the reply text is `fake claude: <text>`;
 //! - `args`: the reply text is the argv after the program, joined by spaces;
 //! - `settings`: the reply text is the content of the `--settings` file;
@@ -84,7 +84,7 @@ pub fn main(init: std.process.Init) !u8 {
             },
             else => {},
         }
-        try send(out, a, "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":{f}}}", .{std.json.fmt(session_id, .{})});
+        try send(out, a, "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":{f},\"model\":\"sonnet\"}}", .{std.json.fmt(session_id, .{})});
         const reply = switch (mode) {
             .reply, .slow => try std.fmt.allocPrint(a, "fake claude: {s}", .{text}),
             .args => argv_text,
