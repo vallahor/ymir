@@ -4,9 +4,9 @@ This page explains the model of `ymir-server` for contributors and for authors o
 algorithm is told in words, then in short pseudo-code, with the source file that implements it. The wire itself
 (methods, events, errors) is in [wire.md](wire.md).
 
-This version has the chapters on the architecture, on sessions and events, and on storage. The chapters on the turn
-loop, codemode and search, the payload and the prompt cache, policy and sandbox, and workers and the planner come
-with the code they describe.
+This version has the chapters on the architecture, on sessions and events, on the turn loop, on the payload and the
+prompt cache, on policy, and on storage. The chapters on codemode and search, the sandbox, and workers and the
+planner come with the code they describe.
 
 ## 1. Architecture
 
@@ -116,6 +116,147 @@ subscribe(session, after_seq):
   send the live events that waited, with seq > cutoff, in order
   then forward live events while seq > cursor
 ```
+
+## 3. The turn loop
+
+A runner drives its session's turns through the `Agent` interface (`server/src/runner/agent.zig:Agent`): `prompt`
+starts a turn, `next` gives the agent's next output, `steer` adds text for the next request, `abort` ends the turn,
+`answer` resolves an approval and `stats` gives the token and cost totals. The runner turns each output into wire
+events: a message start, deltas and its end, a tool call's item (`tool_start`, `tool_end`), an approval request, a
+failure, and the end of the turn.
+
+The native agent (`server/src/agent/agent.zig:Native`) runs a turn on its own thread, so the runner's loop never
+waits on the network. The outputs go into a queue under a mutex (at most 65,536 items; deltas that follow each other
+join). When the queue is empty, `next` returns `pending`, and the runner waits on its loop. The agent's thread wakes
+the loop when it adds an output; the loop also looks again every 100 ms while a turn runs.
+
+**One turn.** A turn is a list of steps. Each step is one provider request and, when the answer has tool calls, one
+tool batch. The turn ends when an answer has no tool call, or after 256 steps.
+
+```text
+turn(prompt):
+  history.append(user: prompt)
+  repeat at most 256 times:
+    fold if due
+    request = prefix (pinned) + messages + steers and notices
+    answer = stream(request)            # text goes out as deltas
+    history.append(answer)
+    if answer has no tool call: break
+    run the tool batch; history.append(results)
+  hooks.turn_end()
+  done
+```
+
+**Requests and recovery.** The request goes through the provider library's transport
+(`server/src/providers/transport.zig:call`) with the shared HTTP client. A failure that can be retried (a 429, a
+5xx, a reset connection) is sent again up to 4 times in one turn, with a backoff
+(`server/src/providers/transport.zig:RETRY_MAX`). After the last retry the turn fails with the provider's error.
+
+**Tool batches.** Each call has a lane (`server/src/agent/tools.zig:Lane`): bash, write or read.
+`server/src/agent/tools.zig:plan_of` orders one batch:
+
+- the writes run first, one at a time, as one write batch;
+- then each bash call alone, in call order;
+- then the reads, in parallel, each on its own thread.
+
+One hook runs before and one after each write batch, and one runs at the end of the turn
+(`server/src/agent/tools.zig:Hooks`). File undo and secret masking attach to these hooks, so the loop does not change
+for them.
+
+Each call meets the policy gate before it runs. A denied call does not run: its result is the reason. An ask sends
+an approval request to the runner and waits for the answer. The results go back to the model in call order, whatever
+order the lanes ran them in.
+
+**Cancel.** `abort` sets the stop flag, ends the provider call that runs, and waits for the turn's thread. A tool
+that runs gets the stop flag and ends with the result "interrupted". A call of the batch that did not start gets
+"cancelled before it started" (`server/src/agent/history.zig:NOT_STARTED`). The runner ends the turn as `interrupted`:
+the items of the turn that are still open end `failed`, and an open tool call ends `failed` with the error
+"interrupted".
+
+**Folds.** Before each request the agent compares the context tokens of the last answer with the fold trigger
+(`server/src/agent/fold.zig:trigger`): 85 % of the model's window, at most 180,000 tokens
+(`server/src/agent/fold.zig:AT_DEFAULT_MAX`). Past it, one side request summarizes the history before the newest
+step. Each tool result in the summary input is cut to its first and last 2,000 characters
+(`server/src/agent/fold.zig:RESULT_CUT_CHARS`). The fold id is the 64-bit FNV-1a hash of the rendered span. The
+history then starts with one note, which begins with `[ymir summary] The conversation before this point was
+compacted;`, and keeps the newest step.
+
+**Guide hints.** After a tool batch the agent may add one line, which starts with `[ymir guide] `, to the last
+result (`server/src/agent/guide.zig:Guide`). A hint names a cheaper form of what the batch did: read definitions by
+name after a grep (Body), wait_for instead of a sleep (Wait), one status call for several workers (Workers), the
+path tool instead of a shell grep in a library folder (Root), one scout call instead of a grep and reads (Search), a
+clone of the session's scout evidence (Clone), the worker starts of a new plan (Delegate), the sibling test file of a
+source file (Tests), and one edit_files call for one change in several files (Edits). A hint costs no payload when
+its case does not happen. Each kind fires at most 2 times in a session (`server/src/agent/guide.zig:GUIDE_HINT_MAX`);
+Search, Clone and Tests fire once. The tests are in `server/src/agent/guide.zig`.
+
+**Thinking.** Thinking is adaptive only: there is no level to pick, store, send or show. The fold summary request
+sends thinking off.
+
+**Settings and stats.** The agent gives the runner its model and totals. `session/read` returns the settings `model`
+(`provider/model`) and `x-ymir/state` (the model, the window, the thinking level `adaptive` and whether a turn
+streams). `session/stats` returns `context_window` and `cost_accounting`
+(`server/src/runner/runner.zig:Runner`).
+
+The turn tests run the agent against the fake provider: `server/src/agent/agent_test.zig`
+"agent core: the tool loop runs the call, sends its result and ends with the text".
+
+## 5. Payload and prompt cache
+
+A provider caches the start of a request: the next request that starts with the same bytes reads them from the
+cache, which costs about a tenth of new input and starts faster. So the agent keeps the start of each request
+byte-equal from turn to turn.
+
+**The request.** A request has these parts, in this order (`server/src/agent/prompt.zig`):
+
+1. the tool set: the name, description and schema of each tool;
+2. the system head: fixed text of the code (`server/src/agent/prompt.zig:HEAD_MAIN`), with no session text in it;
+3. the system tail: the working folder, the date and the instruction files (`AGENTS.md`, `CLAUDE.md`) of the
+   launch folder (`server/src/agent/prompt.zig:write_tail`);
+4. the policy block, when the session has a policy; without a policy it has 0 bytes;
+5. the messages;
+6. the steers and notices of this request.
+
+Parts 1 to 3 are the cached prefix. Text that changes during a session (a context plugin's text, the policy block,
+a notice of a changed setting) goes after it, never into the head: one dynamic line in the head makes every request
+write the whole cache again.
+
+**The prefix pin.** The pin holds the prefix that the session sends (`server/src/agent/prompt.zig:Pin`): the tool
+set, the system text and a digest of the instruction files. It is stored in project.db under
+`prefix_pin:SESSION`, so a new runner of the session sends the same prefix. Before each request the agent builds a
+fresh prefix and compares (`server/src/agent/prompt.zig:decide`). The pin adopts the fresh prefix only when:
+
+- the session has no pin yet;
+- the tool set, the instruction files or the model changed;
+- the history was rewritten (a fold or a rewind);
+- the cache is cold: more than 90 % of the cache life (5 minutes) passed since the last request.
+
+Otherwise the request sends the pinned prefix, also when the code's text or the date changed since. A change in the
+middle of a session reaches the model as a notice after the prefix.
+
+```text
+prefix():
+  fresh = tools + head + tail(cwd, date, instructions)
+  why = decide(pin, fresh, rewritten, since last request)
+  if why: pin = fresh; store pin
+  return pin
+```
+
+The test `server/src/agent/agent_test.zig` "agent core: N turns keep the cached prefix byte-equal; the policy goes
+after the pin" sends 4 turns while the date and the head text change, and compares the prefix bytes of each request.
+
+**Keepwarm.** On Anthropic, where the descriptor's `keepwarm` flag is set, the runner's loop has a timer
+(`server/src/agent/keepwarm.zig:Keepwarm`). Before the cache life ends (at 90 % of it, at least 10 seconds before
+the end), the agent sends a ping: the same prefix and messages with an output of 1 token, so the provider reads the
+cache and keeps it. The timer runs only while the session is idle and the context is worth it (the cache write it
+saves is at least 0.05 USD), stops while an approval waits, and stops 60 minutes after the last turn. Set
+`YMIR_KEEPWARM=0` to turn it off.
+
+**Payload ceilings.** The tool set is part of every request, so its size has a ceiling. The estimate of a tool is
+its name, description and schema in bytes, divided by 4 (`server/src/agent/agent.zig:tool_payload`). The ceilings
+are 3,748 for the main session and 3,942 with the default outcome pieces
+(`server/src/agent/agent.zig:TOOL_PAYLOAD_CEILING`). The test `server/src/agent/agent_test.zig`
+"agent core: the tool payload stays under its ceilings" fails above them.
 
 ## 6. Policy
 

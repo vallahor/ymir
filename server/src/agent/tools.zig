@@ -67,7 +67,7 @@ pub const Tools = struct {
     }
 
     /// No tools: the request sends none, and a call the model makes anyway gets an error.
-    pub const none: Tools = .{ .context = @constCast(@ptrCast(&none_state)), .vtable = &none_vtable };
+    pub const none: Tools = .{ .context = @ptrCast(@constCast(&none_state)), .vtable = &none_vtable };
 };
 
 const none_state: u8 = 0;
@@ -97,7 +97,7 @@ pub const Hooks = struct {
         turn_end: *const fn (context: *anyopaque) void,
     };
 
-    pub const none: Hooks = .{ .context = @constCast(@ptrCast(&none_state)), .vtable = &hooks_none_vtable };
+    pub const none: Hooks = .{ .context = @ptrCast(@constCast(&none_state)), .vtable = &hooks_none_vtable };
 };
 
 const hooks_none_vtable: Hooks.VTable = .{ .before_writes = hooks_none_calls, .after_writes = hooks_none_calls, .turn_end = hooks_none_end };

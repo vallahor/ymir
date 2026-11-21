@@ -1,0 +1,229 @@
+-- The host link probe: real turns of the native agent through the session host, as a wire client sees them.
+--
+--   ymir-server script tools/hostlink_probe.lua BIN [CASE...]
+--
+-- BIN is the ymir-server binary under test. Each case starts `BIN fake-provider`, then a host with a private HOME
+-- and `--state` root under /tmp, connects to its socket and drives sessions with the wire methods. Nothing of the
+-- user's ~/.ymir is read or written. Cases: turn stop reopen (default: all). The other probe cases need approvals
+-- (approve), workers (workers, parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
+-- fallback, sidebar, endtrash, btw, fork, oracle, two, codemode, engine, order, stream); the script prints them as
+-- skipped. Prints `ok CASE` or `FAIL CASE: why`; exit 0 when every case passed, 1 when one failed, 2 on a usage error.
+
+local bin = arg[1]
+if not bin then
+  io.stderr:write("usage: ymir-server script tools/hostlink_probe.lua BIN [CASE...]\n")
+  os.exit(2)
+end
+if not (bin:sub(1, 1) == "/" or bin:find("^%a:")) then bin = path.join(fs.cwd(), bin) end
+if path.sep == "\\" then
+  print("skip all: the host does not run on Windows yet")
+  os.exit(0)
+end
+
+local CASES = { "turn", "stop", "reopen" }
+local SKIPPED = {
+  approve = "needs approvals (P5)", workers = "needs workers (P7)", parallel = "needs workers (P7)",
+  claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
+  sidebar = "needs a client", endtrash = "needs a client", btw = "needs a client", fork = "needs a client",
+  oracle = "needs workers (P7)", two = "needs a client", codemode = "needs the tool runtime",
+  engine = "needs the tool runtime", order = "needs the tool runtime", stream = "needs the tool runtime",
+}
+local WAIT_MS = 20000
+local LINES_MAX = 100000
+
+local wanted = {}
+for i = 2, #arg do wanted[arg[i]] = true end
+local function want(name)
+  return next(wanted) == nil or wanted[name]
+end
+
+local base = ("/tmp/hlp-%d"):format(math.floor(time.now() * 1000) % 1000000000)
+local failed = 0
+
+-- A fake provider with these arguments; its URL.
+local function fake_start(args)
+  local argv = { bin, "fake-provider" }
+  for _, a in ipairs(args) do argv[#argv + 1] = a end
+  local fake = assert(proc.spawn(argv))
+  local line = fake:read_line(10000)
+  local url = line and line:match("^listening on (%S+)$")
+  assert(url, "the fake provider did not start: " .. tostring(line) .. " " .. fake:stderr())
+  return fake, url
+end
+
+-- A host on a fresh HOME and state root of the case, with the fake provider as the model.
+local function host_start(home, url)
+  local host = assert(proc.spawn({ bin, "--host", "--listen", "unix:" .. path.join(home, "s"),
+    "--state", path.join(home, "state") }, {
+    cwd = home,
+    env = { HOME = home, YMIR_PROVIDER_FAKE_URL = url, YMIR_PROVIDER_FAKE_MODELS = "m", YMIR_MODEL = "fake/m" },
+  }))
+  local ready = host:read_line(10000)
+  local socket = ready and ready:match("^ready unix:(%S+)$")
+  assert(socket, "the host did not start: " .. tostring(ready) .. " " .. host:stderr())
+  return host, socket
+end
+
+-- A wire client: requests with ids, the events kept in order.
+local function connect(socket)
+  local c = { conn = assert(sock.connect(socket)), id = 0, events = {} }
+  function c:take(line)
+    local m = json.decode(line)
+    if m.method == "event" then self.events[#self.events + 1] = m.params end
+    return m
+  end
+  function c:call(method, params)
+    self.id = self.id + 1
+    assert(self.conn:send(json.encode({ jsonrpc = "2.0", id = self.id, method = method, params = params or {} })))
+    for _ = 1, LINES_MAX do
+      local line, why = self.conn:recv(WAIT_MS)
+      assert(line, method .. ": " .. tostring(why))
+      local m = self:take(line)
+      if m.id == self.id then
+        assert(m.result, method .. ": " .. json.encode(m.error or m))
+        return m.result
+      end
+    end
+    error(method .. ": no reply")
+  end
+  function c:notify(method, params)
+    assert(self.conn:send(json.encode({ jsonrpc = "2.0", method = method, params = params or {} })))
+  end
+  -- Waits for an event that `match` accepts; the event.
+  function c:wait(match, ms)
+    for _, e in ipairs(self.events) do if match(e) then return e end end
+    local deadline = time.now() + (ms or WAIT_MS) / 1000
+    for _ = 1, LINES_MAX do
+      local left = math.floor((deadline - time.now()) * 1000)
+      if left <= 0 then break end
+      local line = self.conn:recv(left)
+      if not line then break end
+      local m = self:take(line)
+      if m.method == "event" and match(m.params) then return m.params end
+    end
+    return nil
+  end
+  function c:text()
+    local parts = {}
+    for _, e in ipairs(self.events) do parts[#parts + 1] = json.encode(e) end
+    return table.concat(parts, "\n")
+  end
+  c:call("initialize", { protocol_version = 1, client_info = { name = "hostlink_probe", version = "0" } })
+  c:notify("initialized")
+  return c
+end
+
+-- The id of a session/create reply: `session` as the id, or as an object with `id`.
+local function session_of(result)
+  local s = result.session
+  if type(s) == "table" then s = s.id end
+  assert(type(s) == "string", "session/create: " .. json.encode(result))
+  return s
+end
+
+local function completed(c, session, status)
+  return c:wait(function(e)
+    return e.session == session and e.type == "turn.completed" and (not status or e.data.status == status)
+  end)
+end
+
+-- One case: a fresh HOME with a git project; `body(home, project)` returns nil or the reason it failed.
+local function run_case(name, body)
+  local home = path.join(base, name)
+  local project = path.join(home, "proj")
+  assert(fs.mkdir(project))
+  assert(fs.mkdir(path.join(project, ".git")))
+  local ok, why = pcall(body, home, project)
+  if ok and why == nil then
+    print("ok   " .. name)
+  else
+    failed = failed + 1
+    print("FAIL " .. name .. ": " .. tostring(why))
+  end
+end
+
+-- turn: a prompt; the answer streams back from the host's runner, and the session names its model.
+local function case_turn(home, project)
+  local fake, url = fake_start({ "--text", "PONG" })
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  c:call("session/subscribe", { session = session, after_seq = 0 })
+  local started = time.now()
+  c:call("turn/start", { session = session, input = { text = "say PONG" } })
+  local done = completed(c, session)
+  local ms = (time.now() - started) * 1000
+  local read = c:call("session/read", { session = session })
+  local stats = c:call("session/stats", { session = session })
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if not done then return "no turn.completed" end
+  if done.data.status ~= "completed" then return "turn " .. tostring(done.data.status) end
+  if not c:text():find("PONG", 1, true) then return "no PONG in the events" end
+  if not json.encode(read.settings):find("fake/m", 1, true) then return "session/read has no model: " .. json.encode(read.settings) end
+  if stats.context_window ~= 200000 then return "context_window " .. tostring(stats.context_window) end
+  print(("turn: prompt to completion %.1f ms through the host"):format(ms))
+end
+
+-- stop: a slow stream (200 ms between deltas); turn/interrupt ends it before the text is all in.
+local function case_stop(home, project)
+  local fake, url = fake_start({ "--deltas", "100", "--delay", "200", "--text", "tok " })
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  c:call("session/subscribe", { session = session, after_seq = 0 })
+  c:call("turn/start", { session = session, input = { text = "talk long" } })
+  local delta = c:wait(function(e) return e.type == "item.delta" and tostring(e.data.text):find("tok", 1, true) end)
+  if delta then c:call("turn/interrupt", { session = session }) end
+  local done = completed(c, session)
+  local _, count = c:text():gsub("tok ", "")
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if not delta then return "no delta" end
+  if not done then return "no turn.completed" end
+  if done.data.status ~= "interrupted" then return "turn " .. tostring(done.data.status) end
+  if count >= 100 then return "the whole text came in: " .. count end
+end
+
+-- reopen: host 1 makes a session; host 2 replays it and runs the next turn in the same session.
+local function case_reopen(home, project)
+  local fake, url = fake_start({ "--text", "PONG" })
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  c:call("session/subscribe", { session = session, after_seq = 0 })
+  c:call("turn/start", { session = session, input = { text = "first prompt alpha" } })
+  local first = completed(c, session, "completed")
+  c.conn:close()
+  host:kill()
+  host:wait(5000)
+  if not first then fake:kill() return "the first turn did not complete" end
+  host, socket = host_start(home, url)
+  c = connect(socket)
+  -- A new host knows the project once a request names its root.
+  c:call("session/subscribe", { session = session, after_seq = 0, root = project })
+  local replayed = c:wait(function(e) return json.encode(e):find("first prompt alpha", 1, true) ~= nil end)
+  c:call("turn/start", { session = session, input = { text = "second prompt beta" } })
+  local second = c:wait(function(e)
+    return e.session == session and e.type == "turn.completed" and e.seq and e.seq > first.seq
+  end)
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if not replayed then return "the replay has no first prompt" end
+  if not second then return "no second turn.completed" end
+  if second.data.status ~= "completed" then return "second turn " .. tostring(second.data.status) end
+end
+
+assert(fs.mkdir(base))
+local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen }
+for _, name in ipairs(CASES) do
+  if want(name) then run_case(name, bodies[name]) end
+end
+for name, why in pairs(SKIPPED) do
+  if wanted[name] then print("skip " .. name .. ": " .. why) end
+end
+fs.remove_tree(base)
+os.exit(failed == 0 and 0 or 1)

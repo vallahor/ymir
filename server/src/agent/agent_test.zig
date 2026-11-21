@@ -510,28 +510,34 @@ test "agent core: the tool payload stays under its ceilings" {
 }
 
 test "agent core: metrics: fake prompt to first event and to completion" {
-    const replies = [_]fake.Reply{.{ .script = .{ .text = "PONG" } }};
+    const RUNS = 21;
+    const replies: [RUNS]fake.Reply = @splat(.{ .script = .{ .text = "PONG" } });
     var h: Harness = undefined;
     try h.start(&replies, false);
     defer h.close();
     const agent = h.native.agent();
-    const start = std.Io.Timestamp.now(testing.io, .awake);
-    try agent.prompt("reply with PONG");
-    var first_ns: i96 = 0;
-    var waited: u32 = 0;
-    while (waited < 100_000) : (waited += 1) {
-        const output = agent.next() orelse break;
-        if (output == .pending) {
-            try testing.io.sleep(.fromMicroseconds(20), .awake);
-            continue;
+    var firsts: [RUNS]i96 = @splat(0);
+    var totals: [RUNS]i96 = @splat(0);
+    for (0..RUNS) |run| {
+        const start = std.Io.Timestamp.now(testing.io, .awake);
+        try agent.prompt("reply with PONG");
+        var waited: u32 = 0;
+        while (waited < 100_000) : (waited += 1) {
+            const output = agent.next() orelse break;
+            if (output == .pending) {
+                try testing.io.sleep(.fromMicroseconds(20), .awake);
+                continue;
+            }
+            if (firsts[run] == 0) firsts[run] = start.durationTo(std.Io.Timestamp.now(testing.io, .awake)).nanoseconds;
+            if (output == .done) break;
         }
-        if (first_ns == 0) first_ns = start.durationTo(std.Io.Timestamp.now(testing.io, .awake)).nanoseconds;
-        if (output == .done) break;
+        totals[run] = start.durationTo(std.Io.Timestamp.now(testing.io, .awake)).nanoseconds;
+        try testing.expect(firsts[run] > 0);
     }
-    const total_ns = start.durationTo(std.Io.Timestamp.now(testing.io, .awake)).nanoseconds;
-    std.debug.print("metric agent fake prompt to first event: {d:.3} ms, to completion: {d:.3} ms\n", .{
-        @as(f64, @floatFromInt(first_ns)) / 1e6, @as(f64, @floatFromInt(total_ns)) / 1e6,
+    std.mem.sort(i96, &firsts, {}, std.sort.asc(i96));
+    std.mem.sort(i96, &totals, {}, std.sort.asc(i96));
+    std.debug.print("metric agent fake prompt to first event: p50 {d:.3} ms, to completion: p50 {d:.3} ms ({d} runs)\n", .{
+        @as(f64, @floatFromInt(firsts[RUNS / 2])) / 1e6, @as(f64, @floatFromInt(totals[RUNS / 2])) / 1e6, RUNS,
     });
-    try testing.expect(first_ns > 0);
     try h.finish();
 }
