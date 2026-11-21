@@ -38,7 +38,7 @@ pub const Kept = struct {
         tree: ast.Ast,
         chunk: []const u8,
         setup: ?*const fn (ev: *Eval) Error!void,
-    ) Error!void {
+    ) (Error || error{TooLarge})!void {
         assert(tree.nodes.len <= ast.NODES_MAX);
         kept.* = .{ .template_arena = .init(gpa), .run_arena = .init(gpa), .template = undefined };
         errdefer kept.deinit();

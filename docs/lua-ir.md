@@ -1,13 +1,12 @@
 # The Lua evaluator's linear IR
 
 This note describes how `server/src/lua` turns each function of a parsed chunk into a flat list of
-instructions before it runs, and how every observable output stays byte-exact with the tree walker
-that it replaces: error texts, line numbers, `var_info` names, tracebacks, `debug.getinfo` lines,
+instructions before it runs, and how every observable output stays byte-exact: error texts, line numbers, `var_info` names, tracebacks, `debug.getinfo` lines,
 `<close>` order, the codemode statement record and the resume of a kept run.
 
 ## Why
 
-The tree walker evaluates a node by a recursive call per node, returns a `Flow` from each
+A tree walk evaluates a node by a recursive call per node, returns a control-flow state from each
 statement, and resets the value stack after each statement. A linear IR removes the recursion
 inside one function, turns `break`, `goto` and loops into jumps, and reads an unshared local from
 its slot as a register operand. Host recursion stays one level per Lua call (coroutines run on
@@ -30,8 +29,8 @@ read-only with every run. A streamed main chunk appends the instructions of each
 
 ## The source node of each instruction
 
-Each instruction keeps `src`, the syntax node it comes from. Every error path reads the same node
-that the tree walker read:
+Each instruction keeps `src`, the syntax node it comes from. Every error path reads the node of
+its construct:
 
 - The line of an error is `nodes.line[src]`: an index error takes the line of the index node, an
   arithmetic error the line of the binary node, a call error the line of the call node.
@@ -50,7 +49,7 @@ callers change.
 ## Line state
 
 `CallStack.line` is the line that `current_line`, a pushed frame, `debug.getinfo` and a library
-error see. The walker sets it at three points; the IR sets it at the same points:
+error see. The IR sets it at three points:
 
 - `line` at the start of each statement of a non-main function (and `top` in the main chunk);
 - the call instructions set it to the call node's line before the call;
@@ -80,8 +79,7 @@ local is out of scope and is declared again.
 - A block that declares a `<close>` local, and each generic `for`, stores the length of the
   `tbc` list in a register at its start (`mark`). Its normal end, a `break` out of it, a `goto`
   out of it and a `return` close the values above that mark, innermost block first, each with
-  `tbc_leave`'s rules. So the order of the `__close` calls and the error that a failing `__close`
-  gives are the walker's.
+  `tbc_leave`'s rules. So the `__close` calls run innermost first.
 - Each label stores its mark too: a backward `goto` closes the values declared after the label.
 - An error closes nothing at the block: pcall, xpcall and the run's end close with the error
   object, as before.
@@ -99,5 +97,6 @@ the fixed ones (a move, because they may sit above the stack's top). A list adju
 ## Checks
 
 - `vm_golden` (60 cases) and `codemode_text` (40 cases) stay byte-exact.
-- The Lua and codemode tests pass on the IR before the walker goes.
+- Every function runs from the IR; there is no other evaluator. A function over `ir.INSTS_MAX`
+  instructions is refused where the code comes in: a run (`engine.zig`), `load` and a plugin entry.
 - Resume tests (`kept.zig`, codemode resume) cover `top_pcs` and the kept slots.

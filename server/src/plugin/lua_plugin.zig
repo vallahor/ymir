@@ -103,6 +103,7 @@ pub const LuaPlugin = struct {
         const idle: lua_host.Host = .{ .ctx = plugin, .vtable = &IDLE_VTABLE };
         plugin.kept.init(gpa, idle, plugin.parser.ast, plugin.chunk, setup) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.TooLarge => return refuse(diagnostics, .{ .entry = entry }, error.InstsMax),
             // The libraries and the `ymir` table neither throw nor write.
             error.LuaError, error.WriteFailed => unreachable,
         };
@@ -151,7 +152,7 @@ pub const LuaPlugin = struct {
 };
 
 /// Why an entry is refused at load.
-pub const LoadError = error{ EntryTooLarge, EntryParse, RemovedGlobal, NodesMax };
+pub const LoadError = error{ EntryTooLarge, EntryParse, RemovedGlobal, NodesMax, InstsMax };
 
 /// The first use of a removed global: its line, its call and the global.
 pub const RemovedCall = struct {
@@ -177,6 +178,7 @@ pub fn describe(arena: Allocator, err: LoadError, diagnostics: Diagnostics) Allo
         error.EntryParse => if (d.message.len > 0) d.message else "the entry does not parse",
         error.RemovedGlobal => std.fmt.allocPrint(arena, "{s}:{d}: {s} is not available to a plugin: {s}", .{ d.entry, d.removed.line, d.removed.call, HINTS.get(d.removed.global) }),
         error.NodesMax => std.fmt.allocPrint(arena, "{s}: the entry is over {d} syntax nodes", .{ d.entry, ast_module.NODES_MAX }),
+        error.InstsMax => std.fmt.allocPrint(arena, "{s}: a function of the entry is over {d} instructions", .{ d.entry, @import("../lua/ir.zig").INSTS_MAX }),
     };
 }
 

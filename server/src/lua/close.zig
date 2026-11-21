@@ -7,12 +7,10 @@ const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("value.zig");
 const eval = @import("eval.zig");
-const eval_ast = @import("eval_ast.zig");
 const meta = @import("meta.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
-const NodeId = eval_ast.NodeId;
 const Error = value.Error;
 const NIL = value.NIL;
 
@@ -54,27 +52,9 @@ pub fn tbc_close(ev: *Eval, base: usize, err: Value, failed: bool) Error!Closed 
     return out;
 }
 
-/// A backward goto from list[at] to the label list[label] (manual §3.3.4) leaves the scope of
-/// the locals declared between them: their `<close>` values close. A `<close>` local is
-/// constant, so its slot still holds the value tbc_push took (nil and false were not pushed).
-pub fn tbc_goto(ev: *Eval, list: []const NodeId, label: usize, at: usize) Error!void {
-    assert(label < at);
-    const c = ev.cur();
-    const kinds = c.nodes.items(.kind);
-    const vars = c.tree.vars.items;
-    var n: usize = 0;
-    for (list[label + 1 .. at]) |s| {
-        if (kinds[s] != .local_decl) continue;
-        for (eval_ast.kids(c, eval_ast.field(c, s, .vars))) |v| {
-            const lv = &vars[v];
-            if (lv.attrib != .close) continue;
-            if (value.truthy(eval.get_local(ev, lv))) n += 1;
-        }
-    }
-    return tbc_close_last(ev, n);
-}
-
-/// Closes the last n values of the list (a backward goto's), as a block's normal end does.
+/// A backward goto (manual §3.3.4) leaves the scope of the `<close>` locals declared after its
+/// label: the last n values close (ir.zig `close_vars` counts them; a `<close>` local is
+/// constant, so its slot still holds the value tbc_push took, and nil and false were not pushed).
 pub fn tbc_close_last(ev: *Eval, n: usize) Error!void {
     if (n == 0) return;
     assert(n <= ev.cs.tbc.items.len);
@@ -87,9 +67,10 @@ pub fn tbc_close_last(ev: *Eval, n: usize) Error!void {
 }
 
 /// A block's normal end with values to close above base: a close error is the block's error.
-pub fn tbc_leave(ev: *Eval, base: usize, flow: eval.Flow) Error!eval.Flow {
+/// `returning`: a return leaves the block, and its values (ev.ret) stay.
+pub fn tbc_leave(ev: *Eval, base: usize, returning: bool) Error!void {
     // A builtin's results may be its ret_buf, which a __close call reuses.
-    const ret = if (flow == .ret) try ev.arena.dupe(Value, ev.ret) else ev.ret;
+    const ret = if (returning) try ev.arena.dupe(Value, ev.ret) else ev.ret;
     const r = try tbc_close(ev, base, NIL, false);
     if (ev.unsupported) return error.LuaError;
     if (r.failed) {
@@ -97,7 +78,6 @@ pub fn tbc_leave(ev: *Eval, base: usize, flow: eval.Flow) Error!eval.Flow {
         return error.LuaError;
     }
     ev.ret = ret;
-    return flow;
 }
 
 /// The run's end: the main chunk's values, with its error (ev.err) when it failed.

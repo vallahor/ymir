@@ -47,8 +47,9 @@ pub const Code = struct {
     fns: []const ir.Fn = &.{},
 };
 
-/// The Code of a parse: its source, decoded strings and names go to the byte store once.
-pub fn code_init(o: *value.Objects, arena: Allocator, tree: ast.Ast) Allocator.Error!Code {
+/// The Code of a parse: its source, decoded strings and names go to the byte store once, and
+/// each function is lowered (error.TooLarge: one is over `ir.INSTS_MAX` instructions).
+pub fn code_init(o: *value.Objects, arena: Allocator, tree: ast.Ast) ir.Error!Code {
     assert(tree.names.items.len >= 2);
     const bytes_len = o.bytes.items.len + tree.source.len + tree.bytes.items.len;
     if (bytes_len > std.math.maxInt(u32)) return error.OutOfMemory;

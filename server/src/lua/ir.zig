@@ -138,7 +138,8 @@ pub const RET_OPEN: u32 = 1 << 31;
 /// The open list is a call's results that the return gives as they are.
 pub const RET_DIRECT: u32 = 1 << 30;
 
-/// The instructions of one function, SoA. No instruction: the function runs on the tree.
+/// The instructions of one function, SoA. No instruction: a streamed main chunk's own proto (its
+/// batches run from Stream).
 pub const Fn = struct {
     tags: []const Tag = &.{},
     a: []const u32 = &.{},
@@ -152,7 +153,8 @@ pub const Fn = struct {
     /// The main chunk's: the pc of each top statement's `top`, then the pc of the block's end.
     top_pcs: []const u32 = &.{},
     /// The main block's own mark register (it declares `<close>` locals), else OPEN. Chunk mode
-    /// leaves its values to the run's end (close.zig `tbc_end`), as the tree walk does.
+    /// leaves its values to the run's end (close.zig `tbc_end`), which closes them with the
+    /// run's error when it fails.
     chunk_mark: u32 = OPEN,
 
     pub fn lowered(f: *const Fn) bool {
@@ -160,22 +162,22 @@ pub const Fn = struct {
     }
 };
 
-/// The bound of a function's instructions.
-const INSTS_MAX = 8 * ast.NODES_MAX;
+/// The bound of a function's instructions. A goto, a break or a return emits a close for each
+/// mark in scope, so the count has no static bound from the node count: a function over it is
+/// refused where the code comes in (a run, load, a plugin entry).
+pub const INSTS_MAX = 8 * ast.NODES_MAX;
 
-const Fail = error{ OutOfMemory, Unsupported };
+pub const Error = error{ OutOfMemory, TooLarge };
+const Fail = Error;
 
-/// The IR of each proto of `c`; a proto with a construct the lowering does not take has none.
-pub fn lower_all(arena: Allocator, c: *const Code) Allocator.Error![]const Fn {
+/// The IR of each proto of `c`.
+pub fn lower_all(arena: Allocator, c: *const Code) Error![]const Fn {
     const protos = c.tree.protos.items;
     const fns = try arena.alloc(Fn, protos.len);
     @memset(fns, .{});
     for (fns, 0..) |*f, i| {
         if (i == 0) continue; // proto 0 is none
-        f.* = lower_proto(arena, c, @intCast(i)) catch |e| switch (e) {
-            error.Unsupported => .{},
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+        f.* = try lower_proto(arena, c, @intCast(i));
     }
     return fns;
 }
@@ -188,8 +190,6 @@ pub fn lower_all(arena: Allocator, c: *const Code) Allocator.Error![]const Fn {
 pub const Stream = struct {
     l: Lower,
     fns: std.ArrayList(Fn) = .empty,
-    /// A batch did not lower: it and the later ones run on the tree.
-    failed: bool = false,
 
     pub fn init(arena: Allocator) Stream {
         return .{ .l = .{
@@ -204,8 +204,8 @@ pub const Stream = struct {
     }
 
     /// Lowers `list[start..]`, the new statements of `c`'s main block, with `nslots` locals;
-    /// `c.fns` gets the new functions. Null: the batch runs on the tree.
-    pub fn batch(s: *Stream, c: *Code, list: []const NodeId, start: usize, nslots: u32) Allocator.Error!?Fn {
+    /// `c.fns` gets the new functions. After an error the stream ends.
+    pub fn batch(s: *Stream, c: *Code, list: []const NodeId, start: usize, nslots: u32) Error!Fn {
         assert(start <= list.len);
         const arena = s.l.arena;
         const protos = c.tree.protos.items.len;
@@ -214,24 +214,12 @@ pub const Stream = struct {
             for (s.fns.items.len..protos) |i| {
                 var f: Fn = .{};
                 // proto 0 is none; the main one runs from the batches
-                if (i != 0 and i != c.tree.main) {
-                    f = lower_proto(arena, c, @intCast(i)) catch |e| switch (e) {
-                        error.Unsupported => .{},
-                        error.OutOfMemory => return error.OutOfMemory,
-                    };
-                }
+                if (i != 0 and i != c.tree.main) f = try lower_proto(arena, c, @intCast(i));
                 s.fns.appendAssumeCapacity(f);
             }
             c.fns = s.fns.items;
         }
-        if (s.failed) return null;
-        s.lower_batch(c, list, start, nslots) catch |e| switch (e) {
-            error.Unsupported => {
-                s.failed = true;
-                return null;
-            },
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+        try s.lower_batch(c, list, start, nslots);
         return s.l.fn_of();
     }
 
@@ -299,7 +287,7 @@ const Lower = struct {
 
     fn emit(l: *Lower, tag: Tag, a: u32, b: u32, c: u32, src: NodeId) Fail!u32 {
         const pc: u32 = @intCast(l.insts.len);
-        if (pc >= INSTS_MAX) return error.Unsupported;
+        if (pc >= INSTS_MAX) return error.TooLarge;
         try l.insts.append(l.arena, .{ .tag = tag, .a = a, .b = b, .c = c, .src = src });
         return pc;
     }
@@ -446,7 +434,7 @@ const Lower = struct {
                 const x = try l.operand(d.lhs);
                 _ = try l.emit(op_tag(c.nodes.items(.op)[id]), dst, x, 0, id);
             },
-            else => return error.Unsupported,
+            else => unreachable, // the parser makes no other kind here
         }
     }
 
@@ -608,7 +596,7 @@ const Lower = struct {
             _ = try l.emit(.top, @intCast(i), 0, 0, s);
         }
         if (l.kind(s) != .label) return l.stmt(s);
-        // A goto lands on the mark, past the line: the walk did not set it again either.
+        // A goto lands on the mark, past the line: the running line stays the goto's.
         _ = try l.emit(.line, 0, 0, 0, s);
         var label: Label = .{ .name = l.data(s).rhs, .scope = scope, .pc = l.here(), .mark = OPEN };
         // A streamed main block's later local can take a label's register: no mark there.
@@ -837,7 +825,7 @@ const Lower = struct {
                 try l.breaks.append(l.arena, try l.emit(.jump, 0, 0, 0, id));
             },
             .goto_stmt => try l.goto(id),
-            else => return error.Unsupported,
+            else => unreachable, // the parser makes no other kind here
         }
     }
 
@@ -916,7 +904,7 @@ const Lower = struct {
                     try l.assign_to(t, v, try l.operand(e), t);
                 },
                 .upvalue, .global => try l.assign_to(t, 0, try l.operand(e), t),
-                else => return error.Unsupported,
+                else => unreachable, // the parser makes no other kind here
             }
             return;
         }
@@ -951,7 +939,7 @@ const Lower = struct {
                 },
                 .local => try l.assign_to(t, l.data(t).lhs, r, t),
                 .upvalue, .global => try l.assign_to(t, 0, r, t),
-                else => return error.Unsupported,
+                else => unreachable, // the parser makes no other kind here
             }
         }
     }
@@ -1007,7 +995,7 @@ fn op_tag(op: ast.Op) Tag {
     };
 }
 
-test "lua ir: the functions of a chunk are lowered, the main chunk is not" {
+test "lua ir: every function of a chunk is lowered" {
     const parser = @import("parser.zig");
     const gpa = std.testing.allocator;
     var p: parser.Parser = undefined;
@@ -1056,5 +1044,5 @@ test "lua ir: the functions of a chunk are lowered, the main chunk is not" {
             if (target) |x| try std.testing.expect(x <= f.tags.len);
         }
     }
-    try std.testing.expectEqual(@as(u32, 3), lowered);
+    try std.testing.expectEqual(@as(u32, @intCast(c.fns.len - 1)), lowered);
 }

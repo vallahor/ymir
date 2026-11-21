@@ -162,8 +162,16 @@ pub fn run_tree_at(arena: Allocator, ev: *Eval, h: host.Host, tree: ast.Ast, opt
     if (options.check) |check| {
         if (try check(ev, &tree)) |message| return fail(h, message);
     }
-    ev.main = try chunk_func(ev, tree, options.chunk);
+    ev.main = chunk_func(ev, tree, options.chunk) catch |e| switch (e) {
+        error.TooLarge => return fail(h, try too_large(arena)),
+        else => |x| return x,
+    };
     return run_main(ev, options.on_return);
+}
+
+/// The refusal of a script with a function over `ir.INSTS_MAX` instructions.
+fn too_large(arena: Allocator) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "the script is over {d} instructions in one function; split it", .{ir.INSTS_MAX});
 }
 
 /// Runs `tree`'s main chunk again in the evaluator of a failed run (`run_tree_at`): the globals
@@ -202,7 +210,10 @@ pub fn resume_tree(ev: *Eval, h: host.Host, tree: ast.Ast, from: u32, slots: []c
         const m = try std.fmt.allocPrint(ev.arena, "the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
         return fail(h, m);
     }
-    ev.main = try chunk_func(ev, tree, options.chunk);
+    ev.main = chunk_func(ev, tree, options.chunk) catch |e| switch (e) {
+        error.TooLarge => return fail(h, try too_large(ev.arena)),
+        else => |x| return x,
+    };
     ev.resume_from = from;
     ev.resume_slots = slots;
     return run_main(ev, options.on_return);
@@ -230,7 +241,7 @@ fn fail(h: host.Host, msg: []const u8) Error!End {
 }
 
 /// The main proto's function, named `chunk`; its _ENV upvalue holds the globals.
-pub fn chunk_func(ev: *Eval, tree: ast.Ast, chunk: []const u8) Error!value.FuncId {
+pub fn chunk_func(ev: *Eval, tree: ast.Ast, chunk: []const u8) (Error || error{TooLarge})!value.FuncId {
     const code = try eval_ast.code_init(&ev.o, ev.arena, tree);
     return main_func(ev, code, chunk, eval_ast.proto_of(&code, tree.main).upvals.len);
 }
@@ -378,8 +389,11 @@ fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, options: Options, ga
                     s.statements = @intCast(list.len);
                     try captures.update(ev, p);
                     const nslots = p.stream_slots();
-                    const code_ir = try lowering.batch(&ev.codes.items[cid], list, start, nslots);
-                    returned = eval.stream_run(ev, list, start, nslots, code_ir) catch |e| {
+                    const code_ir = lowering.batch(&ev.codes.items[cid], list, start, nslots) catch |e| switch (e) {
+                        error.TooLarge => return stream_error(ev, try too_large(ev.arena), true),
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    returned = eval.stream_run(ev, start, nslots, code_ir) catch |e| {
                         if (e != error.LuaError or ev.unsupported) return e;
                         return eval.stream_fail(ev);
                     };
