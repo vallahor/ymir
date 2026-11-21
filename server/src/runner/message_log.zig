@@ -1,0 +1,133 @@
+//! The native agent's history rows in session.db `agent_message`: the runner gives the agent
+//! this log, so the agent holds no store. A missing table has no rows.
+
+const std = @import("std");
+const sqlite = @import("../store/sqlite.zig");
+const transcript = @import("../agent/transcript.zig");
+
+pub const MessageLog = struct {
+    db: sqlite.Db,
+
+    pub fn log(message_log: *MessageLog) transcript.Log {
+        return .{ .context = message_log, .append_fn = append, .newest_fn = newest };
+    }
+
+    fn from(context: ?*anyopaque) *MessageLog {
+        return @ptrCast(@alignCast(context.?));
+    }
+
+    fn append(context: ?*anyopaque, at_ms: i64, data: []const u8, ctx_window: u64) ?i64 {
+        const db = from(context).db;
+        var statement = db.prepare("INSERT INTO agent_message (at, data, ctx_window) VALUES (?, ?, ?) RETURNING n") catch return null;
+        defer statement.finalize();
+        statement.bind_int(1, at_ms) catch return null;
+        statement.bind_text(2, data) catch return null;
+        statement.bind_int(3, @intCast(@min(ctx_window, std.math.maxInt(i64)))) catch return null;
+        const row = statement.step() catch return null;
+        if (!row) return null;
+        return statement.column_int(0);
+    }
+
+    fn newest(context: ?*anyopaque, visit: transcript.Visit) error{LogFailed}!void {
+        const db = from(context).db;
+        if (!(has_table(db) catch return error.LogFailed)) return;
+        var statement = db.prepare("SELECT n, data FROM agent_message ORDER BY n DESC") catch return error.LogFailed;
+        defer statement.finalize();
+        // The loader stops at its own row limit; this bound only ends the loop.
+        var pass: u32 = 0;
+        while (pass <= transcript.ROWS_MAX) : (pass += 1) {
+            const row = statement.step() catch return error.LogFailed;
+            if (!row) return;
+            if (!visit.row(statement.column_int(0), statement.column_text(1))) return;
+        }
+    }
+
+    fn has_table(db: sqlite.Db) sqlite.Error!bool {
+        var statement = try db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agent_message'");
+        defer statement.finalize();
+        return statement.step();
+    }
+};
+
+const testing = std.testing;
+const types = @import("../providers/types.zig");
+const schema = @import("../store/schema.zig");
+
+fn memory_db(with_table: bool) !sqlite.Db {
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    errdefer db.close();
+    if (with_table) try db.exec(schema.in_place.agent_message.sql);
+    return db;
+}
+
+fn load(arena: std.mem.Allocator, message_log: *MessageLog) !transcript.Assembled {
+    var loader: transcript.Loader = .{ .arena = arena };
+    try message_log.log().newest_fn.?(message_log, loader.visit());
+    if (loader.failure) |failure| return failure;
+    return loader.finish();
+}
+
+test "message log: an empty or a missing table gives an empty history" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for ([_]bool{ true, false }) |with_table| {
+        var db = try memory_db(with_table);
+        defer db.close();
+        var message_log: MessageLog = .{ .db = db };
+        const loaded = try load(arena_state.allocator(), &message_log);
+        try testing.expectEqual(@as(usize, 0), loaded.messages.len);
+    }
+}
+
+test "message log: rows go in with their window and come back in order; a bad row is refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var db = try memory_db(true);
+    defer db.close();
+    var message_log: MessageLog = .{ .db = db };
+    const log = message_log.log();
+    const user = try transcript.rows_of(arena, .{ .role = .user, .blocks = &.{.{ .text = "one" }} }, null, .{}, 5);
+    const answer = try transcript.rows_of(arena, .{ .role = .assistant, .blocks = &.{.{ .text = "a" }} }, null, .{}, 6);
+    try testing.expectEqual(@as(?i64, 1), log.append_fn.?(&message_log, 5, user[0], 0));
+    try testing.expectEqual(@as(?i64, 2), log.append_fn.?(&message_log, 6, answer[0], 200_000));
+    var statement = try db.prepare("SELECT at, ctx_window FROM agent_message WHERE n = 2");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqual(@as(i64, 6), statement.column_int(0));
+    try testing.expectEqual(@as(i64, 200_000), statement.column_int(1));
+    const loaded = try load(arena, &message_log);
+    try testing.expectEqual(@as(usize, 2), loaded.messages.len);
+    try testing.expectEqualStrings("one", loaded.messages[0].blocks[0].text);
+    try testing.expectEqual(types.Role.assistant, loaded.messages[1].role);
+    _ = log.append_fn.?(&message_log, 7, "{\"role\":\"user\",\"content\":42}", 0);
+    try testing.expectError(error.BadRow, load(arena, &message_log));
+}
+
+test "message log: metric: load 10k messages" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var db = try memory_db(true);
+    defer db.close();
+    var message_log: MessageLog = .{ .db = db };
+    const MESSAGES = 10_000;
+    // Texts of a typical size: a 300-byte question, a 600-byte answer.
+    const question = try arena.alloc(u8, 300);
+    @memset(question, 'q');
+    const reply = try arena.alloc(u8, 600);
+    @memset(reply, 'a');
+    const user = try transcript.rows_of(arena, .{ .role = .user, .blocks = &.{.{ .text = question }} }, null, .{ .apart = true }, 5);
+    const answer = try transcript.rows_of(arena, .{ .role = .assistant, .blocks = &.{.{ .text = reply }} }, null, .{}, 6);
+    try db.begin_immediate();
+    for (0..MESSAGES / 2) |_| {
+        _ = message_log.log().append_fn.?(&message_log, 5, user[0], 0) orelse return error.NotStored;
+        _ = message_log.log().append_fn.?(&message_log, 6, answer[0], 0) orelse return error.NotStored;
+    }
+    try db.commit();
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    const loaded = try load(arena, &message_log);
+    const elapsed = start.durationTo(std.Io.Timestamp.now(testing.io, .awake)).nanoseconds;
+    try testing.expectEqual(@as(usize, MESSAGES), loaded.messages.len);
+    std.debug.print("metric message log load {d} messages: {d:.3} ms\n", .{ MESSAGES, @as(f64, @floatFromInt(elapsed)) / 1e6 });
+}

@@ -12,6 +12,7 @@ const FakeClock = @import("../clock.zig").FakeClock;
 const tools_module = @import("tools.zig");
 const history_module = @import("history.zig");
 const prompt = @import("prompt.zig");
+const transcript = @import("transcript.zig");
 
 const Native = native_module.Native;
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
@@ -672,6 +673,140 @@ test "agent core: metrics: fake prompt to first event and to completion" {
         @as(f64, @floatFromInt(firsts[RUNS / 2])) / 1e6, @as(f64, @floatFromInt(totals[RUNS / 2])) / 1e6, RUNS,
     });
     try h.finish();
+}
+
+/// A log in memory: row `n` is `rows[n - 1]`.
+const MemoryLog = struct {
+    rows: std.ArrayList([]u8) = .empty,
+
+    fn deinit(m: *MemoryLog) void {
+        for (m.rows.items) |row| testing.allocator.free(row);
+        m.rows.deinit(testing.allocator);
+    }
+
+    fn log(m: *MemoryLog) transcript.Log {
+        return .{ .context = m, .append_fn = append, .newest_fn = newest };
+    }
+
+    fn append(context: ?*anyopaque, _: i64, data: []const u8, _: u64) ?i64 {
+        const m: *MemoryLog = @ptrCast(@alignCast(context.?));
+        const copy = testing.allocator.dupe(u8, data) catch return null;
+        m.rows.append(testing.allocator, copy) catch {
+            testing.allocator.free(copy);
+            return null;
+        };
+        return @intCast(m.rows.items.len);
+    }
+
+    fn newest(context: ?*anyopaque, visit: transcript.Visit) error{LogFailed}!void {
+        const m: *MemoryLog = @ptrCast(@alignCast(context.?));
+        var index = m.rows.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (!visit.row(@intCast(index + 1), m.rows.items[index])) return;
+        }
+    }
+};
+
+const Turn = struct { prompt: []const u8, policy: ?[]const u8 = null };
+
+/// One process of a session on `log`: an agent runs `turns` and ends. Returns its last
+/// request body, owned by the caller.
+fn run_session(log: *MemoryLog, replies: []const fake.Reply, turns: []const Turn) ![]u8 {
+    var h: Harness = undefined;
+    try h.start(replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.log = log.log();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    for (turns) |turn| {
+        if (turn.policy) |block| h.native.set_policy_block(block);
+        try h.native.agent().prompt(turn.prompt);
+        try pull(&h.native, &out, null);
+    }
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    return testing.allocator.dupe(u8, bodies[bodies.len - 1]);
+}
+
+test "agent history log: a reopened session's first request carries the earlier turns" {
+    var log: MemoryLog = .{};
+    defer log.deinit();
+    const before = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "first answer" } } };
+    testing.allocator.free(try run_session(&log, &before, &.{.{ .prompt = "first question" }}));
+    const after = [_]fake.Reply{.{ .script = .{ .text = "second answer" } }};
+    const body = try run_session(&log, &after, &.{.{ .prompt = "second question" }});
+    defer testing.allocator.free(body);
+    const first = std.mem.find(u8, body, "first question") orelse return error.TestUnexpectedResult;
+    const answer = std.mem.find(u8, body, "first answer") orelse return error.TestUnexpectedResult;
+    try testing.expect(first < answer and answer < std.mem.find(u8, body, "second question").?);
+}
+
+test "agent history log: the stored policy notice is in the reopened request once" {
+    var log: MemoryLog = .{};
+    defer log.deinit();
+    const rm = "\n<security_policy>\ndeny exec rm *\n</security_policy>\n";
+    const curl = "\n<security_policy>\ndeny exec curl *\n</security_policy>\n";
+    const before = [_]fake.Reply{ .{ .script = .{ .text = "a" } }, .{ .script = .{ .text = "b" } } };
+    testing.allocator.free(try run_session(&log, &before, &.{ .{ .prompt = "one", .policy = rm }, .{ .prompt = "two", .policy = curl } }));
+    const after = [_]fake.Reply{.{ .script = .{ .text = "c" } }};
+    // The runner builds the reopened agent with the policy in force.
+    const body = try run_session(&log, &after, &.{.{ .prompt = "three", .policy = curl }});
+    defer testing.allocator.free(body);
+    const notice = "[ymir policy] The security policy changed; this list replaces the one in the system prompt.";
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, notice));
+}
+
+test "agent history log: after a fold the reload holds the summary, not the folded messages" {
+    var log: MemoryLog = .{};
+    defer log.deinit();
+    const before = [_]fake.Reply{
+        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "the summary" } },
+        .{ .script = .{ .text = "second" } },
+    };
+    testing.allocator.free(try run_session(&log, &before, &.{ .{ .prompt = "folded question" }, .{ .prompt = "kept question" } }));
+    const after = [_]fake.Reply{.{ .script = .{ .text = "third" } }};
+    const body = try run_session(&log, &after, &.{.{ .prompt = "three" }});
+    defer testing.allocator.free(body);
+    try testing.expect(std.mem.find(u8, body, "[ymir summary]") != null);
+    try testing.expect(std.mem.find(u8, body, "folded question") == null);
+    try testing.expect(std.mem.find(u8, body, "kept question") != null);
+}
+
+test "agent history log: a restart gives the same request bytes as one process" {
+    const one_reply = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "done" } } };
+    const two_reply = [_]fake.Reply{.{ .script = .{ .text = "again" } }};
+    const both = one_reply ++ two_reply;
+    var stay: MemoryLog = .{};
+    defer stay.deinit();
+    const kept = try run_session(&stay, &both, &.{ .{ .prompt = "one" }, .{ .prompt = "two" } });
+    defer testing.allocator.free(kept);
+    var restart: MemoryLog = .{};
+    defer restart.deinit();
+    testing.allocator.free(try run_session(&restart, &one_reply, &.{.{ .prompt = "one" }}));
+    const reopened = try run_session(&restart, &two_reply, &.{.{ .prompt = "two" }});
+    defer testing.allocator.free(reopened);
+    try testing.expectEqualStrings(kept, reopened);
+}
+
+test "agent history log: a bad row is refused with a message" {
+    var log: MemoryLog = .{};
+    defer log.deinit();
+    try log.rows.append(testing.allocator, try testing.allocator.dupe(u8, "{\"role\":\"user\",\"content\":["));
+    const replies = [_]fake.Reply{.{ .script = .{ .text = "a" } }};
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.log = log.log();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("one");
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("failure the history row 1 in session.db is not valid: not JSON\n", out.written());
 }
 
 test "agent core: a tooling change sends one notice and keeps the prefix" {
