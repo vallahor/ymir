@@ -346,13 +346,11 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
     });
 }
 
-test "codemode helpers: parallel, await and outcome" {
+test "codemode helpers: parallel is gone, await and outcome" {
     try expect_cases(&.{
-        .{ .source = "return json.encode(parallel{function() return 1 end, function() return 'b' end})", .text = "[1,\"b\"]" },
-        .{ .source = "return json.encode(parallel{})", .text = "[]" },
-        .{ .source = "return select(2, pcall(parallel, 'x'))", .text = "parallel requires a dense callback list" },
-        .{ .source = "return select(2, pcall(parallel, {1}))", .text = "parallel requires a dense callback list" },
-        .{ .source = "return select(2, pcall(parallel, {[2]=print}))", .text = "parallel requires a dense callback list" },
+        .{ .source = "return type(parallel)..' '..type(_G.parallel)", .text = "nil nil" },
+        .{ .source = "return signature('parallel')", .text = helpers.PARALLEL_GONE },
+        .{ .source = "return select(2, pcall(function() return parallel{} end))", .text = "[string \"codemode\"]:1: attempt to call a nil value (global 'parallel')" },
         .{ .source = "return await(5)..' '..await(function() return 6 end)", .text = "5 6" },
         .{ .source = "return tostring(outcome())", .text = "nil" },
         .{ .source = "tools.bash{command='make'} return outcome().exit", .text = "0" },
@@ -392,7 +390,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
 
 test "codemode helpers: an empty list of a helper is [], a plain empty table is {}" {
     try expect_cases(&.{
-        .{ .source = "return json.encode(pick({items={}}, {'a'}).items)..' '..json.encode(parallel{})..' '..json.encode({})", .text = "[] [] {}" },
+        .{ .source = "return json.encode(pick({items={}}, {'a'}).items)..' '..json.encode({})", .text = "[] {}" },
         // in tool arguments an empty table is an empty list; the script's table does not change
         .{ .source = "local a = {} tools.read{path='z', steps={{accept=a}}} return json.encode(a)", .text = "{}", .calls = "read {\"path\":\"z\",\"steps\":[{\"accept\":[]}]}\n" },
     });

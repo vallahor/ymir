@@ -51,7 +51,6 @@ pub const Helper = enum {
     procs,
     headless,
     // flow
-    parallel,
     await,
     outcome,
     // coordination (the Coordination interface)
@@ -114,7 +113,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .wait_for = .{ .fields = &.{ "path", "command", "pid", "match", "seconds", "every", "regex", "job", "fail", "progress", "idle_seconds", "max_seconds" }, .usage = "wait_for{path=\"/tmp/run.log\", match=\"EXIT\"}", .returns = "{found, line?, reason, seconds, tail, text}" },
     .procs = .{ .fields = &.{ "match", "regex" }, .usage = "procs{match=\"X\"}", .returns = "{items={{pid, ppid, etime, rss_kb, command}}, text}" },
     .headless = .{ .fields = &.{ "task", "seconds" }, .usage = "headless{task, seconds?}", .returns = "{ok, text}" },
-    .parallel = .{ .fields = null, .usage = "parallel{function() ... end, ...}", .returns = "the first value of each function, in order" },
     .await = .{ .fields = null, .usage = "await(v)", .returns = "v, or the value of v() when v is a function" },
     .outcome = .{ .fields = null, .usage = "outcome()", .returns = "the details of the last call, null without details, nil before any call" },
     .wait = .{ .fields = &.{ "ids", "mail", "seconds" }, .usage = "wait{ids?, mail?, seconds?}", .returns = "the runs or mail that ended the wait" },
@@ -259,7 +257,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .wait_for = lua_wait_for,
     .procs = lua_procs,
     .headless = lua_by_tool,
-    .parallel = lua_parallel,
     .await = lua_await,
     .outcome = null,
     .wait = null,
@@ -1317,9 +1314,16 @@ fn schema_text(arena: Allocator, schema_json: []const u8) Allocator.Error![]cons
     return out.items;
 }
 
+/// What signature("parallel") says: there is no parallel helper.
+pub const PARALLEL_GONE = "parallel is gone: call tools directly; independent calls already run in parallel.";
+
 /// signature(name): the call form of a tool or helper.
 fn lua_signature(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
+    const name = lib.arg(args, 0);
+    if (name.kind == .string and std.mem.eql(u8, try text_of(ev, name), "parallel")) {
+        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, PARALLEL_GONE));
+    }
     const text = switch (try lookup(c, lib.arg(args, 0))) {
         .tool => |t| try std.fmt.allocPrint(ev.arena, "tools.{s}{s}{s}{s}", .{ t.name, try schema_text(ev.arena, t.schema_json), if (t.description.len > 0) ": " else "", t.description }),
         .helper => |h| try std.fmt.allocPrint(ev.arena, "{s} -> {s}", .{ SPECS.get(h).usage, SPECS.get(h).returns }),
@@ -1845,33 +1849,6 @@ fn lua_procs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
 }
 
 // ---- flow
-
-/// parallel{f1, f2, ...}: the calls of a script run in order, so it calls each function and
-/// keeps its first value.
-fn lua_parallel(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const c: Call = .of(ev, f);
-    const dense = "parallel requires a dense callback list";
-    const fs = lib.arg(args, 0);
-    if (!is_table(ev, fs)) return c.fail(dense);
-    const n = value.raw_len(&ev.o, fs.u.t);
-    var count: i64 = 0;
-    var key = NIL;
-    // A table has fewer than 2^32 keys: the loop ends at its last one.
-    while (value.table_next(&ev.o, fs.u.t, key)) |next| {
-        if (next.k.kind == .nil) break;
-        key = next.k;
-        count += 1;
-        if (next.k.kind != .int or next.k.u.i < 1 or next.k.u.i > n or next.v.kind != .function) return c.fail(dense);
-    }
-    if (count != n) return c.fail(dense);
-    const out = try new_list(ev);
-    var i: i64 = 1;
-    while (i <= n) : (i += 1) {
-        const r = try eval.call_value(ev, at(ev, fs.u.t, i), &.{});
-        if (r.len > 0) try set_at(ev, out, i, r[0]);
-    }
-    return lib.ret1(ev, value.table_value(out));
-}
 
 /// await(v): v, or the values of v() when v is a function.
 fn lua_await(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
