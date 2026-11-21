@@ -58,7 +58,9 @@ header cannot differ.
 ## Lua plugins
 
 The entry chunk returns its dispatch function `function(operation, input, config)`. `input` and `config` are JSON
-text; the function returns JSON text. Each call runs the chunk in a fresh run: no state lives between calls.
+text; the function returns JSON text. The plugin keeps one evaluator for its life: the libraries and the code of the
+entry are set up once, and each call starts from a copy of that state (`server/src/lua/kept.zig`), so no state lives
+between calls.
 
 The chunk gets the pure libraries of the evaluator (`string`, `table`, `math`, `utf8`, `json`, `re`) and the
 `ymir` table:
@@ -82,7 +84,16 @@ limit of 64 MiB and at most 256 harness calls.
    symbolic link in a path is refused (`server/src/plugin/package.zig:path_refusal`). On Windows, packages do not
    load yet: the server refuses them.
 2. **Install, trust and enable.** A package runs only after the user trusts and enables it for the working tree.
-   Opening a repository never runs its plugin files.
+   Opening a repository never runs its plugin files (`server/src/plugin/host.zig`).
+   - `ymir-server plugin install DIR` copies the manifest, the entry and the modules to `<state>/plugins/<id>/`. It
+     runs no plugin code and enables nothing. A second install of one id is refused.
+   - `ymir-server plugin trust ID`, then `ymir-server plugin enable ID`, for the working tree of `--root DIR` (default:
+     the current folder). Trust names the installed content: a change of the manifest, the entry or a module drops
+     it, and enable needs the trust of the current content.
+   - `ymir-server plugin disable ID` stops the plugin's calls at once; `ymir-server plugin config ID JSON` sets the
+     configuration object each call gets; `ymir-server plugin inspect` lists the packages and their consent.
+   - The consent lives in the user's `<state>/plugins.db`, one row per working-tree root and plugin id. A linked
+     worktree needs its own consent; files in a repository cannot grant it.
 3. **Load.** The server reads the manifest, checks the paths, then parses the Lua entry or opens the library and
    negotiates the version (`server/src/plugin/package.zig:Package`).
 4. **Registration.** The server calls `register` with the input `{}`. Registration only describes: it does no I/O,

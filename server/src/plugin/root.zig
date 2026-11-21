@@ -10,6 +10,9 @@ pub const native_plugin = @import("native_plugin.zig");
 pub const package = @import("package.zig");
 pub const custom_wire = @import("custom_wire.zig");
 pub const check = @import("check.zig");
+pub const consent = @import("consent.zig");
+pub const host = @import("host.zig");
+pub const cli = @import("cli.zig");
 
 test {
     _ = manifest;
@@ -21,5 +24,7 @@ test {
     _ = package;
     _ = custom_wire;
     _ = check;
+    _ = consent;
+    _ = host;
     _ = @import("custom_wire_test.zig");
 }
