@@ -53,7 +53,8 @@ local docs = {
   },
   {
     path = "docs/security.md",
-    headings = { "Policy", "Rules", "Layers and the floor", "Modes", "Asks", "Scripts", "The audit log", "The policy block" },
+    headings = { "Policy", "Rules", "Layers and the floor", "Modes", "Asks", "Scripts", "The audit log", "The policy block",
+      "OS sandbox", "Network allowlist and proxy" },
   },
 }
 

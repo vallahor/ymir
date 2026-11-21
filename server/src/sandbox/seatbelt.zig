@@ -1,0 +1,196 @@
+//! The macOS backend: `sandbox-exec -p <SBPL>`. The profile allows by default, then denies
+//! every write but to the listed trees, hides the hidden paths, denies the moves of guarded
+//! folders, and sets the network. Seatbelt matches the real path, so every path in the
+//! profile is a real path.
+//!
+//! Seatbelt filters `network-outbound` by port only: a host must be `*` or `localhost`
+//! (`(remote ip "example.com:443")` does not load). So the host allowlist is the proxy's job;
+//! the profile lets the process reach only the proxy's two ports.
+
+const std = @import("std");
+const Writer = std.Io.Writer;
+const profile_module = @import("profile.zig");
+const Profile = profile_module.Profile;
+
+pub const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+/// The text Seatbelt gives a refused operation.
+pub const REFUSED = "Operation not permitted";
+/// The macOS name service: denied in allowlist mode, so a program cannot leak data through
+/// name lookups. The proxy resolves names.
+const DNS_SERVICE = "com.apple.mDNSResponder";
+const DNS_SOCKET = "/private/var/run/mDNSResponder";
+
+/// Writes the SBPL text of a profile.
+pub fn write_profile(w: *Writer, profile: *const Profile) Writer.Error!void {
+    try w.writeAll("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"/dev\")");
+    for (profile.write_roots) |root| try write_filter(w, "subpath", root);
+    for (profile.own) |tree| {
+        try write_filter(w, "subpath", tree);
+        try write_siblings(w, tree);
+    }
+    try w.writeAll(")\n");
+    for (profile.write_rules) |rule| {
+        try w.print("({s} file-write*", .{if (rule.write) "allow" else "deny"});
+        try write_filter(w, "subpath", rule.path);
+        try w.writeAll(")\n");
+    }
+    for (profile.deny) |deny| {
+        try w.print("(deny {s}", .{if (deny.read) "file-read* file-write*" else "file-write*"});
+        try write_filter(w, "subpath", deny.path);
+        try w.writeAll(")\n");
+    }
+    if (profile.hide.len > 0) {
+        try w.writeAll("(deny file-read* file-write*");
+        for (profile.hide) |hide| try write_filter(w, if (hide.tree) "subpath" else "literal", hide.path);
+        try w.writeAll(")\n");
+    }
+    if (profile.guarded.len > 0) {
+        // `file-write-unlink` covers a rename and an rmdir of the folder itself, in any spelling.
+        try w.writeAll("(deny file-write-unlink");
+        for (profile.guarded) |folder| try write_filter(w, "literal", folder);
+        try w.writeAll(")\n");
+    }
+    for (profile.sockets_deny) |socket| {
+        try w.writeAll("(deny network-outbound");
+        try write_filter(w, "literal", socket);
+        try w.writeAll(")\n");
+    }
+    switch (profile.net.effective()) {
+        .on => {},
+        .off => try w.writeAll("(deny network-outbound (remote ip \"*:*\"))\n"),
+        .localhost => try w.writeAll("(deny network-outbound (remote ip \"*:*\"))\n" ++
+            "(allow network-outbound (remote ip \"localhost:*\"))\n"),
+        .allowlist => {
+            // A `network-outbound` deny written after the allow takes the allow back, also when
+            // its filter names a socket path; so every deny comes first (checked with curl).
+            try w.writeAll("(deny network-outbound (remote ip \"*:*\"))\n");
+            try w.writeAll("(deny mach-lookup (global-name \"" ++ DNS_SERVICE ++ "\"))\n");
+            try w.writeAll("(deny network-outbound (literal \"" ++ DNS_SOCKET ++ "\"))\n");
+            try w.print("(allow network-outbound (remote ip \"localhost:{d}\") (remote ip \"localhost:{d}\"))\n", .{
+                profile.net.http_port, profile.net.socks_port,
+            });
+        },
+    }
+}
+
+fn write_filter(w: *Writer, kind: []const u8, path: []const u8) Writer.Error!void {
+    try w.print(" ({s} ", .{kind});
+    try write_quoted(w, path);
+    try w.writeByte(')');
+}
+
+/// An SBPL string: backslashes and quotes escaped.
+pub fn write_quoted(w: *Writer, text: []const u8) Writer.Error!void {
+    try w.writeByte('"');
+    for (text) |c| {
+        if (c == '\\' or c == '"') try w.writeByte('\\');
+        try w.writeByte(c);
+    }
+    try w.writeByte('"');
+}
+
+/// The regex filter of a tree's `name.*` siblings (atomic writes beside an own file). A path
+/// with a quote or a line end gets none.
+fn write_siblings(w: *Writer, path: []const u8) Writer.Error!void {
+    if (std.mem.findAny(u8, path, "\"\n") != null) return;
+    try w.writeAll(" (regex #\"^");
+    for (path) |c| {
+        if (std.mem.findScalar(u8, "\\.^$|?*+()[]{}", c) != null) try w.writeByte('\\');
+        try w.writeByte(c);
+    }
+    try w.writeAll("\\.[^/]*$\")");
+}
+
+/// The argv that runs `argv` under the profile.
+pub fn wrap(arena: std.mem.Allocator, profile: *const Profile, argv: []const []const u8) error{OutOfMemory}![]const []const u8 {
+    var text: Writer.Allocating = .init(arena);
+    write_profile(&text.writer, profile) catch return error.OutOfMemory;
+    const out = try arena.alloc([]const u8, argv.len + 3);
+    out[0] = SANDBOX_EXEC;
+    out[1] = "-p";
+    out[2] = text.written();
+    @memcpy(out[3..], argv);
+    return out;
+}
+
+const testing = std.testing;
+
+fn profile_text(profile: *const Profile) ![]u8 {
+    var text: Writer.Allocating = .init(testing.allocator);
+    errdefer text.deinit();
+    try write_profile(&text.writer, profile);
+    return text.toOwnedSlice();
+}
+
+test "sandbox seatbelt: profile text, rule order, hidden paths, guard and network" {
+    var profile: Profile = .{
+        .write_roots = &.{"/w/proj"},
+        .write_rules = &.{ .{ .path = "/w/proj/.ymir/local", .write = false }, .{ .path = "/w/proj/.ymir/local/worktrees", .write = true } },
+        .hide = &.{ .{ .path = "/w/secret", .tree = true }, .{ .path = "/w/token", .tree = false } },
+        .deny = &.{.{ .path = "/w/proj/locked", .read = false, .why = "r" }},
+        .guarded = &.{"/w"},
+        .net = .{ .mode = .on },
+    };
+    const text = try profile_text(&profile);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.startsWith(u8, text, "(version 1)\n(allow default)\n(deny file-write*)\n" ++
+        "(allow file-write* (subpath \"/dev\") (subpath \"/w/proj\"))\n"));
+    const read_only = std.mem.find(u8, text, "(deny file-write* (subpath \"/w/proj/.ymir/local\"))").?;
+    const again = std.mem.find(u8, text, "(allow file-write* (subpath \"/w/proj/.ymir/local/worktrees\"))").?;
+    try testing.expect(again > read_only);
+    try testing.expect(std.mem.find(u8, text, "(deny file-write* (subpath \"/w/proj/locked\"))") != null);
+    try testing.expect(std.mem.find(u8, text, "(deny file-read* file-write* (subpath \"/w/secret\") (literal \"/w/token\"))") != null);
+    try testing.expect(std.mem.find(u8, text, "(deny file-write-unlink (literal \"/w\"))") != null);
+    try testing.expect(std.mem.find(u8, text, "network") == null);
+
+    profile.net = .{ .mode = .off };
+    const off = try profile_text(&profile);
+    defer testing.allocator.free(off);
+    try testing.expect(std.mem.find(u8, off, "(deny network-outbound (remote ip \"*:*\"))") != null);
+    try testing.expect(std.mem.find(u8, off, "localhost") == null);
+
+    profile.net = .{ .mode = .localhost };
+    const local = try profile_text(&profile);
+    defer testing.allocator.free(local);
+    try testing.expect(std.mem.find(u8, local, "(allow network-outbound (remote ip \"localhost:*\"))") != null);
+
+    // Allowlist: only the proxy's two ports, and no name service.
+    profile.net = .{ .mode = .allowlist, .http_port = 4100, .socks_port = 4101, .token = "t" };
+    const allow = try profile_text(&profile);
+    defer testing.allocator.free(allow);
+    try testing.expect(std.mem.find(u8, allow, "(allow network-outbound (remote ip \"localhost:4100\") (remote ip \"localhost:4101\"))") != null);
+    try testing.expect(std.mem.find(u8, allow, "(deny mach-lookup (global-name \"com.apple.mDNSResponder\"))") != null);
+    try testing.expect(std.mem.find(u8, allow, "localhost:*") == null);
+    // Every network deny comes before the allow: a later deny would take the allow back.
+    try testing.expect(std.mem.findLast(u8, allow, "(deny network-outbound").? < std.mem.find(u8, allow, "(allow network-outbound").?);
+
+    // An allowlist whose proxy did not start is closed to all but localhost.
+    profile.net = .{ .mode = .allowlist };
+    const closed = try profile_text(&profile);
+    defer testing.allocator.free(closed);
+    try testing.expect(std.mem.find(u8, closed, "(allow network-outbound (remote ip \"localhost:*\"))") != null);
+
+    profile = .{ .sockets_deny = &.{"/w/agent.sock"}, .own = &.{"/h/.claude"}, .net = .{ .mode = .on } };
+    const sockets = try profile_text(&profile);
+    defer testing.allocator.free(sockets);
+    try testing.expect(std.mem.find(u8, sockets, "(deny network-outbound (literal \"/w/agent.sock\"))") != null);
+    try testing.expect(std.mem.find(u8, sockets, "(subpath \"/h/.claude\") (regex #\"^/h/\\.claude\\.[^/]*$\")") != null);
+}
+
+test "sandbox seatbelt: quoting and the wrapped argv" {
+    var buffer: [64]u8 = undefined;
+    var w: Writer = .fixed(&buffer);
+    try write_quoted(&w, "a\"b\\c");
+    try testing.expectEqualStrings("\"a\\\"b\\\\c\"", w.buffered());
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const profile: Profile = .{ .write_roots = &.{"/w"}, .net = .{ .mode = .off } };
+    const argv = try wrap(arena_state.allocator(), &profile, &.{ "/bin/bash", "-s" });
+    try testing.expectEqual(@as(usize, 5), argv.len);
+    try testing.expectEqualStrings(SANDBOX_EXEC, argv[0]);
+    try testing.expectEqualStrings("-p", argv[1]);
+    try testing.expect(std.mem.startsWith(u8, argv[2], "(version 1)"));
+    try testing.expectEqualStrings("/bin/bash", argv[3]);
+    try testing.expectEqualStrings("-s", argv[4]);
+}

@@ -54,6 +54,23 @@ pub const Options = struct {
     /// on `in_out` (one socket pair end), fd 2 on `err` (null: the null device). Nothing is
     /// captured; only the exit is watched. POSIX only for now.
     stdio: ?Stdio = null,
+    /// Bounds on the child and what it starts; 0 is no bound. The sandbox layer sets them.
+    limits: Limits = .{},
+};
+
+/// Process limits, set in the child before the program starts. POSIX: `setrlimit` (file size,
+/// CPU seconds, processes per user, address space). Windows: the job object (CPU seconds,
+/// active processes, job memory); the file size bound has no Windows form.
+pub const Limits = struct {
+    file_size_bytes: u64 = 0,
+    cpu_seconds: u32 = 0,
+    processes: u32 = 0,
+    memory_bytes: u64 = 0,
+
+    pub fn any(limits: Limits) bool {
+        return limits.file_size_bytes != 0 or limits.cpu_seconds != 0 or limits.processes != 0 or
+            limits.memory_bytes != 0;
+    }
 };
 
 pub const Stdio = struct {
@@ -317,6 +334,28 @@ test "process child: exit code, success and output" {
     try testing.expect(!output.killed);
     try testing.expectEqualStrings("out\n", output.stdout);
     try testing.expectEqualStrings("err\n", output.stderr);
+}
+
+test "process child: the limits bind the child and what it starts" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    // A write past the file size bound fails (SIGXFSZ ends `head`); a smaller one passes.
+    const script = "cd \"$1\" && head -c 4096 /dev/zero > small && head -c 2000000 /dev/zero > big; echo $?";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(testing.io, &path_buffer);
+    var output = try run_for_test(.{
+        .argv = &.{ "/bin/sh", "-c", script, "sh", path_buffer[0..length] },
+        .env = &TEST_ENV,
+        .limits = .{ .file_size_bytes = 1 << 20 },
+    }, null);
+    defer output.deinit(testing.allocator);
+    try testing.expect(output.end.success());
+    try testing.expect(!std.mem.eql(u8, "0\n", output.stdout));
+    const small = try tmp.dir.statFile(testing.io, "small", .{});
+    try testing.expectEqual(@as(u64, 4096), small.size);
+    const big = try tmp.dir.statFile(testing.io, "big", .{});
+    try testing.expect(big.size <= 1 << 20);
 }
 
 test "process child: a signal is an end of its own, not an exit code" {
