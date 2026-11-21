@@ -51,6 +51,11 @@ pub const Registry = struct {
     /// (in `scratch`), and the old set stays.
     pub fn publish(registry: *Registry, scratch: Allocator, batches: []const Batch) Allocator.Error!?[]const u8 {
         if (batches.len > PLUGINS_MAX) return try std.fmt.allocPrint(scratch, "{d} plugins; at most {d}", .{ batches.len, PLUGINS_MAX });
+        var total: usize = 0;
+        for (batches) |batch| total += batch.descriptors.len;
+        if (total > descriptor_module.DESCRIPTORS_MAX) {
+            return try std.fmt.allocPrint(scratch, "{d} plugin descriptors; at most {d} for all plugins together", .{ total, descriptor_module.DESCRIPTORS_MAX });
+        }
         const sorted = try scratch.dupe(Batch, batches);
         std.mem.sortUnstable(Batch, sorted, {}, plugin_less);
         if (try refusal_of(scratch, registry.built_in_providers, sorted)) |why| return why;
@@ -257,6 +262,34 @@ test "plugin registry: context hooks run in plugin id order" {
     const hook: Descriptor = .{ .context = .{ .id = "note", .hook = .before_request } };
     _ = try publish_test(&registry, &.{ .{ .plugin = "zeta", .descriptors = &.{hook} }, .{ .plugin = "alpha", .descriptors = &.{hook} } });
     try testing.expectEqualStrings("alpha", registry.entries[0].plugin);
+}
+
+/// `count` tool descriptors with the ids t0, t1, ...
+fn tools_test(arena: Allocator, count: usize) ![]const Descriptor {
+    const out = try arena.alloc(Descriptor, count);
+    for (out, 0..) |*slot, index| slot.* = .{ .tool = .{ .id = try std.fmt.allocPrint(arena, "t{d}", .{index}), .description = "", .input_schema = "{}" } };
+    return out;
+}
+
+test "plugin registry: descriptors limit: 256 descriptors of all plugins together publish" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var registry: Registry = .init(testing.allocator, &.{});
+    defer registry.deinit();
+    const half = try tools_test(arena_state.allocator(), descriptor_module.DESCRIPTORS_MAX / 2);
+    try testing.expect(try publish_test(&registry, &.{ .{ .plugin = "a", .descriptors = half }, .{ .plugin = "b", .descriptors = half } }));
+}
+
+test "plugin registry: descriptors limit: 257 descriptors of all plugins together are refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var registry: Registry = .init(testing.allocator, &.{});
+    defer registry.deinit();
+    const half = try tools_test(arena, descriptor_module.DESCRIPTORS_MAX / 2);
+    const more = try tools_test(arena, descriptor_module.DESCRIPTORS_MAX / 2 + 1);
+    const why = (try registry.publish(arena, &.{ .{ .plugin = "a", .descriptors = half }, .{ .plugin = "b", .descriptors = more } })).?;
+    try testing.expectEqualStrings("257 plugin descriptors; at most 256 for all plugins together", why);
 }
 
 test "plugin registry: a tool name splits back into its plugin and tool" {
