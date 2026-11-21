@@ -6,6 +6,9 @@ pub const model_text = @import("model_text.zig");
 pub const files = @import("files.zig");
 pub const outcome = @import("outcome.zig");
 pub const procs = @import("procs.zig");
+pub const bash = @import("bash.zig");
+pub const agent_tools = @import("agent_tools.zig");
+pub const Harness = @import("harness.zig").Harness;
 
 test {
     _ = catalog;
@@ -14,4 +17,5 @@ test {
     _ = outcome;
     _ = procs;
     _ = @import("procs_test.zig");
+    _ = @import("harness_test.zig");
 }

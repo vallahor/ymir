@@ -71,7 +71,7 @@ const Fixture = struct {
 
     fn run(fixture: *Fixture, request: procs_module.Request) !procs_module.Finished {
         const id = try fixture.procs.submit(request);
-        try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS));
+        try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS, true));
         return fixture.procs.take(id, fixture.arena_state.allocator());
     }
 
@@ -122,7 +122,7 @@ test "harness procs: a time limit, an interrupt and a missing program" {
 
     var stop: std.atomic.Value(bool) = .init(true);
     const id = try fixture.procs.submit(.{ .command = "sleep 30" });
-    try testing.expect(fixture.procs.wait(id, &stop, WAIT_NS));
+    try testing.expect(fixture.procs.wait(id, &stop, WAIT_NS, true));
     const interrupted = try fixture.procs.take(id, fixture.arena_state.allocator());
     try testing.expectEqual(procs_module.Stop.interrupt, interrupted.stop);
 
@@ -162,7 +162,7 @@ test "harness procs: a background job runs in its own group and can be ended" {
     const number = fixture.procs.job_number(id);
     try testing.expect(number > 0);
     try testing.expectEqual(@as(?procs_module.SlotId, id), fixture.procs.find_job(number));
-    try testing.expect(!fixture.procs.wait(id, &fixture.no_stop, 300 * std.time.ns_per_ms));
+    try testing.expect(!fixture.procs.wait(id, &fixture.no_stop, 300 * std.time.ns_per_ms, false));
     const peek = try fixture.procs.peek(id, arena);
     try testing.expect(peek.running);
     try testing.expectEqualStrings("started\n", peek.tail);
@@ -172,7 +172,7 @@ test "harness procs: a background job runs in its own group and can be ended" {
     try testing.expectEqualStrings(it.next().?, it.next().?);
 
     fixture.procs.cancel(id, .kill);
-    try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS));
+    try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS, false));
     const ended = try fixture.procs.take(id, arena);
     try testing.expectEqual(procs_module.Stop.kill, ended.stop);
     try testing.expect(ended.end == .signaled);

@@ -1,0 +1,273 @@
+//! The harness with a real bash: the bash tool's results, background jobs, a catalog call that
+//! an interrupt reaches, the native agent's seam, and one case per state of a check run that
+//! did not end on its own (a missing checker, exit 126, a kill, a timeout, an interrupt and a
+//! full disk on a small RAM volume). Each case runs in a private temp folder with a private HOME.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const testing = std.testing;
+const Io = std.Io;
+const Harness = @import("harness.zig").Harness;
+const catalog = @import("catalog.zig");
+const outcome = @import("outcome.zig");
+const agent_tools = @import("agent_tools.zig");
+const tools_module = @import("../agent/tools.zig");
+const guard = @import("../sandbox/guard.zig");
+const SystemClock = @import("../clock.zig").SystemClock;
+const paths = @import("../platform/paths.zig");
+
+const Fixture = struct {
+    tmp: testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    root: []const u8,
+    system: SystemClock,
+    harness: Harness,
+    no_stop: std.atomic.Value(bool) = .init(false),
+
+    fn init(fixture: *Fixture) !void {
+        const io = testing.io;
+        fixture.system = .init(io);
+        fixture.no_stop = .init(false);
+        fixture.tmp = testing.tmpDir(.{});
+        errdefer fixture.tmp.cleanup();
+        fixture.arena_state = .init(testing.allocator);
+        errdefer fixture.arena_state.deinit();
+        const arena = fixture.arena_state.allocator();
+        try fixture.tmp.dir.createDirPath(io, "root");
+        try fixture.tmp.dir.createDirPath(io, "home");
+        const base = try paths.real_path(arena, io, try fixture.tmp.dir.realPathFileAlloc(io, ".", arena));
+        fixture.root = try std.fs.path.join(arena, &.{ base, "root" });
+        const home = try std.fs.path.join(arena, &.{ base, "home" });
+        const env = try arena.dupe([]const u8, &.{ "PATH=/usr/bin:/bin:/usr/sbin:/sbin", try std.fmt.allocPrint(arena, "HOME={s}", .{home}) });
+        try fixture.harness.init(.{
+            .gpa = testing.allocator,
+            .io = io,
+            .clock = fixture.system.clock(),
+            .guard = .{ .kind = .passthrough, .available = false },
+            .profiles = &.{null},
+            .root = fixture.root,
+            .env = env,
+            .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+            .bash = "/bin/bash",
+        });
+    }
+
+    fn deinit(fixture: *Fixture) void {
+        fixture.harness.deinit();
+        fixture.arena_state.deinit();
+        fixture.tmp.cleanup();
+    }
+
+    fn bash(fixture: *Fixture, args_json: []const u8) catalog.Result {
+        return fixture.harness.run(fixture.arena_state.allocator(), .bash, args_json, true, &fixture.no_stop);
+    }
+
+    fn check(fixture: *Fixture, command: []const u8, timeout_s: u32, stop: *const std.atomic.Value(bool)) !outcome.Outcome {
+        return fixture.harness.check(fixture.arena_state.allocator(), command, timeout_s, .words, stop);
+    }
+};
+
+fn skip_windows() !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+}
+
+test "harness bash: output, exit, time limit and structured details" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const ok = fixture.bash(
+        \\{"command":"printf 'a\\033[31mred\\033[0m\\n'"}
+    );
+    try testing.expect(!ok.failed);
+    try testing.expectEqualStrings("ared\n", ok.text);
+    const details = try std.json.parseFromSlice(std.json.Value, testing.allocator, ok.details_json, .{});
+    defer details.deinit();
+    try testing.expectEqual(@as(i64, 0), details.value.object.get("exit").?.integer);
+    try testing.expectEqualStrings("passed", details.value.object.get("state").?.string);
+    try testing.expect(!details.value.object.get("truncated").?.bool);
+
+    const failed = fixture.bash(
+        \\{"command":"echo no; exit 2"}
+    );
+    try testing.expect(failed.failed);
+    try testing.expectEqualStrings("no\nexit 2\n", failed.text);
+
+    const timed = fixture.bash(
+        \\{"command":"sleep 30","timeout":1}
+    );
+    try testing.expect(timed.failed);
+    try testing.expectEqualStrings("timed out: the limit of 1 s ran out\n", timed.text);
+
+    const long = fixture.bash(
+        \\{"command":"seq 1 100000"}
+    );
+    try testing.expect(!long.failed);
+    try testing.expect(std.mem.endsWith(u8, long.text, "]\n"));
+    try testing.expect(std.mem.find(u8, long.text, "99999\n100000\n[output cut: 588895 bytes in all, the last shown; the whole output: ") != null);
+
+    const missing = fixture.bash(
+        \\{"timeout":5}
+    );
+    try testing.expect(missing.failed);
+    try testing.expectEqualStrings("bash needs command (or job)", missing.text);
+}
+
+test "harness bash: a background job is started, read and killed" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const started = fixture.bash(
+        \\{"command":"echo one; sleep 30","background":true}
+    );
+    try testing.expect(!started.failed);
+    try testing.expectEqualStrings("job 1 started; job=1 with wait=seconds or kill=true", started.text);
+    const running = fixture.bash(
+        \\{"job":"1","wait":0.3}
+    );
+    try testing.expect(std.mem.startsWith(u8, running.text, "job 1 running for "));
+    try testing.expect(std.mem.endsWith(u8, running.text, "\none\n"));
+    const killed = fixture.bash(
+        \\{"job":1,"kill":true}
+    );
+    try testing.expect(killed.failed);
+    try testing.expectEqualStrings("job 1 ended\none\nkilled by ymir: the call asked to kill the job\n", killed.text);
+    const gone = fixture.bash(
+        \\{"job":"1"}
+    );
+    try testing.expectEqualStrings("no job 1: it ended and was read, or never started", gone.text);
+
+    const quick = fixture.bash(
+        \\{"command":"echo two","background":true}
+    );
+    try testing.expectEqualStrings("job 2 started; job=2 with wait=seconds or kill=true", quick.text);
+    const done = fixture.bash(
+        \\{"job":"job 2","wait":10}
+    );
+    try testing.expect(!done.failed);
+    try testing.expectEqualStrings("job 2 ended\ntwo\n", done.text);
+}
+
+fn set_later(flag: *std.atomic.Value(bool)) void {
+    testing.io.sleep(.fromMilliseconds(200), .awake) catch {};
+    flag.store(true, .release);
+}
+
+test "harness catalog: a call open at an interrupt ends failed with interrupted" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const tools = fixture.harness.tool_catalog();
+    try testing.expectEqual(catalog.KIND_COUNT, tools.list().len);
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const id = try tools.start("bash",
+        \\{"command":"sleep 30"}
+    , false, &stop);
+    const setter = try std.Thread.spawn(.{}, set_later, .{&stop});
+    const result = try tools.wait(id, fixture.arena_state.allocator());
+    setter.join();
+    try testing.expect(result.failed);
+    try testing.expectEqualStrings(catalog.INTERRUPTED, result.text);
+
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "root/a.txt", .data = "x\ny\n" });
+    const read_id = try tools.start("read",
+        \\{"path":"a.txt"}
+    , true, &fixture.no_stop);
+    const read = try tools.wait(read_id, fixture.arena_state.allocator());
+    try testing.expect(!read.failed);
+    try testing.expectError(error.UnknownTool, tools.start("scout", "{}", false, &fixture.no_stop));
+}
+
+test "harness agent tools: schemas, lanes and calls through the seam" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const tools = agent_tools.of(&fixture.harness);
+    try testing.expectEqual(catalog.KIND_COUNT, tools.schemas().len);
+    try testing.expectEqual(tools_module.Lane.read, tools.lane("grep"));
+    try testing.expectEqual(tools_module.Lane.write, tools.lane("edit"));
+    try testing.expectEqual(tools_module.Lane.bash, tools.lane("bash"));
+    const arena = fixture.arena_state.allocator();
+    const echo = tools.run(arena, .{ .id = "1", .name = "bash", .args_json =
+        \\{"command":"echo hi"}
+    }, &fixture.no_stop);
+    try testing.expect(!echo.is_error);
+    try testing.expectEqualStrings("hi\n", echo.text);
+    const unknown = tools.run(arena, .{ .id = "2", .name = "scout", .args_json = "{}" }, &fixture.no_stop);
+    try testing.expect(unknown.is_error);
+    var stop: std.atomic.Value(bool) = .init(true);
+    const stopped = tools.run(arena, .{ .id = "3", .name = "ls", .args_json = "{}" }, &stop);
+    try testing.expect(stopped.is_error);
+    try testing.expectEqualStrings(tools_module.INTERRUPTED, stopped.text);
+}
+
+test "harness check: each state that is not a normal end has its exact report" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const missing = try fixture.check("no-such-checker-ymir --all", 30, &fixture.no_stop);
+    try testing.expectEqual(outcome.State.not_started, missing.state);
+    try testing.expectEqualStrings("did not start: command not found (exit 127)", missing.report);
+    try testing.expectEqual(@as(?outcome.Counts, null), missing.counts);
+
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "root/checker", .data = "#!/bin/sh\necho 1 passed\n" });
+    const not_executable = try fixture.check("./checker", 30, &fixture.no_stop);
+    try testing.expectEqual(outcome.State.not_started, not_executable.state);
+    try testing.expectEqualStrings("did not start: permission denied or not executable (exit 126)", not_executable.report);
+
+    const killed = try fixture.check("echo 1 passed; kill -9 $$", 30, &fixture.no_stop);
+    try testing.expectEqual(outcome.State.killed, killed.state);
+    try testing.expectEqualStrings("killed: signal SIGKILL (9)", killed.report);
+    try testing.expectEqual(@as(?outcome.Counts, null), killed.counts);
+
+    const timed = try fixture.check("sleep 30", 1, &fixture.no_stop);
+    try testing.expectEqual(outcome.State.timed_out, timed.state);
+    try testing.expectEqualStrings("timed out: the limit of 1 s ran out", timed.report);
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    const setter = try std.Thread.spawn(.{}, set_later, .{&stop});
+    const interrupted = try fixture.check("sleep 30", 30, &stop);
+    setter.join();
+    try testing.expectEqual(outcome.State.interrupted, interrupted.state);
+    try testing.expectEqualStrings("interrupted by the user", interrupted.report);
+
+    const empty = try fixture.check("echo building", 30, &fixture.no_stop);
+    try testing.expectEqual(outcome.State.passed, empty.state);
+    try testing.expectEqualStrings("passed (exit 0): no results found", empty.report);
+
+    const counted = try fixture.check("echo '3 passed; 1 failed; 2 skipped'; exit 1", 30, &fixture.no_stop);
+    try testing.expectEqual(outcome.State.failed, counted.state);
+    try testing.expectEqualStrings("failed (exit 1): 3 passed, 1 failed, 2 skipped", counted.report);
+}
+
+test "harness check: a full disk on a small RAM volume is a machine problem" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // A 2 MiB RAM disk; the checker writes 8 MiB to it. The volume goes away at the end.
+    const script =
+        \\dev=$(hdiutil attach -nomount ram://4096 | tr -d ' \t') || exit 99
+        \\trap 'hdiutil detach "$dev" -force >/dev/null 2>&1' EXIT
+        \\name="ymir-full-$$"
+        \\diskutil erasevolume HFS+ "$name" "$dev" >/dev/null 2>&1 || exit 98
+        \\dd if=/dev/zero of="/Volumes/$name/fill" bs=1048576 count=8
+    ;
+    const full = try fixture.check(script, 120, &fixture.no_stop);
+    if (full.state == .failed and (std.mem.eql(u8, full.report, "failed (exit 99): no results found") or
+        std.mem.eql(u8, full.report, "failed (exit 98): no results found")))
+    {
+        // No RAM disk here (a sandbox or a CI machine without the rights).
+        return error.SkipZigTest;
+    }
+    try testing.expectEqual(outcome.State.machine_error, full.state);
+    try testing.expectEqualStrings("machine problem: disk full", full.report);
+}

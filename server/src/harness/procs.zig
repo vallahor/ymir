@@ -44,9 +44,9 @@ pub const PROFILES_MAX: u32 = 4;
 /// The longest command.
 pub const COMMAND_MAX: u32 = 64 * 1024;
 /// Output bytes kept in memory; past them the output goes to a spill file.
-pub const HEAD_MAX: u32 = 64 * 1024;
+pub const HEAD_MAX: u32 = 32 * 1024;
 /// The last output bytes kept in memory, for the preview of a cut output.
-pub const TAIL_MAX: u32 = 64 * 1024;
+pub const TAIL_MAX: u32 = 32 * 1024;
 /// The most bytes one spill file gets; the rest is counted, not kept.
 pub const SPILL_MAX: u64 = 256 << 20;
 /// Windows: the bytes captured per stream.
@@ -408,9 +408,10 @@ pub const Procs = struct {
         return @fromBackingInt(@intCast(index));
     }
 
-    /// Waits until the command ended. A `stop` that turns true cancels it (interrupted);
-    /// `timeout_ns` (null: none) ends the wait, not the command. True: it ended.
-    pub fn wait(procs: *Procs, id: SlotId, stop: *const std.atomic.Value(bool), timeout_ns: ?u64) bool {
+    /// Waits until the command ended. A `stop` that turns true cancels it (interrupted) when
+    /// `cancel_on_stop`, else ends the wait; `timeout_ns` (null: none) ends the wait, not the
+    /// command. True: it ended.
+    pub fn wait(procs: *Procs, id: SlotId, stop: *const std.atomic.Value(bool), timeout_ns: ?u64, cancel_on_stop: bool) bool {
         const slot = &procs.slots[@backingInt(id)];
         const deadline = if (timeout_ns) |ns| procs.clock.monotonic_ns() +| ns else std.math.maxInt(u64);
         var asked = false;
@@ -418,6 +419,7 @@ pub const Procs = struct {
             slot.done.waitTimeout(procs.io, .{ .duration = .{ .raw = .fromMilliseconds(POLL_MS), .clock = .awake } }) catch {};
             if (slot.done.isSet()) return true;
             if (!asked and stop.load(.acquire)) {
+                if (!cancel_on_stop) return false;
                 asked = true;
                 procs.cancel(id, .interrupt);
             }
