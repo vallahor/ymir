@@ -322,11 +322,12 @@ test "host: a socket path over the limit fails before listen with the path and i
     defer gpa.free(socket_path);
 
     var message_buffer: [std.fs.max_path_bytes + 128]u8 = undefined;
-    const message = host.socket_path_error(&message_buffer, socket_path) orelse return error.NoMessage;
+    const path_error = if (unix_socket.check_path(socket_path)) |_| return error.NoMessage else |err| err;
+    const message = host.socket_path_text(&message_buffer, socket_path, path_error);
     var length_buffer: [32]u8 = undefined;
     try testing.expect(std.mem.find(u8, message, socket_path) != null);
     try testing.expect(std.mem.find(u8, message, try std.fmt.bufPrint(&length_buffer, "{d} bytes", .{socket_path.len})) != null);
-    try testing.expectEqual(@as(?[]const u8, null), host.socket_path_error(&message_buffer, "/tmp/y/server.sock"));
+    try unix_socket.check_path("/tmp/y/server.sock");
 
     // The host stops before it makes the socket folder: no other path is tried. The failure
     // line goes to the test's writer, not to stderr.

@@ -11,8 +11,16 @@ const IS_POSIX = builtin.os.tag != .windows;
 /// Records read at a start; the rest wait for the next start.
 const RECORDS_MAX = 4096;
 
+/// The record path; null: it does not fit `buffer`, so that runner has no record.
 fn record_name(buffer: []u8, dir: []const u8, owner: i64, group: i64) ?[:0]const u8 {
-    return std.fmt.bufPrintSentinel(buffer, "{s}/{d}-{d}", .{ dir, owner, group }, 0) catch null;
+    return std.fmt.bufPrintSentinel(buffer, "{s}/{d}-{d}", .{ dir, owner, group }, 0) catch |err| switch (err) {
+        error.NoSpaceLeft => null,
+    };
+}
+
+/// Removes one record; a failure leaves it for the next start and logs.
+fn remove(io: std.Io, folder: std.Io.Dir, name: []const u8) void {
+    folder.deleteFile(io, name) catch |err| std.log.warn("host: the crash record {s} was not removed: {t}", .{ name, err });
 }
 
 fn self_pid() i64 {
@@ -43,7 +51,7 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) void {
         const group = std.fmt.parseInt(i64, entry.name[dash + 1 ..], 10) catch continue;
         if (owner == self_pid() or alive(owner)) continue;
         if (group > 1) _ = c.kill(@intCast(-group), c.SIG.KILL);
-        folder.deleteFile(io, entry.name) catch {};
+        remove(io, folder, entry.name);
     }
 }
 
@@ -78,6 +86,6 @@ pub fn finish(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) void {
     var count: u32 = 0;
     while (count < RECORDS_MAX) : (count += 1) {
         const entry = (iterator.next(io) catch return) orelse return;
-        if (std.mem.startsWith(u8, entry.name, prefix)) folder.deleteFile(io, entry.name) catch {};
+        if (std.mem.startsWith(u8, entry.name, prefix)) remove(io, folder, entry.name);
     }
 }

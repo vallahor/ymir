@@ -123,7 +123,9 @@ pub fn runner_for(h: *Host, index: u32, session: []const u8, backend: ?host.Back
     // it is missing, and the scheduler that serves its request rows. The runner opens its
     // coordination only when project.db exists, so this comes before the start.
     _ = host.workers.open(h, index, true);
-    const session_copy = h.gpa.dupe(u8, session) catch return null;
+    const session_copy = h.gpa.dupe(u8, session) catch |err| switch (err) {
+        error.OutOfMemory => return null,
+    };
     const reader = frame.LineReader.init(h.gpa, frame.MESSAGE_BYTES_MAX) catch {
         h.gpa.free(session_copy);
         return null;
@@ -160,7 +162,7 @@ pub fn runner_for(h: *Host, index: u32, session: []const u8, backend: ?host.Back
         gone(h, slot, "the session runner did not start", false);
         return null;
     };
-    entry.ready_timer = h.loop.timer_after(h.config.ready_timeout_ns, host.token(.runner_timer, slot, gen, PART_READY)) catch null;
+    entry.ready_timer = timer_or_null(h, h.config.ready_timeout_ns, host.token(.runner_timer, slot, gen, PART_READY));
     work.snapshot_invalidate(h, session, null);
     return slot;
 }
@@ -248,7 +250,9 @@ pub fn flush(h: *Host, slot: u32) void {
 fn send(h: *Host, slot: u32, line: []const u8) bool {
     const entry = &h.runners[slot];
     entry.active_ns = h.loop.now_ns();
-    entry.outbox.push(h.gpa, line) catch return false;
+    entry.outbox.push(h.gpa, line) catch |err| switch (err) {
+        error.MessageTooLarge, error.OutputFull, error.OutOfMemory => return false,
+    };
     flush(h, slot);
     return true;
 }
@@ -265,7 +269,7 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
         if (kind == .@"request.resolved") ask_resolved(h, entry.session, line);
         if (kind == .@"x-ymir/oracle") oracle_event(h, slot, line);
         const seq = event_seq(line[host.EVENT_PREFIX.len..]);
-        if (seq >= 0) entry.observed = @max(entry.observed, seq);
+        if (seq) |durable| entry.observed = @max(entry.observed, durable);
         host.fan_out(h, entry.session, line, seq);
         return;
     }
@@ -297,11 +301,12 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     }
     if (note == .event) {
         const params = host.object_members(list, "params", &params_buffer);
-        const seq = host.int_member(params, "seq") orelse -1;
+        // A negative seq is no seq: the event is not durable.
+        const seq: ?i64 = if (host.int_member(params, "seq")) |n| (if (n >= 0) n else null) else null;
         const kind = event_type(h, params);
         if (kind == .@"request.resolved") ask_resolved(h, entry.session, line);
         if (kind == .@"x-ymir/oracle") oracle_event(h, slot, line);
-        if (seq >= 0) entry.observed = @max(entry.observed, seq);
+        if (seq) |durable| entry.observed = @max(entry.observed, durable);
         host.fan_out(h, entry.session, line, seq);
         return;
     }
@@ -394,23 +399,26 @@ fn event_line_type(h: *Host, line: []const u8) ?EventType {
     return event_type(h, host.object_members(list, "params", &params_buffer));
 }
 
-/// The seq at the start of an event's params; -1 for a non-durable event.
-pub fn event_seq(params: []const u8) i64 {
+/// The seq at the start of an event's params; null for a non-durable event.
+pub fn event_seq(params: []const u8) ?i64 {
     const key = "{\"seq\":";
-    if (!std.mem.startsWith(u8, params, key)) return -1;
+    if (!std.mem.startsWith(u8, params, key)) return null;
     const rest = params[key.len..];
     var end: usize = 0;
     while (end < rest.len and end < 20 and rest[end] >= '0' and rest[end] <= '9') end += 1;
-    return std.fmt.parseInt(i64, rest[0..end], 10) catch -1;
+    if (end == 0) return null;
+    return std.fmt.parseInt(i64, rest[0..end], 10) catch |err| switch (err) {
+        // Over the greatest i64: no seq a session writes, so not durable.
+        error.Overflow => null,
+        // Only digits were taken.
+        error.InvalidCharacter => unreachable,
+    };
 }
 
 fn runner_ready(h: *Host, slot: u32) void {
     const entry = &h.runners[slot];
     entry.ready = true;
-    if (entry.ready_timer) |timer| {
-        _ = h.loop.timer_cancel(timer) catch {};
-        entry.ready_timer = null;
-    }
+    cancel_timer(h, &entry.ready_timer);
     work.on_runner_ready(h, slot);
     var backlog = entry.backlog;
     entry.backlog = .empty;
@@ -462,7 +470,7 @@ pub fn forward(h: *Host, ref: Ref, slot: u32, id: []const u8, method: []const u8
         retry = std.mem.concat(h.gpa, u8, &.{ entry.session, "\n", crid }) catch return;
         if (h.retries.get(retry)) |first| {
             h.gpa.free(retry);
-            host.reply_raw(h, ref, id, "result", first);
+            host.reply_raw(h, ref, id, .result, first);
             return;
         }
     }
@@ -511,10 +519,10 @@ fn reply_call(h: *Host, n: u64, list: []const Member) void {
     const removed = h.calls.fetchRemove(n) orelse return;
     const call = removed.value;
     defer host.call_free(h, call);
-    var kind: []const u8 = "result";
+    var kind: host.ReplyKind = .result;
     var value: []const u8 = "null";
     if (members_module.find(list, "error")) |failure| {
-        kind = "error";
+        kind = .@"error";
         value = failure.value;
     } else {
         if (members_module.find(list, "result")) |result| value = result.value;
@@ -677,31 +685,53 @@ pub fn answer(h: *Host, ref: Ref, key: []const u8, list: []const Member) void {
     _ = send(h, slot, h.written());
 }
 
+/// Why session/close keeps a runner.
+pub const Busy = enum {
+    starting,
+    answering,
+    waiting,
+    open_elsewhere,
+    store_unreadable,
+    turn_running,
+
+    /// The conflict text of session/close.
+    pub fn text(why: Busy) []const u8 {
+        return switch (why) {
+            .starting => "the session is starting",
+            .answering => "the session is answering a request",
+            .waiting => "the session waits for an answer",
+            .open_elsewhere => "the session is open in another window",
+            .store_unreadable => "the session store cannot be read",
+            .turn_running => "a turn runs in the session",
+        };
+    }
+};
+
 /// Why session/close keeps the runner; null: idle. `closer`: the client that closes it; null
 /// (the idle check): every subscribed client counts.
-pub fn busy(h: *Host, closer: ?Ref, slot: u32) ?[]const u8 {
+pub fn busy(h: *Host, closer: ?Ref, slot: u32) ?Busy {
     const entry = &h.runners[slot];
-    if (!entry.ready) return "the session is starting";
+    if (!entry.ready) return .starting;
     const ref = runner_ref(h, slot);
     var calls = h.calls.valueIterator();
     while (calls.next()) |call| {
-        if (call.runner.slot == ref.slot and call.runner.gen == ref.gen) return "the session is answering a request";
+        if (call.runner.slot == ref.slot and call.runner.gen == ref.gen) return .answering;
     }
     var asks = h.asks.valueIterator();
     while (asks.next()) |item| {
-        if (!item.resolved and std.mem.eql(u8, item.session, entry.session)) return "the session waits for an answer";
+        if (!item.resolved and std.mem.eql(u8, item.session, entry.session)) return .waiting;
     }
     for (h.clients, 0..) |*client_entry, client_slot| {
         if (!client_entry.live) continue;
         if (closer) |closing| {
             if (closing.slot == client_slot) continue;
         }
-        if (host.find_sub(h, @intCast(client_slot), entry.session) != null) return "the session is open in another window";
+        if (host.find_sub(h, @intCast(client_slot), entry.session) != null) return .open_elsewhere;
     }
-    const db_path = session_module.db_path(h.gpa, h.projects.items[entry.project].root, entry.session) catch return "the session store cannot be read";
+    const db_path = session_module.db_path(h.gpa, h.projects.items[entry.project].root, entry.session) catch return .store_unreadable;
     defer h.gpa.free(db_path);
-    const running = session_module.last_turn_running(db_path) catch return "the session store cannot be read";
-    if (running) return "a turn runs in the session";
+    const running = session_module.last_turn_running(db_path) catch return .store_unreadable;
+    if (running) return .turn_running;
     return null;
 }
 
@@ -728,7 +758,7 @@ pub fn gone(h: *Host, slot: u32, why_default: []const u8, exited: bool) void {
         backlog.deinit(h.gpa);
     }
     // The socket goes first: the runner reads EOF and ends in order.
-    h.loop.unwatch_fd(entry.fd) catch {};
+    h.loop.unwatch_fd(entry.fd) catch |err| std.log.warn("host: a runner unwatch failed: {t}", .{err});
     fd_module.close(entry.fd);
     entry.fd = -1;
     entry.reader.deinit(h.gpa);
@@ -769,7 +799,7 @@ pub fn gone(h: *Host, slot: u32, why_default: []const u8, exited: bool) void {
         if (exited and entry.has_process and entry.child.end == null) {
             // The exit arrives on the loop: the status waits for it, at most EXIT_WAIT_NS.
             entry.pending_why = h.gpa.dupe(u8, why) catch &.{};
-            entry.exit_timer = h.loop.timer_after(EXIT_WAIT_NS, host.token(.runner_timer, slot, entry.gen, PART_EXIT_WAIT)) catch null;
+            entry.exit_timer = timer_or_null(h, EXIT_WAIT_NS, host.token(.runner_timer, slot, entry.gen, PART_EXIT_WAIT));
             if (entry.pending_why.len == 0 or entry.exit_timer == null) {
                 send_status(h, slot, why, exit_of(h, slot, true));
                 h.gpa.free(entry.pending_why);
@@ -780,13 +810,16 @@ pub fn gone(h: *Host, slot: u32, why_default: []const u8, exited: bool) void {
         }
     }
     if (entry.has_process and entry.child.end == null) {
-        entry.reap_timer = h.loop.timer_after(h.config.reap_grace_ns, host.token(.runner_timer, slot, entry.gen, PART_REAP)) catch null;
+        entry.reap_timer = timer_or_null(h, h.config.reap_grace_ns, host.token(.runner_timer, slot, entry.gen, PART_REAP));
         if (entry.reap_timer == null) entry.child.kill();
     }
     maybe_free(h, slot);
 }
 
-const ExitText = struct { buffer: [64]u8 = undefined, len: usize = 0 };
+const ExitText = struct { buffer: [EXIT_TEXT_BYTES]u8 = undefined, len: usize = 0 };
+
+/// The longest exit member: two i64 at their widest ("-9223372036854775808", 20 bytes).
+const EXIT_TEXT_BYTES = ",\"x-ymir/exit\":{\"code\":,\"signal\":}}".len + 2 * 20;
 
 /// The `,"x-ymir/exit":...` member of a gone runner's status.
 fn exit_of(h: *Host, slot: u32, known_wanted: bool) ExitText {
@@ -821,9 +854,10 @@ fn exit_of(h: *Host, slot: u32, known_wanted: bool) ExitText {
         }
     }
     const text = if (known)
-        std.fmt.bufPrint(&out.buffer, ",\"x-ymir/exit\":{{\"code\":{d},\"signal\":{d}}}", .{ code, signal }) catch ""
+        // The buffer holds the longest text (EXIT_TEXT_BYTES).
+        std.fmt.bufPrint(&out.buffer, ",\"x-ymir/exit\":{{\"code\":{d},\"signal\":{d}}}", .{ code, signal }) catch unreachable
     else
-        std.fmt.bufPrint(&out.buffer, ",\"x-ymir/exit\":{{}}", .{}) catch "";
+        std.fmt.bufPrint(&out.buffer, ",\"x-ymir/exit\":{{}}", .{}) catch unreachable;
     out.len = text.len;
     return out;
 }
@@ -845,14 +879,22 @@ fn send_status(h: *Host, slot: u32, why: []const u8, exit: ?ExitText) void {
     }).build(h, w, session, why, exit_text) catch return;
     const line = h.gpa.dupe(u8, h.written()) catch return;
     defer h.gpa.free(line);
-    host.fan_out(h, session, line, -1);
+    host.fan_out(h, session, line, null);
 }
 
 fn cancel_timer(h: *Host, timer: *?TimerId) void {
     if (timer.*) |id| {
-        _ = h.loop.timer_cancel(id) catch {};
+        if (h.loop.timer_cancel(id)) |_| {} else |err| std.log.warn("host: a timer cancel failed: {t}", .{err});
         timer.* = null;
     }
+}
+
+/// A new timer; null when the loop has none to give (the caller handles a missing timer).
+fn timer_or_null(h: *Host, delay_ns: u64, token: host.Token) ?TimerId {
+    return h.loop.timer_after(delay_ns, token) catch |err| {
+        std.log.warn("host: a runner timer was not armed: {t}", .{err});
+        return null;
+    };
 }
 
 /// Frees an ending slot once its process is reaped and its status went out.
@@ -898,7 +940,7 @@ pub fn on_timer(h: *Host, slot: u32, gen: u32, part: u4) void {
             if (entry.state != .live or entry.ready) return;
             if (entry.has_process) entry.child.kill();
             var text_buffer: [96]u8 = undefined;
-            var duration_buffer: [32]u8 = undefined;
+            var duration_buffer: [DURATION_BYTES]u8 = undefined;
             const text = std.fmt.bufPrint(&text_buffer, "the session runner did not start in {s}", .{duration(&duration_buffer, h.config.ready_timeout_ns)}) catch "the session runner did not start";
             gone(h, slot, text, false);
         },
@@ -919,20 +961,25 @@ pub fn on_timer(h: *Host, slot: u32, gen: u32, part: u4) void {
     }
 }
 
-/// A duration in the Go duration form: "1m0s", "5s", "200ms".
-fn duration(buffer: []u8, ns: u64) []const u8 {
+/// The longest duration text: the hours of the greatest u64 of ns (7 digits), then "h59m59s".
+const DURATION_BYTES = 32;
+
+/// A duration in the Go duration form: "1m0s", "5s", "200ms". Each form fits DURATION_BYTES.
+fn duration(buffer: *[DURATION_BYTES]u8, ns: u64) []const u8 {
     const ms = ns / std.time.ns_per_ms;
-    if (ms < 1000) return std.fmt.bufPrint(buffer, "{d}ms", .{ms}) catch "";
+    if (ms < 1000) return std.fmt.bufPrint(buffer, "{d}ms", .{ms}) catch unreachable;
     const seconds = ns / std.time.ns_per_s;
-    if (seconds < 60) return std.fmt.bufPrint(buffer, "{d}s", .{seconds}) catch "";
+    if (seconds < 60) return std.fmt.bufPrint(buffer, "{d}s", .{seconds}) catch unreachable;
     const minutes = seconds / 60;
-    if (minutes < 60) return std.fmt.bufPrint(buffer, "{d}m{d}s", .{ minutes, seconds % 60 }) catch "";
-    return std.fmt.bufPrint(buffer, "{d}h{d}m{d}s", .{ minutes / 60, minutes % 60, seconds % 60 }) catch "";
+    if (minutes < 60) return std.fmt.bufPrint(buffer, "{d}m{d}s", .{ minutes, seconds % 60 }) catch unreachable;
+    return std.fmt.bufPrint(buffer, "{d}h{d}m{d}s", .{ minutes / 60, minutes % 60, seconds % 60 }) catch unreachable;
 }
 
 pub fn arm_idle_check(h: *Host) void {
     const period = std.math.clamp(h.config.idle_exit_ns / 4, host.IDLE_CHECK_MIN_NS, host.IDLE_CHECK_MAX_NS);
-    _ = h.loop.timer_after(period, host.token(.idle_check, 0, 0, 0)) catch {};
+    if (h.loop.timer_after(period, host.token(.idle_check, 0, 0, 0))) |_| {} else |err| {
+        std.log.warn("host: the idle check was not armed: {t}", .{err});
+    }
 }
 
 /// Ends the runners idle for the idle limit: ready, nothing sent to them for that long, no
@@ -1020,13 +1067,17 @@ pub const ProcessStarter = struct {
             argc += 2;
         }
         const pair = socket_pair() orelse return null;
-        const log_fd = open_log(self.log_dir, request.session);
-        defer if (log_fd >= 0) fd_module.close(log_fd);
+        // Without its log the runner still starts; its stderr then goes nowhere.
+        const log_fd = open_log(self.log_dir, request.session) catch |err| no_log: {
+            std.log.warn("host: the runner log did not open: {t}", .{err});
+            break :no_log null;
+        };
+        defer if (log_fd) |fd| fd_module.close(fd);
         request.child.start(request.gpa, request.loop, .{
             .argv = argv_buffer[0..argc],
             .env = self.env,
             .cwd = request.root,
-            .stdio = .{ .in_out = pair[1], .err = if (log_fd >= 0) log_fd else null },
+            .stdio = .{ .in_out = pair[1], .err = log_fd },
         }, request.token_base);
         fd_module.close(pair[1]);
         if (request.child.end != null) {
@@ -1047,7 +1098,9 @@ pub fn socket_pair() ?[2]Fd {
         fd_module.close(pair[1]);
         return null;
     };
-    fd_module.set_cloexec(pair[1]) catch {};
+    // The child's end goes to the child as its stdio; a failure only lets it leak into
+    // other children started before this one closes it.
+    fd_module.set_cloexec(pair[1]) catch |err| std.log.warn("host: the child end of a socket pair is not close-on-exec: {t}", .{err});
     fd_module.set_nonblock(pair[0]) catch {
         fd_module.close(pair[0]);
         fd_module.close(pair[1]);
@@ -1061,10 +1114,16 @@ pub fn socket_pair() ?[2]Fd {
     return pair;
 }
 
-fn open_log(dir: []const u8, session: []const u8) Fd {
-    if (dir.len == 0) return -1;
+const OpenLogError = error{ NameTooLong, OpenFailed };
+
+/// The runner's stderr log `<dir>/runner-<session>.log`; null: no log folder.
+fn open_log(dir: []const u8, session: []const u8) OpenLogError!?Fd {
+    if (dir.len == 0) return null;
     var buffer: [std.fs.max_path_bytes:0]u8 = undefined;
-    const path = std.fmt.bufPrintSentinel(&buffer, "{s}/runner-{s}.log", .{ dir, session }, 0) catch return -1;
+    const path = std.fmt.bufPrintSentinel(&buffer, "{s}/runner-{s}.log", .{ dir, session }, 0) catch |err| switch (err) {
+        error.NoSpaceLeft => return error.NameTooLong,
+    };
     const fd = c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
-    return if (fd < 0) -1 else fd;
+    if (fd < 0) return error.OpenFailed;
+    return fd;
 }

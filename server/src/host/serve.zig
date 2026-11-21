@@ -23,8 +23,13 @@ const ReadyContext = struct { out: *std.Io.Writer };
 
 fn on_ready(context: ?*anyopaque, socket_path: []const u8) void {
     const ready: *ReadyContext = @ptrCast(@alignCast(context.?));
-    ready.out.print("ready unix:{s}\n", .{socket_path}) catch {};
-    ready.out.flush() catch {};
+    // The ready line is the report to the parent: a failed write has nowhere else to go.
+    ready.out.print("ready unix:{s}\n", .{socket_path}) catch |err| switch (err) {
+        error.WriteFailed => return,
+    };
+    ready.out.flush() catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
 }
 
 fn on_signal(_: std.posix.SIG) callconv(.c) void {

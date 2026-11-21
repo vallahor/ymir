@@ -270,7 +270,8 @@ pub const Host = struct {
     loop: *Loop,
     pool: *Pool,
     config: Config,
-    listener: Fd = -1,
+    /// Null: not listening yet.
+    listener: ?Fd = null,
     clients: []Client = &.{},
     runners: []runners.Runner = &.{},
     next_client_id: u64 = 0,
@@ -340,7 +341,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     defer gpa.free(socket_path);
     // No fallback path: clients find the host only at this path.
     var path_error_buffer: [SOCKET_PATH_ERROR_BYTES]u8 = undefined;
-    if (socket_path_error(&path_error_buffer, socket_path)) |message| return fail(config.error_out, message);
+    unix_socket.check_path(socket_path) catch |err| return fail(config.error_out, socket_path_text(&path_error_buffer, socket_path, err));
     std.Io.Dir.cwd().createDirPath(io, config.listen_dir) catch return fail(config.error_out, "cannot make the socket folder");
     var dir_z: [std.fs.max_path_bytes:0]u8 = undefined;
     if (config.listen_dir.len < dir_z.len) {
@@ -425,10 +426,13 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
 
     // Shutdown: no new client; the clients close; the runners read EOF and exit; a runner
     // still running after the deadline is killed with its group.
-    loop.unwatch_fd(listener) catch {};
+    loop.unwatch_fd(listener) catch |err| std.log.warn("host: the listener unwatch failed: {t}", .{err});
     fd_module.close(listener);
     listener_open = false;
-    std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
+    std.Io.Dir.cwd().deleteFile(io, socket_path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => std.log.warn("host: the socket file was not removed: {t}", .{err}),
+    };
     h.stopping = true;
     for (h.clients, 0..) |*entry, slot| {
         if (entry.live) client_close(&h, @intCast(slot));
@@ -455,17 +459,14 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
 /// The bytes of a socket path message: the path, its length and the limit.
 const SOCKET_PATH_ERROR_BYTES = std.fs.max_path_bytes + 128;
 
-/// Why the host cannot listen on `path`, or null when the path fits a Unix socket.
-pub fn socket_path_error(buffer: *[SOCKET_PATH_ERROR_BYTES]u8, path: []const u8) ?[]const u8 {
-    unix_socket.check_path(path) catch |err| {
-        const shown = path[0..@min(path.len, std.fs.max_path_bytes)];
-        return switch (err) {
-            error.SocketPathTooLong => std.fmt.bufPrint(buffer, "the socket path {s} has {d} bytes; a Unix socket path holds at most {d}: pass a shorter --state or --listen", .{ shown, path.len, unix_socket.PATH_MAX }) catch unreachable,
-            error.SocketPathEmpty => "the socket path is empty",
-            error.SocketPathHasZero => "the socket path has a zero byte",
-        };
+/// Why the host cannot listen on `path`: the text of `unix_socket.check_path`'s error.
+pub fn socket_path_text(buffer: *[SOCKET_PATH_ERROR_BYTES]u8, path: []const u8, err: unix_socket.PathError) []const u8 {
+    const shown = path[0..@min(path.len, std.fs.max_path_bytes)];
+    return switch (err) {
+        error.SocketPathTooLong => std.fmt.bufPrint(buffer, "the socket path {s} has {d} bytes; a Unix socket path holds at most {d}: pass a shorter --state or --listen", .{ shown, path.len, unix_socket.PATH_MAX }) catch unreachable,
+        error.SocketPathEmpty => "the socket path is empty",
+        error.SocketPathHasZero => "the socket path has a zero byte",
     };
-    return null;
 }
 
 /// Writes `message` as one line to `error_out` (null: stderr). Returns the failure code 1.
@@ -473,8 +474,13 @@ fn fail(error_out: ?*std.Io.Writer, message: []const u8) u8 {
     var buffer: [256]u8 = undefined;
     var stderr = std.Io.File.stderr().writerStreaming(std.Options.debug_io, &buffer);
     const out = error_out orelse &stderr.interface;
-    out.print("ymir-server: {s}\n", .{message}) catch {};
-    out.flush() catch {};
+    // The error output is the last report: a failed write has nowhere else to go.
+    out.print("ymir-server: {s}\n", .{message}) catch |err| switch (err) {
+        error.WriteFailed => return 1,
+    };
+    out.flush() catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
     return 1;
 }
 
@@ -490,7 +496,11 @@ fn listen_socket(io: std.Io, error_out: ?*std.Io.Writer, path: []const u8) ?Fd {
                     _ = fail(error_out, "another host listens on the socket");
                     return null;
                 } else |_| {}
-                std.Io.Dir.cwd().deleteFile(io, path) catch {};
+                // A stale file that stays makes the next listen fail, which reports it.
+                std.Io.Dir.cwd().deleteFile(io, path) catch |delete_err| switch (delete_err) {
+                    error.FileNotFound => {},
+                    else => std.log.warn("host: the stale socket file was not removed: {t}", .{delete_err}),
+                };
                 continue;
             },
             else => {
@@ -579,9 +589,10 @@ fn dispatch(h: *Host, ev: Event) void {
 }
 
 fn accept_all(h: *Host) void {
+    const listener = h.listener orelse return;
     var count: u32 = 0;
     while (count < ACCEPTS_PER_EVENT) : (count += 1) {
-        const fd = (unix_socket.accept(h.listener) catch {
+        const fd = (unix_socket.accept(listener) catch {
             // A failed accept (fds exhausted) drops that peer only; the listener stays.
             return;
         }) orelse return;
@@ -722,7 +733,7 @@ pub fn client_close(h: *Host, slot: u32) void {
     const entry = &h.clients[slot];
     if (!entry.live) return;
     work.snapshot_cancel(h, h.client_ref(slot), null, false);
-    h.loop.unwatch_fd(entry.fd) catch {};
+    h.loop.unwatch_fd(entry.fd) catch |err| std.log.warn("host: a client unwatch failed: {t}", .{err});
     fd_module.close(entry.fd);
     entry.live = false;
     // A buffer that grew past its first size goes back; the slot keeps the small ones.
@@ -883,6 +894,7 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
 fn is_json(text: []const u8) bool {
     const start = scan.skip_whitespace(text, 0);
     if (start >= text.len) return false;
+    // A text that does not scan is not JSON: that is the answer.
     const end = scan.value_end(text, start) catch return false;
     return scan.skip_whitespace(text, end) == text.len;
 }
@@ -898,11 +910,15 @@ fn is_integer(text: []const u8) bool {
 /// A string member's text (unescaped into the message arena); null when absent or not a string.
 pub fn string_member(h: *Host, list: []const Member, name: []const u8) ?[]const u8 {
     const member = members_module.find(list, name) orelse return null;
+    // A member that is no string (or does not unescape) counts as absent: the callers refuse
+    // a missing member with their own text.
     return members_module.string(member, h.arena.allocator()) catch null;
 }
 
+/// An integer member; null when absent or not an integer.
 pub fn int_member(list: []const Member, name: []const u8) ?i64 {
     const member = members_module.find(list, name) orelse return null;
+    // A member that is no integer counts as absent, as in `string_member`.
     return members_module.integer(member) catch null;
 }
 
@@ -963,10 +979,13 @@ pub fn reply_overloaded(h: *Host, ref: Ref, id: []const u8, message: []const u8)
     reply_error_extra(h, ref, id, .overloaded, message, text);
 }
 
+/// The member of a JSON-RPC reply that holds its value.
+pub const ReplyKind = enum { result, @"error" };
+
 /// `{"jsonrpc":"2.0","id":ID,"KIND":VALUE}` with VALUE as JSON text.
-pub fn reply_raw(h: *Host, ref: Ref, id: []const u8, kind: []const u8, value: []const u8) void {
+pub fn reply_raw(h: *Host, ref: Ref, id: []const u8, kind: ReplyKind, value: []const u8) void {
     const w = h.begin();
-    w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"{s}\":{s}}}", .{ id, kind, value }) catch return;
+    w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"{s}\":{s}}}", .{ id, @tagName(kind), value }) catch return;
     push_line(h, ref, h.written());
 }
 
@@ -1078,6 +1097,7 @@ pub fn reply_forbidden(h: *Host, ref: Ref, id: []const u8, need: Level) void {
 /// itself, or the state folder or a folder in it), checked before project.json is made.
 fn register_root(h: *Host, root: []const u8) ?u32 {
     if (!paths.is_absolute(.native, root)) return null;
+    // Every failure below is the one refusal the doc names: the client gets the same reply.
     const real = paths.real_path(h.gpa, h.io, root) catch return null;
     defer h.gpa.free(real);
     const probe_state: paths.FileSystemProbe = .{ .io = h.io };
@@ -1133,6 +1153,7 @@ pub fn work_dir(h: *Host, params: []const Member, root: []const u8) []const u8 {
     const cwd = string_member(h, params, "cwd") orelse return "";
     if (!paths.is_absolute(.native, cwd)) return "";
     if (!paths.is_inside(.native, cwd, root) or paths.equal(.native, cwd, root)) return "";
+    // A path that does not open as a folder is no working folder: the root.
     var dir = std.Io.Dir.cwd().openDir(h.io, cwd, .{}) catch return "";
     dir.close(h.io);
     return cwd;
@@ -1190,7 +1211,8 @@ fn start_worker(h: *Host, ref: Ref, id: []const u8, session: []const u8, params:
     };
     var run_buffer: [19]u8 = undefined;
     const model = string_member(h, params, "model") orelse "";
-    const run_id = workers.start_run(h, project_index, session, task, model, plan, @intCast(step), &run_buffer) orelse {
+    const run_id = workers.start_run(h, project_index, session, task, model, plan, @intCast(step), &run_buffer) catch |err| {
+        std.log.warn("workers: the run did not start: {t}", .{err});
         reply_error(h, ref, id, .internal, "the run did not start");
         return;
     };
@@ -1216,12 +1238,12 @@ fn close_session(h: *Host, ref: Ref, session: []const u8, id: []const u8, force:
     }
     const slot = runners.runner_of(h, session) orelse {
         work.snapshot_invalidate(h, session, null);
-        reply_raw(h, ref, id, "result", "{\"closed\":true}");
+        reply_raw(h, ref, id, .result, "{\"closed\":true}");
         return;
     };
     if (runners.busy(h, ref, slot)) |why| {
         if (!force) {
-            reply_error(h, ref, id, .conflict, why);
+            reply_error(h, ref, id, .conflict, why.text());
             return;
         }
     }
@@ -1243,7 +1265,7 @@ fn close_session(h: *Host, ref: Ref, session: []const u8, id: []const u8, force:
         if (!other.live) continue;
         _ = remove_sub(h, @intCast(other_slot), session);
     }
-    reply_raw(h, ref, id, "result", "{\"closed\":true,\"ended\":true}");
+    reply_raw(h, ref, id, .result, "{\"closed\":true,\"ended\":true}");
 }
 
 fn write_cancelled(h: *Host, w: *std.Io.Writer, session: []const u8, request_id: []const u8) std.Io.Writer.Error!void {
@@ -1271,10 +1293,15 @@ pub fn set_sub(h: *Host, slot: u32, session: []const u8, last: i64) bool {
     }
     const entry = &h.clients[slot];
     if (entry.subs.items.len >= SUBS_MAX) return false;
-    const copy = h.gpa.dupe(u8, session) catch return false;
-    entry.subs.append(h.gpa, .{ .session = copy, .last = last }) catch {
-        h.gpa.free(copy);
-        return false;
+    // Out of memory is no room too.
+    const copy = h.gpa.dupe(u8, session) catch |err| switch (err) {
+        error.OutOfMemory => return false,
+    };
+    entry.subs.append(h.gpa, .{ .session = copy, .last = last }) catch |err| switch (err) {
+        error.OutOfMemory => {
+            h.gpa.free(copy);
+            return false;
+        },
     };
     return true;
 }
@@ -1291,21 +1318,21 @@ pub fn remove_sub(h: *Host, slot: u32, session: []const u8) bool {
     return false;
 }
 
-/// Queues one event of a subscribed session. Over the output limit a non-durable event (seq
-/// < 0) is dropped; a durable one ends the subscription with `resync` at the last seq sent,
+/// Queues one event of a subscribed session. Over the output limit a non-durable event (no
+/// seq) is dropped; a durable one ends the subscription with `resync` at the last seq sent,
 /// and the other subscribers get presence. A durable event that goes out moves the cursor.
 /// False: the client resynced.
-pub fn queue_event(h: *Host, slot: u32, session: []const u8, line: []const u8, seq: i64) bool {
+pub fn queue_event(h: *Host, slot: u32, session: []const u8, line: []const u8, seq: ?i64) bool {
     const entry = &h.clients[slot];
     const used: u64 = entry.outbox.pending_bytes();
     if (used == 0 or used + line.len + 1 <= h.config.out_limit) {
-        if (seq >= 0) {
-            if (find_sub(h, slot, session)) |sub| sub.last = seq;
+        if (seq) |durable| {
+            if (find_sub(h, slot, session)) |sub| sub.last = durable;
         }
         push_line(h, h.client_ref(slot), line);
         return true;
     }
-    if (seq < 0) return true;
+    if (seq == null) return true;
     resync(h, slot, session);
     return false;
 }
@@ -1329,9 +1356,9 @@ fn write_resync(h: *Host, w: *std.Io.Writer, session: []const u8, last: i64) std
     try w.print(",\"data\":{{\"reason\":\"slow\",\"last_seq\":{d}}}}}}}", .{last});
 }
 
-/// Sends one event line to every subscriber of the session; a durable one (seq >= 0) once per
+/// Sends one event line to every subscriber of the session; a durable one (with a seq) once per
 /// client, in seq order. A client with a snapshot read in flight gets it in its live bridge.
-pub fn fan_out(h: *Host, session: []const u8, line: []const u8, seq: i64) void {
+pub fn fan_out(h: *Host, session: []const u8, line: []const u8, seq: ?i64) void {
     for (h.clients, 0..) |*entry, index| {
         if (!entry.live) continue;
         const slot: u32 = @intCast(index);
@@ -1339,10 +1366,12 @@ pub fn fan_out(h: *Host, session: []const u8, line: []const u8, seq: i64) void {
         const sub = find_sub(h, slot, session) orelse continue;
         if (sub.fence) |fence| {
             // The snapshot is ahead of the runner's delivery: old partial output.
-            if (seq < 0) continue;
-            if (seq >= fence) sub.fence = null;
+            const durable = seq orelse continue;
+            if (durable >= fence) sub.fence = null;
         }
-        if (seq >= 0 and seq <= sub.last) continue;
+        if (seq) |durable| {
+            if (durable <= sub.last) continue;
+        }
         _ = queue_event(h, slot, session, line, seq);
     }
 }
@@ -1388,7 +1417,7 @@ pub fn presence_changed(h: *Host, session: []const u8) void {
         if (!entry.live) continue;
         const slot: u32 = @intCast(index);
         if (find_sub(h, slot, session) == null) continue;
-        _ = queue_event(h, slot, session, line, -1);
+        _ = queue_event(h, slot, session, line, null);
     }
 }
 
@@ -1407,5 +1436,5 @@ fn participants(h: *Host, ref: Ref, session: []const u8, id: []const u8) void {
 fn unsubscribe(h: *Host, ref: Ref, session: []const u8, id: []const u8) void {
     work.snapshot_cancel(h, ref, session, true);
     if (remove_sub(h, ref.slot, session)) presence_changed(h, session);
-    reply_raw(h, ref, id, "result", "{}");
+    reply_raw(h, ref, id, .result, "{}");
 }
