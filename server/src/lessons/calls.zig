@@ -131,7 +131,7 @@ fn search_run(arena: Allocator, place: Place, query: []const u8, in: search.Sour
     const want = if (in.count() == 0) search.ALL_SOURCES else in;
     if (want.contains(.lessons)) {
         var s = try store.open(place.db, index, place.io, place.top, lesson.DEFAULT_DIR, null);
-        _ = try store.sync(arena, &s);
+        _ = try store.sync(place.gpa, arena, &s);
     }
     if (want.contains(.plans)) {
         if (place.planner_db) |planner_db| {
@@ -181,7 +181,7 @@ fn write_hits(text: *std.Io.Writer, details: *std.Io.Writer, hits: []const searc
 fn open_store(arena: Allocator, place: Place) search.Error!store.Store {
     const index = try search.prepare(place.gpa, place.db);
     var s = try store.open(place.db, index, place.io, place.top, lesson.DEFAULT_DIR, null);
-    _ = try store.sync(arena, &s);
+    _ = try store.sync(place.gpa, arena, &s);
     return s;
 }
 
