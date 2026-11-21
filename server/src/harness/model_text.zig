@@ -98,13 +98,13 @@ pub const Hit = struct {
 };
 
 /// grep: summary, shown, then the hits grouped per file with `{line,text:raw}`. The rows carry
-/// no column: the structured items keep it.
-pub fn grep(w: *Writer, pattern: []const u8, total: u64, files: u64, hits: []const Hit) Writer.Error!void {
+/// no column: the structured items keep it. `shown`: the matches within the limit, rows and others.
+pub fn grep(w: *Writer, pattern: []const u8, total: u64, files: u64, hits: []const Hit, shown: usize) Writer.Error!void {
     try w.print("summary: {d} {s} of ", .{ total, plural(total, "occurrence", "occurrences") });
     try raw(w, pattern);
     try w.print(" in {d} {s}\n", .{ files, plural(files, "file", "files") });
-    if (hits.len < total) {
-        try w.print("shown: {d} of {d} matches (limit={d} shows all)\n", .{ hits.len, total, total });
+    if (shown < total) {
+        try w.print("shown: {d} of {d} matches (limit={d} shows all)\n", .{ shown, total, total });
     } else try w.writeAll("shown: all\n");
     for (hits, 0..) |hit, index| {
         if (index == 0 or !std.mem.eql(u8, hits[index - 1].path, hit.path)) {
@@ -305,7 +305,7 @@ test "harness model text: grep rows have no column" {
         .{ .path = "a.zig", .line = 7, .text = "main();" },
         .{ .path = "b/c.zig", .line = 1, .text = "// main" },
     };
-    const text = try render(grep, .{ "main", @as(u64, 4), @as(u64, 2), &hits });
+    const text = try render(grep, .{ "main", @as(u64, 4), @as(u64, 2), &hits, hits.len });
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
         \\summary: 4 occurrences of main in 2 files

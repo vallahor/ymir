@@ -948,3 +948,23 @@ test "read defs: grep expand=definition ends each row with its enclosing definit
     , result.text);
     try testing.expect(std.mem.find(u8, result.details_json, "\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":8,\"last\":10}") != null);
 }
+
+test "read defs: grep expand=definition lists 20 matches outside every definition, then the count of the rest" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    try text.appendSlice(testing.allocator, "fn inside() void {\n    // mark\n}\n");
+    for (0..22) |_| try text.appendSlice(testing.allocator, "// mark\n");
+    try fixture.put("src/m.zig", text.items);
+    const result = try fixture.call(files.grep, "{\"pattern\":\"mark\",\"literal\":true,\"path\":\"src/m.zig\",\"expand\":\"definition\"}", true);
+    // The match inside a definition is a row; the 22 outside follow it.
+    try testing.expect(std.mem.find(u8, result.text, "shown: all\n") != null);
+    try testing.expect(std.mem.find(u8, result.text, "  2,// mark  [in inside 1-3: fn inside() void]\n") != null);
+    try testing.expect(std.mem.find(u8, result.text, "[22 matches outside every definition]\nsrc/m.zig:4:// mark\n") != null);
+    try testing.expectEqual(@as(usize, 20), std.mem.count(u8, result.text, "src/m.zig:"));
+    try testing.expect(std.mem.endsWith(u8, result.text, "src/m.zig:23:// mark\n[2 more]\n"));
+    // JSON: an outside array next to items.
+    try testing.expect(std.mem.find(u8, result.details_json, "\"outside\":[\"src/m.zig:4:// mark\",") != null);
+}
