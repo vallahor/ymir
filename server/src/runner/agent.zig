@@ -3,6 +3,10 @@
 //! a message starts, its text grows by deltas, it ends, and at last the turn is done. The runner
 //! turns each step into session API events. The native agent replaces `FakeAgent` behind the
 //! same interface.
+//!
+//! Every tool call meets the policy through a `Gate` before it runs. An ask in the main session
+//! comes out as an `approval`: the runner opens the user's card and gives the answer back with
+//! `answer`; the turn waits until then.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -16,6 +20,46 @@ pub const Output = union(enum) {
     message_end: []const u8,
     /// The turn is done.
     done,
+    /// A tool call waits for the user's answer: the runner opens an approval request, then
+    /// calls `answer`. The texts are valid until the next call.
+    approval: Approval,
+};
+
+pub const Approval = struct {
+    call_id: []const u8,
+    /// What runs, and the rule that asks.
+    question: []const u8,
+    /// The audit row of the ask (0: none): the runner records the answer there.
+    audit_id: i64 = 0,
+};
+
+/// A tool call as the model makes it.
+pub const ToolCall = struct {
+    id: []const u8,
+    name: []const u8,
+    /// The arguments as a JSON object.
+    args: []const u8,
+};
+
+/// The policy's answer to a tool call. The texts are valid until the next check.
+pub const GateResult = union(enum) {
+    allow,
+    /// The refusal text for the model.
+    deny: []const u8,
+    ask: Approval,
+};
+
+/// The policy seam of an agent: one check for every tool call. `none` allows every call.
+pub const Gate = struct {
+    context: ?*anyopaque = null,
+    check_fn: ?*const fn (context: ?*anyopaque, call: ToolCall) GateResult = null,
+
+    pub const none: Gate = .{};
+
+    pub fn check(gate: Gate, call: ToolCall) GateResult {
+        const check_fn = gate.check_fn orelse return .allow;
+        return check_fn(gate.context, call);
+    }
 };
 
 pub const Agent = struct {
@@ -31,6 +75,8 @@ pub const Agent = struct {
         abort: *const fn (context: *anyopaque) bool,
         /// The next output of the running turn; null: no turn runs.
         next: *const fn (context: *anyopaque) ?Output,
+        /// The user's answer to the open approval of `call_id`. The turn goes on.
+        answer: *const fn (context: *anyopaque, call_id: []const u8, allow: bool) void,
     };
 
     pub fn prompt(agent: Agent, text: []const u8) error{OutOfMemory}!void {
@@ -48,12 +94,20 @@ pub const Agent = struct {
     pub fn next(agent: Agent) ?Output {
         return agent.vtable.next(agent.context);
     }
+
+    pub fn answer(agent: Agent, call_id: []const u8, allow: bool) void {
+        agent.vtable.answer(agent.context, call_id, allow);
+    }
 };
 
 /// An agent with no model: each user text gets one reply message, "fake reply: <text>", sent
-/// in one delta.
+/// in one delta. With a scripted `tool`, each prompt first makes that call through `gate`: the
+/// reply then says whether it ran or why it was refused, and an ask waits for `answer`.
 pub const FakeAgent = struct {
     gpa: std.mem.Allocator,
+    /// The tool call that each prompt makes first; null: none.
+    tool: ?ToolCall = null,
+    gate: Gate = .none,
     state: State = .idle,
     reply: std.ArrayList(u8) = .empty,
     offset: usize = 0,
@@ -61,10 +115,13 @@ pub const FakeAgent = struct {
     steers: std.ArrayList([]u8) = .empty,
 
     pub const REPLY_PREFIX = "fake reply: ";
+    pub const RAN_PREFIX = "fake tool ran: ";
+    pub const REFUSED_PREFIX = "fake tool refused: ";
+    pub const USER_DENIED = "the user denied it";
     /// The most steers waiting in one turn: the runner's queue limit.
     pub const STEERS_MAX = 64;
 
-    const State = enum { idle, start, deltas, ended, finish };
+    const State = enum { idle, tool, waiting, start, deltas, ended, finish };
 
     pub fn init(gpa: std.mem.Allocator) FakeAgent {
         return .{ .gpa = gpa };
@@ -81,17 +138,28 @@ pub const FakeAgent = struct {
         return .{ .context = fake, .vtable = &vtable };
     }
 
-    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next };
+    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer };
 
     fn from(context: *anyopaque) *FakeAgent {
         return @ptrCast(@alignCast(context));
     }
 
     fn set_reply(fake: *FakeAgent, text: []const u8) error{OutOfMemory}!void {
+        return fake.set_text(REPLY_PREFIX, text);
+    }
+
+    fn set_text(fake: *FakeAgent, prefix: []const u8, text: []const u8) error{OutOfMemory}!void {
         fake.reply.clearRetainingCapacity();
-        try fake.reply.appendSlice(fake.gpa, REPLY_PREFIX);
+        try fake.reply.appendSlice(fake.gpa, prefix);
         try fake.reply.appendSlice(fake.gpa, text);
         fake.offset = 0;
+    }
+
+    /// The reply after the scripted call; out of memory ends the turn.
+    fn tool_reply(fake: *FakeAgent, prefix: []const u8, text: []const u8) Output {
+        fake.set_text(prefix, text) catch return fake.finish_turn();
+        fake.state = .deltas;
+        return .message_start;
     }
 
     fn clear_steers(fake: *FakeAgent) void {
@@ -103,7 +171,24 @@ pub const FakeAgent = struct {
         const fake = from(context);
         assert(fake.state == .idle);
         try fake.set_reply(text);
+        fake.state = if (fake.tool != null) .tool else .start;
+    }
+
+    fn answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
+        const fake = from(context);
+        assert(fake.state == .waiting);
+        assert(std.mem.eql(u8, call_id, fake.tool.?.id));
+        // Out of memory ends the turn without the reply.
+        if (allow) {
+            fake.set_text(RAN_PREFIX, fake.tool.?.name) catch return fake.fail_answer();
+        } else {
+            fake.set_text(REFUSED_PREFIX, USER_DENIED) catch return fake.fail_answer();
+        }
         fake.state = .start;
+    }
+
+    fn fail_answer(fake: *FakeAgent) void {
+        fake.state = .finish;
     }
 
     fn steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
@@ -127,6 +212,19 @@ pub const FakeAgent = struct {
         const fake = from(context);
         switch (fake.state) {
             .idle => return null,
+            .tool => {
+                const call = fake.tool.?;
+                switch (fake.gate.check(call)) {
+                    .allow => return fake.tool_reply(RAN_PREFIX, call.name),
+                    .deny => |why| return fake.tool_reply(REFUSED_PREFIX, why),
+                    .ask => |approval| {
+                        fake.state = .waiting;
+                        return .{ .approval = approval };
+                    },
+                }
+            },
+            // The runner does not pull while an approval is open.
+            .waiting => return null,
             .start => {
                 fake.state = .deltas;
                 return .message_start;
@@ -181,4 +279,54 @@ test "fake agent: one reply in one delta, then a steer's reply, then done" {
     try testing.expectEqualStrings("fake reply: more", agent.next().?.message_end);
     try testing.expect(agent.next().? == .done);
     try testing.expect(agent.next() == null);
+}
+
+const TestGate = struct {
+    result: GateResult,
+    calls: u32 = 0,
+
+    fn check(context: ?*anyopaque, call: ToolCall) GateResult {
+        const gate: *TestGate = @ptrCast(@alignCast(context.?));
+        assert(std.mem.eql(u8, call.name, "write"));
+        gate.calls += 1;
+        return gate.result;
+    }
+
+    fn of(gate: *TestGate) Gate {
+        return .{ .context = gate, .check_fn = check };
+    }
+};
+
+test "fake agent: the scripted tool call meets the gate" {
+    var fake = FakeAgent.init(testing.allocator);
+    defer fake.deinit();
+    fake.tool = .{ .id = "c1", .name = "write", .args = "{\"path\":\"out.txt\"}" };
+    const agent = fake.agent();
+    var gate: TestGate = .{ .result = .{ .deny = "deny file.write out.txt" } };
+    fake.gate = gate.of();
+    try agent.prompt("go");
+    try testing.expect(agent.next().? == .message_start);
+    try testing.expectEqualStrings("fake tool refused: deny file.write out.txt", agent.next().?.delta);
+    _ = agent.next();
+    try testing.expect(agent.next().? == .done);
+
+    gate.result = .{ .ask = .{ .call_id = "c1", .question = "write out.txt?", .audit_id = 3 } };
+    try agent.prompt("go");
+    const approval = agent.next().?.approval;
+    try testing.expectEqualStrings("c1", approval.call_id);
+    try testing.expectEqual(@as(i64, 3), approval.audit_id);
+    try testing.expect(agent.next() == null);
+    agent.answer("c1", true);
+    try testing.expect(agent.next().? == .message_start);
+    try testing.expectEqualStrings("fake tool ran: write", agent.next().?.delta);
+    _ = agent.next();
+    try testing.expect(agent.next().? == .done);
+
+    try agent.prompt("go");
+    _ = agent.next().?.approval;
+    agent.answer("c1", false);
+    _ = agent.next();
+    try testing.expectEqualStrings("fake tool refused: the user denied it", agent.next().?.delta);
+    try testing.expect(agent.abort());
+    try testing.expectEqual(@as(u32, 3), gate.calls);
 }

@@ -1,0 +1,148 @@
+//! The policy behind the agent seam: every tool call of the agent meets one check here. A deny
+//! and an ask each write one audit row; the deny's text goes back to the model, the ask opens
+//! the user's card (main session) or is a deny with the rule's reason (a worker).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const action = @import("action.zig");
+const layers = @import("layers.zig");
+const check_module = @import("check.zig");
+const audit = @import("audit.zig");
+const sqlite = @import("../store/sqlite.zig");
+const settings_layers = @import("../settings/layers.zig");
+const agent_module = @import("../runner/agent.zig");
+const Clock = @import("../clock.zig").Clock;
+
+const Policy = layers.Policy;
+pub const Roots = action.Roots;
+
+/// The refusal when the check itself fails: nothing runs without a decision.
+pub const OUT_OF_MEMORY_TEXT = "Blocked: the policy check ran out of memory, so the call is refused.";
+
+pub const PolicyGate = struct {
+    policy: Policy,
+    session: check_module.Session,
+    clock: Clock,
+    /// The session database for the audit rows; null: no audit.
+    db: ?sqlite.Db = null,
+    /// The worker id of the audit rows; empty for the main session.
+    run: []const u8 = "",
+    resolver: check_module.Resolver = .{},
+    /// The texts of the last check.
+    arena: std.heap.ArenaAllocator,
+
+    /// Takes `policy`; `deinit` frees it.
+    pub fn init(gpa: std.mem.Allocator, policy: Policy, session: check_module.Session, clock: Clock) PolicyGate {
+        return .{ .policy = policy, .session = session, .clock = clock, .arena = .init(gpa) };
+    }
+
+    pub fn deinit(gate: *PolicyGate) void {
+        gate.arena.deinit();
+        gate.policy.deinit();
+        gate.* = undefined;
+    }
+
+    pub fn agent_gate(gate: *PolicyGate) agent_module.Gate {
+        return .{ .context = gate, .check_fn = check_call };
+    }
+
+    fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
+        const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+        return gate.decide(call) catch .{ .deny = OUT_OF_MEMORY_TEXT };
+    }
+
+    /// The decision on one call; the texts are valid until the next call.
+    pub fn decide(gate: *PolicyGate, tool_call: agent_module.ToolCall) std.mem.Allocator.Error!agent_module.GateResult {
+        _ = gate.arena.reset(.retain_capacity);
+        const arena = gate.arena.allocator();
+        const call: check_module.Call = .{ .tool = tool_call.name, .args = tool_call.args, .id = tool_call.id };
+        const outcome = try check_module.check(arena, &gate.policy, call, gate.session, gate.resolver);
+        if (outcome.decision == .allow) return .allow;
+        const audit_id = try gate.write_audit(arena, call, &outcome);
+        if (outcome.decision == .deny) return .{ .deny = outcome.text };
+        assert(gate.session == .main);
+        return .{ .ask = .{ .call_id = tool_call.id, .question = outcome.text, .audit_id = audit_id } };
+    }
+
+    /// Best effort: a failed insert loses the row and nothing else.
+    fn write_audit(gate: *PolicyGate, arena: std.mem.Allocator, call: check_module.Call, outcome: *const check_module.Outcome) std.mem.Allocator.Error!i64 {
+        const db = gate.db orelse return 0;
+        const row = (try check_module.audit_row(call, outcome, gate.clock.wall_ms(), gate.run, arena)) orelse return 0;
+        return audit.write(db, row) catch 0;
+    }
+};
+
+/// The policy of a settings stack: each layer's `policy` text, the mode (`mode_override`
+/// first, then the `mode` setting; default auto) and the role.
+pub fn load_settings(
+    gpa: std.mem.Allocator,
+    stack: *const settings_layers.Stack,
+    roots: action.Roots,
+    mode_override: ?[]const u8,
+    role: layers.Role,
+) std.mem.Allocator.Error!Policy {
+    var texts: [action.TEXT_LAYERS.len]?[]const u8 = @splat(null);
+    const merged = settings_layers.policy_merge(stack);
+    for (merged.slice()) |item| {
+        const index: usize = switch (item.from) {
+            .global => 0,
+            .project_shared => 1,
+            .project => 2,
+            .session => 3,
+            .default => continue,
+        };
+        texts[index] = item.text;
+    }
+    var policy = try Policy.load(gpa, &texts, roots);
+    errdefer policy.deinit();
+    policy.role = role;
+    if (mode_override) |word| {
+        if (layers.Mode.parse(word)) |mode| policy.mode = mode;
+        return policy;
+    }
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const value = try settings_layers.merge(scratch.allocator(), stack, "mode");
+    if (value.value) |text| {
+        if (settings_layers.plain_string(text)) |word| {
+            if (layers.Mode.parse(word)) |mode| policy.mode = mode;
+        }
+    }
+    return policy;
+}
+
+const testing = std.testing;
+const FakeClock = @import("../clock.zig").FakeClock;
+
+test "policy gate: allow, deny and ask, each refusal audited" {
+    var clock: FakeClock = .{ .wall = 5 };
+    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec git push *\"},{\"deny\":\"file.write /p/docs/**\"}]}"}, .{ .workspace = "/p", .project = "/p" });
+    var gate: PolicyGate = .init(testing.allocator, policy, .main, clock.clock());
+    defer gate.deinit();
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    for (@import("../store/schema.zig").of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
+    }
+    gate.db = db;
+    const seam = gate.agent_gate();
+    try testing.expect(seam.check(.{ .id = "c1", .name = "read", .args = "{\"path\":\"/p/a\"}" }) == .allow);
+    const denied = seam.check(.{ .id = "c2", .name = "write", .args = "{\"path\":\"/p/docs/a.md\",\"content\":\"\"}" });
+    try testing.expect(std.mem.startsWith(u8, denied.deny, "Blocked by the global policy rule"));
+    const asked = seam.check(.{ .id = "c3", .name = "bash", .args = "{\"command\":\"git push origin\"}" });
+    try testing.expectEqualStrings("c3", asked.ask.call_id);
+    try testing.expect(asked.ask.audit_id > 0);
+    var statement = try db.prepare("SELECT count(*) FROM policy_event");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqual(@as(i64, 2), statement.column_int(0));
+}
+
+test "policy gate: a worker's ask is a deny" {
+    var clock: FakeClock = .{ .wall = 5 };
+    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec git push *\",\"why\":\"the parent merges\"}]}"}, .{ .workspace = "/p" });
+    var gate: PolicyGate = .init(testing.allocator, policy, .worker, clock.clock());
+    defer gate.deinit();
+    const result = gate.agent_gate().check(.{ .id = "c1", .name = "bash", .args = "{\"command\":\"git push\"}" });
+    try testing.expect(std.mem.find(u8, result.deny, "the parent merges") != null);
+}

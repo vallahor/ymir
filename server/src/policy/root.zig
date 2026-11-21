@@ -9,6 +9,7 @@ pub const bash = @import("bash.zig");
 pub const check = @import("check.zig");
 pub const prerun = @import("prerun.zig");
 pub const section = @import("section.zig");
+pub const gate = @import("gate.zig");
 
 pub const Kind = action.Kind;
 pub const Action = action.Action;
@@ -32,5 +33,6 @@ test {
     _ = check;
     _ = prerun;
     _ = section;
+    _ = gate;
     _ = @import("policy_test.zig");
 }
