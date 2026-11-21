@@ -21,6 +21,7 @@ const sqlite = @import("../store/sqlite.zig");
 const schema = @import("../store/schema.zig");
 const paths = @import("../platform/paths.zig");
 const oracle_seed = @import("oracle_seed.zig");
+const lesson_calls = @import("../lessons/calls.zig");
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -141,8 +142,32 @@ pub const Coordination = struct {
             .decisions => coordination.decisions(arena, args_json),
             .ask_user => ask_user(arena, args_json),
             .consult => coordination.consult(arena, args_json, stop),
+            .search, .lessons, .lesson => coordination.lessons_call(arena, helper, args_json),
             else => .{ .text = try std.fmt.allocPrint(arena, "{t}: not available in this server yet", .{helper}), .failed = true },
         };
+    }
+
+    /// search{}, lessons{} and lesson{}: the project's search index and lessons, under the
+    /// project root; a cite may also exist only in the caller's checkout (lessons/calls.zig).
+    fn lessons_call(coordination: *Coordination, arena: Allocator, helper: helpers_module.Helper, args_json: []const u8) Allocator.Error!catalog_module.Result {
+        const cwd = coordination.coordinator.caller.cwd;
+        const top = if (coordination.root.len > 0) coordination.root else cwd;
+        const place: lesson_calls.Place = .{
+            .gpa = coordination.gpa,
+            .io = coordination.io,
+            .db = coordination.db,
+            .planner_db = coordination.planner_db,
+            .top = top,
+            .checkout = if (std.mem.eql(u8, cwd, top)) "" else cwd,
+            .now_ms = coordination.clock.wall_ms(),
+        };
+        const answer = switch (helper) {
+            .search => try lesson_calls.search_answer(arena, place, args_json),
+            .lessons => try lesson_calls.lessons_answer(arena, place, args_json),
+            .lesson => try lesson_calls.lesson_answer(arena, place, args_json),
+            else => unreachable,
+        };
+        return .{ .text = answer.text, .details_json = answer.details_json, .failed = answer.failed };
     }
 
     const ClaimArgs = struct { paths: []const []const u8, priority: i64 = 0 };

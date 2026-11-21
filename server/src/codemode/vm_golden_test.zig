@@ -150,6 +150,9 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
         .decisions => .{ .text = "No earlier answers match." },
         .consult => .{ .text = "Use the bell." },
         .ask_user => .{ .text = "ask_user: the user's question card is not built in this server yet; ask in your final answer.", .failed = true },
+        .search => .{ .text = "2 hits", .details_json = "{\"items\":[1,2],\"text\":\"search hits\"}" },
+        .lessons => .{ .text = "lesson 7 [t] x", .details_json = "{\"items\":[1,2],\"text\":\"lesson 7 [t] x\"}" },
+        .lesson => .{ .text = "lesson 3 saved: docs/lessons/t/x.md", .details_json = "{\"id\":3,\"text\":\"lesson 3 saved: docs/lessons/t/x.md\"}" },
         .transcript => .{ .text = "#1 user: hi there\n#2 assistant [read,bash]: ok", .details_json = "{\"items\":[{\"n\":1,\"role\":\"user\",\"text\":\"hi\\nthere\"},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"more\":false}" },
         else => .{ .text = "not a coordination helper", .failed = true },
     };

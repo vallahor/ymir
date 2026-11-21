@@ -287,6 +287,10 @@ const Context = struct {
     log_dir: []const u8,
     /// Null: the guide has no record of the calls.
     amend: ?Amend,
+    /// search{}, lessons{} and lesson{} call it; null: they raise "not available in this
+    /// server yet".
+    coordination: ?Coordination,
+    stop: *const std.atomic.Value(bool),
 };
 
 /// The native function of each helper; null: the helper is bound elsewhere (the file helpers,
@@ -349,7 +353,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets
 /// `tools.NAME` to the global helper of each helper name that no catalog tool has. Call it after
 /// the other helpers are bound.
-pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, read_page: ReadPage, amend: ?Amend, with_catalog: bool, checks: checks_config.Config, log_dir: []const u8) LuaFailure!void {
+pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, read_page: ReadPage, amend: ?Amend, with_catalog: bool, checks: checks_config.Config, log_dir: []const u8, coordination: ?Coordination, stop: *const std.atomic.Value(bool)) LuaFailure!void {
     const context = try ev.arena.create(Context);
     const re = value.raw_get_str(&ev.o, ev.globals, "re");
     context.* = .{
@@ -361,6 +365,8 @@ pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.To
         .checks = checks,
         .log_dir = log_dir,
         .amend = amend,
+        .coordination = coordination,
+        .stop = stop,
     };
     for (std.enums.values(Helper)) |helper| {
         const native = NATIVES.get(helper) orelse continue;
@@ -432,6 +438,14 @@ pub fn exit_line_text(arena: Allocator, path: []const u8) Allocator.Error![]cons
 /// is a typo of a field not given is taken as that field (pth as path), in a copy; the other
 /// keys are the problems of one error, as the field check of a tool call names them.
 pub fn check_named(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailure!TableId {
+    return (try check_named_noted(ev, helper, t, from_lua)).table;
+}
+
+/// A helper's named arguments after `check_named`, and the note of the typos it took:
+/// "(took qeury as query)", the form of a tool call's note; "" when it took none.
+const NamedFields = struct { table: TableId, note: []const u8 = "" };
+
+fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailure!NamedFields {
     const fields = SPECS.get(helper).fields.?;
     if (!is_table(ev, t)) return fail_at(ev, from_lua, "{s}{{...}}: give a table with fields {s}", .{ @tagName(helper), FIELD_TEXT.get(helper) });
     var unknown: [FIELDS_MAX][]const u8 = undefined;
@@ -450,7 +464,7 @@ pub fn check_named(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailu
         unknown[unknown_count] = try ev.arena.dupe(u8, k);
         unknown_count += 1;
     }
-    if (unknown_count == 0) return t.u.t;
+    if (unknown_count == 0) return .{ .table = t.u.t };
     std.mem.sort([]const u8, unknown[0..unknown_count], {}, text_less);
     var taken: [FIELDS_MAX]struct { key: []const u8, field: []const u8 } = undefined;
     var taken_count: usize = 0;
@@ -481,7 +495,28 @@ pub fn check_named(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailu
         } else k;
         try put(ev, copy, name_of, next.v);
     }
-    return copy;
+    var took: std.ArrayList([]const u8) = .empty;
+    for (taken[0..taken_count]) |x| try took.append(ev.arena, try std.fmt.allocPrint(ev.arena, "{s} as {s}", .{ x.key, x.field }));
+    if (took.items.len == 0) return .{ .table = copy };
+    return .{ .table = copy, .note = try std.fmt.allocPrint(ev.arena, "(took {s})", .{try std.mem.join(ev.arena, ", ", took.items)}) };
+}
+
+/// A coordination helper's result with the note of the typos its field check took. A text
+/// gets the note as its last line, as a tool call's text does; a text result gets it in its
+/// `text` and its `note` field, as a structured tool result does. Other values stay as they are.
+fn with_note(ev: *Eval, v: Value, note: []const u8) LuaFailure!Value {
+    if (note.len == 0) return v;
+    switch (v.kind) {
+        .string => return value.str_copy(&ev.o, ev.arena, try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ value.as_str(&ev.o, v), note })),
+        .table => {
+            if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] != .text) return v;
+            const text = get(ev, v.u.t, "text");
+            if (text.kind == .string) try put_text(ev, v.u.t, "text", try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ value.as_str(&ev.o, text), note }));
+            try put_text(ev, v.u.t, "note", note);
+            return v;
+        },
+        else => return v,
+    }
 }
 
 /// A helper's error: at the line of the Lua call (from_lua), as error(msg, 2) does, else
@@ -576,10 +611,36 @@ const Call = struct {
         return if (r.len > 0) r[0] else NIL;
     }
 
+    /// The Coordination call of this helper with the argument table `args`: its result; its
+    /// failure raises.
+    fn coordinate(c: Call, args: TableId) LuaFailure!catalog_module.Result {
+        const link = c.context.coordination orelse return c.failf("{s}: not available in this server yet", .{c.name()});
+        const args_json = try c.ev.arena.dupe(u8, try json.encode(c.ev, &.{value.table_value(args)}));
+        const r = try link.call(link.context, c.ev.arena, c.helper, args_json, c.context.stop);
+        if (r.failed) return c.fail(r.text);
+        return r;
+    }
+
+    /// A Coordination result as the script gets it: its details as a text result, or their
+    /// field `key`; its text when it has no details.
+    fn answer(c: Call, r: catalog_module.Result, key: ?[]const u8) LuaFailure!Value {
+        const ev = c.ev;
+        if (r.details_json.len == 0) return value.str_copy(&ev.o, ev.arena, r.text);
+        const details = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, r.details_json));
+        if (!is_table(ev, details)) return details;
+        if (key) |k| return get(ev, details.u.t, k);
+        return text_result(ev, details.u.t);
+    }
+
     /// The table of named arguments: every key is a field of the helper (or expect), as
     /// `check_named` checks it.
     fn named(c: Call, t: Value) LuaFailure!TableId {
         return check_named(c.ev, c.helper, t, c.from_lua);
+    }
+
+    /// `named`, with the note of the typos it took.
+    fn named_noted(c: Call, t: Value) LuaFailure!NamedFields {
+        return check_named_noted(c.ev, c.helper, t, c.from_lua);
     }
 
     fn required(c: Call, t: TableId, field: []const u8) LuaFailure!Value {
@@ -3620,31 +3681,73 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     }
 }
 
-/// search{query=, in=, limit=} (or search("query")): checks its fields; the search index is
-/// not in this server yet.
+/// A value as a list: a string as a list of one; any other value as it is.
+fn list_of(ev: *Eval, v: Value) LuaFailure!Value {
+    if (v.kind != .string) return v;
+    const list = try new_list(ev);
+    try set_at(ev, list, 1, v);
+    return value.table_value(list);
+}
+
+/// search{query=, in=, limit=} (or search("query")): the ranked hits of the project's search
+/// index over its lessons, plan entries and worker reports, as {items, text}. q= and text=
+/// are query, k= and n= limit; in= a string is a list of one.
 fn lua_search(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const t = try c.named(try wrapped(ev, lib.arg(args, 0), "query", null));
+    const named = try c.named_noted(try wrapped(ev, lib.arg(args, 0), "query", null));
+    const t = named.table;
     const query = either(either(get(ev, t, "query"), get(ev, t, "q")), get(ev, t, "text"));
     if (query.kind != .string or query.n == 0) return c.fail("search: query is required (q= and text= work too); fields: query, q, text, in, limit, k, n");
-    return c.fail("search: not available in this server yet (no search index)");
+    const out = try new_table(ev);
+    try put(ev, out, "query", query);
+    try put(ev, out, "in", try list_of(ev, get(ev, t, "in")));
+    try put(ev, out, "limit", either(either(get(ev, t, "limit"), get(ev, t, "k")), get(ev, t, "n")));
+    return lib.ret1(ev, try with_note(ev, try c.answer(try c.coordinate(out), null), named.note));
 }
 
-/// lessons{about=, ...} (a string is about, a number id): checks its fields; the lesson store
-/// is not in this server yet.
+/// lessons{about=, file=, symbol=, since=, topic=, limit=} finds lessons, lessons{id=, full=}
+/// reads one (a string is about, a number id): the lessons as text, or with items=true their
+/// items. query=, q= and text= are about, path= file; a number since= is an age in days.
 fn lua_lessons(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    _ = try c.named(try wrapped(ev, lib.arg(args, 0), "about", "id"));
-    return c.fail("lessons: not available in this server yet (no lesson store)");
+    const named = try c.named_noted(try wrapped(ev, lib.arg(args, 0), "about", "id"));
+    const t = named.table;
+    const out = try new_table(ev);
+    const id = get(ev, t, "id");
+    if (value.truthy(id)) {
+        try put(ev, out, "id", id);
+        try put(ev, out, "full", get(ev, t, "full"));
+    } else {
+        try put(ev, out, "about", either(either(either(get(ev, t, "about"), get(ev, t, "query")), get(ev, t, "q")), get(ev, t, "text")));
+        try put(ev, out, "file", either(get(ev, t, "file"), get(ev, t, "path")));
+        try put(ev, out, "symbol", get(ev, t, "symbol"));
+        const since = get(ev, t, "since");
+        switch (since.kind) {
+            .int, .float => try put_text(ev, out, "since", try std.fmt.allocPrint(ev.arena, "{s}d", .{try tostring(ev, since)})),
+            else => try put(ev, out, "since", since),
+        }
+        try put(ev, out, "topic", get(ev, t, "topic"));
+        try put(ev, out, "limit", get(ev, t, "limit"));
+    }
+    const r = try c.coordinate(out);
+    if (value.truthy(get(ev, t, "items"))) return lib.ret1(ev, try c.answer(r, "items"));
+    return lib.ret1(ev, try with_note(ev, try value.str_copy(&ev.o, ev.arena, r.text), named.note));
 }
 
-/// lesson{topic=, ...}: checks its fields and that a fix list holds only strings and numbers;
-/// the lesson store is not in this server yet.
+/// lesson{topic=, title=, symptom=, cause=, fix=, cites=, body=, id=, verified=}: saves a
+/// lesson and gives its saved line. problem= is symptom, rule= fix (a list: its lines),
+/// files= and paths= cites (a string: one).
 fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const t = try c.named(try wrapped(ev, lib.arg(args, 0), null, null));
+    const named = try c.named_noted(try wrapped(ev, lib.arg(args, 0), null, null));
+    const t = named.table;
+    const out = try new_table(ev);
+    for ([_][]const u8{ "id", "topic", "title" }) |key| try put(ev, out, key, get(ev, t, key));
+    try put(ev, out, "symptom", either(get(ev, t, "symptom"), get(ev, t, "problem")));
+    try put(ev, out, "cause", get(ev, t, "cause"));
     const fix = either(get(ev, t, "fix"), get(ev, t, "rule"));
     if (is_table(ev, fix)) {
+        var lines: std.ArrayList(u8) = .empty;
         const count = value.raw_len(&ev.o, fix.u.t);
         var i: i64 = 1;
         while (i <= count) : (i += 1) {
@@ -3653,9 +3756,17 @@ fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
                 .string, .int, .float => {},
                 else => return c.failf("invalid value ({s}) at index {d} in table for 'concat'", .{ value.type_name(v), i }),
             }
+            if (i > 1) try lines.append(ev.arena, '\n');
+            try lines.appendSlice(ev.arena, try tostring(ev, v));
         }
+        try put_text(ev, out, "fix", lines.items);
+    } else {
+        try put(ev, out, "fix", fix);
     }
-    return c.fail("lesson: not available in this server yet (no lesson store)");
+    try put(ev, out, "cites", try list_of(ev, either(either(get(ev, t, "cites"), get(ev, t, "files")), get(ev, t, "paths"))));
+    for ([_][]const u8{ "body", "verified" }) |key| try put(ev, out, key, get(ev, t, key));
+    const r = try c.coordinate(out);
+    return lib.ret1(ev, try with_note(ev, try value.str_copy(&ev.o, ev.arena, r.text), named.note));
 }
 
 /// claim's argument table: a string or a list is paths; paths= a string is a list of one.
