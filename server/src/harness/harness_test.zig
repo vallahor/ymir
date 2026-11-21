@@ -162,7 +162,13 @@ test "harness bash: a background job is started, read and killed" {
     try testing.expectEqualStrings("job 2 ended\ntwo\n", done.text);
 }
 
-test "harness bash: status_only needs a job, reads it and keeps it; kill=true still ends it" {
+/// The object has these keys in this order.
+fn expect_keys(want: []const []const u8, object: std.json.ObjectMap) !void {
+    try testing.expectEqual(want.len, object.count());
+    for (want, object.keys()) |key, got| try testing.expectEqualStrings(key, got);
+}
+
+test "harness bash: status_only needs a job, reads it and keeps it; kill=true still ends it; its fields and file" {
     try skip_windows();
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -180,11 +186,47 @@ test "harness bash: status_only needs a job, reads it and keeps it; kill=true st
         \\{"job":"1","status_only":true}
     );
     try testing.expect(std.mem.startsWith(u8, running.text, "[job 1 · running · "));
+    // The status names the file that has the job's whole output from its start.
+    const marker = " · whole output: ";
+    const path_at = (std.mem.find(u8, running.text, marker) orelse return error.TestUnexpectedResult) + marker.len;
     try testing.expect(std.mem.endsWith(u8, running.text, "]\n"));
+    const path = running.text[path_at .. running.text.len - "]\n".len];
+    const running_details = try std.json.parseFromSlice(std.json.Value, testing.allocator, running.details_json, .{});
+    defer running_details.deinit();
+    const fields = running_details.value.object;
+    try expect_keys(&.{ "job", "state", "exit", "ms", "spill" }, fields);
+    try testing.expectEqualStrings("1", fields.get("job").?.string);
+    try testing.expectEqualStrings("running", fields.get("state").?.string);
+    try testing.expectEqual(@as(i64, -1), fields.get("exit").?.integer);
+    try testing.expectEqualStrings(path, fields.get("spill").?.string);
+    var waited: u32 = 0;
+    while (waited < 100) : (waited += 1) {
+        const so_far = try Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(1024));
+        defer testing.allocator.free(so_far);
+        if (std.mem.eql(u8, "one\n", so_far)) break;
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
+    } else return error.TestUnexpectedResult;
     const killed = fixture.bash(
         \\{"job":"1","kill":true,"status_only":true}
     );
     try testing.expect(std.mem.startsWith(u8, killed.text, "[job 1 · cancelled · "));
+    const killed_details = try std.json.parseFromSlice(std.json.Value, testing.allocator, killed.details_json, .{});
+    defer killed_details.deinit();
+    try expect_keys(&.{ "job", "state", "exit", "ms", "spill", "killed" }, killed_details.value.object);
+    try testing.expectEqualStrings("cancelled", killed_details.value.object.get("state").?.string);
+    try testing.expectEqualStrings("cancelled", killed_details.value.object.get("killed").?.string);
+    _ = fixture.bash(
+        \\{"command":"echo two","background":true}
+    );
+    const ended = fixture.bash(
+        \\{"job":"2","wait":10,"status_only":true}
+    );
+    try testing.expect(std.mem.startsWith(u8, ended.text, "[job 2 · exit 0 · "));
+    const ended_details = try std.json.parseFromSlice(std.json.Value, testing.allocator, ended.details_json, .{});
+    defer ended_details.deinit();
+    try expect_keys(&.{ "job", "state", "exit", "ms", "spill" }, ended_details.value.object);
+    try testing.expectEqualStrings("ended", ended_details.value.object.get("state").?.string);
+    try testing.expectEqual(@as(i64, 0), ended_details.value.object.get("exit").?.integer);
     // The status read did not take the job: a plain read still finds it.
     const taken = fixture.bash(
         \\{"job":"1"}

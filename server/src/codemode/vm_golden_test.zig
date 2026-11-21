@@ -204,7 +204,9 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, s
     if (eql(u8, name, "bash") and has(args, "grep -n") and has(args, "run.log")) return .{ .text = "4:foo one\n9:foo two" };
     if (eql(u8, name, "bash") and has(args, "ps -eo")) return .{ .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30" };
     if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"fail now\"")) return .{ .text = "bash failed", .failed = true };
-    if (eql(u8, name, "bash") and structured and has(args, "\"status_only\":true")) return .{ .text = "[job 1 · exit 0 · 0 ms]\n", .details_json = "{\"state\":\"ended\",\"exit\":0,\"ms\":0,\"output\":\"start\\nready at 3\\n\",\"truncated\":false,\"job\":\"j1\"}" };
+    if (eql(u8, name, "bash") and structured and has(args, "\"status_only\":true")) return .{ .text = "[job 1 · exit 0 · 0 ms · whole output: /tmp/j1.log]\n", .details_json = "{\"job\":\"j1\",\"state\":\"ended\",\"exit\":0,\"ms\":0,\"spill\":\"/tmp/j1.log\"}" };
+    // wait_for reads the job's output file that its status names.
+    if (eql(u8, name, "bash") and structured and has(args, "tail -c 65537 -- '/tmp/j1.log'")) return .{ .text = "start\nready at 3\n", .details_json = "{\"exit\":0,\"output\":\"start\\nready at 3\\n\"}" };
     if (eql(u8, name, "bash") and structured and has(args, "\"background\":true") and !has(args, "\"timeout\":3000")) return .{ .text = "bash is busy", .details_json = "{\"state\":\"running\"}" };
     if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g3\"")) return .{ .text = "job 3 timed out", .details_json = GATE_TIMED_OUT, .failed = true };
     if (eql(u8, name, "bash") and structured and has(args, "\"background\":true")) return .{ .text = "job 1 started", .details_json = "{\"job\":\"g1\",\"state\":\"running\"}" };

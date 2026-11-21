@@ -141,12 +141,14 @@ const Output = struct {
         output.newlines += std.mem.count(u8, bytes, "\n");
         keep_tail(&output.tail, procs.gpa, bytes);
         const opened = output.spill_file != null or output.spill_path.items.len > 0;
-        // The head fills up to HEAD_MAX first; only then does a spill file open.
-        const room = if (opened) 0 else HEAD_MAX - output.head.items.len;
+        // The head fills up to HEAD_MAX first; a command's spill file opens only then. A job's
+        // file is open from its start and gets every byte.
+        const room = HEAD_MAX -| output.head.items.len;
         const first = bytes[0..@min(room, bytes.len)];
         output.head.appendSlice(procs.gpa, first) catch {};
+        if (opened) return output.spill(procs, bytes);
         if (first.len == bytes.len) return;
-        if (!opened) output.open_spill(procs);
+        output.open_spill(procs);
         output.spill(procs, bytes[first.len..]);
     }
 
@@ -881,6 +883,13 @@ pub const Procs = struct {
                 procs.release(index);
                 procs.start_shell(index);
             }
+        }
+        // A job's whole output goes to a file from its start: its status read names that file.
+        // This thread reads the output only after this call, so the file gets every byte.
+        if (slot.job and slot.failed == null) {
+            procs.mutex.lockUncancelable(procs.io);
+            if (!slot.output.has_spill()) slot.output.open_spill(procs);
+            procs.mutex.unlock(procs.io);
         }
         if (slot.timeout_ns > 0 and slot.child_live and slot.child.end == null) {
             slot.timer = procs.loop.timer_after(slot.timeout_ns, token(index, PART_TIMER)) catch null;

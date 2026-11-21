@@ -2859,8 +2859,8 @@ fn job_state(state: []const u8) ?JobState {
 }
 
 /// wait_for{job=ID, match, fail?, progress?, idle_seconds?, max_seconds?, path?}: the owned
-/// background job gives its identity, its end and its run time (bash{job=, status_only=true});
-/// its output (or the log at `path`) is read for match and fail. Progress counts only as the
+/// background job gives its identity, its end, its run time and its output file (bash{job=,
+/// status_only=true}); the log at `path`, else that file, is read for match and fail. Progress counts only as the
 /// integer that the `progress` regex captures, and only when it grows.
 fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Value {
     const ev = c.ev;
@@ -2894,11 +2894,12 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
         if (fail_text) |x| _ = try regex_find(c, "", x);
     }
     if (progress_text) |x| _ = try regex_find(c, "", x);
-    const path_value = get(ev, t, "path");
-    const path: ?[]const u8 = if (path_value.kind == .string and path_value.n > 0) try quote(ev.arena, try text_of(ev, path_value)) else null;
-
     var job = try job_status(c, id, null);
     const start_ms = number_of(try get_field(ev, job, "ms")) orelse return c.fail("wait_for: the job's status has no ms");
+    const given = get(ev, t, "path");
+    const path_value = if (given.kind == .string and given.n > 0) given else try get_field(ev, job, "spill");
+    if (path_value.kind != .string or path_value.n == 0) return c.fail("wait_for: job has no output path; give path explicitly");
+    const path = try quote(ev.arena, try text_of(ev, path_value));
     var elapsed: f64 = 0;
     var deadline = secs;
     var counter: ?i64 = null;
@@ -2909,14 +2910,14 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
     var polls: u32 = 0;
     while (true) : (polls += 1) {
         elapsed = @max(elapsed, try seconds_since(c, job, start_ms));
-        var log = try job_log(c, path, job, max_secs, elapsed);
+        var log = try job_log(c, path, max_secs, elapsed);
         const observed = try job_status(c, id, null);
         elapsed = @max(elapsed, try seconds_since(c, observed, start_ms));
         const was_running = try job_state_of(c, job) == .running;
         job = observed;
         const state = try job_state_of(c, job);
         // One more read after an end that raced the first one.
-        if (was_running and state != .running) log = try job_log(c, path, job, max_secs, elapsed);
+        if (was_running and state != .running) log = try job_log(c, path, max_secs, elapsed);
         // A line still being written is no match and no progress.
         if (state == .running) log = log[0..if (std.mem.findScalarLast(u8, log, '\n')) |nl| nl + 1 else 0];
         var line: ?[]const u8 = null;
@@ -3035,33 +3036,25 @@ fn seconds_since(c: Call, job: Value, start_ms: f64) LuaFailure!f64 {
     return (ms - start_ms) / std.time.ms_per_s;
 }
 
-/// The last WAIT_WINDOW_BYTES of the log: the file at `path` (a shell word) when given, else
-/// the job's output in its status. A cut first line is dropped.
-fn job_log(c: Call, path: ?[]const u8, job: Value, max_secs: f64, elapsed: f64) LuaFailure![]const u8 {
+/// The last WAIT_WINDOW_BYTES of the log at `path` (a shell word). A cut first line is dropped.
+fn job_log(c: Call, path: []const u8, max_secs: f64, elapsed: f64) LuaFailure![]const u8 {
     const ev = c.ev;
-    var log: []const u8 = undefined;
-    var whole = true;
-    if (path) |p| {
-        // FIFOs, devices and folders are refused; the time limit also bounds a race after the test.
-        const command = try std.fmt.allocPrint(ev.arena, "if [ -e {s} ] && [ ! -f {s} ]; then echo \"wait_for: log is not a regular file\" >&2; exit 2; fi; if [ -f {s} ]; then tail -c {d} -- {s}; fi", .{ p, p, p, WAIT_WINDOW_BYTES + 1, p });
-        const timeout = @max(WAIT_MIN_SNAPSHOT_SECONDS, @min(WAIT_SNAPSHOT_SECONDS, max_secs - elapsed));
-        const bash_args = try new_table(ev);
-        try put_text(ev, bash_args, "command", command);
-        try put(ev, bash_args, "timeout", num_value(timeout));
-        const r = try c.call_tool("bash", value.table_value(bash_args), true);
-        const exit = try get_field(ev, r, "exit");
-        if (exit.kind != .int or exit.u.i != 0) return c.failf("wait_for: cannot read producer log: {s}", .{try text_of(ev, try get_field(ev, r, "text"))});
-        log = try text_of(ev, either(try get_field(ev, r, "output"), try get_field(ev, r, "text")));
-        const spill = try get_field(ev, r, "spill");
-        if (spill.kind == .string) {
-            const file = try c.context.read_file(ev, try text_of(ev, spill));
-            if (file.err.len == 0 and !file.binary) log = file.content;
-        }
-    } else {
-        log = try text_of(ev, try get_field(ev, job, "output"));
-        whole = !value.truthy(try get_field(ev, job, "truncated"));
+    // FIFOs, devices and folders are refused; the time limit also bounds a race after the test.
+    const command = try std.fmt.allocPrint(ev.arena, "if [ -e {s} ] && [ ! -f {s} ]; then echo \"wait_for: log is not a regular file\" >&2; exit 2; fi; if [ -f {s} ]; then tail -c {d} -- {s}; fi", .{ path, path, path, WAIT_WINDOW_BYTES + 1, path });
+    const timeout = @max(WAIT_MIN_SNAPSHOT_SECONDS, @min(WAIT_SNAPSHOT_SECONDS, max_secs - elapsed));
+    const bash_args = try new_table(ev);
+    try put_text(ev, bash_args, "command", command);
+    try put(ev, bash_args, "timeout", num_value(timeout));
+    const r = try c.call_tool("bash", value.table_value(bash_args), true);
+    const exit = try get_field(ev, r, "exit");
+    if (exit.kind != .int or exit.u.i != 0) return c.failf("wait_for: cannot read producer log: {s}", .{try text_of(ev, try get_field(ev, r, "text"))});
+    var log = try text_of(ev, either(try get_field(ev, r, "output"), try get_field(ev, r, "text")));
+    const spill = try get_field(ev, r, "spill");
+    if (spill.kind == .string) {
+        const file = try c.context.read_file(ev, try text_of(ev, spill));
+        if (file.err.len == 0 and !file.binary) log = file.content;
     }
-    if (log.len > WAIT_WINDOW_BYTES or !whole) {
+    if (log.len > WAIT_WINDOW_BYTES) {
         log = log[log.len -| WAIT_WINDOW_BYTES..];
         const nl = std.mem.findScalar(u8, log, '\n') orelse log.len -| 1;
         log = log[@min(nl + 1, log.len)..];

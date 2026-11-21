@@ -71,7 +71,9 @@ const RULES = [_]Rule{
     .{ .name = "bash", .has = "ps -eo", .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30\n  303   101    00:01    64 ps -eo pid=,ppid=,etime=,rss=,args=", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "make fail", .text = "err1\nerr2", .details = "{\"exit\":2}", .failed = true },
     .{ .name = "bash", .has = "py-spy dump", .text = "Thread_0: main\n  frame 1", .details = "{\"exit\":0}" },
-    .{ .name = "bash", .has = "\"status_only\":true", .text = "[job 1 · exit 0 · 0 ms]\n", .details = "{\"state\":\"ended\",\"exit\":0,\"ms\":0,\"output\":\"start\\nready at 3\\n\",\"truncated\":false,\"job\":\"j1\"}" },
+    .{ .name = "bash", .has = "\"status_only\":true", .text = "[job 1 · exit 0 · 0 ms · whole output: /tmp/j1.log]\n", .details = "{\"job\":\"j1\",\"state\":\"ended\",\"exit\":0,\"ms\":0,\"spill\":\"/tmp/j1.log\"}" },
+    // wait_for reads the job's output file that its status names.
+    .{ .name = "bash", .has = "tail -c 65537 -- '/tmp/j1.log'", .text = "start\nready at 3\n", .details = "{\"exit\":0,\"output\":\"start\\nready at 3\\n\"}" },
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 

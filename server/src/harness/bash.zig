@@ -221,31 +221,36 @@ fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, 
 }
 
 /// A job's state without taking it: an ended job stays readable by job=ID. The text is one facts
-/// line, `[job N · STATE · TIME · whole output: PATH]` (the path only when the output has a spill
-/// file); the details keep the output's last bytes. ms is the time since its start (to its end
-/// once it ended).
+/// line, `[job N · STATE · TIME · whole output: PATH]`: a job writes its whole output to the file
+/// PATH from its start (no path only when that file did not open). The details have job, state,
+/// exit (-1 while it runs or when it ended with no exit code), ms, spill (the file) and killed
+/// (timeout or cancelled, when the job was ended), and no output: a reader reads the file. ms is
+/// the time since its start (to its end once it ended).
 fn status(arena: std.mem.Allocator, shells: *Procs, id: procs_module.SlotId, number: u32, structured: bool) error{OutOfMemory}!Result {
     const peek = try shells.peek(id, arena);
     var state: []const u8 = "running";
     var exit: ?u32 = null;
+    var killed: ?[]const u8 = null;
     if (peek.end) |end| {
         const result = try outcome.of(arena, .{ .end = end, .stop = peek.stop, .stop_reason = KILL_REASON, .machine = peek.machine, .output = peek.tail }, NO_COUNTS);
         state = JOB_STATE_WORDS.get(result.state);
         if (end == .exited) exit = end.exited;
+        killed = switch (result.state) {
+            .killed, .timed_out, .interrupted => state,
+            .passed, .failed, .not_started, .machine_error => null,
+        };
     }
     var out: std.Io.Writer.Allocating = .init(arena);
     write_status(&out.writer, number, state, exit, peek.ms, peek.spill) catch return error.OutOfMemory;
     var details: []const u8 = "";
     if (structured) {
-        const cleaned = try model_text.clean(arena, peek.tail);
         details = try json(arena, .{
-            .exit = exit,
-            .state = state,
-            .ms = peek.ms,
-            .output = if (cleaned.binary) "" else cleaned.text,
-            .truncated = peek.total > peek.tail.len,
-            .spill = if (peek.spill.len > 0) peek.spill else null,
             .job = try std.fmt.allocPrint(arena, "{d}", .{number}),
+            .state = state,
+            .exit = if (exit) |code| @as(i64, code) else -1,
+            .ms = peek.ms,
+            .spill = if (peek.spill.len > 0) peek.spill else null,
+            .killed = killed,
         });
     }
     return .{ .text = out.written(), .details_json = details };
