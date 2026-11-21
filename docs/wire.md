@@ -124,6 +124,8 @@ later `initialize` replies.
 | `command/interrupt` | drive | runner | `session`, `item` | `{seq}` |
 | `model/list` | view | runner | `session` | `{models}` |
 | `commands/list` | view | runner | `session` | `{commands, skills}` |
+| `files/history` | view | runner | `session`, `limit` | `{on, entries}` |
+| `files/undo` | drive | runner | `session`, `redo`, `files`, `force` | `{restored, left, text, seq}` |
 | `context/compact` | drive | runner | `session` | `{item, seq}` |
 | `x-ymir/continuation` | drive | runner | `session`, `value` | `{value}` |
 | `x-ymir/mcp/inspect` | view | runner | `session` | `{value}` |
@@ -186,8 +188,24 @@ Notes on the served methods:
 - `turn/start` takes `input.text` (not empty). Without a running turn it starts one. While a turn runs, the input
   goes in the queue: `mode: "steer"` (the default) goes in at the next message boundary of the running turn,
   `mode: "queue"` starts the next turn. A full queue (64 entries) gets `overloaded` with `retry_after_ms` 1000.
-  A text that starts with `/ymir-mode ` writes the session's `mode` setting. Another text that starts with `/ymir-`
-  is a client's own command: it is no prompt. Both reply with item `""`, start no turn and make no user item.
+  A text that starts with `/ymir-mode ` writes the session's `mode` setting. A text `/ymir-undo [force] [redo]
+  [FILE...]` is served as `files/undo` (`force` and `redo` are flags, any other word is a path). Another text that
+  starts with `/ymir-` is a client's own command: it is no prompt. All reply with item `""`, start no turn and make no
+  user item.
+- `files/history` lists the session's file snapshot groups, newest first: `limit` 20 by default, at most 100. Each
+  entry is `{id, kind, at, files}`: `id` is the group's time in ns as a string, `kind` is `turn` or `undo`, `at` is
+  ms, and each file is `{path, change, uncertain}` with `change` `A`, `M` or `D`. `uncertain` marks a file that a
+  background job or a change outside ymir mixed into. A session that takes no snapshots replies `on: false` and no
+  entries.
+- `files/undo` puts the files of the newest turn back to their state before it; its uncertain files stay and are in
+  `left`. `files` names uncertain files that go back too; right after an undo, `files` alone puts that undo's
+  uncertain files back. `redo: true` undoes the last undo. `force: true` puts back files that changed outside ymir
+  after the agent's last write. `text` is the report; it also goes to the log as a completed `notice` item (code
+  `file_undo`), and `seq` is that event's. An error restores nothing: a turn or a `command/exec` line runs:
+  `conflict` with `reason: "busy"`; a file changed outside: `conflict` with `reason: "changed_outside"` and `files`;
+  no turn to undo, or `redo` with no undo: `not_found`; a name that is not an uncertain file, or `redo` with `files`:
+  `invalid_params` with `path: "files"`; snapshots off: `unsupported` with `capability: "file_undo"`; a store
+  failure: `internal`.
 - `turn/interrupt` ends the running turn as `interrupted`; without a running turn it gets `conflict`. With `then`, a
   new turn starts at once with that input; without it, the next queued entry starts.
 - `session/close` ends the session's runner so that its writer lock goes. A busy runner (a turn runs or a request
@@ -239,8 +257,8 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `x-ymir/oracle` | no | XOracleData |
 | `x-ymir/grammar.notice` | no | XGrammarNoticeData: `id`, `version`, `extensions` of a pinned grammar that is not installed while `auto_download` is off (the Install notice) |
 
-`x-ymir/usage` is not in the schema file: until the extensions join the schema, the schema file and its wire id stay
-the ones of the app (`server/src/host/host_test.zig` "host: the wire id is the app's wire id").
+`x-ymir/usage`, `files/history` and `files/undo` are not in the schema file: until the extensions join the schema,
+the schema file and its wire id stay the ones of the app (`server/src/host/host_test.zig` "host: the wire id is the app's wire id").
 
 Order rules:
 

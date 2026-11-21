@@ -50,6 +50,9 @@ pub const ErrorKind = enum(u8) {
     }
 };
 
+/// conflict: why, for the methods that name it.
+pub const ConflictReason = enum { busy, changed_outside };
+
 /// `error.data`: the kind and the members some kinds add.
 pub const ErrorData = struct {
     kind: ErrorKind,
@@ -65,6 +68,10 @@ pub const ErrorData = struct {
     method: ?[]const u8 = null,
     /// invalid_params: the member that failed, as `input.text`.
     path: ?[]const u8 = null,
+    /// conflict: why (`files/undo`).
+    reason: ?ConflictReason = null,
+    /// conflict `changed_outside`: the paths.
+    files: ?[]const []const u8 = null,
 };
 
 /// The `error` member of a reply.

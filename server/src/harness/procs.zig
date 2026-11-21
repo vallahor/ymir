@@ -743,6 +743,20 @@ pub const Procs = struct {
         };
     }
 
+    /// A background job runs now.
+    pub fn jobs_running(procs: *Procs) bool {
+        procs.mutex.lockUncancelable(procs.io);
+        defer procs.mutex.unlock(procs.io);
+        for (procs.slots) |slot| {
+            if (!slot.job) continue;
+            switch (slot.phase) {
+                .start_pending, .command_pending, .running => return true,
+                .free, .warming, .warm, .ended, .releasing => {},
+            }
+        }
+        return false;
+    }
+
     /// The slot of a job by its number, or null.
     pub fn find_job(procs: *Procs, number: u32) ?SlotId {
         procs.mutex.lockUncancelable(procs.io);

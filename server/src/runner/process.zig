@@ -264,6 +264,12 @@ fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: st
 
 const OpenCoordinationError = paths.Error || std.mem.Allocator.Error || std.Io.Dir.AccessError || Coordination.OpenError;
 
+/// The file undo's job check: a background job of the session's shells runs now.
+fn jobs_running(context: *anyopaque) bool {
+    const shells: *@import("../harness/procs.zig").Procs = @ptrCast(@alignCast(context));
+    return shells.jobs_running();
+}
+
 /// Main's session id when session `session_id` is an oracle; null: it is not, or its
 /// session.db does not open yet.
 fn oracle_source_of(arena: std.mem.Allocator, root: []const u8, session_id: []const u8) ?[]const u8 {
@@ -500,6 +506,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .snapshots = init.environ_map.get("YMIR_SNAPSHOTS"),
     }, file_system.probe(), session_id, init.environ_map);
     defer undo.deinit();
+    // A batch that runs with a background job makes its files uncertain.
+    if (session_tools.harness.shells()) |shells| undo.jobs = .{ .context = shells, .running_fn = jobs_running };
     var models: Models = .init(gpa, io, system_clock.clock(), init.environ_map, wants_fake, .{
         .descriptor = undefined,
         .model = "",
@@ -573,6 +581,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .limit = if (worker_run == null) limit_route.hook() else null,
         .shells = session_tools.harness.shells(),
         .gate = gate.user_gate(),
+        .undo = &undo,
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {
