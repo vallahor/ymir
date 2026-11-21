@@ -730,14 +730,20 @@ pub const Runner = struct {
 
     /// Main's mail watch, at most once per `ORACLE_CHECK_MS`: an idle main takes the mail for
     /// `sup:<session>` into a new turn. Busy, its mail waits (a call may go to an oracle);
-    /// while an oracle handles main's calls, they stay its. A failed read changes nothing.
+    /// while an oracle cycle is open (an ask or a handler row), the calls wait for its end:
+    /// the oracle check ends it first. A failed read changes nothing.
     pub fn mail_watch(runner: *Runner) !void {
         if (runner.oracle_source.len > 0 or runner.busy() or runner.oracle_open) return;
+        if (runner.oracle_cycle.asked_ms != 0) return;
         const now = runner.clock.wall_ms();
         if (runner.mail_checked_ms != 0 and now - runner.mail_checked_ms < ORACLE_CHECK_MS) return;
         runner.mail_checked_ms = now;
         var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
         const recipient = recipient_of(&recipient_buffer, runner.session_id);
+        // The handler row of an oracle that opened after the last oracle check.
+        var handler_buffer: [SESSION_ID_BYTES_MAX]u8 = undefined;
+        const handler = worker_db.oracle_handler(runner.project_db, &handler_buffer, recipient) catch return;
+        if (handler != null and handler.?.len > 0) return;
         const mails = worker_db.mail_take(runner.project_db, runner.gpa, recipient, ORACLE_CALLS_MAX) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return,

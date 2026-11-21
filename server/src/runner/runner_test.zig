@@ -1557,6 +1557,19 @@ test "runner mail: an idle main takes its mail into a turn; a busy main leaves i
     try run_turn(&main);
     try testing.expect(!main.busy());
     fixture.out.clearRetainingCapacity();
+    // An oracle cycle is open: an ask, or a handler row that no oracle check saw yet. The
+    // calls wait for the cycle's end.
+    main.oracle_cycle.asked_ms = T0;
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expect(!main.busy());
+    main.oracle_cycle.asked_ms = 0;
+    try testing.expectEqual(@as(?u32, 0), try worker_db.oracle_set(main.project_db, "sup:s_1", "o_1", ""));
+    fixture.clock.advance_ns(std.time.ns_per_s);
+    try main.mail_watch();
+    try testing.expect(!main.busy());
+    try testing.expectEqual(@as(u32, 2), try worker_db.mail_unread(main.project_db, "sup:s_1"));
+    try testing.expectEqual(@as(?u32, 0), try worker_db.oracle_set(main.project_db, "sup:s_1", "", "o_1"));
     // Idle: one turn with both rows, in id order; the call says how to answer.
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.mail_watch();
