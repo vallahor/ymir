@@ -990,3 +990,139 @@ test "runner: a settings/write of model changes the model of the next turn" {
     try run_turn(&runner);
     try testing.expectEqualStrings("c/d", fixture.fake.model.items);
 }
+const plugin_host = @import("../plugin/host.zig");
+
+const PLUGIN_MANIFEST = "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
+const PLUGIN_ENTRY =
+    \\return function(operation, input)
+    \\  if operation == "register" then
+    \\    return ymir.json.encode(ymir.json.array({{kind = "command", id = "hello", description = "Says hello"}}))
+    \\  end
+    \\  if operation == "command.hello" then return ymir.json.encode({said = "hello " .. ymir.json.decode(input).name}) end
+    \\  error("no operation " .. operation)
+    \\end
+;
+
+/// A plugin host whose package `demo` is installed, trusted and enabled for the fixture's root;
+/// not reloaded yet.
+fn plugin_fixture(fixture: *Fixture, arena: std.mem.Allocator) !plugin_host.Host {
+    try fixture.tmp.dir.createDirPath(testing.io, "state");
+    try fixture.tmp.dir.createDirPath(testing.io, "source");
+    try put(fixture, "source/plugin.json", PLUGIN_MANIFEST);
+    try put(fixture, "source/plugin.lua", PLUGIN_ENTRY);
+    var host: plugin_host.Host = try .init(testing.allocator, testing.io, .{
+        .plugins_dir = try std.fs.path.join(arena, &.{ fixture.root, "state", "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ fixture.root, "state", "plugins.db" }),
+        .root = fixture.root,
+    });
+    errdefer host.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), try host.install(arena, try std.fs.path.join(arena, &.{ fixture.root, "source" })));
+    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .trust));
+    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .enable));
+    return host;
+}
+
+const PLUGIN_INSPECT = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/plugin/inspect\",\"params\":{\"session\":\"s_1\"}}";
+const PLUGIN_RELOAD = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/plugin/reload\",\"params\":{\"session\":\"s_1\"}}";
+const PLUGIN_COMMAND = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/plugin/command\",\"params\":{\"session\":\"s_1\",\"plugin\":\"demo\",\"command\":\"hello\",\"args\":{\"name\":\"Ada\"}}}";
+
+fn plugin_runner(fixture: *Fixture, host: *plugin_host.Host) !Runner {
+    var options = fixture.options(fixture.root, null);
+    options.plugins = host;
+    return Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+}
+
+test "runner: plugin inspect lists the plugins and loads none" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var host = try plugin_fixture(fixture, arena_state.allocator());
+    defer host.deinit();
+    var runner = try plugin_runner(fixture, &host);
+    defer runner.close();
+    try runner.handle_line(PLUGIN_INSPECT);
+    const reply = try fixture.take();
+    defer testing.allocator.free(reply);
+    try testing.expect(count(reply, "\"trusted\":true,\"enabled\":true,\"active\":false") == 1);
+}
+
+test "runner: plugin reload at an idle point publishes the plugins" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var host = try plugin_fixture(fixture, arena_state.allocator());
+    defer host.deinit();
+    var runner = try plugin_runner(fixture, &host);
+    defer runner.close();
+    try runner.handle_line(PLUGIN_RELOAD);
+    const reply = try fixture.take();
+    defer testing.allocator.free(reply);
+    try testing.expect(count(reply, "\"generation\":1,") == 1);
+}
+
+test "runner: plugin reload inside a turn is refused" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var host = try plugin_fixture(fixture, arena_state.allocator());
+    defer host.deinit();
+    var runner = try plugin_runner(fixture, &host);
+    defer runner.close();
+    try runner.turn.appendSlice(testing.allocator, "t_1");
+    defer runner.turn.clearRetainingCapacity();
+    try runner.handle_line(PLUGIN_RELOAD);
+    const reply = try fixture.take();
+    defer testing.allocator.free(reply);
+    try testing.expect(count(reply, "a plugin reload waits for an idle point") == 1);
+    try testing.expectEqual(@as(u32, 0), host.registry.generation);
+}
+
+test "runner: a plugin command returns its value" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var host = try plugin_fixture(fixture, arena_state.allocator());
+    defer host.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), try host.reload(arena_state.allocator()));
+    var runner = try plugin_runner(fixture, &host);
+    defer runner.close();
+    try runner.handle_line(PLUGIN_COMMAND);
+    const reply = try fixture.take();
+    defer testing.allocator.free(reply);
+    try testing.expect(count(reply, "\"result\":{\"value\":{\"said\":\"hello Ada\"}}") == 1);
+}
+
+test "runner: a command no plugin publishes is an error" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var host = try plugin_fixture(fixture, arena_state.allocator());
+    defer host.deinit();
+    var runner = try plugin_runner(fixture, &host);
+    defer runner.close();
+    try runner.handle_line(PLUGIN_COMMAND);
+    const reply = try fixture.take();
+    defer testing.allocator.free(reply);
+    try testing.expect(count(reply, "the plugin demo has no command hello") == 1);
+}
+
+test "runner: the plugin methods of a runner with no plugins are unsupported" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    try runner.handle_line(PLUGIN_INSPECT);
+    const reply = try fixture.take();
+    defer testing.allocator.free(reply);
+    try testing.expect(count(reply, "this runner has no plugins") == 1);
+}

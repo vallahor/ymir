@@ -36,6 +36,7 @@ const agent_module = @import("agent.zig");
 const folders_module = @import("folders.zig");
 const audit = @import("../policy/audit.zig");
 const GRANTS_MAX = @import("../policy/check.zig").GRANTS_MAX;
+const plugin_host = @import("../plugin/host.zig");
 
 pub const Agent = agent_module.Agent;
 pub const Queue = queue_module.Queue;
@@ -101,6 +102,9 @@ pub const Options = struct {
     /// session.db in another place than the session folder (a worker run's); null: the
     /// session folder's.
     db_path: ?[]const u8 = null,
+    /// The plugins of the session's working tree; it outlives the runner. Null: the plugin
+    /// methods are unsupported.
+    plugins: ?*plugin_host.Host = null,
 };
 
 /// A valid session id: 1 to 128 of `[A-Za-z0-9_-]`.
@@ -213,6 +217,7 @@ pub const Runner = struct {
     /// How the last turn ended and the agent's last text in it (a worker's answer).
     last_status: protocol.TurnStatus = .running,
     last_text: std.ArrayList(u8) = .empty,
+    plugins: ?*plugin_host.Host,
 
     /// A tool item that runs: its item id and what its events repeat. Owned by `gpa`.
     const OpenTool = struct {
@@ -260,6 +265,7 @@ pub const Runner = struct {
         var runner: Runner = .{
             .gpa = gpa,
             .io = io,
+            .plugins = options.plugins,
             .clock = options.clock,
             .out = out,
             .agent = options.agent,
@@ -1056,6 +1062,9 @@ pub const Runner = struct {
         if (std.mem.eql(u8, name, "settings/read")) return runner.settings_read(arena, message);
         if (std.mem.eql(u8, name, "settings/write")) return runner.settings_write(arena, message, caller);
         if (std.mem.eql(u8, name, "x-ymir/settings/reload")) return runner.settings_reload(arena, message);
+        if (std.mem.eql(u8, name, "x-ymir/plugin/inspect")) return runner.plugin_inspect(arena, message);
+        if (std.mem.eql(u8, name, "x-ymir/plugin/reload")) return runner.plugin_reload(arena, message);
+        if (std.mem.eql(u8, name, "x-ymir/plugin/command")) return runner.plugin_command(arena, message);
         return runner.reply_unsupported(message.id, name, "not served by the fake agent");
     }
 
@@ -1461,6 +1470,36 @@ pub const Runner = struct {
             }
         }
         return true;
+    }
+
+    /// x-ymir/plugin/inspect: the installed plugins, their consent and the published set.
+    /// Runs no plugin code.
+    fn plugin_inspect(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
+        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try host.inspect(arena) } });
+    }
+
+    /// x-ymir/plugin/reload: loads, registers and publishes the plugins again, at an idle point
+    /// only. A failed reload keeps the old set and names why.
+    fn plugin_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
+        if (runner.turn.items.len > 0) return runner.reply_kind(message.id, .conflict, "a plugin reload waits for an idle point: a turn runs");
+        if (try host.reload(arena)) |why| return runner.reply_kind(message.id, .invalid_params, why);
+        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try host.inspect(arena) } });
+    }
+
+    /// x-ymir/plugin/command: runs `command.<id>` of the plugin with `args` (default `{}`); its
+    /// JSON text is the value.
+    fn plugin_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const params = try runner.params_of(protocol.PluginCommandParams, arena, message) orelse return;
+        const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
+        const args = if (params.args.json.len == 0) "{}" else params.args.json;
+        const outcome = try host.command(arena, params.plugin, params.command, args);
+        if (outcome.is_error) return runner.reply_kind(message.id, .internal, outcome.text);
+        if (!try std.json.validate(arena, outcome.text)) return runner.reply_kind(message.id, .internal, "the command result is not JSON");
+        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = outcome.text } });
     }
 
     /// x-ymir/settings/reload: reads and checks every layer first. A file that does not parse

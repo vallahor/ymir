@@ -47,6 +47,7 @@ const policy_action = @import("../policy/action.zig");
 const mcp = @import("../mcp/root.zig");
 const store = @import("../store/store.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
+const plugin = @import("../plugin/root.zig");
 const codec = @import("../wire/codec.zig");
 const worker_db = @import("../workers/db.zig");
 const worker_wire = @import("../workers/wire.zig");
@@ -299,6 +300,17 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     };
     var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), if (mcp_servers) |servers| try servers.listed(arena) else &.{});
     for (mcp_set.refused) |line| std.log.warn("mcp: a tool is left out: {s}", .{line});
+    // The plugins the user trusted and enabled for this root. They outlive the catalog and
+    // the runner, which call them.
+    const built_in = try arena.alloc([]const u8, descriptor_module.BUILT_IN.len);
+    for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
+    var plugins: plugin.host.Host = try .init(gpa, io, .{
+        .plugins_dir = try layout.file(arena, os, plugin.host.PLUGINS_FOLDER),
+        .store_path = try layout.file(arena, os, plugin.consent.STORE_FILE),
+        .root = root,
+        .built_in_providers = built_in,
+    });
+    defer plugins.deinit();
     // The agent's tools: the harness and MCP tools, and codemode over them plus scout and lsp.
     // They outlive the agent (the defer of `models` runs first).
     var session_catalog: SessionCatalog = undefined;
@@ -319,6 +331,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .session = session_id,
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_catalog.deinit();
+    {
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        if (try plugins.reload(scratch.allocator())) |why| std.log.warn("plugins: no plugin loads: {s}", .{why});
+    }
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
     const wants_fake = if (parsed.backend) |backend| std.mem.eql(u8, backend, "fake") else false;
@@ -360,6 +377,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .grants = gate.grant_sink(),
         .policy = policy_feed.sink(),
         .db_path = session_db,
+        .plugins = &plugins,
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {
