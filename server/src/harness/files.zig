@@ -476,6 +476,8 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
     // expand: the shown matches outside every definition, as "path:line:text".
     var outside: std.ArrayList([]const u8) = .empty;
     var outside_count: u32 = 0;
+    // expand: the files with a match whose references refs cannot read (read_defs.refs_skip).
+    var unparsed: std.ArrayList([]const u8) = .empty;
     var total: u64 = 0;
     var file_count: u64 = 0;
     for (files) |file| {
@@ -505,6 +507,11 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
             if (!in_file) {
                 in_file = true;
                 file_count += 1;
+                if (expand == .definition) {
+                    if (try read_defs.refs_skip(scratch, context, finder, file_full) != null) {
+                        try unparsed.append(arena, if (kind == .directory) try std.mem.concat(arena, u8, &.{ prefix, file }) else file);
+                    }
+                }
             }
             if (hits.items.len + outside_count >= limit) continue;
             const shown_path = if (kind == .directory) try std.mem.concat(arena, u8, &.{ prefix, file }) else file;
@@ -556,7 +563,7 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
         }
         const shown_all = hits.items.len + outside_count >= total;
         details = if (expand == .definition)
-            std.json.Stringify.valueAlloc(arena, .{ .items = items, .outside = outside.items, .truncated = truncated or !shown_all }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory
+            std.json.Stringify.valueAlloc(arena, .{ .items = items, .outside = outside.items, .unparsed = unparsed.items, .truncated = truncated or !shown_all }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory
         else
             std.json.Stringify.valueAlloc(arena, .{ .items = items, .truncated = truncated or !shown_all }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
     }

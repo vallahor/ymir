@@ -87,6 +87,7 @@ pub const TreeFinder = struct {
         .note = note_entry,
         .language = language_entry,
         .knows = knows_entry,
+        .parses = parses_entry,
     };
 
     pub fn deinit(tree_finder: *TreeFinder) void {
@@ -279,6 +280,14 @@ pub const TreeFinder = struct {
         if (grammars.known_of_extension(extension) != null) return true;
         const store = tree_finder.store orelse return false;
         return store.has_installed(extension);
+    }
+
+    fn parses_entry(context: *anyopaque, path: []const u8, data: []const u8) bool {
+        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+        const grammar = tree_finder.grammar_of(path) orelse return false;
+        const parsed = tree_finder.open(grammar, data) orelse return false;
+        tree_finder.close(parsed);
+        return true;
     }
 
     fn note_entry(context: *anyopaque, path: []const u8) ?[]const u8 {
