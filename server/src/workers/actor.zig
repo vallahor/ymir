@@ -177,6 +177,9 @@ pub const Entry = struct {
     /// The last row write of the run did not reach project.db: the scheduler writes the row
     /// again on a later tick. Entries never leave the table, so the change waits here.
     unsaved: bool = false,
+    /// The run's full last answer whose write did not reach project.db (owned by the actor's
+    /// `gpa`): the scheduler writes it with the row on a later tick. Null: nothing waits.
+    answer_unsaved: ?[]u8 = null,
 };
 
 pub const Effects = struct {
@@ -212,7 +215,10 @@ pub const Actor = struct {
     }
 
     pub fn deinit(actor: *Actor) void {
-        for (actor.entries.items) |*entry| entry.run.deinit(actor.gpa);
+        for (actor.entries.items) |*entry| {
+            entry.run.deinit(actor.gpa);
+            if (entry.answer_unsaved) |answer| actor.gpa.free(answer);
+        }
         actor.entries.deinit(actor.gpa);
         actor.* = undefined;
     }

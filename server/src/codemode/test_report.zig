@@ -25,6 +25,16 @@ pub const MESSAGE_MAX: u32 = 300;
 /// The failure name of a run whose test name filter matched no test.
 pub const NO_MATCH = "no test matched";
 
+/// The frames of a failure's stack that a parser keeps at most.
+pub const FRAMES_MAX: u32 = 16;
+
+/// One frame of a failure's stack: where it ran and the function.
+pub const Frame = struct {
+    path: []const u8,
+    line: u32 = 0,
+    symbol: []const u8 = "",
+};
+
 pub const Failure = struct {
     name: []const u8,
     pkg: []const u8 = "",
@@ -34,6 +44,9 @@ pub const Failure = struct {
     log_excerpt: []const u8 = "",
     /// A "build" failure of a package that printed its Finished line: it compiled.
     finished: bool = false,
+    /// The stack of the failure, the innermost frame first, without the standard library's
+    /// frames; empty: the output shows none.
+    frames: []const Frame = &.{},
 };
 
 pub const LeakKind = enum { leak, @"bad free" };
@@ -86,7 +99,7 @@ pub const Report = struct {
 
 /// The parsers of this server, by the `format` name of a runner: the generic ones, then the
 /// language runners' in name order.
-pub const Format = enum { tap, junit, lines, headless, cargo, gotest, odin, pytest };
+pub const Format = enum { tap, junit, lines, headless, cargo, gotest, odin, pytest, zig };
 
 pub const Kind = checks_config.Kind;
 
@@ -158,6 +171,7 @@ pub fn parse(arena: Allocator, format: Format, text: []const u8) Allocator.Error
         .gotest => test_parsers.parse_gotest(arena, text),
         .odin => test_parsers.parse_odin(arena, text),
         .pytest => test_parsers.parse_pytest(arena, text),
+        .zig => test_parsers.parse_zig(arena, text),
     };
 }
 

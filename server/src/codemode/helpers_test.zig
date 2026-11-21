@@ -92,6 +92,7 @@ const RULES = [_]Rule{
     .{ .name = "bash", .has = "\"status_only\":true", .text = "[job 1 · exit 0 · 0 ms · whole output: /tmp/j1.log]\n", .details = "{\"job\":\"j1\",\"state\":\"ended\",\"exit\":0,\"ms\":0,\"spill\":\"/tmp/j1.log\"}" },
     // wait_for reads the job's output file that its status names.
     .{ .name = "bash", .has = "tail -c 65537 -- '/tmp/j1.log'", .text = "start\nready at 3\n", .details = "{\"exit\":0,\"output\":\"start\\nready at 3\\n\"}" },
+    .{ .name = "bash", .has = "zig-runner", .text = "1 failed", .details = "{\"exit\":1,\"state\":\"failed\",\"ms\":5,\"output\":\"error: 'a_test.test.check errors' failed:\\n       /w/src/a.zig:2:16: 0x1 in check (test)\\n           return error.TooBig;\\n       /w/src/a_test.zig:7:9: 0x2 in test.check errors (test)\\n\"}", .failed = true },
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 
@@ -219,6 +220,26 @@ test "codemode helpers: each tests{} call reads checks.json again" {
     _ = try codemode.run(testing.allocator, arena, fake.catalog(), "pcall(tests, {})", .{ .stop = &stop, .checks = checks });
     try testing.expect(std.mem.find(u8, fake.calls.items, "second-runner") != null);
     try testing.expect(std.mem.find(u8, fake.calls.items, "first-runner") == null);
+}
+
+test "codemode helpers: a tests{} failure lists its stack frames" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{runners: [{id: 'tests', run: ['zig-runner'], format: 'zig'}]}" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const checks: checks_config.Config = .{ .io = testing.io, .files = &.{try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" })} };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    const source = "local f = tests{}.failures[1] local s = f.frames[1] return s.path..':'..s.line..' '..s.symbol..' | '..f.frames[2].symbol..' | '..f.path..':'..f.line";
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{ .stop = &stop, .checks = checks });
+    // The innermost frame first: the code under test; the test's frame is the failure's place.
+    try testing.expectEqualStrings("/w/src/a.zig:2 check | test.check errors | /w/src/a_test.zig:7", result.text);
+    // The guide's record gets the frames in the report.
+    try testing.expect(std.mem.find(u8, result.nested[0].text, "\"frames\":[{\"path\":\"/w/src/a.zig\",\"line\":2,\"symbol\":\"check\"}") != null);
 }
 
 test "codemode helpers: pick keeps the fields of each item" {
@@ -450,9 +471,9 @@ test "codemode helpers: check runs the check tool, the others say they are not a
         .{ .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)", .text = "false", .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n" },
         .{ .source = "return select(2, pcall(check, 5))", .text = "check{...}: give a table with fields paths", .calls = "" },
         .{ .source = "return select(2, pcall(check, true))", .text = "check{...}: give a table with fields paths", .calls = "" },
-        .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: the project has no tests runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest)." },
+        .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: the project has no tests runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest, zig)." },
         .{ .source = "return select(2, pcall(gate, {}))", .text = "gate: the project has no \"gate\" in .ymir/checks.json, e.g. {\"gate\": [\"make\", \"tests\", \"headless\"]} (a runner id or a command each); steps{{name, command}, ...} runs any chain" },
-        .{ .source = "return select(2, pcall(headless, {}))", .text = "headless: the project has no headless runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest)." },
+        .{ .source = "return select(2, pcall(headless, {}))", .text = "headless: the project has no headless runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest, zig)." },
     });
 }
 

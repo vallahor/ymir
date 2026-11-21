@@ -17,6 +17,7 @@ const db_module = @import("db.zig");
 const limit_module = @import("limit.zig");
 const cleanup_module = @import("cleanup.zig");
 const protocol = @import("../wire/protocol.zig");
+const sources = @import("../search/sources.zig");
 
 const Actor = actor_module.Actor;
 const Msg = actor_module.Msg;
@@ -104,6 +105,9 @@ pub const Options = struct {
 
 /// The most bytes the usage arena keeps between two usage events.
 const USAGE_ARENA_KEPT_BYTES_MAX = 1 << 20;
+/// The bytes of an answer that a run keeps in memory while its write fails: a longer answer
+/// keeps its first bytes. The same limit as a report the search index takes.
+const ANSWER_KEPT_BYTES_MAX = sources.REPORT_BYTES_MAX;
 
 /// The head of the mail that tells a parent a limit decision or a failed limit call.
 pub const LIMIT_PREFIX = "[ymir limit] ";
@@ -180,6 +184,19 @@ pub const ADOPT_CHECK_MS: i64 = cleanup_module.CHECK_MS;
 pub const CLEANUP_ASK_PREFIX = "[ymir cleanup] ";
 
 /// The wire form of a run's usage; a cost of 0 is unknown.
+/// The length of the first `ANSWER_KEPT_BYTES_MAX` bytes of `answer`, cut back to the start
+/// of a UTF-8 character.
+fn answer_kept_len(answer: []const u8) usize {
+    if (answer.len <= ANSWER_KEPT_BYTES_MAX) return answer.len;
+    var len: usize = ANSWER_KEPT_BYTES_MAX;
+    // A UTF-8 character has at most 3 continuation bytes.
+    for (0..3) |_| {
+        if ((answer[len] & 0xC0) != 0x80) break;
+        len -= 1;
+    }
+    return len;
+}
+
 fn count_of(usage: run_module.Usage) protocol.UsageCount {
     return .{
         .input = usage.input,
@@ -214,7 +231,15 @@ pub const Scheduler = struct {
         return .{ .gpa = gpa, .actor = .init(gpa, options.config), .db = db, .clock = clock, .options = options, .usage_arena = .init(gpa) };
     }
 
+    /// A row or answer that still waits for its write gets one last try; one that fails again
+    /// is lost, with a log line. project.db must still be open.
     pub fn deinit(scheduler: *Scheduler) void {
+        scheduler.save_unsaved();
+        for (scheduler.actor.entries.items) |entry| {
+            if (!entry.unsaved and entry.answer_unsaved == null) continue;
+            const what = if (entry.answer_unsaved != null) "its last change and its answer are" else "its last change is";
+            std.log.warn("workers: run {s} did not reach project.db before the close: {s} lost", .{ entry.run.id, what });
+        }
         scheduler.usage_arena.deinit();
         scheduler.actor.deinit();
         scheduler.held.deinit(scheduler.gpa);
@@ -237,9 +262,9 @@ pub const Scheduler = struct {
             scheduler.adopt_due();
         }
         // The full last answer goes on the row before the end notice reads it.
-        if (msg == .turn_ended and msg.turn_ended.end == .done) {
-            try db_module.run_answer_put(scheduler.db, scheduler.actor.get(msg.turn_ended.run).id, msg.turn_ended.end.done);
-        }
+        // A failed write keeps the answer for a later tick (`answer_put`): the run still takes
+        // the message.
+        if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.answer_put(msg.turn_ended.run, msg.turn_ended.end.done);
         var effects: Effects = .{};
         try scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects);
         try scheduler.run_effects(&effects);
@@ -256,18 +281,20 @@ pub const Scheduler = struct {
         }
     }
 
-    /// Writes again each run whose last row write failed. A write that fails again keeps the
-    /// mark (and logs nothing more): the next tick tries again.
+    /// Writes again each run whose last row write or answer write failed. A write that fails
+    /// again keeps the mark and the answer (and logs nothing more): the next tick tries again.
     fn save_unsaved(scheduler: *Scheduler) void {
         for (0..scheduler.actor.entries.items.len) |i| {
-            if (!scheduler.actor.entries.items[i].unsaved) continue;
+            const entry = &scheduler.actor.entries.items[i];
+            if (!entry.unsaved and entry.answer_unsaved == null) continue;
             scheduler.persist(@intCast(i)) catch continue;
         }
     }
 
     /// Takes a message whose loss leaves a run stuck: a turn end, a runner exit or the `told`
     /// of an end notice. It has no error path. The actor's step comes first, so a failed row write cannot keep the run
-    /// running; then the full answer goes on the row; then every effect runs, also after one
+    /// running; then the full answer goes on the row (`answer_put`: a failed write keeps it for
+    /// a later tick); then every effect runs, also after one
     /// fails, so the end notice and the parent's wake still go. Each failure is logged. When
     /// the actor's own step fails (out of memory), the effects it made so far still run.
     pub fn send_end(scheduler: *Scheduler, msg: Msg) void {
@@ -282,11 +309,7 @@ pub const Scheduler = struct {
         scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects) catch |err| {
             std.log.warn("workers: the end of run {d} was not fully taken: {t}", .{ index, err });
         };
-        if (msg == .turn_ended and msg.turn_ended.end == .done) {
-            db_module.run_answer_put(scheduler.db, scheduler.actor.get(index).id, msg.turn_ended.end.done) catch |err| {
-                std.log.warn("workers: the answer of run {d} was not written: {t}", .{ index, err });
-            };
-        }
+        if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.answer_put(index, msg.turn_ended.end.done);
         for (effects.slice()) |effect| {
             scheduler.run_effect(effect) catch |err| {
                 // A failed row write was logged once and marked unsaved by `persist`.
@@ -294,6 +317,37 @@ pub const Scheduler = struct {
                 std.log.warn("workers: an effect of the end of run {d} failed: {t}", .{ index, err });
             };
         }
+    }
+
+    /// Writes the full last answer of `index`. When the write fails, or the row itself waits
+    /// for a write, the entry keeps the answer (its first `ANSWER_KEPT_BYTES_MAX` bytes), with
+    /// one log line until a write reaches project.db: `persist` writes it with the row, so the
+    /// row's `ended` and its answer arrive together. A newer answer replaces a kept one.
+    fn answer_put(scheduler: *Scheduler, index: u32, answer: []const u8) void {
+        const gpa = scheduler.actor.gpa;
+        const entry = &scheduler.actor.entries.items[index];
+        const logged = entry.answer_unsaved != null or entry.unsaved;
+        // A row that waits for its write may not exist yet: an update would write nothing.
+        const written = if (entry.unsaved) false else if (db_module.run_answer_put(scheduler.db, entry.run.id, answer)) |_| true else |err| written: {
+            if (!logged) std.log.warn("workers: the answer of run {s} did not reach project.db: {t}; it is written again on a later tick", .{ entry.run.id, err });
+            break :written false;
+        };
+        // A kept older answer must not overwrite the newer one.
+        if (entry.answer_unsaved) |old| gpa.free(old);
+        entry.answer_unsaved = null;
+        if (written) return;
+        entry.answer_unsaved = gpa.dupe(u8, answer[0..answer_kept_len(answer)]) catch |err| {
+            std.log.warn("workers: the answer of run {s} is lost: {t}", .{ entry.run.id, err });
+            return;
+        };
+    }
+
+    /// The full last answer of `index` (owned by `gpa`): the kept one whose write failed, else
+    /// the row's; null when there is no row.
+    fn answer_read(scheduler: *Scheduler, gpa: std.mem.Allocator, index: u32) Error!?[]u8 {
+        const entry = &scheduler.actor.entries.items[index];
+        if (entry.answer_unsaved) |answer| return try gpa.dupe(u8, answer);
+        return db_module.run_answer(scheduler.db, gpa, entry.run.id);
     }
 
     /// Admits a start request: the run is written queued before the reply goes. The actor
@@ -469,16 +523,19 @@ pub const Scheduler = struct {
         if (scheduler.options.ring) |r| for (released.notes) |note| r.ring(note.to);
     }
 
-    /// Writes the run row. A write that fails marks the run unsaved, with one log line until
-    /// a write reaches project.db again; the caller gets the error.
+    /// Writes the run row, with the kept answer whose write failed. A write that fails marks
+    /// the run unsaved, with one log line until a write reaches project.db again; the caller
+    /// gets the error.
     fn persist(scheduler: *Scheduler, index: u32) Error!void {
         const entry = &scheduler.actor.entries.items[index];
-        db_module.run_put(scheduler.db, scheduler.gpa, &entry.run, scheduler.actor.session_of(index), null) catch |err| {
+        db_module.run_put(scheduler.db, scheduler.gpa, &entry.run, scheduler.actor.session_of(index), entry.answer_unsaved) catch |err| {
             if (!entry.unsaved) std.log.warn("workers: run {s} ({t}) did not reach project.db: {t}; it is written again on a later tick", .{ entry.run.id, entry.run.state, err });
             entry.unsaved = true;
             return err;
         };
         entry.unsaved = false;
+        if (entry.answer_unsaved) |answer| scheduler.actor.gpa.free(answer);
+        entry.answer_unsaved = null;
     }
 
     /// Sends the end notice of `index` to its parent as mail from `ymir`, a down notice to
@@ -489,7 +546,7 @@ pub const Scheduler = struct {
         // The parent is a run id or `sup:<session>`: the session's own workers report to it.
         const recipient = run.parent;
         // An answer that cannot be read does not stop the notice: it then has the result line.
-        const stored = db_module.run_answer(scheduler.db, gpa, run.id) catch |err| stored: {
+        const stored = scheduler.answer_read(gpa, index) catch |err| stored: {
             std.log.warn("workers: the answer of run {s} was not read: {t}", .{ run.id, err });
             break :stored null;
         };
@@ -523,7 +580,7 @@ pub const Scheduler = struct {
     fn tell_nudge(scheduler: *Scheduler, index: u32) Error!void {
         const gpa = scheduler.gpa;
         const run = scheduler.actor.get(index);
-        const answer = (try db_module.run_answer(scheduler.db, gpa, run.id)) orelse try gpa.dupe(u8, "");
+        const answer = (try scheduler.answer_read(gpa, index)) orelse try gpa.dupe(u8, "");
         defer gpa.free(answer);
         const trimmed = std.mem.trim(u8, answer, " \t\r\n");
         const text = try nudge_text(gpa, run, if (trimmed.len != 0) trimmed else "(no answer text)");
@@ -817,12 +874,13 @@ test "workers scheduler: a turn without report tells the parent its last text, t
 test "workers scheduler: a start whose row is not written ends failed with cause start; nothing leaks" {
     var rig = try Rig.init();
     defer rig.deinit();
+    // The warnings of the lost start failure and of the close (the row is still lost) are
+    // expected here: only errors go to the test output.
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
     var s = rig.scheduler(NoticeHook.none);
     defer s.deinit();
     // The run table is gone: the admission's row write fails after the actor took the run.
-    // The warning of the lost start failure is expected here: only errors go to the test output.
-    testing.log_level = .err;
-    defer testing.log_level = .warn;
     try rig.t.db.exec("DROP TABLE run");
     try testing.expectError(error.Sqlite, s.start(try new_run("yw_w", "sup:s1", false)));
     // One owner: the actor keeps the run (its deinit frees it), and the run ended.
@@ -872,15 +930,16 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
 test "workers scheduler: a turn end whose row writes fail still ends the run and tells the parent" {
     var rig = try Rig.init();
     defer rig.deinit();
+    // The warnings of the failed writes and of the close (the rows and the answer are still
+    // lost) are expected here: only errors go to the test output.
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
     var s = rig.scheduler(NoticeHook.none);
     defer s.deinit();
     const p = try s.start(try new_run("yw_p", "sup:s1", false));
     const c = try s.start(try new_run("yw_c", "yw_p", false));
     try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .children } } } });
-    // The run table is gone: the answer and every row write of the end fail. Their warnings
-    // are expected here: only errors go to the test output.
-    testing.log_level = .err;
-    defer testing.log_level = .warn;
+    // The run table is gone: the answer and every row write of the end fail.
     try rig.t.db.exec("DROP TABLE run");
     s.send_end(.{ .turn_ended = .{ .run = c, .end = .{ .done = "child result" } } });
     try testing.expectEqual(run_module.State.done, s.actor.get(c).state);
@@ -926,6 +985,105 @@ test "workers scheduler: a row write that fails keeps the change; a later tick w
     try testing.expect(!s.actor.entries.items[w].unsaved);
     try testing.expectEqual(run_module.State.cancelled, try row_state(rig.t.db, "yw_w"));
     try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "sup:s1"));
+}
+
+/// The answer on the row of run `id`.
+fn row_answer(db: Db, id: []const u8) ![]u8 {
+    return (try db_module.run_answer(db, testing.allocator, id)) orelse error.NoRow;
+}
+
+test "workers scheduler: an answer write that fails keeps the answer; a later tick writes it and search indexes it" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    // The warnings of the unsaved answer and row are expected here: only errors go to the test output.
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+    const search = @import("../search/search.zig");
+    const index = try search.prepare(testing.allocator, rig.t.db);
+    const w = try s.start(try new_run("yw_w", "sup:s1", false));
+    const o = try s.start(try new_run("yw_o", "sup:s2", false));
+    try rig.t.db.exec("CREATE TRIGGER no_answer BEFORE UPDATE OF answer ON run WHEN NEW.id = 'yw_w' AND NEW.answer <> OLD.answer BEGIN SELECT RAISE(ABORT, 'test'); END");
+    s.send_end(.{ .turn_ended = .{ .run = w, .end = .{ .done = "The wombat report." } } });
+    // The run ended in memory and keeps its answer; the row has none.
+    try testing.expectEqual(run_module.State.done, s.actor.get(w).state);
+    try testing.expectEqualStrings("The wombat report.", s.actor.entries.items[w].answer_unsaved.?);
+    {
+        const answer = try row_answer(rig.t.db, "yw_w");
+        defer testing.allocator.free(answer);
+        try testing.expectEqualStrings("", answer);
+    }
+    // The parent got its end notice once, with the kept answer.
+    {
+        const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+        defer db_module.Mail.free_all(testing.allocator, mails);
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        try testing.expect(std.mem.endsWith(u8, mails[0].text, "\n\nThe wombat report."));
+    }
+    // Another run ends later and the report scan marks its time.
+    rig.fake_clock.set_wall_ms(2_000);
+    try s.send(.{ .turn_ended = .{ .run = o, .end = .{ .done = "The emu report." } } });
+    try testing.expectEqual(sources.Synced{ .written = 1, .scanned = 1 }, try sources.sync_reports(testing.allocator, index));
+    // A tick while the store refuses keeps the answer.
+    try s.send(.tick);
+    try testing.expectEqualStrings("The wombat report.", s.actor.entries.items[w].answer_unsaved.?);
+    {
+        const answer = try row_answer(rig.t.db, "yw_w");
+        defer testing.allocator.free(answer);
+        try testing.expectEqualStrings("", answer);
+    }
+    // The store takes the answer again: the next tick writes it with the row and frees it.
+    try rig.t.db.exec("DROP TRIGGER no_answer");
+    try s.send(.tick);
+    try testing.expectEqual(@as(?[]u8, null), s.actor.entries.items[w].answer_unsaved);
+    try testing.expect(!s.actor.entries.items[w].unsaved);
+    try testing.expectEqual(run_module.State.done, try row_state(rig.t.db, "yw_w"));
+    {
+        const answer = try row_answer(rig.t.db, "yw_w");
+        defer testing.allocator.free(answer);
+        try testing.expectEqualStrings("The wombat report.", answer);
+    }
+    // The row ended before the scan's mark: the scan reads the rows again and indexes it.
+    try testing.expectEqual(sources.Synced{ .written = 1, .scanned = 2 }, try sources.sync_reports(testing.allocator, index));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(1, (try search.query(arena.allocator(), index, .{ .text = "wombat" })).len);
+    // No second end notice.
+    try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "sup:s1"));
+}
+
+test "workers scheduler: the close writes a waiting answer with its row once more" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    // The warning of the unsaved answer is expected here: only errors go to the test output.
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
+    var s = rig.scheduler(NoticeHook.none);
+    var closed = false;
+    defer if (!closed) s.deinit();
+    const w = try s.start(try new_run("yw_w", "sup:s1", false));
+    try rig.t.db.exec("CREATE TRIGGER no_answer BEFORE UPDATE OF answer ON run WHEN NEW.id = 'yw_w' AND NEW.answer <> OLD.answer BEGIN SELECT RAISE(ABORT, 'test'); END");
+    s.send_end(.{ .turn_ended = .{ .run = w, .end = .{ .done = "The wombat report." } } });
+    try testing.expect(s.actor.entries.items[w].answer_unsaved != null);
+    try rig.t.db.exec("DROP TRIGGER no_answer");
+    s.deinit();
+    closed = true;
+    const answer = try row_answer(rig.t.db, "yw_w");
+    defer testing.allocator.free(answer);
+    try testing.expectEqualStrings("The wombat report.", answer);
+    try testing.expectEqual(run_module.State.done, try row_state(rig.t.db, "yw_w"));
+}
+
+test "workers scheduler: a kept answer is cut at the limit, at the start of a UTF-8 character" {
+    const answer = try testing.allocator.alloc(u8, ANSWER_KEPT_BYTES_MAX + 4);
+    defer testing.allocator.free(answer);
+    @memset(answer, 'a');
+    try testing.expectEqual(ANSWER_KEPT_BYTES_MAX, answer_kept_len(answer));
+    try testing.expectEqual(ANSWER_KEPT_BYTES_MAX, answer_kept_len(answer[0..ANSWER_KEPT_BYTES_MAX]));
+    // A 3-byte character across the limit is left out whole.
+    @memcpy(answer[ANSWER_KEPT_BYTES_MAX - 1 ..][0..3], "\u{20ac}");
+    try testing.expectEqual(ANSWER_KEPT_BYTES_MAX - 1, answer_kept_len(answer));
 }
 
 /// Writes a live row that no entry holds, as a lost run table leaves it.

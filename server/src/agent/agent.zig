@@ -40,6 +40,7 @@ const payload_module = @import("payload.zig");
 const secret_mask = @import("secret_mask.zig");
 const notes_module = @import("notes.zig");
 const notice_nonce = @import("notice.zig");
+const explore = @import("../harness/explore.zig");
 
 const History = history_module.History;
 const Tools = tools_module.Tools;
@@ -376,6 +377,7 @@ pub const Native = struct {
                 return native.push_text(.failure, "the history is full: fold or start a new session") catch error.OutOfMemory;
             },
         };
+        native.tools.request(text);
         native.running = true;
         native.start_task(.turn) catch {
             native.push_text(.failure, "the agent thread did not start") catch return error.OutOfMemory;
@@ -1149,8 +1151,12 @@ pub const Native = struct {
         for (last.blocks) |block| if (block == .text) try answer.append(arena, block.text);
         const texts = try arena.alloc([]const u8, count_calls);
         for (slots[0..count_calls], texts) |slot, *text| text.* = slot.result.text;
-        const context: guide_module.Context = .{ .io = native.io, .cwd = native.config.parts.cwd, .answer = answer.items, .results = texts };
-        const guide_line = if (native.stopped()) "" else try native.guide.turn(arena, context, guide_calls[0..count_calls], false);
+        const context: guide_module.Context = .{ .io = native.io, .cwd = native.config.parts.cwd, .answer = answer.items, .revert = offers_revert(native.tools.schemas()), .results = texts };
+        // A result with the explore block holds the next script: the guide adds no hint.
+        const explored = for (texts) |text| {
+            if (std.mem.find(u8, text, explore.HEAD) != null) break true;
+        } else false;
+        const guide_line = if (native.stopped()) "" else try native.guide.turn(arena, context, guide_calls[0..count_calls], explored);
         var note_calls: [CALLS_MAX]notes_module.Call = undefined;
         for (slots[0..count_calls], note_calls[0..count_calls], texts) |slot, *call, text| call.* = .{
             .name = slot.call.name,
@@ -1503,6 +1509,24 @@ fn copy_approval(gpa: Allocator) !void {
     const approval = item.output().approval;
     try std.testing.expectEqualStrings("out.txt", approval.what);
     try std.testing.expectEqualStrings("file.write out.txt\x00", approval.asked);
+}
+
+/// The tools offer codemode, whose scripts have mark{} and revert(m): the guide's C1 and C4
+/// composites use them.
+fn offers_revert(schemas: []const types.ToolSchema) bool {
+    for (schemas) |schema| {
+        if (std.mem.eql(u8, schema.name, "codemode")) return true;
+    }
+    return false;
+}
+
+test "agent core: the guide composites C1 and C4 are on when the tools offer codemode" {
+    const bash: types.ToolSchema = .{ .name = "bash", .description = "", .schema = "{}" };
+    const script: types.ToolSchema = .{ .name = "codemode", .description = "", .schema = "{}" };
+    // With codemode the scripts have mark{} and revert(m).
+    try std.testing.expect(offers_revert(&.{ bash, script }));
+    // Without it the loose line shows.
+    try std.testing.expect(!offers_revert(&.{bash}));
 }
 
 test "agent core: an approval item copies its five texts and frees them when a copy fails" {

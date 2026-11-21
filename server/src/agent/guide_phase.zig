@@ -10,6 +10,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Value = std.json.Value;
+const helpers = @import("../codemode/helpers.zig");
 
 pub const Phase = enum {
     none,
@@ -96,8 +97,9 @@ pub const Signal = enum {
 /// The composites' signal keys remembered: past it no composite shows.
 pub const SHOWN_MAX = 256;
 
-/// The tools whose calls change the phase.
-const Tool = enum { edit, write, bash, check };
+/// The tools whose calls change the phase. tests, headless and gate are a script's helper calls
+/// in the codemode's record.
+const Tool = enum { edit, write, bash, check, tests, headless, gate };
 
 /// The phase state of one session.
 pub const State = struct {
@@ -348,20 +350,36 @@ pub fn op_of(arena: Allocator, cwd: []const u8, name: []const u8, args_json: []c
         },
         .bash => {
             const command = text_field(arena, args_json, "command");
+            // gate{}'s background start verifies nothing; the gate call in the record does.
+            if (std.mem.find(u8, command, helpers.GATE_MARK) != null) return .{ .shell = true };
+            // A look at a job runs nothing.
+            if (command.len == 0 and std.mem.find(u8, args_json, "\"job\"") != null) return .{};
             // A pipeline's exit is its last stage's: a pass there says nothing of the stage
             // that verifies.
             if (!failed and pipe_hides(command)) return .{ .shell = true };
             return .{ .kind = .verify, .failed = failed, .key = try std.fmt.allocPrint(arena, "bash {s}", .{command}), .text = command, .scope = try without_cwd(arena, cwd, command), .shell = true };
         },
         .check => return .{ .kind = .verify, .failed = failed, .compile = true, .key = try std.fmt.allocPrint(arena, "check {s}", .{args_json}), .text = args_json, .scope = try without_cwd(arena, cwd, args_json), .call = try check_call(arena, args_json) },
+        // A declared runner: its pass can cover the packages it names.
+        .tests, .headless => return .{ .kind = .verify, .failed = failed, .declared = true, .key = try std.fmt.allocPrint(arena, "{s} {s}", .{ name, args_json }), .text = args_json, .scope = try without_cwd(arena, cwd, args_json), .call = try lua_call(arena, name, args_json) },
+        .gate => {
+            // A job still running verifies nothing yet.
+            if (std.mem.find(u8, args_json, "\"running\"") != null) return .{ .shell = true };
+            return .{ .kind = .verify, .failed = failed, .declared = true, .key = "gate", .text = args_json, .shell = true, .call = "gate{}" };
+        },
     }
 }
 
 /// A check call as Lua, check{paths={"src/a"}}; empty when the arguments are not JSON.
 pub fn check_call(arena: Allocator, args_json: []const u8) error{OutOfMemory}![]const u8 {
+    return lua_call(arena, "check", args_json);
+}
+
+/// A helper call as Lua, NAME{...}; empty when the arguments are not JSON.
+fn lua_call(arena: Allocator, name: []const u8, args_json: []const u8) error{OutOfMemory}![]const u8 {
     const value = std.json.parseFromSliceLeaky(Value, arena, args_json, .{}) catch return "";
     var out: Writer.Allocating = .init(arena);
-    out.writer.writeAll("check") catch return error.OutOfMemory;
+    out.writer.writeAll(name) catch return error.OutOfMemory;
     write_lua(arena, &out.writer, value, 0) catch |err| switch (err) {
         error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
         error.TooDeep => return "",
@@ -758,6 +776,18 @@ test "guide phase: ops of edits, shell commands and checks" {
     try testing.expectEqual(OpKind.verify, (try op_of(arena, "/p", "bash", "{\"command\":\"grep 'a|b' x\"}", false)).kind);
     try testing.expect((try op_of(arena, "/p", "check", "{}", false)).compile);
     try testing.expectEqual(OpKind.other, (try op_of(arena, "/p", "read", "{}", true)).kind);
+    // A declared runner's call is a declared verification, with its Lua call.
+    const tests = try op_of(arena, "/p", "tests", "{\"packages\":[\"/p/src\"]}", true);
+    try testing.expect(tests.kind == .verify and tests.declared and tests.failed);
+    try testing.expectEqualStrings("tests{packages={\"/p/src\"}}", tests.call);
+    // gate{}'s background start and a look at a job verify nothing.
+    try testing.expectEqual(OpKind.other, (try op_of(arena, "/p", "bash", "{\"command\":\"echo '" ++ helpers.GATE_MARK ++ " 1 command - build'\"}", false)).kind);
+    try testing.expectEqual(OpKind.other, (try op_of(arena, "/p", "bash", "{\"job\":\"g1\"}", false)).kind);
+    // A gate job that still runs verifies nothing yet; an ended one is the gate.
+    try testing.expectEqual(OpKind.other, (try op_of(arena, "/p", "gate", "{\"running\":true}", false)).kind);
+    const gate = try op_of(arena, "/p", "gate", "{}", true);
+    try testing.expect(gate.kind == .verify and gate.declared and gate.failed);
+    try testing.expectEqualStrings("gate{}", gate.call);
 }
 
 test "guide phase: the first location is a file under the folder" {
