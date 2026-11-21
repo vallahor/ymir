@@ -372,7 +372,10 @@ pub const DbPricer = struct {
             const second = read(db_pricer.db, arena.allocator(), alternative, model) orelse return null;
             break :found second orelse return null;
         };
-        return cost_of(arena.allocator(), price.snapshot, tokens) catch null;
+        // With no memory for the snapshot the cost is unknown, as for a missing price.
+        return cost_of(arena.allocator(), price.snapshot, tokens) catch |err| switch (err) {
+            error.OutOfMemory => null,
+        };
     }
 
     /// The row of `provider` and `model` (null inside: no row); null when the read failed.
