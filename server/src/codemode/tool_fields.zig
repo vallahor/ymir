@@ -33,6 +33,9 @@ const BEHAVIOR = [_][]const u8{ "oldText", "newText", "path", "paths", "command"
 /// The tools whose intent is fixed before the field check.
 const Intent = enum { worker, msg, plan, claim };
 
+/// The call options every tool takes besides its schema fields.
+const CallOption = enum { expect, always };
+
 /// What the check gives the call: the note for the result text ("": none) and the fields
 /// the call does not send.
 pub const Fixed = struct {
@@ -117,10 +120,11 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
     }
     const original = fields;
     var problems: std.ArrayList([]const u8) = try .initCapacity(ev.arena, PROBLEMS_MAX);
-    if (std.meta.stringToEnum(Intent, name)) |tool| try intent(ev, tool, &fields, &problems);
+    const intent_tool = std.meta.stringToEnum(Intent, name);
+    if (intent_tool) |tool| try intent(ev, tool, &fields, &problems);
     var taken: std.ArrayList([]const u8) = .empty;
     var ignored: std.ArrayList([]const u8) = .empty;
-    try check_fields(ev.arena, &fields, schema, name, &problems, &taken, &ignored);
+    try check_fields(ev.arena, &fields, schema, intent_tool, &problems, &taken, &ignored);
     if (t) |table| try apply(ev, table, &original, &fields);
     const list = try std.mem.join(ev.arena, ", ", schema.names);
     if (problems.items.len > 0) {
@@ -136,7 +140,7 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
 }
 
 fn is_option(key: []const u8) bool {
-    return std.mem.eql(u8, key, "expect") or std.mem.eql(u8, key, "always");
+    return std.meta.stringToEnum(CallOption, key) != null;
 }
 
 /// The fixes into the script's table: a field gone is removed; a moved or made field is set.
@@ -156,12 +160,12 @@ fn check_fields(
     arena: Allocator,
     fields: *Fields,
     schema: helpers.SchemaFields,
-    name: []const u8,
+    tool: ?Intent,
     problems: *std.ArrayList([]const u8),
     taken: *std.ArrayList([]const u8),
     ignored: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
-    const lenient = !std.mem.eql(u8, name, "plan");
+    const lenient = tool != .plan;
     var unknown: [FIELDS_MAX][]const u8 = undefined;
     var unknown_count: usize = 0;
     for (fields.items[0..fields.len]) |e| {

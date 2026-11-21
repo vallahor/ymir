@@ -334,7 +334,7 @@ fn redirect_action(parser: *Parser, lexer: *Lexer, kind: Redirect, target: []con
 
 /// The programs whose words the parse reads, by base name. Another program gives its exec
 /// action and the words that look like paths.
-const Program = enum {
+pub const Program = enum {
     // Wrappers: they run the rest of their words as the command.
     nohup,
     time,
@@ -395,7 +395,7 @@ const Program = enum {
     base64,
 
     /// The program of a base name; null for a program the parse does not read.
-    fn of(name: []const u8) ?Program {
+    pub fn of(name: []const u8) ?Program {
         return std.meta.stringToEnum(Program, name);
     }
 

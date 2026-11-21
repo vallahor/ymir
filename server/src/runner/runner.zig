@@ -27,6 +27,7 @@ const errors = @import("../wire/errors.zig");
 const codec = @import("../wire/codec.zig");
 const paths = @import("../platform/paths.zig");
 const table = @import("../settings/table.zig");
+const SecurityMode = @import("../policy/layers.zig").Mode;
 const layers = @import("../settings/layers.zig");
 const files = @import("../settings/files.zig");
 const languages = @import("../settings/languages.zig");
@@ -1271,9 +1272,7 @@ pub const Runner = struct {
     /// `/ymir-mode WORD`: a session settings write of `mode`, idle or busy; no turn and no
     /// user item. The policy check uses the mode from its next call.
     fn mode_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller, word: []const u8) !void {
-        var known = false;
-        for (table.MODES) |name| known = known or std.mem.eql(u8, name, word);
-        if (!known) {
+        if (SecurityMode.parse(word) == null) {
             return runner.reply_kind(message.id, .invalid_params, try std.fmt.allocPrint(arena, "unknown security mode \"{s}\": one of read-only, ask, auto, full", .{word}));
         }
         var value: std.Io.Writer.Allocating = .init(arena);
