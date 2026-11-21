@@ -1,0 +1,537 @@
+//! The native agent's turn tests against the fake provider: the tool loop, the fold, the
+//! cancel, the retry, the keepwarm timer, the cached prefix across turns and the tool payload.
+
+const std = @import("std");
+const testing = std.testing;
+const native_module = @import("agent.zig");
+const seam = @import("../runner/agent.zig");
+const types = @import("../providers/types.zig");
+const fake = @import("../providers/fake.zig");
+const Descriptor = @import("../providers/descriptor.zig").Descriptor;
+const FakeClock = @import("../clock.zig").FakeClock;
+const tools_module = @import("tools.zig");
+const history_module = @import("history.zig");
+const prompt = @import("prompt.zig");
+
+const Native = native_module.Native;
+const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
+
+/// A fake provider on a free port and a native agent that calls it.
+const Harness = struct {
+    server: fake.Server,
+    serving: ServeFuture,
+    url_buffer: [64]u8 = undefined,
+    descriptor: Descriptor,
+    clock: FakeClock = .{},
+    native: Native,
+    finished: bool = false,
+
+    fn start(h: *Harness, replies: []const fake.Reply, keepwarm: bool) !void {
+        const io = testing.io;
+        h.server = try fake.Server.init(io, 0, replies);
+        errdefer h.server.deinit(io, testing.allocator);
+        h.serving = try io.concurrent(fake.Server.serve, .{ &h.server, io, testing.allocator });
+        h.descriptor = .{ .id = "fake", .base_url = h.server.url(&h.url_buffer), .auth = .bearer, .wire = .chat, .flags = .{ .keepwarm = keepwarm } };
+        h.clock = .{};
+        h.clock.set_wall_ms(1_800_000_000_000);
+        h.native = .init(testing.allocator, io, h.clock.clock(), .{
+            .descriptor = &h.descriptor,
+            .credential = .{ .secret = "test-key" },
+            .model = "m",
+            .session = "s_test",
+            .parts = .{ .cwd = "/p", .date = "2026-11-21" },
+            .transport = .{ .backoff_ms_first = 1, .backoff_ms_max = 2 },
+        });
+    }
+
+    /// Ends the agent and waits for the server, which keeps the bodies it got until `close`.
+    fn finish(h: *Harness) !void {
+        if (h.finished) return;
+        h.finished = true;
+        h.native.deinit();
+        // The server's last read ends when the client closes its connection.
+        h.serving.await(testing.io) catch {};
+    }
+
+    /// After a failed check the server may still wait for replies the agent never asked for.
+    fn close(h: *Harness) void {
+        if (!h.finished) {
+            h.finished = true;
+            h.native.deinit();
+            h.serving.cancel(testing.io) catch {};
+        }
+        h.server.deinit(testing.io, testing.allocator);
+    }
+};
+
+/// Pulls outputs until `done` or `failure` (or `limit_ms` passes) and writes one line each.
+fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
+    const agent = native.agent();
+    var waited: u32 = 0;
+    while (waited < 10_000) {
+        const output = agent.next() orelse return;
+        const w = &out.writer;
+        switch (output) {
+            .pending => {
+                waited += 1;
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            .message_start => try w.writeAll("start\n"),
+            .delta => |text| try w.print("delta {s}\n", .{text}),
+            .message_end => |text| try w.print("end {s}\n", .{text}),
+            .tool_start => |start| try w.print("tool {s} {s}\n", .{ start.name, start.args }),
+            .tool_end => |end| try w.print("result {s}{s}\n", .{ end.output, if (end.is_error) " (error)" else "" }),
+            .approval => |approval| {
+                try w.print("approval {s}\n", .{approval.question});
+                agent.answer(approval.call_id, answer orelse return);
+            },
+            .failure => |text| {
+                try w.print("failure {s}\n", .{text});
+                return;
+            },
+            .done => {
+                try w.writeAll("done\n");
+                return;
+            },
+        }
+    }
+    return error.Timeout;
+}
+
+/// A tool set with one tool per lane; `bash` blocks until the stop flag when `block` is set.
+const TestTools = struct {
+    block: bool = false,
+    runs: std.ArrayList(u8) = .empty,
+    started: std.atomic.Value(bool) = .init(false),
+    before: u32 = 0,
+    after: u32 = 0,
+    ends: u32 = 0,
+
+    const SCHEMAS = [_]types.ToolSchema{
+        .{ .name = "bash", .description = "Run a shell command.", .schema = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}" },
+        .{ .name = "read", .description = "Read a file.", .schema = "{\"type\":\"object\"}" },
+        .{ .name = "edit", .description = "Edit a file.", .schema = "{\"type\":\"object\"}" },
+    };
+
+    fn tools(t: *TestTools) tools_module.Tools {
+        return .{ .context = t, .vtable = &.{ .schemas = schemas, .lane = lane, .run = run } };
+    }
+
+    fn hooks(t: *TestTools) tools_module.Hooks {
+        return .{ .context = t, .vtable = &.{ .before_writes = before_writes, .after_writes = after_writes, .turn_end = turn_end } };
+    }
+
+    fn from(context: *anyopaque) *TestTools {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn schemas(_: *anyopaque) []const types.ToolSchema {
+        return &SCHEMAS;
+    }
+
+    fn lane(_: *anyopaque, name: []const u8) tools_module.Lane {
+        if (std.mem.eql(u8, name, "bash")) return .bash;
+        if (std.mem.eql(u8, name, "edit")) return .write;
+        return .read;
+    }
+
+    fn run(context: *anyopaque, arena: std.mem.Allocator, call: tools_module.Call, stop: *const std.atomic.Value(bool)) tools_module.Result {
+        const t = from(context);
+        t.started.store(true, .release);
+        if (t.block) {
+            var waited: u32 = 0;
+            while (!stop.load(.acquire) and waited < 10_000) : (waited += 1) testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            return .{ .text = tools_module.INTERRUPTED, .is_error = true };
+        }
+        t.runs.appendSlice(testing.allocator, call.name) catch {};
+        t.runs.append(testing.allocator, ' ') catch {};
+        return .{ .text = std.fmt.allocPrint(arena, "ran {s}", .{call.args_json}) catch "ran" };
+    }
+
+    fn before_writes(context: *anyopaque, _: []const tools_module.Call) void {
+        from(context).before += 1;
+    }
+
+    fn after_writes(context: *anyopaque, _: []const tools_module.Call) void {
+        from(context).after += 1;
+    }
+
+    fn turn_end(context: *anyopaque) void {
+        from(context).ends += 1;
+    }
+};
+
+/// A recorded chat stream whose answer makes two calls: `bash` first, then `read`.
+const TWO_CALLS =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n" ++
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n" ++
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+test "agent core: the tool loop runs the call, sends its result and ends with the text" {
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "done", .deltas = 2 } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("list the files");
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings(
+        "tool bash {\"command\":\"ls\"}\nresult ran {\"command\":\"ls\"}\nstart\ndelta donedone\nend donedone\ndone\n",
+        out.written(),
+    );
+    try testing.expect(h.native.agent().next() == null);
+    try testing.expectEqualStrings("bash ", t.runs.items);
+    try testing.expectEqual(@as(u32, 1), t.ends);
+    const messages = h.native.history.items();
+    try testing.expectEqual(@as(usize, 4), messages.len);
+    try testing.expectEqualStrings("call_fake_1", messages[2].blocks[0].tool_result.call_id);
+    const stats = h.native.agent().stats();
+    try testing.expectEqual(@as(i64, 200), stats.input);
+    try testing.expectEqual(@as(i64, 200_000), stats.context_window);
+    try testing.expectEqual(@as(i64, 2), stats.unknown);
+    try h.finish();
+    try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
+}
+
+test "agent core: writes batch with a hook before and after, bash alone, reads last" {
+    const record = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[" ++
+        "{\"index\":0,\"id\":\"r1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}," ++
+        "{\"index\":1,\"id\":\"e1\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{}\"}}," ++
+        "{\"index\":2,\"id\":\"e2\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{}\"}}," ++
+        "{\"index\":3,\"id\":\"b1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+    const replies = [_]fake.Reply{ .{ .recorded = record }, .{ .script = .{ .text = "ok" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("go");
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("edit edit bash read ", t.runs.items);
+    try testing.expectEqual(@as(u32, 1), t.before);
+    try testing.expectEqual(@as(u32, 1), t.after);
+    // The results go back in call order.
+    const results = h.native.history.items()[2].blocks;
+    try testing.expectEqualStrings("r1", results[0].tool_result.call_id);
+    try testing.expectEqualStrings("b1", results[3].tool_result.call_id);
+    try h.finish();
+}
+
+test "agent core: the gate denies, asks and the answer lets the call run" {
+    const Gate = struct {
+        asks: bool,
+        fn check(context: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            const gate: *@This() = @ptrCast(@alignCast(context.?));
+            if (gate.asks) return .{ .ask = .{ .call_id = call.id, .question = "run bash?" } };
+            return .{ .deny = "Blocked: no shell" };
+        }
+    };
+    // The script's tool call comes only before any tool result: the second one is recorded.
+    const bash_ls = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"c9\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "a" } }, .{ .recorded = bash_ls }, .{ .script = .{ .text = "b" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var gate: Gate = .{ .asks = false };
+    h.native.gate = .{ .context = &gate, .check_fn = Gate.check };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("one");
+    try pull(&h.native, &out, null);
+    gate.asks = true;
+    try h.native.agent().prompt("two");
+    try pull(&h.native, &out, true);
+    try testing.expectEqualStrings(
+        "tool bash {\"command\":\"ls\"}\nresult Blocked: no shell (error)\nstart\ndelta a\nend a\ndone\n" ++
+            "tool bash {\"command\":\"ls\"}\napproval run bash?\nresult ran {\"command\":\"ls\"}\nstart\ndelta b\nend b\ndone\n",
+        out.written(),
+    );
+    try testing.expectEqualStrings("bash ", t.runs.items);
+    try h.finish();
+}
+
+test "agent core: a fold summarizes the span before the newest step" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "the summary" } },
+        .{ .script = .{ .text = "second" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("one");
+    try pull(&h.native, &out, null);
+    try h.native.agent().prompt("two");
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("start\ndelta first\nend first\ndone\nstart\ndelta second\nend second\ndone\n", out.written());
+    try testing.expectEqual(@as(u32, 1), h.native.folds);
+    try testing.expect(h.native.fold_id != 0);
+    const messages = h.native.history.items();
+    try testing.expectEqual(@as(usize, 4), messages.len);
+    try testing.expect(std.mem.startsWith(u8, messages[0].blocks[0].text, "[ymir summary] "));
+    try testing.expect(std.mem.endsWith(u8, messages[0].blocks[0].text, "the summary"));
+    try testing.expectEqualStrings("first", messages[1].blocks[0].text);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 3), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[1], "Write a handoff note") != null);
+    try testing.expect(std.mem.find(u8, bodies[2], "[ymir summary]") != null);
+}
+
+test "agent core: a cancel ends the turn; the running call ends interrupted, the next one never starts" {
+    const replies = [_]fake.Reply{.{ .recorded = TWO_CALLS }};
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .block = true };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    const agent = h.native.agent();
+    try agent.prompt("go");
+    var waited: u32 = 0;
+    while (!t.started.load(.acquire) and waited < 5000) : (waited += 1) try testing.io.sleep(.fromMilliseconds(1), .awake);
+    try testing.expect(t.started.load(.acquire));
+    const before = std.Io.Timestamp.now(testing.io, .awake);
+    try testing.expect(agent.abort());
+    const took = before.durationTo(std.Io.Timestamp.now(testing.io, .awake));
+    try testing.expect(took.toMilliseconds() < 1000);
+    try testing.expect(agent.next() == null);
+    try testing.expect(!agent.abort());
+    const results = h.native.history.items()[2].blocks;
+    try testing.expectEqualStrings(tools_module.INTERRUPTED, results[0].tool_result.parts[0].text);
+    try testing.expectEqualStrings(history_module.NOT_STARTED, results[1].tool_result.parts[0].text);
+    try testing.expect(results[1].tool_result.is_error);
+    try h.finish();
+}
+
+test "agent core: a cancel during the stream ends the call" {
+    const replies = [_]fake.Reply{.hang};
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    const agent = h.native.agent();
+    try agent.prompt("go");
+    try h.server.hanging.wait(testing.io);
+    try testing.expect(agent.abort());
+    try testing.expect(agent.next() == null);
+    try testing.expectEqual(@as(usize, 1), h.native.history.items().len);
+    try h.finish();
+}
+
+test "agent core: a failed call is sent again and the turn completes" {
+    const replies = [_]fake.Reply{
+        .{ .status = .{ .code = 503, .body = "{\"error\":{\"message\":\"busy\"}}" } },
+        .{ .status = .{ .code = 503, .body = "{\"error\":{\"message\":\"busy\"}}" } },
+        .{ .script = .{ .text = "ok" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("go");
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("start\ndelta ok\nend ok\ndone\n", out.written());
+    try h.finish();
+    try testing.expectEqual(@as(usize, 3), h.server.bodies.items.len);
+}
+
+test "agent core: after the retries the turn fails with the provider's error" {
+    const busy: fake.Reply = .{ .status = .{ .code = 503, .body = "{\"error\":{\"message\":\"busy\"}}" } };
+    const replies = [_]fake.Reply{ busy, busy, busy, busy, busy };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("go");
+    try pull(&h.native, &out, null);
+    try testing.expect(std.mem.startsWith(u8, out.written(), "failure "));
+    try testing.expect(h.native.agent().next() == null);
+    try h.finish();
+    // The first attempt and 4 retries.
+    try testing.expectEqual(@as(usize, 5), h.server.bodies.items.len);
+}
+
+test "agent core: the keepwarm timer pings with the same prefix and stops while an approval waits" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "ok", .prompt_tokens = 1000, .cached_tokens = 20_000 } },
+        .{ .script = .{ .text = "", .prompt_tokens = 10, .cached_tokens = 20_000 } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, true);
+    defer h.close();
+    h.native.keepwarm.ttl_ms = 2000;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expect(h.native.keepwarm_due_ms() == null);
+    try h.native.agent().prompt("go");
+    try pull(&h.native, &out, null);
+    const due = h.native.keepwarm_due_ms().?;
+    try testing.expectEqual(h.clock.clock().wall_ms() + 1000, due);
+    h.native.waiting_approval = true;
+    try testing.expect(h.native.keepwarm_due_ms() == null);
+    h.native.waiting_approval = false;
+    try testing.expect(!h.native.keepwarm_fire(due - 1));
+    try testing.expect(h.native.keepwarm_fire(due));
+    h.native.keepwarm_wait();
+    try testing.expectEqual(@as(u32, 1), h.native.keepwarm.pings);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 2), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[1], "\"max_tokens\":1") != null);
+    // The ping sends the same tools and system text; only its output limit differs.
+    try testing.expectEqualStrings(cached_of(bodies[0]), cached_of(bodies[1]));
+}
+
+/// The bytes of a chat body before its first user message: the model, the system text.
+fn head_of(body: []const u8) []const u8 {
+    const at = std.mem.find(u8, body, "{\"role\":\"user\"") orelse body.len;
+    return body[0..at];
+}
+
+/// The head from the tool set on: what the provider caches.
+fn cached_of(body: []const u8) []const u8 {
+    const head = head_of(body);
+    const at = std.mem.find(u8, head, "\"tools\":") orelse std.mem.find(u8, head, "\"messages\":") orelse return head;
+    return head[at..];
+}
+
+test "agent core: N turns keep the cached prefix byte-equal; the policy goes after the pin" {
+    const replies = [_]fake.Reply{ .{ .script = .{ .text = "a" } }, .{ .script = .{ .text = "b" } }, .{ .script = .{ .text = "c" } }, .{ .script = .{ .text = "d" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.config.policy_block = "\n<policy>no network</policy>\n";
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const texts = [_][]const u8{ "one", "two", "three", "four" };
+    for (texts, 0..) |text, index| {
+        // Code text changes between turns: the date line and the head. The pin keeps them.
+        if (index == 1) h.native.config.parts.date = "2026-11-22";
+        if (index == 2) h.native.config.head = "another head\n";
+        h.clock.advance_ns(60 * std.time.ns_per_s);
+        h.clock.set_wall_ms(h.clock.clock().wall_ms() + 60_000);
+        try h.native.agent().prompt(text);
+        try pull(&h.native, &out, null);
+    }
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 4), bodies.len);
+    for (bodies[1..]) |body| {
+        try testing.expectEqualStrings(head_of(bodies[0]), head_of(body));
+    }
+    const head = head_of(bodies[0]);
+    try testing.expect(std.mem.find(u8, head, "Date: 2026-11-21") != null);
+    const policy = std.mem.find(u8, head, "no network").?;
+    try testing.expect(policy > std.mem.find(u8, head, "Working directory").?);
+    try testing.expect(std.mem.find(u8, head, "another head") == null);
+}
+
+test "agent core: a cold cache, a new model or a fold adopt a fresh prefix" {
+    var h: Harness = undefined;
+    const replies = [_]fake.Reply{ .{ .script = .{ .text = "a" } }, .{ .script = .{ .text = "b" } } };
+    try h.start(&replies, false);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("one");
+    try pull(&h.native, &out, null);
+    h.native.config.parts.date = "2026-11-23";
+    // 10 minutes later: the cache is cold.
+    h.clock.set_wall_ms(h.clock.clock().wall_ms() + 600_000);
+    try h.native.agent().prompt("two");
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expect(std.mem.find(u8, head_of(bodies[1]), "Date: 2026-11-23") != null);
+}
+
+test "agent core: the pin record survives in the pin store" {
+    const Store = struct {
+        value: []u8 = &.{},
+        fn get(context: ?*anyopaque, gpa: std.mem.Allocator, _: []const u8) ?[]u8 {
+            const s: *@This() = @ptrCast(@alignCast(context.?));
+            if (s.value.len == 0) return null;
+            return gpa.dupe(u8, s.value) catch null;
+        }
+        fn put(context: ?*anyopaque, key: []const u8, value: []const u8) void {
+            const s: *@This() = @ptrCast(@alignCast(context.?));
+            std.debug.assert(std.mem.eql(u8, key, "prefix_pin:s_test"));
+            testing.allocator.free(s.value);
+            s.value = testing.allocator.dupe(u8, value) catch &.{};
+        }
+    };
+    var store: Store = .{};
+    defer testing.allocator.free(store.value);
+    const replies = [_]fake.Reply{.{ .script = .{ .text = "a" } }};
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.pins = .{ .context = &store, .get_fn = Store.get, .put_fn = Store.put };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("one");
+    try pull(&h.native, &out, null);
+    try h.finish();
+    try testing.expect(std.mem.startsWith(u8, store.value, "{\"v\":2,\"model\":\"m\""));
+    var pin = prompt.Pin.of_record(testing.allocator, store.value).?;
+    defer pin.deinit();
+    try testing.expectEqualStrings(prompt.HEAD_MAIN, pin.head);
+}
+
+test "agent core: the tool payload stays under its ceilings" {
+    try testing.expectEqual(@as(usize, (4 + 20 + 61) / 4 + (4 + 12 + 17) / 4 + (4 + 12 + 17) / 4), native_module.tool_payload(&TestTools.SCHEMAS));
+    // The request sends the tool set as the pin holds it: today the native agent's catalog.
+    try testing.expect(native_module.tool_payload(tools_module.Tools.none.schemas()) <= native_module.TOOL_PAYLOAD_CEILING);
+    try testing.expect(native_module.tool_payload(&TestTools.SCHEMAS) <= native_module.TOOL_PAYLOAD_CEILING);
+    try testing.expect(native_module.TOOL_PAYLOAD_CEILING <= native_module.TOOL_PAYLOAD_DEFAULT_CEILING);
+}
+
+test "agent core: metrics: fake prompt to first event and to completion" {
+    const replies = [_]fake.Reply{.{ .script = .{ .text = "PONG" } }};
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    const agent = h.native.agent();
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    try agent.prompt("reply with PONG");
+    var first_ns: i96 = 0;
+    var waited: u32 = 0;
+    while (waited < 100_000) : (waited += 1) {
+        const output = agent.next() orelse break;
+        if (output == .pending) {
+            try testing.io.sleep(.fromMicroseconds(20), .awake);
+            continue;
+        }
+        if (first_ns == 0) first_ns = start.durationTo(std.Io.Timestamp.now(testing.io, .awake)).nanoseconds;
+        if (output == .done) break;
+    }
+    const total_ns = start.durationTo(std.Io.Timestamp.now(testing.io, .awake)).nanoseconds;
+    std.debug.print("metric agent fake prompt to first event: {d:.3} ms, to completion: {d:.3} ms\n", .{
+        @as(f64, @floatFromInt(first_ns)) / 1e6, @as(f64, @floatFromInt(total_ns)) / 1e6,
+    });
+    try testing.expect(first_ns > 0);
+    try h.finish();
+}

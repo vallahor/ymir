@@ -23,6 +23,61 @@ pub const Output = union(enum) {
     /// A tool call waits for the user's answer: the runner opens an approval request, then
     /// calls `answer`. The texts are valid until the next call.
     approval: Approval,
+    /// No output yet: the agent calls its `Wake` when output comes. The runner waits.
+    pending,
+    /// A tool call starts; the texts are valid until the next call.
+    tool_start: ToolStart,
+    /// A tool call ends; the texts are valid until the next call.
+    tool_end: ToolEnd,
+    /// The model request failed after the retries: the turn ends failed with this text. The
+    /// open message, if any, ends failed with it.
+    failure: []const u8,
+};
+
+pub const ToolStart = struct {
+    call_id: []const u8,
+    name: []const u8,
+    /// The arguments as JSON object text.
+    args: []const u8,
+};
+
+pub const ToolEnd = struct {
+    call_id: []const u8,
+    output: []const u8,
+    is_error: bool = false,
+};
+
+/// What the runner reports of the agent in `session/read` and `session/stats`. The strings
+/// live as long as the agent.
+pub const Stats = struct {
+    /// Empty: the agent has no model (the fake agent); the runner then sends no model setting.
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    context_window: i64 = 0,
+    streaming: bool = false,
+    /// The tokens of the last request and its answer; null: no request yet.
+    context_tokens: ?i64 = null,
+    input: i64 = 0,
+    output: i64 = 0,
+    cache_read: i64 = 0,
+    cache_write: i64 = 0,
+    cost: f64 = 0,
+    /// Calls whose cost the provider reported, and calls whose cost is unknown.
+    reported: i64 = 0,
+    unknown: i64 = 0,
+};
+
+/// How an agent wakes the runner's loop from its own thread. `none` does nothing.
+pub const Wake = struct {
+    context: ?*anyopaque = null,
+    function: ?*const fn (context: ?*anyopaque) void = null,
+
+    pub const none: Wake = .{};
+
+    pub fn call(wake: Wake) void {
+        const function = wake.function orelse return;
+        function(wake.context);
+    }
 };
 
 pub const Approval = struct {
@@ -77,6 +132,8 @@ pub const Agent = struct {
         next: *const fn (context: *anyopaque) ?Output,
         /// The user's answer to the open approval of `call_id`. The turn goes on.
         answer: *const fn (context: *anyopaque, call_id: []const u8, allow: bool) void,
+        /// The model, the window and the token counts so far.
+        stats: *const fn (context: *anyopaque) Stats,
     };
 
     pub fn prompt(agent: Agent, text: []const u8) error{OutOfMemory}!void {
@@ -97,6 +154,10 @@ pub const Agent = struct {
 
     pub fn answer(agent: Agent, call_id: []const u8, allow: bool) void {
         agent.vtable.answer(agent.context, call_id, allow);
+    }
+
+    pub fn stats(agent: Agent) Stats {
+        return agent.vtable.stats(agent.context);
     }
 };
 
@@ -138,7 +199,11 @@ pub const FakeAgent = struct {
         return .{ .context = fake, .vtable = &vtable };
     }
 
-    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer };
+    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats };
+
+    fn stats(_: *anyopaque) Stats {
+        return .{};
+    }
 
     fn from(context: *anyopaque) *FakeAgent {
         return @ptrCast(@alignCast(context));

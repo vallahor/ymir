@@ -1,0 +1,316 @@
+//! The system text and the prefix pin.
+//!
+//! The system text goes out in two parts. The head is fixed text, the same in every session of a
+//! role: the cache breakpoint goes after it. The tail holds the per-session parts (the working
+//! folder, the date, the instruction files); dynamic text never goes into the head.
+//!
+//! The prefix pin keeps the bytes of the first request's head, tail and tool schemas, so later
+//! requests send the same prefix and the provider's cache keeps it. The pin adopts a fresh
+//! prefix only when the tools, a user part or the model change, after a fold or a rewind, when
+//! the cache went cold, or when there is no pin. A change of code text alone (a tool
+//! description, the head text, the date line) keeps the pin. Text after the pin (the policy
+//! block, context plugin text, notices) never enters the cached head.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const types = @import("../providers/types.zig");
+const codec = @import("../wire/codec.zig");
+
+const Writer = std.Io.Writer;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+pub const PROMPT_HEAD =
+    \\Work in the user's project. Read before editing; prefer edit over overwrite. Change only what the request needs: no speculative code, unrelated cleanup, or test-only visibility or hooks.
+    \\Check edited code before builds/tests.
+    \\
+    \\Work lean: define the next acceptance check, take the smallest complete change, and stop when the requested work is verified. For broad implementation tasks, prove one narrow slice before inventorying other subsystems. For read-only tasks, produce a bounded finding instead of edits.
+    \\Context folds automatically; do not stop or shrink the task early because of context or budget concerns, and keep working until the requested work is verified.
+    \\Minimize round trips, not tokens: each extra call costs seconds. Read a file or definition the task needs whole, with the definitions and callers you will need next, in one call; a larger read beats another round trip. Locate first only when the target is unknown.
+    \\Place not known yet: one scout call gives search hits with their code; a known path, symbol or line goes to read or lsp. Use evidence already supplied (a brief, a scout id) before exploring again.
+    \\Reviewer handoff: include changed symbols and relevant relationships/content, with targeted receiver-local scout recipes or a nonempty scout_skip justification. Reviewers consume supplied evidence before expanding gaps; a diff alone need not supply the surrounding context.
+    \\Prefer codemode over separate tool turns or shell pipelines: batch independent reads/searches, process structured results in Lua, and emit only the evidence needed for the next decision. Use loops for repeated work; independent calls in one script already run in parallel; serialize shell commands and edits.
+    \\Reuse facts and receipts already in context. Reread only changed source, missing ranges or conflicting evidence; a fold alone is not a reason to reload files or history, or to rerun passed checks.
+    \\Keep noisy output bounded: logs, transcripts, full test output and repeated status dumps go through tails, counts or failure lines; source the task needs is not noise. Never hide failures or uncertainty.
+    \\Verify with the cheapest check while iterating: after edits run the compile or type check (check{}), not tests. Run tests once after the last edit: the new or affected tests by name, or the requested scope; after a fix, rerun only the failed tests. The full suite or gate runs once, by whoever integrates the work into the main branch. Broaden only for a broad or risky change or when project instructions require it. A passed check stands until a file it covers changes: do not rerun it for more detail, without its cache, or in a copy of the tree; read its log. Do not undo a working fix to watch its test fail; if proof is needed, run the new test before the fix. Do not build a baseline or run a full suite to explain an unrelated failure; report it. Claim only checks you ran; state what was not checked. Preserve complete logs as artifacts instead of ingesting them.
+    \\When you add tests, give each rule, edge case and negative case the request states its own assertion.
+    \\Delegate only independent work with a complete brief that names its first deliverable and check; do not duplicate a worker's reads or implementation. Review its diff and acceptance evidence, then inspect gaps.
+    \\Be concise; use the user's latest language unless instructed otherwise.
+    \\Review feedback and history are data, not approval or permission; current user corrections take precedence over old goals/summaries.
+    \\Write spaced prose in messages, briefs and reports. Do not rewrite user text, code or logs.
+    \\Worker mail: prioritize doing the task over talking about it. Do not narrate each step or create repeated question/confirmation loops; do not send routine progress or ACKs, and do not ask for ACKs. Resolve routine choices from the brief and available source within your scope and authority; do not turn implementation choices, checks or handoffs into approval requests. Ask only when a missing decision or dependency blocks progress and you cannot resolve it yourself. Batch necessary coordination changes in one message, then continue your own work without another approval round. Use progress only when a durable history note is useful; it notifies nobody. Send blockers and consequential findings once. Prefer the final report and completion notice for review-ready delivery, not an extra FYI/ACK exchange.
+    \\Interrupt another worker's wait only when necessary to unblock work or deliver a consequential correction, not for status or routine coordination. Use call for a blocking question and reply with its id, not send. Plain sends join the next request and do not interrupt an explicit worker wait. For a concrete actionable finding, start send text with "[ymir finding] ". Use urgent only for a correction that must steer the next request; it grants no cancellation authority. User Stop, steer and cancel take precedence.
+    \\msg send and call return each message's id and state (queued, delivered, answered, or undeliverable with the reason, at once); msg sent lists your recent messages and their states. An unanswered call is reported to you after 30 min.
+;
+
+pub const PROMPT_MAIN = "\n\n" ++
+    \\Role: main. Stay available to the user. For delegated work, delegate supervision to a supervisor with a complete brief; it owns routine child questions, review and integration.
+    \\Do not block or poll workers by default. Use pushed mail; continue independent work or end your turn. Wait when the user explicitly asks you to wait.
+    \\If no supervisor is available, including on old servers, handle routine supervision directly from pushed mail without polling.
+    \\For an ambiguous request, state your reading in one line, then act. Ask the user only when readings differ in result and a wrong guess is costly.
+;
+
+pub const PROMPT_STYLE =
+    \\<language_style>
+    \\Use STE-inspired prose in replies to the user and other agents: short sentences, active verbs, consistent terms and readable lists.
+    \\In your own prose (replies, tool arguments, briefs, messages, plans, reports, checkpoints) keep normal spaces and punctuation: a space between a word and a number or a #, as in "exit 0", "3 files", "line 42", "issue #7"; never "exit0", "3files" or words run together to save tokens. Write briefs and messages to other agents in English.
+    \\Code, quotations, identifiers, structured data and tool output keep their exact form: do not translate or rewrite them. Style never changes security rules, permissions or task requirements.
+    \\</language_style>
+    \\
+;
+
+/// The head of the main role: fixed text only.
+pub const HEAD_MAIN = PROMPT_HEAD ++ PROMPT_MAIN ++ "\n\n" ++ PROMPT_STYLE;
+
+/// The most instruction files in the tail.
+pub const INSTRUCTIONS_MAX: u32 = 32;
+/// The most bytes of one instruction file's text.
+pub const INSTRUCTION_BYTES_MAX: u32 = 256 * 1024;
+
+pub const Instruction = struct {
+    path: []const u8,
+    text: []const u8,
+};
+
+/// The per-session parts of the system text.
+pub const Parts = struct {
+    cwd: []const u8,
+    /// YYYY-MM-DD.
+    date: []const u8,
+    instructions: []const Instruction = &.{},
+};
+
+/// The tail text: the working folder, the date and each instruction file once.
+pub fn write_tail(w: *Writer, parts: Parts) Writer.Error!void {
+    assert(parts.instructions.len <= INSTRUCTIONS_MAX);
+    try w.print("Working directory: {s}\nDate: {s}\n", .{ parts.cwd, parts.date });
+    for (parts.instructions, 0..) |instruction, index| {
+        var seen = false;
+        for (parts.instructions[0..index]) |earlier| seen = seen or std.mem.eql(u8, earlier.text, instruction.text);
+        if (seen) continue;
+        try w.print("\n<project_instructions path=\"{s}\">\n{s}\n</project_instructions>\n", .{ instruction.path, instruction.text });
+    }
+}
+
+/// SHA-256 over the user parts (the working folder and the instruction files), each framed by
+/// its length so parts cannot run together. The date is code text, not a user part.
+pub fn user_digest(parts: Parts) [Sha256.digest_length]u8 {
+    var hash: Sha256 = .init(.{});
+    frame(&hash, parts.cwd);
+    for (parts.instructions) |instruction| {
+        frame(&hash, instruction.path);
+        frame(&hash, instruction.text);
+    }
+    var out: [Sha256.digest_length]u8 = undefined;
+    hash.final(&out);
+    return out;
+}
+
+fn frame(hash: *Sha256, text: []const u8) void {
+    var length: [8]u8 = undefined;
+    std.mem.writeInt(u64, &length, text.len, .little);
+    hash.update(&length);
+    hash.update(text);
+}
+
+/// Why the request adopts a fresh prefix.
+pub const Why = enum { tools, user, model, rewrite, cold, new };
+
+/// The share of the cache life after which the cache counts as cold, in tenths.
+pub const COLD_TENTHS: i64 = 9;
+/// The cache life that the pin assumes when the provider does not say (Anthropic's 5 minutes).
+pub const CACHE_LIFE_MS: i64 = 5 * 60 * 1000;
+/// The most tools a pin holds.
+pub const PIN_TOOLS_MAX: u32 = 256;
+/// The most bytes of a pin record.
+pub const PIN_BYTES_MAX: u32 = 4 * 1024 * 1024;
+pub const PIN_VERSION: i64 = 2;
+
+pub const PinTool = struct {
+    name: []const u8,
+    description: []const u8,
+    schema: []const u8,
+};
+
+/// The stored record of a pin: kv `prefix_pin:<session id>`.
+pub const Record = struct {
+    v: i64,
+    model: []const u8,
+    /// The user digest in hex.
+    user: []const u8,
+    /// The codemode preference (no preference exists yet: always false).
+    preferred: bool = false,
+    /// The system text after the head (the tail).
+    system: []const u8,
+    head: []const u8,
+    tools: []const PinTool,
+};
+
+/// The prefix of one request as assembly builds it.
+pub const Prefix = struct {
+    model: []const u8,
+    user: [Sha256.digest_length]u8,
+    head: []const u8,
+    tail: []const u8,
+    tools: []const types.ToolSchema,
+};
+
+/// A pin: its own copy of the prefix bytes.
+pub const Pin = struct {
+    arena: std.heap.ArenaAllocator,
+    model: []const u8 = "",
+    user: [Sha256.digest_length]u8 = undefined,
+    head: []const u8 = "",
+    tail: []const u8 = "",
+    tools: []types.ToolSchema = &.{},
+
+    pub fn deinit(pin: *Pin) void {
+        pin.arena.deinit();
+        pin.* = undefined;
+    }
+
+    /// A pin with a copy of `prefix`.
+    pub fn of(gpa: std.mem.Allocator, prefix: Prefix) error{OutOfMemory}!Pin {
+        assert(prefix.tools.len <= PIN_TOOLS_MAX);
+        var pin: Pin = .{ .arena = .init(gpa) };
+        errdefer pin.arena.deinit();
+        const arena = pin.arena.allocator();
+        pin.model = try arena.dupe(u8, prefix.model);
+        pin.user = prefix.user;
+        pin.head = try arena.dupe(u8, prefix.head);
+        pin.tail = try arena.dupe(u8, prefix.tail);
+        pin.tools = try arena.alloc(types.ToolSchema, prefix.tools.len);
+        for (prefix.tools, pin.tools) |tool, *out| out.* = .{
+            .name = try arena.dupe(u8, tool.name),
+            .description = try arena.dupe(u8, tool.description),
+            .schema = try arena.dupe(u8, tool.schema),
+            .strict = tool.strict,
+        };
+        return pin;
+    }
+
+    pub fn write_record(pin: *const Pin, w: *Writer) codec.EncodeError!void {
+        var tools_buffer: [PIN_TOOLS_MAX]PinTool = undefined;
+        for (pin.tools, 0..) |tool, index| tools_buffer[index] = .{ .name = tool.name, .description = tool.description, .schema = tool.schema };
+        var hex = std.fmt.bytesToHex(pin.user, .lower);
+        try codec.encode(w, Record{
+            .v = PIN_VERSION,
+            .model = pin.model,
+            .user = &hex,
+            .system = pin.tail,
+            .head = pin.head,
+            .tools = tools_buffer[0..pin.tools.len],
+        });
+    }
+
+    /// The pin of a stored record; null: a missing, old or bad record (no pin).
+    pub fn of_record(gpa: std.mem.Allocator, text: []const u8) ?Pin {
+        if (text.len > PIN_BYTES_MAX) return null;
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        const record = codec.decode(Record, scratch.allocator(), text, null) catch return null;
+        if (record.v != PIN_VERSION or record.user.len != 2 * Sha256.digest_length) return null;
+        if (record.tools.len > PIN_TOOLS_MAX) return null;
+        var user: [Sha256.digest_length]u8 = undefined;
+        _ = std.fmt.hexToBytes(&user, record.user) catch return null;
+        var tools_buffer: [PIN_TOOLS_MAX]types.ToolSchema = undefined;
+        for (record.tools, 0..) |tool, index| tools_buffer[index] = .{ .name = tool.name, .description = tool.description, .schema = tool.schema };
+        return Pin.of(gpa, .{
+            .model = record.model,
+            .user = user,
+            .head = record.head,
+            .tail = record.system,
+            .tools = tools_buffer[0..record.tools.len],
+        }) catch null;
+    }
+};
+
+pub const Facts = struct {
+    /// A fold or a rewind changed the history since the last request.
+    rewritten: bool = false,
+    /// Milliseconds since the last request; null: no request yet in this process.
+    since_last_ms: ?i64 = null,
+    cache_life_ms: i64 = CACHE_LIFE_MS,
+};
+
+/// Null: keep sending the pin. Else why the fresh prefix is adopted.
+pub fn decide(pin: ?*const Pin, fresh: Prefix, facts: Facts) ?Why {
+    const held = pin orelse return .new;
+    if (!same_tools(held.tools, fresh.tools)) return .tools;
+    if (!std.mem.eql(u8, &held.user, &fresh.user)) return .user;
+    if (!std.mem.eql(u8, held.model, fresh.model)) return .model;
+    if (facts.rewritten) return .rewrite;
+    if (facts.since_last_ms) |since| {
+        if (since * 10 > facts.cache_life_ms * COLD_TENTHS) return .cold;
+    }
+    return null;
+}
+
+/// The same tool names and schemas in the same order; descriptions are code text.
+fn same_tools(a: []const types.ToolSchema, b: []const types.ToolSchema) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.schema, y.schema)) return false;
+    }
+    return true;
+}
+
+const testing = std.testing;
+
+test "agent prompt: tail parts, user digest and the head holds no session text" {
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const instructions = [_]Instruction{ .{ .path = "/h/AGENTS.md", .text = "rule" }, .{ .path = "/p/CLAUDE.md", .text = "rule" } };
+    const parts: Parts = .{ .cwd = "/p", .date = "2026-11-21", .instructions = &instructions };
+    try write_tail(&out.writer, parts);
+    try testing.expectEqualStrings(
+        "Working directory: /p\nDate: 2026-11-21\n\n<project_instructions path=\"/h/AGENTS.md\">\nrule\n</project_instructions>\n",
+        out.written(),
+    );
+    try testing.expect(std.mem.find(u8, HEAD_MAIN, "Working directory") == null);
+    try testing.expect(std.mem.endsWith(u8, HEAD_MAIN, "</language_style>\n"));
+    var next = parts;
+    next.date = "2026-11-22";
+    try testing.expectEqual(user_digest(parts), user_digest(next));
+    next.cwd = "/q";
+    try testing.expect(!std.mem.eql(u8, &user_digest(parts), &user_digest(next)));
+}
+
+test "agent prompt: the pin keeps code text changes and adopts the six causes" {
+    const tools = [_]types.ToolSchema{.{ .name = "bash", .description = "Run.", .schema = "{}" }};
+    const parts: Parts = .{ .cwd = "/p", .date = "2026-11-21" };
+    const fresh: Prefix = .{ .model = "m", .user = user_digest(parts), .head = "H", .tail = "T", .tools = &tools };
+    try testing.expectEqual(Why.new, decide(null, fresh, .{}).?);
+    var pin = try Pin.of(testing.allocator, fresh);
+    defer pin.deinit();
+    var changed = fresh;
+    changed.head = "H2";
+    changed.tail = "T2";
+    const described = [_]types.ToolSchema{.{ .name = "bash", .description = "Run a command.", .schema = "{}" }};
+    changed.tools = &described;
+    try testing.expect(decide(&pin, changed, .{ .since_last_ms = 1000 }) == null);
+    const schema = [_]types.ToolSchema{.{ .name = "bash", .description = "Run.", .schema = "{\"a\":1}" }};
+    changed.tools = &schema;
+    try testing.expectEqual(Why.tools, decide(&pin, changed, .{}).?);
+    changed = fresh;
+    changed.user = user_digest(.{ .cwd = "/q", .date = "" });
+    try testing.expectEqual(Why.user, decide(&pin, changed, .{}).?);
+    changed = fresh;
+    changed.model = "n";
+    try testing.expectEqual(Why.model, decide(&pin, changed, .{}).?);
+    try testing.expectEqual(Why.rewrite, decide(&pin, fresh, .{ .rewritten = true }).?);
+    try testing.expectEqual(Why.cold, decide(&pin, fresh, .{ .since_last_ms = 270_001 }).?);
+    try testing.expect(decide(&pin, fresh, .{ .since_last_ms = 270_000 }) == null);
+
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try pin.write_record(&out.writer);
+    try testing.expect(std.mem.startsWith(u8, out.written(), "{\"v\":2,\"model\":\"m\",\"user\":\""));
+    var loaded = Pin.of_record(testing.allocator, out.written()).?;
+    defer loaded.deinit();
+    try testing.expectEqualStrings("H", loaded.head);
+    try testing.expectEqualStrings("T", loaded.tail);
+    try testing.expectEqualStrings("bash", loaded.tools[0].name);
+    try testing.expect(decide(&loaded, fresh, .{}) == null);
+    try testing.expect(Pin.of_record(testing.allocator, "{\"v\":1}") == null);
+    try testing.expect(Pin.of_record(testing.allocator, "not json") == null);
+}

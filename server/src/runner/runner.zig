@@ -170,6 +170,31 @@ pub const Runner = struct {
     resolved_request: std.ArrayList(u8) = .empty,
     /// The ids of the runner's calls to the host.
     rpc_count: u64 = 0,
+    /// The agent said `pending`: no step until its wake (or the loop's fallback timeout).
+    agent_waiting: bool = false,
+    /// The tool calls that started and have not ended, in start order.
+    open_tools: std.ArrayList(OpenTool) = .empty,
+
+    /// A tool item that runs: its item id and what its events repeat. Owned by `gpa`.
+    const OpenTool = struct {
+        item: []u8,
+        call_id: []u8,
+        name: []u8,
+        args: []u8,
+
+        fn free(tool: *OpenTool, gpa: std.mem.Allocator) void {
+            gpa.free(tool.item);
+            gpa.free(tool.call_id);
+            gpa.free(tool.name);
+            gpa.free(tool.args);
+            tool.* = undefined;
+        }
+    };
+
+    /// The most tool calls open at once (the agent's batch limit).
+    const OPEN_TOOLS_MAX = 64;
+    /// The error of a tool call that the end of its turn stopped.
+    pub const TOOL_INTERRUPTED = "interrupted";
 
     /// Opens the session. `out` takes every line the runner writes.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options: Options) OpenError!Runner {
@@ -355,6 +380,8 @@ pub const Runner = struct {
             runner.cancel_approval() catch {};
             runner.end_turn(.interrupted, false) catch {};
         }
+        for (runner.open_tools.items) |*tool| tool.free(runner.gpa);
+        runner.open_tools.deinit(runner.gpa);
         runner.approval_request.deinit(runner.gpa);
         runner.approval_call.deinit(runner.gpa);
         runner.resolved_request.deinit(runner.gpa);
@@ -382,7 +409,17 @@ pub const Runner = struct {
 
     /// The running turn has output to pull: call `step`. An open approval waits for its answer.
     pub fn wants_step(runner: *const Runner) bool {
-        return runner.busy() and runner.approval_request.items.len == 0;
+        return runner.busy() and runner.approval_request.items.len == 0 and !runner.agent_waiting;
+    }
+
+    /// The running turn waits for the agent's own thread: the loop waits for its wake.
+    pub fn waits_for_agent(runner: *const Runner) bool {
+        return runner.busy() and runner.agent_waiting;
+    }
+
+    /// The agent's wake came (or the loop's fallback timeout passed): pull again.
+    pub fn agent_woke(runner: *Runner) void {
+        runner.agent_waiting = false;
     }
 
     /// The id of the open approval request; empty: none.
@@ -494,6 +531,10 @@ pub const Runner = struct {
     }
 
     fn publish_agent_item(runner: *Runner, comptime event_type: protocol.EventType, status: protocol.ItemStatus) !void {
+        return runner.publish_agent_item_error(event_type, status, "");
+    }
+
+    fn publish_agent_item_error(runner: *Runner, comptime event_type: protocol.EventType, status: protocol.ItemStatus, error_text: []const u8) !void {
         var time_buffer: [24]u8 = undefined;
         const Item = protocol.ItemOf(protocol.AgentMessageData);
         const item: Item = .{
@@ -502,9 +543,62 @@ pub const Runner = struct {
             .kind = .agent_message,
             .status = status,
             .at = runner.now_text(&time_buffer),
-            .data = .{ .text = runner.message_text.items },
+            .data = .{ .text = runner.message_text.items, .@"x-ymir/error" = error_text },
         };
         _ = try runner.publish(event_type, runner.turn.items, runner.message_id.items, null, item, item);
+    }
+
+    fn publish_tool_item(runner: *Runner, comptime event_type: protocol.EventType, tool: *const OpenTool, status: protocol.ItemStatus, output: []const u8, error_text: ?[]const u8) !void {
+        var time_buffer: [24]u8 = undefined;
+        const Item = protocol.ItemOf(protocol.ToolCallData);
+        const item: Item = .{
+            .id = tool.item,
+            .turn = runner.turn.items,
+            .kind = .tool_call,
+            .status = status,
+            .at = runner.now_text(&time_buffer),
+            .data = .{
+                .tool = tool.name,
+                .args = .{ .json = if (tool.args.len > 0) tool.args else "{}" },
+                .output = output,
+                .@"error" = error_text,
+                .@"x-ymir/call_id" = tool.call_id,
+            },
+        };
+        _ = try runner.publish(event_type, runner.turn.items, tool.item, null, item, item);
+    }
+
+    fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {
+        if (runner.open_tools.items.len >= OPEN_TOOLS_MAX) return;
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const gpa = runner.gpa;
+        var tool: OpenTool = .{ .item = &.{}, .call_id = &.{}, .name = &.{}, .args = &.{} };
+        errdefer tool.free(gpa);
+        tool.item = try gpa.dupe(u8, runner.new_id(&id_buffer, "t"));
+        tool.call_id = try gpa.dupe(u8, start.call_id);
+        tool.name = try gpa.dupe(u8, start.name);
+        tool.args = try gpa.dupe(u8, start.args);
+        try runner.open_tools.append(gpa, tool);
+        try runner.publish_tool_item(.@"item.started", &runner.open_tools.items[runner.open_tools.items.len - 1], .running, "", null);
+    }
+
+    fn tool_ended(runner: *Runner, end: agent_module.ToolEnd) !void {
+        for (runner.open_tools.items, 0..) |*tool, index| {
+            if (!std.mem.eql(u8, tool.call_id, end.call_id)) continue;
+            var taken = runner.open_tools.orderedRemove(index);
+            defer taken.free(runner.gpa);
+            const status: protocol.ItemStatus = if (end.is_error) .failed else .completed;
+            return runner.publish_tool_item(.@"item.completed", &taken, status, end.output, if (end.is_error) end.output else null);
+        }
+    }
+
+    /// The turn ends before its tool calls: each open one ends failed with "interrupted".
+    fn fail_open_tools(runner: *Runner) !void {
+        while (runner.open_tools.items.len > 0) {
+            var taken = runner.open_tools.orderedRemove(0);
+            defer taken.free(runner.gpa);
+            try runner.publish_tool_item(.@"item.completed", &taken, .failed, "", TOOL_INTERRUPTED);
+        }
     }
 
     // Turns
@@ -536,6 +630,8 @@ pub const Runner = struct {
     /// Ends the running turn. `drain`: the first queued prompt starts the next turn.
     fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
         assert(runner.busy());
+        runner.agent_waiting = false;
+        try runner.fail_open_tools();
         if (runner.message_id.items.len > 0) {
             try runner.publish_agent_item(.@"item.completed", if (status == .completed) .completed else .failed);
             runner.message_id.clearRetainingCapacity();
@@ -601,6 +697,22 @@ pub const Runner = struct {
                 try runner.end_turn(.completed, true);
             },
             .approval => |approval| try runner.open_approval(approval),
+            .pending => runner.agent_waiting = true,
+            .tool_start => |start| try runner.tool_started(start),
+            .tool_end => |end| try runner.tool_ended(end),
+            .failure => |text| {
+                if (runner.message_id.items.len == 0) {
+                    var id_buffer: [ID_BYTES]u8 = undefined;
+                    try runner.message_id.appendSlice(runner.gpa, runner.new_id(&id_buffer, "a"));
+                    runner.message_text.clearRetainingCapacity();
+                    try runner.publish_agent_item(.@"item.started", .running);
+                }
+                try runner.publish_agent_item_error(.@"item.completed", .failed, text);
+                runner.message_id.clearRetainingCapacity();
+                runner.message_text.clearRetainingCapacity();
+                try runner.publish_run_ended();
+                try runner.end_turn(.failed, true);
+            },
         }
     }
 
@@ -774,7 +886,52 @@ pub const Runner = struct {
     }
 
     fn stats(runner: *const Runner) protocol.SessionStats {
-        return .{ .tokens = 0, .cost = 0, .context_window = 0, .turns = runner.turns };
+        const of = runner.agent.stats();
+        var out: protocol.SessionStats = .{
+            .tokens = of.input + of.output + of.cache_read + of.cache_write,
+            .cost = of.cost,
+            .context_tokens = of.context_tokens,
+            .context_window = of.context_window,
+            .input = of.input,
+            .output = of.output,
+            .cache_read = of.cache_read,
+            .cache_write = of.cache_write,
+            .turns = runner.turns,
+        };
+        if (of.model.len > 0) out.cost_accounting = .{
+            .reported = of.cost,
+            .estimated = 0,
+            .known = of.reported,
+            .estimates = 0,
+            .unknown = of.unknown,
+            .input_usd = 0,
+            .output_usd = 0,
+            .cache_read_usd = 0,
+            .cache_write_usd = 0,
+        };
+        return out;
+    }
+
+    /// The `model` and `x-ymir/state` settings of an agent with a model: JSON values.
+    fn model_settings(runner: *const Runner, arena: std.mem.Allocator, of: agent_module.Stats) !struct { model: []const u8, state: []const u8 } {
+        var model: std.Io.Writer.Allocating = .init(arena);
+        const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ of.provider, of.model });
+        try codec.write_string(&model.writer, full);
+        var state: std.Io.Writer.Allocating = .init(arena);
+        const w = &state.writer;
+        try w.writeAll("{\"continuation\":{\"accepted\":true,\"cause\":\"None\",\"first\":0,\"generation\":1,\"last\":0,\"plan\":0,\"remaining\":0,\"state\":\"Disabled\",\"text\":\"Continuation: Disabled, cause None, plan 0, steps 0\u{2013}0, remaining 0, generation 1\"}");
+        try w.print(",\"display_description\":\"\",\"display_title\":\"\",\"isStreaming\":{},\"model\":{{\"contextWindow\":{d},\"id\":", .{ of.streaming, of.context_window });
+        try codec.write_string(w, of.model);
+        try w.writeAll(",\"name\":");
+        try codec.write_string(w, of.model);
+        try w.writeAll(",\"provider\":");
+        try codec.write_string(w, of.provider);
+        try w.writeAll("},\"oracleImport\":{\"error\":\"\",\"generation\":0,\"ok\":false,\"seed\":\"\",\"source\":\"\"},\"sessionFile\":");
+        try codec.write_string(w, runner.session_id);
+        try w.writeAll(",\"sessionId\":");
+        try codec.write_string(w, runner.session_id);
+        try w.writeAll(",\"thinkingLevel\":\"adaptive\",\"thinkingSource\":\"default\",\"workspaceTrust\":{\"root\":\"\",\"trusted\":true}}");
+        return .{ .model = model.written(), .state = state.written() };
     }
 
     fn session_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
@@ -784,13 +941,23 @@ pub const Runner = struct {
         try codec.write_string(&work.writer, runner.work);
         var root: std.Io.Writer.Allocating = .init(arena);
         try codec.write_string(&root.writer, runner.root);
-        const settings = [_]protocol.SettingValue{
+        var settings = [_]protocol.SettingValue{
             .{ .key = WORK_DIR_KEY, .value = .{ .json = work.written() }, .scope = .session },
             .{ .key = PROJECT_ROOT_KEY, .value = .{ .json = root.written() }, .scope = .session },
+            undefined,
+            undefined,
         };
+        var setting_count: usize = 2;
+        const of = runner.agent.stats();
+        if (of.model.len > 0) {
+            const values = try runner.model_settings(arena, of);
+            settings[2] = .{ .key = "model", .value = .{ .json = values.model }, .scope = .session };
+            settings[3] = .{ .key = "x-ymir/state", .value = .{ .json = values.state }, .scope = .session };
+            setting_count = 4;
+        }
         try runner.reply(message.id, protocol.SessionReadResult{
             .session = runner.session_info(&time_buffer),
-            .settings = &settings,
+            .settings = settings[0..setting_count],
             .stats = runner.stats(),
         });
     }

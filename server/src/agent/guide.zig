@@ -1,0 +1,1177 @@
+//! Guide hints: one triggered line after a tool batch that names a cheaper form of what the batch
+//! did. A hint costs no payload when its case does not happen, unlike fixed prompt text. Each
+//! kind fires at most `GUIDE_HINT_MAX` times in a session (Search, Clone and Tests once).
+//!
+//! The batch comes in as plain calls: a top-level call or a script's nested call, with its
+//! arguments as JSON text and its result text. The functions read the calls and the guide's
+//! session state; the only file access is the Tests hint's look for a sibling test file.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+const Value = std.json.Value;
+
+pub const Kind = enum {
+    /// A grep whose matches lie in at most 3 definitions of at most 2 files: read them by name.
+    body,
+    /// A bash command that sleeps 5 s or more: wait_for.
+    wait,
+    /// 2 or more worker status or activity calls in one batch: worker_activity{}.
+    workers,
+    /// A shell grep, rg, find, ls or cat under a library root: the path tool's call in the root form.
+    root,
+    /// A literal grep whose hits need reading and no read in the batch: one scout call with the bodies.
+    search,
+    /// A worker start with scout_skip while a session scout id covers its task: the clone.
+    clone,
+    /// A main session created a plan and started no worker: the starts of its ready steps.
+    delegate,
+    /// A read of a source file before the first edit whose sibling test file is not read: name it.
+    tests,
+    /// One change repeated in several files: edit_files (an extra line).
+    edits,
+};
+
+pub const GUIDE_HINT_MAX: u8 = 2;
+/// The start of a guide line in a tool result.
+pub const PREFIX = "[ymir guide] ";
+/// Edits: an edit's oldText and newText count up to these bytes each.
+pub const PAIR_BYTES_MAX = 120;
+/// Search: more hits is an exhaustive job, where grep is right.
+pub const HITS_MAX = 40;
+/// Body: the definitions the hint names at most, in at most this many files.
+pub const DEFS_MAX = 3;
+pub const FILES_MAX = 2;
+/// Wait: the shortest sleep in seconds, and the shortest wait_for timeout.
+pub const SLEEP_MIN = 5;
+pub const WAIT_MIN = 120;
+/// Search: a literal pattern has at least 3 bytes; hits in one file need at least 3.
+pub const TERM_MIN = 3;
+pub const SEARCH_HITS_MIN = 3;
+/// Delegate: the ready steps the snippet starts at most.
+pub const STEPS_MAX = 3;
+/// Tests: a longer test file is read as its outline.
+pub const TEST_LINES_MAX = 400;
+/// The most calls of one batch, test files remembered and replace_all files remembered.
+pub const CALLS_MAX = 256;
+pub const TRACKED_MAX = 256;
+/// The most library roots and the longest shell command looked at.
+pub const ROOTS_MAX = 64;
+pub const COMMAND_WORDS_MAX = 64;
+const TEST_BYTES_MAX = 4 * 1024 * 1024;
+
+pub const TEXT = std.enums.EnumArray(Kind, []const u8).init(.{
+    .body = "If the next step reads these definitions: one call reads them by name. A grep with body=true returns the definitions with its matches, in the same call; reads change nothing.",
+    .wait = "If this command waits for a job or a file: wait_for returns as soon as the line appears and stops at its timeout; a fixed sleep always waits the whole time.",
+    .workers = "If you check several workers: worker_activity{} without an id gives one line per running worker of yours, in one call. It only reads.",
+    .root = "If the shell command failed or you look into this library folder again: this call does the same by its root path NAME:REL and needs no shell or absolute path. It only reads.",
+    .search = "If you will read the code around them: one call returns each hit with the whole definition it is in, so there are no offsets to work out. It only reads. Limit: the result has a size budget; a long body is cut at a line, later bodies are left out, and the result says so.",
+    .clone = "This start passes no code evidence, so the worker begins from the brief only. %s (%s) is already in this session: a clone hands it to the next worker without a rerun. Limit: a clone is the stored result; the worker sees which files changed since.",
+    .delegate = "If you delegate steps of this plan: one script starts the workers of the steps that can run now, and the turn can end after it; each report arrives as mail, so a status call or a wait returns nothing new. A failed start stops the script before the next one. Next time the plan goes in the same script: worker_start takes the id plan_create returns.",
+    .tests = "If you will change %s: its tests are in %s. One call reads them with your next reads; read alone later, they cost a round. Reads change nothing.",
+    .edits = "If these edits are one change repeated in several files (a call replaced, plus the line it needs, such as an import): one edit_files call reads each file once, applies the steps in order and writes it once. Nothing is written when expect differs from the total. Limit: an insert is a whole line next to the statement of the first match of its regex (last=true: the last); a file without a match is not changed and is listed in missing.",
+});
+
+/// One call of a batch. The strings stay valid for the call to `turn`.
+pub const Call = struct {
+    name: []const u8,
+    /// The arguments as JSON object text.
+    args: []const u8 = "{}",
+    /// The result text.
+    text: []const u8 = "",
+    failed: bool = false,
+};
+
+/// A library root: a folder outside the project with a short name.
+pub const Root = struct {
+    name: []const u8,
+    /// Absolute, without a trailing separator.
+    path: []const u8,
+};
+
+/// What the hints read of the agent.
+pub const Context = struct {
+    io: std.Io,
+    /// The working folder: relative paths in the calls are under it. Empty: the process folder.
+    cwd: []const u8 = "",
+    roots: []const Root = &.{},
+    /// A worker session: no Delegate hint.
+    worker: bool = false,
+    /// The plan of the session (0: none).
+    plan: i64 = 0,
+};
+
+/// The session state of the hints.
+pub const Guide = struct {
+    gpa: Allocator,
+    fired: std.enums.EnumArray(Kind, u8) = .initFill(0),
+    /// The last scout id and its scope; `scouted`: a scout call ran in this session.
+    scout_id: []u8 = &.{},
+    scope: []u8 = &.{},
+    scouted: bool = false,
+    /// The test files read in this session.
+    tests_read: std.ArrayList([]u8) = .empty,
+    /// An edit or a write ran: the explore phase is over.
+    mutated: bool = false,
+    /// The turn is in a failed phase: hints wait.
+    failed: bool = false,
+    /// Edits: the last batch's last short edit pair and its file; the files its replace_all
+    /// wrote, with the find and with texts.
+    edit_old: []u8 = &.{},
+    edit_new: []u8 = &.{},
+    edit_path: []u8 = &.{},
+    rw_find: []u8 = &.{},
+    rw_with: []u8 = &.{},
+    rw_files: std.ArrayList([]u8) = .empty,
+
+    pub fn init(gpa: Allocator) Guide {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(guide: *Guide) void {
+        const gpa = guide.gpa;
+        for ([_][]u8{ guide.scout_id, guide.scope, guide.edit_old, guide.edit_new, guide.edit_path, guide.rw_find, guide.rw_with }) |text| gpa.free(text);
+        free_list(gpa, &guide.tests_read);
+        free_list(gpa, &guide.rw_files);
+        guide.* = undefined;
+    }
+
+    fn set(guide: *Guide, slot: *[]u8, text: []const u8) error{OutOfMemory}!void {
+        const copy = try guide.gpa.dupe(u8, text);
+        guide.gpa.free(slot.*);
+        slot.* = copy;
+    }
+
+    fn pick(guide: *Guide, kind: Kind) bool {
+        const limit: u8 = switch (kind) {
+            .search, .clone, .tests => 1,
+            else => GUIDE_HINT_MAX,
+        };
+        if (guide.fired.get(kind) >= limit) return false;
+        guide.fired.set(kind, guide.fired.get(kind) + 1);
+        return true;
+    }
+
+    /// The guide text of one batch: its hint line and the Edits line, each with `PREFIX`, joined
+    /// by a line feed. Empty: none. The text lives in `arena`.
+    pub fn turn(guide: *Guide, arena: Allocator, context: Context, calls: []const Call, explored: bool) error{OutOfMemory}![]const u8 {
+        assert(calls.len <= CALLS_MAX);
+        const line = try guide.hint(arena, context, calls, explored);
+        const edits = try guide.hint_edits(arena, context, calls, explored);
+        var out: Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        if (line.len > 0) w.print("{s}{s}", .{ PREFIX, line }) catch return error.OutOfMemory;
+        if (edits.len > 0) {
+            if (line.len > 0) w.writeByte('\n') catch return error.OutOfMemory;
+            w.writeAll(edits) catch return error.OutOfMemory;
+        }
+        return out.written();
+    }
+
+    /// After a batch: tracks its scout and test-file reads, then the hint for it (empty: none),
+    /// without `PREFIX`. The text lives in `arena`.
+    pub fn hint(guide: *Guide, arena: Allocator, context: Context, calls: []const Call, explored: bool) error{OutOfMemory}![]const u8 {
+        assert(calls.len <= CALLS_MAX);
+        for (calls) |call| try guide.track(context, call);
+        var batch_edit = false;
+        for (calls) |call| batch_edit = batch_edit or is(call, "edit") or is(call, "write");
+        defer if (batch_edit) {
+            guide.mutated = true;
+        };
+        if (batch_edit or guide.failed or explored) return "";
+
+        // Workers: one status call per id.
+        var ids: [CALLS_MAX][]const u8 = undefined;
+        var id_count: usize = 0;
+        for (calls) |call| {
+            if (!is(call, "worker")) continue;
+            const args = parse(arena, call.args) orelse continue;
+            const action = text_of(args, "action");
+            const id = text_of(args, "id");
+            if (!(eql(action, "status") or eql(action, "activity")) or id.len == 0) continue;
+            if (contains(ids[0..id_count], id)) continue;
+            ids[id_count] = id;
+            id_count += 1;
+        }
+        if (id_count >= 2 and guide.pick(.workers)) return print(arena, "{s}\ntext(worker_activity{{}})", .{TEXT.get(.workers)});
+
+        for (calls) |call| {
+            if (!is(call, "bash")) continue;
+            const args = parse(arena, call.args) orelse continue;
+            const command = text_of(args, "command");
+            const seconds = sleep_seconds(command);
+            if (seconds >= SLEEP_MIN and guide.pick(.wait)) {
+                const wait = @max(seconds, WAIT_MIN);
+                if (starts_job(command)) return print(arena, "{s}\nlocal j = tools.bash({{command=[=[<the command that starts the job>]=], background=true}}, {{structured=true}}).job\nlocal r = wait_for{{job=j, match=\"<the line that means done>\", seconds={d}}}\ntext(r.tail)", .{ TEXT.get(.wait), wait });
+                return print(arena, "{s}\nlocal r = wait_for{{path=\"<the file it waits for>\", match=\"<the line that means done>\", seconds={d}}}\ntext(r.tail)", .{ TEXT.get(.wait), wait });
+            }
+            const form = try root_form(arena, context, command);
+            if (form.len > 0 and guide.pick(.root)) return print(arena, "{s}\n{s}", .{ TEXT.get(.root), form });
+        }
+
+        // Clone: a start that skips scout evidence while the session holds a scout id whose
+        // scope its task names.
+        if (guide.scout_id.len > 0) for (calls) |call| {
+            if (!is(call, "worker")) continue;
+            const args = parse(arena, call.args) orelse continue;
+            if (!eql(text_of(args, "action"), "start") or field(args, "scout_skip") == null) continue;
+            const scope = guide.scope;
+            const covers = scope.len == 0 or eql(scope, ".") or std.mem.find(u8, text_of(args, "task"), scope) != null;
+            if (covers and guide.pick(.clone)) {
+                var out: Writer.Allocating = .init(arena);
+                fill(&out.writer, TEXT.get(.clone), &.{ guide.scout_id, scope }) catch return error.OutOfMemory;
+                out.writer.writeAll("\nworker_start{task=[=[<goal, scope, check, report>]=], scout={clone=") catch return error.OutOfMemory;
+                quote(&out.writer, guide.scout_id) catch return error.OutOfMemory;
+                out.writer.writeAll("}}") catch return error.OutOfMemory;
+                return out.written();
+            }
+        };
+
+        const delegate = try guide.hint_delegate(arena, context, calls);
+        if (delegate.len > 0 and guide.pick(.delegate)) return delegate;
+        const search = try guide.hint_search(arena, context, calls, explored);
+        if (search.len > 0 and guide.pick(.search)) return search;
+        const body = try hint_body(arena, calls);
+        if (body.len > 0 and guide.pick(.body)) return body;
+        const tests = try guide.hint_tests(arena, context, calls);
+        if (tests.len > 0 and guide.pick(.tests)) return tests;
+        return "";
+    }
+
+    /// State from one call: a scout result's id and scope, a test file read.
+    fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!void {
+        if (is(call, "read")) {
+            var scratch: [8192]u8 = undefined;
+            var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+            const args = parse(fixed.allocator(), call.args) orelse return;
+            const path = relative(text_of(args, "path"), context.cwd);
+            if (!test_file(path)) return;
+            for (guide.tests_read.items) |known| if (eql(known, path)) return;
+            if (guide.tests_read.items.len >= TRACKED_MAX) return;
+            const copy = try guide.gpa.dupe(u8, path);
+            errdefer guide.gpa.free(copy);
+            try guide.tests_read.append(guide.gpa, copy);
+            return;
+        }
+        if (!is(call, "scout")) return;
+        guide.scouted = true;
+        const at = std.mem.find(u8, call.text, "Evidence s") orelse return;
+        const rest = call.text[at + "Evidence ".len ..];
+        const space = std.mem.findScalar(u8, rest, ' ') orelse return;
+        const scope_at = std.mem.find(u8, rest, "(scope: ") orelse return;
+        if (space == 0) return;
+        const scope = rest[scope_at + "(scope: ".len ..];
+        const end = std.mem.findAny(u8, scope, ";)") orelse return;
+        try guide.set(&guide.scout_id, rest[0..space]);
+        try guide.set(&guide.scope, scope[0..end]);
+    }
+
+    /// Delegate: a main session's batch created a plan and started no worker: one start per
+    /// ready step (no needs), at most `STEPS_MAX`.
+    fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []const Call) error{OutOfMemory}![]const u8 {
+        if (context.worker or context.plan == 0) return "";
+        var steps: []const Value = &.{};
+        var created = false;
+        for (calls) |call| {
+            if (!is(call, "plan") and !is(call, "worker")) continue;
+            const args = parse(arena, call.args) orelse continue;
+            const action = text_of(args, "action");
+            if (is(call, "worker") and eql(action, "start")) return "";
+            if (is(call, "plan") and eql(action, "create")) {
+                created = true;
+                steps = array_of(args, "steps");
+            }
+        }
+        if (!created) return "";
+        var out: Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        w.writeAll(TEXT.get(.delegate)) catch return error.OutOfMemory;
+        var count: usize = 0;
+        for (steps, 1..) |step, number| {
+            if (array_of(step, "needs").len > 0) continue;
+            if (count == STEPS_MAX) break;
+            w.print("\ntext(worker_start{{task=[=[<the brief of step {d}>]=], plan={d}, step={d}, scout={{", .{ number, context.plan, number }) catch return error.OutOfMemory;
+            if (guide.scout_id.len > 0) {
+                w.writeAll("clone=") catch return error.OutOfMemory;
+                quote(w, guide.scout_id) catch return error.OutOfMemory;
+            } else {
+                w.print("path=\"<the folder step {d} changes>\"", .{number}) catch return error.OutOfMemory;
+            }
+            w.writeAll("}})") catch return error.OutOfMemory;
+            count += 1;
+        }
+        return if (count > 0) out.written() else "";
+    }
+
+    /// Search: the batch's literal greps (at most 2) whose hits need reading, when the batch
+    /// reads nothing: one scout call with each grep's occurrences and their bodies.
+    fn hint_search(guide: *Guide, arena: Allocator, context: Context, calls: []const Call, explored: bool) error{OutOfMemory}![]const u8 {
+        if (guide.mutated or explored or guide.scouted) return "";
+        const Query = struct { path: []const u8, pattern: []const u8 };
+        var queries: [FILES_MAX]Query = undefined;
+        var query_count: usize = 0;
+        var files: i64 = 0;
+        for (calls) |call| {
+            if (is(call, "read") or is(call, "scout") or is(call, "lsp")) return "";
+            if (!is(call, "grep")) continue;
+            const args = parse(arena, call.args) orelse continue;
+            if (field(args, "expand") != null or bool_of(args, "body")) continue;
+            const pattern = text_of(args, "pattern");
+            if (!literal(pattern)) continue;
+            const hits = hits_of(call.text) orelse continue;
+            if (hits.hits > HITS_MAX or (hits.files < 2 and hits.hits < SEARCH_HITS_MIN) or query_count == FILES_MAX) continue;
+            var path = text_of(args, "path");
+            if (context.cwd.len > 0 and std.mem.startsWith(u8, path, context.cwd)) path = trim_slash(path[context.cwd.len..]);
+            queries[query_count] = .{ .path = if (path.len > 0) path else ".", .pattern = pattern };
+            query_count += 1;
+            files += hits.files;
+        }
+        if (query_count == 0) return "";
+        var out: Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        write_search(w, queries[0..query_count], files) catch return error.OutOfMemory;
+        return out.written();
+    }
+
+    fn write_search(w: *Writer, queries: anytype, files: i64) Writer.Error!void {
+        try w.print("Hits in {d} files, shown as lines. {s}\n", .{ files, TEXT.get(.search) });
+        if (queries.len == 1) {
+            try w.writeAll("text(tools.scout{path=");
+            try quote(w, queries[0].path);
+            try w.writeAll(",queries={{id=\"h\",op=\"occurrences\",pattern=");
+            try quote(w, queries[0].pattern);
+            try w.writeAll("},{id=\"b\",op=\"body\",from=\"h\"}},view=\"full\"})");
+            return;
+        }
+        try w.writeAll("text(tools.scout{path=");
+        try quote(w, common_folder(queries[0].path, queries[1].path));
+        try w.writeAll(",queries={");
+        for (queries, 1..) |query, number| {
+            if (number > 1) try w.writeByte(',');
+            try w.print("{{id=\"h{d}\",op=\"occurrences\",path=", .{number});
+            try quote(w, query.path);
+            try w.writeAll(",pattern=");
+            try quote(w, query.pattern);
+            try w.print("}},{{id=\"b{d}\",op=\"body\",from=\"h{d}\"}}", .{ number, number });
+        }
+        try w.writeAll("},view=\"full\"})");
+    }
+
+    /// Tests: before the first edit, a batch read 1 or 2 source files whose sibling test file
+    /// this session has not read: the test file's name and its read; more files is exploration.
+    fn hint_tests(guide: *Guide, arena: Allocator, context: Context, calls: []const Call) error{OutOfMemory}![]const u8 {
+        if (guide.mutated) return "";
+        var source: []const u8 = "";
+        var test_path: []const u8 = "";
+        var count: usize = 0;
+        for (calls) |call| {
+            if (!is(call, "read")) continue;
+            const args = parse(arena, call.args) orelse continue;
+            const path = relative(text_of(args, "path"), context.cwd);
+            if (path.len == 0 or test_file(path)) continue;
+            const sibling = try sibling_test(arena, context, path);
+            if (sibling.len == 0) continue;
+            if (contains(guide.tests_read.items, sibling)) continue;
+            count += 1;
+            if (test_path.len == 0) {
+                source = path;
+                test_path = sibling;
+            }
+        }
+        if (count == 0 or count > 2) return "";
+        const full = try under(arena, context.cwd, test_path);
+        var outline: []const u8 = "";
+        if (std.Io.Dir.cwd().readFileAlloc(context.io, full, arena, .limited(TEST_BYTES_MAX))) |data| {
+            if (std.mem.count(u8, data, "\n") > TEST_LINES_MAX) outline = ", outline=true";
+        } else |_| {}
+        const base = source[if (std.mem.findScalarLast(u8, source, '/')) |slash| slash + 1 else 0..];
+        var out: Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        fill(w, TEXT.get(.tests), &.{ base, test_path }) catch return error.OutOfMemory;
+        w.writeAll("\ntext(tools.read{path=") catch return error.OutOfMemory;
+        quote(w, test_path) catch return error.OutOfMemory;
+        w.print("{s}}})\n<your next reads>", .{outline}) catch return error.OutOfMemory;
+        return out.written();
+    }
+
+    /// Edits: the same oldText -> newText (each at most `PAIR_BYTES_MAX` bytes) in edits of 2
+    /// or more files, in this batch or with the last pair of an earlier one; or replace_all wrote
+    /// files and this batch or the next edits 2 or more of them. One edit_files call filled from
+    /// those calls, with `PREFIX` (empty: none). Failed edits do not count. Never again once a
+    /// script calls edit_files.
+    pub fn hint_edits(guide: *Guide, arena: Allocator, context: Context, calls: []const Call, explored: bool) error{OutOfMemory}![]const u8 {
+        assert(calls.len <= CALLS_MAX);
+        if (guide.fired.get(.edits) >= GUIDE_HINT_MAX) return "";
+        const Edit = struct { path: []const u8, old: []const u8, new: []const u8 };
+        var edits: std.ArrayList(Edit) = .empty;
+        var wrote: std.ArrayList([]const u8) = .empty;
+        var grep: ?Value = null;
+        var find: []const u8 = "";
+        var with: []const u8 = "";
+        for (calls) |call| {
+            if (is(call, "codemode")) {
+                const args = parse(arena, call.args) orelse continue;
+                const code = text_of(args, "code");
+                if (std.mem.find(u8, code, "edit_files") != null) {
+                    guide.fired.set(.edits, GUIDE_HINT_MAX);
+                    return "";
+                }
+                if (find.len == 0) if (block_of(code, "replace_all")) |block| {
+                    find = try lua_string(arena, block, "find");
+                    with = try lua_string(arena, block, "with");
+                };
+            } else if (is(call, "grep")) {
+                if (grep == null) grep = parse(arena, call.args);
+            } else if (is(call, "write")) {
+                const args = parse(arena, call.args) orelse continue;
+                const path = relative(text_of(args, "path"), context.cwd);
+                if (find.len > 0 and !call.failed and path.len > 0) try wrote.append(arena, path);
+            } else if (is(call, "edit")) {
+                if (call.failed) continue;
+                const args = parse(arena, call.args) orelse continue;
+                const path = relative(text_of(args, "path"), context.cwd);
+                if (path.len == 0) continue;
+                const list = array_of(args, "edits");
+                if (list.len > 0) {
+                    for (list) |item| try edits.append(arena, .{ .path = path, .old = text_of(item, "oldText"), .new = text_of(item, "newText") });
+                } else {
+                    try edits.append(arena, .{ .path = path, .old = text_of(args, "oldText"), .new = text_of(args, "newText") });
+                }
+            }
+        }
+        const short = struct {
+            fn of(edit: Edit) bool {
+                return edit.old.len > 0 and !eql(edit.old, edit.new) and edit.old.len <= PAIR_BYTES_MAX and edit.new.len <= PAIR_BYTES_MAX;
+            }
+        }.of;
+        // The same pair in two files.
+        var pair: ?usize = null;
+        for (edits.items, 0..) |edit, index| {
+            if (pair != null or !short(edit)) continue;
+            if (eql(edit.old, guide.edit_old) and eql(edit.new, guide.edit_new) and !eql(edit.path, guide.edit_path)) pair = index;
+            for (edits.items[index + 1 ..]) |other| {
+                if (eql(other.old, edit.old) and eql(other.new, edit.new) and !eql(other.path, edit.path)) pair = index;
+            }
+        }
+        // replace_all's files (this batch's, else the last batch's) edited again.
+        var rw_find = find;
+        var rw_with = with;
+        var files: []const []const u8 = wrote.items;
+        if (files.len == 0) {
+            files = @ptrCast(guide.rw_files.items);
+            rw_find = guide.rw_find;
+            rw_with = guide.rw_with;
+        }
+        var again: std.ArrayList([]const u8) = .empty;
+        for (edits.items) |edit| {
+            if (contains(files, edit.path) and !contains(again.items, edit.path)) try again.append(arena, edit.path);
+        }
+        // Copies first: the state for the next batch replaces the texts they come from.
+        rw_find = try arena.dupe(u8, rw_find);
+        rw_with = try arena.dupe(u8, rw_with);
+        for (again.items) |*path| path.* = try arena.dupe(u8, path.*);
+        for (edits.items) |edit| if (short(edit)) {
+            try guide.set(&guide.edit_old, edit.old);
+            try guide.set(&guide.edit_new, edit.new);
+            try guide.set(&guide.edit_path, edit.path);
+        };
+        try guide.set(&guide.rw_find, find);
+        try guide.set(&guide.rw_with, with);
+        free_list(guide.gpa, &guide.rw_files);
+        for (wrote.items) |path| {
+            if (guide.rw_files.items.len >= TRACKED_MAX) break;
+            const copy = try guide.gpa.dupe(u8, path);
+            errdefer guide.gpa.free(copy);
+            try guide.rw_files.append(guide.gpa, copy);
+        }
+
+        const by_replace = again.items.len >= 2 and rw_find.len > 0;
+        if (pair == null and !by_replace) return "";
+        if (guide.failed or explored) return "";
+        guide.fired.set(.edits, guide.fired.get(.edits) + 1);
+        // replace_all's pair first: the edits after it add what it could not.
+        var old = rw_find;
+        var new = rw_with;
+        if (!by_replace) {
+            old = edits.items[pair.?].old;
+            new = edits.items[pair.?].new;
+        }
+        // The insert: the line another edit added (its newText is its oldText plus one line).
+        var insert: []const u8 = "<the line to add>";
+        for (edits.items) |edit| {
+            if (edit.old.len == 0 or (eql(edit.old, old) and eql(edit.new, new))) continue;
+            var added: []const u8 = "";
+            if (std.mem.startsWith(u8, edit.new, edit.old)) {
+                added = edit.new[edit.old.len..];
+            } else if (std.mem.endsWith(u8, edit.new, edit.old)) {
+                added = edit.new[0 .. edit.new.len - edit.old.len];
+            }
+            added = std.mem.trim(u8, added, "\r\n");
+            if (added.len > 0 and std.mem.findScalar(u8, added, '\n') == null) {
+                insert = added;
+                break;
+            }
+        }
+        var out: Writer.Allocating = .init(arena);
+        write_edits(&out.writer, context, grep, old, new, insert) catch return error.OutOfMemory;
+        return out.written();
+    }
+
+    fn write_edits(w: *Writer, context: Context, grep: ?Value, old: []const u8, new: []const u8, insert: []const u8) Writer.Error!void {
+        try w.print("{s}{s}\n", .{ PREFIX, TEXT.get(.edits) });
+        const pattern = if (grep) |g| text_of(g, "pattern") else "";
+        if (pattern.len > 0) {
+            const path = relative(text_of(grep.?, "path"), context.cwd);
+            try w.writeAll("local r = tools.grep({pattern=");
+            try quote(w, pattern);
+            try w.writeAll(", path=");
+            try quote(w, if (path.len > 0) path else ".");
+            if (bool_of(grep.?, "literal")) try w.writeAll(", literal=true");
+            const glob = text_of(grep.?, "glob");
+            if (glob.len > 0) {
+                try w.writeAll(", glob=");
+                try quote(w, glob);
+            }
+            if (bool_of(grep.?, "ignoreCase")) try w.writeAll(", ignoreCase=true");
+            try w.writeAll("}, {structured=true})\n");
+        } else {
+            try w.writeAll("local r = tools.grep({pattern=");
+            try quote(w, old);
+            try w.writeAll(", path=\"<folder>\", literal=true}, {structured=true})\n");
+        }
+        try w.writeAll("text(edit_files{paths=r.paths, steps={{find=");
+        try quote(w, old);
+        try w.writeAll(", with=");
+        try quote(w, new);
+        try w.writeAll("}, {insert=");
+        try quote(w, insert);
+        try w.writeAll(", after=\"<a regex of the line it follows>\", last=true}}})");
+    }
+};
+
+fn free_list(gpa: Allocator, list: *std.ArrayList([]u8)) void {
+    for (list.items) |text| gpa.free(text);
+    list.clearAndFree(gpa);
+}
+
+fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn is(call: Call, name: []const u8) bool {
+    return eql(call.name, name);
+}
+
+fn contains(list: anytype, text: []const u8) bool {
+    for (list) |item| if (eql(item, text)) return true;
+    return false;
+}
+
+fn print(arena: Allocator, comptime format: []const u8, args: anytype) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(arena, format, args);
+}
+
+/// Writes `text` with each `%s` replaced by the next of `args`.
+fn fill(w: *Writer, text: []const u8, args: []const []const u8) Writer.Error!void {
+    var rest = text;
+    var index: usize = 0;
+    while (std.mem.find(u8, rest, "%s")) |at| : (index += 1) {
+        assert(index < args.len);
+        try w.writeAll(rest[0..at]);
+        try w.writeAll(args[index]);
+        rest = rest[at + 2 ..];
+    }
+    try w.writeAll(rest);
+}
+
+/// A Lua string literal in double quotes.
+fn quote(w: *Writer, text: []const u8) Writer.Error!void {
+    try w.writeByte('"');
+    for (text) |c| switch (c) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        '\t' => try w.writeAll("\\t"),
+        else => try w.writeByte(c),
+    };
+    try w.writeByte('"');
+}
+
+fn parse(arena: Allocator, text: []const u8) ?Value {
+    const value = std.json.parseFromSliceLeaky(Value, arena, text, .{}) catch return null;
+    if (value != .object) return null;
+    return value;
+}
+
+fn field(value: Value, name: []const u8) ?Value {
+    if (value != .object) return null;
+    return value.object.get(name);
+}
+
+fn text_of(value: Value, name: []const u8) []const u8 {
+    const member = field(value, name) orelse return "";
+    return if (member == .string) member.string else "";
+}
+
+fn bool_of(value: Value, name: []const u8) bool {
+    const member = field(value, name) orelse return false;
+    return member == .bool and member.bool;
+}
+
+fn array_of(value: Value, name: []const u8) []const Value {
+    const member = field(value, name) orelse return &.{};
+    return if (member == .array) member.array.items else &.{};
+}
+
+fn trim_slash(path: []const u8) []const u8 {
+    return std.mem.trimStart(u8, path, "/");
+}
+
+/// A path relative to the working folder (a slice of `path`).
+fn relative(path: []const u8, cwd: []const u8) []const u8 {
+    var out = path;
+    if (cwd.len > 0 and std.mem.startsWith(u8, out, cwd)) out = trim_slash(out[cwd.len..]);
+    var step: usize = 0;
+    while (step < 64 and std.mem.startsWith(u8, out, "./")) : (step += 1) out = out[2..];
+    return out;
+}
+
+fn under(arena: Allocator, cwd: []const u8, path: []const u8) error{OutOfMemory}![]const u8 {
+    if (cwd.len == 0) return path;
+    return std.fmt.allocPrint(arena, "{s}/{s}", .{ cwd, path });
+}
+
+/// A test file by its name or folder: test_x, x_test., x.test., x_spec., x.spec., or a part of
+/// the folder named test, tests, __tests__ or spec.
+pub fn test_file(path: []const u8) bool {
+    const slash = std.mem.findScalarLast(u8, path, '/');
+    const base = path[if (slash) |at| at + 1 else 0..];
+    if (std.mem.startsWith(u8, base, "test_")) return true;
+    for ([_][]const u8{ "_test.", ".test.", "_spec.", ".spec." }) |word| {
+        if (std.mem.find(u8, base, word) != null) return true;
+    }
+    const folder = path[0 .. slash orelse return false];
+    var parts = std.mem.splitScalar(u8, folder, '/');
+    while (parts.next()) |part| {
+        for ([_][]const u8{ "test", "tests", "__tests__", "spec" }) |name| if (eql(part, name)) return true;
+    }
+    return false;
+}
+
+/// The test file next to a source file that exists: x_test.e, test_x.e, x.test.e, x.spec.e,
+/// tests/test_x.e beside it or at the root. Empty: none.
+fn sibling_test(arena: Allocator, context: Context, path: []const u8) error{OutOfMemory}![]const u8 {
+    const slash = std.mem.findScalarLast(u8, path, '/');
+    const folder = path[0..if (slash) |at| at + 1 else 0];
+    const base = path[folder.len..];
+    const dot = std.mem.findScalarLast(u8, base, '.') orelse return "";
+    if (dot == 0) return "";
+    const stem = base[0..dot];
+    const ext = base[dot..];
+    const candidates = [_][]const u8{
+        try print(arena, "{s}{s}_test{s}", .{ folder, stem, ext }),
+        try print(arena, "{s}test_{s}{s}", .{ folder, stem, ext }),
+        try print(arena, "{s}{s}.test{s}", .{ folder, stem, ext }),
+        try print(arena, "{s}{s}.spec{s}", .{ folder, stem, ext }),
+        try print(arena, "{s}tests/test_{s}{s}", .{ folder, stem, ext }),
+        try print(arena, "tests/test_{s}{s}", .{ stem, ext }),
+    };
+    for (candidates) |candidate| {
+        const full = try under(arena, context.cwd, candidate);
+        std.Io.Dir.cwd().access(context.io, full, .{}) catch continue;
+        return candidate;
+    }
+    return "";
+}
+
+/// Body: the last grep without expand or body, when no later call of the batch reads a file:
+/// the read of its definitions by name.
+fn hint_body(arena: Allocator, calls: []const Call) error{OutOfMemory}![]const u8 {
+    var last: ?usize = null;
+    for (calls, 0..) |call, index| if (is(call, "grep")) {
+        last = index;
+    };
+    const index = last orelse return "";
+    for (calls[index + 1 ..]) |call| if (is(call, "read") or is(call, "scout")) return "";
+    const call = calls[index];
+    const args = parse(arena, call.args) orelse return "";
+    if (field(args, "expand")) |expand| {
+        if (expand == .bool or (expand == .string and expand.string.len > 0)) return "";
+    }
+    if (bool_of(args, "body")) return "";
+    const snippet = try definitions(arena, call.text, text_of(args, "path"));
+    if (snippet.len == 0) return "";
+    return print(arena, "{s}\n{s}", .{ TEXT.get(.body), snippet });
+}
+
+/// The read of a grep's enclosing definitions ("  [in Name first-last" tags, or the table
+/// format's enclosing column): one read per file, by name, when they are 1 to `DEFS_MAX`
+/// definitions in at most `FILES_MAX` files. Empty: none.
+fn definitions(arena: Allocator, text: []const u8, one_path: []const u8) error{OutOfMemory}![]const u8 {
+    var files: [FILES_MAX][]const u8 = undefined;
+    var names: [FILES_MAX][DEFS_MAX][]const u8 = undefined;
+    var name_counts: [FILES_MAX]usize = @splat(0);
+    var file_count: usize = 0;
+    var total: usize = 0;
+    var group = one_path;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var name: []const u8 = "";
+        var path: []const u8 = "";
+        if (std.mem.startsWith(u8, line, "\"")) {
+            if (std.mem.findScalar(u8, line[1..], '"')) |end| {
+                if (end > 0) group = line[1 .. 1 + end];
+            }
+            continue;
+        } else if (line.len > 2 and std.mem.startsWith(u8, line, "  ") and std.ascii.isDigit(line[2])) {
+            var parts = std.mem.splitScalar(u8, line[2..], ',');
+            _ = parts.next();
+            _ = parts.next() orelse continue;
+            const enclosing = parts.next() orelse continue;
+            if (parts.rest().len == 0 and parts.index == null) continue;
+            if (enclosing.len == 0 or eql(enclosing, "\"\"")) return "";
+            name = enclosing;
+            path = group;
+        } else {
+            const at = std.mem.find(u8, line, "  [in ") orelse continue;
+            const tag = line[at + 6 ..];
+            const space = std.mem.findScalar(u8, tag, ' ') orelse return "";
+            if (space == 0) return "";
+            name = tag[0..space];
+            path = one_path;
+            if (line.len > 0 and !std.ascii.isDigit(line[0])) {
+                const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+                if (colon == 0) continue;
+                path = line[0..colon];
+            }
+        }
+        if (path.len == 0) continue;
+        var file_index: ?usize = null;
+        for (files[0..file_count], 0..) |known, index| if (eql(known, path)) {
+            file_index = index;
+        };
+        if (file_index == null) {
+            if (file_count == FILES_MAX) return "";
+            files[file_count] = path;
+            file_index = file_count;
+            file_count += 1;
+        }
+        const fi = file_index.?;
+        if (contains(names[fi][0..name_counts[fi]], name)) continue;
+        total += 1;
+        if (total > DEFS_MAX) return "";
+        names[fi][name_counts[fi]] = name;
+        name_counts[fi] += 1;
+    }
+    if (total == 0) return "";
+    var out: Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    for (files[0..file_count], 0..) |path, index| {
+        if (index > 0) w.writeByte('\n') catch return error.OutOfMemory;
+        w.writeAll("text(tools.read{path=") catch return error.OutOfMemory;
+        quote(w, path) catch return error.OutOfMemory;
+        w.writeAll(", symbols={") catch return error.OutOfMemory;
+        for (names[index][0..name_counts[index]], 0..) |name, k| {
+            if (k > 0) w.writeAll(", ") catch return error.OutOfMemory;
+            quote(w, name) catch return error.OutOfMemory;
+        }
+        w.writeAll("}})") catch return error.OutOfMemory;
+    }
+    return out.written();
+}
+
+/// The longest `sleep N` of a command, in seconds (0: none).
+fn sleep_seconds(command: []const u8) u32 {
+    var best: u32 = 0;
+    var rest = command;
+    while (std.mem.find(u8, rest, "sleep ")) |at| {
+        const word_part = at > 0 and (rest[at - 1] == '_' or std.ascii.isLower(rest[at - 1]));
+        rest = rest[at + "sleep ".len ..];
+        if (word_part) continue;
+        var end: usize = 0;
+        while (end < rest.len and (std.ascii.isDigit(rest[end]) or rest[end] == '.')) end += 1;
+        const seconds = std.fmt.parseFloat(f64, rest[0..end]) catch continue;
+        if (seconds >= 0 and seconds < 1e9) best = @max(best, @as(u32, @intFromFloat(seconds)));
+    }
+    return best;
+}
+
+/// The command starts a job it then waits for: a trailing & or nohup.
+fn starts_job(command: []const u8) bool {
+    if (std.mem.find(u8, command, "nohup ") != null) return true;
+    for (command, 0..) |c, index| {
+        if (c != '&') continue;
+        const next_ok = index + 1 == command.len or command[index + 1] != '&';
+        const prev_ok = index == 0 or (command[index - 1] != '&' and command[index - 1] != '>');
+        if (next_ok and prev_ok) return true;
+    }
+    return false;
+}
+
+/// A grep pattern scout searches as it is: no regex operator, at least `TERM_MIN` bytes.
+fn literal(pattern: []const u8) bool {
+    return pattern.len >= TERM_MIN and std.mem.findAny(u8, pattern, "\\[]()|*+?^${}") == null;
+}
+
+const Hits = struct { hits: i64, files: i64 };
+
+/// The hits and files of a grep result's summary line ("summary: 5 occurrences of x in 3
+/// files"). Null: no summary line.
+fn hits_of(text: []const u8) ?Hits {
+    const first = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
+    if (!std.mem.startsWith(u8, first, "summary: ")) return null;
+    const hits = leading_number(first["summary: ".len..]) orelse return null;
+    var files: i64 = 1;
+    if (std.mem.endsWith(u8, first, "files")) {
+        if (std.mem.findLast(u8, first, " in ")) |at| files = leading_number(first[at + 4 ..]) orelse return null;
+    }
+    return .{ .hits = hits, .files = files };
+}
+
+fn leading_number(text: []const u8) ?i64 {
+    var end: usize = 0;
+    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+    return std.fmt.parseInt(i64, text[0..end], 10) catch null;
+}
+
+/// The common folder of two relative paths ("." when none); a slice of `a`.
+fn common_folder(a: []const u8, b: []const u8) []const u8 {
+    var end: usize = 0;
+    var index: usize = 0;
+    while (index <= a.len and index <= b.len) : (index += 1) {
+        const a_end = index == a.len or a[index] == '/';
+        const b_end = index == b.len or b[index] == '/';
+        if (a_end and b_end) end = index;
+        if (index == a.len or index == b.len or a[index] != b[index]) break;
+    }
+    return if (end == 0) "." else a[0..end];
+}
+
+/// The first `name{...}` block of a script (its braces), or null.
+fn block_of(code: []const u8, name: []const u8) ?[]const u8 {
+    var start: usize = 0;
+    while (std.mem.findPos(u8, code, start, name)) |at| {
+        start = at + name.len;
+        const open = at + name.len;
+        if (open >= code.len or code[open] != '{') continue;
+        var depth: usize = 0;
+        for (code[open..], open..) |c, index| {
+            if (c == '{') depth += 1;
+            if (c == '}') {
+                depth -= 1;
+                if (depth == 0) return code[open .. index + 1];
+            }
+        }
+        return null;
+    }
+    return null;
+}
+
+/// The string value of `name=` in a Lua table block ("..." or '...'). Empty: none.
+fn lua_string(arena: Allocator, block: []const u8, name: []const u8) error{OutOfMemory}![]const u8 {
+    var start: usize = 0;
+    while (std.mem.findPos(u8, block, start, name)) |at| {
+        start = at + name.len;
+        const before_ok = at == 0 or !(std.ascii.isAlphanumeric(block[at - 1]) or block[at - 1] == '_');
+        var index = at + name.len;
+        while (index < block.len and block[index] == ' ') index += 1;
+        if (!before_ok or index >= block.len or block[index] != '=') continue;
+        index += 1;
+        while (index < block.len and block[index] == ' ') index += 1;
+        if (index >= block.len or (block[index] != '"' and block[index] != '\'')) return "";
+        const delimiter = block[index];
+        var out: std.ArrayList(u8) = .empty;
+        index += 1;
+        while (index < block.len and block[index] != delimiter) : (index += 1) {
+            if (block[index] == '\\' and index + 1 < block.len) index += 1;
+            try out.append(arena, block[index]);
+        }
+        return out.items;
+    }
+    return "";
+}
+
+/// The path tool's call for a shell command that greps, lists or reads under a library root:
+/// grep or rg, find, ls, cat. The first such command of the line wins. A command with quotes,
+/// escapes or options this form cannot take gives none. Empty: none.
+fn root_form(arena: Allocator, context: Context, command: []const u8) error{OutOfMemory}![]const u8 {
+    if (context.roots.len == 0) return "";
+    assert(context.roots.len <= ROOTS_MAX);
+    if (std.mem.findAny(u8, command, "\"'\\`$") != null) return "";
+    var commands = std.mem.tokenizeAny(u8, command, ";|&");
+    while (commands.next()) |part| {
+        var words: [COMMAND_WORDS_MAX][]const u8 = undefined;
+        var count: usize = 0;
+        var tokens = std.mem.tokenizeAny(u8, part, " \t\n");
+        while (tokens.next()) |word| {
+            if (count == COMMAND_WORDS_MAX) return "";
+            words[count] = word;
+            count += 1;
+        }
+        if (count < 2) continue;
+        const tool = words[0][if (std.mem.findScalarLast(u8, words[0], '/')) |slash| slash + 1 else 0..];
+        const form = if (eql(tool, "grep") or eql(tool, "rg"))
+            try grep_form(arena, context, words[1..count])
+        else if (eql(tool, "ls") or eql(tool, "cat") or eql(tool, "find"))
+            try path_form(arena, context, tool, words[1..count])
+        else
+            "";
+        if (form.len > 0) return form;
+    }
+    return "";
+}
+
+/// `NAME:REL` of an absolute path under a root. Null: under none.
+fn root_path(arena: Allocator, context: Context, path: []const u8) error{OutOfMemory}!?[]const u8 {
+    for (context.roots) |root| {
+        if (!std.mem.startsWith(u8, path, root.path)) continue;
+        const rest = path[root.path.len..];
+        if (rest.len > 0 and rest[0] != '/') continue;
+        return try print(arena, "{s}:{s}", .{ root.name, trim_slash(rest) });
+    }
+    return null;
+}
+
+fn grep_form(arena: Allocator, context: Context, words: []const []const u8) error{OutOfMemory}![]const u8 {
+    var pattern: ?[]const u8 = null;
+    var path: ?[]const u8 = null;
+    var ignore_case = false;
+    var fixed = false;
+    for (words) |word| {
+        if (word.len > 1 and word[0] == '-') {
+            for (word[1..]) |flag| switch (flag) {
+                'r', 'R', 'n', 'H', 's' => {},
+                'i' => ignore_case = true,
+                'F' => fixed = true,
+                else => return "",
+            };
+            continue;
+        }
+        if (pattern == null) {
+            pattern = word;
+        } else if (path == null) {
+            path = word;
+        } else return "";
+    }
+    const root = try root_path(arena, context, path orelse return "") orelse return "";
+    var out: Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print("text(tools.grep{{pattern=[=[{s}]=], path=", .{pattern.?}) catch return error.OutOfMemory;
+    quote(w, root) catch return error.OutOfMemory;
+    if (fixed) w.writeAll(", literal=true") catch return error.OutOfMemory;
+    if (ignore_case) w.writeAll(", ignoreCase=true") catch return error.OutOfMemory;
+    w.writeAll("})") catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn path_form(arena: Allocator, context: Context, tool: []const u8, words: []const []const u8) error{OutOfMemory}![]const u8 {
+    if (words.len != 1 or words[0][0] == '-') return "";
+    const root = try root_path(arena, context, words[0]) orelse return "";
+    const name = if (eql(tool, "cat")) "read" else tool;
+    var out: Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print("text(tools.{s}{{path=", .{name}) catch return error.OutOfMemory;
+    quote(w, root) catch return error.OutOfMemory;
+    w.writeAll("})") catch return error.OutOfMemory;
+    return out.written();
+}
+
+// Tests
+
+const testing = std.testing;
+
+/// One batch's guide text, with a fresh arena per batch.
+fn run_batch(guide: *Guide, arena_state: *std.heap.ArenaAllocator, context: Context, calls: []const Call) ![]const u8 {
+    _ = arena_state.reset(.retain_capacity);
+    return guide.turn(arena_state.allocator(), context, calls, false);
+}
+
+test "guide: Workers fires for 2 status calls, at most GUIDE_HINT_MAX times a session" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io };
+    const one = [_]Call{.{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"w1\"}" }};
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &one));
+    const two = [_]Call{ one[0], .{ .name = "worker", .args = "{\"action\":\"activity\",\"id\":\"w2\"}" } };
+    const text = try run_batch(&guide, &arena, context, &two);
+    try testing.expect(std.mem.startsWith(u8, text, PREFIX ++ "If you check several workers"));
+    try testing.expect(std.mem.endsWith(u8, text, "text(worker_activity{})"));
+    try testing.expect((try run_batch(&guide, &arena, context, &two)).len > 0);
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &two));
+    try testing.expectEqual(@as(u8, GUIDE_HINT_MAX), guide.fired.get(.workers));
+}
+
+test "guide: Wait names wait_for with a job for a background command, a file otherwise" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io };
+    const short = [_]Call{.{ .name = "bash", .args = "{\"command\":\"sleep 2\"}" }};
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &short));
+    const job = [_]Call{.{ .name = "bash", .args = "{\"command\":\"make & sleep 30\"}" }};
+    const job_text = try run_batch(&guide, &arena, context, &job);
+    try testing.expect(std.mem.find(u8, job_text, "background=true") != null);
+    try testing.expect(std.mem.find(u8, job_text, "seconds=120") != null);
+    const file = [_]Call{.{ .name = "bash", .args = "{\"command\":\"sleep 300; cat out.log\"}" }};
+    const file_text = try run_batch(&guide, &arena, context, &file);
+    try testing.expect(std.mem.find(u8, file_text, "wait_for{path=") != null);
+    try testing.expect(std.mem.find(u8, file_text, "seconds=300") != null);
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &file));
+}
+
+test "guide: Root gives the path tool's call by root name; quotes give none" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const roots = [_]Root{.{ .name = "std", .path = "/lib/zig/std" }};
+    const context: Context = .{ .io = testing.io, .roots = &roots };
+    const quoted = [_]Call{.{ .name = "bash", .args = "{\"command\":\"grep 'x y' /lib/zig/std\"}" }};
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &quoted));
+    const grep = [_]Call{.{ .name = "bash", .args = "{\"command\":\"grep -rnF Thread /lib/zig/std/Io\"}" }};
+    const text = try run_batch(&guide, &arena, context, &grep);
+    try testing.expect(std.mem.endsWith(u8, text, "\ntext(tools.grep{pattern=[=[Thread]=], path=\"std:Io\", literal=true})"));
+    const cat = [_]Call{.{ .name = "bash", .args = "{\"command\":\"cat /lib/zig/std/mem.zig\"}" }};
+    try testing.expect(std.mem.endsWith(u8, try run_batch(&guide, &arena, context, &cat), "text(tools.read{path=\"std:mem.zig\"})"));
+}
+
+test "guide: Search fires once for a literal grep with hits to read and no read" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io, .cwd = "/p" };
+    const regex = [_]Call{.{ .name = "grep", .args = "{\"pattern\":\"a.*b\",\"path\":\"src\"}", .text = "summary: 5 occurrences of a.*b in 3 files" }};
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &regex));
+    const grep = [_]Call{.{ .name = "grep", .args = "{\"pattern\":\"retry\",\"path\":\"/p/src\"}", .text = "summary: 5 occurrences of retry in 3 files" }};
+    const text = try run_batch(&guide, &arena, context, &grep);
+    try testing.expectEqualStrings(PREFIX ++ "Hits in 3 files, shown as lines. " ++ comptime TEXT.get(.search) ++
+        "\ntext(tools.scout{path=\"src\",queries={{id=\"h\",op=\"occurrences\",pattern=\"retry\"},{id=\"b\",op=\"body\",from=\"h\"}},view=\"full\"})", text);
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &grep));
+    try testing.expectEqual(@as(u8, 1), guide.fired.get(.search));
+}
+
+test "guide: Body reads 1 to 3 enclosing definitions by name; more gives none" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io };
+    // A search already ran, so the Search hint is out of the way.
+    guide.scouted = true;
+    const two = [_]Call{.{ .name = "grep", .args = "{\"pattern\":\"send\"}", .text = "src/a.zig:10: send()  [in run 5-20]\nsrc/a.zig:30: send()  [in stop 25-40]" }};
+    try testing.expectEqualStrings(PREFIX ++ comptime TEXT.get(.body) ++ "\ntext(tools.read{path=\"src/a.zig\", symbols={\"run\", \"stop\"}})", try run_batch(&guide, &arena, context, &two));
+    const four = [_]Call{.{ .name = "grep", .args = "{\"pattern\":\"send\"}", .text = "a.zig:1: x  [in a 1-2]\na.zig:3: x  [in b 3-4]\na.zig:5: x  [in c 5-6]\na.zig:7: x  [in d 7-8]" }};
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &four));
+    const then_read = [_]Call{ two[0], .{ .name = "read", .args = "{\"path\":\"src/a.zig\"}" } };
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &then_read));
+}
+
+test "guide: Clone fires once for a scout_skip start while a scout id covers the task" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io };
+    const scout = [_]Call{.{ .name = "scout", .text = "Evidence s3-ab (scope: server/src; 4 queries)" }};
+    _ = try run_batch(&guide, &arena, context, &scout);
+    try testing.expectEqualStrings("s3-ab", guide.scout_id);
+    const other = [_]Call{.{ .name = "worker", .args = "{\"action\":\"start\",\"task\":\"fix ui/gui\",\"scout_skip\":\"x\"}" }};
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &other));
+    const start = [_]Call{.{ .name = "worker", .args = "{\"action\":\"start\",\"task\":\"fix server/src/a.zig\",\"scout_skip\":\"x\"}" }};
+    const text = try run_batch(&guide, &arena, context, &start);
+    try testing.expect(std.mem.find(u8, text, "s3-ab (server/src) is already in this session") != null);
+    try testing.expect(std.mem.endsWith(u8, text, "scout={clone=\"s3-ab\"}}"));
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &start));
+}
+
+test "guide: Delegate starts the ready steps of a new plan; never in a worker" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const create = [_]Call{.{ .name = "plan", .args = "{\"action\":\"create\",\"steps\":[{\"title\":\"a\"},{\"title\":\"b\",\"needs\":[1]},{\"title\":\"c\"}]}" }};
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, .{ .io = testing.io, .plan = 7, .worker = true }, &create));
+    const text = try run_batch(&guide, &arena, .{ .io = testing.io, .plan = 7 }, &create);
+    try testing.expect(std.mem.find(u8, text, "plan=7, step=1,") != null);
+    try testing.expect(std.mem.find(u8, text, "step=2,") == null);
+    try testing.expect(std.mem.find(u8, text, "plan=7, step=3,") != null);
+    const started = [_]Call{ create[0], .{ .name = "worker", .args = "{\"action\":\"start\"}" } };
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, .{ .io = testing.io, .plan = 7 }, &started));
+}
+
+test "guide: Tests names the sibling test file once, before the first edit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.zig", .data = "x\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a_test.zig", .data = "y\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.zig", .data = "x\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b_test.zig", .data = "y\n" });
+    var cwd_buffer: [128]u8 = undefined;
+    const cwd = try std.fmt.bufPrint(&cwd_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const context: Context = .{ .io = testing.io, .cwd = cwd };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    {
+        var guide: Guide = .init(testing.allocator);
+        defer guide.deinit();
+        const read = [_]Call{.{ .name = "read", .args = "{\"path\":\"a.zig\"}" }};
+        const text = try run_batch(&guide, &arena, context, &read);
+        try testing.expect(std.mem.startsWith(u8, text, PREFIX ++ "If you will change a.zig: its tests are in a_test.zig."));
+        try testing.expect(std.mem.endsWith(u8, text, "text(tools.read{path=\"a_test.zig\"})\n<your next reads>"));
+        const read_b = [_]Call{.{ .name = "read", .args = "{\"path\":\"b.zig\"}" }};
+        try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &read_b));
+    }
+    {
+        // The test file was read already, or an edit ran: no hint.
+        var guide: Guide = .init(testing.allocator);
+        defer guide.deinit();
+        const both = [_]Call{ .{ .name = "read", .args = "{\"path\":\"a_test.zig\"}" }, .{ .name = "read", .args = "{\"path\":\"a.zig\"}" } };
+        try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &both));
+        const edit = [_]Call{.{ .name = "edit", .args = "{\"path\":\"c.zig\",\"oldText\":\"a\",\"newText\":\"b\"}" }};
+        _ = try run_batch(&guide, &arena, context, &edit);
+        const read_b = [_]Call{.{ .name = "read", .args = "{\"path\":\"b.zig\"}" }};
+        try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &read_b));
+    }
+}
+
+test "guide: Edits fills one edit_files call for one pair in 2 files; edit_files stops it" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io };
+    const first = [_]Call{.{ .name = "edit", .args = "{\"path\":\"a.zig\",\"oldText\":\"old_name(\",\"newText\":\"new_name(\"}" }};
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &first));
+    const second = [_]Call{.{ .name = "edit", .args = "{\"path\":\"b.zig\",\"edits\":[{\"oldText\":\"old_name(\",\"newText\":\"new_name(\"},{\"oldText\":\"const a = 1;\",\"newText\":\"const a = 1;\\nconst b = 2;\"}]}" }};
+    const text = try run_batch(&guide, &arena, context, &second);
+    try testing.expect(std.mem.startsWith(u8, text, PREFIX ++ comptime TEXT.get(.edits)));
+    try testing.expect(std.mem.find(u8, text, "old_name(") != null);
+    try testing.expect(std.mem.find(u8, text, "const b = 2;") != null);
+    const script = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"edit_files{}\"}" }};
+    _ = try run_batch(&guide, &arena, context, &script);
+    const third = [_]Call{.{ .name = "edit", .args = "{\"path\":\"c.zig\",\"oldText\":\"old_name(\",\"newText\":\"new_name(\"}" }};
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &third));
+}
+
+test "guide: a failed phase or an explored batch gets no hint" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io };
+    const two = [_]Call{ .{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"w1\"}" }, .{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"w2\"}" } };
+    try testing.expectEqualStrings("", try guide.turn(arena.allocator(), context, &two, true));
+    guide.failed = true;
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &two));
+    try testing.expectEqual(@as(u8, 0), guide.fired.get(.workers));
+}
+
+test "guide: test_file knows test names and folders" {
+    for ([_][]const u8{ "a_test.zig", "test_a.py", "x/a.test.ts", "a.spec.js", "tests/a.zig", "src/__tests__/a.js" }) |path| try testing.expect(test_file(path));
+    for ([_][]const u8{ "a.zig", "src/latest.zig", "contest/a.zig" }) |path| try testing.expect(!test_file(path));
+}

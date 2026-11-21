@@ -1,0 +1,194 @@
+//! The tool seam of the native agent and the order of a tool batch.
+//!
+//! The agent asks the `Tools` it was given for the schemas it sends, the lane of each call and
+//! the run of one call. Tools are passed in (the server's own tools come later); a test passes
+//! its own.
+//!
+//! The order of one answer's calls: the calls in a tree-changing lane (writes and bash) run in
+//! call order, one at a time; reads are held and run together at the end, in parallel. A run of
+//! write calls next to each other is one write batch: the `Hooks` get one call before it and
+//! one after it, and one at the end of the turn. Results go back to the model in call order
+//! whatever the run order was.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const types = @import("../providers/types.zig");
+
+/// The most calls of one batch.
+pub const CALLS_MAX: u32 = 64;
+
+pub const Lane = enum {
+    /// Reads nothing changes: they run in parallel, after the tree-changing calls.
+    read,
+    /// Writes and edits: one at a time, in call order, inside a write batch.
+    write,
+    /// Shell commands: one at a time, in call order.
+    bash,
+};
+
+pub const Call = struct {
+    id: []const u8,
+    name: []const u8,
+    args_json: []const u8,
+};
+
+pub const Result = struct {
+    /// Lives in the arena that `run` got.
+    text: []const u8,
+    is_error: bool = false,
+};
+
+/// The result text of a call that the cancel stopped while it ran.
+pub const INTERRUPTED = "interrupted";
+
+pub const Tools = struct {
+    context: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// The schemas the request sends, in a fixed order.
+        schemas: *const fn (context: *anyopaque) []const types.ToolSchema,
+        lane: *const fn (context: *anyopaque, name: []const u8) Lane,
+        /// Runs one call. `stop` turns true on a cancel: a long call ends with INTERRUPTED.
+        /// Reads may run on several threads at once.
+        run: *const fn (context: *anyopaque, arena: std.mem.Allocator, call: Call, stop: *const std.atomic.Value(bool)) Result,
+    };
+
+    pub fn schemas(tools: Tools) []const types.ToolSchema {
+        return tools.vtable.schemas(tools.context);
+    }
+
+    pub fn lane(tools: Tools, name: []const u8) Lane {
+        return tools.vtable.lane(tools.context, name);
+    }
+
+    pub fn run(tools: Tools, arena: std.mem.Allocator, call: Call, stop: *const std.atomic.Value(bool)) Result {
+        return tools.vtable.run(tools.context, arena, call, stop);
+    }
+
+    /// No tools: the request sends none, and a call the model makes anyway gets an error.
+    pub const none: Tools = .{ .context = @constCast(@ptrCast(&none_state)), .vtable = &none_vtable };
+};
+
+const none_state: u8 = 0;
+const none_vtable: Tools.VTable = .{ .schemas = none_schemas, .lane = none_lane, .run = none_run };
+
+fn none_schemas(_: *anyopaque) []const types.ToolSchema {
+    return &.{};
+}
+
+fn none_lane(_: *anyopaque, _: []const u8) Lane {
+    return .read;
+}
+
+fn none_run(_: *anyopaque, _: std.mem.Allocator, _: Call, _: *const std.atomic.Value(bool)) Result {
+    return .{ .text = "no such tool", .is_error = true };
+}
+
+/// The points where later layers (file undo, secret masking) attach. Each gets the calls of
+/// its batch; none changes the order.
+pub const Hooks = struct {
+    context: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        before_writes: *const fn (context: *anyopaque, calls: []const Call) void,
+        after_writes: *const fn (context: *anyopaque, calls: []const Call) void,
+        turn_end: *const fn (context: *anyopaque) void,
+    };
+
+    pub const none: Hooks = .{ .context = @constCast(@ptrCast(&none_state)), .vtable = &hooks_none_vtable };
+};
+
+const hooks_none_vtable: Hooks.VTable = .{ .before_writes = hooks_none_calls, .after_writes = hooks_none_calls, .turn_end = hooks_none_end };
+
+fn hooks_none_calls(_: *anyopaque, _: []const Call) void {}
+fn hooks_none_end(_: *anyopaque) void {}
+
+/// One step of a batch's run order: calls `first .. first + count` of `order`.
+pub const Step = struct {
+    kind: Kind,
+    first: u32,
+    count: u32,
+
+    pub const Kind = enum {
+        /// Write calls in call order, with a hook before and after.
+        writes,
+        /// One shell command.
+        bash,
+        /// The held reads, in parallel.
+        reads,
+    };
+};
+
+/// The run order of a batch.
+pub const Plan = struct {
+    /// Indices of the calls in run order.
+    order: [CALLS_MAX]u32 = undefined,
+    steps: [CALLS_MAX]Step = undefined,
+    step_count: u32 = 0,
+
+    pub fn items(plan: *const Plan) []const Step {
+        return plan.steps[0..plan.step_count];
+    }
+
+    pub fn calls_of(plan: *const Plan, step: Step) []const u32 {
+        return plan.order[step.first .. step.first + step.count];
+    }
+};
+
+/// The run order of calls with these lanes.
+pub fn plan_of(lanes: []const Lane) Plan {
+    assert(lanes.len <= CALLS_MAX);
+    var plan: Plan = .{};
+    var placed: u32 = 0;
+    for (lanes, 0..) |lane, index| {
+        switch (lane) {
+            .read => continue,
+            .bash => add(&plan, .bash, placed),
+            .write => {
+                const last = if (plan.step_count > 0) &plan.steps[plan.step_count - 1] else null;
+                if (last != null and last.?.kind == .writes and last.?.first + last.?.count == placed) {
+                    last.?.count += 1;
+                } else add(&plan, .writes, placed);
+            },
+        }
+        plan.order[placed] = @intCast(index);
+        placed += 1;
+    }
+    const reads_first = placed;
+    for (lanes, 0..) |lane, index| {
+        if (lane != .read) continue;
+        plan.order[placed] = @intCast(index);
+        placed += 1;
+    }
+    if (placed > reads_first) {
+        plan.steps[plan.step_count] = .{ .kind = .reads, .first = reads_first, .count = placed - reads_first };
+        plan.step_count += 1;
+    }
+    assert(placed == lanes.len);
+    return plan;
+}
+
+fn add(plan: *Plan, kind: Step.Kind, first: u32) void {
+    plan.steps[plan.step_count] = .{ .kind = kind, .first = first, .count = 1 };
+    plan.step_count += 1;
+}
+
+const testing = std.testing;
+
+test "agent tools: writes batch together, bash runs alone, reads wait for the end" {
+    const lanes = [_]Lane{ .read, .write, .write, .bash, .read, .write };
+    const plan = plan_of(&lanes);
+    const steps = plan.items();
+    try testing.expectEqual(@as(usize, 4), steps.len);
+    try testing.expectEqual(Step.Kind.writes, steps[0].kind);
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, plan.calls_of(steps[0]));
+    try testing.expectEqual(Step.Kind.bash, steps[1].kind);
+    try testing.expectEqualSlices(u32, &.{3}, plan.calls_of(steps[1]));
+    try testing.expectEqual(Step.Kind.writes, steps[2].kind);
+    try testing.expectEqualSlices(u32, &.{5}, plan.calls_of(steps[2]));
+    try testing.expectEqual(Step.Kind.reads, steps[3].kind);
+    try testing.expectEqualSlices(u32, &.{ 0, 4 }, plan.calls_of(steps[3]));
+    try testing.expectEqual(@as(usize, 0), plan_of(&.{}).items().len);
+}

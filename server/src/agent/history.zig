@@ -1,0 +1,167 @@
+//! The conversation of one session as the provider sees it: the messages in order, owned by
+//! one arena. A fold replaces the arena with a new one that holds the summary note and the
+//! messages kept after it, so the memory of folded messages goes back at once.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const types = @import("../providers/types.zig");
+
+const Message = types.Message;
+const Block = types.Block;
+
+/// The most messages the history holds; a fold runs long before this.
+pub const MESSAGES_MAX: u32 = 100_000;
+/// The result text of a call that the cancel stopped before it ran.
+pub const NOT_STARTED = "cancelled before it started";
+
+pub const History = struct {
+    gpa: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
+    messages: std.ArrayList(Message) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator) History {
+        return .{ .gpa = gpa, .arena = .init(gpa) };
+    }
+
+    pub fn deinit(history: *History) void {
+        history.messages.deinit(history.gpa);
+        history.arena.deinit();
+        history.* = undefined;
+    }
+
+    pub fn items(history: *const History) []const Message {
+        return history.messages.items;
+    }
+
+    /// Appends a deep copy of `message`.
+    pub fn append(history: *History, message: Message) error{ OutOfMemory, HistoryFull }!void {
+        if (history.messages.items.len >= MESSAGES_MAX) return error.HistoryFull;
+        const copy = try clone_message(history.arena.allocator(), message);
+        try history.messages.append(history.gpa, copy);
+    }
+
+    pub fn append_text(history: *History, role: types.Role, text: []const u8) error{ OutOfMemory, HistoryFull }!void {
+        const blocks = [_]Block{.{ .text = text }};
+        try history.append(.{ .role = role, .blocks = &blocks });
+    }
+
+    /// Adds `text` as one more text block of the last message (a user message).
+    pub fn add_to_last(history: *History, text: []const u8) error{OutOfMemory}!void {
+        assert(history.messages.items.len > 0);
+        const arena = history.arena.allocator();
+        const last = &history.messages.items[history.messages.items.len - 1];
+        const blocks = try arena.alloc(Block, last.blocks.len + 1);
+        @memcpy(blocks[0..last.blocks.len], last.blocks);
+        blocks[last.blocks.len] = .{ .text = try arena.dupe(u8, text) };
+        last.blocks = blocks;
+    }
+
+    /// The history becomes `note` as one user message and the messages from `keep_from` on.
+    pub fn fold(history: *History, note: []const u8, keep_from: usize) error{OutOfMemory}!void {
+        assert(keep_from <= history.messages.items.len);
+        var next: std.heap.ArenaAllocator = .init(history.gpa);
+        errdefer next.deinit();
+        const arena = next.allocator();
+        const kept = history.messages.items[keep_from..];
+        var list: std.ArrayList(Message) = .empty;
+        errdefer list.deinit(history.gpa);
+        try list.ensureTotalCapacity(history.gpa, kept.len + 1);
+        const note_blocks = try arena.alloc(Block, 1);
+        note_blocks[0] = .{ .text = try arena.dupe(u8, note) };
+        list.appendAssumeCapacity(.{ .role = .user, .blocks = note_blocks });
+        for (kept) |message| list.appendAssumeCapacity(try clone_message(arena, message));
+        history.messages.deinit(history.gpa);
+        history.arena.deinit();
+        history.messages = list;
+        history.arena = next;
+    }
+
+    /// The ids of the last assistant message's tool calls that have no result yet.
+    pub fn open_calls(history: *const History, out: [][]const u8) [][]const u8 {
+        const messages = history.messages.items;
+        if (messages.len == 0) return out[0..0];
+        const last = messages[messages.len - 1];
+        if (last.role != .assistant) return out[0..0];
+        var count: usize = 0;
+        for (last.blocks) |block| {
+            if (block != .tool_call or count == out.len) continue;
+            out[count] = block.tool_call.id;
+            count += 1;
+        }
+        return out[0..count];
+    }
+
+    /// Every tool call of the last assistant message gets a result: the calls that never ran
+    /// get "cancelled before it started", so the next request is valid.
+    pub fn close_open_calls(history: *History) error{ OutOfMemory, HistoryFull }!void {
+        var ids_buffer: [CALLS_MAX][]const u8 = undefined;
+        const ids = history.open_calls(&ids_buffer);
+        if (ids.len == 0) return;
+        var blocks_buffer: [CALLS_MAX]Block = undefined;
+        const part = [_]types.ResultPart{.{ .text = NOT_STARTED }};
+        for (ids, 0..) |id, index| {
+            blocks_buffer[index] = .{ .tool_result = .{ .call_id = id, .parts = &part, .is_error = true } };
+        }
+        try history.append(.{ .role = .user, .blocks = blocks_buffer[0..ids.len] });
+    }
+};
+
+/// The most tool calls of one answer.
+pub const CALLS_MAX: u32 = 64;
+
+pub fn clone_message(arena: std.mem.Allocator, message: Message) error{OutOfMemory}!Message {
+    const blocks = try arena.alloc(Block, message.blocks.len);
+    for (message.blocks, blocks) |block, *out| out.* = try clone_block(arena, block);
+    return .{ .role = message.role, .blocks = blocks };
+}
+
+fn clone_block(arena: std.mem.Allocator, block: Block) error{OutOfMemory}!Block {
+    return switch (block) {
+        .text => |text| .{ .text = try arena.dupe(u8, text) },
+        .thinking => |thinking| .{ .thinking = .{
+            .text = try arena.dupe(u8, thinking.text),
+            .signature = try arena.dupe(u8, thinking.signature),
+        } },
+        .redacted_thinking => |data| .{ .redacted_thinking = try arena.dupe(u8, data) },
+        .tool_call => |call| .{ .tool_call = .{
+            .id = try arena.dupe(u8, call.id),
+            .name = try arena.dupe(u8, call.name),
+            .args_json = try arena.dupe(u8, call.args_json),
+        } },
+        .tool_result => |result| blk: {
+            const parts = try arena.alloc(types.ResultPart, result.parts.len);
+            for (result.parts, parts) |part, *out| out.* = switch (part) {
+                .text => |text| .{ .text = try arena.dupe(u8, text) },
+                .image => |image| .{ .image = try clone_image(arena, image) },
+            };
+            break :blk .{ .tool_result = .{ .call_id = try arena.dupe(u8, result.call_id), .parts = parts, .is_error = result.is_error } };
+        },
+        .image => |image| .{ .image = try clone_image(arena, image) },
+    };
+}
+
+fn clone_image(arena: std.mem.Allocator, image: types.Image) error{OutOfMemory}!types.Image {
+    return .{ .media_type = try arena.dupe(u8, image.media_type), .data = try arena.dupe(u8, image.data) };
+}
+
+const testing = std.testing;
+
+test "agent history: append, fold and the results of calls that never ran" {
+    var history: History = .init(testing.allocator);
+    defer history.deinit();
+    try history.append_text(.user, "first");
+    const call = [_]Block{.{ .tool_call = .{ .id = "c1", .name = "bash", .args_json = "{}" } }};
+    try history.append(.{ .role = .assistant, .blocks = &call });
+    try history.close_open_calls();
+    try testing.expectEqual(@as(usize, 3), history.items().len);
+    const result = history.items()[2].blocks[0].tool_result;
+    try testing.expectEqualStrings("c1", result.call_id);
+    try testing.expectEqualStrings(NOT_STARTED, result.parts[0].text);
+    try testing.expect(result.is_error);
+    try history.fold("[ymir summary] note", 1);
+    try testing.expectEqual(@as(usize, 3), history.items().len);
+    try testing.expectEqualStrings("[ymir summary] note", history.items()[0].blocks[0].text);
+    try testing.expectEqualStrings("c1", history.items()[1].blocks[0].tool_call.id);
+    try history.add_to_last("notice");
+    try testing.expectEqualStrings("notice", history.items()[2].blocks[1].text);
+}

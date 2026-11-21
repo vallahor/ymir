@@ -44,6 +44,17 @@ pub const runner = struct {
     pub const process = @import("runner/process.zig");
 };
 
+/// The native agent: history, folds and the system text with its prefix pin.
+pub const agent = struct {
+    pub const history = @import("agent/history.zig");
+    pub const fold = @import("agent/fold.zig");
+    pub const prompt = @import("agent/prompt.zig");
+    pub const tools = @import("agent/tools.zig");
+    pub const keepwarm = @import("agent/keepwarm.zig");
+    pub const guide = @import("agent/guide.zig");
+    pub const agent = @import("agent/agent.zig");
+};
+
 /// The host: client connections, routing to the session runners, fan-out and subscribe reads.
 pub const host = struct {
     pub const host = @import("host/host.zig");
@@ -113,5 +124,13 @@ test {
     _ = runner.agent;
     _ = runner.folders;
     _ = runner.process;
+    _ = agent.history;
+    _ = agent.fold;
+    _ = agent.prompt;
+    _ = agent.tools;
+    _ = agent.keepwarm;
+    _ = agent.guide;
+    _ = agent.agent;
+    _ = @import("agent/agent_test.zig");
     _ = @import("runner/runner_test.zig");
 }

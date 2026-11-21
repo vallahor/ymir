@@ -11,7 +11,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 const runner_module = @import("runner.zig");
 const Runner = runner_module.Runner;
-const FakeAgent = @import("agent.zig").FakeAgent;
+const agent_module = @import("agent.zig");
+const FakeAgent = agent_module.FakeAgent;
+const native_module = @import("../agent/agent.zig");
+const prompt = @import("../agent/prompt.zig");
+const descriptor_module = @import("../providers/descriptor.zig");
+const sqlite = @import("../store/sqlite.zig");
+const policy_section = @import("../policy/section.zig");
 const session = @import("../session/session.zig");
 const paths = @import("../platform/paths.zig");
 const files = @import("../settings/files.zig");
@@ -25,11 +31,19 @@ const policy_gate = @import("../policy/gate.zig");
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]\n";
 const IS_WINDOWS = builtin.os.tag == .windows;
 const STDIN_TOKEN: loop_module.Token = 1;
+const AGENT_TOKEN: loop_module.Token = 2;
+/// While the turn waits for the agent's thread, the loop also looks again after this long, so
+/// a lost wake costs at most this delay.
+const AGENT_POLL_NS: u64 = 100 * std.time.ns_per_ms;
 const EVENTS_MAX = 16;
 const READ_BYTES = 64 << 10;
 /// Bytes the Windows reader thread may hold before the loop takes them.
 const PENDING_BYTES_MAX = 2 * frame.MESSAGE_BYTES_MAX;
-const BACKENDS = [_][]const u8{"fake"};
+/// "ymir": the native agent (the default when the host passes no backend); "fake": the
+/// agent with no model.
+const BACKENDS = [_][]const u8{ "ymir", "fake" };
+/// The instruction files of the system tail, looked for in the launch folder.
+const INSTRUCTION_FILES = [_][]const u8{ "AGENTS.md", "CLAUDE.md" };
 
 const Args = struct {
     root: ?[]const u8 = null,
@@ -113,12 +127,35 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     var fake: FakeAgent = .init(gpa);
     defer fake.deinit();
     fake.gate = gate.agent_gate();
+    // The native agent runs when the session has a model: `YMIR_MODEL` as `provider/model`.
+    const wants_fake = if (parsed.backend) |backend| std.mem.eql(u8, backend, "fake") else false;
+    var model_config = if (wants_fake) null else model_of(arena, init.environ_map);
+    var native: native_module.Native = undefined;
+    if (model_config) |*config| {
+        var date_buffer: [24]u8 = undefined;
+        const policy_block = try policy_section.text(arena, &gate.policy, policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION")));
+        native = .init(gpa, io, system_clock.clock(), .{
+            .descriptor = &config.descriptor,
+            .credential = .{ .secret = config.secret },
+            .model = config.model,
+            .session = session_id,
+            .parts = .{
+                .cwd = launch,
+                .date = (try arena.dupe(u8, session.rfc3339_ms(&date_buffer, system_clock.clock().wall_ms())))[0..10],
+                .instructions = try instructions_of(arena, io, launch),
+            },
+            .policy_block = policy_block,
+            .keepwarm = !std.mem.eql(u8, init.environ_map.get("YMIR_KEEPWARM") orelse "1", "0"),
+        });
+        native.gate = gate.agent_gate();
+    }
+    defer if (model_config != null) native.deinit();
     var runner = Runner.open(gpa, io, out, .{
         .root = root,
         .session = session_id,
         .launch_folder = launch,
         .settings_files = settings_files,
-        .agent = fake.agent(),
+        .agent = if (model_config != null) native.agent() else fake.agent(),
         .clock = system_clock.clock(),
     }) catch |err| {
         var holder: u32 = 0;
@@ -131,6 +168,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     };
     defer runner.close();
     gate.db = runner.writer.db;
+    var pin_kv: PinKv = .{ .db = runner.writer.db };
+    if (model_config != null) native.pins = pin_kv.store();
     try runner.write_ready();
     try out.flush();
 
@@ -141,17 +180,29 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     var input: Input = .{ .io = io, .loop = &loop };
     defer input.deinit(gpa);
     try input.start(gpa);
+    if (model_config != null) native.wake = .{ .context = &loop, .function = wake_loop };
+    // Before the loop goes: the agent's thread may still post to it.
+    defer if (model_config != null) native.halt();
 
     var events: [EVENTS_MAX]loop_module.Event = undefined;
     var ended = false;
     // Runs until the host closes stdin; each pass waits on the loop or moves the turn one step.
     while (!ended) {
-        const timeout: ?u64 = if (runner.wants_step()) 0 else null;
+        var timeout: ?u64 = if (runner.wants_step()) 0 else if (runner.waits_for_agent()) AGENT_POLL_NS else null;
+        if (timeout == null and model_config != null and !runner.busy()) {
+            if (native.keepwarm_due_ms()) |due| {
+                const wait_ms = @max(due - system_clock.clock().wall_ms(), 0);
+                timeout = @as(u64, @intCast(wait_ms)) * std.time.ns_per_ms;
+            }
+        }
         for (try loop.wait(&events, timeout)) |ready| {
             if (ready.token != STDIN_TOKEN) continue;
             ended = try input.read(&reader);
             try drain(&runner, &reader, out);
         }
+        // A wake or the poll timeout: pull again; an empty pull waits again.
+        runner.agent_woke();
+        if (model_config != null and !runner.busy()) _ = native.keepwarm_fire(system_clock.clock().wall_ms());
         if (runner.wants_step()) runner.step() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             // The runner already sent the failure as an error status.
@@ -161,6 +212,79 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     }
     return 0;
 }
+
+fn wake_loop(context: ?*anyopaque) void {
+    const loop: *loop_module.Loop = @ptrCast(@alignCast(context.?));
+    // A full queue already wakes the loop; the poll timeout covers the lost token.
+    loop.post(AGENT_TOKEN) catch {};
+}
+
+const ModelConfig = struct {
+    descriptor: descriptor_module.Descriptor,
+    model: []const u8,
+    secret: []const u8,
+};
+
+/// The session's model from the environment: `YMIR_MODEL=provider/model`. The provider `fake`
+/// is the fake provider at `YMIR_PROVIDER_FAKE_URL`. Null: no model (the fake agent answers).
+fn model_of(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ?ModelConfig {
+    const full = env.get("YMIR_MODEL") orelse return null;
+    const slash = std.mem.findScalar(u8, full, '/') orelse return null;
+    const provider = full[0..slash];
+    const model = full[slash + 1 ..];
+    if (provider.len == 0 or model.len == 0) return null;
+    if (std.mem.eql(u8, provider, "fake")) {
+        const url = env.get("YMIR_PROVIDER_FAKE_URL") orelse return null;
+        return .{
+            .descriptor = .{ .id = "fake", .base_url = arena.dupe(u8, url) catch return null, .auth = .bearer, .wire = .chat },
+            .model = model,
+            .secret = "fake",
+        };
+    }
+    const found = descriptor_module.find(provider) orelse return null;
+    const secret = if (found.key_env.len > 0) env.get(found.key_env) orelse "" else "";
+    return .{ .descriptor = found.*, .model = model, .secret = secret };
+}
+
+/// The instruction files of the launch folder, in `INSTRUCTION_FILES` order.
+fn instructions_of(arena: std.mem.Allocator, io: std.Io, folder: []const u8) ![]const prompt.Instruction {
+    var list: std.ArrayList(prompt.Instruction) = .empty;
+    for (INSTRUCTION_FILES) |name| {
+        const path = try std.fs.path.join(arena, &.{ folder, name });
+        const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(prompt.INSTRUCTION_BYTES_MAX)) catch continue;
+        try list.append(arena, .{ .path = path, .text = text });
+    }
+    return list.items;
+}
+
+/// The pin record in the session database's kv table.
+const PinKv = struct {
+    db: sqlite.Db,
+
+    fn store(kv: *PinKv) native_module.PinStore {
+        return .{ .context = kv, .get_fn = get, .put_fn = put };
+    }
+
+    fn get(context: ?*anyopaque, gpa: std.mem.Allocator, key: []const u8) ?[]u8 {
+        const kv: *PinKv = @ptrCast(@alignCast(context.?));
+        var statement = kv.db.prepare("SELECT value FROM kv WHERE key = ?") catch return null;
+        defer statement.finalize();
+        statement.bind_text(1, key) catch return null;
+        const row = statement.step() catch return null;
+        if (!row) return null;
+        return gpa.dupe(u8, statement.column_text(0)) catch null;
+    }
+
+    /// Best effort: a lost record costs one cold prefix in the next process.
+    fn put(context: ?*anyopaque, key: []const u8, value: []const u8) void {
+        const kv: *PinKv = @ptrCast(@alignCast(context.?));
+        var statement = kv.db.prepare("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value") catch return;
+        defer statement.finalize();
+        statement.bind_text(1, key) catch return;
+        statement.bind_text(2, value) catch return;
+        _ = statement.step() catch {};
+    }
+};
 
 fn drain(runner: *Runner, reader: *frame.LineReader, out: *std.Io.Writer) !void {
     // Each `next` consumes bytes of the buffer, so its length bounds the passes.
