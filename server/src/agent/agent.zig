@@ -1151,7 +1151,7 @@ pub const Native = struct {
         for (last.blocks) |block| if (block == .text) try answer.append(arena, block.text);
         const texts = try arena.alloc([]const u8, count_calls);
         for (slots[0..count_calls], texts) |slot, *text| text.* = slot.result.text;
-        const context: guide_module.Context = .{ .io = native.io, .cwd = native.config.parts.cwd, .answer = answer.items, .results = texts };
+        const context: guide_module.Context = .{ .io = native.io, .cwd = native.config.parts.cwd, .answer = answer.items, .revert = offers_revert(native.tools.schemas()), .results = texts };
         // A result with the explore block holds the next script: the guide adds no hint.
         const explored = for (texts) |text| {
             if (std.mem.find(u8, text, explore.HEAD) != null) break true;
@@ -1509,6 +1509,24 @@ fn copy_approval(gpa: Allocator) !void {
     const approval = item.output().approval;
     try std.testing.expectEqualStrings("out.txt", approval.what);
     try std.testing.expectEqualStrings("file.write out.txt\x00", approval.asked);
+}
+
+/// The tools offer codemode, whose scripts have mark{} and revert(m): the guide's C1 and C4
+/// composites use them.
+fn offers_revert(schemas: []const types.ToolSchema) bool {
+    for (schemas) |schema| {
+        if (std.mem.eql(u8, schema.name, "codemode")) return true;
+    }
+    return false;
+}
+
+test "agent core: the guide composites C1 and C4 are on when the tools offer codemode" {
+    const bash: types.ToolSchema = .{ .name = "bash", .description = "", .schema = "{}" };
+    const script: types.ToolSchema = .{ .name = "codemode", .description = "", .schema = "{}" };
+    // With codemode the scripts have mark{} and revert(m).
+    try std.testing.expect(offers_revert(&.{ bash, script }));
+    // Without it the loose line shows.
+    try std.testing.expect(!offers_revert(&.{bash}));
 }
 
 test "agent core: an approval item copies its five texts and frees them when a copy fails" {
