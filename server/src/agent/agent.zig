@@ -1104,7 +1104,14 @@ pub const Native = struct {
                     for (order) |index| try native.run_one(&slots[index]);
                     native.hooks.vtable.after_writes(native.hooks.context, calls_buffer[0..order.len]);
                 },
-                .bash => try native.run_one(&slots[order[0]]),
+                .bash => {
+                    // A shell command, codemode or an MCP tool may change files too: the hooks
+                    // decide with the call's name.
+                    calls_buffer[0] = slots[order[0]].call;
+                    native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..1]);
+                    try native.run_one(&slots[order[0]]);
+                    native.hooks.vtable.after_writes(native.hooks.context, calls_buffer[0..1]);
+                },
                 .reads => try native.run_reads(slots[0..count_calls], order),
             }
         }

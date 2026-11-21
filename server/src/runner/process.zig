@@ -45,6 +45,7 @@ const notes_module = @import("../agent/notes.zig");
 const procs_module = @import("../harness/procs.zig");
 const spill_module = @import("../harness/spill.zig");
 const tools_module = @import("../agent/tools.zig");
+const file_undo = @import("../agent/file_undo.zig");
 const guard_module = @import("../sandbox/guard.zig");
 const profile_module = @import("../sandbox/profile.zig");
 const net = @import("../sandbox/net.zig");
@@ -488,6 +489,17 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
     gate.guide_on = section_on;
     const wants_fake = backend == .fake;
+    // File undo: the main session's snapshots on the turn loop's hooks. It outlives the agent,
+    // whose task thread calls the hooks.
+    const file_system: paths.FileSystemProbe = .{ .io = io };
+    var undo: file_undo.Undo = try .init(gpa, io, .{
+        .worker = worker_run != null,
+        .oracle = worker_run == null and oracle_source_of(arena, root, session_id) != null,
+        .cwd = launch,
+        .home = folders.home,
+        .snapshots = init.environ_map.get("YMIR_SNAPSHOTS"),
+    }, file_system.probe(), session_id, init.environ_map);
+    defer undo.deinit();
     var models: Models = .init(gpa, io, system_clock.clock(), init.environ_map, wants_fake, .{
         .descriptor = undefined,
         .model = "",
@@ -503,6 +515,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .secrets = &secrets,
     });
     defer models.deinit();
+    models.hooks = undo.hooks();
     models.registry = &plugins.registry;
     models.tools = session_catalog.tools();
     models.set_gate(gate.agent_gate());
@@ -1017,6 +1030,8 @@ const Models = struct {
     log: transcript.Log = .none,
     /// The sources of the notes after a batch.
     notes: notes_module.Sources = .none,
+    /// The turn loop's hooks: file undo.
+    hooks: tools_module.Hooks = .none,
     /// The published plugin set: its providers name models too. The runner reloads it on its
     /// own thread, the one that selects.
     registry: ?*const plugin.registry.Registry = null,
@@ -1138,6 +1153,7 @@ const Models = struct {
             models.native.pins = models.pins;
             models.native.log = models.log;
             models.native.notes = models.notes;
+            models.native.hooks = models.hooks;
             // No memory for the block: the agent runs without it.
             models.native.set_tooling_block(models.tooling_text) catch |err| std.log.warn("runner: the tooling block is left out: {t}", .{err});
             if (models.tooling_source) |source| models.native.set_tooling_source(source);

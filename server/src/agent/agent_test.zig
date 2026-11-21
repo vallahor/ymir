@@ -436,7 +436,7 @@ test "agent core: a call with no reported cost is priced from model_price in ser
     try h.finish();
 }
 
-test "agent core: writes batch with a hook before and after, bash alone, reads last" {
+test "agent core: writes batch with a hook before and after, bash alone with its own, reads last" {
     const record = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[" ++
         "{\"index\":0,\"id\":\"r1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}," ++
         "{\"index\":1,\"id\":\"e1\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{}\"}}," ++
@@ -456,8 +456,8 @@ test "agent core: writes batch with a hook before and after, bash alone, reads l
     try h.native.agent().prompt("go");
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings("edit edit bash read ", t.runs.items);
-    try testing.expectEqual(@as(u32, 1), t.before);
-    try testing.expectEqual(@as(u32, 1), t.after);
+    try testing.expectEqual(@as(u32, 2), t.before);
+    try testing.expectEqual(@as(u32, 2), t.after);
     // The results go back in call order.
     const results = h.native.history.items()[2].blocks;
     try testing.expectEqualStrings("r1", results[0].tool_result.call_id);
