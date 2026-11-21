@@ -733,9 +733,12 @@ test "providers bench: the body of a long session builds in under 13 ms at p50" 
 
 const Collector = struct {
     out: std.Io.Writer.Allocating,
-    abort: transport.Abort = .init(false),
+    abort: transport.Abort = .{},
     /// Sets the abort flag after this many content events (0: never).
     abort_after: u32 = 0,
+    /// Sets `signal` after this many content events (0: never), for a cancel from another thread.
+    signal_after: u32 = 0,
+    signal: std.Io.Event = .unset,
     content: u32 = 0,
 
     fn sink(collector: *Collector) transport.Sink {
@@ -747,7 +750,8 @@ const Collector = struct {
         collector.out.writer.print("{f}\n", .{event}) catch @panic("the test collector ran out of memory");
         if (!event.is_content()) return;
         collector.content += 1;
-        if (collector.content == collector.abort_after) collector.abort.store(true, .release);
+        if (collector.content == collector.abort_after) collector.abort.set(testing.io);
+        if (collector.content == collector.signal_after) collector.signal.set(testing.io);
     }
 };
 
@@ -894,4 +898,132 @@ test "providers transport: the abort flag stops the stream with one stop and no 
     const written = collector.out.written();
     try testing.expect(std.mem.endsWith(u8, written, "stop cancelled\n"));
     try testing.expectEqual(@as(usize, 1), count_of(written, "stop "));
+}
+
+/// The most time from a cancel on another thread to the end of the call.
+const CANCEL_NS_MAX: u64 = 100 * std.time.ns_per_ms;
+/// The longest wait for the fake server or the stream to be ready, so a failing test ends.
+const READY_MS_MAX: u32 = 5_000;
+
+const CallFuture = std.Io.Future(transport.Error!transport.Outcome);
+
+/// One call of FIXTURES[1], as a request task runs it.
+fn call_task(client: *std.http.Client, entry: *const Descriptor, collector: *Collector, options: transport.Options) transport.Error!transport.Outcome {
+    const request = request_of(entry, FIXTURES[1]);
+    return transport.call(client, testing.allocator, &request, entry, .{ .secret = "test-key" }, &collector.abort, collector.sink(), options);
+}
+
+/// Cancels a call from this thread when `ready` is set and checks that the call ends within
+/// CANCEL_NS_MAX with one `stop cancelled` and no event after it.
+fn expect_cancel(io: std.Io, calling: *CallFuture, collector: *Collector, ready: *std.Io.Event) !void {
+    try ready.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(READY_MS_MAX), .clock = .awake } });
+    const start = std.Io.Timestamp.now(io, .awake);
+    collector.abort.set(io);
+    const outcome = try calling.await(io);
+    const took: u64 = @intCast(@max(0, start.untilNow(io, .awake).toNanoseconds()));
+    try testing.expect(outcome.cancelled);
+    try testing.expect(took <= CANCEL_NS_MAX);
+    const written = collector.out.written();
+    try testing.expect(std.mem.endsWith(u8, written, "stop cancelled\n"));
+    try testing.expectEqual(@as(usize, 1), count_of(written, "stop "));
+}
+
+test "providers transport: a cancel during a blocked read stops the call within 100 ms" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const replies = [_]fake.Reply{.hang};
+    var server = try fake.Server.init(io, 0, &replies);
+    defer server.deinit(io, gpa);
+    var serving: ServeFuture = try io.concurrent(fake.Server.serve, .{ &server, io, gpa });
+    defer serving.cancel(io) catch |err| std.debug.print("fake server: {t}\n", .{err});
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var collector: Collector = .{ .out = .init(gpa) };
+    defer collector.out.deinit();
+    var url_buffer: [64]u8 = undefined;
+    var calling: CallFuture = try io.concurrent(call_task, .{ &client, descriptor.find("openai").?, &collector, transport.Options{ .base_url = server.url(&url_buffer) } });
+    defer _ = calling.cancel(io) catch {};
+    try expect_cancel(io, &calling, &collector, &server.hanging);
+    try testing.expectEqualStrings("stop cancelled\n", collector.out.written());
+    try serving.await(io);
+}
+
+test "providers transport: a cancel mid-stream stops the call within 100 ms" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const replies = [_]fake.Reply{.{ .recorded = STREAMS[1].bytes }};
+    var server = try fake.Server.init(io, 0, &replies);
+    defer server.deinit(io, gpa);
+    // The client waits in a read between frames when the cancel comes.
+    server.frame_delay_ms = 200;
+    var serving: ServeFuture = try io.concurrent(fake.Server.serve, .{ &server, io, gpa });
+    defer serving.cancel(io) catch |err| std.debug.print("fake server: {t}\n", .{err});
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var collector: Collector = .{ .out = .init(gpa), .signal_after = 1 };
+    defer collector.out.deinit();
+    var url_buffer: [64]u8 = undefined;
+    var calling: CallFuture = try io.concurrent(call_task, .{ &client, descriptor.find("anthropic").?, &collector, transport.Options{ .base_url = server.url(&url_buffer) } });
+    defer _ = calling.cancel(io) catch {};
+    try expect_cancel(io, &calling, &collector, &collector.signal);
+    try testing.expectEqual(@as(u32, 1), collector.content);
+    try serving.await(io);
+}
+
+test "providers transport: 40 sequential calls on one client open one connection" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const CALLS = 40;
+    const replies: [CALLS]fake.Reply = @splat(.{ .script = .{ .text = "ok" } });
+    var server = try fake.Server.init(io, 0, &replies);
+    defer server.deinit(io, gpa);
+    var serving: ServeFuture = try io.concurrent(fake.Server.serve, .{ &server, io, gpa });
+    defer serving.cancel(io) catch |err| std.debug.print("fake server: {t}\n", .{err});
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var url_buffer: [64]u8 = undefined;
+    const options: transport.Options = .{ .base_url = server.url(&url_buffer) };
+    for (0..CALLS) |_| {
+        var collector: Collector = .{ .out = .init(gpa) };
+        defer collector.out.deinit();
+        const outcome = try call_task(&client, descriptor.find("openai").?, &collector, options);
+        try testing.expect(!outcome.failed);
+        try testing.expectEqualStrings(STREAMS[3].events, collector.out.written());
+    }
+    // The client keeps the connection open: close it so the server's last read ends.
+    client.deinit();
+    client = .{ .allocator = gpa, .io = io };
+    try serving.await(io);
+    try testing.expectEqual(@as(u32, CALLS), server.served);
+    try testing.expectEqual(@as(u32, 1), server.accepted);
+}
+
+test "providers transport: a cancelled connection is not reused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const replies = [_]fake.Reply{ .hang, .{ .script = .{ .text = "ok" } } };
+    var server = try fake.Server.init(io, 0, &replies);
+    defer server.deinit(io, gpa);
+    var serving: ServeFuture = try io.concurrent(fake.Server.serve, .{ &server, io, gpa });
+    defer serving.cancel(io) catch |err| std.debug.print("fake server: {t}\n", .{err});
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var url_buffer: [64]u8 = undefined;
+    const options: transport.Options = .{ .base_url = server.url(&url_buffer) };
+    const entry = descriptor.find("openai").?;
+    var first: Collector = .{ .out = .init(gpa) };
+    defer first.out.deinit();
+    var calling: CallFuture = try io.concurrent(call_task, .{ &client, entry, &first, options });
+    defer _ = calling.cancel(io) catch {};
+    try expect_cancel(io, &calling, &first, &server.hanging);
+    try testing.expectEqual(@as(usize, 0), client.connection_pool.free_len);
+    var second: Collector = .{ .out = .init(gpa) };
+    defer second.out.deinit();
+    const outcome = try call_task(&client, entry, &second, options);
+    try testing.expectEqual(@as(u32, 1), outcome.attempts);
+    try testing.expectEqualStrings(STREAMS[3].events, second.out.written());
+    client.deinit();
+    client = .{ .allocator = gpa, .io = io };
+    try serving.await(io);
+    try testing.expectEqual(@as(u32, 2), server.accepted);
 }

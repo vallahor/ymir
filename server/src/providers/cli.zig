@@ -145,7 +145,7 @@ pub fn provider_check(init: std.process.Init, args: []const []const u8, out: *Wr
     const options: transport.Options = .{ .base_url = server.url(&fake_url_buffer) };
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
-    var abort: transport.Abort = .init(false);
+    var abort: transport.Abort = .{};
     var collector: Collector = .{ .out = out };
     const sink: transport.Sink = .{ .context = &collector, .function = Collector.receive };
     const credential: adapter.Credential = .{ .secret = "provider-check-key" };
