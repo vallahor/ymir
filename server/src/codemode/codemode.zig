@@ -37,6 +37,7 @@ const failure_module = @import("failure.zig");
 const hint_module = @import("hint.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
+const project_notes = @import("../harness/project_notes.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -62,6 +63,23 @@ pub const RAN_MAX: u32 = 8;
 pub const TOOLS_SHOWN: u32 = 12;
 /// The longest "what" of one call in the "already ran" list.
 pub const WHAT_MAX: u32 = 60;
+/// The time of one run, unless the host sets another.
+pub const TIMEOUT_MS: u32 = 300_000;
+/// The most the untimed calls (waits for a person or a worker) and the calls' own times add to
+/// one run's time in all.
+const UNTIMED_MAX_MS: i64 = 3_600_000;
+/// A bash call's own time (timeout=N, a job's wait=N) of COVER_MIN_MS or more moves the deadline
+/// to cover it and CALL_GRACE_MS. Shorter calls never move it: a loop of polls cannot keep a run
+/// alive.
+const COVER_MIN_MS: i64 = 60_000;
+const CALL_GRACE_MS: i64 = 30_000;
+/// The calls whose wait for a person or a worker adds to the run's time.
+const UNTIMED = std.StaticStringMap(void).initComptime(.{ .{"ask_user"}, .{"consult"}, .{"worker"}, .{"msg"}, .{"plan"} });
+/// The bytes of call arguments that may be live at once, and of results the script has not
+/// taken yet, as the run-limit text names them. The calls run one at a time and the JSON value
+/// limit (1 MiB) bounds the arguments of one call, so the call limit is the run limit that stops
+/// a run.
+pub const JOB_BYTES: usize = 16 << 20;
 
 /// The fields of a structured result that read its outcome.
 pub const OUTCOME_FIELDS = [_][]const u8{ "ok", "exit", "exit_code", "failures", "failed", "passed", "timed_out", "error", "results" };
@@ -92,8 +110,14 @@ pub const Prefetched = struct {
 };
 
 pub const Options = struct {
-    /// True: the run ends now (a cancel or a steer). Each call gets it too.
+    /// True: the run ends now (a cancel). Each call gets it too.
     stop: *const std.atomic.Value(bool),
+    /// True: a message came for the agent. Asked at each call: the run stops there, with its
+    /// output so far. Null: no steer reaches the run.
+    steered: ?*const std.atomic.Value(bool) = null,
+    /// The clock of the run's time limit; null: the run has no time limit.
+    io: ?std.Io = null,
+    timeout_ms: u32 = TIMEOUT_MS,
     prerun: ?Prerun = null,
     gate: ?Gate = null,
     /// The reads started while the arguments streamed. Their results are taken, not waited
@@ -110,10 +134,89 @@ pub const Options = struct {
     log_dir: []const u8 = "",
     /// The workspace files the trace of the run reads; null: the result has no trace.
     files: ?trace_module.Files = null,
+    /// The project folder whose `.ymir/notes.json` gives the hint lines of the nested calls;
+    /// "" or no `io`: none.
+    root: []const u8 = "",
+    /// Set once a result said that its script rewrote existing files whole: the note comes
+    /// once per session. Null: no note.
+    rewrite_noted: ?*std.atomic.Value(bool) = null,
 };
 
 /// A call that ended, for the failure summary or the "already ran" list.
 const Call = failure_module.Call;
+
+/// Why a run stopped before its end.
+const Stop = enum { cancelled, timed_out, steered, run_limit };
+
+/// The run's time limit, in milliseconds of the awake clock.
+const Clock = struct {
+    io: ?std.Io = null,
+    deadline: i64 = 0,
+    /// The latest deadline a call's own time may set: the start, the run's time and UNTIMED_MAX_MS.
+    limit: i64 = 0,
+    /// What the untimed calls added to the deadline, at most UNTIMED_MAX_MS.
+    extended: i64 = 0,
+
+    fn start(options: Options) Clock {
+        const io = options.io orelse return .{};
+        const deadline = now_ms(io) + options.timeout_ms;
+        return .{ .io = io, .deadline = deadline, .limit = deadline + UNTIMED_MAX_MS };
+    }
+
+    fn now_ms(io: std.Io) i64 {
+        return std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    }
+
+    fn passed(clock: *const Clock) bool {
+        const io = clock.io orelse return false;
+        return now_ms(io) > clock.deadline;
+    }
+
+    /// A bash call that names its own time of COVER_MIN_MS or more gets it: the deadline moves
+    /// to cover it and CALL_GRACE_MS, at most to `limit`. A background start returns at once.
+    fn cover(clock: *Clock, arena: Allocator, args_json: []const u8) Allocator.Error!void {
+        const io = clock.io orelse return;
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        if (parsed != .object) return;
+        if (parsed.object.get("background")) |b| {
+            if (b == .bool and b.bool) return;
+        }
+        var own: f64 = 0;
+        for ([_][]const u8{ "timeout", "wait" }) |key| {
+            const field = parsed.object.get(key) orelse continue;
+            switch (field) {
+                .integer => |i| own = @max(own, @as(f64, @floatFromInt(i))),
+                .float => |f| own = @max(own, f),
+                else => {},
+            }
+        }
+        const own_ms: i64 = @intFromFloat(@max(0, @min(own * 1000, @as(f64, @floatFromInt(UNTIMED_MAX_MS)))));
+        if (own_ms < COVER_MIN_MS) return;
+        clock.deadline = @max(clock.deadline, @min(now_ms(io) + own_ms + CALL_GRACE_MS, clock.limit));
+    }
+
+    /// An untimed call took `ms`: the deadline moves by it, at most UNTIMED_MAX_MS in all.
+    fn add_untimed(clock: *Clock, ms: i64) void {
+        const added = @min(@max(ms, 0), UNTIMED_MAX_MS - clock.extended);
+        assert(added >= 0);
+        clock.extended += added;
+        clock.deadline += added;
+    }
+
+    /// The time since `from`, for an untimed call; 0 without a clock.
+    fn since(clock: *const Clock, from: i64) i64 {
+        const io = clock.io orelse return 0;
+        return now_ms(io) - from;
+    }
+
+    fn mark(clock: *const Clock) i64 {
+        const io = clock.io orelse return 0;
+        return now_ms(io);
+    }
+};
 
 /// A call whose outcome was not the expected one, waiting for the next call with an effect.
 const Miss = struct {
@@ -162,16 +265,25 @@ const Runner = struct {
     catalog_global: bool = true,
     /// The trace of the calls with effects; null: off (Options.files).
     trace: ?trace_module.Trace = null,
-    /// The run reached its limit of calls: the report lists the calls, not a summary.
-    calls_limit: bool = false,
+    /// Why the run stopped; null: it did not stop. host_stop ends the run once it is set.
+    stop: ?Stop = null,
+    /// The run limit that stopped the run (`stop` run_limit), and where it stopped.
+    limit_err: []const u8 = "",
+    stop_at: []const u8 = "",
+    clock: Clock = .{},
     /// The top-level statements of the script, for the failure summary; empty: not known.
     statements: []const failure_module.Stmt = &.{},
     /// The navigation lines of the calls, each once, at most NAV_LINES_MAX: after the output.
     navs: std.ArrayList([]const u8) = .empty,
+    /// The project's hint lines of the calls, each once, at most HINT_LINES_MAX: after the
+    /// navigation lines.
+    hints: std.ArrayList([]const u8) = .empty,
 };
 
 /// The navigation lines one run shows.
 const NAV_LINES_MAX: usize = 4;
+/// The project's hint lines one run shows.
+const HINT_LINES_MAX: usize = 4;
 
 /// The bytes store takes in one run, keys and values.
 const STORE_BYTES_MAX: usize = 4 << 20;
@@ -191,9 +303,7 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
     if (!try parser.parse(source, .{})) {
         const message = parser.err().message;
         const body = if (message.len > 0) message else "the script does not parse";
-        var refused = try refusal(arena, "syntax error: no code ran", body, source.len);
-        refused.text = try syntax_text(arena, refused.text, source, body, catalog);
-        return read_ahead(arena, refused, options.prefetched);
+        return read_ahead(arena, try syntax_refusal(arena, source, body, catalog), options.prefetched);
     }
     const tools = catalog.list();
     const names = try arena.alloc([]const u8, tools.len);
@@ -206,7 +316,7 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
         const refused = try check.check(check.context, arena, calls);
         if (refused.len > 0) return read_ahead(arena, try refusal(arena, "", refused, source.len), options.prefetched);
     }
-    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source), .trace = trace_of(options), .statements = try failure_module.statements(arena, &parser.ast, catalog) };
+    var runner: Runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .catalog_global = names_catalog(source), .trace = trace_of(options), .clock = .start(options), .statements = try failure_module.statements(arena, &parser.ast, catalog) };
     const host: lua_host.Host = .{ .ctx = &runner, .vtable = &HOST_VTABLE };
     const end = engine.run_tree(gpa, host, parser.ast, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &runner, .check = check_names, .notes = true }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -268,7 +378,7 @@ pub fn stream_run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: lu
     const tools = catalog.list();
     const names = try arena.alloc([]const u8, tools.len);
     for (tools, names) |tool, *name| name.* = tool.name;
-    s.* = .{ .runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .trace = trace_of(options) }, .hold = hold, .names = names };
+    s.* = .{ .runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools, .trace = trace_of(options), .clock = .start(options) }, .hold = hold, .names = names };
     const host: lua_host.Host = .{ .ctx = &s.runner, .vtable = &HOST_VTABLE };
     const gate: engine.StreamGate = .{ .context = s, .check = stream_check };
     s.end = engine.run_streamed(gpa, host, source, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &s.runner, .notes = true }, gate) catch |e| switch (e) {
@@ -330,11 +440,7 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
     runner.arena = arena;
     if (s.end.syntax_error) {
         const body = if (runner.err.len > 0) runner.err else "the script does not parse";
-        if (s.end.statements == 0) {
-            var refused = try refusal(arena, "syntax error: no code ran", body, source.len);
-            refused.text = try syntax_text(arena, refused.text, source, body, runner.catalog);
-            return refused;
-        }
+        if (s.end.statements == 0) return syntax_refusal(arena, source, body, runner.catalog);
         runner.failure_head = "syntax error: the statements before it ran";
         const hint = try slip.hint(arena, source);
         if (hint.len > 0) runner.err = try std.fmt.allocPrint(arena, "{s}\nhint: {s}", .{ body, hint });
@@ -352,6 +458,23 @@ fn refusal(arena: Allocator, head: []const u8, body: []const u8, code_bytes: usi
     const text = if (head.len > 0) try std.fmt.allocPrint(arena, "[{s}]\n{s}", .{ head, body }) else body;
     const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":0,\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d}}}", .{ code_bytes, text.len, error_line(body) });
     return .{ .text = text, .details_json = details, .failed = true };
+}
+
+/// A script that does not parse: the error, the hint and the lines it names. The details name
+/// the error's line and the line of a bracket it left open.
+fn syntax_refusal(arena: Allocator, source: []const u8, body: []const u8, catalog: Catalog) Allocator.Error!Result {
+    const line = error_line(body);
+    const open = open_line(source, body, line);
+    const text = try syntax_text(arena, try std.fmt.allocPrint(arena, "[syntax error: no code ran]\n{s}", .{body}), source, body, open, line, catalog);
+    const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":0,\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d},\"open_line\":{d}}}", .{ source.len, text.len, line, open });
+    return .{ .text = text, .details_json = details, .failed = true };
+}
+
+/// The line of the `{` or `(` a syntax error at line `line` left open; 0: none.
+fn open_line(source: []const u8, message: []const u8, line: u32) u32 {
+    if (line == 0) return 0;
+    const bracket = hint_module.open_bracket(source, message) orelse return 0;
+    return hint_module.line_at(source, bracket.at);
 }
 
 /// A refused script whose reads started while its arguments streamed: the text names them.
@@ -400,9 +523,19 @@ fn keep_out(runner: *Runner, kind: lua_host.Kind, raw: []const u8) Allocator.Err
     }
 }
 
+/// True once the run must end: a reason set already, the host's cancel or the time is up.
 fn host_stop(context: *anyopaque) bool {
     const runner: *Runner = @ptrCast(@alignCast(context));
-    return runner.options.stop.load(.acquire);
+    if (runner.stop != null) return true;
+    if (runner.options.stop.load(.acquire)) {
+        runner.stop = .cancelled;
+        return true;
+    }
+    if (runner.clock.passed()) {
+        runner.stop = .timed_out;
+        return true;
+    }
+    return false;
 }
 
 /// load(key): the JSON text store kept under key in this run.
@@ -558,6 +691,36 @@ fn keep_nav(runner: *Runner, nav: []const u8) Allocator.Error!void {
     try runner.navs.append(runner.arena, try runner.arena.dupe(u8, nav));
 }
 
+/// Keeps the lines of `text` for the end of the run: each line once, at most HINT_LINES_MAX.
+fn keep_hints(runner: *Runner, text: []const u8) Allocator.Error!void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    next: while (lines.next()) |line| {
+        if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
+        for (runner.hints.items) |kept| {
+            if (std.mem.eql(u8, kept, line)) continue :next;
+        }
+        if (runner.hints.items.len >= HINT_LINES_MAX) return;
+        try runner.hints.append(runner.arena, try runner.arena.dupe(u8, line));
+    }
+}
+
+/// `text` and then `lines`, one per line.
+fn with_lines(arena: Allocator, text: []const u8, lines: []const []const u8) Allocator.Error![]const u8 {
+    if (lines.len == 0) return text;
+    const joined = try std.mem.join(arena, "\n", lines);
+    return std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, text, "\n"), "\n", joined });
+}
+
+/// `text` with the rewrite note when the script's writes replaced 2 or more existing files
+/// whole: once per session (Options.rewrite_noted).
+fn rewrite_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
+    const noted = runner.options.rewrite_noted orelse return text;
+    const t = if (runner.trace) |*t| t else return text;
+    const n = try t.overwritten(runner.arena);
+    if (n < 2 or noted.swap(true, .acq_rel)) return text;
+    return std.fmt.allocPrint(runner.arena, "{s}\n\nnote: this script rewrote {d} existing files whole. For one change in many files, replace_all{{find=..., with=..., glob={{\"src/**/*.c\",\"docs/**/*.md\"}}, regex=true, expect=N}} finds them, checks the count and writes only the changed ones; a moved folder: git mv first.", .{ text, n });
+}
+
 /// One catalog call of the script or of a helper: the outcome gate before an effect, the call
 /// limit, the stop, the call, and its line in the "already ran" list.
 fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool, effect: catalog_module.Effect, expect: Expect) LuaFailure!Result {
@@ -565,16 +728,24 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
         try outcome_gate(ev, runner, name);
         runner.effect_ran = true;
     }
-    if (runner.calls.items.len >= runner.options.calls_max) {
-        ev.unsupported = true;
-        runner.calls_limit = true;
-        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "the run made {d} tool calls, the limit of one run; split the work into more runs", .{runner.calls.items.len}));
+    try eval.check_stop(ev, 0);
+    // A steer reaches a running script at its next call: the run stops with its output so far.
+    if (runner.options.steered) |steered| {
+        if (steered.load(.acquire)) runner.stop = .steered;
+    }
+    if (runner.stop == null and runner.calls.items.len >= runner.options.calls_max) {
+        runner.limit_err = try std.fmt.allocPrint(runner.arena, "tool call limit ({d})", .{runner.options.calls_max});
+        runner.stop = .run_limit;
+        runner.stop_at = try stop_position(runner.arena, runner.calls.items, name, args_json);
     }
     try eval.check_stop(ev, 0);
+    if (std.mem.eql(u8, name, "bash")) try runner.clock.cover(ev.arena, args_json);
     var traced: ?u32 = null;
     if (runner.trace) |*t| traced = try t.call_start(runner.arena, at_of(ev), name, try call_path(runner.arena, args_json), effect == .read);
     runner.gate_refused = false;
+    const untimed_from = runner.clock.mark();
     const result = try call_catalog(ev, runner, name, args_json, structured);
+    if (UNTIMED.has(name)) runner.clock.add_untimed(runner.clock.since(untimed_from));
     if (traced) |i| {
         const t = &runner.trace.?;
         try t.call_end(runner.arena, i, result.failed);
@@ -582,6 +753,9 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     if (result.nav.len > 0) try keep_nav(runner, result.nav);
+    if (runner.options.root.len > 0) {
+        if (runner.options.io) |io| try keep_hints(runner, try project_notes.hint(runner.arena, io, runner.options.root, name, args_json, result.text, result.failed));
+    }
     const owned_name = try runner.arena.dupe(u8, name);
     try runner.calls.append(runner.arena, .{
         .name = owned_name,
@@ -751,12 +925,14 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     const args_json = if (fields.kind == .nil) "{}" else try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, fields, 0)}));
     // Without a Coordination interface, the catalog's coordination tool of the same name
     // (a session runner's start, msg, wait, ...) serves the helper, through the gate.
+    const untimed_from = runner.clock.mark();
     const result = if (runner.options.coordination) |link|
         try link.call(link.context, ev.arena, helper, args_json, runner.options.stop)
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, args_json, true)
     else
         return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "{s}: not available in this server yet", .{name}));
+    if (UNTIMED.has(name)) runner.clock.add_untimed(runner.clock.since(untimed_from));
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     if (result.failed) return eval.throw_at_caller(ev, result.text);
     if (helper == .claim) return claim_result(ev, result);
@@ -1145,12 +1321,7 @@ fn tool_names(arena: Allocator, catalog: Catalog) Allocator.Error![]const []cons
 
 /// The text of a script that did not parse: `text`, the hint, then the lines the error names
 /// (the line of a bracket left open, and the error's line): the model and the client see where.
-fn syntax_text(arena: Allocator, text: []const u8, source: []const u8, message: []const u8, catalog: Catalog) Allocator.Error![]const u8 {
-    const line = error_line(message);
-    var open: u32 = 0;
-    if (line > 0) {
-        if (hint_module.open_bracket(source, message)) |bracket| open = hint_module.line_at(source, bracket.at);
-    }
+fn syntax_text(arena: Allocator, text: []const u8, source: []const u8, message: []const u8, open: u32, line: u32, catalog: Catalog) Allocator.Error![]const u8 {
     var w: std.ArrayList(u8) = .empty;
     try w.appendSlice(arena, text);
     // A slip hint is proven by the fixed script; the other rules read the message and the text.
@@ -1166,7 +1337,7 @@ fn syntax_text(arena: Allocator, text: []const u8, source: []const u8, message: 
 fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_module.Failure {
     const calls = runner.calls.items;
     const stmts = runner.statements;
-    if (calls.len == 0 or stmts.len == 0 or runner.calls_limit) return null;
+    if (calls.len == 0 or stmts.len == 0) return null;
     var failed: u32 = 0;
     if (tool_failed) {
         var i = calls.len;
@@ -1200,6 +1371,18 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
     return .{ .failed = failed, .calls = calls, .not_run = not_run.items, .stopped = stmts[at].line, .edited = edited.items };
 }
 
+/// Where a run limit stopped the script, at the refused call `name`, and how to go on: the
+/// calls that ran, and how many of them were calls of the same tool.
+fn stop_position(arena: Allocator, calls: []const Call, name: []const u8, args_json: []const u8) Allocator.Error![]const u8 {
+    var same: usize = 0;
+    for (calls) |call| {
+        if (std.mem.eql(u8, call.name, name)) same += 1;
+    }
+    const what = try call_what(arena, args_json);
+    const call = if (what.len > 0) try std.fmt.allocPrint(arena, "{s} {s}", .{ name, what }) else name;
+    return std.fmt.allocPrint(arena, "stopped at call {d} ({s}): {d} calls ran, {d} of them {s}; the text above is kept. Continue in a new run with the rest: a loop with one {s} per item did {d} items, so skip them (for i, x in ipairs(list) do if i > {d} then ... end end)", .{ calls.len + 1, call, calls.len, same, name, name, same, same });
+}
+
 /// Why the statements after the end did not run.
 fn why_not_run(end: engine.End) []const u8 {
     return switch (end) {
@@ -1224,15 +1407,18 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
         try part(&w, arena, "", try std.fmt.allocPrint(arena, "[outcome] line {d}: {s}", .{ miss.line, miss.text }));
     }
     var line: u32 = 0;
+    var open: u32 = 0;
     var ending: trace_module.Ending = .{ .why = why_not_run(end) };
     switch (end) {
         .done, .exited => {},
         .failed => {
             const tool_failed = runner.failed_tool.len > 0 and std.mem.eql(u8, runner.err, runner.failed_err);
+            const syntax = std.mem.startsWith(u8, runner.failure_head, "syntax error");
             if (tool_failed) {
                 try part(&w, arena, try std.fmt.allocPrint(arena, "tool error: {s}", .{runner.failed_tool}), runner.err);
             } else {
                 line = error_line(runner.err);
+                if (syntax) open = open_line(source, runner.err, line);
                 const message = try support_json.valid_utf8(arena, runner.err) orelse runner.err;
                 try part(&w, arena, runner.failure_head, if (message.len > 0) message else "the script failed");
             }
@@ -1242,7 +1428,7 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
                 if (hint.len > 0) try w.print(arena, "\nhint: {s}", .{hint});
             }
             if (line > 0 and std.mem.find(u8, runner.err, try std.fmt.allocPrint(arena, "\n> {d:>4} | ", .{line})) == null) {
-                try w.appendSlice(arena, try hint_module.error_excerpt(arena, source, 0, line));
+                try w.appendSlice(arena, try hint_module.error_excerpt(arena, source, open, line));
             }
             if (try failure_of(runner, tool_failed)) |f| {
                 var out: std.Io.Writer.Allocating = .init(arena);
@@ -1257,18 +1443,41 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
             } else {
                 const ran = try ran_list(arena, runner.calls.items);
                 if (ran.len > 0) try w.print(arena, "\n{s}", .{ran});
+                const not_run = try failure_module.not_run_line(arena, source, runner.err, runner.calls.items.len, tool_failed, RAN_MAX);
+                if (!syntax and not_run.len > 0) try w.print(arena, "\n{s}", .{not_run});
             }
         },
-        .stopped => try part(&w, arena, "stopped", "cancelled"),
+        .stopped => {
+            const why = runner.stop orelse .cancelled;
+            try part(&w, arena, "stopped", switch (why) {
+                .steered => "steered: a message came for you; it joins your conversation now",
+                .timed_out => try std.fmt.allocPrint(arena, "timed out after {d} s (the script's limit; a call's own timeout=N or seconds=N extends it, up to 1 h)", .{runner.options.timeout_ms / 1000}),
+                .cancelled => "cancelled",
+                // The calls run one at a time: a result is taken when its call ends, so no
+                // result bytes wait.
+                .run_limit => try std.fmt.allocPrint(arena, "{s} (a limit of one run: {d} tool calls, {d} MiB of call arguments and {d} MiB of results the script has not taken yet; this run made {d} calls, with {d} KiB of results not taken; split the work into more runs)", .{ runner.limit_err, runner.options.calls_max, JOB_BYTES >> 20, JOB_BYTES >> 20, runner.calls.items.len, 0 }),
+            });
+            if (why == .run_limit and runner.stop_at.len > 0) try w.print(arena, "\n{s}", .{runner.stop_at});
+            // A limit stopped the run: what was done and what was not.
+            if (why == .timed_out or why == .run_limit) {
+                if (why == .run_limit) {
+                    const hint = try hint_module.hint_for(arena, source, runner.limit_err, try tool_names(arena, runner.catalog));
+                    if (hint.len > 0) try w.print(arena, "\nhint: {s}", .{hint});
+                }
+                const ran = try ran_list(arena, runner.calls.items);
+                if (ran.len > 0) try w.print(arena, "\n{s}", .{ran});
+                const not_run = try failure_module.not_run_line(arena, source, "", runner.calls.items.len, true, RAN_MAX);
+                if (not_run.len > 0) try w.print(arena, "\n{s}", .{not_run});
+            }
+        },
     }
     // The trace comes before the navigation lines: they point past the run.
     if (runner.trace) |*t| try part(&w, arena, "", try t.text(arena, ending));
     var text: []const u8 = if (w.items.len == 0) "(no output)" else w.items;
-    if (runner.navs.items.len > 0) {
-        const navs = try std.mem.join(arena, "\n", runner.navs.items);
-        text = try std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, text, "\n"), "\n", navs });
-    }
-    const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d}}}", .{ runner.calls.items.len, code_bytes, text.len, line });
+    text = try rewrite_note(runner, text);
+    text = try with_lines(arena, text, runner.navs.items);
+    text = try with_lines(arena, text, runner.hints.items);
+    const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d},\"open_line\":{d}}}", .{ runner.calls.items.len, code_bytes, text.len, line, open });
     return .{ .text = text, .details_json = details, .failed = end != .done, .nested = runner.nested.items };
 }
 

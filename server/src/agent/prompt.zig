@@ -6,15 +6,16 @@
 //!
 //! The prefix pin keeps the bytes of the first request's head, tail and tool schemas, so later
 //! requests send the same prefix and the provider's cache keeps it. The pin adopts a fresh
-//! prefix only when the tools, a user part or the model change, after a fold or a rewind, when
-//! the cache went cold, or when there is no pin. A change of code text alone (a tool
-//! description, the head text, the date line) keeps the pin. Text after the pin (the policy
+//! prefix only when the tools, a user part, the codemode preference or the model change, after a
+//! fold or a rewind, when the cache went cold, or when there is no pin. A change of code text
+//! alone (a tool description, the head text, the date line) keeps the pin. Text after the pin (the policy
 //! block, context plugin text, notices) never enters the cached head.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
 const codec = @import("../wire/codec.zig");
+const description = @import("../codemode/description.zig");
 
 const Writer = std.Io.Writer;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -137,7 +138,7 @@ pub const Record = struct {
     model: []const u8,
     /// The user digest in hex.
     user: []const u8,
-    /// The codemode preference (no preference exists yet: always false).
+    /// The codemode preference the descriptions were built with.
     preferred: bool = false,
     /// The system text after the head (the tail).
     system: []const u8,
@@ -152,7 +153,19 @@ pub const Prefix = struct {
     head: []const u8,
     tail: []const u8,
     tools: []const types.ToolSchema,
+    /// The codemode preference the descriptions were built with (`preferred_of`).
+    preferred: bool = false,
 };
+
+/// The codemode preference the tool descriptions were built with: the codemode description starts
+/// with the preference head. The head, not the whole text: the tools mode `codemode` drops the
+/// direct clause from its middle. False without a codemode tool.
+pub fn preferred_of(tools: []const types.ToolSchema) bool {
+    for (tools) |tool| {
+        if (std.mem.eql(u8, tool.name, "codemode")) return std.mem.startsWith(u8, tool.description, description.PREFERENCE_HEAD);
+    }
+    return false;
+}
 
 /// A pin: its own copy of the prefix bytes.
 pub const Pin = struct {
@@ -162,6 +175,7 @@ pub const Pin = struct {
     head: []const u8 = "",
     tail: []const u8 = "",
     tools: []types.ToolSchema = &.{},
+    preferred: bool = false,
 
     pub fn deinit(pin: *Pin) void {
         pin.arena.deinit();
@@ -176,6 +190,7 @@ pub const Pin = struct {
         const arena = pin.arena.allocator();
         pin.model = try arena.dupe(u8, prefix.model);
         pin.user = prefix.user;
+        pin.preferred = prefix.preferred;
         pin.head = try arena.dupe(u8, prefix.head);
         pin.tail = try arena.dupe(u8, prefix.tail);
         pin.tools = try arena.alloc(types.ToolSchema, prefix.tools.len);
@@ -196,6 +211,7 @@ pub const Pin = struct {
             .v = PIN_VERSION,
             .model = pin.model,
             .user = &hex,
+            .preferred = pin.preferred,
             .system = pin.tail,
             .head = pin.head,
             .tools = tools_buffer[0..pin.tools.len],
@@ -232,6 +248,7 @@ pub const Pin = struct {
             .head = record.head,
             .tail = record.system,
             .tools = tools_buffer[0..record.tools.len],
+            .preferred = record.preferred,
         });
     }
 };
@@ -248,7 +265,7 @@ pub const Facts = struct {
 pub fn decide(pin: ?*const Pin, fresh: Prefix, facts: Facts) ?Why {
     const held = pin orelse return .new;
     if (!same_tools(held.tools, fresh.tools)) return .tools;
-    if (!std.mem.eql(u8, &held.user, &fresh.user)) return .user;
+    if (!std.mem.eql(u8, &held.user, &fresh.user) or held.preferred != fresh.preferred) return .user;
     if (!std.mem.eql(u8, held.model, fresh.model)) return .model;
     if (facts.rewritten) return .rewrite;
     if (facts.since_last_ms) |since| {
@@ -306,6 +323,10 @@ test "agent prompt: the pin keeps code text changes and adopts the six causes" {
     changed = fresh;
     changed.user = user_digest(.{ .cwd = "/q", .date = "" });
     try testing.expectEqual(Why.user, decide(&pin, changed, .{}).?);
+    // A preference change adopts as a user part does.
+    changed = fresh;
+    changed.preferred = true;
+    try testing.expectEqual(Why.user, decide(&pin, changed, .{}).?);
     changed = fresh;
     changed.model = "n";
     try testing.expectEqual(Why.model, decide(&pin, changed, .{}).?);
@@ -323,6 +344,25 @@ test "agent prompt: the pin keeps code text changes and adopts the six causes" {
     try testing.expectEqualStrings("T", loaded.tail);
     try testing.expectEqualStrings("bash", loaded.tools[0].name);
     try testing.expect(decide(&loaded, fresh, .{}) == null);
+    var preferred_pin = try Pin.of(testing.allocator, changed_preferred: {
+        var p = fresh;
+        p.preferred = true;
+        break :changed_preferred p;
+    });
+    defer preferred_pin.deinit();
+    out.clearRetainingCapacity();
+    try preferred_pin.write_record(&out.writer);
+    var preferred_loaded = (try Pin.of_record(testing.allocator, out.written())).?;
+    defer preferred_loaded.deinit();
+    try testing.expect(preferred_loaded.preferred);
     try testing.expect(try Pin.of_record(testing.allocator, "{\"v\":1}") == null);
     try testing.expect(try Pin.of_record(testing.allocator, "not json") == null);
+}
+
+test "agent prompt: the preference is read from the head of the codemode description" {
+    const on = [_]types.ToolSchema{ .{ .name = "bash", .description = description.PREFERENCE_HEAD, .schema = "{}" }, .{ .name = "codemode", .description = description.PREFERENCE_HEAD ++ "Harness", .schema = "{}" } };
+    const off = [_]types.ToolSchema{.{ .name = "codemode", .description = "Harness: " ++ description.PREFERENCE_HEAD, .schema = "{}" }};
+    try testing.expect(preferred_of(&on));
+    try testing.expect(!preferred_of(&off));
+    try testing.expect(!preferred_of(on[0..1]));
 }

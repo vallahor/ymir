@@ -69,6 +69,8 @@ pub const AgentTool = struct {
     secrets: ?*const secret_mask.Known = null,
     /// The workspace a run's trace reads; null: the results have no trace.
     workspace: ?trace_module.Workspace = null,
+    /// A result said that its script rewrote existing files whole: once per session.
+    rewrite_noted: std.atomic.Value(bool) = .init(false),
     /// The calls whose arguments stream. The agent sends the deltas of one answer before it
     /// runs the answer's calls, on one thread at a time: no lock.
     streams: [STREAMS_MAX]Streaming = @splat(.{}),
@@ -137,6 +139,8 @@ pub const AgentTool = struct {
             .checks = tool.checks,
             .log_dir = tool.log_dir,
             .files = tool.files(),
+            .root = tool.root(),
+            .rewrite_noted = &tool.rewrite_noted,
         };
         // No memory for the early reads: the call still runs whole at its end.
         pick.stream = stream_module.Stream.create(tool.gpa, tool.io, tool.catalog, config) catch |err| switch (err) {
@@ -152,6 +156,12 @@ pub const AgentTool = struct {
     fn files(tool: *AgentTool) ?trace_module.Files {
         if (tool.workspace) |*workspace| return workspace.files();
         return null;
+    }
+
+    /// The workspace folder: its `.ymir/notes.json` gives the hint lines; "": none.
+    fn root(tool: *const AgentTool) []const u8 {
+        if (tool.workspace) |workspace| return workspace.root;
+        return "";
     }
 
     fn schemas(_: *anyopaque) []const types.ToolSchema {
@@ -187,6 +197,8 @@ pub const AgentTool = struct {
         }
         const result = codemode.run(tool.gpa, arena, tool.catalog, args.code, .{
             .stop = stop,
+            .steered = call.steered,
+            .io = tool.io,
             .prerun = tool.prerun,
             .gate = .{ .context = tool, .check = gate_check },
             .coordination = tool.coordination,
@@ -194,6 +206,8 @@ pub const AgentTool = struct {
             .log_dir = tool.log_dir,
             .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
             .files = tool.files(),
+            .root = tool.root(),
+            .rewrite_noted = &tool.rewrite_noted,
         }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
         const text = tool.capped(arena, call.id, result.text) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
         return .{ .text = text, .is_error = result.failed, .details = result.details_json, .nested = result.nested };

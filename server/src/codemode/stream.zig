@@ -77,6 +77,10 @@ pub const Config = struct {
     log_dir: []const u8 = "",
     /// The workspace files the run's trace reads; null: no trace.
     files: ?trace_module.Files = null,
+    /// The project folder of the hint lines (codemode Options.root).
+    root: []const u8 = "",
+    /// The session's rewrite note was given (codemode Options.rewrite_noted).
+    rewrite_noted: ?*std.atomic.Value(bool) = null,
 };
 
 /// The JSON `{"code":"..."}` of a codemode call, decoded as its bytes arrive.
@@ -353,7 +357,7 @@ pub const Stream = struct {
     fn run_main(stream: *Stream) void {
         const source: lexer.Source = .{ .context = stream, .more = more };
         const hold: codemode.Hold = .{ .context = stream, .check = held, .reads = held_reads };
-        const options: codemode.Options = .{ .stop = &stream.stop, .prerun = stream.config.prerun, .gate = stream.config.gate, .coordination = stream.config.coordination, .checks = stream.config.checks, .log_dir = stream.config.log_dir, .files = stream.config.files };
+        const options: codemode.Options = .{ .stop = &stream.stop, .io = stream.io, .prerun = stream.config.prerun, .gate = stream.config.gate, .coordination = stream.config.coordination, .checks = stream.config.checks, .log_dir = stream.config.log_dir, .files = stream.config.files, .root = stream.config.root, .rewrite_noted = stream.config.rewrite_noted };
         codemode.stream_run(stream.gpa, stream.run_memory.allocator(), stream.catalog, source, options, hold, &stream.run) catch |e| switch (e) {
             error.OutOfMemory => stream.run_failed = true,
         };

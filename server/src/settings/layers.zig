@@ -131,6 +131,7 @@ fn valid_document(document: *const Document, setting: *const table.Setting) bool
             return true;
         },
         .positive_integer => return tag == .integer and document.integer(root) >= 1,
+        .boolean => return tag == .true or tag == .false,
     }
 }
 
@@ -572,6 +573,13 @@ comptime {
     for (table.ON_OFF ++ table.OFF_ON ++ table.SANDBOX_VALUES) |text| assert(std.meta.stringToEnum(OnOff, text) != null);
 }
 
+/// The `codemode_preferred` setting: true unless the layer in force sets false.
+pub fn codemode_preferred(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!bool {
+    const merged = try merge(gpa, stack, "codemode_preferred");
+    // merge gives only true or false.
+    return !std.mem.eql(u8, std.mem.trim(u8, merged.value.?, &std.ascii.whitespace), "false");
+}
+
 /// The `codemode_stream` setting as the stream's mode. `env_value` (YMIR_CODEMODE_STREAM)
 /// overrides it when it names a mode.
 pub fn codemode_stream(gpa: std.mem.Allocator, stack: *const Stack, env_value: ?[]const u8) std.mem.Allocator.Error!StreamMode {
@@ -647,7 +655,8 @@ fn narrowable(key: table.Key) ?Narrowable {
         .sandbox_net => .sandbox_net,
         .sandbox_bash => .sandbox_bash,
         .model, .fallback, .thinking, .context, .tools_mode, .tools_mode_models, .net_allow, .policy => null,
-        .secret_grants, .policy_grants, .env, .secrets, .roots_file, .codemode_stream, .effort_escalate => null,
+        .secret_grants, .policy_grants, .env, .secrets, .roots_file, .codemode_stream, .codemode_preferred => null,
+        .effort_escalate => null,
         .session_start, .claim_policy, .checks, .gate, .share_policy, .review_risky, .review_model => null,
         .review_timeout, .languages, .test_parsers, .auto_download => null,
     };
@@ -826,6 +835,20 @@ test "settings merge: codemode stream" {
     stack.set(.session, .{ .members = &.{.{ .key = "codemode_stream", .value = "\"fast\"" }} });
     try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, null));
     try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "codemode_stream", "\"fast\""));
+}
+
+test "settings merge: codemode preferred" {
+    const gpa = testing.allocator;
+    var stack = empty_stack();
+    try testing.expect(try codemode_preferred(gpa, &stack));
+    stack.set(.global, .{ .members = &.{.{ .key = "codemode_preferred", .value = "false" }} });
+    try testing.expect(!try codemode_preferred(gpa, &stack));
+    // A value that is not a boolean is refused: the layer below holds.
+    stack.set(.session, .{ .members = &.{.{ .key = "codemode_preferred", .value = "\"on\"" }} });
+    try testing.expect(!try codemode_preferred(gpa, &stack));
+    stack.set(.session, .{ .members = &.{.{ .key = "codemode_preferred", .value = "true" }} });
+    try testing.expect(try codemode_preferred(gpa, &stack));
+    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "codemode_preferred", "1"));
 }
 
 test "settings merge: tools mode" {

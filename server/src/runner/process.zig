@@ -40,6 +40,8 @@ const Clock = @import("../clock.zig").Clock;
 const lifeline = @import("../platform/lifeline.zig");
 const Harness = @import("../harness/harness.zig").Harness;
 const agent_tools = @import("../harness/agent_tools.zig");
+const project_notes = @import("../harness/project_notes.zig");
+const notes_module = @import("../agent/notes.zig");
 const procs_module = @import("../harness/procs.zig");
 const spill_module = @import("../harness/spill.zig");
 const tools_module = @import("../agent/tools.zig");
@@ -64,6 +66,8 @@ const worker_db = @import("../workers/db.zig");
 const worker_wire = @import("../workers/wire.zig");
 const limit_module = @import("../workers/limit.zig");
 const WorkerRun = @import("../workers/run.zig").Run;
+const worker_status = @import("../workers/status.zig");
+const description = @import("../codemode/description.zig");
 const Coordination = @import("coordination.zig").Coordination;
 const oracle_seed = @import("oracle_seed.zig");
 const worker_tools = @import("../workers/tools.zig");
@@ -483,6 +487,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     if (price_db) |db| db_pricer = .{ .db = db, .gpa = gpa };
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
+    gate.guide_on = section_on;
     const wants_fake = backend == .fake;
     // File undo: the main session's snapshots on the turn loop's hooks. It outlives the agent,
     // whose task thread calls the hooks.
@@ -514,6 +519,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     models.registry = &plugins.registry;
     models.tools = session_catalog.tools();
     models.set_gate(gate.agent_gate());
+    // The project's own hints join the results: `.ymir/notes.json` of the launch folder.
+    var project_source: project_notes.Source = .{ .io = io, .root = launch };
+    models.notes = project_source.sources();
     // The model at the start; the runner gives the model in force again before each turn.
     const start_model = parsed.model orelse start_model: {
         const value = try settings_layers.merge(arena, &loaded.stack, "model");
@@ -540,7 +548,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // claude-subscription strategy, else in the claude child. A plugin reload settles the
     // route again at the next turn.
     var backend_agent: claude_module.BackendAgent = .{ .native = models.agent(), .claude = &claude_agent, .registry = &plugins.registry };
-    var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on, .grammars = &session_catalog.store };
+    var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on, .grammars = &session_catalog.store, .catalog = &session_catalog };
     // A worker's session events go to its session.db only; its stdout has the end line.
     var discard_buffer: [256]u8 = undefined;
     var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
@@ -564,7 +572,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .home = folders.home,
         .limit = if (worker_run == null) limit_route.hook() else null,
         .shells = session_tools.harness.shells(),
-        .gate = gate.agent_gate(),
+        .gate = gate.user_gate(),
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {
@@ -597,6 +605,13 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         defer scratch.deinit();
         try models.set_tooling_block(try session_catalog.tooling_block(scratch.allocator(), root));
         models.set_tooling_source(session_catalog.tooling_source());
+        // The codemode description of this agent's form (docs 03b section 1).
+        try session_catalog.describe(.{
+            .form = if (worker_run != null) .worker else if (oracle_source_of(scratch.allocator(), root, session_id) != null) .oracle else .main,
+            .report = if (worker_run) |run_row| worker_status.report_expected(&run_row) else false,
+            .preferred = try settings_layers.codemode_preferred(scratch.allocator(), &loaded.stack),
+            .project_lines = try description.project_lines(scratch.allocator(), io, launch),
+        });
     }
     var pin_kv: PinKv = .{ .db = runner.writer.db };
     models.set_pins(pin_kv.store());
@@ -945,6 +960,8 @@ const PolicyFeed = struct {
     claude: ?*claude_module.ClaudeAgent = null,
     /// The grammar store: it gets the new `auto_download`.
     grammars: ?*installer.Store = null,
+    /// The session's tools: they get the new `codemode_preferred`.
+    catalog: ?*SessionCatalog = null,
 
     fn sink(feed: *PolicyFeed) agent_module.PolicySink {
         return .{ .context = feed, .swap_fn = swap };
@@ -955,6 +972,7 @@ const PolicyFeed = struct {
         var scratch: std.heap.ArenaAllocator = .init(feed.models.gpa);
         defer scratch.deinit();
         const auto_download = try settings_layers.auto_download(scratch.allocator(), stack);
+        const preferred = try settings_layers.codemode_preferred(scratch.allocator(), stack);
         var next = try feed.gate.build(stack, mode_written);
         errdefer next.deinit();
         const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
@@ -965,6 +983,7 @@ const PolicyFeed = struct {
         feed.gate.put(next, mode_written);
         feed.models.set_policy_block(block);
         if (feed.grammars) |grammars| grammars.set_auto_download(auto_download);
+        if (feed.catalog) |catalog| catalog.set_preferred(preferred);
         if (feed.claude) |claude| {
             claude.set_settings(settings.?);
             claude.set_mode(mode);
@@ -1011,6 +1030,8 @@ const Models = struct {
     log: transcript.Log = .none,
     /// The turn loop's hooks: file undo.
     hooks: tools_module.Hooks = .none,
+    /// The sources of the notes after a batch.
+    notes: notes_module.Sources = .none,
     /// The published plugin set: its providers name models too. The runner reloads it on its
     /// own thread, the one that selects.
     registry: ?*const plugin.registry.Registry = null,
@@ -1132,6 +1153,7 @@ const Models = struct {
             models.native.pins = models.pins;
             models.native.log = models.log;
             models.native.hooks = models.hooks;
+            models.native.notes = models.notes;
             // No memory for the block: the agent runs without it.
             models.native.set_tooling_block(models.tooling_text) catch |err| std.log.warn("runner: the tooling block is left out: {t}", .{err});
             if (models.tooling_source) |source| models.native.set_tooling_source(source);

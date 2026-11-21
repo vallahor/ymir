@@ -39,6 +39,7 @@ const prices = @import("../spend/prices.zig");
 const payload_module = @import("payload.zig");
 const secret_mask = @import("secret_mask.zig");
 const notes_module = @import("notes.zig");
+const notice_nonce = @import("notice.zig");
 
 const History = history_module.History;
 const Tools = tools_module.Tools;
@@ -228,6 +229,9 @@ pub const Native = struct {
     /// The last fold's id (0: none).
     fold_id: u64 = 0,
     folds: u32 = 0,
+    /// The nested calls of each codemode result by call id (keys owned by `gpa`), at most
+    /// fold.CALLS_KEPT_MAX: the fold's codemode digest reads them.
+    script_calls: fold.Calls = .empty,
 
     // Shared with the task thread: under `mutex`.
     mutex: std.Io.Mutex = .init,
@@ -249,6 +253,8 @@ pub const Native = struct {
     thread: ?std.Thread = null,
 
     stop: std.atomic.Value(bool) = .init(false),
+    /// A steer waits for the next request: a running script stops at its next call.
+    steered: std.atomic.Value(bool) = .init(false),
     abort_call: transport.Abort = .{},
     answer_event: std.Io.Event = .unset,
     answer_allow: bool = false,
@@ -284,6 +290,9 @@ pub const Native = struct {
         if (native.pin) |*pin| pin.deinit();
         native.guide.deinit();
         native.history.deinit();
+        var keys = native.script_calls.keyIterator();
+        while (keys.next()) |key| native.gpa.free(key.*);
+        native.script_calls.deinit(native.gpa);
         native.message_rows.deinit(native.gpa);
         native.policy_sent.deinit(native.gpa);
         native.policy_known.deinit(native.gpa);
@@ -377,6 +386,7 @@ pub const Native = struct {
         const native = from(context);
         assert(native.running);
         try native.add_steer(text);
+        native.steered.store(true, .release);
     }
 
     fn vt_abort(context: *anyopaque) bool {
@@ -505,12 +515,17 @@ pub const Native = struct {
         try native.set_tooling_block(try source.block(source.context, arena));
     }
 
-    /// A tooling block the model does not know yet: one notice, stored as the policy's is.
-    fn tooling_notice(native: *Native, arena: Allocator) TurnError!void {
+    /// A tooling block the model does not know yet: one notice, stored as the policy's is. The
+    /// notice names the codemode lines that the pinned codemode description lacks.
+    fn tooling_notice(native: *Native, arena: Allocator, pin: *const prompt.Pin) TurnError!void {
+        var sent: []const u8 = "";
+        for (pin.tools) |tool| {
+            if (std.mem.eql(u8, tool.name, "codemode")) sent = tool.description;
+        }
         const change = change: {
             native.lock();
             defer native.unlock();
-            break :change try native.tooling.notice(arena, native.gpa);
+            break :change try native.tooling.notice(arena, native.gpa, sent);
         } orelse return;
         try native.save(false);
         try native.append_user_text(change);
@@ -661,6 +676,7 @@ pub const Native = struct {
     fn clear_steers(native: *Native) void {
         for (native.steers.items) |text| native.gpa.free(text);
         native.steers.clearRetainingCapacity();
+        native.steered.store(false, .release);
     }
 
     fn clear_queue(native: *Native) void {
@@ -804,12 +820,15 @@ pub const Native = struct {
         }
         var tail: Writer.Allocating = .init(arena);
         prompt.write_tail(&tail.writer, native.config.parts) catch return error.OutOfMemory;
+        // The tools give their descriptions of now: the preference and the tooling in force.
+        const schemas = native.tools.schemas();
         const fresh: prompt.Prefix = .{
             .model = native.config.model,
             .user = prompt.user_digest(native.config.parts),
             .head = native.config.head,
             .tail = tail.written(),
-            .tools = native.tools.schemas(),
+            .tools = schemas,
+            .preferred = prompt.preferred_of(schemas),
         };
         const since: ?i64 = if (native.last_request_ms) |last| native.clock.wall_ms() - last else null;
         const held: ?*const prompt.Pin = if (native.pin) |*pin| pin else null;
@@ -878,7 +897,7 @@ pub const Native = struct {
         try native.save(false);
         native.capture_row.store(native.last_row, .release);
         try native.policy_notice(arena);
-        try native.tooling_notice(arena);
+        try native.tooling_notice(arena, pin);
         const sent = try native.request_of(arena, pin);
         try native.keep_payload(arena, &sent);
         var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
@@ -978,11 +997,25 @@ pub const Native = struct {
         var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        // The previous note's codemode digest leaves the summary input; its items fill the free
+        // slots of the new digest.
+        var span = messages[0..keep];
+        var prev: fold.Digest = .{};
+        if (span[0].blocks.len == 1 and span[0].blocks[0] == .text and std.mem.startsWith(u8, span[0].blocks[0].text, fold.NOTE_PREFIX)) {
+            const cut = try fold.codemode_cut(arena, span[0].blocks[0].text);
+            prev = cut.prev;
+            const copy = try arena.dupe(types.Message, span);
+            const first = try arena.alloc(types.Block, 1);
+            first[0] = .{ .text = cut.rest };
+            copy[0] = .{ .role = span[0].role, .blocks = first };
+            span = copy;
+        }
+        const digest = try fold.codemode_digest(arena, span, &native.script_calls, prev);
         var rendered: Writer.Allocating = .init(arena);
-        fold.render(&rendered.writer, messages[0..keep], true) catch return error.OutOfMemory;
-        var span = rendered.written();
-        if (span.len > fold.RENDER_BYTES_MAX) span = span[span.len - fold.RENDER_BYTES_MAX ..];
-        const ask = try std.mem.concat(arena, u8, &.{ span, "\n\n", fold.SUMMARY_PROMPT });
+        fold.render(&rendered.writer, span, true) catch return error.OutOfMemory;
+        var span_text = rendered.written();
+        if (span_text.len > fold.RENDER_BYTES_MAX) span_text = span_text[span_text.len - fold.RENDER_BYTES_MAX ..];
+        const ask = try std.mem.concat(arena, u8, &.{ span_text, "\n\n", fold.SUMMARY_PROMPT });
         const pin = try native.prefix(arena);
         const one = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = ask }} }};
         const sent: types.Request = .{
@@ -1001,7 +1034,14 @@ pub const Native = struct {
         // A failed summary keeps the history: the next request tries again.
         if (!ok or collect.failure != null or collect.text.items.len == 0 or native.stopped()) return;
         native.fold_id = fold.fold_id(rendered.written());
-        const note = try std.mem.concat(arena, u8, &.{ fold.NOTE_PREFIX, collect.text.items });
+        // A block that the summary wrote anyway goes; the digest built here goes last.
+        const kept = (try fold.codemode_cut(arena, collect.text.items)).rest;
+        const note = try std.mem.concat(arena, u8, &.{ fold.NOTE_PREFIX, kept, if (digest.len > 0) "\n\n" else "", digest });
+        // The folded calls leave the history: their counts are in the digest now.
+        for (span) |message| for (message.blocks) |block| {
+            if (block != .tool_call) continue;
+            if (native.script_calls.fetchRemove(block.tool_call.id)) |entry| native.gpa.free(entry.key);
+        };
         try native.history.fold(note, keep);
         try native.save_fold(keep);
         native.folds += 1;
@@ -1079,6 +1119,12 @@ pub const Native = struct {
         var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        for (slots[0..count_calls]) |slot| {
+            if (slot.result.nested.len == 0 or native.script_calls.contains(slot.call.id)) continue;
+            if (native.script_calls.count() >= fold.CALLS_KEPT_MAX) break;
+            try native.script_calls.ensureUnusedCapacity(native.gpa, 1);
+            native.script_calls.putAssumeCapacityNoClobber(try native.gpa.dupe(u8, slot.call.id), @intCast(slot.result.nested.len));
+        }
         var guide_calls: [CALLS_MAX]guide_module.Call = undefined;
         for (slots[0..count_calls], 0..) |slot, index| {
             const nested = try arena.alloc(guide_module.Call, slot.result.nested.len);
@@ -1112,10 +1158,21 @@ pub const Native = struct {
             .is_error = slot.result.is_error,
         };
         const end_lines = try native.batch_lines(arena, note_calls[0..count_calls], guide_line);
+        // A result holds text in the form of a ymir notice: the notice heads of the batch's
+        // notes get a nonce, and the last result names it.
+        var nonce_buffer: [notice_nonce.NONCE_LEN]u8 = undefined;
+        const nonce = for (texts) |text| {
+            if (notice_nonce.like(text)) break notice_nonce.make(native.io, &nonce_buffer);
+        } else "";
         const blocks = try arena.alloc(types.Block, count_calls);
         for (slots[0..count_calls], blocks, 0..) |slot, *block, index| {
-            const last_lines = if (index + 1 == count_calls) end_lines else "";
-            const notes = try native.result_notes(arena, note_calls[index], count_calls, slot.args_note, last_lines);
+            const final = index + 1 == count_calls;
+            const last_lines = if (final) end_lines else "";
+            var notes = try native.result_notes(arena, note_calls[index], count_calls, slot.args_note, last_lines);
+            if (nonce.len > 0) {
+                if (notes.len > 0) notes = try notice_nonce.tag(arena, notes, nonce);
+                if (final) notes = try notes_module.join(arena, &.{ notes, try notice_nonce.intro(arena, nonce) });
+            }
             var text = texts[index];
             if (notes.len > 0) text = try std.mem.concat(arena, u8, &.{ text, "\n", notes });
             const parts = try arena.alloc(types.ResultPart, 1);
@@ -1194,7 +1251,9 @@ pub const Native = struct {
         if (native.stopped()) return;
         try native.push_tool_start(slot);
         if (try native.admit(slot)) {
-            slot.result = native.tools.run(slot.arena.allocator(), slot.call, &native.stop);
+            var call = slot.call;
+            call.steered = &native.steered;
+            slot.result = native.tools.run(slot.arena.allocator(), call, &native.stop);
             try native.mask(slot);
         }
         try native.push_tool_end(slot);

@@ -16,6 +16,7 @@ const grammars = @import("../syntax/grammars.zig");
 const languages = @import("../settings/languages.zig");
 const lsp_config = @import("../lsp/config.zig");
 const installer = @import("../syntax/installer.zig");
+const description = @import("description.zig");
 
 /// Listed files read at most.
 pub const FILES_MAX: u32 = 20_000;
@@ -224,6 +225,23 @@ pub fn section(arena: Allocator, types: []const FileType, probe: Probe) Allocato
     return std.mem.concat(arena, u8, &.{ OPEN, out.items, CLOSE });
 }
 
+/// The block `text` names a type that `tool` covers.
+fn covers_in(text: []const u8, tool: Tool) bool {
+    const head = switch (tool) {
+        .tree_sitter => "\nTree-sitter covers ",
+        .lsp => "\nLSP covers ",
+    };
+    return std.mem.find(u8, text, head) != null;
+}
+
+/// Some type of `types` is covered by `tool` now.
+pub fn covers_any(types: []const FileType, probe: Probe, tool: Tool) bool {
+    for (types) |file_type| {
+        if (probe.covers(probe.context, file_type.language, tool)) return true;
+    }
+    return false;
+}
+
 /// The tooling block of one agent: the block in force, the one sent after the pin and the one
 /// the model knows. The caller holds its lock around each call; the texts are owned by `gpa`.
 pub const Block = struct {
@@ -251,13 +269,25 @@ pub const Block = struct {
         try block.known.appendSlice(gpa, block.now.items);
     }
 
-    /// The notice for a block the model does not know yet, in `arena`; null: none.
-    pub fn notice(block: *Block, arena: Allocator, gpa: Allocator) Allocator.Error!?[]const u8 {
+    /// The notice for a block the model does not know yet, in `arena`; null: none. `sent` is the
+    /// codemode description the request sends: the pin keeps it on a tooling change, so a tool
+    /// that covers a type now and whose codemode line `sent` lacks comes with that line.
+    pub fn notice(block: *Block, arena: Allocator, gpa: Allocator, sent: []const u8) Allocator.Error!?[]const u8 {
         if (std.mem.eql(u8, block.known.items, block.now.items)) return null;
         block.known.clearRetainingCapacity();
         try block.known.appendSlice(gpa, block.now.items);
-        if (block.now.items.len == 0) return NOTICE_NONE;
-        return try std.mem.concat(arena, u8, &.{ NOTICE, block.now.items });
+        const now = block.now.items;
+        if (now.len == 0) return NOTICE_NONE;
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(arena, NOTICE);
+        try out.appendSlice(arena, now);
+        if (covers_in(now, .tree_sitter) and std.mem.find(u8, sent, description.TS_LINE) == null) {
+            try out.appendSlice(arena, std.mem.trimStart(u8, description.TS_LINE, " "));
+        }
+        if (covers_in(now, .lsp) and std.mem.find(u8, sent, description.LSP_LINE) == null) {
+            try out.appendSlice(arena, std.mem.trimStart(u8, description.LSP_LINE, " "));
+        }
+        return out.items;
     }
 };
 
@@ -292,17 +322,31 @@ test "tooling: file types by share, the block per tool, and the notice on a chan
         "Tree-sitter covers .lua .zig: outline, symbols, callers, refs and region work on these files.\n" ++
         "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++ CLOSE, text);
     try testing.expectEqualStrings("", try section(arena, types, .none));
+    try testing.expect(covers_any(types, probe, .lsp) and covers_any(types, probe, .tree_sitter));
+    try testing.expect(!covers_any(types[0..2], probe, .lsp));
+    try testing.expect(!covers_any(types, .none, .tree_sitter));
 
     var block: Block = .{};
     defer block.deinit(testing.allocator);
     try block.set(testing.allocator, text);
     try block.adopt(testing.allocator);
-    try testing.expectEqual(@as(?[]const u8, null), try block.notice(arena, testing.allocator));
+    const full = description.TS_LINE ++ description.LSP_LINE;
+    try testing.expectEqual(@as(?[]const u8, null), try block.notice(arena, testing.allocator, full));
     try block.set(testing.allocator, "");
-    try testing.expectEqualStrings(NOTICE_NONE, (try block.notice(arena, testing.allocator)).?);
-    try testing.expectEqual(@as(?[]const u8, null), try block.notice(arena, testing.allocator));
+    try testing.expectEqualStrings(NOTICE_NONE, (try block.notice(arena, testing.allocator, full)).?);
+    try testing.expectEqual(@as(?[]const u8, null), try block.notice(arena, testing.allocator, full));
     try block.set(testing.allocator, text);
-    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ NOTICE, text }), (try block.notice(arena, testing.allocator)).?);
+    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ NOTICE, text }), (try block.notice(arena, testing.allocator, full)).?);
+    // The sent description lacks the codemode lines of the tools that cover a type now.
+    try block.set(testing.allocator, "");
+    _ = try block.notice(arena, testing.allocator, "");
+    try block.set(testing.allocator, text);
+    const lines = description.TS_LINE["  ".len..] ++ description.LSP_LINE["  ".len..];
+    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ NOTICE, text, lines }), (try block.notice(arena, testing.allocator, "")).?);
+    try block.set(testing.allocator, "");
+    _ = try block.notice(arena, testing.allocator, "");
+    try block.set(testing.allocator, text);
+    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ NOTICE, text, std.mem.trimStart(u8, description.LSP_LINE, " ") }), (try block.notice(arena, testing.allocator, description.TS_LINE)).?);
     // The sent block stays until a fresh prefix adopts.
     try testing.expectEqualStrings(text, block.sent.items);
 }

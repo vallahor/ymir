@@ -11,6 +11,7 @@ pub const spill = @import("spill.zig");
 pub const procs = @import("procs.zig");
 pub const bash = @import("bash.zig");
 pub const agent_tools = @import("agent_tools.zig");
+pub const project_notes = @import("project_notes.zig");
 pub const Harness = @import("harness.zig").Harness;
 
 test {
@@ -23,6 +24,7 @@ test {
     _ = spill;
     _ = procs;
     _ = bash;
+    _ = project_notes;
     _ = @import("missing.zig");
     _ = @import("hit_role.zig");
     _ = @import("procs_test.zig");

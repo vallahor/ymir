@@ -59,6 +59,8 @@ pub const Kind = enum {
     hosts,
     /// An integer of 1 or more.
     positive_integer,
+    /// true or false.
+    boolean,
 };
 
 pub const Setting = struct {
@@ -95,6 +97,7 @@ pub const Setting = struct {
             .test_parsers => "an object of format name to Lua source, a .lua file or null",
             .hosts => "an array of \"host\" or \"host:port\" strings",
             .positive_integer => "an integer of 1 or more",
+            .boolean => "true or false",
         };
     }
 };
@@ -148,6 +151,7 @@ pub const Key = enum(u8) {
     secrets,
     roots_file,
     codemode_stream,
+    codemode_preferred,
     effort_escalate,
     session_start,
     claim_policy,
@@ -184,6 +188,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .secrets = .{ .kind = .any, .layers = NO_SESSION, .effect = "Secret values the server masks and passes to tools." },
         .roots_file = .{ .kind = .file, .layers = NO_SESSION, .effect = "The user's library roots file, in place of ~/.ymir/roots.json." },
         .codemode_stream = .{ .kind = .choice, .choices = &CODEMODE_STREAM_VALUES, .default = "\"on\"", .layers = ALL, .effect = "What a codemode call runs while the model still writes it: on runs each complete statement at once, effects too, while no policy layer is set (under a layer, as reads); reads starts its literal reads early and the rest at the end; off runs it all at the end. The environment variable YMIR_CODEMODE_STREAM overrides it." },
+        .codemode_preferred = .{ .kind = .boolean, .default = "true", .layers = ALL, .effect = "The codemode description starts with the line that prefers codemode for chains of calls, and bash's description ends with one. It is prompt text only: it allows or refuses no tool." },
         .effort_escalate = .{ .kind = .choice, .choices = &EFFORT_ESCALATE_VALUES, .default = "\"off\"", .layers = ALL, .effect = "After a structured failure, send the next request one effort level up: on where the prompt cache keeps, force always, off never." },
         .session_start = .{ .kind = .choice, .choices = &SESSION_START_VALUES, .default = "\"launch_folder\"", .layers = PROJECT_TOO, .effect = "Where a new session starts: the folder where ymir was started (or the path given), or the project root (the first folder at or above it with a .git entry)." },
         .claim_policy = .{ .kind = .any, .layers = PROJECT_TOO, .effect = "How workers claim files." },

@@ -5,6 +5,7 @@ const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
+const trace_module = @import("trace.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -339,6 +340,79 @@ test "codemode: the call limit lists the calls that ran, counted per tool past i
     options.calls_max = 11;
     try r.go("for i = 1, 10 do tools.read{path='f' .. i} end\npcall(tools.bash, {command='x', fail=true})\ntools.read{path='g'}", options);
     try testing.expect(std.mem.find(u8, r.result.text, "already ran 11 calls: read 10 ok; bash 1 failed. The last 8: read f4 ok;") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "\nstopped at call 12 (read g): 11 calls ran, 10 of them read; the text above is kept.") != null);
+}
+
+test "codemode: a steer stops the run at its next call with the output so far" {
+    var r: Run = .init();
+    defer r.deinit();
+    var steered: std.atomic.Value(bool) = .init(true);
+    var o = r.opts();
+    o.steered = &steered;
+    try r.go("text('x')\ntools.read{path='a'}\ntools.read{path='b'}", o);
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings("x\n\n[stopped]\nsteered: a message came for you; it joins your conversation now", r.result.text);
+    try testing.expectEqual(0, r.fake.calls.items.len);
+    // No steer: the calls run.
+    steered.store(false, .release);
+    try r.go("tools.read{path='a'}", o);
+    try testing.expect(!r.result.failed);
+}
+
+test "codemode: the script's time limit stops the run and names the calls that ran" {
+    var r: Run = .init();
+    defer r.deinit();
+    var o = r.opts();
+    o.io = testing.io;
+    o.timeout_ms = 1000;
+    try r.go("tools.read{path='a'}\nwhile true do end", o);
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings("[stopped]\ntimed out after 1 s (the script's limit; a call's own timeout=N or seconds=N extends it, up to 1 h)\nalready ran: read a ok", r.result.text);
+    // A call that is no bash does not move the deadline with its own time.
+    try r.go("tools.read{path='a', timeout=120}\nwhile true do end", o);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[stopped]\ntimed out after 1 s "));
+    // A cancel is no time limit.
+    r.stop.store(true, .release);
+    try r.go("while true do end", o);
+    try testing.expectEqualStrings("[stopped]\ncancelled", r.result.text);
+}
+
+test "codemode: the call limit stops the run, names it, where it stopped and the calls that did not run" {
+    var r: Run = .init();
+    defer r.deinit();
+    var o = r.opts();
+    o.calls_max = 2;
+    try r.go("tools.read{path='a'}\ntools.read{path='b'}\ntools.read{path='c'}\ntools.read{path='d'}", o);
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(2, r.fake.calls.items.len);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[stopped]\ntool call limit (2) (a limit of one run: 2 tool calls, 16 MiB of call arguments and 16 MiB of results the script has not taken yet; this run made 2 calls, with 0 KiB of results not taken; split the work into more runs)\nstopped at call 3 (read c): 2 calls ran, 2 of them read; the text above is kept. Continue in a new run with the rest: a loop with one read per item did 2 items, so skip them (for i, x in ipairs(list) do if i > 2 then ... end end)\nhint: a script has a tool call limit: "));
+    try testing.expect(std.mem.endsWith(u8, r.result.text, "\nalready ran: read a ok; read b ok\ndid not run: tools.read{path='c'}; tools.read{path='d'}"));
+    // pcall does not catch the stop.
+    try r.go("pcall(function() for i = 1, 3 do tools.read{path='x'} end end)\nreturn 'after'", o);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[stopped]\ntool call limit (2) "));
+    try testing.expect(std.mem.find(u8, r.result.text, "after") == null);
+}
+
+test "codemode: an argument error before any call names the calls of a straight-line script that did not run" {
+    var r: Run = .init();
+    defer r.deinit();
+    // No call ended: no summary; the lists name the calls after the one that raised.
+    try r.go("tools.read('a')\ntools.write{path='c'}\ntools.bash{command='x'}", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(0, r.fake.calls.items.len);
+    try testing.expect(std.mem.endsWith(u8, r.result.text, "\ndid not run: tools.write{path='c'}; tools.bash{command='x'}"));
+    // A loop: the calls the script did not make cannot be told from its source.
+    try r.go("tools.read('a')\nfor i = 1, 2 do tools.read{path='f' .. i} end", r.opts());
+    try testing.expect(std.mem.find(u8, r.result.text, "did not run") == null);
+}
+
+test "codemode: a syntax error quotes the line of the bracket it left open and names it in the details" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("text(tools.read{path='a'}\nlocal b = 1", r.opts());
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[syntax error: no code ran]\n"));
+    try testing.expect(std.mem.endsWith(u8, r.result.text, "\n     1 | text(tools.read{path='a'}\n>    2 | local b = 1"));
+    try testing.expect(std.mem.find(u8, r.result.details_json, "\"error_line\":2,\"open_line\":1") != null);
 }
 
 const agent_tool = @import("agent_tool.zig");
@@ -743,4 +817,88 @@ test "codemode streamed run: the name check waits for the end, then stops the ru
         try testing.expectEqualStrings(c.want, result.text[0..@min(c.want.len, result.text.len)]);
         try testing.expectEqual(c.calls, r.fake.calls.items.len);
     }
+}
+test "codemode notes: the project hints of the nested calls end the result, each once, at most 4" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var r: Run = .init();
+    defer r.deinit();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", r.arena.allocator());
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/notes.json", .data =
+        \\{"hints":[{"command":"./t.sh","hint":"use tests{}"},{"match":"\"fail\":true","hint":"read the log","tool":"read"}]}
+    });
+    var o = r.opts();
+    o.io = testing.io;
+    o.root = root;
+    try r.go(
+        \\tools.bash{command='./t.sh a'}
+        \\tools.bash{command='./t.sh b'}
+        \\tools.read{path='x', fail=true, expect='fail'}
+        \\tools.read{path='y'}
+        \\text('done')
+    , o);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "done\n"));
+    try testing.expect(std.mem.endsWith(u8, r.result.text, "\nhint: use tests{}\nhint: read the log"));
+    // Five hints for one call: the first four.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/notes.json", .data =
+        \\{"hints":[{"command":"t","hint":"h1"},{"command":"t","hint":"h2"},{"command":"t","hint":"h3"},{"command":"t","hint":"h4"},{"command":"t","hint":"h5"}]}
+    });
+    try r.go("tools.bash{command='t'}", o);
+    try testing.expect(std.mem.endsWith(u8, r.result.text, "\nhint: h1\nhint: h2\nhint: h3\nhint: h4"));
+    // No root: no hint.
+    try r.go("tools.bash{command='t'}", r.opts());
+    try testing.expect(std.mem.find(u8, r.result.text, "hint: h1") == null);
+}
+
+/// Workspace files that are all there: each write replaces an existing file whole.
+const AllThere = struct {
+    fn files(all: *AllThere) trace_module.Files {
+        return .{ .context = all, .read = read, .display = display };
+    }
+
+    fn read(_: *anyopaque, _: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!trace_module.Snapshot {
+        return .{ .content = "x\n" };
+    }
+
+    fn display(_: *anyopaque, path: []const u8) []const u8 {
+        return path;
+    }
+};
+
+test "codemode notes: a script that rewrote 2 existing files whole gets the replace_all note once per session" {
+    var r: Run = .init();
+    defer r.deinit();
+    var all: AllThere = .{};
+    var noted: std.atomic.Value(bool) = .init(false);
+    var o = r.opts();
+    o.files = all.files();
+    o.rewrite_noted = &noted;
+    // One existing file, written twice: no note.
+    try r.go(
+        \\tools.write{path='a.txt', content='1'}
+        \\tools.write{path='a.txt', content='2'}
+    , o);
+    try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
+    // A file outside the workspace does not count.
+    try r.go(
+        \\tools.write{path='a.txt', content='3'}
+        \\tools.write{path='/elsewhere/b.txt', content='3'}
+    , o);
+    try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
+    try r.go(
+        \\tools.write{path='a.txt', content='4'}
+        \\tools.write{path='b.txt', content='4'}
+    , o);
+    try testing.expect(std.mem.endsWith(u8, r.result.text,
+        \\
+        \\
+        \\note: this script rewrote 2 existing files whole. For one change in many files, replace_all{find=..., with=..., glob={"src/**/*.c","docs/**/*.md"}, regex=true, expect=N} finds them, checks the count and writes only the changed ones; a moved folder: git mv first.
+    ));
+    // Once per session.
+    try r.go(
+        \\tools.write{path='a.txt', content='5'}
+        \\tools.write{path='b.txt', content='5'}
+    , o);
+    try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
 }

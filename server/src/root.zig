@@ -85,6 +85,7 @@ pub const agent = struct {
     pub const payload = @import("agent/payload.zig");
     pub const secret_mask = @import("agent/secret_mask.zig");
     pub const notes = @import("agent/notes.zig");
+    pub const notice = @import("agent/notice.zig");
     pub const file_undo = @import("agent/file_undo.zig");
     pub const snapshot_store = @import("agent/snapshot_store.zig");
 };
@@ -177,6 +178,7 @@ test {
     _ = @import("codemode/test_report.zig");
     _ = @import("codemode/test_parsers.zig");
     _ = @import("codemode/lua_parsers.zig");
+    _ = @import("codemode/description.zig");
     _ = @import("scout/line_finder.zig");
     _ = @import("syntax/grammars.zig");
     _ = @import("syntax/tree_finder.zig");
@@ -236,6 +238,7 @@ test {
     _ = agent.payload;
     _ = agent.secret_mask;
     _ = agent.notes;
+    _ = agent.notice;
     _ = agent.file_undo;
     _ = agent.snapshot_store;
     _ = @import("agent/agent_test.zig");
