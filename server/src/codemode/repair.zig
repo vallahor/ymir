@@ -5,6 +5,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
+const Parser = @import("../lua/parser.zig").Parser;
+const hint = @import("hint.zig");
 
 /// The escapes of a Lua short string after a backslash; `x` needs two hex digits and `u` a `{`.
 const VALID_ESCAPES = "abfnrtvz\\\"'\n\r0123456789";
@@ -41,6 +43,90 @@ pub fn escapes(arena: Allocator, code: []const u8) Allocator.Error![]const u8 {
     try out.appendSlice(arena, code[copied..]);
     assert(out.items.len > code.len);
     return out.items;
+}
+
+/// A source whose long string closers were repaired, and the note that names each repair.
+pub const Repaired = struct { source: []const u8, note: []const u8 };
+
+/// The most closers one source gets repaired.
+pub const LONG_REPAIRS_MAX: u32 = 16;
+/// The most parses one repair tries.
+const LONG_PARSES_MAX: u32 = 64;
+
+const Attempt = struct { source: []const u8, note: []const u8, depth: u32 };
+const Parse = enum { ok, unfinished_long, other };
+
+/// `code`, which ends inside a long string, with each slipped closer of an unfinished long
+/// string written at its opener's level, or null. A closer slips in three ways, at the first
+/// closer-like token after the opener: `]==]` for a `[=[` string (another level), `=]` or `==]`
+/// without the first `]`, and `]==` without the last `]` before `}`, `)` or `,`. A repair
+/// counts only when the whole source then parses, and in one way only: `]==}` may mean `]==]}`
+/// or `]==]`, so both are tried, and a source that parses both ways is not repaired.
+pub fn long_closers(gpa: Allocator, arena: Allocator, code: []const u8) Allocator.Error!?Repaired {
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    // Depth first, the first way of a closer first. A step pushes at most two attempts one level
+    // deeper, so at most one waits per level.
+    var stack: [LONG_REPAIRS_MAX + 2]Attempt = undefined;
+    stack[0] = .{ .source = code, .note = "", .depth = 0 };
+    var top: usize = 1;
+    var found: ?Attempt = null;
+    var parses: u32 = 0;
+    while (top > 0) {
+        top -= 1;
+        const at = stack[top];
+        if (parses == LONG_PARSES_MAX) return null;
+        parses += 1;
+        switch (try parse_of(gpa, at.source)) {
+            .ok => {
+                // A second way: the meant closer is not known.
+                if (found != null) return null;
+                found = at;
+                continue;
+            },
+            .other => continue,
+            .unfinished_long => {},
+        }
+        if (at.depth >= LONG_REPAIRS_MAX) continue;
+        const s = at.source;
+        const open = try hint.long_unfinished(scratch, s) orelse continue;
+        if (open.comment) continue;
+        const slip = hint.long_slip(s, open.body, open.level) orelse continue;
+        const eq = try hint.equals(scratch, open.level);
+        const closer = try std.fmt.allocPrint(scratch, "]{s}]", .{eq});
+        var ends: [2]usize = .{ slip.end, 0 };
+        var count: usize = 1;
+        // ]==} or ]==): the last ] left out, or typed as } or ).
+        if (s[slip.end - 1] != ']' and slip.end < s.len and (s[slip.end] == '}' or s[slip.end] == ')')) {
+            ends[1] = slip.end + 1;
+            count = 2;
+        }
+        // The last pushed is tried first.
+        var k = count;
+        while (k > 0) {
+            k -= 1;
+            const end = ends[k];
+            const step = try std.fmt.allocPrint(scratch, "line {d}: {s} read as {s}, the end of the [{s}[ string of line {d}", .{ hint.line_at(s, slip.start), s[slip.start..end], closer, eq, hint.line_at(s, open.open) });
+            const note = if (at.note.len == 0) step else try std.mem.concat(scratch, u8, &.{ at.note, "; ", step });
+            assert(top < stack.len);
+            stack[top] = .{ .source = try std.mem.concat(scratch, u8, &.{ s[0..slip.start], closer, s[end..] }), .note = note, .depth = at.depth + 1 };
+            top += 1;
+        }
+    }
+    const fix = found orelse return null;
+    // The source parsed as it came.
+    if (fix.depth == 0) return null;
+    return .{ .source = try arena.dupe(u8, fix.source), .note = try arena.dupe(u8, fix.note) };
+}
+
+fn parse_of(gpa: Allocator, source: []const u8) Allocator.Error!Parse {
+    var parser: Parser = undefined;
+    parser.init(gpa);
+    defer parser.deinit();
+    if (try parser.parse(source, .{})) return .ok;
+    if (std.mem.find(u8, parser.err().message, "unfinished long string") != null) return .unfinished_long;
+    return .other;
 }
 
 /// The level of the long bracket `[=*[` at `i`, or null.
@@ -101,6 +187,51 @@ fn insert_backslash(arena: Allocator, code: []const u8, at: usize, out: *std.Arr
     try out.appendSlice(arena, code[copied.*..at]);
     try out.append(arena, '\\');
     copied.* = at;
+}
+
+test "codemode repair: the three closer slips of a long string are written at its level" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Another level.
+    const level = (try long_closers(testing.allocator, arena, "local s=[=[x]==]\nreturn s")).?;
+    try testing.expectEqualStrings("local s=[=[x]=]\nreturn s", level.source);
+    try testing.expectEqualStrings("line 1: ]==] read as ]=], the end of the [=[ string of line 1", level.note);
+    // The first ] left out.
+    const first = (try long_closers(testing.allocator, arena, "local s=[=[#!/bin/sh\nexit \"$fail\"=]\nreturn s")).?;
+    try testing.expectEqualStrings("line 2: =] read as ]=], the end of the [=[ string of line 1", first.note);
+    // The last ] left out before }: the } is the closer's, as only that way parses.
+    const last = (try long_closers(testing.allocator, arena, "local t={s=[==[a.md]==},n=1}\nreturn t.s")).?;
+    try testing.expectEqualStrings("local t={s=[==[a.md]==],n=1}\nreturn t.s", last.source);
+    try testing.expectEqualStrings("line 1: ]==} read as ]==], the end of the [==[ string of line 1", last.note);
+    // Each string of the source, in turn.
+    const two = (try long_closers(testing.allocator, arena, "local a=[===[x]=]\nlocal b=[===[y]=]\nreturn a..b")).?;
+    try testing.expectEqualStrings("line 1: ]=] read as ]===], the end of the [===[ string of line 1; line 2: ]=] read as ]===], the end of the [===[ string of line 2", two.note);
+}
+
+test "codemode repair: no closer repair when it is unsure or the source still fails" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The text opens another long string: that closer may be its own.
+    try testing.expect(try long_closers(testing.allocator, arena, "local s=[=[a [==[b]==] c\nreturn s") == null);
+    // The code ends inside the string with no closer-like token.
+    try testing.expect(try long_closers(testing.allocator, arena, "local s=[=[never closed\nreturn s") == null);
+    // The repaired source does not parse.
+    try testing.expect(try long_closers(testing.allocator, arena, "local s=[=[x=]\nreturn s(") == null);
+    // A source that parses needs no repair.
+    try testing.expect(try long_closers(testing.allocator, arena, "local s=[=[x]=]") == null);
+}
+
+test "codemode repair: at most LONG_REPAIRS_MAX closers are repaired" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var code: std.ArrayList(u8) = .empty;
+    for (0..LONG_REPAIRS_MAX) |_| try code.appendSlice(arena, "local _=[=[x]==]\n");
+    try testing.expect(try long_closers(testing.allocator, arena, code.items) != null);
+    try code.appendSlice(arena, "local _=[=[x]==]\n");
+    try testing.expect(try long_closers(testing.allocator, arena, code.items) == null);
 }
 
 test "codemode repair: a backslash before no Lua escape is doubled" {

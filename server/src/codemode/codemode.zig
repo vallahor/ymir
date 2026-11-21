@@ -302,11 +302,27 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, script: []const u
     var parser: Parser = undefined;
     parser.init(gpa);
     defer parser.deinit();
-    if (!try parser.parse(source, .{})) {
-        const message = parser.err().message;
-        const body = if (message.len > 0) message else "the script does not parse";
-        return read_ahead(arena, try syntax_refusal(arena, source, body, catalog), options.prefetched);
+    if (try parser.parse(source, .{})) return run_parsed(gpa, arena, catalog, source, &parser, options);
+    const message = parser.err().message;
+    if (std.mem.find(u8, message, "unfinished long string") != null) {
+        // A long string closed with a slip runs as meant, with a note.
+        if (try repair.long_closers(gpa, arena, source)) |fixed| {
+            var again: Parser = undefined;
+            again.init(gpa);
+            defer again.deinit();
+            const parsed = try again.parse(fixed.source, .{});
+            assert(parsed);
+            var result = try run_parsed(gpa, arena, catalog, fixed.source, &again, options);
+            result.text = try std.fmt.allocPrint(arena, "(repaired the long string closers: {s})\n{s}", .{ fixed.note, result.text });
+            return result;
+        }
     }
+    const body = if (message.len > 0) message else "the script does not parse";
+    return read_ahead(arena, try syntax_refusal(arena, source, body, catalog), options.prefetched);
+}
+
+/// The checks and the run of a script that parses.
+fn run_parsed(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u8, parser: *const Parser, options: Options) Allocator.Error!Result {
     const tools = catalog.list();
     if (try static_check.check(arena, &parser.ast)) |problems| {
         return read_ahead(arena, try refusal(arena, "script error: no code ran", problems, source.len), options.prefetched);
@@ -332,10 +348,11 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, script: []const u
 /// A streamed run that ended at a syntax error before any statement ran, on a source that the
 /// whole run repairs (repair.zig): the call runs whole. A statement that ran keeps the stream's
 /// result, so a repair never replays an effect.
-pub fn repairs_streamed(s: *const Streamed, arena: Allocator, code: []const u8) Allocator.Error!bool {
+pub fn repairs_streamed(s: *const Streamed, gpa: Allocator, arena: Allocator, code: []const u8) Allocator.Error!bool {
     if (s.end.statements > 0 or !s.end.syntax_error) return false;
     if (code.len > SOURCE_MAX) return false;
-    return (try repair.escapes(arena, code)).ptr != code.ptr;
+    if ((try repair.escapes(arena, code)).ptr != code.ptr) return true;
+    return try repair.long_closers(gpa, arena, code) != null;
 }
 
 /// The name check of a whole script after the setup: its problem, then the note that no code ran.

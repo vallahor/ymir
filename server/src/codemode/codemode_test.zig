@@ -780,7 +780,7 @@ const Pieces = struct {
     }
 };
 
-test "codemode: a backslash before no Lua escape and a raw line break in a quoted string are repaired" {
+test "codemode: bad escapes, a raw line break in a quoted string and slipped long string closers are repaired" {
     var r: Run = .init();
     defer r.deinit();
     try r.go("return 'fn poll|emit\\('", r.opts());
@@ -790,13 +790,21 @@ test "codemode: a backslash before no Lua escape and a raw line break in a quote
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "a\nb\n"));
     try testing.expect(std.mem.find(u8, r.result.text, "[string \"codemode\"]:4: x") != null);
+    // A long string closed with a slip runs as meant; a note names the repair.
+    try r.go("local s=[=[#!/bin/sh\nexit \"$fail\"=]\nreturn s", r.opts());
+    try testing.expectEqualStrings("(repaired the long string closers: line 2: =] read as ]=], the end of the [=[ string of line 1)\n#!/bin/sh\nexit \"$fail\"", r.result.text);
+    // With no sure repair the syntax error stays, with its hint.
+    try r.go("local s=[=[x=]\nreturn s(", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "line 1: =] does not close the [=[ string of line 1: close it with ]=]") != null);
     // A streamed run that stopped at the bad escape before any statement ran runs whole.
     const text = "print('a\\(')\n";
     var pieces: Pieces = .{ .text = text, .ends = &.{}, .fake = &r.fake };
     var s: codemode.Streamed = undefined;
     try codemode.stream_run(testing.allocator, r.arena.allocator(), r.fake.catalog(), pieces.source(), r.opts(), null, &s);
-    try testing.expect(try codemode.repairs_streamed(&s, r.arena.allocator(), text));
-    try testing.expect(!try codemode.repairs_streamed(&s, r.arena.allocator(), "print('a\\n')\n"));
+    try testing.expect(try codemode.repairs_streamed(&s, testing.allocator, r.arena.allocator(), text));
+    try testing.expect(!try codemode.repairs_streamed(&s, testing.allocator, r.arena.allocator(), "print('a\\n')\n"));
+    try testing.expect(try codemode.repairs_streamed(&s, testing.allocator, r.arena.allocator(), "local s=[=[x]==]\nreturn s\n"));
 }
 
 test "codemode streamed run: a write runs before the rest arrives; an unknown tool later stops the run" {

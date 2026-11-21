@@ -361,7 +361,7 @@ fn quoted_after(msg: []const u8, marker: []const u8) ?[]const u8 {
     return rest[0..end];
 }
 
-fn equals(arena: Allocator, n: usize) Allocator.Error![]const u8 {
+pub fn equals(arena: Allocator, n: usize) Allocator.Error![]const u8 {
     const out = try arena.alloc(u8, n);
     @memset(out, '=');
     return out;
@@ -552,10 +552,10 @@ fn long_open(s: []const u8, i: usize) ?LongOpen {
     return null;
 }
 
-const Unfinished = struct { open: usize, level: usize, body: usize, comment: bool };
+pub const Unfinished = struct { open: usize, level: usize, body: usize, comment: bool };
 
 /// The first long string or comment the code never closes, as Lua's lexer reads it.
-fn long_unfinished(arena: Allocator, s: []const u8) Allocator.Error!?Unfinished {
+pub fn long_unfinished(arena: Allocator, s: []const u8) Allocator.Error!?Unfinished {
     var i: usize = 0;
     while (i < s.len) {
         const ch = s[i];
@@ -585,12 +585,12 @@ fn long_unfinished(arena: Allocator, s: []const u8) Allocator.Error!?Unfinished 
     return null;
 }
 
-const Span = struct { start: usize, end: usize };
+pub const Span = struct { start: usize, end: usize };
 
 /// The first closer-like token after `body` for a long string of level `n` that no closer of
 /// its own level ends: ]=^k] with k >= 1 and k != n, =^n] without its first ], ]=^n without its
 /// last ] before } ) or ,. A long bracket of level >= 1 opened first makes it ambiguous: none.
-fn long_slip(s: []const u8, body: usize, n: usize) ?Span {
+pub fn long_slip(s: []const u8, body: usize, n: usize) ?Span {
     var i = body;
     while (i < s.len) : (i += 1) {
         switch (s[i]) {
