@@ -316,6 +316,7 @@ pub const Stream = struct {
         stream.thread = null;
         if (stream.run_failed) return error.OutOfMemory;
         if (!same and stream.run.end.statements == 0) return null;
+        if (same and try codemode.repairs_streamed(&stream.run, arena, code)) return null;
         const result = try codemode.stream_report(&stream.run, arena, stream.code.items);
         // Some texts of the report are the run's own: they go with the stream.
         const nested = try arena.alloc(codemode.Nested, result.nested.len);

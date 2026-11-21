@@ -37,6 +37,7 @@ const failure_module = @import("failure.zig");
 const hint_module = @import("hint.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
+const repair = @import("repair.zig");
 const project_notes = @import("../harness/project_notes.zig");
 
 const Eval = eval.Eval;
@@ -293,10 +294,11 @@ const STORE_KEY_PREFIX: usize = 900;
 
 /// Runs one script. The result's text and details live in `arena`; nothing else outlives the
 /// call. `gpa` holds the parse and the run.
-pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u8, options: Options) Allocator.Error!Result {
-    if (source.len > SOURCE_MAX) {
-        return refusal(arena, "syntax error: no code ran", "source exceeds 1 MiB; split the script into more runs", source.len);
+pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, script: []const u8, options: Options) Allocator.Error!Result {
+    if (script.len > SOURCE_MAX) {
+        return refusal(arena, "syntax error: no code ran", "source exceeds 1 MiB; split the script into more runs", script.len);
     }
+    const source = try repair.escapes(arena, script);
     var parser: Parser = undefined;
     parser.init(gpa);
     defer parser.deinit();
@@ -325,6 +327,15 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
     };
     if (runner.write_failed) return error.OutOfMemory;
     return report(&runner, end, source);
+}
+
+/// A streamed run that ended at a syntax error before any statement ran, on a source that the
+/// whole run repairs (repair.zig): the call runs whole. A statement that ran keeps the stream's
+/// result, so a repair never replays an effect.
+pub fn repairs_streamed(s: *const Streamed, arena: Allocator, code: []const u8) Allocator.Error!bool {
+    if (s.end.statements > 0 or !s.end.syntax_error) return false;
+    if (code.len > SOURCE_MAX) return false;
+    return (try repair.escapes(arena, code)).ptr != code.ptr;
 }
 
 /// The name check of a whole script after the setup: its problem, then the note that no code ran.

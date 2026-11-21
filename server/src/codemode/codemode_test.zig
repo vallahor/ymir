@@ -780,6 +780,25 @@ const Pieces = struct {
     }
 };
 
+test "codemode: a backslash before no Lua escape and a raw line break in a quoted string are repaired" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("return 'fn poll|emit\\('", r.opts());
+    try testing.expectEqualStrings("fn poll|emit\\(", r.result.text);
+    // The line break stays in the text, and the lines after keep their numbers.
+    try r.go("local s = \"a\nb\"\nprint(s)\nerror('x')", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "a\nb\n"));
+    try testing.expect(std.mem.find(u8, r.result.text, "[string \"codemode\"]:4: x") != null);
+    // A streamed run that stopped at the bad escape before any statement ran runs whole.
+    const text = "print('a\\(')\n";
+    var pieces: Pieces = .{ .text = text, .ends = &.{}, .fake = &r.fake };
+    var s: codemode.Streamed = undefined;
+    try codemode.stream_run(testing.allocator, r.arena.allocator(), r.fake.catalog(), pieces.source(), r.opts(), null, &s);
+    try testing.expect(try codemode.repairs_streamed(&s, r.arena.allocator(), text));
+    try testing.expect(!try codemode.repairs_streamed(&s, r.arena.allocator(), "print('a\\n')\n"));
+}
+
 test "codemode streamed run: a write runs before the rest arrives; an unknown tool later stops the run" {
     var r: Run = .init();
     defer r.deinit();
