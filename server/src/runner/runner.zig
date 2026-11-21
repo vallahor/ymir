@@ -64,8 +64,8 @@ pub const SESSION_ID_BYTES_MAX = 128;
 pub const WORK_DIR_KEY = "x-ymir/work_dir";
 pub const PROJECT_ROOT_KEY = "x-ymir/project_root";
 /// session.db settings row of the session's agent backend, a JSON string: the first open stores
-/// it, later opens keep it.
-pub const BACKEND_KEY = "x-ymir/backend";
+/// it, later opens keep it. The app reads the same row to pick a session's agent.
+pub const BACKEND_KEY = "backend";
 /// The author of what the runner does on its own (and of requests without a host author).
 pub const LOCAL_AUTHOR: protocol.Author = .{ .id = "local", .name = "", .via = "local" };
 const ID_BYTES = 48;

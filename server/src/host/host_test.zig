@@ -451,7 +451,7 @@ test "host oracle: a main's ask forks its oracle with the seed and starts its ru
         var refusal: store.Refusal = .{};
         var db = try store.open(.session, path, .read_write, &refusal);
         defer db.close();
-        try db.exec("INSERT INTO setting (key, value, at) VALUES ('x-ymir/backend', '\"fake\"', 1)");
+        try db.exec("INSERT INTO setting (key, value, at) VALUES ('backend', '\"fake\"', 1)");
     }
     var resolved = try project.resolve(gpa, io, root, true);
     defer resolved.deinit(gpa);
@@ -544,7 +544,7 @@ test "host oracle: a main's ask forks its oracle with the seed and starts its ru
         try testing.expectEqualStrings(seed, setting.seed);
         try testing.expectEqualStrings("s_1", setting.source);
         statement.reset();
-        try statement.bind_text(1, "x-ymir/backend");
+        try statement.bind_text(1, "backend");
         try testing.expect(try statement.step());
         try testing.expectEqualStrings("\"fake\"", statement.column_text(0));
     }

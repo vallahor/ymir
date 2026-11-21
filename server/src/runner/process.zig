@@ -84,7 +84,7 @@ const READ_BYTES = 64 << 10;
 const PENDING_BYTES_MAX = 2 * frame.MESSAGE_BYTES_MAX;
 /// session.db settings row of Claude Code's session id, a JSON string: the next claude child
 /// resumes it.
-const CLAUDE_SESSION_KEY = "x-ymir/claude_session";
+const CLAUDE_SESSION_KEY = "x-ymir/claude-session";
 /// The grammar store's folder in the global state root (13-state-layout).
 const GRAMMARS_FOLDER = "grammars";
 /// The instruction files of the system tail, looked for in the launch folder.

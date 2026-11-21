@@ -593,13 +593,13 @@ fn fork_write(job: *ForkJob) !bool {
     }
     try db.exec("DELETE FROM queue; DELETE FROM inbox; DELETE FROM peer;");
     if (job.side == .oracle) {
-        // The oracle runs on main's agent backend (the runner's `x-ymir/backend` row).
+        // The oracle runs on main's agent backend (the runner's `backend` row).
         var source = try sqlite.Db.open(job.from, .read_only);
         defer source.close();
-        var backend = try source.prepare("SELECT value, at FROM setting WHERE key = 'x-ymir/backend'");
+        var backend = try source.prepare("SELECT value, at FROM setting WHERE key = 'backend'");
         defer backend.finalize();
         if (try backend.step()) {
-            var insert = try db.prepare("INSERT OR REPLACE INTO setting (key, value, at) VALUES ('x-ymir/backend', ?, ?)");
+            var insert = try db.prepare("INSERT OR REPLACE INTO setting (key, value, at) VALUES ('backend', ?, ?)");
             defer insert.finalize();
             try insert.bind_text(1, backend.column_text(0));
             try insert.bind_int(2, backend.column_int(1));
