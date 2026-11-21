@@ -236,6 +236,28 @@ test "harness procs: the spill file holds the output with its secrets masked, on
     try testing.expect(std.mem.endsWith(u8, spilled, "40000\n[secret: github_token] end\n"));
 }
 
+test "harness procs: a split command's spill file masks stderr's secrets, its last bytes too" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var known: secret_mask.Known = .{};
+    defer known.deinit(testing.allocator);
+    try known.add(testing.allocator, "hunter2" ++ "xyz", "my_key");
+    known.sort();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    fixture.secrets = &known;
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+
+    // The secret ends stderr: its mask holds it until the stream ends.
+    const result = try fixture.run(.{ .command = "echo out; seq 1 30000 >&2; printf 'hunter2''xyz' >&2", .streams = .split });
+    try testing.expect(result.err.cut);
+    try testing.expect(result.spill.len > 0);
+    const spilled = try Io.Dir.cwd().readFileAlloc(testing.io, result.spill, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(spilled);
+    try testing.expect(std.mem.startsWith(u8, spilled, "out\n[stderr]\n1\n2\n"));
+    try testing.expect(std.mem.endsWith(u8, spilled, "30000\n[secret: my_key]"));
+}
+
 test "harness procs: split streams keep stderr apart in order; merged keeps the write order" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
