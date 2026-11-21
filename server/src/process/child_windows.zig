@@ -66,7 +66,9 @@ fn env_value(env: []const []const u8, name: []const u8) ?[]const u8 {
 }
 
 fn is_file(arena: std.mem.Allocator, path: []const u8) bool {
-    const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, path) catch return false;
+    const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, path) catch |err| switch (err) {
+        error.OutOfMemory, error.InvalidWtf8 => return false,
+    };
     const attributes = win32.GetFileAttributesW(wide);
     if (attributes == win32.INVALID_FILE_ATTRIBUTES) return false;
     return attributes & win32.FILE_ATTRIBUTE_DIRECTORY == 0;
@@ -163,8 +165,12 @@ fn prepare(arena: std.mem.Allocator, options: Options) union(enum) { ok: Prepare
 fn output_pipe(arena: std.mem.Allocator, part: u32) ?[2]win32.HANDLE {
     const number = pipe_counter.fetchAdd(1, .monotonic);
     const own_pid = windows.GetCurrentProcessId();
-    const name = std.fmt.allocPrint(arena, "\\\\.\\pipe\\ymir-child-{d}-{d}-{d}", .{ own_pid, number, part }) catch return null;
-    const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, name) catch return null;
+    const name = std.fmt.allocPrint(arena, "\\\\.\\pipe\\ymir-child-{d}-{d}-{d}", .{ own_pid, number, part }) catch |err| switch (err) {
+        error.OutOfMemory => return null,
+    };
+    const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, name) catch |err| switch (err) {
+        error.OutOfMemory, error.InvalidWtf8 => return null,
+    };
     const server = win32.CreateNamedPipeW(
         wide,
         win32.PIPE_ACCESS_INBOUND | win32.FILE_FLAG_OVERLAPPED | win32.FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -193,8 +199,12 @@ fn input_pipe(arena: std.mem.Allocator, bytes: []const u8) ?win32.HANDLE {
     std.debug.assert(bytes.len <= child_module.STDIN_MAX);
     const number = pipe_counter.fetchAdd(1, .monotonic);
     const own_pid = windows.GetCurrentProcessId();
-    const name = std.fmt.allocPrint(arena, "\\\\.\\pipe\\ymir-child-{d}-{d}-in", .{ own_pid, number }) catch return null;
-    const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, name) catch return null;
+    const name = std.fmt.allocPrint(arena, "\\\\.\\pipe\\ymir-child-{d}-{d}-in", .{ own_pid, number }) catch |err| switch (err) {
+        error.OutOfMemory => return null,
+    };
+    const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, name) catch |err| switch (err) {
+        error.OutOfMemory, error.InvalidWtf8 => return null,
+    };
     const server = win32.CreateNamedPipeW(
         wide,
         win32.PIPE_ACCESS_OUTBOUND | win32.FILE_FLAG_FIRST_PIPE_INSTANCE,
