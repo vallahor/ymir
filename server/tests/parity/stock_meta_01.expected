@@ -1,0 +1,10 @@
+1 nil nil
+10 b! nil
+yes true
+nil via x
+false stock_meta_01.lua:15: '__index' chain too long; possible loop
+1 10
+2 20
+3 30
+false stock_meta_01.lua:18: attempt to index a number value
+--exit 0

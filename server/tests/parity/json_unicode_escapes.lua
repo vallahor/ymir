@@ -1,0 +1,6 @@
+print(json.decode('"\\u0041\\u00e9\\u20ac\\ud83d\\ude00"'))
+print(json.encode("\1\31"), json.encode("/"))
+print(json.decode('{"a":{"b":{"c":[1,2,3]}}}').a.b.c[3])
+print(json.decode('  [ 1 , 2 ]  ')[2], json.decode("-0"), json.decode("1E-2"))
+print(pcall(json.decode, "[1,]"))
+print(pcall(json.decode, "nul"))

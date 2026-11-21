@@ -1,0 +1,7 @@
+a 1 nil false
+no newline12.5
+stdout chained
+x,x,x
+table
+to stderr
+--exit 0

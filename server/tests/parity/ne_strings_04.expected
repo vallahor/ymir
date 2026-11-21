@@ -1,0 +1,2 @@
+error: ne_strings_04.lua:1: invalid value (table) at index 2 in table for 'concat'
+--exit 1

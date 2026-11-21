@@ -1,0 +1,8 @@
+print(fmt("%d|%5d|%-5d|%05d|%+d", 42, 42, 42, 42, 42))
+print(fmt("%x|%X|%#x|%o", 255, 255, 255, 8))
+print(fmt("%.3f|%10.2f|%-10.2f|%e|%g|%g", 3.14159, 2.5, 2.5, 12345.678, 0.0001, 1e20))
+print(fmt("%5s|%-5s|%.2s", "ab", "ab", "abcdef"))
+print(fmt("%%|%c%c", 65, 66))
+print(fmt("%q", "a\nb\"c\0"))
+print(fmt("%q", 1/3), fmt("%q", 10), fmt("%q", math.mininteger))
+print(fmt("%a", 1.0))

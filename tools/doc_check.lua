@@ -1,0 +1,176 @@
+-- The doc check: the public docs match the code they describe.
+--
+--   ymir-server script tools/doc_check.lua BIN
+--
+-- BIN is the ymir-server binary that runs the docs' Lua blocks. Run it from the repository
+-- root (`zig build doc_check` does). It fails when:
+-- - a doc of the list below is missing, or misses a heading of its outline;
+-- - a relative link or an anchor does not resolve;
+-- - a code pointer (`path` or `path:symbol`) names a file or symbol that does not exist;
+-- - a code block marked to run (```lua run) fails: it runs with `ymir-server script`;
+-- - a doc uses a forbidden word (the list below);
+-- - a cited test (`path` and the test name in quotes) does not exist.
+-- Exit 0 when every check holds, 1 when one fails, 2 on a usage error.
+
+local bin = arg[1]
+if not bin then
+  io.stderr:write("usage: ymir-server script tools/doc_check.lua BIN\n")
+  os.exit(2)
+end
+if not (bin:sub(1, 1) == "/" or bin:sub(1, 1) == "\\" or bin:find("^%a:")) then
+  bin = path.join(fs.cwd(), bin)
+end
+
+-- The docs and the headings of their outline. Each phase adds its docs here.
+local docs = {
+  {
+    path = "docs/scripts.md",
+    headings = { "The script entry", "The script library", "Exit codes", "Windows", "Project scripts" },
+  },
+}
+
+-- Words the docs must not use: code is described in its own terms, never as derived from
+-- another version or project (AGENTS.md). Compared in lower case.
+local forbidden = {
+  "translated from", "copied from", "ported from", "port of", "a port", "as in the old code",
+  "same as before", "odin",
+}
+
+-- A Lua block that runs longer than this fails.
+local run_seconds_max = 60
+local scratch = path.join(".zig-cache", "doc_check")
+
+local failures = 0
+local function fail(doc, line, msg)
+  failures = failures + 1
+  print(("FAIL %s:%d: %s"):format(doc, line, msg))
+end
+
+local function read(p)
+  local text, why = fs.read(p)
+  if not text then return nil, why end
+  return (text:gsub("\r\n", "\n"))
+end
+
+-- GitHub's anchor of a heading: lower case, punctuation dropped, spaces as "-".
+local function slug(h)
+  return (h:lower():gsub("[^%w%s_%-]", ""):gsub("%s", "-"))
+end
+
+-- The lines of text, with a flag for the lines inside fenced code blocks.
+local function split(text)
+  local lines, fenced, inside = {}, {}, false
+  for l in (text .. "\n"):gmatch("(.-)\n") do
+    local fence = l:match("^%s*```") ~= nil
+    lines[#lines + 1] = l
+    fenced[#lines] = inside or fence
+    if fence then inside = not inside end
+  end
+  return lines, fenced
+end
+
+local anchors_of = {}
+local function anchors(p)
+  if anchors_of[p] then return anchors_of[p] end
+  local set = {}
+  local text = read(p)
+  if text then
+    local lines, fenced = split(text)
+    for i, l in ipairs(lines) do
+      local h = not fenced[i] and l:match("^#+%s+(.-)%s*$")
+      if h then set[slug(h)] = true end
+    end
+  end
+  anchors_of[p] = set
+  return set
+end
+
+local function check_link(doc, n, target)
+  if target:find("^%a[%w+.-]*:") then return end -- a URL
+  local file, anchor = target:match("^([^#]*)#?(.*)$")
+  local p = doc
+  if file ~= "" then
+    p = path.join(path.dir(doc), file)
+    if not fs.exists(p) then return fail(doc, n, "the link target " .. target .. " does not exist") end
+  end
+  if anchor ~= "" and not anchors(p)[anchor] then
+    fail(doc, n, "the anchor #" .. anchor .. " is not a heading of " .. p)
+  end
+end
+
+local function word(text, name)
+  return text:find("%f[%w_]" .. name:gsub("%p", "%%%0") .. "%f[^%w_]") ~= nil
+end
+
+local function check_pointer(doc, n, token)
+  local file, symbol = token:match("^([%w_%./%-]+/[%w_%.%-]+%.%a+):?([%w_]*)$")
+  if not file then return end
+  local text = read(file)
+  if not text then return fail(doc, n, "the code pointer " .. token .. " names no file") end
+  if symbol ~= "" and not word(text, symbol) then
+    fail(doc, n, "the code pointer " .. token .. ": " .. file .. " has no " .. symbol)
+  end
+end
+
+local function check_test(doc, n, file, name)
+  if not file:find("%.zig$") then return end
+  local text = read(file)
+  if not text then return fail(doc, n, "the cited test file " .. file .. " does not exist") end
+  if not text:find('test "' .. name .. '"', 1, true) then
+    fail(doc, n, file .. ' has no test "' .. name .. '"')
+  end
+end
+
+local block_count = 0
+local function run_block(doc, n, code)
+  block_count = block_count + 1
+  fs.mkdir(scratch)
+  local file = path.join(scratch, ("block_%d.lua"):format(block_count))
+  local ok, why = fs.write(file, code)
+  if not ok then return fail(doc, n, why) end
+  local r = proc.run({ bin, "script", file }, { timeout = run_seconds_max })
+  if not r.ok then
+    fail(doc, n, "the Lua block fails: " .. (r.error or "") .. "\n" .. r.stdout .. r.stderr)
+  end
+end
+
+local function check_doc(d)
+  local text, why = read(d.path)
+  if not text then return fail(d.path, 0, "the doc is missing: " .. why) end
+  local lines, fenced = split(text)
+  local have = {}
+  local block, block_line = nil, 0
+  for n, l in ipairs(lines) do
+    local low = l:lower()
+    for _, w in ipairs(forbidden) do
+      if low:find("%f[%w]" .. w:gsub("%p", "%%%0") .. "%f[^%w]") then
+        fail(d.path, n, 'the forbidden word "' .. w .. '"')
+      end
+    end
+    if block then
+      if l:match("^%s*```") then
+        run_block(d.path, block_line, table.concat(block, "\n") .. "\n")
+        block = nil
+      else
+        block[#block + 1] = l
+      end
+    elseif l:match("^%s*```lua run%s*$") then
+      block, block_line = {}, n
+    elseif not fenced[n] then
+      local h = l:match("^#+%s+(.-)%s*$")
+      if h then have[h] = true end
+      for target in l:gmatch("%]%(([^%)%s]+)%)") do check_link(d.path, n, target) end
+      for token in l:gmatch("`([^`]+)`") do check_pointer(d.path, n, token) end
+      for file, name in l:gmatch('`([^`]+)`%s+"([^"]+)"') do check_test(d.path, n, file, name) end
+    end
+  end
+  if block then fail(d.path, block_line, "the Lua block has no end") end
+  for _, h in ipairs(d.headings) do
+    if not have[h] then fail(d.path, 0, 'the heading "' .. h .. '" is missing') end
+  end
+end
+
+for _, d in ipairs(docs) do check_doc(d) end
+fs.remove_tree(scratch)
+print(("doc_check: %d docs, %d Lua blocks, %d failures"):format(#docs, block_count, failures))
+os.exit(failures == 0 and 0 or 1)

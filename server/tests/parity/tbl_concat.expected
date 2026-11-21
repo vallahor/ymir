@@ -1,0 +1,5 @@
+ 123 a, b
+2-3 
+false tbl_concat.lua:3: invalid value (table) at index 2 in table for 'concat'
+1.5 2 x
+--exit 0

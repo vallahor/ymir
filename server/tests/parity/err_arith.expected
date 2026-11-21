@@ -1,0 +1,17 @@
+false err_arith.lua:1: attempt to perform arithmetic on a nil value
+false err_arith.lua:2: attempt to perform arithmetic on a table value (local 't')
+false err_arith.lua:3: attempt to mul a 'string' with a 'number'
+false err_arith.lua:4: attempt to perform arithmetic on a table value
+false err_arith.lua:5: attempt to get length of a number value
+false err_arith.lua:6: attempt to index a nil value (field 'y')
+false err_arith.lua:7: attempt to call a string value (constant 'x')
+false err_arith.lua:8: attempt to call a nil value (local 'a')
+false err_arith.lua:9: attempt to call a nil value (global 'undefined_fn')
+false err_arith.lua:10: attempt to call a nil value (field 'm')
+false err_arith.lua:11: attempt to call a nil value (method 'm')
+false err_arith.lua:12: attempt to compare number with string
+false err_arith.lua:13: attempt to compare two table values
+false err_arith.lua:14: attempt to concatenate a table value
+false err_arith.lua:15: table index is nil
+false err_arith.lua:16: table index is NaN
+--exit 0

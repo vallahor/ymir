@@ -1,0 +1,8 @@
+{"a":1,"b":"x"}
+[1,2,3]
+{"list":[{"id":1,"name":"a"},{"id":2,"name":"b"}]}
+{"empty":{},"nested":{"deep":{"x":true}}}
+{"k":"v"}
+plain
+nil true 1.5
+--exit 0

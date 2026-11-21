@@ -1,0 +1,5 @@
+local env = setmetatable({}, {__index = _G})
+local f = load("y = 10 return print ~= nil", "c", "t", env)
+print(f(), env.y, rawget(_G, "y"))
+_G.newglobal = 7 print(newglobal)
+local _ENV = {print = print} print(newglobal)

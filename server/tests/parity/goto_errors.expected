@@ -1,0 +1,6 @@
+nil no stored key of that name; as a Lua chunk: [string "goto nowhere"]:1: no visible label 'nowhere' for <goto> at line 1
+nil no stored key of that name; as a Lua chunk: [string "do ::a:: end goto a"]:1: no visible label 'a' for <goto> at line 1
+nil no stored key of that name; as a Lua chunk: [string "::a:: ::a::"]:1: label 'a' already defined on line 1
+nil no stored key of that name; as a Lua chunk: [string "local x goto f local y ::f:: print(y)"]:1: <goto f> at line 1 jumps into the scope of local 'y'
+true
+--exit 0

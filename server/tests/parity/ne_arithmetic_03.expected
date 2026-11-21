@@ -1,0 +1,2 @@
+error: ne_arithmetic_03.lua:1: attempt to add a 'string' with a 'number'
+--exit 1

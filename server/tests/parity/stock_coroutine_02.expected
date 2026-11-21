@@ -1,0 +1,10 @@
+1 1
+2 4
+3 9
+4 16
+1,2,3,4,5
+true a suspended
+true b suspended
+true c suspended
+true done dead
+--exit 0

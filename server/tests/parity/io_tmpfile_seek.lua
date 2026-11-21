@@ -1,0 +1,6 @@
+local p = os.tmpname()
+local f = assert(io.open(p, "w")) f:write("0123456789") f:close()
+local r = assert(io.open(p, "rb")) print(r:read(3), r:read(0), r:read(100), r:read(1), r:read("a"))
+r:close() print(pcall(r.read, r))
+local q = os.tmpname() print(os.rename(p, q), io.open(p) == nil)
+local g = assert(io.open(q)) print(g:read("a")) g:close() os.remove(q)

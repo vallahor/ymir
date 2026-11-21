@@ -1,0 +1,2 @@
+error: ne_numeric_for_03.lua:1: 'for' step is zero
+--exit 1

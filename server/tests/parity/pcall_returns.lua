@@ -1,0 +1,6 @@
+print(pcall(function() return 1, 2, 3 end))
+print(pcall(pcall, error, "x"))
+print(select("#", pcall(function() end)))
+print(xpcall(error, function(m) return "H " .. tostring(m) end, "y"))
+print(pcall(pcall, nil))
+print(pcall(xpcall))

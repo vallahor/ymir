@@ -1,0 +1,6 @@
+close 0
+close 1
+end
+close 2
+after
+--exit 0

@@ -1,0 +1,7 @@
+print({a = 1, b = "x"})
+print({1, 2, 3})
+print({list = {{id = 1, name = "a"}, {id = 2, name = "b"}}})
+print({nested = {deep = {x = true}}, empty = {}})
+text({k = "v"})
+text("plain", 2)
+print(nil, true, 1.5)

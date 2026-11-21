@@ -1,0 +1,4 @@
+A handler for first
+false first
+error: uncaught later
+--exit 1

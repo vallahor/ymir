@@ -1,0 +1,15 @@
+body
+close b nil
+close a nil
+after
+close loop1 nil
+close loop2 nil
+close f nil
+ret 1
+close inner nil
+close while nil
+close g nil
+tail
+close rep0 nil
+close rep1 nil
+--exit 0

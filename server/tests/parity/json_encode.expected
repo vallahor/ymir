@@ -1,0 +1,8 @@
+[1,2,3]
+{"a":1}
+"a\"b\\c\n\t" 1.5 10 true null
+{} [] {"nested":{"list":[1,"x",false]}}
+"é€" ["a","b"]
+false not a JSON value
+false non-finite JSON number
+--exit 0

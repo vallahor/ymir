@@ -1,0 +1,3 @@
+rex says woof rex fetches true
+false meta_class.lua:8: attempt to call a nil value (method 'fetch')
+--exit 0

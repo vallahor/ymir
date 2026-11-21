@@ -1,0 +1,7 @@
+true 3 x
+false H:stock_xpcall_01.lua:2: boom
+false table1
+false H:attempt to call a nil value
+false stock_xpcall_01.lua:5: bad argument #2 to 'xpcall' (function expected, got no value)
+false H:stock_xpcall_01.lua:6: attempt to index a nil value (local 'x')
+--exit 0

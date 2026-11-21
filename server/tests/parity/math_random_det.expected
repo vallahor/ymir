@@ -1,0 +1,5 @@
+true
+true
+true integer
+false math_random_det.lua:6: bad argument #2 to 'random' (interval is empty)
+--exit 0

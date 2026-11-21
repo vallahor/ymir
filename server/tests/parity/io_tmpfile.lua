@@ -1,0 +1,8 @@
+local p = os.tmpname()
+local f = assert(io.open(p, "w")) f:write("line1\n", "line2\n", 42, "\n") f:close()
+local r = assert(io.open(p, "r")) print(r:read("l")) print(r:read("l")) print(r:read("n")) print(r:read("a")) r:close()
+for l in io.lines(p) do io.write("[", l, "]") end io.write("\n")
+local a = assert(io.open(p, "a")) a:write("more\n") a:close()
+local c = 0 for _ in io.lines(p) do c = c + 1 end print(c)
+print(io.open(p .. ".missing") == nil)
+print(os.remove(p), io.open(p) == nil)

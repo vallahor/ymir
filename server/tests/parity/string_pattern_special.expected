@@ -1,0 +1,8 @@
+2 2 2
+x**2 1
+100 pct 1
+false string.find: malformed pattern (missing ']')
+false string.find: malformed pattern (ends with '%')
+true a 2
+1 5 h e l l o
+--exit 0

@@ -1,0 +1,7 @@
+0,1,2,3,4
+4 0 1,2,3
+nil 3
+false tbl_insert_remove.lua:5: bad argument #2 to 'insert' (position out of bounds)
+false tbl_insert_remove.lua:6: wrong number of arguments to 'insert'
+1,2,3,end
+--exit 0

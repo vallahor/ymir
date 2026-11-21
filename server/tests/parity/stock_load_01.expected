@@ -1,0 +1,14 @@
+3
+nil [string "return 1 +"]:1: unexpected symbol near <eof>
+nil mychunk:1: unexpected symbol near <eof>
+nil file.lua:1: unexpected symbol near <eof>
+nil [string "syntax error here..."]:1: syntax error near 'error'
+nil [string "x = = 1 -- a long source line that is longer ..."]:1: unexpected symbol near '='
+false [string "local a = 1..."]:2: boom
+false named:1: named
+false idx:2: attempt to index a nil value (local 't')
+6 6 nil
+false [string "c"]:1: attempt to index a nil value (upvalue '_ENV')
+0
+1 2 3
+--exit 0

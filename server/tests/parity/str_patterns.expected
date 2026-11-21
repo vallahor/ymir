@@ -1,0 +1,8 @@
+2024 01 15
+test
+(a(b)c)
+1 3
+key value
+abc 123 nil
+3  aaa
+--exit 0

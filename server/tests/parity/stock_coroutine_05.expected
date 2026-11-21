@@ -1,0 +1,14 @@
+true in pcall
+pcall gave false stock_coroutine_05.lua:4: after resumed
+true index key
+meta gave metavalue
+true iter
+loop 1
+true iter
+loop 2
+true fin
+false cannot resume dead coroutine
+11 22
+true 3 nil 2 nil
+true true 5
+--exit 0

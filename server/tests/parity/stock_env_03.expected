@@ -1,0 +1,7 @@
+false stock_env_03.lua:2: attempt to index a nil value (global 'x')
+false stock_env_03.lua:3: attempt to index a nil value (local '_ENV')
+false stock_env_03.lua:4: attempt to index a nil value (upvalue '_ENV')
+false stock_env_03.lua:6: attempt to index a number value (local '_ENV')
+function 40
+tostring,type
+--exit 0

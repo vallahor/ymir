@@ -3,6 +3,7 @@ const ymir_server = @import("ymir_server");
 
 const USAGE =
     \\usage: ymir-server [--version]
+    \\       ymir-server script FILE [ARG...]
     \\
 ;
 
@@ -15,6 +16,13 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &stdout_file.interface;
     defer out.flush() catch {};
 
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "script")) {
+        var stderr_buffer: [1024]u8 = undefined;
+        var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
+        const err = &stderr_file.interface;
+        defer err.flush() catch {};
+        return ymir_server.script.run(init, args[2..], out, err);
+    }
     if (args.len == 2 and std.mem.eql(u8, args[1], "--version")) {
         try out.print("ymir-server {s} (sqlite {s})\n", .{
             ymir_server.build_id,

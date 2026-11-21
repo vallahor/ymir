@@ -1,0 +1,13 @@
+locked false stock_meta_03.lua:2: cannot change a protected metatable
+true xxx true
+nil nil nil nil
+false stock_meta_03.lua:5: bad argument #1 to 'setmetatable' (table expected, got number)
+false stock_meta_03.lua:6: bad argument #2 to 'setmetatable' (nil or table expected, got number)
+false stock_meta_03.lua:7: bad argument #1 to 'getmetatable' (value expected)
+true false 2 3 1
+MyType: ADDR
+false '__tostring' must return a string
+12
+true true nil
+OK
+--exit 0

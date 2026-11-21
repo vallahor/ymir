@@ -1,0 +1,5 @@
+print(#"hello", ("x"):rep(3), ("abc"):upper(), ("ABC"):lower(), ("hello"):reverse())
+print(("hello"):sub(2,4), ("hello"):sub(-3), ("hello"):sub(0), ("hello"):sub(10), ("hello"):sub(3,2))
+print(("hello"):byte(1,-1))
+print(string.char(72,105), ("a,b"):rep(3,"-"), ("x"):rep(0), ("x"):rep(-1))
+print(string.len("\0a\0"), #"\u{48}\u{49}")

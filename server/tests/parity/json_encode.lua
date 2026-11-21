@@ -1,0 +1,7 @@
+print(json.encode({1, 2, 3}))
+print(json.encode({a = 1}))
+print(json.encode("a\"b\\c\n\t"), json.encode(1.5), json.encode(10), json.encode(true), json.encode(nil))
+print(json.encode({}), json.encode(json.array{}), json.encode({nested = {list = {1, "x", false}}}))
+print(json.encode("é€"), json.encode({[1] = "a", [2] = "b"}))
+print(pcall(json.encode, {a = function() end}))
+print(pcall(json.encode, 0/0))

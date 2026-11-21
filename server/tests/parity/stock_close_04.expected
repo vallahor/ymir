@@ -1,0 +1,16 @@
+true 1
+close co nil
+true dead
+false co err
+close co2 co err
+false co err
+close wrap wrap err
+false wrap err
+close co3 nil
+true
+false close err
+in
+close z nil
+close y nil
+out
+--exit 0

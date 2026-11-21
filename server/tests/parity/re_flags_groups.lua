@@ -1,0 +1,7 @@
+print(re.find("Sandbox here", "(?i)sandbox|jail"))
+print(re.find("ab\ncd", "cd$"), re.find("ab\ncd", "^cd"))
+local ms = {} for w in re.gmatch("a1\nb2\n\nc3", [=[^\w]=], "m") do ms[#ms + 1] = w end print(table.concat(ms, ","))
+print(re.gsub("a\nb\n", "^", "> ", nil, "m"))
+print(re.find("ad", "a(x)?(d)"))
+print(re.match("2024-01-15", [=[(\d{4})-(\d{2})-(\d{2})]=]))
+print(re.gsub("aaa", "a", "b", 2))

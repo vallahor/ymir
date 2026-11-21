@@ -1,0 +1,5 @@
+nil number string table function thread boolean
+nil false 123 s
+true
+false tostring_types.lua:4: bad argument #1 to 'type' (value expected)
+--exit 0

@@ -1,0 +1,42 @@
+m
+stack traceback:
+	stock_gc_debug_02.lua:2: in method 'm'
+	stock_gc_debug_02.lua:3: in field 'f'
+	stock_gc_debug_02.lua:4: in upvalue 'up'
+	stock_gc_debug_02.lua:5: in local 'outer'
+	stock_gc_debug_02.lua:6: in main chunk
+	[C]: in ?
+stack traceback:
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	...	(skipping 11 levels)
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in upvalue 'rec'
+	stock_gc_debug_02.lua:7: in local 'rec'
+	stock_gc_debug_02.lua:8: in main chunk
+	[C]: in ?
+ld
+stack traceback:
+	chunk:1: in local 'h'
+	stock_gc_debug_02.lua:10: in main chunk
+	[C]: in ?
+in co
+stack traceback:
+	stock_gc_debug_02.lua:11: in function <stock_gc_debug_02.lua:11>
+named local
+true 0
+--exit 0

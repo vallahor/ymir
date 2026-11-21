@@ -1,0 +1,7 @@
+true 1 2 3
+true false pcall_returns.lua:2: x
+1
+false H pcall_returns.lua:4: y
+false pcall_returns.lua:5: bad argument #1 to 'pcall' (function expected, got nil)
+false pcall_returns.lua:6: bad argument #2 to 'xpcall' (function expected, got no value)
+--exit 0

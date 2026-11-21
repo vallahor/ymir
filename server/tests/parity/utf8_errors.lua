@@ -1,0 +1,5 @@
+print(pcall(utf8.char, -1))
+local ok, f = pcall(utf8.codes, "a\xffb") print(ok, type(f))
+print(pcall(function() for _ in utf8.codes("a\xffb") do end end))
+print(utf8.len("aé", 3), pcall(utf8.len, "abc", 5))
+print(pcall(utf8.offset, "aé", 1, 3))

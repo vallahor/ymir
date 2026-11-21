@@ -1,0 +1,7 @@
+false coroutine_wrap_err.lua:1: wrapped boom
+1
+false cannot resume dead coroutine
+false coroutine_wrap_err.lua:4: bad argument #1 to 'resume' (thread expected, got number)
+2
+false attempt to yield from outside a coroutine
+--exit 0

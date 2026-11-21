@@ -1,0 +1,3 @@
+start
+error: err_runtime_uncaught.lua:3: attempt to index a nil value (local 't')
+--exit 1

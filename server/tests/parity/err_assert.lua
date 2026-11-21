@@ -1,0 +1,5 @@
+print(pcall(assert, false))
+print(pcall(assert, nil, "custom"))
+print(select("#", pcall(assert, false, {1})))
+print(assert(1, "unused"), select("#", assert(1, 2, 3)))
+print(pcall(assert))

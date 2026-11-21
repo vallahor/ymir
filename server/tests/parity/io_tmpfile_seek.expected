@@ -1,0 +1,5 @@
+012  3456789 nil 
+false io_tmpfile_seek.lua:4: attempt to use a closed file
+true true
+0123456789
+--exit 0

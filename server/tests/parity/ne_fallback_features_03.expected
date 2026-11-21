@@ -1,0 +1,4 @@
+ne_fallback_features_03.lua:1: invalid format option 'q'
+ne_fallback_features_03.lua:1: bad argument #2 to 'unpack' (data string too short)
+ne_fallback_features_03.lua:1: bad argument #1 to 'packsize' (variable-length format)
+--exit 0

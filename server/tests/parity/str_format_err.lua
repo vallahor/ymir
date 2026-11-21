@@ -1,0 +1,6 @@
+print(pcall(string.format, "%d", 1.5))
+print(pcall(string.format, "%d", "x"))
+print(pcall(string.format, "%y", 1))
+print(pcall(string.format, "%d"))
+print(string.format("%s %s", 1, 2.0), string.format("%s", true), string.format("%s", nil))
+print(string.format("%d", "10"), string.format("%.1f", "2"))

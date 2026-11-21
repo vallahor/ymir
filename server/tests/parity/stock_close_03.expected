@@ -1,0 +1,9 @@
+i 1
+close for nil
+close for nil
+close for in for
+false in for
+false stock_close_03.lua:6: variable '(for state)' got a non-closable value
+close for nil
+from for
+--exit 0

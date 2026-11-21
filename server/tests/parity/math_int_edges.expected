@@ -1,0 +1,10 @@
+true true
+-2 -9223372036854775808 0
+false math_int_edges.lua:4: attempt to perform 'n//0'
+false math_int_edges.lua:5: attempt to perform 'n%%0'
+inf -inf true 1.0 inf
+7 1 6 -1 -9223372036854775808 0 9223372036854775807 true
+false math_int_edges.lua:8: number has no integer representation
+3 false math_int_edges.lua:9: number has no integer representation
+9223372036854776000.0 true 5
+--exit 0

@@ -1,0 +1,5 @@
+A handler for first
+false first
+false uncaught later
+false B:second
+--exit 0

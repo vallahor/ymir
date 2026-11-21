@@ -1,0 +1,7 @@
+print(("a+b"):find("+", 1, true), ("a+b"):find("%+"))
+print(("x^2"):gsub("%^", "**"))
+print(("100%"):gsub("%%", " pct"))
+print(pcall(string.find, "a", "[a"))
+print(pcall(string.find, "a", "%"))
+print(pcall(string.gsub, "a", "(", ""))
+print(("hello"):find("(h)(e)(l)(l)(o)"))

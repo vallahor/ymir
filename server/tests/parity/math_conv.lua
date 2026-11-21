@@ -1,0 +1,5 @@
+print(tostring(10 // 3), 7.0 // 2, 2^2, 10 / 2, math.type(10 // 3.0))
+print(string.format("%d", 3.0), pcall(string.format, "%d", 3.1))
+print(10 == "10", tostring(10) == "10", 1 < 1.5, -1 < -0.5, math.maxinteger < math.huge, math.mininteger > -math.huge)
+print(2^63 > math.maxinteger, -2^63 == math.mininteger, -2^63 < math.mininteger)
+for i = 1, 3 do io.write(i / 2, " ") end io.write("\n")

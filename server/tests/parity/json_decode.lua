@@ -1,0 +1,7 @@
+local v = json.decode('{"a":1,"b":[1,2,{"c":null}],"d":"x\\u00e9","e":1.5,"f":true}')
+print(v.a, math.type(v.a), #v.b, v.b[3].c, v.d, v.e, v.f)
+print(json.decode("[]")[1], #json.decode("[1,2]"), json.decode('"s"'), json.decode("12"), json.decode("1e2"))
+print(getmetatable(json.decode("[]")), getmetatable(json.decode("{}")))
+print(pcall(json.decode, "{bad}"))
+print(pcall(json.decode, "[1,2"))
+print(pcall(json.decode, ""))

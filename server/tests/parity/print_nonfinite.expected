@@ -1,0 +1,4 @@
+before
+inf -inf true
+error: non-finite JSON number
+--exit 1

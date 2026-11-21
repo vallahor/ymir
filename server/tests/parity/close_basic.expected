@@ -1,0 +1,7 @@
+in block
+closed a nil
+closed c
+ret
+false close_basic.lua:3: variable 'x' got a non-closable value
+10
+--exit 0

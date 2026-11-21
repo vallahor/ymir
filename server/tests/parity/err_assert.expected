@@ -1,0 +1,6 @@
+false err_assert.lua:1: assertion failed!
+false err_assert.lua:2: custom
+2
+1 3
+false err_assert.lua:5: bad argument #1 to 'assert' (value expected)
+--exit 0

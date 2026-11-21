@@ -1,0 +1,12 @@
+thread suspended
+start 1 2
+true 3
+suspended
+got 10
+true 20
+got x y
+true end 9
+dead false cannot resume dead coroutine
+true
+3
+--exit 0

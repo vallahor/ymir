@@ -1,0 +1,6 @@
+6 6 nil
+1 2
+3
+false named:1: in chunk
+nil custom:1: syntax error near 'error'
+--exit 0

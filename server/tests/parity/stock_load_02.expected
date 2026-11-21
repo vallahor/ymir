@@ -1,0 +1,15 @@
+42
+nil stock_load_02.lua:4: reader function must return a string
+nil stock_load_02.lua:5: reader err
+nil attempt to load a text chunk (mode is 'b')
+true nil [string "5"]:1: unexpected symbol near '5'
+string true
+42
+nil attempt to load a binary chunk (mode is 't')
+false unable to dump given function
+false stock_load_02.lua:13: bad argument #1 to 'dump' (function expected, got no value)
+table
+global
+env
+global
+--exit 0

@@ -1,0 +1,10 @@
+local function s(...) local t = table.pack(...) for i = 1, t.n do t[i] = tostring(t[i]) end return table.concat(t, " ") end
+print(math.maxinteger + 1 == math.mininteger, math.mininteger - 1 == math.maxinteger)
+print(math.maxinteger * 2, math.mininteger // -1, math.mininteger % -1)
+print(pcall(function() return 1 // 0 end))
+print(pcall(function() return 1 % 0 end))
+print(s(1 // 0.0, -1 // 0.0, 0/0 ~= 0/0, 1 % math.huge, -1 % math.huge))
+print(3 | 5, 3 & 5, 3 ~ 5, ~0, 1 << 63, 1 << 64, -1 >> 1, 2^63 == math.maxinteger + 1.0)
+print(pcall(function() return 1.5 | 1 end))
+print("3" | 0, pcall(function() return "1.5" | 0 end))
+print(math.maxinteger + 0.0, math.maxinteger // 1.0 == 2^63, 5 // 2 * 2 + 5 % 2)

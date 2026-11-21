@@ -1,0 +1,8 @@
+print(re.find("key = value", [=[(\w+) = (\w+)]=]))
+print(re.match("v1.20.3", [=[\d+\.(\d+)]=]), re.match("abc", "x"))
+local n = 0 for w in re.gmatch("a1 b22 c333", [=[\d+]=]) do n = n + #w end print(n)
+print(re.gsub("a-b-c", "-", "+"))
+print(re.gsub("john smith", [=[(\w+) (\w+)]=], "%2 %1"))
+print(re.gsub("x=1,y=2", [=[(\w)=(\d)]=], function(k, v) return k .. v * 2 end))
+print(re.match("ABC", "abc", 1, "i"), re.find("line1\nline2", "^line2$", 1, "m"))
+print(pcall(re.find, "x", "(a"))

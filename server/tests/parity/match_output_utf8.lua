@@ -1,0 +1,5 @@
+local s='caf\xe9 \xff'; assert(#s==6 and string.byte(s,4)==0xe9)
+print(json.encode({s}))
+print(json.encode({[s]=1}))
+print(s:byte(1,-1))
+print(pcall(error, 'bad \xe9 byte', 0))

@@ -1,0 +1,13 @@
+false err_args.lua:1: bad argument #1 to 'f' (string expected, got no value)
+false err_args.lua:2: bad argument #2 to 'f' (number expected, got string)
+false err_args.lua:3: bad argument #1 to 'sub' (string expected, got nil)
+false err_args.lua:4: table.concat: the first argument is the list to join (a table), got nil
+false err_args.lua:5: bad argument #1 to 'setmetatable' (table expected, got number)
+false err_args.lua:6: ipairs got nil: the value or field to loop over is missing
+false err_args.lua:7: bad argument #1 to 'floor' (number expected, got string)
+false err_args.lua:8: bad argument #1 to 'tostring' (value expected)
+false err_args.lua:9: bad argument #1 to 'f' (value out of range)
+false err_args.lua:10: bad argument #2 to 'rawbyte' (number expected, got table)
+false err_args.lua:11: too many results to unpack
+false err_args.lua:12: bad argument #1 to 'tointeger' (value expected)
+--exit 0

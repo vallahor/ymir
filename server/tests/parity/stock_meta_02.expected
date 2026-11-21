@@ -1,0 +1,9 @@
+3 sub number*table table*string div mod pow unmtrue idiv
+band bor bxor shl shr bnot band
+cat:tablestring cat:stringtable cat:numbertable 42
+true false false true true false false false
+11 V(1) V(2)| V(1) V(1)
+false stock_meta_02.lua:20: attempt to index a number value (local 'b')
+false stock_meta_02.lua:32: attempt to compare two table values
+false stock_meta_02.lua:33: attempt to concatenate a table value
+--exit 0

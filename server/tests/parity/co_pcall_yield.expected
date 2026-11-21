@@ -1,0 +1,5 @@
+true 1
+true false co_pcall_yield.lua:2: after
+true 2
+true true final
+--exit 0

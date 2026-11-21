@@ -1,0 +1,6 @@
+print(table.unpack({1, 2, 3}))
+print(table.unpack({1, 2, 3}, 2), table.unpack({1, 2, 3}, 2, 3))
+print(select("#", table.unpack({}, 1, 3)))
+local p = table.pack(1, nil, 3) print(p.n, p[1], p[2], p[3])
+print(select(2, "a", "b", "c"), select(-1, "a", "b", "c"), select("#"))
+print(pcall(select, 0, 1))

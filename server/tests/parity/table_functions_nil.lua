@@ -1,0 +1,5 @@
+local t = {1, nil, 3} print(select("#", table.unpack(t, 1, 3)))
+local u = {} u[1] = 1 u[2] = 2 u[4] = 4 print(u[3], u[4])
+local c = 0 for k, v in pairs({1, nil, 3, nil, 5}) do c = c + 1 end print(c)
+local m = {} m.x = nil print(next(m))
+local r = {1, 2, 3} r[#r] = nil print(#r)

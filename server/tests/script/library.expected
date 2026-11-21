@@ -1,0 +1,19 @@
+arg library.lua
+version true true 0 true
+usage true false 2 true
+exit false 3 before exit
+
+missing false false nil string
+argv false library.lua:14: bad argument #1 to 'run' (argv is empty)
+a/b/c.lua /abs a/b .
+c.lua b .lua  
+mkdir true true false
+write true true
+read one library_tmp/none: No such file or directory
+list a.txt,b.txt,sub
+remove true false
+cwd true
+env nil nil
+time true true integer
+[1,2] 12
+--exit 0

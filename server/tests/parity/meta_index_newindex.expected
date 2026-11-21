@@ -1,0 +1,6 @@
+a!
+2
+get a, set b
+hi x
+false meta_index_newindex.lua:6: read-only
+--exit 0

@@ -1,0 +1,7 @@
+false stock_xpcall_02.lua:1: deep
+stack traceback:
+	stock_xpcall_02.lua:1: in upvalue 'inner'
+	stock_xpcall_02.lua:2: in function <stock_xpcall_02.lua:2>
+	stock_xpcall_02.lua:3: in main chunk
+	[C]: in ?
+--exit 0

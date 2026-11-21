@@ -1,0 +1,37 @@
+-- The script library. arg[1] is the ymir-server binary (tools/conformance.lua passes it).
+local bin = arg[1]
+print("arg", arg[0])
+
+-- proc.run: a program that ran, a program that failed, a program that did not start
+local r = proc.run({ bin, "--version" })
+print("version", r.started, r.ok, r.exit, r.stdout:match("^ymir%-server ") ~= nil)
+r = proc.run({ bin, "script" })
+print("usage", r.started, r.ok, r.exit, r.stderr:match("^usage:") ~= nil)
+r = proc.run({ bin, "script", "exit_code.lua" })
+print("exit", r.ok, r.exit, r.stdout)
+r = proc.run({ "ymir-no-such-program" })
+print("missing", r.started, r.ok, r.exit, type(r.error))
+print("argv", pcall(proc.run, {}))
+
+-- path
+print(path.join("a", "b/", "c.lua"), path.join("a", "/abs"), path.dir("a/b/c.lua"), path.dir("c.lua"))
+print(path.base("a/b/c.lua"), path.base("a/b/"), path.ext("a/b/c.lua"), path.ext(".hidden"), path.ext("x"))
+
+-- fs
+local d = "library_tmp"
+fs.remove_tree(d)
+print("mkdir", fs.mkdir(path.join(d, "sub")), fs.is_dir(d), fs.exists(path.join(d, "none")))
+print("write", fs.write(path.join(d, "b.txt"), "two\n"), fs.write(path.join(d, "a.txt"), "one"))
+print("read", fs.read(path.join(d, "a.txt")), select(2, fs.read(path.join(d, "none"))))
+print("list", table.concat(fs.list(d), ","))
+print("remove", fs.remove_tree(d), fs.exists(d))
+print("cwd", fs.cwd():sub(1, 1) == "/" or fs.cwd():match("^%a:") ~= nil)
+
+-- env and time
+print("env", env.get("YMIR_NO_SUCH_VARIABLE"), os.getenv("YMIR_NO_SUCH_VARIABLE"))
+local t0 = time.clock()
+time.sleep(0.01)
+print("time", time.clock() - t0 >= 0.005, time.now() > 1.7e9, math.type(os.time()))
+
+-- json and re come with the base libraries
+print(json.encode({ 1, 2 }), re.match("ab12", [[\d+]]))

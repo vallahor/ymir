@@ -1,0 +1,7 @@
+print(("2024-01-15"):match("(%d+)-(%d+)-(%d+)"))
+print(("[test]"):match("%[(.-)%]"))
+print(("f(a(b)c)"):match("%b()"))
+print(("THE (quick) fox"):find("%f[%a]%a+%f[%A]"))
+print(("key = value"):match("^(%w+)%s*=%s*(%w+)$"))
+print(("abc123"):match("^%a+"), ("abc123"):match("%d+$"), ("x"):match("y"))
+print(("hello"):find("l+"), ("aaa"):match("a-"), ("aaa"):match("a-$"))

@@ -1,0 +1,3 @@
+before
+error: Lua failed
+--exit 1

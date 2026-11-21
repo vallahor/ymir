@@ -1,0 +1,6 @@
+local x = 1 do local x = 2 print(x) end print(x)
+local y = 10 local function f() local y = y + 1 return y end print(f(), y)
+for i = 1, 2 do local i = i * 10 io.write(i, " ") end io.write("\n")
+local a, b, c = 1 print(a, b, c)
+local p, q = 1, 2, 3 print(p, q)
+local t = {} local i = 1 i, t[i] = i + 1, 20 print(i, t[1], t[2])

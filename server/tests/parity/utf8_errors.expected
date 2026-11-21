@@ -1,0 +1,6 @@
+false utf8_errors.lua:1: bad argument #1 to 'char' (value out of range)
+true function
+false utf8_errors.lua:3: invalid UTF-8 code
+nil false utf8_errors.lua:4: bad argument #2 to 'len' (initial position out of bounds)
+false utf8_errors.lua:5: initial position is a continuation byte
+--exit 0

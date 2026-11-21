@@ -1,0 +1,7 @@
+print(("aaa"):gsub("^a", "b"))
+print(("hello world"):gsub("o", {o = "0"}))
+print(pcall(string.gsub, "abc", ".", {a = 1, b = true}))
+print(("abc"):gsub(".", {a = 1, b = false}))
+print(pcall(string.gsub, "abc", ".", {a = {}}))
+print(("abc"):gsub("%w", "%%"))
+print(("a.b"):gsub("%.", "%%."))

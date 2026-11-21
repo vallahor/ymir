@@ -1,0 +1,9 @@
+hell0 w0rld 2
+hell0 world 1
+aabbcc 3
+<hello> <world> 2
+Bob is 42 2
+A b C 3
+false str_gsub.lua:7: string.gsub: invalid capture index %2 in replacement string
+-a-b-c- 4
+--exit 0

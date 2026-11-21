@@ -1,0 +1,17 @@
+false stock_coroutine_03.lua:1: boom
+dead false cannot resume dead coroutine
+false stock_coroutine_03.lua:1: boom
+false table 1
+false stock_coroutine_03.lua:8: inner
+false cannot resume dead coroutine
+false attempt to yield from outside a coroutine
+false stock_coroutine_03.lua:14: bad argument #1 to 'resume' (thread expected, got number)
+false stock_coroutine_03.lua:15: bad argument #1 to 'create' (function expected, got number)
+false stock_coroutine_03.lua:16: bad argument #1 to 'wrap' (function expected, got table)
+false stock_coroutine_03.lua:17: bad argument #1 to 'status' (thread expected, got nil)
+true false cannot resume non-suspended coroutine
+true string
+false stock_coroutine_03.lua:23: attempt to index a nil value (local 'x')
+false stock_coroutine_03.lua:26: stock_coroutine_03.lua:25: direct
+false stock_coroutine_03.lua:28: lvl0
+--exit 0

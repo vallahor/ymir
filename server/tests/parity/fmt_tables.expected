@@ -1,0 +1,4 @@
+true
+3 items: abc
+false fmt_tables.lua:3: fmt: bad argument #2 to '?' (number expected, got table)
+--exit 0

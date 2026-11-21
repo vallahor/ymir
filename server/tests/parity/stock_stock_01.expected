@@ -1,0 +1,4 @@
+a 1 2.5
+nil true
+error: stock_stock_01.lua:1: x
+--exit 1

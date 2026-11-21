@@ -1,0 +1,10 @@
+1 one
+3 true 7
+1
+2
+3
+chained 5
+false stock_meta_04.lua:9: attempt to call a table value (local 'n')
+hi you
+true
+--exit 0

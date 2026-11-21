@@ -1,0 +1,6 @@
+local w = coroutine.wrap(function() error("wrapped boom") end)
+print(pcall(w))
+local w2 = coroutine.wrap(function() return 1 end) print(w2()) print(pcall(w2))
+print(pcall(coroutine.resume, 1))
+print(select("#", coroutine.resume(coroutine.create(function() error({1}) end))))
+print(pcall(coroutine.yield, 1))

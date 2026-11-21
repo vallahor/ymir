@@ -1,0 +1,8 @@
+1970-01-01 00:00:00
+1971-01-01
+2023 11 14 22 13 20 3 318 false
+Tuesday November 318 PM
+integer number true
+6.0 -86400
+false os_date_time.lua:7: bad argument #1 to 'date' (invalid conversion specifier '%Ez')
+--exit 0

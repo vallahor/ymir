@@ -1,0 +1,6 @@
+print(xpcall(function(a, b) return a + b, "x" end, print, 1, 2))
+print(xpcall(function() error("boom") end, function(m) return "H:" .. m end))
+print(xpcall(function() error({code = 1}) end, function(m) return type(m) .. m.code end))
+print(xpcall(nil, function(m) return "H:" .. m end))
+print(pcall(xpcall, function() end))
+print(xpcall(function() local x = nil; return x.y end, function(m) return "H:" .. m end))

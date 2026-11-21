@@ -1,0 +1,6 @@
+print(string.find("a.b.c", ".", 1, true))
+print(string.find("a.b.c", "%.", 3))
+print(string.find("abc", "b", -1), string.find("abc", "b", -2))
+print(string.find("", ""), string.find("abc", "", 4), string.find("abc", "", 5))
+print(("hello world"):match("(%w+) (%w+)"))
+print(("  trim  "):match("^%s*(.-)%s*$") .. "|")

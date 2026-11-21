@@ -1,0 +1,454 @@
+//! The engine-free core of Lua's io and os for the script library: the run's files, their
+//! buffers and rules, and the effects on the file system through `std.Io` (with the user's
+//! rights, on every OS).
+//!
+//! - A file opened with r, r+, a or a+ is read whole at open.
+//! - A file opened for writing is a buffer, stored whole at close, flush or the end of the run,
+//!   only when a write changed it or a and a+ create it. w truncates at that store, not at open.
+//! - a and a+ add their bytes to the file as it is at the store; r+ refuses to store when the
+//!   file changed since open.
+//! - seek moves in the buffer; positions past `FILE_MAX` fail. io.tmpfile is never stored.
+//! - stdin is empty. stdout and stderr are the engine's (io_lib.zig).
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const os_date = @import("os_date.zig");
+
+pub const ENOENT: i64 = 2; // no such file (the third result of a failed io.open)
+pub const EBADF: i64 = 9; // a file not open for this
+pub const EACCES: i64 = 13; // refused
+pub const EINVAL: i64 = 22; // an invalid seek
+pub const EFBIG: i64 = 27; // past FILE_MAX
+pub const ESPIPE: i64 = 29; // seek of a stream
+/// The largest position a seek or write reaches in a buffer (IO_FILE_MAX).
+pub const FILE_MAX: usize = 64 * 1024 * 1024;
+/// L_MAXLENNUM: the longest numeral read with "n".
+pub const READ_NUMBER_MAX: usize = 200;
+
+pub const CHANGED_LINE = "the file changed since io.open (another write came in between); writing this buffer would lose that change: open it again";
+pub const STD_CLOSE_LINE = "cannot close standard file";
+pub const BAD_FD_LINE = "Bad file descriptor";
+
+pub const Kind = enum(u8) { disk, stdin, stdout, stderr };
+
+/// A file's index in `Io.files`.
+pub const FileId = enum(u32) { _ };
+
+/// One file (Io_File). A small record read and changed whole by one call: an array of structs.
+pub const File = struct {
+    kind: Kind,
+    path: []const u8 = "",
+    data: std.ArrayList(u8) = .empty, // disk: the contents
+    pos: usize = 0,
+    readable: bool = false,
+    writable: bool = false,
+    appends: bool = false,
+    dirty: bool = false, // the buffer differs from the file
+    closed: bool = false,
+    memory: bool = false, // io.tmpfile: never stored
+    same: bool = false, // r+: the file must still be orig at a store
+    added: std.ArrayList(u8) = .empty, // a, a+: the bytes written since the last store
+    orig: []const u8 = "", // r+: the file as read at open (or as last stored)
+};
+
+/// One run's files, the defaults and stdout's unfinished line. Everything is in the run arena.
+pub const Io = struct {
+    /// The process's I/O: every file system effect goes through it.
+    sys: std.Io = undefined,
+    /// The process's environment (os.getenv, os.tmpname).
+    env: ?*const std.process.Environ.Map = null,
+    files: std.ArrayList(File) = .empty,
+    open: std.ArrayList(FileId) = .empty, // disk files stored at the end, in open order
+    stdin: FileId = undefined,
+    stdout: FileId = undefined,
+    stderr: FileId = undefined,
+    input: FileId = undefined,
+    output: FileId = undefined,
+    line: std.ArrayList(u8) = .empty, // stdout's unfinished line
+    tmp_count: u32 = 0,
+
+    /// The file of id. The pointer lives until the next `add`.
+    pub fn get(io: *Io, id: FileId) *File {
+        return &io.files.items[@backingInt(id)];
+    }
+};
+
+/// A failure as io gives it: nil, the message, errno.
+pub const Fail = struct { msg: []const u8, errno: i64 };
+
+pub fn init(io: *Io, arena: Allocator) Allocator.Error!void {
+    assert(io.files.items.len == 0);
+    io.stdin = try add(io, arena, .{ .kind = .stdin, .readable = true }, "");
+    io.stdout = try add(io, arena, .{ .kind = .stdout, .writable = true }, "");
+    io.stderr = try add(io, arena, .{ .kind = .stderr, .writable = true }, "");
+    io.input = io.stdin;
+    io.output = io.stdout;
+}
+
+/// A new file, its path and data copied: its id.
+pub fn add(io: *Io, arena: Allocator, f: File, data: []const u8) Allocator.Error!FileId {
+    var nf = f;
+    nf.path = try arena.dupe(u8, f.path);
+    nf.data = .empty;
+    try nf.data.appendSlice(arena, data);
+    const id: FileId = @fromBackingInt(@as(u32, @intCast(io.files.items.len)));
+    try io.files.append(arena, nf);
+    return id;
+}
+
+/// io_fail: a failed load's text as io's message and errno.
+pub fn fail_of(arena: Allocator, path: []const u8, text: []const u8) Allocator.Error!Fail {
+    const low = try std.ascii.allocLowerString(arena, text);
+    for ([_][]const u8{ "not_exist", "no such file", "not exist" }) |w| {
+        if (std.mem.find(u8, low, w) != null) {
+            return .{ .msg = try std.fmt.allocPrint(arena, "{s}: No such file or directory", .{path}), .errno = ENOENT };
+        }
+    }
+    const t = std.mem.trim(u8, text, " \t\r\n");
+    return .{ .msg = try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, t }), .errno = EACCES };
+}
+
+/// Lua's l_checkmode: [rwa]%+?b*
+pub fn mode_ok(mode: []const u8) bool {
+    if (mode.len == 0 or std.mem.findScalar(u8, "rwa", mode[0]) == null) return false;
+    var rest = mode[1..];
+    if (rest.len > 0 and rest[0] == '+') rest = rest[1..];
+    for (rest) |ch| if (ch != 'b') return false;
+    return true;
+}
+
+pub const Loaded = union(enum) { data: []const u8, fail: []const u8 };
+
+/// Path's exact bytes (at most FILE_MAX), or why not.
+pub fn load(io: *const Io, arena: Allocator, path: []const u8) Allocator.Error!Loaded {
+    const data = std.Io.Dir.cwd().readFileAlloc(io.sys, path, arena, .limited(FILE_MAX + 1)) catch |e| return .{ .fail = switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => try std.fmt.allocPrint(arena, "no such file: {s}", .{path}),
+        error.IsDir => try std.fmt.allocPrint(arena, "{s}: Is a directory", .{path}),
+        error.StreamTooLong => try std.fmt.allocPrint(arena, "{s}: over {d} bytes", .{ path, FILE_MAX }),
+        else => try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, @errorName(e) }),
+    } };
+    return .{ .data = data };
+}
+
+/// content stored whole at path; "" done, else why not.
+fn save(io: *const Io, arena: Allocator, path: []const u8, content: []const u8) Allocator.Error![]const u8 {
+    std.Io.Dir.cwd().writeFile(io.sys, .{ .sub_path = path, .data = content }) catch |e| {
+        return std.fmt.allocPrint(arena, "{s}: cannot write: {s}", .{ path, @errorName(e) });
+    };
+    return "";
+}
+
+pub const Opened = union(enum) { file: FileId, fail: Fail };
+
+/// io_open_file: io.open(path, mode) with a valid mode.
+pub fn open_file(io: *Io, arena: Allocator, path: []const u8, mode: []const u8) Allocator.Error!Opened {
+    assert(mode_ok(mode));
+    const plus = mode.len > 1 and mode[1] == '+';
+    const m = mode[0];
+    var f: File = .{ .kind = .disk, .path = path, .readable = m == 'r' or plus, .writable = m != 'r' or plus, .appends = m == 'a' };
+    // w truncates and a creates: stored at close even with no write; r+ and an existing file only after a write
+    f.dirty = m != 'r';
+    var data: []const u8 = "";
+    if (m != 'w') {
+        switch (try load(io, arena, path)) {
+            .fail => |text| {
+                const fl = try fail_of(arena, path, text);
+                if (m == 'r' or fl.errno != ENOENT) return .{ .fail = fl };
+            },
+            .data => |d| {
+                data = d;
+                f.dirty = false;
+                f.orig = d;
+                f.same = m == 'r' and plus;
+            },
+        }
+    }
+    const id = try add(io, arena, f, data);
+    try io.open.append(arena, id);
+    return .{ .file = id };
+}
+
+/// io_store: a disk file's buffer stored; "" done, else why not. Append modes add their bytes to
+/// the file as it is now; r+ refuses when the file changed since open.
+pub fn store(io: *const Io, arena: Allocator, f: *File) Allocator.Error![]const u8 {
+    if (f.memory) {
+        f.dirty = false;
+        return "";
+    }
+    var content: []const u8 = f.data.items;
+    if (f.appends) {
+        var cur: []const u8 = "";
+        switch (try load(io, arena, f.path)) {
+            .fail => |text| {
+                const fl = try fail_of(arena, f.path, text);
+                if (fl.errno != ENOENT) return fl.msg;
+            },
+            .data => |d| cur = d,
+        }
+        content = try std.mem.concat(arena, u8, &.{ cur, f.added.items });
+    } else if (f.same) {
+        switch (try load(io, arena, f.path)) {
+            .fail => return CHANGED_LINE,
+            .data => |d| if (!std.mem.eql(u8, d, f.orig)) return CHANGED_LINE,
+        }
+    }
+    const fail = try save(io, arena, f.path, content);
+    if (fail.len > 0) return fail;
+    f.dirty = false;
+    if (f.appends) {
+        f.data.clearRetainingCapacity();
+        try f.data.appendSlice(arena, content);
+        f.added.clearRetainingCapacity();
+    } else {
+        f.orig = try arena.dupe(u8, content);
+    }
+    return "";
+}
+
+/// io_writable: g_write's check before its values; null when f takes writes.
+pub fn writable(f: *const File) ?Fail {
+    if (!f.writable or f.kind == .stdin) return .{ .msg = BAD_FD_LINE, .errno = EBADF };
+    return null;
+}
+
+/// io_readable: g_read's check before its formats.
+pub fn readable(f: *const File) ?Fail {
+    if (!f.readable) return .{ .msg = BAD_FD_LINE, .errno = EBADF };
+    return null;
+}
+
+/// io_write_one for a disk file: s into the buffer at the position.
+pub fn write_disk(arena: Allocator, f: *File, s: []const u8) Allocator.Error!?Fail {
+    assert(f.kind == .disk);
+    if (f.appends) f.pos = f.data.items.len;
+    if (f.pos + s.len > @max(FILE_MAX, f.data.items.len)) return .{ .msg = "File too large", .errno = EFBIG };
+    if (f.appends) try f.added.appendSlice(arena, s);
+    // a seek past the end leaves a gap the write fills with zeros
+    if (f.pos > f.data.items.len) try f.data.appendNTimes(arena, 0, f.pos - f.data.items.len);
+    const n = @min(s.len, f.data.items.len - f.pos);
+    @memcpy(f.data.items[f.pos..][0..n], s[0..n]);
+    try f.data.appendSlice(arena, s[n..]);
+    f.pos += s.len;
+    f.dirty = true;
+    return null;
+}
+
+pub const Format = enum(u8) { count, number, line, line_keep, all };
+
+/// io_format_of: a read format string ("*" allowed before it); null: invalid.
+pub fn format_of(s: []const u8) ?Format {
+    const p = if (s.len > 0 and s[0] == '*') s[1..] else s;
+    if (p.len == 0) return null;
+    return switch (p[0]) {
+        'n' => .number,
+        'l' => .line,
+        'L' => .line_keep,
+        'a' => .all,
+        else => null,
+    };
+}
+
+/// What one format read: nothing (nil), bytes of the buffer (copy them before the next write),
+/// or a numeral to convert as tonumber does.
+pub const Read = union(enum) { nil, text: []const u8, numeral: []const u8 };
+
+/// io_read_one: one format of g_read from f's position (n: the count of .count).
+pub fn read_one(f: *File, format: Format, n: i64) Read {
+    const empty = f.kind == .stdin or f.pos >= f.data.items.len;
+    switch (format) {
+        .count => {
+            if (n == 0) return if (empty) .nil else .{ .text = "" };
+            if (empty) return .nil;
+            // a negative count reads the rest (C's size_t); the end saturates at the buffer's
+            const left = f.data.items.len - f.pos;
+            const want: usize = if (n > 0) @intCast(@min(n, @as(i64, @intCast(left)))) else left;
+            const r = f.data.items[f.pos..][0..want];
+            f.pos += want;
+            return .{ .text = r };
+        },
+        .number => {
+            if (empty) return .nil;
+            return .{ .numeral = read_number(f) };
+        },
+        .line, .line_keep => {
+            if (empty) return .nil;
+            return .{ .text = read_line(f, format == .line_keep) };
+        },
+        .all => {
+            if (empty) return .{ .text = "" };
+            const r = f.data.items[f.pos..];
+            f.pos = f.data.items.len;
+            return .{ .text = r };
+        },
+    }
+}
+
+fn is_space(c: u8) bool {
+    return c == ' ' or (c >= '\t' and c <= '\r');
+}
+
+/// io_read_number: a numeral's bytes from f's position (l_getn, best effort).
+fn read_number(f: *File) []const u8 {
+    const d = f.data.items;
+    var i = f.pos;
+    while (i < d.len and is_space(d[i])) i += 1;
+    const start = i;
+    if (i < d.len and (d[i] == '+' or d[i] == '-')) i += 1;
+    const hex = i + 1 < d.len and d[i] == '0' and (d[i + 1] == 'x' or d[i + 1] == 'X');
+    if (hex) i += 2;
+    const exp: u8 = if (hex) 'p' else 'e';
+    while (i < d.len and i - start < READ_NUMBER_MAX) {
+        const ch = d[i] | 0x20; // ASCII lower-case bit
+        const digit = (d[i] >= '0' and d[i] <= '9') or (hex and ch >= 'a' and ch <= 'f');
+        if (digit or d[i] == '.') {
+            i += 1;
+            continue;
+        }
+        if (ch == exp) {
+            i += 1;
+            if (i < d.len and (d[i] == '+' or d[i] == '-')) i += 1;
+            continue;
+        }
+        break;
+    }
+    f.pos = i;
+    return d[start..i];
+}
+
+/// io_read_line: one line from f's position (not at its end); keep: with its newline.
+fn read_line(f: *File, keep: bool) []const u8 {
+    assert(f.pos < f.data.items.len);
+    const rest = f.data.items[f.pos..];
+    const nl = std.mem.findScalar(u8, rest, '\n') orelse {
+        f.pos = f.data.items.len;
+        return rest;
+    };
+    f.pos += nl + 1;
+    return if (keep) rest[0 .. nl + 1] else rest[0..nl];
+}
+
+pub const Closed = union(enum) { done, standard, err: []const u8 };
+
+/// io_close: a disk file is stored when it changed (err: a failed store, to raise). ending: the
+/// end of the run closes it.
+pub fn close(io: *Io, arena: Allocator, id: FileId, ending: bool) Allocator.Error!Closed {
+    const f = io.get(id);
+    if (f.kind != .disk) return .standard;
+    var fail: []const u8 = "";
+    if (f.dirty) fail = try store(io, arena, f);
+    f.closed = true;
+    f.data = .empty;
+    f.added = .empty;
+    f.orig = "";
+    for (io.open.items, 0..) |x, i| {
+        if (x == id) {
+            _ = io.open.orderedRemove(i);
+            break;
+        }
+    }
+    if (fail.len > 0) {
+        if (ending) return .{ .err = try std.fmt.allocPrint(arena, "io: {s} was not written at the end of the script: {s}", .{ f.path, fail }) };
+        return .{ .err = try std.fmt.allocPrint(arena, "io: {s} was not written: {s}", .{ f.path, fail }) };
+    }
+    return .done;
+}
+
+/// io_flush: a changed disk file is stored; "" done, else the error to raise.
+pub fn flush(io: *const Io, arena: Allocator, f: *File) Allocator.Error![]const u8 {
+    if (f.kind != .disk or !f.dirty) return "";
+    const fail = try store(io, arena, f);
+    if (fail.len > 0) return std.fmt.allocPrint(arena, "io: {s} was not written: {s}", .{ f.path, fail });
+    return "";
+}
+
+pub const Seek = union(enum) { pos: i64, fail: Fail, bad_whence };
+
+/// io_seek: the new position, or a failure.
+pub fn seek(f: *File, whence: []const u8, offset: i64) Seek {
+    var base: i64 = 0;
+    if (std.mem.eql(u8, whence, "set")) {
+        base = 0;
+    } else if (std.mem.eql(u8, whence, "cur")) {
+        base = @intCast(f.pos);
+    } else if (std.mem.eql(u8, whence, "end")) {
+        base = @intCast(f.data.items.len);
+    } else return .bad_whence;
+    if (f.kind != .disk) return .{ .fail = .{ .msg = "Illegal seek", .errno = ESPIPE } };
+    // base is in [0, limit]: the bounds below cannot overflow
+    const limit: i64 = @intCast(@max(FILE_MAX, f.data.items.len));
+    if (offset < -base or offset > limit - base) return .{ .fail = .{ .msg = "Invalid argument", .errno = EINVAL } };
+    f.pos = @intCast(base + offset);
+    return .{ .pos = base + offset };
+}
+
+pub fn tmpfile(io: *Io, arena: Allocator) Allocator.Error!FileId {
+    return add(io, arena, .{ .kind = .disk, .path = "(tmpfile)", .readable = true, .writable = true, .memory = true }, "");
+}
+
+// ---- os ----
+
+/// The message and errno of a failed remove or rename of path.
+fn os_fail(arena: Allocator, path: []const u8, cmd_text: []const u8, e: anyerror) Allocator.Error!Fail {
+    if (e == error.FileNotFound) {
+        return .{ .msg = try std.fmt.allocPrint(arena, "{s}: No such file or directory", .{path}), .errno = ENOENT };
+    }
+    return .{ .msg = try std.fmt.allocPrint(arena, "{s}: {s}", .{ cmd_text, @errorName(e) }), .errno = EACCES };
+}
+
+/// os.remove(path): a file or an empty directory.
+pub fn os_remove(io: *const Io, arena: Allocator, path: []const u8) Allocator.Error!?Fail {
+    const dir = std.Io.Dir.cwd();
+    dir.deleteFile(io.sys, path) catch |e| switch (e) {
+        error.IsDir => dir.deleteDir(io.sys, path) catch |d| {
+            return try os_fail(arena, path, try std.fmt.allocPrint(arena, "remove {s}", .{path}), d);
+        },
+        else => return try os_fail(arena, path, try std.fmt.allocPrint(arena, "remove {s}", .{path}), e),
+    };
+    return null;
+}
+
+/// os.rename(from, to): replaces `to` when it exists.
+pub fn os_rename(io: *const Io, arena: Allocator, from: []const u8, to: []const u8) Allocator.Error!?Fail {
+    const dir = std.Io.Dir.cwd();
+    std.Io.Dir.rename(dir, from, dir, to, io.sys) catch |e| {
+        return try os_fail(arena, from, try std.fmt.allocPrint(arena, "rename {s} to {s}", .{ from, to }), e);
+    };
+    return null;
+}
+
+/// The value of environment variable name, or null when it is not set or empty.
+pub fn os_getenv(io: *const Io, name: []const u8) ?[]const u8 {
+    const env = io.env orelse return null;
+    const v = env.get(name) orelse return null;
+    return if (v.len == 0) null else v;
+}
+
+/// os.tmpname: a fresh name in the temp folder (TMPDIR, TEMP or TMP, else the system's); the
+/// file is not created.
+pub fn os_tmpname(io: *Io, arena: Allocator) Allocator.Error![]const u8 {
+    const fallback = if (@import("builtin").os.tag == .windows) "." else "/tmp";
+    const dir = os_getenv(io, "TMPDIR") orelse os_getenv(io, "TEMP") orelse os_getenv(io, "TMP") orelse fallback;
+    io.tmp_count += 1;
+    const tag = @intFromPtr(io) & 0xffffff; // a short tag of this run
+    return std.fmt.allocPrint(arena, "{s}/lua_{x}_{x}_{d}", .{ std.mem.trimEnd(u8, dir, "/\\"), os_date.now(), tag, io.tmp_count });
+}
+
+test "io buffers read, write and seek" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var io: Io = .{};
+    try init(&io, arena);
+    const id = try tmpfile(&io, arena);
+    const f = io.get(id);
+    try std.testing.expect(try write_disk(arena, f, "12 x\nline\n") == null);
+    try std.testing.expectEqual(@as(i64, 0), seek(f, "set", 0).pos);
+    try std.testing.expectEqualStrings("12", read_one(f, .number, 0).numeral);
+    try std.testing.expectEqualStrings(" x", read_one(f, .line, 0).text);
+    try std.testing.expectEqualStrings("line\n", read_one(f, .line_keep, 0).text);
+    try std.testing.expect(read_one(f, .line, 0) == .nil);
+    try std.testing.expectEqualStrings("", read_one(f, .all, 0).text);
+    try std.testing.expect(seek(f, "bad", 0) == .bad_whence);
+    try std.testing.expect(mode_ok("r+b") and !mode_ok("rw") and !mode_ok(""));
+}

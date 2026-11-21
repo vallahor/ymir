@@ -1,0 +1,7 @@
+false str_format_err.lua:1: fmt: bad argument #2 to '?' (number has no integer representation)
+false str_format_err.lua:2: fmt: bad argument #2 to '?' (number expected, got string)
+false str_format_err.lua:3: fmt: invalid conversion '%y' to 'format'
+false str_format_err.lua:4: fmt: bad argument #2 to '?' (no value)
+1 2.0 true nil
+10 2.0
+--exit 0

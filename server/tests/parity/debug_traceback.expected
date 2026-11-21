@@ -1,0 +1,14 @@
+msg
+stack traceback:
+	debug_traceback.lua:1: in function <debug_traceback.lua:1>
+	(...tail calls...)
+	debug_traceback.lua:3: in main chunk
+	[C]: in ?
+plain
+stack traceback:
+	debug_traceback.lua:4: in main chunk
+	[C]: in ?
+function true stack traceback:
+	debug_traceback.lua:5: in main chunk
+	[C]: in ?
+--exit 0

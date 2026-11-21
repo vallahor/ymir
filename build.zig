@@ -41,12 +41,29 @@ pub fn build(b: *std.Build) void {
     const server_tests = b.addTest(.{ .root_module = server, .filters = test_filters });
     b.step("test", "Run the tests").dependOn(&b.addRunArtifact(server_tests).step);
 
+    // The project scripts run on the binary just built, from the repository root, on every OS.
+    const conformance = script_step(b, exe, "tools/conformance.lua");
+    conformance.addPassthruArgs();
+    b.step("conformance", "Run the script corpus (NAME... after -- limits it)").dependOn(&conformance.step);
+    const doc_check = script_step(b, exe, "tools/doc_check.lua");
+    b.step("doc_check", "Check the public docs").dependOn(&doc_check.step);
+
     // Not installed, so no binary is emitted: the fastest compile check.
     const check_exe = b.addExecutable(.{ .name = "ymir-server", .root_module = exe.root_module });
     const check_tests = b.addTest(.{ .root_module = server });
     const check = b.step("check", "Type check the server and its tests");
     check.dependOn(&check_exe.step);
     check.dependOn(&check_tests.step);
+}
+
+/// `ymir-server script FILE BIN`: FILE gets the binary's path as arg[1].
+fn script_step(b: *std.Build, exe: *std.Build.Step.Compile, file: []const u8) *std.Build.Step.Run {
+    const run = b.addRunArtifact(exe);
+    run.setCwd(b.path("."));
+    run.addArgs(&.{ "script", file });
+    run.addArtifactArg(exe);
+    run.has_side_effects = true;
+    return run;
 }
 
 /// macOS links the system SQLite (the SDK's library), so A/B runs against other builds on the

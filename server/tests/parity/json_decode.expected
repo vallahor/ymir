@@ -1,0 +1,7 @@
+1 integer 3 null xé 1.5 true
+nil 2 s 12 100.0
+json.array json.object
+false JSON decode failed
+false JSON decode failed
+false JSON decode failed
+--exit 0

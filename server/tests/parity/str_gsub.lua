@@ -1,0 +1,8 @@
+print(string.gsub("hello world", "o", "0"))
+print(string.gsub("hello world", "o", "0", 1))
+print(string.gsub("abc", "%w", "%0%0"))
+print(string.gsub("hello world", "(%w+)", "<%1>"))
+print(string.gsub("$name is $age", "%$(%w+)", {name="Bob", age=42}))
+print(string.gsub("a b c", "%w", function(c) if c == "b" then return nil end return c:upper() end))
+print(pcall(string.gsub, "x", "x", "%2"))
+print(string.gsub("abc", "", "-"))

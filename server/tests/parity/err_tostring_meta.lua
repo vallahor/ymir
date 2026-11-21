@@ -1,0 +1,5 @@
+local e = setmetatable({}, {__tostring = function() return "custom err" end})
+print(select("#", pcall(error, e)))
+print(select(2, pcall(error, e)) == e, tostring(e))
+local ok, m = xpcall(function() error("x") end, function(m) return "handled: " .. m end) print(ok, m)
+print(xpcall(function(a, b) return a + b end, print, 2, 3))

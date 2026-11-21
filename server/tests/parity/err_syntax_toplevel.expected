@@ -1,0 +1,2 @@
+error: err_syntax_toplevel.lua:2: ')' expected (to close '(' at line 1) near 'x'
+--exit 1

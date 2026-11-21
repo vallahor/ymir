@@ -1,0 +1,6 @@
+1 1.0 -0.0 1000000000000000.0 10000000000000000.0 1e+100 9007199254740992.0 9223372036854776000.0 3.141592653589793
+inf -inf true
+100 100.0 -1 1 -0.5 inf -inf
+16.0 100.0 12 nil nil 35 511 3
+false str_tostring_num.lua:6: bad argument #1 to 'tonumber' (value expected)
+--exit 0

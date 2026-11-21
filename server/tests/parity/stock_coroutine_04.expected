@@ -1,0 +1,13 @@
+thread true false running
+true false true running
+normal
+outer is normal
+inner is suspended
+false stock_coroutine_04.lua:14: cannot close a running coroutine
+suspended true false
+true dead
+false cannot resume dead coroutine
+true
+false stock_coroutine_04.lua:22: cannot close a running coroutine
+false cannot resume non-suspended coroutine
+--exit 0

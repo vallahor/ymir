@@ -1,0 +1,5 @@
+true true true true true
+false true true
+false str_compare.lua:3: attempt to compare string with number
+integer float 16 10
+--exit 0

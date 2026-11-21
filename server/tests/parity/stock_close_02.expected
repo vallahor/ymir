@@ -1,0 +1,12 @@
+close e2 stock_close_02.lua:2: boom
+close e1 stock_close_02.lua:2: boom
+false stock_close_02.lua:2: boom
+close n1 stock_close_02.lua:3: in close
+false stock_close_02.lua:3: in close
+b got orig
+a got first
+false second
+false stock_close_02.lua:5: variable 'x' got a non-closable value
+false stock_close_02.lua:6: variable 'x' got a non-closable value
+false stock_close_02.lua:8: attempt to call a nil value (metamethod 'close')
+--exit 0

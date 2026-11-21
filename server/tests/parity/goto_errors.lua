@@ -1,0 +1,5 @@
+print(load("goto nowhere"))
+print(load("do ::a:: end goto a"))
+print(load("::a:: ::a::"))
+print(load("local x goto f local y ::f:: print(y)"))
+print(load("do goto f local y ::f:: end") ~= nil)

@@ -1,0 +1,7 @@
+print(os.date("!%Y-%m-%d %H:%M:%S", 0))
+print(os.date("!%Y-%m-%d", 86400 * 365))
+local t = os.date("!*t", 1700000000) print(t.year, t.month, t.day, t.hour, t.min, t.sec, t.wday, t.yday, t.isdst)
+print(os.date("!%A %B %j %p", 1700000000))
+print(math.type(os.time()), type(os.clock()), os.time() > 1700000000)
+print(os.difftime(10, 4), os.time({year = 2020, month = 1, day = 1, hour = 12}) - os.time({year = 2020, month = 1, day = 2, hour = 12}))
+print(pcall(os.date, "%Ez", 0))

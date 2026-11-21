@@ -1,0 +1,7 @@
+a 1
+b 2
+c 3
+3 one|two|three
+a 3
+b 7
+--exit 0

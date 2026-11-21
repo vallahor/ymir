@@ -1,0 +1,5 @@
+2
+true custom err
+false handled: err_tostring_meta.lua:4: x
+true 5
+--exit 0

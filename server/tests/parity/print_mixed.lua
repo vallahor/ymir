@@ -1,0 +1,6 @@
+print("a", 1, nil, false)
+io.write("no newline", 1, 2.5, "\n")
+io.stdout:write("stdout ", "chain"):write("ed\n")
+io.stderr:write("to stderr\n")
+print(("x"):rep(3, ","))
+print(type(console))

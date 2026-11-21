@@ -1,0 +1,5 @@
+4 a|b||c
+3 two
+a_b_c 2
+_camel_case_name 3
+--exit 0

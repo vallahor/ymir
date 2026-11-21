@@ -1,0 +1,7 @@
+1 2 3
+2 2 3
+3
+3 1 nil 3
+b c 0
+false tbl_unpack_pack.lua:6: bad argument #1 to 'select' (index out of range)
+--exit 0

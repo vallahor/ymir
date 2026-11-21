@@ -1,0 +1,7 @@
+2 2
+4 4
+nil 2 2
+1 4 nil
+hello world
+trim|
+--exit 0

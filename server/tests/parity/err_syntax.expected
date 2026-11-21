@@ -1,0 +1,12 @@
+nil no stored key of that name; as a Lua chunk: [string "x = "]:1: unexpected symbol near <eof>
+nil no stored key of that name; as a Lua chunk: [string "for"]:1: <name> expected near <eof>
+nil no stored key of that name; as a Lua chunk: [string "local function() end"]:1: <name> expected near '('
+nil no stored key of that name; as a Lua chunk: [string "x = 'unclosed"]:1: unfinished string near <eof>
+nil no stored key of that name; as a Lua chunk: [string "return 1 2"]:1: <eof> expected near '2'
+nil no stored key of that name; as a Lua chunk: [string "a.b:c = 1"]:1: function arguments expected near '='
+nil no stored key of that name; as a Lua chunk: [string "break"]:1: break outside loop at line 1
+nil no stored key of that name; as a Lua chunk: [string "local x <foo> = 1"]:1: unknown attribute 'foo'
+nil no stored key of that name; as a Lua chunk: [string "local x <const> = 1; x = 2"]:1: attempt to assign to const variable 'x'
+true
+nil no stored key of that name; as a Lua chunk: [string "function f() return ... end"]:1: cannot use '...' outside a vararg function near '...'
+--exit 0
