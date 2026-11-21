@@ -712,6 +712,9 @@ test "workers scheduler: a start whose row is not written ends failed with cause
     var s = rig.scheduler(NoticeHook.none);
     defer s.deinit();
     // The run table is gone: the admission's row write fails after the actor took the run.
+    // The warning of the lost start failure is expected here: only errors go to the test output.
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
     try rig.t.db.exec("DROP TABLE run");
     try testing.expectError(error.Sqlite, s.start(try new_run("yw_w", "sup:s1", false)));
     // One owner: the actor keeps the run (its deinit frees it), and the run ended.
