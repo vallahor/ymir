@@ -83,6 +83,14 @@ fn write_reply_line(
     }
 }
 
+/// `capabilities.methods` of the `initialize` reply is compared as "present, an array of
+/// strings", not by value: the server derives its list from the method table, whose own test
+/// checks the contents.
+fn expect_methods_strings(arena: std.mem.Allocator, result: []const u8) !void {
+    const Capabilities = struct { methods: []const []const u8 };
+    _ = try codec.decode(struct { capabilities: Capabilities }, arena, result, null);
+}
+
 test "golden: events and replies are byte-equal to the sample" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -130,7 +138,9 @@ test "golden: events and replies are byte-equal to the sample" {
             } else {
                 const method = methods.find(request.method).?;
                 try testing.expect(methods.get(method).side == .client);
-                try write_reply_line(&out.writer, arena, request.method, id, members.find(list, "result").?.value);
+                const result = members.find(list, "result").?.value;
+                if (std.mem.eql(u8, request.method, "initialize")) try expect_methods_strings(arena, result);
+                try write_reply_line(&out.writer, arena, request.method, id, result);
             }
         }
         testing.expectEqualStrings(json, out.written()) catch |err| {

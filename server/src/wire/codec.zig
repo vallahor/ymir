@@ -618,6 +618,10 @@ test "codec: strings" {
     try expect_encoded("\"\u{fffd}\"", "\u{fffd}");
     // A surrogate written as UTF-8 bytes is not valid UTF-8.
     try expect_encoded("\"\\ufffd\\ufffd\\ufffd\"", "\xed\xa0\x80");
+    try expect_encoded("\"a\\\"\\\\\\n\\r\\t\\u0001\\u2028\\u2029é\"", "a\"\\\n\r\t\x01\u{2028}\u{2029}é");
+    try expect_encoded("\"x\\ufffdy\"", "x\xffy");
+    // Every control byte is escaped; backspace and form feed take the \u form.
+    try expect_encoded("\"\\u0000\\u0008\\u000c\\u001b\"", "\x00\x08\x0c\x1b");
 }
 
 test "codec: floats use the shortest %g form" {
