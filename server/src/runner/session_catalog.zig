@@ -36,6 +36,7 @@ const languages = @import("../settings/languages.zig");
 const mcp = @import("../mcp/root.zig");
 const guard_module = @import("../sandbox/guard.zig");
 const profile_module = @import("../sandbox/profile.zig");
+const Coordination = @import("coordination.zig").Coordination;
 
 const Tools = tools_module.Tools;
 const Catalog = catalog_module.Catalog;
@@ -66,6 +67,9 @@ pub const Inputs = struct {
     /// The sandbox profile of the language servers; null: the sandbox is off.
     profile: ?*const profile_module.Profile,
     session: []const u8,
+    /// The coordination tools (start{}, msg, wait and the others), put on top of the catalog
+    /// that codemode calls; it outlives the catalog. Null: none.
+    coordination: ?*Coordination = null,
 };
 
 /// The production catalog of one session. It must not move after `start`.
@@ -156,7 +160,10 @@ pub const SessionCatalog = struct {
         errdefer session.lsp_catalog.deinit();
         session.mcp_catalog = try .init(gpa, session.lsp_catalog.catalog(), inputs.mcp_set);
         errdefer session.mcp_catalog.deinit();
-        session.codemode = .{ .gpa = gpa, .catalog = session.mcp_catalog.catalog(), .gate = inputs.gate };
+        const inner = session.mcp_catalog.catalog();
+        // The coordination owns its layer: its deinit frees it.
+        const top = if (inputs.coordination) |coordination| try coordination.catalog(inner) else inner;
+        session.codemode = .{ .gpa = gpa, .catalog = top, .gate = inputs.gate };
         errdefer session.codemode.deinit();
         session.agent_tools = try .init(gpa, inputs.mcp_set.tools(), &session.codemode);
         errdefer comptime unreachable;

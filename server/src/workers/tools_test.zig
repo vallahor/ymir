@@ -154,7 +154,7 @@ test "workers tools: consult starts a read-only consultant and returns its answe
     try testing.expectEqual(run_module.State.done, run.state);
     try testing.expect(std.mem.find(u8, run.task, "Question:\nhow do runners wake?\n\nHandoff from the caller:\nsee bell.zig") != null);
     // The end notice is read history: the answer already came as the tool result.
-    try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.db, "supervisor"));
+    try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.db, "sup:s1"));
     // A consultant that ends without an answer is a failed consult.
     rig.direct.answer = "";
     const none = try rig.go("return tools.consult({question=\"again?\"}, {expect=\"fail\"})");
