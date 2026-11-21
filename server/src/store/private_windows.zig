@@ -1,8 +1,9 @@
-//! The owner checks of the MCP consent store on Windows (10-windows.md section 7). A new
-//! store is made with the protected DACL `D:P(A;;FA;;;<user SID>)`. The store and its folder
-//! are refused when they are a reparse point, the store has more than one link, the owner is
-//! not the user, or an allow entry gives a write right to a SID other than the user, SYSTEM or
-//! Administrators.
+//! The owner checks of the user's private files on Windows: the consent stores (`mcp.db`,
+//! `plugins.db`, `trust.db`) and the plugin packages. A file the server makes gets the
+//! protected DACL `D:P(A;;FA;;;<user SID>)`: the user's entry only. A file and its folder are
+//! refused when they are a reparse point, the file has more than one link, the owner is not
+//! the user, or an allow entry gives a write right to a SID other than the user, SYSTEM
+//! (S-1-5-18) or Administrators (S-1-5-32-544): no other account, group or Everyone.
 
 const std = @import("std");
 const win32 = @import("../loop/win32.zig");

@@ -1,0 +1,137 @@
+//! The user's private files: the consent stores (`<state>/trust.db`, `mcp.db`, `plugins.db`)
+//! and the plugin packages. Before SQLite opens a store, the file and its folder must be the
+//! user's and not links, and nobody else may write them. On POSIX a store is made with mode
+//! 0600 and refused with any group or other access; on Windows the same holds through the
+//! owner and the DACL (`private_windows.zig`).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const store = @import("store.zig");
+const sqlite = @import("sqlite.zig");
+const private_windows = @import("private_windows.zig");
+
+const IS_WINDOWS = builtin.os.tag == .windows;
+const IS_LINUX = builtin.os.tag == .linux;
+
+/// The consent stores.
+pub const Consent = enum {
+    trust,
+    mcp,
+    plugins,
+
+    fn kind(consent: Consent) store.Kind {
+        return switch (consent) {
+            inline else => |tag| @field(store.Kind, @tagName(tag)),
+        };
+    }
+};
+
+pub const OpenError = store.OpenError || error{
+    /// The file or its folder is a link, another user's, or open to others.
+    Unsafe,
+};
+
+/// Opens a consent store after the owner checks; a missing file is made private first.
+pub fn open_consent(consent: Consent, path: [:0]const u8, refusal: *store.Refusal) OpenError!sqlite.Db {
+    try ensure_private(path);
+    return store.open(consent.kind(), path, .read_write, refusal);
+}
+
+/// Checks `path` and its folder, and makes `path` private (mode 0600, or the user's DACL entry
+/// only) when it is missing.
+pub fn ensure_private(path: [:0]const u8) error{Unsafe}!void {
+    const folder = std.fs.path.dirname(path) orelse ".";
+    if (IS_WINDOWS) return private_windows.check_or_create(folder, path) catch error.Unsafe;
+    const c = std.c;
+    const uid = c.getuid();
+    var folder_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const folder_z = std.fmt.bufPrintSentinel(&folder_buffer, "{s}", .{folder}, 0) catch return error.Unsafe;
+    const parent = meta_of(folder_z) orelse return error.Unsafe;
+    if (parent.mode & c.S.IFMT != c.S.IFDIR or parent.uid != uid or parent.mode & 0o022 != 0) return error.Unsafe;
+    if (meta_of(path)) |file| {
+        if (file.mode & c.S.IFMT != c.S.IFREG or file.uid != uid or file.mode & 0o077 != 0) return error.Unsafe;
+    } else {
+        const fd = c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+        if (fd < 0) return error.Unsafe;
+        _ = c.close(fd);
+    }
+}
+
+const Meta = struct { mode: u32, uid: u32 };
+
+fn meta_of(path: [*:0]const u8) ?Meta {
+    const c = std.c;
+    if (IS_LINUX) {
+        const linux = std.os.linux;
+        var status: linux.Statx = undefined;
+        const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true };
+        if (c.statx(c.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, mask, &status) != 0) return null;
+        return .{ .mode = status.mode, .uid = status.uid };
+    }
+    var status: c.Stat = undefined;
+    if (c.fstatat(c.AT.FDCWD, path, &status, c.AT.SYMLINK_NOFOLLOW) != 0) return null;
+    return .{ .mode = @intCast(status.mode), .uid = status.uid };
+}
+
+const testing = std.testing;
+
+fn temp_path(buffer: []u8, tmp: *std.testing.TmpDir, name: []const u8) ![:0]const u8 {
+    var real: [std.fs.max_path_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(testing.io, &real);
+    return std.fmt.bufPrintSentinel(buffer, "{s}/{s}", .{ real[0..length], name }, 0);
+}
+
+test "store private: each consent store is made for the user alone and opens again" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var refusal: store.Refusal = .{};
+    for ([_]Consent{ .trust, .mcp, .plugins }) |consent| {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try temp_path(&buffer, &tmp, @tagName(consent));
+        var db = try open_consent(consent, path, &refusal);
+        db.close();
+        try testing.expectEqual(@as(u32, 0o600), meta_of(path).?.mode & 0o777);
+        var again = try open_consent(consent, path, &refusal);
+        again.close();
+    }
+}
+
+test "store private (Windows): each new consent store passes the owner and DACL checks; a folder is refused" {
+    if (!IS_WINDOWS) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var refusal: store.Refusal = .{};
+    for ([_]Consent{ .trust, .mcp, .plugins }) |consent| {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try temp_path(&buffer, &tmp, @tagName(consent));
+        var db = try open_consent(consent, path, &refusal);
+        db.close();
+        // Opened again: the checks still pass.
+        var again = try open_consent(consent, path, &refusal);
+        again.close();
+    }
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expectError(error.Unsafe, ensure_private(try temp_path(&folder_buffer, &tmp, "folder")));
+}
+
+test "store private: a link, or a file open to others, is refused" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var refusal: store.Refusal = .{};
+    const open_path = try temp_path(&buffer, &tmp, "open.db");
+    const fd = std.c.open(open_path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o644));
+    try testing.expect(fd >= 0);
+    _ = std.c.close(fd);
+    _ = std.c.chmod(open_path, 0o644);
+    for ([_]Consent{ .trust, .mcp, .plugins }) |consent| {
+        try testing.expectError(error.Unsafe, open_consent(consent, open_path, &refusal));
+    }
+    var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const link_path = try temp_path(&link_buffer, &tmp, "link.db");
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(open_path, link_path));
+    try testing.expectError(error.Unsafe, ensure_private(link_path));
+}

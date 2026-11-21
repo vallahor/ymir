@@ -1,8 +1,12 @@
 //! The MCP HTTP transport: each message is one POST to the server's endpoint over the
 //! provider transport (its DNS lookups, connect timeout and abort). The answer is a JSON
 //! message, an event stream of messages, or 202 with none. The session id of the
-//! `initialize` answer goes on every later POST. A POST runs on its own thread so that a
-//! stop or the deadline can abort it; the stream of one POST is read to its end.
+//! `initialize` answer goes on every later request; another id, or an id that first comes
+//! later, is a protocol error. Requests after `initialize` carry the protocol version. A
+//! notification gets 202 with no body. A 404 after a session means the server ended it: the
+//! request ends `SessionGone` and the next `initialize` opens a new session. `close` ends the
+//! session with a DELETE (200, 202 or 405). A request runs on its own thread so that a stop or
+//! the deadline can abort it; the stream of one POST is read to its end.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -17,6 +21,8 @@ pub const POLL_MS: u32 = 10;
 pub const SESSION_ID_BYTES_MAX: u32 = 256;
 /// The most messages one POST answer holds.
 pub const INBOX_MAX: u32 = 64;
+/// The most bytes of the body of a 202 answer read to check that it is empty.
+const EMPTY_BODY_READ_MAX = 64;
 /// Headers of the config, plus Accept, the protocol version and the session id.
 pub const HEADERS_MAX: u32 = config.CONFIG_ITEMS_MAX + 3;
 const ACCEPT = "application/json, text/event-stream";
@@ -47,7 +53,13 @@ pub const Channel = struct {
     message_bytes: u32,
     session_id: [SESSION_ID_BYTES_MAX]u8 = undefined,
     session_id_len: u32 = 0,
-    /// The POST in flight.
+    /// `initialize` has its answer: later requests carry the protocol version, and no new
+    /// session id may come.
+    opened: bool = false,
+    /// What the message in flight expects back, and its method (POST, or the closing DELETE).
+    kind: protocol.Outgoing = .request,
+    method: std.http.Method = .POST,
+    /// The request in flight.
     thread: ?std.Thread = null,
     body: []u8 = &.{},
     abort: transport.Abort = .{},
@@ -114,13 +126,34 @@ pub const Channel = struct {
         channel_state.inbox_next = 0;
     }
 
-    fn send(context: *anyopaque, bytes: []const u8, deadline_ns: u64) Error!void {
+    fn send(context: *anyopaque, bytes: []const u8, kind: protocol.Outgoing, deadline_ns: u64) Error!void {
         const channel_state: *Channel = @ptrCast(@alignCast(context));
         try channel_state.finish(deadline_ns, null);
         const gpa = channel_state.gpa;
         const body = try gpa.dupe(u8, bytes);
         gpa.free(channel_state.body);
         channel_state.body = body;
+        channel_state.kind = kind;
+        channel_state.method = .POST;
+        try channel_state.start_request();
+    }
+
+    /// Ends the session with a DELETE; 200, 202 or 405 is a success. Without a session id
+    /// nothing is sent.
+    pub fn close(channel_state: *Channel, timeout_ms: u32) Error!void {
+        const deadline_ns = now_ns(channel_state.web.client.io) +| @as(u64, timeout_ms) * std.time.ns_per_ms;
+        channel_state.finish(deadline_ns, null) catch {};
+        if (channel_state.session_id_len == 0) return;
+        channel_state.gpa.free(channel_state.body);
+        channel_state.body = &.{};
+        channel_state.kind = .notification;
+        channel_state.method = .DELETE;
+        try channel_state.start_request();
+        defer channel_state.session_id_len = 0;
+        try channel_state.finish(deadline_ns, null);
+    }
+
+    fn start_request(channel_state: *Channel) Error!void {
         channel_state.abort = .{};
         channel_state.finished = .unset;
         channel_state.outcome = {};
@@ -180,6 +213,8 @@ pub const Channel = struct {
             .cancelled => return error.Interrupted,
             .failed => return error.Transport,
         };
+        const deleting = channel_state.method == .DELETE;
+        const initializing = !channel_state.opened and !deleting and channel_state.kind == .request;
         var headers: [HEADERS_MAX]std.http.Header = undefined;
         var count: usize = 0;
         for (channel_state.headers) |header| {
@@ -187,15 +222,18 @@ pub const Channel = struct {
             count += 1;
         }
         headers[count] = .{ .name = "accept", .value = ACCEPT };
-        headers[count + 1] = .{ .name = "mcp-protocol-version", .value = protocol.VERSION };
-        count += 2;
+        count += 1;
+        if (channel_state.opened) {
+            headers[count] = .{ .name = "mcp-protocol-version", .value = protocol.VERSION };
+            count += 1;
+        }
         if (channel_state.session_id_len > 0) {
             headers[count] = .{ .name = "mcp-session-id", .value = channel_state.session_id[0..channel_state.session_id_len] };
             count += 1;
         }
-        var request = client.request(.POST, channel_state.uri, .{
+        var request = client.request(channel_state.method, channel_state.uri, .{
             .redirect_behavior = .not_allowed,
-            .headers = .{ .content_type = .{ .override = "application/json" } },
+            .headers = if (deleting) .{} else .{ .content_type = .{ .override = "application/json" } },
             .extra_headers = headers[0..count],
             .connection = connection,
         }) catch {
@@ -210,10 +248,18 @@ pub const Channel = struct {
         }
         request.accept_encoding = @splat(false);
         request.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
-        request.sendBodyComplete(channel_state.body) catch return error.Transport;
+        if (deleting) {
+            request.sendBodiless() catch return error.Transport;
+        } else {
+            request.sendBodyComplete(channel_state.body) catch return error.Transport;
+        }
         var redirect_buffer: [0]u8 = undefined;
         var response = request.receiveHead(&redirect_buffer) catch return error.Transport;
-        const status: u16 = @backingInt(response.head.status);
+        const status = response.head.status;
+        if (deleting) return switch (status) {
+            .ok, .accepted, .method_not_allowed => {},
+            else => error.Transport,
+        };
         var event_stream = false;
         if (response.head.content_type) |kind| event_stream = std.ascii.startsWithIgnoreCase(kind, "text/event-stream");
         var headers_seen = response.head.iterateHeaders();
@@ -221,20 +267,42 @@ pub const Channel = struct {
         while (headers_seen.next()) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id")) session = header.value;
         }
-        if (session.len > 0) {
-            if (session.len > SESSION_ID_BYTES_MAX) return error.Protocol;
-            for (session) |byte| if (byte < 0x21 or byte > 0x7e) return error.Protocol;
-            @memcpy(channel_state.session_id[0..session.len], session);
-            channel_state.session_id_len = @intCast(session.len);
+        // The server ended the session: the request is not sent again (a write may have run).
+        if (status == .not_found and channel_state.session_id_len > 0 and !initializing) {
+            channel_state.session_id_len = 0;
+            channel_state.opened = false;
+            return error.SessionGone;
         }
-        switch (status) {
-            202 => return,
-            200 => {},
-            // The server ended the session.
-            404 => return if (channel_state.session_id_len > 0) error.Closed else error.Transport,
-            else => return error.Transport,
+        if (session.len > 0) {
+            if (initializing) {
+                if (session.len > SESSION_ID_BYTES_MAX) return error.Protocol;
+                for (session) |byte| if (byte < 0x21 or byte > 0x7e) return error.Protocol;
+                @memcpy(channel_state.session_id[0..session.len], session);
+                channel_state.session_id_len = @intCast(session.len);
+            } else if (!std.mem.eql(u8, session, channel_state.session_id[0..channel_state.session_id_len])) {
+                return error.Protocol;
+            }
         }
         var transfer_buffer: [transport.CHUNK_BYTES]u8 = undefined;
+        switch (channel_state.kind) {
+            .notification => {
+                if (status != .accepted) return error.Protocol;
+                const reader = response.reader(&transfer_buffer);
+                const rest = reader.allocRemaining(arena, .limited(EMPTY_BODY_READ_MAX)) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.StreamTooLong => return error.Protocol,
+                    error.ReadFailed => return error.Transport,
+                };
+                if (rest.len > 0) return error.Protocol;
+                return;
+            },
+            .request => switch (status) {
+                .ok => {},
+                .accepted => return error.Protocol,
+                else => return error.Transport,
+            },
+        }
+        if (initializing) channel_state.opened = true;
         const reader = response.reader(&transfer_buffer);
         const limit = @as(usize, channel_state.message_bytes) * 2;
         const body = reader.allocRemaining(arena, .limited(limit)) catch |err| switch (err) {
@@ -291,15 +359,40 @@ fn now_ns(io: std.Io) u64 {
 const testing = std.testing;
 const Client = client_module.Client;
 const net = std.Io.net;
+const SystemClock = @import("../clock.zig").SystemClock;
 
-/// A local MCP server over HTTP: initialize answers JSON with a session id, a notification
-/// gets 202, tools/list an event stream, tools/call JSON (only with the session id), and
-/// `hang` reads until the client goes.
+/// A local MCP server over HTTP. `initialize` opens session "s-<n>" (JSON answer), a
+/// notification gets 202, `tools/list` an event stream, `tools/call` JSON; every other
+/// request needs the current session id. The DELETE of the close gets 405. `mode` breaks one
+/// rule for a test.
 const FakeHttp = struct {
     listener: net.Server,
     port: u16,
-    hang_call: bool = false,
+    mode: Mode = .normal,
+    /// Sessions opened so far.
+    sessions: u32 = 0,
     session_seen: u32 = 0,
+    calls: u32 = 0,
+    deletes: u32 = 0,
+    /// Requests after `initialize` with the protocol version header.
+    versioned: u32 = 0,
+    version_on_initialize: bool = false,
+
+    const Mode = enum {
+        normal,
+        /// `tools/call` reads until the client goes.
+        hang_call,
+        /// The first `tools/call` gets 404.
+        gone_once,
+        /// As `gone_once`, and the next session lists another tool.
+        gone_changed,
+        /// `tools/call` answers with another session id.
+        other_id,
+        /// `initialize` gives no session id; `tools/list` gives one.
+        late_id,
+        /// A notification gets 200 with a body.
+        notification_body,
+    };
 
     fn init(io: std.Io) !FakeHttp {
         var address = try net.IpAddress.parseIp4("127.0.0.1", 0);
@@ -319,109 +412,221 @@ const FakeHttp = struct {
             var server: std.http.Server = .init(&reader.interface, &writer.interface);
             while (served < requests) {
                 var request = server.receiveHead() catch break;
-                var session = false;
+                var session_buffer: [16]u8 = undefined;
+                var session: []const u8 = "";
+                var versioned = false;
                 var headers = request.iterateHeaders();
                 while (headers.next()) |header| {
-                    if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id") and std.mem.eql(u8, header.value, "s-1")) session = true;
+                    if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id") and header.value.len <= session_buffer.len) {
+                        @memcpy(session_buffer[0..header.value.len], header.value);
+                        session = session_buffer[0..header.value.len];
+                    }
+                    if (std.ascii.eqlIgnoreCase(header.name, "mcp-protocol-version")) versioned = true;
                 }
-                if (session) fake.session_seen += 1;
+                const method = request.head.method;
                 var body_buffer: [4096]u8 = undefined;
                 const body_reader = request.readerExpectNone(&body_buffer);
                 var body_storage: [8192]u8 = undefined;
                 const length = body_reader.readSliceShort(&body_storage) catch break;
-                const body = body_storage[0..length];
                 served += 1;
-                fake.respond(io, &request, body, session) catch break;
+                fake.respond(&request, method, body_storage[0..length], session, versioned) catch break;
             }
         }
     }
 
-    fn respond(fake: *FakeHttp, io: std.Io, request: *std.http.Server.Request, body: []const u8, session: bool) !void {
-        _ = io;
-        const has = struct {
-            fn has(text: []const u8, needle: []const u8) bool {
-                return std.mem.find(u8, text, needle) != null;
-            }
-        }.has;
-        if (has(body, "\"method\":\"initialize\"")) {
-            return request.respond("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"web\",\"version\":\"1\"}}}", .{
-                .extra_headers = &.{ .{ .name = "content-type", .value = "application/json" }, .{ .name = "mcp-session-id", .value = "s-1" } },
-            });
+    fn has(text: []const u8, needle: []const u8) bool {
+        return std.mem.find(u8, text, needle) != null;
+    }
+
+    /// The request id of `body` as JSON text.
+    fn id_of(body: []const u8) []const u8 {
+        const at = (std.mem.find(u8, body, "\"id\":") orelse return "0") + "\"id\":".len;
+        var end = at;
+        while (end < body.len and std.ascii.isDigit(body[end])) end += 1;
+        return body[at..end];
+    }
+
+    fn respond(fake: *FakeHttp, request: *std.http.Server.Request, method: std.http.Method, body: []const u8, session: []const u8, versioned: bool) !void {
+        var text_buffer: [512]u8 = undefined;
+        const json: std.http.Header = .{ .name = "content-type", .value = "application/json" };
+        const initialize = has(body, "\"method\":\"initialize\"");
+        if (versioned) {
+            if (initialize) fake.version_on_initialize = true else fake.versioned += 1;
         }
-        if (!has(body, "\"id\":")) return request.respond("", .{ .status = .accepted });
-        if (!session) return request.respond("", .{ .status = .bad_request });
+        if (method == .DELETE) {
+            fake.deletes += 1;
+            return request.respond("", .{ .status = .method_not_allowed });
+        }
+        if (initialize) {
+            fake.sessions += 1;
+            var id_buffer: [8]u8 = undefined;
+            const id = try std.fmt.bufPrint(&id_buffer, "s-{d}", .{fake.sessions});
+            const answer = try std.fmt.bufPrint(&text_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"web\",\"version\":\"1\"}}}}}}", .{id_of(body)});
+            if (fake.mode == .late_id) return request.respond(answer, .{ .extra_headers = &.{json} });
+            return request.respond(answer, .{ .extra_headers = &.{ json, .{ .name = "mcp-session-id", .value = id } } });
+        }
+        var current_buffer: [8]u8 = undefined;
+        const current = try std.fmt.bufPrint(&current_buffer, "s-{d}", .{fake.sessions});
+        const matches = std.mem.eql(u8, session, current);
+        if (matches) fake.session_seen += 1;
+        if (!has(body, "\"id\":")) {
+            if (fake.mode == .notification_body) return request.respond("{}", .{ .extra_headers = &.{json} });
+            return request.respond("", .{ .status = .accepted });
+        }
+        if (!matches and fake.mode != .late_id) return request.respond("", .{ .status = .bad_request });
         if (has(body, "\"method\":\"tools/list\"")) {
-            return request.respond("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\ndata: \"result\":{\"tools\":[{\"name\":\"fetch\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n", .{
-                .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
-            });
+            const name = if (fake.mode == .gone_changed and fake.sessions > 1) "fetch2" else "fetch";
+            const events = try std.fmt.bufPrint(&text_buffer, "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{s},\ndata: \"result\":{{\"tools\":[{{\"name\":\"{s}\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}\n\n", .{ id_of(body), name });
+            const stream: std.http.Header = .{ .name = "content-type", .value = "text/event-stream" };
+            if (fake.mode == .late_id) return request.respond(events, .{ .extra_headers = &.{ stream, .{ .name = "mcp-session-id", .value = "s-1" } } });
+            return request.respond(events, .{ .extra_headers = &.{stream} });
         }
-        if (fake.hang_call) {
-            _ = request.server.reader.in.discardRemaining() catch {};
-            return;
+        fake.calls += 1;
+        switch (fake.mode) {
+            .hang_call => {
+                _ = request.server.reader.in.discardRemaining() catch {};
+                return;
+            },
+            .gone_once, .gone_changed => if (fake.calls == 1) return request.respond("", .{ .status = .not_found }),
+            else => {},
         }
-        return request.respond("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"fetched\"}]}}", .{
-            .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
-        });
+        const answer = try std.fmt.bufPrint(&text_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"fetched\"}}]}}}}", .{id_of(body)});
+        if (fake.mode == .other_id) return request.respond(answer, .{ .extra_headers = &.{ json, .{ .name = "mcp-session-id", .value = "s-9" } } });
+        return request.respond(answer, .{ .extra_headers = &.{json} });
     }
 };
 
-const SystemClock = @import("../clock.zig").SystemClock;
+/// A client on a `FakeHttp` that serves `requests` requests. Must not move after `init`.
+const HttpFixture = struct {
+    fake: FakeHttp,
+    serving: std.Io.Future(void),
+    web: Web,
+    channel_state: Channel,
+    system: SystemClock,
+    client: Client,
+    arena_state: std.heap.ArenaAllocator,
+    stop: std.atomic.Value(bool),
+
+    fn init(fixture: *HttpFixture, mode: FakeHttp.Mode, requests: u32, timeout_ms: u32) !void {
+        const io = testing.io;
+        fixture.fake = try FakeHttp.init(io);
+        fixture.fake.mode = mode;
+        fixture.serving = io.concurrent(FakeHttp.serve, .{ &fixture.fake, io, requests }) catch |err| {
+            fixture.fake.listener.deinit(io);
+            return err;
+        };
+        fixture.web = .init(testing.allocator, io);
+        var url_buffer: [64]u8 = undefined;
+        const url = std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{fixture.fake.port}) catch unreachable;
+        fixture.channel_state = Channel.init(&fixture.web, url, &.{.{ .name = "Authorization", .value = "Bearer t" }}, client_module.MESSAGE_BYTES_DEFAULT) catch unreachable;
+        fixture.system = .init(io);
+        fixture.client = .init(io, fixture.system.clock(), fixture.channel_state.channel(), .{ .timeout_ms = timeout_ms });
+        fixture.arena_state = .init(testing.allocator);
+        fixture.stop = .init(false);
+    }
+
+    /// The client's connections close first, so the server's reads end.
+    fn deinit(fixture: *HttpFixture) void {
+        const io = testing.io;
+        fixture.channel_state.deinit();
+        fixture.web.deinit();
+        fixture.serving.cancel(io);
+        fixture.fake.listener.deinit(io);
+        fixture.arena_state.deinit();
+    }
+
+    fn open(fixture: *HttpFixture) !void {
+        const arena = fixture.arena_state.allocator();
+        try fixture.client.handshake(arena, &fixture.stop);
+        fixture.client.published = try fixture.client.list_tools(arena, &fixture.stop);
+    }
+
+    fn call(fixture: *HttpFixture) !client_module.CallResult {
+        return fixture.client.call(fixture.arena_state.allocator(), "fetch", "{}", &fixture.stop);
+    }
+};
 
 test "mcp http: handshake, an event stream listing and a call with the session id" {
-    const io = testing.io;
-
-    var fake = try FakeHttp.init(io);
-    errdefer fake.listener.deinit(io);
-    var serving = try io.concurrent(FakeHttp.serve, .{ &fake, io, 4 });
-    // On a failure: the client closes its connections first, so the server's read ends.
-    defer serving.cancel(io);
-    defer fake.listener.deinit(io);
-    var web: Web = .init(testing.allocator, io);
-    defer web.deinit();
-    var url_buffer: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{fake.port});
-    var channel_state = try Channel.init(&web, url, &.{.{ .name = "authorization", .value = "Bearer t" }}, client_module.MESSAGE_BYTES_DEFAULT);
-    defer channel_state.deinit();
-    var system: SystemClock = .init(io);
-    var client: Client = .init(io, system.clock(), channel_state.channel(), .{ .timeout_ms = 5_000 });
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var stop: std.atomic.Value(bool) = .init(false);
-    try client.handshake(arena, &stop);
-    const tools = try client.list_tools(arena, &stop);
-    try testing.expectEqual(@as(usize, 1), tools.len);
-    try testing.expectEqualStrings("fetch", tools[0].name);
-    const result = try client.call(arena, "fetch", "{}", &stop);
-    try testing.expectEqualStrings("fetched", result.text);
+    var fixture: HttpFixture = undefined;
+    try fixture.init(.normal, 4, 5_000);
+    defer fixture.deinit();
+    try fixture.open();
+    try testing.expectEqual(@as(usize, 1), fixture.client.published.len);
+    try testing.expectEqualStrings("fetch", fixture.client.published[0].name);
+    try testing.expectEqualStrings("fetched", (try fixture.call()).text);
     // initialized, tools/list and tools/call carried the session id.
-    try testing.expectEqual(@as(u32, 3), fake.session_seen);
+    try testing.expectEqual(@as(u32, 3), fixture.fake.session_seen);
 }
 
-test "mcp http: a hung call ends at the deadline and the stop aborts the POST" {
-    const io = testing.io;
-    var fake = try FakeHttp.init(io);
-    defer fake.listener.deinit(io);
-    fake.hang_call = true;
-    var serving = try io.concurrent(FakeHttp.serve, .{ &fake, io, 5 });
-    var web: Web = .init(testing.allocator, io);
-    var url_buffer: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{fake.port});
-    var channel_state = try Channel.init(&web, url, &.{}, client_module.MESSAGE_BYTES_DEFAULT);
-    var system: SystemClock = .init(io);
-    var client: Client = .init(io, system.clock(), channel_state.channel(), .{ .timeout_ms = 300 });
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var stop: std.atomic.Value(bool) = .init(false);
-    try client.handshake(arena, &stop);
-    const started = system.clock().monotonic_ns();
-    try testing.expectError(error.Timeout, client.call(arena, "fetch", "{}", &stop));
-    const waited = system.clock().monotonic_ns() - started;
-    try testing.expect(waited < 3 * std.time.ns_per_s);
-    channel_state.deinit();
-    web.deinit();
-    fake.listener.deinit(io);
-    fake.listener = (try net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{}) catch unreachable;
-    serving.cancel(io);
+test "mcp http: the session id rules, 202 for notifications, the closing DELETE and a new session after 404" {
+    // A 404 ends the call Closed and the call is not sent again; the next call opens a new
+    // session (initialize without the old id, then tools/list) and runs.
+    {
+        var fixture: HttpFixture = undefined;
+        try fixture.init(.gone_once, 9, 5_000);
+        defer fixture.deinit();
+        try fixture.open();
+        try testing.expectError(error.Closed, fixture.call());
+        try testing.expectEqual(@as(u32, 1), fixture.fake.calls);
+        try testing.expectEqualStrings("fetched", (try fixture.call()).text);
+        try testing.expectEqual(@as(u32, 2), fixture.fake.sessions);
+        try testing.expectEqual(@as(u32, 2), fixture.fake.calls);
+        // The close is a DELETE; its 405 is a success.
+        try fixture.channel_state.close(5_000);
+        try testing.expectEqual(@as(u32, 1), fixture.fake.deletes);
+        // initialize never carries the protocol version; the 7 other requests do.
+        try testing.expect(!fixture.fake.version_on_initialize);
+        try testing.expectEqual(@as(u32, 7), fixture.fake.versioned);
+    }
+    // The new session lists another tool: the server stays out, with no request, until a reload.
+    {
+        var fixture: HttpFixture = undefined;
+        try fixture.init(.gone_changed, 8, 5_000);
+        defer fixture.deinit();
+        try fixture.open();
+        try testing.expectError(error.Closed, fixture.call());
+        try testing.expectError(error.CatalogChanged, fixture.call());
+        try testing.expectError(error.CatalogChanged, fixture.call());
+        try testing.expectEqual(@as(u32, 2), fixture.fake.sessions);
+        try testing.expectEqual(@as(u32, 1), fixture.fake.calls);
+        try fixture.channel_state.close(5_000);
+    }
+    // Another session id on a later answer is a protocol error.
+    {
+        var fixture: HttpFixture = undefined;
+        try fixture.init(.other_id, 5, 5_000);
+        defer fixture.deinit();
+        try fixture.open();
+        try testing.expectError(error.Protocol, fixture.call());
+        try fixture.channel_state.close(5_000);
+    }
+    // A session id that first comes after initialize is a protocol error; with no session,
+    // the close sends nothing.
+    {
+        var fixture: HttpFixture = undefined;
+        try fixture.init(.late_id, 3, 5_000);
+        defer fixture.deinit();
+        try testing.expectError(error.Protocol, fixture.open());
+        try fixture.channel_state.close(5_000);
+        try testing.expectEqual(@as(u32, 0), fixture.fake.deletes);
+    }
+    // A notification answered with 200 and a body is a protocol error (seen at the next send).
+    {
+        var fixture: HttpFixture = undefined;
+        try fixture.init(.notification_body, 3, 5_000);
+        defer fixture.deinit();
+        try testing.expectError(error.Protocol, fixture.open());
+        try fixture.channel_state.close(5_000);
+        try testing.expectEqual(@as(u32, 1), fixture.fake.deletes);
+    }
+}
+
+test "mcp http: a hung call ends at the deadline and aborts the POST" {
+    var fixture: HttpFixture = undefined;
+    try fixture.init(.hang_call, 3, 300);
+    defer fixture.deinit();
+    try fixture.client.handshake(fixture.arena_state.allocator(), &fixture.stop);
+    const started = fixture.system.clock().monotonic_ns();
+    try testing.expectError(error.Timeout, fixture.call());
+    try testing.expect(fixture.system.clock().monotonic_ns() - started < 3 * std.time.ns_per_s);
 }

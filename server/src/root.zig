@@ -142,6 +142,7 @@ test {
     _ = @import("syntax/catalog_tools.zig");
     _ = @import("syntax/syntax_test.zig");
     _ = @import("scout/store.zig");
+    _ = @import("store/private.zig");
     _ = @import("scout/tree.zig");
     _ = @import("scout/scout_test.zig");
     _ = lsp.rpc;
