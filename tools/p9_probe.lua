@@ -50,6 +50,14 @@ local CHANGES = {
     old = [=[grep -q 'FALLBACK-RESULT false' "$W/engine.req"]=],
     new = [=[grep -q "bad argument #1 to 'pcall' (function expected, got nil)" "$W/engine.req"]=],
   },
+  {
+    file = "hostlink_probe.sh",
+    why = "codemode: the script starts its 24 bash calls with async.bash and takes them with await. That API is "
+      .. "gone (P851); on this server async and await are plain unknown names. The change calls tools.bash directly "
+      .. "and takes its result as it is.",
+    old = [=[hs[i]=async.bash{command=late..'echo OUT-CMH-'..i} end for i=1,24 do own(await(hs[i]),i) end]=],
+    new = [=[hs[i]=tools.bash{command=late..'echo OUT-CMH-'..i} end for i=1,24 do own(hs[i],i) end]=],
+  },
 }
 
 local function count(text, old)
