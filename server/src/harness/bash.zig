@@ -76,7 +76,7 @@ fn preview_of(arena: std.mem.Allocator, spill: *Spill, parts: cap.Parts, spill_p
         return .{ .text = cleaned.text, .cut = false };
     }
     const whole_here = parts.head.len == parts.total;
-    const path = if (spill_path.len > 0) spill_path else if (whole_here) try spill.write(arena, "out", parts.head) else "";
+    const path = if (spill_path.len > 0) spill_path else if (whole_here) (try spill.write(arena, "out", parts.head)) orelse "" else "";
     const kept = (try cap.cut(arena, parts, cap.CAP, cap.CAP_HEAD, cap.OUT_LINES, path, 0)).?;
     const head = try model_text.clean(arena, kept.head);
     const tail = try model_text.clean(arena, kept.tail);
@@ -226,11 +226,11 @@ fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, 
 /// once it ended).
 fn status(arena: std.mem.Allocator, shells: *Procs, id: procs_module.SlotId, number: u32, structured: bool) error{OutOfMemory}!Result {
     const peek = try shells.peek(id, arena);
-    var state: []const u8 = "running";
+    var state: ?outcome.State = null;
     var exit: ?u32 = null;
     if (peek.end) |end| {
         const result = try outcome.of(arena, .{ .end = end, .stop = peek.stop, .stop_reason = KILL_REASON, .machine = peek.machine, .output = peek.tail }, NO_COUNTS);
-        state = JOB_STATE_WORDS.get(result.state);
+        state = result.state;
         if (end == .exited) exit = end.exited;
     }
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -252,15 +252,17 @@ fn status(arena: std.mem.Allocator, shells: *Procs, id: procs_module.SlotId, num
 }
 
 /// The facts line of a status read: the running, timeout and cancelled states by their word, an
-/// ended job by its exit.
-fn write_status(writer: *std.Io.Writer, number: u32, state: []const u8, exit: ?u32, ms: u64, spill: []const u8) std.Io.Writer.Error!void {
+/// ended job by its exit. A null state is a job that still runs.
+fn write_status(writer: *std.Io.Writer, number: u32, state: ?outcome.State, exit: ?u32, ms: u64, spill: []const u8) std.Io.Writer.Error!void {
     try writer.print("[job {d} · ", .{number});
-    if (std.mem.eql(u8, state, "timeout")) {
+    if (state == .timed_out) {
         try writer.print("timed out after {d} s", .{@as(f64, @floatFromInt(ms)) / std.time.ms_per_s});
     } else if (exit) |code| {
         try writer.print("exit {d}", .{code});
+    } else if (state) |ended_state| {
+        try writer.writeAll(JOB_STATE_WORDS.get(ended_state));
     } else {
-        try writer.writeAll(state);
+        try writer.writeAll("running");
     }
     try writer.writeAll(" · ");
     try write_time(writer, ms);
@@ -313,13 +315,13 @@ pub fn check_all(arena: std.mem.Allocator, shells: *Procs, commands: []const []c
 }
 
 test "harness bash: a status read is one facts line: state or exit, time, whole output" {
-    const Case = struct { state: []const u8, exit: ?u32, ms: u64, spill: []const u8, text: []const u8 };
+    const Case = struct { state: ?outcome.State, exit: ?u32, ms: u64, spill: []const u8, text: []const u8 };
     const cases = [_]Case{
-        .{ .state = "running", .exit = null, .ms = 850, .spill = "", .text = "[job 1 · running · 850 ms]\n" },
-        .{ .state = "ended", .exit = 0, .ms = 2500, .spill = "/x/bash-1-1.log", .text = "[job 1 · exit 0 · 2.5 s · whole output: /x/bash-1-1.log]\n" },
-        .{ .state = "ended", .exit = 2, .ms = 187_000, .spill = "", .text = "[job 1 · exit 2 · 3m 7s]\n" },
-        .{ .state = "cancelled", .exit = null, .ms = 9000, .spill = "", .text = "[job 1 · cancelled · 9.0 s]\n" },
-        .{ .state = "timeout", .exit = null, .ms = 9000, .spill = "", .text = "[job 1 · timed out after 9 s · 9.0 s]\n" },
+        .{ .state = null, .exit = null, .ms = 850, .spill = "", .text = "[job 1 · running · 850 ms]\n" },
+        .{ .state = .passed, .exit = 0, .ms = 2500, .spill = "/x/bash-1-1.log", .text = "[job 1 · exit 0 · 2.5 s · whole output: /x/bash-1-1.log]\n" },
+        .{ .state = .failed, .exit = 2, .ms = 187_000, .spill = "", .text = "[job 1 · exit 2 · 3m 7s]\n" },
+        .{ .state = .killed, .exit = null, .ms = 9000, .spill = "", .text = "[job 1 · cancelled · 9.0 s]\n" },
+        .{ .state = .timed_out, .exit = null, .ms = 9000, .spill = "", .text = "[job 1 · timed out after 9 s · 9.0 s]\n" },
     };
     for (cases) |c| {
         var buffer: [128]u8 = undefined;

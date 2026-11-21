@@ -144,7 +144,10 @@ const Output = struct {
         // The head fills up to HEAD_MAX first; only then does a spill file open.
         const room = if (opened) 0 else HEAD_MAX - output.head.items.len;
         const first = bytes[0..@min(room, bytes.len)];
-        output.head.appendSlice(procs.gpa, first) catch {};
+        // With no memory the head keeps what it has; the tail and the spill still get the bytes.
+        output.head.appendSlice(procs.gpa, first) catch |err| switch (err) {
+            error.OutOfMemory => {},
+        };
         if (first.len == bytes.len) return;
         if (!opened) output.open_spill(procs);
         output.spill(procs, bytes[first.len..]);
@@ -153,11 +156,14 @@ const Output = struct {
     fn open_spill(output: *Output, procs: *Procs) void {
         procs.spill_number += 1;
         output.spill_path.print(procs.gpa, "{s}{c}bash-{d}-{d}.log", .{ procs.spill_dir, std.fs.path.sep, procs.spill_run, procs.spill_number }) catch return;
-        Io.Dir.cwd().createDirPath(procs.io, procs.spill_dir) catch {};
+        // A missing folder makes the createFile below fail, which marks the spill as lost.
+        Io.Dir.cwd().createDirPath(procs.io, procs.spill_dir) catch |err| std.log.debug("procs: spill folder: {t}", .{err});
         output.spill_file = Io.Dir.cwd().createFile(procs.io, output.spill_path.items, .{}) catch |err| {
             if (err == error.NoSpaceLeft) output.machine = .disk_full;
             output.spill_path.clearRetainingCapacity();
-            output.spill_path.appendSlice(procs.gpa, "-") catch {};
+            output.spill_path.appendSlice(procs.gpa, "-") catch |append_err| switch (append_err) {
+                error.OutOfMemory => {},
+            };
             return;
         };
         output.spill(procs, output.head.items);
@@ -195,6 +201,14 @@ const Output = struct {
     }
 };
 
+/// A timer that did not start is no timer: the caller then acts at once.
+fn timer_or_null(timer: error{ WrongThread, OutOfMemory, TooManyTimers }!TimerId) ?TimerId {
+    return timer catch |err| {
+        std.log.debug("procs: timer: {t}", .{err});
+        return null;
+    };
+}
+
 /// Keeps the last TAIL_MAX bytes (at most twice that is stored before a shift).
 fn keep_tail(tail: *std.ArrayList(u8), gpa: std.mem.Allocator, bytes: []const u8) void {
     const take = bytes[bytes.len -| TAIL_MAX..];
@@ -208,7 +222,10 @@ fn keep_tail(tail: *std.ArrayList(u8), gpa: std.mem.Allocator, bytes: []const u8
             tail.shrinkRetainingCapacity(rest);
         }
     }
-    tail.appendSlice(gpa, take) catch {};
+    // With no memory the tail keeps the bytes it has.
+    tail.appendSlice(gpa, take) catch |err| switch (err) {
+        error.OutOfMemory => {},
+    };
 }
 
 const Slot = struct {
@@ -393,7 +410,9 @@ pub const Procs = struct {
 
     fn wake(procs: *Procs) void {
         // A full queue already holds a wake: the thread scans every slot on each wake.
-        procs.loop.post(TOKEN_WAKE) catch {};
+        procs.loop.post(TOKEN_WAKE) catch |err| switch (err) {
+            error.QueueFull => {},
+        };
     }
 
     // Callers ---------------------------------------------------------------------------------
@@ -485,7 +504,10 @@ pub const Procs = struct {
         const deadline = procs.clock.monotonic_ns() +| @min(timeout_ns orelse WAIT_NS_MAX, WAIT_NS_MAX);
         var asked = false;
         while (true) {
-            slot.done.waitTimeout(procs.io, .{ .duration = .{ .raw = .fromMilliseconds(POLL_MS), .clock = .awake } }) catch {};
+            // Each poll ends with the checks below: the end, a stop, the deadline.
+            slot.done.waitTimeout(procs.io, .{ .duration = .{ .raw = .fromMilliseconds(POLL_MS), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout, error.Canceled => {},
+            };
             if (slot.done.isSet()) return true;
             if (!asked and stop.load(.acquire)) {
                 if (!cancel_on_stop) return false;
@@ -641,7 +663,7 @@ pub const Procs = struct {
             if (slot.child_live and slot.child.end != null and slot.socket >= 0 and !slot.draining) {
                 procs.cancel_timer(index);
                 slot.draining = true;
-                slot.timer = procs.loop.timer_after(DRAIN_NS, token(index, PART_TIMER)) catch null;
+                slot.timer = timer_or_null(procs.loop.timer_after(DRAIN_NS, token(index, PART_TIMER)));
                 if (slot.timer == null) procs.close_socket(index);
             }
         } else if (part == PART_SOCKET) {
@@ -883,7 +905,7 @@ pub const Procs = struct {
             }
         }
         if (slot.timeout_ns > 0 and slot.child_live and slot.child.end == null) {
-            slot.timer = procs.loop.timer_after(slot.timeout_ns, token(index, PART_TIMER)) catch null;
+            slot.timer = timer_or_null(procs.loop.timer_after(slot.timeout_ns, token(index, PART_TIMER)));
         }
     }
 

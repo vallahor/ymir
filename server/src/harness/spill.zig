@@ -17,16 +17,24 @@ pub const Spill = struct {
     run: u64,
     number: std.atomic.Value(u64) = .init(0),
 
-    /// Writes `bytes` to a new spill file named for `kind`. The path is in `arena`; "" when
-    /// the file could not be written (the cut then names no file).
-    pub fn write(spill: *Spill, arena: std.mem.Allocator, kind: []const u8, bytes: []const u8) error{OutOfMemory}![]const u8 {
+    /// Writes `bytes` to a new spill file named for `kind`. The path is in `arena`; null when
+    /// the harness has no spill folder or the file could not be written (the cut then names
+    /// no file).
+    pub fn write(spill: *Spill, arena: std.mem.Allocator, kind: []const u8, bytes: []const u8) error{OutOfMemory}!?[]const u8 {
         assert(kind.len > 0);
-        if (spill.dir.len == 0) return "";
+        if (spill.dir.len == 0) return null;
         const number = spill.number.fetchAdd(1, .monotonic) + 1;
         const path = try std.fmt.allocPrint(arena, "{s}{c}{s}-{d}-{d}.log", .{ spill.dir, std.fs.path.sep, kind, spill.run, number });
-        Io.Dir.cwd().createDirPath(spill.io, spill.dir) catch return "";
-        Io.Dir.cwd().writeFile(spill.io, .{ .sub_path = path, .data = bytes }) catch return "";
+        Io.Dir.cwd().createDirPath(spill.io, spill.dir) catch |err| return lost(path, err);
+        Io.Dir.cwd().writeFile(spill.io, .{ .sub_path = path, .data = bytes }) catch |err| return lost(path, err);
         return path;
+    }
+
+    const WriteError = Io.Dir.CreateDirPathError || Io.Dir.WriteFileError;
+
+    fn lost(path: []const u8, err: WriteError) ?[]const u8 {
+        std.log.debug("spill: {s}: {t}", .{ path, err });
+        return null;
     }
 };
 
@@ -62,7 +70,7 @@ test "harness spill: a file is written and goes after SPILL_DAYS" {
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const dir = try std.fs.path.join(arena, &.{ base, "spill" });
     var spill: Spill = .{ .io = io, .dir = dir, .run = 7 };
-    const path = try spill.write(arena, "tool", "whole text");
+    const path = (try spill.write(arena, "tool", "whole text")).?;
     try testing.expect(std.mem.endsWith(u8, path, "tool-7-1.log"));
     const now = Io.Timestamp.now(io, .real);
     // Six days on: kept.

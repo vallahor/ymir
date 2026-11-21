@@ -150,7 +150,12 @@ fn raw_too_big(arena: std.mem.Allocator, context: *const Context, full: []const 
     return fail(arena, "{s} is {d} bytes, over the {d} of read_all, nothing read: stream it with for l, n in lines(path) do ... end (any size), or page it with tools.read{{path=..., offset=N, limit=M}}", .{ shown_path, size, RAW_BYTES_MAX });
 }
 
-pub fn file_error(arena: std.mem.Allocator, path: []const u8, err: anyerror) error{OutOfMemory}!Result {
+pub const LoadError = Io.Dir.ReadFileAllocError;
+const StoreError = Io.Dir.CreateDirPathError || Io.Dir.WriteFileError;
+/// The failures of a file tool that the model reads as one line.
+pub const FileError = LoadError || StoreError || Io.Dir.OpenError;
+
+pub fn file_error(arena: std.mem.Allocator, path: []const u8, err: FileError) error{OutOfMemory}!Result {
     return switch (err) {
         error.FileNotFound => fail(arena, "{s}: no such file", .{path}),
         error.IsDir => fail(arena, "{s} is a folder: use ls", .{path}),
@@ -163,7 +168,7 @@ pub fn file_error(arena: std.mem.Allocator, path: []const u8, err: anyerror) err
     };
 }
 
-pub fn load(arena: std.mem.Allocator, context: *const Context, full: []const u8, max: usize) anyerror![]u8 {
+pub fn load(arena: std.mem.Allocator, context: *const Context, full: []const u8, max: usize) LoadError![]u8 {
     return Io.Dir.cwd().readFileAlloc(context.io, full, arena, .limited(max + 1));
 }
 
@@ -256,7 +261,7 @@ pub fn utf8_prefix(text: []const u8, max: usize) []const u8 {
 
 // write and edit -----------------------------------------------------------------------------
 
-fn store(context: *const Context, full: []const u8, data: []const u8) anyerror!void {
+fn store(context: *const Context, full: []const u8, data: []const u8) StoreError!void {
     if (std.fs.path.dirname(full)) |parent| try Io.Dir.cwd().createDirPath(context.io, parent);
     try Io.Dir.cwd().writeFile(context.io, .{ .sub_path = full, .data = data });
 }
@@ -366,7 +371,7 @@ pub fn walk(arena: std.mem.Allocator, io: Io, start: []const u8) error{OutOfMemo
         folders.clearRetainingCapacity();
         var iterator = dir.iterate();
         var entries: u32 = 0;
-        while (iterator.next(io) catch null) |entry| : (entries += 1) {
+        while (iterator.next(io) catch |err| walk_end(err)) |entry| : (entries += 1) {
             if (entries >= WALK_FILES_MAX) {
                 result.truncated = true;
                 break;
@@ -404,6 +409,12 @@ pub fn walk_prefix(arena: std.mem.Allocator, context: *const Context, start: []c
     return std.fmt.allocPrint(arena, "{s}/", .{shown});
 }
 
+/// A folder read that fails ends the list: the entries read so far stay.
+fn walk_end(err: Io.Dir.Iterator.Error) ?Io.Dir.Entry {
+    std.log.debug("files: folder read: {t}", .{err});
+    return null;
+}
+
 pub fn kind_of_path(io: Io, full: []const u8) ?Io.File.Kind {
     const stat = Io.Dir.cwd().statFile(io, full, .{}) catch return null;
     return stat.kind;
@@ -424,7 +435,10 @@ const Matcher = struct {
             if (!matcher.ignore_case) return std.mem.find(u8, line, needle);
             return std.ascii.findIgnoreCase(line, needle);
         }
-        const run = pike.run(arena, &matcher.machine, &matcher.program, line, 0, matcher.unicode) catch return null;
+        const run = pike.run(arena, &matcher.machine, &matcher.program, line, 0, matcher.unicode) catch |err| switch (err) {
+            // A line over the match budget, or with no memory for it, counts as no match.
+            error.OutOfMemory, error.Over => return null,
+        };
         if (!run.matched) return null;
         return @intCast(@max(run.saved[0], 0));
     }
@@ -613,7 +627,7 @@ pub fn ls(arena: std.mem.Allocator, context: *const Context, args: Args, structu
     var entries: std.ArrayList(model_text.Entry) = .empty;
     var total: u64 = 0;
     var iterator = dir.iterate();
-    while (iterator.next(context.io) catch null) |entry| {
+    while (iterator.next(context.io) catch |err| walk_end(err)) |entry| {
         total += 1;
         if (entries.items.len >= WALK_FILES_MAX) continue;
         var folder = entry.kind == .directory;
