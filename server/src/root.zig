@@ -7,6 +7,7 @@ pub const clock = @import("clock.zig");
 pub const loop = @import("loop/root.zig");
 pub const process = @import("process/root.zig");
 pub const paths = @import("platform/paths.zig");
+pub const project = @import("platform/project.zig");
 pub const settings = struct {
     pub const table = @import("settings/table.zig");
     pub const layers = @import("settings/layers.zig");
@@ -30,6 +31,16 @@ pub const wire = struct {
 };
 pub const script = @import("script.zig");
 pub const providers = @import("providers/root.zig");
+/// session.db: the writer lock, durable appends, snapshot and replay reads.
+pub const session = @import("session/session.zig");
+/// The session runner: one writer per session, its queue, its agent and its folders.
+pub const runner = struct {
+    pub const runner = @import("runner/runner.zig");
+    pub const queue = @import("runner/queue.zig");
+    pub const agent = @import("runner/agent.zig");
+    pub const folders = @import("runner/folders.zig");
+    pub const process = @import("runner/process.zig");
+};
 
 test {
     _ = sqlite;
@@ -74,9 +85,20 @@ test {
     _ = @import("regex/pike.zig");
     _ = @import("lua/support/regex.zig");
     _ = paths;
+    _ = project;
     _ = settings.table;
     _ = settings.layers;
     _ = settings.files;
     _ = settings.doc;
     _ = providers;
+    _ = session;
+    _ = session.lock;
+    _ = @import("session/session_test.zig");
+    @import("std").testing.refAllDecls(runner.runner.Runner);
+    _ = runner.runner;
+    _ = runner.queue;
+    _ = runner.agent;
+    _ = runner.folders;
+    _ = runner.process;
+    _ = @import("runner/runner_test.zig");
 }

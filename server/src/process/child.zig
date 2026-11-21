@@ -44,6 +44,15 @@ pub const Options = struct {
     cwd: ?[]const u8 = null,
     /// Bytes kept per stream; the rest is read and counted, not kept.
     capture_max: u32 = CAPTURE_MAX_DEFAULT,
+    /// The child's standard streams on fds of the caller instead of captured pipes: fd 0 and 1
+    /// on `in_out` (one socket pair end), fd 2 on `err` (null: the null device). Nothing is
+    /// captured; only the exit is watched. POSIX only for now.
+    stdio: ?Stdio = null,
+};
+
+pub const Stdio = struct {
+    in_out: std.c.fd_t,
+    err: ?std.c.fd_t = null,
 };
 
 pub const StartFailure = struct {
@@ -122,6 +131,10 @@ pub const Child = struct {
         };
         if (options.argv.len == 0 or options.argv.len > ARGV_MAX or options.env.len > ENV_MAX) {
             self.end = .{ .failed_start = .{ .reason = .bad_argument, .code = 0 } };
+            return;
+        }
+        if (options.stdio != null) {
+            if (Os.start(self, options)) |failure| self.end = .{ .failed_start = failure };
             return;
         }
         self.stdout.data.ensureTotalCapacityPrecise(gpa, options.capture_max) catch {

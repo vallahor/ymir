@@ -1,0 +1,550 @@
+//! session.db data access.
+//!
+//! - `Writer`: the one writer of a session. It takes the writer lock (lock.zig) before it
+//!   opens the file, reads `MAX(seq)` or writes; each durable event goes in with its item in
+//!   one `BEGIN IMMEDIATE` transaction. An event row's `data` is the params object of its
+//!   `event` line, so a replay sends the same bytes as the live line.
+//! - `read_subscribe`: one read-only connection and one read transaction: the cutoff
+//!   (`MAX(seq)`), then the snapshot at it or the events after a cursor. It works from any
+//!   process, while a runner writes.
+//! - `last_turn_running`: whether the last turn event is `turn.started`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const store = @import("../store/store.zig");
+const sqlite = @import("../store/sqlite.zig");
+const codec = @import("../wire/codec.zig");
+const protocol = @import("../wire/protocol.zig");
+const frame = @import("../wire/frame.zig");
+const paths = @import("../platform/paths.zig");
+pub const lock = @import("lock.zig");
+
+pub const Db = sqlite.Db;
+
+/// The start of every `event` line; the params object follows, then "}".
+pub const EVENT_PREFIX = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":";
+
+/// A snapshot without "full": the last 200 items, about 1 MiB.
+pub const SNAPSHOT_ITEMS: u32 = 200;
+pub const SNAPSHOT_BYTES: u32 = 1 << 20;
+/// A "full" snapshot: every item that fits in one message, with room for the envelope.
+pub const SNAPSHOT_FULL_BYTES: u32 = frame.MESSAGE_BYTES_MAX - (64 << 10);
+/// Bounds the rows read even when items are tiny.
+pub const SNAPSHOT_FULL_ITEMS: u32 = 65536;
+pub const SNAPSHOT_TITLE_BYTES: u32 = 8 << 10;
+/// The reply envelope around a snapshot: JSON members, seq digits and the line end.
+pub const SNAPSHOT_REPLY_BYTES: u32 = 128;
+/// The most replayed lines of one read; above the 6,321 and 12,627 lines of the
+/// byte-bound replay of a 10k-item session.
+pub const REPLAY_LINES_MAX: u32 = 16384;
+/// The skill baseline of a cut snapshot: at most this many skills and bytes.
+pub const SKILLS_MAX: u32 = 1024;
+pub const SKILLS_BYTES: u32 = 48 << 10;
+const SKILL_OVERHEAD: u32 = "{\"name\":,\"off\":false,\"drop\":false}".len;
+
+/// `<root>/.ymir/local/sessions/<id>/session.db`. Owned by the caller.
+pub fn db_path(gpa: std.mem.Allocator, root: []const u8, session: []const u8) paths.Error![:0]u8 {
+    const folder = try paths.run_file(gpa, paths.Os.native, root, .session, session);
+    defer gpa.free(folder);
+    const joined = try paths.join(gpa, paths.Os.native, &.{ folder, "session.db" });
+    defer gpa.free(joined);
+    return gpa.dupeSentinel(u8, joined, 0);
+}
+
+/// RFC 3339 UTC with milliseconds, as every `at` is written: "2026-01-02T03:04:05.006Z".
+pub fn rfc3339_ms(buffer: *[24]u8, unix_ms: i64) []const u8 {
+    const clamped: u64 = @intCast(std.math.clamp(unix_ms, 0, 253402300799999));
+    const seconds = std.time.epoch.EpochSeconds{ .secs = clamped / 1000 };
+    const day = seconds.getEpochDay().calculateYearDay();
+    const month_day = day.calculateMonthDay();
+    const clock = seconds.getDaySeconds();
+    return std.fmt.bufPrint(buffer, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
+        day.year,
+        month_day.month.numeric(),
+        month_day.day_index + 1,
+        clock.getHoursIntoDay(),
+        clock.getMinutesIntoHour(),
+        clock.getSecondsIntoMinute(),
+        clamped % 1000,
+    }) catch unreachable;
+}
+
+// Writer
+
+pub const OpenError = error{
+    /// Another writer holds the session's writer lock: nothing was read or written.
+    Busy,
+    /// A newer ymir wrote the file: nothing was written.
+    Newer,
+    /// The folder or the file could not be made or opened, or it has another schema.
+    Session,
+    OutOfMemory,
+};
+
+pub const AppendError = error{ Store, OutOfMemory } || codec.EncodeError;
+
+pub const Writer = struct {
+    gpa: std.mem.Allocator,
+    db: Db,
+    writer_lock: lock.WriterLock,
+    /// The last stored seq: the next durable event gets `last_seq + 1`.
+    last_seq: i64,
+    /// `meta.created` (unix ms) and `meta.title` (owned).
+    created_ms: i64,
+    title: []u8,
+    /// The params object of the last appended event (see `params_json`).
+    params: std.Io.Writer.Allocating,
+    scratch: std.Io.Writer.Allocating,
+
+    /// Opens the session at `path` for writing: makes its folder, takes the writer lock
+    /// (no wait: `error.Busy`), opens or creates the file, writes the meta row of a new
+    /// session (`created = now_ms`) and reads `last_seq`.
+    pub fn open(gpa: std.mem.Allocator, io: std.Io, path: [:0]const u8, session: []const u8, now_ms: i64) OpenError!Writer {
+        if (paths.parent(paths.Os.native, path)) |folder| {
+            std.Io.Dir.cwd().createDirPath(io, folder) catch return error.Session;
+        }
+        var writer_lock = try lock.WriterLock.acquire(gpa, io, path);
+        errdefer writer_lock.release();
+        var refusal: store.Refusal = .{};
+        var db = store.open(.session, path, .read_write, &refusal) catch |err| switch (err) {
+            error.VersionNewer => return error.Newer,
+            error.NoMemory => return error.OutOfMemory,
+            else => return error.Session,
+        };
+        errdefer db.close();
+        var writer: Writer = .{
+            .gpa = gpa,
+            .db = db,
+            .writer_lock = writer_lock,
+            .last_seq = 0,
+            .created_ms = now_ms,
+            .title = &.{},
+            .params = .init(gpa),
+            .scratch = .init(gpa),
+        };
+        errdefer writer.params.deinit();
+        errdefer writer.scratch.deinit();
+        writer.read_meta(session, now_ms) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Session,
+        };
+        return writer;
+    }
+
+    fn read_meta(writer: *Writer, session: []const u8, now_ms: i64) !void {
+        {
+            var statement = try writer.db.prepare("INSERT OR IGNORE INTO meta (k, id, created) VALUES (0, ?, ?)");
+            defer statement.finalize();
+            try statement.bind_text(1, session);
+            try statement.bind_int(2, now_ms);
+            _ = try statement.step();
+        }
+        {
+            var statement = try writer.db.prepare("SELECT created, title FROM meta WHERE k = 0");
+            defer statement.finalize();
+            if (try statement.step()) {
+                writer.created_ms = statement.column_int(0);
+                writer.title = try writer.gpa.dupe(u8, statement.column_text(1));
+            }
+        }
+        writer.last_seq = try seq_max(writer.db);
+    }
+
+    /// Writes the last appends, releases the writer lock and frees everything.
+    pub fn close(writer: *Writer) void {
+        writer.db.close();
+        writer.writer_lock.release();
+        writer.gpa.free(writer.title);
+        writer.params.deinit();
+        writer.scratch.deinit();
+        writer.* = undefined;
+    }
+
+    /// Stores one durable event (and its item, when `item` is not null) and returns its seq.
+    /// `params` is a `protocol.EventOf(Data)`; its seq is set here. `item` is null or a
+    /// `protocol.ItemOf(Data)`. `at_ms` is the event's time for the `at` column. After the
+    /// call, `params_json` is the stored params object.
+    pub fn append(writer: *Writer, at_ms: i64, params: anytype, item: anytype) AppendError!i64 {
+        assert(params.type.durable());
+        var event = params;
+        writer.db.begin_immediate() catch return error.Store;
+        errdefer writer.db.rollback();
+        // Another writer cannot hold the lock, but a seq past `last_seq` (a file changed
+        // while no runner held it) must not break the insert.
+        const top = seq_max(writer.db) catch return error.Store;
+        const seq = @max(writer.last_seq, top) + 1;
+        event.seq = seq;
+        writer.params.clearRetainingCapacity();
+        try codec.encode(&writer.params.writer, event);
+        writer.insert_event(seq, at_ms, event) catch return error.Store;
+        if (@TypeOf(item) != @TypeOf(null)) {
+            writer.insert_item(seq, item) catch return error.Store;
+        }
+        writer.db.commit() catch return error.Store;
+        writer.last_seq = seq;
+        return seq;
+    }
+
+    fn insert_event(writer: *Writer, seq: i64, at_ms: i64, event: anytype) !void {
+        writer.scratch.clearRetainingCapacity();
+        if (event.author) |author| try codec.encode(&writer.scratch.writer, author);
+        var statement = try writer.db.prepare("INSERT INTO event (seq, type, turn, item, author, at, data) VALUES (?, ?, ?, ?, ?, ?, ?)");
+        defer statement.finalize();
+        try statement.bind_int(1, seq);
+        try statement.bind_text(2, @tagName(event.type));
+        try statement.bind_text(3, event.turn orelse "");
+        try statement.bind_text(4, event.item orelse "");
+        try statement.bind_text(5, writer.scratch.written());
+        try statement.bind_int(6, at_ms);
+        try statement.bind_text(7, writer.params.written());
+        _ = try statement.step();
+    }
+
+    fn insert_item(writer: *Writer, seq: i64, item: anytype) !void {
+        writer.scratch.clearRetainingCapacity();
+        try codec.encode(&writer.scratch.writer, item);
+        var statement = try writer.db.prepare("INSERT OR REPLACE INTO item (id, seq, kind, data) VALUES (?, ?, ?, ?)");
+        defer statement.finalize();
+        try statement.bind_text(1, item.id);
+        try statement.bind_int(2, seq);
+        try statement.bind_text(3, @tagName(item.kind));
+        try statement.bind_text(4, writer.scratch.written());
+        _ = try statement.step();
+    }
+
+    /// The params object of the last appended event. Valid until the next append.
+    pub fn params_json(writer: *Writer) []const u8 {
+        return writer.params.written();
+    }
+
+    /// The turn id of the last `turn.started` that has no `turn.completed` after it, copied
+    /// into `buffer`; null when the last turn ended or there is none. A runner that opens
+    /// the session ends that turn as interrupted: no runner runs it any more.
+    pub fn stale_turn(writer: *const Writer, buffer: []u8) error{Store}!?[]const u8 {
+        var statement = writer.db.prepare("SELECT type, COALESCE(json_extract(data, '$.turn'), '') FROM event " ++
+            "WHERE type IN ('turn.started', 'turn.completed') AND json_valid(data) ORDER BY seq DESC LIMIT 1") catch return error.Store;
+        defer statement.finalize();
+        const has_row = statement.step() catch return error.Store;
+        if (!has_row) return null;
+        if (!std.mem.eql(u8, statement.column_text(0), "turn.started")) return null;
+        const turn = statement.column_text(1);
+        if (turn.len > buffer.len) return error.Store;
+        @memcpy(buffer[0..turn.len], turn);
+        return buffer[0..turn.len];
+    }
+};
+
+fn seq_max(db: Db) sqlite.Error!i64 {
+    var statement = try db.prepare("SELECT COALESCE(MAX(seq), 0) FROM event");
+    defer statement.finalize();
+    const has_row = try statement.step();
+    assert(has_row);
+    return statement.column_int(0);
+}
+
+// Reads
+
+pub const SubscribeRead = struct {
+    /// The session file; opened read-only.
+    db_path: [:0]const u8,
+    session: []const u8,
+    project_id: []const u8,
+    /// The client's cursor; null asks for a snapshot.
+    after_seq: ?i64 = null,
+    /// A snapshot of every item that fits in one message (the client's history load).
+    full: bool = false,
+    /// A runner of the session is ready: only then can the status be `running`.
+    runner_ready: bool = false,
+    /// The bytes of the request id, so that the reply stays within one message.
+    reply_id_bytes: u32 = 0,
+    /// Set by another thread to stop a replay early (the result is then `read`).
+    cancelled: ?*const std.atomic.Value(bool) = null,
+};
+
+pub const Failure = enum {
+    none,
+    /// The file did not open or a statement failed.
+    read,
+    /// A row or the snapshot does not fit in one message.
+    limit,
+    /// A seq is missing in the replayed range.
+    gap,
+};
+
+pub const ReplayEvent = struct {
+    seq: i64,
+    /// The whole `event` line, without its line end.
+    line: []const u8,
+};
+
+pub const SubscribeResult = struct {
+    failure: Failure = .read,
+    /// `MAX(seq)` at the read: the cutoff of the snapshot or of the replay.
+    last_seq: i64 = 0,
+    /// The last seq the result covers: `last_seq` after a snapshot, else the last replayed.
+    cursor: i64 = 0,
+    /// The snapshot object; empty for a replay.
+    snapshot: []u8 = &.{},
+    /// The replayed events, oldest first; their lines are views of `lines`.
+    events: []ReplayEvent = &.{},
+    lines: []u8 = &.{},
+    /// The replay stopped before `last_seq` (output limit or line limit): send `resync`.
+    more: bool = false,
+
+    pub fn deinit(result: *SubscribeResult, gpa: std.mem.Allocator) void {
+        gpa.free(result.snapshot);
+        gpa.free(result.events);
+        gpa.free(result.lines);
+        result.* = undefined;
+    }
+};
+
+/// Reads a subscription's start in one read-only transaction: the cutoff, then the snapshot
+/// at it (no cursor, `full`, or a cursor past the cutoff) or the events after the cursor.
+/// A replay stops after the event that crosses the client's output limit, or at
+/// `REPLAY_LINES_MAX` lines; `more` then says that the client resyncs.
+pub fn read_subscribe(gpa: std.mem.Allocator, request: SubscribeRead) error{OutOfMemory}!SubscribeResult {
+    var result: SubscribeResult = .{};
+    errdefer result.deinit(gpa);
+    var refusal: store.Refusal = .{};
+    var db = store.open(.session, request.db_path, .read_only, &refusal) catch |err| switch (err) {
+        error.NoMemory => return error.OutOfMemory,
+        else => return result,
+    };
+    defer db.close();
+    db.exec("BEGIN") catch return result;
+    defer db.exec("ROLLBACK") catch {};
+    result.last_seq = seq_max(db) catch return result;
+    result.cursor = request.after_seq orelse 0;
+    const after = request.after_seq orelse 0;
+    if (request.after_seq == null or request.full or after > result.last_seq) {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        const failure = snapshot(gpa, db, request, result.last_seq, &out.writer) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            else => return result,
+        };
+        if (failure != .none) {
+            result.failure = failure;
+            return result;
+        }
+        if (out.written().len + request.reply_id_bytes + SNAPSHOT_REPLY_BYTES > frame.MESSAGE_BYTES_MAX) {
+            result.failure = .limit;
+            return result;
+        }
+        result.snapshot = try out.toOwnedSlice();
+        result.cursor = result.last_seq;
+        result.failure = .none;
+        return result;
+    }
+    result.failure = replay(gpa, db, request, &result) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => .read,
+    };
+    return result;
+}
+
+fn replay(gpa: std.mem.Allocator, db: Db, request: SubscribeRead, result: *SubscribeResult) !Failure {
+    var statement = try db.prepare("SELECT seq, length(CAST(data AS BLOB)), data FROM event WHERE seq > ? AND seq <= ? ORDER BY seq");
+    defer statement.finalize();
+    try statement.bind_int(1, result.cursor);
+    try statement.bind_int(2, result.last_seq);
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(gpa);
+    const Span = struct { seq: i64, start: usize, end: usize };
+    var spans: std.ArrayList(Span) = .empty;
+    defer spans.deinit(gpa);
+    var bytes: u64 = 0;
+    while (spans.items.len < REPLAY_LINES_MAX) {
+        if (!try statement.step()) break;
+        if (request.cancelled) |cancelled| if (cancelled.load(.acquire)) return .read;
+        const seq = statement.column_int(0);
+        const size = statement.column_int(1);
+        if (seq != result.cursor + 1) return .gap;
+        if (size > frame.MESSAGE_BYTES_MAX - EVENT_PREFIX.len - 1) return .limit;
+        const start = lines.items.len;
+        try lines.appendSlice(gpa, EVENT_PREFIX);
+        try lines.appendSlice(gpa, statement.column_text(2));
+        try lines.append(gpa, '}');
+        try spans.append(gpa, .{ .seq = seq, .start = start, .end = lines.items.len });
+        bytes += lines.items.len - start + 1;
+        result.cursor = seq;
+        // The crossing event goes out too; the host decides the cursor it sends.
+        if (bytes > frame.OUTPUT_BYTES_MAX) break;
+    }
+    result.more = result.cursor < result.last_seq;
+    result.lines = try lines.toOwnedSlice(gpa);
+    result.events = try gpa.alloc(ReplayEvent, spans.items.len);
+    for (spans.items, result.events) |span, *event| {
+        event.* = .{ .seq = span.seq, .line = result.lines[span.start..span.end] };
+    }
+    return .none;
+}
+
+/// Writes the snapshot object at `seq`: the session, its last items oldest first (at most
+/// SNAPSHOT_ITEMS and about SNAPSHOT_BYTES; full: SNAPSHOT_FULL_*), and for a cut list the
+/// skill baseline and `history_cursor` (the seq of the oldest item sent).
+fn snapshot(gpa: std.mem.Allocator, db: Db, request: SubscribeRead, seq: i64, w: *std.Io.Writer) !Failure {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var title: []const u8 = "";
+    var created: i64 = 0;
+    {
+        var statement = try db.prepare("SELECT title, created, length(CAST(title AS BLOB)) FROM meta");
+        defer statement.finalize();
+        if (try statement.step()) {
+            if (statement.column_int(2) > SNAPSHOT_TITLE_BYTES) return .limit;
+            title = try arena.dupe(u8, statement.column_text(0));
+            created = statement.column_int(1);
+        }
+    }
+    var running = false;
+    {
+        var statement = try db.prepare("SELECT type FROM event WHERE type IN ('turn.started', 'turn.completed') ORDER BY seq DESC LIMIT 1");
+        defer statement.finalize();
+        // A sleeping session (no runner) is idle, even when its last turn did not end.
+        if (try statement.step()) {
+            running = request.runner_ready and std.mem.eql(u8, statement.column_text(0), "turn.started");
+        }
+    }
+    var items: std.ArrayList([]const u8) = .empty;
+    var cursor: i64 = 0;
+    {
+        const count: u32 = if (request.full) SNAPSHOT_FULL_ITEMS else SNAPSHOT_ITEMS;
+        const limit_bytes: i64 = if (request.full) SNAPSHOT_FULL_BYTES else SNAPSHOT_BYTES;
+        var statement = try db.prepare("SELECT data, seq, length(CAST(data AS BLOB)) FROM item WHERE seq <= ? ORDER BY seq DESC LIMIT ?");
+        defer statement.finalize();
+        try statement.bind_int(1, seq);
+        try statement.bind_int(2, count + 1);
+        var size: i64 = 0;
+        var oldest: i64 = 0;
+        while (try statement.step()) {
+            const data_bytes = statement.column_int(2);
+            if (items.items.len > 0 and (size + data_bytes > limit_bytes or items.items.len == count)) {
+                cursor = oldest;
+                break;
+            }
+            if (data_bytes > limit_bytes) return .limit;
+            const data = try arena.dupe(u8, statement.column_text(0));
+            size += @intCast(data.len);
+            oldest = statement.column_int(1);
+            try items.append(arena, data);
+        }
+    }
+    // The queue as the last queue.updated of the running turn left it.
+    var queue: []const u8 = "";
+    if (running) {
+        var statement = try db.prepare("SELECT payload, length(CAST(payload AS BLOB)) FROM (SELECT json_extract(data, '$.data') AS payload " ++
+            "FROM event WHERE type = 'queue.updated' AND seq <= ? AND json_valid(data) AND seq > (SELECT COALESCE(MAX(seq), 0) " ++
+            "FROM event WHERE type = 'turn.started' AND seq <= ?) ORDER BY seq DESC LIMIT 1)");
+        defer statement.finalize();
+        try statement.bind_int(1, seq);
+        try statement.bind_int(2, seq);
+        if (try statement.step()) {
+            if (statement.column_int(1) > SNAPSHOT_BYTES) return .limit;
+            queue = try arena.dupe(u8, statement.column_text(0));
+        }
+        if (!std.mem.startsWith(u8, queue, "[{")) queue = "";
+    }
+    var skills: []const u8 = "";
+    if (cursor > 0) {
+        skills = (try skill_baseline(arena, db, cursor)) orelse return .limit;
+    }
+
+    var time_buffer: [24]u8 = undefined;
+    try w.print("{{\"snapshot_seq\":{d},\"session\":{{\"id\":", .{seq});
+    try codec.write_string(w, request.session);
+    try w.writeAll(",\"project\":");
+    try codec.write_string(w, request.project_id);
+    try w.writeAll(",\"title\":");
+    try codec.write_string(w, title);
+    try w.print(",\"created_at\":\"{s}\",\"status\":\"{s}\",\"settings_rev\":0,\"last_seq\":{d}}}", .{
+        rfc3339_ms(&time_buffer, created),
+        if (running) "running" else "idle",
+        seq,
+    });
+    if (items.items.len > 0) {
+        try w.writeAll(",\"items\":[");
+        var index = items.items.len;
+        while (index > 0) {
+            index -= 1;
+            try w.writeAll(items.items[index]);
+            if (index > 0) try w.writeByte(',');
+        }
+        try w.writeByte(']');
+    }
+    if (skills.len > 0) try w.print(",\"x-ymir/skills\":{s}", .{skills});
+    if (queue.len > 0) try w.print(",\"queue\":{s}", .{queue});
+    if (cursor > 0) try w.print(",\"history_cursor\":\"{d}\"", .{cursor});
+    try w.writeByte('}');
+    return .none;
+}
+
+/// The skill state before `before`: per skill name its last mark (on, off or dropped), by
+/// name. Null when the baseline is over its limits: an incomplete baseline would replace
+/// real state. Empty text when there is no mark.
+fn skill_baseline(arena: std.mem.Allocator, db: Db, before: i64) !?[]const u8 {
+    var statement = try db.prepare(
+        \\WITH custom AS (
+        \\ SELECT seq, json_extract(data, '$.data.details.name') AS name,
+        \\  json_extract(data, '$.data.custom_type') AS type,
+        \\  json_quote(json_extract(data, '$.data.details.names')) AS names
+        \\ FROM item WHERE seq < ? AND kind = 'x-ymir/custom' AND json_valid(data) LIMIT -1
+        \\), marks AS (
+        \\ SELECT seq, name, type FROM custom WHERE type IN ('ymir-skill', 'ymir-skill-off')
+        \\ UNION ALL
+        \\ SELECT seq, substr(body, 1, instr(body, '"') - 1), 'ymir-skill'
+        \\ FROM (SELECT seq, substr(json_extract(data, '$.data.text'), 14) AS body
+        \\  FROM item WHERE seq < ? AND kind = 'user_message' AND json_valid(data)
+        \\   AND substr(json_extract(data, '$.data.text'), 1, 13) = '<skill name="')
+        \\ WHERE instr(body, '"') > 1
+        \\ UNION ALL
+        \\ SELECT custom.seq, names.value, 'ymir-skill-drop'
+        \\ FROM custom, json_each(custom.names) AS names
+        \\ WHERE custom.type = 'ymir-skill-drop'
+        \\), ranked AS (
+        \\ SELECT name, type, ROW_NUMBER() OVER (PARTITION BY name ORDER BY seq DESC) AS n
+        \\ FROM marks WHERE typeof(name) = 'text' AND name != ''
+        \\) SELECT name, type, length(CAST(json_quote(name) AS BLOB)) FROM ranked WHERE n = 1 ORDER BY name LIMIT ?
+    );
+    defer statement.finalize();
+    try statement.bind_int(1, before);
+    try statement.bind_int(2, before);
+    try statement.bind_int(3, SKILLS_MAX + 1);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var count: u32 = 0;
+    var bytes: i64 = "[]".len;
+    while (try statement.step()) {
+        bytes += statement.column_int(2) + SKILL_OVERHEAD;
+        if (count > 0) bytes += 1;
+        if (count == SKILLS_MAX or bytes > SKILLS_BYTES) return null;
+        const kind = statement.column_text(1);
+        try out.writer.writeAll(if (count == 0) "[{\"name\":" else ",{\"name\":");
+        try codec.write_string(&out.writer, statement.column_text(0));
+        try out.writer.print(",\"off\":{s},\"drop\":{s}}}", .{
+            if (std.mem.eql(u8, kind, "ymir-skill")) "false" else "true",
+            if (std.mem.eql(u8, kind, "ymir-skill-drop")) "true" else "false",
+        });
+        count += 1;
+    }
+    if (count == 0) return "";
+    try out.writer.writeByte(']');
+    return out.written();
+}
+
+/// True when the last turn event of the session is `turn.started` (a turn runs, or the
+/// runner stopped in it). One read-only connection.
+pub fn last_turn_running(db_file: [:0]const u8) error{ Read, OutOfMemory }!bool {
+    var refusal: store.Refusal = .{};
+    var db = store.open(.session, db_file, .read_only, &refusal) catch |err| switch (err) {
+        error.NoMemory => return error.OutOfMemory,
+        else => return error.Read,
+    };
+    defer db.close();
+    var statement = db.prepare("SELECT type FROM event WHERE type IN ('turn.started', 'turn.completed') ORDER BY seq DESC LIMIT 1") catch return error.Read;
+    defer statement.finalize();
+    const has_row = statement.step() catch return error.Read;
+    return has_row and std.mem.eql(u8, statement.column_text(0), "turn.started");
+}

@@ -6,6 +6,7 @@ const USAGE =
     \\       ymir-server script FILE [ARG...]
     \\       ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--delay MS] [--replay FILE]...
     \\       ymir-server provider-check FILE [--model M]
+    \\       ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]
     \\
 ;
 
@@ -37,6 +38,13 @@ pub fn main(init: std.process.Init) !u8 {
         var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
         defer stderr_file.interface.flush() catch {};
         return providers.provider_check(init, args[2..], out, &stderr_file.interface);
+    }
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "--run")) {
+        var stderr_buffer: [1024]u8 = undefined;
+        var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
+        const err = &stderr_file.interface;
+        defer err.flush() catch {};
+        return ymir_server.runner.process.run(init, args[2..], out, err);
     }
     if (args.len == 2 and std.mem.eql(u8, args[1], "--version")) {
         try out.print("ymir-server {s} (sqlite {s})\n", .{

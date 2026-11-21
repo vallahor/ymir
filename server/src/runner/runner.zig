@@ -1,0 +1,924 @@
+//! The session runner: the one writer of a session's session.db and the only source of its seq.
+//!
+//! - `open` takes the writer lock (waiting up to `lock_wait_ms`), opens project.db and
+//!   session.db read-write, reads `last_seq`, settles the session's folders and ends a stale
+//!   turn (a `turn.started` that no runner runs any more) as interrupted.
+//! - `handle_line` serves one wire line from the host: the methods that `methods.table` marks
+//!   `.runner`. A durable event is committed before its line goes out; its line is the same
+//!   bytes that a replay sends.
+//! - `step` moves the running turn one agent output forward. The process loop calls it while
+//!   `wants_step` is true; tests call it directly.
+//! - `close` ends a running turn as interrupted, then releases the writer lock.
+//!
+//! Every output line goes to `out` with its LF; the caller flushes it.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const session = @import("../session/session.zig");
+const store = @import("../store/store.zig");
+const protocol = @import("../wire/protocol.zig");
+const methods = @import("../wire/methods.zig");
+const envelope = @import("../wire/envelope.zig");
+const event = @import("../wire/event.zig");
+const errors = @import("../wire/errors.zig");
+const codec = @import("../wire/codec.zig");
+const paths = @import("../platform/paths.zig");
+const table = @import("../settings/table.zig");
+const layers = @import("../settings/layers.zig");
+const files = @import("../settings/files.zig");
+const Clock = @import("../clock.zig").Clock;
+const queue_module = @import("queue.zig");
+const agent_module = @import("agent.zig");
+const folders_module = @import("folders.zig");
+
+pub const Agent = agent_module.Agent;
+pub const Queue = queue_module.Queue;
+pub const QUEUE_MAX = queue_module.QUEUE_MAX;
+
+/// How long `open` waits for the writer lock of another runner that is ending.
+pub const LOCK_WAIT_MS: u32 = 15_000;
+const LOCK_RETRY_MS: u32 = 100;
+/// `overloaded` replies ask the client to try again after this time.
+pub const RETRY_AFTER_MS: i64 = 1000;
+/// The longest session id (`[A-Za-z0-9_-]`).
+pub const SESSION_ID_BYTES_MAX = 128;
+/// session.db settings rows of the runner itself: the working folder and the project root,
+/// JSON strings. Without a work row the session works in its project root.
+pub const WORK_DIR_KEY = "x-ymir/work_dir";
+pub const PROJECT_ROOT_KEY = "x-ymir/project_root";
+/// The author of what the runner does on its own (and of requests without a host author).
+pub const LOCAL_AUTHOR: protocol.Author = .{ .id = "local", .name = "", .via = "local" };
+const ID_BYTES = 48;
+const PROJECT_FILE_BYTES_MAX = 4096;
+
+pub const OpenError = error{
+    /// project.db could not be opened.
+    Project,
+    /// session.db could not be opened or has another schema.
+    Session,
+    /// The agent did not start.
+    Agent,
+    /// The backend is not one this build has.
+    Backend,
+    /// A newer ymir wrote session.db.
+    Newer,
+    /// Another runner holds the writer lock after the wait.
+    Busy,
+    OutOfMemory,
+};
+
+pub const Options = struct {
+    /// The project root (absolute).
+    root: []const u8,
+    session: []const u8,
+    /// The folder where the session was started (absolute); a new session works here unless
+    /// `session_start` is `git_root`.
+    launch_folder: []const u8,
+    /// The settings files of each layer.
+    settings_files: files.Files,
+    agent: Agent,
+    clock: Clock,
+    lock_wait_ms: u32 = LOCK_WAIT_MS,
+};
+
+/// A valid session id: 1 to 128 of `[A-Za-z0-9_-]`.
+pub fn valid_session_id(id: []const u8) bool {
+    if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return false;
+    for (id) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return false;
+    }
+    return true;
+}
+
+/// The text of an open failure, for `runner/failed` and the log.
+pub fn open_error_text(buffer: []u8, session_id: []const u8, err: OpenError, holder_pid: u32) []const u8 {
+    const result = switch (err) {
+        error.Busy => if (holder_pid > 0)
+            std.fmt.bufPrint(buffer, "session {s} is busy: another ymir process (pid {d}) writes its session.db", .{ session_id, holder_pid })
+        else
+            std.fmt.bufPrint(buffer, "session {s} is busy: another ymir process writes its session.db", .{session_id}),
+        error.Backend => std.fmt.bufPrint(buffer, "the session runner did not open: this build has no such backend", .{}),
+        else => std.fmt.bufPrint(buffer, "the session runner did not open: {s}", .{@errorName(err)}),
+    };
+    return result catch buffer[0..0];
+}
+
+/// Writes the `runner/failed` line (with its LF).
+pub fn write_failed(out: *std.Io.Writer, session_id: []const u8, message: []const u8) std.Io.Writer.Error!void {
+    try out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"runner/failed\",\"params\":{\"session\":");
+    try codec.write_string(out, session_id);
+    try out.writeAll(",\"message\":");
+    try codec.write_string(out, message);
+    try out.writeAll("}}\n");
+}
+
+const Forwarded = struct {
+    author: ?protocol.Author = null,
+    level: ?methods.Level = null,
+};
+
+/// The author and level the host appended to a forwarded request.
+const Caller = struct {
+    author: protocol.Author,
+    /// Null: not through the host; the runner alone trusts its caller.
+    level: ?methods.Level,
+
+    fn admin(caller: Caller) bool {
+        return caller.level == null or caller.level.? == .admin;
+    }
+};
+
+pub const Runner = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    clock: Clock,
+    out: *std.Io.Writer,
+    agent: Agent,
+    writer: session.Writer,
+    project_db: store.Db,
+    session_id: []u8,
+    root: []u8,
+    work: []u8,
+    /// The project id from `<root>/.ymir/local/project.json`; empty when the project has none.
+    project_id: []u8,
+    settings_files: files.Files,
+    settings_arena: std.heap.ArenaAllocator,
+    settings_rev: i64 = 0,
+    queue: Queue = .{},
+    /// The running turn's id; empty when idle.
+    turn: std.ArrayList(u8) = .empty,
+    turns: i64 = 0,
+    /// The open agent message: its id (empty: none) and its text so far.
+    message_id: std.ArrayList(u8) = .empty,
+    message_text: std.ArrayList(u8) = .empty,
+    /// Ids are `<prefix><epoch>.<n>`: the open time and a counter, unique across opens.
+    id_epoch: i64,
+    id_count: u64 = 0,
+
+    /// Opens the session. `out` takes every line the runner writes.
+    pub fn open(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options: Options) OpenError!Runner {
+        assert(valid_session_id(options.session));
+        const now_ms = options.clock.wall_ms();
+        const db_path = session.db_path(gpa, options.root, options.session) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Session,
+        };
+        defer gpa.free(db_path);
+
+        var project_db = try open_project_db(gpa, io, options.root);
+        errdefer project_db.close();
+        var writer = try open_writer(gpa, io, db_path, options, now_ms);
+        errdefer writer.close();
+
+        const session_id = try gpa.dupe(u8, options.session);
+        errdefer gpa.free(session_id);
+        const root = try gpa.dupe(u8, options.root);
+        errdefer gpa.free(root);
+        const project_id = try read_project_id(gpa, io, options.root);
+        errdefer gpa.free(project_id);
+
+        var runner: Runner = .{
+            .gpa = gpa,
+            .io = io,
+            .clock = options.clock,
+            .out = out,
+            .agent = options.agent,
+            .writer = writer,
+            .project_db = project_db,
+            .session_id = session_id,
+            .root = root,
+            .work = &.{},
+            .project_id = project_id,
+            .settings_files = .{},
+            .settings_arena = .init(gpa),
+            .id_epoch = now_ms,
+        };
+        errdefer runner.settings_arena.deinit();
+        runner.settings_files = try copy_files(runner.settings_arena.allocator(), options.settings_files);
+        runner.work = try runner.settle_folders(options.launch_folder);
+        errdefer gpa.free(runner.work);
+        runner.turns = runner.count_turns() catch return error.Session;
+        runner.end_stale_turn() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Session,
+        };
+        return runner;
+    }
+
+    fn open_project_db(gpa: std.mem.Allocator, io: std.Io, root: []const u8) OpenError!store.Db {
+        const state = paths.project_file(gpa, paths.Os.native, root, .state) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Project,
+        };
+        defer gpa.free(state);
+        std.Io.Dir.cwd().createDirPath(io, state) catch return error.Project;
+        const path = paths.project_file(gpa, paths.Os.native, root, .project_db) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Project,
+        };
+        defer gpa.free(path);
+        const path_z = try gpa.dupeSentinel(u8, path, 0);
+        defer gpa.free(path_z);
+        var refusal: store.Refusal = .{};
+        return store.open(.project, path_z, .read_write, &refusal) catch |err| switch (err) {
+            error.NoMemory => error.OutOfMemory,
+            else => error.Project,
+        };
+    }
+
+    /// Takes the writer lock first: a second writer must never read MAX(seq) (lesson 275).
+    fn open_writer(gpa: std.mem.Allocator, io: std.Io, db_path: [:0]const u8, options: Options, now_ms: i64) OpenError!session.Writer {
+        const tries_max = options.lock_wait_ms / LOCK_RETRY_MS + 1;
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            return session.Writer.open(gpa, io, db_path, options.session, now_ms) catch |err| switch (err) {
+                error.Busy => {
+                    if (tries + 1 >= tries_max) return error.Busy;
+                    io.sleep(.fromMilliseconds(LOCK_RETRY_MS), .awake) catch return error.Busy;
+                    continue;
+                },
+                error.Newer => error.Newer,
+                error.Session => error.Session,
+                error.OutOfMemory => error.OutOfMemory,
+            };
+        }
+    }
+
+    fn read_project_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8) error{OutOfMemory}![]u8 {
+        const state = paths.project_file(gpa, paths.Os.native, root, .state) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return gpa.dupe(u8, ""),
+        };
+        defer gpa.free(state);
+        const path = paths.join(gpa, paths.Os.native, &.{ state, "project.json" }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return gpa.dupe(u8, ""),
+        };
+        defer gpa.free(path);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(PROJECT_FILE_BYTES_MAX)) catch return gpa.dupe(u8, "");
+        const File = struct { id: []const u8 = "" };
+        const file = codec.decode(File, arena, text, null) catch return gpa.dupe(u8, "");
+        return gpa.dupe(u8, file.id);
+    }
+
+    fn copy_files(arena: std.mem.Allocator, from: files.Files) error{OutOfMemory}!files.Files {
+        var to: files.Files = .{};
+        if (from.global) |path| to.global = try arena.dupe(u8, path);
+        if (from.shared) |path| to.shared = try arena.dupe(u8, path);
+        if (from.local) |path| to.local = try arena.dupe(u8, path);
+        if (from.session) |path| to.session = try arena.dupe(u8, path);
+        return to;
+    }
+
+    /// The session's working folder: its stored row, else (a new session) the folder that
+    /// `session_start` picks, stored with the project root. A session with events and no row
+    /// works in its project root.
+    fn settle_folders(runner: *Runner, launch_folder: []const u8) OpenError![]u8 {
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        if (runner.setting_row(arena, WORK_DIR_KEY) catch return error.Session) |text| {
+            if (layers.plain_string(text)) |path| return runner.gpa.dupe(u8, path);
+        }
+        if (runner.writer.last_seq > 0) return runner.gpa.dupe(u8, runner.root);
+        const loaded = files.load(arena, runner.io, std.Io.Dir.cwd(), runner.settings_files, false) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Session,
+        };
+        const start = folders_module.SessionStart.of((try layers.merge(arena, &loaded.stack, "session_start")).value);
+        const work = if (start == .git_root) runner.root else launch_folder;
+        runner.store_setting_row(arena, WORK_DIR_KEY, work) catch return error.Session;
+        runner.store_setting_row(arena, PROJECT_ROOT_KEY, runner.root) catch return error.Session;
+        return runner.gpa.dupe(u8, work);
+    }
+
+    fn setting_row(runner: *Runner, arena: std.mem.Allocator, key: []const u8) !?[]const u8 {
+        var statement = try runner.writer.db.prepare("SELECT value FROM setting WHERE key = ?");
+        defer statement.finalize();
+        try statement.bind_text(1, key);
+        if (!try statement.step()) return null;
+        return try arena.dupe(u8, statement.column_text(0));
+    }
+
+    fn store_setting_row(runner: *Runner, arena: std.mem.Allocator, key: []const u8, path: []const u8) !void {
+        var text: std.Io.Writer.Allocating = .init(arena);
+        try codec.write_string(&text.writer, path);
+        var statement = try runner.writer.db.prepare("INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)");
+        defer statement.finalize();
+        try statement.bind_text(1, key);
+        try statement.bind_text(2, text.written());
+        try statement.bind_int(3, runner.clock.wall_ms());
+        _ = try statement.step();
+    }
+
+    fn count_turns(runner: *Runner) !i64 {
+        var statement = try runner.writer.db.prepare("SELECT COUNT(*) FROM event WHERE type = 'turn.started'");
+        defer statement.finalize();
+        _ = try statement.step();
+        return statement.column_int(0);
+    }
+
+    fn end_stale_turn(runner: *Runner) !void {
+        var buffer: [256]u8 = undefined;
+        const turn = try runner.writer.stale_turn(&buffer) orelse return;
+        var copy: [256]u8 = undefined;
+        @memcpy(copy[0..turn.len], turn);
+        _ = try runner.publish(.@"turn.completed", copy[0..turn.len], null, null, protocol.TurnCompletedData{
+            .status = .interrupted,
+            .usage = zero_usage,
+        }, null);
+    }
+
+    /// Ends a running turn as interrupted, then writes nothing more and releases the lock.
+    pub fn close(runner: *Runner) void {
+        if (runner.turn.items.len > 0) {
+            _ = runner.agent.abort();
+            runner.end_turn(.interrupted, false) catch {};
+        }
+        runner.writer.close();
+        runner.project_db.close();
+        runner.queue.deinit(runner.gpa);
+        runner.turn.deinit(runner.gpa);
+        runner.message_id.deinit(runner.gpa);
+        runner.message_text.deinit(runner.gpa);
+        runner.settings_arena.deinit();
+        runner.gpa.free(runner.session_id);
+        runner.gpa.free(runner.root);
+        runner.gpa.free(runner.work);
+        runner.gpa.free(runner.project_id);
+        runner.* = undefined;
+    }
+
+    pub fn last_seq(runner: *const Runner) i64 {
+        return runner.writer.last_seq;
+    }
+
+    pub fn busy(runner: *const Runner) bool {
+        return runner.turn.items.len > 0;
+    }
+
+    /// The running turn has output to pull: call `step`.
+    pub fn wants_step(runner: *const Runner) bool {
+        return runner.busy();
+    }
+
+    /// Writes the `runner/ready` line.
+    pub fn write_ready(runner: *Runner) std.Io.Writer.Error!void {
+        try runner.out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":{\"session\":");
+        try codec.write_string(runner.out, runner.session_id);
+        try runner.out.print(",\"last_seq\":{d}}}}}\n", .{runner.writer.last_seq});
+    }
+
+    // Events
+
+    const zero_usage: protocol.Usage = .{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .cost = 0 };
+
+    fn new_id(runner: *Runner, buffer: *[ID_BYTES]u8, prefix: []const u8) []const u8 {
+        runner.id_count += 1;
+        return std.fmt.bufPrint(buffer, "{s}{d}.{d}", .{ prefix, runner.id_epoch, runner.id_count }) catch unreachable;
+    }
+
+    fn now_text(runner: *Runner, buffer: *[24]u8) []const u8 {
+        return session.rfc3339_ms(buffer, runner.clock.wall_ms());
+    }
+
+    /// Publishes one event: a durable one is stored first (with `item` when it is not null),
+    /// then its line goes out. Returns its seq (0: not durable). An event that is not stored
+    /// goes out without a seq, then an error `status.updated`, and the call fails.
+    fn publish(
+        runner: *Runner,
+        comptime event_type: protocol.EventType,
+        turn: ?[]const u8,
+        item_id: ?[]const u8,
+        author: ?protocol.Author,
+        data: anytype,
+        item: anytype,
+    ) !i64 {
+        var time_buffer: [24]u8 = undefined;
+        const at_ms = runner.clock.wall_ms();
+        const params: protocol.EventOf(@TypeOf(data)) = .{
+            .session = runner.session_id,
+            .turn = turn,
+            .item = item_id,
+            .type = event_type,
+            .author = author,
+            .at = session.rfc3339_ms(&time_buffer, at_ms),
+            .data = data,
+        };
+        if (!comptime event_type.durable()) {
+            try event.write_event(runner.out, params);
+            try runner.out.writeByte('\n');
+            return 0;
+        }
+        const seq = runner.writer.append(at_ms, params, item) catch |err| switch (err) {
+            error.Store => {
+                try runner.out.writeAll(session.EVENT_PREFIX);
+                try codec.encode(runner.out, params);
+                try runner.out.writeAll("}\n");
+                _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{
+                    .busy = runner.busy(),
+                    .status_line = "session.db: an event was not stored",
+                    .@"x-ymir/level" = .@"error",
+                }, null);
+                return error.Store;
+            },
+            else => |e| return e,
+        };
+        try runner.out.writeAll(session.EVENT_PREFIX);
+        try runner.out.writeAll(runner.writer.params_json());
+        try runner.out.writeAll("}\n");
+        return seq;
+    }
+
+    fn turn_or_null(runner: *const Runner) ?[]const u8 {
+        return if (runner.turn.items.len > 0) runner.turn.items else null;
+    }
+
+    fn publish_queue(runner: *Runner, arena: std.mem.Allocator) !i64 {
+        return runner.publish(.@"queue.updated", runner.turn_or_null(), null, null, try runner.queue.view(arena), null);
+    }
+
+    /// The user's text as an item of the running turn: item.started, then item.completed.
+    fn publish_user_item(runner: *Runner, id: []const u8, text: []const u8, mode: protocol.TurnMode, author: protocol.Author) !void {
+        var time_buffer: [24]u8 = undefined;
+        const Item = protocol.ItemOf(protocol.UserMessageData);
+        var item: Item = .{
+            .id = id,
+            .turn = runner.turn.items,
+            .kind = .user_message,
+            .author = author,
+            .status = .running,
+            .at = runner.now_text(&time_buffer),
+            .data = .{ .text = text, .mode = mode, .client = "" },
+        };
+        _ = try runner.publish(.@"item.started", runner.turn.items, id, author, item, item);
+        item.status = .completed;
+        _ = try runner.publish(.@"item.completed", runner.turn.items, id, author, item, item);
+    }
+
+    fn publish_agent_item(runner: *Runner, comptime event_type: protocol.EventType, status: protocol.ItemStatus) !void {
+        var time_buffer: [24]u8 = undefined;
+        const Item = protocol.ItemOf(protocol.AgentMessageData);
+        const item: Item = .{
+            .id = runner.message_id.items,
+            .turn = runner.turn.items,
+            .kind = .agent_message,
+            .status = status,
+            .at = runner.now_text(&time_buffer),
+            .data = .{ .text = runner.message_text.items },
+        };
+        _ = try runner.publish(event_type, runner.turn.items, runner.message_id.items, null, item, item);
+    }
+
+    // Turns
+
+    fn begin_turn(runner: *Runner, user_id: []const u8, text: []const u8, mode: protocol.TurnMode, author: protocol.Author) !void {
+        assert(!runner.busy());
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const turn_id = runner.new_id(&id_buffer, "t");
+        try runner.turn.appendSlice(runner.gpa, turn_id);
+        errdefer runner.turn.clearRetainingCapacity();
+        var time_buffer: [24]u8 = undefined;
+        _ = try runner.publish(.@"turn.started", runner.turn.items, null, author, protocol.Turn{
+            .id = runner.turn.items,
+            .started_seq = runner.writer.last_seq + 1,
+            .status = .running,
+            .input_item = user_id,
+            .author = author,
+            .started_at = runner.now_text(&time_buffer),
+        }, null);
+        runner.turns += 1;
+        try runner.publish_user_item(user_id, text, mode, author);
+        try runner.agent.prompt(text);
+    }
+
+    /// Ends the running turn. `drain`: the first queued prompt starts the next turn.
+    fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
+        assert(runner.busy());
+        if (runner.message_id.items.len > 0) {
+            try runner.publish_agent_item(.@"item.completed", if (status == .completed) .completed else .failed);
+            runner.message_id.clearRetainingCapacity();
+            runner.message_text.clearRetainingCapacity();
+        }
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const turn = id_buffer[0..runner.turn.items.len];
+        @memcpy(turn, runner.turn.items);
+        runner.turn.clearRetainingCapacity();
+        _ = try runner.publish(.@"turn.completed", turn, null, null, protocol.TurnCompletedData{ .status = status, .usage = zero_usage }, null);
+        if (!drain) return;
+        var entry = runner.queue.take(null) orelse return;
+        defer entry.deinit(runner.gpa);
+        try runner.begin_turn(entry.id, entry.text, entry.mode, entry.author);
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        _ = try runner.publish_queue(arena_state.allocator());
+    }
+
+    /// Moves the running turn one agent output forward. A queued steer goes in at a message
+    /// boundary first.
+    pub fn step(runner: *Runner) !void {
+        if (!runner.busy()) return;
+        if (runner.message_id.items.len == 0) {
+            if (runner.queue.take(.steer)) |taken| {
+                var entry = taken;
+                defer entry.deinit(runner.gpa);
+                try runner.publish_user_item(entry.id, entry.text, entry.mode, entry.author);
+                try runner.agent.steer(entry.text);
+                var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+                defer arena_state.deinit();
+                _ = try runner.publish_queue(arena_state.allocator());
+                return;
+            }
+        }
+        const output = runner.agent.next() orelse return runner.end_turn(.completed, true);
+        switch (output) {
+            .message_start => {
+                var id_buffer: [ID_BYTES]u8 = undefined;
+                try runner.message_id.appendSlice(runner.gpa, runner.new_id(&id_buffer, "a"));
+                runner.message_text.clearRetainingCapacity();
+                try runner.publish_agent_item(.@"item.started", .running);
+            },
+            .delta => |text| {
+                const offset: i64 = @intCast(runner.message_text.items.len);
+                try runner.message_text.appendSlice(runner.gpa, text);
+                _ = try runner.publish(.@"item.delta", runner.turn.items, runner.message_id.items, null, protocol.ItemDeltaData{
+                    .item = runner.message_id.items,
+                    .field = "text",
+                    .offset = offset,
+                    .text = text,
+                }, null);
+            },
+            .message_end => |text| {
+                runner.message_text.clearRetainingCapacity();
+                try runner.message_text.appendSlice(runner.gpa, text);
+                try runner.publish_agent_item(.@"item.completed", .completed);
+                runner.message_id.clearRetainingCapacity();
+                runner.message_text.clearRetainingCapacity();
+            },
+            .done => try runner.end_turn(.completed, true),
+        }
+    }
+
+    // Requests
+
+    /// Serves one line from the host. Replies and events go to `out`.
+    pub fn handle_line(runner: *Runner, line: []const u8) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const message = switch (try envelope.parse(line, arena)) {
+            .failure => |failure| return runner.reply_error(failure.id, failure.rpc_error),
+            .message => |message| message,
+        };
+        // Notifications get no reply; replies would answer runner asks, and the fake agent asks nothing.
+        if (message.kind != .request) return;
+        const index = methods.find(message.method) orelse {
+            return runner.reply_error(message.id, envelope.method_not_found(message.method));
+        };
+        const method = methods.get(index);
+        if (method.served != .runner or method.side != .client) {
+            return runner.reply_unsupported(message.id, message.method, "not served by the runner");
+        }
+        const forwarded = codec.decode(Forwarded, arena, if (message.params.json.len == 0) "{}" else message.params.json, null) catch Forwarded{};
+        const caller: Caller = .{ .author = forwarded.author orelse LOCAL_AUTHOR, .level = forwarded.level };
+        const name = message.method;
+        if (std.mem.eql(u8, name, "session/read")) return runner.session_read(arena, message);
+        if (std.mem.eql(u8, name, "session/stats")) return runner.session_stats(arena, message);
+        if (std.mem.eql(u8, name, "session/update")) return runner.session_update(arena, message, caller);
+        if (std.mem.eql(u8, name, "turn/start")) return runner.turn_start(arena, message, caller);
+        if (std.mem.eql(u8, name, "turn/interrupt")) return runner.turn_interrupt(arena, message, caller);
+        if (std.mem.eql(u8, name, "queue/list")) return runner.queue_list(arena, message);
+        if (std.mem.eql(u8, name, "queue/cancel")) return runner.queue_cancel(arena, message, caller);
+        if (std.mem.eql(u8, name, "queue/clear")) return runner.queue_clear(arena, message);
+        if (std.mem.eql(u8, name, "request/respond")) return runner.request_respond(arena, message);
+        if (std.mem.eql(u8, name, "settings/read")) return runner.settings_read(arena, message);
+        if (std.mem.eql(u8, name, "settings/write")) return runner.settings_write(arena, message, caller);
+        return runner.reply_unsupported(message.id, name, "not served by the fake agent");
+    }
+
+    fn reply(runner: *Runner, id: codec.Raw, result: anytype) !void {
+        try event.write_result(runner.out, id, result);
+        try runner.out.writeByte('\n');
+    }
+
+    fn reply_error(runner: *Runner, id: codec.Raw, rpc_error: errors.RpcError) !void {
+        try event.write_error(runner.out, id, rpc_error);
+        try runner.out.writeByte('\n');
+    }
+
+    fn reply_kind(runner: *Runner, id: codec.Raw, kind: errors.ErrorKind, text: []const u8) !void {
+        return runner.reply_error(id, errors.rpc_error(kind, text));
+    }
+
+    fn reply_unsupported(runner: *Runner, id: codec.Raw, method: []const u8, text: []const u8) !void {
+        var rpc_error = errors.rpc_error(.unsupported, text);
+        rpc_error.data.?.capability = method;
+        return runner.reply_error(id, rpc_error);
+    }
+
+    /// The params as a `T`, or null after an error reply (bad params, another session).
+    fn params_of(runner: *Runner, comptime T: type, arena: std.mem.Allocator, message: envelope.Message) !?T {
+        const params = switch (try envelope.decode_params(T, message, arena)) {
+            .failure => |rpc_error| {
+                try runner.reply_error(message.id, rpc_error);
+                return null;
+            },
+            .params => |params| params,
+        };
+        if (!std.mem.eql(u8, params.session, runner.session_id)) {
+            try runner.reply_kind(message.id, .not_found, "not this runner's session");
+            return null;
+        }
+        return params;
+    }
+
+    fn session_info(runner: *Runner, buffer: *[24]u8) protocol.Session {
+        return .{
+            .id = runner.session_id,
+            .project = runner.project_id,
+            .title = runner.writer.title,
+            .created_at = session.rfc3339_ms(buffer, runner.writer.created_ms),
+            .status = if (runner.busy()) .running else .idle,
+            .settings_rev = runner.settings_rev,
+            .last_seq = runner.writer.last_seq,
+        };
+    }
+
+    fn stats(runner: *const Runner) protocol.SessionStats {
+        return .{ .tokens = 0, .cost = 0, .context_window = 0, .turns = runner.turns };
+    }
+
+    fn session_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        var time_buffer: [24]u8 = undefined;
+        var work: std.Io.Writer.Allocating = .init(arena);
+        try codec.write_string(&work.writer, runner.work);
+        var root: std.Io.Writer.Allocating = .init(arena);
+        try codec.write_string(&root.writer, runner.root);
+        const settings = [_]protocol.SettingValue{
+            .{ .key = WORK_DIR_KEY, .value = .{ .json = work.written() }, .scope = .session },
+            .{ .key = PROJECT_ROOT_KEY, .value = .{ .json = root.written() }, .scope = .session },
+        };
+        try runner.reply(message.id, protocol.SessionReadResult{
+            .session = runner.session_info(&time_buffer),
+            .settings = &settings,
+            .stats = runner.stats(),
+        });
+    }
+
+    fn session_stats(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        try runner.reply(message.id, runner.stats());
+    }
+
+    fn session_update(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+        const params = try runner.params_of(protocol.SessionUpdateParams, arena, message) orelse return;
+        var seq = runner.writer.last_seq;
+        if (params.title) |title| {
+            var statement = try runner.writer.db.prepare("UPDATE meta SET title = ? WHERE k = 0");
+            defer statement.finalize();
+            try statement.bind_text(1, title);
+            _ = try statement.step();
+            const copy = try runner.gpa.dupe(u8, title);
+            runner.gpa.free(runner.writer.title);
+            runner.writer.title = copy;
+            seq = try runner.publish(.@"session.updated", null, null, caller.author, protocol.SessionUpdatedData{ .title = title }, null);
+        }
+        var time_buffer: [24]u8 = undefined;
+        try runner.reply(message.id, protocol.SessionUpdateResult{ .session = runner.session_info(&time_buffer), .seq = seq });
+    }
+
+    fn turn_start(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+        const params = try runner.params_of(protocol.TurnStartParams, arena, message) orelse return;
+        if (params.input.text.len == 0) return runner.reply_kind(message.id, .invalid_params, "input.text: empty");
+        const was_busy = runner.busy();
+        if (was_busy and runner.queue.full()) {
+            var rpc_error = errors.rpc_error(.overloaded, "the queue is full; retry later");
+            rpc_error.data.?.retry_after_ms = RETRY_AFTER_MS;
+            return runner.reply_error(message.id, rpc_error);
+        }
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const user_id = runner.new_id(&id_buffer, "u");
+        const mode = params.mode orelse .steer;
+        if (was_busy) {
+            var time_buffer: [24]u8 = undefined;
+            try runner.queue.push(runner.gpa, user_id, caller.author, params.input.text, mode, runner.now_text(&time_buffer));
+            _ = try runner.publish_queue(arena);
+        } else {
+            try runner.begin_turn(user_id, params.input.text, mode, caller.author);
+        }
+        try runner.reply(message.id, protocol.TurnStartResult{ .item = user_id, .queued = was_busy, .seq = runner.writer.last_seq });
+    }
+
+    fn turn_interrupt(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+        const params = try runner.params_of(protocol.TurnInterruptParams, arena, message) orelse return;
+        if (!runner.busy() or !runner.agent.abort()) {
+            return runner.reply_kind(message.id, .conflict, "nothing to abort: no turn runs");
+        }
+        const then = params.then;
+        const has_then = then != null and then.?.text.len > 0;
+        try runner.end_turn(.interrupted, !has_then);
+        if (has_then) {
+            var id_buffer: [ID_BYTES]u8 = undefined;
+            const user_id = runner.new_id(&id_buffer, "u");
+            try runner.begin_turn(user_id, then.?.text, .steer, caller.author);
+        }
+        try runner.reply(message.id, protocol.SeqResult{ .seq = runner.writer.last_seq });
+    }
+
+    fn queue_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        try runner.reply(message.id, protocol.QueueResult{ .queue = try runner.queue.view(arena) });
+    }
+
+    fn queue_cancel(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+        const params = try runner.params_of(protocol.QueueCancelParams, arena, message) orelse return;
+        const index = runner.queue.find(params.id) orelse {
+            return runner.reply_kind(message.id, .not_found, "no queued prompt with this id");
+        };
+        const entry = &runner.queue.entries.items[index];
+        if (!std.mem.eql(u8, entry.author.id, caller.author.id) and !caller.admin()) {
+            return runner.reply_kind(message.id, .forbidden, "only its author or an admin cancels a queued prompt");
+        }
+        runner.queue.remove(runner.gpa, index);
+        const seq = try runner.publish_queue(arena);
+        try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+    }
+
+    fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.MutateParams, arena, message) orelse return;
+        const withdrawn = try arena.alloc(protocol.QueueEntry, runner.queue.len());
+        for (runner.queue.entries.items, withdrawn) |entry, *out| {
+            out.* = .{
+                .id = try arena.dupe(u8, entry.id),
+                .author = .{
+                    .id = try arena.dupe(u8, entry.author.id),
+                    .name = try arena.dupe(u8, entry.author.name),
+                    .via = try arena.dupe(u8, entry.author.via),
+                },
+                .text = try arena.dupe(u8, entry.text),
+                .mode = entry.mode,
+                .at = try arena.dupe(u8, entry.at),
+            };
+        }
+        while (runner.queue.len() > 0) runner.queue.remove(runner.gpa, runner.queue.len() - 1);
+        const seq = try runner.publish_queue(arena);
+        try runner.reply(message.id, protocol.QueueClearResult{ .withdrawn = withdrawn, .seq = seq });
+    }
+
+    fn request_respond(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.RespondParams, arena, message) orelse return;
+        // The fake agent opens no requests.
+        try runner.reply_kind(message.id, .not_found, "no such open request");
+    }
+
+    // Settings
+
+    fn api_layer(layer: table.Layer) protocol.SettingLayer {
+        return switch (layer) {
+            .default => .default,
+            .global => .global,
+            .project_shared => .project_shared,
+            .project => .project,
+            .session => .session,
+        };
+    }
+
+    fn write_layer(scope: protocol.WriteScope) table.Layer {
+        return switch (scope) {
+            .session => .session,
+            .project => .project,
+            .global => .global,
+        };
+    }
+
+    fn wanted(keys: []const []const u8, key: []const u8) bool {
+        if (keys.len == 0) return true;
+        for (keys) |name| {
+            if (std.mem.eql(u8, name, key)) return true;
+        }
+        return false;
+    }
+
+    fn raw_or_null(text: ?[]const u8) codec.Raw {
+        return .{ .json = text orelse "" };
+    }
+
+    fn load_settings(runner: *Runner, arena: std.mem.Allocator) !files.Loaded {
+        return files.load(arena, runner.io, std.Io.Dir.cwd(), runner.settings_files, false);
+    }
+
+    fn settings_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const params = try runner.params_of(protocol.SettingsReadParams, arena, message) orelse return;
+        const loaded = try runner.load_settings(arena);
+        var out: std.ArrayList(protocol.SettingValue) = .empty;
+        if (params.scope) |scope| {
+            var members: std.ArrayList(layers.Member) = .empty;
+            if (scope == .default) {
+                for (table.SETTINGS) |setting| {
+                    if (setting.default.len > 0) try members.append(arena, .{ .key = setting.name, .value = setting.default });
+                }
+            } else {
+                const layer: table.Layer = switch (scope) {
+                    .default => unreachable,
+                    .global => .global,
+                    .project_shared => .project_shared,
+                    .project => .project,
+                    .session => .session,
+                };
+                try members.appendSlice(arena, loaded.stack.get(layer).members);
+            }
+            std.mem.sort(layers.Member, members.items, {}, struct {
+                fn less(_: void, a: layers.Member, b: layers.Member) bool {
+                    return std.mem.order(u8, a.key, b.key) == .lt;
+                }
+            }.less);
+            for (members.items) |member| {
+                if (!wanted(params.keys, member.key)) continue;
+                try out.append(arena, .{ .key = member.key, .value = .{ .json = member.value }, .scope = scope });
+            }
+        } else {
+            const values = try layers.merge_all(arena, &loaded.stack);
+            for (values) |value| {
+                if (!wanted(params.keys, value.key)) continue;
+                var chain: std.ArrayList(protocol.SettingLayerValue) = .empty;
+                for (std.enums.values(table.Layer)) |layer| {
+                    const text = value.chain.get(layer) orelse continue;
+                    try chain.append(arena, .{ .scope = api_layer(layer), .value = .{ .json = text }, .refused = value.refused.contains(layer) });
+                }
+                if (value.value == null and chain.items.len == 0) continue;
+                try out.append(arena, .{ .key = value.key, .value = raw_or_null(value.value), .scope = api_layer(value.from), .chain = chain.items });
+            }
+        }
+        try runner.reply(message.id, protocol.SettingsReadResult{ .settings = out.items });
+    }
+
+    fn settings_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+        const params = try runner.params_of(protocol.SettingsWriteParams, arena, message) orelse return;
+        if (params.scope != .session and !caller.admin()) {
+            var rpc_error = errors.rpc_error(.forbidden, "project and global settings need admin");
+            rpc_error.data.?.need = .admin;
+            return runner.reply_error(message.id, rpc_error);
+        }
+        var pairs: std.ArrayList(files.Pair) = .empty;
+        if (params.values.json.len > 0) {
+            switch (try files.parse_members(arena, params.values.json)) {
+                .failed => return runner.reply_kind(message.id, .invalid_params, "values: an object of key to value (null removes)"),
+                .members => |members| {
+                    if (members.len == 0) return runner.reply_kind(message.id, .invalid_params, "values: an object of key to value (null removes)");
+                    for (members) |member| try pairs.append(arena, .{ .key = member.key, .value = member.value });
+                },
+            }
+        } else if (params.key.len > 0) {
+            const value = if (params.value.json.len == 0) "null" else params.value.json;
+            try pairs.append(arena, .{ .key = params.key, .value = value });
+        } else {
+            return runner.reply_kind(message.id, .invalid_params, "values (or key and value): the settings to write");
+        }
+        const layer = write_layer(params.scope);
+        for (pairs.items) |*pair| {
+            if (pair.value) |text| {
+                if (std.mem.eql(u8, text, "null")) pair.value = null;
+            }
+            if (table.is_own_key(pair.key)) {
+                return runner.reply_kind(message.id, .setting_scope, try std.fmt.allocPrint(arena, "{s}: the runner's own key", .{pair.key}));
+            }
+            const check = try layers.write_check(arena, layer, pair.key, pair.value);
+            if (check == .ok) continue;
+            var text: std.Io.Writer.Allocating = .init(arena);
+            try layers.write_refusal(&text.writer, layer, pair.key, check);
+            return runner.reply_kind(message.id, if (check == .scope) .setting_scope else .invalid_params, text.written());
+        }
+        const loaded = try runner.load_settings(arena);
+        const own = loaded.stack.get(layer);
+        var same = true;
+        for (pairs.items) |pair| {
+            const old = own.get(pair.key);
+            if (pair.value) |text| {
+                if (old == null or !std.mem.eql(u8, old.?, try files.compact(arena, text))) same = false;
+            } else if (old != null) same = false;
+        }
+        if (same) return runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = runner.writer.last_seq });
+        const path = runner.settings_files.of(layer) orelse {
+            return runner.reply_kind(message.id, .unsupported, "no settings file of this scope here");
+        };
+        if (try files.write(arena, runner.io, std.Io.Dir.cwd(), path, layer, pairs.items)) |refusal| {
+            return runner.reply_kind(message.id, .internal, refusal);
+        }
+        var seq = runner.writer.last_seq;
+        for (pairs.items) |pair| {
+            runner.settings_rev += 1;
+            seq = try runner.publish(.@"settings.updated", runner.turn_or_null(), null, caller.author, protocol.SettingsUpdatedData{
+                .scope = params.scope,
+                .key = pair.key,
+                .value = raw_or_null(if (pair.value) |text| try files.compact(arena, text) else null),
+                .rev = runner.settings_rev,
+                .stored = true,
+            }, null);
+        }
+        try runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = seq });
+    }
+};
