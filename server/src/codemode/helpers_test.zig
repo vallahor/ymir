@@ -34,6 +34,11 @@ const RULES = [_]Rule{
     .{ .name = "read", .has = "\"c.jsonl\"", .details = "{\"path\":\"c.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n[2]\\nnot json\\n\"}" },
     .{ .name = "grep", .has = "near", .text = "2 hits", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":5,\"text\":\"x\"},{\"path\":\"a.zig\",\"line\":30,\"text\":\"y\"}]}" },
     .{ .name = "grep", .has = "none", .text = "No matches", .details = "{\"items\":[]}" },
+    .{ .name = "read", .has = "\"region\":6", .text = "function alpha · a.zig:5-7 · 3 lines", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
+    .{ .name = "read", .has = "\"region\":90", .text = "a.zig:90 is outside every definition", .failed = true },
+    .{ .name = "read", .has = "\"outline\":true", .text = "path: a.zig\nsummary: 3 definitions, 7 lines (zig)", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"S\",\"kind\":\"struct\",\"first\":1,\"last\":3,\"depth\":0},{\"path\":\"a.zig\",\"name\":\"go\",\"kind\":\"method\",\"first\":2,\"last\":2,\"depth\":1},{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
+    .{ .name = "grep", .has = "\\\\bS\\\\.go\\\\b", .text = "a.zig:6: S.go();  [in alpha 5-7: fn alpha() void {]", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"S.go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}}]}" },
+    .{ .name = "grep", .has = "\"literal\":true", .text = "3 hits", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"go\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}},{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7}},{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"truncated\":false}" },
     .{ .name = "check", .has = "a.zig", .text = "1 error", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":1}]}", .failed = true },
     .{ .name = "bash", .has = "-ge 1 ]", .text = "__TIMEOUT__ 1\nlog a", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "__FOUND__", .text = "__FOUND__ 2\n__LINE__ 7:ready now\nlog a\nlog b", .details = "{\"exit\":0}" },
@@ -188,12 +193,40 @@ test "codemode helpers: around reads a window around each match" {
     });
 }
 
-test "codemode helpers: the code structure helpers are not available yet" {
+test "codemode helpers: region reads the definition that holds the line" {
     try expect_cases(&.{
-        .{ .source = "return select(2, pcall(region, {}))", .text = "region: not available in this server yet (no code outline tool)" },
-        .{ .source = "return select(2, pcall(outline, {}))", .text = "outline: not available in this server yet (no code outline tool)" },
-        .{ .source = "return select(2, pcall(refs, {}))", .text = "refs: not available in this server yet (no code outline tool)" },
-        .{ .source = "return select(2, pcall(where, {}))", .text = "where: not available in this server yet (no code outline tool)" },
+        .{ .source = "local r = region{path='a.zig', line=6} return tostring(r)..' | '..r.items[1].name", .text = "function alpha · a.zig:5-7 · 3 lines | alpha", .calls = "read {\"path\":\"a.zig\",\"region\":6}\n" },
+        .{ .source = "return select(2, pcall(region, {path='a.zig', line=90}))", .text = "region: a.zig:90 is outside every definition" },
+        .{ .source = "return select(2, pcall(region, {path='a.zig', line=0}))", .text = "region: line is a line number from 1; region{path=\"src/a.odin\", line=120}" },
+        .{ .source = "return select(2, pcall(region, 'a.zig'))", .text = "region{path=\"src/a.odin\", line=120}" },
+    });
+}
+
+test "codemode helpers: outline lists the definitions and keeps the kinds asked for" {
+    try expect_cases(&.{
+        .{ .source = "local r = outline{path='a.zig'} return tostring(r)..' | '..#r.items", .text = "path: a.zig\nsummary: 3 definitions, 7 lines (zig) | 3", .calls = "read {\"outline\":true,\"path\":\"a.zig\"}\n" },
+        .{ .source = "local r = outline{path='a.zig', kinds={'function','method'}} return tostring(r)..'|'..#r.items", .text = "\"a.zig\"[2]{lines,kind,name}:\n  2-2,method,go\n  5-7,function,alpha\n|2" },
+        .{ .source = "return tostring(outline{path='a.zig', kinds='test'})", .text = "a.zig: no definition of those kinds\n" },
+        .{ .source = "return select(2, pcall(outline, {path='a.zig', kinds='fn'}))", .text = "outline: unknown kind fn; kinds: function, method, procedure, type, class, constant, test, module, macro, heading, struct, enum, union, interface, variable, section" },
+    });
+}
+
+test "codemode helpers: refs finds the name as a word with the definition of each use" {
+    try expect_cases(&.{
+        .{ .source = "local r = refs{name='S.go', path='src'} return tostring(r)..' | '..r.items[1].def.name", .text = "a.zig:6: S.go();  [in alpha 5-7: fn alpha() void {] | alpha", .calls = "grep {\"expand\":\"definition\",\"path\":\"src\",\"pattern\":\"\\\\bS\\\\.go\\\\b\"}\n" },
+        .{ .source = "return select(2, pcall(refs, {path='src'}))", .text = "refs: name is required; fields: name, path" },
+    });
+}
+
+test "codemode helpers: where lists each definition that holds the text once" {
+    try expect_cases(&.{
+        .{
+            .source = "local r = where{text='go', path='.', max=5} return tostring(r)..'|'..#r.items..' '..r.items[1].kind",
+            .text = "summary: 1 definition holds \"go\" (3 matches)\nnote: 1 match is outside every definition\n\"a.zig\"[1]{lines,kind,name}:\n  5-7,function,alpha\n|1 function",
+            .calls = "grep {\"expand\":\"definition\",\"limit\":5,\"literal\":true,\"path\":\".\",\"pattern\":\"go\"}\n",
+        },
+        .{ .source = "return tostring(where{text='none'})", .text = "No matches" },
+        .{ .source = "return select(2, pcall(where, {text=''}))", .text = "where: text is a string; where{text=\"no such file\", path=\"src\"}" },
     });
 }
 

@@ -13,6 +13,7 @@ const meta = @import("../lua/meta.zig");
 const json = @import("../lua/json.zig");
 const catalog_module = @import("catalog.zig");
 const file_helpers = @import("file_helpers.zig");
+const DefKind = @import("../scout/finder.zig").DefKind;
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -217,10 +218,10 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .lines = lua_lines,
     .read_lines = lua_read_lines,
     .around = lua_around,
-    .region = lua_no_outline,
-    .outline = lua_no_outline,
-    .refs = lua_no_outline,
-    .where = lua_no_outline,
+    .region = lua_region,
+    .outline = lua_outline,
+    .refs = lua_refs,
+    .where = lua_where,
     .read_all = null,
     .read_json = lua_read_json,
     .jsonl = lua_jsonl,
@@ -1016,11 +1017,220 @@ fn lua_around(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, out.items));
 }
 
-/// region, outline, refs and where: this server has no code outline tool yet.
-fn lua_no_outline(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    _ = args;
+// ---- code structure: region, outline, refs and where call the read and grep definition forms.
+
+/// The kinds outline{kinds} takes at most.
+const KINDS_MAX = @typeInfo(DefKind).@"enum".field_names.len;
+/// The definitions where{} shows at most (one per grep match at most).
+const WHERE_DEFS_MAX: u32 = 1000;
+
+/// The named arguments of a code structure helper; a value that is no table raises its usage.
+fn structure_args(c: Call, given: Value) LuaFailure!TableId {
+    if (!is_table(c.ev, given)) return c.fail(SPECS.get(c.helper).usage);
+    return c.named(given);
+}
+
+/// A string field: its value, or the usage error when it is no string or empty.
+fn text_field(c: Call, t: TableId, field: []const u8) LuaFailure!Value {
+    const v = try c.required(t, field);
+    if (v.kind != .string or v.n == 0) return c.failf("{s}: {s} is a string; {s}", .{ c.name(), field, SPECS.get(c.helper).usage });
+    return v;
+}
+
+/// A tool's structured answer as the helper's result {text, items}; a failed call raises its text.
+fn structure_answer(c: Call, found: Value) LuaFailure![]const Value {
+    const ev = c.ev;
+    if (!value.truthy(try get_field(ev, found, "ok"))) return c.failf("{s}: {s}", .{ c.name(), try tostring(ev, try get_field(ev, found, "text")) });
+    const items = try get_field(ev, found, "items");
+    return answer_of(c, try get_field(ev, found, "text"), if (items.kind == .table) items else value.table_value(try new_list(ev)));
+}
+
+fn answer_of(c: Call, text: Value, items: Value) LuaFailure![]const Value {
+    const out = try new_table(c.ev);
+    try put(c.ev, out, "text", text);
+    try put(c.ev, out, "items", items);
+    return lib.ret1(c.ev, text_result(c.ev, out));
+}
+
+/// region{path, line}: the definition that holds the line (read region=line).
+fn lua_region(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    return c.failf("{s}: not available in this server yet (no code outline tool)", .{c.name()});
+    const t = try structure_args(c, lib.arg(args, 0));
+    const path = try text_field(c, t, "path");
+    const line = try c.required(t, "line");
+    if (line.kind != .int or line.u.i < 1) return c.failf("region: line is a line number from 1; {s}", .{SPECS.get(.region).usage});
+    const read_args = try new_table(ev);
+    try put(ev, read_args, "path", path);
+    try put(ev, read_args, "region", line);
+    return structure_answer(c, try c.call_tool("read", value.table_value(read_args), true));
+}
+
+/// outline{path, kinds}: the definitions of a file or folder (read outline=true); kinds keeps
+/// the definitions of those kinds.
+fn lua_outline(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c: Call = .of(ev, f);
+    const t = try structure_args(c, lib.arg(args, 0));
+    const path = try text_field(c, t, "path");
+    var kinds: std.EnumSet(DefKind) = .empty;
+    const kinds_value = get(ev, t, "kinds");
+    switch (kinds_value.kind) {
+        .nil => {},
+        .string => kinds.insert(try kind_of(c, kinds_value)),
+        .table => {
+            var i: i64 = 1;
+            while (i <= KINDS_MAX + 1) : (i += 1) {
+                const kind = at(ev, kinds_value.u.t, i);
+                if (kind.kind == .nil) break;
+                if (i > KINDS_MAX) return c.failf("outline: more than {d} kinds", .{KINDS_MAX});
+                kinds.insert(try kind_of(c, kind));
+            }
+        },
+        else => return c.fail("outline: kinds is a kind or a list of kinds, as in kinds={\"function\",\"method\"}"),
+    }
+    const read_args = try new_table(ev);
+    try put(ev, read_args, "path", path);
+    try put(ev, read_args, "outline", value.TRUE);
+    const found = try c.call_tool("read", value.table_value(read_args), true);
+    if (kinds.count() == 0) return structure_answer(c, found);
+    if (!value.truthy(try get_field(ev, found, "ok"))) return c.failf("outline: {s}", .{try tostring(ev, try get_field(ev, found, "text"))});
+    // The rows of the kinds asked for, grouped by file as a folder outline shows them.
+    const items = try get_field(ev, found, "items");
+    const kept = try new_list(ev);
+    var text: std.ArrayList(u8) = .empty;
+    var group: std.ArrayList(u8) = .empty;
+    var group_path: []const u8 = "";
+    var group_count: u32 = 0;
+    var kept_count: i64 = 0;
+    const count: i64 = if (items.kind == .table) value.raw_len(&ev.o, items.u.t) else 0;
+    var i: i64 = 1;
+    while (i <= count) : (i += 1) {
+        const item = at(ev, items.u.t, i);
+        if (!is_table(ev, item)) continue;
+        const kind_text = try text_of(ev, get(ev, item.u.t, "kind"));
+        const kind = std.meta.stringToEnum(DefKind, kind_text) orelse continue;
+        if (!kinds.contains(kind)) continue;
+        const item_path = try text_of(ev, get(ev, item.u.t, "path"));
+        if (group_count > 0 and !std.mem.eql(u8, item_path, group_path)) {
+            try text.print(ev.arena, "\"{s}\"[{d}]{{lines,kind,name}}:\n{s}", .{ group_path, group_count, group.items });
+            group.clearRetainingCapacity();
+            group_count = 0;
+        }
+        group_path = item_path;
+        group_count += 1;
+        try group.print(ev.arena, "  {s}-{s},{s},{s}\n", .{
+            try tostring(ev, get(ev, item.u.t, "first")), try tostring(ev, get(ev, item.u.t, "last")), kind_text, try text_of(ev, get(ev, item.u.t, "name")),
+        });
+        kept_count += 1;
+        try set_at(ev, kept, kept_count, item);
+    }
+    if (group_count > 0) try text.print(ev.arena, "\"{s}\"[{d}]{{lines,kind,name}}:\n{s}", .{ group_path, group_count, group.items });
+    if (kept_count == 0) try text.print(ev.arena, "{s}: no definition of those kinds\n", .{try text_of(ev, path)});
+    return answer_of(c, try value.str_copy(&ev.o, ev.arena, text.items), value.table_value(kept));
+}
+
+fn kind_of(c: Call, v: Value) LuaFailure!DefKind {
+    const text = try text_of(c.ev, v);
+    return std.meta.stringToEnum(DefKind, text) orelse c.failf("outline: unknown kind {s}; kinds: {s}", .{ try c.ev.arena.dupe(u8, text), KIND_TEXT });
+}
+
+const KIND_TEXT = blk: {
+    var text: []const u8 = "";
+    for (@typeInfo(DefKind).@"enum".field_names, 0..) |name, index| text = text ++ (if (index > 0) ", " else "") ++ name;
+    break :blk text;
+};
+
+/// refs{name, path}: each use of the name as a word, with the definition that holds it (grep
+/// expand=definition).
+fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c: Call = .of(ev, f);
+    const t = try structure_args(c, lib.arg(args, 0));
+    const name = try text_of(ev, try text_field(c, t, "name"));
+    var pattern: std.ArrayList(u8) = .empty;
+    try pattern.appendSlice(ev.arena, "\\b");
+    for (name) |ch| {
+        if (std.mem.findScalar(u8, "\\.+*?()|[]{}^$", ch) != null) try pattern.append(ev.arena, '\\');
+        try pattern.append(ev.arena, ch);
+    }
+    try pattern.appendSlice(ev.arena, "\\b");
+    const grep_args = try new_table(ev);
+    try put_text(ev, grep_args, "pattern", pattern.items);
+    try put(ev, grep_args, "path", get(ev, t, "path"));
+    try put_text(ev, grep_args, "expand", "definition");
+    return structure_answer(c, try c.call_tool("grep", value.table_value(grep_args), true));
+}
+
+const Holder = struct { path: []const u8, name: []const u8, kind: []const u8, first: i64, last: i64 };
+
+/// where{text, path, glob, max}: the definitions that hold the text (a literal grep with
+/// expand=definition), one row each, grouped by file.
+fn lua_where(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c: Call = .of(ev, f);
+    const t = try structure_args(c, lib.arg(args, 0));
+    const needle = try text_field(c, t, "text");
+    const grep_args = try new_table(ev);
+    try put(ev, grep_args, "pattern", needle);
+    try put(ev, grep_args, "literal", value.TRUE);
+    try put(ev, grep_args, "path", get(ev, t, "path"));
+    try put(ev, grep_args, "glob", get(ev, t, "glob"));
+    try put(ev, grep_args, "limit", get(ev, t, "max"));
+    try put_text(ev, grep_args, "expand", "definition");
+    const found = try c.call_tool("grep", value.table_value(grep_args), true);
+    if (!value.truthy(try get_field(ev, found, "ok"))) return c.failf("where: {s}", .{try tostring(ev, try get_field(ev, found, "text"))});
+    const hits = try get_field(ev, found, "items");
+    const count: i64 = if (hits.kind == .table) value.raw_len(&ev.o, hits.u.t) else 0;
+    if (count == 0) return answer_of(c, try get_field(ev, found, "text"), value.table_value(try new_list(ev)));
+    var holders: std.ArrayList(Holder) = .empty;
+    var outside: u32 = 0;
+    var i: i64 = 1;
+    while (i <= count and holders.items.len < WHERE_DEFS_MAX) : (i += 1) {
+        const hit = at(ev, hits.u.t, i);
+        if (!is_table(ev, hit)) continue;
+        const def = get(ev, hit.u.t, "def");
+        if (!is_table(ev, def)) {
+            outside += 1;
+            continue;
+        }
+        const first = get(ev, def.u.t, "first");
+        const last = get(ev, def.u.t, "last");
+        if (first.kind != .int or last.kind != .int) continue;
+        const holder: Holder = .{
+            .path = try text_of(ev, get(ev, hit.u.t, "path")),
+            .name = try text_of(ev, get(ev, def.u.t, "name")),
+            .kind = try text_of(ev, get(ev, def.u.t, "kind")),
+            .first = first.u.i,
+            .last = last.u.i,
+        };
+        const seen = for (holders.items) |h| {
+            if (h.first == holder.first and h.last == holder.last and std.mem.eql(u8, h.path, holder.path)) break true;
+        } else false;
+        if (!seen) try holders.append(ev.arena, holder);
+    }
+    var text: std.ArrayList(u8) = .empty;
+    const shown_text = try text_of(ev, needle);
+    try text.print(ev.arena, "summary: {d} {s} \"{s}\" ({d} {s})\n", .{
+        holders.items.len, if (holders.items.len == 1) "definition holds" else "definitions hold", shown_text, count, if (count == 1) "match" else "matches",
+    });
+    if (outside > 0) try text.print(ev.arena, "note: {d} {s} outside every definition\n", .{ outside, if (outside == 1) "match is" else "matches are" });
+    if (value.truthy(try get_field(ev, found, "truncated"))) try text.appendSlice(ev.arena, "note: more matches than shown; a higher max finds more definitions\n");
+    const items = try new_list(ev);
+    var start: usize = 0;
+    while (start < holders.items.len) {
+        var end = start + 1;
+        while (end < holders.items.len and std.mem.eql(u8, holders.items[end].path, holders.items[start].path)) end += 1;
+        try text.print(ev.arena, "\"{s}\"[{d}]{{lines,kind,name}}:\n", .{ holders.items[start].path, end - start });
+        for (holders.items[start..end]) |h| try text.print(ev.arena, "  {d}-{d},{s},{s}\n", .{ h.first, h.last, h.kind, h.name });
+        start = end;
+    }
+    for (holders.items, 1..) |h, n| {
+        const item = try new_table(ev);
+        try put_text(ev, item, "path", h.path);
+        try put_text(ev, item, "name", h.name);
+        try put_text(ev, item, "kind", h.kind);
+        try put(ev, item, "first", value.int_value(h.first));
+        try put(ev, item, "last", value.int_value(h.last));
+        try set_at(ev, items, @intCast(n), value.table_value(item));
+    }
+    return answer_of(c, try value.str_copy(&ev.o, ev.arena, text.items), value.table_value(items));
 }
 
 /// The tool or helper a name means.

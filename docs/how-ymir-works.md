@@ -281,8 +281,8 @@ its methods are the string functions (`r:match(p)`).
 
 - Data: `pick`, `lines`, `read_lines`, `around`, `region`, `outline`, `refs`, `where`, `read_all`, `read_json`,
   `jsonl`, `fmt`, `signature`, `contract`, `replace_all`, `edit_files`. `lines`, `read_lines`, `read_json` and `jsonl`
-  read the exact bytes of a file (a raw read). `region`, `outline`, `refs` and `where` raise "not available in this
-  server yet": the server has no code outline tool.
+  read the exact bytes of a file (a raw read). `region`, `outline`, `refs` and `where` call the definition forms
+  of `read` (`region`, `outline`) and `grep` (`expand="definition"`) and return `{text, items}`.
 - Processes and checks: `check`, `tests`, `gate`, `steps`, `tail`, `wait_for`, `procs`, `headless`. `steps`, `tail`,
   `wait_for` and `procs` run `tools.bash`. `wait_for` waits for a match in a log (`path`) or in the output of a command
   (`command`), or for a process to end (`pid`); `job` (an owned background job) raises "not available in this server
