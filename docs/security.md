@@ -76,7 +76,7 @@ The settings key `mode` (or `YMIR_SECURITY`) gives the decision when no rule mat
 | `auto` (default) | allows |
 | `full` | allows |
 
-`YMIR_SECURITY` holds from the start. A settings write of `mode` (also `/ymir-mode`) replaces it: the next
+`YMIR_SECURITY` holds from the start. An unknown value stops the session runner with an error that names it. A settings write of `mode` (also `/ymir-mode`) replaces it: the next
 decision uses the merged `mode` setting, together with the policy rules of the same write.
 
 ## Asks
