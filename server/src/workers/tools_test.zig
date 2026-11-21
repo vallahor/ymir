@@ -42,7 +42,7 @@ const DirectControl = struct {
         _ = try requests.serve(direct.scheduler);
         var reply = (try db_module.reply_take(direct.scheduler.db, arena, call)) orelse return error.NoReply;
         defer reply.deinit(arena);
-        return std.json.parseFromSliceLeaky(requests.Reply, arena, try arena.dupe(u8, reply.text), .{});
+        return requests.parse_reply(arena, try arena.dupe(u8, reply.text));
     }
 };
 
