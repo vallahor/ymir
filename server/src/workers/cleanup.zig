@@ -383,7 +383,7 @@ test "workers cleanup: a tree that is not merged stays until the parent approves
     try testing.expectEqual(Cleanup.waiting, s.actor.get(index).cleanup);
     try testing.expectEqual(@as(u32, 1), s.actor.get(index).cleanup_asks);
     try testing.expectEqualStrings("cleanup waits for approval: the branch is not merged", s.actor.get(index).cleanup_why);
-    const mails = try db_module.mail_take(t.db, gpa, "supervisor", 8);
+    const mails = try db_module.mail_take(t.db, gpa, "sup:s1", 8);
     defer db_module.Mail.free_all(gpa, mails);
     const asked = for (mails) |mail| {
         if (std.mem.startsWith(u8, mail.text, scheduler_module.CLEANUP_ASK_PREFIX ++ "yw_c (1 of 2): cleanup waits for approval")) break true;

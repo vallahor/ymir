@@ -88,6 +88,9 @@ pub const Msg = union(enum) {
     /// A start request. The actor takes the run; its strings must be owned by the actor's
     /// allocator.
     admit: Run,
+    /// An effect of the run's admission failed (its row was not written): no reply admits
+    /// it, so it ends failed with cause `start`, and a runner asked for it is ended.
+    start_failed: struct { run: u32, @"error": []const u8 },
     /// The worktree preparation of a run ended (off the request path).
     prepared: struct { run: u32, ok: bool, path: []const u8 = "", branch: []const u8 = "", @"error": []const u8 = "", notice: []const u8 = "" },
     turn_ended: struct { run: u32, end: TurnEnd },
@@ -209,6 +212,12 @@ pub const Actor = struct {
                 } else {
                     try actor.end(p.run, .failed, .start, p.@"error", now_ms, out);
                 }
+            },
+            .start_failed => |f| {
+                const run = actor.get(f.run);
+                if (run.state.terminal()) return;
+                if (run.state == .running) try out.add(.{ .kill = f.run });
+                try actor.end(f.run, .failed, .start, f.@"error", now_ms, out);
             },
             .turn_ended => |t| try actor.turn_ended(t.run, t.end, now_ms, out),
             .exited => |e| {
