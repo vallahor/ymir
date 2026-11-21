@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const line_finder = @import("../scout/line_finder.zig");
+const checks_config = @import("../codemode/checks_config.zig");
 
 /// The files the last bash calls wrote with >, for a later call that reads one back.
 pub const LOGS_MAX: u32 = 8;
@@ -33,12 +34,15 @@ pub const Shell = struct {
     lens: [LOGS_MAX]u32 = @splat(0),
     next: u32 = 0,
     shown: std.EnumSet(Habit) = .empty,
+    /// The runner line was shown.
+    runner_shown: bool = false,
 
     /// The hint lines of bash command `command`, "\n"-joined; "" none. A failed call gets only
-    /// its habit line.
-    pub fn hint(shell: *Shell, io: Io, arena: Allocator, command: []const u8, failed: bool) Allocator.Error![]const u8 {
-        const line = try shell.habit_line(io, arena, command);
+    /// its habit line. `checks`: the project's runners, read again for the runner line.
+    pub fn hint(shell: *Shell, io: Io, arena: Allocator, command: []const u8, failed: bool, checks: checks_config.Config) Allocator.Error![]const u8 {
+        var line = try shell.habit_line(io, arena, command);
         if (failed) return line;
+        if (line.len == 0) line = try shell.runner_once(io, arena, command, checks);
         const nav = try bash_nav(arena, command);
         if (line.len == 0) return nav;
         if (nav.len == 0) return line;
@@ -72,7 +76,88 @@ pub const Shell = struct {
         shell.shown.insert(found.habit);
         return HABIT_TEXT.get(found.habit);
     }
+
+    /// The runner line of `command`, once per shell.
+    fn runner_once(shell: *Shell, io: Io, arena: Allocator, command: []const u8, checks: checks_config.Config) Allocator.Error![]const u8 {
+        {
+            shell.mutex.lockUncancelable(io);
+            defer shell.mutex.unlock(io);
+            if (shell.runner_shown) return "";
+        }
+        if (checks.runners.len == 0 and checks.files.len == 0) return "";
+        const config = try checks.reread(arena);
+        const line = try runner_line(arena, command, config.runners);
+        if (line.len == 0) return "";
+        shell.mutex.lockUncancelable(io);
+        defer shell.mutex.unlock(io);
+        if (shell.runner_shown) return "";
+        shell.runner_shown = true;
+        return line;
+    }
 };
+
+/// The line for a bash run of the project's tests or headless runner (checks.json): the helper
+/// that runs it and returns the failures as data. The command's words start with the runner's
+/// words before its first placeholder; the words after them at `{args}` are its packages or
+/// scripts. "" none.
+pub fn runner_line(arena: Allocator, command: []const u8, runners: []const checks_config.Runner) Allocator.Error![]const u8 {
+    var start: usize = 0;
+    var i: usize = 0;
+    var segments: u32 = 0;
+    while (i <= command.len and segments < PARTS_MAX) {
+        const width: usize = if (i == command.len) 0 else if (std.mem.startsWith(u8, command[i..], "&&") or std.mem.startsWith(u8, command[i..], "||")) 2 else if (command[i] == ';' or command[i] == '|' or command[i] == '\n') 1 else {
+            i += 1;
+            continue;
+        };
+        segments += 1;
+        const words = try nav_words(arena, command[start..i]);
+        for (runners) |runner| {
+            const kind = std.meta.stringToEnum(checks_config.Kind, runner.id) orelse continue;
+            const items = runner_items(words, runner.run) orelse continue;
+            return runner_text(arena, kind, items);
+        }
+        if (i == command.len) break;
+        i += width;
+        start = i;
+    }
+    return "";
+}
+
+/// The packages or scripts of `words` when they run `run`; null: another command.
+fn runner_items(words: []const []const u8, run: []const []const u8) ?[]const []const u8 {
+    const fixed = for (run, 0..) |word, index| {
+        if (std.mem.findScalar(u8, word, '{') != null) break index;
+    } else run.len;
+    if (fixed == 0 or words.len < fixed) return null;
+    for (run[0..fixed], words[0..fixed]) |want, word| {
+        if (!std.mem.eql(u8, want, word)) return null;
+    }
+    if (fixed == run.len or !std.mem.eql(u8, run[fixed], "{args}")) return &.{};
+    var end = fixed;
+    while (end < words.len and !std.mem.startsWith(u8, words[end], "-")) end += 1;
+    return words[fixed..end];
+}
+
+fn runner_text(arena: Allocator, kind: checks_config.Kind, items: []const []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, switch (kind) {
+        .tests => "hint: this is the project's tests runner: tests{",
+        .headless => "hint: this is the project's headless runner: headless{",
+    });
+    if (items.len > 0) {
+        try out.appendSlice(arena, switch (kind) {
+            .tests => "packages={",
+            .headless => "scripts={",
+        });
+        for (items, 0..) |item, index| {
+            if (index > 0) try out.append(arena, ',');
+            try out.print(arena, "{f}", .{std.json.fmt(item, .{})});
+        }
+        try out.append(arena, '}');
+    }
+    try out.appendSlice(arena, "} runs it and returns the failures as data (name, path, line, message) with its exit");
+    return out.items;
+}
 
 /// A file the hints name a call for: a language whose definitions the read and grep tools know.
 fn code_file(path: []const u8) bool {
@@ -289,10 +374,50 @@ test "shell hints: each habit line once per shell; a failed call gets no navigat
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var shell: Shell = .{};
-    try testing.expectEqualStrings("", try shell.hint(testing.io, arena, "make > out.log", false));
+    try testing.expectEqualStrings("", try shell.hint(testing.io, arena, "make > out.log", false, .{}));
     // The file the earlier call wrote, read back.
-    try testing.expectEqualStrings(HABIT_TEXT.get(.log_file), try shell.hint(testing.io, arena, "cat out.log", false));
-    try testing.expectEqualStrings("", try shell.hint(testing.io, arena, "cat out.log", false));
-    try testing.expectEqualStrings(comptime HABIT_TEXT.get(.pipe_tail) ++ "\nhint: read{path=\"a.zig\"}", try shell.hint(testing.io, arena, "make 2>&1 | tail; cat a.zig", false));
-    try testing.expectEqualStrings("", try shell.hint(testing.io, arena, "cat a.zig", true));
+    try testing.expectEqualStrings(HABIT_TEXT.get(.log_file), try shell.hint(testing.io, arena, "cat out.log", false, .{}));
+    try testing.expectEqualStrings("", try shell.hint(testing.io, arena, "cat out.log", false, .{}));
+    try testing.expectEqualStrings(comptime HABIT_TEXT.get(.pipe_tail) ++ "\nhint: read{path=\"a.zig\"}", try shell.hint(testing.io, arena, "make 2>&1 | tail; cat a.zig", false, .{}));
+    try testing.expectEqualStrings("", try shell.hint(testing.io, arena, "cat a.zig", true, .{}));
+}
+
+test "shell hints: a run of the project's tests runner names tests{} with its packages; a headless runner names headless{}" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const runners = [_]checks_config.Runner{
+        .{ .id = "tests", .run = &.{ "go", "test", "{args}" } },
+        .{ .id = "headless", .run = &.{ "./headless.sh", "{args}" } },
+        .{ .id = "lint", .run = &.{"golint"} },
+    };
+    try testing.expectEqualStrings(
+        "hint: this is the project's tests runner: tests{packages={\"./a\",\"./b\"}} runs it and returns the failures as data (name, path, line, message) with its exit",
+        try runner_line(arena, "cd x && go test ./a ./b -run TestX", &runners),
+    );
+    try testing.expectEqualStrings(
+        "hint: this is the project's tests runner: tests{} runs it and returns the failures as data (name, path, line, message) with its exit",
+        try runner_line(arena, "GOFLAGS=-v go test", &runners),
+    );
+    try testing.expectEqualStrings(
+        "hint: this is the project's headless runner: headless{scripts={\"smoke\"}} runs it and returns the failures as data (name, path, line, message) with its exit",
+        try runner_line(arena, "./headless.sh smoke", &runners),
+    );
+    // Another command, another runner id, a runner without a fixed word: none.
+    try testing.expectEqualStrings("", try runner_line(arena, "go build ./...", &runners));
+    try testing.expectEqualStrings("", try runner_line(arena, "golint", &runners));
+    try testing.expectEqualStrings("", try runner_line(arena, "anything", &.{.{ .id = "tests", .run = &.{"{args}"} }}));
+}
+
+test "shell hints: the runner line comes once per shell, for a call that worked and has no habit line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const checks: checks_config.Config = .{ .runners = &.{.{ .id = "tests", .run = &.{ "zig", "build", "test" } }} };
+    var shell: Shell = .{};
+    try testing.expectEqualStrings("", try shell.hint(testing.io, arena, "zig build test", true, checks));
+    try testing.expectEqualStrings(comptime HABIT_TEXT.get(.pipe_tail), try shell.hint(testing.io, arena, "zig build test 2>&1 | tail", false, checks));
+    const line = try shell.hint(testing.io, arena, "zig build test", false, checks);
+    try testing.expect(std.mem.startsWith(u8, line, "hint: this is the project's tests runner: tests{} runs it"));
+    try testing.expectEqualStrings("", try shell.hint(testing.io, arena, "zig build test", false, checks));
 }

@@ -12,6 +12,7 @@ const procs_module = @import("procs.zig");
 const Procs = procs_module.Procs;
 const spill_module = @import("spill.zig");
 const shell_hints = @import("shell_hints.zig");
+const checks_config = @import("../codemode/checks_config.zig");
 
 const Result = catalog.Result;
 
@@ -43,6 +44,9 @@ pub const Harness = struct {
     calls: [CALLS_MAX]Call = @splat(.{}),
     /// The bash calls' habit lines shown and the log files they wrote.
     shell: shell_hints.Shell = .{},
+    /// The project's test runners (checks.json), for the runner line of a bash call; the
+    /// strings outlive the harness. Set after `init`.
+    checks: checks_config.Config = .{},
 
     /// Starts the process thread (when `options.bash` is not empty). `harness` must not move
     /// until `deinit`.
@@ -101,7 +105,7 @@ pub const Harness = struct {
         if (args.get("job") != null) return "";
         const command = args.string("command") orelse return "";
         if (harness.spill.dir.len > 0 and std.mem.find(u8, command, harness.spill.dir) != null) return "";
-        return harness.shell.hint(harness.context.io, arena, command, failed);
+        return harness.shell.hint(harness.context.io, arena, command, failed, harness.checks);
     }
 
     /// Runs one check, test or gate command (07: in the sandbox, like every shell).

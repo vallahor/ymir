@@ -501,6 +501,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     checks_with_parsers.parsers = try test_parsers_of(arena, io, &loaded.stack, folders.home);
     checks_with_parsers.io = io;
     checks_with_parsers.files = &checks_files;
+    session_tools.harness.checks = checks_with_parsers;
     // The agent's tools: the harness and MCP tools, and codemode over them plus scout, lsp and
     // the coordination tools. They outlive the agent (the defer of `models` runs first).
     var session_catalog: SessionCatalog = undefined;
