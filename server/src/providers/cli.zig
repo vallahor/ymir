@@ -1,8 +1,9 @@
 //! The command lines of the provider library:
 //!
-//! - `ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--delay MS]
-//!   [--replay FILE]...`: the fake provider on 127.0.0.1 until the process ends. With
-//!   `--replay` it sends the recorded streams in turn; else the scripted chat stream.
+//! - `ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--tool-name NAME]
+//!   [--tool-arg NAME] [--delay MS] [--replay FILE]...`: the fake provider on 127.0.0.1 until
+//!   the process ends. With `--replay` it sends the recorded streams in turn; else the
+//!   scripted chat stream. `--tool-name codemode --tool-arg code` makes the tool call a script.
 //! - `ymir-server provider-check FILE [--model M]`: loads a descriptor from its JSON form and
 //!   runs a tool turn and a text turn of it against the fake provider. Exit 0 when both
 //!   turns give the expected events.
@@ -24,7 +25,7 @@ pub const REPLAYS_MAX: u32 = 64;
 pub const REPLAY_BYTES_MAX: u32 = 64 * 1024 * 1024;
 
 pub const FAKE_USAGE =
-    \\usage: ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--delay MS] [--replay FILE]...
+    \\usage: ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--tool-name NAME] [--tool-arg NAME] [--delay MS] [--replay FILE]...
     \\
 ;
 pub const CHECK_USAGE =
@@ -64,6 +65,10 @@ pub fn fake_provider(init: std.process.Init, args: []const []const u8, out: *Wri
             script.text = value;
         } else if (std.mem.eql(u8, name, "--tool") and value.len <= fake.TOOL_BYTES_MAX) {
             script.tool = value;
+        } else if (std.mem.eql(u8, name, "--tool-name") and value.len > 0 and value.len <= fake.TOOL_NAME_MAX) {
+            script.tool_name = value;
+        } else if (std.mem.eql(u8, name, "--tool-arg") and value.len > 0 and value.len <= fake.TOOL_NAME_MAX) {
+            script.tool_arg = value;
         } else if (std.mem.eql(u8, name, "--replay") and replies.items.len < REPLAYS_MAX) {
             const bytes = std.Io.Dir.cwd().readFileAlloc(io, value, arena, .limited(REPLAY_BYTES_MAX)) catch |e| {
                 try err.print("error: cannot read {s}: {t}\n", .{ value, e });

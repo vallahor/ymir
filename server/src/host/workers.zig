@@ -279,7 +279,8 @@ pub fn start_run(h: *Host, index: u32, session: []const u8, task: []const u8, pl
     h.io.random(&bytes);
     const run_id = std.fmt.bufPrint(buffer, "yw_{x:0>16}", .{std.mem.readInt(u64, &bytes, .little)}) catch unreachable;
     var run: Run = .{ .plan = plan, .step = step };
-    // The scheduler takes the run; before that, it is freed here.
+    // The scheduler takes the run, on an error too (a run it took then ends failed with cause
+    // start); before that, it is freed here.
     var taken = false;
     defer if (!taken) run.deinit(h.gpa);
     const parent = std.fmt.allocPrint(h.gpa, "sup:{s}", .{session}) catch return null;

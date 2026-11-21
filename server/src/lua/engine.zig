@@ -11,6 +11,7 @@ const eval_ast = @import("eval_ast.zig");
 const host = @import("host.zig");
 const lib = @import("lib.zig");
 const Parser = @import("parser.zig").Parser;
+const lexer = @import("lexer.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -171,17 +172,21 @@ fn fail(h: host.Host, msg: []const u8) Error!End {
 
 /// The main proto's function, named `chunk`; its _ENV upvalue holds the globals.
 pub fn chunk_func(ev: *Eval, tree: ast.Ast, chunk: []const u8) Error!value.FuncId {
-    var code = try eval_ast.code_init(&ev.o, ev.arena, tree);
+    const code = try eval_ast.code_init(&ev.o, ev.arena, tree);
+    return main_func(ev, code, chunk, eval_ast.proto_of(&code, tree.main).upvals.len);
+}
+
+/// The function of `code`'s main proto with `upvals` upvalues, the first one _ENV.
+fn main_func(ev: *Eval, code_parsed: eval_ast.Code, chunk: []const u8, upvals: usize) Error!value.FuncId {
+    var code = code_parsed;
     code.chunk = try @import("parser.zig").chunk_id(ev.arena, chunk);
     code.source = try ev.arena.dupe(u8, chunk);
     const cid = try ev.add_code(code);
-    const c = &ev.codes.items[@backingInt(cid)];
-    const proto = eval_ast.proto_of(c, tree.main);
-    const cells = try ev.arena.alloc(value.CellId, proto.upvals.len);
+    const cells = try ev.arena.alloc(value.CellId, upvals);
     for (cells) |*cell| cell.* = try eval.new_cell(ev, value.NIL);
     if (cells.len > 0) ev.o.cells.items[@backingInt(cells[0])] = value.table_value(ev.globals);
     const id: value.FuncId = @fromBackingInt(@as(u32, @intCast(ev.o.funcs.len)));
-    try ev.o.funcs.append(ev.arena, .{ .proto = tree.main, .code = cid, .upvals = cells });
+    try ev.o.funcs.append(ev.arena, .{ .proto = code.tree.main, .code = cid, .upvals = cells });
     return id;
 }
 
@@ -189,6 +194,10 @@ pub fn chunk_func(ev: *Eval, tree: ast.Ast, chunk: []const u8) Error!value.FuncI
 /// of kind `result`.
 fn finish_run(ev: *Eval, on_return: ?*const fn (ev: *Eval, results: []const Value) Error!void) Error!void {
     const r = try eval.exec_chunk(ev, ev.main);
+    return finish_values(ev, r, on_return);
+}
+
+fn finish_values(ev: *Eval, r: []const Value, on_return: ?*const fn (ev: *Eval, results: []const Value) Error!void) Error!void {
     if (ev.at_end) |at_end| try at_end(ev);
     if (on_return) |take| return take(ev, r);
     const v = if (r.len > 0) r[0] else value.NIL;
@@ -196,6 +205,143 @@ fn finish_run(ev: *Eval, on_return: ?*const fn (ev: *Eval, results: []const Valu
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
     const s = try host.show(ev, v, &buf);
     try host.out(ev, .result, s);
+}
+
+/// How a streamed run ended.
+pub const StreamEnd = struct {
+    end: End,
+    /// The top-level statements that started.
+    statements: u32 = 0,
+    /// The source did not parse; the `statements` before the error ran.
+    syntax_error: bool = false,
+};
+
+/// The check before a batch of streamed statements runs (codemode's static and pre-run checks).
+pub const StreamGate = struct {
+    context: *anyopaque,
+    check: *const fn (context: *anyopaque, batch: Batch) Error!Verdict,
+
+    pub const Batch = struct {
+        /// The parse so far.
+        tree: *const ast.Ast,
+        /// The statements not run yet were parsed into the nodes from this one.
+        first_node: u32,
+        /// No statement comes after these.
+        last: bool,
+    };
+
+    pub const Verdict = union(enum) {
+        run,
+        /// The statements wait; the next check covers them too. Not for the last batch.
+        hold,
+        /// The run ends with this error; the statements that ran keep their effects.
+        stop: []const u8,
+    };
+};
+
+/// Runs a source that grows while it runs (`lexer.Source`). Each complete top-level statement
+/// runs as soon as the parser has it and `gate` lets it, in one Eval: the main chunk's locals
+/// and the globals stay from one statement to the next. A statement is complete when the token
+/// after it is read. A main-block goto without its label holds its statement and the next ones;
+/// a `return` waits for the end of the source. A syntax error ends the run; the statements that
+/// ran keep their effects. Statements after a `return` that ran are parsed, not run.
+pub fn run_streamed(gpa: Allocator, h: host.Host, source: lexer.Source, options: Options, gate: ?StreamGate) Error!StreamEnd {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var guard: MemGuard = .{ .inner = arena_state.allocator(), .limit = MEM_BOUND_FACTOR * options.mem_limit };
+    const arena = guard.allocator();
+    var p: Parser = undefined;
+    p.init(gpa);
+    defer p.deinit();
+    var ev: Eval = undefined;
+    try ev.init(arena, h);
+    ev.lib_ctx = options.lib_ctx;
+    // the suspended coroutines' threads end before the run arena goes
+    defer @import("coroutine.zig").shutdown(&ev);
+    try lib.setup(&ev);
+    if (options.setup) |setup| try setup(&ev);
+    var s: StreamEnd = .{ .end = .done };
+    stream_main(&ev, &p, source, options, gate, &s) catch |e| switch (e) {
+        error.LuaError => {
+            if (ev.exit_code) |code| {
+                s.end = .{ .exited = code };
+                return s;
+            }
+            const msg = if (ev.err.kind == .string) value.as_str(&ev.o, ev.err) else "Lua failed";
+            _ = try fail(h, msg);
+            s.end = if (ev.stopped) .stopped else .failed;
+            return s;
+        },
+        else => |x| return x,
+    };
+    return s;
+}
+
+/// The parse and the run of the statements, batch by batch.
+fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, options: Options, gate: ?StreamGate, s: *StreamEnd) Error!void {
+    const chunk = options.chunk;
+    if (!try p.stream_begin(source, .{ .chunk = chunk })) return stream_syntax(ev, p, s, false);
+    if (p.ast.source.len > ast.SOURCE_MAX) return stream_error(ev, "source exceeds 1 MiB", false);
+    const code = try eval_ast.code_open(&ev.o, ev.arena, p.ast);
+    // The main function's one upvalue is _ENV (parser.zig chunk_open).
+    ev.main = try main_func(ev, code, chunk, 1);
+    const cid = @backingInt(ev.o.funcs.items(.code)[@backingInt(ev.main)]);
+    try eval.stream_open(ev, ev.main);
+    var returned: ?[]const Value = null;
+    var first_node: u32 = @intCast(p.ast.nodes.len);
+    // Each step parses at least one statement or ends: bounded by the source.
+    while (true) {
+        const step = try p.stream_next();
+        if (step == .failed) return stream_syntax(ev, p, s, true);
+        if (p.ast.source.len > ast.SOURCE_MAX) return stream_error(ev, "source exceeds 1 MiB", true);
+        if (p.ast.nodes.len > ast.NODES_MAX) {
+            const m = try std.fmt.allocPrint(ev.arena, "the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
+            return stream_error(ev, m, true);
+        }
+        try eval_ast.code_grow(&ev.o, ev.arena, &ev.codes.items[cid], p.ast);
+        const last = step == .done;
+        // After a `return` ran, the rest is parsed for its syntax only.
+        if (returned == null) {
+            const batch: StreamGate.Batch = .{ .tree = &p.ast, .first_node = first_node, .last = last };
+            const verdict: StreamGate.Verdict = if (gate) |g| try g.check(g.context, batch) else .run;
+            switch (verdict) {
+                .hold => assert(!last),
+                .stop => |message| return stream_error(ev, message, true),
+                .run => {
+                    first_node = @intCast(p.ast.nodes.len);
+                    const list = p.stream_statements();
+                    const start = s.statements;
+                    s.statements = @intCast(list.len);
+                    returned = eval.stream_run(ev, list, start, p.stream_slots()) catch |e| {
+                        if (e != error.LuaError or ev.unsupported) return e;
+                        return eval.stream_fail(ev);
+                    };
+                },
+            }
+        }
+        if (last) break;
+    }
+    const r = try eval.stream_close(ev, returned orelse &.{});
+    return finish_values(ev, r, options.on_return);
+}
+
+/// The parse failed: a syntax error, or the end of a source cut by the host's stop.
+fn stream_syntax(ev: *Eval, p: *const Parser, s: *StreamEnd, open: bool) Error!void {
+    if (ev.host.stop()) {
+        ev.stopped = true;
+        ev.err = try value.str_copy(&ev.o, ev.arena, "the run was stopped");
+        return error.LuaError;
+    }
+    s.syntax_error = true;
+    const m = p.err().message;
+    return stream_error(ev, if (m.len > 0) m else "the script does not parse", open);
+}
+
+/// Ends the run with `msg` as its error; an open chunk closes its `<close>` values first.
+fn stream_error(ev: *Eval, msg: []const u8, open: bool) Error!void {
+    ev.err = try value.str_copy(&ev.o, ev.arena, msg);
+    if (open) return eval.stream_fail(ev);
+    return error.LuaError;
 }
 
 /// Runs `source` with text, results and the error on `out`, console lines on `console`: 0 when
@@ -273,6 +419,69 @@ test "metamethods, <close>, goto and xpcall" {
         \\3 false H:x
         \\
     , 0);
+}
+
+/// A source that grows by pieces: each `more` gives one more piece and notes the output so far.
+const Pieces = struct {
+    text: []const u8,
+    ends: []const usize,
+    given: usize = 0,
+    out: *std.Io.Writer.Allocating,
+    /// The output when piece `i` was asked for.
+    seen: [4][]const u8 = @splat(""),
+
+    fn more(context: *anyopaque, known: usize) []const u8 {
+        const pieces: *Pieces = @ptrCast(@alignCast(context));
+        if (pieces.given == pieces.ends.len) return pieces.text;
+        assert(known <= pieces.ends[pieces.given]);
+        pieces.seen[pieces.given] = testing.allocator.dupe(u8, pieces.out.written()) catch "";
+        pieces.given += 1;
+        return pieces.text[0..pieces.ends[pieces.given - 1]];
+    }
+
+    fn deinit(pieces: *Pieces) void {
+        for (pieces.seen) |s| if (s.len > 0) testing.allocator.free(s);
+    }
+};
+
+fn expect_streamed(text: []const u8, ends: []const usize, expected: []const u8) !struct { StreamEnd, Pieces } {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var w: host.WriterHost = .{ .text = &out.writer, .console = &out.writer, .err = &out.writer };
+    var pieces: Pieces = .{ .text = text, .ends = ends, .out = &out };
+    const end = try run_streamed(testing.allocator, w.host(), .{ .context = &pieces, .more = Pieces.more }, .{}, null);
+    try testing.expectEqualStrings(expected, out.written());
+    pieces.out = undefined;
+    return .{ end, pieces };
+}
+
+test "a streamed run runs each statement when it is complete and keeps the main chunk's locals" {
+    const text = "print('one')\nlocal a = 1\nprint(a + 1)\nreturn a\n";
+    var r = try expect_streamed(text, &.{ 25, text.len }, "one\n2\n1\n");
+    defer r[1].deinit();
+    try testing.expect(r[0].end == .done);
+    try testing.expectEqual(@as(u32, 4), r[0].statements);
+    // The first statement ran before the second piece came; `local a` waited for `print`.
+    try testing.expectEqualStrings("", r[1].seen[0]);
+    try testing.expectEqualStrings("one\n", r[1].seen[1]);
+}
+
+test "a streamed run holds a statement while its goto has no label" {
+    const text = "local i = 0\n::top:: i = i + 1\nif i < 3 then goto top end\nprint('before', i)\ngoto done\nprint('skipped')\n::done:: print(i)\n";
+    var r = try expect_streamed(text, &.{ 57, 103, text.len }, "before 3\n3\n");
+    defer r[1].deinit();
+    try testing.expect(r[0].end == .done);
+    // The print before `goto done` ran; the goto and the print after it waited for the label.
+    try testing.expectEqualStrings("before 3\n", r[1].seen[2]);
+}
+
+test "a streamed run that does not parse at its end keeps what ran" {
+    const text = "print('one')\nlocal a = 1\nx = = 2\n";
+    var r = try expect_streamed(text, &.{ 25, text.len }, "one\nerror: [string \"codemode\"]:3: unexpected symbol near '='\n");
+    defer r[1].deinit();
+    try testing.expect(r[0].end == .failed);
+    try testing.expect(r[0].syntax_error);
+    try testing.expectEqual(@as(u32, 2), r[0].statements);
 }
 
 test "deep recursion stops at the call depth" {

@@ -39,9 +39,14 @@ pub const LiteralCall = struct {
 
 /// Every call of the parse whose single argument is a literal table.
 pub fn literal_calls(arena: std.mem.Allocator, ast: *const Ast) Error![]const LiteralCall {
+    return literal_calls_from(arena, ast, 0);
+}
+
+/// `literal_calls` of the nodes from `first` (the held statements of a streamed run).
+pub fn literal_calls_from(arena: std.mem.Allocator, ast: *const Ast, first: u32) Error![]const LiteralCall {
     var out: std.ArrayList(LiteralCall) = .empty;
     const kinds = ast.nodes.items(.kind);
-    for (kinds, 0..) |kind, index| {
+    for (kinds[first..], first..) |kind, index| {
         if (kind != .call) continue;
         if (out.items.len >= CALLS_MAX) break;
         const node = ast.nodes.get(index);

@@ -10,10 +10,16 @@
 //! the first equal call before any call with an effect (codemode.zig, `Prefetched`), so a read
 //! never sees a state that a write of the script changed. A read the run does not take ran for
 //! nothing; a read has no effect.
+//!
+//! In `on` mode with no policy layer, each complete top-level statement runs at once, effects
+//! included, on a run thread (codemode.zig `stream_run`); the end of the call takes that run's
+//! result and runs nothing twice. A policy layer, set at the start or later, holds the
+//! statements not run yet until the end of the arguments, with their reads started early.
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Parser = @import("../lua/parser.zig").Parser;
+const lexer = @import("../lua/lexer.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
 const codemode = @import("codemode.zig");
@@ -30,6 +36,36 @@ pub const PREFETCH_SOURCE_MAX: u32 = 64 << 10;
 const KEY_MAX: u32 = 16;
 /// The longest escape: a surrogate pair, `\uD83D\uDE00`.
 const ESCAPE_MAX: u32 = 12;
+/// The end of a call looks at the interrupt flag at least this often while the run goes on.
+const WAKE_MS: i64 = 20;
+
+/// What a codemode call runs while its arguments stream (setting `codemode_stream`).
+pub const Mode = enum {
+    /// Each complete top-level statement runs at once, effects too, while no policy layer is
+    /// set; under a layer the statements not run yet wait as in `reads`.
+    on,
+    /// Literal reads start early; the script runs whole at the end of the arguments.
+    reads,
+    /// Nothing starts before the end of the arguments.
+    off,
+};
+
+/// Says whether a policy layer is set now. Asked before each streamed statement on the run
+/// thread and at each delta on the agent's thread.
+pub const Probe = struct {
+    context: *anyopaque,
+    layered: *const fn (context: *anyopaque) bool,
+};
+
+/// What a stream starts with.
+pub const Config = struct {
+    mode: Mode = .reads,
+    gate: ?codemode.Gate = null,
+    /// The one check of the held statements before they run (`on` mode).
+    prerun: ?codemode.Prerun = null,
+    /// Null: no policy layer.
+    probe: ?Probe = null,
+};
 
 /// The JSON `{"code":"..."}` of a codemode call, decoded as its bytes arrive.
 pub const Decoder = struct {
@@ -186,28 +222,151 @@ pub const Stream = struct {
     /// The texts of the started reads: they live until `destroy`.
     memory: std.heap.ArenaAllocator,
     catalog: Catalog,
-    gate: ?codemode.Gate,
+    io: std.Io,
+    config: Config,
     decoder: Decoder = .{},
     code: std.ArrayList(u8) = .empty,
     /// The bytes of the script the last parse read.
     parsed_len: u32 = 0,
     parses: u32 = 0,
     prefetched: std.ArrayList(codemode.Prefetched) = .empty,
-    /// The started reads stop with it; nothing sets it before `destroy` waits for them.
+    /// The started reads and the `on` run stop with it: an interrupt, or a call that never runs.
     stop: std.atomic.Value(bool) = .init(false),
 
-    pub fn create(gpa: Allocator, catalog: Catalog, gate: ?codemode.Gate) Allocator.Error!*Stream {
+    // `on` mode: the run thread and what it shares with the thread that feeds the deltas.
+    thread: ?std.Thread = null,
+    /// The start of `code`, reserved at its full size: the parser keeps pointers into it.
+    run_text: [*]const u8 = undefined,
+    /// The bytes of one delta before they go to `code`.
+    pending: std.ArrayList(u8) = .empty,
+    mutex: std.Io.Mutex = .init,
+    changed: std.Io.Condition = .init,
+    /// The bytes of `code` the run may read: up to a line end until `ended`.
+    published: u32 = 0,
+    /// No more bytes come.
+    ended: bool = false,
+    /// The run thread returned.
+    finished: bool = false,
+    /// The run's texts, until `destroy`.
+    run_memory: std.heap.ArenaAllocator,
+    run: codemode.Streamed = undefined,
+    /// The run ran out of memory.
+    run_failed: bool = false,
+
+    pub fn create(gpa: Allocator, io: std.Io, catalog: Catalog, config: Config) Allocator.Error!*Stream {
+        assert(config.mode != .off);
         const stream = try gpa.create(Stream);
-        stream.* = .{ .gpa = gpa, .memory = .init(gpa), .catalog = catalog, .gate = gate };
+        errdefer gpa.destroy(stream);
+        stream.* = .{ .gpa = gpa, .memory = .init(gpa), .run_memory = .init(gpa), .catalog = catalog, .io = io, .config = config };
+        if (config.mode == .on) try stream.start_run();
         return stream;
     }
 
-    /// Waits for the reads the run did not take, then frees the stream.
+    fn start_run(stream: *Stream) Allocator.Error!void {
+        try stream.code.ensureTotalCapacityPrecise(stream.gpa, codemode.SOURCE_MAX);
+        stream.run_text = stream.code.items.ptr;
+        stream.thread = std.Thread.spawn(.{}, run_main, .{stream}) catch {
+            // No thread: the script runs whole at the end, its reads early.
+            stream.config.mode = .reads;
+            return;
+        };
+    }
+
+    /// Stops the run (a call that never runs keeps the effects that ran), waits for the reads
+    /// the run did not take, then frees the stream.
     pub fn destroy(stream: *Stream) void {
+        if (stream.thread) |thread| {
+            stream.end_run(true);
+            thread.join();
+        }
         stream.drain();
         stream.code.deinit(stream.gpa);
+        stream.pending.deinit(stream.gpa);
         stream.memory.deinit();
+        stream.run_memory.deinit();
         stream.gpa.destroy(stream);
+    }
+
+    /// `on` mode, at the end of the call: waits for the run and gives its result in `arena`, or
+    /// null when the arguments are not the streamed script and no statement ran (the caller
+    /// runs `code` whole). `stop` interrupts the run; the effects that ran stay.
+    pub fn finish(stream: *Stream, arena: Allocator, code: []const u8, stop: *const std.atomic.Value(bool)) Allocator.Error!?codemode.Result {
+        assert(stream.config.mode == .on);
+        const thread = stream.thread.?;
+        const same = stream.decoder.state == .done and std.mem.eql(u8, stream.code.items, code);
+        stream.end_run(!same);
+        stream.wait_run(stop);
+        thread.join();
+        stream.thread = null;
+        if (stream.run_failed) return error.OutOfMemory;
+        if (!same and stream.run.end.statements == 0) return null;
+        const result = try codemode.stream_report(&stream.run, arena, stream.code.items);
+        // Some texts of the report are the run's own: they go with the stream.
+        return .{ .text = try arena.dupe(u8, result.text), .details_json = try arena.dupe(u8, result.details_json), .failed = result.failed };
+    }
+
+    fn wait_run(stream: *Stream, stop: *const std.atomic.Value(bool)) void {
+        const io = stream.io;
+        stream.mutex.lockUncancelable(io);
+        defer stream.mutex.unlock(io);
+        // The run ends by its own limits; each turn forwards an interrupt.
+        while (!stream.finished) {
+            if (stop.load(.acquire)) stream.stop.store(true, .release);
+            const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(WAKE_MS), .clock = .awake } };
+            stream.changed.waitTimeout(io, &stream.mutex, timeout) catch |e| switch (e) {
+                error.Timeout => {},
+                error.Canceled => stream.stop.store(true, .release),
+            };
+        }
+    }
+
+    /// No more bytes come; `stop_run` also stops the run.
+    fn end_run(stream: *Stream, stop_run: bool) void {
+        const io = stream.io;
+        stream.mutex.lockUncancelable(io);
+        defer stream.mutex.unlock(io);
+        stream.ended = true;
+        if (stop_run) stream.stop.store(true, .release);
+        stream.changed.broadcast(io);
+    }
+
+    fn run_main(stream: *Stream) void {
+        const source: lexer.Source = .{ .context = stream, .more = more };
+        const hold: codemode.Hold = .{ .context = stream, .check = held, .reads = held_reads };
+        const options: codemode.Options = .{ .stop = &stream.stop, .prerun = stream.config.prerun, .gate = stream.config.gate };
+        codemode.stream_run(stream.gpa, stream.run_memory.allocator(), stream.catalog, source, options, hold, &stream.run) catch |e| switch (e) {
+            error.OutOfMemory => stream.run_failed = true,
+        };
+        const io = stream.io;
+        stream.mutex.lockUncancelable(io);
+        defer stream.mutex.unlock(io);
+        stream.finished = true;
+        stream.changed.broadcast(io);
+    }
+
+    /// The run's source: waits for a line end past `known`, the end or a stop.
+    fn more(context: *anyopaque, known: usize) []const u8 {
+        const stream: *Stream = @ptrCast(@alignCast(context));
+        const io = stream.io;
+        stream.mutex.lockUncancelable(io);
+        defer stream.mutex.unlock(io);
+        // Each wake follows a delta, the end or a stop.
+        while (stream.published <= known and !stream.ended and !stream.stop.load(.acquire)) {
+            stream.changed.waitUncancelable(io, &stream.mutex);
+        }
+        return stream.run_text[0..stream.published];
+    }
+
+    fn held(context: *anyopaque) bool {
+        const stream: *Stream = @ptrCast(@alignCast(context));
+        const probe = stream.config.probe orelse return false;
+        return probe.layered(probe.context);
+    }
+
+    /// Called by the run thread after `ended`: the feeding thread adds no more reads.
+    fn held_reads(context: *anyopaque) []codemode.Prefetched {
+        const stream: *Stream = @ptrCast(@alignCast(context));
+        return stream.prefetched.items;
     }
 
     /// The started reads, for codemode's `Options.prefetched`.
@@ -234,6 +393,7 @@ pub const Stream = struct {
     /// call still runs whole at its end.
     pub fn feed(stream: *Stream, delta: []const u8) Allocator.Error!void {
         if (stream.decoder.state == .declined) return;
+        if (stream.config.mode == .on) return stream.feed_run(delta);
         const before = stream.code.items.len;
         try stream.decoder.feed(stream.gpa, &stream.code, delta);
         if (stream.code.items.len > codemode.SOURCE_MAX) {
@@ -241,6 +401,38 @@ pub const Stream = struct {
             return;
         }
         if (stream.code.items.len == before) return;
+        try stream.prefetch();
+    }
+
+    /// `on` mode: the decoded bytes go to the run at each line end and at the end of the code.
+    fn feed_run(stream: *Stream, delta: []const u8) Allocator.Error!void {
+        if (stream.decoder.state == .done) return;
+        stream.pending.clearRetainingCapacity();
+        try stream.decoder.feed(stream.gpa, &stream.pending, delta);
+        const fits = stream.code.items.len + stream.pending.items.len <= codemode.SOURCE_MAX;
+        if (stream.decoder.state == .declined or !fits) {
+            // The run stops; `finish` runs the call whole when no statement ran.
+            stream.decoder.state = .declined;
+            stream.end_run(true);
+            return;
+        }
+        // Only this thread writes `code`, in the capacity reserved at the start: it never moves.
+        stream.code.appendSliceAssumeCapacity(stream.pending.items);
+        const done = stream.decoder.state == .done;
+        // Under a policy layer the statements wait for the end; their reads start early.
+        if (held(stream)) try stream.prefetch();
+        const line_end = if (std.mem.findScalarLast(u8, stream.code.items, '\n')) |i| i + 1 else 0;
+        const end: u32 = @intCast(if (done) stream.code.items.len else line_end);
+        const io = stream.io;
+        stream.mutex.lockUncancelable(io);
+        defer stream.mutex.unlock(io);
+        if (end > stream.published) stream.published = end;
+        if (done) stream.ended = true;
+        stream.changed.broadcast(io);
+    }
+
+    /// Starts the literal reads of the script up to its last line end.
+    fn prefetch(stream: *Stream) Allocator.Error!void {
         if (stream.parses >= PARSES_MAX or stream.prefetched.items.len >= PREFETCH_MAX) return;
         const end = std.mem.findScalarLast(u8, stream.code.items, '\n') orelse return;
         if (end <= stream.parsed_len or end > PREFETCH_SOURCE_MAX) return;
@@ -266,7 +458,7 @@ pub const Stream = struct {
             const tool = stream.catalog.find(call.name) orelse continue;
             if (tool.effect != .read or tool.nested_refusal != null) continue;
             if (stream.started(call.name, call.args)) continue;
-            if (stream.gate) |gate| {
+            if (stream.config.gate) |gate| {
                 const refused = try gate.check(gate.context, scratch.allocator(), call.name, call.args);
                 if (refused.len > 0) continue;
             }
