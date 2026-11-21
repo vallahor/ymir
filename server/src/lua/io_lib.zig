@@ -212,8 +212,8 @@ fn io_read(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 fn lines_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = args;
     const fi = @backingInt(f);
-    const vals = ev.o.funcs.items(.vals)[fi];
-    const closes = std.mem.eql(u8, ev.o.funcs.items(.name)[fi], "io.lines");
+    const vals = ev.o.natives.items(.vals)[ev.o.native_index(fi)];
+    const closes = std.mem.eql(u8, ev.o.natives.items(.name)[ev.o.native_index(fi)], "io.lines");
     const id = ev.io.ids.get(vals[0].u.t).?;
     if (ev.io.core.get(id).closed) return eval.throw_at_caller(ev, "file is already closed");
     const r = try read_from(ev, id, vals, 1, "lines");
@@ -226,9 +226,8 @@ fn lines_fn(ev: *Eval, t: TableId, formats: []const Value, closes: bool) Error!V
     const vals = try ev.arena.alloc(Value, formats.len + 1);
     vals[0] = value.table_value(t);
     @memcpy(vals[1..], formats);
-    const id: FuncId = @fromBackingInt(@as(u32, @intCast(ev.o.funcs.len)));
-    try ev.o.funcs.append(ev.arena, .{ .builtin = lines_step, .name = if (closes) "io.lines" else "lines", .vals = vals });
-    return value.func_value(id);
+    const native: value.Native = .{ .builtin = lines_step, .name = if (closes) "io.lines" else "lines", .vals = vals };
+    return value.func_value(try ev.o.new_native(ev.arena, native));
 }
 
 fn file_lines(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {

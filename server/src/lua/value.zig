@@ -165,9 +165,6 @@ pub const Table = struct {
     handle: u32 = 0,
 };
 
-/// How a built-in takes Pending arguments.
-pub const ArgMode = enum(u8) { deep, shallow, pass, insert, drain };
-
 /// The evaluator state (eval.zig).
 pub const Eval = @import("eval.zig").Eval;
 
@@ -182,26 +179,34 @@ pub const Error = error{ LuaError, OutOfMemory, WriteFailed };
 /// whole call (the run arena or the caller's frame); the result is the callee's (run arena).
 pub const Builtin = *const fn (ev: *Eval, args: []const Value, f: FuncId) Error![]const Value;
 
-/// A closure (proto and its upvalue cells) or a built-in (a Zig function with optional state).
-/// A function: a proto with its upvalues, or a built-in. Kept as `std.MultiArrayList(Func)` in `Objects`.
+/// A built-in's entry in `Objects.natives`; 0 is reserved: a Lua function.
+pub const NativeId = enum(u32) { none = 0, _ };
+
+/// A function: a closure (a proto with its upvalue cells) or a built-in (`native`). Kept as
+/// `std.MultiArrayList(Func)` in `Objects`; a closure does not carry the built-in's part.
 pub const Func = struct {
     proto: ast.ProtoId = 0,
     code: CodeId = .none, // the chunk proto belongs to
     upvals: []CellId = &.{},
-    builtin: ?Builtin = null,
+    native: NativeId = .none,
+};
+
+/// A built-in's part of a function: a Zig function with optional state.
+pub const Native = struct {
+    builtin: Builtin,
     /// A built-in's name in Lua's argument errors: a Zig literal, not a runtime string.
     name: []const u8 = "",
     /// A built-in's own state, allocated once in the run arena: it is not a
     /// runtime object and does not move (skill rule 4).
     state: ?*anyopaque = null,
     vals: []Value = &.{},
-    mode: ArgMode = .deep, // a built-in's
 };
 
 comptime {
     // The index is 16 bytes, 24 in safe builds (its pointer stability lock).
     assert(@sizeOf(Table) == 120 + @sizeOf(KeyIndex));
-    assert(@sizeOf(Func) == 80);
+    assert(@sizeOf(Func) == 32);
+    assert(@sizeOf(Native) == 48);
 }
 
 /// The run's objects (design.md 3.5, 3.9): every string's bytes, table, function and upvalue
@@ -212,6 +217,7 @@ pub const Objects = struct {
     bytes: std.ArrayListUnmanaged(u8) = .empty,
     tables: std.MultiArrayList(Table) = .empty,
     funcs: std.MultiArrayList(Func) = .empty,
+    natives: std.MultiArrayList(Native) = .empty,
     cells: std.ArrayListUnmanaged(Value) = .empty,
 
     /// The object arrays with their reserved index 0.
@@ -219,8 +225,27 @@ pub const Objects = struct {
         var o: Objects = .{};
         try o.tables.append(arena, .{});
         try o.funcs.append(arena, .{});
+        try o.natives.append(arena, .{ .builtin = no_builtin });
         try o.cells.append(arena, NIL);
         return o;
+    }
+
+    /// A new built-in function.
+    pub fn new_native(o: *Objects, arena: Allocator, n: Native) Allocator.Error!FuncId {
+        try o.funcs.ensureUnusedCapacity(arena, 1);
+        try o.natives.ensureUnusedCapacity(arena, 1);
+        const native: NativeId = @fromBackingInt(@as(u32, @intCast(o.natives.len)));
+        const id: FuncId = @fromBackingInt(@as(u32, @intCast(o.funcs.len)));
+        o.natives.appendAssumeCapacity(n);
+        o.funcs.appendAssumeCapacity(.{ .native = native });
+        return id;
+    }
+
+    /// The index in `natives` of built-in function fi.
+    pub inline fn native_index(o: *const Objects, fi: usize) usize {
+        const n = o.funcs.items(.native)[fi];
+        assert(n != .none);
+        return @backingInt(n);
     }
 
     /// Room for n more bytes in the store. The caller checked the u32 bound.
@@ -249,6 +274,11 @@ pub const Objects = struct {
         o.bytes.capacity = capacity;
     }
 };
+
+/// The reserved entry 0 of `natives`: no function names it.
+fn no_builtin(_: *Eval, _: []const Value, _: FuncId) Error![]const Value {
+    unreachable;
+}
 
 inline fn table_index(o: *const Objects, t: TableId) usize {
     assert(t != .none);
@@ -707,7 +737,7 @@ pub fn basic_tostring(o: *const Objects, buf: *[NUMBER_TEXT_MAX]u8, v: Value) []
         .table => address_text(buf, "table: ", .table, @backingInt(v.u.t)),
         .function => {
             const id = @backingInt(v.u.func);
-            if (o.funcs.items(.builtin)[id] != null) {
+            if (o.funcs.items(.native)[id] != .none) {
                 return address_text(buf, "function: builtin: ", .function, id);
             }
             return address_text(buf, "function: ", .function, id);

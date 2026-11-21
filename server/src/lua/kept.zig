@@ -55,7 +55,7 @@ pub const Kept = struct {
         assert(ev.load.dumps.items.len == 0);
         assert(ev.io.tables.items.len == 0);
         var with_state: u32 = 0;
-        for (ev.o.funcs.items(.state)) |state| {
+        for (ev.o.natives.items(.state)) |state| {
             if (state != null) with_state += 1;
         }
         assert(with_state <= STATE_FUNCS_MAX);
@@ -105,10 +105,13 @@ fn copy(template: *const Eval, arena: Allocator) Allocator.Error!Eval {
         index.* = try index.cloneContext(arena, context);
     }
     ev.o.funcs = try template.o.funcs.clone(arena);
-    const funcs = ev.o.funcs.slice();
-    var rng: ?*lib_math.Rng = null;
-    for (funcs.items(.upvals), funcs.items(.vals), funcs.items(.state)) |*upvals, *vals, *state| {
+    for (ev.o.funcs.items(.upvals)) |*upvals| {
         if (upvals.len > 0) upvals.* = try arena.dupe(value.CellId, upvals.*);
+    }
+    ev.o.natives = try template.o.natives.clone(arena);
+    const natives = ev.o.natives.slice();
+    var rng: ?*lib_math.Rng = null;
+    for (natives.items(.vals), natives.items(.state)) |*vals, *state| {
         if (vals.len > 0) vals.* = try arena.dupe(Value, vals.*);
         const shared = state.* orelse continue;
         // The template's only built-in state is the random state of the math library.

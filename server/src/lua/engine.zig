@@ -490,6 +490,32 @@ test "constant keys hashed once find the same entries as computed keys" {
     );
 }
 
+test "assignments and local lists keep their order on the value stack" {
+    // Ten targets (past any small buffer); a __newindex that runs Lua (and assigns) while the
+    // places and values are on the stack; a call last gives all its values.
+    try expect_run(
+        \\local log = {}
+        \\local p = setmetatable({}, {__newindex = function(t, k, v)
+        \\  local a, b = k, v
+        \\  log[#log + 1] = a .. "=" .. b
+        \\  rawset(t, k, v)
+        \\end})
+        \\local function three() return 7, 8, 9 end
+        \\local a, b, c, d, e, f, g, h, i, j = 1, 2, 3, 4, 5, 6, 7, 8, three()
+        \\print(a, b, c, d, e, f, g, h, i, j)
+        \\p.x, p.y, a, p.z, b, c, d, e, f, g = 1, 2, 3, three()
+        \\print(table.concat(log, " "), a, b, c, d, e, f, g)
+        \\local x = three()
+        \\x, p.w = three()
+        \\print(x, p.w, log[#log])
+    ,
+        "1 2 3 4 5 6 7 8 7 8\n" ++
+            "z=7 y=2 x=1 3 8 9 nil nil nil nil\n" ++
+            "7 8 w=8\n",
+        0,
+    );
+}
+
 test "closures get a fresh cell per iteration" {
     try expect_run(
         \\local fs = {}

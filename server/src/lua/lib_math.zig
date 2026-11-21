@@ -54,11 +54,11 @@ pub fn setup(ev: *Eval) Error!void {
     try value.raw_set_str(&ev.o, ev.arena, m, "mininteger", value.int_value(std.math.minInt(i64)));
     const rng = try ev.arena.create(Rng);
     rng.* = .{ 0, 0xff, 0, 0 };
-    const states = ev.o.funcs.items(.state);
+    const states = ev.o.natives.items(.state);
     for ([_][]const u8{ "random", "randomseed" }) |name| {
         const fv = value.raw_get_str(&ev.o, m, name);
         assert(fv.kind == .function);
-        states[@backingInt(fv.u.func)] = rng;
+        states[ev.o.native_index(@backingInt(fv.u.func))] = rng;
     }
 }
 
@@ -255,7 +255,7 @@ fn lib_rad(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 }
 
 fn rng_of(ev: *Eval, f: FuncId) *Rng {
-    const state = ev.o.funcs.items(.state)[@backingInt(f)] orelse unreachable;
+    const state = ev.o.natives.items(.state)[ev.o.native_index(@backingInt(f))] orelse unreachable;
     return @ptrCast(@alignCast(state));
 }
 

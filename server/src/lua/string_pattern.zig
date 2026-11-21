@@ -156,7 +156,7 @@ const GM_BATCH = 6;
 
 fn gmatch_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = args;
-    var st = ev.o.funcs.items(.vals)[@backingInt(f)];
+    var st = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     st[GM_K].u.i += 1;
     const count: usize = @intCast(st[GM_COUNT].u.i);
     if (st[GM_K].u.i >= count and count > 0 and st[st.len - 1].u.i == 1) {
@@ -168,7 +168,7 @@ fn gmatch_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         @memcpy(next[GM_BATCH..], nr.r);
         next[GM_K] = value.int_value(0);
         next[GM_COUNT] = value.int_value(@intCast(batch_count(nr.r)));
-        ev.o.funcs.items(.vals)[@backingInt(f)] = next;
+        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))] = next;
         st = next;
     }
     const k: usize = @intCast(st[GM_K].u.i);
@@ -193,7 +193,7 @@ fn re_gmatch(ev: *Eval, kind: Kind, s: Value, p: Value, flags_in: Value) Error![
     st[GM_COUNT] = value.int_value(@intCast(batch_count(r.r)));
     @memcpy(st[GM_BATCH..], r.r);
     const it = try lib.builtin(ev, "for iterator", gmatch_step);
-    ev.o.funcs.items(.vals)[@backingInt(it.u.func)] = st;
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(it.u.func))] = st;
     return lib.ret1(ev, it);
 }
 
@@ -315,7 +315,7 @@ pub fn lib_gsub(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 /// Vals are the string and the next line's start (1-based).
 fn lines_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = args;
-    const vals = ev.o.funcs.items(.vals)[@backingInt(f)];
+    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     const s = value.as_str(&ev.o, vals[0]);
     const start: usize = @intCast(vals[1].u.i);
     if (start > s.len) return lib.ret1(ev, NIL);
@@ -338,7 +338,7 @@ pub fn lib_lines(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
     const vals = try ev.arena.alloc(Value, 2);
     vals[0] = s;
     vals[1] = value.int_value(1);
-    ev.o.funcs.items(.vals)[@backingInt(it.u.func)] = vals;
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(it.u.func))] = vals;
     return lib.ret1(ev, it);
 }
 

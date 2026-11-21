@@ -358,8 +358,8 @@ pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.To
         const index = @backingInt(f.u.func);
         const vals = try ev.arena.alloc(Value, 1);
         vals[0] = value.int_value(@backingInt(helper));
-        ev.o.funcs.items(.vals)[index] = vals;
-        ev.o.funcs.items(.state)[index] = context;
+        ev.o.natives.items(.vals)[ev.o.native_index(index)] = vals;
+        ev.o.natives.items(.state)[ev.o.native_index(index)] = context;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
     for (std.enums.values(Helper)) |helper| {
@@ -511,8 +511,8 @@ const Call = struct {
 
     fn of(ev: *Eval, f: FuncId) Call {
         const index = @backingInt(f);
-        const state = ev.o.funcs.items(.state)[index].?;
-        const tag: i64 = ev.o.funcs.items(.vals)[index][0].u.i;
+        const state = ev.o.natives.items(.state)[ev.o.native_index(index)].?;
+        const tag: i64 = ev.o.natives.items(.vals)[ev.o.native_index(index)][0].u.i;
         return .{
             .ev = ev,
             .context = @ptrCast(@alignCast(state)),
@@ -970,7 +970,7 @@ fn text_cursor(ev: *Eval, text: Value) LuaFailure!TableId {
 
 /// The context of a built-in that a helper made (its state).
 fn context_of(ev: *Eval, f: FuncId) *Context {
-    return @ptrCast(@alignCast(ev.o.funcs.items(.state)[@backingInt(f)].?));
+    return @ptrCast(@alignCast(ev.o.natives.items(.state)[ev.o.native_index(@backingInt(f))].?));
 }
 
 /// lines(path or text): an iterator of (line, n). A path is read page by page.
@@ -982,15 +982,15 @@ fn lua_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const it = try lib.builtin(ev, "lines", lua_line_next);
     const vals = try ev.arena.alloc(Value, 1);
     vals[0] = value.table_value(t);
-    ev.o.funcs.items(.vals)[@backingInt(it.u.func)] = vals;
-    ev.o.funcs.items(.state)[@backingInt(it.u.func)] = c.context;
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(it.u.func))] = vals;
+    ev.o.natives.items(.state)[ev.o.native_index(@backingInt(it.u.func))] = c.context;
     return lib.ret1(ev, it);
 }
 
 /// The next (line, n) of a lines iterator: its cursor is its value.
 fn lua_line_next(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     _ = args;
-    const t = ev.o.funcs.items(.vals)[@backingInt(f)][0].u.t;
+    const t = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.t;
     const line = try cursor_next(ev, context_of(ev, f), t, "lines", ev.builtin_lua) orelse return lib.ret1(ev, NIL);
     return lib.ret2(ev, line, get(ev, t, "n"));
 }
@@ -1017,8 +1017,8 @@ fn lua_jsonl(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const values = try new_table(ev);
     const call = try lib.builtin(ev, "jsonl", jsonl_call);
     const index = try lib.builtin(ev, "jsonl", jsonl_index);
-    ev.o.funcs.items(.state)[@backingInt(call.u.func)] = c.context;
-    ev.o.funcs.items(.state)[@backingInt(index.u.func)] = c.context;
+    ev.o.natives.items(.state)[ev.o.native_index(@backingInt(call.u.func))] = c.context;
+    ev.o.natives.items(.state)[ev.o.native_index(@backingInt(index.u.func))] = c.context;
     try put(ev, mt, "__call", call);
     try put(ev, mt, "__index", index);
     try put(ev, mt, "count", value.int_value(0));

@@ -339,12 +339,12 @@ fn lua_provider(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     const function = try lib.builtin(ev, "provider", provider_dispatch);
     const vals = try ev.arena.alloc(Value, 3);
     @memcpy(vals, args[0..3]);
-    ev.o.funcs.items(.vals)[@backingInt(function.u.func)] = vals;
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(function.u.func))] = vals;
     return lib.ret1(ev, function);
 }
 
 fn provider_dispatch(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const vals = ev.o.funcs.items(.vals)[@backingInt(f)];
+    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     assert(vals.len == 3);
     const operation_value = lib.arg(args, 0);
     const input_value = lib.arg(args, 1);

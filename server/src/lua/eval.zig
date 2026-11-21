@@ -585,16 +585,6 @@ fn eval_args(ev: *Eval, recv: ?Value, list: []const NodeId) Error![]const Value 
     return vals_append(ev, out, rest);
 }
 
-/// eval_list into `buf` when every expression gives one value and the list fits: for values
-/// used at once (a local declaration, an assignment), with no allocation.
-fn eval_list_small(ev: *Eval, list: []const NodeId, buf: []Value) Error![]const Value {
-    if (list.len == 0 or list.len > buf.len) return eval_list(ev, list);
-    const lk = ev.cur().nodes.items(.kind)[list[list.len - 1]];
-    if (lk == .call or lk == .method_call or lk == .vararg) return eval_list(ev, list);
-    for (list, buf[0..list.len]) |e, *x| x.* = try eval_expr(ev, e);
-    return buf[0..list.len];
-}
-
 fn make_closure(ev: *Eval, pid: ast.ProtoId) Error!Value {
     const c = ev.cur();
     const p = eval_ast.proto_of(c, pid);
@@ -843,9 +833,10 @@ pub fn call_function(ev: *Eval, f: FuncId, args: []const Value) Error![]const Va
     defer ev.depth -= 1;
     assert(ev.depth <= CALL_DEPTH_MAX);
     const fi = @backingInt(f);
-    if (ev.o.funcs.items(.builtin)[fi]) |b| {
+    const native = ev.o.funcs.items(.native)[fi];
+    if (native != .none) {
         ev.builtin_lua = from_lua;
-        return b(ev, args, f);
+        return ev.o.natives.items(.builtin)[@backingInt(native)](ev, args, f);
     }
     const pid = ev.o.funcs.items(.proto)[fi];
     const saved = ev.code;
@@ -886,10 +877,10 @@ pub fn call_function(ev: *Eval, f: FuncId, args: []const Value) Error![]const Va
 /// A built-in called where Lua names it so in argument errors (the generic for's iterator).
 fn call_function_named(ev: *Eval, f: FuncId, args: []const Value, name: []const u8) Error![]const Value {
     const fi = @backingInt(f);
-    if (ev.o.funcs.items(.builtin)[fi] == null) return call_function(ev, f, args);
-    const saved = ev.o.funcs.items(.name)[fi];
-    ev.o.funcs.items(.name)[fi] = name;
-    defer ev.o.funcs.items(.name)[fi] = saved;
+    if (ev.o.funcs.items(.native)[fi] == .none) return call_function(ev, f, args);
+    const saved = ev.o.natives.items(.name)[ev.o.native_index(fi)];
+    ev.o.natives.items(.name)[ev.o.native_index(fi)] = name;
+    defer ev.o.natives.items(.name)[ev.o.native_index(fi)] = saved;
     return call_function(ev, f, args);
 }
 
@@ -1261,11 +1252,6 @@ fn assign_target(ev: *Eval, t: NodeId, v: Value) Error!void {
 /// The table and key of an assignment target `t[k]`.
 const Place = struct { t: Value = NIL, k: Value = NIL };
 
-/// Places kept on the stack up to this many targets.
-const PLACES_SMALL = 8;
-/// Values kept on the stack for a declaration or assignment (eval_list_small).
-const VALUES_SMALL = 8;
-
 fn exec_stmt(ev: *Eval, id: NodeId) Error!Flow {
     const c = ev.cur();
     const kind = c.nodes.items(.kind)[id];
@@ -1276,10 +1262,9 @@ fn exec_stmt(ev: *Eval, id: NodeId) Error!Flow {
     defer ev.cs.vtop = mark;
     switch (kind) {
         .local_decl => {
-            var buf: [VALUES_SMALL]Value = undefined;
             const vars = c.tree.vars.items;
             const ids = eval_ast.kids(c, c.nodes.items(.vars)[id]);
-            const vals = try eval_list_small(ev, eval_ast.kids(c, c.nodes.items(.list)[id]), &buf);
+            const vals = try eval_list(ev, eval_ast.kids(c, c.nodes.items(.list)[id]));
             for (ids, 0..) |v, i| {
                 const lv = &vars[v];
                 const x = if (i < vals.len) vals[i] else NIL;
@@ -1364,17 +1349,15 @@ fn exec_assign(ev: *Eval, id: NodeId) Error!void {
     const lines = c.nodes.items(.line);
     const list = eval_ast.kids(c, c.nodes.items(.list)[id]);
     if (targets.len == 1 and list.len == 1) {
-        // one target, one expression: the same order without the 8-entry buffers, which
-        // safe builds fill with 0xaa at every assignment
+        // one target, one expression: the same order with no list (eval_expr keeps a call's
+        // first value)
         const t = targets[0];
         var place: Place = .{};
         if (kinds[t] == .index) {
             place.t = try eval_expr(ev, as[t]);
             place.k = try eval_expr(ev, bs[t]);
         }
-        var one: [1]Value = undefined;
-        const vals = try eval_list_small(ev, list, &one);
-        const v = if (vals.len > 0) vals[0] else NIL;
+        const v = try eval_expr(ev, list[0]);
         if (kinds[t] == .index) {
             const site: Site = .{ .line = lines[t], .a = as[t] };
             const b = bs[t];
@@ -1383,24 +1366,24 @@ fn exec_assign(ev: *Eval, id: NodeId) Error!void {
         }
         return assign_target(ev, t, v);
     }
-    var places_buf: [PLACES_SMALL]Place = undefined;
-    const places = if (targets.len <= PLACES_SMALL) places_buf[0..targets.len] else try ev.arena.alloc(Place, targets.len);
-    for (targets, places) |t, *place| {
-        place.* = .{};
+    // The places (table, key) and the values are on the value stack: exec_stmt sets it back.
+    const places = try vals_push(ev, 2 * targets.len);
+    for (targets, 0..) |t, i| {
+        places[2 * i] = NIL;
+        places[2 * i + 1] = NIL;
         if (kinds[t] == .index) {
-            place.t = try eval_expr(ev, as[t]);
-            place.k = try eval_expr(ev, bs[t]);
+            places[2 * i] = try eval_expr(ev, as[t]);
+            places[2 * i + 1] = try eval_expr(ev, bs[t]);
         }
     }
-    var buf: [VALUES_SMALL]Value = undefined;
-    const vals = try eval_list_small(ev, list, &buf);
+    const vals = try eval_list(ev, list);
     var i = targets.len;
     while (i > 0) {
         i -= 1;
         const t = targets[i];
         const v = if (i < vals.len) vals[i] else NIL;
         if (kinds[t] == .index) {
-            try set_index(ev, places[i].t, places[i].k, v, .{ .line = lines[t], .a = as[t] });
+            try set_index(ev, places[2 * i], places[2 * i + 1], v, .{ .line = lines[t], .a = as[t] });
         } else {
             try assign_target(ev, t, v);
         }
