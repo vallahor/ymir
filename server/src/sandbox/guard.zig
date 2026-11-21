@@ -213,17 +213,25 @@ pub fn add_ps(guard: *Guard, arena: std.mem.Allocator, gpa: std.mem.Allocator, i
         &.{ "/usr/bin/codesign", "-s", "-", "-f", temp },
     };
     for (steps) |argv| {
-        const success = run_once(gpa, io, argv, PS_STEP_TIMEOUT_MS) catch false;
+        const success = run_once(gpa, io, argv, PS_STEP_TIMEOUT_MS) catch |err| blk: {
+            std.log.debug("sandbox: {s}: {t}", .{ argv[0], err });
+            break :blk false;
+        };
         if (!success) {
-            std.Io.Dir.cwd().deleteFile(io, temp) catch {};
+            remove_temp(io, temp);
             return;
         }
     }
     std.Io.Dir.rename(std.Io.Dir.cwd(), temp, std.Io.Dir.cwd(), ps, io) catch {
-        std.Io.Dir.cwd().deleteFile(io, temp) catch {};
+        remove_temp(io, temp);
         return;
     };
     guard.ps_dir = dir;
+}
+
+/// Best effort: a copy that stays is only a stale file next to the `ps` folder.
+fn remove_temp(io: std.Io, temp: []const u8) void {
+    std.Io.Dir.cwd().deleteFile(io, temp) catch |err| std.log.debug("sandbox: remove {s}: {t}", .{ temp, err });
 }
 
 /// The time limits and the output limit of the one-shot commands of `detect` and `add_ps`.
@@ -381,6 +389,12 @@ const PROXY_KEYS = [_][]const u8{
     "NO_PROXY",   "no_proxy",    "GIT_SSH_COMMAND",
 };
 
+const PROXY_KEY_SET: std.StaticStringMap(void) = .initComptime(blk: {
+    var pairs: [PROXY_KEYS.len]struct { []const u8 } = undefined;
+    for (&pairs, PROXY_KEYS) |*pair, key| pair.* = .{key};
+    break :blk pairs;
+});
+
 /// The process environment: the caller's entries whose key the profile allows, then, for an
 /// allowlist with a running proxy, the proxy settings with the shell's token. Tools that
 /// honour them go through the proxy; others get no network (the profile allows only the
@@ -422,7 +436,7 @@ pub fn environment(
 }
 
 fn is_proxy_key(key: []const u8) bool {
-    return contains_key(&PROXY_KEYS, key);
+    return PROXY_KEY_SET.has(key);
 }
 
 fn contains_key(keys: []const []const u8, key: []const u8) bool {

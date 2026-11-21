@@ -14,6 +14,7 @@ const stream_module = @import("stream.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const checks_config = @import("checks_config.zig");
 const trace_module = @import("trace.zig");
+const cap = @import("../harness/cap.zig");
 
 pub const NAME = "codemode";
 
@@ -39,6 +40,8 @@ pub const OUT_OF_MEMORY = "codemode ran out of memory; no more calls ran";
 pub const STREAMS_MAX: u32 = 8;
 /// The longest call id a stream keeps.
 const CALL_ID_MAX: u32 = 128;
+/// The most bytes of a call id in a spill file name.
+const SPILL_NAME_MAX: u32 = 64;
 
 /// The codemode tool over `catalog`, gated by `gate`. Lives as long as the agent uses it;
 /// `deinit` ends the streams whose call never ran.
@@ -67,6 +70,8 @@ pub const AgentTool = struct {
     streams: [STREAMS_MAX]Streaming = @splat(.{}),
     /// Orders the streams: the oldest ends first when all are in use.
     serial: u32 = 0,
+    /// Keeps the spill file names of one nanosecond apart.
+    spill_number: u64 = 0,
 
     const Streaming = struct {
         stream: ?*stream_module.Stream = null,
@@ -129,7 +134,10 @@ pub const AgentTool = struct {
             .log_dir = tool.log_dir,
             .files = tool.files(),
         };
-        pick.stream = stream_module.Stream.create(tool.gpa, tool.io, tool.catalog, config) catch return null;
+        // No memory for the early reads: the call still runs whole at its end.
+        pick.stream = stream_module.Stream.create(tool.gpa, tool.io, tool.catalog, config) catch |err| switch (err) {
+            error.OutOfMemory => return null,
+        };
         @memcpy(pick.id[0..id.len], id);
         pick.id_len = @intCast(id.len);
         tool.serial += 1;
@@ -167,7 +175,10 @@ pub const AgentTool = struct {
             // `on` mode: the statements ran while the arguments streamed; take that run.
             if (s.config.mode == .on) {
                 const done = s.finish(arena, args.code, stop) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
-                if (done) |result| return .{ .text = result.text, .is_error = result.failed, .details = result.details_json };
+                if (done) |result| {
+                    const text = tool.capped(arena, call.id, result.text) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
+                    return .{ .text = text, .is_error = result.failed, .details = result.details_json, .nested = result.nested };
+                }
             }
         }
         const result = codemode.run(tool.gpa, arena, tool.catalog, args.code, .{
@@ -180,7 +191,36 @@ pub const AgentTool = struct {
             .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
             .files = tool.files(),
         }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
-        return .{ .text = result.text, .is_error = result.failed, .details = result.details_json };
+        const text = tool.capped(arena, call.id, result.text) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
+        return .{ .text = text, .is_error = result.failed, .details = result.details_json, .nested = result.nested };
+    }
+
+    /// The result text cut to the tool limit (cap.zig): a quarter from the head, the rest from
+    /// the end. The whole text goes to a spill file in `log_dir`, which the cut line names; with
+    /// no folder or a failed write the line names no file.
+    fn capped(tool: *AgentTool, arena: Allocator, id: []const u8, text: []const u8) Allocator.Error![]const u8 {
+        if (!cap.over(.of_text(text), cap.CAP, cap.OUT_LINES)) return text;
+        const path = try tool.write_spill(arena, id, text);
+        return cap.cap_text(arena, text, path);
+    }
+
+    /// Writes `text` to `<log_dir>/<call id>-<hex>.txt`. The path, in `arena`; "" when there is
+    /// no folder or the write failed.
+    fn write_spill(tool: *AgentTool, arena: Allocator, id: []const u8, text: []const u8) Allocator.Error![]const u8 {
+        if (tool.log_dir.len == 0) return "";
+        var name: std.ArrayList(u8) = .empty;
+        for (id) |byte| {
+            if (name.items.len >= SPILL_NAME_MAX) break;
+            const keep = std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-';
+            try name.append(arena, if (keep) byte else '_');
+        }
+        if (name.items.len == 0) try name.appendSlice(arena, "call");
+        tool.spill_number += 1;
+        const now: u64 = @intCast(@max(0, std.Io.Timestamp.now(tool.io, .real).nanoseconds));
+        const path = try std.fmt.allocPrint(arena, "{s}{c}{s}-{x}.txt", .{ tool.log_dir, std.fs.path.sep, name.items, now +% tool.spill_number });
+        std.Io.Dir.cwd().createDirPath(tool.io, tool.log_dir) catch return "";
+        std.Io.Dir.cwd().writeFile(tool.io, .{ .sub_path = path, .data = text }) catch return "";
+        return path;
     }
 
     /// The agent's gate for one nested call: "" allows it.

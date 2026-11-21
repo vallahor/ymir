@@ -1,0 +1,628 @@
+//! The phase line of the guide: after each batch, one line on its last result that names the
+//! step the session is in and the one call for the next decision. It reads structural signals
+//! only: the edits and writes, the outcome of each verification (a shell command or a check),
+//! the model's "Done when: <call>" line and the project's declared checks
+//! (.ymir/checks.json). It never blocks a call, and it says done only for the done call or a
+//! declared check whose scope covers the changed files.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+const Value = std.json.Value;
+
+pub const Phase = enum {
+    none,
+    /// No change yet.
+    explore,
+    /// A change after the last verification.
+    changed,
+    /// A verification failed after a change.
+    failed,
+    /// The same verification failed again after a fix, at the same first error location.
+    hard,
+    /// A verification passed after the last change; it is not the done call.
+    checked,
+    /// The done call, or a declared check that covers the changed files, passed after the last
+    /// change.
+    done,
+};
+
+/// The head of each phase's line; `line` fills in the session's values.
+pub const TEXT = std.enums.EnumArray(Phase, []const u8).init(.{
+    .none = "",
+    .explore = "No change yet. Next: the remaining reads in one call. Edit when you can name the place, the existing code it reuses and the done check; for a question, answer from what you read.",
+    .changed = "Changed since the last verification: ",
+    .failed = "The verification failed",
+    .hard = "Hard step: state the cause you now believe and the observation that would refute it, before the next edit.",
+    .checked = "A verification passed after the last edit",
+    .done = "Done: ",
+});
+pub const WHY = "Why one call: each extra round trip re-reads the whole context. Safe: the edits are already applied; reads run first; effects run in script order and do not run after a failure";
+/// The `expect` outcome rule is on in this server: the why line names it.
+pub const WHY_EXPECT = "; a failure the script does not read stops what comes after it";
+pub const DONE_MARK = "Done when:";
+/// The changed files a line names; past it, a count.
+pub const FILES_SHOWN = 3;
+/// The changed files remembered.
+pub const CHANGED_MAX = 256;
+/// The start of the source block a failed verification may carry: its paths are no failures.
+pub const CONTEXT_HEAD = "Source at the failures:";
+
+pub const OpKind = enum { other, mutation, verify };
+
+/// One call's effect on the phase. The strings live in the batch's arena.
+pub const Op = struct {
+    kind: OpKind = .other,
+    failed: bool = false,
+    /// A runner the project declares: its pass can cover the changed files.
+    declared: bool = false,
+    /// A compile or type check: its pass is not the done check unless it is the done call.
+    compile: bool = false,
+    /// The verification's identity: its name and arguments.
+    key: []const u8 = "",
+    /// What the done key is matched in: the command, the script or the arguments.
+    text: []const u8 = "",
+    /// The command or the arguments without the working folder: the paths it runs.
+    scope: []const u8 = "",
+    /// A failure's first location (path:line); empty when it names none.
+    loc: []const u8 = "",
+    /// A change's file, relative to the working folder; empty when unknown.
+    path: []const u8 = "",
+};
+
+/// The tools whose calls change the phase.
+const Tool = enum { edit, write, bash, check };
+
+/// The phase state of one session.
+pub const State = struct {
+    gpa: Allocator,
+    phase: Phase = .none,
+    /// A change since the session start.
+    mutated: bool = false,
+    /// The project declares its checks (.ymir/checks.json).
+    declared: bool = false,
+    /// The done call as the model wrote it, and its key without white space.
+    done_call: []u8 = &.{},
+    done_key: []u8 = &.{},
+    /// The last failed verification and its first error location.
+    fail_key: []u8 = &.{},
+    fail_loc: []u8 = &.{},
+    /// A change since that failure.
+    fixed: bool = false,
+    /// The files edit and write changed, relative to the working folder.
+    changed: std.ArrayList([]u8) = .empty,
+    /// A change without a known file: no scope covers it.
+    unknown: bool = false,
+    /// A pass covered every change: the next change starts a new list.
+    all_verified: bool = false,
+    /// The line the last batch got: the same line is not sent again.
+    last_line: []u8 = &.{},
+
+    pub fn init(gpa: Allocator) State {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(state: *State) void {
+        const gpa = state.gpa;
+        for ([_][]u8{ state.done_call, state.done_key, state.fail_key, state.fail_loc, state.last_line }) |text| gpa.free(text);
+        for (state.changed.items) |path| gpa.free(path);
+        state.changed.deinit(gpa);
+        state.* = undefined;
+    }
+
+    fn set(state: *State, slot: *[]u8, text: []const u8) error{OutOfMemory}!void {
+        if (eql(slot.*, text)) return;
+        const copy = try state.gpa.dupe(u8, text);
+        state.gpa.free(slot.*);
+        slot.* = copy;
+    }
+
+    /// Keeps the last "Done when: <call>" of the answer's texts.
+    pub fn read_done(state: *State, arena: Allocator, texts: []const []const u8) error{OutOfMemory}!void {
+        for (texts) |text| {
+            const call = done_call(text);
+            const key = try squash(arena, call);
+            if (key.len == 0) continue;
+            try state.set(&state.done_key, key);
+            try state.set(&state.done_call, call);
+        }
+    }
+
+    /// One operation's effect on the phase.
+    pub fn step(state: *State, arena: Allocator, op: Op) error{OutOfMemory}!void {
+        switch (op.kind) {
+            .other => {},
+            .mutation => {
+                if (state.all_verified) {
+                    for (state.changed.items) |path| state.gpa.free(path);
+                    state.changed.clearRetainingCapacity();
+                    state.unknown = false;
+                    state.all_verified = false;
+                }
+                state.mutated = true;
+                state.phase = .changed;
+                if (state.fail_key.len > 0) state.fixed = true;
+                if (op.path.len == 0) {
+                    state.unknown = true;
+                } else if (!contains(state.changed.items, op.path) and state.changed.items.len < CHANGED_MAX) {
+                    const copy = try state.gpa.dupe(u8, op.path);
+                    errdefer state.gpa.free(copy);
+                    try state.changed.append(state.gpa, copy);
+                }
+            },
+            .verify => {
+                // Before the first change a failing baseline is data, not a fix loop.
+                if (!state.mutated) return;
+                if (op.failed) {
+                    const hard = eql(state.fail_key, op.key) and state.fixed and eql(state.fail_loc, op.loc);
+                    try state.set(&state.fail_key, op.key);
+                    try state.set(&state.fail_loc, op.loc);
+                    state.fixed = false;
+                    state.phase = if (hard) .hard else .failed;
+                    return;
+                }
+                const cleared = eql(state.fail_key, op.key);
+                if (cleared) try state.set(&state.fail_key, "");
+                const covered = state.declared and op.declared and state.covers(op.scope);
+                if (covered) state.all_verified = true;
+                // A wider pass after done stays done.
+                if (state.phase == .done) return;
+                const key_hit = state.done_key.len > 0 and std.mem.find(u8, try squash(arena, op.text), state.done_key) != null;
+                if (key_hit or covered) {
+                    state.phase = .done;
+                } else if (!op.compile) {
+                    state.phase = .checked;
+                } else if (cleared) {
+                    // A compile check passes again: back to the edits.
+                    state.phase = .changed;
+                }
+            },
+        }
+    }
+
+    /// Each changed file's folder (or the file) is a word of the verification's scope: "src/a"
+    /// or "./src/a/" covers src/a/x.c, "." the files at the top, a package covers its
+    /// testdata. A change without a known file is never covered.
+    pub fn covers(state: *const State, scope: []const u8) bool {
+        if (state.unknown or state.changed.items.len == 0) return false;
+        for (state.changed.items) |path| {
+            const slash = std.mem.findScalarLast(u8, path, '/') orelse 0;
+            const folder = if (slash == 0) "." else path[0..slash];
+            var hit = false;
+            var words = std.mem.splitAny(u8, scope, " \t\n\"'`,;={}[]()");
+            while (words.next()) |raw| {
+                const word = scope_word(raw);
+                if (word.len == 0) continue;
+                if (eql(word, folder) or eql(word, path)) hit = true;
+                if (std.mem.startsWith(u8, path, word) and std.mem.startsWith(u8, path[word.len..], "/testdata/")) hit = true;
+            }
+            if (!hit) return false;
+        }
+        return true;
+    }
+
+    /// The line of the current phase with this session's values, without the guide prefix.
+    pub fn line(state: *const State, arena: Allocator) error{OutOfMemory}![]const u8 {
+        var out: Writer.Allocating = .init(arena);
+        state.write_line(&out.writer) catch return error.OutOfMemory;
+        return out.written();
+    }
+
+    fn write_line(state: *const State, w: *Writer) Writer.Error!void {
+        const verify = if (state.done_call.len > 0) state.done_call else if (state.declared) "tests{<the tests that cover the changed files>}" else "steps{{\"tests\", \"<the project's test command>\"}}";
+        const read = if (state.changed.items.len > 0) state.changed.items[0] else "<the failing file>";
+        switch (state.phase) {
+            .none, .explore, .hard => try w.writeAll(TEXT.get(state.phase)),
+            .changed => {
+                try w.writeAll(TEXT.get(.changed));
+                try state.write_files(w);
+                try w.print(". Next, one call that verifies and reads a failure in the same script:\nlocal r = {s}\nif not r.ok then text(r); text(tools.read{{path=", .{verify});
+                try quote(w, read);
+                try w.print(", offset=<first failing line - 5>, limit=11}}) end\n{s}{s}.", .{ WHY, WHY_EXPECT });
+            },
+            .failed => {
+                try w.writeAll(TEXT.get(.failed));
+                if (state.fail_loc.len > 0) try w.print(" at {s}", .{state.fail_loc});
+                try w.writeAll(" after the edits of ");
+                try state.write_files(w);
+                try w.print(". Next, one call: fix from this output, then rerun the same verification and the wider one only if it passes:\n<the fix>\nlocal r = {s}\nif not r.ok then text(r) return end\n{s}{s}.", .{ verify, WHY, WHY_EXPECT });
+            },
+            .checked => {
+                try w.print("{s} of ", .{TEXT.get(.checked)});
+                try state.write_files(w);
+                try w.writeAll(". If it covers the request, answer; else run the one that does, once.");
+            },
+            .done => {
+                const what = if (state.done_call.len > 0) state.done_call else "a declared check that covers the changed files";
+                try w.print("{s}{s} passed after the last edit of ", .{ TEXT.get(.done), what });
+                try state.write_files(w);
+                try w.writeAll(". Next: the steps the request still asks for, then answer; a wider run repeats a passed check and costs a round trip.");
+            },
+        }
+    }
+
+    /// The changed files: up to FILES_SHOWN, then a count.
+    fn write_files(state: *const State, w: *Writer) Writer.Error!void {
+        const files = state.changed.items;
+        for (files, 0..) |path, index| {
+            if (index == FILES_SHOWN) {
+                try w.print(" and {d} more", .{files.len - FILES_SHOWN});
+                break;
+            }
+            if (index > 0) try w.writeAll(", ");
+            try w.writeAll(path);
+        }
+        if (state.unknown) try w.writeAll(if (files.len > 0) ", and files a command changed" else "files a command changed");
+        if (files.len == 0 and !state.unknown) try w.writeAll("the changed files");
+    }
+};
+
+/// A scope word without "./" in front and "/..." or "/" at the end; a word of only those is ".".
+fn scope_word(raw: []const u8) []const u8 {
+    var word = raw;
+    while (std.mem.startsWith(u8, word, "./")) word = word[2..];
+    if (std.mem.endsWith(u8, word, "/...")) word = word[0 .. word.len - 4];
+    if (std.mem.endsWith(u8, word, "/")) word = word[0 .. word.len - 1];
+    if (word.len == 0 and raw.len > 0) return ".";
+    return word;
+}
+
+/// The phase role of one call: a change, a verification or other (reads, plans, mail).
+pub fn op_of(arena: Allocator, cwd: []const u8, name: []const u8, args_json: []const u8, failed: bool) error{OutOfMemory}!Op {
+    const tool = std.meta.stringToEnum(Tool, name) orelse return .{};
+    switch (tool) {
+        .edit, .write => {
+            if (failed) return .{};
+            const full = text_field(arena, args_json, "path");
+            var path = try without_cwd(arena, cwd, full);
+            // A file outside the checkout: no check of this checkout covers it.
+            if (std.mem.startsWith(u8, path, "/")) return .{};
+            while (std.mem.startsWith(u8, path, "./")) path = path[2..];
+            return .{ .kind = .mutation, .path = path };
+        },
+        .bash => {
+            const command = text_field(arena, args_json, "command");
+            // A pipeline's exit is its last stage's: a pass there says nothing of the stage
+            // that verifies.
+            if (!failed and pipe_hides(command)) return .{};
+            return .{ .kind = .verify, .failed = failed, .key = try std.fmt.allocPrint(arena, "bash {s}", .{command}), .text = command, .scope = try without_cwd(arena, cwd, command) };
+        },
+        .check => return .{ .kind = .verify, .failed = failed, .compile = true, .key = try std.fmt.allocPrint(arena, "check {s}", .{args_json}), .text = args_json, .scope = try without_cwd(arena, cwd, args_json) },
+    }
+}
+
+/// `text` with each "CWD/" removed.
+fn without_cwd(arena: Allocator, cwd: []const u8, text: []const u8) error{OutOfMemory}![]const u8 {
+    if (cwd.len == 0) return text;
+    const prefix = try std.fmt.allocPrint(arena, "{s}/", .{cwd});
+    return std.mem.replaceOwned(u8, arena, text, prefix, "");
+}
+
+/// A string field of a JSON object; empty when it is missing or the text is not an object.
+fn text_field(arena: Allocator, json: []const u8, name: []const u8) []const u8 {
+    const value = std.json.parseFromSliceLeaky(Value, arena, json, .{}) catch return "";
+    if (value != .object) return "";
+    const member = value.object.get(name) orelse return "";
+    return if (member == .string) member.string else "";
+}
+
+/// The call of `text`'s "Done when:" line, or empty when the line names no call: it becomes the
+/// line's verify snippet, so prose must not. A span in backticks wins; else the line must start
+/// with a call, name{...} or name(...), balanced (the words after it are dropped).
+pub fn done_call(text: []const u8) []const u8 {
+    const at = std.mem.find(u8, text, DONE_MARK) orelse return "";
+    var rest = text[at + DONE_MARK.len ..];
+    if (std.mem.findScalar(u8, rest, '\n')) |end| rest = rest[0..end];
+    if (std.mem.findScalar(u8, rest, '`')) |open| {
+        if (std.mem.findScalar(u8, rest[open + 1 ..], '`')) |close| {
+            return std.mem.trim(u8, std.mem.trim(u8, std.mem.trim(u8, rest[open + 1 ..][0..close], " \t\r\n"), "."), " \t\r\n");
+        }
+    }
+    const call = std.mem.trim(u8, rest, " \t\r\n");
+    var name_end: usize = 0;
+    while (name_end < call.len) : (name_end += 1) {
+        const c = call[name_end];
+        if (!(c == '_' or c == '.' or std.ascii.isAlphanumeric(c))) break;
+    }
+    if (name_end == 0 or name_end >= call.len or (call[name_end] != '{' and call[name_end] != '(')) return "";
+    var depth: u32 = 0;
+    var quoted = false;
+    var index = name_end;
+    while (index < call.len) : (index += 1) {
+        const c = call[index];
+        if (quoted) {
+            if (c == '\\') {
+                index += 1;
+            } else if (c == '"') {
+                quoted = false;
+            }
+            continue;
+        }
+        switch (c) {
+            '"' => quoted = true,
+            '{', '(' => depth += 1,
+            '}', ')' => {
+                // A close before any open cannot come: the name ends at the first open.
+                assert(depth > 0);
+                depth -= 1;
+                if (depth == 0) return call[0 .. index + 1];
+            },
+            else => {},
+        }
+    }
+    return "";
+}
+
+/// `text` without white space or backticks: the form a done key is matched in.
+pub fn squash(arena: Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
+    for (text) |c| switch (c) {
+        ' ', '\t', '\n', '\r', '`' => {},
+        else => out.appendAssumeCapacity(c),
+    };
+    return out.items;
+}
+
+/// A pipeline (a `|` outside quotes, not `||`) without pipefail or PIPESTATUS: its exit is the
+/// last stage's.
+pub fn pipe_hides(command: []const u8) bool {
+    if (std.mem.find(u8, command, "pipefail") != null or std.mem.find(u8, command, "PIPESTATUS") != null) return false;
+    var quote_byte: u8 = 0;
+    var index: usize = 0;
+    while (index < command.len) : (index += 1) {
+        const c = command[index];
+        if (quote_byte != 0) {
+            if (c == quote_byte) quote_byte = 0;
+            continue;
+        }
+        switch (c) {
+            '\'', '"' => quote_byte = c,
+            '|' => {
+                if (index + 1 < command.len and command[index + 1] == '|') {
+                    index += 1;
+                    continue;
+                }
+                return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// The first location of a failure text, "path:line", whose path is a file under `cwd` (the
+/// path relative to it); empty when it names none. A token is PATH:LINE[:COL] or PATH(LINE...
+pub fn first_location(arena: Allocator, io: std.Io, text: []const u8, cwd: []const u8) error{OutOfMemory}![]const u8 {
+    if (cwd.len == 0) return "";
+    const out = text[0 .. std.mem.find(u8, text, CONTEXT_HEAD) orelse text.len];
+    const root = try std.fs.path.resolveAlloc(arena, &.{cwd});
+    var words = std.mem.tokenizeAny(u8, out, " \t\n\r\"'`<>[]{},;|=");
+    while (words.next()) |raw| {
+        const word = std.mem.trimStart(u8, raw, "(");
+        const found = location_of(word) orelse continue;
+        const full = try std.fs.path.resolveAlloc(arena, &.{ root, found.path });
+        if (!(std.mem.startsWith(u8, full, root) and full.len > root.len + 1 and std.fs.path.isSep(full[root.len]))) continue;
+        const stat = std.Io.Dir.cwd().statFile(io, full, .{}) catch continue;
+        if (stat.kind != .file) continue;
+        return std.fmt.allocPrint(arena, "{s}:{d}", .{ full[root.len + 1 ..], found.line });
+    }
+    return "";
+}
+
+const Location = struct { path: []const u8, line: u64 };
+
+/// The first split at ':' or '(' whose path is not empty and whose line is a number above 0.
+fn location_of(word: []const u8) ?Location {
+    var at: usize = 1;
+    while (at < word.len) : (at += 1) {
+        if (word[at] != ':' and word[at] != '(') continue;
+        var end = at + 1;
+        while (end < word.len and std.ascii.isDigit(word[end])) end += 1;
+        if (end == at + 1) continue;
+        const number = std.fmt.parseInt(u64, word[at + 1 .. end], 10) catch continue;
+        if (number > 0) return .{ .path = word[0..at], .line = number };
+    }
+    return null;
+}
+
+fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn contains(list: []const []u8, text: []const u8) bool {
+    for (list) |item| if (eql(item, text)) return true;
+    return false;
+}
+
+/// A Lua string literal in double quotes.
+fn quote(w: *Writer, text: []const u8) Writer.Error!void {
+    try w.writeByte('"');
+    for (text) |c| switch (c) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        '\t' => try w.writeAll("\\t"),
+        else => try w.writeByte(c),
+    };
+    try w.writeByte('"');
+}
+
+// Tests
+
+const testing = std.testing;
+
+fn run_steps(state: *State, arena: Allocator, ops: []const Op) !void {
+    for (ops) |op| try state.step(arena, op);
+}
+
+test "guide phase: each phase comes from the changes and the verifications" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state: State = .init(testing.allocator);
+    defer state.deinit();
+    const fail: Op = .{ .kind = .verify, .failed = true, .key = "bash ./test.sh pkg", .text = "./test.sh pkg" };
+    const pass: Op = .{ .kind = .verify, .key = "bash ./test.sh pkg", .text = "./test.sh pkg" };
+    const edit: Op = .{ .kind = .mutation };
+    // A failing baseline before a change is data, not a fix loop.
+    try state.step(arena, fail);
+    try testing.expect(!state.mutated and state.phase == .none and state.fail_key.len == 0);
+    try state.step(arena, edit);
+    try testing.expectEqual(Phase.changed, state.phase);
+    try state.step(arena, fail);
+    try testing.expectEqual(Phase.failed, state.phase);
+    // The same failure without a fix between: still a plain failure.
+    try state.step(arena, fail);
+    try testing.expectEqual(Phase.failed, state.phase);
+    // The same key fails again after a fix, with no location both times: the hard step.
+    try run_steps(&state, arena, &.{ edit, fail });
+    try testing.expectEqual(Phase.hard, state.phase);
+    var at3 = fail;
+    at3.loc = "src/a.zig:3";
+    var at9 = fail;
+    at9.loc = "src/a.zig:9";
+    // After a fix the same key fails at the next error: iterative fixing.
+    try run_steps(&state, arena, &.{ edit, at3, edit, at9 });
+    try testing.expectEqual(Phase.failed, state.phase);
+    // After a fix the same key fails at the same first location: the hard step.
+    try run_steps(&state, arena, &.{ edit, at9 });
+    try testing.expectEqual(Phase.hard, state.phase);
+    var other = fail;
+    other.key = "bash ./test.sh other";
+    try run_steps(&state, arena, &.{ edit, other });
+    try testing.expectEqual(Phase.failed, state.phase);
+    // No done key and no declared check: never done.
+    try run_steps(&state, arena, &.{ edit, pass });
+    try testing.expectEqual(Phase.checked, state.phase);
+    try state.set(&state.done_key, "./test.sh");
+    try run_steps(&state, arena, &.{ edit, pass });
+    try testing.expectEqual(Phase.done, state.phase);
+    // A wider pass after done stays done.
+    var wide = pass;
+    wide.text = "./build.sh";
+    wide.key = "bash ./build.sh";
+    try state.step(arena, wide);
+    try testing.expectEqual(Phase.done, state.phase);
+    // With a done key, a pass that is not it is only checked.
+    try run_steps(&state, arena, &.{ edit, wide });
+    try testing.expectEqual(Phase.checked, state.phase);
+    try state.set(&state.done_key, "");
+    var compile: Op = .{ .kind = .verify, .compile = true, .key = "check {}", .text = "{}" };
+    // A passing compile check is not the done check: still changing.
+    try run_steps(&state, arena, &.{ edit, compile });
+    try testing.expectEqual(Phase.changed, state.phase);
+    compile.failed = true;
+    try state.step(arena, compile);
+    try testing.expectEqual(Phase.failed, state.phase);
+    // It passes again: back to the edits.
+    compile.failed = false;
+    try state.step(arena, compile);
+    try testing.expectEqual(Phase.changed, state.phase);
+}
+
+test "guide phase: a declared run is done only when its scope names each changed folder" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state: State = .init(testing.allocator);
+    defer state.deinit();
+    const edit_a: Op = .{ .kind = .mutation, .path = "src/a/x.c" };
+    const edit_top: Op = .{ .kind = .mutation, .path = "main.c" };
+    const run = struct {
+        fn of(scope: []const u8) Op {
+            return .{ .kind = .verify, .declared = true, .key = scope, .text = "tests{}", .scope = scope };
+        }
+    }.of;
+    // A runner's command, but the project declares none.
+    try run_steps(&state, arena, &.{ edit_a, run("./test.sh src/a") });
+    try testing.expectEqual(Phase.checked, state.phase);
+    state.declared = true;
+    try run_steps(&state, arena, &.{ edit_a, run("./test.sh src/b") });
+    try testing.expectEqual(Phase.checked, state.phase);
+    try run_steps(&state, arena, &.{ edit_a, run("zig build test ./src/a/") });
+    try testing.expectEqual(Phase.done, state.phase);
+    // main.c's folder is not in the scope; "." covers it.
+    try run_steps(&state, arena, &.{ edit_top, run("./test.sh src/a") });
+    try testing.expectEqual(Phase.checked, state.phase);
+    try run_steps(&state, arena, &.{ edit_top, run("{\"args\":[\"src/a\",\".\"]}") });
+    try testing.expectEqual(Phase.done, state.phase);
+    // The done key passes whatever its scope.
+    try state.set(&state.done_key, "./test.sh");
+    try run_steps(&state, arena, &.{ edit_top, .{ .kind = .verify, .key = "k", .text = "./test.sh" } });
+    try testing.expectEqual(Phase.done, state.phase);
+    // A change without a known file: no scope covers it.
+    try run_steps(&state, arena, &.{ .{ .kind = .mutation }, run("./test.sh src/a .") });
+    try testing.expect(state.unknown);
+    try testing.expectEqual(Phase.checked, state.phase);
+}
+
+test "guide phase: each phase's line names the files, the verification and the failure" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state: State = .init(testing.allocator);
+    defer state.deinit();
+    state.phase = .explore;
+    try testing.expectEqualStrings(TEXT.get(.explore), try state.line(arena));
+    try state.step(arena, .{ .kind = .mutation, .path = "src/b.zig" });
+    try testing.expectEqualStrings("Changed since the last verification: src/b.zig. Next, one call that verifies and reads a failure in the same script:\nlocal r = steps{{\"tests\", \"<the project's test command>\"}}\nif not r.ok then text(r); text(tools.read{path=\"src/b.zig\", offset=<first failing line - 5>, limit=11}) end\n" ++ WHY ++ WHY_EXPECT ++ ".", try state.line(arena));
+    state.declared = true;
+    try state.step(arena, .{ .kind = .verify, .failed = true, .key = "k", .loc = "src/b.zig:4" });
+    try testing.expectEqualStrings("The verification failed at src/b.zig:4 after the edits of src/b.zig. Next, one call: fix from this output, then rerun the same verification and the wider one only if it passes:\n<the fix>\nlocal r = tests{<the tests that cover the changed files>}\nif not r.ok then text(r) return end\n" ++ WHY ++ WHY_EXPECT ++ ".", try state.line(arena));
+    for ([_][]const u8{ "a.zig", "c.zig", "d.zig" }) |path| try state.step(arena, .{ .kind = .mutation, .path = path });
+    try state.step(arena, .{ .kind = .verify, .key = "k" });
+    try testing.expectEqualStrings("A verification passed after the last edit of src/b.zig, a.zig, c.zig and 1 more. If it covers the request, answer; else run the one that does, once.", try state.line(arena));
+    try state.read_done(arena, &.{"Plan.\nDone when: `zig build test -Dfilter=b`."});
+    try testing.expectEqualStrings("zig build test -Dfilter=b", state.done_call);
+    try state.step(arena, .{ .kind = .mutation });
+    try state.step(arena, .{ .kind = .verify, .key = "k", .text = "zig build test  -Dfilter=b" });
+    try testing.expectEqualStrings("Done: zig build test -Dfilter=b passed after the last edit of src/b.zig, a.zig, c.zig and 1 more, and files a command changed. Next: the steps the request still asks for, then answer; a wider run repeats a passed check and costs a round trip.", try state.line(arena));
+}
+
+test "guide phase: a done line names a call, never prose" {
+    try testing.expectEqualStrings("check{paths={\"src\"}}", done_call("Done when: check{paths={\"src\"}} passes and more"));
+    try testing.expectEqualStrings("tests{names={\"a(\"}}", done_call("x\nDone when: tests{names={\"a(\"}}\ny"));
+    try testing.expectEqualStrings("make test", done_call("Done when: `make test.`"));
+    try testing.expectEqualStrings("", done_call("Done when: the coord tests pass"));
+    try testing.expectEqualStrings("", done_call("Done when: check{paths="));
+    try testing.expectEqualStrings("", done_call("no line"));
+}
+
+test "guide phase: ops of edits, shell commands and checks" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const edit = try op_of(arena, "/p", "edit", "{\"path\":\"/p/./src/a.zig\"}", false);
+    try testing.expectEqual(OpKind.mutation, edit.kind);
+    try testing.expectEqualStrings("src/a.zig", edit.path);
+    try testing.expectEqual(OpKind.other, (try op_of(arena, "/p", "edit", "{\"path\":\"src/a.zig\"}", true)).kind);
+    try testing.expectEqual(OpKind.other, (try op_of(arena, "/p", "write", "{\"path\":\"/tmp/a.zig\"}", false)).kind);
+    const bash = try op_of(arena, "/p", "bash", "{\"command\":\"make -C /p/src\"}", true);
+    try testing.expect(bash.kind == .verify and bash.failed);
+    try testing.expectEqualStrings("bash make -C /p/src", bash.key);
+    try testing.expectEqualStrings("make -C src", bash.scope);
+    // A passing pipeline says nothing of the stage that verifies; a failing one still fails.
+    try testing.expectEqual(OpKind.other, (try op_of(arena, "/p", "bash", "{\"command\":\"make | tail\"}", false)).kind);
+    try testing.expectEqual(OpKind.verify, (try op_of(arena, "/p", "bash", "{\"command\":\"make || true\"}", false)).kind);
+    try testing.expectEqual(OpKind.verify, (try op_of(arena, "/p", "bash", "{\"command\":\"set -o pipefail; make | tail\"}", false)).kind);
+    try testing.expectEqual(OpKind.verify, (try op_of(arena, "/p", "bash", "{\"command\":\"grep 'a|b' x\"}", false)).kind);
+    try testing.expect((try op_of(arena, "/p", "check", "{}", false)).compile);
+    try testing.expectEqual(OpKind.other, (try op_of(arena, "/p", "read", "{}", true)).kind);
+}
+
+test "guide phase: the first location is a file under the folder" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.zig", .data = "x\n" });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const text = try std.fmt.allocPrint(arena, "error at none.zig:3\n{s}/src/a.zig:12:5: error: x\nsrc/a.zig:2", .{cwd});
+    try testing.expectEqualStrings("src/a.zig:12", try first_location(arena, testing.io, text, cwd));
+    try testing.expectEqualStrings("src/a.zig:7", try first_location(arena, testing.io, "panic (src/a.zig(7): no", cwd));
+    try testing.expectEqualStrings("", try first_location(arena, testing.io, CONTEXT_HEAD ++ "\nsrc/a.zig:1", cwd));
+    try testing.expectEqualStrings("", try first_location(arena, testing.io, "../a.zig:1 src/a.zig:0", cwd));
+}

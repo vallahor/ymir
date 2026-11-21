@@ -51,8 +51,6 @@ const Gap = enum {
     failure_hint,
     /// The texts of the harness tools in codemode (read, grep, edit, write, bash).
     tool_text,
-    /// Outlines, symbols and enclosing names of `.odin` files: the server has no Odin grammar.
-    odin_grammar,
     /// Bytes that are not UTF-8 become U+FFFD.
     utf8,
 };
@@ -60,46 +58,7 @@ const Gap = enum {
 /// The cases that wait for a gap: a listed case that fails counts as "later", a listed case that
 /// passes fails the test, so the list only shrinks.
 const LATER = std.StaticStringMap(Gap).initComptime(.{
-    .{ "empty", .guide_phase },
-    .{ "text_string", .guide_phase },
-    .{ "text_values", .guide_phase },
-    .{ "text_toon", .guide_phase },
-    .{ "text_mixed_array", .guide_phase },
-    .{ "print_console", .guide_phase },
-    .{ "return_only", .guide_phase },
-    .{ "text_and_return", .guide_phase },
-    .{ "text_non_utf8", .utf8 },
-    .{ "read_page", .guide_phase },
-    .{ "read_range", .odin_grammar },
-    .{ "read_past_end", .tool_text },
-    .{ "read_long_line", .tool_text },
-    .{ "read_outline", .odin_grammar },
-    .{ "read_outline_folder", .odin_grammar },
-    .{ "read_symbol", .odin_grammar },
-    .{ "read_missing", .tool_text },
-    .{ "grep_default", .odin_grammar },
-    .{ "grep_text_search", .tool_text },
-    .{ "grep_none", .tool_text },
-    .{ "grep_literal_hint", .tool_text },
-    .{ "grep_plain", .tool_text },
-    .{ "grep_context", .odin_grammar },
-    .{ "grep_definition", .odin_grammar },
-    .{ "find", .guide_phase },
-    .{ "find_limit", .guide_phase },
-    .{ "ls", .guide_phase },
-    .{ "bash", .guide_phase },
     .{ "bash_exit", .tool_text },
-    .{ "edit", .tool_text },
-    .{ "write_new", .tool_text },
-    .{ "edit_then_read", .tool_text },
-    .{ "syntax_error", .failure_hint },
-    .{ "script_error", .failure_hint },
-    .{ "unknown_global", .failure_hint },
-    .{ "tool_error", .tool_text },
-    .{ "expect_fail", .guide_phase },
-    .{ "bash_secret", .guide_phase },
-    .{ "big_output", .tool_text },
-    .{ "tool_error_caught", .guide_phase },
 });
 
 fn git(io: std.Io, cwd: []const u8, args: []const []const u8) !void {

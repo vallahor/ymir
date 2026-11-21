@@ -87,6 +87,7 @@ pub const TreeFinder = struct {
         .note = note_entry,
         .language = language_entry,
         .knows = knows_entry,
+        .parses = parses_entry,
     };
 
     pub fn deinit(tree_finder: *TreeFinder) void {
@@ -281,6 +282,14 @@ pub const TreeFinder = struct {
         return store.has_installed(extension);
     }
 
+    fn parses_entry(context: *anyopaque, path: []const u8, data: []const u8) bool {
+        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+        const grammar = tree_finder.grammar_of(path) orelse return false;
+        const parsed = tree_finder.open(grammar, data) orelse return false;
+        tree_finder.close(parsed);
+        return true;
+    }
+
     fn note_entry(context: *anyopaque, path: []const u8) ?[]const u8 {
         const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
         const store = tree_finder.store orelse return null;
@@ -314,6 +323,8 @@ const Item = struct {
     name_end: u32,
     first_row: u32,
     last_row: u32,
+    /// The first row of the comments right above the item; `first_row` when none.
+    doc_row: u32,
     kind: DefKind,
 
     fn before(_: void, a: Item, b: Item) bool {
@@ -403,8 +414,31 @@ fn item_of(arena: Allocator, kinds: *KindMemo, captures: []const ts.QueryCapture
         .name_end = name_end,
         .first_row = start_point.row,
         .last_row = last_row,
+        .doc_row = doc_row(node),
         .kind = try kind_of(arena, kinds, declaration),
     };
+}
+
+/// The comment nodes above one item that `doc_row` follows at most.
+const DOC_COMMENTS_MAX: u32 = 256;
+
+/// The first row of `node` with the comments right above it: a blank line ends them, and a
+/// comment that ends a code line is not one of them.
+fn doc_row(node: ts.Node) u32 {
+    var row = ts.ts_node_start_point(node).row;
+    var current = node;
+    var steps: u32 = 0;
+    while (steps < DOC_COMMENTS_MAX) : (steps += 1) {
+        const previous = ts.ts_node_prev_sibling(current);
+        if (ts.ts_node_is_null(previous)) break;
+        if (std.mem.find(u8, ts.kind(previous), "comment") == null) break;
+        if (ts.ts_node_end_point(previous).row + 1 < row) break;
+        const before = ts.ts_node_prev_sibling(previous);
+        if (!ts.ts_node_is_null(before) and ts.ts_node_end_point(before).row == ts.ts_node_start_point(previous).row) break;
+        row = ts.ts_node_start_point(previous).row;
+        current = previous;
+    }
+    return row;
 }
 
 /// The nearest declaration above a leaf item (a destructured or grouped name), else the leaf.
@@ -490,6 +524,7 @@ fn nest(arena: Allocator, items: []const Item, data: []const u8) Allocator.Error
             .kind = kind,
             .first = item.first_row + 1,
             .last = item.last_row + 1,
+            .doc = item.first_row - @min(item.doc_row, item.first_row),
         });
     }
     return out.items;

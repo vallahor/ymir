@@ -26,5 +26,8 @@ fn run(context: *anyopaque, arena: std.mem.Allocator, call: tools_module.Call, s
     const harness: *Harness = @ptrCast(@alignCast(context));
     const kind = catalog.kind_of(call.name) orelse return .{ .text = "no such tool", .is_error = true };
     const result = harness.run(arena, kind, call.args_json, false, stop);
-    return .{ .text = result.text, .is_error = result.failed };
+    if (result.nav.len == 0) return .{ .text = result.text, .is_error = result.failed };
+    // Without memory for the navigation line, the text goes without it.
+    const text = std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, result.text, "\n"), "\n", result.nav }) catch result.text;
+    return .{ .text = text, .is_error = result.failed };
 }

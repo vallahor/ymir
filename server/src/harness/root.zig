@@ -23,6 +23,8 @@ test {
     _ = spill;
     _ = procs;
     _ = bash;
+    _ = @import("missing.zig");
+    _ = @import("hit_role.zig");
     _ = @import("procs_test.zig");
     _ = @import("harness_test.zig");
 }

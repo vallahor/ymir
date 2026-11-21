@@ -23,6 +23,7 @@ const value = @import("../lua/value.zig");
 const eval = @import("../lua/eval.zig");
 const lib = @import("../lua/lib.zig");
 const json = @import("../lua/json.zig");
+const support_json = @import("../lua/support/json.zig");
 const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
@@ -47,6 +48,7 @@ const NIL = value.NIL;
 pub const Catalog = catalog_module.Catalog;
 pub const Tool = catalog_module.Tool;
 pub const Result = catalog_module.Result;
+pub const Nested = catalog_module.Nested;
 
 /// A script over this many bytes is refused before the parse.
 pub const SOURCE_MAX: usize = ast_module.SOURCE_MAX;
@@ -137,6 +139,10 @@ const Runner = struct {
     returned: []const u8 = "",
     err: []const u8 = "",
     calls: std.ArrayList(Call) = .empty,
+    /// The calls for the agent's guide, in run order.
+    nested: std.ArrayList(catalog_module.Nested) = .empty,
+    /// The gate refused the last call.
+    gate_refused: bool = false,
     /// The tool whose error ended the run, and that error.
     failed_tool: []const u8 = "",
     failed_err: []const u8 = "",
@@ -160,7 +166,12 @@ const Runner = struct {
     calls_limit: bool = false,
     /// The top-level statements of the script, for the failure summary; empty: not known.
     statements: []const failure_module.Stmt = &.{},
+    /// The navigation lines of the calls, each once, at most NAV_LINES_MAX: after the output.
+    navs: std.ArrayList([]const u8) = .empty,
 };
+
+/// The navigation lines one run shows.
+const NAV_LINES_MAX: usize = 4;
 
 /// The bytes store takes in one run, keys and values.
 const STORE_BYTES_MAX: usize = 4 << 20;
@@ -370,11 +381,15 @@ fn host_out(context: *anyopaque, kind: lua_host.Kind, text: []const u8) std.Io.W
     };
 }
 
-fn keep_out(runner: *Runner, kind: lua_host.Kind, text: []const u8) Allocator.Error!void {
+fn keep_out(runner: *Runner, kind: lua_host.Kind, raw: []const u8) Allocator.Error!void {
+    // The text goes to the model as JSON text: bytes that are not UTF-8 become U+FFFD here,
+    // once. The error stays raw until the report: a tool's error is compared whole.
+    const text = if (kind == .err) raw else try support_json.valid_utf8(runner.arena, raw) orelse raw;
     switch (kind) {
+        // Printed values join with one newline; a value's own final newline stays.
         .text => {
+            if (runner.texts.items.len > 0) try runner.texts.append(runner.arena, '\n');
             try runner.texts.appendSlice(runner.arena, text);
-            try runner.texts.append(runner.arena, '\n');
         },
         .console => {
             try runner.console.appendSlice(runner.arena, text);
@@ -534,6 +549,15 @@ fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     return give_result(ev, runner, tool.name, result, form);
 }
 
+/// Keeps a call's navigation line for the end of the run: once, and while there is room.
+fn keep_nav(runner: *Runner, nav: []const u8) Allocator.Error!void {
+    if (runner.navs.items.len >= NAV_LINES_MAX) return;
+    for (runner.navs.items) |kept| {
+        if (std.mem.eql(u8, kept, nav)) return;
+    }
+    try runner.navs.append(runner.arena, try runner.arena.dupe(u8, nav));
+}
+
 /// One catalog call of the script or of a helper: the outcome gate before an effect, the call
 /// limit, the stop, the call, and its line in the "already ran" list.
 fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool, effect: catalog_module.Effect, expect: Expect) LuaFailure!Result {
@@ -549,6 +573,7 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     try eval.check_stop(ev, 0);
     var traced: ?u32 = null;
     if (runner.trace) |*t| traced = try t.call_start(runner.arena, at_of(ev), name, try call_path(runner.arena, args_json), effect == .read);
+    runner.gate_refused = false;
     const result = try call_catalog(ev, runner, name, args_json, structured);
     if (traced) |i| {
         const t = &runner.trace.?;
@@ -556,13 +581,23 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
         if (result.failed and expect != .ok) t.expected(i);
     }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
+    if (result.nav.len > 0) try keep_nav(runner, result.nav);
+    const owned_name = try runner.arena.dupe(u8, name);
     try runner.calls.append(runner.arena, .{
-        .name = try runner.arena.dupe(u8, name),
+        .name = owned_name,
         .what = try call_what(runner.arena, args_json),
         .failed = result.failed,
         .read = effect == .read,
         .stmt = ev.stmt_index,
         .path = try call_path(runner.arena, args_json),
+    });
+    const searched = std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "scout");
+    try runner.nested.append(runner.arena, .{
+        .name = owned_name,
+        .args_json = try runner.arena.dupe(u8, args_json),
+        .text = if (result.failed or searched) try runner.arena.dupe(u8, result.text) else "",
+        .failed = result.failed,
+        .refused = runner.gate_refused,
     });
     return result;
 }
@@ -820,7 +855,10 @@ fn args_value(ev: *Eval, v: Value, depth: u32) LuaFailure!Value {
 fn call_catalog(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool) LuaFailure!Result {
     if (runner.options.gate) |gate| {
         const refused = try gate.check(gate.context, ev.arena, name, args_json);
-        if (refused.len > 0) return .{ .text = refused, .failed = true };
+        if (refused.len > 0) {
+            runner.gate_refused = true;
+            return .{ .text = refused, .failed = true };
+        }
     }
     if (!runner.effect_ran) {
         for (runner.options.prefetched) |*call| {
@@ -1176,8 +1214,7 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     const code_bytes = source.len;
     const arena = runner.arena;
     var w: std.ArrayList(u8) = .empty;
-    // Each text ends with the line end keep_out added: the texts are joined by "\n".
-    const texts = if (std.mem.endsWith(u8, runner.texts.items, "\n")) runner.texts.items[0 .. runner.texts.items.len - 1] else runner.texts.items;
+    const texts = runner.texts.items;
     const console = std.mem.trimEnd(u8, runner.console.items, "\n");
     try part(&w, arena, "", texts);
     try part(&w, arena, "console", console);
@@ -1196,7 +1233,8 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
                 try part(&w, arena, try std.fmt.allocPrint(arena, "tool error: {s}", .{runner.failed_tool}), runner.err);
             } else {
                 line = error_line(runner.err);
-                try part(&w, arena, runner.failure_head, if (runner.err.len > 0) runner.err else "the script failed");
+                const message = try support_json.valid_utf8(arena, runner.err) orelse runner.err;
+                try part(&w, arena, runner.failure_head, if (message.len > 0) message else "the script failed");
             }
             // A note of the error may hold its own hint and quote its line already.
             if (std.mem.find(u8, runner.err, "\nhint: ") == null) {
@@ -1223,8 +1261,13 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
         },
         .stopped => try part(&w, arena, "stopped", "cancelled"),
     }
+    // The trace comes before the navigation lines: they point past the run.
     if (runner.trace) |*t| try part(&w, arena, "", try t.text(arena, ending));
-    const text = if (w.items.len == 0) "(no output)" else w.items;
+    var text: []const u8 = if (w.items.len == 0) "(no output)" else w.items;
+    if (runner.navs.items.len > 0) {
+        const navs = try std.mem.join(arena, "\n", runner.navs.items);
+        text = try std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, text, "\n"), "\n", navs });
+    }
     const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d}}}", .{ runner.calls.items.len, code_bytes, text.len, line });
-    return .{ .text = text, .details_json = details, .failed = end != .done };
+    return .{ .text = text, .details_json = details, .failed = end != .done, .nested = runner.nested.items };
 }

@@ -332,7 +332,7 @@ const HarnessView = struct {
         const view: *HarnessView = @ptrCast(@alignCast(context));
         if (@backingInt(id) & REFUSED_BIT != 0) return .{ .text = REFUSED_TEXT, .failed = true };
         const result = try view.inner.wait(@fromBackingInt(@intCast(@backingInt(id))), arena);
-        return .{ .text = result.text, .details_json = result.details_json, .failed = result.failed };
+        return .{ .text = result.text, .details_json = result.details_json, .failed = result.failed, .nav = result.nav };
     }
 };
 
@@ -832,10 +832,10 @@ test "session catalog: plugin calls in a codemode script pass the policy gate on
         .root = base,
     });
     defer host.deinit();
-    try testing.expectEqual(@as(?[]const u8, null), try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" })));
-    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .trust));
-    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .enable));
-    try testing.expectEqual(@as(?[]const u8, null), try host.reload(arena));
+    try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" }), null);
+    try host.set(arena, "demo", .trust, null);
+    try host.set(arena, "demo", .enable, null);
+    try host.reload(arena, null);
 
     var clock: FakeClock = .{ .wall = 5 };
     const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"mcp demo/greet\"},{\"ask\":\"mcp demo/write\"},{\"deny\":\"mcp demo/fetch\",\"why\":\"no web tools\"}]}"}, .{ .workspace = "/p", .project = "/p" });
@@ -896,10 +896,10 @@ test "session catalog: the plugin tool list follows a reload" {
     defer plugins.deinit();
     const catalog = plugins.catalog();
     try testing.expectEqual(EchoCatalog.TOOLS.len, catalog.list().len);
-    try testing.expectEqual(@as(?[]const u8, null), try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" })));
-    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .trust));
-    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .enable));
-    try testing.expectEqual(@as(?[]const u8, null), try host.reload(arena));
+    try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" }), null);
+    try host.set(arena, "demo", .trust, null);
+    try host.set(arena, "demo", .enable, null);
+    try host.reload(arena, null);
     const listed = catalog.list();
     try testing.expectEqual(EchoCatalog.TOOLS.len + 3, listed.len);
     try testing.expectEqualStrings("plugin__demo__greet", listed[1].name);
@@ -965,10 +965,10 @@ fn demo_host(tmp: *std.testing.TmpDir, arena: Allocator) !*plugin_host.Host {
         .root = base,
     });
     errdefer host.deinit();
-    try testing.expectEqual(@as(?[]const u8, null), try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" })));
-    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .trust));
-    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .enable));
-    try testing.expectEqual(@as(?[]const u8, null), try host.reload(arena));
+    try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" }), null);
+    try host.set(arena, "demo", .trust, null);
+    try host.set(arena, "demo", .enable, null);
+    try host.reload(arena, null);
     return host;
 }
 
@@ -1014,10 +1014,10 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     try testing.expectEqualStrings("codemode ", try schema_names(arena, tools.schemas()));
 
     // The reload that publishes the plugin adds its tools before codemode.
-    try testing.expectEqual(@as(?[]const u8, null), try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" })));
-    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .trust));
-    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .enable));
-    try testing.expectEqual(@as(?[]const u8, null), try host.reload(arena));
+    try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" }), null);
+    try host.set(arena, "demo", .trust, null);
+    try host.set(arena, "demo", .enable, null);
+    try host.reload(arena, null);
     try testing.expectEqualStrings("plugin__demo__greet plugin__demo__write plugin__demo__fetch codemode ", try schema_names(arena, tools.schemas()));
 
     var stop: std.atomic.Value(bool) = .init(false);
@@ -1038,8 +1038,8 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     try testing.expectEqual(@as(u32, 0), echo.count);
 
     // The reload that drops the plugin drops its tools.
-    try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .disable));
-    try testing.expectEqual(@as(?[]const u8, null), try host.reload(arena));
+    try host.set(arena, "demo", .disable, null);
+    try host.reload(arena, null);
     try testing.expectEqualStrings("codemode ", try schema_names(arena, tools.schemas()));
 }
 

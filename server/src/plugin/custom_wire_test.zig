@@ -23,13 +23,9 @@ const Fixture = struct {
         fixture.* = .{ .arena = .init(testing.allocator), .runtime = runtime };
         errdefer fixture.arena.deinit();
         const scratch = fixture.arena.allocator();
-        const why = switch (runtime) {
-            .lua => try fixture.lua.load(testing.allocator, scratch, "plugin.lua", @embedFile("custom_wire_lua"), config, null),
-            .native => try fixture.native.load(testing.allocator, scratch, test_options.custom_wire_native, config),
-        };
-        if (why) |text| {
-            std.debug.print("{s}\n", .{text});
-            return error.TestUnexpectedResult;
+        switch (runtime) {
+            .lua => try fixture.lua.load(testing.allocator, scratch, "plugin.lua", @embedFile("custom_wire_lua"), config, null, null),
+            .native => try fixture.native.load(testing.allocator, scratch, test_options.custom_wire_native, config, null),
         }
     }
 
@@ -58,16 +54,23 @@ fn stream_text(runtime: Runtime, bytes: []const []const u8) ![]u8 {
     var stream: custom_wire.Stream = try .init(testing.allocator, fixture.plugin(), "custom-wire", .ndjson, &.{"lookup"});
     defer stream.deinit();
     var events: std.ArrayList(@import("../providers/types.zig").Event) = .empty;
-    var failure: ?[]const u8 = null;
+    var failed: custom_wire.Diagnostics = .{};
+    var failure: ?custom_wire.StreamError = null;
     for (bytes) |chunk| {
-        failure = try stream.push(arena, chunk, &events);
+        stream.push(arena, chunk, &events, &failed) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |stream_error| failure = stream_error,
+        };
         if (failure != null) break;
     }
-    if (failure == null) failure = try stream.finish(arena, &events);
+    if (failure == null) stream.finish(arena, &events, &failed) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |stream_error| failure = stream_error,
+    };
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     errdefer out.deinit();
     for (events.items) |event| try out.writer.print("{f}\n", .{event});
-    if (failure) |why| try out.writer.print("failed: {s}\n", .{why});
+    if (failure) |err| try out.writer.print("failed: {s}\n", .{custom_wire.describe(err, failed)});
     return out.toOwnedSlice();
 }
 
@@ -338,7 +341,7 @@ test "plugin hello_c: the C example built from the header registers its tool" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var plugin: native_plugin.NativePlugin = undefined;
-    try testing.expectEqual(@as(?[]const u8, null), try plugin.load(testing.allocator, arena.allocator(), test_options.hello_c, "{}"));
+    try plugin.load(testing.allocator, arena.allocator(), test_options.hello_c, "{}", null);
     defer plugin.deinit();
     const parsed = try descriptor.parse_batch(arena.allocator(), (try plugin.invoke(arena.allocator(), "register", "{}")).text);
     try testing.expectEqualStrings("greet", parsed.descriptors[0].tool.id);
@@ -348,7 +351,7 @@ test "plugin hello_c: the C example's tool answers" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var plugin: native_plugin.NativePlugin = undefined;
-    _ = try plugin.load(testing.allocator, arena.allocator(), test_options.hello_c, "{}");
+    try plugin.load(testing.allocator, arena.allocator(), test_options.hello_c, "{}", null);
     defer plugin.deinit();
     try testing.expectEqualStrings("{\"text\":\"hello, Ada\"}", (try plugin.invoke(arena.allocator(), "tool.greet", "{\"name\":\"Ada\"}")).text);
 }

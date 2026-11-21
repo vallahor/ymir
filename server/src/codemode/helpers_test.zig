@@ -49,6 +49,16 @@ const RULES = [_]Rule{
     .{ .name = "read", .has = "\"region\":90", .text = "a.zig:90 is outside every definition", .failed = true },
     .{ .name = "read", .has = "\"path\":\"src\"", .text = "summary: 2 definitions in 2 files under src", .details = "{\"path\":\"src\",\"items\":[{\"path\":\"src/a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0},{\"path\":\"src/b.zig\",\"name\":\"beta\",\"kind\":\"function\",\"first\":1,\"last\":3,\"depth\":0}]}" },
     .{ .name = "read", .has = "\"outline\":true", .text = "summary: 3 definitions in a.zig (7 lines, zig)", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"S\",\"kind\":\"struct\",\"first\":1,\"last\":3,\"depth\":0},{\"path\":\"a.zig\",\"name\":\"go\",\"kind\":\"method\",\"first\":2,\"last\":2,\"depth\":1},{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
+    // refs{name='go', path='skip'}: one parsed file and six files refs cannot parse.
+    .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"skip\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"fn go() u32 {\",\"def\":{\"name\":\"go\",\"kind\":\"function\",\"first\":2,\"last\":4,\"signature\":\"fn go() u32\"}}],\"outside\":[],\"unparsed\":[\"s1.txt\",\"s2.txt\",\"s3.txt\",\"s4.txt\",\"s5.txt\",\"s6.txt\"],\"truncated\":false}" },
+    .{ .name = "grep", .has = "\"limit\":5000,\"path\":\"skip\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"fn go() u32 {\"},{\"path\":\"s1.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s2.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s3.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s4.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s5.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s6.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s1.txt\",\"line\":2,\"col\":1,\"text\":\"go\"}],\"truncated\":false}" },
+    // refs{name='go', path='one'}: one file refs cannot parse.
+    .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"one\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":3,\"col\":5,\"text\":\"go\"}],\"outside\":[],\"unparsed\":[\"bin.zig\"],\"truncated\":false}" },
+    .{ .name = "grep", .has = "\"limit\":5000,\"path\":\"one\"", .details = "{\"items\":[{\"path\":\"bin.zig\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"a.zig\",\"line\":3,\"col\":5,\"text\":\"go\"}],\"truncated\":false}" },
+    // refs{name='go', path='nest'}: a definition row, and a call on the first line of another
+    // definition.
+    .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"nest\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"signature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":5,\"col\":19,\"text\":\"fn alpha() void { go(); }\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":5,\"signature\":\"fn alpha() void\"}}],\"outside\":[],\"unparsed\":[],\"truncated\":false}" },
+    .{ .name = "grep", .has = "\"limit\":5000,\"path\":\"nest\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\"},{\"path\":\"a.zig\",\"line\":5,\"col\":19,\"text\":\"fn alpha() void { go(); }\"}],\"truncated\":false}" },
     // refs{name='go'}: the word grep, then the same grep with expand=definition.
     .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"signature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    S.go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"signature\":\"fn alpha() void\"}}],\"outside\":[\"b.zig:1:const x = go;\"],\"truncated\":false}" },
     .{ .name = "grep", .has = "\"limit\":5000", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\"},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    S.go();\"},{\"path\":\"b.zig\",\"line\":1,\"col\":11,\"text\":\"const x = go;\"}],\"truncated\":false}" },
@@ -77,7 +87,17 @@ const RULES = [_]Rule{
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 
+/// The grep answer of refs{name='go', path='many'}: 2001 uses in a.zig, one in b.zig.
+fn many_uses(arena: Allocator) Allocator.Error!Result {
+    var details: std.ArrayList(u8) = .empty;
+    try details.appendSlice(arena, "{\"items\":[");
+    for (1..2002) |line| try details.print(arena, "{{\"path\":\"a.zig\",\"line\":{d},\"col\":1,\"text\":\"go\"}},", .{line});
+    try details.appendSlice(arena, "{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"outside\":[],\"unparsed\":[],\"truncated\":false}");
+    return .{ .text = "", .details_json = details.items };
+}
+
 fn answer(arena: Allocator, name: []const u8, args: []const u8) Allocator.Error!Result {
+    if (std.mem.eql(u8, name, "grep") and std.mem.find(u8, args, "\"path\":\"many\"") != null) return many_uses(arena);
     if (std.mem.eql(u8, name, "read") and std.mem.find(u8, args, "\"big.json\"") != null) {
         const content = try arena.alloc(u8, file_helpers.READ_WHOLE_MAX + 1);
         @memset(content, '1');
@@ -306,6 +326,40 @@ test "codemode helpers: refs lists each use with its kind and definition, and su
         // The structured fields: the files searched, none skipped, a complete search.
         .{ .source = "local r = refs{name='go', path='src'} return r.files..' '..#r.skipped..' '..tostring(r.partial)", .text = "2 0 false" },
         .{ .source = "return select(2, pcall(refs, {path='src'}))", .text = "refs: name is required; fields: name, path" },
+    });
+}
+
+test "codemode helpers: refs names the files it cannot parse and leaves out their rows" {
+    try expect_cases(&.{
+        // At most 5 paths, then " …"; a skipped file makes the search partial.
+        .{
+            .source = "local r = refs{name='go', path='skip'} return tostring(r)",
+            .text = "refs of go (tree-sitter, by name): 1 in 1 of 7 files; reference scan unavailable, not searched: s1.txt, s2.txt, s3.txt, s4.txt, s5.txt …; partial search, not proof of absent references; use a configured LSP for semantic navigation\na.zig:2:8 definition: fn go() u32 {",
+        },
+        .{ .source = "local r = refs{name='go', path='skip'} return r.files..' '..#r.skipped..' '..r.skipped[6]..' '..tostring(r.partial)..' '..#r.items", .text = "1 6 s6.txt true 1" },
+        .{
+            .source = "return tostring(refs{name='go', path='one'})",
+            .text = "refs of go (tree-sitter, by name): 1 in 1 of 2 files; reference scan unavailable, not searched: bin.zig; partial search, not proof of absent references; use a configured LSP for semantic navigation\na.zig:3:5 use: go",
+        },
+    });
+}
+
+test "codemode helpers: refs keeps at most 2000 rows per file" {
+    try expect_cases(&.{
+        .{ .source = "local r = refs{name='go', path='many'} return #r.items..' '..r.by_file[1].total..' '..r.by_file[2].total..' '..tostring(r.partial)", .text = "2001 2000 1 true" },
+        .{ .source = "return (tostring(refs{name='go', path='many'}):match('^[^\\n]*'))", .text = "refs of go (tree-sitter, by name): 2001 in 2 of 2 files; partial search, not proof of absent references; use a configured LSP for semantic navigation" },
+        .{ .source = "return (tostring(refs{name='go', path='many'}):match('\\n[^\\n]*$'))", .text = "\n… 1901 more (structured=true or path= narrows)" },
+    });
+}
+
+test "codemode helpers: a refs definition row has no symbol" {
+    try expect_cases(&.{
+        // The definition starts at its row; a call on another definition's first line names it.
+        .{
+            .source = "return tostring(refs{name='go', path='nest'})",
+            .text = "refs of go (tree-sitter, by name): 2 in 1 of 1 files\na.zig:2:8 definition: fn go() u32 {\na.zig:5:19 call in alpha: fn alpha() void { go(); }",
+        },
+        .{ .source = "local r = refs{name='go', path='nest'} return tostring(r.items[1].symbol)..' '..r.items[2].symbol", .text = "nil alpha" },
     });
 }
 

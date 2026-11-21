@@ -61,6 +61,8 @@ pub const Entry = struct {
     depth: u32,
     /// The index of its file in the caller's source list.
     source: u32 = 0,
+    /// The comment lines right above `first` that document it.
+    doc: u32 = 0,
 };
 
 /// One file with its lines and definitions.
@@ -134,6 +136,7 @@ fn entries_of(arena: Allocator, shown: []const u8, defs: []const Def, source: u3
             .last = d.last,
             .depth = depth,
             .source = source,
+            .doc = d.doc,
         };
         if (depth < DEPTH_MAX) {
             stack[depth] = @intCast(index);
@@ -164,11 +167,13 @@ fn write_entry(w: *Writer, entry: Entry) Writer.Error!void {
     try w.print(" ({t}) {s}:{d}-{d}", .{ entry.kind, entry.path, entry.first, entry.last });
 }
 
-/// `Parent.Name · path:first-last · N lines`: the line above a definition's lines.
+/// `Parent.Name · path:first-last · N lines`, then ` + K doc lines` when it has a doc comment:
+/// the line above a definition's lines.
 fn write_head(w: *Writer, entry: Entry) Writer.Error!void {
     const count = entry.last - entry.first + 1;
     try write_qualified(w, entry);
     try w.print(" · {s}:{d}-{d} · {d} {s}", .{ entry.path, entry.first, entry.last, count, if (count == 1) "line" else "lines" });
+    if (entry.doc > 0) try w.print(" + {d} doc {s}", .{ entry.doc, if (entry.doc == 1) "line" else "lines" });
 }
 
 /// The declaration line of a definition, trimmed, without a last `{`.
@@ -179,11 +184,12 @@ pub fn signature(lines: []const []const u8, first: u32) []const u8 {
     return files.utf8_prefix(text, SIGNATURE_BYTES_MAX);
 }
 
-/// The innermost definition that holds `line`, or null.
-fn innermost(entries: []const Entry, line: u32) ?Entry {
+/// The innermost definition that holds `line`, or null. `with_doc`: its doc comment holds it too.
+pub fn innermost(entries: []const Entry, line: u32, with_doc: bool) ?Entry {
     var found: ?Entry = null;
     for (entries) |entry| {
-        if (entry.first > line or line > entry.last) continue;
+        const first = if (with_doc) entry.first - @min(entry.doc, entry.first) else entry.first;
+        if (first > line or line > entry.last) continue;
         if (found) |f| {
             if (entry.first >= f.first and entry.last <= f.last) found = entry;
         } else found = entry;
@@ -396,7 +402,7 @@ fn write_folder_outline(w: *Writer, shown_dir: []const u8, groups: []const []con
 
 fn region_answer(arena: Allocator, source: Source, line: i64, structured: bool) Allocator.Error!Result {
     const at: u32 = if (line < 1) 0 else @intCast(@min(line, std.math.maxInt(u32)));
-    const found = innermost(source.entries, at);
+    const found = innermost(source.entries, at, false);
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     if (found) |entry| {
@@ -515,36 +521,35 @@ fn answer(
     return .{ .text = out.written(), .failed = picks.items.len == 0 and many.items.len == 0 };
 }
 
-/// The numbered lines of one definition, until `budget` bytes of line text; the last line shown.
+/// The lines of one definition with its doc comment, each as `%6d\t` and the text, until
+/// `budget` bytes of line text; the last line shown.
 fn write_body(w: *Writer, source: Source, pick: Pick, budget: usize) Writer.Error!u32 {
     const entry = pick.entry;
     try write_head(w, entry);
     if (pick.asked.len > 0) try w.print("  [no exact \"{s}\"]", .{pick.asked});
     if (source.language == null) try w.writeAll(NO_GRAMMAR_NOTE);
     try w.writeByte('\n');
+    const first = entry.first - @min(entry.doc, entry.first -| 1);
     const end: u32 = @intCast(@min(entry.last, source.lines.len));
-    var last = entry.first -| 1;
+    var last = first -| 1;
     var used: usize = 0;
     while (last < end) {
         const length = @min(source.lines[last].len, files.LINE_BYTES_MAX);
-        if (last >= entry.first and used + length > budget) break;
+        if (last >= first and used + length > budget) break;
         used += length;
         last += 1;
     }
-    if (last >= entry.first) {
-        try w.print("text[{d}\t]{{line\ttext:raw}}:\n", .{last - entry.first + 1});
-        var line = entry.first;
-        while (line <= last) : (line += 1) {
-            const text = source.lines[line - 1];
-            try w.print("  {d}\t", .{line});
-            if (text.len > files.LINE_BYTES_MAX) {
-                try w.print("{s}... [line cut: {d} bytes]\n", .{ files.utf8_prefix(text, files.LINE_BYTES_MAX), text.len });
-            } else try w.print("{s}\n", .{text});
-        }
+    var line = first;
+    while (line <= last) : (line += 1) {
+        const text = std.mem.trimEnd(u8, source.lines[line - 1], "\r");
+        try w.print("{d:>6}\t", .{line});
+        if (text.len > files.LINE_BYTES_MAX) {
+            try w.print("{s}… [line cut: {d} of {d} bytes shown]\n", .{ files.utf8_prefix(text, files.LINE_BYTES_MAX), files.LINE_BYTES_MAX, text.len });
+        } else try w.print("{s}\n", .{text});
     }
     if (last < end) {
         try w.print("[cut at the {d} KB read cap: lines {d}-{d} shown, {d} of {d} left out; read on with offset={d}]\n", .{
-            files.READ_TEXT_MAX / 1024, entry.first, last, end - last, end - entry.first + 1, last + 1,
+            files.READ_TEXT_MAX / 1024, first, last, end - last, end - first + 1, last + 1,
         });
     }
     return last;
@@ -720,7 +725,7 @@ fn find_callers(arena: Allocator, context: *const files.Context, finder: Finder,
         for (refs) |ref| {
             if (ref.kind != .call) continue;
             found.calls += 1;
-            const at = innermost(entries, ref.line);
+            const at = innermost(entries, ref.line, false);
             const group = for (list.items) |*caller| {
                 if (!std.mem.eql(u8, caller.path, path)) continue;
                 if (at) |entry| {
@@ -800,15 +805,38 @@ pub fn file_defs(scratch: Allocator, finder: Finder, full: []const u8, data: []c
     return .{ .entries = try entries_of(scratch, "", defs, 0), .lines = try line_finder.split_lines(scratch, data) };
 }
 
+/// The largest file whose references refs reads.
+pub const REFS_FILE_BYTES_MAX: u64 = 4 << 20;
+
+/// Why refs cannot read the references of a file with a parse.
+pub const RefsSkip = enum { no_grammar, too_large, unreadable, binary, parse_refused };
+
+/// Why refs skips the file `full`; null: a grammar reads it and its parse succeeds. The checks
+/// in order: a grammar, the size, the read, a NUL in the first bytes, the parse.
+pub fn refs_skip(scratch: Allocator, context: *const files.Context, finder: Finder, full: []const u8) Allocator.Error!?RefsSkip {
+    if (finder.language(full) == null) return .no_grammar;
+    const stat = Io.Dir.cwd().statFile(context.io, full, .{}) catch return .unreadable;
+    if (stat.size > REFS_FILE_BYTES_MAX) return .too_large;
+    const data = files.load(scratch, context, full, REFS_FILE_BYTES_MAX) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .unreadable,
+    };
+    // The file grew after its stat.
+    if (data.len > REFS_FILE_BYTES_MAX) return .too_large;
+    if (files.has_nul(data)) return .binary;
+    if (!finder.parses(full, data)) return .parse_refused;
+    return null;
+}
+
 /// A grep row's enclosing definition, its texts in `arena`.
 pub const Enclosing = struct { name: []const u8, kind: DefKind, first: u32, last: u32, signature: []const u8 };
 
 pub const Expanded = struct { suffix: []const u8, def: Enclosing };
 
 /// The row suffix `  [in Name first-last: signature]` of a match line and its definition;
-/// null: the line is outside every definition.
+/// null: the line is outside every definition and its doc comment.
 pub fn enclosing(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?Expanded {
-    const entry = innermost(defs.entries, line) orelse return null;
+    const entry = innermost(defs.entries, line, true) orelse return null;
     var name: Io.Writer.Allocating = .init(arena);
     write_qualified(&name.writer, entry) catch return error.OutOfMemory;
     const qualified = name.written();
@@ -818,6 +846,24 @@ pub fn enclosing(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?E
     else
         try std.fmt.allocPrint(arena, "  [in {s} {d}-{d}]", .{ qualified, entry.first, entry.last });
     return .{ .suffix = suffix, .def = .{ .name = qualified, .kind = entry.kind, .first = entry.first, .last = entry.last, .signature = try arena.dupe(u8, text) } };
+}
+
+/// The row suffix `  [in Name first-last]` of a match line; null: the line is outside every
+/// definition and its doc comment.
+pub fn nav_tag(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?[]const u8 {
+    const nav = (try nav_line(arena, defs, line)) orelse return null;
+    return try std.mem.concat(arena, u8, &.{ "  ", nav });
+}
+
+/// `[in Name first-last]`: the innermost definition that holds `line` with its doc comment;
+/// null: the line is outside every definition.
+pub fn nav_line(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?[]const u8 {
+    const entry = innermost(defs.entries, line, true) orelse return null;
+    var out: Io.Writer.Allocating = .init(arena);
+    out.writer.writeAll("[in ") catch return error.OutOfMemory;
+    write_qualified(&out.writer, entry) catch return error.OutOfMemory;
+    out.writer.print(" {d}-{d}]", .{ entry.first, entry.last }) catch return error.OutOfMemory;
+    return out.written();
 }
 
 const testing = std.testing;
@@ -923,7 +969,17 @@ test "read defs: symbol= shows the definition's numbered lines" {
     try fixture.init();
     defer fixture.deinit();
     const result = try fixture.call(files.read, "{\"path\":\"src/a.zig\",\"symbol\":\"S.go\"}", false);
-    try testing.expectEqualStrings("S.go · src/a.zig:8-10 · 3 lines\ntext[3\t]{line\ttext:raw}:\n  8\t    fn go() u32 {\n  9\t        return run(1);\n  10\t    }\n", result.text);
+    try testing.expectEqualStrings("S.go · src/a.zig:8-10 · 3 lines\n     8\t    fn go() u32 {\n     9\t        return run(1);\n    10\t    }\n", result.text);
+}
+
+test "read defs: a range read names the definition it starts in, a whole read names none" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const ranged = try fixture.call(files.read, "{\"path\":\"src/a.zig\",\"offset\":9,\"limit\":1}", false);
+    try testing.expectEqualStrings("[in S.go 8-10]", ranged.nav);
+    const whole = try fixture.call(files.read, "{\"path\":\"src/a.zig\"}", false);
+    try testing.expectEqualStrings("", whole.nav);
 }
 
 test "read defs: symbols= on a folder finds each name in the files that hold it" {
@@ -1000,19 +1056,15 @@ test "read defs: grep expand=definition ends each row with its enclosing definit
     defer fixture.deinit();
     const result = try fixture.call(files.grep, "{\"pattern\":\"run(\",\"literal\":true,\"expand\":\"definition\"}", true);
     try testing.expectEqualStrings(
-        \\summary: 3 occurrences of run( in 2 files
-        \\shown: all
-        \\"src/a.zig"[2]{line,text:raw}:
-        \\  3,pub fn run(a: u32) u32 {  [in run 3-5: pub fn run(a: u32) u32]
-        \\  9,return run(1);  [in S.go 8-10: fn go() u32]
-        \\"src/b.zig"[1]:
-        \\  2,_ = run(2);  [in caller 1-3: fn caller() void]
+        \\src/a.zig:3:pub fn run(a: u32) u32 {  [in run 3-5: pub fn run(a: u32) u32]
+        \\src/a.zig:9:        return run(1);  [in S.go 8-10: fn go() u32]
+        \\src/b.zig:2:    _ = run(2);  [in caller 1-3: fn caller() void]
         \\
     , result.text);
     try testing.expect(std.mem.find(u8, result.details_json, "\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":8,\"last\":10,\"signature\":\"fn go() u32\"}") != null);
 }
 
-test "read defs: grep expand=definition lists 20 matches outside every definition, then the count of the rest" {
+test "read defs: grep expand=definition writes a match outside every definition without a tag, its JSON lists 20" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1022,12 +1074,109 @@ test "read defs: grep expand=definition lists 20 matches outside every definitio
     for (0..22) |_| try text.appendSlice(testing.allocator, "// mark\n");
     try fixture.put("src/m.zig", text.items);
     const result = try fixture.call(files.grep, "{\"pattern\":\"mark\",\"literal\":true,\"path\":\"src/m.zig\",\"expand\":\"definition\"}", true);
-    // The match inside a definition is a row; the 22 outside follow it.
-    try testing.expect(std.mem.find(u8, result.text, "shown: all\n") != null);
-    try testing.expect(std.mem.find(u8, result.text, "  2,// mark  [in inside 1-3: fn inside() void]\n") != null);
-    try testing.expect(std.mem.find(u8, result.text, "[22 matches outside every definition]\nsrc/m.zig:4:// mark\n") != null);
-    try testing.expectEqual(@as(usize, 20), std.mem.count(u8, result.text, "src/m.zig:"));
-    try testing.expect(std.mem.endsWith(u8, result.text, "src/m.zig:23:// mark\n[2 more]\n"));
-    // JSON: an outside array next to items.
+    // One file: the lines carry no path; only the match inside a definition has a tag.
+    try testing.expect(std.mem.startsWith(u8, result.text, "2:    // mark  [in inside 1-3: fn inside() void]\n4:// mark\n"));
+    try testing.expectEqual(@as(usize, 23), std.mem.count(u8, result.text, "// mark"));
+    try testing.expect(std.mem.endsWith(u8, result.text, "\n25:// mark\n"));
+    // JSON: an outside array of 20 next to items.
     try testing.expect(std.mem.find(u8, result.details_json, "\"outside\":[\"src/m.zig:4:// mark\",") != null);
+    try testing.expectEqual(@as(usize, 20), std.mem.count(u8, result.details_json, "\"src/m.zig:"));
+}
+
+/// A finder that knows the language of every file but whose parse always fails.
+const RefusingFinder = struct {
+    var state: u8 = 0;
+
+    fn finder() Finder {
+        return .{ .context = &state, .vtable = &.{ .defs = defs, .refs = refs, .language = language, .parses = parses } };
+    }
+
+    fn defs(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) Allocator.Error!?[]const Def {
+        return null;
+    }
+
+    fn refs(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8) Allocator.Error!?[]const finder_module.Ref {
+        return null;
+    }
+
+    fn language(_: *anyopaque, _: []const u8) ?[]const u8 {
+        return "zig";
+    }
+
+    fn parses(_: *anyopaque, _: []const u8, _: []const u8) bool {
+        return false;
+    }
+};
+
+fn skip_of(fixture: *Fixture, finder: Finder, path: []const u8) !?RefsSkip {
+    const arena = fixture.arena_state.allocator();
+    return refs_skip(arena, &fixture.context, finder, try std.fs.path.join(arena, &.{ fixture.context.root, path }));
+}
+
+test "read defs: refs_skip is null for a file a grammar parses" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try testing.expectEqual(null, try skip_of(&fixture, fixture.context.finder.?, "src/a.zig"));
+    // A NUL after the first 8192 bytes is not a binary file.
+    const late = try fixture.arena_state.allocator().alloc(u8, files.BINARY_PROBE + 1);
+    @memset(late, ' ');
+    late[files.BINARY_PROBE] = 0;
+    try fixture.put("late.zig", late);
+    try testing.expectEqual(null, try skip_of(&fixture, fixture.context.finder.?, "late.zig"));
+}
+
+test "read defs: refs_skip of a file with no grammar" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("notes.txt", "run\n");
+    try testing.expectEqual(RefsSkip.no_grammar, (try skip_of(&fixture, fixture.context.finder.?, "notes.txt")).?);
+}
+
+test "read defs: refs_skip of a file over 4 MiB" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const big = try fixture.arena_state.allocator().alloc(u8, REFS_FILE_BYTES_MAX + 1);
+    @memset(big, 'a');
+    try fixture.put("big.zig", big);
+    try testing.expectEqual(RefsSkip.too_large, (try skip_of(&fixture, fixture.context.finder.?, "big.zig")).?);
+    // A file of exactly 4 MiB is read: its NUL is the next check.
+    big[0] = 0;
+    try fixture.put("limit.zig", big[0..REFS_FILE_BYTES_MAX]);
+    try testing.expectEqual(RefsSkip.binary, (try skip_of(&fixture, fixture.context.finder.?, "limit.zig")).?);
+}
+
+test "read defs: refs_skip of a file that cannot be read" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try testing.expectEqual(RefsSkip.unreadable, (try skip_of(&fixture, fixture.context.finder.?, "src/missing.zig")).?);
+    try fixture.tmp.dir.createDirPath(testing.io, "folder.zig");
+    try testing.expectEqual(RefsSkip.unreadable, (try skip_of(&fixture, fixture.context.finder.?, "folder.zig")).?);
+}
+
+test "read defs: refs_skip of a file with a NUL in its first 8192 bytes" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("bin.zig", "const a = 1;\x00");
+    try testing.expectEqual(RefsSkip.binary, (try skip_of(&fixture, fixture.context.finder.?, "bin.zig")).?);
+}
+
+test "read defs: refs_skip of a file the parser refuses" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try testing.expectEqual(RefsSkip.parse_refused, (try skip_of(&fixture, RefusingFinder.finder(), "src/a.zig")).?);
+}
+
+test "read defs: grep expand=definition names the matched files refs cannot parse" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("src/notes.txt", "run here\n");
+    const result = try fixture.call(files.grep, "{\"pattern\":\"run\",\"path\":\"src\",\"expand\":\"definition\"}", true);
+    try testing.expect(std.mem.find(u8, result.details_json, "\"unparsed\":[\"src/notes.txt\"]") != null);
 }

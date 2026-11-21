@@ -357,7 +357,9 @@ test "loop: a real timer wakes a blocking wait once, with no polling" {
 }
 
 fn post_later(loop: *Loop, token: Token) void {
-    testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    testing.io.sleep(.fromMilliseconds(10), .awake) catch |err| switch (err) {
+        error.Canceled => {},
+    };
     loop.post(token) catch unreachable;
 }
 
@@ -408,8 +410,11 @@ test "loop: many signals before a wait give one event" {
 }
 
 const WrongThreadResult = struct {
-    timer: anyerror!TimerId = error.Unset,
-    second_loop: anyerror!void = error.Unset,
+    const TimerResult = error{ Unset, WrongThread, OutOfMemory, TooManyTimers };
+    const InitResult = error{ Unset, LoopExists, SystemResources, OutOfMemory };
+
+    timer: TimerResult!TimerId = error.Unset,
+    second_loop: InitResult!void = error.Unset,
 };
 
 fn call_from_other_thread(loop: *Loop, result: *WrongThreadResult) void {

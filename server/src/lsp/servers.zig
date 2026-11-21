@@ -147,7 +147,9 @@ pub const Servers = struct {
 
     fn wake(servers: *Servers) void {
         // A full queue already holds a wake: the thread scans every slot on each wake.
-        servers.loop.post(TOKEN_WAKE) catch {};
+        servers.loop.post(TOKEN_WAKE) catch |err| switch (err) {
+            error.QueueFull => {},
+        };
     }
 
     fn lock(servers: *Servers) void {
@@ -213,7 +215,9 @@ pub const Servers = struct {
         const slot = &servers.slots[@backingInt(id)];
         // Each pass is a wake-up from an end; the deadline bounds the loop.
         while (slot.end == null) {
-            servers.ended.waitTimeout(servers.io, &servers.mutex, deadline) catch return null;
+            servers.ended.waitTimeout(servers.io, &servers.mutex, deadline) catch |err| switch (err) {
+                error.Timeout, error.Canceled => return null,
+            };
         }
         return slot.end;
     }

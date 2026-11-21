@@ -77,10 +77,12 @@ pub const agent = struct {
     pub const tools = @import("agent/tools.zig");
     pub const keepwarm = @import("agent/keepwarm.zig");
     pub const guide = @import("agent/guide.zig");
+    pub const guide_phase = @import("agent/guide_phase.zig");
     pub const transcript = @import("agent/transcript.zig");
     pub const agent = @import("agent/agent.zig");
     pub const payload = @import("agent/payload.zig");
     pub const secret_mask = @import("agent/secret_mask.zig");
+    pub const file_undo = @import("agent/file_undo.zig");
 };
 
 /// The host: client connections, routing to the session runners, fan-out and subscribe reads.
@@ -108,6 +110,7 @@ test {
     _ = spend.prices;
     _ = wire.scan;
     _ = @import("host/host_test.zig");
+    _ = host.host;
     _ = wire.codec;
     _ = wire.document;
     _ = wire.members;
@@ -220,10 +223,12 @@ test {
     _ = agent.tools;
     _ = agent.keepwarm;
     _ = agent.guide;
+    _ = agent.guide_phase;
     _ = agent.transcript;
     _ = agent.agent;
     _ = agent.payload;
     _ = agent.secret_mask;
+    _ = agent.file_undo;
     _ = @import("agent/agent_test.zig");
     _ = @import("runner/runner_test.zig");
     _ = @import("runner/codemode_text_golden_test.zig");

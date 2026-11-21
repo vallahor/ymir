@@ -11,6 +11,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Value = std.json.Value;
+const phase_module = @import("guide_phase.zig");
 
 pub const Kind = enum {
     /// A grep whose matches lie in at most 3 definitions of at most 2 files: read them by name.
@@ -84,6 +85,8 @@ pub const Call = struct {
     /// The gate refused the call (a deny, a denied ask): it ran nothing, so it is neither a
     /// verification nor a mutation, and no hint reads it.
     refused: bool = false,
+    /// A script's nested calls, in run order: the guide reads them as calls of the batch.
+    nested: []const Call = &.{},
 };
 
 /// A library root: a folder outside the project with a short name.
@@ -103,6 +106,8 @@ pub const Context = struct {
     worker: bool = false,
     /// The plan of the session (0: none).
     plan: i64 = 0,
+    /// The text blocks of the answer that made the batch: its "Done when:" line.
+    answer: []const []const u8 = &.{},
 };
 
 /// The session state of the hints.
@@ -127,9 +132,11 @@ pub const Guide = struct {
     rw_find: []u8 = &.{},
     rw_with: []u8 = &.{},
     rw_files: std.ArrayList([]u8) = .empty,
+    /// The phase line's state.
+    phase: phase_module.State,
 
     pub fn init(gpa: Allocator) Guide {
-        return .{ .gpa = gpa };
+        return .{ .gpa = gpa, .phase = .init(gpa) };
     }
 
     pub fn deinit(guide: *Guide) void {
@@ -137,6 +144,7 @@ pub const Guide = struct {
         for ([_][]u8{ guide.scout_id, guide.scope, guide.edit_old, guide.edit_new, guide.edit_path, guide.rw_find, guide.rw_with }) |text| gpa.free(text);
         free_list(gpa, &guide.tests_read);
         free_list(gpa, &guide.rw_files);
+        guide.phase.deinit();
         guide.* = undefined;
     }
 
@@ -156,9 +164,42 @@ pub const Guide = struct {
         return true;
     }
 
-    /// The guide text of one batch: its hint line and the Edits line, each with `PREFIX`, joined
-    /// by a line feed. Empty: none. The text lives in `arena`.
+    /// The guide text of one batch, each line with `PREFIX`: a hint line, or else the phase line
+    /// when it differs from the last one sent; then the Edits line. A script's nested calls count
+    /// as calls of the batch. Empty: none. The text lives in `arena`.
     pub fn turn(guide: *Guide, arena: Allocator, context: Context, calls: []const Call, explored: bool) error{OutOfMemory}![]const u8 {
+        const state = &guide.phase;
+        try state.read_done(arena, context.answer);
+        const ops = try ops_of(arena, context, calls);
+        state.declared = declared(context);
+        for (ops) |op| try state.step(arena, op);
+        if (!state.mutated) state.phase = .explore;
+        if (state.mutated) guide.mutated = true;
+        guide.failed = state.phase == .failed or state.phase == .hard;
+        var ran_buffer: [CALLS_MAX]Call = undefined;
+        var ran_count: usize = 0;
+        for (calls) |call| {
+            if (call.refused or ran_count == CALLS_MAX) continue;
+            ran_buffer[ran_count] = call;
+            ran_count += 1;
+            for (call.nested) |nested| {
+                if (nested.refused or ran_count == CALLS_MAX) continue;
+                ran_buffer[ran_count] = nested;
+                ran_count += 1;
+            }
+        }
+        const pair = try guide.lines(arena, context, ran_buffer[0..ran_count], explored);
+        if (pair.hint.len > 0) return join(arena, pair.hint, pair.edits);
+        const line = try std.fmt.allocPrint(arena, "{s}{s}", .{ PREFIX, try state.line(arena) });
+        // The line the last result ended with is still in the context: not again.
+        if (eql(line, state.last_line)) return pair.edits;
+        try guide.set(&state.last_line, line);
+        return join(arena, line, pair.edits);
+    }
+
+    /// The hint text of one batch, without the phase line: its hint line and the Edits line,
+    /// each with `PREFIX`, joined by a line feed. Empty: none. The text lives in `arena`.
+    pub fn hints(guide: *Guide, arena: Allocator, context: Context, calls: []const Call, explored: bool) error{OutOfMemory}![]const u8 {
         assert(calls.len <= CALLS_MAX);
         var ran_buffer: [CALLS_MAX]Call = undefined;
         var ran_count: usize = 0;
@@ -167,17 +208,19 @@ pub const Guide = struct {
             ran_buffer[ran_count] = call;
             ran_count += 1;
         }
-        const ran = ran_buffer[0..ran_count];
+        const pair = try guide.lines(arena, context, ran_buffer[0..ran_count], explored);
+        return join(arena, pair.hint, pair.edits);
+    }
+
+    const Lines = struct { hint: []const u8, edits: []const u8 };
+
+    /// The hint line with `PREFIX` and the Edits line of calls that ran.
+    fn lines(guide: *Guide, arena: Allocator, context: Context, ran: []const Call, explored: bool) error{OutOfMemory}!Lines {
         const line = try guide.hint(arena, context, ran, explored);
-        const edits = try guide.hint_edits(arena, context, ran, explored);
-        var out: Writer.Allocating = .init(arena);
-        const w = &out.writer;
-        if (line.len > 0) w.print("{s}{s}", .{ PREFIX, line }) catch return error.OutOfMemory;
-        if (edits.len > 0) {
-            if (line.len > 0) w.writeByte('\n') catch return error.OutOfMemory;
-            w.writeAll(edits) catch return error.OutOfMemory;
-        }
-        return out.written();
+        return .{
+            .hint = if (line.len > 0) try std.fmt.allocPrint(arena, "{s}{s}", .{ PREFIX, line }) else "",
+            .edits = try guide.hint_edits(arena, context, ran, explored),
+        };
     }
 
     /// After a batch: tracks its scout and test-file reads, then the hint for it (empty: none),
@@ -566,6 +609,59 @@ pub const Guide = struct {
         try w.writeAll(", after=\"<a regex of the line it follows>\", last=true}}})");
     }
 };
+
+/// The phase ops of a batch, in run order. A script is one op that changes nothing it names
+/// itself, then one op per nested call; a script that failed with no nested call before it is a
+/// failed verification.
+fn ops_of(arena: Allocator, context: Context, calls: []const Call) error{OutOfMemory}![]const phase_module.Op {
+    var ops: std.ArrayList(phase_module.Op) = .empty;
+    for (calls) |call| {
+        // A refused call ran nothing: neither a verification nor a change.
+        if (call.refused) {
+            try ops.append(arena, .{});
+            continue;
+        }
+        const loc = if (call.failed) try phase_module.first_location(arena, context.io, call.text, context.cwd) else "";
+        if (tool_of(call) == .codemode) {
+            const args = parse(arena, call.args);
+            const code = if (args) |value| text_of(value, "code") else "";
+            try ops.append(arena, .{});
+            for (call.nested) |nested| {
+                if (nested.refused) {
+                    try ops.append(arena, .{});
+                    continue;
+                }
+                var op = try phase_module.op_of(arena, context.cwd, nested.name, nested.args, nested.failed);
+                if (op.kind == .verify) op.text = code;
+                if (op.failed) op.loc = if (loc.len > 0) loc else try phase_module.first_location(arena, context.io, nested.text, context.cwd);
+                try ops.append(arena, op);
+            }
+            if (call.failed and ops.items.len == 1) {
+                try ops.append(arena, .{ .kind = .verify, .failed = true, .key = try std.fmt.allocPrint(arena, "codemode {s}", .{code}), .text = code, .loc = loc });
+            }
+            continue;
+        }
+        var op = try phase_module.op_of(arena, context.cwd, call.name, call.args, call.failed);
+        if (op.failed) op.loc = loc;
+        try ops.append(arena, op);
+    }
+    return ops.items;
+}
+
+/// The project declares its checks: .ymir/checks.json is in the working folder.
+fn declared(context: Context) bool {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = if (context.cwd.len > 0) std.fmt.bufPrint(&buffer, "{s}/.ymir/checks.json", .{context.cwd}) catch return false else ".ymir/checks.json";
+    std.Io.Dir.cwd().access(context.io, path, .{}) catch return false;
+    return true;
+}
+
+/// Two guide texts, a line feed between them when both are there.
+fn join(arena: Allocator, first: []const u8, second: []const u8) error{OutOfMemory}![]const u8 {
+    if (first.len == 0) return second;
+    if (second.len == 0) return first;
+    return std.mem.concat(arena, u8, &.{ first, "\n", second });
+}
 
 fn free_list(gpa: Allocator, list: *std.ArrayList([]u8)) void {
     for (list.items) |text| gpa.free(text);
@@ -1016,7 +1112,7 @@ const testing = std.testing;
 /// One batch's guide text, with a fresh arena per batch.
 fn run_batch(guide: *Guide, arena_state: *std.heap.ArenaAllocator, context: Context, calls: []const Call) ![]const u8 {
     _ = arena_state.reset(.retain_capacity);
-    return guide.turn(arena_state.allocator(), context, calls, false);
+    return guide.hints(arena_state.allocator(), context, calls, false);
 }
 
 test "guide: Workers fires for 2 status calls, at most GUIDE_HINT_MAX times a session" {
@@ -1197,7 +1293,7 @@ test "guide: a failed phase or an explored batch gets no hint" {
     defer arena.deinit();
     const context: Context = .{ .io = testing.io };
     const two = [_]Call{ .{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"w1\"}" }, .{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"w2\"}" } };
-    try testing.expectEqualStrings("", try guide.turn(arena.allocator(), context, &two, true));
+    try testing.expectEqualStrings("", try guide.hints(arena.allocator(), context, &two, true));
     guide.failed = true;
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &two));
     try testing.expectEqual(@as(u8, 0), guide.fired.get(.workers));
@@ -1214,7 +1310,7 @@ test "guide: a refused call is neither a verification nor a mutation" {
         .{ .name = "edit", .args = "{\"path\":\"a.zig\",\"oldText\":\"a\",\"newText\":\"b\"}", .text = "Blocked", .failed = true, .refused = true },
         .{ .name = "bash", .args = "{\"command\":\"sleep 60\"}", .text = "Blocked", .failed = true, .refused = true },
     };
-    try testing.expectEqualStrings("", try guide.turn(arena.allocator(), context, &refused, false));
+    try testing.expectEqualStrings(PREFIX ++ comptime phase_module.TEXT.get(.explore), try guide.turn(arena.allocator(), context, &refused, false));
     try testing.expect(!guide.mutated);
     try testing.expectEqual(@as(u8, 0), guide.fired.get(.wait));
     // The same edit, run: a mutation.
@@ -1234,6 +1330,48 @@ test "guide: a refused plugin call is neither a verification nor a mutation" {
     const refused = [_]Call{.{ .name = "plugin__notes__write", .args = "{\"path\":\"a.zig\"}", .text = "Blocked by the global policy rule", .failed = true, .refused = true }};
     _ = try guide.turn(arena.allocator(), context, &refused, false);
     try testing.expect(!guide.mutated);
+}
+
+test "guide: the phase line reads a script's nested calls and is not sent twice in a row" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io, .cwd = "/p" };
+    const explore = PREFIX ++ comptime phase_module.TEXT.get(.explore);
+    const read = [_]Call{.{ .name = "read", .args = "{\"path\":\"a.zig\"}" }};
+    const look = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"x\"}", .nested = &read }};
+    try testing.expectEqualStrings(explore, try guide.turn(arena.allocator(), context, &look, false));
+    try testing.expectEqualStrings("", try guide.turn(arena.allocator(), context, &look, false));
+    const edit = [_]Call{.{ .name = "edit", .args = "{\"path\":\"/p/src/b.zig\",\"oldText\":\"a\",\"newText\":\"b\"}" }};
+    const change = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"y\"}", .nested = &edit }};
+    const changed = try guide.turn(arena.allocator(), context, &change, false);
+    try testing.expect(std.mem.startsWith(u8, changed, PREFIX ++ "Changed since the last verification: src/b.zig. Next,"));
+    try testing.expect(guide.mutated);
+    // A failed nested shell command after the change: the failed phase, with the script as its
+    // text.
+    const run = [_]Call{.{ .name = "bash", .args = "{\"command\":\"make\"}", .text = "exit 2", .failed = true }};
+    const check = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"z\"}", .failed = true, .nested = &run }};
+    const failed = try guide.turn(arena.allocator(), context, &check, false);
+    try testing.expect(std.mem.startsWith(u8, failed, PREFIX ++ "The verification failed after the edits of src/b.zig."));
+    try testing.expect(guide.failed);
+}
+
+test "guide: a hint replaces the phase line; a refused nested call is no change" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io };
+    const status = [_]Call{ .{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"w1\"}" }, .{ .name = "worker", .args = "{\"action\":\"status\",\"id\":\"w2\"}" } };
+    const script = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"x\"}", .nested = &status }};
+    const text = try guide.turn(arena.allocator(), context, &script, false);
+    try testing.expect(std.mem.startsWith(u8, text, PREFIX ++ "If you check several workers"));
+    const refused = [_]Call{.{ .name = "edit", .args = "{\"path\":\"a.zig\",\"oldText\":\"a\",\"newText\":\"b\"}", .failed = true, .refused = true }};
+    const blocked = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"y\"}", .failed = true, .nested = &refused }};
+    _ = try guide.turn(arena.allocator(), context, &blocked, false);
+    try testing.expect(!guide.mutated);
+    try testing.expectEqual(phase_module.Phase.explore, guide.phase.phase);
 }
 
 test "guide: test_file knows test names and folders" {

@@ -155,9 +155,11 @@ fn regex_call(scratch: Allocator, prefix: []const u8, lua: bool, is_match: bool,
         .pattern = pattern,
         .s = subject,
     };
-    if (try call.run(scratch, req, &res)) |e| {
-        return .{ .err = try std.mem.concat(scratch, u8, &.{ prefix, e }), .at_caller = true };
-    }
+    var diagnostics: call.Diagnostics = .{};
+    call.run(scratch, req, &res, &diagnostics) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |e| return .{ .err = try std.mem.concat(scratch, u8, &.{ prefix, call.describe(e, diagnostics) }), .at_caller = true },
+    };
     var c: Called = .{};
     const ints = res.ints.items;
     if (ints.len == 0) {

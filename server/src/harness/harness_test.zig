@@ -93,7 +93,8 @@ test "harness bash: output, exit, time limit and structured details" {
         \\{"command":"echo no; exit 2"}
     );
     try testing.expect(failed.failed);
-    try testing.expectEqualStrings("no\nexit 2\n", failed.text);
+    try testing.expect(std.mem.startsWith(u8, failed.text, "no\n[exit 2 · "));
+    try testing.expect(std.mem.endsWith(u8, failed.text, " ms]\n"));
 
     const timed = fixture.bash(
         \\{"command":"sleep 30","timeout":1}

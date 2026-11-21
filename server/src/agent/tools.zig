@@ -15,6 +15,9 @@ const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
 const catalog = @import("../harness/catalog.zig");
 
+/// A call a script made (codemode), for the guide.
+pub const Nested = @import("../codemode/catalog.zig").Nested;
+
 /// The most calls of one batch.
 pub const CALLS_MAX: u32 = 64;
 
@@ -39,6 +42,8 @@ pub const Result = struct {
     is_error: bool = false,
     /// The tool's result details as JSON, for the session item; empty: none.
     details: []const u8 = "",
+    /// A script's calls, in run order (in the same arena).
+    nested: []const Nested = &.{},
 };
 
 /// The result text of a call that the cancel stopped while it ran.

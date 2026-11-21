@@ -86,7 +86,8 @@ pub fn identify(io: std.Io, pid: i32) ?Ident {
         },
         .linux => {
             var path_buffer: [32]u8 = undefined;
-            const path = std.fmt.bufPrint(&path_buffer, "/proc/{d}/stat", .{pid}) catch return null;
+            // "/proc/" + an i32 (at most 11 bytes) + "/stat" fits in 32 bytes.
+            const path = std.fmt.bufPrint(&path_buffer, "/proc/{d}/stat", .{pid}) catch unreachable;
             var buffer: [STAT_BYTES_MAX]u8 = undefined;
             const text = std.Io.Dir.cwd().readFile(io, path, &buffer) catch return null;
             return .{ .pid = pid, .start = stat_start(text) orelse return null };
@@ -177,7 +178,10 @@ pub fn watch(io: std.Io, owners: Owners, on_gone: OnGone) std.Thread.SpawnError!
 fn poll(io: std.Io, owners: Owners, on_gone: OnGone) void {
     // The thread lives as long as the process, or until the owner is gone.
     while (true) {
-        io.sleep(.fromMilliseconds(POLL_MS), .awake) catch {};
+        io.sleep(.fromMilliseconds(POLL_MS), .awake) catch |err| switch (err) {
+            // Nothing cancels this detached thread; a check after a short sleep is harmless.
+            error.Canceled => {},
+        };
         if (lost(io, owners.slice())) return on_gone();
     }
 }

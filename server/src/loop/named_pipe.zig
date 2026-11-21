@@ -66,7 +66,11 @@ fn process_id_is_same_user(pid: win32.ULONG) Error!bool {
         return false;
     defer _ = win32.CloseHandle(process);
     var peer: TokenUser = .{};
-    process_user(process, &peer) catch return false;
+    // A peer whose user does not read is not the same user.
+    process_user(process, &peer) catch |err| {
+        std.log.debug("named pipe: peer user: {t}", .{err});
+        return false;
+    };
     return win32.EqualSid(own.sid(), peer.sid()) != 0;
 }
 

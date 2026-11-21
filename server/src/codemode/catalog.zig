@@ -28,6 +28,23 @@ pub const Result = struct {
     /// The structured fields as one JSON object ("": none).
     details_json: []const u8 = "",
     failed: bool = false,
+    /// A script's result: the calls it made, in run order.
+    nested: []const Nested = &.{},
+    /// A navigation line for the model ("" none): the run shows it after the script's output,
+    /// never in the text the script gets.
+    nav: []const u8 = "",
+};
+
+/// One call a script made, for the agent's guide. The strings live with the result.
+pub const Nested = struct {
+    name: []const u8,
+    args_json: []const u8,
+    /// The result text of a failed call or of a search (grep, scout); else empty: the guide
+    /// reads no other.
+    text: []const u8 = "",
+    failed: bool = false,
+    /// The gate refused the call: it ran nothing.
+    refused: bool = false,
 };
 
 pub const CallId = enum(u32) { _ };

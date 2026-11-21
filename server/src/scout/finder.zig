@@ -14,6 +14,8 @@ pub const Def = struct {
     kind: DefKind,
     first: u32,
     last: u32,
+    /// The comment lines right above `first` that document it.
+    doc: u32 = 0,
 };
 
 pub const RefKind = enum { call, ref, comment };
@@ -51,6 +53,9 @@ pub const Finder = struct {
         /// Whether the finder reads the file, judged by its name alone: nothing is installed
         /// or loaded. A finder without it reads every file.
         knows: ?*const fn (context: *anyopaque, path: []const u8) bool = null,
+        /// A grammar reads the file and its parse of `data` succeeds. A finder without it
+        /// parses no file.
+        parses: ?*const fn (context: *anyopaque, path: []const u8, data: []const u8) bool = null,
     };
 
     pub fn defs(finder: Finder, arena: Allocator, path: []const u8, data: []const u8) Allocator.Error!?[]const Def {
@@ -81,6 +86,11 @@ pub const Finder = struct {
     pub fn knows(finder: Finder, path: []const u8) bool {
         const knows_fn = finder.vtable.knows orelse return true;
         return knows_fn(finder.context, path);
+    }
+
+    pub fn parses(finder: Finder, path: []const u8, data: []const u8) bool {
+        const parses_fn = finder.vtable.parses orelse return false;
+        return parses_fn(finder.context, path, data);
     }
 };
 

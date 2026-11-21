@@ -339,19 +339,12 @@ test "runner claude: lever bypass on: without an ask the full mode is bypassPerm
     try testing.expect(count(argv, "--allow-dangerously-skip-permissions") == 1 and count(argv, "--permission-mode bypassPermissions") == 1);
 }
 
-/// Fails the test with `why` when a setup step is refused.
-fn setup(why: ?[]const u8) !void {
-    const text = why orelse return;
-    std.debug.print("setup refused: {s}\n", .{text});
-    return error.TestUnexpectedResult;
-}
-
 /// Publishes one plugin with the one provider `provider`.
 fn publish_provider(registry: *plugin_registry.Registry, provider: plugin_descriptor.Provider) !void {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const descriptors = [_]plugin_descriptor.Descriptor{.{ .provider = provider }};
-    try setup(try registry.publish(scratch.allocator(), &.{.{ .plugin = "route", .descriptors = &descriptors }}));
+    try registry.publish(scratch.allocator(), &.{.{ .plugin = "route", .descriptors = &descriptors }}, null);
 }
 
 /// A turn of "hi" in a claude-code session whose published plugin set is `registry`.
@@ -438,9 +431,9 @@ test "runner claude: route reload: a plugin reload that enables a claude-subscri
         .root = fixture.root,
     });
     defer host.deinit();
-    try setup(try host.install(arena, try std.fs.path.join(arena, &.{ fixture.root, "source" })));
-    try setup(try host.set(arena, "claude-route", .trust));
-    try setup(try host.set(arena, "claude-route", .enable));
+    try host.install(arena, try std.fs.path.join(arena, &.{ fixture.root, "source" }), null);
+    try host.set(arena, "claude-route", .trust, null);
+    try host.set(arena, "claude-route", .enable, null);
     var fake: agent_module.FakeAgent = .init(testing.allocator);
     defer fake.deinit();
     var backend_agent: claude_module.BackendAgent = .{ .native = fake.agent(), .claude = &fixture.claude, .registry = &host.registry };

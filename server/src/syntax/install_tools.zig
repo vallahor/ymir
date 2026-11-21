@@ -81,9 +81,9 @@ pub const InstallTools = struct {
         return std.mem.trimEnd(u8, line.written(), "\n");
     }
 
-    fn fetch(context: *anyopaque, arena: Allocator, url: []const u8, path: []const u8, bytes_max: u32) Allocator.Error!?[]const u8 {
+    fn fetch(context: *anyopaque, arena: Allocator, url: []const u8, path: []const u8, bytes_max: u32, diagnostics: ?*installer.ToolDiagnostics) installer.ToolCallError!void {
         const tools: *InstallTools = @ptrCast(@alignCast(context));
-        if (try tools.refusal(arena, url)) |line| return line;
+        if (try tools.refusal(arena, url)) |line| return failed(diagnostics, line, error.Refused);
         const argv = try fetch_argv(arena, url, path, bytes_max);
         var missing: guard_module.Capabilities = .empty;
         // No profile: the server's own download, like any server request; the host check above
@@ -93,10 +93,10 @@ pub const InstallTools = struct {
             .options = .{ .argv = argv, .env = tools.env, .capture_max = OUTPUT_BYTES_MAX },
         }, @as(u64, FETCH_TOTAL_S + 10) * std.time.ns_per_s, &missing) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return try std.fmt.allocPrint(arena, "curl did not run: {t}", .{err}),
+            else => return failed(diagnostics, try std.fmt.allocPrint(arena, "curl did not run: {t}", .{err}), error.NotRun),
         };
         defer output.deinit(tools.gpa);
-        return failure_of(arena, &output, "curl", FETCH_TOTAL_S);
+        return check_output(arena, &output, "curl", FETCH_TOTAL_S, diagnostics);
     }
 
     fn found(context: *anyopaque, arena: Allocator, program: []const u8) Allocator.Error!bool {
@@ -104,16 +104,16 @@ pub const InstallTools = struct {
         return try lsp_config.find_program(arena, tools.io, tools.path_env, program) != null;
     }
 
-    fn run(context: *anyopaque, arena: Allocator, argv: []const []const u8, writable: []const u8) Allocator.Error!?[]const u8 {
+    fn run(context: *anyopaque, arena: Allocator, argv: []const []const u8, writable: []const u8, diagnostics: ?*installer.ToolDiagnostics) installer.ToolCallError!void {
         const tools: *InstallTools = @ptrCast(@alignCast(context));
         const cwd = Io.Dir.cwd();
         const build = try std.fs.path.join(arena, &.{ writable, BUILD_FOLDER });
-        cwd.createDirPath(tools.io, build) catch |err| return try std.fmt.allocPrint(arena, "cannot create {s}: {t}", .{ build, err });
-        defer cwd.deleteTree(tools.io, build) catch {};
+        cwd.createDirPath(tools.io, build) catch |err| return failed(diagnostics, try std.fmt.allocPrint(arena, "cannot create {s}: {t}", .{ build, err }), error.NotRun);
+        defer cwd.deleteTree(tools.io, build) catch |err| std.log.debug("syntax install: remove {s}: {t}", .{ build, err });
         // The kernel matches real paths (profile.zig).
         const real = paths.real_path(arena, tools.io, writable) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return try std.fmt.allocPrint(arena, "cannot resolve {s}: {t}", .{ writable, err }),
+            else => return failed(diagnostics, try std.fmt.allocPrint(arena, "cannot resolve {s}: {t}", .{ writable, err }), error.NotRun),
         };
         const profile = if (tools.profile) |base| try compile_profile(arena, base, real) else null;
         var missing: guard_module.Capabilities = .empty;
@@ -122,13 +122,19 @@ pub const InstallTools = struct {
             .options = .{ .argv = argv, .env = try compile_env(arena, tools.env, build), .cwd = writable, .capture_max = OUTPUT_BYTES_MAX },
         }, @as(u64, COMPILE_TIMEOUT_S) * std.time.ns_per_s, &missing) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.CapabilityMissing => return try std.fmt.allocPrint(arena, "the sandbox cannot confine the compile here (it lacks {d} of the needed capabilities)", .{missing.count()}),
-            else => return try std.fmt.allocPrint(arena, "the compiler did not run: {t}", .{err}),
+            error.CapabilityMissing => return failed(diagnostics, try std.fmt.allocPrint(arena, "the sandbox cannot confine the compile here (it lacks {d} of the needed capabilities)", .{missing.count()}), error.NotRun),
+            else => return failed(diagnostics, try std.fmt.allocPrint(arena, "the compiler did not run: {t}", .{err}), error.NotRun),
         };
         defer output.deinit(tools.gpa);
-        return failure_of(arena, &output, argv[0], COMPILE_TIMEOUT_S);
+        return check_output(arena, &output, argv[0], COMPILE_TIMEOUT_S, diagnostics);
     }
 };
+
+/// Records the reason line of a failed tool call and gives its error.
+fn failed(diagnostics: ?*installer.ToolDiagnostics, line: []const u8, err: installer.ToolError) installer.ToolError {
+    if (diagnostics) |detail| detail.line = line;
+    return err;
+}
 
 /// The curl command of one download: https only (redirects too), the fetch limits, at most
 /// `bytes_max` bytes, into `path`.
@@ -180,23 +186,24 @@ fn host_of(url: []const u8) []const u8 {
     return rest[0 .. std.mem.findAny(u8, rest, ":/") orelse rest.len];
 }
 
-/// Null when the process ended with exit 0; else one line: its first output line, or how it
-/// ended.
-fn failure_of(arena: Allocator, output: *const Output, program: []const u8, timeout_s: u32) Allocator.Error!?[]const u8 {
-    if (output.timed_out) return try std.fmt.allocPrint(arena, "{s} took longer than {d} s", .{ program, timeout_s });
-    switch (output.end) {
-        .exited => |code| {
-            if (code == 0) return null;
+/// Passes when the process ended with exit 0; else error.Failed with one line: its first
+/// output line, or how it ended.
+fn check_output(arena: Allocator, output: *const Output, program: []const u8, timeout_s: u32, diagnostics: ?*installer.ToolDiagnostics) installer.ToolCallError!void {
+    if (output.timed_out) return failed(diagnostics, try std.fmt.allocPrint(arena, "{s} took longer than {d} s", .{ program, timeout_s }), error.Failed);
+    const line = switch (output.end) {
+        .exited => |code| line: {
+            if (code == 0) return;
             for ([_][]const u8{ output.stderr, output.stdout }) |text| {
                 const trimmed = std.mem.trim(u8, text, " \t\r\n");
-                if (trimmed.len > 0) return try arena.dupe(u8, trimmed[0 .. std.mem.findAny(u8, trimmed, "\r\n") orelse trimmed.len]);
+                if (trimmed.len > 0) break :line try arena.dupe(u8, trimmed[0 .. std.mem.findAny(u8, trimmed, "\r\n") orelse trimmed.len]);
             }
-            return try std.fmt.allocPrint(arena, "{s} ended with exit {d}", .{ program, code });
+            break :line try std.fmt.allocPrint(arena, "{s} ended with exit {d}", .{ program, code });
         },
-        .signaled => |signal| return try std.fmt.allocPrint(arena, "{s} ended by signal {d}", .{ program, signal }),
-        .crashed => |code| return try std.fmt.allocPrint(arena, "{s} crashed (0x{x})", .{ program, code }),
-        .failed_start => |failure| return try std.fmt.allocPrint(arena, "{s} did not start ({t})", .{ program, failure.reason }),
-    }
+        .signaled => |signal| try std.fmt.allocPrint(arena, "{s} ended by signal {d}", .{ program, signal }),
+        .crashed => |code| try std.fmt.allocPrint(arena, "{s} crashed (0x{x})", .{ program, code }),
+        .failed_start => |start| try std.fmt.allocPrint(arena, "{s} did not start ({t})", .{ program, start.reason }),
+    };
+    return failed(diagnostics, line, error.Failed);
 }
 
 const testing = std.testing;
@@ -319,12 +326,12 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
     const compiler = tools.compiler();
     try testing.expect(try compiler.vtable.found(compiler.context, arena, "zig"));
     const library = try std.fs.path.join(arena, &.{ writable, "grammar.dylib" });
-    try testing.expectEqual(@as(?[]const u8, null), try compiler.vtable.run(compiler.context, arena, &.{ "zig", "cc", "-shared", "-o", library, parser }, writable));
+    try compiler.vtable.run(compiler.context, arena, &.{ "zig", "cc", "-shared", "-o", library, parser }, writable, null);
     Io.Dir.cwd().access(io, library, .{}) catch return error.TestExpectedLibrary;
     // The caches went to the build folder, which is gone.
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, try std.fs.path.join(arena, &.{ writable, BUILD_FOLDER }), .{}));
     // An output outside the writable folder (the workspace) is refused.
     const outside = try std.fs.path.join(arena, &.{ work, "grammar.dylib" });
-    try testing.expect(try compiler.vtable.run(compiler.context, arena, &.{ "zig", "cc", "-shared", "-o", outside, parser }, writable) != null);
+    try testing.expectError(error.Failed, compiler.vtable.run(compiler.context, arena, &.{ "zig", "cc", "-shared", "-o", outside, parser }, writable, null));
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, outside, .{}));
 }

@@ -25,16 +25,24 @@ pub const Spill = struct {
     run: u64,
     number: std.atomic.Value(u64) = .init(0),
 
-    /// Writes `bytes` to a new spill file named for `kind`. The path is in `arena`; "" when
-    /// the file could not be written (the cut then names no file).
-    pub fn write(spill: *Spill, arena: std.mem.Allocator, kind: []const u8, bytes: []const u8) error{OutOfMemory}![]const u8 {
+    /// Writes `bytes` to a new spill file named for `kind`. The path is in `arena`; null when
+    /// the harness has no spill folder or the file could not be written (the cut then names
+    /// no file).
+    pub fn write(spill: *Spill, arena: std.mem.Allocator, kind: []const u8, bytes: []const u8) error{OutOfMemory}!?[]const u8 {
         assert(kind.len > 0);
-        if (spill.dir.len == 0) return "";
+        if (spill.dir.len == 0) return null;
         const number = spill.number.fetchAdd(1, .monotonic) + 1;
         const path = try std.fmt.allocPrint(arena, "{s}{c}{s}-{d}-{d}.log", .{ spill.dir, std.fs.path.sep, kind, spill.run, number });
-        Io.Dir.cwd().createDirPath(spill.io, spill.dir) catch return "";
-        Io.Dir.cwd().writeFile(spill.io, .{ .sub_path = path, .data = bytes }) catch return "";
+        Io.Dir.cwd().createDirPath(spill.io, spill.dir) catch |err| return lost(path, err);
+        Io.Dir.cwd().writeFile(spill.io, .{ .sub_path = path, .data = bytes }) catch |err| return lost(path, err);
         return path;
+    }
+
+    const WriteError = Io.Dir.CreateDirPathError || Io.Dir.WriteFileError;
+
+    fn lost(path: []const u8, err: WriteError) ?[]const u8 {
+        std.log.debug("spill: {s}: {t}", .{ path, err });
+        return null;
     }
 };
 
@@ -127,14 +135,14 @@ test "harness spill: the session folder is <temp>/ymir-out/<session>; the prune 
     try testing.expectEqualStrings("", try session_folder(arena, "", "s_recent"));
 
     var spill: Spill = .{ .io = io, .dir = recent, .run = 7 };
-    const path = try spill.write(arena, "tool", "whole text");
+    const path = (try spill.write(arena, "tool", "whole text")).?;
     try testing.expect(std.mem.endsWith(u8, path, "tool-7-1.log"));
     // A folder whose newest file is eight days old, with an older file in it.
     const now = Io.Timestamp.now(io, .real);
     const old = try session_folder(arena, root, "s_old");
     var old_spill: Spill = .{ .io = io, .dir = old, .run = 1 };
     for ([_]i96{ 9, 8 }) |days| {
-        const old_path = try old_spill.write(arena, "tool", "old text");
+        const old_path = (try old_spill.write(arena, "tool", "old text")).?;
         var file = try Io.Dir.cwd().openFile(io, old_path, .{ .mode = .read_write });
         defer file.close(io);
         try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = now.nanoseconds - days * std.time.ns_per_day } } });

@@ -361,6 +361,53 @@ test "codemode agent tool: one schema under the payload ceiling, the bash lane, 
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
 }
 
+test "codemode: each run of bytes that are not UTF-8 becomes one U+FFFD in the text, the print lines and the return" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("text('a\\xff\\xfeb') print('c\\xffd') return 'e\\xe2\\x82'", r.opts());
+    try testing.expectEqualStrings("a\u{FFFD}b\nc\u{FFFD}d\n\n[returned]\ne\u{FFFD}", r.result.text);
+    // A script error's message too.
+    try r.go("error('f\\xff')", r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "f\u{FFFD}") != null);
+    try testing.expect(std.unicode.utf8ValidateSlice(r.result.text));
+}
+
+test "codemode agent tool: a result over 2000 lines keeps its head and end; the whole goes to a spill file the cut line names" {
+    var r: Run = .init();
+    defer r.deinit();
+    const arena = r.arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const log_dir = try std.fs.path.join(arena, &.{ base, "spill" });
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .mode = .off, .log_dir = log_dir };
+    defer tool.deinit();
+    const args = "{\"code\":\"for i = 1, 3000 do print('line ' .. i) end\"}";
+    const result = tool.tools().run(arena, .{ .id = "toolu/1", .name = "codemode", .args_json = args }, &r.stop);
+    try testing.expect(!result.is_error);
+    // Lines 501 to 1500: 499 of 9 bytes and 501 of 10 bytes.
+    const head = "\nline 500\n[… 9,501 bytes cut (lines 501–1500); whole output: ";
+    const at = std.mem.find(u8, result.text, head) orelse return error.NoCutLine;
+    const rest = result.text[at + head.len ..];
+    const path_end = std.mem.find(u8, rest, " — read/grep it]\nline 1501\n") orelse return error.NoCutLine;
+    const path = rest[0..path_end];
+    try testing.expect(std.mem.startsWith(u8, path, log_dir));
+    try testing.expect(std.mem.find(u8, path, "toolu_1-") != null);
+    try testing.expect(std.mem.endsWith(u8, path, ".txt"));
+    try testing.expect(std.mem.endsWith(u8, result.text, "\nline 3000"));
+    try testing.expectEqual(@as(usize, 2000), std.mem.count(u8, result.text, "\nline ") + 1);
+    const whole = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, arena, .limited(1 << 20));
+    try testing.expect(std.mem.startsWith(u8, whole, "line 1\nline 2\n"));
+    try testing.expect(std.mem.endsWith(u8, whole, "\nline 3000"));
+    try testing.expectEqual(@as(usize, 2999), std.mem.count(u8, whole, "\nline "));
+    // No spill folder: the cut line names no file.
+    var bare: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .mode = .off };
+    defer bare.deinit();
+    const cut = bare.tools().run(arena, .{ .id = "c2", .name = "codemode", .args_json = args }, &r.stop);
+    try testing.expect(std.mem.find(u8, cut.text, "\nline 500\n[… 9,501 bytes cut (lines 501–1500)]\nline 1501\n") != null);
+}
+
 test "codemode: replace_all finds, reads raw and writes through the catalog; read_all gives the bytes" {
     var r: Run = .init();
     defer r.deinit();

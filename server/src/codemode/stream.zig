@@ -314,7 +314,15 @@ pub const Stream = struct {
         if (!same and stream.run.end.statements == 0) return null;
         const result = try codemode.stream_report(&stream.run, arena, stream.code.items);
         // Some texts of the report are the run's own: they go with the stream.
-        return .{ .text = try arena.dupe(u8, result.text), .details_json = try arena.dupe(u8, result.details_json), .failed = result.failed };
+        const nested = try arena.alloc(codemode.Nested, result.nested.len);
+        for (nested, result.nested) |*copy, call| copy.* = .{
+            .name = try arena.dupe(u8, call.name),
+            .args_json = try arena.dupe(u8, call.args_json),
+            .text = try arena.dupe(u8, call.text),
+            .failed = call.failed,
+            .refused = call.refused,
+        };
+        return .{ .text = try arena.dupe(u8, result.text), .details_json = try arena.dupe(u8, result.details_json), .failed = result.failed, .nested = nested };
     }
 
     fn wait_run(stream: *Stream, stop: *const std.atomic.Value(bool)) void {

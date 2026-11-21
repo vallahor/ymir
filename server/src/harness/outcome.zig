@@ -304,19 +304,32 @@ fn line_counts(line: []const u8) ?Counts {
             continue;
         }
         const n = number orelse continue;
-        if (std.mem.eql(u8, word, "tests") or std.mem.eql(u8, word, "test")) continue;
+        const count_word = COUNT_WORDS.get(word);
+        if (count_word == .tests) continue;
         number = null;
-        if (std.mem.eql(u8, word, "passed") or std.mem.eql(u8, word, "pass")) {
-            counts.passed +|= n;
-        } else if (std.mem.eql(u8, word, "failed") or std.mem.eql(u8, word, "fail")) {
-            counts.failed +|= n;
-        } else if (std.mem.eql(u8, word, "skipped") or std.mem.eql(u8, word, "skip")) {
-            counts.skipped +|= n;
-        } else continue;
+        switch (count_word orelse continue) {
+            .tests => unreachable,
+            .passed => counts.passed +|= n,
+            .failed => counts.failed +|= n,
+            .skipped => counts.skipped +|= n,
+        }
         found = true;
     }
     return if (found) counts else null;
 }
+
+/// The words of a count line: a noun after the number, or the count it adds to.
+const CountWord = enum { tests, passed, failed, skipped };
+const COUNT_WORDS = std.StaticStringMap(CountWord).initComptime(.{
+    .{ "tests", .tests },
+    .{ "test", .tests },
+    .{ "passed", .passed },
+    .{ "pass", .passed },
+    .{ "failed", .failed },
+    .{ "fail", .failed },
+    .{ "skipped", .skipped },
+    .{ "skip", .skipped },
+});
 
 /// `12` or `12/16` (the first number).
 fn number_of(word: []const u8) ?u32 {

@@ -137,29 +137,26 @@ fn write_literal(ast: *const Ast, w: *std.Io.Writer, id: u32, depth: u32) std.Io
 }
 
 /// Helpers that make no policy action of their own; the rest map to a tool.
-const HELPER_TOOLS = [_]struct { helper: []const u8, tool: []const u8 }{
-    .{ .helper = "start", .tool = "start" },
-    .{ .helper = "plan", .tool = "plan" },
-    .{ .helper = "close", .tool = "close" },
-    .{ .helper = "review", .tool = "review" },
-    .{ .helper = "msg", .tool = "msg" },
-    .{ .helper = "worker", .tool = "worker" },
-    .{ .helper = "worker_start", .tool = "worker_start" },
-    .{ .helper = "consult", .tool = "consult" },
-    .{ .helper = "done", .tool = "done" },
-    .{ .helper = "git", .tool = "git_state" },
-    .{ .helper = "git_data", .tool = "git_state" },
-    .{ .helper = "replace_all", .tool = "replace_all" },
-    .{ .helper = "lsp", .tool = "lsp" },
-};
+const HELPER_TOOLS = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "start", "start" },
+    .{ "plan", "plan" },
+    .{ "close", "close" },
+    .{ "review", "review" },
+    .{ "msg", "msg" },
+    .{ "worker", "worker" },
+    .{ "worker_start", "worker_start" },
+    .{ "consult", "consult" },
+    .{ "done", "done" },
+    .{ "git", "git_state" },
+    .{ "git_data", "git_state" },
+    .{ "replace_all", "replace_all" },
+    .{ "lsp", "lsp" },
+});
 
 /// The tool a literal call makes; null: a helper with no policy action.
 pub fn tool_of(call: LiteralCall) ?[]const u8 {
     if (call.native) return call.name;
-    for (HELPER_TOOLS) |entry| {
-        if (std.mem.eql(u8, entry.helper, call.name)) return entry.tool;
-    }
-    return null;
+    return HELPER_TOOLS.get(call.name);
 }
 
 pub const Refused = struct {

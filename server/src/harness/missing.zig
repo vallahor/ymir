@@ -1,0 +1,166 @@
+//! The texts of a file tool's open failure: the error's word and, for a path that does not
+//! exist, the nearest folder that does with its names closest to the missing one, so a guessed
+//! path is fixed in one step instead of a listing and a retry.
+
+const std = @import("std");
+const Io = std.Io;
+const files = @import("files.zig");
+
+/// The entries of the nearest folder that the hint reads at most.
+const ENTRIES_MAX: u32 = 10_000;
+/// A folder with at most this many entries and no close name lists them all.
+const LISTED_MAX: u32 = 30;
+/// Close names shown at most.
+const CLOSE_SHOWN_MAX: u32 = 5;
+/// The bytes of a name the edit distance compares at most; a longer name counts as far.
+const NAME_BYTES_MAX: usize = 255;
+/// Folders the walk up climbs at most.
+const DEPTH_MAX: u32 = 512;
+/// The distance added to a name that only shares a topic word with the missing name: it ranks
+/// after every near spelling.
+const TOPIC_RANK: u32 = 100;
+
+/// The word of an open failure as the model reads it: the portable error name, or the errno
+/// name of the others.
+pub fn word(err: anyerror) []const u8 {
+    return switch (err) {
+        error.FileNotFound => "Not_Exist",
+        error.AccessDenied, error.PermissionDenied => "Permission_Denied",
+        error.PathAlreadyExists => "Exist",
+        error.NotDir => "ENOTDIR",
+        error.IsDir => "EISDIR",
+        error.NameTooLong => "ENAMETOOLONG",
+        error.SymLinkLoop => "ELOOP",
+        error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => "EMFILE",
+        error.NoSpaceLeft => "ENOSPC",
+        else => @errorName(err),
+    };
+}
+
+const Close = struct {
+    name: []const u8,
+    distance: u32,
+
+    fn less_than(_: void, a: Close, b: Close) bool {
+        if (a.distance != b.distance) return a.distance < b.distance;
+        return std.mem.order(u8, a.name, b.name) == .lt;
+    }
+};
+
+/// For `full` (an absolute, clean path) that does not exist: "\nNearest folder that exists: D.
+/// ..." with D as the model reads it; "" when no folder above it exists or opens.
+pub fn hint(arena: std.mem.Allocator, context: *const files.Context, full: []const u8) error{OutOfMemory}![]const u8 {
+    const io = context.io;
+    var folder = full;
+    var want: []const u8 = "";
+    var depth: u32 = 0;
+    while (depth < DEPTH_MAX) : (depth += 1) {
+        const up = std.fs.path.dirname(folder) orelse return "";
+        want = std.fs.path.basename(folder);
+        folder = up;
+        const stat = Io.Dir.cwd().statFile(io, folder, .{}) catch continue;
+        if (stat.kind == .directory) break;
+    } else return "";
+    var dir = Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch return "";
+    defer dir.close(io);
+    const wanted = try stem_lower(arena, want);
+    var close: std.ArrayList(Close) = .empty;
+    var all: std.ArrayList([]const u8) = .empty;
+    var count: u32 = 0;
+    var iterator = dir.iterate();
+    while (count < ENTRIES_MAX) {
+        const entry = (iterator.next(io) catch return "") orelse break;
+        count += 1;
+        if (std.mem.startsWith(u8, entry.name, ".")) continue;
+        const name = if (entry.kind == .directory) try std.mem.concat(arena, u8, &.{ entry.name, "/" }) else try arena.dupe(u8, entry.name);
+        if (all.items.len < LISTED_MAX) try all.append(arena, name);
+        const distance = try closeness(arena, try stem_lower(arena, entry.name), wanted) orelse continue;
+        try close.append(arena, .{ .name = name, .distance = distance });
+    }
+    const shown = files.display(context, folder);
+    if (close.items.len == 0) {
+        if (count > LISTED_MAX) return std.fmt.allocPrint(arena, "\nNearest folder that exists: {s} ({d} entries, no close name; ls lists them).", .{ shown, count });
+        std.mem.sort([]const u8, all.items, {}, name_less_than);
+        return std.fmt.allocPrint(arena, "\nNearest folder that exists: {s}. It has: {s}.", .{ shown, try std.mem.join(arena, ", ", all.items) });
+    }
+    std.mem.sort(Close, close.items, {}, Close.less_than);
+    const names = try arena.alloc([]const u8, @min(close.items.len, CLOSE_SHOWN_MAX));
+    for (names, close.items[0..names.len]) |*name, item| name.* = item.name;
+    return std.fmt.allocPrint(arena, "\nNearest folder that exists: {s}. Close names there: {s}.", .{ shown, try std.mem.join(arena, ", ", names) });
+}
+
+fn name_less_than(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// A name without its last extension, in lower case.
+fn stem_lower(arena: std.mem.Allocator, name: []const u8) error{OutOfMemory}![]const u8 {
+    return std.ascii.allocLowerString(arena, std.fs.path.stem(name));
+}
+
+/// How close the stem `s` of an entry is to the missing stem `w`, lower is closer; null when it
+/// is neither a near spelling nor shares a topic word (four letters of a `_` or `-` word).
+fn closeness(arena: std.mem.Allocator, s: []const u8, w: []const u8) error{OutOfMemory}!?u32 {
+    var distance: u32 = if (s.len <= NAME_BYTES_MAX and w.len <= NAME_BYTES_MAX) edit_distance(s, w) else std.math.maxInt(u16);
+    if (w.len >= 3 and (std.mem.find(u8, s, w) != null or (std.mem.find(u8, w, s) != null and s.len >= 3))) distance = @min(distance, 1);
+    // A renamed package keeps its head: projectdb for project_db.
+    const bare_s = try bare(arena, s);
+    const bare_w = try bare(arena, w);
+    if (std.mem.eql(u8, bare_s, bare_w)) {
+        distance = 0;
+    } else if (bare_w.len >= 5 and bare_s.len >= 5 and std.mem.eql(u8, bare_s[0..5], bare_w[0..5])) {
+        distance = @min(distance, 2);
+    }
+    const near_max: u32 = @max(2, @as(u32, @intCast(@min(w.len / 3, NAME_BYTES_MAX))));
+    if (distance <= near_max) return distance;
+    // A guess usually names the topic right: "app_planner" finds app_plan_popup.
+    var words = std.mem.tokenizeAny(u8, w, "_-");
+    while (words.next()) |topic| {
+        if (topic.len >= 4 and std.mem.find(u8, s, topic[0..4]) != null) return distance + TOPIC_RANK;
+    }
+    return null;
+}
+
+fn bare(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = try .initCapacity(arena, s.len);
+    for (s) |c| {
+        if (c != '_' and c != '-') out.appendAssumeCapacity(c);
+    }
+    return out.items;
+}
+
+/// The edit distance of `s` and `t` in bytes; both are at most NAME_BYTES_MAX long.
+fn edit_distance(s: []const u8, t: []const u8) u32 {
+    std.debug.assert(s.len <= NAME_BYTES_MAX and t.len <= NAME_BYTES_MAX);
+    var previous: [NAME_BYTES_MAX + 1]u32 = undefined;
+    var current: [NAME_BYTES_MAX + 1]u32 = undefined;
+    for (0..t.len + 1) |j| previous[j] = @intCast(j);
+    for (1..s.len + 1) |i| {
+        current[0] = @intCast(i);
+        for (1..t.len + 1) |j| {
+            const change: u32 = if (s[i - 1] == t[j - 1]) 0 else 1;
+            current[j] = @min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + change);
+        }
+        previous = current;
+    }
+    return previous[t.len];
+}
+
+const testing = std.testing;
+
+test "missing: the word of an open failure" {
+    try testing.expectEqualStrings("Not_Exist", word(error.FileNotFound));
+    try testing.expectEqualStrings("Permission_Denied", word(error.AccessDenied));
+    try testing.expectEqualStrings("ENOTDIR", word(error.NotDir));
+}
+
+test "missing: a near spelling, a topic word and a far name" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(@as(?u32, 1), try closeness(arena, "parser", "parsr"));
+    try testing.expectEqual(@as(?u32, 0), try closeness(arena, "projectdb", "project_db"));
+    try testing.expect((try closeness(arena, "app_plan_popup", "app_planner")).? <= 2);
+    try testing.expect((try closeness(arena, "planner_popup", "app_planx_window")).? >= TOPIC_RANK);
+    try testing.expectEqual(@as(?u32, null), try closeness(arena, "a", "none"));
+}
