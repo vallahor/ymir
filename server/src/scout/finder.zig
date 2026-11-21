@@ -18,6 +18,9 @@ pub const Def = struct {
 
 pub const RefKind = enum { call, ref, comment };
 
+/// References one `refs` list keeps at most; a list this long may be cut.
+pub const REFS_MAX: u32 = 2_000;
+
 /// One use of a name: its line (from 1) and how it is used.
 pub const Ref = struct {
     line: u32,

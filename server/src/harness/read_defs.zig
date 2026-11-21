@@ -673,13 +673,20 @@ const Callers = struct {
     searched: u32,
     /// Some candidate could not be searched, or a limit cut the search.
     partial: bool,
+    /// Why the candidate files are not known; the search did not run.
+    failure: ?[]const u8 = null,
 };
 
-/// The definitions under the working folder that call `name`: the files that hold the name,
-/// their call references (by name), grouped by the enclosing definition.
+/// The definitions under the working folder that call `name`: the files that hold the name
+/// (the first CANDIDATES_MAX are searched), their call references (by name), grouped by the
+/// enclosing definition. Calls outside every definition group under the file's top level.
 fn find_callers(arena: Allocator, context: *const files.Context, finder: Finder, name: []const u8) Allocator.Error!Callers {
     const walked = try files.walk(arena, context.io, context.root);
-    var found: Callers = .{ .list = &.{}, .calls = 0, .candidates = 0, .searched = 0, .partial = walked.truncated };
+    var found: Callers = .{ .list = &.{}, .calls = 0, .candidates = 0, .searched = 0, .partial = false };
+    if (walked.truncated) {
+        found.failure = try std.fmt.allocPrint(arena, "incomplete candidate search: the walk stopped at {d} files; narrow the path or symbols", .{files.WALK_FILES_MAX});
+        return found;
+    }
     var list: std.ArrayList(Caller) = .empty;
     for (walked.files.items) |relative| {
         var scratch_state: std.heap.ArenaAllocator = .init(arena);
@@ -689,16 +696,17 @@ fn find_callers(arena: Allocator, context: *const files.Context, finder: Finder,
         const data = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX) catch continue;
         if (data.len > files.GREP_FILE_BYTES_MAX or files.has_nul(data)) continue;
         if (std.mem.find(u8, data, name) == null) continue;
-        if (found.candidates >= CANDIDATES_MAX) {
-            found.partial = true;
-            break;
-        }
         found.candidates += 1;
+        if (found.candidates > CANDIDATES_MAX) {
+            found.partial = true;
+            continue;
+        }
         const refs = (try finder.refs(scratch, file_full, data, name)) orelse {
             found.partial = true;
             continue;
         };
         found.searched += 1;
+        if (refs.len >= finder_module.REFS_MAX) found.partial = true;
         const defs = (try finder.defs(scratch, file_full, data)) orelse &.{};
         const path = try arena.dupe(u8, relative);
         const entries = try entries_of(scratch, path, defs, 0);
@@ -729,6 +737,10 @@ fn find_callers(arena: Allocator, context: *const files.Context, finder: Finder,
 }
 
 fn write_callers(w: *Writer, found: Callers, name: []const u8) Writer.Error!void {
+    if (found.failure) |failure| {
+        try w.print("caller search partial: {s}; absence is not established\n", .{failure});
+        return;
+    }
     if (found.partial) {
         try w.print("caller search partial: {d} of {d} candidate files support call references; candidate/reference limits or missing call captures can hide callers; outlines alone cannot prove callers absent; use a configured LSP for semantic navigation\n", .{ found.searched, found.candidates });
     }
@@ -746,7 +758,8 @@ fn write_callers(w: *Writer, found: Callers, name: []const u8) Writer.Error!void
             break;
         }
         try w.writeAll("  ");
-        if (caller.entry) |entry| try write_entry(w, entry) else try w.print("(top level) {s}", .{caller.path});
+        // The top level reads as a definition entry over the lines of its calls.
+        if (caller.entry) |entry| try write_entry(w, entry) else try w.print("(top level) (file) {s}:{d}-{d}", .{ caller.path, caller.lines.items[0], caller.lines.items[caller.lines.items.len - 1] });
         try w.writeAll(": line ");
         for (caller.lines.items, 0..) |line, at| {
             if (at > 0) try w.writeAll(", ");
@@ -929,6 +942,34 @@ test "read defs: callers=true lists the definitions that call the symbol" {
         \\  caller (function) src/b.zig:1-3: line 2
         \\
     ));
+}
+
+test "read defs: callers=true follows the doc formats for the top level, no call, the caps and a partial search" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // A call outside every definition counts under (top level).
+    try fixture.put("src/c.zig", "comptime {\n    _ = run(3);\n    _ = run(4);\n}\n");
+    const top = try fixture.call(files.read, "{\"path\":\"src/a.zig\",\"symbol\":\"run\",\"callers\":true}", false);
+    try testing.expect(std.mem.endsWith(u8, top.text, "  (top level) (file) src/c.zig:2-3: line 2, 3\n"));
+    // No call: the no-calls line, with the count of the files that hold the name.
+    const none = try fixture.call(files.read, "{\"path\":\"src/b.zig\",\"symbol\":\"caller\",\"callers\":true}", false);
+    try testing.expect(std.mem.endsWith(u8, none.text, "no calls of caller found (by name, in 1 file holding it)\n"));
+    // More than 30 calling definitions: 30 rows, then [K more].
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(testing.allocator);
+    for (0..32) |index| try many.print(testing.allocator, "fn f{d}() void {{\n    caller();\n}}\n", .{index});
+    try fixture.put("src/many.zig", many.items);
+    const capped = try fixture.call(files.read, "{\"path\":\"src/b.zig\",\"symbol\":\"caller\",\"callers\":true}", false);
+    try testing.expect(std.mem.find(u8, capped.text, "callers of caller: 32 calls in 32 definitions (by name, tree-sitter):\n") != null);
+    try testing.expect(std.mem.endsWith(u8, capped.text, "  f29 (function) src/many.zig:88-90: line 89\n[2 more]\n"));
+    // More than 200 files hold the name: the first 200 are searched, and the partial line says so.
+    for (0..CANDIDATES_MAX) |index| {
+        var path_buffer: [32]u8 = undefined;
+        try fixture.put(try std.fmt.bufPrint(&path_buffer, "many/{d:0>4}.zig", .{index}), "fn w() void {\n    caller();\n}\n");
+    }
+    const partial = try fixture.call(files.read, "{\"path\":\"src/b.zig\",\"symbol\":\"caller\",\"callers\":true}", false);
+    try testing.expect(std.mem.find(u8, partial.text, "caller search partial: 200 of 202 candidate files support call references; candidate/reference limits or missing call captures can hide callers; outlines alone cannot prove callers absent; use a configured LSP for semantic navigation\n") != null);
 }
 
 test "read defs: grep expand=definition ends each row with its enclosing definition" {

@@ -26,7 +26,7 @@ const MATCHES_MAX: u32 = 1 << 20;
 /// Tree nodes a reference walk visits at most.
 const NODES_MAX: u32 = 1 << 24;
 /// References kept per file at most.
-pub const REFS_MAX: u32 = 2_000;
+pub const REFS_MAX = finder_module.REFS_MAX;
 /// Items open around one item at most; a deeper item is left out.
 const DEPTH_MAX: u32 = 64;
 /// Parents an item climbs at most to hold its names or to reach its declaration.
