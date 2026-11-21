@@ -525,8 +525,9 @@ pub fn chain_policy(arena: Allocator, parent: []const u8, own: []const u8) anyer
 
 /// Calls in flight in a coordination catalog at most; codemode waits for each call.
 const PENDING_MAX: u32 = 8;
-/// Coordination call ids carry this bit; the inner catalog's ids never do.
-const COORD_BIT: u32 = 1 << 30;
+/// Coordination call ids carry this bit; the inner catalog's ids never do. Each catalog layer
+/// has its own bit (the session catalog's test checks it).
+pub const COORD_BIT: u32 = 1 << 26;
 
 /// A tool catalog plus the coordination tools.
 pub const CoordCatalog = struct {

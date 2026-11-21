@@ -671,6 +671,18 @@ const InstallGate = struct {
 };
 
 const testing = std.testing;
+
+test "session catalog: each catalog layer marks its call ids with its own bit" {
+    // The coordination catalog wraps the lsp catalog, and the lsp catalog wraps the harness
+    // view: a shared bit sends one layer's call to another layer's slots.
+    const bits = [_]u32{ scout_tool.SCOUT_BIT, HarnessView.REFUSED_BIT, MCP_BIT, PLUGIN_BIT, lsp_tool.LSP_BIT, @import("../workers/tools.zig").COORD_BIT };
+    var seen: u32 = 0;
+    for (bits) |bit| {
+        try testing.expect(std.math.isPowerOfTwo(bit));
+        try testing.expectEqual(@as(u32, 0), seen & bit);
+        seen |= bit;
+    }
+}
 const policy_gate = @import("../policy/gate.zig");
 const Policy = @import("../policy/layers.zig").Policy;
 const FakeClock = @import("../clock.zig").FakeClock;

@@ -94,8 +94,9 @@ fn failure(text: []const u8) Result {
 
 /// Calls in flight in an lsp catalog at most; codemode waits for each call before the next.
 const PENDING_MAX: u32 = 8;
-/// Lsp call ids carry this bit; the inner catalog's ids never do.
-const LSP_BIT: u32 = 1 << 30;
+/// Lsp call ids carry this bit; the inner catalog's ids never do. Each catalog layer has its
+/// own bit (the session catalog's test checks it).
+pub const LSP_BIT: u32 = 1 << 27;
 
 /// A tool catalog plus the lsp tool. An lsp call runs when it starts; its result waits in a
 /// slot until it is waited for.
