@@ -39,9 +39,14 @@ const BELL_PORTS_MAX = 16;
 const SLICE_NS: u64 = @as(u64, @intCast(bell_module.SLICE_MS)) * std.time.ns_per_ms;
 /// Worker runner processes at once over all projects: each project's run slots.
 pub const PROCS_MAX: u32 = host.PROJECTS_MAX * (actor_module.Config{}).slots_max;
+/// The longest stdout line of a worker runner that is kept: its end line has the agent's last text.
+const STDOUT_LINE_MAX: u32 = 256 * 1024;
 /// The stdout of a worker runner kept at once: its usage lines are taken as they come, its end
-/// line (with the agent's last text) stays until it exits.
-const STDOUT_MAX: u32 = 256 * 1024;
+/// line stays until it exits. A child with `stdout_flow` reads only while one more burst fits.
+const STDOUT_MAX: u32 = STDOUT_LINE_MAX + child_module.STDOUT_BURST_MAX;
+comptime {
+    std.debug.assert(STDOUT_MAX > child_module.STDOUT_BURST_MAX);
+}
 const STDERR_MAX: u32 = 16 * 1024;
 /// A killed worker runner gets this long to stop before the kill.
 const STOP_GRACE_NS: u64 = 2 * std.time.ns_per_s;
