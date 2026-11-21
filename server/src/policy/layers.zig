@@ -125,6 +125,9 @@ pub const Policy = struct {
             const text = if (i < layers_json.len) layers_json[i] else null;
             try builder.layer(layer, text orelse continue);
         }
+        // Allocate before the arena state is copied out: a later node would be lost.
+        const workspace_glob = try set_glob(arena, roots.workspace);
+        const tmp_glob = try set_glob(arena, roots.tmp);
         return .{
             .arena_state = arena_state,
             .rules = builder.rules.items,
@@ -135,8 +138,8 @@ pub const Policy = struct {
             .closed = builder.closed,
             .errors = builder.errors.items,
             .roots = roots,
-            .workspace_glob = try set_glob(arena, roots.workspace),
-            .tmp_glob = try set_glob(arena, roots.tmp),
+            .workspace_glob = workspace_glob,
+            .tmp_glob = tmp_glob,
             .ask_timeout_s = builder.ask_timeout_s,
         };
     }

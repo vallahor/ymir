@@ -83,7 +83,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
             .tool_start => |start| try w.print("tool {s} {s}\n", .{ start.name, start.args }),
             .tool_end => |end| try w.print("result {s}{s}\n", .{ end.output, if (end.is_error) " (error)" else "" }),
             .approval => |approval| {
-                try w.print("approval {s}\n", .{approval.question});
+                try w.print("approval {s}\n", .{approval.what});
                 agent.answer(approval.call_id, answer orelse return);
             },
             .notice => |text| try w.print("notice {s}\n", .{text}),
@@ -235,7 +235,7 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
         asks: bool,
         fn check(context: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
             const gate: *@This() = @ptrCast(@alignCast(context.?));
-            if (gate.asks) return .{ .ask = .{ .call_id = call.id, .question = "run bash?" } };
+            if (gate.asks) return .{ .ask = .{ .call_id = call.id, .what = "run bash?" } };
             return .{ .deny = "Blocked: no shell" };
         }
     };
@@ -263,6 +263,49 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
             "tool bash {\"command\":\"ls\"}\napproval run bash?\nresult ran {\"command\":\"ls\"}\nstart\ndelta b\nend b\ndone\n",
         out.written(),
     );
+    try testing.expectEqualStrings("bash ", t.runs.items);
+    try h.finish();
+}
+
+test "agent core: an answer to another call id leaves the ask open" {
+    const Gate = struct {
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            return .{ .ask = .{ .call_id = call.id, .what = "run bash?" } };
+        }
+    };
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "a" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.gate = .{ .context = null, .check_fn = Gate.check };
+    const agent = h.native.agent();
+    try agent.prompt("one");
+    var call_id: [64]u8 = undefined;
+    var call_id_len: usize = 0;
+    var waited: u32 = 0;
+    while (call_id_len == 0) : (waited += 1) {
+        if (waited >= 10_000) return error.Timeout;
+        const output = agent.next() orelse return error.TestUnexpectedResult;
+        switch (output) {
+            .approval => |approval| {
+                call_id_len = approval.call_id.len;
+                @memcpy(call_id[0..call_id_len], approval.call_id);
+            },
+            else => try testing.io.sleep(.fromMilliseconds(1), .awake),
+        }
+    }
+    agent.answer("not-this-call", true);
+    try testing.io.sleep(.fromMilliseconds(50), .awake);
+    try testing.expectEqual(@as(?seam.Output, .pending), agent.next());
+    try testing.expectEqualStrings("", t.runs.items);
+    agent.answer(call_id[0..call_id_len], true);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("result ran {\"command\":\"ls\"}\nstart\ndelta a\nend a\ndone\n", out.written());
     try testing.expectEqualStrings("bash ", t.runs.items);
     try h.finish();
 }

@@ -1,6 +1,9 @@
 //! `ymir-server --host [--listen unix:DIR] [--project ROOT]... [--state DIR]`: the host
 //! process. It prints `ready unix:DIR/server.sock` when the socket listens, and stops cleanly
 //! (exit 0) on SIGTERM or SIGINT. Without `--listen` the socket folder is `STATE/run/host`.
+//! The host outlives the client that started it, so it watches no owner; it stops the same
+//! way when a test harness (`lifeline.HARNESS_ENV`) is gone. Its runners end with it: it is
+//! their `lifeline.OWNER_ENV`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -8,6 +11,7 @@ const host = @import("host.zig");
 const runners = @import("runners.zig");
 const paths = @import("../platform/paths.zig");
 const project = @import("../platform/project.zig");
+const lifeline = @import("../platform/lifeline.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 
 pub const USAGE = "usage: ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]\n";
@@ -115,8 +119,13 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     var env: std.ArrayList([]const u8) = .empty;
     var iterator = init.environ_map.iterator();
     while (iterator.next()) |entry| {
-        if (env.items.len >= ENV_MAX) break;
+        if (env.items.len >= ENV_MAX - 1) break;
+        if (std.mem.eql(u8, entry.key_ptr.*, lifeline.OWNER_ENV)) continue;
         try env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
+    }
+    if (lifeline.self(io)) |me| {
+        var ident_buffer: [lifeline.IDENT_BYTES_MAX]u8 = undefined;
+        try env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ lifeline.OWNER_ENV, me.write(&ident_buffer) }));
     }
     var starter: runners.ProcessStarter = .{
         .exe = exe,
@@ -139,6 +148,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     }
 
     install_signals();
+    lifeline.watch(io, lifeline.owners_of(io, init.environ_map, false), host.request_stop) catch {
+        try err_out.writeAll("ymir-server --host: cannot start the lifeline thread\n");
+        return 1;
+    };
     var system_clock: SystemClock = .init(io);
     var ready: ReadyContext = .{ .out = out };
     return host.run(gpa, io, .{

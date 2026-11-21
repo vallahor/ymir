@@ -89,25 +89,28 @@ pub const PolicyGate = struct {
         return .{ .context = gate, .swap_fn = swap_entry };
     }
 
-    fn swap_entry(context: ?*anyopaque, stack: *const settings_layers.Stack) std.mem.Allocator.Error!void {
+    fn swap_entry(context: ?*anyopaque, stack: *const settings_layers.Stack, mode_written: bool) std.mem.Allocator.Error!void {
         const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-        return gate.swap_settings(stack);
+        return gate.swap_settings(stack, mode_written);
     }
 
     /// Builds the policy of `stack` first, then puts it in force at once: the next check meets
-    /// the new policy. Out of memory keeps the old one.
-    pub fn swap_settings(gate: *PolicyGate, stack: *const settings_layers.Stack) std.mem.Allocator.Error!void {
-        gate.put(try gate.build(stack));
+    /// the new rules and the new mode. Out of memory keeps the old one.
+    pub fn swap_settings(gate: *PolicyGate, stack: *const settings_layers.Stack, mode_written: bool) std.mem.Allocator.Error!void {
+        gate.put(try gate.build(stack, mode_written), mode_written);
     }
 
     /// The policy of `stack` with the gate's roots, mode override and role; nothing in force
-    /// changes. The caller owns it.
-    pub fn build(gate: *PolicyGate, stack: *const settings_layers.Stack) std.mem.Allocator.Error!Policy {
-        return load_settings(gate.gpa, stack, gate.roots, gate.mode_override, gate.policy.role);
+    /// changes. The caller owns it. `mode_written`: the `mode` setting comes before the
+    /// override.
+    pub fn build(gate: *PolicyGate, stack: *const settings_layers.Stack, mode_written: bool) std.mem.Allocator.Error!Policy {
+        return load_settings(gate.gpa, stack, gate.roots, if (mode_written) null else gate.mode_override, gate.policy.role);
     }
 
-    /// Puts `policy` in force at once and frees the old one.
-    pub fn put(gate: *PolicyGate, policy: Policy) void {
+    /// Puts `policy` in force at once and frees the old one. `mode_written`: the override of
+    /// the start no longer holds, so a later set keeps the `mode` setting.
+    pub fn put(gate: *PolicyGate, policy: Policy, mode_written: bool) void {
+        if (mode_written) gate.mode_override = null;
         var next = policy;
         gate.mutex.lockUncancelable(gate.io);
         std.mem.swap(Policy, &gate.policy, &next);
@@ -134,12 +137,30 @@ pub const PolicyGate = struct {
         if (outcome.decision == .deny) return .{ .deny = outcome.text };
         assert(gate.session == .main);
         assert(outcome.verdicts.len == outcome.actions.len);
-        var asked: std.ArrayList([]const u8) = .empty;
+        var asked: std.ArrayList(u8) = .empty;
+        var asked_count: u32 = 0;
         for (outcome.actions, outcome.verdicts) |item, verdict| {
             if (verdict.decision != .ask) continue;
-            try asked.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ action.kind_word(item.kind), item.target }));
+            if (asked_count >= check_module.GRANTS_MAX) break;
+            asked_count += 1;
+            try asked.appendSlice(arena, action.kind_word(item.kind));
+            try asked.append(arena, ' ');
+            try asked.appendSlice(arena, item.target);
+            try asked.append(arena, 0);
         }
-        return .{ .ask = .{ .call_id = tool_call.id, .question = outcome.text, .audit_id = audit_id, .asked = asked.items } };
+        // The mode's ask is a card with once and deny; a rule's ask names its layer and rule.
+        const policy_line = if (outcome.verdict.layer == .mode)
+            ""
+        else
+            try std.fmt.allocPrint(arena, "The {s} policy asks: {s}", .{ action.layer_name(outcome.verdict.layer), outcome.verdict.rule });
+        return .{ .ask = .{
+            .call_id = tool_call.id,
+            .tool = tool_call.name,
+            .what = try what_of(arena, tool_call.args),
+            .policy = policy_line,
+            .audit_id = audit_id,
+            .asked = asked.items,
+        } };
     }
 
     /// Best effort: a failed insert loses the row and nothing else.
@@ -149,6 +170,21 @@ pub const PolicyGate = struct {
         return audit.write(db, row) catch 0;
     }
 };
+
+/// What a card shows of a call: its `command` argument, else its `path` argument, else the raw
+/// JSON arguments.
+pub fn what_of(arena: std.mem.Allocator, args: []const u8) std.mem.Allocator.Error![]const u8 {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return args,
+    };
+    if (value != .object) return args;
+    for ([_][]const u8{ "command", "path" }) |key| {
+        const field = value.object.get(key) orelse continue;
+        if (field == .string and field.string.len > 0) return field.string;
+    }
+    return args;
+}
 
 /// The policy of a settings stack: each layer's `policy` text, the mode (`mode_override`
 /// first, then the `mode` setting; default auto) and the role.
@@ -210,10 +246,33 @@ test "policy gate: allow, deny and ask, each refusal audited" {
     const asked = seam.check(.{ .id = "c3", .name = "bash", .args = "{\"command\":\"git push origin\"}" });
     try testing.expectEqualStrings("c3", asked.ask.call_id);
     try testing.expect(asked.ask.audit_id > 0);
+    // A rule's ask: what runs, the rule's card line and the asked action.
+    try testing.expectEqualStrings("git push origin", asked.ask.what);
+    try testing.expectEqualStrings("The global policy asks: ask exec git push *", asked.ask.policy);
+    try testing.expectEqualStrings("exec git push origin\x00", asked.ask.asked);
     var statement = try db.prepare("SELECT count(*) FROM policy_event");
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 2), statement.column_int(0));
+}
+
+test "policy gate: the mode's ask has no rule line; what is command, else path, else the arguments" {
+    var clock: FakeClock = .{ .wall = 5 };
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = "/p", .project = "/p" });
+    policy.mode = .ask;
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    const asked = gate.agent_gate().check(.{ .id = "c1", .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"x\"}" });
+    try testing.expectEqualStrings("write", asked.ask.tool);
+    try testing.expectEqualStrings("out.txt", asked.ask.what);
+    try testing.expectEqualStrings("", asked.ask.policy);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("ls", try what_of(arena, "{\"path\":\"a\",\"command\":\"ls\"}"));
+    try testing.expectEqualStrings("a", try what_of(arena, "{\"command\":\"\",\"path\":\"a\"}"));
+    try testing.expectEqualStrings("{\"query\":\"q\"}", try what_of(arena, "{\"query\":\"q\"}"));
+    try testing.expectEqualStrings("not json", try what_of(arena, "not json"));
 }
 
 test "policy gate: a worker's ask is a deny" {

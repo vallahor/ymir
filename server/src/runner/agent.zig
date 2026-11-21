@@ -86,12 +86,19 @@ pub const Wake = struct {
 
 pub const Approval = struct {
     call_id: []const u8,
-    /// What runs, and the rule that asks.
-    question: []const u8,
+    /// The tool's name: the card's title asks for it (empty: no name).
+    tool: []const u8 = "",
+    /// What runs: the call's `command` argument, else its `path` argument, else its raw JSON
+    /// arguments.
+    what: []const u8,
+    /// The card of a policy rule that asks: `The <source> policy asks: <rule>`. Empty: the
+    /// mode asks, and the card offers only once and deny.
+    policy: []const u8 = "",
     /// The audit row of the ask (0: none): the runner records the answer there.
     audit_id: i64 = 0,
-    /// The asked actions as `<kind> <target>`: what a session or project answer grants.
-    asked: []const []const u8 = &.{},
+    /// The asked actions as `<kind> <target>`, each ended by a 0 byte: what a session or
+    /// project answer grants.
+    asked: []const u8 = "",
 };
 
 /// Where the user's session and project grants go: the policy check that the next calls
@@ -109,17 +116,20 @@ pub const GrantSink = struct {
 };
 
 /// Where the runner sends each new set of settings in force: the policy check builds its
-/// policy from it, in the same step as the swap. `none` keeps the policy as it is.
+/// policy from it, rules and mode, in the same step as the swap. `none` keeps the policy as
+/// it is.
 pub const PolicySink = struct {
     context: ?*anyopaque = null,
-    swap_fn: ?*const fn (context: ?*anyopaque, stack: *const settings_layers.Stack) error{OutOfMemory}!void = null,
+    swap_fn: ?*const fn (context: ?*anyopaque, stack: *const settings_layers.Stack, mode_written: bool) error{OutOfMemory}!void = null,
 
     pub const none: PolicySink = .{};
 
     /// Builds the policy of `stack` and puts it in force; on failure the old policy stays.
-    pub fn swap(sink: PolicySink, stack: *const settings_layers.Stack) error{OutOfMemory}!void {
+    /// `mode_written`: a settings write named `mode`, so the merged `mode` setting replaces the
+    /// mode that the start took from the environment (YMIR_SECURITY).
+    pub fn swap(sink: PolicySink, stack: *const settings_layers.Stack, mode_written: bool) error{OutOfMemory}!void {
         const swap_fn = sink.swap_fn orelse return;
-        return swap_fn(sink.context, stack);
+        return swap_fn(sink.context, stack, mode_written);
     }
 };
 
@@ -428,7 +438,7 @@ test "fake agent: the scripted tool call meets the gate" {
     _ = agent.next();
     try testing.expect(agent.next().? == .done);
 
-    gate.result = .{ .ask = .{ .call_id = "c1", .question = "write out.txt?", .audit_id = 3 } };
+    gate.result = .{ .ask = .{ .call_id = "c1", .what = "out.txt", .audit_id = 3 } };
     try agent.prompt("go");
     const approval = agent.next().?.approval;
     try testing.expectEqualStrings("c1", approval.call_id);

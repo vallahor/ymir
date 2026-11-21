@@ -2,6 +2,8 @@
 //! session runner process. Its stdin and stdout are one end of the host's socket pair (the
 //! lifeline): the host's lines come in on stdin, the runner's lines go out on stdout. The end
 //! of stdin ends the runner: a running turn ends interrupted and the writer lock is released.
+//! The runner also ends (exit 1) when its host (`lifeline.OWNER_ENV`) or a test harness
+//! (`lifeline.HARNESS_ENV`) is gone.
 //!
 //! stdin is read on the event loop, never by a blocking read on the loop thread: on macOS
 //! and Linux the loop watches fd 0; on Windows a reader thread blocks on the handle and posts
@@ -29,6 +31,7 @@ const SystemClock = @import("../clock.zig").SystemClock;
 const policy_gate = @import("../policy/gate.zig");
 const settings_layers = @import("../settings/layers.zig");
 const Clock = @import("../clock.zig").Clock;
+const lifeline = @import("../platform/lifeline.zig");
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]\n";
 const IS_WINDOWS = builtin.os.tag == .windows;
@@ -93,6 +96,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const io = init.io;
     const arena = init.arena.allocator();
     const os = paths.Os.native;
+    lifeline.watch(io, lifeline.owners_of(io, init.environ_map, true), owner_gone) catch {
+        try err_out.writeAll("ymir-server --run: cannot start the lifeline thread\n");
+        return 1;
+    };
 
     var message_buffer: [512]u8 = undefined;
     const fail = struct {
@@ -222,6 +229,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     return 0;
 }
 
+/// The host or the harness is gone: nobody reads this runner any more. The exit releases the
+/// writer lock; the next runner ends the stale turn.
+fn owner_gone() void {
+    std.process.exit(1);
+}
+
 fn wake_loop(context: ?*anyopaque) void {
     const loop: *loop_module.Loop = @ptrCast(@alignCast(context.?));
     // A full queue already wakes the loop; the poll timeout covers the lost token.
@@ -266,13 +279,13 @@ const PolicyFeed = struct {
         return .{ .context = feed, .swap_fn = swap };
     }
 
-    fn swap(context: ?*anyopaque, stack: *const settings_layers.Stack) error{OutOfMemory}!void {
+    fn swap(context: ?*anyopaque, stack: *const settings_layers.Stack, mode_written: bool) error{OutOfMemory}!void {
         const feed: *PolicyFeed = @ptrCast(@alignCast(context.?));
-        var next = try feed.gate.build(stack);
+        var next = try feed.gate.build(stack, mode_written);
         errdefer next.deinit();
         const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
         errdefer comptime unreachable;
-        feed.gate.put(next);
+        feed.gate.put(next, mode_written);
         feed.models.set_policy_block(block);
     }
 };
@@ -623,12 +636,12 @@ test "runner process: the policy feed puts a new policy in the gate and in the l
     const rules_before = gate.policy.rules.len;
     var stack = settings_layers.empty_stack();
     stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = "{\"rules\":[{\"deny\":\"exec rm *\"}]}" }} });
-    try feed.sink().swap(&stack);
+    try feed.sink().swap(&stack, false);
     try testing.expect(std.mem.find(u8, models.native.policy_now, "exec rm *") != null);
     try testing.expectEqual(rules_before + 1, gate.policy.rules.len);
     // No rule left: the agent's block is empty.
     stack = settings_layers.empty_stack();
-    try feed.sink().swap(&stack);
+    try feed.sink().swap(&stack, false);
     try testing.expectEqual(@as(usize, 0), models.native.policy_now.len);
 }
 
