@@ -91,7 +91,7 @@ pub const StrContext = struct {
     bytes: []const u8,
 
     pub fn hash(c: StrContext, k: Str) u64 {
-        return std.hash_map.hashString(c.bytes[@backingInt(k.id)..][0..k.n]);
+        return str_hash(c.bytes[@backingInt(k.id)..][0..k.n]);
     }
     pub fn eql(c: StrContext, a: Str, b: Str) bool {
         if (a.n != b.n) return false;
@@ -100,14 +100,23 @@ pub const StrContext = struct {
     }
 };
 
-/// Looks a `StrMap` up by bytes.
-pub const StrAdapter = struct {
-    bytes: []const u8,
+/// The hash of a string key's bytes: the hash of every `StrMap`.
+pub inline fn str_hash(bytes: []const u8) u64 {
+    return std.hash_map.hashString(bytes);
+}
 
-    pub fn hash(_: StrAdapter, k: []const u8) u64 {
-        return std.hash_map.hashString(k);
+/// A string key with its hash: the constant keys of the code are hashed once (eval_ast.Code).
+pub const StrKey = struct { s: Str, hash: u64 };
+
+/// Looks a `StrMap` up by bytes whose hash is known.
+const KnownAdapter = struct {
+    bytes: []const u8,
+    key_hash: u64,
+
+    pub fn hash(c: KnownAdapter, _: []const u8) u64 {
+        return c.key_hash;
     }
-    pub fn eql(c: StrAdapter, a: []const u8, b: Str) bool {
+    pub fn eql(c: KnownAdapter, a: []const u8, b: Str) bool {
         return std.mem.eql(u8, a, c.bytes[@backingInt(b.id)..][0..b.n]);
     }
 };
@@ -358,9 +367,19 @@ pub fn raw_get(o: *const Objects, t: TableId, key: Value) Value {
 }
 
 pub fn raw_get_str(o: *const Objects, t: TableId, key: []const u8) Value {
+    return raw_get_known(o, t, key, str_hash(key));
+}
+
+/// raw_get for a string key hashed once (eval_ast.Code).
+pub fn raw_get_key(o: *const Objects, t: TableId, k: StrKey) Value {
+    return raw_get_known(o, t, o.bytes.items[@backingInt(k.s.id)..][0..k.s.n], k.hash);
+}
+
+/// raw_get_str with the key's hash known (`str_hash(key)`).
+pub fn raw_get_known(o: *const Objects, t: TableId, key: []const u8, hash: u64) Value {
     const ti = table_index(o, t);
     const s = o.tables.slice();
-    const adapter: StrAdapter = .{ .bytes = o.bytes.items };
+    const adapter: KnownAdapter = .{ .bytes = o.bytes.items, .key_hash = hash };
     const j = s.items(.skeys)[ti].getAdapted(key, adapter) orelse return NIL;
     return s.items(.vals)[ti].items[@intCast(j)];
 }
@@ -412,7 +431,8 @@ pub fn raw_set(o: *Objects, arena: Allocator, t: TableId, key: Value, v: Value) 
             return;
         }
     }
-    if (hash_find(o, t, k)) |j| {
+    if (k.kind == .string) return raw_set_key(o, arena, t, .{ .s = str_of(k), .hash = str_hash(as_str(o, k)) }, v);
+    if (okeys.get(hash_key(k))) |j| {
         vals.items[@intCast(j)] = v;
         return;
     }
@@ -421,11 +441,34 @@ pub fn raw_set(o: *Objects, arena: Allocator, t: TableId, key: Value, v: Value) 
     const j: i32 = @intCast(keys.items.len);
     try keys.append(arena, k);
     try vals.append(arena, v);
-    if (k.kind == .string) {
-        try s.items(.skeys)[ti].putContext(arena, str_of(k), j, o.str_context());
-    } else {
-        try okeys.put(arena, hash_key(k), j);
+    try okeys.put(arena, hash_key(k), j);
+}
+
+/// raw_set for a string key whose hash is known: the key is hashed once.
+pub fn raw_set_key(o: *Objects, arena: Allocator, t: TableId, k: StrKey, v: Value) Allocator.Error!void {
+    const ti = table_index(o, t);
+    const s = o.tables.slice();
+    const vals = &s.items(.vals)[ti];
+    const skeys = &s.items(.skeys)[ti];
+    const bytes = o.bytes.items[@backingInt(k.s.id)..][0..k.s.n];
+    const adapter: KnownAdapter = .{ .bytes = o.bytes.items, .key_hash = k.hash };
+    if (v.kind == .nil) {
+        if (skeys.getAdapted(bytes, adapter)) |j| vals.items[@intCast(j)] = v;
+        return;
     }
+    const keys = &s.items(.keys)[ti];
+    // Room first: the map entry never names a missing value.
+    try keys.ensureUnusedCapacity(arena, 1);
+    try vals.ensureUnusedCapacity(arena, 1);
+    const gop = try skeys.getOrPutContextAdapted(arena, bytes, adapter, o.str_context());
+    if (gop.found_existing) {
+        vals.items[@intCast(gop.value_ptr.*)] = v;
+        return;
+    }
+    gop.key_ptr.* = k.s;
+    gop.value_ptr.* = @intCast(keys.items.len);
+    keys.appendAssumeCapacity(str_value(k.s));
+    vals.appendAssumeCapacity(v);
 }
 
 /// t[key] = v for a string key. The key's bytes go to the byte store.
@@ -778,6 +821,15 @@ test "tombstones keep the insertion order" {
     try testing.expect(raw_equal(&f.o, table_next(&f.o, t, NIL).?.k, x));
     try raw_set_str(&f.o, f.arena(), t, "k150", int_value(-1));
     try testing.expectEqual(@as(i64, -1), raw_get_str(&f.o, t, "k150").u.i);
+    // A key with its hash finds and sets the same entry as the plain key.
+    const k7 = try f.str("k7");
+    const key: StrKey = .{ .s = str_of(k7), .hash = str_hash("k7") };
+    try testing.expectEqual(@as(i64, 7), raw_get_key(&f.o, t, key).u.i);
+    try raw_set_key(&f.o, f.arena(), t, key, int_value(70));
+    try testing.expectEqual(@as(i64, 70), raw_get(&f.o, t, k7).u.i);
+    const fresh: StrKey = .{ .s = str_of(try f.str("fresh")), .hash = str_hash("fresh") };
+    try raw_set_key(&f.o, f.arena(), t, fresh, int_value(5));
+    try testing.expectEqual(@as(i64, 5), raw_get_str(&f.o, t, "fresh").u.i);
 }
 
 test "#t border rules" {

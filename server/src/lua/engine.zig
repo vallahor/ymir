@@ -466,6 +466,30 @@ test "a run prints, returns and fails" {
     try expect_run("print(type())", "error: [string \"codemode\"]:1: bad argument #1 to 'type' (value expected)\n", 1);
 }
 
+test "constant keys hashed once find the same entries as computed keys" {
+    // Globals, fields, methods and constructor keys use the hash in the Code; a computed key
+    // ("k" .. "x") hashes at each lookup. Both reach one entry, also through the metamethods.
+    try expect_run(
+        \\local t = {kx = 1, ["ky"] = 2}
+        \\t.kz = 3
+        \\local k = "k"
+        \\print(t[k .. "x"], t.ky, t[k .. "z"])
+        \\t[k .. "x"] = 10
+        \\print(t.kx, ("ab"):upper())
+        \\local log = {}
+        \\local p = setmetatable({}, {__index = function(_, key) return key end, __newindex = function(_, key, v) log[#log + 1] = key .. v end})
+        \\p.w = 1
+        \\print(p.v, log[1], rawget(p, "w"))
+        \\function g() return "g" end
+        \\print(_G["g"](), g())
+        \\local o = {n = 0} function o:inc() self.n = self.n + 1 return self end
+        \\print(o:inc():inc().n)
+    ,
+        "1 2 3\n10 AB\nv w1 nil\ng g\n2\n",
+        0,
+    );
+}
+
 test "closures get a fresh cell per iteration" {
     try expect_run(
         \\local fs = {}

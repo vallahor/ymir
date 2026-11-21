@@ -523,6 +523,7 @@ pub fn eval_expr(ev: *Eval, start: NodeId) Error!Value {
             const site: Site = .{ .line = c.nodes.items(.line)[id], .a = c.nodes.items(.a)[id] };
             const b = c.nodes.items(.b)[id];
             const t = try eval_expr(ev, site.a);
+            if (kinds[b] == .string) return index_key(ev, t, eval_ast.str_key(c, @intCast(c.nodes.items(.v)[b])), site);
             const k = try eval_expr(ev, b);
             return index_value(ev, t, k, site);
         },
@@ -554,7 +555,7 @@ fn unsupported_expr(ev: *Eval, line: i32) Error {
 fn eval_global(ev: *Eval, id: NodeId) Error!Value {
     const c = ev.cur();
     if (c.nodes.items(.a)[id] != 0 or c.env_moved) return env_get(ev, id);
-    const v = value.raw_get(&ev.o, ev.globals, eval_ast.name_value(c, c.nodes.items(.name)[id]));
+    const v = value.raw_get_key(&ev.o, ev.globals, eval_ast.name_key(c, c.nodes.items(.name)[id]));
     if (v.kind == .nil and ev.o.tables.items(.mt)[@backingInt(ev.globals)] != .none) {
         return env_get(ev, id); // _G's __index (setmetatable(_G, ...))
     }
@@ -628,6 +629,11 @@ fn eval_table(ev: *Eval, id: NodeId) Error!Value {
     for (vals_ids, 0..) |v, i| {
         const k = keys[i];
         if (k != 0) {
+            if (kinds[k] == .string) {
+                const key = eval_ast.str_key(c, @intCast(c.nodes.items(.v)[k]));
+                try value.raw_set_key(&ev.o, ev.arena, t, key, try eval_expr(ev, v));
+                continue;
+            }
             const kv = try eval_expr(ev, k);
             const vv = try eval_expr(ev, v);
             if (kv.kind == .nil) return rt_error(ev, lines[k], "table index is nil");
@@ -669,6 +675,35 @@ pub fn index_value(ev: *Eval, t: Value, k: Value, site: ?Site) Error!Value {
         else => {},
     }
     return index_error(ev, t, site);
+}
+
+/// index_value for a constant string key, hashed once (eval_ast.Code).
+fn index_key(ev: *Eval, t: Value, key: value.StrKey, site: Site) Error!Value {
+    switch (t.kind) {
+        .table => {
+            const v = value.raw_get_key(&ev.o, t.u.t, key);
+            if (v.kind != .nil) return v;
+            if (ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) return meta.index_meta(ev, t, value.str_value(key.s), site);
+            return v;
+        },
+        .string => {
+            assert(ev.string_mt != .none);
+            const h = meta.string_mt_index(ev);
+            if (h.kind != .table or h.u.t != ev.string_lib) return meta.string_index_meta(ev, t, value.str_value(key.s), site);
+            return value.raw_get_key(&ev.o, ev.string_lib, key);
+        },
+        else => {},
+    }
+    return index_error(ev, t, site);
+}
+
+/// set_index for a constant string key, hashed once (eval_ast.Code).
+fn set_key(ev: *Eval, t: Value, key: value.StrKey, v: Value, site: Site) Error!void {
+    if (t.kind != .table or ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) {
+        @branchHint(.unlikely);
+        return meta.newindex_meta(ev, t, value.str_value(key.s), v, site);
+    }
+    try value.raw_set_key(&ev.o, ev.arena, t.u.t, key, v);
 }
 
 fn index_error(ev: *Eval, t: Value, site: ?Site) Error {
@@ -750,9 +785,8 @@ pub fn eval_call(ev: *Eval, id: NodeId, tail: bool) Error![]const Value {
     var fv: Value = undefined;
     var args: []const Value = undefined;
     if (kind == .method_call) {
-        const key = eval_ast.name_value(c, name);
         const recv = try eval_expr(ev, a);
-        fv = try index_value(ev, recv, key, .{ .line = line, .a = a });
+        fv = try index_key(ev, recv, eval_ast.name_key(c, name), .{ .line = line, .a = a });
         args = try eval_args(ev, recv, list);
     } else {
         fv = try eval_expr(ev, a);
@@ -1215,7 +1249,7 @@ fn assign_target(ev: *Eval, t: NodeId, v: Value) Error!void {
             if (c.nodes.items(.a)[t] != 0 or c.env_moved or ev.o.tables.items(.mt)[@backingInt(ev.globals)] != .none) {
                 return env_set(ev, t, v);
             }
-            try value.raw_set(&ev.o, ev.arena, ev.globals, eval_ast.name_value(c, c.nodes.items(.name)[t]), v);
+            try value.raw_set_key(&ev.o, ev.arena, ev.globals, eval_ast.name_key(c, c.nodes.items(.name)[t]), v);
         },
         else => {
             @branchHint(.cold);
@@ -1341,7 +1375,12 @@ fn exec_assign(ev: *Eval, id: NodeId) Error!void {
         var one: [1]Value = undefined;
         const vals = try eval_list_small(ev, list, &one);
         const v = if (vals.len > 0) vals[0] else NIL;
-        if (kinds[t] == .index) return set_index(ev, place.t, place.k, v, .{ .line = lines[t], .a = as[t] });
+        if (kinds[t] == .index) {
+            const site: Site = .{ .line = lines[t], .a = as[t] };
+            const b = bs[t];
+            if (kinds[b] == .string) return set_key(ev, place.t, eval_ast.str_key(c, @intCast(c.nodes.items(.v)[b])), v, site);
+            return set_index(ev, place.t, place.k, v, site);
+        }
         return assign_target(ev, t, v);
     }
     var places_buf: [PLACES_SMALL]Place = undefined;
