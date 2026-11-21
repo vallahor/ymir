@@ -450,9 +450,9 @@ test "codemode helpers: check runs the check tool, the others say they are not a
         .{ .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)", .text = "false", .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n" },
         .{ .source = "return select(2, pcall(check, 5))", .text = "check{...}: give a table with fields paths", .calls = "" },
         .{ .source = "return select(2, pcall(check, true))", .text = "check{...}: give a table with fields paths", .calls = "" },
-        .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: the project has no tests runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest)." },
+        .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: the project has no tests runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest, zig)." },
         .{ .source = "return select(2, pcall(gate, {}))", .text = "gate: the project has no \"gate\" in .ymir/checks.json, e.g. {\"gate\": [\"make\", \"tests\", \"headless\"]} (a runner id or a command each); steps{{name, command}, ...} runs any chain" },
-        .{ .source = "return select(2, pcall(headless, {}))", .text = "headless: the project has no headless runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest)." },
+        .{ .source = "return select(2, pcall(headless, {}))", .text = "headless: the project has no headless runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest, zig)." },
     });
 }
 

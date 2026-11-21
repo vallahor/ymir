@@ -1,5 +1,5 @@
-//! The parsers of the test runners' own output: cargo test, go test, pytest and the Odin test
-//! runner (core:testing, and the FAIL / ok / cached lines of a runner script like test.sh). Each
+//! The parsers of the test runners' own output: cargo test, go test, pytest, zig test and the Odin
+//! test runner (core:testing, and the FAIL / ok / cached lines of a runner script like test.sh). Each
 //! reads the plain output, with no special output mode, into a test_report.Report.
 
 const std = @import("std");
@@ -9,6 +9,7 @@ const test_report = @import("test_report.zig");
 const Report = test_report.Report;
 const Failure = test_report.Failure;
 const Leak = test_report.Leak;
+const Frame = test_report.Frame;
 
 /// The bytes of output lines a failure's excerpt collects.
 const EXCERPT_MAX: usize = 1200;
@@ -427,6 +428,151 @@ fn pytest_counts(r: *Report, s: []const u8) void {
         if (starts(part[lead.len..], " passed")) r.passed = lead.n;
         if (starts(part[lead.len..], " skipped")) r.skipped = lead.n;
     }
+}
+
+// ---- zig test and zig build test ----
+
+/// The bytes of a Zig failure's message: its lines before the first frame.
+const ZIG_MESSAGE_MAX: usize = 600;
+
+/// `zig build test` and `zig test`: an "error: 'MODULE.test.NAME' failed:" block is a failure
+/// with its message and its stack frames (the standard library's are left out); its place is
+/// the frame of the test function. A compile error is a "build" failure. The counts come from
+/// the "Build Summary" line or from zig test's "N passed; M skipped; K failed." line; a run that
+/// printed none and no failure passed with no count.
+pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
+    var r: Report = .{};
+    var failures: std.ArrayList(Failure) = .empty;
+    var frames: std.ArrayList(Frame) = .empty;
+    var message: std.ArrayList(u8) = .empty;
+    var open = false;
+    // The open failure showed a frame: its message lines are over.
+    var framed = false;
+    var counted = false;
+    var lines: Lines = .{ .text = text };
+    while (lines.next()) |s| {
+        if (open and (starts(s, " ") or starts(s, "\t"))) {
+            const t = trim(s);
+            const f = &failures.items[failures.items.len - 1];
+            if (zig_frame(t)) |frame| {
+                framed = true;
+                if (f.line == 0 and starts(frame.symbol, "test.")) {
+                    f.path = frame.path;
+                    f.line = frame.line;
+                }
+                if (!std_frame(frame.path) and frames.items.len < test_report.FRAMES_MAX) try frames.append(arena, frame);
+                f.frames = frames.items;
+            } else if (!framed and t.len > 0 and message.items.len < ZIG_MESSAGE_MAX) {
+                if (message.items.len > 0) try message.append(arena, ' ');
+                try message.appendSlice(arena, utf8_cut(t, ZIG_MESSAGE_MAX - message.items.len));
+                f.message = message.items;
+            }
+            continue;
+        }
+        open = false;
+        if (zig_failed(s)) |full| {
+            if (failures.items.len >= ITEMS_MAX) continue;
+            const cut = std.mem.find(u8, full, ".test.");
+            try failures.append(arena, .{
+                .name = if (cut) |c| full[c + ".test.".len ..] else full,
+                .pkg = if (cut) |c| full[0..c] else "",
+                .log_excerpt = s,
+            });
+            // Each failure gets its own lists.
+            frames = .empty;
+            message = .empty;
+            open = true;
+            framed = false;
+            continue;
+        }
+        if (zig_counts(s)) |counts| {
+            counted = true;
+            r.passed = counts.passed;
+            r.failed = counts.failed;
+            r.skipped = counts.skipped;
+            continue;
+        }
+        const d = test_report.parse_line(s) orelse continue;
+        if (d.severity != .@"error" or failures.items.len >= ITEMS_MAX) continue;
+        try failures.append(arena, .{ .name = "build", .path = d.path, .line = d.line, .message = d.message, .log_excerpt = s });
+    }
+    // A failure with frames and no source frame of a test keeps its innermost frame's place.
+    for (failures.items) |*f| {
+        if (f.line == 0 and f.frames.len > 0) {
+            f.path = f.frames[0].path;
+            f.line = f.frames[0].line;
+        }
+    }
+    r.failures = failures.items;
+    r.failed = @max(r.failed, @as(u32, @intCast(failures.items.len)));
+    if (!counted and failures.items.len == 0) r.ok_uncounted = 1;
+    return r;
+}
+
+/// The full test name of an "error: 'NAME' failed:" line; null: not one.
+fn zig_failed(s: []const u8) ?[]const u8 {
+    if (!starts(s, "error: '") or !ends(s, "' failed:")) return null;
+    const name = s["error: '".len .. s.len - "' failed:".len];
+    if (name.len == 0) return null;
+    return name;
+}
+
+/// "PATH:LINE:COL: 0xADDR in SYMBOL (MODULE)": a stack frame; null: not one.
+fn zig_frame(t: []const u8) ?Frame {
+    const at = std.mem.find(u8, t, ": 0x") orelse return null;
+    const place = t[0..at];
+    const col_colon = std.mem.findScalarLast(u8, place, ':') orelse return null;
+    const line_colon = std.mem.findScalarLast(u8, place[0..col_colon], ':') orelse return null;
+    const line = std.fmt.parseInt(u32, place[line_colon + 1 .. col_colon], 10) catch return null;
+    if (line_colon == 0) return null;
+    const rest = t[at + 2 ..];
+    const in = std.mem.find(u8, rest, " in ") orelse return null;
+    var symbol = rest[in + " in ".len ..];
+    if (std.mem.findLast(u8, symbol, " (")) |paren| symbol = symbol[0..paren];
+    return .{ .path = place[0..line_colon], .line = line, .symbol = symbol };
+}
+
+/// A frame of Zig's own library (std, compiler_rt, the test runner).
+fn std_frame(path: []const u8) bool {
+    return has(path, "/lib/std/") or has(path, "/lib/compiler") or has(path, "\\lib\\std\\") or has(path, "\\lib\\compiler");
+}
+
+const ZigCounts = struct { passed: u32 = 0, failed: u32 = 0, skipped: u32 = 0 };
+
+/// "Build Summary: … ; 1/3 tests passed (2 failed)", "1 passed; 0 skipped; 2 failed." or "All 3
+/// tests passed.": the counts; null: not a count line.
+fn zig_counts(s: []const u8) ?ZigCounts {
+    if (starts(s, "Build Summary:")) {
+        var parts = std.mem.splitScalar(u8, s, ';');
+        while (parts.next()) |part| {
+            const at = std.mem.find(u8, part, " tests passed") orelse continue;
+            const words = trim(part[0..at]);
+            const start = (std.mem.findScalarLast(u8, words, ' ') orelse 0);
+            const ratio = trim(words[start..]);
+            const slash = std.mem.findScalar(u8, ratio, '/') orelse ratio.len;
+            return .{
+                .passed = count_of(int_of(ratio[0..slash])),
+                .failed = count_of(int_before(part, "failed")),
+                .skipped = count_of(int_before(part, "skipped")),
+            };
+        }
+        return null;
+    }
+    if (starts(s, "All ") and ends(s, " tests passed.")) {
+        return .{ .passed = count_of(int_of(s["All ".len .. s.len - " tests passed.".len])) };
+    }
+    if (has(s, " passed; ") and has(s, " failed.")) {
+        return .{
+            .passed = count_of(int_before(s, "passed")),
+            .failed = count_of(int_before(s, "failed")),
+            .skipped = count_of(int_before(s, "skipped")),
+        };
+    }
+    return null;
+}
+
+fn count_of(n: ?i64) u32 {
+    return std.math.cast(u32, n orelse 0) orelse 0;
 }
 
 // ---- the Odin test runner ----
@@ -895,6 +1041,63 @@ test "test_report: the plain output of go test, cargo test and pytest; build err
     try expect_same(go_build, 0, &.{.{ .name = "build", .path = "./m.go", .line = 5, .message = "undefined: x" }});
     const cargo_build = try test_report.parse(arena, .cargo, "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:2:5\n  |\n2 |     x\n  |     ^ not found\n");
     try expect_same(cargo_build, 0, &.{.{ .name = "build", .path = "src/lib.rs", .line = 2, .message = "error[E0425]: cannot find value `x` in this scope" }});
+}
+
+test "test_report zig: failures with their message, place and frames; compile errors; counts" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const output =
+        \\test
+        \\+- run test 1 pass, 2 fail (3 total)
+        \\error: 'a_test.test.add fails' failed:
+        \\       expected 3, found 1
+        \\       /zig/lib/std/testing.zig:93:17: 0x100e169bb in expectEqualInner__func_999 (test)
+        \\                       return error.TestExpectedEqual;
+        \\                       ^
+        \\       /w/src/a_test.zig:4:5: 0x100e16b43 in test.add fails (test)
+        \\           try std.testing.expectEqual(@as(u32, 3), try a.check(1));
+        \\           ^
+        \\error: 'a_test.test.check errors' failed:
+        \\       /w/src/a.zig:2:16: 0x100e167e3 in check (test)
+        \\           if (x > 2) return error.TooBig;
+        \\                      ^
+        \\       /w/src/a_test.zig:7:9: 0x100e1691f in test.check errors (test)
+        \\           _ = try a.check(5);
+        \\               ^
+        \\failed command: ./.zig-cache/o/20c3/test --cache-dir=./.zig-cache --seed=0x8de8033a --listen=-
+        \\
+        \\Build Summary: 1/3 steps succeeded (1 failed); 1/3 tests passed (2 failed)
+        \\
+    ;
+    const r = try test_report.parse(arena, .zig, output);
+    // The counts come from the Build Summary line.
+    try expect_same(r, 1, &.{
+        .{ .name = "add fails", .path = "/w/src/a_test.zig", .line = 4, .message = "expected 3, found 1" },
+        .{ .name = "check errors", .path = "/w/src/a_test.zig", .line = 7, .message = "" },
+    });
+    // The module is the failure's package.
+    try testing.expectEqualStrings("a_test", r.failures[0].pkg);
+    // The standard library's frames are left out.
+    try testing.expectEqual(@as(usize, 1), r.failures[0].frames.len);
+    // The frames keep their order: the code under test first, then the test.
+    try testing.expectEqual(@as(usize, 2), r.failures[1].frames.len);
+    try testing.expectEqualStrings("/w/src/a.zig", r.failures[1].frames[0].path);
+    try testing.expectEqual(@as(u32, 2), r.failures[1].frames[0].line);
+    try testing.expectEqualStrings("check", r.failures[1].frames[0].symbol);
+    try testing.expectEqualStrings("test.check errors", r.failures[1].frames[1].symbol);
+    // A compile error is a build failure.
+    const build = try test_report.parse(arena, .zig, "test\n+- compile test Debug native 1 errors\nsrc/a.zig:2:12: error: expected ';' after statement\nsrc/a.zig:1:1: note: here\n");
+    try expect_same(build, 0, &.{.{ .name = "build", .path = "src/a.zig", .line = 2, .message = "expected ';' after statement" }});
+    // zig test's own count line.
+    const direct = try test_report.parse(arena, .zig, "1/2 a_test.test.x...OK\n1 passed; 1 skipped; 0 failed.\n");
+    try testing.expectEqual(@as(u32, 1), direct.passed);
+    try testing.expectEqual(@as(u32, 1), direct.skipped);
+    const all = try test_report.parse(arena, .zig, "All 3 tests passed.\n");
+    try testing.expectEqual(@as(u32, 3), all.passed);
+    // A quiet pass has no count: it passed uncounted, not "nothing ran".
+    const quiet = try test_report.parse(arena, .zig, "");
+    try testing.expectEqual(@as(u32, 1), quiet.ok_uncounted);
 }
 
 test "test_report odin: a name filter that matched no test is a failure, never a pass" {
