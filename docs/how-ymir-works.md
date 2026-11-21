@@ -150,7 +150,7 @@ turn(prompt):
 **Requests and recovery.** The request goes through the provider library's transport
 (`server/src/providers/transport.zig:call`) with the shared HTTP client. A failure that can be retried (a 429, a
 5xx, a reset connection) is sent again up to 4 times in one turn, with a backoff
-(`server/src/providers/transport.zig:RETRY_MAX`). After the last retry the turn fails with the provider's error.
+(`server/src/providers/transport.zig:PROVIDER_RETRY_MAX`). After the last retry the turn fails with the provider's error.
 
 **Tool batches.** Each call has a lane (`server/src/agent/tools.zig:Lane`): bash, write or read.
 `server/src/agent/tools.zig:plan_of` orders one batch:
@@ -448,7 +448,7 @@ until the scheduler releases it.
 **Worktrees.** A run that asks for a worktree gets `<root>/.ymir/local/worktrees/<id>` on the branch `ymir/<id>`.
 `git worktree add` runs on a pool thread (`server/src/workers/prep.zig:Prep`): the run stays queued and holds no
 slot, and the start reply does not wait for git. The start's `copy` list names files that git does not track (a
-local config, for example); they are copied from the project into the new tree. A path outside the project or a
+local config, for example); the preparation copies them into the new tree from the project. A path outside the project or a
 missing file goes in a notice that the run's first prompt shows, and the run starts anyway.
 
 **Cleanup.** The cleanup state is apart from the run state: `waiting`, `asked`, `approved`, `done` or `deleted`
