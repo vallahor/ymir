@@ -808,7 +808,7 @@ pub const Runner = struct {
             .tool_start => |start| try runner.tool_started(start),
             .tool_end => |end| try runner.tool_ended(end),
             .notice => |text| try runner.publish_notice_item(text),
-            .failure => |text| {
+            .failure, .ended => |text| {
                 runner.last_text.clearRetainingCapacity();
                 try runner.last_text.appendSlice(runner.gpa, text);
                 if (runner.message_id.items.len == 0) {
@@ -821,7 +821,7 @@ pub const Runner = struct {
                 runner.message_id.clearRetainingCapacity();
                 runner.message_text.clearRetainingCapacity();
                 try runner.publish_run_ended();
-                try runner.end_turn(.failed, true);
+                try runner.end_turn(if (output == .ended) .interrupted else .failed, true);
             },
         }
     }

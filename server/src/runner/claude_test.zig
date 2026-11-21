@@ -111,6 +111,33 @@ fn agent_rest(agent: agent_module.Agent, arena: std.mem.Allocator) ![]const u8 {
     return error.TestUnexpectedResult;
 }
 
+/// Moves the runner's turn until `needle` is in its output.
+fn run_until(runner: *Runner, fixture: *Fixture, needle: []const u8) !void {
+    var steps: u32 = 0;
+    while (count(fixture.out.written(), needle) == 0) : (steps += 1) {
+        if (steps >= STEPS_MAX) return error.TestUnexpectedResult;
+        if (runner.waits_for_agent()) {
+            try wait_step();
+            runner.agent_woke();
+        } else if (runner.wants_step()) try runner.step() else try wait_step();
+    }
+}
+
+/// Moves the runner's turn until the fake's `steers.txt` holds `text`.
+fn run_until_steer(runner: *Runner, fixture: *Fixture, text: []const u8) !void {
+    var steps: u32 = 0;
+    while (steps < STEPS_MAX) : (steps += 1) {
+        var buffer: [4096]u8 = undefined;
+        const steers = fixture.tmp.dir.readFile(testing.io, "steers.txt", &buffer) catch "";
+        if (count(steers, text) > 0) return;
+        if (runner.waits_for_agent()) {
+            try wait_step();
+            runner.agent_woke();
+        } else if (runner.wants_step()) try runner.step() else try wait_step();
+    }
+    return error.TestUnexpectedResult;
+}
+
 fn count(text: []const u8, needle: []const u8) usize {
     return std.mem.count(u8, text, needle);
 }
@@ -161,4 +188,40 @@ test "runner claude: backend kept: a session keeps the backend of its first open
     var runner = try fixture.open(.ymir);
     defer runner.close();
     try testing.expectEqual(claude_module.Backend.claude_code, runner.backend);
+}
+
+test "runner claude: steer cancel: the steer reaches Claude and the interrupt ends the turn interrupted" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=slow", null);
+    defer fixture.deinit();
+    var runner = try fixture.open(.claude_code);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"work slowly\"}}}");
+    try run_until(&runner, &fixture, "WORKING_1");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"use the old parser\"},\"mode\":\"steer\"}}");
+    try run_until_steer(&runner, &fixture, "use the old parser");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/interrupt\",\"params\":{\"session\":\"s_1\"}}");
+    const lines = fixture.out.written();
+    // Each of the two user items (the prompt, the steer) starts and completes; the turn ends
+    // interrupted with no running agent.
+    try testing.expect(count(lines, "\"kind\":\"user_message\"") == 4 and count(lines, "{\"status\":\"interrupted\"") == 1 and !runner.busy());
+}
+
+test "runner claude: crash steer: Claude's end interrupts the turn and a new Claude takes the next prompt" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=slow", null);
+    defer fixture.deinit();
+    var runner = try fixture.open(.claude_code);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"work slowly\"}}}");
+    try run_until(&runner, &fixture, "WORKING_1");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"DIE steer\"},\"mode\":\"steer\"}}");
+    try run_turn(&runner);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"quick again\"}}}");
+    try run_turn(&runner);
+    const lines = fixture.out.written();
+    // The first turn ends interrupted with the end text; the next one completes in a new child.
+    try testing.expect(count(lines, "{\"status\":\"interrupted\"") == 1 and count(lines, "Claude Code ended before the turn was done") >= 1 and count(lines, "\"data\":{\"text\":\"fake claude: quick again\"}") == 1);
 }

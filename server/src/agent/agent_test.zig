@@ -89,7 +89,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
                 agent.answer(approval.call_id, answer orelse return);
             },
             .notice => |text| try w.print("notice {s}\n", .{text}),
-            .failure => |text| {
+            .failure, .ended => |text| {
                 try w.print("failure {s}\n", .{text});
                 return;
             },

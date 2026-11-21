@@ -6,11 +6,15 @@
 //! - `settings`: the reply text is the content of the `--settings` file;
 //! - `hang`: reads the user line and answers nothing;
 //! - `crash`: exits with code 3 at the first user line;
+//! - `slow`: the first user line gets the init line and the message `WORKING_1`, with no
+//!   result; a later user line that starts with `DIE` ends the fake with code 3, another is
+//!   added to `steers.txt` in the working folder; a line that starts with `quick` gets the
+//!   `reply` answer;
 //! - `tool`: asks `can_use_tool` for a Bash call first (the command is the user text) and
 //!   replies with the behavior of the answer.
 const std = @import("std");
 
-const Mode = enum { reply, args, settings, hang, crash, tool };
+const Mode = enum { reply, args, settings, hang, crash, slow, tool };
 
 const LINES_MAX: u32 = 10_000;
 const LINE_BYTES_MAX: usize = 1 << 20;
@@ -38,6 +42,7 @@ pub fn main(init: std.process.Init) !u8 {
     var out_file = std.Io.File.stdout().writer(io, &out_buffer);
     const out = &out_file.interface;
     var lines: u32 = 0;
+    var working = false;
 
     while (lines < LINES_MAX) : (lines += 1) {
         var scratch: std.heap.ArenaAllocator = .init(init.gpa);
@@ -52,11 +57,22 @@ pub fn main(init: std.process.Init) !u8 {
         switch (mode) {
             .hang => continue,
             .crash => return 3,
+            .slow => if (!std.mem.startsWith(u8, text, "quick")) {
+                if (working) {
+                    if (std.mem.startsWith(u8, text, "DIE")) return 3;
+                    try append_steer(io, a, text);
+                    continue;
+                }
+                working = true;
+                try send(out, a, "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":{f}}}", .{std.json.fmt(session_id, .{})});
+                try send(out, a, "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"WORKING_1\"}}]}}}}", .{});
+                continue;
+            },
             else => {},
         }
         try send(out, a, "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":{f}}}", .{std.json.fmt(session_id, .{})});
         const reply = switch (mode) {
-            .reply => try std.fmt.allocPrint(a, "fake claude: {s}", .{text}),
+            .reply, .slow => try std.fmt.allocPrint(a, "fake claude: {s}", .{text}),
             .args => argv_text,
             .settings => std.Io.Dir.cwd().readFileAlloc(io, settings_path, a, .limited(LINE_BYTES_MAX)) catch "no settings file",
             .tool => try ask_tool(out, in, a, text),
@@ -84,6 +100,13 @@ fn ask_tool(out: *std.Io.Writer, in: *std.Io.Reader, a: std.mem.Allocator, comma
         return std.fmt.allocPrint(a, "tool {s}: {s}", .{ behavior, why });
     }
     return error.EndOfStream;
+}
+
+/// Adds `text` and a newline to `steers.txt` in the working folder.
+fn append_steer(io: std.Io, a: std.mem.Allocator, text: []const u8) !void {
+    const old = std.Io.Dir.cwd().readFileAlloc(io, "steers.txt", a, .limited(LINE_BYTES_MAX)) catch "";
+    const data = try std.mem.concat(a, u8, &.{ old, text, "\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "steers.txt", .data = data });
 }
 
 fn send(out: *std.Io.Writer, a: std.mem.Allocator, comptime format: []const u8, values: anytype) !void {

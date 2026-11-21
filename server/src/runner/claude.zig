@@ -295,7 +295,7 @@ pub const ClaudeAgent = struct {
 
         claude.output_head += 1;
         switch (output) {
-            .done, .failure => claude.running = false,
+            .done, .failure, .ended => claude.running = false,
             else => {},
         }
         return output;
@@ -341,7 +341,7 @@ pub const ClaudeAgent = struct {
         }
         if (lines == 0 and claude.closed) {
             claude.stop_child();
-            if (claude.running) return claude.fail(ENDED_TEXT);
+            if (claude.running) try claude.outputs.append(claude.gpa, .{ .ended = ENDED_TEXT });
         }
     }
 
