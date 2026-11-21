@@ -61,6 +61,8 @@ const AGENT_TOKEN: loop_module.Token = 2;
 /// a lost wake costs at most this delay.
 const AGENT_POLL_NS: u64 = 100 * std.time.ns_per_ms;
 const EVENTS_MAX = 16;
+/// The head of what the worktree copy skipped, in a worker's first prompt.
+const WORKTREE_NOTICE_PREFIX = "[ymir worktree] not copied: ";
 /// Unread mails one worker prompt takes at most; the rest waits for the next turn.
 const WORKER_MAIL_MAX: u32 = 32;
 const READ_BYTES = 64 << 10;
@@ -158,7 +160,12 @@ fn worker_run_of(arena: std.mem.Allocator, root: []const u8, id: []const u8) !?W
 /// A worker's prompt: what woke or resumed it (else its task), then its unread mail, which
 /// is taken (marked read) here. Mail that cannot be read stays for the next turn.
 fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun) ![]const u8 {
-    const head = if (run_row.resume_text.len > 0) run_row.resume_text else run_row.task;
+    const first = run_row.resume_text.len == 0;
+    const task = if (first and run_row.wt_notice.len > 0)
+        try std.fmt.allocPrint(arena, "{s}\n\n" ++ WORKTREE_NOTICE_PREFIX ++ "{s}", .{ run_row.task, run_row.wt_notice })
+    else
+        run_row.task;
+    const head = if (first) task else run_row.resume_text;
     const path = try paths.project_file(arena, paths.Os.native, root, .project_db);
     const path_z = try arena.dupeSentinel(u8, path, 0);
     var refusal: store.Refusal = undefined;

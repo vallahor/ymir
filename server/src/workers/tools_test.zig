@@ -120,6 +120,10 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     const unknown = try rig.go("return tools.start({task=\"x\", name=\"y\", budget=3}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, unknown.text, "bad arguments (UnknownField)") != null);
     try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
+    // The copy option names the files for the new worktree, one per line on the run.
+    const copier = try rig.go("return tools.start{task=\"x\", name=\"copier\", worktree=true, copy={\"local.env\", \"conf/dev.json\"}}");
+    try testing.expect(!copier.failed);
+    try testing.expectEqualStrings("local.env\nconf/dev.json", rig.scheduler.actor.get(1).copy);
 }
 
 test "workers tools: start, worker_start and plan steps pass the same policy; the worker refuses what it denies" {

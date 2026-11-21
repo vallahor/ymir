@@ -429,14 +429,17 @@ end
 -- cleanup: a worker in a worktree leaves a file there. When its run ends, the host checks the tree off the loop:
 -- it holds work, so the host asks the parent by mail and the tree stays. The work is then committed on the run's
 -- branch (not merged), and the parent's approval (a cleanup request row; the sqlite3 command line writes it here)
--- removes the tree. The branch, not merged, stays.
+-- removes the tree. The branch, not merged, stays. The start's copy option brings an ignored local file into the
+-- tree; a missing one is named in the worker's first prompt.
 local function case_cleanup(home, project)
   local git = function(dir, ...)
     return proc.run({ "git", "-C", dir, "-c", "user.email=t@t", "-c", "user.name=t", ... })
   end
   git(project, "init", "-q")
   assert(fs.write(path.join(project, "README"), "x"))
-  git(project, "add", "README")
+  assert(fs.write(path.join(project, ".gitignore"), "local.env\n.ymir/\n"))
+  assert(fs.write(path.join(project, "local.env"), "KEY=1"))
+  git(project, "add", "README", ".gitignore")
   local base = git(project, "commit", "-qm", "init")
   local fake, url = fake_start({ "--tool", "echo work > made.txt", "--text", "DONE" })
   local host, socket = host_start(home, url)
@@ -452,7 +455,7 @@ local function case_cleanup(home, project)
   -- Opens the project's workers (project.db) before the row goes in.
   c:call("workers/start", { session = session, task = "warm up" })
   local started = insert(run, { kind = "start", run = { id = run, parent = "sup:" .. session, task = "make a file",
-    cwd = project, worktree = true } })
+    cwd = project, worktree = true, copy = "local.env\nnope.txt" } })
   local state, data = run_end(project, run)
   local tree = path.join(project, ".ymir", "local", "worktrees", run)
   local function cleanup_of()
@@ -471,6 +474,9 @@ local function case_cleanup(home, project)
   end
   local waiting, waiting_why = cleanup_of()
   local kept = fs.exists(path.join(tree, "made.txt"))
+  local copied = fs.exists(path.join(tree, "local.env"))
+  local session_db = path.join(project, ".ymir", "local", "runs", run, "session.db")
+  local dumped = proc.run({ "sqlite3", session_db, ".dump" })
   git(tree, "add", "made.txt")
   local committed = git(tree, "commit", "-qm", "work")
   local approved = insert(run, { kind = "cleanup", id = run, how = "approve" })
@@ -493,6 +499,10 @@ local function case_cleanup(home, project)
   if not asked:find("the worktree holds files", 1, true) then return "the ask: " .. asked end
   if waiting ~= "waiting" then return "before the approval the cleanup is " .. tostring(waiting) end
   if not kept then return "the tree went before the approval" end
+  if not copied then return "local.env was not copied into the tree" end
+  if not (dumped.stdout or ""):find("not copied: nope.txt: not in the project", 1, true) then
+    return "no copy notice in the worker's prompt"
+  end
   if not committed.ok then return "git commit in the tree: " .. tostring(committed.error) end
   if not approved.ok then return "sqlite3: " .. tostring(approved.error) end
   if done ~= "done" then return "after the approval the cleanup is " .. tostring(done) .. ": " .. tostring(why) end

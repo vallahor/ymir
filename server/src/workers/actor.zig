@@ -89,7 +89,7 @@ pub const Msg = union(enum) {
     /// allocator.
     admit: Run,
     /// The worktree preparation of a run ended (off the request path).
-    prepared: struct { run: u32, ok: bool, path: []const u8 = "", branch: []const u8 = "", @"error": []const u8 = "" },
+    prepared: struct { run: u32, ok: bool, path: []const u8 = "", branch: []const u8 = "", @"error": []const u8 = "", notice: []const u8 = "" },
     turn_ended: struct { run: u32, end: TurnEnd },
     /// The runner process went away before its turn ended.
     exited: struct { run: u32 },
@@ -204,6 +204,7 @@ pub const Actor = struct {
                 if (p.ok) {
                     try entry.run.set(actor.gpa, "wt_path", p.path);
                     try entry.run.set(actor.gpa, "wt_branch", p.branch);
+                    try entry.run.set(actor.gpa, "wt_notice", p.notice);
                     try out.add(.{ .persist = p.run });
                 } else {
                     try actor.end(p.run, .failed, .start, p.@"error", now_ms, out);
