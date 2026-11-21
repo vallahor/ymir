@@ -52,6 +52,7 @@ const store = @import("../store/store.zig");
 const server_db = @import("../store/server_db.zig");
 const prices = @import("../spend/prices.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
+const installer = @import("../syntax/installer.zig");
 const tooling = @import("../codemode/tooling.zig");
 const plugin = @import("../plugin/root.zig");
 const codec = @import("../wire/codec.zig");
@@ -410,6 +411,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .profile = if (session_tools.profiles[0]) |*profile| profile else null,
         .net_mode = session_tools.net_mode,
         .allowlist = &session_tools.allowlist,
+        .auto_download = try settings_layers.auto_download(arena, &loaded.stack),
         .session = session_id,
         .plugins = &plugins,
         .coordination = if (coordinated) &coordination else null,
@@ -478,7 +480,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // claude-subscription strategy, else in the claude child. A plugin reload settles the
     // route again at the next turn.
     var backend_agent: claude_module.BackendAgent = .{ .native = models.agent(), .claude = &claude_agent, .registry = &plugins.registry };
-    var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on };
+    var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on, .grammars = &session_catalog.store };
     // A worker's session events go to its session.db only; its stdout has the end line.
     var discard_buffer: [256]u8 = undefined;
     var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
@@ -780,6 +782,8 @@ const PolicyFeed = struct {
     section_on: bool,
     /// The Claude Code agent of a claude-code session: it gets the new settings and mode too.
     claude: ?*claude_module.ClaudeAgent = null,
+    /// The grammar store: it gets the new `auto_download`.
+    grammars: ?*installer.Store = null,
 
     fn sink(feed: *PolicyFeed) agent_module.PolicySink {
         return .{ .context = feed, .swap_fn = swap };
@@ -787,6 +791,9 @@ const PolicyFeed = struct {
 
     fn swap(context: ?*anyopaque, stack: *const settings_layers.Stack, mode_written: bool) error{OutOfMemory}!void {
         const feed: *PolicyFeed = @ptrCast(@alignCast(context.?));
+        var scratch: std.heap.ArenaAllocator = .init(feed.models.gpa);
+        defer scratch.deinit();
+        const auto_download = try settings_layers.auto_download(scratch.allocator(), stack);
         var next = try feed.gate.build(stack, mode_written);
         errdefer next.deinit();
         const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
@@ -796,6 +803,7 @@ const PolicyFeed = struct {
         const mode = next.mode;
         feed.gate.put(next, mode_written);
         feed.models.set_policy_block(block);
+        if (feed.grammars) |grammars| grammars.set_auto_download(auto_download);
         if (feed.claude) |claude| {
             claude.set_settings(settings.?);
             claude.set_mode(mode);

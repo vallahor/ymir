@@ -239,11 +239,16 @@ const StoreFixture = struct {
     store: installer.Store = undefined,
     finder: tree_finder.TreeFinder = undefined,
 
+    /// The store installs (`auto_download` on).
     fn init(fixture: *StoreFixture, arena: Allocator, network: installer.Network, compiler: installer.Compiler) !void {
+        return fixture.init_with(arena, network, compiler, true);
+    }
+
+    fn init_with(fixture: *StoreFixture, arena: Allocator, network: installer.Network, compiler: installer.Compiler, auto_download: bool) !void {
         fixture.tmp = testing.tmpDir(.{});
         const base = try fixture.tmp.dir.realPathFileAlloc(testing.io, ".", arena);
         fixture.root = try std.fs.path.join(arena, &.{ base, "grammars" });
-        try fixture.store.init(.{ .gpa = testing.allocator, .io = testing.io, .root = fixture.root, .network = network, .compiler = compiler });
+        try fixture.store.init(.{ .gpa = testing.allocator, .io = testing.io, .root = fixture.root, .network = network, .compiler = compiler, .auto_download = auto_download });
         fixture.finder = .{ .io = testing.io, .store = &fixture.store };
     }
 
@@ -261,6 +266,35 @@ const StoreFixture = struct {
         return true;
     }
 };
+
+test "syntax store: auto_download is off by default; off, nothing starts and no folder is made; on, the install runs" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    // Off by default: the setting and the store option.
+    try testing.expectEqualStrings("\"off\"", @import("../settings/table.zig").find("auto_download").?.default);
+    try testing.expect(!(installer.Options{ .gpa = testing.allocator, .io = testing.io, .root = "", .network = undefined, .compiler = undefined }).auto_download);
+    var network: FakeNetwork = .{};
+    defer network.deinit();
+    var compiler: FakeCompiler = .{ .mode = .failing };
+    var fixture: StoreFixture = undefined;
+    try fixture.init_with(arena, network.network(), compiler.compiler(), false);
+    defer fixture.deinit();
+    // Off: no download and no compile start, and no folder is made.
+    try testing.expectEqual(@as(?grammars.Grammar, null), fixture.store.download_grammar(.json));
+    _ = try fixture.finder.finder().defs(arena, "a.json", "{}\n");
+    try testing.expectEqual(@as(u32, 0), network.fetches);
+    try testing.expectEqual(@as(u32, 0), compiler.runs);
+    try testing.expect(!try fixture.exists(arena, &.{"json"}));
+    // The grammar shows as not installed: no coverage, and the Odin hint.
+    try testing.expect(!fixture.store.has_installed("json"));
+    try testing.expectEqualStrings("json grammar is not installed; fix: ask the user to press Install for json on the grammar notice above the composer; line-based guesses do not establish symbol absence", fixture.finder.finder().note("a.json").?);
+    // On: the install runs (the fake download, then the failing compile).
+    fixture.store.set_auto_download(true);
+    try testing.expectEqual(@as(?grammars.Grammar, null), fixture.store.download_grammar(.json));
+    try testing.expect(network.fetches > 0);
+    try testing.expectEqual(@as(u32, 1), compiler.runs);
+}
 
 test "syntax store: a download with a bad sha256 is refused and nothing is installed" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -307,7 +341,7 @@ test "syntax store: a failed compile leaves no version folder; the compile write
     try testing.expect(!try fixture.exists(arena, &.{ "json", try std.mem.concat(arena, u8, &.{ rev, ".download" }) }));
     // A later install starts clean: it runs the compile again.
     var again: installer.Store = undefined;
-    try again.init(.{ .gpa = testing.allocator, .io = testing.io, .root = fixture.root, .network = network.network(), .compiler = compiler.compiler() });
+    try again.init(.{ .gpa = testing.allocator, .io = testing.io, .root = fixture.root, .network = network.network(), .compiler = compiler.compiler(), .auto_download = true });
     defer again.deinit();
     try testing.expectEqual(@as(?grammars.Grammar, null), again.download_grammar(.json));
     try testing.expectEqual(@as(u32, 2), compiler.runs);

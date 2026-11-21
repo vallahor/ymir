@@ -76,6 +76,8 @@ pub const Inputs = struct {
     /// pass it. Null: an empty list.
     net_mode: profile_module.NetMode = .allowlist,
     allowlist: ?*const net.Allowlist = null,
+    /// The `auto_download` setting: off, nothing downloads or compiles by itself.
+    auto_download: bool = false,
     session: []const u8,
     /// The session's plugins; it outlives the catalog. Null: no plugin tools.
     plugins: ?*plugin_host.Host = null,
@@ -141,7 +143,7 @@ pub const SessionCatalog = struct {
             .net_mode = inputs.net_mode,
             .allowlist = inputs.allowlist,
         };
-        try session.store.init(.{ .gpa = gpa, .io = io, .root = inputs.grammar_root, .network = session.install.network(), .compiler = session.install.compiler() });
+        try session.store.init(.{ .gpa = gpa, .io = io, .root = inputs.grammar_root, .network = session.install.network(), .compiler = session.install.compiler(), .auto_download = inputs.auto_download });
         errdefer session.store.deinit();
         session.trees = .{ .io = io, .store = &session.store };
         errdefer session.trees.deinit();

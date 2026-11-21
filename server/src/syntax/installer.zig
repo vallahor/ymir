@@ -8,7 +8,9 @@
 //! The network and the compiler are passed in. In the server the server runs them itself, not
 //! the agent's bash (`InstallTools`): a download goes only to a host the network allowlist
 //! allows, and the compiler runs in the OS sandbox with the network off and only the install's
-//! `<version>.tmp` folder writable.
+//! `<version>.tmp` folder writable. With `auto_download` off (the default) nothing downloads or
+//! compiles by itself: a pinned grammar that is not installed stays missing, and its files get
+//! the line finder.
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
@@ -121,7 +123,8 @@ const Library = if (builtin.os.tag == .windows) struct {
 
 const LanguageFn = *const fn () callconv(.c) *const ts.Language;
 
-const State = enum { unknown, ready, failed };
+/// missing: a pinned grammar that is not installed while `auto_download` is off.
+const State = enum { unknown, ready, failed, missing };
 
 const Slot = struct {
     /// The folder name under the store root; for a download, its tag name.
@@ -147,6 +150,8 @@ pub const Options = struct {
     network: Network,
     compiler: Compiler,
     os: std.Target.Os.Tag = builtin.os.tag,
+    /// The `auto_download` setting: off, a missing pinned grammar is not installed.
+    auto_download: bool = false,
 };
 
 pub const Store = struct {
@@ -156,6 +161,8 @@ pub const Store = struct {
     network: Network,
     compiler: Compiler,
     os: std.Target.Os.Tag,
+    /// The `auto_download` setting; the runner changes it when the settings change.
+    auto_download: std.atomic.Value(bool),
     /// Slot texts, outlines and notes: they live as long as the store.
     arena: std.heap.ArenaAllocator,
     mutex: Io.Mutex = .init,
@@ -171,6 +178,7 @@ pub const Store = struct {
             .network = options.network,
             .compiler = options.compiler,
             .os = options.os,
+            .auto_download = .init(options.auto_download),
             .arena = .init(options.gpa),
         };
         errdefer store.arena.deinit();
@@ -183,6 +191,11 @@ pub const Store = struct {
         }
         store.arena.deinit();
         store.* = undefined;
+    }
+
+    /// Turns the install of missing pinned grammars on or off (the `auto_download` setting).
+    pub fn set_auto_download(store: *Store, on: bool) void {
+        store.auto_download.store(on, .monotonic);
     }
 
     /// The user grammar that reads files with `extension`, loaded; null: none, or it failed.
@@ -275,10 +288,21 @@ pub const Store = struct {
         switch (slot.state) {
             .ready => return .{ .name = slot.id, .language = slot.language.?, .outline = slot.outline },
             .failed => return null,
+            .missing => if (!store.auto_download.load(.monotonic)) return null,
             .unknown => {},
         }
         var scratch: std.heap.ArenaAllocator = .init(store.gpa);
         defer scratch.deinit();
+        if (!slot.user) {
+            if (store.auto_download.load(.monotonic)) {
+                if (slot.state == .missing) slot.note = null;
+            } else if (!store.library_present(scratch.allocator(), slot)) {
+                // Nothing downloads or compiles: no process starts and no folder is made.
+                slot.state = .missing;
+                slot.note = missing_line(store.arena.allocator(), slot.id) catch null;
+                return null;
+            }
+        }
         const failure = (if (slot.user) store.load_user(scratch.allocator(), slot) else store.install(scratch.allocator(), slot)) catch |err| switch (err) {
             error.OutOfMemory => "out of memory",
         };
@@ -289,6 +313,13 @@ pub const Store = struct {
         }
         slot.state = .ready;
         return .{ .name = slot.id, .language = slot.language.?, .outline = slot.outline };
+    }
+
+    /// The library of a pinned grammar's current version is in the store.
+    fn library_present(store: *Store, scratch: Allocator, slot: *const Slot) bool {
+        const entry = grammars.DOWNLOADS.get(slot.download.?);
+        const path = std.fs.path.join(scratch, &.{ store.root, slot.id, entry.rev, library_name(store.os) }) catch return false;
+        return store.exists(path);
     }
 
     /// The folders `<root>/<id>/local/`: a known id reads its known extensions; meta.json may
@@ -550,6 +581,12 @@ pub fn sha256_matches(data: []const u8, expected_hex: []const u8) bool {
     std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
     return std.ascii.eqlIgnoreCase(&hex, expected_hex);
+}
+
+/// The line of a pinned grammar that is not installed (Odin `outline_missing`, the
+/// Missing_Install hint).
+fn missing_line(arena: Allocator, id: []const u8) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s} grammar is not installed; fix: ask the user to press Install for {s} on the grammar notice above the composer; line-based guesses do not establish symbol absence", .{ id, id });
 }
 
 /// "grammar <id>: <reason>; the line finder reads its files", on one line.
