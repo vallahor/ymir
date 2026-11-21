@@ -1,8 +1,8 @@
 //! The process side of the language servers: one thread with a loop starts each server through
 //! the sandbox layer (`guard.prepare` with the harness profile), its stdin and stdout on one end
-//! of a socket pair; it watches the exit, reaps the server and stops a server that stayed idle
-//! too long. Callers talk to a server on their own thread through the other end (client.zig):
-//! a caller marks a server busy while it talks, so the idle stop never cuts a request.
+//! of a socket pair; it watches the exit and reaps the server. Callers talk to a server on their
+//! own thread through the other end (client.zig). There is no idle timer: a server lives until
+//! its caller frees it, when the session's agent closes.
 //!
 //! POSIX only: the child wrapper gives a socket pair as stdio on POSIX systems only, so on
 //! Windows every start is refused as unsupported.
@@ -31,23 +31,9 @@ pub const Fd = if (IS_WINDOWS) i32 else std.c.fd_t;
 
 /// The most servers at once.
 pub const SLOTS_MAX: u32 = 16;
-/// A server idle this long is stopped; the next call starts a fresh one.
-pub const IDLE_NS_DEFAULT: u64 = 10 * std.time.ns_per_min;
-/// A stop asks the group to end, then kills it after this.
-const GRACE_NS: u64 = 500 * std.time.ns_per_ms;
-/// The idle check runs at most this far apart, and at least this close.
-const SWEEP_NS_MAX: u64 = std.time.ns_per_s;
-const SWEEP_NS_MIN: u64 = 5 * std.time.ns_per_ms;
-/// The LSP exit notification, sent before an idle stop so a server can end cleanly.
-const EXIT_FRAME = "Content-Length: 33\r\n\r\n{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}";
 
 const PARTS: Token = process.child.TOKEN_SPAN;
 const TOKEN_WAKE: Token = SLOTS_MAX * PARTS;
-const TOKEN_SWEEP: Token = TOKEN_WAKE + 1;
-
-comptime {
-    assert(EXIT_FRAME.len - std.mem.find(u8, EXIT_FRAME, "{").? == 33);
-}
 
 pub const ServerId = enum(u32) { _ };
 
@@ -71,8 +57,6 @@ pub const Launched = union(enum) {
 pub const State = struct {
     /// The server ended; `end` says how.
     ended: bool,
-    /// The idle stop ended it (or is ending it).
-    idled: bool,
     end: ?End,
 };
 
@@ -88,8 +72,6 @@ pub const Options = struct {
     /// The missing sandbox capabilities the user accepted.
     accepted: Capabilities = .empty,
     self_exe: []const u8 = "",
-    /// 0: servers are never stopped for idleness.
-    idle_ns: u64 = IDLE_NS_DEFAULT,
 };
 
 const Phase = enum(u8) { free, start_pending, running, ended, releasing };
@@ -100,10 +82,6 @@ const Slot = struct {
     argv: []const []const u8 = &.{},
     cwd: []const u8 = "",
     // Shared under the mutex.
-    busy: bool = false,
-    last_used_ns: u64 = 0,
-    stop_asked: bool = false,
-    idled: bool = false,
     end: ?End = null,
     failure: ?Failure = null,
     started: Io.Event = .unset,
@@ -111,7 +89,6 @@ const Slot = struct {
     child: Child = undefined,
     child_live: bool = false,
     socket: Fd = -1,
-    stopping: bool = false,
 };
 
 pub const Servers = struct {
@@ -123,7 +100,6 @@ pub const Servers = struct {
     env: []const []const u8,
     accepted: Capabilities,
     self_exe: []const u8,
-    idle_ns: u64,
 
     loop: Loop = undefined,
     thread: ?std.Thread = null,
@@ -144,7 +120,6 @@ pub const Servers = struct {
             .env = options.env,
             .accepted = options.accepted,
             .self_exe = options.self_exe,
-            .idle_ns = options.idle_ns,
         };
         servers.thread = std.Thread.spawn(.{}, thread_main, .{servers}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -183,9 +158,8 @@ pub const Servers = struct {
 
     // Callers ---------------------------------------------------------------------------------
 
-    /// Starts a server and waits for the start. A started server is busy for the caller: it
-    /// calls `done_with` after its first exchange. `argv` and `cwd` need to live only during
-    /// the call.
+    /// Starts a server and waits for the start. `argv` and `cwd` need to live only during the
+    /// call.
     pub fn launch(servers: *Servers, argv: []const []const u8, cwd: []const u8) Launched {
         if (IS_WINDOWS) return .{ .failure = .unsupported };
         assert(argv.len > 0);
@@ -194,7 +168,7 @@ pub const Servers = struct {
             defer servers.unlock();
             for (&servers.slots, 0..) |*slot, index| {
                 if (slot.phase != .free) continue;
-                slot.* = .{ .phase = .start_pending, .argv = argv, .cwd = cwd, .busy = true };
+                slot.* = .{ .phase = .start_pending, .argv = argv, .cwd = cwd };
                 break :blk index;
             }
             return .{ .failure = .busy };
@@ -211,35 +185,21 @@ pub const Servers = struct {
             servers.wake();
             return .{ .failure = failure };
         }
-        slot.last_used_ns = servers.clock.monotonic_ns();
         return .{ .server = .{ .id = @fromBackingInt(@intCast(index)), .socket = slot.socket } };
     }
 
-    /// Marks a running server busy for one exchange; false: it ended or is stopping, and the
-    /// caller frees it.
+    /// True while the server runs; false: it ended, and the caller frees it.
     pub fn use(servers: *Servers, id: ServerId) bool {
         servers.lock();
         defer servers.unlock();
-        const slot = &servers.slots[@backingInt(id)];
-        if (slot.phase != .running or slot.stop_asked) return false;
-        slot.busy = true;
-        return true;
-    }
-
-    /// Ends one exchange: the idle time counts from now.
-    pub fn done_with(servers: *Servers, id: ServerId) void {
-        servers.lock();
-        defer servers.unlock();
-        const slot = &servers.slots[@backingInt(id)];
-        slot.busy = false;
-        slot.last_used_ns = servers.clock.monotonic_ns();
+        return servers.slots[@backingInt(id)].phase == .running;
     }
 
     pub fn state(servers: *Servers, id: ServerId) State {
         servers.lock();
         defer servers.unlock();
         const slot = &servers.slots[@backingInt(id)];
-        return .{ .ended = slot.phase == .ended, .idled = slot.idled, .end = slot.end };
+        return .{ .ended = slot.phase == .ended, .end = slot.end };
     }
 
     /// Stops the server and frees its slot; its socket closes. The caller must not use the
@@ -249,7 +209,6 @@ pub const Servers = struct {
         const slot = &servers.slots[@backingInt(id)];
         assert(slot.phase == .running or slot.phase == .ended);
         slot.phase = .releasing;
-        slot.busy = false;
         servers.unlock();
         servers.wake();
     }
@@ -274,7 +233,6 @@ pub const Servers = struct {
             return;
         };
         servers.ready.set(servers.io);
-        if (servers.idle_ns > 0) servers.arm_sweep();
         var events: [32]Event = undefined;
         while (!servers.quit.load(.acquire)) {
             const ready = servers.loop.wait(&events, null) catch |err| switch (err) {
@@ -291,23 +249,12 @@ pub const Servers = struct {
         servers.loop.deinit();
     }
 
-    fn arm_sweep(servers: *Servers) void {
-        const every = std.math.clamp(servers.idle_ns / 4, SWEEP_NS_MIN, SWEEP_NS_MAX);
-        // No timer: idle servers stay until a call or the end; nothing else depends on it.
-        _ = servers.loop.timer_after(every, TOKEN_SWEEP) catch null;
-    }
-
     fn token(index: usize, part: Token) Token {
         return @as(Token, @intCast(index)) * PARTS + part;
     }
 
     fn dispatch(servers: *Servers, ev: Event) void {
         if (ev.token == TOKEN_WAKE) return;
-        if (ev.token == TOKEN_SWEEP) {
-            servers.sweep();
-            servers.arm_sweep();
-            return;
-        }
         const index: usize = @intCast(ev.token / PARTS);
         if (index >= SLOTS_MAX) return;
         const slot = &servers.slots[index];
@@ -341,27 +288,6 @@ pub const Servers = struct {
                 servers.unlock();
             }
             if (starts[index]) servers.start_server(index);
-        }
-    }
-
-    /// Stops each server idle for `idle_ns`: the exit notification, then a stop of its group.
-    fn sweep(servers: *Servers) void {
-        const now = servers.clock.monotonic_ns();
-        var stops: [SLOTS_MAX]bool = @splat(false);
-        servers.lock();
-        for (&servers.slots, 0..) |*slot, index| {
-            if (slot.phase != .running or slot.busy or slot.stop_asked) continue;
-            if (now -| slot.last_used_ns < servers.idle_ns) continue;
-            slot.stop_asked = true;
-            slot.idled = true;
-            stops[index] = true;
-        }
-        servers.unlock();
-        for (0..SLOTS_MAX) |index| {
-            if (!stops[index]) continue;
-            const slot = &servers.slots[index];
-            if (!IS_WINDOWS and slot.socket >= 0) send_now(slot.socket, EXIT_FRAME);
-            if (slot.child_live) slot.child.cancel(GRACE_NS);
         }
     }
 
@@ -427,19 +353,12 @@ pub const Servers = struct {
     }
 };
 
-/// One non-blocking send: what does not fit now is dropped (the stop follows anyway).
-fn send_now(socket: Fd, bytes: []const u8) void {
-    const flags: u32 = if (builtin.os.tag == .linux) std.c.MSG.NOSIGNAL else 0;
-    _ = std.c.send(socket, bytes.ptr, bytes.len, flags);
-}
-
 test {
     // The live tests skip on Windows; these references keep the code analyzed there.
     _ = &Servers.start;
     _ = &Servers.deinit;
     _ = &Servers.launch;
     _ = &Servers.use;
-    _ = &Servers.done_with;
     _ = &Servers.state;
     _ = &Servers.free;
     _ = &Servers.count;

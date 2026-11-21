@@ -76,15 +76,23 @@ pub const LspTool = struct {
 
     fn semantic_references(context: *anyopaque, arena: Allocator, path: []const u8, line: u32, name: []const u8) Allocator.Error!query.SemanticAnswer {
         const tool: *LspTool = @ptrCast(@alignCast(context));
-        const answer = try tool.client.ask(arena, tool.table, .{ .kind = .references, .path = path, .line = line, .symbol = name });
+        const answer = try tool.client.ask(arena, tool.table, .{ .kind = .references, .path = path, .line = line, .symbol = name, .within_ns = query.SEMANTIC_WAIT_NS });
         if (answer.source == .server and !answer.failed) {
+            if (answer.items.len == 0) return .{ .status = .empty, .detail = "the language server found no references" };
             const rows = try arena.alloc(query.SemanticRow, answer.items.len);
             for (answer.items, rows) |item, *row| row.* = .{ .path = item.path, .line = item.line };
-            return .{ .rows = rows };
+            return .{ .status = .confirmed, .rows = rows };
         }
         // The first line of a fallback or a failure says why the server did not answer.
         const end = std.mem.findScalar(u8, answer.text, '\n') orelse answer.text.len;
-        return .{ .missing = answer.text[0..end] };
+        const first = answer.text[0..end];
+        const why = if (answer.reason.len > 0) answer.reason else std.mem.trimEnd(u8, if (std.mem.startsWith(u8, first, "lsp: ")) first["lsp: ".len..] else first, ".");
+        return .{ .status = switch (answer.outcome) {
+            .answered, .failed => .@"error",
+            .unavailable => .unavailable,
+            .startup => .startup,
+            .timeout => .timeout,
+        }, .detail = why };
     }
 };
 

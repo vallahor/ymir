@@ -100,4 +100,5 @@ table.
 | `review_timeout` | an integer of 1 or more | `15` | global, project shared, project local, session | Minutes before a review counts as failed. |
 | `languages` | an array of language entries, each an object with a non-empty "id" | none | global, project shared, project local, session | What the server knows per language, merged over the built-in list: an entry with a known id replaces the fields it gives, "remove": true removes the id, a new id goes first. |
 | `test_parsers` | an object of format name to Lua source, a .lua file or null | none | global, project shared, project local, session | Test-output parsers in Lua by format name, over the bundled ones; null removes a name. Only the global layer may name a .lua file. |
+| `auto_download` | one of "off", "on" | `"off"` | global, project local | Install a pinned tree-sitter grammar the first time a file needs it: the server downloads its files and compiles them. Off, nothing downloads or compiles by itself; the grammar stays not installed and its files get the line finder. |
 <!-- end of settings table -->

@@ -482,6 +482,13 @@ pub fn tools_codemode(gpa: std.mem.Allocator, stack: *const Stack, model: []cons
     return std.mem.eql(u8, plain_string(mode.value.?).?, "codemode");
 }
 
+/// The `auto_download` setting: true when it is on.
+pub fn auto_download(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!bool {
+    const merged = try merge(gpa, stack, "auto_download");
+    // merge gives only one of the table's choices.
+    return std.mem.eql(u8, plain_string(merged.value.?).?, "on");
+}
+
 /// The `codemode_stream` setting as the stream's mode. `env_value` (YMIR_CODEMODE_STREAM)
 /// overrides it when it names a mode.
 pub fn codemode_stream(gpa: std.mem.Allocator, stack: *const Stack, env_value: ?[]const u8) std.mem.Allocator.Error!StreamMode {

@@ -36,6 +36,8 @@ const WALK_FOLDERS_MAX: u32 = 20_000;
 pub const GREP_FILE_BYTES_MAX: usize = 4 << 20;
 /// The hits, paths and entries shown by default and at most.
 pub const GREP_SHOWN_DEFAULT: u32 = 100;
+/// expand: match lines outside every definition listed after the rows at most.
+const GREP_OUTSIDE_MAX: u32 = 20;
 pub const FIND_SHOWN_DEFAULT: u32 = 200;
 pub const LS_SHOWN_DEFAULT: u32 = 500;
 pub const SHOWN_MAX: u32 = 5000;
@@ -471,6 +473,9 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
     var hits: std.ArrayList(model_text.Hit) = .empty;
     var columns: std.ArrayList(u32) = .empty;
     var definitions: std.ArrayList(?read_defs.Enclosing) = .empty;
+    // expand: the shown matches outside every definition, as "path:line:text".
+    var outside: std.ArrayList([]const u8) = .empty;
+    var outside_count: u32 = 0;
     var total: u64 = 0;
     var file_count: u64 = 0;
     for (files) |file| {
@@ -501,7 +506,7 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
                 in_file = true;
                 file_count += 1;
             }
-            if (hits.items.len >= limit) continue;
+            if (hits.items.len + outside_count >= limit) continue;
             const shown_path = if (kind == .directory) try std.mem.concat(arena, u8, &.{ prefix, file }) else file;
             const cut = try arena.dupe(u8, utf8_prefix(std.mem.trimEnd(u8, line, "\r"), HIT_BYTES_MAX));
             var suffix: []const u8 = "";
@@ -517,6 +522,11 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
                         definition = found.def;
                     }
                 }
+                if (definition == null) {
+                    outside_count += 1;
+                    if (outside.items.len < GREP_OUTSIDE_MAX) try outside.append(arena, try std.fmt.allocPrint(arena, "{s}:{d}:{s}", .{ shown_path, line_number, cut }));
+                    continue;
+                }
             }
             try hits.append(arena, .{ .path = shown_path, .line = line_number, .text = cut, .suffix = suffix });
             try columns.append(arena, @intCast(@min(column + 1, std.math.maxInt(u32))));
@@ -529,7 +539,13 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
         return .{ .text = text, .details_json = details };
     }
     var out: Io.Writer.Allocating = .init(arena);
-    model_text.grep(&out.writer, pattern, total, file_count, hits.items) catch return error.OutOfMemory;
+    model_text.grep(&out.writer, pattern, total, file_count, hits.items, hits.items.len + outside_count) catch return error.OutOfMemory;
+    if (outside_count > 0) {
+        const w = &out.writer;
+        w.print("[{d} matches outside every definition]\n", .{outside_count}) catch return error.OutOfMemory;
+        for (outside.items) |line| w.print("{s}\n", .{line}) catch return error.OutOfMemory;
+        if (outside_count > outside.items.len) w.print("[{d} more]\n", .{outside_count - outside.items.len}) catch return error.OutOfMemory;
+    }
     if (truncated) out.writer.print("note: the search stopped at {d} files\n", .{WALK_FILES_MAX}) catch return error.OutOfMemory;
     var details: []const u8 = "";
     if (structured) {
@@ -538,7 +554,11 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
         for (hits.items, columns.items, definitions.items, items) |hit, column, definition, *item| {
             item.* = .{ .path = hit.path, .line = hit.line, .col = column, .text = hit.text, .def = definition };
         }
-        details = std.json.Stringify.valueAlloc(arena, .{ .items = items, .truncated = truncated or hits.items.len < total }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
+        const shown_all = hits.items.len + outside_count >= total;
+        details = if (expand == .definition)
+            std.json.Stringify.valueAlloc(arena, .{ .items = items, .outside = outside.items, .truncated = truncated or !shown_all }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory
+        else
+            std.json.Stringify.valueAlloc(arena, .{ .items = items, .truncated = truncated or !shown_all }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
     }
     return .{ .text = out.written(), .details_json = details };
 }

@@ -237,6 +237,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `resync` | no | `reason` ("slow"), `last_seq` |
 | `x-ymir/pty.output` | no | PtyOutputData |
 | `x-ymir/oracle` | no | XOracleData |
+| `x-ymir/grammar.notice` | no | XGrammarNoticeData: `id`, `version`, `extensions` of a pinned grammar that is not installed while `auto_download` is off (the Install notice) |
 
 `x-ymir/usage` is not in the schema file: until the extensions join the schema, the schema file and its wire id stay
 the ones of the app (`server/src/host/host_test.zig` "host: the wire id is the app's wire id").
@@ -339,7 +340,7 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 | `x-ymir/start` | `settings/write` key, scope `session` | the client's start settings `{env?, model?, thinking?, fallback?}`, write only and kept in memory (no file, no event). When the agent cannot run `model` (or, with no `model`, the model that it is set to run) and it can run `fallback`, the session runs `fallback` and gets a warning `notice` item. A session with no `model` setting keeps the model as its own (one `settings.updated`). The runner does not apply `env` and `thinking` yet. Another `x-ymir/` key gets `setting_scope` |
 | `x-ymir/error` | agent message item data | why an agent message failed |
 | `x-ymir/custom` | item kind | an item of an extension |
-| `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/usage` | event types | terminal output, oracle progress and the usage of model calls |
+| `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/usage`, `x-ymir/grammar.notice` | event types | terminal output, oracle progress, the usage of model calls and the grammar Install notice |
 | `x-ymir/...` methods | method table | experimental methods; their shapes are not fixed in version 1. The table marks them for `capabilities.experimental`; the host does not check that flag yet |
 
 ## A minimal client

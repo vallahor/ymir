@@ -52,6 +52,8 @@ const store = @import("../store/store.zig");
 const server_db = @import("../store/server_db.zig");
 const prices = @import("../spend/prices.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
+const installer = @import("../syntax/installer.zig");
+const tooling = @import("../codemode/tooling.zig");
 const plugin = @import("../plugin/root.zig");
 const codec = @import("../wire/codec.zig");
 const worker_db = @import("../workers/db.zig");
@@ -405,11 +407,13 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .gate = gate.agent_gate(),
         .root = root,
         .grammar_root = try layout.file(arena, os, GRAMMARS_FOLDER),
-        .temp = tmp,
         .env = shell_env,
         .path_env = init.environ_map.get("PATH") orelse "",
         .guard = session_tools.guard,
         .profile = if (session_tools.profiles[0]) |*profile| profile else null,
+        .net_mode = session_tools.net_mode,
+        .allowlist = &session_tools.allowlist,
+        .auto_download = try settings_layers.auto_download(arena, &loaded.stack),
         .session = session_id,
         .plugins = &plugins,
         .coordination = if (coordinated) &coordination else null,
@@ -478,7 +482,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // claude-subscription strategy, else in the claude child. A plugin reload settles the
     // route again at the next turn.
     var backend_agent: claude_module.BackendAgent = .{ .native = models.agent(), .claude = &claude_agent, .registry = &plugins.registry };
-    var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on };
+    var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on, .grammars = &session_catalog.store };
     // A worker's session events go to its session.db only; its stdout has the end line.
     var discard_buffer: [256]u8 = undefined;
     var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
@@ -527,6 +531,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
         try models.set_tooling_block(try session_catalog.tooling_block(scratch.allocator(), root));
+        models.set_tooling_source(session_catalog.tooling_source());
     }
     var pin_kv: PinKv = .{ .db = runner.writer.db };
     models.set_pins(pin_kv.store());
@@ -579,6 +584,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         }
         // A wake or the poll timeout: pull again; an empty pull waits again.
         runner.agent_woke();
+        try publish_grammar_notices(gpa, &runner, &session_catalog.store);
         if (!runner.busy()) {
             if (models.active()) |native| _ = native.keepwarm_fire(system_clock.clock().wall_ms());
         }
@@ -844,12 +850,23 @@ fn plugin_model_of(arena: std.mem.Allocator, provider: plugin.descriptor.Provide
 
 /// The runner's policy seam: each new set of settings builds the gate's policy and its block
 /// first, then puts both in force. The agent sends the new block as a notice.
+/// The Install notice: each pinned grammar a tool found missing since the last pass, once.
+fn publish_grammar_notices(gpa: std.mem.Allocator, runner: *Runner, grammars: *installer.Store) !void {
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    for (try grammars.take_missing(scratch.allocator())) |missing| {
+        try runner.publish_grammar_notice(.{ .id = missing.id, .version = missing.version, .extensions = missing.extensions });
+    }
+}
+
 const PolicyFeed = struct {
     gate: *policy_gate.PolicyGate,
     models: *Models,
     section_on: bool,
     /// The Claude Code agent of a claude-code session: it gets the new settings and mode too.
     claude: ?*claude_module.ClaudeAgent = null,
+    /// The grammar store: it gets the new `auto_download`.
+    grammars: ?*installer.Store = null,
 
     fn sink(feed: *PolicyFeed) agent_module.PolicySink {
         return .{ .context = feed, .swap_fn = swap };
@@ -857,6 +874,9 @@ const PolicyFeed = struct {
 
     fn swap(context: ?*anyopaque, stack: *const settings_layers.Stack, mode_written: bool) error{OutOfMemory}!void {
         const feed: *PolicyFeed = @ptrCast(@alignCast(context.?));
+        var scratch: std.heap.ArenaAllocator = .init(feed.models.gpa);
+        defer scratch.deinit();
+        const auto_download = try settings_layers.auto_download(scratch.allocator(), stack);
         var next = try feed.gate.build(stack, mode_written);
         errdefer next.deinit();
         const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
@@ -866,6 +886,7 @@ const PolicyFeed = struct {
         const mode = next.mode;
         feed.gate.put(next, mode_written);
         feed.models.set_policy_block(block);
+        if (feed.grammars) |grammars| grammars.set_auto_download(auto_download);
         if (feed.claude) |claude| {
             claude.set_settings(settings.?);
             claude.set_mode(mode);
@@ -902,6 +923,8 @@ const Models = struct {
     policy_text: []u8 = &.{},
     /// The code tooling block (owned); empty: none.
     tooling_text: []u8 = &.{},
+    /// The recheck of the tooling block at a request.
+    tooling_source: ?tooling.Source = null,
     gate: agent_module.Gate = .none,
     /// The tools of the native agent; set before the first `select`.
     tools: tools_module.Tools = .none,
@@ -942,6 +965,11 @@ const Models = struct {
         models.gpa.free(models.tooling_text);
         models.tooling_text = owned;
         if (models.native_ready) try models.native.set_tooling_block(owned);
+    }
+
+    fn set_tooling_source(models: *Models, source: tooling.Source) void {
+        models.tooling_source = source;
+        if (models.native_ready) models.native.set_tooling_source(source);
     }
 
     fn set_gate(models: *Models, gate: agent_module.Gate) void {
@@ -1025,6 +1053,7 @@ const Models = struct {
             models.native.log = models.log;
             // No memory for the block: the agent runs without it.
             models.native.set_tooling_block(models.tooling_text) catch {};
+            if (models.tooling_source) |source| models.native.set_tooling_source(source);
             models.native_ready = true;
         }
         models.slot = slot;
@@ -1176,6 +1205,8 @@ fn env_of(arena: std.mem.Allocator, map: *const std.process.Environ.Map) error{O
 /// `net_allow`, through the proxy). Must not move after `start`.
 const SessionTools = struct {
     allowlist: net.Allowlist,
+    /// The `sandbox_net` mode.
+    net_mode: profile_module.NetMode,
     proxy: proxy_module.Proxy,
     proxy_on: bool,
     profiles: [1]?profile_module.Profile,
@@ -1208,6 +1239,7 @@ const SessionTools = struct {
             try session_tools.allowlist.add_texts(gpa, texts);
         }
         const mode = net_mode_of(try settings_layers.merge(arena, inputs.stack, "sandbox_net"));
+        session_tools.net_mode = mode;
         session_tools.proxy_on = false;
         if (mode == .allowlist) {
             // No proxy: the allowlist becomes the closed `localhost` network (Net.effective).
@@ -1901,7 +1933,6 @@ test "runner process: one codemode call runs scout, read outline and lsp through
         .gate = .none,
         .root = root,
         .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", GRAMMARS_FOLDER }),
-        .temp = base,
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = .{ .kind = .passthrough, .available = false },
@@ -1967,7 +1998,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     // scout: the definition of alpha from the tree-sitter finder.
     try testing.expect(std.mem.find(u8, output, "5-7,function,alpha") != null);
     // read outline=true: the file's definitions, the method nested in its struct.
-    try testing.expect(std.mem.find(u8, output, "summary: 3 definitions, 7 lines (zig)") != null);
+    try testing.expect(std.mem.find(u8, output, "summary: 3 definitions in a.zig (7 lines, zig)\nshown: all\n") != null);
     // lsp: the fake language server answers the hover.
     try testing.expect(std.mem.find(u8, output, "fake hover at 0:3") != null);
 }
@@ -2030,7 +2061,6 @@ test "runner process: a codemode script with a literal denied call is refused be
         .gate = gate.agent_gate(),
         .root = root,
         .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", GRAMMARS_FOLDER }),
-        .temp = base,
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = .{ .kind = .passthrough, .available = false },

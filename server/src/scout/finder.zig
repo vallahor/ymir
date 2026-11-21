@@ -18,6 +18,9 @@ pub const Def = struct {
 
 pub const RefKind = enum { call, ref, comment };
 
+/// References one `refs` list keeps at most; a list this long may be cut.
+pub const REFS_MAX: u32 = 2_000;
+
 /// One use of a name: its line (from 1) and how it is used.
 pub const Ref = struct {
     line: u32,
@@ -45,6 +48,9 @@ pub const Finder = struct {
         /// The id of the grammar that reads the file (`zig`, `json`, a user grammar); null:
         /// the finder guesses from lines.
         language: ?*const fn (context: *anyopaque, path: []const u8) ?[]const u8 = null,
+        /// Whether the finder reads the file, judged by its name alone: nothing is installed
+        /// or loaded. A finder without it reads every file.
+        knows: ?*const fn (context: *anyopaque, path: []const u8) bool = null,
     };
 
     pub fn defs(finder: Finder, arena: Allocator, path: []const u8, data: []const u8) Allocator.Error!?[]const Def {
@@ -70,6 +76,11 @@ pub const Finder = struct {
     pub fn language(finder: Finder, path: []const u8) ?[]const u8 {
         const language_fn = finder.vtable.language orelse return null;
         return language_fn(finder.context, path);
+    }
+
+    pub fn knows(finder: Finder, path: []const u8) bool {
+        const knows_fn = finder.vtable.knows orelse return true;
+        return knows_fn(finder.context, path);
     }
 };
 
