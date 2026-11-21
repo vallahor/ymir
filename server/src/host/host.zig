@@ -312,7 +312,9 @@ pub fn wire_id() [16]u8 {
 pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     const socket_path = paths.join(gpa, .native, &.{ config.listen_dir, SOCKET_FILE }) catch return fail("out of memory");
     defer gpa.free(socket_path);
-    unix_socket.check_path(socket_path) catch return fail("the socket path is too long for a Unix socket");
+    // No fallback path: clients find the host only at this path.
+    var path_error_buffer: [SOCKET_PATH_ERROR_BYTES]u8 = undefined;
+    if (socket_path_error(&path_error_buffer, socket_path)) |message| return fail(message);
     std.Io.Dir.cwd().createDirPath(io, config.listen_dir) catch return fail("cannot make the socket folder");
     var dir_z: [std.fs.max_path_bytes:0]u8 = undefined;
     if (config.listen_dir.len < dir_z.len) {
@@ -411,6 +413,22 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     work.wait_all(&h);
     records.finish(gpa, io, config.records_dir);
     return if (h.failed) 1 else 0;
+}
+
+/// The bytes of a socket path message: the path, its length and the limit.
+const SOCKET_PATH_ERROR_BYTES = std.fs.max_path_bytes + 128;
+
+/// Why the host cannot listen on `path`, or null when the path fits a Unix socket.
+pub fn socket_path_error(buffer: *[SOCKET_PATH_ERROR_BYTES]u8, path: []const u8) ?[]const u8 {
+    unix_socket.check_path(path) catch |err| {
+        const shown = path[0..@min(path.len, std.fs.max_path_bytes)];
+        return switch (err) {
+            error.SocketPathTooLong => std.fmt.bufPrint(buffer, "the socket path {s} has {d} bytes; a Unix socket path holds at most {d}: pass a shorter --state or --listen", .{ shown, path.len, unix_socket.PATH_MAX }) catch unreachable,
+            error.SocketPathEmpty => "the socket path is empty",
+            error.SocketPathHasZero => "the socket path has a zero byte",
+        };
+    };
+    return null;
 }
 
 fn fail(message: []const u8) u8 {
@@ -990,10 +1008,15 @@ fn allowed(h: *Host, ref: Ref, id: []const u8, method: []const u8, params: []con
     const need: Level = if (level == .admin) .drive else level;
     const entry = h.client(ref) orelse return false;
     if (@backingInt(entry.level) >= @backingInt(need)) return true;
-    var extra: [32]u8 = undefined;
-    const text = std.fmt.bufPrint(&extra, ",\"level\":\"{s}\"", .{@tagName(level)}) catch unreachable;
-    reply_error_extra(h, ref, id, .forbidden, "this client may only read the session", text);
+    reply_forbidden(h, ref, id, level);
     return false;
+}
+
+/// forbidden with `data.need`, the least level of the method (ErrorData in the schema).
+pub fn reply_forbidden(h: *Host, ref: Ref, id: []const u8, need: Level) void {
+    var extra: [32]u8 = undefined;
+    const text = std.fmt.bufPrint(&extra, ",\"need\":\"{s}\"", .{@tagName(need)}) catch unreachable;
+    reply_error_extra(h, ref, id, .forbidden, "this client may only read the session", text);
 }
 
 /// The project of an absolute root, registered on first use so later initialize replies list
@@ -1099,7 +1122,7 @@ pub fn new_session_id(h: *Host, buffer: *[18]u8, prefix: []const u8) []const u8 
 fn close_session(h: *Host, ref: Ref, session: []const u8, id: []const u8, force: bool) void {
     const entry = h.client(ref) orelse return;
     if (@backingInt(entry.level) < @backingInt(Level.drive)) {
-        reply_error(h, ref, id, .forbidden, "this client may only read the session");
+        reply_forbidden(h, ref, id, .drive);
         return;
     }
     const slot = runners.runner_of(h, session) orelse {

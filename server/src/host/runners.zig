@@ -539,7 +539,7 @@ pub fn answer(h: *Host, ref: Ref, key: []const u8, list: []const Member) void {
     var id_buffer: [32]u8 = undefined;
     const id_text = std.fmt.bufPrint(&id_buffer, "\"h{d}\"", .{n}) catch return;
     if (@backingInt(client_entry.level) < @backingInt(host.Level.drive)) {
-        host.reply_error(h, ref, id_text, .forbidden, "this client may only read the session");
+        host.reply_forbidden(h, ref, id_text, .drive);
         return;
     }
     if (entry.resolved) {

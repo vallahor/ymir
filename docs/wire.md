@@ -19,6 +19,9 @@ ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
 
 - The socket is `DIR/server.sock`. Without `--listen` it is `STATE/run/host/server.sock`, where STATE is the state
   root: `--state DIR`, else `YMIR_STATE_DIR`, else `~/.ymir` (macOS and Linux) or `%LOCALAPPDATA%\ymir` (Windows).
+- A Unix socket path holds at most 103 bytes on macOS and 107 on Linux. A longer socket path stops the host before it
+  listens, with the path and its length in the message. There is no fallback path, because clients find the host only
+  there: pass a shorter `--state` or `--listen`.
 - When the socket listens, the host prints one line on stdout: `ready unix:PATH`, with the absolute socket path. A
   client that starts the host waits for this line, then connects to PATH.
 - The owner check is the file mode: the socket folder gets mode 0700 and the socket mode 0600, so only the user who
@@ -84,7 +87,7 @@ tells the user that the host is stale. `server_info.build` names the binary.
 
 Each method has a level. A view client may call view methods only; a drive client may call every method, the admin
 ones too (a local drive client is the session's user). A method under the client's level gets `forbidden` with
-`data.level`, the level the method needs. `settings/write` needs admin unless `scope` is `session`.
+`data.need`, the least level the method needs. `settings/write` needs admin unless `scope` is `session`.
 
 "Served" says who answers today. "host": the host. "runner": the session's runner. "unsupported": the method gets
 `unsupported` with `data.capability` set to the method. A runner method that the fake agent does not serve
@@ -257,9 +260,9 @@ people. The codes from -32700 to -32603 are those of JSON-RPC 2.0; the others ar
 | `internal` | -32603 | the server failed (for example a runner did not start, or a snapshot exceeds the limits) | show it; retry later |
 | `overloaded` | -32001 | a limit was reached (`data.retry_after_ms`) | retry after that time |
 | `not_initialized` | -32002 | a request came before `initialize` and `initialized` | initialize first |
-| `forbidden` | -32003 | the client's level is too low (`data.level`) | do not offer the action |
+| `forbidden` | -32003 | the client's level is too low (`data.need`: the least level of the method) | do not offer the action |
 | `unsupported` | -32004 | nobody serves the method (`data.capability`) | hide the feature |
-| `cursor_gone` | -32005 | the cursor is older than the kept history (`data.last_seq`) | subscribe without `after_seq` |
+| `cursor_gone` | -32005 | reserved and sent in no phase: the server keeps the whole event log, and a replay too large for one reply ends with `resync`. Its data would be `last_seq`, the oldest seq kept | subscribe without `after_seq` |
 | `conflict` | -32006 | the state does not allow it: nothing to interrupt, a busy session to close, an answer after another one | read the state again |
 | `setting_scope` | -32007 | the setting may not be written in that scope | write another scope |
 | `not_found` | -32008 | no such session or project | refresh the list |

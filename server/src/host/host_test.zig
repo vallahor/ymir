@@ -236,8 +236,58 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     try runner.send(event ++ "\n");
     try testing.expectEqualStrings(event, try client.expect("\"type\":\"note\""));
 
+    // A view client: forbidden names the least level of the method in data.need.
+    var viewer: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(viewer.fd);
+    try viewer.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocol_version\":1,\"level\":\"view\"}}\n");
+    try testing.expect(std.mem.find(u8, try viewer.expect("\"id\":1,"), "\"level\":\"view\"") != null);
+    try viewer.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    try viewer.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/close\",\"params\":{\"session\":\"s_1\"}}\n");
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32003,\"message\":\"this client may only read the session\",\"data\":{\"kind\":\"forbidden\",\"need\":\"drive\"}}}",
+        try viewer.expect("\"id\":2,"),
+    );
+    try viewer.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"project\",\"key\":\"k\",\"value\":1}}\n");
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32003,\"message\":\"this client may only read the session\",\"data\":{\"kind\":\"forbidden\",\"need\":\"admin\"}}}",
+        try viewer.expect("\"id\":3,"),
+    );
+
     host.request_stop();
     thread.join();
     joined = true;
     try testing.expectEqual(@as(u8, 0), code);
+}
+
+test "host: a socket path over the limit fails before listen with the path and its length" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var dir_buffer: [256]u8 = undefined;
+    const filler: [unix_socket.PATH_MAX]u8 = @splat('d');
+    const listen_dir = try std.fmt.bufPrint(&dir_buffer, "/tmp/yl_{x:0>8}/{s}", .{ std.mem.readInt(u32, &random, .little), &filler });
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+
+    var message_buffer: [std.fs.max_path_bytes + 128]u8 = undefined;
+    const message = host.socket_path_error(&message_buffer, socket_path) orelse return error.NoMessage;
+    var length_buffer: [32]u8 = undefined;
+    try testing.expect(std.mem.find(u8, message, socket_path) != null);
+    try testing.expect(std.mem.find(u8, message, try std.fmt.bufPrint(&length_buffer, "{d} bytes", .{socket_path.len})) != null);
+    try testing.expectEqual(@as(?[]const u8, null), host.socket_path_error(&message_buffer, "/tmp/y/server.sock"));
+
+    // The host stops before it makes the socket folder: no other path is tried.
+    var stub: StubStarter = .{};
+    var system_clock: SystemClock = .init(io);
+    const code = host.run(gpa, io, .{
+        .listen_dir = listen_dir,
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .pool_threads = 1,
+    });
+    try testing.expectEqual(@as(u8, 1), code);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, listen_dir, .{}));
 }
