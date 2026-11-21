@@ -12,8 +12,11 @@ pub const Script = struct {
     /// The text deltas of a text answer.
     deltas: u32 = 1,
     text: []const u8 = "ok",
-    /// Not empty: a request with no tool result in it gets one `bash` call of this command.
+    /// Not empty: a request with no tool result in it gets one call of `tool_name` whose one
+    /// argument `tool_arg` is this text (a `bash` command by default).
     tool: []const u8 = "",
+    tool_name: []const u8 = "bash",
+    tool_arg: []const u8 = "command",
     /// The answer's cost in US$ in the usage (as OpenRouter reports it).
     cost: ?f64 = null,
     prompt_tokens: u32 = 100,
@@ -24,11 +27,14 @@ pub const Script = struct {
 pub const DELTAS_MAX: u32 = 100_000;
 /// The most bytes of a scripted tool command.
 pub const TOOL_BYTES_MAX: u32 = 4096;
+/// The longest scripted tool name or argument name.
+pub const TOOL_NAME_MAX: u32 = 64;
 
 /// Writes the scripted chat stream, in the shape of OpenAI's chunks.
 pub fn write_script(w: *Writer, script: Script, has_tool_result: bool) Writer.Error!void {
     assert(script.deltas <= DELTAS_MAX);
     assert(script.tool.len <= TOOL_BYTES_MAX);
+    assert(script.tool_name.len <= TOOL_NAME_MAX and script.tool_arg.len <= TOOL_NAME_MAX);
     try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
         "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
     var completion: u32 = 0;
@@ -36,11 +42,15 @@ pub fn write_script(w: *Writer, script: Script, has_tool_result: bool) Writer.Er
     if (script.tool.len > 0 and !has_tool_result) {
         try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
             "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_fake_1\",\"type\":\"function\"," ++
-            "\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n");
-        // The arguments are JSON text inside a JSON string: the command is escaped twice.
-        var args_buffer: [TOOL_BYTES_MAX * 6 + 16]u8 = undefined;
+            "\"function\":{\"name\":");
+        try codec.write_string(w, script.tool_name);
+        try w.writeAll(",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n");
+        // The arguments are JSON text inside a JSON string: the text is escaped twice.
+        var args_buffer: [(TOOL_BYTES_MAX + TOOL_NAME_MAX) * 6 + 16]u8 = undefined;
         var args: Writer = .fixed(&args_buffer);
-        args.writeAll("{\"command\":") catch unreachable;
+        args.writeByte('{') catch unreachable;
+        codec.write_string(&args, script.tool_arg) catch unreachable;
+        args.writeByte(':') catch unreachable;
         codec.write_string(&args, script.tool) catch unreachable;
         args.writeByte('}') catch unreachable;
         try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++

@@ -191,6 +191,14 @@ pub const Store = struct {
         return store.ready(index);
     }
 
+    /// Whether a user grammar reads files with `extension`; it is not loaded here.
+    pub fn has_user_grammar(store: *Store, extension: []const u8) bool {
+        if (extension.len == 0) return false;
+        store.mutex.lockUncancelable(store.io);
+        defer store.mutex.unlock(store.io);
+        return store.find_user(extension) != null;
+    }
+
     /// A pinned grammar, installed on its first use; null: the install or the load failed.
     pub fn download_grammar(store: *Store, download: Download) ?Grammar {
         store.mutex.lockUncancelable(store.io);

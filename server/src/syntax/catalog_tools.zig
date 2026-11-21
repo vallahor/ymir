@@ -18,6 +18,9 @@ pub const CatalogTools = struct {
     gate: ?codemode.Gate = null,
     /// A folder the downloads land in before they are read (the store root).
     download_dir: []const u8,
+    /// A folder the sandbox may write: the compiler writes the library here, then it is copied
+    /// to its place in the store. Null: the compiler writes in place.
+    build_dir: ?[]const u8 = null,
     stop: std.atomic.Value(bool) = .init(false),
     downloads: u32 = 0,
 
@@ -73,11 +76,28 @@ pub const CatalogTools = struct {
     fn run(context: *anyopaque, arena: Allocator, argv: []const []const u8) Allocator.Error!?[]const u8 {
         const tools: *CatalogTools = @ptrCast(@alignCast(context));
         var command: std.Io.Writer.Allocating = .init(arena);
+        var output: ?[]const u8 = null;
+        var built: []const u8 = "";
         for (argv, 0..) |arg, index| {
+            var shown = arg;
+            if (index > 0 and std.mem.eql(u8, argv[index - 1], "-o")) if (tools.build_dir) |dir| {
+                tools.downloads += 1;
+                const name = try std.fmt.allocPrint(arena, ".build-{d}-{s}", .{ tools.downloads, std.fs.path.basename(arg) });
+                output = arg;
+                built = try std.fs.path.join(arena, &.{ dir, name });
+                shown = built;
+            };
             if (index > 0) command.writer.writeByte(' ') catch return error.OutOfMemory;
-            command.writer.print("{f}", .{Quoted{ .text = arg }}) catch return error.OutOfMemory;
+            command.writer.print("{f}", .{Quoted{ .text = shown }}) catch return error.OutOfMemory;
         }
-        return tools.bash(arena, command.written());
+        if (output != null) Io.Dir.cwd().createDirPath(tools.io, tools.build_dir.?) catch {};
+        defer if (output != null) Io.Dir.cwd().deleteFile(tools.io, built) catch {};
+        if (try tools.bash(arena, command.written())) |reason| return reason;
+        const target = output orelse return null;
+        Io.Dir.copyFile(Io.Dir.cwd(), built, Io.Dir.cwd(), target, tools.io, .{}) catch |err| {
+            return try std.fmt.allocPrint(arena, "cannot copy the library to {s}: {t}", .{ target, err });
+        };
+        return null;
     }
 };
 

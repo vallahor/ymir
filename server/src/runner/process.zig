@@ -46,6 +46,7 @@ const policy_layers = @import("../policy/layers.zig");
 const policy_action = @import("../policy/action.zig");
 const mcp = @import("../mcp/root.zig");
 const store = @import("../store/store.zig");
+const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]\n";
 const IS_WINDOWS = builtin.os.tag == .windows;
@@ -61,6 +62,8 @@ const PENDING_BYTES_MAX = 2 * frame.MESSAGE_BYTES_MAX;
 /// "ymir": the native agent (the default when the host passes no backend); "fake": the
 /// agent with no model.
 const BACKENDS = [_][]const u8{ "ymir", "fake" };
+/// The grammar store's folder in the global state root (13-state-layout).
+const GRAMMARS_FOLDER = "grammars";
 /// The instruction files of the system tail, looked for in the launch folder.
 const INSTRUCTION_FILES = [_][]const u8{ "AGENTS.md", "CLAUDE.md" };
 
@@ -185,6 +188,26 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     };
     var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), if (mcp_servers) |servers| try servers.listed(arena) else &.{});
     for (mcp_set.refused) |line| std.log.warn("mcp: a tool is left out: {s}", .{line});
+    // The agent's tools: the harness and MCP tools, and codemode over them plus scout and lsp.
+    // They outlive the agent (the defer of `models` runs first).
+    var session_catalog: SessionCatalog = undefined;
+    session_catalog.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = system_clock.clock(),
+        .harness = &session_tools.harness,
+        .mcp_set = &mcp_set,
+        .gate = gate.agent_gate(),
+        .root = root,
+        .grammar_root = try layout.file(arena, os, GRAMMARS_FOLDER),
+        .temp = tmp,
+        .env = shell_env,
+        .path_env = init.environ_map.get("PATH") orelse "",
+        .guard = session_tools.guard,
+        .profile = if (session_tools.profiles[0]) |*profile| profile else null,
+        .session = session_id,
+    }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
+    defer session_catalog.deinit();
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
     const wants_fake = if (parsed.backend) |backend| std.mem.eql(u8, backend, "fake") else false;
@@ -201,7 +224,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .keepwarm = !std.mem.eql(u8, init.environ_map.get("YMIR_KEEPWARM") orelse "1", "0"),
     });
     defer models.deinit();
-    models.tools = mcp_set.tools();
+    models.tools = session_catalog.tools();
     models.set_gate(gate.agent_gate());
     // The model at the start; the runner gives the model in force again before each turn.
     {
@@ -230,6 +253,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     };
     defer runner.close();
     gate.db = runner.writer.db;
+    session_catalog.set_table(&runner.languages);
+    {
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        try models.set_tooling_block(try session_catalog.tooling_block(scratch.allocator(), root));
+    }
     var pin_kv: PinKv = .{ .db = runner.writer.db };
     models.set_pins(pin_kv.store());
     // The native agent reads its history from session.db at its first prompt.
@@ -368,6 +397,8 @@ const Models = struct {
     selected: std.ArrayList(u8) = .empty,
     /// The policy block of the last policy change (owned); empty: the one in `base`.
     policy_text: []u8 = &.{},
+    /// The code tooling block (owned); empty: none.
+    tooling_text: []u8 = &.{},
     gate: agent_module.Gate = .none,
     /// The tools of the native agent; set before the first `select`.
     tools: tools_module.Tools = .none,
@@ -385,6 +416,7 @@ const Models = struct {
         models.model_arena.deinit();
         models.selected.deinit(models.gpa);
         models.gpa.free(models.policy_text);
+        models.gpa.free(models.tooling_text);
         models.* = undefined;
     }
 
@@ -394,6 +426,14 @@ const Models = struct {
         models.base.policy_block = block;
         models.gpa.free(models.policy_text);
         models.policy_text = block;
+    }
+
+    /// The code tooling block in force from now on (copied).
+    fn set_tooling_block(models: *Models, text: []const u8) error{OutOfMemory}!void {
+        const owned = try models.gpa.dupe(u8, text);
+        models.gpa.free(models.tooling_text);
+        models.tooling_text = owned;
+        if (models.native_ready) try models.native.set_tooling_block(owned);
     }
 
     fn set_gate(models: *Models, gate: agent_module.Gate) void {
@@ -467,6 +507,8 @@ const Models = struct {
             models.native.wake = models.wake;
             models.native.pins = models.pins;
             models.native.log = models.log;
+            // No memory for the block: the agent runs without it.
+            models.native.set_tooling_block(models.tooling_text) catch {};
             models.native_ready = true;
         }
         models.slot = slot;
@@ -1042,4 +1084,124 @@ test "runner process: a session's bash call runs in the sandbox and its network 
     try testing.expect(std.mem.startsWith(u8, output, "403\nok\n"));
     try testing.expect(std.mem.find(u8, output, "locked/x: Operation not permitted") != null);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/locked/x", .{}));
+}
+test "runner process: one codemode call runs scout, read outline and lsp through the session catalog" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fake = @import("../providers/fake.zig");
+    const languages = @import("../settings/languages.zig");
+    var system_clock: SystemClock = .init(io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/a.zig", .data = "const S = struct {\n    fn go() void {}\n};\n\nfn alpha() void {\n    S.go();\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/a.fk", .data = "fn alpha() {\n  beta(alpha)\n}\n" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+
+    var stack = settings_layers.empty_stack();
+    const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
+    var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .main);
+    defer policy.deinit();
+    var session_tools: SessionTools = undefined;
+    try session_tools.start(gpa, io, system_clock.clock(), arena, .{
+        .root = root,
+        .home = home,
+        .temp = base,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .policy = &policy,
+        .stack = &stack,
+        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+        .spill_run = 1,
+        .guard = .{ .kind = .passthrough, .available = false },
+        .bash = "",
+    });
+    defer session_tools.deinit(gpa, io);
+    var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), &.{});
+    var session_catalog: SessionCatalog = undefined;
+    try session_catalog.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = system_clock.clock(),
+        .harness = &session_tools.harness,
+        .mcp_set = &mcp_set,
+        .gate = .none,
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", GRAMMARS_FOLDER }),
+        .temp = base,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .path_env = "/usr/bin:/bin",
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profile = null,
+        .session = "s_1",
+    });
+    defer session_catalog.deinit();
+    // The fake language server reads .fk files.
+    const fake_lsp = std.json.fmt(try std.Io.Dir.cwd().realPathFileAlloc(io, @import("build_options").fake_lsp, arena), .{});
+    const table = try languages.merge(arena, &.{try std.fmt.allocPrint(arena,
+        \\[{{"id":"fake","extensions":[".fk"],"lsp":{{"id":"fake-lsp","command":[{f},"serve"]}}}}]
+    , .{fake_lsp})});
+    session_catalog.set_table(&table);
+
+    const code =
+        \\text(tools.scout{path=".",queries={{id="d",op="definition",symbol="alpha"}}})
+        \\text(tools.read{path="a.zig",outline=true})
+        \\text(tools.lsp{action="hover",path="a.fk",symbol="alpha"})
+    ;
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = code, .tool_name = "codemode", .tool_arg = "code", .text = "done" } }, .{ .script = .{ .text = "done" } } };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving_provider.cancel(io) catch {};
+    var url_buffer: [64]u8 = undefined;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url_buffer));
+
+    var models: Models = .init(gpa, io, system_clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = root, .date = "2026-11-21" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    models.tools = session_catalog.tools();
+    const agent = models.agent();
+    try agent.select_model("fake/m");
+    try agent.prompt("look");
+    var result_text: ?[]const u8 = null;
+    var result_error = false;
+    var waited: u32 = 0;
+    while (waited < 30_000) {
+        const output = agent.next() orelse break;
+        switch (output) {
+            .pending => {
+                waited += 1;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            },
+            .tool_end => |end| {
+                result_text = try arena.dupe(u8, end.output);
+                result_error = end.is_error;
+            },
+            .done, .failure => break,
+            else => {},
+        }
+    }
+    const output = result_text.?;
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output});
+    try testing.expect(!result_error);
+    // scout: the definition of alpha from the tree-sitter finder.
+    try testing.expect(std.mem.find(u8, output, "5-7,function,alpha") != null);
+    // read outline=true: the file's definitions, the method nested in its struct.
+    try testing.expect(std.mem.find(u8, output, "summary: 3 definitions, 7 lines (zig)") != null);
+    // lsp: the fake language server answers the hover.
+    try testing.expect(std.mem.find(u8, output, "fake hover at 0:3") != null);
 }

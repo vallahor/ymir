@@ -52,6 +52,7 @@ pub const runner = struct {
     pub const folders = @import("runner/folders.zig");
     pub const process = @import("runner/process.zig");
     pub const message_log = @import("runner/message_log.zig");
+    pub const session_catalog = @import("runner/session_catalog.zig");
 };
 
 /// The native agent: history, folds and the system text with its prefix pin.
@@ -172,6 +173,7 @@ test {
     _ = runner.folders;
     _ = runner.process;
     _ = runner.message_log;
+    _ = runner.session_catalog;
     _ = agent.history;
     _ = agent.fold;
     _ = agent.prompt;

@@ -15,6 +15,7 @@ const language_of = @import("../scout/line_finder.zig").language_of;
 const grammars = @import("../syntax/grammars.zig");
 const languages = @import("../settings/languages.zig");
 const lsp_config = @import("../lsp/config.zig");
+const installer = @import("../syntax/installer.zig");
 
 /// Listed files read at most.
 pub const FILES_MAX: u32 = 20_000;
@@ -90,6 +91,9 @@ pub const SystemProbe = struct {
     path_env: []const u8,
     /// Each answer's scratch memory, reset per call.
     scratch: std.heap.ArenaAllocator,
+    /// The grammar store: its user grammars cover their types too. Null: the built-in and
+    /// pinned grammars only.
+    store: ?*installer.Store = null,
 
     pub fn init(gpa: Allocator, io: Io, table: *const languages.Table, path_env: []const u8) SystemProbe {
         return .{ .io = io, .table = table, .path_env = path_env, .scratch = .init(gpa) };
@@ -108,7 +112,12 @@ pub const SystemProbe = struct {
         const system: *SystemProbe = @ptrCast(@alignCast(context));
         const sample = SAMPLE.get(language);
         return switch (tool) {
-            .tree_sitter => grammars.known_of_extension(grammars.extension_of(sample)) != null,
+            .tree_sitter => {
+                const extension = grammars.extension_of(sample);
+                if (grammars.known_of_extension(extension) != null) return true;
+                const store = system.store orelse return false;
+                return store.has_user_grammar(extension);
+            },
             .lsp => {
                 defer _ = system.scratch.reset(.retain_capacity);
                 const arena = system.scratch.allocator();
