@@ -765,7 +765,10 @@ test "workers scheduler: a turn end whose row writes fail still ends the run and
     const p = try s.start(try new_run("yw_p", "sup:s1", false));
     const c = try s.start(try new_run("yw_c", "yw_p", false));
     try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .children } } } });
-    // The run table is gone: the answer and every row write of the end fail.
+    // The run table is gone: the answer and every row write of the end fail. Their warnings
+    // are expected here: only errors go to the test output.
+    testing.log_level = .err;
+    defer testing.log_level = .warn;
     try rig.t.db.exec("DROP TABLE run");
     s.send_end(.{ .turn_ended = .{ .run = c, .end = .{ .done = "child result" } } });
     try testing.expectEqual(run_module.State.done, s.actor.get(c).state);
