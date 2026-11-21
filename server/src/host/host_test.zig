@@ -418,7 +418,23 @@ test "host workers: a start request row gets its reply row through the host's be
     try testing.expectEqual(@as(usize, 0), (try db_module.bell_ports(db, requests.HOST, &ports_buffer)).len);
 }
 
-test "host oracle: a main's ask forks its oracle with the seed and starts its runner; the end only fans out" {
+/// A main runner's `x-ymir/oracle` ask of `generation` (one digit), with one seed.
+fn oracle_ask(comptime generation: []const u8) []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"type\":\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{\"end\":false,\"session\":\"s_1\",\"seed\":" ++
+        "\"{\\\"type\\\":\\\"session\\\",\\\"oracleSeedVersion\\\":1,\\\"source\\\":\\\"s_1\\\",\\\"generation\\\":1,\\\"id\\\":\\\"s_1#1\\\",\\\"messages\\\":[]}\"" ++
+        ",\"generation\":" ++ generation ++ ",\"asking\":false,\"calls\":[7]}}}";
+}
+
+/// Waits until the stub started `count` runners; false after about 30 s.
+fn starts_reach(stub: *StubStarter, count: u32) bool {
+    for (0..6000) |_| {
+        if (stub.starts.load(.acquire) >= count) return true;
+        sleep_ms(5);
+    }
+    return false;
+}
+
+test "host oracle: an ask forks the oracle once per generation; a repeated, lower or cancelled generation forks nothing" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -504,17 +520,11 @@ test "host oracle: a main's ask forks its oracle with the seed and starts its ru
 
     // The ask: the subscriber gets the event; the host forks the oracle and starts its runner.
     const seed = "{\"type\":\"session\",\"oracleSeedVersion\":1,\"source\":\"s_1\",\"generation\":1,\"id\":\"s_1#1\",\"messages\":[]}";
-    const ask = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"type\":\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{\"end\":false,\"session\":\"s_1\",\"seed\":" ++
-        "\"{\\\"type\\\":\\\"session\\\",\\\"oracleSeedVersion\\\":1,\\\"source\\\":\\\"s_1\\\",\\\"generation\\\":1,\\\"id\\\":\\\"s_1#1\\\",\\\"messages\\\":[]}\"" ++
-        ",\"generation\":1,\"asking\":false,\"calls\":[7]}}}";
+    const ask = comptime oracle_ask("1");
     const sent = std.Io.Clock.awake.now(io);
     try main.send(ask ++ "\n");
     try testing.expectEqualStrings(ask, try client.expect("x-ymir/oracle"));
-    for (0..6000) |_| {
-        if (stub.starts.load(.acquire) >= 2) break;
-        sleep_ms(5);
-    }
-    try testing.expectEqual(@as(u32, 2), stub.starts.load(.acquire));
+    try testing.expect(starts_reach(&stub, 2));
     const started_ns = sent.durationTo(std.Io.Clock.awake.now(io)).nanoseconds;
     try metric.line("[metric] oracle fork: from the ask event to the oracle's runner start {d:.3} us", .{@as(f64, @floatFromInt(started_ns)) / 1000.0});
     const oracle_fd = stub.runner_fd.load(.acquire);
@@ -543,12 +553,30 @@ test "host oracle: a main's ask forks its oracle with the seed and starts its ru
         try testing.expectEqualStrings("\"fake\"", statement.column_text(0));
     }
 
-    // The end: the subscriber gets it; the host forks nothing.
+    // The same generation again: the subscriber gets it; the host forks nothing.
+    try main.send(ask ++ "\n");
+    try testing.expectEqualStrings(ask, try client.expect("x-ymir/oracle"));
+    sleep_ms(300);
+    try testing.expectEqual(@as(u32, 2), stub.starts.load(.acquire));
+
+    // The end cancels generation 1: its ask forks nothing again; generation 2 forks.
     const end = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"type\":\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:01.000Z\",\"data\":{\"end\":true,\"session\":\"s_1\",\"seed\":\"\",\"generation\":1,\"asking\":false,\"calls\":[]}}}";
     try main.send(end ++ "\n");
     try testing.expectEqualStrings(end, try client.expect("x-ymir/oracle"));
-    sleep_ms(50);
+    try main.send(ask ++ "\n");
+    _ = try client.expect("x-ymir/oracle");
+    sleep_ms(300);
     try testing.expectEqual(@as(u32, 2), stub.starts.load(.acquire));
+    try main.send(comptime oracle_ask("2") ++ "\n");
+    _ = try client.expect("x-ymir/oracle");
+    try testing.expect(starts_reach(&stub, 3));
+    const second_fd = stub.runner_fd.load(.acquire);
+    defer host.fd_module.close(second_fd);
+    // A lower generation after a higher one forks nothing.
+    try main.send(ask ++ "\n");
+    _ = try client.expect("x-ymir/oracle");
+    sleep_ms(300);
+    try testing.expectEqual(@as(u32, 3), stub.starts.load(.acquire));
 
     host.request_stop();
     thread.join();

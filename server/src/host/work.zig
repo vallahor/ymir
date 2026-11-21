@@ -87,6 +87,8 @@ pub const ForkJob = struct {
     ok: bool = false,
     /// The host's own fork (an oracle that main asked for): no client waits for a reply.
     internal: bool = false,
+    /// The oracle generation of an internal fork.
+    generation: u32 = 0,
 };
 
 fn same_client(job_client: Ref, ref: Ref) bool {
@@ -438,11 +440,10 @@ pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []co
 /// `x-ymir/oracle {end: false}` of a main session's runner: the host forks the oracle (side
 /// oracle, with the seed) and starts its runner. The oracle takes main's calls itself; no
 /// client gets a reply. A failure leaves the calls with main, which asks again later.
-pub fn fork_oracle(h: *Host, parent: []const u8, seed: []const u8) void {
+pub fn fork_oracle(h: *Host, parent: []const u8, seed: []const u8, generation: u32) void {
     if (seed.len == 0) return;
     const index = host.session_project(h, parent, &.{}, null) orelse return;
-
-    fork_submit(h, null, "", .{ .parent = parent, .side = .oracle, .seed = seed, .index = index, .from_index = index, .cwd = "" });
+    fork_submit(h, null, "", .{ .parent = parent, .side = .oracle, .seed = seed, .index = index, .from_index = index, .cwd = "", .generation = generation });
 }
 
 const ForkOrder = struct {
@@ -453,6 +454,7 @@ const ForkOrder = struct {
     index: u32,
     from_index: u32,
     cwd: []const u8,
+    generation: u32 = 0,
 };
 
 /// Starts the fork job of `order`. `ref` null: the host's own fork, with no reply.
@@ -504,6 +506,7 @@ fn fork_submit(h: *Host, ref: ?Ref, id: []const u8, order: ForkOrder) void {
         .io = h.io,
         .client = ref orelse .{ .slot = 0, .gen = 0 },
         .internal = ref == null,
+        .generation = order.generation,
         .project = index,
         .side = side,
         .buffer = buffer,
@@ -537,7 +540,8 @@ fn fork_done(h: *Host, job: *ForkJob) void {
         if (replies) host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
         return;
     }
-    if (!live or runners.runner_for(h, job.project, job.session, null, job.cwd) == null) {
+    const wanted = !job.internal or runners.oracle_wanted(h, job.parent, job.generation);
+    if (!live or !wanted or runners.runner_for(h, job.project, job.session, null, job.cwd) == null) {
         // No id went out: nobody can open it.
         std.Io.Dir.cwd().deleteTree(h.io, job.dir) catch {};
         if (replies) host.reply_error(h, job.client, job.id, .internal, "the session runner did not start");

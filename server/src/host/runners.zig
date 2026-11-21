@@ -75,6 +75,10 @@ pub const Runner = struct {
     reap_timer: ?TimerId = null,
     /// A gone runner's status line waits for its exit: the why text.
     pending_why: []u8 = &.{},
+    /// The newest oracle generation that this main session's ask forked, and the newest one
+    /// that its end cancelled: an ask at or below either forks nothing.
+    oracle_asked: u32 = 0,
+    oracle_cancelled: u32 = 0,
 };
 
 pub fn runner_of(h: *Host, session: []const u8) ?u32 {
@@ -245,7 +249,7 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     if (std.mem.startsWith(u8, line, host.EVENT_PREFIX)) {
         const kind = event_line_type(h, line);
         if (kind == .@"request.resolved") ask_resolved(h, entry.session, line);
-        if (kind == .@"x-ymir/oracle") oracle_event(h, entry.session, line);
+        if (kind == .@"x-ymir/oracle") oracle_event(h, slot, line);
         const seq = event_seq(line[host.EVENT_PREFIX.len..]);
         if (seq >= 0) entry.observed = @max(entry.observed, seq);
         host.fan_out(h, entry.session, line, seq);
@@ -282,7 +286,7 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
         const seq = host.int_member(params, "seq") orelse -1;
         const kind = event_type(h, params);
         if (kind == .@"request.resolved") ask_resolved(h, entry.session, line);
-        if (kind == .@"x-ymir/oracle") oracle_event(h, entry.session, line);
+        if (kind == .@"x-ymir/oracle") oracle_event(h, slot, line);
         if (seq >= 0) entry.observed = @max(entry.observed, seq);
         host.fan_out(h, entry.session, line, seq);
         return;
@@ -292,10 +296,9 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     ask(h, slot, id_member.value, method, params_value);
 }
 
-/// `x-ymir/oracle` of a main session: an ask (`end: false`) forks its oracle; the clients get
-/// the event too. An end needs nothing of the host: main's runner gave the calls back, and
-/// the oracle's runner ends at the idle check.
-fn oracle_event(h: *Host, session: []const u8, line: []const u8) void {
+/// `x-ymir/oracle` of a main session (runner `slot`): an ask (`end: false`) of a new
+/// generation forks its oracle; an end cancels its generation. The clients get the event too.
+fn oracle_event(h: *Host, slot: u32, line: []const u8) void {
     var list_buffer: [host.MEMBERS_MAX]Member = undefined;
     const list = members_module.members(line, &list_buffer) catch return;
     var params_buffer: [host.MEMBERS_MAX]Member = undefined;
@@ -303,9 +306,28 @@ fn oracle_event(h: *Host, session: []const u8, line: []const u8) void {
     var data_buffer: [host.MEMBERS_MAX]Member = undefined;
     const data = host.object_members(params, "data", &data_buffer);
     const end = members_module.find(data, "end") orelse return;
-    if (end.kind != .false) return;
-    const seed = host.string_member(h, data, "seed") orelse return;
-    work.fork_oracle(h, session, seed);
+    const generation_value = host.int_member(data, "generation") orelse return;
+    if (generation_value < 1 or generation_value > std.math.maxInt(u32)) return;
+    const generation: u32 = @intCast(generation_value);
+    const entry = &h.runners[slot];
+    switch (end.kind) {
+        .true => entry.oracle_cancelled = @max(entry.oracle_cancelled, generation),
+        .false => {
+            if (generation <= entry.oracle_asked or generation <= entry.oracle_cancelled) return;
+            const seed = host.string_member(h, data, "seed") orelse return;
+            if (seed.len == 0) return;
+            entry.oracle_asked = generation;
+            work.fork_oracle(h, entry.session, seed, generation);
+        },
+        else => {},
+    }
+}
+
+/// The oracle fork of `generation` may start: main's runner is live and its end did not
+/// cancel that generation while the fork was written.
+pub fn oracle_wanted(h: *Host, main: []const u8, generation: u32) bool {
+    const slot = runner_of(h, main) orelse return false;
+    return generation > h.runners[slot].oracle_cancelled;
 }
 
 /// The type of an event's params; null: no type, or one the protocol does not know.
