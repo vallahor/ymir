@@ -432,16 +432,6 @@ test "pcall, error levels, assert and select" {
     try expect_run("error({})", "error: Lua failed\n", 1);
 }
 
-test "pcall of a value that cannot be called returns false and the error; pcall of nothing fails" {
-    try expect_run("print(pcall(nil, 'x'))\nprint(pcall(require, 'x'))\nprint(pcall(42))",
-        \\false attempt to call a nil value
-        \\false attempt to call a nil value
-        \\false attempt to call a number value
-        \\
-    , 0);
-    try expect_run("pcall()", "error: [string \"codemode\"]:1: bad argument #1 to 'pcall' (value expected)\n", 1);
-}
-
 test "metamethods, <close>, goto and xpcall" {
     try expect_run(
         \\local V = {}

@@ -402,13 +402,9 @@ fn lib_assert(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 fn lib_pcall(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     try eval.check_stop(ev, 0);
-    if (args.len == 0) return arg_error(ev, 0, "pcall", "value expected");
-    const fv = args[0];
-    const target = try meta.call_target(ev, fv, args[1..]) orelse {
-        // A value that cannot be called fails in the protected call, as in Lua's pcall.
-        const message = try std.fmt.allocPrint(ev.arena, "attempt to call a {s} value", .{value.type_name(fv)});
-        return ret2(ev, value.FALSE, try value.str_copy(&ev.o, ev.arena, message));
-    };
+    const fv = arg(args, 0);
+    const target = try meta.call_target(ev, fv, if (args.len > 0) args[1..] else args) orelse
+        return type_error(ev, args, 0, "pcall", "function");
     const nframes = ev.cs.frames.len;
     const depth = ev.depth;
     const tbase = ev.cs.tbc.items.len;

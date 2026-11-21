@@ -1,6 +1,6 @@
 # P9 flakes: headless scripts that pass on a rerun
 
-The Odin app's headless set (`sh tools/headless_check.sh` in the Odin repo, HEAD 78892bfc3) ran with
+The Odin app's headless set (`sh tools/headless_check.sh` in the Odin repo, HEAD a7edecc00) ran with
 `YMIR_HEADLESS_APP` set to an app folder whose `ymir-server` is this repo's build. A script that failed in the full
 run and passed when it ran again alone is listed here. A script that fails again is not a flake: the P9 report names
 it with its cause.
