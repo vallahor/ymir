@@ -36,27 +36,29 @@ if fs.exists(out) then fail(out .. " exists; give a new folder") end
 -- The changes: file in tools/, the old text (found exactly once), the new text, and why.
 local CHANGES = {
   {
-    file = "headless_session.sh",
-    why = "sidebar: the script sets user_version to the count of the SQL steps of SESSION_MIGRATIONS (3); the "
-      .. "settings_out step has no SQL but is a version too, so the file it writes is version 4. The server refuses "
-      .. "a session.db whose version is older than the one it knows. The change counts every step.",
-    old = [=[VALUES (0, %s, %s);\n' "$n" "$QID"]=],
-    new = [=[VALUES (0, %s, %s);\n' "$(sed -n 's/^SESSION_MIGRATIONS := \[?\]store\.Step{\(.*\)}$/\1/p' "$S" | grep -o '{[a-z]* = ' | wc -l | tr -d ' ')" "$QID"]=],
+    file = "hostlink_probe.sh",
+    why = "engine: the CMVMFALL step checks that pcall(require,'x') gives false, that is, that the Odin server has no "
+      .. "VM fallback. That is an Odin internal (Odin README, 1a7cc30ef): the Zig run drops that step, its "
+      .. "rule and its check. The native step and its checks run as they are.",
+    old = [=[type "CMVMFALL go"
+key enter
+wait "CMDONE" #2 60000
+idle
+]=],
+    new = "",
   },
   {
     file = "hostlink_probe.sh",
-    why = "engine: the script calls pcall(require,'x') and expects false. On this server require is a plain "
-      .. "unknown name (nil), and pcall of nil fails with a bad argument error. The change expects that error.",
-    old = [=[grep -q 'FALLBACK-RESULT false' "$W/engine.req"]=],
-    new = [=[grep -q "bad argument #1 to 'pcall' (function expected, got nil)" "$W/engine.req"]=],
+    why = "engine: the rule of the dropped CMVMFALL step.",
+    old = [=[user${TAB}CMVMFALL${TAB}codemode${TAB}{"code":"local ok=pcall(require,'x') text('FALLBACK-RESULT '..tostring(ok))"}
+]=],
+    new = "",
   },
   {
     file = "hostlink_probe.sh",
-    why = "codemode: the script starts its 24 bash calls with async.bash and takes them with await. That API is "
-      .. "gone (P851); on this server async and await are plain unknown names. The change calls tools.bash directly "
-      .. "and takes its result as it is.",
-    old = [=[hs[i]=async.bash{command=late..'echo OUT-CMH-'..i} end for i=1,24 do own(await(hs[i]),i) end]=],
-    new = [=[hs[i]=tools.bash{command=late..'echo OUT-CMH-'..i} end for i=1,24 do own(hs[i],i) end]=],
+    why = "engine: the check of the dropped CMVMFALL step.",
+    old = [=[grep -q 'FALLBACK-RESULT false' "$W/engine.req" && [ -f "$P/c.txt" ]]=],
+    new = [=[[ -f "$P/c.txt" ]]=],
   },
 }
 
