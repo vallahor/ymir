@@ -861,7 +861,7 @@ pub const Runner = struct {
         _ = try runner.publish(event_type, runner.turn.items, runner.message_id.items, null, item, item);
     }
 
-    fn publish_tool_item(runner: *Runner, comptime event_type: protocol.EventType, tool: *const OpenTool, status: protocol.ItemStatus, output: []const u8, error_text: ?[]const u8) !void {
+    fn publish_tool_item(runner: *Runner, comptime event_type: protocol.EventType, tool: *const OpenTool, status: protocol.ItemStatus, output: []const u8, error_text: ?[]const u8, details: []const u8) !void {
         var time_buffer: [24]u8 = undefined;
         const Item = protocol.ItemOf(protocol.ToolCallData);
         const item: Item = .{
@@ -874,6 +874,7 @@ pub const Runner = struct {
                 .tool = tool.name,
                 .args = .{ .json = if (tool.args.len > 0) tool.args else "{}" },
                 .output = output,
+                .result = .{ .json = details },
                 .@"error" = error_text,
                 .@"x-ymir/call_id" = tool.call_id,
             },
@@ -892,7 +893,7 @@ pub const Runner = struct {
         tool.name = try gpa.dupe(u8, start.name);
         tool.args = try gpa.dupe(u8, start.args);
         try runner.open_tools.append(gpa, tool);
-        try runner.publish_tool_item(.@"item.started", &runner.open_tools.items[runner.open_tools.items.len - 1], .running, "", null);
+        try runner.publish_tool_item(.@"item.started", &runner.open_tools.items[runner.open_tools.items.len - 1], .running, "", null, "");
     }
 
     fn tool_ended(runner: *Runner, end: agent_module.ToolEnd) !void {
@@ -901,7 +902,7 @@ pub const Runner = struct {
             var taken = runner.open_tools.orderedRemove(index);
             defer taken.free(runner.gpa);
             const status: protocol.ItemStatus = if (end.is_error) .failed else .completed;
-            return runner.publish_tool_item(.@"item.completed", &taken, status, end.output, if (end.is_error) end.output else null);
+            return runner.publish_tool_item(.@"item.completed", &taken, status, end.output, if (end.is_error) end.output else null, end.details);
         }
     }
 
@@ -910,7 +911,7 @@ pub const Runner = struct {
         while (runner.open_tools.items.len > 0) {
             var taken = runner.open_tools.orderedRemove(0);
             defer taken.free(runner.gpa);
-            try runner.publish_tool_item(.@"item.completed", &taken, .failed, "", TOOL_INTERRUPTED);
+            try runner.publish_tool_item(.@"item.completed", &taken, .failed, "", TOOL_INTERRUPTED, "");
         }
     }
 

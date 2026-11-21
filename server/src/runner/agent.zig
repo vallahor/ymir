@@ -55,6 +55,8 @@ pub const ToolEnd = struct {
     call_id: []const u8,
     output: []const u8,
     is_error: bool = false,
+    /// The tool's result details as JSON: the item's `result`. Empty: none.
+    details: []const u8 = "",
 };
 
 /// What the runner reports of the agent in `session/read` and `session/stats`. The strings

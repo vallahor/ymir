@@ -43,6 +43,13 @@ local CHANGES = {
     old = [=[VALUES (0, %s, %s);\n' "$n" "$QID"]=],
     new = [=[VALUES (0, %s, %s);\n' "$(sed -n 's/^SESSION_MIGRATIONS := \[?\]store\.Step{\(.*\)}$/\1/p' "$S" | grep -o '{[a-z]* = ' | wc -l | tr -d ' ')" "$QID"]=],
   },
+  {
+    file = "hostlink_probe.sh",
+    why = "engine: the script calls pcall(require,'x') and expects false. On this server require is a plain "
+      .. "unknown name (nil), and pcall of nil fails with a bad argument error. The change expects that error.",
+    old = [=[grep -q 'FALLBACK-RESULT false' "$W/engine.req"]=],
+    new = [=[grep -q "bad argument #1 to 'pcall' (function expected, got nil)" "$W/engine.req"]=],
+  },
 }
 
 local function count(text, old)

@@ -134,7 +134,7 @@ const Item = struct {
             .delta => .{ .delta = item.a },
             .message_end => .{ .message_end = item.a },
             .tool_start => .{ .tool_start = .{ .call_id = item.a, .name = item.b, .args = item.c } },
-            .tool_end => .{ .tool_end = .{ .call_id = item.a, .output = item.b, .is_error = item.flag } },
+            .tool_end => .{ .tool_end = .{ .call_id = item.a, .output = item.b, .is_error = item.flag, .details = item.c } },
             .approval => .{ .approval = .{ .call_id = item.a, .what = item.b, .tool = item.c, .policy = item.d, .asked = item.e, .audit_id = item.audit } },
             .failure => .{ .failure = item.a },
             .done => .done,
@@ -1055,7 +1055,7 @@ pub const Native = struct {
     }
 
     fn push_tool_end(native: *Native, slot: *const Slot) TurnError!void {
-        var item = try Item.copy(native.gpa, .tool_end, &.{ slot.call.id, slot.result.text });
+        var item = try Item.copy(native.gpa, .tool_end, &.{ slot.call.id, slot.result.text, slot.result.details });
         item.flag = slot.result.is_error;
         try native.push(item);
         native.wake.call();

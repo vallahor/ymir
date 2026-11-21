@@ -114,7 +114,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
             },
             .message_end => |text| try w.print("end {s}\n", .{text}),
             .tool_start => |start| try w.print("tool {s} {s}\n", .{ start.name, start.args }),
-            .tool_end => |end| try w.print("result {s}{s}\n", .{ end.output, if (end.is_error) " (error)" else "" }),
+            .tool_end => |end| try w.print("result {s}{s}{s}{s}\n", .{ end.output, if (end.is_error) " (error)" else "", if (end.details.len > 0) " details " else "", end.details }),
             .approval => |approval| {
                 try w.print("approval {s}\n", .{approval.what});
                 agent.answer(approval.call_id, answer orelse return);
@@ -142,6 +142,8 @@ const TestTools = struct {
     before: u32 = 0,
     after: u32 = 0,
     ends: u32 = 0,
+    /// The result details of each call.
+    details: []const u8 = "",
 
     const SCHEMAS = [_]types.ToolSchema{
         .{ .name = "bash", .description = "Run a shell command.", .schema = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}" },
@@ -183,7 +185,7 @@ const TestTools = struct {
         }
         t.runs.appendSlice(testing.allocator, call.name) catch {};
         t.runs.append(testing.allocator, ' ') catch {};
-        return .{ .text = std.fmt.allocPrint(arena, "ran {s}", .{call.args_json}) catch "ran" };
+        return .{ .text = std.fmt.allocPrint(arena, "ran {s}", .{call.args_json}) catch "ran", .details = t.details };
     }
 
     fn before_writes(context: *anyopaque, _: []const tools_module.Call) void {
@@ -235,6 +237,22 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     try testing.expectEqual(@as(i64, 2), stats.unknown);
     try h.finish();
     try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
+}
+
+test "agent core: the tool's result details go out with its end" {
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "done" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .details = "{\"engine\":\"native\",\"calls\":0}" };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("list the files");
+    try pull(&h.native, &out, null);
+    try testing.expect(std.mem.find(u8, out.written(), "result ran {\"command\":\"ls\"} details {\"engine\":\"native\",\"calls\":0}\n") != null);
+    try h.finish();
 }
 
 test "agent core: a call with no reported cost is priced from model_price in server.db" {

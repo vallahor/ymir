@@ -37,6 +37,8 @@ pub const Result = struct {
     /// Lives in the arena that `run` got.
     text: []const u8,
     is_error: bool = false,
+    /// The tool's result details as JSON, for the session item; empty: none.
+    details: []const u8 = "",
 };
 
 /// The result text of a call that the cancel stopped while it ran.

@@ -141,7 +141,7 @@ pub const AgentTool = struct {
             // `on` mode: the statements ran while the arguments streamed; take that run.
             if (s.config.mode == .on) {
                 const done = s.finish(arena, args.code, stop) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
-                if (done) |result| return .{ .text = result.text, .is_error = result.failed };
+                if (done) |result| return .{ .text = result.text, .is_error = result.failed, .details = result.details_json };
             }
         }
         const result = codemode.run(tool.gpa, arena, tool.catalog, args.code, .{
@@ -150,7 +150,7 @@ pub const AgentTool = struct {
             .gate = .{ .context = tool, .check = gate_check },
             .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
         }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
-        return .{ .text = result.text, .is_error = result.failed };
+        return .{ .text = result.text, .is_error = result.failed, .details = result.details_json };
     }
 
     /// The agent's gate for one nested call: "" allows it.
