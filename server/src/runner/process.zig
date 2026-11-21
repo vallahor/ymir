@@ -150,6 +150,16 @@ fn role_of(agent: anytype) policy_layers.Role {
     };
 }
 
+/// The coordination role of a run's agent kind: it decides which coordination tools the run
+/// may use.
+fn caller_role_of(agent: anytype) worker_tools.Role {
+    return switch (agent) {
+        .worker => .worker,
+        .reviewer => .reviewer,
+        .consultant => .consultant,
+    };
+}
+
 /// The run row of worker `id` in project.db; its strings live in `arena`. Null: no such run.
 fn worker_run_of(arena: std.mem.Allocator, root: []const u8, id: []const u8) !?WorkerRun {
     const path = try paths.project_file(arena, paths.Os.native, root, .project_db);
@@ -202,6 +212,7 @@ fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: st
         .session = session_id,
         .cwd = launch,
         .policy = run_row.policy,
+        .role = caller_role_of(run_row.agent),
         .plan = run_row.plan,
     } else .{
         .id = std.fmt.allocPrint(arena, "sup:{s}", .{session_id}) catch return false,
@@ -1084,6 +1095,42 @@ const Input = struct {
         }
     }
 };
+
+test "runner process: the coordination caller has the role of the run's agent; a session's is main" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "p/.ymir/local");
+    try tmp.dir.createDirPath(io, "state");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "p" });
+    const layout: paths.StateLayout = .{ .root = try std.fs.path.join(arena, &.{ base, "state" }), .settings_file = "" };
+    var system_clock: SystemClock = .init(io);
+    const Agent = @import("../workers/run.zig").Agent;
+    const cases = [_]struct { agent: Agent, role: worker_tools.Role }{
+        .{ .agent = .worker, .role = .worker },
+        .{ .agent = .reviewer, .role = .reviewer },
+        .{ .agent = .consultant, .role = .consultant },
+    };
+    for (cases) |case| {
+        var coordination: Coordination = undefined;
+        try testing.expect(open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, root, "yw_1", .{ .id = "yw_1", .agent = case.agent }));
+        defer coordination.deinit();
+        try testing.expectEqual(case.role, coordination.coordinator.caller.role);
+        try testing.expectEqualStrings("yw_1", coordination.coordinator.caller.id);
+    }
+    // A session runner calls as `sup:<session>`, with the role of main.
+    var coordination: Coordination = undefined;
+    try testing.expect(open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, root, "s_1", null));
+    defer coordination.deinit();
+    try testing.expectEqual(worker_tools.Role.main, coordination.coordinator.caller.role);
+    try testing.expectEqualStrings("sup:s_1", coordination.coordinator.caller.id);
+}
 
 test "runner process: arguments" {
     const testing = std.testing;
