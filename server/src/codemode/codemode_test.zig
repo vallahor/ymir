@@ -5,6 +5,7 @@ const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
+const trace_module = @import("trace.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -797,4 +798,88 @@ test "codemode streamed run: the name check waits for the end, then stops the ru
         try testing.expectEqualStrings(c.want, result.text[0..@min(c.want.len, result.text.len)]);
         try testing.expectEqual(c.calls, r.fake.calls.items.len);
     }
+}
+test "codemode notes: the project hints of the nested calls end the result, each once, at most 4" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var r: Run = .init();
+    defer r.deinit();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", r.arena.allocator());
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/notes.json", .data =
+        \\{"hints":[{"command":"./t.sh","hint":"use tests{}"},{"match":"\"fail\":true","hint":"read the log","tool":"read"}]}
+    });
+    var o = r.opts();
+    o.io = testing.io;
+    o.root = root;
+    try r.go(
+        \\tools.bash{command='./t.sh a'}
+        \\tools.bash{command='./t.sh b'}
+        \\tools.read{path='x', fail=true, expect='fail'}
+        \\tools.read{path='y'}
+        \\text('done')
+    , o);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "done\n"));
+    try testing.expect(std.mem.endsWith(u8, r.result.text, "\nhint: use tests{}\nhint: read the log"));
+    // Five hints for one call: the first four.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/notes.json", .data =
+        \\{"hints":[{"command":"t","hint":"h1"},{"command":"t","hint":"h2"},{"command":"t","hint":"h3"},{"command":"t","hint":"h4"},{"command":"t","hint":"h5"}]}
+    });
+    try r.go("tools.bash{command='t'}", o);
+    try testing.expect(std.mem.endsWith(u8, r.result.text, "\nhint: h1\nhint: h2\nhint: h3\nhint: h4"));
+    // No root: no hint.
+    try r.go("tools.bash{command='t'}", r.opts());
+    try testing.expect(std.mem.find(u8, r.result.text, "hint: h1") == null);
+}
+
+/// Workspace files that are all there: each write replaces an existing file whole.
+const AllThere = struct {
+    fn files(all: *AllThere) trace_module.Files {
+        return .{ .context = all, .read = read, .display = display };
+    }
+
+    fn read(_: *anyopaque, _: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!trace_module.Snapshot {
+        return .{ .content = "x\n" };
+    }
+
+    fn display(_: *anyopaque, path: []const u8) []const u8 {
+        return path;
+    }
+};
+
+test "codemode notes: a script that rewrote 2 existing files whole gets the replace_all note once per session" {
+    var r: Run = .init();
+    defer r.deinit();
+    var all: AllThere = .{};
+    var noted: std.atomic.Value(bool) = .init(false);
+    var o = r.opts();
+    o.files = all.files();
+    o.rewrite_noted = &noted;
+    // One existing file, written twice: no note.
+    try r.go(
+        \\tools.write{path='a.txt', content='1'}
+        \\tools.write{path='a.txt', content='2'}
+    , o);
+    try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
+    // A file outside the workspace does not count.
+    try r.go(
+        \\tools.write{path='a.txt', content='3'}
+        \\tools.write{path='/elsewhere/b.txt', content='3'}
+    , o);
+    try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
+    try r.go(
+        \\tools.write{path='a.txt', content='4'}
+        \\tools.write{path='b.txt', content='4'}
+    , o);
+    try testing.expect(std.mem.endsWith(u8, r.result.text,
+        \\
+        \\
+        \\note: this script rewrote 2 existing files whole. For one change in many files, replace_all{find=..., with=..., glob={"src/**/*.c","docs/**/*.md"}, regex=true, expect=N} finds them, checks the count and writes only the changed ones; a moved folder: git mv first.
+    ));
+    // Once per session.
+    try r.go(
+        \\tools.write{path='a.txt', content='5'}
+        \\tools.write{path='b.txt', content='5'}
+    , o);
+    try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
 }

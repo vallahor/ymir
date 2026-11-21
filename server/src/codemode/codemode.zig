@@ -37,6 +37,7 @@ const failure_module = @import("failure.zig");
 const hint_module = @import("hint.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
+const project_notes = @import("../harness/project_notes.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -133,6 +134,12 @@ pub const Options = struct {
     log_dir: []const u8 = "",
     /// The workspace files the trace of the run reads; null: the result has no trace.
     files: ?trace_module.Files = null,
+    /// The project folder whose `.ymir/notes.json` gives the hint lines of the nested calls;
+    /// "" or no `io`: none.
+    root: []const u8 = "",
+    /// Set once a result said that its script rewrote existing files whole: the note comes
+    /// once per session. Null: no note.
+    rewrite_noted: ?*std.atomic.Value(bool) = null,
 };
 
 /// A call that ended, for the failure summary or the "already ran" list.
@@ -268,10 +275,15 @@ const Runner = struct {
     statements: []const failure_module.Stmt = &.{},
     /// The navigation lines of the calls, each once, at most NAV_LINES_MAX: after the output.
     navs: std.ArrayList([]const u8) = .empty,
+    /// The project's hint lines of the calls, each once, at most HINT_LINES_MAX: after the
+    /// navigation lines.
+    hints: std.ArrayList([]const u8) = .empty,
 };
 
 /// The navigation lines one run shows.
 const NAV_LINES_MAX: usize = 4;
+/// The project's hint lines one run shows.
+const HINT_LINES_MAX: usize = 4;
 
 /// The bytes store takes in one run, keys and values.
 const STORE_BYTES_MAX: usize = 4 << 20;
@@ -679,6 +691,36 @@ fn keep_nav(runner: *Runner, nav: []const u8) Allocator.Error!void {
     try runner.navs.append(runner.arena, try runner.arena.dupe(u8, nav));
 }
 
+/// Keeps the lines of `text` for the end of the run: each line once, at most HINT_LINES_MAX.
+fn keep_hints(runner: *Runner, text: []const u8) Allocator.Error!void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    next: while (lines.next()) |line| {
+        if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
+        for (runner.hints.items) |kept| {
+            if (std.mem.eql(u8, kept, line)) continue :next;
+        }
+        if (runner.hints.items.len >= HINT_LINES_MAX) return;
+        try runner.hints.append(runner.arena, try runner.arena.dupe(u8, line));
+    }
+}
+
+/// `text` and then `lines`, one per line.
+fn with_lines(arena: Allocator, text: []const u8, lines: []const []const u8) Allocator.Error![]const u8 {
+    if (lines.len == 0) return text;
+    const joined = try std.mem.join(arena, "\n", lines);
+    return std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, text, "\n"), "\n", joined });
+}
+
+/// `text` with the rewrite note when the script's writes replaced 2 or more existing files
+/// whole: once per session (Options.rewrite_noted).
+fn rewrite_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
+    const noted = runner.options.rewrite_noted orelse return text;
+    const t = if (runner.trace) |*t| t else return text;
+    const n = try t.overwritten(runner.arena);
+    if (n < 2 or noted.swap(true, .acq_rel)) return text;
+    return std.fmt.allocPrint(runner.arena, "{s}\n\nnote: this script rewrote {d} existing files whole. For one change in many files, replace_all{{find=..., with=..., glob={{\"src/**/*.c\",\"docs/**/*.md\"}}, regex=true, expect=N}} finds them, checks the count and writes only the changed ones; a moved folder: git mv first.", .{ text, n });
+}
+
 /// One catalog call of the script or of a helper: the outcome gate before an effect, the call
 /// limit, the stop, the call, and its line in the "already ran" list.
 fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool, effect: catalog_module.Effect, expect: Expect) LuaFailure!Result {
@@ -711,6 +753,9 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     if (result.nav.len > 0) try keep_nav(runner, result.nav);
+    if (runner.options.root.len > 0) {
+        if (runner.options.io) |io| try keep_hints(runner, try project_notes.hint(runner.arena, io, runner.options.root, name, args_json, result.text, result.failed));
+    }
     const owned_name = try runner.arena.dupe(u8, name);
     try runner.calls.append(runner.arena, .{
         .name = owned_name,
@@ -1429,10 +1474,9 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     // The trace comes before the navigation lines: they point past the run.
     if (runner.trace) |*t| try part(&w, arena, "", try t.text(arena, ending));
     var text: []const u8 = if (w.items.len == 0) "(no output)" else w.items;
-    if (runner.navs.items.len > 0) {
-        const navs = try std.mem.join(arena, "\n", runner.navs.items);
-        text = try std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, text, "\n"), "\n", navs });
-    }
+    text = try rewrite_note(runner, text);
+    text = try with_lines(arena, text, runner.navs.items);
+    text = try with_lines(arena, text, runner.hints.items);
     const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d},\"open_line\":{d}}}", .{ runner.calls.items.len, code_bytes, text.len, line, open });
     return .{ .text = text, .details_json = details, .failed = end != .done, .nested = runner.nested.items };
 }

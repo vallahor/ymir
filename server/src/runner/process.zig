@@ -40,6 +40,8 @@ const Clock = @import("../clock.zig").Clock;
 const lifeline = @import("../platform/lifeline.zig");
 const Harness = @import("../harness/harness.zig").Harness;
 const agent_tools = @import("../harness/agent_tools.zig");
+const project_notes = @import("../harness/project_notes.zig");
+const notes_module = @import("../agent/notes.zig");
 const procs_module = @import("../harness/procs.zig");
 const spill_module = @import("../harness/spill.zig");
 const tools_module = @import("../agent/tools.zig");
@@ -502,6 +504,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     models.registry = &plugins.registry;
     models.tools = session_catalog.tools();
     models.set_gate(gate.agent_gate());
+    // The project's own hints join the results: `.ymir/notes.json` of the launch folder.
+    var project_source: project_notes.Source = .{ .io = io, .root = launch };
+    models.notes = project_source.sources();
     // The model at the start; the runner gives the model in force again before each turn.
     const start_model = parsed.model orelse start_model: {
         const value = try settings_layers.merge(arena, &loaded.stack, "model");
@@ -1001,6 +1006,8 @@ const Models = struct {
     wake: agent_module.Wake = .none,
     pins: native_module.PinStore = .none,
     log: transcript.Log = .none,
+    /// The sources of the notes after a batch.
+    notes: notes_module.Sources = .none,
     /// The published plugin set: its providers name models too. The runner reloads it on its
     /// own thread, the one that selects.
     registry: ?*const plugin.registry.Registry = null,
@@ -1121,6 +1128,7 @@ const Models = struct {
             models.native.wake = models.wake;
             models.native.pins = models.pins;
             models.native.log = models.log;
+            models.native.notes = models.notes;
             // No memory for the block: the agent runs without it.
             models.native.set_tooling_block(models.tooling_text) catch |err| std.log.warn("runner: the tooling block is left out: {t}", .{err});
             if (models.tooling_source) |source| models.native.set_tooling_source(source);

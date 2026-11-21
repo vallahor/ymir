@@ -39,6 +39,7 @@ const prices = @import("../spend/prices.zig");
 const payload_module = @import("payload.zig");
 const secret_mask = @import("secret_mask.zig");
 const notes_module = @import("notes.zig");
+const notice_nonce = @import("notice.zig");
 
 const History = history_module.History;
 const Tools = tools_module.Tools;
@@ -1150,10 +1151,21 @@ pub const Native = struct {
             .is_error = slot.result.is_error,
         };
         const end_lines = try native.batch_lines(arena, note_calls[0..count_calls], guide_line);
+        // A result holds text in the form of a ymir notice: the notice heads of the batch's
+        // notes get a nonce, and the last result names it.
+        var nonce_buffer: [notice_nonce.NONCE_LEN]u8 = undefined;
+        const nonce = for (texts) |text| {
+            if (notice_nonce.like(text)) break notice_nonce.make(native.io, &nonce_buffer);
+        } else "";
         const blocks = try arena.alloc(types.Block, count_calls);
         for (slots[0..count_calls], blocks, 0..) |slot, *block, index| {
-            const last_lines = if (index + 1 == count_calls) end_lines else "";
-            const notes = try native.result_notes(arena, note_calls[index], count_calls, slot.args_note, last_lines);
+            const final = index + 1 == count_calls;
+            const last_lines = if (final) end_lines else "";
+            var notes = try native.result_notes(arena, note_calls[index], count_calls, slot.args_note, last_lines);
+            if (nonce.len > 0) {
+                if (notes.len > 0) notes = try notice_nonce.tag(arena, notes, nonce);
+                if (final) notes = try notes_module.join(arena, &.{ notes, try notice_nonce.intro(arena, nonce) });
+            }
             var text = texts[index];
             if (notes.len > 0) text = try std.mem.concat(arena, u8, &.{ text, "\n", notes });
             const parts = try arena.alloc(types.ResultPart, 1);
