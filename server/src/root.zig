@@ -49,6 +49,7 @@ pub const runner = struct {
     pub const agent = @import("runner/agent.zig");
     pub const folders = @import("runner/folders.zig");
     pub const process = @import("runner/process.zig");
+    pub const coordination = @import("runner/coordination.zig");
     pub const message_log = @import("runner/message_log.zig");
 };
 
@@ -153,6 +154,7 @@ test {
     _ = runner.agent;
     _ = runner.folders;
     _ = runner.process;
+    _ = runner.coordination;
     _ = runner.message_log;
     _ = agent.history;
     _ = agent.fold;
