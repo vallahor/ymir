@@ -60,16 +60,8 @@ const Gap = enum {
 /// The cases that wait for a gap: a listed case that fails counts as "later", a listed case that
 /// passes fails the test, so the list only shrinks.
 const LATER = std.StaticStringMap(Gap).initComptime(.{
-    .{ "empty", .guide_phase },
-    .{ "text_string", .guide_phase },
-    .{ "text_values", .guide_phase },
-    .{ "text_toon", .guide_phase },
-    .{ "text_mixed_array", .guide_phase },
-    .{ "print_console", .guide_phase },
-    .{ "return_only", .guide_phase },
-    .{ "text_and_return", .guide_phase },
     .{ "text_non_utf8", .utf8 },
-    .{ "read_page", .guide_phase },
+    .{ "read_page", .tool_text },
     .{ "read_range", .odin_grammar },
     .{ "read_past_end", .tool_text },
     .{ "read_long_line", .tool_text },
@@ -84,9 +76,9 @@ const LATER = std.StaticStringMap(Gap).initComptime(.{
     .{ "grep_plain", .tool_text },
     .{ "grep_context", .odin_grammar },
     .{ "grep_definition", .odin_grammar },
-    .{ "find", .guide_phase },
-    .{ "find_limit", .guide_phase },
-    .{ "ls", .guide_phase },
+    .{ "find", .tool_text },
+    .{ "find_limit", .tool_text },
+    .{ "ls", .tool_text },
     .{ "bash", .trace },
     .{ "bash_exit", .tool_text },
     .{ "edit", .tool_text },
@@ -99,7 +91,6 @@ const LATER = std.StaticStringMap(Gap).initComptime(.{
     .{ "expect_fail", .trace },
     .{ "bash_secret", .trace },
     .{ "big_output", .tool_text },
-    .{ "tool_error_caught", .guide_phase },
 });
 
 fn git(io: std.Io, cwd: []const u8, args: []const []const u8) !void {

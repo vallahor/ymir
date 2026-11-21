@@ -1042,18 +1042,32 @@ pub const Native = struct {
             }
         }
         // The guide line goes after the last result's text.
-        var guide_calls: [CALLS_MAX]guide_module.Call = undefined;
-        for (slots[0..count_calls], 0..) |slot, index| guide_calls[index] = .{
-            .name = slot.call.name,
-            .args = slot.call.args_json,
-            .text = slot.result.text,
-            .failed = slot.result.is_error,
-            .refused = slot.refused,
-        };
         var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const hint = if (native.stopped()) "" else try native.guide.turn(arena, .{ .io = native.io, .cwd = native.config.parts.cwd }, guide_calls[0..count_calls], false);
+        var guide_calls: [CALLS_MAX]guide_module.Call = undefined;
+        for (slots[0..count_calls], 0..) |slot, index| {
+            const nested = try arena.alloc(guide_module.Call, slot.result.nested.len);
+            for (nested, slot.result.nested) |*call, made| call.* = .{
+                .name = made.name,
+                .args = made.args_json,
+                .text = made.text,
+                .failed = made.failed,
+                .refused = made.refused,
+            };
+            guide_calls[index] = .{
+                .name = slot.call.name,
+                .args = slot.call.args_json,
+                .text = slot.result.text,
+                .failed = slot.result.is_error,
+                .refused = slot.refused,
+                .nested = nested,
+            };
+        }
+        var answer: std.ArrayList([]const u8) = .empty;
+        for (last.blocks) |block| if (block == .text) try answer.append(arena, block.text);
+        const context: guide_module.Context = .{ .io = native.io, .cwd = native.config.parts.cwd, .answer = answer.items };
+        const hint = if (native.stopped()) "" else try native.guide.turn(arena, context, guide_calls[0..count_calls], false);
         const blocks = try arena.alloc(types.Block, count_calls);
         for (slots[0..count_calls], blocks, 0..) |slot, *block, index| {
             var text = slot.result.text;

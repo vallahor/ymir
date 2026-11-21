@@ -42,6 +42,7 @@ const NIL = value.NIL;
 pub const Catalog = catalog_module.Catalog;
 pub const Tool = catalog_module.Tool;
 pub const Result = catalog_module.Result;
+pub const Nested = catalog_module.Nested;
 
 /// A script over this many bytes is refused before the parse.
 pub const SOURCE_MAX: usize = ast_module.SOURCE_MAX;
@@ -134,6 +135,10 @@ const Runner = struct {
     returned: []const u8 = "",
     err: []const u8 = "",
     calls: std.ArrayList(Call) = .empty,
+    /// The calls for the agent's guide, in run order.
+    nested: std.ArrayList(catalog_module.Nested) = .empty,
+    /// The gate refused the last call.
+    gate_refused: bool = false,
     /// The tool whose error ended the run, and that error.
     failed_tool: []const u8 = "",
     failed_err: []const u8 = "",
@@ -449,12 +454,22 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
         return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "the run made {d} tool calls, the limit of one run; split the work into more runs", .{runner.calls.items.len}));
     }
     try eval.check_stop(ev, 0);
+    runner.gate_refused = false;
     const result = try call_catalog(ev, runner, name, args_json, structured);
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
+    const owned_name = try runner.arena.dupe(u8, name);
     try runner.calls.append(runner.arena, .{
-        .name = try runner.arena.dupe(u8, name),
+        .name = owned_name,
         .what = try call_what(runner.arena, args_json),
         .failed = result.failed,
+    });
+    const searched = std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "scout");
+    try runner.nested.append(runner.arena, .{
+        .name = owned_name,
+        .args_json = try runner.arena.dupe(u8, args_json),
+        .text = if (result.failed or searched) try runner.arena.dupe(u8, result.text) else "",
+        .failed = result.failed,
+        .refused = runner.gate_refused,
     });
     return result;
 }
@@ -712,7 +727,10 @@ fn args_value(ev: *Eval, v: Value, depth: u32) LuaFailure!Value {
 fn call_catalog(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool) LuaFailure!Result {
     if (runner.options.gate) |gate| {
         const refused = try gate.check(gate.context, ev.arena, name, args_json);
-        if (refused.len > 0) return .{ .text = refused, .failed = true };
+        if (refused.len > 0) {
+            runner.gate_refused = true;
+            return .{ .text = refused, .failed = true };
+        }
     }
     if (!runner.effect_ran) {
         for (runner.options.prefetched) |*call| {
@@ -1034,5 +1052,5 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     }
     const text = if (w.items.len == 0) "(no output)" else w.items;
     const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d}}}", .{ runner.calls.items.len, code_bytes, text.len, line });
-    return .{ .text = text, .details_json = details, .failed = end != .done };
+    return .{ .text = text, .details_json = details, .failed = end != .done, .nested = runner.nested.items };
 }

@@ -77,6 +77,7 @@ pub const agent = struct {
     pub const tools = @import("agent/tools.zig");
     pub const keepwarm = @import("agent/keepwarm.zig");
     pub const guide = @import("agent/guide.zig");
+    pub const guide_phase = @import("agent/guide_phase.zig");
     pub const transcript = @import("agent/transcript.zig");
     pub const agent = @import("agent/agent.zig");
     pub const payload = @import("agent/payload.zig");
@@ -214,6 +215,7 @@ test {
     _ = agent.tools;
     _ = agent.keepwarm;
     _ = agent.guide;
+    _ = agent.guide_phase;
     _ = agent.transcript;
     _ = agent.agent;
     _ = agent.payload;
