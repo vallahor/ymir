@@ -4,7 +4,7 @@
 --
 -- BIN is the ymir-server binary under test. Each case starts `BIN fake-provider`, then a host with a private HOME
 -- and `--state` root under /tmp, connects to its socket and drives sessions with the wire methods. Nothing of the
--- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan workers pin (default: all). The other probe
+-- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan workers pin policy (default: all). The other probe
 -- cases need more workers (parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
 -- fallback, sidebar, endtrash, btw, fork, oracle, two, codemode, engine, order, stream); the script prints them as
 -- skipped. Prints `ok CASE` or `FAIL CASE: why`; exit 0 when every case passed, 1 when one failed, 2 on a usage error.
@@ -20,7 +20,7 @@ if path.sep == "\\" then
   os.exit(0)
 end
 
-local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin" }
+local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin", "policy" }
 local SKIPPED = {
   parallel = "needs workers (P7)",
   claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
@@ -343,6 +343,46 @@ local function case_pin(home, project)
   end
 end
 
+-- policy: a worker whose run has a policy refuses what the policy denies. The fake model asks each worker for
+-- `rm -f victim.txt`. A worker from workers/start (no policy) removes the file. A start request row whose run has
+-- the policy `deny exec rm *` (as a parent's start{policy=...} writes it; the sqlite3 command line writes it here)
+-- gets a worker that keeps the file.
+local function case_policy(home, project)
+  local victim = path.join(project, "victim.txt")
+  assert(fs.write(victim, "keep"))
+  local fake, url = fake_start({ "--tool", "rm -f victim.txt", "--text", "DONE" })
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local open = c:call("workers/start", { session = session, task = "remove the file" }).session
+  local open_state, open_data = run_end(project, open)
+  local removed = not fs.exists(victim)
+  assert(fs.write(victim, "keep"))
+  local run = "yw_00000000000000a1"
+  local request = json.encode({ kind = "start", run = { id = run, parent = "sup:" .. session, name = "guarded",
+    task = "remove the file", cwd = project, policy = json.encode({ rules = { { deny = "exec rm *" } } }) } })
+  local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
+    :format(math.floor(time.now() * 1000), session, request:gsub("'", "''"))
+  local inserted = proc.run({ "sqlite3", path.join(project, ".ymir", "local", "project.db"), sql })
+  local state, data
+  if inserted.ok then state, data = run_end(project, run) end
+  local kept = fs.exists(victim)
+  local found = proc.run({ "find", path.join(project, ".ymir"), "-path", "*" .. run .. "*", "-name", "session.db" })
+  local dumped = proc.run({ "sqlite3", (found.stdout or ""):match("[^\n]+") or "none", ".dump" })
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if open_state ~= "done" then return "the run without a policy is " .. tostring(open_state) .. ": " .. tostring(open_data) end
+  if not removed then return "the run without a policy did not remove the file" end
+  if not inserted.ok then return "sqlite3: " .. tostring(inserted.error) end
+  if state ~= "done" then return "the run with the policy is " .. tostring(state) .. ": " .. tostring(data) end
+  if not kept then return "the run with the policy removed the file" end
+  if not (dumped.stdout or ""):find([[Blocked by the worker policy rule \"deny exec rm *\"]], 1, true) then
+    return "no policy refusal in the worker's session.db " .. tostring(found.stdout)
+  end
+  if not tostring(data):find("exec rm", 1, true) then return "the run's policy: " .. tostring(data) end
+end
+
 -- The ymir-server processes (host and runners) whose command line names `state`.
 local function processes_of(state)
   local r = proc.run({ "pgrep", "-f", state })
@@ -384,7 +424,7 @@ end
 
 assert(fs.mkdir(base))
 local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan,
-  workers = case_workers, pin = case_pin }
+  workers = case_workers, pin = case_pin, policy = case_policy }
 for _, name in ipairs(CASES) do
   if want(name) then run_case(name, bodies[name]) end
 end
