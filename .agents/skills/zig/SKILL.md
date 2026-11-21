@@ -31,7 +31,8 @@ description: Zig version, std APIs and build commands of this repository. Load i
   sockets, pipes, child exits and timers in one thread keeps its own kqueue/epoll/IOCP loop and registers those
   handles there.
 - Build: test fixtures (fake servers, helper binaries) go in an options set that only the test module imports, so
-  `zig build` and `check` do not build them (`zig build --summary new` shows it).
+  `zig build` and `check` do not build them (`zig build --summary new` shows it). When the exe and the tests compile
+  the same sources, give the exe and `check` module a second options set with the same names and empty paths.
 
 ## Comptime
 
@@ -66,8 +67,9 @@ description: Zig version, std APIs and build commands of this repository. Load i
   result, log) from the error value: `parse(arena, text, options, diagnostics)` + `describe(err)`.
 - JSON arguments with a closed set of words are enum fields: `std.json` decodes the tag name, and an unknown word is
   a parse error at the edge.
-- A send whose loss leaves work stuck (an end-of-work notice) reserves its capacity first, so it has no error path;
-  other sends handle the error. A secret uses `try io.randomSecure(&bytes)`.
+- A send whose loss leaves work stuck (an end-of-work notice) has no error path: reserve its capacity first; when it
+  also writes rows, change the in-memory state first, then run every later part even after one fails, and log each
+  failure. Other sends handle the error. A secret uses `try io.randomSecure(&bytes)`.
 
 ## C libraries
 
