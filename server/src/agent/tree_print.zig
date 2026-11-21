@@ -1,7 +1,8 @@
 //! The print of a working tree: two prints of one tree are equal while no file changed, so a
 //! batch that changed a file without an edit (a shell command, a script) shows as a change.
 //! Inside git the print covers each file under the folder that differs from a base commit or is
-//! untracked, with its content (past `FILE_BYTES_MAX` its size and change time) or its absence.
+//! untracked, with its content (past `FILE_BYTES_MAX`, or past `CONTENT_BYTES_MAX` read in all, its
+//! size and change time) or its absence.
 //! A commit, a log or a status changes no file and so no print. Outside git it covers the names,
 //! sizes and change times of the files (hidden folders left out, `SCAN_ENTRIES_MAX` at most).
 
@@ -15,6 +16,8 @@ const XxHash3 = std.hash.XxHash3;
 pub const SCAN_ENTRIES_MAX = 20_000;
 /// A larger file's print is its size and change time, not its content.
 pub const FILE_BYTES_MAX = 1 << 20;
+/// The file bytes one print reads at most; past it each file's print is its size and change time.
+pub const CONTENT_BYTES_MAX = 32 << 20;
 /// The bytes of one git output read at most, and the time one git command may take.
 const GIT_OUTPUT_MAX = 16 << 20;
 const GIT_TIMEOUT_MS = 10_000;
@@ -68,6 +71,7 @@ pub fn of(gpa: Allocator, io: Io, cwd: []const u8, from: Print) error{OutOfMemor
     }
     std.mem.sort([]const u8, names.items, {}, less);
     var hash: u64 = 1;
+    var content_left: usize = CONTENT_BYTES_MAX;
     for (names.items, 0..) |name, index| {
         // Committed since the base: listed as changed and as untracked.
         if (index > 0 and std.mem.eql(u8, names.items[index - 1], name)) continue;
@@ -75,9 +79,12 @@ pub fn of(gpa: Allocator, io: Io, cwd: []const u8, from: Print) error{OutOfMemor
         const full = try std.fs.path.join(arena, &.{ cwd, name });
         var stamp = [2]i64{ -1, 0 };
         if (std.Io.Dir.cwd().statFile(io, full, .{})) |stat| {
-            if (stat.size > FILE_BYTES_MAX) {
+            if (stat.size > FILE_BYTES_MAX or stat.size > content_left) {
                 stamp = .{ @intCast(stat.size), @truncate(stat.mtime.nanoseconds) };
-            } else if (std.Io.Dir.cwd().readFileAlloc(io, full, arena, .limited(FILE_BYTES_MAX + 1))) |data| {
+            } else if (std.Io.Dir.cwd().readFileAlloc(io, full, gpa, .limited(FILE_BYTES_MAX + 1))) |data| {
+                // One file's bytes at a time in memory.
+                defer gpa.free(data);
+                content_left -|= data.len;
                 stamp = .{ @intCast(data.len), 0 };
                 if (data.len > 0) hash = XxHash3.hash(hash, data);
             } else |_| {
