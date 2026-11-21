@@ -20,6 +20,7 @@ const stdio = @import("../mcp/stdio.zig");
 const lsp_config = @import("../lsp/config.zig");
 const policy_layers = @import("../policy/layers.zig");
 const Clock = @import("../clock.zig").Clock;
+const claude_settings = @import("claude_settings.zig");
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = stdio.Fd;
@@ -148,8 +149,8 @@ pub const ClaudeAgent = struct {
     config: Config,
     gate: agent_module.Gate = .none,
     keep: SessionKeep = .none,
-    /// The settings file text (the levers' output); empty: no file.
-    settings: std.ArrayList(u8) = .empty,
+    /// The settings file text (lever 1), owned; empty: no file.
+    settings: []u8 = &.{},
     bypass_off: bool = false,
     mode: ?PermissionMode = null,
     model: std.ArrayList(u8) = .empty,
@@ -179,7 +180,7 @@ pub const ClaudeAgent = struct {
 
     pub fn deinit(claude: *ClaudeAgent) void {
         claude.stop_child();
-        claude.settings.deinit(claude.gpa);
+        claude.gpa.free(claude.settings);
         claude.model.deinit(claude.gpa);
         claude.session_id.deinit(claude.gpa);
         claude.pending.deinit(claude.gpa);
@@ -201,11 +202,11 @@ pub const ClaudeAgent = struct {
         try claude.session_id.appendSlice(claude.gpa, id);
     }
 
-    /// The settings file text for the next child, and whether it disables the bypass mode.
-    pub fn set_settings(claude: *ClaudeAgent, text: []const u8, bypass_off: bool) error{OutOfMemory}!void {
-        claude.settings.clearRetainingCapacity();
-        try claude.settings.appendSlice(claude.gpa, text);
-        claude.bypass_off = bypass_off;
+    /// The settings for the next child; takes `settings.text` (allocated with `gpa`).
+    pub fn set_settings(claude: *ClaudeAgent, settings: claude_settings.Settings) void {
+        claude.gpa.free(claude.settings);
+        claude.settings = settings.text;
+        claude.bypass_off = settings.bypass_off;
     }
 
     /// The security mode: the next child's `--permission-mode`, and the running child's mode
@@ -544,9 +545,9 @@ pub const ClaudeAgent = struct {
         // Under the sandbox wrapper a missing program would start (the wrapper) and end at
         // once: look for it first.
         const exe = try lsp_config.find_program(arena, claude.io, claude.config.path_env, claude.config.exe) orelse return MISSING_TEXT;
-        const settings_path = if (claude.settings.items.len > 0) claude.config.settings_path else "";
+        const settings_path = if (claude.settings.len > 0) claude.config.settings_path else "";
         if (settings_path.len > 0) {
-            std.Io.Dir.cwd().writeFile(claude.io, .{ .sub_path = settings_path, .data = claude.settings.items }) catch return SETTINGS_FAILED_TEXT;
+            std.Io.Dir.cwd().writeFile(claude.io, .{ .sub_path = settings_path, .data = claude.settings }) catch return SETTINGS_FAILED_TEXT;
         }
         var argv_buffer: [ARGV_MAX][]const u8 = undefined;
         const argv = claude_argv(&argv_buffer, exe, settings_path, claude.bypass_off, claude.mode, claude.model.items, claude.session_id.items);

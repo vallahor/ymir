@@ -225,3 +225,93 @@ test "runner claude: crash steer: Claude's end interrupts the turn and a new Cla
     // The first turn ends interrupted with the end text; the next one completes in a new child.
     try testing.expect(count(lines, "{\"status\":\"interrupted\"") == 1 and count(lines, "Claude Code ended before the turn was done") >= 1 and count(lines, "\"data\":{\"text\":\"fake claude: quick again\"}") == 1);
 }
+
+/// The policy check of the lever tests: `rm ` is denied, `push` asks, the rest is allowed.
+const TestGate = struct {
+    fn check(_: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
+        if (!std.mem.eql(u8, call.name, "bash")) return .{ .deny = "not the bash tool" };
+        if (std.mem.find(u8, call.args, "rm ") != null) return .{ .deny = "rm is denied" };
+        if (std.mem.find(u8, call.args, "push") != null) return .{ .ask = .{ .call_id = call.id, .tool = call.name, .what = call.args } };
+        return .allow;
+    }
+
+    const gate: agent_module.Gate = .{ .check_fn = check };
+};
+
+test "runner claude: lever check deny: can_use_tool gets the policy check's deny and its text" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=tool", null);
+    defer fixture.deinit();
+    fixture.claude.gate = TestGate.gate;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings("tool deny: rm is denied", try agent_turn(&fixture.claude, arena_state.allocator(), "rm -rf build"));
+}
+
+test "runner claude: lever check allow: can_use_tool gets the policy check's allow" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=tool", null);
+    defer fixture.deinit();
+    fixture.claude.gate = TestGate.gate;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings("tool allow: ", try agent_turn(&fixture.claude, arena_state.allocator(), "ls"));
+}
+
+test "runner claude: lever check ask: an ask becomes an approval and the user's answer goes to Claude" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=tool", null);
+    defer fixture.deinit();
+    fixture.claude.gate = TestGate.gate;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const asked = try agent_turn(&fixture.claude, arena, "git push");
+    fixture.claude.agent().answer("toolu_1", true);
+    const rest = try agent_rest(fixture.claude.agent(), arena);
+    try testing.expectEqualStrings("approval toolu_1 | tool allow: ", try std.mem.concat(arena, u8, &.{ asked, " | ", rest }));
+}
+
+test "runner claude: lever settings: the child gets ymir's settings file with --settings" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=settings", null);
+    defer fixture.deinit();
+    const path = try fixture.settings_path();
+    defer testing.allocator.free(path);
+    fixture.claude.config.settings_path = path;
+    const text = "{\"permissions\":{\"deny\":[\"Bash(sudo:*)\"],\"ask\":[]}}\n";
+    fixture.claude.set_settings(.{ .text = try testing.allocator.dupe(u8, text), .bypass_off = false });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings(text, try agent_turn(&fixture.claude, arena_state.allocator(), "hi"));
+}
+
+test "runner claude: lever bypass off: with an ask the full mode is Claude's auto mode, without the skip flag" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=args", null);
+    defer fixture.deinit();
+    const text = "{\"permissions\":{\"deny\":[],\"ask\":[\"Bash(git push:*)\"],\"disableBypassPermissionsMode\":\"disable\"}}\n";
+    fixture.claude.set_settings(.{ .text = try testing.allocator.dupe(u8, text), .bypass_off = true });
+    fixture.claude.set_mode(.full);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const argv = try agent_turn(&fixture.claude, arena_state.allocator(), "hi");
+    try testing.expect(count(argv, "--allow-dangerously-skip-permissions") == 0 and count(argv, "--permission-mode auto") == 1);
+}
+
+test "runner claude: lever bypass on: without an ask the full mode is bypassPermissions" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=args", null);
+    defer fixture.deinit();
+    fixture.claude.set_mode(.full);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const argv = try agent_turn(&fixture.claude, arena_state.allocator(), "hi");
+    try testing.expect(count(argv, "--allow-dangerously-skip-permissions") == 1 and count(argv, "--permission-mode bypassPermissions") == 1);
+}

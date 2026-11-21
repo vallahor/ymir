@@ -15,6 +15,7 @@ const runner_module = @import("runner.zig");
 const Runner = runner_module.Runner;
 const agent_module = @import("agent.zig");
 const claude_module = @import("claude.zig");
+const claude_settings = @import("claude_settings.zig");
 const Backend = claude_module.Backend;
 const FakeAgent = agent_module.FakeAgent;
 const native_module = @import("../agent/agent.zig");
@@ -348,12 +349,19 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         const text = if (value.value) |json| settings_layers.plain_string(json) orelse "" else "";
         try models.select(text);
     }
-    // The Claude Code backend: its child starts at the first prompt of a claude-code session.
+    // The Claude Code backend: its child starts at the first prompt of a claude-code session,
+    // under the shells' sandbox with the network on and Claude's own trees writable.
+    const claude_own = try claude_settings.own_trees(arena, folders.home, init.environ_map.get("CLAUDE_CONFIG_DIR") orelse "");
+    var claude_profile: ?profile_module.Profile = if (session_tools.profiles[0]) |profile| claude_settings.sandbox_profile(profile, claude_own) else null;
     var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
         .env = shell_env,
         .path_env = init.environ_map.get("PATH") orelse "",
         .cwd = launch,
         .settings_path = try std.fs.path.join(arena, &.{ session_folder, claude_module.SETTINGS_FILE }),
+        .sandbox = .{
+            .guard = &session_tools.guard,
+            .profile = if (claude_profile) |*profile| profile else null,
+        },
     });
     defer claude_agent.deinit();
     claude_agent.gate = gate.agent_gate();
@@ -390,6 +398,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     if (runner.backend == .claude_code) {
         if (claude_session.load(arena)) |id| try claude_agent.set_session(id);
         claude_agent.keep = claude_session.keep();
+        claude_agent.set_settings(try claude_settings.build(gpa, &gate.policy));
+        claude_agent.set_mode(gate.policy.mode);
+        policy_feed.claude = &claude_agent;
     }
     session_catalog.set_table(&runner.languages);
     {
@@ -532,6 +543,8 @@ const PolicyFeed = struct {
     gate: *policy_gate.PolicyGate,
     models: *Models,
     section_on: bool,
+    /// The Claude Code agent of a claude-code session: it gets the new settings and mode too.
+    claude: ?*claude_module.ClaudeAgent = null,
 
     fn sink(feed: *PolicyFeed) agent_module.PolicySink {
         return .{ .context = feed, .swap_fn = swap };
@@ -542,9 +555,16 @@ const PolicyFeed = struct {
         var next = try feed.gate.build(stack, mode_written);
         errdefer next.deinit();
         const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
+        errdefer feed.models.gpa.free(block);
+        const settings: ?claude_settings.Settings = if (feed.claude != null) try claude_settings.build(feed.models.gpa, &next) else null;
         errdefer comptime unreachable;
+        const mode = next.mode;
         feed.gate.put(next, mode_written);
         feed.models.set_policy_block(block);
+        if (feed.claude) |claude| {
+            claude.set_settings(settings.?);
+            claude.set_mode(mode);
+        }
     }
 };
 
