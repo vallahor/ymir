@@ -87,12 +87,12 @@ pub const INTERRUPTED = agent_tools.INTERRUPTED;
 pub const TOOLS = [KIND_COUNT]Tool{
     .{
         .name = "read",
-        .description = "Read a text file; every line is numbered. offset: first line (1-based); limit: lines (at most 2000).",
+        .description = "Read a text file; every line is numbered. offset: first line (1-based); limit: lines (at most 2000). raw=true: the exact bytes.",
         .schema_json =
-        \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}
+        \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"raw":{"type":"boolean"}},"required":["path"]}
         ,
         .effect = .read,
-        .fields = &.{ "path", "offset", "limit" },
+        .fields = &.{ "path", "offset", "limit", "raw" },
         .path_scoped = true,
     },
     .{

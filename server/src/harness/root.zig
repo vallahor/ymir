@@ -3,8 +3,10 @@
 
 pub const catalog = @import("catalog.zig");
 pub const model_text = @import("model_text.zig");
+pub const files = @import("files.zig");
 
 test {
     _ = catalog;
     _ = model_text;
+    _ = files;
 }
