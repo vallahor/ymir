@@ -39,7 +39,8 @@ const BELL_PORTS_MAX = 16;
 const SLICE_NS: u64 = @as(u64, @intCast(bell_module.SLICE_MS)) * std.time.ns_per_ms;
 /// Worker runner processes at once over all projects: each project's run slots.
 pub const PROCS_MAX: u32 = host.PROJECTS_MAX * (actor_module.Config{}).slots_max;
-/// The stdout a worker runner may write (its end line has the agent's last text).
+/// The stdout of a worker runner kept at once: its usage lines are taken as they come, its end
+/// line (with the agent's last text) stays until it exits.
 const STDOUT_MAX: u32 = 256 * 1024;
 const STDERR_MAX: u32 = 16 * 1024;
 /// A killed worker runner gets this long to stop before the kill.
@@ -61,6 +62,8 @@ pub const Proc = struct {
     child: child_module.Child = undefined,
     /// The start failed before a process; the text says why.
     start_error: []const u8 = "",
+    /// The kept stdout was one line too long: the rest of that line is dropped.
+    skip_line: bool = false,
 
     fn id(proc: *const Proc) []const u8 {
         return proc.run_id[0..proc.run_id_len];
@@ -479,6 +482,7 @@ fn start_options(arena: std.mem.Allocator, h: *Host, project: *Project, run: *co
         .cwd = cwd,
         .capture_max = STDOUT_MAX,
         .stderr_capture_max = STDERR_MAX,
+        .stdout_flow = true,
     };
 }
 
@@ -487,6 +491,7 @@ pub fn on_child(h: *Host, slot: u32, gen: u32, ev: host.Event) void {
     const proc = &h.worker_procs[slot];
     if (proc.state != .running or proc.gen != gen or !proc.child.owns(ev.token)) return;
     proc.child.handle(ev);
+    take_usage(h, proc);
     if (!proc.child.done()) return;
     finish(h, proc);
     start_pending(h);
@@ -523,6 +528,32 @@ fn finish(h: *Host, proc: *Proc) void {
     else
         .{ .exited = .{ .run = index } };
     project.scheduler.send(msg) catch {};
+}
+
+/// Sends each usage line the runner wrote so far to the scheduler, as one model call: a limit
+/// then acts after that call. The other lines stay for `finish`.
+fn take_usage(h: *Host, proc: *Proc) void {
+    const project = &h.workers[proc.project];
+    if (!project.open) return;
+    const index = project.scheduler.actor.find(proc.id()) orelse return;
+    const child = &proc.child;
+    const Sink = struct {
+        project: *Project,
+        run: u32,
+        pub fn call(sink: @This(), usage: run_module.Usage) void {
+            if (usage.calls == 0) return;
+            sink.project.scheduler.send(.{ .usage = .{ .run = sink.run, .call = usage } }) catch {};
+        }
+    };
+    const data = &child.stdout.data;
+    data.shrinkRetainingCapacity(wire.take_usage(data.items, &proc.skip_line, Sink{ .project = project, .run = index }));
+    // One line fills the capture and stdout waits: that line is not kept.
+    if (child.stdout_paused and std.mem.findScalar(u8, data.items, '\n') == null) {
+        data.clearRetainingCapacity();
+        proc.skip_line = true;
+    }
+    // Reads stdout again when it waits and has room now.
+    child.take_stdout(0);
 }
 
 fn clip(text: []const u8) []const u8 {

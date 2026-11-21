@@ -240,6 +240,10 @@ pub const FakeAgent = struct {
     steers: std.ArrayList([]u8) = .empty,
     /// The model the runner gave for the last turn; it changes no reply.
     model: std.ArrayList(u8) = .empty,
+    /// The counts of one model call; null: the agent makes no calls. A prompt's tool call is
+    /// one call and each message end is one more.
+    call: ?Stats = null,
+    totals: Stats = .{},
 
     pub const REPLY_PREFIX = "fake reply: ";
     pub const RAN_PREFIX = "fake tool ran: ";
@@ -274,8 +278,22 @@ pub const FakeAgent = struct {
         try fake.model.appendSlice(fake.gpa, model);
     }
 
-    fn stats(_: *anyopaque) Stats {
-        return .{};
+    fn stats(context: *anyopaque) Stats {
+        return from(context).totals;
+    }
+
+    fn count_call(fake: *FakeAgent) void {
+        const call = fake.call orelse return;
+        const t = &fake.totals;
+        t.input += call.input;
+        t.output += call.output;
+        t.cache_read += call.cache_read;
+        t.cache_write += call.cache_write;
+        t.cost += call.cost;
+        t.estimated += call.estimated;
+        t.reported += call.reported;
+        t.estimates += call.estimates;
+        t.unknown += call.unknown;
     }
 
     fn from(context: *anyopaque) *FakeAgent {
@@ -351,6 +369,7 @@ pub const FakeAgent = struct {
         switch (fake.state) {
             .idle => return null,
             .tool => {
+                fake.count_call();
                 const call = fake.tool.?;
                 switch (fake.gate.check(call)) {
                     .allow => return fake.tool_reply(RAN_PREFIX, call.name),
@@ -373,6 +392,7 @@ pub const FakeAgent = struct {
                     return .{ .delta = fake.reply.items };
                 }
                 fake.state = .ended;
+                fake.count_call();
                 return .{ .message_end = fake.reply.items };
             },
             .ended => {

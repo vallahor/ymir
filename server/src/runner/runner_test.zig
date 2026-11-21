@@ -14,6 +14,7 @@ const protocol = @import("../wire/protocol.zig");
 const FakeClock = @import("../clock.zig").FakeClock;
 const policy_gate = @import("../policy/gate.zig");
 const Policy = @import("../policy/layers.zig").Policy;
+const limit_module = @import("../workers/limit.zig");
 
 const T0: i64 = 1767323100000;
 const STEPS_MAX = 1000;
@@ -135,6 +136,75 @@ test "runner: ready line, one fake turn, seq goes on after a reopen" {
         defer testing.allocator.free(lines);
         try testing.expectEqual(@as(usize, 1), count(lines, "\"params\":{\"seq\":8,"));
     }
+}
+
+/// A limit that answers every usage event with `decision`.
+const FakeLimit = struct {
+    decision: limit_module.Decision = .@"continue",
+    asked: u32 = 0,
+    /// Every input was a usage request.
+    usage_only: bool = true,
+
+    fn hook(limit: *FakeLimit) limit_module.Hook {
+        return .{ .context = limit, .ask_fn = ask };
+    }
+
+    fn ask(context: *anyopaque, arena: std.mem.Allocator, input: []const u8) std.mem.Allocator.Error![]const limit_module.Answer {
+        const limit: *FakeLimit = @ptrCast(@alignCast(context));
+        limit.asked += 1;
+        if (std.mem.find(u8, input, "\"request\":\"usage\"") == null) limit.usage_only = false;
+        const answers = try arena.alloc(limit_module.Answer, 1);
+        answers[0] = .{ .plugin = "cap", .limit = "tokens", .decision = limit.decision, .reason = "over" };
+        return answers;
+    }
+};
+
+test "runner: each model call publishes one usage event; a limit stop ends the turn after that call" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var limit: FakeLimit = .{};
+    var options = fixture.options(fixture.root, null);
+    options.limit = limit.hook();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    // Two model calls per turn: the one that asks for the tool and the answer.
+    fixture.fake.tool = .{ .id = "c1", .name = "ls", .args = "{}" };
+    fixture.fake.call = .{ .input = 10, .output = 2, .cost = 0.5, .reported = 1 };
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try run_turn(&runner);
+    {
+        const lines = try fixture.take();
+        defer testing.allocator.free(lines);
+        try testing.expectEqual(@as(usize, 2), count(lines, "\"type\":\"usage\""));
+        try testing.expectEqual(@as(usize, 2), count(lines, "\"run\":\"sup:s_1\",\"session\":\"s_1\""));
+        try testing.expectEqual(@as(usize, 2), count(lines, "\"point\":\"call\",\"call\":{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls\":1}"));
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"run_total\":{\"input\":20,\"output\":4,"));
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\""));
+        // The last call is reported before its turn ends.
+        try testing.expect(std.mem.lastIndexOf(u8, lines, "\"type\":\"usage\"").? < std.mem.find(u8, lines, "\"type\":\"turn.completed\"").?);
+    }
+    try testing.expectEqual(@as(u32, 2), limit.asked);
+    try testing.expect(limit.usage_only);
+
+    limit.decision = .stop;
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"again\"}}}");
+    try run_turn(&runner);
+    {
+        const lines = try fixture.take();
+        defer testing.allocator.free(lines);
+        // The stop comes after the first call: the answer's call never runs.
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"usage\""));
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"interrupted\",\"usage\""));
+        try testing.expectEqual(@as(usize, 1), count(lines, "[ymir limit] cap/tokens stop: over"));
+        try testing.expectEqual(@as(usize, 0), count(lines, "fake tool ran: ls"));
+    }
+    try testing.expectEqual(@as(u32, 3), limit.asked);
+    try testing.expect(!runner.busy());
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const rows = try limit_module.audit_read(runner.project_db, arena.allocator(), "sup:s_1");
+    try testing.expectEqual(@as(usize, 3), rows.len);
+    try testing.expect(std.mem.find(u8, rows[2], "\"decision\":\"stop\"") != null);
 }
 
 test "runner: a second runner is busy while the first holds the writer lock" {

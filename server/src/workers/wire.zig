@@ -1,13 +1,20 @@
-//! The end line of a worker runner (`ymir-server --run --worker`): the one JSON line it
-//! writes on stdout when its turn ends, which the host reads after the process exits.
-//! `{"type":"end","status":"completed"|"interrupted"|"failed","text":TEXT,"usage":USAGE}`;
-//! USAGE: the turn's model calls, `{input,output,cache_read,cache_write,cost,calls}`.
+//! The stdout lines of a worker runner (`ymir-server --run --worker`). After each model call
+//! it writes a usage line, which the host reads while the turn runs:
+//! `{"type":"usage","usage":USAGE}`. When its turn ends it writes the end line, which the host
+//! reads after the process exits:
+//! `{"type":"end","status":"completed"|"interrupted"|"failed","text":TEXT,"usage":USAGE}`.
+//! USAGE: `{input,output,cache_read,cache_write,cost,calls}`; in the end line, the model calls
+//! that no usage line carried.
 
 const std = @import("std");
 const codec = @import("../wire/codec.zig");
 const run_module = @import("run.zig");
 
 pub const TYPE_END = "end";
+pub const TYPE_USAGE = "usage";
+const USAGE_HEAD = "{\"type\":\"" ++ TYPE_USAGE ++ "\"";
+/// The longest usage line the host parses; a longer one is not a usage line.
+const USAGE_LINE_BYTES_MAX = 512;
 
 pub const Status = enum { completed, interrupted, failed };
 
@@ -23,11 +30,60 @@ pub fn write_end(out: *std.Io.Writer, end: End) std.Io.Writer.Error!void {
     try out.writeAll(@tagName(end.status));
     try out.writeAll("\",\"text\":");
     try codec.write_string(out, end.text);
-    const u = end.usage;
+    try write_count(out, end.usage);
+    try out.writeAll("}\n");
+}
+
+/// The usage line of one model call (or of the calls since the last line).
+pub fn write_usage(out: *std.Io.Writer, usage: run_module.Usage) std.Io.Writer.Error!void {
+    try out.writeAll(USAGE_HEAD);
+    try write_count(out, usage);
+    try out.writeAll("}\n");
+}
+
+fn write_count(out: *std.Io.Writer, u: run_module.Usage) std.Io.Writer.Error!void {
     try out.print(",\"usage\":{{\"input\":{d},\"output\":{d},\"cache_read\":{d},\"cache_write\":{d},\"cost\":{d},\"calls\":{d}}}", .{
         u.input, u.output, u.cache_read, u.cache_write, if (std.math.isFinite(u.cost)) u.cost else 0, u.calls,
     });
-    try out.writeAll("}\n");
+}
+
+/// The usage of a usage line; null: `line` is another line.
+pub fn parse_usage(line: []const u8) ?run_module.Usage {
+    if (!std.mem.startsWith(u8, line, USAGE_HEAD) or line.len > USAGE_LINE_BYTES_MAX) return null;
+    // Numbers only: the parse fits in a fixed buffer.
+    var buffer: [2 * USAGE_LINE_BYTES_MAX]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    const Line = struct { usage: run_module.Usage };
+    const parsed = std.json.parseFromSliceLeaky(Line, fixed.allocator(), line, .{ .ignore_unknown_fields = true }) catch return null;
+    return parsed.usage;
+}
+
+/// Takes the usage lines out of the complete lines of `data`, in order, to `sink.call(usage)`.
+/// The other complete lines move to the front of `data`, then the last line that has no LF
+/// yet. `skip`: the first complete line is the end of a line too long to keep; it is dropped.
+/// Returns the length of the bytes kept.
+pub fn take_usage(data: []u8, skip: *bool, sink: anytype) usize {
+    const complete = if (std.mem.findScalarLast(u8, data, '\n')) |last| last + 1 else 0;
+    var kept: usize = 0;
+    var at: usize = 0;
+    // Each pass takes one line: `complete` bounds the passes.
+    while (at < complete) {
+        const line_end = (std.mem.findScalarPos(u8, data[0..complete], at, '\n') orelse unreachable) + 1;
+        const line = data[at..line_end];
+        at = line_end;
+        if (skip.*) {
+            skip.* = false;
+            continue;
+        }
+        if (parse_usage(line[0 .. line.len - 1])) |usage| {
+            sink.call(usage);
+            continue;
+        }
+        std.mem.copyForwards(u8, data[kept..], line);
+        kept += line.len;
+    }
+    std.mem.copyForwards(u8, data[kept..], data[complete..]);
+    return kept + (data.len - complete);
 }
 
 /// The last end line in `output`; null: the runner wrote none. Strings live in `arena`.
@@ -71,4 +127,36 @@ test "workers wire: the end line goes out and comes back; other lines are skippe
     try testing.expectEqual(run_module.Usage{ .input = 7, .output = 2, .cost = 0.25, .calls = 3 }, end.usage);
     try testing.expectEqualStrings("busy", find_failed(arena.allocator(), buffer.written()).?);
     try testing.expect(find_end(arena.allocator(), "{\"type\":\"end\",\"status\":\"odd\"}\n") == null);
+}
+
+test "workers wire: usage lines go to the sink in order; other lines and a partial line stay" {
+    var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer buffer.deinit();
+    try write_usage(&buffer.writer, .{ .input = 10, .output = 2, .cost = 0.5, .calls = 1 });
+    try buffer.writer.writeAll("noise\n");
+    try write_usage(&buffer.writer, .{ .input = 20, .cache_read = 4, .calls = 2 });
+    try write_end(&buffer.writer, .{ .status = .completed, .text = "done" });
+    try buffer.writer.writeAll("{\"type\":\"usa");
+    const Sink = struct {
+        calls: [4]run_module.Usage = undefined,
+        count: u32 = 0,
+        fn call(sink: *@This(), usage: run_module.Usage) void {
+            sink.calls[sink.count] = usage;
+            sink.count += 1;
+        }
+    };
+    var sink: Sink = .{};
+    var skip = false;
+    const data = buffer.written();
+    const kept = take_usage(data, &skip, &sink);
+    try testing.expectEqual(@as(u32, 2), sink.count);
+    try testing.expectEqual(run_module.Usage{ .input = 10, .output = 2, .cost = 0.5, .calls = 1 }, sink.calls[0]);
+    try testing.expectEqual(run_module.Usage{ .input = 20, .cache_read = 4, .calls = 2 }, sink.calls[1]);
+    try testing.expectEqualStrings("noise\n{\"type\":\"end\",\"status\":\"completed\",\"text\":\"done\",\"usage\":{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n{\"type\":\"usa", data[0..kept]);
+    // The rest of a line too long to keep is dropped up to its LF.
+    var rest = "ge\":{}}\nnext\n".*;
+    skip = true;
+    try testing.expectEqualStrings("next\n", rest[0..take_usage(&rest, &skip, &sink)]);
+    try testing.expect(!skip);
+    try testing.expectEqual(@as(u32, 2), sink.count);
 }

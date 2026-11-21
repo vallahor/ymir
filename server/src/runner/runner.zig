@@ -11,6 +11,8 @@
 //! - An agent's `approval` opens one request: `request.opened`, then a `request/approval`
 //!   call to the host. The host's reply (or a `request/respond`) resolves it: `request.resolved`,
 //!   the answer in the ask's audit row, then the agent goes on. A later answer gets conflict.
+//! - After each model call the next step publishes one `usage` event and asks the session's
+//!   limit: a `hold`, `stop` or `refuse` ends the turn as interrupted after that call.
 //! - `close` ends a running turn as interrupted, then releases the writer lock.
 //!
 //! Every output line goes to `out` with its LF; the caller flushes it.
@@ -38,6 +40,8 @@ const folders_module = @import("folders.zig");
 const audit = @import("../policy/audit.zig");
 const GRANTS_MAX = @import("../policy/check.zig").GRANTS_MAX;
 const plugin_host = @import("../plugin/host.zig");
+const limit_module = @import("../workers/limit.zig");
+const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
 
 pub const Agent = agent_module.Agent;
 const claude_module = @import("claude.zig");
@@ -114,6 +118,9 @@ pub const Options = struct {
     /// The backend that session/create named; null: none (ymir). A session keeps the backend of
     /// its first open.
     backend: ?Backend = null,
+    /// The limit asked after each model call of the session; null: none (a worker run, whose
+    /// usage the host's limit route decides on).
+    limit: ?limit_module.Hook = null,
 };
 
 /// A valid session id: 1 to 128 of `[A-Za-z0-9_-]`.
@@ -229,6 +236,14 @@ pub const Runner = struct {
     last_status: protocol.TurnStatus = .running,
     last_text: std.ArrayList(u8) = .empty,
     plugins: ?*plugin_host.Host,
+    limit: ?limit_module.Hook,
+    /// The agent's totals at the last usage report.
+    calls_seen: agent_module.Stats = .{},
+    /// The model calls of the last usage report, and the reports so far (a worker runner sends
+    /// each one to the host).
+    last_call: protocol.UsageCount = .{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .calls = 0 },
+    call_reports: u32 = 0,
+    turn_started_ms: i64 = 0,
 
     /// A tool item that runs: its item id and what its events repeat. Owned by `gpa`.
     const OpenTool = struct {
@@ -277,6 +292,7 @@ pub const Runner = struct {
             .gpa = gpa,
             .io = io,
             .plugins = options.plugins,
+            .limit = options.limit,
             .clock = options.clock,
             .out = out,
             .agent = options.agent,
@@ -732,6 +748,7 @@ pub const Runner = struct {
             .started_at = runner.now_text(&time_buffer),
         }, null);
         runner.turns += 1;
+        runner.turn_started_ms = runner.clock.wall_ms();
         try runner.publish_busy();
         _ = try runner.publish_queue(arena_state.allocator());
         try runner.publish_user_item(user_id, text, mode, author);
@@ -765,6 +782,9 @@ pub const Runner = struct {
     /// Moves the running turn one agent output forward. A queued steer goes in at a message
     /// boundary first.
     pub fn step(runner: *Runner) !void {
+        if (!runner.busy()) return;
+        // The calls before this output: a limit may end the turn here.
+        try runner.report_calls();
         if (!runner.busy()) return;
         if (runner.approval_request.items.len > 0) return;
         if (runner.message_id.items.len == 0) {
@@ -837,6 +857,69 @@ pub const Runner = struct {
                 try runner.end_turn(if (output == .ended) .interrupted else .failed, true);
             },
         }
+    }
+
+    /// Publishes one `usage` event for the model calls that the agent counted since the last
+    /// report (none: nothing), then asks the limit. A `hold`, `stop` or `refuse` ends the
+    /// running turn as interrupted with the reasons in a notice; the session has no process
+    /// to hold, so a hold ends its turn too.
+    pub fn report_calls(runner: *Runner) !void {
+        const of = runner.agent.stats();
+        const seen = runner.calls_seen;
+        const calls = calls_of(of) - calls_of(seen);
+        if (calls <= 0) return;
+        runner.calls_seen = of;
+        const priced = (of.reported + of.estimates) - (seen.reported + seen.estimates);
+        runner.last_call = .{
+            .input = of.input - seen.input,
+            .output = of.output - seen.output,
+            .cache_read = of.cache_read - seen.cache_read,
+            .cache_write = of.cache_write - seen.cache_write,
+            .cost = if (priced > 0) of.cost - seen.cost else null,
+            .calls = calls,
+        };
+        runner.call_reports += 1;
+        const now = runner.clock.wall_ms();
+        var run_buffer: [SESSION_PREFIX.len + SESSION_ID_BYTES_MAX]u8 = undefined;
+        const run_id = std.fmt.bufPrint(&run_buffer, SESSION_PREFIX ++ "{s}", .{runner.session_id}) catch unreachable;
+        // The runner sees its own calls only: the session's tree total is its own.
+        const total = count_of(of);
+        const data: protocol.UsageData = .{
+            .run = run_id,
+            .session = runner.session_id,
+            .parent = "",
+            .worker = "",
+            .model = of.model,
+            .point = .call,
+            .call = runner.last_call,
+            .turns = runner.turns,
+            .wall_ms = if (runner.turn_started_ms > 0) @max(now - runner.turn_started_ms, 0) else 0,
+            .run_total = total,
+            .tree_total = total,
+        };
+        _ = try runner.publish(.usage, runner.turn_or_null(), null, null, data, null);
+        const hook = runner.limit orelse return;
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const answers = try hook.ask(arena, try limit_module.input_of(arena, .usage, null, &data));
+        for (answers) |answer| {
+            limit_module.audit_write(runner.project_db, arena, now, run_id, .usage, answer) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => std.log.warn("limit: the audit row of {s} was not written: {t}", .{ run_id, err }),
+            };
+        }
+        switch (limit_module.strictest(answers)) {
+            .@"continue" => return,
+            .hold, .stop, .refuse => {},
+        }
+        if (!runner.busy() or !runner.agent.abort()) return;
+        try runner.cancel_approval();
+        const text = try std.fmt.allocPrint(arena, "[ymir limit] {s}", .{try limit_module.reasons_text(arena, answers)});
+        try runner.publish_notice_item(text);
+        runner.last_text.clearRetainingCapacity();
+        try runner.last_text.appendSlice(runner.gpa, text);
+        try runner.end_turn(.interrupted, true);
     }
 
     // Approvals
@@ -1146,6 +1229,23 @@ pub const Runner = struct {
             .status = if (runner.busy()) .running else .idle,
             .settings_rev = runner.settings_rev,
             .last_seq = runner.writer.last_seq,
+        };
+    }
+
+    /// The model calls the agent counted: with a reported cost, priced or unknown.
+    fn calls_of(of: agent_module.Stats) i64 {
+        return of.reported + of.estimates + of.unknown;
+    }
+
+    /// The wire count of the agent's totals; the cost is null when no call has one.
+    fn count_of(of: agent_module.Stats) protocol.UsageCount {
+        return .{
+            .input = of.input,
+            .output = of.output,
+            .cache_read = of.cache_read,
+            .cache_write = of.cache_write,
+            .cost = if (of.reported + of.estimates > 0) of.cost else null,
+            .calls = calls_of(of),
         };
     }
 

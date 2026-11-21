@@ -56,6 +56,7 @@ const plugin = @import("../plugin/root.zig");
 const codec = @import("../wire/codec.zig");
 const worker_db = @import("../workers/db.zig");
 const worker_wire = @import("../workers/wire.zig");
+const limit_module = @import("../workers/limit.zig");
 const WorkerRun = @import("../workers/run.zig").Run;
 const Coordination = @import("coordination.zig").Coordination;
 const worker_tools = @import("../workers/tools.zig");
@@ -461,6 +462,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     var discard_buffer: [256]u8 = undefined;
     var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
     const runner_out = if (worker_run != null) &discard.writer else out;
+    // A session asks its limit plugins after each model call; a worker run's usage goes to the
+    // host, whose limit route decides on it.
+    var limit_route: limit_module.PluginsRoute = .{ .plugins = &plugins };
     var runner = Runner.open(gpa, io, runner_out, .{
         .root = root,
         .session = session_id,
@@ -473,6 +477,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .db_path = session_db,
         .plugins = &plugins,
         .backend = backend,
+        .limit = if (worker_run == null) limit_route.hook() else null,
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {
@@ -569,6 +574,7 @@ fn worker_turn(gpa: std.mem.Allocator, runner: *Runner, loop: *loop_module.Loop,
     try line.writer.writeAll("}}}");
     try runner.handle_line(line.written());
     var events: [EVENTS_MAX]loop_module.Event = undefined;
+    var sent: u32 = 0;
     // Each pass waits on the agent or moves the turn one step; the turn bounds the passes.
     while (runner.busy()) {
         const timeout: u64 = if (runner.wants_step()) 0 else AGENT_POLL_NS;
@@ -578,27 +584,43 @@ fn worker_turn(gpa: std.mem.Allocator, runner: *Runner, loop: *loop_module.Loop,
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
         };
+        try send_calls(runner, &sent, out);
     }
-    var end: worker_wire.End = switch (runner.last_status) {
+    // The calls of the turn's last outputs.
+    runner.report_calls() catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return err,
+        else => {},
+    };
+    try send_calls(runner, &sent, out);
+    const end: worker_wire.End = switch (runner.last_status) {
         .completed => .{ .status = .completed, .text = runner.last_text.items },
         .interrupted => .{ .status = .interrupted, .text = runner.last_text.items },
         .failed => .{ .status = .failed, .text = runner.last_text.items },
         // No turn started: the run has no prompt.
         .running => .{ .status = .failed, .text = "the run has no prompt" },
     };
-    // This process runs one turn: the agent's totals are the turn's model calls.
-    const of = runner.agent.stats();
-    end.usage = .{
-        .input = of.input,
-        .output = of.output,
-        .cache_read = of.cache_read,
-        .cache_write = of.cache_write,
-        .cost = of.cost,
-        .calls = @intCast(std.math.clamp(of.reported + of.unknown, 0, std.math.maxInt(u32))),
-    };
+    // Every model call went out in a usage line: the end line's usage stays zero.
     try worker_wire.write_end(out, end);
     try out.flush();
     return 0;
+}
+
+/// Writes the runner's last usage report as a usage line when it is new, and flushes it: the
+/// host reads it while the turn runs. A step reports once at most, so none is skipped.
+fn send_calls(runner: *const Runner, sent: *u32, out: *std.Io.Writer) !void {
+    if (runner.call_reports == sent.*) return;
+    std.debug.assert(runner.call_reports == sent.* + 1);
+    sent.* = runner.call_reports;
+    const call = runner.last_call;
+    try worker_wire.write_usage(out, .{
+        .input = call.input,
+        .output = call.output,
+        .cache_read = call.cache_read,
+        .cache_write = call.cache_write,
+        .cost = call.cost orelse 0,
+        .calls = @intCast(std.math.clamp(call.calls, 0, std.math.maxInt(u32))),
+    });
+    try out.flush();
 }
 
 /// The host or the harness is gone: nobody reads this runner any more. The exit releases the
@@ -1348,6 +1370,39 @@ test "runner process: the coordination caller has the role of the run's agent; a
     defer coordination.deinit();
     try testing.expectEqual(worker_tools.Role.main, coordination.coordinator.caller.role);
     try testing.expectEqualStrings("sup:s_1", coordination.coordinator.caller.id);
+}
+
+test "runner process: a worker turn writes one usage line per model call before its end line" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1767323100000 };
+    var fake: FakeAgent = .init(std.testing.allocator);
+    defer fake.deinit();
+    fake.tool = .{ .id = "c1", .name = "ls", .args = "{}" };
+    fake.call = .{ .input = 10, .output = 2, .cost = 0.5, .reported = 1 };
+    // A worker's session events go nowhere; its stdout has the usage lines and the end line.
+    var discard_buffer: [256]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
+    var runner = try Runner.open(std.testing.allocator, std.testing.io, &discard.writer, .{
+        .root = root,
+        .session = "yw_1",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = fake.agent(),
+        .clock = clock.clock(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+    var loop = try loop_module.Loop.init(std.testing.allocator, std.testing.io, clock.clock(), .{});
+    defer loop.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try worker_turn(std.testing.allocator, &runner, &loop, "yw_1", "go", &out.writer));
+    const usage = "{\"type\":\"usage\",\"usage\":{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls\":1}}\n";
+    const end = "{\"type\":\"end\",\"status\":\"completed\",\"text\":\"fake tool ran: ls\",\"usage\":{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n";
+    try std.testing.expectEqualStrings(usage ++ usage ++ end, out.written());
 }
 
 test "runner process: arguments" {
