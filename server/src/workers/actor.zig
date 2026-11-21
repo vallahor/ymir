@@ -37,8 +37,10 @@ pub const Wake = union(enum) {
     /// The call id whose answer came.
     answer: []const u8,
     time,
-    time_limit,
-    /// The run id that ended.
+    /// The wait's kind and argument; `state`: the state of the run the argument names, when
+    /// known (never for a reply wait).
+    time_limit: struct { kind: run_module.WaitKind, arg: []const u8, state: ?State },
+    /// The run the wait named, as it was given.
     worker_ended: []const u8,
     children_ended,
     /// A limit plugin answered `continue` on a run it held.
@@ -49,7 +51,10 @@ pub const Wake = union(enum) {
             .message => gpa.dupe(u8, WAKE_PREFIX ++ "a message came"),
             .answer => |call| std.fmt.allocPrint(gpa, WAKE_PREFIX ++ "the answer to your call #{s} came", .{call}),
             .time => gpa.dupe(u8, WAKE_PREFIX ++ "the time came"),
-            .time_limit => gpa.dupe(u8, WAKE_PREFIX ++ "waited until the time limit"),
+            .time_limit => |t| if (t.state) |state|
+                std.fmt.allocPrint(gpa, WAKE_PREFIX ++ "waited until the time limit ({t} {s}); {s} is {t}", .{ t.kind, t.arg, t.arg, state })
+            else
+                std.fmt.allocPrint(gpa, WAKE_PREFIX ++ "waited until the time limit ({t} {s})", .{ t.kind, t.arg }),
             .worker_ended => |id| std.fmt.allocPrint(gpa, WAKE_PREFIX ++ "{s} ended", .{id}),
             .children_ended => gpa.dupe(u8, WAKE_PREFIX ++ "all your workers ended"),
             .limit_released => gpa.dupe(u8, WAKE_PREFIX ++ "the limit hold ended; go on with your task"),
@@ -310,7 +315,14 @@ pub const Actor = struct {
                         try out.add(.{ .usage = .{ .run = @intCast(index), .point = .hold } });
                         continue;
                     }
-                    try actor.wake(@intCast(index), if (run.wait_kind == .timer) .time else .time_limit, out);
+                    if (run.wait_kind == .timer) {
+                        try actor.wake(@intCast(index), .time, out);
+                        continue;
+                    }
+                    // What it waited on, so a time-limit wake needs no status call.
+                    const named = if (run.wait_kind == .reply) null else actor.find(run.wait_arg);
+                    const state: ?State = if (named) |other| actor.get(other).state else null;
+                    try actor.wake(@intCast(index), .{ .time_limit = .{ .kind = run.wait_kind, .arg = run.wait_arg, .state = state } }, out);
                 }
             },
             .cleaned => |c| {
@@ -335,7 +347,7 @@ pub const Actor = struct {
                         run.cleanup_asks = @max(run.cleanup_asks, run_module.CLEANUP_ASKS);
                     },
                 }
-                try run.set(actor.gpa, "cleanup_why", if (d.how == .keep) CleanupWhy.KEPT ++ ": its worktree and branch stay" else CleanupWhy.APPROVED);
+                try run.set(actor.gpa, "cleanup_why", if (d.how == .keep) CleanupWhy.KEPT ++ ": its worktrees and branches stay" else CleanupWhy.APPROVED);
                 try out.add(.{ .persist = d.run });
             },
             .usage => |u| try actor.add_call(u.run, u.call, out),
@@ -393,7 +405,7 @@ pub const Actor = struct {
                 if (w.kind == .worker) {
                     if (actor.find(w.arg)) |other| {
                         const target = actor.get(other);
-                        if (target.state.terminal() and target.told) try actor.wake(index, .{ .worker_ended = target.id }, out);
+                        if (target.state.terminal() and target.told) try actor.wake(index, .{ .worker_ended = w.arg }, out);
                     }
                 }
             },
@@ -552,7 +564,7 @@ pub const Actor = struct {
             .children => actor.live_children(parent) == 0,
             .none, .message, .reply, .timer, .paused, .limit => false,
         };
-        if (wakes) try actor.wake(parent, if (waiting.wait_kind == .worker) .{ .worker_ended = run.id } else .children_ended, out);
+        if (wakes) try actor.wake(parent, if (waiting.wait_kind == .worker) .{ .worker_ended = waiting.wait_arg } else .children_ended, out);
     }
 
     /// The session at the root of a run's tree: the text after `sup:`, or "" when unknown.
@@ -738,7 +750,7 @@ test "workers actor: an end with a tree waits for its cleanup apart from its sta
     try testing.expectEqual(run_module.CLEANUP_ASKS, f.actor.get(a).cleanup_asks);
     try f.send(.{ .cleanup_decide = .{ .run = a, .how = .keep } });
     try testing.expectEqual(Cleanup.done, f.actor.get(a).cleanup);
-    try testing.expectEqualStrings("kept by you: its worktree and branch stay", f.actor.get(a).cleanup_why);
+    try testing.expectEqualStrings("kept by you: its worktrees and branches stay", f.actor.get(a).cleanup_why);
     try testing.expectEqual(State.done, f.state(a));
     try f.send(.{ .@"resume" = .{ .run = a, .text = "more" } });
     try testing.expectEqual(@as(u32, 0), f.actor.get(a).cleanup_asks);
@@ -866,6 +878,16 @@ test "workers actor: sleep has no process and each wait kind wakes" {
     try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .children } } } });
     try testing.expectEqual(State.running, f.state(p));
     try testing.expectEqualStrings("[ymir wake] all your workers ended", f.actor.get(p).resume_text);
+    // time limit: the wait's kind and argument, and the state of the run it names
+    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .message, .arg = "yw_c", .until_ms = f.now_ms + 10 } } } });
+    f.now_ms += 10;
+    try f.send(.tick);
+    try testing.expectEqualStrings("[ymir wake] waited until the time limit (message yw_c); yw_c is done", f.actor.get(p).resume_text);
+    // a reply wait names a call, not a run: no state
+    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .reply, .arg = "42", .until_ms = f.now_ms + 10 } } } });
+    f.now_ms += 10;
+    try f.send(.tick);
+    try testing.expectEqualStrings("[ymir wake] waited until the time limit (reply 42)", f.actor.get(p).resume_text);
     // paused: a tick never wakes it, only a resume
     try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .paused, .until_ms = 1 } } } });
     try f.send(.tick);
