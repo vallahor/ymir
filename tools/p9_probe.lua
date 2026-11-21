@@ -145,6 +145,20 @@ CHANGES[#CHANGES + 1] = {
   new = [=[sqlite3 -cmd ".timeout 5000" "$P/.ymir/local/project.db" "SELECT COUNT(*) FROM run WHERE supervisor <> ]=],
 }
 
+CHANGES[#CHANGES + 1] = {
+  file = "hostlink_probe.sh",
+  why = "claude, order: the claude case sets EXTRA_ENV=PATH=... on its app calls and does not unset it (sh keeps "
+    .. "a function call's assignments). The later cases run the app with that PATH, which has no ~/.local/bin, so "
+    .. "the order case finds no ols and gets 0 references. The change unsets EXTRA_ENV at the end of the claude case.",
+  old = [=[EXTRA_ENV="PATH=$H/bin:$PSDIR:/usr/bin:/bin:/usr/sbin:/sbin" app claude2 "$W/claude2.txt" --new "$P"
+	host_stop
+]=],
+  new = [=[EXTRA_ENV="PATH=$H/bin:$PSDIR:/usr/bin:/bin:/usr/sbin:/sbin" app claude2 "$W/claude2.txt" --new "$P"
+	unset EXTRA_ENV
+	host_stop
+]=],
+}
+
 local function count(text, old)
   local n, at = 0, 1
   while true do
