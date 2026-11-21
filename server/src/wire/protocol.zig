@@ -68,6 +68,7 @@ pub const EventType = enum {
     @"presence.updated",
     @"status.updated",
     @"stats.updated",
+    usage,
     resync,
     @"x-ymir/pty.output",
     @"x-ymir/oracle",
@@ -92,6 +93,7 @@ pub const EventType = enum {
             .@"presence.updated",
             .@"status.updated",
             .@"stats.updated",
+            .usage,
             .resync,
             .@"x-ymir/pty.output",
             .@"x-ymir/oracle",
@@ -520,6 +522,40 @@ pub const StatsUpdatedData = struct {
     cost: f64,
 };
 
+/// Where a usage event comes from: one model call, or the end of the run.
+pub const UsagePoint = enum { call, end };
+
+/// Tokens, calls and the provider-reported USD of one call or a sum of calls.
+pub const UsageCount = struct {
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    /// Null: no price is known for any of its calls.
+    cost: ?f64 = null,
+    calls: i64,
+};
+
+/// One model call or one run end of a worker run, with the running totals of the run and of
+/// its worker tree (every run under the same session). Each limit plugin gets the same object.
+pub const UsageData = struct {
+    run: []const u8,
+    session: []const u8,
+    /// The parent run id, or `sup:<session>`.
+    parent: []const u8,
+    /// The run's registered name; empty: none.
+    worker: []const u8,
+    model: []const u8,
+    point: UsagePoint,
+    /// The call; at a run end, all zero.
+    call: UsageCount,
+    turns: i64,
+    /// Milliseconds since the run's current attempt started.
+    wall_ms: i64,
+    run_total: UsageCount,
+    tree_total: UsageCount,
+};
+
 pub const ResyncData = struct {
     reason: []const u8,
     last_seq: i64,
@@ -558,6 +594,7 @@ pub fn EventData(comptime event_type: EventType) type {
         .@"presence.updated" => []const Presence,
         .@"status.updated" => StatusUpdatedData,
         .@"stats.updated" => StatsUpdatedData,
+        .usage => UsageData,
         .resync => ResyncData,
         .@"x-ymir/pty.output" => PtyOutputData,
         .@"x-ymir/oracle" => XOracleData,

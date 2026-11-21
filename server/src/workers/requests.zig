@@ -70,7 +70,10 @@ fn handle(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, send
             if (run.id.len == 0) return .{ .ok = false, .@"error" = "start needs a run id" };
             if (scheduler.actor.find(run.id) != null) return .{ .ok = false, .@"error" = "run id in use" };
             const owned = try run.clone(scheduler.gpa);
-            _ = try scheduler.start(owned);
+            _ = scheduler.start(owned) catch |err| switch (err) {
+                error.LimitRefused => return .{ .ok = false, .@"error" = try arena.dupe(u8, scheduler.refused()) },
+                else => |e| return e,
+            };
             return .{ .ok = true, .id = run.id };
         },
         .cancel, .@"resume" => {

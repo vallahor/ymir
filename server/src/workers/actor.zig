@@ -110,7 +110,17 @@ pub const Msg = union(enum) {
     cleaned: struct { run: u32, from: Cleanup, cleanup: Cleanup, why: []const u8, ask_parent: bool = false },
     /// The parent or a person decided a cleanup that waits (checked: cleanup.refusal).
     cleanup_decide: struct { run: u32, how: run_module.CleanupHow },
+    /// The runner reported a model call (or the calls since its last report).
+    usage: struct { run: u32, call: run_module.Usage },
+    /// A limit plugin decided: `stop` ends the run cancelled with cause `limit`; `hold` ends
+    /// its process and it sleeps until a resume. `reason` goes in its `error`.
+    limit: struct { run: u32, act: LimitAct, reason: []const u8 },
 };
+
+pub const LimitAct = enum { stop, hold };
+
+/// Where a usage event comes from: a model call, or the run's end.
+pub const UsagePoint = enum { call, end };
 
 pub const Effect = union(enum) {
     /// Write the run row.
@@ -126,11 +136,15 @@ pub const Effect = union(enum) {
     end_notice: u32,
     /// Ask the parent to approve the run's cleanup (its `cleanup_why` says what waits).
     cleanup_ask: u32,
+    /// Publish a usage event with the run's and its tree's totals (and its last call).
+    usage: struct { run: u32, point: UsagePoint },
 };
 
 pub const Entry = struct {
     run: Run,
     preparing: bool = false,
+    /// The last model call the runner reported.
+    last_call: run_module.Usage = .{},
 };
 
 pub const Effects = struct {
@@ -192,7 +206,8 @@ pub const Actor = struct {
                     return error.RunsFull;
                 }
                 var owned = run;
-                owned.state = .queued;
+                // A start that a limit plugin holds sleeps at once, with no process.
+                owned.state = if (owned.wait_kind == .limit) .sleeping else .queued;
                 if (owned.created_ms == 0) owned.created_ms = now_ms;
                 actor.entries.append(actor.gpa, .{ .run = owned }) catch |err| {
                     owned.deinit(actor.gpa);
@@ -252,7 +267,7 @@ pub const Actor = struct {
                 const wakes = switch (run.wait_kind) {
                     .message => run.wait_arg.len == 0 or std.mem.eql(u8, run.wait_arg, m.sender),
                     .reply => m.reply_to != 0 and m.reply_to == (std.fmt.parseInt(i64, run.wait_arg, 10) catch -1),
-                    .none, .worker, .children, .timer, .paused => false,
+                    .none, .worker, .children, .timer, .paused, .limit => false,
                 };
                 if (wakes) try actor.wake(m.run, if (run.wait_kind == .reply) .{ .answer = run.wait_arg } else .message, out);
             },
@@ -295,6 +310,15 @@ pub const Actor = struct {
                 try run.set(actor.gpa, "cleanup_why", if (d.how == .keep) CleanupWhy.KEPT ++ ": its worktree and branch stay" else CleanupWhy.APPROVED);
                 try out.add(.{ .persist = d.run });
             },
+            .usage => |u| {
+                // A call that arrives after the end still counts: spend is never dropped.
+                const entry = &actor.entries.items[u.run];
+                entry.run.add_usage(u.call);
+                entry.last_call = u.call;
+                try out.add(.{ .persist = u.run });
+                try out.add(.{ .usage = .{ .run = u.run, .point = .call } });
+            },
+            .limit => |l| try actor.limit(l.run, l.act, l.reason, now_ms, out),
         }
         try actor.fill_slots(now_ms, out);
     }
@@ -346,6 +370,27 @@ pub const Actor = struct {
         }
     }
 
+    fn limit(actor: *Actor, index: u32, act: LimitAct, reason: []const u8, now_ms: i64, out: *Effects) Error!void {
+        const run = actor.get(index);
+        if (run.state.terminal()) return;
+        switch (act) {
+            .stop => {
+                if (run.state == .running) try out.add(.{ .kill = index });
+                try actor.end(index, .cancelled, .limit, reason, now_ms, out);
+            },
+            .hold => {
+                if (run.state == .sleeping and run.wait_kind == .limit) return;
+                if (run.state == .running) try out.add(.{ .kill = index });
+                run.state = .sleeping;
+                run.wait_kind = .limit;
+                run.wait_until = 0;
+                try run.set(actor.gpa, "wait_arg", "");
+                try run.set(actor.gpa, "error", reason);
+                try out.add(.{ .persist = index });
+            },
+        }
+    }
+
     fn died(actor: *Actor, index: u32, now_ms: i64, out: *Effects) Error!void {
         const run = actor.get(index);
         if (run.restart == .transient) {
@@ -369,7 +414,7 @@ pub const Actor = struct {
     pub fn transient(cause: EndCause) bool {
         return switch (cause) {
             .connection, .overload, .host_restart => true,
-            .none, .done, .login, .context_limit, .start, .tool, .crash, .cancelled, .provider, .quota, .other => false,
+            .none, .done, .login, .context_limit, .start, .tool, .crash, .cancelled, .provider, .quota, .other, .limit => false,
         };
     }
 
@@ -410,6 +455,7 @@ pub const Actor = struct {
         }
         try out.add(.{ .persist = index });
         try out.add(.{ .end_notice = index });
+        try out.add(.{ .usage = .{ .run = index, .point = .end } });
         if (state == .done) return;
         try actor.group_fallout(index, now_ms, out);
         // A child of an ended run has nobody to report to.
@@ -469,7 +515,7 @@ pub const Actor = struct {
         const wakes = switch (waiting.wait_kind) {
             .worker => std.mem.eql(u8, waiting.wait_arg, run.id),
             .children => actor.live_children(parent) == 0,
-            .none, .message, .reply, .timer, .paused => false,
+            .none, .message, .reply, .timer, .paused, .limit => false,
         };
         if (wakes) try actor.wake(parent, if (waiting.wait_kind == .worker) .{ .worker_ended = run.id } else .children_ended, out);
     }
@@ -484,6 +530,21 @@ pub const Actor = struct {
             current = actor.find(parent) orelse return "";
         }
         return "";
+    }
+
+    /// The totals of every run in the tree of the session at the root of `index`; a run
+    /// whose root is unknown is its own tree.
+    pub fn tree_usage(actor: *Actor, index: u32) run_module.Usage {
+        const session = actor.session_of(index);
+        var total: run_module.Usage = .{};
+        for (0..actor.entries.items.len) |i| {
+            const other: u32 = @intCast(i);
+            if (other != index) {
+                if (session.len == 0 or !std.mem.eql(u8, actor.session_of(other), session)) continue;
+            }
+            total.add(actor.get(other).usage());
+        }
+        return total;
     }
 
     fn tree_max(actor: *const Actor, session: []const u8) ?u32 {
@@ -818,4 +879,39 @@ test "workers actor: tree links and group strategies" {
     try testing.expectEqual(State.running, f.state(s2));
     try f.send(.{ .turn_ended = .{ .run = s3, .end = .{ .failed = .{ .cause = .login } } } });
     try testing.expectEqual(State.cancelled, f.state(s2));
+}
+
+test "workers actor: usage adds to the run and its tree; a limit stops or holds a run" {
+    var f = Fixture.init(.{ .slots_max = 16, .session_slots_max = 16 });
+    defer f.deinit();
+    const p = try f.admit("yw_p", "sup:s1", .{});
+    const c = try f.admit("yw_c", "yw_p", .{});
+    const other = try f.admit("yw_o", "sup:s2", .{});
+    try f.send(.{ .usage = .{ .run = c, .call = .{ .input = 10, .output = 2, .cost = 0.5, .calls = 1 } } });
+    try testing.expect(f.has(.{ .usage = .{ .run = c, .point = .call } }));
+    try f.send(.{ .usage = .{ .run = p, .call = .{ .input = 1, .calls = 1 } } });
+    try f.send(.{ .usage = .{ .run = other, .call = .{ .input = 100, .calls = 1 } } });
+    try testing.expectEqual(@as(i64, 10), f.actor.get(c).input);
+    try testing.expectEqual(@as(i64, 11), f.actor.tree_usage(c).input);
+    try testing.expectEqual(@as(u32, 2), f.actor.tree_usage(p).calls);
+    try testing.expectApproxEqAbs(@as(f64, 0.5), f.actor.tree_usage(p).cost, 1e-12);
+    // Hold: no process, it sleeps until a resume.
+    try f.send(.{ .limit = .{ .run = c, .act = .hold, .reason = "over 1 USD" } });
+    try testing.expect(f.has(.{ .kill = c }));
+    try testing.expectEqual(State.sleeping, f.state(c));
+    try testing.expectEqual(WaitKind.limit, f.actor.get(c).wait_kind);
+    try testing.expectEqualStrings("over 1 USD", f.actor.get(c).@"error");
+    try f.send(.tick);
+    try testing.expectEqual(State.sleeping, f.state(c));
+    try f.send(.{ .@"resume" = .{ .run = c, .text = "go on" } });
+    try testing.expectEqual(State.running, f.state(c));
+    // Stop: cancelled with cause limit, and a usage event for the end.
+    try f.send(.{ .limit = .{ .run = c, .act = .stop, .reason = "over 2 USD" } });
+    try testing.expectEqual(State.cancelled, f.state(c));
+    try testing.expectEqual(EndCause.limit, f.actor.get(c).cause);
+    try testing.expectEqualStrings("over 2 USD", f.actor.get(c).@"error");
+    try testing.expect(f.has(.{ .usage = .{ .run = c, .point = .end } }));
+    // A decision on an ended run changes nothing.
+    try f.send(.{ .limit = .{ .run = c, .act = .hold, .reason = "late" } });
+    try testing.expectEqual(State.cancelled, f.state(c));
 }

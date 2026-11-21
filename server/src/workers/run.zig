@@ -60,6 +60,8 @@ pub const EndCause = enum {
     /// A usage limit of the provider's plan or account: not resumed before it resets.
     quota,
     other,
+    /// A limit plugin stopped it (state `cancelled`, the plugin's reason in `error`).
+    limit,
 };
 
 pub const END_CAUSE_COUNT = @typeInfo(EndCause).@"enum".field_names.len;
@@ -94,6 +96,29 @@ pub const WaitKind = enum {
     timer,
     /// The app quit with "stop and save": only a resume wakes it.
     paused,
+    /// A limit plugin holds it: only a resume wakes it; `error` holds the plugin's reason.
+    limit,
+};
+
+/// Token counts and the provider-reported USD of one model call, or a sum of calls.
+pub const Usage = struct {
+    input: i64 = 0,
+    output: i64 = 0,
+    cache_read: i64 = 0,
+    cache_write: i64 = 0,
+    /// Provider-reported USD; calls with no reported cost add nothing.
+    cost: f64 = 0,
+    /// Model calls in the sum.
+    calls: u32 = 0,
+
+    pub fn add(usage: *Usage, other: Usage) void {
+        usage.input += other.input;
+        usage.output += other.output;
+        usage.cache_read += other.cache_read;
+        usage.cache_write += other.cache_write;
+        usage.cost += other.cost;
+        usage.calls += other.calls;
+    }
 };
 
 /// What happens after a death.
@@ -273,8 +298,10 @@ pub const Run = struct {
     output: i64 = 0,
     cache_read: i64 = 0,
     cache_write: i64 = 0,
-    /// Provider-reported USD: data only, never a limit.
+    /// Provider-reported USD: data only; only a limit plugin acts on it.
     cost: f64 = 0,
+    /// Model calls of all its attempts.
+    calls: u32 = 0,
     attempts: u32 = 0,
     restarts: u32 = 0,
     turns: u32 = 0,
@@ -318,6 +345,23 @@ pub const Run = struct {
     told: bool = false,
 
     const INFO = @typeInfo(Run).@"struct";
+
+    /// Its token and cost totals over every attempt.
+    pub fn usage(run: *const Run) Usage {
+        return .{ .input = run.input, .output = run.output, .cache_read = run.cache_read, .cache_write = run.cache_write, .cost = run.cost, .calls = run.calls };
+    }
+
+    /// Adds one model call (or a sum of calls) to its totals.
+    pub fn add_usage(run: *Run, call: Usage) void {
+        var total = run.usage();
+        total.add(call);
+        run.input = total.input;
+        run.output = total.output;
+        run.cache_read = total.cache_read;
+        run.cache_write = total.cache_write;
+        run.cost = total.cost;
+        run.calls = total.calls;
+    }
 
     /// Its cleanup waits for a person.
     pub fn needs_you(run: *const Run) bool {

@@ -14,6 +14,8 @@ const clock_module = @import("../clock.zig");
 const run_module = @import("run.zig");
 const actor_module = @import("actor.zig");
 const db_module = @import("db.zig");
+const limit_module = @import("limit.zig");
+const protocol = @import("../wire/protocol.zig");
 
 const Actor = actor_module.Actor;
 const Msg = actor_module.Msg;
@@ -78,13 +80,29 @@ pub const Ring = struct {
     }
 };
 
+/// Sends a usage event to the subscribers (the wire). The data lives for the call only.
+pub const UsageSink = struct {
+    context: *anyopaque,
+    publish_fn: *const fn (context: *anyopaque, data: *const protocol.UsageData) void,
+
+    fn publish(sink: UsageSink, data: *const protocol.UsageData) void {
+        sink.publish_fn(sink.context, data);
+    }
+};
+
 pub const Options = struct {
     config: actor_module.Config = .{},
     runners: Runners,
     preparer: Preparer,
     notice: ?NoticeHook = null,
     ring: ?Ring = null,
+    usage: ?UsageSink = null,
+    /// The limit plugins. Null: there is none, and nothing stops for usage.
+    limit: ?limit_module.Hook = null,
 };
+
+/// The head of the mail that tells a parent a limit decision or a failed limit call.
+pub const LIMIT_PREFIX = "[ymir limit] ";
 
 /// The end notice the parent reads (04 §2.4). Readers match the prefix `[ymir_worker ` and
 /// "(runId `": keep the text byte for byte. `answer` is the run's full last answer.
@@ -140,6 +158,18 @@ pub fn down_text(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}![]u
 /// The head of the mail that asks a parent to approve a cleanup.
 pub const CLEANUP_ASK_PREFIX = "[ymir cleanup] ";
 
+/// The wire form of a run's usage; a cost of 0 is unknown.
+fn count_of(usage: run_module.Usage) protocol.UsageCount {
+    return .{
+        .input = usage.input,
+        .output = usage.output,
+        .cache_read = usage.cache_read,
+        .cache_write = usage.cache_write,
+        .cost = if (usage.cost > 0) usage.cost else null,
+        .calls = usage.calls,
+    };
+}
+
 pub const Scheduler = struct {
     gpa: std.mem.Allocator,
     actor: Actor,
@@ -148,6 +178,9 @@ pub const Scheduler = struct {
     options: Options,
     /// Runs whose end notice the hook holds.
     held: std.ArrayList(u32) = .empty,
+    /// The reasons of the last start that a limit refused (`error.LimitRefused`).
+    refused_buffer: [limit_module.REASON_BYTES_MAX]u8 = undefined,
+    refused_len: u32 = 0,
 
     pub fn init(gpa: std.mem.Allocator, db: Db, clock: clock_module.Clock, options: Options) Scheduler {
         return .{ .gpa = gpa, .actor = .init(gpa, options.config), .db = db, .clock = clock, .options = options };
@@ -159,7 +192,12 @@ pub const Scheduler = struct {
         scheduler.* = undefined;
     }
 
-    pub const Error = actor_module.Error || db_module.Error;
+    pub const Error = actor_module.Error || db_module.Error || error{LimitRefused};
+
+    /// The reasons of the last start that a limit refused.
+    pub fn refused(scheduler: *const Scheduler) []const u8 {
+        return scheduler.refused_buffer[0..scheduler.refused_len];
+    }
 
     /// Takes one message and runs its effects; effects may feed more messages (a told
     /// notice), which run before this returns.
@@ -176,9 +214,16 @@ pub const Scheduler = struct {
     /// Admits a start request: the run is written queued before the reply goes. The actor
     /// owns `run` from here, on an error too. A run the actor took whose admission failed
     /// ends failed with cause `start`: it never runs without its reply.
+    /// Each limit plugin first decides: `refuse` (or `stop`) frees the run and returns
+    /// `error.LimitRefused` (the reasons: `refused`); `hold` admits it asleep, with no process.
     pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
+        var gated = run;
+        scheduler.start_gate(&gated) catch |err| {
+            gated.deinit(scheduler.gpa);
+            return err;
+        };
         const index: u32 = @intCast(scheduler.actor.entries.items.len);
-        scheduler.send(.{ .admit = run }) catch |err| {
+        scheduler.send(.{ .admit = gated }) catch |err| {
             if (scheduler.actor.entries.items.len > index) {
                 var buffer: [64]u8 = undefined;
                 const text = std.fmt.bufPrint(&buffer, "the start was not admitted: {t}", .{err}) catch unreachable;
@@ -203,7 +248,98 @@ pub const Scheduler = struct {
                 }
             },
             .cleanup_ask => |index| try scheduler.ask_cleanup(index),
+            .usage => |u| try scheduler.usage(u.run, u.point),
         }
+    }
+
+    /// Asks the limit plugins about a start. A run its session starts is `run_start`; a run
+    /// that another run starts is `worker_start`.
+    fn start_gate(scheduler: *Scheduler, run: *Run) Error!void {
+        const hook = scheduler.options.limit orelse return;
+        var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const by_session = std.mem.startsWith(u8, run.parent, actor_module.SESSION_PREFIX);
+        const kind: limit_module.RequestKind = if (by_session) .run_start else .worker_start;
+        const session = if (by_session) run.parent[actor_module.SESSION_PREFIX.len..] else if (scheduler.actor.find(run.parent)) |parent| scheduler.actor.session_of(parent) else "";
+        const input = try limit_module.input_of(arena, kind, .{
+            .run = run.id,
+            .session = session,
+            .parent = run.parent,
+            .worker = run.name,
+            .model = run.model,
+            .task = run.task,
+        }, null);
+        const answers = try hook.ask(arena, input);
+        const reasons = try scheduler.limit_record(arena, run.id, run.parent, kind, answers);
+        switch (limit_module.strictest(answers)) {
+            .@"continue" => {},
+            .hold => {
+                run.wait_kind = .limit;
+                try run.set(scheduler.gpa, "error", reasons);
+            },
+            .stop, .refuse => {
+                const len = @min(reasons.len, scheduler.refused_buffer.len);
+                @memcpy(scheduler.refused_buffer[0..len], reasons[0..len]);
+                scheduler.refused_len = @intCast(len);
+                return error.LimitRefused;
+            },
+        }
+    }
+
+    /// Publishes the usage event of `index` and asks the limit plugins; after a model call a
+    /// `stop` or `hold` goes to the actor.
+    fn usage(scheduler: *Scheduler, index: u32, point: actor_module.UsagePoint) Error!void {
+        const run = scheduler.actor.get(index);
+        const call: run_module.Usage = switch (point) {
+            .call => scheduler.actor.entries.items[index].last_call,
+            .end => .{},
+        };
+        const now = scheduler.clock.wall_ms();
+        const data: protocol.UsageData = .{
+            .run = run.id,
+            .session = scheduler.actor.session_of(index),
+            .parent = run.parent,
+            .worker = run.name,
+            .model = run.model,
+            .point = switch (point) {
+                .call => .call,
+                .end => .end,
+            },
+            .call = count_of(call),
+            .turns = run.turns,
+            .wall_ms = if (run.started_ms > 0) @max(now - run.started_ms, 0) else 0,
+            .run_total = count_of(run.usage()),
+            .tree_total = count_of(scheduler.actor.tree_usage(index)),
+        };
+        if (scheduler.options.usage) |sink| sink.publish(&data);
+        const hook = scheduler.options.limit orelse return;
+        var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const input = try limit_module.input_of(arena, .usage, null, &data);
+        const answers = try hook.ask(arena, input);
+        const reasons = try scheduler.limit_record(arena, run.id, run.parent, .usage, answers);
+        if (point == .end) return;
+        const act: actor_module.LimitAct = switch (limit_module.strictest(answers)) {
+            .@"continue" => return,
+            .hold => .hold,
+            .stop, .refuse => .stop,
+        };
+        try scheduler.send(.{ .limit = .{ .run = index, .act = act, .reason = reasons } });
+    }
+
+    /// Writes one audit row per answer and mails the parent every reason that is not a plain
+    /// `continue`. Returns those reasons, in `arena`.
+    fn limit_record(scheduler: *Scheduler, arena: std.mem.Allocator, run_id: []const u8, parent: []const u8, kind: limit_module.RequestKind, answers: []const limit_module.Answer) Error![]const u8 {
+        const now = scheduler.clock.wall_ms();
+        for (answers) |answer| try limit_module.audit_write(scheduler.db, arena, now, run_id, kind, answer);
+        const reasons = try limit_module.reasons_text(arena, answers);
+        if (reasons.len == 0) return reasons;
+        const text = try std.fmt.allocPrint(arena, LIMIT_PREFIX ++ "{s} {t}: {s}", .{ run_id, kind, reasons });
+        _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = parent, .text = text }, now);
+        if (scheduler.options.ring) |r| r.ring(parent);
+        return reasons;
     }
 
     /// Mails the parent that the run's cleanup waits for its approval, and rings it.
@@ -275,7 +411,7 @@ pub const Scheduler = struct {
             const reply_to: i64 = switch (run.wait_kind) {
                 .message => 0,
                 .reply => std.fmt.parseInt(i64, run.wait_arg, 10) catch continue,
-                .none, .worker, .children, .timer, .paused => continue,
+                .none, .worker, .children, .timer, .paused, .limit => continue,
             };
             const sender_filter = if (run.wait_kind == .message) run.wait_arg else "";
             const sender = (try db_module.mail_pending(scheduler.db, &buffer, run.id, sender_filter, reply_to)) orelse continue;

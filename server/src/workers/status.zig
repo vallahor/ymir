@@ -40,6 +40,8 @@ pub const Reason = enum {
     paused,
     /// Its turn ended without report{} after the one nudge: its parent decides.
     no_report,
+    /// A limit plugin holds it until a person resumes it; `error` holds the reason.
+    limit_hold,
     // blocked: someone must act
     /// Its cleanup waits for a person.
     needs_user,
@@ -60,6 +62,8 @@ pub const Reason = enum {
     crash,
     cancelled,
     host_restart,
+    /// A limit plugin stopped it; `error` holds the reason.
+    limit,
     other,
 };
 
@@ -111,6 +115,7 @@ pub fn status_of(run: *const Run, facts: Facts) Status {
             .children => .{ .phase = .idle, .reason = .waiting_children },
             .timer => .{ .phase = .idle, .reason = .waiting_timer },
             .none, .message => .{ .phase = .idle, .reason = .waiting_message },
+            .limit => .{ .phase = .blocked, .reason = .limit_hold },
         },
         .done => if (run.needs_you())
             .{ .phase = .blocked, .reason = .needs_user }
@@ -139,6 +144,7 @@ pub fn failed_reason(run: *const Run) Reason {
         .crash => .crash,
         .cancelled => .cancelled,
         .host_restart => .host_restart,
+        .limit => .limit,
         .none, .done, .other => switch (run.state) {
             .cancelled => .cancelled,
             .died => .crash,
@@ -188,6 +194,8 @@ test "workers status: the status table" {
         .{ .run = .{ .state = .cancelled }, .phase = .failed, .reason = .cancelled },
         .{ .run = .{ .state = .failed, .cause = .host_restart }, .phase = .failed, .reason = .host_restart },
         .{ .run = .{ .state = .failed }, .phase = .failed, .reason = .other },
+        .{ .run = .{ .state = .cancelled, .cause = .limit }, .phase = .failed, .reason = .limit },
+        .{ .run = .{ .state = .sleeping, .wait_kind = .limit }, .phase = .blocked, .reason = .limit_hold },
         .{ .run = .{ .state = .failed, .cause = .connection }, .facts = .{ .retrying = true }, .phase = .queued, .reason = .retry_wait },
         .{ .run = .{ .state = .failed, .cleanup = .waiting, .cleanup_why = "needs you: not merged" }, .phase = .blocked, .reason = .needs_user },
     };
