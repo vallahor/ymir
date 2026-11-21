@@ -14,6 +14,12 @@ pub const Wire = enum { anthropic, responses, openai, custom };
 pub const Framing = sse.Framing;
 pub const ProviderHook = enum { response };
 pub const ContextHook = enum { before_request, fold };
+/// A provider's credential strategy instead of `credential_env`. `claude_subscription`
+/// (`"claude-subscription"`): the host's Claude login reader and its renewal.
+pub const CredentialStrategy = enum { claude_subscription };
+const CREDENTIAL_STRATEGIES = std.StaticStringMap(CredentialStrategy).initComptime(.{
+    .{ "claude-subscription", .claude_subscription },
+});
 
 /// The most descriptors one registration returns.
 pub const DESCRIPTORS_MAX: u32 = 256;
@@ -36,6 +42,8 @@ pub const Provider = struct {
     base: []const u8,
     /// The one environment variable the host reads the credential from ("" for none).
     credential_env: []const u8 = "",
+    /// null: the credential comes from `credential_env`.
+    credential_strategy: ?CredentialStrategy = null,
     models: []const Model = &.{},
     hook: ?ProviderHook = null,
     /// The custom wire's framing; the host owns HTTP and splits the frames.
@@ -133,7 +141,7 @@ fn parse_one(arena: Allocator, item: std.json.Value) Allocator.Error!One {
 /// The fields of each kind; `kind` is read already.
 fn FieldsOf(comptime kind: Kind) type {
     return switch (kind) {
-        .provider => enum { kind, id, wire, base, credential_env, models, hook, provider_api, framing, description, override },
+        .provider => enum { kind, id, wire, base, credential_env, credential_strategy, models, hook, provider_api, framing, description, override },
         .tool => enum { kind, id, description, input_schema },
         .context => enum { kind, id, hook },
         .command => enum { kind, id, description },
@@ -183,6 +191,10 @@ fn provider_of(arena: Allocator, id: []const u8, object: std.json.ObjectMap) All
     if (provider.base.len == 0) return one_refused(arena, "provider {s}: base is not a nonempty string", .{id});
     provider.credential_env = text_field(object, "credential_env") orelse "";
     provider.description = text_field(object, "description") orelse "";
+    if (object.get("credential_strategy")) |v| {
+        const text = if (v == .string) v.string else "";
+        provider.credential_strategy = CREDENTIAL_STRATEGIES.get(text) orelse return one_refused(arena, "provider {s}: credential_strategy is not \"claude-subscription\"", .{id});
+    }
     if (object.get("override")) |v| {
         if (v != .bool) return one_refused(arena, "provider {s}: override is not a boolean", .{id});
         provider.override = v.bool;
@@ -292,6 +304,17 @@ test "plugin descriptor: a schema that is not object text is refused" {
 
 test "plugin descriptor: a custom wire needs provider_api 1" {
     try testing.expect(try parse_test("[{\"kind\":\"provider\",\"id\":\"a\",\"wire\":\"custom\",\"base\":\"http://x\"}]") == .refused);
+}
+
+test "plugin descriptor: a provider with the claude-subscription strategy registers it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const parsed = try parse_batch(arena_state.allocator(), "[{\"kind\":\"provider\",\"id\":\"claude-native\",\"wire\":\"anthropic\",\"base\":\"https://api.anthropic.com\",\"credential_strategy\":\"claude-subscription\"}]");
+    try testing.expectEqual(@as(?CredentialStrategy, .claude_subscription), parsed.descriptors[0].provider.credential_strategy);
+}
+
+test "plugin descriptor: an unknown credential strategy is refused" {
+    try testing.expect(try parse_test("[{\"kind\":\"provider\",\"id\":\"a\",\"wire\":\"anthropic\",\"base\":\"http://x\",\"credential_strategy\":\"oauth\"}]") == .refused);
 }
 
 test "plugin descriptor: a registration that is not an array is refused" {

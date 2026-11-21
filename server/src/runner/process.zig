@@ -365,7 +365,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     });
     defer claude_agent.deinit();
     claude_agent.gate = gate.agent_gate();
-    var backend_agent: BackendAgent = .{ .models = models.agent(), .claude = claude_agent.agent() };
+    // The runner loads no provider plugins yet, so no claude-subscription provider is enabled:
+    // a claude-code session runs the claude child.
+    var backend_agent: claude_module.BackendAgent = .{ .native = models.agent(), .claude = claude_agent.agent(), .route = claude_module.route_of(&.{}) };
     var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on };
     // A worker's session events go to its session.db only; its stdout has the end line.
     var discard_buffer: [256]u8 = undefined;
@@ -395,7 +397,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     gate.db = runner.writer.db;
     backend_agent.backend = runner.backend;
     var claude_session: ClaudeSession = .{ .db = runner.writer.db, .clock = system_clock.clock() };
-    if (runner.backend == .claude_code) {
+    if (runner.backend == .claude_code and backend_agent.route == .child) {
         if (claude_session.load(arena)) |id| try claude_agent.set_session(id);
         claude_agent.keep = claude_session.keep();
         claude_agent.set_settings(try claude_settings.build(gpa, &gate.policy));
@@ -957,56 +959,6 @@ fn instructions_of(arena: std.mem.Allocator, io: std.Io, folder: []const u8) ![]
     }
     return list.items;
 }
-
-/// The agent of the session's backend: the native or fake agent of `Models`, or Claude Code.
-/// The backend is settled at the runner's open, before the first call.
-const BackendAgent = struct {
-    backend: Backend = .ymir,
-    models: agent_module.Agent,
-    claude: agent_module.Agent,
-
-    fn agent(backend_agent: *BackendAgent) agent_module.Agent {
-        return .{ .context = backend_agent, .vtable = &vtable };
-    }
-
-    const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model };
-
-    fn current(context: *anyopaque) agent_module.Agent {
-        const backend_agent: *BackendAgent = @ptrCast(@alignCast(context));
-        return switch (backend_agent.backend) {
-            .ymir, .fake => backend_agent.models,
-            .claude_code => backend_agent.claude,
-        };
-    }
-
-    fn forward_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return current(context).prompt(text);
-    }
-
-    fn forward_steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return current(context).steer(text);
-    }
-
-    fn forward_abort(context: *anyopaque) bool {
-        return current(context).abort();
-    }
-
-    fn forward_next(context: *anyopaque) ?agent_module.Output {
-        return current(context).next();
-    }
-
-    fn forward_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
-        current(context).answer(call_id, allow);
-    }
-
-    fn forward_stats(context: *anyopaque) agent_module.Stats {
-        return current(context).stats();
-    }
-
-    fn forward_select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
-        return current(context).select_model(model);
-    }
-};
 
 /// Claude Code's session id in the session's settings rows.
 const ClaudeSession = struct {

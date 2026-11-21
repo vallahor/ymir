@@ -21,6 +21,7 @@ const lsp_config = @import("../lsp/config.zig");
 const policy_layers = @import("../policy/layers.zig");
 const Clock = @import("../clock.zig").Clock;
 const claude_settings = @import("claude_settings.zig");
+const plugin_descriptor = @import("../plugin/descriptor.zig");
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = stdio.Fd;
@@ -108,6 +109,76 @@ pub fn claude_argv(buffer: *[ARGV_MAX][]const u8, exe: []const u8, settings: []c
     if (resume_id.len > 0) list.appendSliceAssumeCapacity(&.{ "--resume", resume_id });
     return list.items;
 }
+
+/// How a claude-code session runs: `native` (ymir's own agent on a provider plugin with the
+/// `claude-subscription` credential strategy) or `child` (the `claude` CLI).
+pub const Route = enum { native, child };
+
+/// The route of a claude-code session with the enabled provider plugins `providers`.
+pub fn route_of(providers: []const plugin_descriptor.Provider) Route {
+    for (providers) |provider| {
+        const strategy = provider.credential_strategy orelse continue;
+        switch (strategy) {
+            .claude_subscription => return .native,
+        }
+    }
+    return .child;
+}
+
+/// The agent of the session's backend: `native` (ymir's agent or the fake agent) or the
+/// claude child. The backend is settled at the runner's open, before the first call; its
+/// stats show which route runs (the claude child's provider is `claude-code`).
+pub const BackendAgent = struct {
+    backend: Backend = .ymir,
+    route: Route = .child,
+    native: agent_module.Agent,
+    claude: agent_module.Agent,
+
+    pub fn agent(backend_agent: *BackendAgent) agent_module.Agent {
+        return .{ .context = backend_agent, .vtable = &vtable };
+    }
+
+    const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model };
+
+    fn current(context: *anyopaque) agent_module.Agent {
+        const backend_agent: *BackendAgent = @ptrCast(@alignCast(context));
+        return switch (backend_agent.backend) {
+            .ymir, .fake => backend_agent.native,
+            .claude_code => switch (backend_agent.route) {
+                .native => backend_agent.native,
+                .child => backend_agent.claude,
+            },
+        };
+    }
+
+    fn forward_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return current(context).prompt(text);
+    }
+
+    fn forward_steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return current(context).steer(text);
+    }
+
+    fn forward_abort(context: *anyopaque) bool {
+        return current(context).abort();
+    }
+
+    fn forward_next(context: *anyopaque) ?Output {
+        return current(context).next();
+    }
+
+    fn forward_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
+        current(context).answer(call_id, allow);
+    }
+
+    fn forward_stats(context: *anyopaque) agent_module.Stats {
+        return current(context).stats();
+    }
+
+    fn forward_select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
+        return current(context).select_model(model);
+    }
+};
 
 /// Where Claude's session id goes once its init line names a new one (session.db). `none`
 /// keeps nothing.

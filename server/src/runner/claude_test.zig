@@ -12,6 +12,7 @@ const Runner = @import("runner.zig").Runner;
 const FakeClock = @import("../clock.zig").FakeClock;
 const SystemClock = @import("../clock.zig").SystemClock;
 const build_options = @import("build_options");
+const plugin_descriptor = @import("../plugin/descriptor.zig");
 
 const SKIP = builtin.os.tag == .windows;
 const STEPS_MAX = 4000;
@@ -54,12 +55,16 @@ const Fixture = struct {
     }
 
     fn open(fixture: *Fixture, backend: claude_module.Backend) !Runner {
+        return fixture.open_agent(fixture.claude.agent(), backend);
+    }
+
+    fn open_agent(fixture: *Fixture, agent: agent_module.Agent, backend: claude_module.Backend) !Runner {
         return Runner.open(testing.allocator, testing.io, &fixture.out.writer, .{
             .root = fixture.root,
             .session = "s_1",
             .launch_folder = fixture.root,
             .settings_files = .{},
-            .agent = fixture.claude.agent(),
+            .agent = agent,
             .clock = fixture.clock.clock(),
             .lock_wait_ms = 0,
             .backend = backend,
@@ -314,4 +319,43 @@ test "runner claude: lever bypass on: without an ask the full mode is bypassPerm
     defer arena_state.deinit();
     const argv = try agent_turn(&fixture.claude, arena_state.allocator(), "hi");
     try testing.expect(count(argv, "--allow-dangerously-skip-permissions") == 1 and count(argv, "--permission-mode bypassPermissions") == 1);
+}
+
+/// A turn of "hi" in a claude-code session whose enabled provider plugins are `providers`.
+fn route_turn(fixture: *Fixture, fake: *agent_module.FakeAgent, providers: []const plugin_descriptor.Provider) !void {
+    var backend_agent: claude_module.BackendAgent = .{ .native = fake.agent(), .claude = fixture.claude.agent(), .route = claude_module.route_of(providers) };
+    var runner = try fixture.open_agent(backend_agent.agent(), .claude_code);
+    defer runner.close();
+    backend_agent.backend = runner.backend;
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try run_turn(&runner);
+}
+
+test "runner claude: route native: a claude-subscription provider plugin runs the session on ymir's agent" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var fake: agent_module.FakeAgent = .init(testing.allocator);
+    defer fake.deinit();
+    const providers = [_]plugin_descriptor.Provider{
+        .{ .id = "plain", .wire = .anthropic, .base = "https://x" },
+        .{ .id = "claude-native", .wire = .anthropic, .base = "https://api.anthropic.com", .credential_strategy = .claude_subscription },
+    };
+    try route_turn(&fixture, &fake, &providers);
+    const lines = fixture.out.written();
+    try testing.expect(count(lines, "\"text\":\"fake reply: hi\"") >= 1 and count(lines, "fake claude") == 0 and !fixture.claude.live);
+}
+
+test "runner claude: route child: without a claude-subscription provider plugin the claude child runs" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var fake: agent_module.FakeAgent = .init(testing.allocator);
+    defer fake.deinit();
+    const providers = [_]plugin_descriptor.Provider{.{ .id = "plain", .wire = .anthropic, .base = "https://x" }};
+    try route_turn(&fixture, &fake, &providers);
+    const lines = fixture.out.written();
+    try testing.expect(count(lines, "\"text\":\"fake claude: hi\"") >= 1 and count(lines, "fake reply") == 0);
 }
