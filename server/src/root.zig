@@ -55,6 +55,7 @@ test {
     _ = sqlite;
     _ = store;
     _ = wire.scan;
+    _ = @import("host/host_test.zig");
     _ = wire.codec;
     _ = wire.document;
     _ = wire.members;
