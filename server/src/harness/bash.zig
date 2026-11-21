@@ -109,7 +109,7 @@ fn ended(arena: std.mem.Allocator, spill: *Spill, finished: procs_module.Finishe
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
-    write_text(writer, preview, result, exit, job) catch return error.OutOfMemory;
+    write_text(writer, preview, result, exit, finished.ms, job) catch return error.OutOfMemory;
     var details: []const u8 = "";
     if (structured) {
         var job_buffer: [16]u8 = undefined;
@@ -127,13 +127,17 @@ fn ended(arena: std.mem.Allocator, spill: *Spill, finished: procs_module.Finishe
     return .{ .text = out.written(), .details_json = details, .failed = result.state != .passed };
 }
 
-fn write_text(writer: *std.Io.Writer, preview: Preview, result: outcome.Outcome, exit: ?u32, job: ?u32) std.Io.Writer.Error!void {
+fn write_text(writer: *std.Io.Writer, preview: Preview, result: outcome.Outcome, exit: ?u32, ms: u64, job: ?u32) std.Io.Writer.Error!void {
     if (job) |n| try writer.print("job {d} ended\n", .{n});
     try writer.writeAll(preview.text);
     if (preview.text.len > 0 and preview.text[preview.text.len - 1] != '\n') try writer.writeByte('\n');
     switch (result.state) {
         .passed => {},
-        .failed => try writer.print("exit {d}\n", .{exit.?}),
+        .failed => {
+            try writer.print("[exit {d} · ", .{exit.?});
+            try write_time(writer, ms);
+            try writer.writeAll("]\n");
+        },
         else => try writer.print("{s}\n", .{result.report}),
     }
 }
