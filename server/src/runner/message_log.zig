@@ -5,9 +5,13 @@ const std = @import("std");
 const metric = @import("../metric.zig");
 const sqlite = @import("../store/sqlite.zig");
 const transcript = @import("../agent/transcript.zig");
+const schema = @import("../store/schema.zig");
 
 pub const MessageLog = struct {
     db: sqlite.Db,
+    /// The table exists. A session file gets `agent_message` at its first append, so a
+    /// session that never had a message has no table.
+    has_rows_table: bool = false,
 
     pub fn log(message_log: *MessageLog) transcript.Log {
         return .{ .context = message_log, .append_fn = append, .newest_fn = newest };
@@ -18,7 +22,14 @@ pub const MessageLog = struct {
     }
 
     fn append(context: ?*anyopaque, at_ms: i64, data: []const u8, ctx_window: u64) ?i64 {
-        const db = from(context).db;
+        const message_log = from(context);
+        const db = message_log.db;
+        if (!message_log.has_rows_table) {
+            // An existing table stays as it is, so a file with another definition text keeps
+            // its rows.
+            if (!(has_table(db) catch return null)) db.exec(schema.in_place.agent_message.sql) catch return null;
+            message_log.has_rows_table = true;
+        }
         var statement = db.prepare("INSERT INTO agent_message (at, data, ctx_window) VALUES (?, ?, ?) RETURNING n") catch return null;
         defer statement.finalize();
         statement.bind_int(1, at_ms) catch return null;
@@ -52,7 +63,6 @@ pub const MessageLog = struct {
 
 const testing = std.testing;
 const types = @import("../providers/types.zig");
-const schema = @import("../store/schema.zig");
 
 fn memory_db(with_table: bool) !sqlite.Db {
     var db = try sqlite.Db.open(":memory:", .read_write_create);
@@ -78,6 +88,25 @@ test "message log: an empty or a missing table gives an empty history" {
         const loaded = try load(arena_state.allocator(), &message_log);
         try testing.expectEqual(@as(usize, 0), loaded.messages.len);
     }
+}
+
+test "message log: the first append makes a missing table; the rows load again" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var db = try memory_db(false);
+    defer db.close();
+    var message_log: MessageLog = .{ .db = db };
+    const user = try transcript.rows_of(arena, .{ .role = .user, .blocks = &.{.{ .text = "one" }} }, null, .{}, 5);
+    const answer = try transcript.rows_of(arena, .{ .role = .assistant, .blocks = &.{.{ .text = "a" }} }, null, .{}, 6);
+    try testing.expectEqual(@as(?i64, 1), message_log.log().append_fn.?(&message_log, 5, user[0], 0));
+    // A new log on the same file (a reopened session) finds the table.
+    var reopened: MessageLog = .{ .db = db };
+    try testing.expectEqual(@as(?i64, 2), reopened.log().append_fn.?(&reopened, 6, answer[0], 0));
+    const loaded = try load(arena, &reopened);
+    try testing.expectEqual(@as(usize, 2), loaded.messages.len);
+    try testing.expectEqualStrings("one", loaded.messages[0].blocks[0].text);
+    try testing.expectEqual(types.Role.assistant, loaded.messages[1].role);
 }
 
 test "message log: rows go in with their window and come back in order; a bad row is refused" {

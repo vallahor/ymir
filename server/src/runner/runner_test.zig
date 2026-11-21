@@ -175,13 +175,15 @@ test "runner: each model call publishes one usage event; a limit stop ends the t
     {
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
-        try testing.expectEqual(@as(usize, 2), count(lines, "\"type\":\"usage\""));
+        try testing.expectEqual(@as(usize, 2), count(lines, "\"type\":\"x-ymir/usage\""));
         try testing.expectEqual(@as(usize, 2), count(lines, "\"run\":\"sup:s_1\",\"session\":\"s_1\""));
         try testing.expectEqual(@as(usize, 2), count(lines, "\"point\":\"call\",\"call\":{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls\":1}"));
         try testing.expectEqual(@as(usize, 1), count(lines, "\"run_total\":{\"input\":20,\"output\":4,"));
         try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\""));
+        // turn.completed carries the usage of the turn's two calls.
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\":{\"input\":20,\"output\":4,\"cache_read\":0,\"cache_write\":0,"));
         // The last call is reported before its turn ends.
-        try testing.expect(std.mem.lastIndexOf(u8, lines, "\"type\":\"usage\"").? < std.mem.find(u8, lines, "\"type\":\"turn.completed\"").?);
+        try testing.expect(std.mem.lastIndexOf(u8, lines, "\"type\":\"x-ymir/usage\"").? < std.mem.find(u8, lines, "\"type\":\"turn.completed\"").?);
     }
     try testing.expectEqual(@as(u32, 2), limit.asked);
     try testing.expect(limit.usage_only);
@@ -193,8 +195,10 @@ test "runner: each model call publishes one usage event; a limit stop ends the t
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
         // The stop comes after the first call: the answer's call never runs.
-        try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"usage\""));
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"x-ymir/usage\""));
         try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"interrupted\",\"usage\""));
+        // The usage of this turn only: its one call, not the session's total.
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"interrupted\",\"usage\":{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5}"));
         try testing.expectEqual(@as(usize, 1), count(lines, "[ymir limit] cap/tokens stop: over"));
         try testing.expectEqual(@as(usize, 0), count(lines, "fake tool ran: ls"));
     }
@@ -602,6 +606,33 @@ test "runner: /ymir-mode writes the session mode, starts no turn and makes the n
     try testing.expectEqual(@as(usize, 1), count(card, "\"type\":\"request.opened\""));
     try testing.expectEqual(@as(usize, 2), count(card, "\"title\":\"Allow write?\""));
     try respond(&runner, 6, "once");
+    try run_turn(&runner);
+    try testing.expect(!runner.busy());
+}
+
+test "runner: another /ymir- text is no prompt: idle or busy, the reply has item \"\" and no event" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, fixture.options(fixture.root, null));
+    defer runner.close();
+
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-workers {}\"}}}");
+    try testing.expect(!runner.busy());
+    const idle = try fixture.take();
+    defer testing.allocator.free(idle);
+    try testing.expectEqual(@as(usize, 1), count(idle, "\"id\":1,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 0), count(idle, "\"type\":"));
+
+    // While a turn runs: no queue entry and no steer.
+    try start_turn(&runner, 2);
+    const started = try fixture.take();
+    testing.allocator.free(started);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-workers {}\"}}}");
+    const busy = try fixture.take();
+    defer testing.allocator.free(busy);
+    try testing.expectEqual(@as(usize, 1), count(busy, "\"id\":3,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 0), count(busy, "\"type\":"));
+    try testing.expectEqual(@as(u32, 0), runner.queue.len());
     try run_turn(&runner);
     try testing.expect(!runner.busy());
 }
@@ -1059,6 +1090,155 @@ test "runner: a settings/write of model changes the model of the next turn" {
     testing.allocator.free(third);
     try run_turn(&runner);
     try testing.expectEqualStrings("c/d", fixture.fake.model.items);
+}
+
+/// The fake agent with a model list.
+const ListAgent = struct {
+    fake: *FakeAgent,
+    list: []const agent_seam.Model,
+    /// The model that the agent is set to run; empty: the model of its stats.
+    selected: []const u8 = "",
+
+    fn agent(list_agent: *ListAgent) Agent {
+        return .{ .context = list_agent, .vtable = &vtable };
+    }
+
+    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats, .select_model = select_model, .models = models, .selected = selected_model };
+
+    fn of(context: *anyopaque) *ListAgent {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return of(context).fake.agent().prompt(text);
+    }
+
+    fn steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return of(context).fake.agent().steer(text);
+    }
+
+    fn abort(context: *anyopaque) bool {
+        return of(context).fake.agent().abort();
+    }
+
+    fn next(context: *anyopaque) ?agent_seam.Output {
+        return of(context).fake.agent().next();
+    }
+
+    fn answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
+        of(context).fake.agent().answer(call_id, allow);
+    }
+
+    fn stats(context: *anyopaque) agent_seam.Stats {
+        return of(context).fake.agent().stats();
+    }
+
+    fn select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
+        return of(context).fake.agent().select_model(model);
+    }
+
+    fn models(context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const agent_seam.Model {
+        _ = arena;
+        return of(context).list;
+    }
+
+    fn selected_model(context: *anyopaque) []const u8 {
+        return of(context).selected;
+    }
+};
+
+const LIST = [_]agent_seam.Model{.{ .provider = "fake", .id = "m", .name = "m" }};
+
+test "runner: model/list lists the agent's models; commands/list lists the mode command and the project's skills" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, ".git");
+    try fixture.tmp.dir.createDirPath(testing.io, ".ymir/skills/probe-skill");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/skills/probe-skill/SKILL.md", .data = "---\nname: probe-skill\ndescription: a probe skill\n---\nBODY\n" });
+    var list_agent: ListAgent = .{ .fake = &fixture.fake, .list = &LIST };
+    var options = fixture.options(fixture.root, null);
+    options.agent = list_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    const listed = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/list\",\"params\":{\"session\":\"s_1\"}}");
+    defer testing.allocator.free(listed);
+    try testing.expectEqual(@as(usize, 1), count(listed, "\"id\":1,\"result\":{\"models\":[{\"provider\":\"fake\",\"id\":\"m\",\"name\":\"m\""));
+
+    const commands = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"commands/list\",\"params\":{\"session\":\"s_1\"}}");
+    defer testing.allocator.free(commands);
+    try testing.expectEqual(@as(usize, 1), count(commands, "\"id\":2,\"result\":{\"commands\":[{\"name\":\"ymir-mode\""));
+    const skill = try std.fmt.allocPrint(testing.allocator, "\"skills\":[{{\"name\":\"probe-skill\",\"description\":\"a probe skill\",\"path\":\"{s}/.ymir/skills/probe-skill/SKILL.md\",\"on\":true}}]", .{fixture.root});
+    defer testing.allocator.free(skill);
+    try testing.expectEqual(@as(usize, 1), count(commands, skill));
+}
+
+test "runner: x-ymir/start runs the fallback with a warning when the model cannot run; the session keeps it; the value is in no file and no event" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    var list_agent: ListAgent = .{ .fake = &fixture.fake, .list = &LIST };
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .local = names[0], .session = names[1] };
+    options.agent = list_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    const start = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/start\",\"value\":{\"env\":{\"YMIR_PROBE\":\"secret-x\"},\"model\":\"gone/x\",\"fallback\":\"fake/m\"}}}");
+    defer testing.allocator.free(start);
+    try testing.expectEqual(@as(usize, 1), count(start, "\"id\":2,\"result\":{\"rev\""));
+    try testing.expectEqual(@as(usize, 1), count(start, "gone/x is not available here: this session runs fake/m"));
+    try testing.expectEqual(@as(usize, 1), count(start, "\"type\":\"settings.updated\""));
+    try testing.expectEqual(@as(usize, 0), count(start, "secret-x"));
+    try testing.expectEqual(@as(usize, 0), count(start, "x-ymir/start"));
+    try testing.expectEqualStrings("\"fake/m\"", layer_value(&runner, .session, "model").?);
+    const file = try fixture.tmp.dir.readFileAlloc(testing.io, "session.json", testing.allocator, .limited(1 << 16));
+    defer testing.allocator.free(file);
+    try testing.expectEqual(@as(usize, 0), count(file, "secret-x"));
+    try testing.expectEqual(@as(usize, 0), count(file, "x-ymir/start"));
+
+    // The next turn runs the kept model.
+    const turn = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    testing.allocator.free(turn);
+    try run_turn(&runner);
+    try testing.expectEqualStrings("fake/m", fixture.fake.model.items);
+
+    // A model that runs: no notice, and the session's model setting stays.
+    const again = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/start\",\"value\":{\"model\":\"fake/m\",\"fallback\":\"fake/m\"}}}");
+    defer testing.allocator.free(again);
+    try testing.expectEqual(@as(usize, 1), count(again, "\"id\":4,\"result\":{\"rev\""));
+    try testing.expectEqual(@as(usize, 0), count(again, "is not available here"));
+    try testing.expectEqual(@as(usize, 0), count(again, "\"type\":\"settings.updated\""));
+
+    // A value that is not an object is refused.
+    const bad = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/start\",\"value\":\"x\"}}");
+    defer testing.allocator.free(bad);
+    try testing.expectEqual(@as(usize, 1), count(bad, "\"id\":5,\"error\""));
+}
+
+test "runner: x-ymir/start with no model: the fallback runs when the agent cannot run the model that it is set to run" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    var list_agent: ListAgent = .{ .fake = &fixture.fake, .list = &LIST, .selected = "gone/x" };
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .local = names[0], .session = names[1] };
+    options.agent = list_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    const start = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/start\",\"value\":{\"fallback\":\"fake/m\"}}}");
+    defer testing.allocator.free(start);
+    try testing.expectEqual(@as(usize, 1), count(start, "gone/x is not available here: this session runs fake/m"));
+    try testing.expectEqualStrings("\"fake/m\"", layer_value(&runner, .session, "model").?);
+
+    // The idle runner puts the new model in force before session/read shows the agent's model.
+    try testing.expectEqualStrings("", fixture.fake.model.items);
+    const read = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}");
+    defer testing.allocator.free(read);
+    try testing.expectEqualStrings("fake/m", fixture.fake.model.items);
 }
 const plugin_host = @import("../plugin/host.zig");
 

@@ -115,6 +115,30 @@ test "sandbox macos: writes stay in the root" {
     try testing.expect(std.mem.find(u8, hint, "outside the writable trees") != null);
 }
 
+test "sandbox macos: ps runs in the sandbox from the signed copy first on PATH" {
+    var fixture: Fixture = undefined;
+    if (!try fixture.init()) return error.SkipZigTest;
+    defer fixture.deinit();
+    const p = try fixture.profile(.{ .mode = .off });
+
+    // Without the copy Seatbelt refuses /bin/ps (setuid).
+    var plain = try fixture.bash(&p, "ps -o pid= -p $$");
+    defer plain.deinit(testing.allocator);
+    try testing.expect(!plain.end.success());
+
+    try guard.add_ps(&fixture.seatbelt, fixture.arena_state.allocator(), testing.allocator, testing.io, fixture.system.clock(), fixture.home);
+    try testing.expect(fixture.exists("home/Library/Caches/ymir/sandbox-bin/ps"));
+    var copied = try fixture.bash(&p, "command -v ps; ps -o pid= -p $$");
+    defer copied.deinit(testing.allocator);
+    try testing.expect(copied.end.success());
+    try testing.expect(std.mem.find(u8, copied.stdout, "sandbox-bin/ps\n") != null);
+
+    // The second guard finds the copy and makes none.
+    var again = guard.detect(testing.allocator, testing.io, fixture.system.clock(), .seatbelt);
+    try guard.add_ps(&again, fixture.arena_state.allocator(), testing.allocator, testing.io, fixture.system.clock(), fixture.home);
+    try testing.expectEqualStrings(fixture.seatbelt.ps_dir, again.ps_dir);
+}
+
 test "sandbox macos: python, nested bash and a link do not leave the root" {
     var fixture: Fixture = undefined;
     if (!try fixture.init()) return error.SkipZigTest;

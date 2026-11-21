@@ -82,6 +82,9 @@ pub const Guard = struct {
     relay_exe: []const u8 = "",
     /// Why there is no relay, for the status and the warning; empty: the default text.
     relay_why: []const u8 = "",
+    /// Seatbelt: the folder of the signed `ps` copy that goes first on PATH in the sandbox
+    /// (`seatbelt.PS_FOLDER`); empty: none.
+    ps_dir: []const u8 = "",
 
     /// The capabilities a profile gets here: the backend's when it works, else the
     /// pass-through's.
@@ -189,6 +192,47 @@ pub fn detect(gpa: std.mem.Allocator, io: std.Io, clock: Clock, kind: Kind) Guar
     }
 }
 
+/// Seatbelt: sets `guard.ps_dir` to the folder of the signed `ps` copy under `home`, and makes
+/// the copy when it is missing. The folder is allocated in `arena`. Nothing when the copy cannot
+/// be made: a command in the sandbox then finds `/bin/ps`, which Seatbelt refuses to run. Starts
+/// processes, so the caller's thread must not own a loop.
+pub fn add_ps(guard: *Guard, arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, clock: Clock, home: []const u8) error{OutOfMemory}!void {
+    if (builtin.os.tag != .macos) return;
+    if (!guard.available or guard.kind != .seatbelt or home.len == 0) return;
+    var parts: [seatbelt.PS_FOLDER.len + 1][]const u8 = undefined;
+    parts[0] = home;
+    @memcpy(parts[1..], &seatbelt.PS_FOLDER);
+    const dir = try std.fs.path.join(arena, &parts);
+    const ps = try std.fs.path.join(arena, &.{ dir, "ps" });
+    if (file_exists(io, ps)) {
+        guard.ps_dir = dir;
+        return;
+    }
+    std.Io.Dir.cwd().createDirPath(io, dir) catch return;
+    // A private name, then one rename: another process sees no half copy.
+    const temp = try std.fmt.allocPrint(arena, "{s}.{d}", .{ ps, std.c.getpid() });
+    const steps = [_][]const []const u8{
+        &.{ "/usr/bin/install", "-m", "0755", "/bin/ps", temp },
+        &.{ "/usr/bin/codesign", "-s", "-", "-f", temp },
+    };
+    for (steps) |argv| {
+        var output = process.child.run(gpa, io, clock, .{ .argv = argv, .env = &.{} }, 20 * std.time.ns_per_s) catch {
+            std.Io.Dir.cwd().deleteFile(io, temp) catch {};
+            return;
+        };
+        defer output.deinit(gpa);
+        if (!output.end.success()) {
+            std.Io.Dir.cwd().deleteFile(io, temp) catch {};
+            return;
+        }
+    }
+    std.Io.Dir.rename(std.Io.Dir.cwd(), temp, std.Io.Dir.cwd(), ps, io) catch {
+        std.Io.Dir.cwd().deleteFile(io, temp) catch {};
+        return;
+    };
+    guard.ps_dir = dir;
+}
+
 fn file_exists(io: std.Io, path: []const u8) bool {
     _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
     return true;
@@ -272,7 +316,7 @@ pub fn prepare(
     options.limits = profile.limits;
     if (guard.available) {
         options.argv = switch (guard.kind) {
-            .seatbelt => try seatbelt.wrap(arena, &effective, options.argv),
+            .seatbelt => try seatbelt.wrap(arena, &effective, options.argv, guard.ps_dir),
             .bwrap => try bwrap.wrap(arena, guard.probe.?, &effective, options.argv, guard.relay_exe),
             .passthrough => options.argv,
         };

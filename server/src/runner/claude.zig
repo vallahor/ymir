@@ -46,6 +46,15 @@ pub fn backend_of(text: []const u8) error{Backend}!Backend {
 
 /// The provider name the backend reports in its stats.
 pub const PROVIDER = "claude-code";
+/// The context window that the backend reports for each of Claude's models (the app's
+/// CLAUDE_WINDOW).
+pub const WINDOW: i64 = 200_000;
+/// The models that Claude Code runs (`claude-code/<id>`): the aliases of its `--model`.
+pub const MODELS = [_]agent_module.Model{
+    .{ .provider = PROVIDER, .id = "sonnet", .name = "Claude Sonnet (Claude Code)", .context_window = WINDOW },
+    .{ .provider = PROVIDER, .id = "opus", .name = "Claude Opus (Claude Code)", .context_window = WINDOW },
+    .{ .provider = PROVIDER, .id = "haiku", .name = "Claude Haiku (Claude Code)", .context_window = WINDOW },
+};
 pub const MISSING_TEXT = "Claude Code did not start: Claude Code (claude) is not on PATH; install it and log in (claude auth login)";
 const START_FAILED_TEXT = "Claude Code did not start";
 const UNSUPPORTED_TEXT = "Claude Code did not start: this system cannot run the claude child yet";
@@ -163,7 +172,7 @@ pub const BackendAgent = struct {
         }
     }
 
-    const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model, .capture = forward_capture };
+    const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model, .models = forward_models, .usable = forward_usable, .selected = forward_selected, .capture = forward_capture };
 
     fn from(context: *anyopaque) *BackendAgent {
         return @ptrCast(@alignCast(context));
@@ -212,6 +221,30 @@ pub const BackendAgent = struct {
         const backend_agent = from(context);
         try backend_agent.current().select_model(model);
         return backend_agent.refresh();
+    }
+
+    /// A claude-code session lists Claude's models on both routes.
+    fn forward_models(context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const agent_module.Model {
+        const backend_agent = from(context);
+        return switch (backend_agent.backend) {
+            .ymir, .fake => backend_agent.native.models(arena),
+            .@"claude-code" => &MODELS,
+        };
+    }
+
+    fn forward_usable(context: *anyopaque, arena: std.mem.Allocator, model: []const u8) error{OutOfMemory}!bool {
+        const backend_agent = from(context);
+        return switch (backend_agent.backend) {
+            .ymir, .fake => backend_agent.native.usable(arena, model),
+            .@"claude-code" => agent_module.listed(&MODELS, model),
+        };
+    }
+
+    /// The selected model of the agent of the route; empty: the model of its stats.
+    fn forward_selected(context: *anyopaque) []const u8 {
+        const route_agent = from(context).current();
+        const selected_fn = route_agent.vtable.selected orelse return "";
+        return selected_fn(route_agent.context);
     }
 };
 
@@ -262,6 +295,8 @@ pub const ClaudeAgent = struct {
     bypass_off: bool = false,
     mode: ?PermissionMode = null,
     model: std.ArrayList(u8) = .empty,
+    /// The model of Claude's last init line: the one it runs when `model` is empty.
+    init_model: std.ArrayList(u8) = .empty,
     session_id: std.ArrayList(u8) = .empty,
     host: stdio.Host = undefined,
     live: bool = false,
@@ -301,6 +336,7 @@ pub const ClaudeAgent = struct {
         claude.stop_child();
         claude.gpa.free(claude.settings);
         claude.model.deinit(claude.gpa);
+        claude.init_model.deinit(claude.gpa);
         claude.session_id.deinit(claude.gpa);
         claude.pending.deinit(claude.gpa);
         claude.steers.deinit(claude.gpa);
@@ -380,7 +416,8 @@ pub const ClaudeAgent = struct {
 
     fn stats(context: *anyopaque) agent_module.Stats {
         const claude = from(context);
-        return .{ .provider = PROVIDER, .model = claude.model.items };
+        const model = if (claude.model.items.len > 0) claude.model.items else claude.init_model.items;
+        return .{ .provider = PROVIDER, .model = model, .context_window = WINDOW };
     }
 
     fn prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
@@ -650,7 +687,13 @@ pub const ClaudeAgent = struct {
         const object = object_of(value) orelse return;
         const line_type = std.meta.stringToEnum(LineType, string_of(object.get("type")) orelse return) orelse return;
         switch (line_type) {
-            .system => try claude.keep_session(string_of(object.get("session_id")) orelse return),
+            .system => {
+                if (string_of(object.get("model"))) |model| {
+                    claude.init_model.clearRetainingCapacity();
+                    try claude.init_model.appendSlice(claude.gpa, model);
+                }
+                try claude.keep_session(string_of(object.get("session_id")) orelse return);
+            },
             .stream_event => {
                 const event = object_of(object.get("event") orelse return) orelse return;
                 const delta = object_of(event.get("delta") orelse return) orelse return;
