@@ -13,11 +13,16 @@ pub const PROBLEMS_SHOWN: u32 = 8;
 /// The first problems of the tree as one text, or null when there are none. `tool_names` are
 /// the names `tools.NAME` may use.
 pub fn check(arena: Allocator, tree: *const Ast, tool_names: []const []const u8) Allocator.Error!?[]const u8 {
+    return check_from(arena, tree, 0, tool_names);
+}
+
+/// `check` of the nodes from `first` (the statements of a streamed run not run yet).
+pub fn check_from(arena: Allocator, tree: *const Ast, first: u32, tool_names: []const []const u8) Allocator.Error!?[]const u8 {
     var text: std.ArrayList(u8) = .empty;
     var count: u32 = 0;
     const kinds = tree.nodes.items(.kind);
     const lines = tree.nodes.items(.line);
-    for (kinds, 0..) |kind, index| {
+    for (kinds[first..], first..) |kind, index| {
         if (kind != .index) continue;
         const problem = try unknown_tool(arena, tree, @intCast(index), tool_names);
         const message = problem orelse continue;

@@ -17,6 +17,7 @@ const Allocator = std.mem.Allocator;
 const ast_module = @import("../lua/ast.zig");
 const Parser = @import("../lua/parser.zig").Parser;
 const engine = @import("../lua/engine.zig");
+const lua_lexer = @import("../lua/lexer.zig");
 const lua_host = @import("../lua/host.zig");
 const value = @import("../lua/value.zig");
 const eval = @import("../lua/eval.zig");
@@ -130,6 +131,8 @@ const Runner = struct {
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
+    /// The head of an error that ended the run and is no tool's.
+    failure_head: []const u8 = "script error",
 };
 
 /// Runs one script. The result's text and details live in `arena`; nothing else outlives the
@@ -170,6 +173,88 @@ pub fn run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []const u
     };
     if (runner.write_failed) return error.OutOfMemory;
     return report(&runner, end, source);
+}
+
+/// True while a policy layer is set: the statements of a streamed run not run yet wait for the
+/// end of the source and its one pre-run check (stream.zig).
+pub const Hold = struct {
+    context: *anyopaque,
+    check: *const fn (context: *anyopaque) bool,
+};
+
+/// A run whose script streams in. It lives at one address from `stream_run` to `stream_report`:
+/// the run's host points into it.
+pub const Streamed = struct {
+    runner: Runner,
+    end: engine.StreamEnd = .{ .end = .done },
+    hold: ?Hold,
+    /// The tool names of the static check.
+    names: []const []const u8,
+    /// The statements not run yet wait for the end of the source.
+    held: bool = false,
+};
+
+/// Runs a script whose text grows while it runs (engine.zig `run_streamed`): each complete
+/// top-level statement runs at once, after the static check of its nodes. When `hold` says a
+/// policy layer is set, the statements not run yet wait for the end of the source; then
+/// `options.prerun` checks their literal calls once and they run in order. The runner's texts
+/// live in `arena` until `stream_report`.
+pub fn stream_run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: lua_lexer.Source, options: Options, hold: ?Hold, s: *Streamed) Allocator.Error!void {
+    const tools = catalog.list();
+    const names = try arena.alloc([]const u8, tools.len);
+    for (tools, names) |tool, *name| name.* = tool.name;
+    s.* = .{ .runner = .{ .arena = arena, .catalog = catalog, .options = options, .tools = tools }, .hold = hold, .names = names };
+    const host: lua_host.Host = .{ .ctx = &s.runner, .vtable = &HOST_VTABLE };
+    const gate: engine.StreamGate = .{ .context = s, .check = stream_check };
+    s.end = engine.run_streamed(gpa, host, source, .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &s.runner }, gate) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The host's out appends to the arena only: its one failure is no memory.
+        error.WriteFailed => return error.OutOfMemory,
+        // The engine reports a Lua error as an error output.
+        error.LuaError => unreachable,
+    };
+}
+
+/// The checks of a streamed batch: the static check of its nodes, then the hold.
+fn stream_check(context: *anyopaque, batch: engine.StreamGate.Batch) value.Error!engine.StreamGate.Verdict {
+    const s: *Streamed = @ptrCast(@alignCast(context));
+    const arena = s.runner.arena;
+    if (try static_check.check_from(arena, batch.tree, batch.first_node, s.names)) |problems| {
+        s.runner.failure_head = "script error: these statements did not run";
+        return .{ .stop = problems };
+    }
+    if (!s.held) {
+        const hold = s.hold orelse return .run;
+        if (!hold.check(hold.context)) return .run;
+        s.held = true;
+    }
+    if (!batch.last) return .hold;
+    if (s.runner.options.prerun) |check| {
+        const calls = try prerun_module.literal_calls_from(arena, batch.tree, batch.first_node);
+        const refused = try check.check(check.context, arena, calls);
+        if (refused.len > 0) {
+            s.runner.failure_head = "refused: the held statements did not run";
+            return .{ .stop = refused };
+        }
+    }
+    return .run;
+}
+
+/// The result of a streamed run, its texts in `arena`; `source` is the whole script.
+pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocator.Error!Result {
+    const runner = &s.runner;
+    if (runner.write_failed) return error.OutOfMemory;
+    runner.arena = arena;
+    if (s.end.syntax_error) {
+        const body = if (runner.err.len > 0) runner.err else "the script does not parse";
+        if (s.end.statements == 0) {
+            var refused = try refusal(arena, "syntax error: no code ran", body, source.len);
+            refused.text = try with_excerpt(arena, refused.text, source, error_line(body));
+            return refused;
+        }
+        runner.failure_head = "syntax error: the statements before it ran";
+    }
+    return report(runner, s.end.end, source);
 }
 
 /// The result of a script that did not run.
@@ -761,7 +846,7 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
                 try part(&w, arena, try std.fmt.allocPrint(arena, "tool error: {s}", .{runner.failed_tool}), runner.err);
             } else {
                 line = error_line(runner.err);
-                try part(&w, arena, "script error", if (runner.err.len > 0) runner.err else "the script failed");
+                try part(&w, arena, runner.failure_head, if (runner.err.len > 0) runner.err else "the script failed");
                 const quoted = try with_excerpt(arena, "", source, line);
                 try w.appendSlice(arena, quoted);
             }

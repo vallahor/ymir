@@ -205,13 +205,36 @@ pub const StreamEnd = struct {
     syntax_error: bool = false,
 };
 
+/// The check before a batch of streamed statements runs (codemode's static and pre-run checks).
+pub const StreamGate = struct {
+    context: *anyopaque,
+    check: *const fn (context: *anyopaque, batch: Batch) Error!Verdict,
+
+    pub const Batch = struct {
+        /// The parse so far.
+        tree: *const ast.Ast,
+        /// The statements not run yet were parsed into the nodes from this one.
+        first_node: u32,
+        /// No statement comes after these.
+        last: bool,
+    };
+
+    pub const Verdict = union(enum) {
+        run,
+        /// The statements wait; the next check covers them too. Not for the last batch.
+        hold,
+        /// The run ends with this error; the statements that ran keep their effects.
+        stop: []const u8,
+    };
+};
+
 /// Runs a source that grows while it runs (`lexer.Source`). Each complete top-level statement
-/// runs as soon as the parser has it, in one Eval: the main chunk's locals and the globals stay
-/// from one statement to the next. A statement is complete when the token after it is read. A
-/// main-block goto without its label holds its statement and the next ones; a `return` waits
-/// for the end of the source. A syntax error ends the run; the statements that ran keep their
-/// effects. Statements after a `return` that ran are parsed, not run.
-pub fn run_streamed(gpa: Allocator, h: host.Host, source: lexer.Source, options: Options) Error!StreamEnd {
+/// runs as soon as the parser has it and `gate` lets it, in one Eval: the main chunk's locals
+/// and the globals stay from one statement to the next. A statement is complete when the token
+/// after it is read. A main-block goto without its label holds its statement and the next ones;
+/// a `return` waits for the end of the source. A syntax error ends the run; the statements that
+/// ran keep their effects. Statements after a `return` that ran are parsed, not run.
+pub fn run_streamed(gpa: Allocator, h: host.Host, source: lexer.Source, options: Options, gate: ?StreamGate) Error!StreamEnd {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     var guard: MemGuard = .{ .inner = arena_state.allocator(), .limit = MEM_BOUND_FACTOR * options.mem_limit };
@@ -227,7 +250,7 @@ pub fn run_streamed(gpa: Allocator, h: host.Host, source: lexer.Source, options:
     try lib.setup(&ev);
     if (options.setup) |setup| try setup(&ev);
     var s: StreamEnd = .{ .end = .done };
-    stream_main(&ev, &p, source, options.chunk, &s) catch |e| switch (e) {
+    stream_main(&ev, &p, source, options.chunk, gate, &s) catch |e| switch (e) {
         error.LuaError => {
             if (ev.exit_code) |code| {
                 s.end = .{ .exited = code };
@@ -244,7 +267,7 @@ pub fn run_streamed(gpa: Allocator, h: host.Host, source: lexer.Source, options:
 }
 
 /// The parse and the run of the statements, batch by batch.
-fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, chunk: []const u8, s: *StreamEnd) Error!void {
+fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, chunk: []const u8, gate: ?StreamGate, s: *StreamEnd) Error!void {
     if (!try p.stream_begin(source, .{ .chunk = chunk })) return stream_syntax(ev, p, s, false);
     if (p.ast.source.len > ast.SOURCE_MAX) return stream_error(ev, "source exceeds 1 MiB", false);
     const code = try eval_ast.code_open(&ev.o, ev.arena, p.ast);
@@ -253,6 +276,7 @@ fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, chunk: []const u8, s
     const cid = @backingInt(ev.o.funcs.items(.code)[@backingInt(ev.main)]);
     try eval.stream_open(ev, ev.main);
     var returned: ?[]const Value = null;
+    var first_node: u32 = @intCast(p.ast.nodes.len);
     // Each step parses at least one statement or ends: bounded by the source.
     while (true) {
         const step = try p.stream_next();
@@ -263,16 +287,27 @@ fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, chunk: []const u8, s
             return stream_error(ev, m, true);
         }
         try eval_ast.code_grow(&ev.o, ev.arena, &ev.codes.items[cid], p.ast);
+        const last = step == .done;
+        // After a `return` ran, the rest is parsed for its syntax only.
         if (returned == null) {
-            const list = p.stream_statements();
-            const start = s.statements;
-            s.statements = @intCast(list.len);
-            returned = eval.stream_run(ev, list, start, p.stream_slots()) catch |e| {
-                if (e != error.LuaError or ev.unsupported) return e;
-                return eval.stream_fail(ev);
-            };
+            const batch: StreamGate.Batch = .{ .tree = &p.ast, .first_node = first_node, .last = last };
+            const verdict: StreamGate.Verdict = if (gate) |g| try g.check(g.context, batch) else .run;
+            switch (verdict) {
+                .hold => assert(!last),
+                .stop => |message| return stream_error(ev, message, true),
+                .run => {
+                    first_node = @intCast(p.ast.nodes.len);
+                    const list = p.stream_statements();
+                    const start = s.statements;
+                    s.statements = @intCast(list.len);
+                    returned = eval.stream_run(ev, list, start, p.stream_slots()) catch |e| {
+                        if (e != error.LuaError or ev.unsupported) return e;
+                        return eval.stream_fail(ev);
+                    };
+                },
+            }
         }
-        if (step == .done) break;
+        if (last) break;
     }
     const r = try eval.stream_close(ev, returned orelse &.{});
     return finish_values(ev, r);
@@ -402,7 +437,7 @@ fn expect_streamed(text: []const u8, ends: []const usize, expected: []const u8) 
     defer out.deinit();
     var w: host.WriterHost = .{ .text = &out.writer, .console = &out.writer, .err = &out.writer };
     var pieces: Pieces = .{ .text = text, .ends = ends, .out = &out };
-    const end = try run_streamed(testing.allocator, w.host(), .{ .context = &pieces, .more = Pieces.more }, .{});
+    const end = try run_streamed(testing.allocator, w.host(), .{ .context = &pieces, .more = Pieces.more }, .{}, null);
     try testing.expectEqualStrings(expected, out.written());
     pieces.out = undefined;
     return .{ end, pieces };

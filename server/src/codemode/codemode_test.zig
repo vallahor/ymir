@@ -362,6 +362,50 @@ test "codemode stream: a script that does not parse at its end names the reads t
     try testing.expect(std.mem.endsWith(u8, result.text, "\nRead while the arguments streamed (no effect ran): read a.txt"));
 }
 
+/// A script that arrives in pieces: each `more` gives one more piece and notes the calls so far.
+const Pieces = struct {
+    text: []const u8,
+    ends: []const usize,
+    given: usize = 0,
+    fake: *Fake,
+    /// The calls made when piece `i` was asked for.
+    calls_seen: [4]usize = @splat(0),
+
+    fn more(context: *anyopaque, _: usize) []const u8 {
+        const pieces: *Pieces = @ptrCast(@alignCast(context));
+        if (pieces.given == pieces.ends.len) return pieces.text;
+        pieces.calls_seen[pieces.given] = pieces.fake.calls.items.len;
+        pieces.given += 1;
+        return pieces.text[0..pieces.ends[pieces.given - 1]];
+    }
+
+    fn source(pieces: *Pieces) @import("../lua/lexer.zig").Source {
+        return .{ .context = pieces, .more = more };
+    }
+};
+
+test "codemode streamed run: a write runs before the rest arrives; an unknown tool later stops the run" {
+    var r: Run = .init();
+    defer r.deinit();
+    const text = "tools.write{path='b.txt', content='x'}\nprint('one')\ntools.nope{}\n";
+    var pieces: Pieces = .{ .text = text, .ends = &.{ 52, text.len }, .fake = &r.fake };
+    var s: codemode.Streamed = undefined;
+    try codemode.stream_run(testing.allocator, r.arena.allocator(), r.fake.catalog(), pieces.source(), r.opts(), null, &s);
+    const result = try codemode.stream_report(&s, r.arena.allocator(), text);
+    // The write ran before the third line came.
+    try testing.expectEqual(@as(usize, 1), pieces.calls_seen[1]);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expect(result.failed);
+    try testing.expectEqualStrings(
+        \\one
+        \\
+        \\[script error: these statements did not run]
+        \\[string "codemode"]:3: tools.nope is no tool (field 'nope'); the tools: read, write, bash, find, plan
+        \\>    3 | tools.nope{}
+        \\already ran: write b.txt ok
+    , result.text);
+}
+
 test "codemode: same_args leaves out expect, always and nulls, and compares numbers by value" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
