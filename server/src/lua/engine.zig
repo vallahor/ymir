@@ -289,6 +289,7 @@ fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, options: Options, ga
     try eval.stream_open(ev, ev.main);
     var returned: ?[]const Value = null;
     var first_node: u32 = @intCast(p.ast.nodes.len);
+    var captures: StreamCaptures = .{};
     // Each step parses at least one statement or ends: bounded by the source.
     while (true) {
         const step = try p.stream_next();
@@ -312,6 +313,7 @@ fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, options: Options, ga
                     const list = p.stream_statements();
                     const start = s.statements;
                     s.statements = @intCast(list.len);
+                    try captures.update(ev, p);
                     returned = eval.stream_run(ev, list, start, p.stream_slots()) catch |e| {
                         if (e != error.LuaError or ev.unsupported) return e;
                         return eval.stream_fail(ev);
@@ -324,6 +326,36 @@ fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, options: Options, ga
     const r = try eval.stream_close(ev, returned orelse &.{});
     return finish_values(ev, r, options.on_return);
 }
+
+/// The main chunk's locals that ran as plain values. A function of a later batch can capture
+/// such a local: its value then moves to a cell before that batch runs.
+const StreamCaptures = struct {
+    /// Not captured when their statements ran.
+    plain: std.ArrayList(ast.VarId) = .empty,
+    /// The variables of the parse that `plain` has seen.
+    seen: usize = 0,
+
+    fn update(captures: *StreamCaptures, ev: *Eval, p: *const Parser) Error!void {
+        const vars = p.ast.vars.items;
+        var kept: usize = 0;
+        for (captures.plain.items) |v| {
+            if (vars[v].flags.captured) {
+                try eval.stream_capture(ev, @intCast(vars[v].slot));
+            } else {
+                captures.plain.items[kept] = v;
+                kept += 1;
+            }
+        }
+        captures.plain.shrinkRetainingCapacity(kept);
+        // A variable of a nested block is out of scope after its batch: no later function
+        // captures it, so its entry stays plain.
+        for (captures.seen..vars.len) |v| {
+            if (v == 0 or vars[v].proto != p.ast.main or vars[v].flags.captured) continue;
+            try captures.plain.append(ev.arena, @intCast(v));
+        }
+        captures.seen = vars.len;
+    }
+};
 
 /// The parse failed: a syntax error, or the end of a source cut by the host's stop.
 fn stream_syntax(ev: *Eval, p: *const Parser, s: *StreamEnd, open: bool) Error!void {
@@ -400,6 +432,16 @@ test "pcall, error levels, assert and select" {
     try expect_run("error({})", "error: Lua failed\n", 1);
 }
 
+test "pcall of a value that cannot be called returns false and the error; pcall of nothing fails" {
+    try expect_run("print(pcall(nil, 'x'))\nprint(pcall(require, 'x'))\nprint(pcall(42))",
+        \\false attempt to call a nil value
+        \\false attempt to call a nil value
+        \\false attempt to call a number value
+        \\
+    , 0);
+    try expect_run("pcall()", "error: [string \"codemode\"]:1: bad argument #1 to 'pcall' (value expected)\n", 1);
+}
+
 test "metamethods, <close>, goto and xpcall" {
     try expect_run(
         \\local V = {}
@@ -464,6 +506,15 @@ test "a streamed run runs each statement when it is complete and keeps the main 
     // The first statement ran before the second piece came; `local a` waited for `print`.
     try testing.expectEqualStrings("", r[1].seen[0]);
     try testing.expectEqualStrings("one\n", r[1].seen[1]);
+}
+
+test "a streamed run: a function of a later batch captures a local of an earlier one" {
+    const text = "local n = 1\nprint(n)\nlocal function f() n = n + 1 return n end\nprint(f(), n)\n";
+    var r = try expect_streamed(text, &.{ 21, text.len }, "1\n2 2\n");
+    defer r[1].deinit();
+    try testing.expect(r[0].end == .done);
+    // `local n` ran as a plain value before the function that captures it came.
+    try testing.expectEqualStrings("", r[1].seen[1]);
 }
 
 test "a streamed run holds a statement while its goto has no label" {

@@ -1508,6 +1508,17 @@ pub fn stream_run(ev: *Eval, list: []const NodeId, start: usize, nslots: u32) Er
     return chunk_from(ev, list, ev.cur().nodes.items(.line), start, 0);
 }
 
+/// Moves the main chunk's local in `slot` from a plain value to a new cell: a function of a
+/// later batch captures a local that an earlier batch set.
+pub fn stream_capture(ev: *Eval, slot: u32) Error!void {
+    const cs = &ev.cs;
+    assert(cs.frames.len == 1);
+    assert(slot < cs.frames.items(.nslots)[0]);
+    const at = cs.base + slot;
+    const id = try new_cell(ev, cs.slots.items[at]);
+    cs.slots.items[at] = .{ .kind = .nil, .u = .{ .cell = id } };
+}
+
 /// The end of a streamed chunk that returned `ret` (or ran to its end).
 pub fn stream_close(ev: *Eval, ret: []const Value) Error![]const Value {
     defer pop_frame(ev);
