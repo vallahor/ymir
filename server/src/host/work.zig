@@ -496,7 +496,7 @@ fn fork_done(h: *Host, job: *ForkJob) void {
         if (live) host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
         return;
     }
-    if (!live or runners.runner_for(h, job.project, job.session, "", job.cwd) == null) {
+    if (!live or runners.runner_for(h, job.project, job.session, null, job.cwd) == null) {
         // No id went out: nobody can open it.
         std.Io.Dir.cwd().deleteTree(h.io, job.dir) catch {};
         if (live) host.reply_error(h, job.client, job.id, .internal, "the session runner did not start");

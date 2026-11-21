@@ -30,6 +30,8 @@ pub const session_module = @import("../session/session.zig");
 const project = @import("../platform/project.zig");
 pub const paths = @import("../platform/paths.zig");
 pub const process = @import("../process/root.zig");
+/// The agent backends of a session; the tags are the wire names.
+pub const Backend = @import("../runner/claude.zig").Backend;
 pub const Clock = @import("../clock.zig").Clock;
 pub const runners = @import("runners.zig");
 pub const work = @import("work.zig");
@@ -135,8 +137,8 @@ pub const StartRequest = struct {
     loop: *Loop,
     root: []const u8,
     session: []const u8,
-    /// A new session's backend; empty: the session's own.
-    backend: []const u8,
+    /// A new session's backend; null: the session's own.
+    backend: ?Backend,
     /// A new session's working folder below the root; empty: the root.
     cwd: []const u8,
     /// The runner slot's process. A starter that starts a process starts it here, with
@@ -992,7 +994,11 @@ pub fn write_author(h: *Host, w: *std.Io.Writer) std.Io.Writer.Error!void {
 fn client_level(h: *Host, ref: Ref, params: []const Member) void {
     const entry = h.client(ref) orelse return;
     const level = string_member(h, params, "level") orelse "";
-    entry.level = if (std.mem.eql(u8, level, "view")) .view else .drive;
+    // Only view lowers the level; another word gets drive.
+    entry.level = switch (std.meta.stringToEnum(Level, level) orelse .drive) {
+        .view => .view,
+        .mail, .drive, .admin => .drive,
+    };
     var info_buffer: [MEMBERS_MAX]Member = undefined;
     const info = object_members(params, "client_info", &info_buffer);
     const name = string_member(h, info, "name") orelse "";
@@ -1119,7 +1125,7 @@ pub fn session_project(h: *Host, session: []const u8, params: []const Member, kn
 fn runner_for_request(h: *Host, session: []const u8, params: []const Member, known: ?u32) ?u32 {
     if (runners.runner_of(h, session)) |slot| return slot;
     const index = session_project(h, session, params, known) orelse return null;
-    return runners.runner_for(h, index, session, "", "");
+    return runners.runner_for(h, index, session, null, "");
 }
 
 /// params.cwd when it is a folder below root: the session's working folder; empty: the root.
@@ -1137,10 +1143,17 @@ pub fn work_dir(h: *Host, params: []const Member, root: []const u8) []const u8 {
 fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, known: ?u32) void {
     var want = string_member(h, params, "project") orelse "";
     if (known) |index| want = h.projects.items[index].id;
-    const backend = string_member(h, params, "backend") orelse "";
-    if (backend.len > 0 and !std.mem.eql(u8, backend, "ymir") and !std.mem.eql(u8, backend, "claude-code")) {
-        reply_error(h, ref, id, .invalid_params, "backend: ymir or claude-code");
-        return;
+    const backend_text = string_member(h, params, "backend") orelse "";
+    var backend: ?Backend = null;
+    if (backend_text.len > 0) {
+        // The fake backend is for tests only: a client cannot ask for it.
+        backend = switch (std.meta.stringToEnum(Backend, backend_text) orelse .fake) {
+            .ymir, .@"claude-code" => |wanted| wanted,
+            .fake => {
+                reply_error(h, ref, id, .invalid_params, "backend: ymir or claude-code");
+                return;
+            },
+        };
     }
     for (h.projects.items, 0..) |entry, index| {
         if (!std.mem.eql(u8, entry.id, want) and !(want.len == 0 and h.projects.items.len == 1)) continue;
