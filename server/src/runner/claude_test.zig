@@ -508,3 +508,39 @@ test "runner claude: cancel wait: a child that does not end its turn within the 
     try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"data\":{\"text\":\"fake claude: quick again\"}"));
     try testing.expectEqual(@as(usize, 2), starts(&fixture));
 }
+
+test "runner claude: crash warnings: each steer the ended child did not answer gets one warning" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=slow", null);
+    defer fixture.deinit();
+    var runner = try fixture.open(.@"claude-code");
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"work slowly\"}}}");
+    try run_until(&runner, &fixture, "WORKING_1");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"first steer\"},\"mode\":\"steer\"}}");
+    try run_until_steer(&runner, &fixture, "first steer");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"DIE steer\"},\"mode\":\"steer\"}}");
+    try run_turn(&runner);
+    const lines = fixture.out.written();
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"status_line\":\"Claude Code ended before it read this message; send it again: first steer\""));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"status_line\":\"Claude Code ended before it read this message; send it again: DIE steer\""));
+    try testing.expectEqual(@as(usize, 2), count(lines, "send it again"));
+    try testing.expectEqual(@as(usize, 1), count(lines, "{\"status\":\"interrupted\""));
+}
+
+test "runner claude: answered steers: a steer whose result came keeps no warning" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const agent = fixture.claude.agent();
+    try agent.prompt("hi");
+    try agent.steer("more");
+    try testing.expectEqual(@as(u32, 1), fixture.claude.steer_count);
+    // The fake answers the prompt, then the steer: the turn ends after both results.
+    try testing.expectEqualStrings("fake claude: hifake claude: more", try agent_rest(agent, arena_state.allocator()));
+    try testing.expectEqual(@as(u32, 0), fixture.claude.steer_count);
+}

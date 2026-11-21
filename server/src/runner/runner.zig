@@ -814,6 +814,12 @@ pub const Runner = struct {
             .tool_start => |start| try runner.tool_started(start),
             .tool_end => |end| try runner.tool_ended(end),
             .notice => |text| try runner.publish_notice_item(text),
+            .warning => |text| _ = try runner.publish(.@"status.updated", runner.turn.items, null, null, protocol.StatusUpdatedData{
+                .busy = true,
+                .status_line = text,
+                .@"x-ymir/status_key" = "agent",
+                .@"x-ymir/level" = .warning,
+            }, null),
             .failure, .ended => |text| {
                 runner.last_text.clearRetainingCapacity();
                 try runner.last_text.appendSlice(runner.gpa, text);

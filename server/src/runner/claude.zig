@@ -55,6 +55,12 @@ const WRITE_FAILED_TEXT = "Claude Code did not take the input: its stdin is clos
 const LINE_LIMIT_TEXT = "Claude Code sent a line over the size limit";
 const USER_DENIED_TEXT = "the user denied it";
 const INTERRUPTED_TEXT = "the turn was interrupted";
+/// The warning of each steer the child had on its stdin and did not answer when it ended.
+const STEER_LOST_TEXT = "Claude Code ended before it read this message; send it again: ";
+/// The bytes of a steer's text that its warning keeps.
+const STEER_TEXT_BYTES_MAX: u16 = 4096;
+/// The unanswered steers of one turn that get a warning; an older one goes first.
+const STEERS_MAX: u32 = 256;
 /// A cancel waits at most this long for Claude to end its turn, then ends the child.
 pub const INTERRUPT_WAIT_MS: u32 = 2000;
 /// The settings file, beside the session's session.db.
@@ -266,6 +272,12 @@ pub const ClaudeAgent = struct {
     running: bool = false,
     /// User messages sent in this turn whose result has not come.
     outstanding: u32 = 0,
+    /// The steers of this turn that Claude did not answer yet, oldest first: each is a u16
+    /// length (little endian) and its text.
+    steers: std.ArrayList(u8) = .empty,
+    steer_count: u32 = 0,
+    /// Claude answered the prompt of this turn: the next result answers the oldest steer.
+    prompt_answered: bool = false,
     message_open: bool = false,
     /// Outputs of the last read, handed out in order; their texts live in `arena`.
     outputs: std.ArrayList(Output) = .empty,
@@ -286,6 +298,7 @@ pub const ClaudeAgent = struct {
         claude.model.deinit(claude.gpa);
         claude.session_id.deinit(claude.gpa);
         claude.pending.deinit(claude.gpa);
+        claude.steers.deinit(claude.gpa);
         claude.outputs.deinit(claude.gpa);
         claude.ask_request.deinit(claude.gpa);
         claude.ask_call.deinit(claude.gpa);
@@ -370,6 +383,7 @@ pub const ClaudeAgent = struct {
         assert(!claude.running);
         claude.running = true;
         claude.outstanding = 0;
+        claude.clear_steers();
         claude.message_open = false;
         claude.clear_outputs();
         try claude.finish_interrupt();
@@ -391,6 +405,51 @@ pub const ClaudeAgent = struct {
         const claude = from(context);
         if (!claude.running or !claude.live) return;
         try claude.send_user(text);
+        if (claude.live) try claude.keep_steer(text);
+    }
+
+    /// Keeps the start of a steer's text for its warning if the child ends first.
+    fn keep_steer(claude: *ClaudeAgent, text: []const u8) error{OutOfMemory}!void {
+        if (claude.steer_count == STEERS_MAX) claude.drop_steer();
+        const kept: u16 = @intCast(@min(text.len, STEER_TEXT_BYTES_MAX));
+        try claude.steers.ensureUnusedCapacity(claude.gpa, 2 + kept);
+        var length: [2]u8 = undefined;
+        std.mem.writeInt(u16, &length, kept, .little);
+        claude.steers.appendSliceAssumeCapacity(&length);
+        claude.steers.appendSliceAssumeCapacity(text[0..kept]);
+        claude.steer_count += 1;
+    }
+
+    /// The oldest kept steer's text; it stays kept.
+    fn first_steer(claude: *ClaudeAgent) []const u8 {
+        assert(claude.steer_count > 0);
+        const length = std.mem.readInt(u16, claude.steers.items[0..2], .little);
+        return claude.steers.items[2 .. 2 + length];
+    }
+
+    fn drop_steer(claude: *ClaudeAgent) void {
+        if (claude.steer_count == 0) return;
+        const size = 2 + claude.first_steer().len;
+        const rest = claude.steers.items.len - size;
+        std.mem.copyForwards(u8, claude.steers.items[0..rest], claude.steers.items[size..]);
+        claude.steers.shrinkRetainingCapacity(rest);
+        claude.steer_count -= 1;
+    }
+
+    fn clear_steers(claude: *ClaudeAgent) void {
+        claude.steers.clearRetainingCapacity();
+        claude.steer_count = 0;
+        claude.prompt_answered = false;
+    }
+
+    /// The child ended in the turn: one warning for each steer it did not answer, as a new
+    /// child does not have them.
+    fn warn_steers(claude: *ClaudeAgent) error{OutOfMemory}!void {
+        const arena = claude.arena.allocator();
+        while (claude.steer_count > 0) {
+            claude.push(.{ .warning = try std.mem.concat(arena, u8, &.{ STEER_LOST_TEXT, claude.first_steer() }) });
+            claude.drop_steer();
+        }
     }
 
     /// Sends Claude's interrupt control request: Claude ends its turn, and the child stays for
@@ -402,6 +461,7 @@ pub const ClaudeAgent = struct {
         claude.running = false;
         claude.clear_outputs();
         claude.clear_ask();
+        claude.clear_steers();
         if (!claude.live) return true;
         var buffer: [160]u8 = undefined;
         const line = std.fmt.bufPrint(&buffer, "{{\"type\":\"control_request\",\"request_id\":\"ymir-interrupt-{d}\",\"request\":{{\"subtype\":\"interrupt\"}}}}", .{claude.clock.wall_ms()}) catch unreachable;
@@ -537,7 +597,10 @@ pub const ClaudeAgent = struct {
         }
         if (lines == 0 and claude.closed) {
             claude.stop_child();
-            if (claude.running) try claude.outputs.append(claude.gpa, .{ .ended = ENDED_TEXT });
+            if (claude.running) {
+                try claude.warn_steers();
+                try claude.outputs.append(claude.gpa, .{ .ended = ENDED_TEXT });
+            }
         }
     }
 
@@ -597,6 +660,8 @@ pub const ClaudeAgent = struct {
             .user => try claude.tool_results(arena, object),
             .result => {
                 claude.outstanding -|= 1;
+                // Claude answers in order: the prompt first, then each steer.
+                if (claude.prompt_answered) claude.drop_steer() else claude.prompt_answered = true;
                 if (object.get("is_error")) |flag| if (flag == .bool and flag.bool) {
                     const text = string_of(object.get("result")) orelse string_of(object.get("subtype")) orelse "Claude Code failed";
                     claude.push(.{ .failure = text });

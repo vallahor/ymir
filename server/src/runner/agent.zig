@@ -39,6 +39,8 @@ pub const Output = union(enum) {
     /// The agent's own message in the user role (a policy change): it is in the agent's
     /// history, and the runner stores it as a session item. Valid until the next call.
     notice: []const u8,
+    /// A warning for the user; the turn goes on. Valid until the next call.
+    warning: []const u8,
 };
 
 pub const ToolStart = struct {
