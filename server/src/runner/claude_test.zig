@@ -380,6 +380,20 @@ test "runner claude: route child: without a claude-subscription provider plugin 
     try testing.expect(count(lines, "\"text\":\"fake claude: hi\"") >= 1 and count(lines, "fake reply") == 0);
 }
 
+test "runner claude: route provider: the child route's session provider is claude-code" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var fake: agent_module.FakeAgent = .init(testing.allocator);
+    defer fake.deinit();
+    var registry: plugin_registry.Registry = .init(testing.allocator, &.{});
+    defer registry.deinit();
+    var backend_agent: claude_module.BackendAgent = .{ .backend = .@"claude-code", .native = fake.agent(), .claude = &fixture.claude, .registry = &registry };
+    try backend_agent.refresh();
+    try testing.expectEqualStrings("claude-code", backend_agent.agent().stats().provider);
+}
+
 const ROUTE_MANIFEST = "{\"id\":\"claude-route\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
 /// A provider plugin with the claude-subscription strategy.
 const ROUTE_ENTRY =

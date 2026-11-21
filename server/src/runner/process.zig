@@ -1571,6 +1571,20 @@ test "runner process: claude-code/<model> takes the claude-subscription provider
     try testing.expectEqualStrings("opus", models.agent().stats().model);
 }
 
+test "runner process: claude-code native route: the session's provider is claude-subscription" {
+    const testing = std.testing;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var registry: plugin.registry.Registry = .init(testing.allocator, &.{});
+    defer registry.deinit();
+    try publish_provider(&registry, .{ .id = "claude-subscription", .wire = .anthropic, .base = "https://api.anthropic.com/v1", .credential_strategy = .@"claude-subscription", .override = true });
+    var models = plugin_models(&env, &clock, &registry);
+    defer models.deinit();
+    try models.agent().select_model("claude-code/opus");
+    try testing.expectEqualStrings("claude-subscription", models.agent().stats().provider);
+}
+
 /// Serves `count` HTTP requests with `ok`.
 fn http_serve(server: *std.Io.net.Server, io: std.Io, count: u32) void {
     for (0..count) |_| {
