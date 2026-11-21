@@ -45,6 +45,7 @@ const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
 const worker_db = @import("../workers/db.zig");
 const oracle_module = @import("../workers/oracle.zig");
 const oracle_seed = @import("oracle_seed.zig");
+const skills_module = @import("skills.zig");
 
 pub const Agent = agent_module.Agent;
 const claude_module = @import("claude.zig");
@@ -135,6 +136,8 @@ pub const Options = struct {
     /// The backend that session/create named; null: none (ymir). A session keeps the backend of
     /// its first open.
     backend: ?Backend = null,
+    /// The user's home folder: commands/list lists its skills too. Empty: none.
+    home: []const u8 = "",
     /// The limit asked after each model call of the session; null: none (a worker run, whose
     /// usage the host's limit route decides on).
     limit: ?limit_module.Hook = null,
@@ -200,6 +203,7 @@ pub const Runner = struct {
     session_id: []u8,
     root: []u8,
     work: []u8,
+    home: []u8,
     /// The project id from `<root>/.ymir/local/project.json`; empty when the project has none.
     project_id: []u8,
     settings_files: files.Files,
@@ -332,6 +336,7 @@ pub const Runner = struct {
             .session_id = session_id,
             .root = root,
             .work = &.{},
+            .home = &.{},
             .project_id = project_id,
             .settings_files = .{},
             .settings_arena = .init(gpa),
@@ -358,6 +363,8 @@ pub const Runner = struct {
         }
         runner.work = try runner.settle_folders(options.launch_folder);
         errdefer gpa.free(runner.work);
+        runner.home = try gpa.dupe(u8, options.home);
+        errdefer gpa.free(runner.home);
         runner.backend = try runner.settle_backend(options.backend);
         runner.turns = runner.count_turns() catch return error.Session;
         runner.end_stale_turn() catch |err| switch (err) {
@@ -563,6 +570,7 @@ pub const Runner = struct {
         runner.gpa.free(runner.session_id);
         runner.gpa.free(runner.root);
         runner.gpa.free(runner.work);
+        runner.gpa.free(runner.home);
         runner.gpa.free(runner.project_id);
         runner.* = undefined;
     }
@@ -2065,7 +2073,7 @@ pub const Runner = struct {
         try runner.reply(message.id, protocol.ModelListResult{ .models = models.items });
     }
 
-    /// commands/list: the runner's own commands. This runner has no skills.
+    /// commands/list: the runner's own commands and the skills that the session sees.
     fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
         const commands = [_]protocol.CommandInfo{.{
@@ -2073,7 +2081,8 @@ pub const Runner = struct {
             .description = "Set the session's security mode: read-only, ask, auto or full",
             .source = "extension",
         }};
-        try runner.reply(message.id, protocol.CommandsListResult{ .commands = &commands });
+        const skills = try skills_module.list(arena, runner.io, runner.work, runner.home);
+        try runner.reply(message.id, protocol.CommandsListResult{ .commands = &commands, .skills = skills });
     }
 
     const Stored = union(enum) {

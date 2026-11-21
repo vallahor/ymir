@@ -496,6 +496,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .db_path = session_db,
         .plugins = &plugins,
         .backend = backend,
+        .home = folders.home,
         .limit = if (worker_run == null) limit_route.hook() else null,
     }) catch |err| {
         var holder: u32 = 0;

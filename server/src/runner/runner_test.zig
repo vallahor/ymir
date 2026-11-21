@@ -1149,9 +1149,12 @@ const ListAgent = struct {
 
 const LIST = [_]agent_seam.Model{.{ .provider = "fake", .id = "m", .name = "m" }};
 
-test "runner: model/list lists the agent's models; commands/list lists the mode command and no skills" {
+test "runner: model/list lists the agent's models; commands/list lists the mode command and the project's skills" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, ".git");
+    try fixture.tmp.dir.createDirPath(testing.io, ".ymir/skills/probe-skill");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/skills/probe-skill/SKILL.md", .data = "---\nname: probe-skill\ndescription: a probe skill\n---\nBODY\n" });
     var list_agent: ListAgent = .{ .fake = &fixture.fake, .list = &LIST };
     var options = fixture.options(fixture.root, null);
     options.agent = list_agent.agent();
@@ -1165,7 +1168,9 @@ test "runner: model/list lists the agent's models; commands/list lists the mode 
     const commands = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"commands/list\",\"params\":{\"session\":\"s_1\"}}");
     defer testing.allocator.free(commands);
     try testing.expectEqual(@as(usize, 1), count(commands, "\"id\":2,\"result\":{\"commands\":[{\"name\":\"ymir-mode\""));
-    try testing.expectEqual(@as(usize, 0), count(commands, "skills"));
+    const skill = try std.fmt.allocPrint(testing.allocator, "\"skills\":[{{\"name\":\"probe-skill\",\"description\":\"a probe skill\",\"path\":\"{s}/.ymir/skills/probe-skill/SKILL.md\",\"on\":true}}]", .{fixture.root});
+    defer testing.allocator.free(skill);
+    try testing.expectEqual(@as(usize, 1), count(commands, skill));
 }
 
 test "runner: x-ymir/start runs the fallback with a warning when the model cannot run; the session keeps it; the value is in no file and no event" {
