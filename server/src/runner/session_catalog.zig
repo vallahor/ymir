@@ -180,6 +180,7 @@ pub const SessionCatalog = struct {
         // The coordination owns its layer: its deinit frees it.
         const top = if (inputs.coordination) |coordination| try coordination.catalog(inner) else inner;
         session.codemode = .{ .gpa = gpa, .io = io, .catalog = top, .gate = inputs.gate, .mode = inputs.stream_mode };
+        if (inputs.coordination) |coordination| session.codemode.coordination = coordination.helpers();
         if (inputs.policy) |policy| {
             session.policy_hooks = .{ .gate = policy };
             session.codemode.prerun = session.policy_hooks.prerun();

@@ -6,6 +6,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const catalog_module = @import("../codemode/catalog.zig");
+const helpers_module = @import("../codemode/helpers.zig");
 const clock_module = @import("../clock.zig");
 const store = @import("../store/store.zig");
 const db_module = @import("../workers/db.zig");
@@ -86,6 +87,68 @@ pub const Coordination = struct {
         coordination.coord = try .init(coordination.gpa, inner, &coordination.coordinator);
         coordination.coord_ready = true;
         return coordination.coord.catalog();
+    }
+
+    /// The codemode coordination helpers (claim{}, ...) of this caller.
+    pub fn helpers(coordination: *Coordination) helpers_module.Coordination {
+        return .{ .context = coordination, .call = helper_call };
+    }
+
+    fn helper_call(context: *anyopaque, arena: Allocator, helper: helpers_module.Helper, args_json: []const u8) Allocator.Error!catalog_module.Result {
+        const coordination: *Coordination = @ptrCast(@alignCast(context));
+        return switch (helper) {
+            .claim => coordination.claim(arena, args_json),
+            else => .{ .text = try std.fmt.allocPrint(arena, "{t}: not available in this server yet", .{helper}), .failed = true },
+        };
+    }
+
+    const ClaimArgs = struct { paths: []const []const u8, note: []const u8 = "", release: bool = false };
+    const Held = struct { path: []const u8, by: []const u8 };
+
+    /// Takes each path for the caller, or releases them (release=true). A path that another
+    /// run holds is not taken: the call fails and names the holder; the other paths are taken.
+    fn claim(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
+        const caller = coordination.coordinator.caller;
+        switch (caller.role) {
+            .consultant => return .{ .text = "claim refused: a consultant reads only", .failed = true },
+            .oracle => return .{ .text = "claim refused: an oracle only answers the workers' calls", .failed = true },
+            .main, .worker, .reviewer => {},
+        }
+        const args = std.json.parseFromSliceLeaky(ClaimArgs, arena, args_json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .text = try std.fmt.allocPrint(arena, "claim refused: bad arguments ({t}); claim{{paths={{\"src/a.zig\"}}, note?, release?}}", .{err}), .failed = true },
+        };
+        if (args.paths.len == 0) return .{ .text = "claim needs paths: claim{paths={\"src/a.zig\"}}", .failed = true };
+        if (args.release) {
+            var released: u32 = 0;
+            for (args.paths) |path| released += db_module.claim_release(coordination.db, caller.id, path) catch |err| return claim_failed(arena, err);
+            return .{ .text = try std.fmt.allocPrint(arena, "released {d} of {d} claims", .{ released, args.paths.len }) };
+        }
+        const now = coordination.clock.wall_ms();
+        var claimed: std.ArrayList([]const u8) = .empty;
+        var held: std.ArrayList(Held) = .empty;
+        for (args.paths) |path| {
+            switch (db_module.claim_take(coordination.db, arena, caller.id, path, args.note, now) catch |err| return claim_failed(arena, err)) {
+                .taken => try claimed.append(arena, path),
+                .held => |by| try held.append(arena, .{ .path = path, .by = by }),
+            }
+        }
+        var text: std.Io.Writer.Allocating = .init(arena);
+        if (claimed.items.len > 0) {
+            text.writer.writeAll("claimed ") catch return error.OutOfMemory;
+            for (claimed.items, 0..) |path, index| text.writer.print("{s}{s}", .{ if (index > 0) ", " else "", path }) catch return error.OutOfMemory;
+        }
+        for (held.items) |one| text.writer.print("{s}busy: {s} held by {s}", .{ if (text.written().len > 0) "\n" else "", one.path, one.by }) catch return error.OutOfMemory;
+        return .{
+            .text = text.written(),
+            .details_json = try std.json.Stringify.valueAlloc(arena, .{ .claimed = claimed.items, .held = held.items, .text = text.written() }, .{}),
+            .failed = held.items.len > 0,
+        };
+    }
+
+    fn claim_failed(arena: Allocator, err: anyerror) Allocator.Error!catalog_module.Result {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{ .text = try std.fmt.allocPrint(arena, "claim failed: {t}", .{err}), .failed = true };
     }
 
     /// Waits for a ring of the caller's bell: the host rings it when a row for it changes.

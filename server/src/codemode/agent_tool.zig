@@ -8,6 +8,7 @@ const types = @import("../providers/types.zig");
 const agent_tools = @import("../agent/tools.zig");
 const seam = @import("../runner/agent.zig");
 const codemode = @import("codemode.zig");
+const helpers = @import("helpers.zig");
 const catalog_module = @import("catalog.zig");
 const stream_module = @import("stream.zig");
 const harness_catalog = @import("../harness/catalog.zig");
@@ -46,6 +47,8 @@ pub const AgentTool = struct {
     mode: stream_module.Mode = .on,
     /// Says whether a policy layer is set; null: none.
     probe: ?stream_module.Probe = null,
+    /// The coordination helpers of the run's caller; null: they raise "not available".
+    coordination: ?helpers.Coordination = null,
     /// The calls whose arguments stream. The agent sends the deltas of one answer before it
     /// runs the answer's calls, on one thread at a time: no lock.
     streams: [STREAMS_MAX]Streaming = @splat(.{}),
@@ -108,6 +111,7 @@ pub const AgentTool = struct {
             .gate = .{ .context = tool, .check = gate_check },
             .prerun = tool.prerun,
             .probe = tool.probe,
+            .coordination = tool.coordination,
         };
         pick.stream = stream_module.Stream.create(tool.gpa, tool.io, tool.catalog, config) catch return null;
         @memcpy(pick.id[0..id.len], id);
@@ -148,6 +152,7 @@ pub const AgentTool = struct {
             .stop = stop,
             .prerun = tool.prerun,
             .gate = .{ .context = tool, .check = gate_check },
+            .coordination = tool.coordination,
             .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
         }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
         return .{ .text = result.text, .is_error = result.failed };

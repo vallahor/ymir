@@ -61,6 +61,7 @@ pub const Helper = enum {
     close,
     review,
     msg,
+    claim,
     query,
     me,
     parent,
@@ -71,7 +72,7 @@ pub const Helper = enum {
 };
 
 /// The coordination helpers: each calls `Coordination.call`.
-pub const COORDINATION = [_]Helper{ .wait, .start, .plan, .close, .review, .msg, .query, .me, .parent, .children, .siblings, .db, .transcript };
+pub const COORDINATION = [_]Helper{ .wait, .start, .plan, .close, .review, .msg, .claim, .query, .me, .parent, .children, .siblings, .db, .transcript };
 
 pub fn is_coordination(helper: Helper) bool {
     for (COORDINATION) |c| {
@@ -123,6 +124,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .close = .{ .fields = &.{ "step", "checks", "plan" }, .usage = "close{step, checks}", .returns = "{text}" },
     .review = .{ .fields = &.{ "verdict", "text", "step", "plan" }, .usage = "review{verdict, text, step?}", .returns = "{text}" },
     .msg = .{ .fields = &.{ "to", "text", "call", "reply", "urgent" }, .usage = "msg{to?, text, call?, reply?, urgent?}", .returns = "{id, state}" },
+    .claim = .{ .fields = &.{ "paths", "note", "release" }, .usage = "claim{paths={\"src/a.zig\"}, note?, release?}", .returns = "{claimed, held, text}" },
     .query = .{ .fields = &.{ "from", "where", "select", "limit" }, .usage = "query{from, where?, select?, limit?}", .returns = "{rows, count, more, text}" },
     .me = .{ .fields = &.{}, .usage = "me()", .returns = "this run" },
     .parent = .{ .fields = &.{}, .usage = "parent()", .returns = "the parent run" },
@@ -137,8 +139,8 @@ pub fn helper_of(name: []const u8) ?Helper {
     return std.meta.stringToEnum(Helper, name);
 }
 
-/// The coordination calls of a server: the run, plan and mail helpers. The Zig server has no
-/// coordinator yet; without it each of these helpers raises "not available in this server yet".
+/// The coordination calls of a server: the run, plan, mail and claim helpers. A run without
+/// one (no project coordination) raises "not available in this server yet" for each helper.
 pub const Coordination = struct {
     context: *anyopaque,
     call: *const fn (context: *anyopaque, arena: Allocator, helper: Helper, args_json: []const u8) Allocator.Error!catalog_module.Result,
@@ -268,6 +270,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .close = null,
     .review = null,
     .msg = null,
+    .claim = null,
     .query = null,
     .me = null,
     .parent = null,
