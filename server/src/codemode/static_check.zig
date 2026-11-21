@@ -81,6 +81,7 @@ fn unknown_field(arena: Allocator, tree: *const Ast, id: u32) Allocator.Error!?[
         if (key_node.kind != .string) continue;
         const field = tree.str_text(@intCast(key_node.v));
         if (helpers.is_field(helper, field) or helpers.is_alias(helper, field)) continue;
+        if (helpers.is_coordination(helper) and tool_fields.is_option(field)) continue;
         if (tool_fields.typo_of(field, fields, &.{}, true).len > 0) continue;
         return try std.fmt.allocPrint(arena, "{s}: unknown field {s}; fields: {s}", .{ @tagName(helper), field, try std.mem.join(arena, ", ", fields) });
     }

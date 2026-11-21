@@ -114,7 +114,7 @@ pub const Coordination = struct {
             .oracle => return .{ .text = "claim refused: an oracle only answers the workers' calls", .failed = true },
             .main, .worker, .reviewer => {},
         }
-        const args = std.json.parseFromSliceLeaky(ClaimArgs, arena, args_json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        const args = std.json.parseFromSliceLeaky(ClaimArgs, arena, args_json, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .{ .text = try std.fmt.allocPrint(arena, "claim refused: bad arguments ({t}); {s}", .{ err, helpers_module.CLAIM_USAGE }), .failed = true },
         };

@@ -600,7 +600,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     const link = runner.options.coordination orelse {
         return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "{s}: not available in this server yet", .{name}));
     };
-    var fields = lib.arg(args, 0);
+    var fields = try helpers.coordination_fields(ev, helper, lib.arg(args, 0));
     if (helper == .claim) fields = try helpers.claim_args(ev, fields) orelse return eval.throw_at_caller(ev, helpers.CLAIM_USAGE);
     const args_json = if (fields.kind == .nil) "{}" else try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, fields, 0)}));
     const result = try link.call(link.context, ev.arena, helper, args_json);

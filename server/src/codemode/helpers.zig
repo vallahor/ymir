@@ -138,18 +138,18 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .await = .{ .fields = null, .usage = "await(v)", .returns = "v, or the value of v() when v is a function" },
     .outcome = .{ .fields = null, .usage = "outcome()", .returns = "the details of the last call, null without details, nil before any call" },
     .wait = .{ .fields = &.{ "ids", "mail", "seconds" }, .usage = "wait{ids?, mail?, seconds?}", .returns = "the runs or mail that ended the wait" },
-    .start = .{ .fields = &.{ "task", "step", "of", "scout", "scout_skip" }, .usage = "start{task, step?, of?, scout or scout_skip}", .returns = "{run, text}" },
+    .start = .{ .fields = &.{ "task", "step", "of", "scout", "scout_skip", "plan", "name", "model", "effort", "worktree", "lessons" }, .usage = "start{task, step?, of?, scout or scout_skip}", .returns = "{run, text}" },
     .plan = .{ .fields = &.{ "title", "summary", "steps", "plan", "step", "state", "brief" }, .usage = "plan{title, steps} or plan{step=N, state?, brief?}", .returns = "{plan, text}" },
-    .close = .{ .fields = &.{ "step", "checks", "plan" }, .usage = "close{step, checks}", .returns = "{text}" },
+    .close = .{ .fields = &.{ "step", "checks", "brief", "plan" }, .usage = "close{step, checks}", .returns = "{text}" },
     .review = .{ .fields = &.{ "verdict", "text", "step", "plan" }, .usage = "review{verdict, text, step?}", .returns = "{text}" },
     .msg = .{ .fields = &.{ "to", "text", "call", "reply", "urgent" }, .usage = "msg{to?, text, call?, reply?, urgent?}", .returns = "{id, state}" },
-    .query = .{ .fields = &.{ "from", "where", "select", "limit" }, .usage = "query{from, where?, select?, limit?}", .returns = "{rows, count, more, text}" },
+    .query = .{ .fields = &.{ "from", "where", "select", "order", "limit", "count", "group", "of" }, .usage = "query{from, where?, select?, limit?}", .returns = "{rows, count, more, text}" },
     .me = .{ .fields = &.{}, .usage = "me()", .returns = "this run" },
     .parent = .{ .fields = &.{}, .usage = "parent()", .returns = "the parent run" },
     .children = .{ .fields = &.{}, .usage = "children()", .returns = "the child runs" },
     .siblings = .{ .fields = &.{}, .usage = "siblings()", .returns = "the sibling runs" },
-    .db = .{ .fields = &.{ "name", "sql" }, .usage = "db{name?, sql}", .returns = "{rows, columns, text}" },
-    .transcript = .{ .fields = &.{"id"}, .usage = "transcript{id}", .returns = "{messages, text}" },
+    .db = .{ .fields = &.{ "name", "sql", "args", "limit", "schema" }, .usage = "db{name?, sql}", .returns = "{rows, columns, text}" },
+    .transcript = .{ .fields = &.{ "id", "role", "tool", "grep", "from", "last", "limit" }, .usage = "transcript{id}", .returns = "{messages, text}" },
     .claim = .{ .fields = &.{ "paths", "priority" }, .usage = CLAIM_USAGE, .returns = "true; a busy path raises" },
 });
 
@@ -374,6 +374,88 @@ pub fn exit_line_text(arena: Allocator, path: []const u8) Allocator.Error![]cons
     return std.fmt.allocPrint(arena, "read_all({s}): this is the last line of a tools.bash result (its exit and time), not a path: skip lines that start with \"[exit \"", .{path});
 }
 
+/// The table of named arguments of a helper: every key is one of its fields (or expect). A key that
+/// is a typo of a field not given is taken as that field (pth as path), in a copy; the other
+/// keys are the problems of one error, as the field check of a tool call names them.
+pub fn check_named(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailure!TableId {
+    const fields = SPECS.get(helper).fields.?;
+    if (!is_table(ev, t)) return fail_at(ev, from_lua, "{s}{{...}}: give a table with fields {s}", .{ @tagName(helper), FIELD_TEXT.get(helper) });
+    var unknown: [FIELDS_MAX][]const u8 = undefined;
+    var unknown_count: usize = 0;
+    var key = NIL;
+    // A table has fewer than 2^32 keys: the loop ends at its last one.
+    while (value.table_next(&ev.o, t.u.t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.k.kind != .string) {
+            return fail_at(ev, from_lua, "{s}: every argument needs a name, as in {{{s}=...}}; fields: {s}", .{ @tagName(helper), fields[0], FIELD_TEXT.get(helper) });
+        }
+        const k = value.as_str(&ev.o, next.k);
+        if (is_field(helper, k)) continue;
+        if (unknown_count == FIELDS_MAX) return fail_at(ev, from_lua, "{s}: more than {d} unknown fields; fields: {s}", .{ @tagName(helper), FIELDS_MAX, FIELD_TEXT.get(helper) });
+        unknown[unknown_count] = try ev.arena.dupe(u8, k);
+        unknown_count += 1;
+    }
+    if (unknown_count == 0) return t.u.t;
+    std.mem.sort([]const u8, unknown[0..unknown_count], {}, text_less);
+    var taken: [FIELDS_MAX]struct { key: []const u8, field: []const u8 } = undefined;
+    var taken_count: usize = 0;
+    var problems: std.ArrayList([]const u8) = .empty;
+    for (unknown[0..unknown_count]) |k| {
+        const field = tool_fields.typo_of(k, fields, &.{}, true);
+        const given = field.len > 0 and (get(ev, t.u.t, field).kind != .nil or for (taken[0..taken_count]) |x| {
+            if (std.mem.eql(u8, x.field, field)) break true;
+        } else false);
+        if (field.len > 0 and !given) {
+            taken[taken_count] = .{ .key = k, .field = field };
+            taken_count += 1;
+        } else if (field.len > 0) {
+            try problems.append(ev.arena, try std.fmt.allocPrint(ev.arena, "unknown field {s} (did you mean {s}? it is given too)", .{ k, field }));
+        } else {
+            try problems.append(ev.arena, try std.fmt.allocPrint(ev.arena, "unknown field {s}", .{k}));
+        }
+    }
+    if (problems.items.len > 0) return fail_at(ev, from_lua, "{s}: {s}; fields: {s}", .{ @tagName(helper), try std.mem.join(ev.arena, "; ", problems.items), FIELD_TEXT.get(helper) });
+    const copy = try new_table(ev);
+    key = NIL;
+    while (value.table_next(&ev.o, t.u.t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        const k = value.as_str(&ev.o, next.k);
+        const name_of = for (taken[0..taken_count]) |x| {
+            if (std.mem.eql(u8, x.key, k)) break x.field;
+        } else k;
+        try put(ev, copy, name_of, next.v);
+    }
+    return copy;
+}
+
+/// A helper's error: at the line of the Lua call (from_lua), as error(msg, 2) does, else
+/// without a position.
+fn fail_at(ev: *Eval, from_lua: bool, comptime format: []const u8, args: anytype) LuaFailure {
+    const msg = try std.fmt.allocPrint(ev.arena, format, args);
+    return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
+}
+
+/// The named argument table of a coordination helper, as it goes to the Coordination
+/// interface: without the call options (expect, always), then through `check_named`. A value
+/// that is no table, and claim's list of paths, go as they are.
+pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
+    assert(is_coordination(helper));
+    if (!is_table(ev, given)) return given;
+    if (helper == .claim and at(ev, given.u.t, 1).kind != .nil) return given;
+    const copy = try new_table(ev);
+    var key = NIL;
+    // A table has fewer than 2^32 keys: the loop ends at its last one.
+    while (value.table_next(&ev.o, given.u.t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.k.kind == .string and tool_fields.is_option(value.as_str(&ev.o, next.k))) continue;
+        try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
+    }
+    return value.table_value(try check_named(ev, helper, value.table_value(copy), true));
+}
+
 /// One call of a native helper.
 const Call = struct {
     ev: *Eval,
@@ -440,61 +522,10 @@ const Call = struct {
         return if (r.len > 0) r[0] else NIL;
     }
 
-    /// The table of named arguments: every key is a field of the helper (or expect). A key that
-    /// is a typo of a field not given is taken as that field (pth as path), in a copy; the other
-    /// keys are the problems of one error, as the field check of a tool call names them.
+    /// The table of named arguments: every key is a field of the helper (or expect), as
+    /// `check_named` checks it.
     fn named(c: Call, t: Value) LuaFailure!TableId {
-        const ev = c.ev;
-        const fields = SPECS.get(c.helper).fields.?;
-        if (!is_table(ev, t)) return c.failf("{s}{{...}}: give a table with fields {s}", .{ c.name(), FIELD_TEXT.get(c.helper) });
-        var unknown: [FIELDS_MAX][]const u8 = undefined;
-        var unknown_count: usize = 0;
-        var key = NIL;
-        // A table has fewer than 2^32 keys: the loop ends at its last one.
-        while (value.table_next(&ev.o, t.u.t, key)) |next| {
-            if (next.k.kind == .nil) break;
-            key = next.k;
-            if (next.k.kind != .string) {
-                return c.failf("{s}: every argument needs a name, as in {{{s}=...}}; fields: {s}", .{ c.name(), fields[0], FIELD_TEXT.get(c.helper) });
-            }
-            const k = value.as_str(&ev.o, next.k);
-            if (is_field(c.helper, k)) continue;
-            if (unknown_count == FIELDS_MAX) return c.failf("{s}: more than {d} unknown fields; fields: {s}", .{ c.name(), FIELDS_MAX, FIELD_TEXT.get(c.helper) });
-            unknown[unknown_count] = try ev.arena.dupe(u8, k);
-            unknown_count += 1;
-        }
-        if (unknown_count == 0) return t.u.t;
-        std.mem.sort([]const u8, unknown[0..unknown_count], {}, text_less);
-        var taken: [FIELDS_MAX]struct { key: []const u8, field: []const u8 } = undefined;
-        var taken_count: usize = 0;
-        var problems: std.ArrayList([]const u8) = .empty;
-        for (unknown[0..unknown_count]) |k| {
-            const field = tool_fields.typo_of(k, fields, &.{}, true);
-            const given = field.len > 0 and (get(ev, t.u.t, field).kind != .nil or for (taken[0..taken_count]) |x| {
-                if (std.mem.eql(u8, x.field, field)) break true;
-            } else false);
-            if (field.len > 0 and !given) {
-                taken[taken_count] = .{ .key = k, .field = field };
-                taken_count += 1;
-            } else if (field.len > 0) {
-                try problems.append(ev.arena, try std.fmt.allocPrint(ev.arena, "unknown field {s} (did you mean {s}? it is given too)", .{ k, field }));
-            } else {
-                try problems.append(ev.arena, try std.fmt.allocPrint(ev.arena, "unknown field {s}", .{k}));
-            }
-        }
-        if (problems.items.len > 0) return c.failf("{s}: {s}; fields: {s}", .{ c.name(), try std.mem.join(ev.arena, "; ", problems.items), FIELD_TEXT.get(c.helper) });
-        const copy = try new_table(ev);
-        key = NIL;
-        while (value.table_next(&ev.o, t.u.t, key)) |next| {
-            if (next.k.kind == .nil) break;
-            key = next.k;
-            const k = value.as_str(&ev.o, next.k);
-            const name_of = for (taken[0..taken_count]) |x| {
-                if (std.mem.eql(u8, x.key, k)) break x.field;
-            } else k;
-            try put(ev, copy, name_of, next.v);
-        }
-        return copy;
+        return check_named(c.ev, c.helper, t, c.from_lua);
     }
 
     fn required(c: Call, t: TableId, field: []const u8) LuaFailure!Value {

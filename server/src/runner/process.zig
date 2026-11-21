@@ -1972,7 +1972,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     try testing.expect(std.mem.find(u8, output, "fake hover at 0:3") != null);
 }
 
-test "runner process: claim{} in a worker's codemode call takes the claim row through the session catalog" {
+test "runner process: claim{} in a worker's codemode call takes the claim rows through the session catalog, after the field check" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -2035,7 +2035,14 @@ test "runner process: claim{} in a worker's codemode call takes the claim row th
     });
     defer session_catalog.deinit();
 
-    const replies = [_]fake.Reply{ .{ .script = .{ .tool = "return tostring(claim{paths={\"a\"}})", .tool_name = "codemode", .tool_arg = "code", .text = "done" } }, .{ .script = .{ .text = "done" } } };
+    const SCRIPT =
+        \\local a = tostring(claim{pths={'a'}})
+        \\local t = {paths={'b'}} t.zz = 1
+        \\local ok, e = pcall(claim, t)
+        \\local c = tostring(claim{paths={'c'}, expect='any', always=true})
+        \\return a .. '|' .. tostring(e) .. '|' .. c
+    ;
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = SCRIPT, .tool_name = "codemode", .tool_arg = "code", .text = "done" } }, .{ .script = .{ .text = "done" } } };
     var provider = try fake.Server.init(io, 0, &replies);
     defer provider.deinit(io, gpa);
     var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
@@ -2077,13 +2084,17 @@ test "runner process: claim{} in a worker's codemode call takes the claim row th
     const output = result_text.?;
     errdefer std.debug.print("codemode output:\n{s}\n", .{output});
     try testing.expect(!result_error);
-    try testing.expectEqualStrings("true", output);
-    // The worker owns one claim row in project.db.
-    var statement = try coordination.db.prepare("SELECT owner, pattern FROM claim");
+    // pths is a typo of paths: claim takes it. zz is no field: one error names it and the
+    // fields, and b is not claimed. expect and always are call options: they are not sent.
+    try testing.expectEqualStrings("true|[string \"codemode\"]:3: claim: unknown field zz; fields: paths, priority|true", output);
+    // The worker owns the claim rows of a and c in project.db.
+    var statement = try coordination.db.prepare("SELECT owner, pattern FROM claim ORDER BY pattern");
     defer statement.finalize();
-    try testing.expect(try statement.step());
-    try testing.expectEqualStrings("yw_1", statement.column_text(0));
-    try testing.expectEqualStrings("a", statement.column_text(1));
+    for ([_][]const u8{ "a", "c" }) |pattern| {
+        try testing.expect(try statement.step());
+        try testing.expectEqualStrings("yw_1", statement.column_text(0));
+        try testing.expectEqualStrings(pattern, statement.column_text(1));
+    }
     try testing.expect(!try statement.step());
 }
 

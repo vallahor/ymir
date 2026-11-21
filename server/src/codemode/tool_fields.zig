@@ -153,7 +153,8 @@ fn positional(ev: *Eval, t: TableId, schema: helpers.SchemaFields) LuaFailure!vo
     try value.raw_set(&ev.o, ev.arena, t, one, NIL);
 }
 
-fn is_option(key: []const u8) bool {
+/// A call option (expect, always): a key every call takes besides its fields.
+pub fn is_option(key: []const u8) bool {
     return std.meta.stringToEnum(CallOption, key) != null;
 }
 
