@@ -547,6 +547,7 @@ fn fork_done(h: *Host, job: *ForkJob) void {
         if (replies) host.reply_error(h, job.client, job.id, .internal, "the session runner did not start");
         return;
     }
+    if (job.internal) runners.oracle_started(h, job.parent, job.session, job.generation);
     if (replies) host.reply_session(h, job.client, job.id, job.session);
 }
 

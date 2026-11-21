@@ -537,13 +537,14 @@ decision is pure and reads the time through the clock (`server/src/workers/oracl
    `{end: false, session, seed, generation, asking, calls}`; `generation` counts the cycles. The seed is main's
    messages from the last fold up to the newest prompt (`server/src/runner/oracle_seed.zig:encode`).
 2. The host forks session `o_...` with side `oracle` and the seed, and starts its runner
-   (`server/src/host/work.zig:fork_oracle`). The oracle stores the seed once and becomes the handler of main's
+   (`server/src/host/work.zig:fork_oracle`). An ask of a generation that already has an oracle, or of a lower or
+   ended one, forks nothing (`server/src/host/runners.zig:oracle_event`). The oracle stores the seed once and becomes the handler of main's
    calls: a `kv` row of `project.db` (`server/src/workers/db.zig:oracle_set`), so the route survives a restart.
 3. The oracle takes only calls, only while it is their handler (`server/src/workers/db.zig:oracle_take`), and
    answers them in one turn. It acts as `sup:<main>` with the oracle role: its reply answers the call, and main
    gets the `[ymir oracle]` notice.
 4. When main is idle again, or every routed call has its reply, main publishes `{end: true}`. The unanswered
-   calls go back to main, unread, and the handler row goes. The oracle's runner ends at the host's idle check.
+   calls go back to main, unread, and the handler row goes. Then the host stops the oracle's runner.
 
 ## 8. Storage
 

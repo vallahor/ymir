@@ -699,7 +699,8 @@ end
 -- oracle: a call waits on a busy main. Host 1 runs a first worker, so project.db is there when main's runner opens.
 -- Host 2 streams slowly, so main's turn runs on; a call from the worker to main waits. After 30 s main publishes
 -- x-ymir/oracle {end false}; the host forks the oracle, which becomes the handler of main's calls and takes the
--- call. An interrupt makes main idle: main publishes {end true}, and the call is main's again (no handler, unread).
+-- call. An interrupt makes main idle: main publishes {end true}, the call is main's again (no handler, unread), and
+-- the host stops the oracle's runner at once: no process of the oracle session stays.
 local function case_oracle(home, project)
   local fake, url = fake_start({ "--text", "DONE" })
   local host, socket = host_start(home, url)
@@ -735,9 +736,19 @@ local function case_oracle(home, project)
     time.sleep(0.05)
   end
   local ended
+  local oracle_before, oracle_left = 0, 0
   if ask then
+    if handler and handler:find("^o_") then oracle_before = processes_of(handler) end
     c:call("turn/interrupt", { session = session })
     ended = c:wait(function(e) return e.type == "x-ymir/oracle" and e.data["end"] == true end)
+    if handler and handler:find("^o_") then
+      oracle_left = processes_of(handler)
+      for _ = 1, 50 do
+        if oracle_left == 0 then break end
+        time.sleep(0.1)
+        oracle_left = processes_of(handler)
+      end
+    end
   end
   local after = project_rows(project, ("SELECT value FROM kv WHERE key = 'oracle_handler:sup:%s'"):format(session))
   local call = project_rows(project, ("SELECT read FROM mail WHERE text = '%s'"):format(question))
@@ -750,6 +761,8 @@ local function case_oracle(home, project)
   if ask.data.generation ~= 1 then return "the ask: " .. json.encode(ask.data) end
   if not (handler and handler:find("^o_")) then return "no oracle handles main's calls: " .. tostring(handler) end
   if not ended then return "no x-ymir/oracle end after the interrupt" end
+  if oracle_before < 1 then return "no process of the oracle " .. handler .. " ran" end
+  if oracle_left > 0 then return oracle_left .. " processes of the oracle " .. handler .. " remain 5 s after the end" end
   local left = after and after[1] and after[1][1]
   if left and left ~= "" then return "the handler stays after the end: " .. tostring(left) end
   if not (call and call[1] and tostring(call[1][1]) == "0") then return "the call is not main's again: " .. json.encode(call) end

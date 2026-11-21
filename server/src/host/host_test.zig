@@ -434,7 +434,16 @@ fn starts_reach(stub: *StubStarter, count: u32) bool {
     return false;
 }
 
-test "host oracle: an ask forks the oracle once per generation; a repeated, lower or cancelled generation forks nothing" {
+/// True when the host closed the runner socket `fd` of the stub (it reads EOF).
+fn runner_closed(fd: c.fd_t) bool {
+    var in: LineIn = .{ .fd = fd };
+    for (0..LINES_MAX) |_| {
+        _ = in.next() catch |err| return err == error.Closed;
+    }
+    return false;
+}
+
+test "host oracle: an ask forks the oracle once per generation; a repeated, lower or cancelled generation forks nothing; an end stops the oracle's runner" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -563,6 +572,8 @@ test "host oracle: an ask forks the oracle once per generation; a repeated, lowe
     const end = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"type\":\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:01.000Z\",\"data\":{\"end\":true,\"session\":\"s_1\",\"seed\":\"\",\"generation\":1,\"asking\":false,\"calls\":[]}}}";
     try main.send(end ++ "\n");
     try testing.expectEqualStrings(end, try client.expect("x-ymir/oracle"));
+    // The end stops the oracle's runner at once: its socket closes.
+    try testing.expect(runner_closed(oracle_fd));
     try main.send(ask ++ "\n");
     _ = try client.expect("x-ymir/oracle");
     sleep_ms(300);
@@ -577,6 +588,11 @@ test "host oracle: an ask forks the oracle once per generation; a repeated, lowe
     _ = try client.expect("x-ymir/oracle");
     sleep_ms(300);
     try testing.expectEqual(@as(u32, 3), stub.starts.load(.acquire));
+    // An end of generation 2 stops the second oracle.
+    const end_2 = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"type\":\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:02.000Z\",\"data\":{\"end\":true,\"session\":\"s_1\",\"seed\":\"\",\"generation\":2,\"asking\":false,\"calls\":[]}}}";
+    try main.send(end_2 ++ "\n");
+    _ = try client.expect("x-ymir/oracle");
+    try testing.expect(runner_closed(second_fd));
 
     host.request_stop();
     thread.join();

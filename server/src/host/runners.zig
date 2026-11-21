@@ -79,6 +79,11 @@ pub const Runner = struct {
     /// that its end cancelled: an ask at or below either forks nothing.
     oracle_asked: u32 = 0,
     oracle_cancelled: u32 = 0,
+    /// The oracle session whose runner the host started for this main, and its generation:
+    /// the end of that generation stops it.
+    oracle_session: [18]u8 = undefined,
+    oracle_session_len: u8 = 0,
+    oracle_generation: u32 = 0,
 };
 
 pub fn runner_of(h: *Host, session: []const u8) ?u32 {
@@ -311,7 +316,15 @@ fn oracle_event(h: *Host, slot: u32, line: []const u8) void {
     const generation: u32 = @intCast(generation_value);
     const entry = &h.runners[slot];
     switch (end.kind) {
-        .true => entry.oracle_cancelled = @max(entry.oracle_cancelled, generation),
+        .true => {
+            entry.oracle_cancelled = @max(entry.oracle_cancelled, generation);
+            // Main's runner gave the unanswered calls back before this event: the oracle
+            // stops now, not at the idle check.
+            if (entry.oracle_session_len == 0 or entry.oracle_generation > generation) return;
+            const oracle = entry.oracle_session[0..entry.oracle_session_len];
+            entry.oracle_session_len = 0;
+            if (runner_of(h, oracle)) |oracle_slot| gone(h, oracle_slot, "the oracle ended", false);
+        },
         .false => {
             if (generation <= entry.oracle_asked or generation <= entry.oracle_cancelled) return;
             const seed = host.string_member(h, data, "seed") orelse return;
@@ -328,6 +341,16 @@ fn oracle_event(h: *Host, slot: u32, line: []const u8) void {
 pub fn oracle_wanted(h: *Host, main: []const u8, generation: u32) bool {
     const slot = runner_of(h, main) orelse return false;
     return generation > h.runners[slot].oracle_cancelled;
+}
+
+/// The runner of oracle `oracle` (generation `generation`) of main session `main` started.
+pub fn oracle_started(h: *Host, main: []const u8, oracle: []const u8, generation: u32) void {
+    const slot = runner_of(h, main) orelse return;
+    const entry = &h.runners[slot];
+    if (oracle.len > entry.oracle_session.len) return;
+    @memcpy(entry.oracle_session[0..oracle.len], oracle);
+    entry.oracle_session_len = @intCast(oracle.len);
+    entry.oracle_generation = generation;
 }
 
 /// The type of an event's params; null: no type, or one the protocol does not know.
