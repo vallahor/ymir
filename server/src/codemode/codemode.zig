@@ -81,7 +81,10 @@ const UNTIMED_MAX_MS: i64 = 3_600_000;
 const COVER_MIN_MS: i64 = 60_000;
 const CALL_GRACE_MS: i64 = 30_000;
 /// The calls whose wait for a person or a worker adds to the run's time.
-const UNTIMED = std.StaticStringMap(void).initComptime(.{ .{"ask_user"}, .{"consult"}, .{"worker"}, .{"msg"}, .{"plan"} });
+const UNTIMED = std.StaticStringMap(void).initComptime(.{ .{"ask_user"}, .{"consult"}, .{"worker"}, .{"msg"}, .{"plan"}, .{"wait"} });
+/// The time of all the waits of one script (wait{} for runs or mail): a longer wait belongs to
+/// the next script. Each wait gets at most what is left.
+pub const SCRIPT_WAIT_CAP_MS: i64 = 10 * 60_000;
 /// The bytes of call arguments that may be live at once, and of results the script has not
 /// taken yet, as the run-limit text names them. The calls run one at a time and the JSON value
 /// limit (1 MiB) bounds the arguments of one call, so the call limit is the run limit that stops
@@ -163,6 +166,8 @@ pub const Options = struct {
     /// The request's explore state: its first grep or scout ends the result with the
     /// definitions the request names. Null, no `io` or "" `root`: no block.
     explore: ?*Explore = null,
+    /// The time of all the waits of the run (SCRIPT_WAIT_CAP_MS; tests make it short).
+    script_wait_cap_ms: i64 = SCRIPT_WAIT_CAP_MS,
 };
 
 /// A call that ended, for the failure summary or the "already ran" list.
@@ -312,6 +317,8 @@ const Runner = struct {
     hints: std.ArrayList([]const u8) = .empty,
     /// The explore block of the request's first search: the last note of the result.
     explore_block: []const u8 = "",
+    /// The time the run's waits took so far (Options.script_wait_cap_ms).
+    waited_ms: i64 = 0,
     /// The file changes the script can undo (mark, revert).
     revert: revert_module.Revert,
     /// The change of the last call when it was an edit or write; null: another call.
@@ -1369,14 +1376,22 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     const args_json = if (fields.kind == .nil) "{}" else try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, fields, 0)}));
     // Without a Coordination interface, the catalog's coordination tool of the same name
     // (a session runner's start, msg, wait, ...) serves the helper, through the gate.
+    var call_json = args_json;
+    if (helper == .wait) {
+        const cap_ms = runner.options.script_wait_cap_ms;
+        if (runner.waited_ms >= cap_ms) return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "this script waited {s} in all: end it; wait waits longer and wakes on mail", .{try duration_text(ev.arena, cap_ms)}));
+        call_json = try wait_within(ev.arena, args_json, cap_ms - runner.waited_ms);
+    }
     const untimed_from = runner.clock.mark();
     const result = if (runner.options.coordination) |link|
-        try link.call(link.context, ev.arena, helper, args_json, runner.options.stop)
+        try link.call(link.context, ev.arena, helper, call_json, runner.options.stop)
     else if (runner.catalog.find(name) != null)
-        try call_catalog(ev, runner, name, args_json, true)
+        try call_catalog(ev, runner, name, call_json, true)
     else
         return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "{s}: not available in this server yet", .{name}));
-    if (UNTIMED.has(name)) runner.clock.add_untimed(runner.clock.since(untimed_from));
+    const took_ms = runner.clock.since(untimed_from);
+    if (UNTIMED.has(name)) runner.clock.add_untimed(took_ms);
+    if (helper == .wait) runner.waited_ms += took_ms;
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     if (result.failed) return eval.throw_at_caller(ev, result.text);
     if (helper == .claim) return claim_result(ev, result);
@@ -1386,6 +1401,59 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     if (std.mem.eql(u8, result.details_json, "null")) return lib.ret1(ev, NIL);
     if (result.details_json.len > 0) return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json)));
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+}
+
+/// The arguments of a wait{} that waits at most `left_ms`: a longer `seconds` (or `timeout`, or
+/// the default) becomes `left_ms`.
+fn wait_within(arena: Allocator, args_json: []const u8, left_ms: i64) Allocator.Error![]const u8 {
+    assert(left_ms > 0);
+    var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return args_json,
+    };
+    if (parsed != .object) return args_json;
+    var asked_ms: f64 = @floatFromInt(helpers.WAIT_DEFAULT_MS);
+    for ([_][]const u8{ "seconds", "timeout" }) |key| {
+        const field = parsed.object.get(key) orelse continue;
+        asked_ms = switch (field) {
+            .integer => |i| @as(f64, @floatFromInt(i)) * 1000,
+            .float => |f| f * 1000,
+            else => continue,
+        };
+        break;
+    }
+    const left: f64 = @floatFromInt(left_ms);
+    if (asked_ms <= left) return args_json;
+    _ = parsed.object.orderedRemove("timeout");
+    try parsed.object.put(arena, "seconds", .{ .float = left / 1000 });
+    return std.json.Stringify.valueAlloc(arena, parsed, .{});
+}
+
+/// A time in whole seconds, as 1h2m3s, 10m0s or 45s.
+fn duration_text(arena: Allocator, ms: i64) Allocator.Error![]const u8 {
+    const total: u64 = @intCast(@divFloor(@max(ms, 0) + 500, 1000));
+    const hours = total / 3600;
+    const minutes = total % 3600 / 60;
+    const seconds = total % 60;
+    if (hours > 0) return std.fmt.allocPrint(arena, "{d}h{d}m{d}s", .{ hours, minutes, seconds });
+    if (minutes > 0) return std.fmt.allocPrint(arena, "{d}m{d}s", .{ minutes, seconds });
+    return std.fmt.allocPrint(arena, "{d}s", .{seconds});
+}
+
+test "codemode wait cap: a wait gets at most what is left; the cap reads in whole units" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings("10m0s", try duration_text(arena, SCRIPT_WAIT_CAP_MS));
+    try testing.expectEqualStrings("1s", try duration_text(arena, 1000));
+    try testing.expectEqualStrings("1h2m3s", try duration_text(arena, 3_723_000));
+    // A wait within what is left keeps its arguments.
+    try testing.expectEqualStrings("{\"mail\":true,\"seconds\":5}", try wait_within(arena, "{\"mail\":true,\"seconds\":5}", 10_000));
+    // A longer one waits what is left.
+    try testing.expectEqualStrings("{\"mail\":true,\"seconds\":2.5}", try wait_within(arena, "{\"mail\":true,\"timeout\":60}", 2_500));
+    // The default (30 s) counts too.
+    try testing.expectEqualStrings("{\"ids\":[\"yw_a\"],\"seconds\":1}", try wait_within(arena, "{\"ids\":[\"yw_a\"]}", 1_000));
 }
 
 /// claim's result: true when the outcome is granted; else its busy lines (or its text) raise,

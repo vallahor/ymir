@@ -172,6 +172,9 @@ pub fn helper_of(name: []const u8) ?Helper {
     return std.meta.stringToEnum(Helper, name);
 }
 
+/// How long wait{} waits by default, per run or for mail.
+pub const WAIT_DEFAULT_MS: i64 = 30_000;
+
 /// The coordination calls of a server: the run, plan, mail and claim helpers. A run without
 /// one (no project coordination) raises "not available in this server yet" for each helper.
 pub const Coordination = struct {

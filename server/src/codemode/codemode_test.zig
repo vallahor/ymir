@@ -1583,3 +1583,50 @@ test "codemode explore: the start evidence takes the brief's one block; its firs
     try testing.expectEqualStrings(explore_module.HANDOFF_HEAD ++ explore_module.HANDOFF_MAPPED ++ explore_module.HANDOFF_END, try tool.start_evidence(arena, true, &stop));
     try testing.expectEqualStrings("", try tool.start_evidence(arena, false, &stop));
 }
+
+/// A coordination whose wait{} takes 600 ms and keeps its arguments.
+const SlowWaits = struct {
+    args: [4][]const u8 = @splat(""),
+    count: u32 = 0,
+
+    fn deinit(slow: *SlowWaits) void {
+        for (slow.args) |kept| testing.allocator.free(kept);
+    }
+
+    fn coordination(slow: *SlowWaits) helpers_module.Coordination {
+        return .{ .context = slow, .call = call };
+    }
+
+    fn call(context: *anyopaque, arena: std.mem.Allocator, _: helpers_module.Helper, args_json: []const u8, _: *const std.atomic.Value(bool)) std.mem.Allocator.Error!Result {
+        const slow: *SlowWaits = @ptrCast(@alignCast(context));
+        _ = arena;
+        if (slow.count < slow.args.len) slow.args[slow.count] = try testing.allocator.dupe(u8, args_json);
+        slow.count += 1;
+        testing.io.sleep(.fromMilliseconds(600), .awake) catch {};
+        return .{ .text = "waited" };
+    }
+};
+const helpers_module = @import("helpers.zig");
+
+test "codemode wait cap: the waits of one script stop at the cap; the next script waits again" {
+    var r: Run = .init();
+    defer r.deinit();
+    var slow: SlowWaits = .{};
+    defer slow.deinit();
+    var o = r.opts();
+    o.io = testing.io;
+    o.coordination = slow.coordination();
+    o.script_wait_cap_ms = 1000;
+    try r.go("wait{mail=true}; wait{mail=true, seconds=5}; wait{mail=true}", o);
+    // The first wait gets the cap, not the default 30 s.
+    try testing.expectEqualStrings("{\"mail\":true,\"seconds\":1}", slow.args[0]);
+    // The second gets what is left (less than 0.5 s).
+    try testing.expect(std.mem.startsWith(u8, slow.args[1], "{\"mail\":true,\"seconds\":0."));
+    // The third raises: the script has waited its cap.
+    try testing.expectEqual(2, slow.count);
+    try testing.expect(std.mem.find(u8, r.result.text, "this script waited 1s in all: end it; wait waits longer and wakes on mail") != null);
+    // A new script starts with no time waited.
+    try r.go("wait{mail=true}", o);
+    try testing.expectEqual(3, slow.count);
+    try testing.expect(!r.result.failed);
+}
