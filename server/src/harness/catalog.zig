@@ -42,6 +42,9 @@ pub const Result = struct {
     details_json: []const u8 = "",
     /// The tool failed (an error, a nonzero exit, a refusal): `text` says why.
     failed: bool = false,
+    /// A navigation line for the model ("[in Name first-last]"; "" none): it follows a direct
+    /// call's text and a script's output, never the text a script gets.
+    nav: []const u8 = "",
 };
 
 pub const CallId = enum(u32) { _ };

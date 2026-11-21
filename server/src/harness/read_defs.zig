@@ -167,11 +167,13 @@ fn write_entry(w: *Writer, entry: Entry) Writer.Error!void {
     try w.print(" ({t}) {s}:{d}-{d}", .{ entry.kind, entry.path, entry.first, entry.last });
 }
 
-/// `Parent.Name · path:first-last · N lines`: the line above a definition's lines.
+/// `Parent.Name · path:first-last · N lines`, then ` + K doc lines` when it has a doc comment:
+/// the line above a definition's lines.
 fn write_head(w: *Writer, entry: Entry) Writer.Error!void {
     const count = entry.last - entry.first + 1;
     try write_qualified(w, entry);
     try w.print(" · {s}:{d}-{d} · {d} {s}", .{ entry.path, entry.first, entry.last, count, if (count == 1) "line" else "lines" });
+    if (entry.doc > 0) try w.print(" + {d} doc {s}", .{ entry.doc, if (entry.doc == 1) "line" else "lines" });
 }
 
 /// The declaration line of a definition, trimmed, without a last `{`.
@@ -519,36 +521,35 @@ fn answer(
     return .{ .text = out.written(), .failed = picks.items.len == 0 and many.items.len == 0 };
 }
 
-/// The numbered lines of one definition, until `budget` bytes of line text; the last line shown.
+/// The lines of one definition with its doc comment, each as `%6d\t` and the text, until
+/// `budget` bytes of line text; the last line shown.
 fn write_body(w: *Writer, source: Source, pick: Pick, budget: usize) Writer.Error!u32 {
     const entry = pick.entry;
     try write_head(w, entry);
     if (pick.asked.len > 0) try w.print("  [no exact \"{s}\"]", .{pick.asked});
     if (source.language == null) try w.writeAll(NO_GRAMMAR_NOTE);
     try w.writeByte('\n');
+    const first = entry.first - @min(entry.doc, entry.first -| 1);
     const end: u32 = @intCast(@min(entry.last, source.lines.len));
-    var last = entry.first -| 1;
+    var last = first -| 1;
     var used: usize = 0;
     while (last < end) {
         const length = @min(source.lines[last].len, files.LINE_BYTES_MAX);
-        if (last >= entry.first and used + length > budget) break;
+        if (last >= first and used + length > budget) break;
         used += length;
         last += 1;
     }
-    if (last >= entry.first) {
-        try w.print("text[{d}\t]{{line\ttext:raw}}:\n", .{last - entry.first + 1});
-        var line = entry.first;
-        while (line <= last) : (line += 1) {
-            const text = source.lines[line - 1];
-            try w.print("  {d}\t", .{line});
-            if (text.len > files.LINE_BYTES_MAX) {
-                try w.print("{s}... [line cut: {d} bytes]\n", .{ files.utf8_prefix(text, files.LINE_BYTES_MAX), text.len });
-            } else try w.print("{s}\n", .{text});
-        }
+    var line = first;
+    while (line <= last) : (line += 1) {
+        const text = std.mem.trimEnd(u8, source.lines[line - 1], "\r");
+        try w.print("{d:>6}\t", .{line});
+        if (text.len > files.LINE_BYTES_MAX) {
+            try w.print("{s}… [line cut: {d} of {d} bytes shown]\n", .{ files.utf8_prefix(text, files.LINE_BYTES_MAX), files.LINE_BYTES_MAX, text.len });
+        } else try w.print("{s}\n", .{text});
     }
     if (last < end) {
         try w.print("[cut at the {d} KB read cap: lines {d}-{d} shown, {d} of {d} left out; read on with offset={d}]\n", .{
-            files.READ_TEXT_MAX / 1024, entry.first, last, end - last, end - entry.first + 1, last + 1,
+            files.READ_TEXT_MAX / 1024, first, last, end - last, end - first + 1, last + 1,
         });
     }
     return last;
@@ -850,11 +851,19 @@ pub fn enclosing(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?E
 /// The row suffix `  [in Name first-last]` of a match line; null: the line is outside every
 /// definition and its doc comment.
 pub fn nav_tag(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?[]const u8 {
+    const nav = (try nav_line(arena, defs, line)) orelse return null;
+    return try std.mem.concat(arena, u8, &.{ "  ", nav });
+}
+
+/// `[in Name first-last]`: the innermost definition that holds `line` with its doc comment;
+/// null: the line is outside every definition.
+pub fn nav_line(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?[]const u8 {
     const entry = innermost(defs.entries, line, true) orelse return null;
     var out: Io.Writer.Allocating = .init(arena);
+    out.writer.writeAll("[in ") catch return error.OutOfMemory;
     write_qualified(&out.writer, entry) catch return error.OutOfMemory;
     out.writer.print(" {d}-{d}]", .{ entry.first, entry.last }) catch return error.OutOfMemory;
-    return try std.mem.concat(arena, u8, &.{ "  [in ", out.written() });
+    return out.written();
 }
 
 const testing = std.testing;
@@ -960,7 +969,17 @@ test "read defs: symbol= shows the definition's numbered lines" {
     try fixture.init();
     defer fixture.deinit();
     const result = try fixture.call(files.read, "{\"path\":\"src/a.zig\",\"symbol\":\"S.go\"}", false);
-    try testing.expectEqualStrings("S.go · src/a.zig:8-10 · 3 lines\ntext[3\t]{line\ttext:raw}:\n  8\t    fn go() u32 {\n  9\t        return run(1);\n  10\t    }\n", result.text);
+    try testing.expectEqualStrings("S.go · src/a.zig:8-10 · 3 lines\n     8\t    fn go() u32 {\n     9\t        return run(1);\n    10\t    }\n", result.text);
+}
+
+test "read defs: a range read names the definition it starts in, a whole read names none" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const ranged = try fixture.call(files.read, "{\"path\":\"src/a.zig\",\"offset\":9,\"limit\":1}", false);
+    try testing.expectEqualStrings("[in S.go 8-10]", ranged.nav);
+    const whole = try fixture.call(files.read, "{\"path\":\"src/a.zig\"}", false);
+    try testing.expectEqualStrings("", whole.nav);
 }
 
 test "read defs: symbols= on a folder finds each name in the files that hold it" {

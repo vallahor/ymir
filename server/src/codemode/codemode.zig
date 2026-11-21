@@ -157,7 +157,12 @@ const Runner = struct {
     stored_bytes: usize = 0,
     /// The script may name TOOL_CATALOG: setup decodes the catalog for it.
     catalog_global: bool = true,
+    /// The navigation lines of the calls, each once, at most NAV_LINES_MAX: after the output.
+    navs: std.ArrayList([]const u8) = .empty,
 };
+
+/// The navigation lines one run shows.
+const NAV_LINES_MAX: usize = 4;
 
 /// The bytes store takes in one run, keys and values.
 const STORE_BYTES_MAX: usize = 4 << 20;
@@ -447,6 +452,15 @@ fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     return give_result(ev, runner, tool.name, result, form);
 }
 
+/// Keeps a call's navigation line for the end of the run: once, and while there is room.
+fn keep_nav(runner: *Runner, nav: []const u8) Allocator.Error!void {
+    if (runner.navs.items.len >= NAV_LINES_MAX) return;
+    for (runner.navs.items) |kept| {
+        if (std.mem.eql(u8, kept, nav)) return;
+    }
+    try runner.navs.append(runner.arena, try runner.arena.dupe(u8, nav));
+}
+
 /// One catalog call of the script or of a helper: the outcome gate before an effect, the call
 /// limit, the stop, the call, and its line in the "already ran" list.
 fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool, effect: catalog_module.Effect) LuaFailure!Result {
@@ -462,6 +476,7 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     runner.gate_refused = false;
     const result = try call_catalog(ev, runner, name, args_json, structured);
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
+    if (result.nav.len > 0) try keep_nav(runner, result.nav);
     const owned_name = try runner.arena.dupe(u8, name);
     try runner.calls.append(runner.arena, .{
         .name = owned_name,
@@ -1056,7 +1071,11 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
         },
         .stopped => try part(&w, arena, "stopped", "cancelled"),
     }
-    const text = if (w.items.len == 0) "(no output)" else w.items;
+    var text: []const u8 = if (w.items.len == 0) "(no output)" else w.items;
+    if (runner.navs.items.len > 0) {
+        const navs = try std.mem.join(arena, "\n", runner.navs.items);
+        text = try std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, text, "\n"), "\n", navs });
+    }
     const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d}}}", .{ runner.calls.items.len, code_bytes, text.len, line });
     return .{ .text = text, .details_json = details, .failed = end != .done, .nested = runner.nested.items };
 }

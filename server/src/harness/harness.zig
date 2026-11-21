@@ -151,6 +151,7 @@ pub const Harness = struct {
             .text = try arena.dupe(u8, result.text),
             .details_json = try arena.dupe(u8, result.details_json),
             .failed = result.failed,
+            .nav = try arena.dupe(u8, result.nav),
         };
     }
 

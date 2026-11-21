@@ -332,7 +332,7 @@ const HarnessView = struct {
         const view: *HarnessView = @ptrCast(@alignCast(context));
         if (@backingInt(id) & REFUSED_BIT != 0) return .{ .text = REFUSED_TEXT, .failed = true };
         const result = try view.inner.wait(@fromBackingInt(@intCast(@backingInt(id))), arena);
-        return .{ .text = result.text, .details_json = result.details_json, .failed = result.failed };
+        return .{ .text = result.text, .details_json = result.details_json, .failed = result.failed, .nav = result.nav };
     }
 };
 

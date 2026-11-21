@@ -30,6 +30,9 @@ pub const Result = struct {
     failed: bool = false,
     /// A script's result: the calls it made, in run order.
     nested: []const Nested = &.{},
+    /// A navigation line for the model ("" none): the run shows it after the script's output,
+    /// never in the text the script gets.
+    nav: []const u8 = "",
 };
 
 /// One call a script made, for the agent's guide. The strings live with the result.

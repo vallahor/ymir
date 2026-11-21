@@ -267,7 +267,18 @@ pub fn read(arena: std.mem.Allocator, context: *const Context, args: Args, struc
         const lines = all.items[first - 1 .. first - 1 + shown.items.len];
         details = try json(arena, .{ .path = shown_path, .first = first, .last = last, .total = total, .lines = lines });
     }
-    return .{ .text = out.written(), .details_json = details };
+    const ranged = args.int("offset") != null or args.int("limit") != null;
+    const nav = if (ranged and !structured) try range_nav(arena, context, full, bytes, offset) else null;
+    return .{ .text = out.written(), .details_json = details, .nav = nav orelse "" };
+}
+
+/// The definition a range read starts in, as `[in Name first-last]`; null: the file has no
+/// grammar, or the line is outside every definition.
+fn range_nav(arena: std.mem.Allocator, context: *const Context, full: []const u8, data: []const u8, line: u32) std.mem.Allocator.Error!?[]const u8 {
+    const finder = context.finder orelse return null;
+    if (finder.language(full) == null) return null;
+    const defs = (try read_defs.file_defs(arena, finder, full, data)) orelse return null;
+    return read_defs.nav_line(arena, defs, line);
 }
 
 /// A read page: the clamp line of an offset past the end, the lines, the long line note and the
