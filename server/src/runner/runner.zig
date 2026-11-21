@@ -42,6 +42,9 @@ const GRANTS_MAX = @import("../policy/check.zig").GRANTS_MAX;
 const plugin_host = @import("../plugin/host.zig");
 const limit_module = @import("../workers/limit.zig");
 const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
+const worker_db = @import("../workers/db.zig");
+const oracle_module = @import("../workers/oracle.zig");
+const oracle_seed = @import("oracle_seed.zig");
 
 pub const Agent = agent_module.Agent;
 const claude_module = @import("claude.zig");
@@ -68,6 +71,14 @@ pub const LOCAL_AUTHOR: protocol.Author = .{ .id = "local", .name = "", .via = "
 const ID_BYTES = 48;
 /// The `client` of a user message: the text came through the local session API.
 const USER_CLIENT = "local";
+/// The oracle checks read project.db at most this often.
+pub const ORACLE_CHECK_MS: i64 = 1000;
+/// The most calls one oracle turn takes.
+const ORACLE_CALLS_MAX = 32;
+/// `sup:<session>`: the mail recipient of a session.
+const RECIPIENT_BYTES = SESSION_PREFIX.len + SESSION_ID_BYTES_MAX;
+/// The head of an oracle's turn: what it is and how it answers.
+pub const ORACLE_INTRO = "[ymir oracle] Main is busy; answer its workers from this conversation with msg reply (id=#number). Use the user's words, plan and decisions; ask_user if only the user can decide. No edits or new workers. Main receives your answers.";
 /// The client of an item that the agent itself puts in the user role.
 const NOTICE_CLIENT = "ymir";
 const PROJECT_FILE_BYTES_MAX = 4096;
@@ -244,6 +255,16 @@ pub const Runner = struct {
     last_call: protocol.UsageCount = .{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .calls = 0 },
     call_reports: u32 = 0,
     turn_started_ms: i64 = 0,
+    /// The oracle cycle of a main session (`workers/oracle.zig`), and the wall ms of the last
+    /// check (0: none yet).
+    oracle_cycle: oracle_module.Cycle = .{},
+    oracle_checked_ms: i64 = 0,
+    /// The last check saw an oracle that handles main's calls.
+    oracle_open: bool = false,
+    /// An oracle session: main's session id; empty: not an oracle. Owned by `gpa`.
+    oracle_source: []u8 = &.{},
+    /// An oracle session: its `oracleImport` as JSON. Owned by `gpa`.
+    oracle_import: []u8 = &.{},
 
     /// A tool item that runs: its item id and what its events repeat. Owned by `gpa`.
     const OpenTool = struct {
@@ -335,7 +356,33 @@ pub const Runner = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Session,
         };
+        try runner.open_oracle(now_ms);
         return runner;
+    }
+
+    /// An oracle session imports its seed once and, at that first open, takes main's calls.
+    /// Its report is the `oracleImport` of `session/read`.
+    fn open_oracle(runner: *Runner, now_ms: i64) error{OutOfMemory}!void {
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const imported = (try oracle_seed.import(arena, runner.writer.db, now_ms)) orelse return;
+        var json: std.Io.Writer.Allocating = .init(arena);
+        codec.encode(&json.writer, imported.report) catch return error.OutOfMemory;
+        const report = try runner.gpa.dupe(u8, json.written());
+        errdefer runner.gpa.free(report);
+        const source = try runner.gpa.dupe(u8, imported.report.source);
+        runner.oracle_import = report;
+        runner.oracle_source = source;
+        if (source.len == 0 or !imported.fresh) return;
+        if (!valid_session_id(source)) return;
+        var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+        // A failure leaves main's calls with main: the oracle has nothing to answer.
+        _ = worker_db.oracle_set(runner.project_db, recipient_of(&recipient_buffer, source), runner.session_id, "") catch null;
+    }
+
+    fn recipient_of(buffer: *[RECIPIENT_BYTES]u8, session_id: []const u8) []const u8 {
+        return std.fmt.bufPrint(buffer, SESSION_PREFIX ++ "{s}", .{session_id}) catch unreachable;
     }
 
     fn open_project_db(gpa: std.mem.Allocator, io: std.Io, root: []const u8) OpenError!store.Db {
@@ -488,6 +535,13 @@ pub const Runner = struct {
         runner.approval_call.deinit(runner.gpa);
         runner.approval_asked.deinit(runner.gpa);
         runner.resolved_request.deinit(runner.gpa);
+        // A closing oracle gives main's calls back; it cannot end a later oracle.
+        if (runner.oracle_source.len > 0 and valid_session_id(runner.oracle_source)) {
+            var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+            _ = worker_db.oracle_set(runner.project_db, recipient_of(&recipient_buffer, runner.oracle_source), "", runner.session_id) catch null;
+        }
+        runner.gpa.free(runner.oracle_source);
+        runner.gpa.free(runner.oracle_import);
         runner.writer.close();
         runner.project_db.close();
         runner.queue.deinit(runner.gpa);
@@ -511,6 +565,100 @@ pub const Runner = struct {
 
     pub fn busy(runner: *const Runner) bool {
         return runner.turn.items.len > 0;
+    }
+
+    /// The loop has an oracle check to make: an oracle session, a busy main, an open cycle,
+    /// or the first check after the open.
+    pub fn oracle_wants_check(runner: *const Runner) bool {
+        if (runner.oracle_source.len > 0 or runner.busy()) return true;
+        return runner.oracle_cycle.asked_ms != 0 or runner.oracle_open or runner.oracle_checked_ms == 0;
+    }
+
+    /// One oracle check, at most once per `ORACLE_CHECK_MS`. Main: reads its calls and its
+    /// handler row, asks `oracle.check` and publishes `x-ymir/oracle` for an ask or an end.
+    /// An oracle: an idle one takes the calls that wait into a turn. A failed read changes
+    /// nothing: the next check reads again.
+    pub fn oracle_check(runner: *Runner) !void {
+        const now = runner.clock.wall_ms();
+        if (runner.oracle_checked_ms != 0 and now - runner.oracle_checked_ms < ORACLE_CHECK_MS) return;
+        runner.oracle_checked_ms = now;
+        if (runner.oracle_source.len > 0) return runner.oracle_answer();
+        var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+        const recipient = recipient_of(&recipient_buffer, runner.session_id);
+        const db = runner.project_db;
+        var ids: [ORACLE_CALLS_MAX]i64 = undefined;
+        const waiting = worker_db.calls_waiting(db, recipient, &ids) catch return;
+        var handler_buffer: [SESSION_ID_BYTES_MAX]u8 = undefined;
+        const handler = (worker_db.oracle_handler(db, &handler_buffer, recipient) catch return) orelse "";
+        const routed: u32 = if (handler.len > 0) worker_db.oracle_routed_open(db, recipient, handler) catch return else 0;
+        runner.oracle_open = handler.len > 0;
+        const input: oracle_module.Input = .{
+            .busy = oracle_module.busy(runner.busy(), .disabled),
+            .asking = runner.approval_request.items.len > 0,
+            .waiting = @intCast(waiting.ids.len),
+            .oldest_at_ms = waiting.oldest_at_ms,
+            .oracle_open = handler.len > 0,
+            .routed_open = routed,
+        };
+        const decision = oracle_module.check(runner.oracle_cycle, input, now);
+        switch (decision) {
+            .none => return,
+            .ask => {
+                var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+                defer arena_state.deinit();
+                const generation = runner.oracle_cycle.generation + 1;
+                // No seed (a bad history row): no oracle; the cycle waits ORACLE_AGAIN_MS.
+                if (try oracle_seed.encode(arena_state.allocator(), runner.writer.db, runner.session_id, generation)) |seed| {
+                    _ = try runner.publish(.@"x-ymir/oracle", null, null, null, protocol.XOracleData{
+                        .end = false,
+                        .session = runner.session_id,
+                        .seed = seed,
+                        .generation = generation,
+                        .asking = input.asking,
+                        .calls = waiting.ids,
+                    }, null);
+                }
+            },
+            .end => {
+                // The unanswered calls of the oracle are main's again.
+                if (handler.len > 0) _ = worker_db.oracle_set(db, recipient, "", handler) catch return;
+                runner.oracle_open = false;
+                _ = try runner.publish(.@"x-ymir/oracle", null, null, null, protocol.XOracleData{
+                    .end = true,
+                    .session = runner.session_id,
+                    .seed = "",
+                    .generation = runner.oracle_cycle.generation,
+                    .asking = false,
+                    .calls = &.{},
+                }, null);
+            },
+        }
+        runner.oracle_cycle = oracle_module.apply(runner.oracle_cycle, decision, now);
+    }
+
+    /// An idle oracle takes the calls that wait for main (only calls, only while it is their
+    /// handler) and answers them in one turn.
+    fn oracle_answer(runner: *Runner) !void {
+        if (runner.busy()) return;
+        if (!valid_session_id(runner.oracle_source)) return;
+        var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+        const recipient = recipient_of(&recipient_buffer, runner.oracle_source);
+        const mails = worker_db.oracle_take(runner.project_db, runner.gpa, recipient, runner.session_id, ORACLE_CALLS_MAX) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        defer worker_db.Mail.free_all(runner.gpa, mails);
+        if (mails.len == 0) return;
+        var text: std.Io.Writer.Allocating = .init(runner.gpa);
+        defer text.deinit();
+        text.writer.writeAll(ORACLE_INTRO) catch return error.OutOfMemory;
+        for (mails) |*mail| {
+            text.writer.writeAll("\n\n") catch return error.OutOfMemory;
+            mail.write_prompt(&text.writer) catch return error.OutOfMemory;
+        }
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const user_id = runner.new_id(&id_buffer, "u");
+        try runner.begin_turn(user_id, text.written(), .steer, LOCAL_AUTHOR);
     }
 
     /// The running turn has output to pull: call `step`. An open approval waits for its answer.
@@ -1290,7 +1438,9 @@ pub const Runner = struct {
         try codec.write_string(w, of.model);
         try w.writeAll(",\"provider\":");
         try codec.write_string(w, of.provider);
-        try w.writeAll("},\"oracleImport\":{\"error\":\"\",\"generation\":0,\"ok\":false,\"seed\":\"\",\"source\":\"\"},\"sessionFile\":");
+        try w.writeAll("},\"oracleImport\":");
+        if (runner.oracle_import.len > 0) try w.writeAll(runner.oracle_import) else try codec.encode(w, oracle_seed.Import{});
+        try w.writeAll(",\"sessionFile\":");
         try codec.write_string(w, runner.session_id);
         try w.writeAll(",\"sessionId\":");
         try codec.write_string(w, runner.session_id);
