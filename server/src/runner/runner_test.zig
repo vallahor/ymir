@@ -1268,7 +1268,7 @@ test "runner: /ymir-skill gives the agent the skill's text and /ymir-skill-off a
     try testing.expectEqual(@as(usize, 1), count(off, "\"id\":2,\"result\":{\"item\":\"\""));
     try testing.expectEqual(@as(usize, 1), count(notices.items, "Stop using the probe-skill skill"));
 
-    // As on the Odin server: an off of a skill taken out adds nothing; a load of a skill taken
+    // An off of a skill taken out adds nothing; a load of a skill taken
     // out adds a short text, as its text is still in the context; a load of an active skill
     // adds nothing.
     const notices_before = notices.items.len;

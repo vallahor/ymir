@@ -354,7 +354,7 @@ pub const Client = struct {
                 try rows.locations(result);
             },
         }
-        // References come sorted by path, then line, as Odin's text lists them.
+        // References come sorted by path, then line.
         if (request.kind == .references) std.mem.sort(Item, rows.items.items, {}, path_line_less);
         return .{ .text = try render(arena, request.kind, shown, config.server, rows.items.items, rows.cut, rows.left), .items = rows.items.items, .truncated = rows.cut, .source = .server };
     }
@@ -1008,8 +1008,7 @@ fn path_line_less(_: void, a: Item, b: Item) bool {
     };
 }
 
-/// The answer's text. References start with Odin's line (`src/checks/lsp.odin`
-/// write_references): the count, the files and the server; `left` rows over ROWS_MAX end it.
+/// The answer's text. References start with a line of the count, the files and the server; `left` rows over ROWS_MAX end it.
 fn render(arena: Allocator, kind: Kind, path: []const u8, by: []const u8, items: []const Item, cut: bool, left: usize) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     if (kind == .references) {

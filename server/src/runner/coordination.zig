@@ -198,7 +198,7 @@ pub const Coordination = struct {
                 if (ended) {
                     const reply = request(coordination, arena, .{ .kind = .@"resume", .id = args.to, .text = args.text }) catch |err| return failed(arena, "msg", err);
                     if (!reply.ok) return .{ .text = try std.fmt.allocPrint(arena, "msg: {s} had ended and did not resume: {s}", .{ args.to, reply.@"error" }), .failed = true };
-                    // Odin's bytes (coord.odin msg): the resume line follows.
+                    // The resume line follows the text.
                     const text = try std.fmt.allocPrint(arena, "{s} had ended: resumed with the message. Done: resume {s}.", .{ args.to, args.to });
                     return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .resumed = args.to, .text = text }, .{}) };
                 }

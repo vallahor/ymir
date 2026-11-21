@@ -388,7 +388,7 @@ pub const Actor = struct {
         switch (turn) {
             .done => |text| {
                 try run.set(actor.gpa, "result", Run.first_line(text));
-                // Only a run that should end with report{} gets the nudge (04 §2.4, Odin nudge_due).
+                // Only a run that should end with report{} gets the nudge (04 §2.4).
                 if (actor.config.nudge_report and run.report == .none and !run.nudged and run.cleanup == .none and report_expected(run)) {
                     run.nudged = true;
                     try run.set(actor.gpa, "resume_text", NUDGE_TEXT);

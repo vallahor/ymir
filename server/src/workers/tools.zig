@@ -401,7 +401,7 @@ pub const Coordinator = struct {
             try coordinator.may_start(arena);
             const reply = try coordinator.control.request(arena, .{ .kind = .@"resume", .id = to, .text = args.text });
             if (!reply.ok) return coordinator.refuse(arena, "resume refused: {s}", .{reply.@"error"});
-            // Odin's bytes (coord.odin msg): the resume line follows.
+            // The resume line follows the text.
             const text = try std.fmt.allocPrint(arena, "{s} had ended: resumed with the message. Done: resume {s}.", .{ to, to });
             return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .resumed = to, .text = text }, .{}) };
         }

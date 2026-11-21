@@ -292,7 +292,7 @@ test "workers tools: msg to an ended child resumes it; to a running one it is ma
     try testing.expectEqual(run_module.State.done, rig.scheduler.actor.get(0).state);
     const resumed = try rig.go(try std.fmt.allocPrint(rig.arena.allocator(), "local t = tools.msg{{to=\"{s}\", text=\"one more line\"}} return t..'|'..json.encode(outcome())", .{id}));
     try testing.expect(!resumed.failed);
-    // Odin's bytes (coord.odin msg): the text, then the details {resumed, text}.
+    // The text, then the details {resumed, text}.
     const line = try std.fmt.allocPrint(rig.arena.allocator(), "{s} had ended: resumed with the message. Done: resume {s}.", .{ id, id });
     try testing.expectEqualStrings(try std.fmt.allocPrint(rig.arena.allocator(), "{s}|{{\"resumed\":\"{s}\",\"text\":\"{s}\"}}", .{ line, id, line }), resumed.text);
     try testing.expectEqual(run_module.State.running, rig.scheduler.actor.get(0).state);

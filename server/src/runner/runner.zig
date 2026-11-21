@@ -107,9 +107,9 @@ const SkillState = enum { active, pending };
 /// The session key of the client's start settings, `{env?, model?, thinking?, fallback?}`:
 /// write only, kept in memory.
 pub const START_KEY = "x-ymir/start";
-/// Words of an x-ymir/start environment name that may hold a credential (Odin src/api/start.odin).
+/// Words of an x-ymir/start environment name that may hold a credential.
 const START_SECRET_WORDS = [_][]const u8{ "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "COOKIE", "SESSION_ID" };
-/// x-ymir/start environment names that the host sets for a runner (Odin src/api/start.odin).
+/// x-ymir/start environment names that the host sets for a runner.
 const START_HOST_OWNED = [_][]const u8{"YMIR_WORKERS_DIR"};
 
 fn start_env_secret(name: []const u8) bool {
@@ -2187,8 +2187,8 @@ pub const Runner = struct {
         fallback: ?[]const u8 = null,
     };
 
-    /// x-ymir/start: the client's start settings. `env` goes to the session's next shells, as
-    /// Odin's start_apply sets it (src/runner/runner.odin). `fallback` runs, with a warning
+    /// x-ymir/start: the client's start settings. `env` goes to the session's next shells.
+    /// `fallback` runs, with a warning
     /// notice, when the agent cannot run `model` (or the model that it is set to run). A session
     /// with no `model` setting keeps the model as its own. The value stays in no file and no
     /// event: `env` can hold credentials. This runner does not apply `thinking`.
