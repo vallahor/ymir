@@ -359,7 +359,7 @@ test "runner claude: route native: a claude-subscription provider plugin runs th
     defer fake.deinit();
     var registry: plugin_registry.Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
-    try publish_provider(&registry, .{ .id = "claude-native", .wire = .anthropic, .base = "https://api.anthropic.com", .credential_strategy = .@"claude-subscription" });
+    try publish_provider(&registry, .{ .id = "claude-subscription", .wire = .anthropic, .base = "https://api.anthropic.com", .credential_strategy = .@"claude-subscription", .override = true });
     try route_turn(&fixture, &fake, &registry);
     const lines = fixture.out.written();
     try testing.expect(count(lines, "\"text\":\"fake reply: hi\"") >= 1 and count(lines, "fake claude") == 0 and !fixture.claude.live);
@@ -380,13 +380,27 @@ test "runner claude: route child: without a claude-subscription provider plugin 
     try testing.expect(count(lines, "\"text\":\"fake claude: hi\"") >= 1 and count(lines, "fake reply") == 0);
 }
 
+test "runner claude: route provider: the child route's session provider is claude-code" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var fake: agent_module.FakeAgent = .init(testing.allocator);
+    defer fake.deinit();
+    var registry: plugin_registry.Registry = .init(testing.allocator, &.{});
+    defer registry.deinit();
+    var backend_agent: claude_module.BackendAgent = .{ .backend = .@"claude-code", .native = fake.agent(), .claude = &fixture.claude, .registry = &registry };
+    try backend_agent.refresh();
+    try testing.expectEqualStrings("claude-code", backend_agent.agent().stats().provider);
+}
+
 const ROUTE_MANIFEST = "{\"id\":\"claude-route\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
 /// A provider plugin with the claude-subscription strategy.
 const ROUTE_ENTRY =
     \\return function(operation, input)
     \\  if operation == "register" then
     \\    return ymir.json.encode(ymir.json.array({
-    \\      {kind = "provider", id = "claude-native", wire = "anthropic", base = "https://api.anthropic.com", credential_strategy = "claude-subscription"}}))
+    \\      {kind = "provider", id = "claude-subscription", wire = "anthropic", base = "https://api.anthropic.com", credential_strategy = "claude-subscription", override = true}}))
     \\  end
     \\  error("no operation " .. operation)
     \\end
@@ -456,7 +470,7 @@ test "runner claude: open: the child starts at the session's open, and the first
     try testing.expectEqual(@as(usize, 1), starts(&fixture));
 }
 
-test "runner claude: open missing: a start failure at the open fails the first prompt with its text" {
+test "runner claude: open missing: when the prompt's new start fails too, the prompt fails with its text" {
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", "claude");
@@ -466,6 +480,20 @@ test "runner claude: open missing: a start failure at the open fails the first p
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectEqualStrings(claude_module.MISSING_TEXT, try agent_turn(&fixture.claude, arena_state.allocator(), "hi"));
+}
+
+test "runner claude: open retry: after a start failure at the open, the next prompt starts the child again" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", "claude");
+    defer fixture.deinit();
+    try fixture.claude.open();
+    try testing.expect(!fixture.claude.live);
+    // The program is there now: the prompt's new start succeeds.
+    fixture.claude.config.exe = fixture.exe;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings("fake claude: hi", try agent_turn(&fixture.claude, arena_state.allocator(), "hi"));
 }
 
 test "runner claude: cancel: the interrupt request ends Claude's turn and the same child takes the next prompt" {
@@ -509,7 +537,7 @@ test "runner claude: cancel wait: a child that does not end its turn within the 
     try testing.expectEqual(@as(usize, 2), starts(&fixture));
 }
 
-test "runner claude: crash warnings: each steer the ended child did not answer gets one warning" {
+test "runner claude: crash warnings: each steer the ended child did not answer gets one notify notice" {
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=slow", null);
@@ -523,9 +551,10 @@ test "runner claude: crash warnings: each steer the ended child did not answer g
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"DIE steer\"},\"mode\":\"steer\"}}");
     try run_turn(&runner);
     const lines = fixture.out.written();
-    try testing.expectEqual(@as(usize, 1), count(lines, "\"status_line\":\"Claude Code ended before it read this message; send it again: first steer\""));
-    try testing.expectEqual(@as(usize, 1), count(lines, "\"status_line\":\"Claude Code ended before it read this message; send it again: DIE steer\""));
-    try testing.expectEqual(@as(usize, 2), count(lines, "send it again"));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"data\":{\"level\":\"warning\",\"text\":\"Claude Code ended before it read this message; send it again: first steer\",\"code\":\"notify\"}"));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"data\":{\"level\":\"warning\",\"text\":\"Claude Code ended before it read this message; send it again: DIE steer\",\"code\":\"notify\"}"));
+    try testing.expectEqual(@as(usize, 2), count(lines, "\"kind\":\"notice\""));
+    try testing.expectEqual(@as(usize, 0), count(lines, "\"status_line\":\"Claude Code ended before it read"));
     try testing.expectEqual(@as(usize, 1), count(lines, "{\"status\":\"interrupted\""));
 }
 

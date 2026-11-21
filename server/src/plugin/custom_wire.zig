@@ -11,6 +11,7 @@ const sse = @import("../providers/sse.zig");
 const types = @import("../providers/types.zig");
 const codec = @import("../wire/codec.zig");
 const invoke_module = @import("invoke.zig");
+const descriptor_module = @import("descriptor.zig");
 
 const Plugin = invoke_module.Plugin;
 const Event = types.Event;
@@ -39,17 +40,96 @@ pub const RequestOutcome = union(enum) {
     failed: []const u8,
 };
 
-/// `provider.<id>.request` with the normalized request; texts live in `arena`.
-pub fn request(arena: Allocator, plugin: Plugin, provider_id: []const u8, input_json: []const u8) Allocator.Error!RequestOutcome {
+/// The input of `provider.<id>.request` on wire `openai`, `responses` or `anthropic`: the
+/// request the host built for that wire, with the model and the credential.
+pub const Built = struct {
+    url: []const u8,
+    headers: []const Header,
+    body: []const u8,
+    model: []const u8,
+    credential: []const u8,
+};
+
+/// The input on wire `custom`: the normalized request (the provider SDK's `Request`, version 1).
+pub const Normalized = struct {
+    base: []const u8,
+    model: []const u8,
+    credential: []const u8,
+    system: []const u8,
+    /// Each message as its normalized JSON text.
+    messages: []const []const u8,
+    tools: []const types.ToolSchema,
+    max_tokens: u32,
+    thinking: []const u8,
+};
+
+/// The input of `provider.<id>.request`. Its form follows the provider's wire (`input_kind`);
+/// the output is the same `Request` for both.
+pub const RequestInput = union(enum) { built: Built, normalized: Normalized };
+
+/// The input form of a provider on `wire`.
+pub fn input_kind(wire: descriptor_module.Wire) std.meta.Tag(RequestInput) {
+    return switch (wire) {
+        .anthropic, .responses, .openai => .built,
+        .custom => .normalized,
+    };
+}
+
+/// The JSON text of `input`, in `arena`.
+pub fn input_json(arena: Allocator, input: RequestInput) Allocator.Error![]const u8 {
+    switch (input) {
+        .built => |built| return std.json.Stringify.valueAlloc(arena, built, .{}),
+        .normalized => |normalized| {
+            var out: std.Io.Writer.Allocating = .init(arena);
+            write_normalized(&out.writer, normalized) catch return error.OutOfMemory;
+            return out.written();
+        },
+    }
+}
+
+fn write_normalized(w: *std.Io.Writer, normalized: Normalized) std.Io.Writer.Error!void {
+    try w.writeAll("{\"version\":1,\"base\":");
+    try codec.write_string(w, normalized.base);
+    try w.writeAll(",\"model\":");
+    try codec.write_string(w, normalized.model);
+    try w.writeAll(",\"credential\":");
+    try codec.write_string(w, normalized.credential);
+    try w.writeAll(",\"system\":");
+    try codec.write_string(w, normalized.system);
+    try w.writeAll(",\"messages\":[");
+    for (normalized.messages, 0..) |message, index| {
+        if (index > 0) try w.writeByte(',');
+        try w.writeAll(message);
+    }
+    try w.writeAll("],\"tools\":[");
+    for (normalized.tools, 0..) |tool, index| {
+        if (index > 0) try w.writeByte(',');
+        try w.writeAll("{\"name\":");
+        try codec.write_string(w, tool.name);
+        try w.writeAll(",\"description\":");
+        try codec.write_string(w, tool.description);
+        try w.print(",\"schema\":{s}}}", .{tool.schema});
+    }
+    try w.print("],\"max_tokens\":{d},\"thinking\":", .{normalized.max_tokens});
+    try codec.write_string(w, normalized.thinking);
+    try w.writeByte('}');
+}
+
+/// `provider.<id>.request` with `input`; texts live in `arena`. The url must be http or
+/// https; a header name must be nonempty, with no CR, LF or colon, and a value has no CR or
+/// LF. Input and output are each at most 1 MiB.
+pub fn request(arena: Allocator, plugin: Plugin, provider_id: []const u8, input: RequestInput) Allocator.Error!RequestOutcome {
     const operation = try std.fmt.allocPrint(arena, "provider.{s}.request", .{provider_id});
-    const outcome = try plugin.invoke(arena, operation, input_json);
+    const outcome = try plugin.invoke(arena, operation, try input_json(arena, input));
     if (outcome.is_error) return .{ .failed = outcome.text };
+    if (outcome.text.len > invoke_module.PAYLOAD_BYTES_MAX) return .{ .failed = "the request callback output is over 1 MiB" };
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, outcome.text, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failed = "the request callback returned no JSON" },
     };
     if (root != .object) return .{ .failed = "the request callback returned no object" };
     const url = string_member(root, "url") orelse return .{ .failed = "the request has no url" };
+    if (!std.mem.startsWith(u8, url, "http://") and !std.mem.startsWith(u8, url, "https://")) return .{ .failed = "the request url is not http or https" };
     const body = string_member(root, "body") orelse return .{ .failed = "the request body is not a string" };
     const headers_value = root.object.get("headers") orelse return .{ .failed = "the request has no headers" };
     if (headers_value != .array or headers_value.array.items.len > HEADERS_MAX) return .{ .failed = "the request headers are not an array of at most 64" };
@@ -57,6 +137,8 @@ pub fn request(arena: Allocator, plugin: Plugin, provider_id: []const u8, input_
     for (headers_value.array.items, headers) |item, *header| {
         const name = string_member(item, "name") orelse return .{ .failed = "a header has no name" };
         const value = string_member(item, "value") orelse return .{ .failed = "a header has no value" };
+        if (name.len == 0 or std.mem.findAny(u8, name, "\r\n:") != null) return .{ .failed = "a header name is empty or holds CR, LF or a colon" };
+        if (std.mem.findAny(u8, value, "\r\n") != null) return .{ .failed = "a header value holds CR or LF" };
         header.* = .{ .name = name, .value = value };
     }
     return .{ .request = .{ .url = url, .headers = headers, .body = body } };

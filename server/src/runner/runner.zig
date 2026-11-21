@@ -356,25 +356,30 @@ pub const Runner = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Session,
         };
-        try runner.open_oracle(now_ms);
+        try runner.open_oracle();
         return runner;
     }
 
-    /// An oracle session imports its seed once and, at that first open, takes main's calls.
+    /// An oracle session (its `x-ymir/oracle` setting row) reads its own history rows, which
+    /// the fork wrote; it never reads the seed. Before its first turn it takes main's calls.
     /// Its report is the `oracleImport` of `session/read`.
-    fn open_oracle(runner: *Runner, now_ms: i64) error{OutOfMemory}!void {
+    fn open_oracle(runner: *Runner) error{OutOfMemory}!void {
         var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const imported = (try oracle_seed.import(arena, runner.writer.db, now_ms)) orelse return;
+        const setting = (oracle_seed.setting_of(arena, runner.writer.db) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unreadable => return,
+        }) orelse return;
         var json: std.Io.Writer.Allocating = .init(arena);
-        codec.encode(&json.writer, imported.report) catch return error.OutOfMemory;
+        codec.encode(&json.writer, setting) catch return error.OutOfMemory;
         const report = try runner.gpa.dupe(u8, json.written());
         errdefer runner.gpa.free(report);
-        const source = try runner.gpa.dupe(u8, imported.report.source);
+        const source = try runner.gpa.dupe(u8, setting.source);
         runner.oracle_import = report;
         runner.oracle_source = source;
-        if (source.len == 0 or !imported.fresh) return;
+        // A reopen after a turn does not take the calls back from main.
+        if (runner.turns > 0) return;
         if (!valid_session_id(source)) return;
         var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
         // A failure leaves main's calls with main: the oracle has nothing to answer.
@@ -604,11 +609,13 @@ pub const Runner = struct {
         switch (decision) {
             .none => return,
             .ask => {
-                var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-                defer arena_state.deinit();
                 const generation = runner.oracle_cycle.generation + 1;
-                // No seed (a bad history row): no oracle; the cycle waits ORACLE_AGAIN_MS.
-                if (try oracle_seed.encode(arena_state.allocator(), runner.writer.db, runner.session_id, generation)) |seed| {
+                // The seed is the capture of the last provider request, by its id. No request
+                // yet: no oracle; the cycle waits ORACLE_AGAIN_MS.
+                const row = runner.agent.capture();
+                var seed_buffer: [oracle_seed.ID_BYTES_MAX]u8 = undefined;
+                const seed_id: ?[]const u8 = if (row > 0) oracle_seed.capture_id(&seed_buffer, runner.session_id, .{ .generation = generation, .row = row }) catch null else null;
+                if (seed_id) |seed| {
                     _ = try runner.publish(.@"x-ymir/oracle", null, null, null, protocol.XOracleData{
                         .end = false,
                         .session = runner.session_id,
@@ -773,6 +780,24 @@ pub const Runner = struct {
             .status = .completed,
             .at = runner.now_text(&time_buffer),
             .data = .{ .text = text, .mode = .steer, .client = NOTICE_CLIENT, .@"x-ymir/notice" = true },
+        };
+        _ = try runner.publish(.@"item.completed", runner.turn.items, id, null, item, item);
+    }
+
+    /// The agent's warning as a completed `notice` item of the running turn: level warning,
+    /// code `notify`.
+    fn publish_warning_item(runner: *Runner, text: []const u8) !void {
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const id = runner.new_id(&id_buffer, "i");
+        var time_buffer: [24]u8 = undefined;
+        const Item = protocol.ItemOf(protocol.NoticeData);
+        const item: Item = .{
+            .id = id,
+            .turn = runner.turn.items,
+            .kind = .notice,
+            .status = .completed,
+            .at = runner.now_text(&time_buffer),
+            .data = .{ .level = .warning, .text = text, .code = "notify" },
         };
         _ = try runner.publish(.@"item.completed", runner.turn.items, id, null, item, item);
     }
@@ -983,12 +1008,7 @@ pub const Runner = struct {
             .tool_start => |start| try runner.tool_started(start),
             .tool_end => |end| try runner.tool_ended(end),
             .notice => |text| try runner.publish_notice_item(text),
-            .warning => |text| _ = try runner.publish(.@"status.updated", runner.turn.items, null, null, protocol.StatusUpdatedData{
-                .busy = true,
-                .status_line = text,
-                .@"x-ymir/status_key" = "agent",
-                .@"x-ymir/level" = .warning,
-            }, null),
+            .warning => |text| try runner.publish_warning_item(text),
             .failure, .ended => |text| {
                 runner.last_text.clearRetainingCapacity();
                 try runner.last_text.appendSlice(runner.gpa, text);

@@ -116,17 +116,23 @@ fn expect_register(runtime: Runtime) !void {
     try testing.expectEqualStrings("custom-wire custom ndjson http://127.0.0.1:9/x custom-chat", text);
 }
 
-const REQUEST_INPUT =
-    \\{"version":1,"base":"http://h/infer","model":"custom-chat","credential":"","system":"Be brief.",
-    \\ "messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}],"tools":[],"max_tokens":100,"thinking":"off"}
-;
+const REQUEST_INPUT: custom_wire.Normalized = .{
+    .base = "http://h/infer",
+    .model = "custom-chat",
+    .credential = "",
+    .system = "Be brief.",
+    .messages = &.{"{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}"},
+    .tools = &.{},
+    .max_tokens = 100,
+    .thinking = "off",
+};
 
-fn request_text(runtime: Runtime, input: []const u8) ![]u8 {
+fn request_text(runtime: Runtime, input: custom_wire.Normalized) ![]u8 {
     var fixture: Fixture = undefined;
     try fixture.init(runtime, "{}");
     defer fixture.deinit();
     const arena = fixture.arena.allocator();
-    return switch (try custom_wire.request(arena, fixture.plugin(), "custom-wire", input)) {
+    return switch (try custom_wire.request(arena, fixture.plugin(), "custom-wire", .{ .normalized = input })) {
         .request => |request| std.fmt.allocPrint(testing.allocator, "{s} {s}: {s}", .{ request.url, request.headers[1].name, request.headers[1].value }),
         .failed => |why| std.fmt.allocPrint(testing.allocator, "failed: {s}", .{why}),
     };
@@ -139,7 +145,8 @@ fn expect_request(runtime: Runtime) !void {
 }
 
 fn expect_request_refused(runtime: Runtime) !void {
-    const input = "{\"version\":1,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\"}]}],\"tools\":[]}";
+    var input = REQUEST_INPUT;
+    input.messages = &.{"{\"role\":\"user\",\"content\":[{\"type\":\"image\"}]}"};
     const text = try request_text(runtime, input);
     defer testing.allocator.free(text);
     try testing.expect(std.mem.startsWith(u8, text, "failed: "));
@@ -218,6 +225,113 @@ test "custom wire lua: provider.custom-wire.response is unsupported" {
 }
 test "custom wire native: provider.custom-wire.response is unsupported" {
     try expect_unsupported(.native);
+}
+
+/// A plugin that keeps its last input and answers with `output`.
+const FakeRequest = struct {
+    output: []const u8,
+    input: []const u8 = "",
+
+    fn plugin(fake: *FakeRequest) invoke_module.Plugin {
+        return .{ .context = fake, .invoke_fn = invoke };
+    }
+
+    fn invoke(context: *anyopaque, arena: Allocator, _: []const u8, input: []const u8) Allocator.Error!invoke_module.Outcome {
+        const fake: *FakeRequest = @ptrCast(@alignCast(context));
+        fake.input = try arena.dupe(u8, input);
+        return .{ .is_error = false, .text = fake.output };
+    }
+};
+
+const GOOD_OUTPUT = "{\"url\":\"https://h/v1\",\"headers\":[{\"name\":\"X-A\",\"value\":\"1\"}],\"body\":\"{}\"}";
+const BUILT: custom_wire.Built = .{ .url = "https://api/v1/messages", .headers = &.{.{ .name = "x-api-key", .value = "k" }}, .body = "{\"a\":1}", .model = "m", .credential = "k" };
+
+/// The request of `output` for `input`, as "URL NAME: VALUE BODY" or "failed: WHY".
+fn fake_request_text(arena: Allocator, output: []const u8, input: custom_wire.RequestInput) ![]const u8 {
+    var fake: FakeRequest = .{ .output = output };
+    return switch (try custom_wire.request(arena, fake.plugin(), "p", input)) {
+        .request => |request| std.fmt.allocPrint(arena, "{s} {s}: {s} {s}", .{ request.url, request.headers[0].name, request.headers[0].value, request.body }),
+        .failed => |why| std.fmt.allocPrint(arena, "failed: {s}", .{why}),
+    };
+}
+
+test "custom wire request: input kind: wire openai, responses and anthropic give the built request" {
+    try testing.expect(custom_wire.input_kind(.openai) == .built and custom_wire.input_kind(.responses) == .built and custom_wire.input_kind(.anthropic) == .built);
+}
+
+test "custom wire request: input kind: wire custom gives the normalized request" {
+    try testing.expectEqual(.normalized, custom_wire.input_kind(.custom));
+}
+
+test "custom wire request: built input: url, headers, body, model and credential" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var fake: FakeRequest = .{ .output = GOOD_OUTPUT };
+    _ = try custom_wire.request(arena.allocator(), fake.plugin(), "p", .{ .built = BUILT });
+    try testing.expectEqualStrings("{\"url\":\"https://api/v1/messages\",\"headers\":[{\"name\":\"x-api-key\",\"value\":\"k\"}],\"body\":\"{\\\"a\\\":1}\",\"model\":\"m\",\"credential\":\"k\"}", fake.input);
+}
+
+test "custom wire request: normalized input: the provider SDK's Request, version 1" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var fake: FakeRequest = .{ .output = GOOD_OUTPUT };
+    var input = REQUEST_INPUT;
+    input.tools = &.{.{ .name = "lookup", .description = "Looks up", .schema = "{\"type\":\"object\"}" }};
+    _ = try custom_wire.request(arena.allocator(), fake.plugin(), "p", .{ .normalized = input });
+    try testing.expectEqualStrings("{\"version\":1,\"base\":\"http://h/infer\",\"model\":\"custom-chat\",\"credential\":\"\",\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}],\"tools\":[{\"name\":\"lookup\",\"description\":\"Looks up\",\"schema\":{\"type\":\"object\"}}],\"max_tokens\":100,\"thinking\":\"off\"}", fake.input);
+}
+
+test "custom wire request: output: the built and the normalized input give the same request" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const built = try fake_request_text(arena.allocator(), GOOD_OUTPUT, .{ .built = BUILT });
+    const normalized = try fake_request_text(arena.allocator(), GOOD_OUTPUT, .{ .normalized = REQUEST_INPUT });
+    try testing.expect(std.mem.eql(u8, built, normalized) and std.mem.eql(u8, built, "https://h/v1 X-A: 1 {}"));
+}
+
+test "custom wire request: output: a url that is not http or https fails" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const output = "{\"url\":\"file:///etc\",\"headers\":[],\"body\":\"\"}";
+    try testing.expectEqualStrings("failed: the request url is not http or https", try fake_request_text(arena.allocator(), output, .{ .built = BUILT }));
+}
+
+test "custom wire request: output: a header name with a colon fails" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const output = "{\"url\":\"https://h\",\"headers\":[{\"name\":\"X:A\",\"value\":\"1\"}],\"body\":\"\"}";
+    try testing.expectEqualStrings("failed: a header name is empty or holds CR, LF or a colon", try fake_request_text(arena.allocator(), output, .{ .built = BUILT }));
+}
+
+test "custom wire request: output: a header name with CR or LF fails" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const output = "{\"url\":\"https://h\",\"headers\":[{\"name\":\"X\\r\\nA\",\"value\":\"1\"}],\"body\":\"\"}";
+    try testing.expectEqualStrings("failed: a header name is empty or holds CR, LF or a colon", try fake_request_text(arena.allocator(), output, .{ .built = BUILT }));
+}
+
+test "custom wire request: output: a header value with CR or LF fails" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const output = "{\"url\":\"https://h\",\"headers\":[{\"name\":\"X\",\"value\":\"1\\nB: 2\"}],\"body\":\"\"}";
+    try testing.expectEqualStrings("failed: a header value holds CR or LF", try fake_request_text(arena.allocator(), output, .{ .built = BUILT }));
+}
+
+test "custom wire request: size: an input over 1 MiB fails" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var built = BUILT;
+    built.body = try arena.allocator().alloc(u8, invoke_module.PAYLOAD_BYTES_MAX);
+    @memset(@constCast(built.body), 'a');
+    try testing.expectEqualStrings("failed: the input is over 1 MiB", try fake_request_text(arena.allocator(), GOOD_OUTPUT, .{ .built = built }));
+}
+
+test "custom wire request: size: an output over 1 MiB fails" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const big = try arena.allocator().alloc(u8, invoke_module.PAYLOAD_BYTES_MAX + 1);
+    @memset(big, ' ');
+    try testing.expectEqualStrings("failed: the request callback output is over 1 MiB", try fake_request_text(arena.allocator(), big, .{ .built = BUILT }));
 }
 
 test "plugin hello_c: the C example built from the header registers its tool" {

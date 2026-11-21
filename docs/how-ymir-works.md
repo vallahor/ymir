@@ -527,22 +527,27 @@ answer with a usage footer; its end notice is read mail. A consultant only reads
 spawn, and it cannot consult or start workers. An oracle answers the workers' calls for a busy main session and
 starts no workers; each reply sends main an `[ymir oracle]` notice with the question and the answer.
 
-**The oracle cycle.** Main is busy while a turn runs or a continuation is ready; a paused continuation is not
-busy. While main is busy, its runner checks about once a second (`server/src/runner/runner.zig:oracle_check`); the
+**The oracle cycle.** Main is busy while a turn runs; the server has no continuation states. While main is busy, its runner checks about once a second (`server/src/runner/runner.zig:oracle_check`); the
 decision is pure and reads the time through the clock (`server/src/workers/oracle.zig:check`):
 
 1. A call to `sup:<main>` that waited 30 s (`ORACLE_AFTER_MS`) while main is busy starts a cycle, at most one at a
    time and not sooner than 60 s (`ORACLE_AGAIN_MS`) after the last ask. Main publishes `x-ymir/oracle`
-   `{end: false, session, seed, generation, asking, calls}`; `generation` counts the cycles. The seed is main's
-   messages from the last fold up to the newest prompt (`server/src/runner/oracle_seed.zig:encode`).
-2. The host forks session `o_...` with side `oracle` and the seed, and starts its runner
-   (`server/src/host/work.zig:fork_oracle`). The oracle stores the seed once and becomes the handler of main's
-   calls: a `kv` row of `project.db` (`server/src/workers/db.zig:oracle_set`), so the route survives a restart.
+   `{end: false, session, seed, generation, asking, calls}`; `generation` counts the cycles. No server serves a
+   method `x-ymir/oracle`. The seed is the id of the capture of main's last provider request: the agent keeps the
+   newest history row that the request sent in memory (`server/src/agent/agent.zig:Native.request`), and the id is
+   `<main>#<generation>@<row>` (`server/src/runner/oracle_seed.zig:capture_id`).
+2. The app calls `session/fork {session: <main>, side: "oracle", seed}`. The host takes only main's current
+   capture; another seed, a repeated, lower or ended generation, or a second fork of one generation gets
+   `invalid_params` (`server/src/host/runners.zig:oracle_capture`). In one transaction the fork writes the
+   capture's messages as the `agent_message` rows of session `o_...` and the setting row `x-ymir/oracle`
+   `{seed, source, generation}` (`server/src/host/work.zig:fork_write`); then the host starts its runner. The
+   oracle reads its own rows, never the seed. Before its first turn it becomes the handler of main's calls: a `kv`
+   row of `project.db` (`server/src/workers/db.zig:oracle_set`), so the route survives a restart.
 3. The oracle takes only calls, only while it is their handler (`server/src/workers/db.zig:oracle_take`), and
    answers them in one turn. It acts as `sup:<main>` with the oracle role: its reply answers the call, and main
    gets the `[ymir oracle]` notice.
 4. When main is idle again, or every routed call has its reply, main publishes `{end: true}`. The unanswered
-   calls go back to main, unread, and the handler row goes. The oracle's runner ends at the host's idle check.
+   calls go back to main, unread, and the handler row goes. Then the host stops the oracle's runner.
 
 ## 8. Storage
 

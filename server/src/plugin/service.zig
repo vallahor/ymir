@@ -27,6 +27,8 @@ pub const KEY_ENV_BYTES_MAX: u32 = 128;
 pub const BASE_BYTES_MAX: u32 = 256;
 pub const TIMEOUT_MS_DEFAULT: u32 = 10_000;
 pub const TIMEOUT_MS_MAX: u32 = 60_000;
+/// The fixed text of a `key_env` that is not set or is empty.
+pub const NO_CREDENTIAL_TEXT = "plugin service credential is not configured";
 
 /// The service fields of a tool descriptor.
 pub const Service = struct {
@@ -318,8 +320,8 @@ pub fn call(
         .envelope => |envelope| envelope,
         .refused => |why| return failed(arena, "tool {s}: {s}", .{ tool_id, why }),
     };
-    const secret = services.credentials.get(service.key_env) orelse
-        return failed(arena, "tool {s}: the credential variable {s} is not set", .{ tool_id, service.key_env });
+    const secret = services.credentials.get(service.key_env) orelse "";
+    if (secret.len == 0) return .{ .is_error = true, .text = NO_CREDENTIAL_TEXT };
     if (credential_refusal(secret)) |why| return failed(arena, "tool {s}: {s}", .{ tool_id, why });
     const authorization = try std.fmt.allocPrint(arena, "Bearer {s}", .{secret});
     const responses = try arena.alloc(Response, envelope.requests.len);
@@ -342,7 +344,9 @@ pub fn call(
     }
     const input = try std.json.Stringify.valueAlloc(arena, .{ .responses = responses }, .{});
     if (input.len > invoke.PAYLOAD_BYTES_MAX) return failed(arena, "tool {s}: the responses are over 1 MiB", .{tool_id});
-    return plugin.invoke(arena, try std.fmt.allocPrint(arena, "tool.{s}.response", .{tool_id}), input);
+    const result = try plugin.invoke(arena, try std.fmt.allocPrint(arena, "tool.{s}.response", .{tool_id}), input);
+    if (!result.is_error and result.text.len > invoke.PAYLOAD_BYTES_MAX) return failed(arena, "tool {s}: the result is over 1 MiB", .{tool_id});
+    return result;
 }
 
 fn failed(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!invoke.Outcome {
@@ -523,6 +527,109 @@ test "plugin service: a credential with a space or a control byte is refused" {
     try testing.expect(credential_refusal("a b") != null);
     try testing.expect(credential_refusal("a\nb") != null);
     try testing.expect(credential_refusal("") != null);
+}
+
+/// A service plugin: `tool.t` returns `envelope`; `tool.t.response` keeps its input and
+/// returns `result`.
+const FakeService = struct {
+    envelope: []const u8,
+    result: []const u8 = "{\"ok\":true}",
+    response_input: []const u8 = "",
+
+    fn plugin(fake: *FakeService) invoke.Plugin {
+        return .{ .context = fake, .invoke_fn = run };
+    }
+
+    fn run(context: *anyopaque, arena: Allocator, operation: []const u8, input: []const u8) Allocator.Error!invoke.Outcome {
+        const fake: *FakeService = @ptrCast(@alignCast(context));
+        if (std.mem.eql(u8, operation, "tool.t")) return .{ .is_error = false, .text = fake.envelope };
+        fake.response_input = try arena.dupe(u8, input);
+        return .{ .is_error = false, .text = fake.result };
+    }
+};
+
+/// Answers each request with the next status of `statuses` and counts the sends.
+const FakeTransport = struct {
+    statuses: []const u16,
+    sent: u32 = 0,
+
+    fn transport(fake: *FakeTransport) Transport {
+        return .{ .context = fake, .send_fn = send };
+    }
+
+    fn send(context: *anyopaque, _: Allocator, _: Send) Transport.Error!Response {
+        const fake: *FakeTransport = @ptrCast(@alignCast(context));
+        defer fake.sent += 1;
+        return .{ .status = fake.statuses[fake.sent], .body = "ok" };
+    }
+};
+
+/// One credential, `KEY`, with `value`.
+const FakeCredentials = struct {
+    value: []const u8,
+
+    fn credentials(fake: *const FakeCredentials) Credentials {
+        return .{ .context = fake, .get_fn = get };
+    }
+
+    fn get(context: *const anyopaque, name: []const u8) ?[]const u8 {
+        const fake: *const FakeCredentials = @ptrCast(@alignCast(context));
+        return if (std.mem.eql(u8, name, "KEY")) fake.value else null;
+    }
+};
+
+const TWO_GETS = "{\"kind\":\"http\",\"requests\":[" ++ GET ++ "," ++ GET ++ "]}";
+
+fn call_test(arena: Allocator, plugin: *FakeService, transport: *FakeTransport, key_env: []const u8, value: []const u8) !invoke.Outcome {
+    const credentials: FakeCredentials = .{ .value = value };
+    return call(arena, plugin.plugin(), "t", .{ .base = "https://h", .key_env = key_env }, "{}", .{ .transport = transport.transport(), .credentials = credentials.credentials() });
+}
+
+test "plugin service: credential: a key_env that is not set fails with the fixed text and sends nothing" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var plugin: FakeService = .{ .envelope = TWO_GETS };
+    var transport: FakeTransport = .{ .statuses = &.{ 200, 200 } };
+    const outcome = try call_test(arena.allocator(), &plugin, &transport, "OTHER", "k1");
+    try testing.expect(outcome.is_error and std.mem.eql(u8, outcome.text, NO_CREDENTIAL_TEXT) and transport.sent == 0);
+}
+
+test "plugin service: credential: an empty key_env value fails with the fixed text and sends nothing" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var plugin: FakeService = .{ .envelope = TWO_GETS };
+    var transport: FakeTransport = .{ .statuses = &.{ 200, 200 } };
+    const outcome = try call_test(arena.allocator(), &plugin, &transport, "KEY", "");
+    try testing.expect(outcome.is_error and std.mem.eql(u8, outcome.text, NO_CREDENTIAL_TEXT) and transport.sent == 0);
+}
+
+test "plugin service: responses: a non-2xx status is a response and the later requests still run" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var plugin: FakeService = .{ .envelope = TWO_GETS };
+    var transport: FakeTransport = .{ .statuses = &.{ 500, 200 } };
+    _ = try call_test(arena.allocator(), &plugin, &transport, "KEY", "k1");
+    try testing.expectEqual(@as(u32, 2), transport.sent);
+}
+
+test "plugin service: responses: the response callback gets the statuses and bodies in order, never the credential" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var plugin: FakeService = .{ .envelope = TWO_GETS };
+    var transport: FakeTransport = .{ .statuses = &.{ 500, 200 } };
+    _ = try call_test(arena.allocator(), &plugin, &transport, "KEY", "k1");
+    try testing.expectEqualStrings("{\"responses\":[{\"status\":500,\"body\":\"ok\"},{\"status\":200,\"body\":\"ok\"}]}", plugin.response_input);
+}
+
+test "plugin service: result: a final result over 1 MiB fails" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const big = try arena.allocator().alloc(u8, invoke.PAYLOAD_BYTES_MAX + 1);
+    @memset(big, ' ');
+    var plugin: FakeService = .{ .envelope = TWO_GETS, .result = big };
+    var transport: FakeTransport = .{ .statuses = &.{ 200, 200 } };
+    const outcome = try call_test(arena.allocator(), &plugin, &transport, "KEY", "k1");
+    try testing.expect(outcome.is_error and std.mem.eql(u8, outcome.text, "tool t: the result is over 1 MiB"));
 }
 
 /// Answers one request with 302 and records its head.

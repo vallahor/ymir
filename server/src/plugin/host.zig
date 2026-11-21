@@ -917,7 +917,7 @@ test "plugin host: a service tool with no credential sends nothing" {
     defer host_state.deinit();
     const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a\"}");
     try testing.expect(outcome.is_error);
-    try testing.expect(std.mem.find(u8, outcome.text, "the credential variable YMIR_TEST_KEY is not set") != null);
+    try testing.expect(std.mem.find(u8, outcome.text, service_module.NO_CREDENTIAL_TEXT) != null);
     try testing.expectEqual(@as(u32, 0), fake.sends);
 }
 
