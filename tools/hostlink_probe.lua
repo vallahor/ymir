@@ -5,7 +5,7 @@
 -- BIN is the ymir-server binary under test. Each case starts `BIN fake-provider`, then a host with a private HOME
 -- and `--state` root under /tmp, connects to its socket and drives sessions with the wire methods. Nothing of the
 -- user's ~/.ymir is read or written. Cases: turn stop reopen approve orphan workers pin policy restart cleanup
--- consult parentstart startpolicy oracle (default: all). The other probe
+-- consult parentstart startpolicy oracle helpers (default: all). The other probe
 -- cases need more workers (parallel), the Claude backend (claude) or the tool runtime and a client UI (parity,
 -- fallback, sidebar, endtrash, btw, fork, two, codemode, engine, order, stream); the script prints them as
 -- skipped. Prints `ok CASE` or `FAIL CASE: why`; exit 0 when every case passed, 1 when one failed, 2 on a usage error.
@@ -22,7 +22,7 @@ if path.sep == "\\" then
 end
 
 local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin", "policy", "restart", "cleanup", "consult",
-  "parentstart", "startpolicy", "oracle" }
+  "parentstart", "startpolicy", "oracle", "helpers" }
 local SKIPPED = {
   parallel = "needs workers (P7)",
   claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
@@ -501,6 +501,27 @@ local function case_parentstart(home, project)
   end
 end
 
+-- helpers: the coordination helpers run in a real runner. A worker from workers/start calls msg{} and me() in
+-- codemode (helpers, not tools.*); the mail reaches its session and the result names the worker's own run.
+local function case_helpers(home, project)
+  local fake, url = fake_codemode('local m = msg{text="HELPER MAIL"} return "sent " .. m.state .. " by " .. me().id')
+  local host, socket = host_start(home, url)
+  local c = connect(socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local run = c:call("workers/start", { session = session, task = "mail the session" }).session
+  local state, data = run_end(project, run)
+  local mails = project_rows(project, ("SELECT sender, text FROM mail WHERE recipient = 'sup:%s' AND text = 'HELPER MAIL'")
+    :format(session))
+  local dump = session_dump(project, run)
+  c.conn:close()
+  host:kill()
+  fake:kill()
+  if state ~= "done" then return "the run is " .. tostring(state) .. ": " .. tostring(data) end
+  if not (mails and mails[1]) then return "no helper mail to sup:" .. session .. ": " .. tool_lines(dump) end
+  if mails[1][1] ~= run then return "the mail's sender is " .. tostring(mails[1][1]) .. ", not " .. run end
+  if not dump:find("by " .. run, 1, true) then return "the codemode result does not name the run: " .. tool_lines(dump) end
+end
+
 -- startpolicy: a start{policy=...} worker refuses. The parent runner start{}s a child with the policy
 -- `deny exec rm *`; the fake model asks the child for `rm -f victim.txt` in codemode, and the file stays.
 local function case_startpolicy(home, project)
@@ -777,7 +798,7 @@ assert(fs.mkdir(base))
 local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan,
   workers = case_workers, pin = case_pin, policy = case_policy, restart = case_restart,
   cleanup = case_cleanup, consult = case_consult,
-  parentstart = case_parentstart, startpolicy = case_startpolicy, oracle = case_oracle }
+  parentstart = case_parentstart, startpolicy = case_startpolicy, oracle = case_oracle, helpers = case_helpers }
 for _, name in ipairs(CASES) do
   if want(name) then run_case(name, bodies[name]) end
 end
