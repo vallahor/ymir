@@ -47,6 +47,7 @@ A script has the base libraries of the evaluator (`string`, `table`, `math`, `ut
 | `path.ext(p)` | the last part's extension with its dot (`.lua`), or `""` |
 | `path.sep` | `\` on Windows, else `/` |
 | `proc.run(argv [, options])` | runs a program and returns how it ended (below) |
+| `sqlite.read(file, sql)` | the rows and the column names of the first statement of sql, on the file opened read-only; or nil and a message |
 | `env.get(name)` | the variable's value, or nil |
 | `time.now()` | the wall clock in seconds since 1970, with a fraction |
 | `time.clock()` | a monotonic clock in seconds, for durations |
@@ -60,11 +61,13 @@ On Windows, the `fs` and `path` calls take `\` and `/` as separators.
 ### proc.run
 
 `proc.run(argv [, options])` runs `argv[1]` with the other items as its arguments. It never goes through a shell, so
-no text is split or expanded. The program gets the script's environment, no stdin, and its own process group (POSIX)
-or job object (Windows). Options:
+no text is split or expanded. The program gets the script's environment and its own process group (POSIX) or job object
+(Windows). Options:
 
 - `cwd`: the folder the program starts in.
 - `timeout`: seconds; after it the program and its group or job are killed.
+- `stdin`: text the program reads, then the end of the stream; at most 16 KiB. Without it, stdin is the null device.
+- `env`: a table of `NAME = value` added to the environment; a name that is there already gets the new value.
 
 The result is a table:
 
@@ -125,7 +128,7 @@ file works on every OS. `zig build conformance` and `zig build doc_check` run th
 | Script | What it does | Build step |
 |---|---|---|
 | `tools/conformance.lua` | runs each Lua file of `server/tests/parity` and `server/tests/script` and compares its stdout, stderr and exit code with the file's `.expected` | `zig build conformance` |
-| `tools/doc_check.lua` | checks the public docs: headings, links, code pointers, Lua blocks, forbidden words, cited tests | `zig build doc_check` |
+| `tools/doc_check.lua` | checks the public docs: headings, links, code pointers, Lua blocks, forbidden words, cited tests, and that docs/wire.md lists every method, event and error kind of the wire schema | `zig build doc_check` |
 
 Both take the binary under test as their first argument. `zig build conformance -- NAME` runs only the corpus files
 whose name contains NAME.

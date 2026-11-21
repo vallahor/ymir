@@ -1,0 +1,412 @@
+# The wire
+
+The wire is the one contract between `ymir-server` and its clients: JSON-RPC 2.0 messages, one per line, over a
+local socket. The ymir app, a TUI, an editor plugin and a CI job all use the same lines. This page is for the author
+of such a client. It describes what the server in this repository does now.
+
+The method table is `server/src/wire/methods.zig`, the message types are `server/src/wire/protocol.zig`, the error
+table is `server/src/wire/errors.zig`, and the machine-readable form of all three is `docs/api/schema-v1.json`.
+The model behind the events (sessions, durable events, snapshots) is in
+[how-ymir-works.md](how-ymir-works.md#2-sessions-and-events).
+
+## Transport
+
+One host process runs per user. It owns the client socket and starts one runner process per open session:
+
+```
+ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
+```
+
+- The socket is `DIR/server.sock`. Without `--listen` it is `STATE/run/host/server.sock`, where STATE is the state
+  root: `--state DIR`, else `YMIR_STATE_DIR`, else `~/.ymir` (macOS and Linux) or `%LOCALAPPDATA%\ymir` (Windows).
+- When the socket listens, the host prints one line on stdout: `ready unix:PATH`, with the absolute socket path. A
+  client that starts the host waits for this line, then connects to PATH.
+- The owner check is the file mode: the socket folder gets mode 0700 and the socket mode 0600, so only the user who
+  started the host can connect. Every client of the socket is a local client of that user.
+- `--project DIR` registers a project root at start. A client can also name a root later (the `root` param, below).
+  The home folder and the state folder are refused as project roots.
+- SIGTERM and SIGINT stop the host cleanly (exit 0). Its runners get the end of their input and end too.
+- The host side is `server/src/host/serve.zig:run`. On Windows the host comes with the IOCP event loop; until then
+  the host runs on macOS and Linux.
+
+The runner is a child of the host and is not a client endpoint. It reads the same wire lines on stdin and writes its
+replies and events on stdout (`ymir-server --run --root DIR --session ID`, `server/src/runner/process.zig`). The
+block in [A minimal client](#a-minimal-client) uses this to show real lines without a socket.
+
+## Framing
+
+- One message per line. Lines split only on LF; a CR before the LF is dropped; U+2028 and U+2029 are text. Empty
+  and blank lines are skipped.
+- A message line has at most 4,194,304 bytes (`MESSAGE_BYTES_MAX`), its line end not counted. A longer line gets
+  `invalid_request` "message too large" with id null, and the host closes the connection after it sends that reply.
+- The host queues at most 8,388,608 bytes (`OUTPUT_BYTES_MAX`) for one client. The environment variable
+  `YMIR_HOST_OUT_LIMIT` (bytes) changes the limit for a test. When an event does not fit:
+  - a non-durable event (no `seq`) is dropped for that client;
+  - a durable event ends the client's subscription with a `resync` event (see
+    [Subscribe, replay and reconnect](#subscribe-replay-and-reconnect));
+  - a reply that does not fit closes the client: it reads too slowly to keep.
+- `jsonrpc` is optional on input; when present it must be `"2.0"`. An id is a string or an integer. A message with
+  more than 32 top-level members gets `invalid_request`.
+
+The limits are tested in `server/src/wire/frame.zig` "frame: the 8,388,608-byte output limit".
+
+## Initialize
+
+The first request is `initialize`, then the notification `initialized`. Any other request before both gets
+`not_initialized`. A second `initialize` gets `invalid_request`.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":1,"client_info":{"name":"my-client","version":"0.1"}}}
+{"jsonrpc":"2.0","method":"initialized"}
+```
+
+- `protocol_version` must be an integer of at least 1, else `invalid_params`. The reply carries the lower of the
+  client's and the server's version (1).
+- `level: "view"` in the params makes a client that only reads; without it the client has the drive level.
+- `capabilities` (`experimental`, `opt_out_events`, `requests`, `images`) are accepted. The host does not act on
+  them yet.
+
+The reply:
+
+| Member | Value |
+|---|---|
+| `protocol_version` | 1 |
+| `server_info` | `name` "ymir-server", `version`, `backend` "ymir", `build` (the build id), `wire` (the wire id), `pid`, `started` (unix ms) |
+| `client` | `id` (`c_N`, never reused), `author` (`{id, name, via: "local"}`, from USER), `level` |
+| `capabilities` | `methods` (the methods someone serves), `events` (empty today), `limits.message_bytes` (4194304), `limits.queue` (64) |
+| `host` | `id` (`h_` and 16 hex digits, new per start), `projects` (`{id, name, root}` per known project) |
+
+A client compares `server_info.wire` with the wire id it was built for (see
+[The schema file and the wire id](#the-schema-file-and-the-wire-id)). Another value means another wire: the client
+tells the user that the host is stale. `server_info.build` names the binary.
+
+## Methods
+
+Each method has a level. A view client may call view methods only; a drive client may call every method, the admin
+ones too (a local drive client is the session's user). A method under the client's level gets `forbidden` with
+`data.level`, the level the method needs. `settings/write` needs admin unless `scope` is `session`.
+
+"Served" says who answers today. "host": the host. "runner": the session's runner. "unsupported": the method gets
+`unsupported` with `data.capability` set to the method. A runner method that the fake agent does not serve
+(`command/*`, `model/list`, `commands/list`, `context/compact` and the runner's `x-ymir/*` methods) also gets
+`unsupported`. A name that is not in the table gets `method_not_found`. Mutating methods take an optional
+`client_request_id` and reply with the `seq` of their event.
+
+Every method that names a session takes `session`. A client may add `root` (an absolute folder) or `project` (a
+project id) so that the host finds the session's project; a new `root` is registered on first use and appears in
+later `initialize` replies.
+
+| Method | Level | Served | Params | Result |
+|---|---|---|---|---|
+| `initialize` | view | host | InitializeParams | InitializeResult |
+| `initialized` | view | host | none (notification) | none |
+| `session/create` | admin | host | `project` or `root`, `backend`, `title`, `settings` | `{session}` |
+| `session/read` | view | runner | `session` | `{session, settings, stats}` |
+| `session/subscribe` | view | host | `session`, `after_seq`, `snapshot` | `{last_seq, snapshot?}` |
+| `session/unsubscribe` | view | host | `session` | `{}` |
+| `session/update` | admin | runner | `session`, `title` | `{session, seq}` |
+| `session/stats` | view | runner | `session` | SessionStats |
+| `session/close` | drive | host | `session`, `force` | `{closed, ended?}` |
+| `session/fork` | admin | host | `session`, `before_item` or `through_turn`, `title`, `side`, `seed` | `{session}` |
+| `participants/list` | view | host | `session` | `{presence}` |
+| `turn/start` | drive | runner | `session`, `input`, `mode` | `{item, queued, seq}` |
+| `turn/interrupt` | drive | runner | `session`, `then` | `{seq}` |
+| `queue/list` | view | runner | `session` | `{queue}` |
+| `queue/cancel` | drive | runner | `session`, `id` | `{seq}` |
+| `queue/clear` | drive | runner | `session` | `{withdrawn, seq}` |
+| `request/respond` | drive | runner | `session`, `request`, `decision` | `{seq}` |
+| `settings/read` | view | runner | `session`, `scope`, `keys` | `{settings}` |
+| `settings/write` | drive | runner | `session`, `scope`, `values` or `key` and `value` | `{rev, seq}` |
+| `command/exec` | drive | runner | `session`, `command`, `exclude` | `{item, seq}` |
+| `command/interrupt` | drive | runner | `session`, `item` | `{seq}` |
+| `model/list` | view | runner | `session` | `{models}` |
+| `commands/list` | view | runner | `session` | `{commands, skills}` |
+| `context/compact` | drive | runner | `session` | `{item, seq}` |
+| `x-ymir/continuation` | drive | runner | `session`, `value` | `{value}` |
+| `x-ymir/mcp/inspect` | view | runner | `session` | `{value}` |
+| `x-ymir/mcp/reload` | drive | runner | `session` | `{value}` |
+| `x-ymir/plugin/inspect` | view | runner | `session` | `{value}` |
+| `x-ymir/plugin/reload` | drive | runner | `session` | `{value}` |
+| `x-ymir/plugin/command` | drive | runner | `session`, `plugin`, `command`, `args` | `{value}` |
+| `x-ymir/payload` | view | runner | `session`, `value` | `{value}` |
+| `session/items` | view | unsupported | `session`, `before`, `limit`, `kinds` | `{items, next}` |
+| `session/policy_log` | view | unsupported | `session`, `limit` | `{events}` |
+| `session/end` | admin | unsupported | `session` | `{}` |
+| `project/sessions` | view | unsupported | `project`, `limit`, `before` | `{sessions, next}` |
+| `skills/set` | admin | unsupported | `session`, `name`, `on` | `{seq}` |
+| `context/fold` | drive | unsupported | `session` | `{item, seq}` |
+| `session/revert` | admin | unsupported | `session`, `to_item` | `{seq}` |
+| `session/unrevert` | admin | unsupported | `session` | `{seq}` |
+| `context/attach` | drive | unsupported | `session`, `ref`, `range`, `summary` | `{item, seq}` |
+| `workers/list` | view | unsupported | `session` | `{workers}` |
+| `workers/start` | admin | unsupported | `session`, `task`, `plan`, `step`, `model` | `{session}` |
+| `workers/resume` | admin | unsupported | `session` | `{}` |
+| `workers/pause` | admin | unsupported | `session` | `{}` |
+| `workers/cancel` | admin | unsupported | `session` | `{}` |
+| `workers/discard` | admin | unsupported | `session` | `{}` |
+| `plan/read` | view | unsupported | `project`, `plan` | `{plans}` |
+| `inbox/list` | view | unsupported | `session` | `{items}` |
+| `inbox/release` | drive | unsupported | `session`, `ids` | `{seq}` |
+| `mail/send` | mail | unsupported | `session`, `to`, `text`, `refs` | `{id}` |
+| `mail/call` | mail | unsupported | `session`, `to`, `text`, `timeout_ms` | `{reply, timeout}` |
+| `mail/reply` | mail | unsupported | `session`, `to`, `text` | `{id}` |
+| `share/create` | admin | unsupported | `session`, `level`, `label`, `expires_in` | `{link, url, token}` |
+| `share/list` | admin | unsupported | `session` | `{links}` |
+| `share/revoke` | admin | unsupported | `session`, `id` | `{}` |
+| `settings/schema` | view | unsupported | `session` | `{settings}` |
+| `fs/list` | view | unsupported | `session`, `path`, `glob`, `limit` | `{entries}` |
+| `fs/read` | view | unsupported | `session`, `path`, `range` | `{text or base64, size}` |
+| `fs/write` | drive | unsupported | `session`, `path`, `base64` | `{}` |
+| `vcs/status` | view | unsupported | `session` | `{kind, branch, changes}` |
+| `vcs/diff` | view | unsupported | `session`, `path`, `against` | `{diff}` |
+| `x-ymir/pty/open` | drive | unsupported | `session`, `cols`, `rows`, `command` | `{pty}` |
+| `x-ymir/pty/write` | drive | unsupported | `session`, `pty`, `base64` | `{}` |
+| `x-ymir/pty/resize` | drive | unsupported | `session`, `pty`, `cols`, `rows` | `{}` |
+| `x-ymir/settings/reload` | drive | unsupported | `session` | `{value}` |
+| `x-ymir/oracle` | drive | unsupported | `session`, `value` | `{value}` |
+| `x-ymir/continue_at` | drive | unsupported | `session`, `value` | `{value}` |
+| `x-ymir/usage` | view | unsupported | `session`, `value` | `{value}` |
+
+The server sends three methods to clients:
+
+| Method | Kind | Params | Answer |
+|---|---|---|---|
+| `event` | notification | an event (below) | none |
+| `request/approval` | request (drive clients) | Request | `{decision}` |
+| `request/dialog` | request (drive clients) | Request | `{value}` or `{cancelled: true}` |
+
+Notes on the served methods:
+
+- `session/create` makes a new id (`s_` and 16 hex digits) and starts the session's runner, which makes
+  session.db. With one known project, `project` may be left out. `backend` is `ymir` or `claude-code`. `title` and
+  `settings` are not applied here: `session/update` sets the title.
+- `turn/start` takes `input.text` (not empty). Without a running turn it starts one. While a turn runs, the input
+  goes in the queue: `mode: "steer"` (the default) goes in at the next message boundary of the running turn,
+  `mode: "queue"` starts the next turn. A full queue (64 entries) gets `overloaded` with `retry_after_ms` 1000.
+- `turn/interrupt` ends the running turn as `interrupted`; without a running turn it gets `conflict`. With `then`, a
+  new turn starts at once with that input; without it, the next queued entry starts.
+- `session/close` ends the session's runner so that its writer lock goes. A busy runner (a turn runs or a request
+  waits) gets `conflict` unless `force` is true. With `force`, open requests are resolved as `cancel`, waiting calls
+  fail, and the subscribers are unsubscribed. A session without a runner replies `{closed: true}`.
+- `session/fork` writes the new session off the host loop (a copy of session.db). It replies `{session}`.
+
+The method table is tested in `server/src/wire/methods.zig` "methods: table lookups and the advertised list".
+
+## Events
+
+Every event is the notification `event` with these params, in this order:
+
+| Member | Value |
+|---|---|
+| `seq` | the session's sequence number; present on durable events only, and first, so a router finds it at the start |
+| `session` | the session id |
+| `turn` | the turn id, when the event belongs to a turn |
+| `item` | the item id, when the event belongs to an item |
+| `type` | the event type |
+| `author` | `{id, name, via}`, when a person or agent caused it |
+| `at` | RFC 3339 UTC with milliseconds: `2026-01-02T03:04:05.006Z` |
+| `data` | the type's data |
+
+A durable event has a `seq` and is stored in session.db before its line goes out. A non-durable event has no `seq`
+and is not stored: a client that misses it gets the state from the next snapshot.
+
+| Type | Durable | Data |
+|---|---|---|
+| `session.updated` | yes | SessionUpdatedData (`title`) |
+| `turn.started` | yes | Turn (`id`, `started_seq`, `status`, `input_item`, `author`, `started_at`) |
+| `turn.completed` | yes | `status` (`completed`, `interrupted`, `failed`), `usage` |
+| `item.started` | yes | Item (`id`, `turn`, `kind`, `author`, `status`, `at`, `data`) |
+| `item.completed` | yes | Item |
+| `queue.updated` | yes | the whole queue: a list of QueueEntry |
+| `request.opened` | yes | Request |
+| `request.resolved` | yes | `request`, `decision` |
+| `settings.updated` | yes | SettingsUpdatedData |
+| `inbox.updated` | yes | InboxUpdatedData |
+| `worker.updated` | yes | WorkerUpdatedData |
+| `item.delta` | no | `item`, `field`, `offset`, `text`: append `text` at byte `offset` of the field |
+| `item.updated` | no | ItemUpdatedData |
+| `presence.updated` | no | the list of the session's subscribers: `client`, `author`, `level`, `device`, `since` |
+| `status.updated` | no | `busy`, `status_line`, and `x-ymir/exit` when a runner ended |
+| `stats.updated` | no | StatsUpdatedData |
+| `resync` | no | `reason` ("slow"), `last_seq` |
+| `x-ymir/pty.output` | no | PtyOutputData |
+| `x-ymir/oracle` | no | XOracleData |
+
+Order rules:
+
+- The durable events of a session reach each client once, in `seq` order, without gaps. `seq` starts at 1 and grows
+  by 1 per durable event.
+- A durable event is committed before any client sees it, and the reply of a mutating method comes after the events
+  it caused, so the reply's `seq` is already known to the client.
+- The host forwards the runner's event lines as they came; it reads only the leading `seq`. A replayed event is the
+  same bytes as the live one.
+- A turn starts with `turn.started` and ends with `turn.completed`. An interrupted turn ends with status
+  `interrupted`, and its open items end with status `failed`.
+
+## Errors
+
+An error reply is `{"code":N,"message":S,"data":{"kind":K,...}}`. A client reads `data.kind`; the message is for
+people. The codes from -32700 to -32603 are those of JSON-RPC 2.0; the others are the API's own.
+
+| Kind | Code | Meaning | What a client does |
+|---|---|---|---|
+| `parse` | -32700 | the line is not JSON | fix the client |
+| `invalid_request` | -32600 | JSON, but not a JSON-RPC request: no method, a bad id, too many members, a line too large | fix the client |
+| `method_not_found` | -32601 | the method is not in the table (`data.method`) | do not call it |
+| `invalid_params` | -32602 | a param is missing or has the wrong type (`data.path` may name it) | fix the params |
+| `internal` | -32603 | the server failed (for example a runner did not start, or a snapshot exceeds the limits) | show it; retry later |
+| `overloaded` | -32001 | a limit was reached (`data.retry_after_ms`) | retry after that time |
+| `not_initialized` | -32002 | a request came before `initialize` and `initialized` | initialize first |
+| `forbidden` | -32003 | the client's level is too low (`data.level`) | do not offer the action |
+| `unsupported` | -32004 | nobody serves the method (`data.capability`) | hide the feature |
+| `cursor_gone` | -32005 | the cursor is older than the kept history (`data.last_seq`) | subscribe without `after_seq` |
+| `conflict` | -32006 | the state does not allow it: nothing to interrupt, a busy session to close, an answer after another one | read the state again |
+| `setting_scope` | -32007 | the setting may not be written in that scope | write another scope |
+| `not_found` | -32008 | no such session or project | refresh the list |
+| `unauthorized` | -32009 | the credentials are wrong | ask the user |
+
+A request whose id cannot be read gets its error with id null. Each code maps back to its kind:
+`server/src/wire/errors.zig` "errors: every code maps back to its kind".
+
+## Subscribe, replay and reconnect
+
+`session/subscribe {session, after_seq?, snapshot?}` starts the event stream of a session. The host reads
+session.db in one read-only transaction off its loop. That read takes `last_seq` (the highest stored `seq`) as its
+cutoff, then:
+
+- **Snapshot.** Without `after_seq`, with `snapshot: "full"`, or with an `after_seq` above the cutoff, the reply is
+  `{last_seq, snapshot}`. The snapshot holds `snapshot_seq` (the cutoff), `session`, the running `turn`, the last
+  `items` (oldest first; at most 200 items and about 1 MiB, or with `full` every item that fits in one message),
+  the `queue` of a running turn, `requests`, `settings`, `workers`, `presence`, and for a cut list
+  `history_cursor` and `x-ymir/skills`. The live events after `snapshot_seq` follow the reply.
+- **Replay.** With `after_seq` at or under the cutoff, the reply is `{last_seq}`, and the stored events after
+  `after_seq` follow it, in order, as `event` lines. Then the live events follow.
+- A replay stops after the event that crosses the client's output limit, or at 16,384 lines. The client then gets
+  `resync` with `last_seq` set to the last event it got. This is the normal end of a long replay, not a failure.
+
+Events that come while the read runs wait in the host and go out after the reply, so no event is lost or sent twice.
+When the events that waited do not join the read's cutoff, or the session's runner changed during the read, the
+subscribe fails with `overloaded` (`retry_after_ms` 200): subscribe again. A subscribe also gets `overloaded` when
+8 reads already run or the client has 64 subscriptions.
+
+`resync {reason, last_seq}` ends the client's subscription. The client keeps what it has and sends
+`session/subscribe` with `after_seq: last_seq`. A reconnecting client does the same with the last `seq` it applied.
+A client that has no state subscribes without `after_seq` and gets a snapshot.
+
+`session/unsubscribe` ends the subscription and replies `{}`. A subscribe, an unsubscribe, a `resync` and a closed
+connection each send `presence.updated` to the other subscribers. `participants/list` replies `{presence}` with
+the same list.
+
+When a session's runner ends, its subscribers get `status.updated` with `busy: false` and a `status_line` that says
+why. When the runner ended by itself (a crash, or an exit nobody asked for), `data` also has `x-ymir/exit`:
+`{code, signal}`, or `{}` when the exit status is not known. The next request for the session starts a new runner.
+
+## Requests to the user
+
+A runner can ask the session's users a question: `request/approval` (may a tool, a command or a file change run?)
+or `request/dialog` (`select`, `confirm`, `input` or `editor`). The host sends the request to every drive client
+subscribed to the session, under an id of its own, and stores the open request: a client that subscribes later gets
+it too.
+
+- An approval answer is `{"decision": D}` with D one of `once`, `session`, `project`, `deny`, `cancel`.
+- A dialog answer is `{"value": V}` or `{"cancelled": true}`.
+- A client answers with a JSON-RPC reply to the request id, or with `request/respond {session, request, decision}`.
+- The first answer wins. A later answer gets `conflict`. Every client then gets `request.resolved`, so the other
+  clients close their prompt.
+- `session/close` with `force` resolves the open requests with `cancel`.
+
+The fake agent of this build asks nothing, so the approval round trip comes with the agent loop and the policy.
+
+## The x-ymir fields
+
+Names that start with `x-ymir/` are extensions of this server. A client that does not know one ignores it.
+
+| Name | Where | Meaning |
+|---|---|---|
+| `x-ymir/exit` | `status.updated` data | how a runner that ended by itself exited: `{code, signal}` or `{}` |
+| `x-ymir/skills` | snapshot | the skill state before the first item of a cut snapshot: `name`, `off`, `drop` |
+| `x-ymir/work_dir` | `session/read` settings | the session's working folder |
+| `x-ymir/project_root` | `session/read` settings | the session's project root |
+| `x-ymir/error` | agent message item data | why an agent message failed |
+| `x-ymir/custom` | item kind | an item of an extension |
+| `x-ymir/pty.output`, `x-ymir/oracle` | event types | terminal output and oracle progress |
+| `x-ymir/...` methods | method table | experimental methods; their shapes are not fixed in version 1. The table marks them for `capabilities.experimental`; the host does not check that flag yet |
+
+## A minimal client
+
+The script library has no socket call, so a Lua script cannot connect to the host. The block below shows the real
+lines in two runs of the binary under test (`arg[1]`):
+
+1. it starts a host with a private state root, reads its `ready` line, and checks that the socket exists;
+2. it drives one runner directly over stdin and stdout, the way the host does: `session/read`, `turn/start`, an
+   unknown method, and a method nobody serves. The end of stdin ends the runner, so the turn ends `interrupted`.
+
+```lua run
+local bin = assert(arg[1], "the binary under test")
+local dir = path.join(".zig-cache", "wire_md")
+fs.remove_tree(dir)
+
+-- 1. The host prints `ready unix:PATH` when the socket listens; the timeout stops it.
+-- A Unix socket path has about 100 bytes at most, so the socket folder is in the temp folder.
+local sockets = path.join(env.get("TMPDIR") or "/tmp", ("ymir-wire-%d"):format(math.floor(time.now() * 1000)))
+local host = proc.run({ bin, "--host", "--listen", "unix:" .. sockets,
+  "--state", path.join(dir, "state") }, { timeout = 2 })
+local socket = host.stdout:match("^ready unix:(%S+)\n")
+assert(socket and fs.exists(socket), host.stdout .. host.stderr)
+assert(fs.remove_tree(sockets))
+
+-- 2. The same JSON lines, sent to one runner.
+local root = path.join(fs.cwd(), dir, "project")
+assert(fs.mkdir(path.join(root, ".git")))
+local requests = {
+  { id = 1, method = "session/read", params = { session = "s_doc" } },
+  { id = 2, method = "turn/start", params = { session = "s_doc", input = { text = "hello" } } },
+  { id = 3, method = "nope/never", params = {} },
+  { id = 4, method = "session/items", params = { session = "s_doc" } },
+}
+local input = {}
+for _, r in ipairs(requests) do
+  r.jsonrpc = "2.0"
+  input[#input + 1] = json.encode(r)
+end
+local run = proc.run({ bin, "--run", "--root", root, "--session", "s_doc",
+  "--state", path.join(dir, "state") }, { stdin = table.concat(input, "\n") .. "\n", timeout = 20 })
+assert(run.ok, run.stderr)
+
+local replies, events, last_seq = {}, {}, 0
+for line in run.stdout:gmatch("[^\n]+") do
+  local m = json.decode(line)
+  if m.method == "event" then
+    local e = m.params
+    if e.seq then
+      assert(e.seq == last_seq + 1, "durable events come in seq order")
+      last_seq = e.seq
+    end
+    events[#events + 1] = e.type
+  elseif m.id then
+    replies[m.id] = m
+  else
+    assert(m.method == "runner/ready")
+  end
+end
+assert(replies[1].result.session.id == "s_doc")
+assert(replies[2].result.queued == false and replies[2].result.seq >= 1)
+assert(replies[3].error.code == -32601 and replies[3].error.data.kind == "method_not_found")
+assert(replies[4].error.data.kind == "unsupported" and replies[4].error.data.capability == "session/items")
+assert(events[1] == "turn.started" and events[#events] == "turn.completed")
+assert(fs.remove_tree(dir))
+```
+
+A client of the host sends the same lines over the socket, after `initialize` and `initialized`, and gets the same
+replies and events. The host side is tested in `server/src/host/host_test.zig`
+"host: handshake, forwarding, an ask and raw fan-out through the socket".
+
+## The schema file and the wire id
+
+`docs/api/schema-v1.json` is the machine-readable wire: the message types under `$defs`, and the tables
+`x-methods`, `x-events` (with `durable`), `x-errors` (kind to code) and `x-item-kinds`. The doc check fails when
+the schema has a method, an event or an error kind that this page does not list.
+
+The wire id is the 64-bit FNV-1a hash of the schema file's bytes, written as 16 lowercase hex digits
+(`server/src/host/host.zig:wire_id`). The build embeds the file, so `server_info.wire` changes with any byte of the
+schema. A client computes the same hash from the schema it was built with and compares.

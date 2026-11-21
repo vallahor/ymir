@@ -8,7 +8,8 @@
 -- - a relative link or an anchor does not resolve;
 -- - a code pointer (`path` or `path:symbol`, its first part a folder or file of the repository root)
 --   names a file or symbol that does not exist;
--- - a code block marked to run (```lua run) fails: it runs with `ymir-server script`;
+-- - a code block marked to run (```lua run) fails: it runs with `ymir-server script`, with BIN as arg[1];
+-- - the wire schema has a method, an event or an error kind that docs/wire.md does not list;
 -- - a doc uses a forbidden word (the list below);
 -- - a cited test (`path` and the test name in quotes) does not exist.
 -- Exit 0 when every check holds, 1 when one fails, 2 on a usage error.
@@ -38,6 +39,15 @@ local docs = {
       "Host transport", "Golden tests", "The fake provider", "Add an OpenAI-compatible provider",
     },
   },
+  {
+    path = "docs/wire.md",
+    headings = {
+      "Transport", "Framing", "Initialize", "Methods", "Events", "Errors", "Subscribe, replay and reconnect",
+      "Requests to the user", "The x-ymir fields", "A minimal client", "The schema file and the wire id",
+    },
+  },
+  -- The chapters written so far; later phases add theirs.
+  { path = "docs/how-ymir-works.md", headings = { "1. Architecture", "2. Sessions and events", "8. Storage" } },
 }
 
 -- Words the docs must not use: code is described in its own terms, never as derived from
@@ -140,7 +150,7 @@ local function run_block(doc, n, code)
   local file = path.join(scratch, ("block_%d.lua"):format(block_count))
   local ok, why = fs.write(file, code)
   if not ok then return fail(doc, n, why) end
-  local r = proc.run({ bin, "script", file }, { timeout = run_seconds_max })
+  local r = proc.run({ bin, "script", file, bin }, { timeout = run_seconds_max })
   if not r.ok then
     fail(doc, n, "the Lua block fails: " .. (r.error or "") .. "\n" .. r.stdout .. r.stderr)
   end
@@ -182,7 +192,28 @@ local function check_doc(d)
   end
 end
 
+-- Every method, event and error kind of the wire schema is listed in docs/wire.md as `name`.
+local function check_schema()
+  local doc = "docs/wire.md"
+  local text = read(doc)
+  local schema_text = read("docs/api/schema-v1.json")
+  if not text or not schema_text then return end
+  local schema = json.decode(schema_text)
+  for _, group in ipairs({ "x-methods", "x-events", "x-errors" }) do
+    local names = {}
+    for name in pairs(schema[group] or {}) do names[#names + 1] = name end
+    table.sort(names)
+    if #names == 0 then fail(doc, 0, "the wire schema has no " .. group) end
+    for _, name in ipairs(names) do
+      if not text:find("`" .. name .. "`", 1, true) then
+        fail(doc, 0, "the wire schema's " .. group .. " entry " .. name .. " is not listed")
+      end
+    end
+  end
+end
+
 for _, d in ipairs(docs) do check_doc(d) end
+check_schema()
 fs.remove_tree(scratch)
 print(("doc_check: %d docs, %d Lua blocks, %d failures"):format(#docs, block_count, failures))
 os.exit(failures == 0 and 0 or 1)
