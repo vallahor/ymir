@@ -290,9 +290,11 @@ test "workers tools: msg to an ended child resumes it; to a running one it is ma
     // Its turn ends (its task asks for no report{}, so no nudge): done.
     try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .done = "a" } } });
     try testing.expectEqual(run_module.State.done, rig.scheduler.actor.get(0).state);
-    const resumed = try rig.go(script);
+    const resumed = try rig.go(try std.fmt.allocPrint(rig.arena.allocator(), "local t = tools.msg{{to=\"{s}\", text=\"one more line\"}} return t..'|'..json.encode(outcome())", .{id}));
     try testing.expect(!resumed.failed);
-    try testing.expect(std.mem.find(u8, resumed.text, "had ended: resumed with the message") != null);
+    // Odin's bytes (coord.odin msg): the text, then the details {resumed, text}.
+    const line = try std.fmt.allocPrint(rig.arena.allocator(), "{s} had ended: resumed with the message. Done: resume {s}.", .{ id, id });
+    try testing.expectEqualStrings(try std.fmt.allocPrint(rig.arena.allocator(), "{s}|{{\"resumed\":\"{s}\",\"text\":\"{s}\"}}", .{ line, id, line }), resumed.text);
     try testing.expectEqual(run_module.State.running, rig.scheduler.actor.get(0).state);
     try testing.expectEqualStrings("one more line", rig.scheduler.actor.get(0).resume_text);
     // Another caller's ended run is not resumed: plain mail.
