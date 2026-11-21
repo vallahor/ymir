@@ -285,11 +285,16 @@ pub fn mail_pending(db: Db, buffer: []u8, recipient: []const u8, sender: []const
 
 /// The reply to call `call_id`, marked read; null while none came.
 pub fn reply_take(db: Db, gpa: std.mem.Allocator, call_id: i64) Error!?Mail {
-    var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE reply_to = ?1 ORDER BY id LIMIT 1");
-    defer statement.finalize();
-    try statement.bind_int(1, call_id);
-    if (!try statement.step()) return null;
-    var mail = try mail_row(&statement, gpa);
+    // The read ends before the update. An open read holds its snapshot; when another
+    // connection wrote since, its upgrade to a write fails at once with SQLITE_BUSY, with no
+    // busy wait.
+    var mail = found: {
+        var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE reply_to = ?1 ORDER BY id LIMIT 1");
+        defer statement.finalize();
+        try statement.bind_int(1, call_id);
+        if (!try statement.step()) return null;
+        break :found try mail_row(&statement, gpa);
+    };
     errdefer mail.deinit(gpa);
     var mark = try db.prepare("UPDATE mail SET read = 1, delivered = 1 WHERE id = ?1");
     defer mark.finalize();

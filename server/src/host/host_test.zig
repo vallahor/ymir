@@ -374,11 +374,12 @@ test "host workers: a start request row gets its reply row through the host's be
     var bell = try bell_module.Bell.open(io);
     defer bell.close(io);
     bell.ring(io, ports[0]);
+    // A generous deadline (30 s): on a busy machine the host can serve the row seconds late.
     var reply: ?db_module.Mail = null;
-    for (0..2000) |_| {
+    for (0..6000) |_| {
         reply = try db_module.reply_take(db, gpa, call);
         if (reply != null) break;
-        sleep_ms(1);
+        sleep_ms(5);
     }
     var got = reply orelse return error.NoReply;
     defer got.deinit(gpa);
