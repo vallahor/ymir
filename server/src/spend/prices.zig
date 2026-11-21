@@ -22,7 +22,7 @@ const Db = sqlite.Db;
 pub const SOURCE_URL = "https://models.dev/api.json";
 /// The most priced models one refresh keeps.
 pub const ROWS_MAX: u32 = 50_000;
-/// The most tiers of one price (Odin `PRICE_TIERS_MAX`, `src/spend/spend.odin:28`).
+/// The most tiers of one price.
 pub const TIERS_MAX: u32 = 8;
 /// The largest price list read.
 pub const RESPONSE_BYTES_MAX: u32 = 16 << 20;
@@ -148,8 +148,7 @@ const RATE_NAMES = [_][]const u8{ "input", "output", "cache_read", "cache_write"
 const COST_RATE_NAMES = RATE_NAMES ++ [_][]const u8{"cache_write_1h"};
 
 /// The provider whose API price a subscription's calls are estimated at, when no row prices
-/// the model under its own provider (Odin `cost_price_provider`,
-/// `src/agent_core/cost_catalog.odin:55`-`:62`).
+/// the model under its own provider.
 const FALLBACK_PROVIDERS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "claude-code", "anthropic" },
     .{ "claude-subscription", "anthropic" },
