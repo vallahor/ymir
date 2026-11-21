@@ -54,6 +54,7 @@ const prices = @import("../spend/prices.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
 const installer = @import("../syntax/installer.zig");
 const tooling = @import("../codemode/tooling.zig");
+const checks_config = @import("../codemode/checks_config.zig");
 const plugin = @import("../plugin/root.zig");
 const codec = @import("../wire/codec.zig");
 const worker_db = @import("../workers/db.zig");
@@ -400,6 +401,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const own_db = session_db orelse try session.db_path(arena, root, session_id);
     const coordinated = open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, launch, session_id, own_db, worker_run);
     defer if (coordinated) coordination.deinit();
+    // The test runners and the gate: the user's checks.json, then the project's, key by key.
+    const checks = try checks_config.load(arena, io, &.{
+        try layout.file(arena, os, "checks.json"),
+        try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" }),
+    });
+    if (checks.problems.len > 0) std.log.warn("{s}", .{checks.problems});
     // The agent's tools: the harness and MCP tools, and codemode over them plus scout, lsp and
     // the coordination tools. They outlive the agent (the defer of `models` runs first).
     var session_catalog: SessionCatalog = undefined;
@@ -424,6 +431,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .coordination = if (coordinated) &coordination else null,
         .stream_mode = try settings_layers.codemode_stream(arena, &loaded.stack, init.environ_map.get("YMIR_CODEMODE_STREAM")),
         .policy = &gate,
+        .checks = checks.config,
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_catalog.deinit();
     {

@@ -341,9 +341,9 @@ test "codemode helpers: check runs the check tool, the others say they are not a
         .{ .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)", .text = "false", .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n" },
         .{ .source = "return select(2, pcall(check, 5))", .text = "check{...}: give a table with fields paths", .calls = "" },
         .{ .source = "return select(2, pcall(check, true))", .text = "check{...}: give a table with fields paths", .calls = "" },
-        .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: not available in this server yet (no tests tool)" },
+        .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: the project has no tests runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: lines)." },
         .{ .source = "return select(2, pcall(gate, {}))", .text = "gate: not available in this server yet (no gate tool)" },
-        .{ .source = "return select(2, pcall(headless, {}))", .text = "headless: not available in this server yet (no headless tool)" },
+        .{ .source = "return select(2, pcall(headless, {}))", .text = "headless: the project has no headless runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: lines)." },
     });
 }
 
@@ -353,15 +353,15 @@ test "codemode helpers: steps runs each command until one fails" {
     try expect_cases(&.{
         .{
             .source = "return tostring(steps{{'build', 'make', seconds=60}, 'make lint'})",
-            .text = "steps: ok (2 steps)\nbuild ok · exit 0\nmake ok · exit 0",
+            .text = "steps: ok (2 steps)\nbuild ok · exit 0 · ?\nmake ok · exit 0 · ?",
             .calls = "bash {\"command\":\"make\",\"timeout\":60}\nbash {\"command\":\"make lint\"}\n",
         },
         .{
             .source = "local r = steps{{'t', 'make fail'}, 'make'} return tostring(r)..' | '..tostring(r.ok)..' '..r.failed..' '..r.not_run[1]",
-            .text = "steps: FAIL at t (1 of 2 steps ran)\nt FAIL · exit 2\n  err1\n  err2\nmake not run | false t make",
+            .text = "steps: FAIL at t (1 of 2 steps ran)\nt FAIL · exit 2 · ?\n  err1\n  err2\nmake not run | false t make",
             .calls = "bash {\"command\":\"make fail\"}\n",
         },
-        .{ .source = "return tostring(steps{{name='n', run='make'}})", .text = "steps: ok (1 steps)\nn ok · exit 0" },
+        .{ .source = "return tostring(steps{{name='n', run='make'}})", .text = "steps: ok (1 steps)\nn ok · exit 0 · ?" },
         .{ .source = "return select(2, pcall(steps, {}))", .text = STEPS_USAGE },
         .{ .source = "local s = {'make', zzz=1} return select(2, pcall(steps, s))", .text = "steps: unknown field zzz; " ++ STEPS_USAGE },
         .{ .source = "return select(2, pcall(steps, {{name='x'}}))", .text = "steps: step 1 has no command; " ++ STEPS_USAGE },

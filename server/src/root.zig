@@ -157,6 +157,8 @@ test {
     _ = @import("codemode/helpers_test.zig");
     _ = @import("codemode/tool_fields.zig");
     _ = @import("codemode/check_items.zig");
+    _ = @import("codemode/checks_config.zig");
+    _ = @import("codemode/test_report.zig");
     _ = @import("scout/line_finder.zig");
     _ = @import("syntax/grammars.zig");
     _ = @import("syntax/tree_finder.zig");

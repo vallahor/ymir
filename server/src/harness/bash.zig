@@ -105,6 +105,7 @@ fn ended(arena: std.mem.Allocator, spill: *Spill, finished: procs_module.Finishe
         details = try json(arena, .{
             .exit = exit,
             .state = @tagName(result.state),
+            .ms = finished.ms,
             .output = preview.text,
             .truncated = preview.cut,
             .spill = if (finished.spill.len > 0) finished.spill else null,
@@ -194,6 +195,7 @@ fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, 
     if (structured) {
         details = try json(arena, .{
             .state = "running",
+            .ms = peek.ms,
             .output = preview.text,
             .truncated = preview.cut,
             .spill = if (peek.spill.len > 0) peek.spill else null,

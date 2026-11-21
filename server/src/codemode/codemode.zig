@@ -29,6 +29,7 @@ const catalog_module = @import("catalog.zig");
 const static_check = @import("static_check.zig");
 const file_helpers = @import("file_helpers.zig");
 const helpers = @import("helpers.zig");
+const checks_config = @import("checks_config.zig");
 const tool_fields = @import("tool_fields.zig");
 
 const Eval = eval.Eval;
@@ -95,6 +96,8 @@ pub const Options = struct {
     calls_max: u32 = CALLS_MAX,
     /// The run, plan and mail helpers; null: each raises "not available in this server yet".
     coordination: ?helpers.Coordination = null,
+    /// The test runners and the gate of checks.json, as the runner read them at its start.
+    checks: checks_config.Config = .{},
 };
 
 /// A call that ended, for the "already ran" list.
@@ -388,7 +391,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    try helpers.setup(ev, table, runner.tools, read_file, runner.catalog_global);
+    try helpers.setup(ev, table, runner.tools, read_file, runner.catalog_global, runner.options.checks);
 }
 
 /// How one call was asked for.
