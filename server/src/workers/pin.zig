@@ -45,20 +45,27 @@ pub fn pin(io: Io, buffer: []u8, workers_dir: []const u8, exe: []const u8, id: [
     var file_buffer: [PATH_MAX]u8 = undefined;
     const tmp_file = std.fmt.bufPrint(&file_buffer, "{s}" ++ sep ++ "{s}", .{ tmp, base }) catch return error.NameTooLong;
 
-    cwd.deleteTree(io, tmp) catch {};
+    drop_tmp(io, tmp);
     cwd.createDirPath(io, tmp) catch return error.PinFailed;
-    errdefer cwd.deleteTree(io, tmp) catch {};
+    errdefer drop_tmp(io, tmp);
     cwd.hardLink(exe, cwd, tmp_file, io, .{}) catch {
         cwd.copyFile(exe, cwd, tmp_file, io, .{}) catch return error.PinFailed;
     };
     cwd.rename(tmp, cwd, dir, io) catch {
         // Another host made the same pin first: its folder is complete.
         if (cwd.statFile(io, final, .{})) |_| {
-            cwd.deleteTree(io, tmp) catch {};
+            drop_tmp(io, tmp);
             return final;
         } else |_| return error.PinFailed;
     };
     return final;
+}
+
+/// Removes a temporary pin folder. A failure leaves a stray folder that a later pin with
+/// the same tag removes; the log names it.
+fn drop_tmp(io: Io, tmp: []const u8) void {
+    Io.Dir.cwd().deleteTree(io, tmp) catch |err|
+        std.log.warn("workers: the pin folder {s} was not removed: {t}", .{ tmp, err });
 }
 
 /// Removes every entry of `<workers dir>/bin` except `keep` (a build id). Call it only when

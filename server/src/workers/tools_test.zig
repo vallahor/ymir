@@ -36,7 +36,7 @@ const DirectControl = struct {
         }
     }
 
-    fn request(context: *anyopaque, arena: std.mem.Allocator, req: requests.Request) anyerror!requests.Reply {
+    fn request(context: *anyopaque, arena: std.mem.Allocator, req: requests.Request) tools.RequestError!requests.Reply {
         const direct: *DirectControl = @ptrCast(@alignCast(context));
         const call = try requests.send(direct.scheduler.db, arena, "test", req, 1);
         _ = try requests.serve(direct.scheduler);

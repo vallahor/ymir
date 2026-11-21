@@ -1053,7 +1053,7 @@ pub const Coordination = struct {
 
     /// Writes the caller's context (its session.db history) as the session.db of run `id`, in
     /// the run's folder where the host starts its runner.
-    fn seed_context(context: *anyopaque, arena: Allocator, id: []const u8) anyerror!void {
+    fn seed_context(context: *anyopaque, arena: Allocator, id: []const u8) tools.SeedError!void {
         const coordination: *Coordination = @ptrCast(@alignCast(context));
         if (coordination.session_db.len == 0 or coordination.root.len == 0) return error.NoContext;
         const folder = try paths.run_file(arena, .native, coordination.root, .run, id);
@@ -1072,7 +1072,7 @@ pub const Coordination = struct {
     }
 
     /// Writes the request row, rings the host and waits for the reply row.
-    fn request(context: *anyopaque, arena: Allocator, req: requests.Request) anyerror!requests.Reply {
+    fn request(context: *anyopaque, arena: Allocator, req: requests.Request) tools.RequestError!requests.Reply {
         const coordination: *Coordination = @ptrCast(@alignCast(context));
         const call = try requests.send(coordination.db, arena, coordination.coordinator.caller.id, req, coordination.clock.wall_ms());
         var ports_buffer: [HOST_PORTS_MAX]u16 = undefined;

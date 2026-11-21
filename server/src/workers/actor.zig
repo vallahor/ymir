@@ -96,6 +96,13 @@ pub const TurnEnd = union(enum) {
     wait: struct { kind: WaitKind, arg: []const u8 = "", until_ms: i64 = 0 },
 };
 
+/// The end of a worktree preparation: the tree, or the text of why there is none (it
+/// becomes the run's error).
+pub const Prepared = union(enum) {
+    ready: struct { path: []const u8, branch: []const u8, notice: []const u8 = "" },
+    failed: []const u8,
+};
+
 pub const Msg = union(enum) {
     /// A start request. The actor takes the run; its strings must be owned by the actor's
     /// allocator.
@@ -104,7 +111,7 @@ pub const Msg = union(enum) {
     /// it, so it ends failed with cause `start`, and a runner asked for it is ended.
     start_failed: struct { run: u32, @"error": []const u8 },
     /// The worktree preparation of a run ended (off the request path).
-    prepared: struct { run: u32, ok: bool, path: []const u8 = "", branch: []const u8 = "", @"error": []const u8 = "", notice: []const u8 = "" },
+    prepared: struct { run: u32, outcome: Prepared },
     /// `usage`: the model calls of the turn; they count before the end, so the end's usage
     /// event has them.
     turn_ended: struct { run: u32, end: TurnEnd, usage: run_module.Usage = .{} },
@@ -243,13 +250,14 @@ pub const Actor = struct {
                 const entry = &actor.entries.items[p.run];
                 entry.preparing = false;
                 if (entry.run.state != .queued) return;
-                if (p.ok) {
-                    try entry.run.set(actor.gpa, "wt_path", p.path);
-                    try entry.run.set(actor.gpa, "wt_branch", p.branch);
-                    try entry.run.set(actor.gpa, "wt_notice", p.notice);
-                    try out.add(.{ .persist = p.run });
-                } else {
-                    try actor.end(p.run, .failed, .start, p.@"error", now_ms, out);
+                switch (p.outcome) {
+                    .ready => |tree| {
+                        try entry.run.set(actor.gpa, "wt_path", tree.path);
+                        try entry.run.set(actor.gpa, "wt_branch", tree.branch);
+                        try entry.run.set(actor.gpa, "wt_notice", tree.notice);
+                        try out.add(.{ .persist = p.run });
+                    },
+                    .failed => |text| try actor.end(p.run, .failed, .start, text, now_ms, out),
                 }
             },
             .start_failed => |f| {
@@ -303,7 +311,8 @@ pub const Actor = struct {
                 if (run.state != .sleeping) return;
                 const wakes = switch (run.wait_kind) {
                     .message => run.wait_arg.len == 0 or std.mem.eql(u8, run.wait_arg, m.sender),
-                    .reply => m.reply_to != 0 and m.reply_to == (std.fmt.parseInt(i64, run.wait_arg, 10) catch -1),
+                    // A wait argument that is not a call id matches no reply.
+                    .reply => m.reply_to != 0 and if (std.fmt.parseInt(i64, run.wait_arg, 10)) |call| m.reply_to == call else |_| false,
                     .none, .worker, .children, .timer, .paused, .limit => false,
                 };
                 if (wakes) try actor.wake(m.run, if (run.wait_kind == .reply) .{ .answer = run.wait_arg } else .message, out);
@@ -873,11 +882,11 @@ test "workers actor: a worktree is prepared before the run takes a slot" {
     try testing.expect(!f.has(.{ .spawn = a }));
     try f.send(.tick);
     try testing.expect(!f.has(.{ .prepare = a }));
-    try f.send(.{ .prepared = .{ .run = a, .ok = true, .path = "/w/yw_a", .branch = "ymir/yw_a" } });
+    try f.send(.{ .prepared = .{ .run = a, .outcome = .{ .ready = .{ .path = "/w/yw_a", .branch = "ymir/yw_a" } } } });
     try testing.expect(f.has(.{ .spawn = a }));
     try testing.expectEqualStrings("/w/yw_a", f.actor.get(a).wt_path);
     const b = try f.admit("yw_b", "sup:s1", .{ .worktree = true });
-    try f.send(.{ .prepared = .{ .run = b, .ok = false, .@"error" = "git failed" } });
+    try f.send(.{ .prepared = .{ .run = b, .outcome = .{ .failed = "git failed" } } });
     try testing.expectEqual(State.failed, f.state(b));
     try testing.expectEqual(EndCause.start, f.actor.get(b).cause);
 }

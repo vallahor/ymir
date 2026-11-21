@@ -105,7 +105,7 @@ fn handle_row(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, 
         .cleanup_resolve => {
             const how = RESOLVE_HOWS.get(row.body) orelse return std.fmt.allocPrint(arena, "unknown \"{s}\": keep, discard or retry", .{row.body});
             const index = scheduler.actor.find(row.run) orelse return std.fmt.allocPrint(arena, "no worker \"{s}\"", .{row.run});
-            if (cleanup.refusal(scheduler.actor.get(index), row.sender, how)) |why| return why;
+            cleanup.may_decide(scheduler.actor.get(index), row.sender, how) catch |err| return cleanup.refusal_text(err);
             try scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = how } });
             return "";
         },
@@ -138,7 +138,7 @@ fn handle(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, send
         .cleanup => {
             const how = request.how orelse return .{ .ok = false, .@"error" = "cleanup needs how: approve, keep or retry" };
             const index = scheduler.actor.find(request.id) orelse return .{ .ok = false, .@"error" = "no such run" };
-            if (cleanup.refusal(scheduler.actor.get(index), sender, how)) |why| return .{ .ok = false, .@"error" = why };
+            cleanup.may_decide(scheduler.actor.get(index), sender, how) catch |err| return .{ .ok = false, .@"error" = cleanup.refusal_text(err) };
             try scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = how } });
             return .{ .ok = true, .id = request.id };
         },
@@ -157,15 +157,15 @@ const ReplyWait = struct {
     gpa: std.mem.Allocator,
     call_id: i64,
 
-    fn found(wait: *const ReplyWait) anyerror!?db_module.Mail {
+    fn found(wait: *const ReplyWait) db_module.Error!?db_module.Mail {
         return db_module.reply_take(wait.db, wait.gpa, wait.call_id);
     }
 };
 
 /// Waits under the bell for the reply to call `call_id`; null after `timeout_ms`.
-pub fn await_reply(db: Db, gpa: std.mem.Allocator, io: std.Io, bell: *bell_module.Bell, call_id: i64, timeout_ms: i64) anyerror!?db_module.Mail {
+pub fn await_reply(db: Db, gpa: std.mem.Allocator, io: std.Io, bell: *bell_module.Bell, call_id: i64, timeout_ms: i64) db_module.Error!?db_module.Mail {
     const wait: ReplyWait = .{ .db = db, .gpa = gpa, .call_id = call_id };
-    return bell_module.await_row(db_module.Mail, io, bell, timeout_ms, &wait, ReplyWait.found);
+    return bell_module.await_row(db_module.Mail, db_module.Error, io, bell, timeout_ms, &wait, ReplyWait.found);
 }
 
 const testing = std.testing;
