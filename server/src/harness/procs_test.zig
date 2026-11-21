@@ -1,0 +1,252 @@
+//! The process thread with a real bash: output, exit codes, the warm shell, time limits, cancels,
+//! the spill file and background jobs; on macOS also the live sandbox and the network proxy.
+//! Each case runs in a private temp folder with a private HOME.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const testing = std.testing;
+const Io = std.Io;
+const procs_module = @import("procs.zig");
+const Procs = procs_module.Procs;
+const guard = @import("../sandbox/guard.zig");
+const profile_module = @import("../sandbox/profile.zig");
+const Profile = profile_module.Profile;
+const net = @import("../sandbox/net.zig");
+const proxy_module = @import("../sandbox/proxy.zig");
+const SystemClock = @import("../clock.zig").SystemClock;
+const paths = @import("../platform/paths.zig");
+
+const WAIT_NS = 20 * std.time.ns_per_s;
+const BASH = "/bin/bash";
+
+const Fixture = struct {
+    tmp: testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    base: []const u8,
+    root: []const u8,
+    home: []const u8,
+    spill: []const u8,
+    env: []const []const u8,
+    system: SystemClock,
+    procs: Procs,
+    no_stop: std.atomic.Value(bool) = .init(false),
+
+    fn init(fixture: *Fixture) !void {
+        const io = testing.io;
+        fixture.system = .init(io);
+        fixture.tmp = testing.tmpDir(.{});
+        errdefer fixture.tmp.cleanup();
+        fixture.arena_state = .init(testing.allocator);
+        errdefer fixture.arena_state.deinit();
+        const arena = fixture.arena_state.allocator();
+        try fixture.tmp.dir.createDirPath(io, "root/locked");
+        try fixture.tmp.dir.createDirPath(io, "home");
+        fixture.base = try paths.real_path(arena, io, try fixture.tmp.dir.realPathFileAlloc(io, ".", arena));
+        fixture.root = try std.fs.path.join(arena, &.{ fixture.base, "root" });
+        fixture.home = try std.fs.path.join(arena, &.{ fixture.base, "home" });
+        fixture.spill = try std.fs.path.join(arena, &.{ fixture.base, "spill" });
+        fixture.env = try arena.dupe([]const u8, &.{ "PATH=/usr/bin:/bin", try std.fmt.allocPrint(arena, "HOME={s}", .{fixture.home}) });
+    }
+
+    fn start(fixture: *Fixture, sandbox: guard.Guard, profiles: []const ?Profile, proxy: ?*proxy_module.Proxy) !void {
+        try fixture.procs.start(.{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .clock = fixture.system.clock(),
+            .guard = sandbox,
+            .profiles = profiles,
+            .proxy = proxy,
+            .root = fixture.root,
+            .env = fixture.env,
+            .spill_dir = fixture.spill,
+            .bash = BASH,
+        });
+    }
+
+    fn deinit(fixture: *Fixture) void {
+        fixture.procs.deinit();
+        fixture.arena_state.deinit();
+        fixture.tmp.cleanup();
+    }
+
+    fn run(fixture: *Fixture, request: procs_module.Request) !procs_module.Finished {
+        const id = try fixture.procs.submit(request);
+        try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS));
+        return fixture.procs.take(id, fixture.arena_state.allocator());
+    }
+
+    /// Waits until the thread keeps `count` warm shells.
+    fn wait_warm(fixture: *Fixture, count: u32) !void {
+        for (0..500) |_| {
+            if (fixture.procs.warm_count() >= count) return;
+            try testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+const PLAIN: guard.Guard = .{ .kind = .passthrough, .available = false };
+
+test "harness procs: output, exit code and the warm shell" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+
+    try fixture.wait_warm(1);
+    const first = try fixture.run(.{ .command = "echo out; echo err >&2; pwd; exit 3" });
+    try testing.expectEqual(@as(u32, 3), first.end.exited);
+    try testing.expectEqual(procs_module.Stop.none, first.stop);
+    const expected = try std.fmt.allocPrint(fixture.arena_state.allocator(), "out\nerr\n{s}\n", .{fixture.root});
+    try testing.expectEqualStrings(expected, first.output);
+    try testing.expect(!first.cut);
+    // The thread starts the next warm shell behind the call.
+    try fixture.wait_warm(1);
+    const second = try fixture.run(.{ .command = "true" });
+    try testing.expect(second.end.success());
+    try testing.expectEqualStrings("", second.output);
+}
+
+test "harness procs: a time limit, an interrupt and a missing program" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+
+    const timed = try fixture.run(.{ .command = "echo before; sleep 30", .timeout_ns = 200 * std.time.ns_per_ms });
+    try testing.expectEqual(procs_module.Stop.timeout, timed.stop);
+    try testing.expect(timed.end == .signaled);
+    try testing.expectEqualStrings("before\n", timed.output);
+
+    var stop: std.atomic.Value(bool) = .init(true);
+    const id = try fixture.procs.submit(.{ .command = "sleep 30" });
+    try testing.expect(fixture.procs.wait(id, &stop, WAIT_NS));
+    const interrupted = try fixture.procs.take(id, fixture.arena_state.allocator());
+    try testing.expectEqual(procs_module.Stop.interrupt, interrupted.stop);
+
+    const missing = try fixture.run(.{ .command = "no-such-program-ymir" });
+    try testing.expectEqual(@as(u32, 127), missing.end.exited);
+}
+
+test "harness procs: a long output goes to a spill file with its tail in memory" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+
+    const lines = 40_000;
+    const result = try fixture.run(.{ .command = std.fmt.comptimePrint("seq 1 {d}", .{lines}) });
+    try testing.expect(result.end.success());
+    try testing.expect(result.cut);
+    try testing.expect(result.total > procs_module.HEAD_MAX);
+    try testing.expect(std.mem.endsWith(u8, result.output, "39999\n40000\n"));
+    try testing.expect(result.spill.len > 0);
+    const spilled = try Io.Dir.cwd().readFileAlloc(testing.io, result.spill, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(spilled);
+    try testing.expectEqual(result.total, spilled.len);
+    try testing.expect(std.mem.startsWith(u8, spilled, "1\n2\n3\n"));
+}
+
+test "harness procs: a background job runs in its own group and can be ended" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+
+    const id = try fixture.procs.submit(.{ .command = "echo started; sleep 30", .job = true });
+    const number = fixture.procs.job_number(id);
+    try testing.expect(number > 0);
+    try testing.expectEqual(@as(?procs_module.SlotId, id), fixture.procs.find_job(number));
+    try testing.expect(!fixture.procs.wait(id, &fixture.no_stop, 300 * std.time.ns_per_ms));
+    const peek = try fixture.procs.peek(id, arena);
+    try testing.expect(peek.running);
+    try testing.expectEqualStrings("started\n", peek.tail);
+    // Its own process group: the shell's pid is its group id.
+    const group = try fixture.run(.{ .command = "ps -o pgid= -p $$ | tr -d ' '; echo $$" });
+    var it = std.mem.tokenizeScalar(u8, group.output, '\n');
+    try testing.expectEqualStrings(it.next().?, it.next().?);
+
+    fixture.procs.cancel(id, .kill);
+    try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS));
+    const ended = try fixture.procs.take(id, arena);
+    try testing.expectEqual(procs_module.Stop.kill, ended.stop);
+    try testing.expect(ended.end == .signaled);
+    try testing.expectEqual(@as(?procs_module.SlotId, null), fixture.procs.find_job(number));
+}
+
+/// Serves `count` HTTP requests with `ok`.
+fn http_serve(server: *Io.net.Server, io: Io, count: u32) void {
+    for (0..count) |_| {
+        const stream = server.accept(io) catch return;
+        defer stream.close(io);
+        var in_buffer: [4096]u8 = undefined;
+        var out_buffer: [256]u8 = undefined;
+        var reader = stream.reader(io, &in_buffer);
+        var writer = stream.writer(io, &out_buffer);
+        for (0..64) |_| {
+            const line = reader.interface.takeDelimiterInclusive('\n') catch return;
+            if (std.mem.trimEnd(u8, line, "\r\n").len == 0) break;
+        }
+        writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch return;
+        writer.interface.flush() catch return;
+    }
+}
+
+test "harness procs: live sandbox: a denied write fails, the proxy allows only the list" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    const seatbelt = guard.detect(gpa, io, fixture.system.clock(), .seatbelt);
+    if (!seatbelt.available) {
+        fixture.arena_state.deinit();
+        fixture.tmp.cleanup();
+        return error.SkipZigTest;
+    }
+    const arena = fixture.arena_state.allocator();
+
+    var address = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    var serving = try io.concurrent(http_serve, .{ &server, io, 1 });
+    defer serving.cancel(io);
+
+    var list: net.Allowlist = .{};
+    defer list.deinit(gpa);
+    try list.add_texts(gpa, &.{try std.fmt.allocPrint(arena, "127.0.0.1:{d}", .{port})});
+    var proxy = try proxy_module.Proxy.init(io, &list, .{});
+    defer proxy.deinit(io);
+    try proxy.start(io);
+
+    const profile = try profile_module.build(arena, io, .{
+        .write = &.{fixture.root},
+        .home = fixture.home,
+        .deny = &.{.{
+            .pattern = try std.fs.path.join(arena, &.{ fixture.root, "locked/**" }),
+            .read = false,
+            .why = "the project policy rule \"deny file.write locked/**\"",
+        }},
+        .net = .{ .mode = .allowlist, .http_port = proxy.http_port, .socks_port = proxy.socks_port },
+    });
+    const profiles = try arena.dupe(?Profile, &.{profile});
+    try fixture.start(seatbelt, profiles, &proxy);
+    defer fixture.deinit();
+
+    const denied = try fixture.run(.{ .command = "touch locked/x" });
+    try testing.expect(!denied.end.success());
+    try testing.expect(std.mem.find(u8, denied.output, "Operation not permitted") != null);
+    const allowed = try fixture.run(.{ .command = "touch ok.txt" });
+    try testing.expect(allowed.end.success());
+
+    const pass = try fixture.run(.{ .command = try std.fmt.allocPrint(arena, "curl -sS --max-time 15 --noproxy '' http://127.0.0.1:{d}/", .{port}) });
+    try testing.expectEqualStrings("ok", pass.output);
+    const refused = try fixture.run(.{ .command = try std.fmt.allocPrint(arena, "curl -s --max-time 15 --noproxy '' -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{d}/", .{port +% 1}) });
+    try testing.expectEqualStrings("403", refused.output);
+}
