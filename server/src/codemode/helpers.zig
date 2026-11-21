@@ -428,6 +428,14 @@ pub fn exit_line_text(arena: Allocator, path: []const u8) Allocator.Error![]cons
 /// is a typo of a field not given is taken as that field (pth as path), in a copy; the other
 /// keys are the problems of one error, as the field check of a tool call names them.
 pub fn check_named(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailure!TableId {
+    return (try check_named_noted(ev, helper, t, from_lua)).table;
+}
+
+/// A helper's named arguments after `check_named`, and the note of the typos it took:
+/// "(took qeury as query)", the form of a tool call's note; "" when it took none.
+const NamedFields = struct { table: TableId, note: []const u8 = "" };
+
+fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailure!NamedFields {
     const fields = SPECS.get(helper).fields.?;
     if (!is_table(ev, t)) return fail_at(ev, from_lua, "{s}{{...}}: give a table with fields {s}", .{ @tagName(helper), FIELD_TEXT.get(helper) });
     var unknown: [FIELDS_MAX][]const u8 = undefined;
@@ -446,7 +454,7 @@ pub fn check_named(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailu
         unknown[unknown_count] = try ev.arena.dupe(u8, k);
         unknown_count += 1;
     }
-    if (unknown_count == 0) return t.u.t;
+    if (unknown_count == 0) return .{ .table = t.u.t };
     std.mem.sort([]const u8, unknown[0..unknown_count], {}, text_less);
     var taken: [FIELDS_MAX]struct { key: []const u8, field: []const u8 } = undefined;
     var taken_count: usize = 0;
@@ -477,7 +485,28 @@ pub fn check_named(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailu
         } else k;
         try put(ev, copy, name_of, next.v);
     }
-    return copy;
+    var took: std.ArrayList([]const u8) = .empty;
+    for (taken[0..taken_count]) |x| try took.append(ev.arena, try std.fmt.allocPrint(ev.arena, "{s} as {s}", .{ x.key, x.field }));
+    if (took.items.len == 0) return .{ .table = copy };
+    return .{ .table = copy, .note = try std.fmt.allocPrint(ev.arena, "(took {s})", .{try std.mem.join(ev.arena, ", ", took.items)}) };
+}
+
+/// A coordination helper's result with the note of the typos its field check took. A text
+/// gets the note as its last line, as a tool call's text does; a text result gets it in its
+/// `text` and its `note` field, as a structured tool result does. Other values stay as they are.
+fn with_note(ev: *Eval, v: Value, note: []const u8) LuaFailure!Value {
+    if (note.len == 0) return v;
+    switch (v.kind) {
+        .string => return value.str_copy(&ev.o, ev.arena, try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ value.as_str(&ev.o, v), note })),
+        .table => {
+            if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] != .text) return v;
+            const text = get(ev, v.u.t, "text");
+            if (text.kind == .string) try put_text(ev, v.u.t, "text", try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ value.as_str(&ev.o, text), note }));
+            try put_text(ev, v.u.t, "note", note);
+            return v;
+        },
+        else => return v,
+    }
 }
 
 /// A helper's error: at the line of the Lua call (from_lua), as error(msg, 2) does, else
@@ -597,6 +626,11 @@ const Call = struct {
     /// `check_named` checks it.
     fn named(c: Call, t: Value) LuaFailure!TableId {
         return check_named(c.ev, c.helper, t, c.from_lua);
+    }
+
+    /// `named`, with the note of the typos it took.
+    fn named_noted(c: Call, t: Value) LuaFailure!NamedFields {
+        return check_named_noted(c.ev, c.helper, t, c.from_lua);
     }
 
     fn required(c: Call, t: TableId, field: []const u8) LuaFailure!Value {
@@ -3609,14 +3643,15 @@ fn list_of(ev: *Eval, v: Value) LuaFailure!Value {
 /// are query, k= and n= limit; in= a string is a list of one.
 fn lua_search(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const t = try c.named(try wrapped(ev, lib.arg(args, 0), "query", null));
+    const named = try c.named_noted(try wrapped(ev, lib.arg(args, 0), "query", null));
+    const t = named.table;
     const query = either(either(get(ev, t, "query"), get(ev, t, "q")), get(ev, t, "text"));
     if (query.kind != .string or query.n == 0) return c.fail("search: query is required (q= and text= work too); fields: query, q, text, in, limit, k, n");
     const out = try new_table(ev);
     try put(ev, out, "query", query);
     try put(ev, out, "in", try list_of(ev, get(ev, t, "in")));
     try put(ev, out, "limit", either(either(get(ev, t, "limit"), get(ev, t, "k")), get(ev, t, "n")));
-    return lib.ret1(ev, try c.answer(try c.coordinate(out), null));
+    return lib.ret1(ev, try with_note(ev, try c.answer(try c.coordinate(out), null), named.note));
 }
 
 /// lessons{about=, file=, symbol=, since=, topic=, limit=} finds lessons, lessons{id=, full=}
@@ -3624,7 +3659,8 @@ fn lua_search(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
 /// items. query=, q= and text= are about, path= file; a number since= is an age in days.
 fn lua_lessons(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const t = try c.named(try wrapped(ev, lib.arg(args, 0), "about", "id"));
+    const named = try c.named_noted(try wrapped(ev, lib.arg(args, 0), "about", "id"));
+    const t = named.table;
     const out = try new_table(ev);
     const id = get(ev, t, "id");
     if (value.truthy(id)) {
@@ -3644,7 +3680,7 @@ fn lua_lessons(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
     }
     const r = try c.coordinate(out);
     if (value.truthy(get(ev, t, "items"))) return lib.ret1(ev, try c.answer(r, "items"));
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, r.text));
+    return lib.ret1(ev, try with_note(ev, try value.str_copy(&ev.o, ev.arena, r.text), named.note));
 }
 
 /// lesson{topic=, title=, symptom=, cause=, fix=, cites=, body=, id=, verified=}: saves a
@@ -3652,7 +3688,8 @@ fn lua_lessons(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
 /// files= and paths= cites (a string: one).
 fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const t = try c.named(try wrapped(ev, lib.arg(args, 0), null, null));
+    const named = try c.named_noted(try wrapped(ev, lib.arg(args, 0), null, null));
+    const t = named.table;
     const out = try new_table(ev);
     for ([_][]const u8{ "id", "topic", "title" }) |key| try put(ev, out, key, get(ev, t, key));
     try put(ev, out, "symptom", either(get(ev, t, "symptom"), get(ev, t, "problem")));
@@ -3678,7 +3715,7 @@ fn lua_lesson(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     try put(ev, out, "cites", try list_of(ev, either(either(get(ev, t, "cites"), get(ev, t, "files")), get(ev, t, "paths"))));
     for ([_][]const u8{ "body", "verified" }) |key| try put(ev, out, key, get(ev, t, key));
     const r = try c.coordinate(out);
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, r.text));
+    return lib.ret1(ev, try with_note(ev, try value.str_copy(&ev.o, ev.arena, r.text), named.note));
 }
 
 /// claim's argument table: a string or a list is paths; paths= a string is a list of one.
