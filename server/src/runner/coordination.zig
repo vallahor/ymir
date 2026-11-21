@@ -106,6 +106,8 @@ pub const Coordination = struct {
             .close => coordination.close(arena, args_json),
             .review => coordination.review(arena, args_json),
             .wait => coordination.wait_helper(arena, args_json),
+            .query => coordination.query(arena, args_json),
+            .me, .parent, .children, .siblings => coordination.runs_of(arena, helper),
             else => .{ .text = try std.fmt.allocPrint(arena, "{t}: not available in this server yet", .{helper}), .failed = true },
         };
     }
@@ -401,6 +403,60 @@ pub const Coordination = struct {
         }
         out.writer.writeByte('}') catch return error.OutOfMemory;
         return .{ .text = text.written(), .details_json = out.written() };
+    }
+
+    const QueryArgs = struct {
+        from: []const u8 = "",
+        limit: u32 = 20,
+        where: ?std.json.Value = null,
+        select: ?std.json.Value = null,
+        order: ?std.json.Value = null,
+        count: ?std.json.Value = null,
+        group: ?std.json.Value = null,
+        of: ?std.json.Value = null,
+    };
+
+    /// query{from, limit?}: the caller's runs, its mail or the plans of its folder, as
+    /// {columns, rows, count, more, text}. The other fields of the query map are not built.
+    fn query(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
+        const args = parse_args(QueryArgs, arena, args_json) catch |err| return bad_args(arena, .query, err);
+        if (args.from.len == 0) return .{ .text = "query: from is required: query{from=\"runs\", limit=20}", .failed = true };
+        inline for (.{ "where", "select", "order", "count", "group", "of" }) |name| {
+            if (@field(args, name) != null) return .{ .text = "query: " ++ name ++ " is not built in this server yet; fields: from, limit", .failed = true };
+        }
+        return coordination.forward(arena, .query, .{ .from = args.from, .limit = args.limit });
+    }
+
+    /// me(), parent(), children(), siblings(): the caller's run, its parent run (each a
+    /// table, or nil), its child runs or the other runs of its parent (each a list), as
+    /// {id, name, state, plan, step}.
+    fn runs_of(coordination: *Coordination, arena: Allocator, helper: helpers_module.Helper) Allocator.Error!catalog_module.Result {
+        const sql = switch (helper) {
+            .me => "SELECT id, name, state, plan, step FROM run WHERE id = ?1",
+            .parent => "SELECT id, name, state, plan, step FROM run WHERE id = (SELECT parent FROM run WHERE id = ?1)",
+            .children => "SELECT id, name, state, plan, step FROM run WHERE parent = ?1 ORDER BY created, id",
+            .siblings => "SELECT id, name, state, plan, step FROM run WHERE parent = (SELECT parent FROM run WHERE id = ?1) AND id <> ?1 ORDER BY created, id",
+            else => unreachable,
+        };
+        const one = helper == .me or helper == .parent;
+        var text: std.Io.Writer.Allocating = .init(arena);
+        var rows: std.Io.Writer.Allocating = .init(arena);
+        var count: u32 = 0;
+        {
+            var statement = coordination.db.prepare(sql) catch |err| return failed(arena, @tagName(helper), err);
+            defer statement.finalize();
+            statement.bind_text(1, coordination.coordinator.caller.id) catch |err| return failed(arena, @tagName(helper), err);
+            while (statement.step() catch |err| return failed(arena, @tagName(helper), err)) {
+                const row = .{ .id = statement.column_text(0), .name = statement.column_text(1), .state = statement.column_text(2), .plan = statement.column_int(3), .step = statement.column_int(4) };
+                if (count > 0) rows.writer.writeByte(',') catch return error.OutOfMemory;
+                std.json.Stringify.value(row, .{}, &rows.writer) catch return error.OutOfMemory;
+                text.writer.print("{s}{s} {s}{s}{s}", .{ if (count > 0) "\n" else "", row.id, row.state, if (row.name.len > 0) " " else "", row.name }) catch return error.OutOfMemory;
+                count += 1;
+                if (one) break;
+            }
+        }
+        if (one) return .{ .text = if (count == 0) "no run" else text.written(), .details_json = if (count == 0) "null" else rows.written() };
+        return .{ .text = if (count == 0) "no runs" else text.written(), .details_json = try std.fmt.allocPrint(arena, "[{s}]", .{rows.written()}) };
     }
 
     const RunState = struct { id: []const u8, state: []const u8, text: []const u8 };

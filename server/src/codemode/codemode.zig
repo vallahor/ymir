@@ -609,6 +609,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     if (helper == .claim) return claim_result(ev, result);
     // wait{mail=true} that no mail ended: nil and the text.
     if (helper == .wait and std.mem.eql(u8, result.details_json, "{\"outcome\":\"timeout\"}")) return lib.ret2(ev, NIL, try value.str_copy(&ev.o, ev.arena, result.text));
+    // me() or parent() with no run: nil.
+    if (std.mem.eql(u8, result.details_json, "null")) return lib.ret1(ev, NIL);
     if (result.details_json.len > 0) return lib.ret1(ev, try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json)));
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
 }

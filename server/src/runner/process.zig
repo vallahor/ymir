@@ -2249,6 +2249,35 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     try testing.expectEqualStrings("done all good|yw_c2 running 1 mail came while you waited: read it with wait{mail=true}|#1 from sup:s_1:\nstop|nil No mail after 0 s.", output.text);
 }
 
+test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const db = rig.coordination.db;
+    try worker_db.run_put(db, gpa, &.{ .id = "yw_p", .parent = "sup:s_1", .state = .running }, "s_1", null);
+    try worker_db.run_put(db, gpa, &.{ .id = "yw_1", .parent = "yw_p", .state = .running }, "s_1", null);
+    try worker_db.run_put(db, gpa, &.{ .id = "yw_s", .parent = "yw_p", .state = .done }, "s_1", null);
+    try worker_db.run_put(db, gpa, &.{ .id = "yw_c1", .parent = "yw_1", .name = "fixer", .state = .running, .plan = 1, .step = 2 }, "s_1", null);
+
+    const SCRIPT =
+        \\local m, p, c, s = me(), parent(), children(), siblings()
+        \\local q = query{from='runs', limit=1}
+        \\local all = query{from='runs'}
+        \\local _, e = pcall(query, {from='runs', where={state='done'}})
+        \\local _, f = pcall(query, {from='steps'})
+        \\return m.id .. ' ' .. m.state .. '|' .. p.id .. '|' .. #c .. ' ' .. c[1].name .. ' ' .. c[1].plan .. ' ' .. c[1].step .. '|' .. #s .. ' ' .. s[1].id .. '|' .. q.count .. ' ' .. tostring(q.more) .. ' ' .. #q.rows .. '|' .. all.count .. ' ' .. tostring(all.more) .. '|' .. tostring(e) .. '|' .. tostring(f)
+    ;
+    const output = try rig.run(SCRIPT);
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expect(!output.failed);
+    // query reads the worker's run and its child; the limit sets more. A query-map field that
+    // is not built is refused by name, and so is an unknown from.
+    try testing.expectEqualStrings("yw_1 running|yw_p|1 fixer 1 2|1 yw_s|1 true 1|2 false|[string \"codemode\"]:4: query: where is not built in this server yet; fields: from, limit|[string \"codemode\"]:5: from is runs, mail or plans", output.text);
+}
+
 test "runner process: a codemode script with a literal denied call is refused before any statement runs, with one audit row" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;

@@ -410,32 +410,50 @@ pub const Coordinator = struct {
         const from = std.meta.stringToEnum(From, args.from) orelse return coordinator.refuse(arena, "from is runs, mail or plans", .{});
         const limit = @min(args.limit, 200);
         var out: std.Io.Writer.Allocating = .init(arena);
+        var rows: std.Io.Writer.Allocating = .init(arena);
         var count: u32 = 0;
-        switch (from) {
-            .runs => {
-                var statement = try coordinator.db.prepare("SELECT id, name, state, parent FROM run WHERE parent = ?1 OR id = ?1 ORDER BY created DESC LIMIT ?2");
-                defer statement.finalize();
-                try statement.bind_text(1, coordinator.caller.id);
-                try statement.bind_int(2, limit);
-                while (try statement.step()) : (count += 1) try out.writer.print("{s} {s} {s} parent={s}\n", .{ statement.column_text(0), statement.column_text(1), statement.column_text(2), statement.column_text(3) });
-            },
-            .mail => {
-                var statement = try coordinator.db.prepare("SELECT id, sender, recipient, read, text FROM mail WHERE sender = ?1 OR recipient = ?1 ORDER BY id DESC LIMIT ?2");
-                defer statement.finalize();
-                try statement.bind_text(1, coordinator.caller.id);
-                try statement.bind_int(2, limit);
-                while (try statement.step()) : (count += 1) try out.writer.print("{d} {s} -> {s} read={d}: {s}\n", .{ statement.column_int(0), statement.column_text(1), statement.column_text(2), statement.column_int(3), statement.column_text(4) });
-            },
-            .plans => {
-                var statement = try coordinator.planner_db.prepare("SELECT id, title, state FROM plan WHERE cwd = ?1 ORDER BY id DESC LIMIT ?2");
-                defer statement.finalize();
-                try statement.bind_text(1, coordinator.caller.cwd);
-                try statement.bind_int(2, limit);
-                while (try statement.step()) : (count += 1) try out.writer.print("P{d} {s} state={d}\n", .{ statement.column_int(0), statement.column_text(1), statement.column_int(2) });
-            },
+        // One row past the limit tells whether more rows match.
+        var more = false;
+        const columns: []const []const u8 = switch (from) {
+            .runs => &.{ "id", "name", "state", "parent" },
+            .mail => &.{ "id", "sender", "recipient", "read", "text" },
+            .plans => &.{ "id", "title", "state" },
+        };
+        var statement = switch (from) {
+            .runs => try coordinator.db.prepare("SELECT id, name, state, parent FROM run WHERE parent = ?1 OR id = ?1 ORDER BY created DESC LIMIT ?2"),
+            .mail => try coordinator.db.prepare("SELECT id, sender, recipient, read, text FROM mail WHERE sender = ?1 OR recipient = ?1 ORDER BY id DESC LIMIT ?2"),
+            .plans => try coordinator.planner_db.prepare("SELECT id, title, state FROM plan WHERE cwd = ?1 ORDER BY id DESC LIMIT ?2"),
+        };
+        defer statement.finalize();
+        try statement.bind_text(1, if (from == .plans) coordinator.caller.cwd else coordinator.caller.id);
+        try statement.bind_int(2, limit + 1);
+        while (try statement.step()) : (count += 1) {
+            if (count == limit) {
+                more = true;
+                break;
+            }
+            if (count > 0) try rows.writer.writeByte(',');
+            switch (from) {
+                .runs => {
+                    const row = .{ .id = statement.column_text(0), .name = statement.column_text(1), .state = statement.column_text(2), .parent = statement.column_text(3) };
+                    try out.writer.print("{s} {s} {s} parent={s}\n", .{ row.id, row.name, row.state, row.parent });
+                    try std.json.Stringify.value(row, .{}, &rows.writer);
+                },
+                .mail => {
+                    const row = .{ .id = statement.column_int(0), .sender = statement.column_text(1), .recipient = statement.column_text(2), .read = statement.column_int(3) != 0, .text = statement.column_text(4) };
+                    try out.writer.print("{d} {s} -> {s} read={d}: {s}\n", .{ row.id, row.sender, row.recipient, @intFromBool(row.read), row.text });
+                    try std.json.Stringify.value(row, .{}, &rows.writer);
+                },
+                .plans => {
+                    const row = .{ .id = statement.column_int(0), .title = statement.column_text(1), .state = statement.column_int(2) };
+                    try out.writer.print("P{d} {s} state={d}\n", .{ row.id, row.title, row.state });
+                    try std.json.Stringify.value(row, .{}, &rows.writer);
+                },
+            }
         }
         try out.writer.print("{d} rows", .{count});
-        return .{ .text = out.written() };
+        const details = try std.fmt.allocPrint(arena, "{{\"columns\":{f},\"rows\":[{s}],\"count\":{d},\"more\":{},\"text\":{f}}}", .{ std.json.fmt(columns, .{}), rows.written(), count, more, std.json.fmt(out.written(), .{}) });
+        return .{ .text = out.written(), .details_json = details };
     }
 };
 
