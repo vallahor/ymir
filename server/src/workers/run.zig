@@ -114,20 +114,59 @@ pub const Strategy = enum {
 /// The limit that keeps a queued run waiting.
 pub const Held = enum { none, global, session, tree };
 
-/// The cleanup of what a run made (its worktree and branch).
+/// The cleanup of what a run made (its worktree and branch). It lives in the run's `data`
+/// JSON as `cleanup`, `cleanup_why` and `cleanup_asks`; the app reads the same values.
+/// `none` is the empty text there. Who must act is in `cleanup_why` (`CleanupWhy`), not
+/// in the value.
 pub const Cleanup = enum {
+    /// Nothing to clean.
     none,
-    /// Its branch is not in the base yet.
+    /// Its branch is not in the base, or its tree holds files.
     waiting,
-    /// Its parent approved the removal.
+    /// Its parent or a person approved the removal.
     approved,
-    /// It was asked to fix what blocks the removal.
+    /// Older rows: the run was asked to fix what blocks the removal. Read, never written.
     asked,
-    /// A person must decide (a dirty tree, a branch that is not merged).
-    needs_you,
+    /// Removed, or kept or discarded by a person.
     done,
+    /// The worker was deleted.
     deleted,
+
+    const NAMES = std.StaticStringMap(Cleanup).initComptime(.{
+        .{ "", .none },       .{ "waiting", .waiting }, .{ "approved", .approved },
+        .{ "asked", .asked }, .{ "done", .done },       .{ "deleted", .deleted },
+    });
+
+    pub fn text(cleanup: Cleanup) []const u8 {
+        return if (cleanup == .none) "" else @tagName(cleanup);
+    }
+
+    pub fn jsonStringify(cleanup: Cleanup, writer: anytype) !void {
+        try writer.write(cleanup.text());
+    }
+
+    pub fn jsonParse(gpa: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Cleanup {
+        const name = try std.json.innerParse([]const u8, gpa, source, options);
+        return NAMES.get(name) orelse error.InvalidEnumTag;
+    }
 };
+
+/// The fixed prefixes of `cleanup_why`, display text the app reads.
+pub const CleanupWhy = struct {
+    /// Only a person can unblock it: the status is blocked, reason needs_user.
+    pub const NEEDS_YOU = "needs you: ";
+    pub const APPROVED = "approved: cleaning up";
+    pub const PENDING = "cleanup pending: ";
+    pub const HELD = "physical cleanup held: ";
+    pub const WAITS = "cleanup waits for approval: ";
+    pub const KEPT = "kept by you";
+    pub const DISCARDED = "discarded by you";
+};
+
+/// The asks of a cleanup to the parent before a person decides.
+pub const CLEANUP_ASKS: u32 = 2;
+/// The host's automatic resumes per end cause and run.
+pub const RUN_RETRY_MAX: u8 = 2;
 
 /// What a running worker does now.
 pub const Activity = enum { unknown, requesting, thinking, writing, tool, retry, waiting };
@@ -232,6 +271,11 @@ pub const Run = struct {
     told: bool = false,
 
     const INFO = @typeInfo(Run).@"struct";
+
+    /// Its cleanup waits for a person.
+    pub fn needs_you(run: *const Run) bool {
+        return run.cleanup != .done and run.cleanup != .deleted and std.mem.startsWith(u8, run.cleanup_why, CleanupWhy.NEEDS_YOU);
+    }
 
     /// Frees every owned string.
     pub fn deinit(run: *Run, gpa: std.mem.Allocator) void {

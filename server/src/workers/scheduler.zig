@@ -86,8 +86,56 @@ pub const Options = struct {
     ring: ?Ring = null,
 };
 
-/// The text of the end notice the parent reads.
-pub const NOTICE_PREFIX = "[ymir end] ";
+/// The end notice the parent reads (04 §2.4). Readers match the prefix `[ymir_worker ` and
+/// "(runId `": keep the text byte for byte. `answer` is the run's full last answer.
+pub fn end_text(gpa: std.mem.Allocator, run: *const Run, answer: []const u8, config: actor_module.Config) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    end_text_write(&out.writer, run, answer, config) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn end_text_write(w: *std.Io.Writer, run: *const Run, answer: []const u8, config: actor_module.Config) std.Io.Writer.Error!void {
+    const head = switch (run.state) {
+        .done => "completed",
+        .cancelled => "cancelled",
+        .queued, .running, .sleeping, .failed, .died => "FAILED",
+    };
+    const code: u8 = if (run.state == .done) 0 else 1;
+    try w.print("[ymir_worker {s}] **{t}** (runId `{s}`, exit {d})", .{ head, run.agent, run.id, code });
+    if (run.name.len != 0) try w.print(" {s}", .{run.name});
+    if (run.state != .done and run.@"error".len != 0) try w.print(" ({t}: {s})", .{ run.state, run.@"error" });
+    if (run.attempts > 1) try w.print(" · attempt {d}", .{run.attempts});
+    if (run.state != .done and run.cause != .none and run.cause != .cancelled) {
+        try w.print(" · cause {t}", .{run.cause});
+        const n = run.retries[@backingInt(run.cause)];
+        if (n > 0) try w.print(", {d} automatic retr{s} spent", .{ n, if (n == 1) "y" else "ies" });
+    }
+    if (run.state == .died) switch (run.restart) {
+        .temporary => try w.writeAll("\n\nIt was temporary: not restarted."),
+        .transient => try w.print("\n\nIt crashed again after {d} automatic restart(s) (at most {d} in {d} min): it stays down. Resume it (worker resume) once what kills it is fixed, or do its task another way.", .{ run.restarts, config.restart_max, @divTrunc(config.restart_window_ms, 60_000) }),
+    };
+    if (run.group.len != 0) try w.print("\n\nGroup \"{s}\" ({t}).", .{ run.group, run.strategy });
+    const active_s = @divTrunc(@max(run.ended_ms - run.started_ms, 0), 1000);
+    try w.print("\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ", .{ run.turns, run.input + run.output, active_s });
+    try cost_text(w, run.cost);
+    try w.writeAll("; subtree: ");
+    try cost_text(w, run.cost);
+    try w.writeAll(" (excludes summaries and keepwarm)");
+    if (answer.len != 0) try w.print("\n\n{s}", .{answer});
+}
+
+fn cost_text(w: *std.Io.Writer, cost: f64) std.Io.Writer.Error!void {
+    if (cost <= 0) return w.writeAll("cost unknown");
+    if (cost < 0.005) return w.writeAll("reported <$0.01");
+    try w.print("reported ${d:.2}", .{cost});
+}
+
+/// The mail a `monitor` link sends when the watched run ends.
+pub fn down_text(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}![]u8 {
+    if (run.@"error".len == 0) return std.fmt.allocPrint(gpa, "[ymir down] {s} ({t}) ended: {t}", .{ run.id, run.agent, run.state });
+    return std.fmt.allocPrint(gpa, "[ymir down] {s} ({t}) ended: {t} — {s}", .{ run.id, run.agent, run.state, run.@"error" });
+}
 
 pub const Scheduler = struct {
     gpa: std.mem.Allocator,
@@ -145,17 +193,32 @@ pub const Scheduler = struct {
         try db_module.run_put(scheduler.db, scheduler.gpa, run, scheduler.actor.session_of(index), null);
     }
 
-    /// Sends the end notice of `index` to its parent as mail, rings the parent, and feeds
-    /// `told` back to the actor.
+    /// Sends the end notice of `index` to its parent as mail from `ymir`, a down notice to
+    /// each run that monitors it, rings them, and feeds `told` back to the actor.
     fn tell(scheduler: *Scheduler, index: u32) Error!void {
+        const gpa = scheduler.gpa;
         const run = scheduler.actor.get(index);
         const recipient = if (std.mem.startsWith(u8, run.parent, actor_module.SESSION_PREFIX)) "supervisor" else run.parent;
-        // The result line, else the error, else the end cause.
-        const detail = if (run.result.len != 0) run.result else if (run.@"error".len != 0) run.@"error" else @tagName(run.cause);
-        const text = try std.fmt.allocPrint(scheduler.gpa, "{s}{s} {s}: {s}", .{ NOTICE_PREFIX, run.id, @tagName(run.state), detail });
-        defer scheduler.gpa.free(text);
-        _ = try db_module.mail_send(scheduler.db, .{ .sender = run.id, .recipient = recipient, .text = text }, scheduler.clock.wall_ms());
+        const answer = (try db_module.run_answer(scheduler.db, gpa, run.id)) orelse try gpa.dupe(u8, "");
+        defer gpa.free(answer);
+        const text = try end_text(gpa, run, if (answer.len != 0) answer else run.result, scheduler.actor.config);
+        defer gpa.free(text);
+        const now = scheduler.clock.wall_ms();
+        _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = recipient, .text = text }, now);
         if (scheduler.options.ring) |r| r.ring(run.parent);
+        const watchers = try db_module.monitors_of(scheduler.db, gpa, run.id);
+        defer {
+            for (watchers) |watcher| gpa.free(watcher);
+            gpa.free(watchers);
+        }
+        if (watchers.len != 0) {
+            const down = try down_text(gpa, run);
+            defer gpa.free(down);
+            for (watchers) |watcher| {
+                _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = watcher, .text = down }, now);
+                if (scheduler.options.ring) |r| r.ring(watcher);
+            }
+        }
         try scheduler.send(.{ .told = .{ .run = index } });
     }
 
@@ -309,7 +372,9 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "yw_p", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expectEqualStrings("[ymir end] yw_c done: child result", mails[0].text);
+    try testing.expectEqualStrings("ymir", mails[0].sender);
+    try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
+    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\nUsage: 1 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
 }
 
 test "workers scheduler: a provider 429 ends the run with an error the parent sees; no quota gate" {
@@ -330,7 +395,7 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "supervisor", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expectEqualStrings("[ymir end] yw_w failed: HTTP 429: usage limit reached", mails[0].text);
+    try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker FAILED] **worker** (runId `yw_w`, exit 1) (failed: HTTP 429: usage limit reached) · cause quota\n"));
     // The run row keeps the error for every client that reads it.
     const rows = try db_module.run_load(rig.t.db, testing.allocator, false);
     defer {
@@ -338,6 +403,26 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
         testing.allocator.free(rows);
     }
     try testing.expectEqualStrings("HTTP 429: usage limit reached", rows[0].@"error");
+}
+
+test "workers scheduler: a monitor gets the down notice; there is no other end text" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const w = try s.start(try new_run("yw_w", "sup:s1", false));
+    try db_module.link_add(rig.t.db, "yw_m", "yw_w", .monitor);
+    try db_module.link_add(rig.t.db, "yw_x", "yw_w", .link);
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{ .cause = .tool, .@"error" = "bad tool" } } } });
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "yw_m", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expectEqualStrings("[ymir down] yw_w (worker) ended: failed — bad tool", mails[0].text);
+    try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "yw_x"));
+    var old = try rig.t.db.prepare("SELECT count(*) FROM mail WHERE text LIKE '%[ymir end]%'");
+    defer old.finalize();
+    _ = try old.step();
+    try testing.expectEqual(@as(i64, 0), old.column_int(0));
 }
 
 test "workers scheduler: the hook holds an end notice until release" {

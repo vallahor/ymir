@@ -36,7 +36,7 @@ pub const Config = struct {
     /// Runs one session's tree runs at the same time.
     session_slots_max: u32 = 4,
     /// Host retries per transient end cause (the provider client has its own policy).
-    retry_max: u8 = 2,
+    retry_max: u8 = run_module.RUN_RETRY_MAX,
     /// Automatic restarts of a transient run in `restart_window_ms`.
     restart_max: u32 = 3,
     restart_window_ms: i64 = 10 * 60 * 1000,

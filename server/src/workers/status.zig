@@ -112,7 +112,7 @@ pub fn status_of(run: *const Run, facts: Facts) Status {
             .timer => .{ .phase = .idle, .reason = .waiting_timer },
             .none, .message => .{ .phase = .idle, .reason = .waiting_message },
         },
-        .done => if (run.cleanup == .needs_you)
+        .done => if (run.needs_you())
             .{ .phase = .blocked, .reason = .needs_user }
         else switch (run.report) {
             .pass => .{ .phase = .done, .reason = .pass },
@@ -120,7 +120,7 @@ pub fn status_of(run: *const Run, facts: Facts) Status {
             .blocked => .{ .phase = .blocked, .reason = .reported_blocked },
             .none => if (report_expected(run)) .{ .phase = .idle, .reason = .no_report } else .{ .phase = .done, .reason = .answered },
         },
-        .failed, .died, .cancelled => if (run.cleanup == .needs_you)
+        .failed, .died, .cancelled => if (run.needs_you())
             .{ .phase = .blocked, .reason = .needs_user }
         else if (facts.retrying)
             .{ .phase = .queued, .reason = .retry_wait }
@@ -176,7 +176,8 @@ test "workers status: the status table" {
         .{ .run = .{ .state = .done, .task = "end with report{status}" }, .phase = .idle, .reason = .no_report },
         .{ .run = .{ .state = .done, .agent = .consultant, .task = "report{" }, .phase = .done, .reason = .answered },
         .{ .run = .{ .state = .done }, .phase = .done, .reason = .answered },
-        .{ .run = .{ .state = .done, .report = .pass, .cleanup = .needs_you }, .phase = .blocked, .reason = .needs_user },
+        .{ .run = .{ .state = .done, .report = .pass, .cleanup = .waiting, .cleanup_why = "needs you: the tree holds files" }, .phase = .blocked, .reason = .needs_user },
+        .{ .run = .{ .state = .done, .report = .pass, .cleanup = .waiting, .cleanup_why = "cleanup waits for approval: not merged" }, .phase = .done, .reason = .pass },
         .{ .run = .{ .state = .failed, .cause = .quota }, .phase = .failed, .reason = .provider },
         .{ .run = .{ .state = .failed, .cause = .login }, .phase = .failed, .reason = .provider },
         .{ .run = .{ .state = .failed, .cause = .context_limit }, .phase = .failed, .reason = .context_limit },
@@ -188,7 +189,7 @@ test "workers status: the status table" {
         .{ .run = .{ .state = .failed, .cause = .host_restart }, .phase = .failed, .reason = .host_restart },
         .{ .run = .{ .state = .failed }, .phase = .failed, .reason = .other },
         .{ .run = .{ .state = .failed, .cause = .connection }, .facts = .{ .retrying = true }, .phase = .queued, .reason = .retry_wait },
-        .{ .run = .{ .state = .failed, .cleanup = .needs_you }, .phase = .blocked, .reason = .needs_user },
+        .{ .run = .{ .state = .failed, .cleanup = .waiting, .cleanup_why = "needs you: not merged" }, .phase = .blocked, .reason = .needs_user },
     };
     for (rows, 0..) |row, i| {
         const got = status_of(&row.run, row.facts);
