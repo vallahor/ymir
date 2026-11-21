@@ -28,6 +28,7 @@ pub const wire = struct {
     pub const event = @import("wire/event.zig");
 };
 pub const script = @import("script.zig");
+pub const providers = @import("providers/root.zig");
 
 test {
     _ = sqlite;
@@ -75,4 +76,5 @@ test {
     _ = settings.layers;
     _ = settings.files;
     _ = settings.doc;
+    _ = providers;
 }
