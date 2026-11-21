@@ -484,7 +484,7 @@ pub const ClaudeAgent = struct {
                 claude.interrupt_deadline_ms = null;
                 return;
             }
-            if (!claude.live or claude.clock.wall_ms() >= deadline) break;
+            if (IS_WINDOWS or !claude.live or claude.clock.wall_ms() >= deadline) break;
             var poll_fd = [1]std.c.pollfd{.{ .fd = claude.fd, .events = std.c.POLL.IN, .revents = 0 }};
             _ = std.c.poll(&poll_fd, 1, POLL_MS);
         }
