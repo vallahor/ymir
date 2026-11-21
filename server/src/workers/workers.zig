@@ -8,8 +8,12 @@ pub const planner = @import("planner.zig");
 pub const scheduler = @import("scheduler.zig");
 pub const requests = @import("requests.zig");
 pub const tools = @import("tools.zig");
+pub const pin = @import("pin.zig");
+pub const prep = @import("prep.zig");
 
 test {
+    _ = pin;
+    _ = prep;
     _ = tools;
     _ = @import("tools_test.zig");
     _ = requests;
