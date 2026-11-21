@@ -256,6 +256,9 @@ test "codemode helpers: check runs the check tool, the others say they are not a
     try expect_cases(&.{
         .{ .source = "local ok, t, items = check{paths={'a.zig'}} return tostring(ok)..' '..t..' '..#items", .text = "false 1 error 1", .calls = "check {\"paths\":[\"a.zig\"]}\n" },
         .{ .source = "local ok = check('a.zig') return tostring(ok)", .text = "false", .calls = "check {\"paths\":[\"a.zig\"]}\n" },
+        .{ .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)", .text = "false", .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n" },
+        .{ .source = "return select(2, pcall(check, 5))", .text = "check{...}: give a table with fields paths", .calls = "" },
+        .{ .source = "return select(2, pcall(check, true))", .text = "check{...}: give a table with fields paths", .calls = "" },
         .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: not available in this server yet (no tests tool)" },
         .{ .source = "return select(2, pcall(gate, {}))", .text = "gate: not available in this server yet (no gate tool)" },
         .{ .source = "return select(2, pcall(headless, {}))", .text = "headless: not available in this server yet (no headless tool)" },
