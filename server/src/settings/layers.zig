@@ -13,6 +13,7 @@ const document_module = @import("../wire/document.zig");
 const Document = document_module.Document;
 const Index = document_module.Index;
 const codec = @import("../wire/codec.zig");
+const StreamMode = @import("../codemode/stream.zig").Mode;
 
 pub const Layer = table.Layer;
 pub const Layers = table.Layers;
@@ -481,6 +482,22 @@ pub fn tools_codemode(gpa: std.mem.Allocator, stack: *const Stack, model: []cons
     return std.mem.eql(u8, plain_string(mode.value.?).?, "codemode");
 }
 
+/// The `codemode_stream` setting as the stream's mode. `env_value` (YMIR_CODEMODE_STREAM)
+/// overrides it when it names a mode.
+pub fn codemode_stream(gpa: std.mem.Allocator, stack: *const Stack, env_value: ?[]const u8) std.mem.Allocator.Error!StreamMode {
+    if (env_value) |text| {
+        if (std.meta.stringToEnum(StreamMode, text)) |mode| return mode;
+    }
+    const merged = try merge(gpa, stack, "codemode_stream");
+    // merge gives only one of the table's choices, and they are the mode's tags.
+    return std.meta.stringToEnum(StreamMode, plain_string(merged.value.?).?).?;
+}
+
+comptime {
+    assert(table.CODEMODE_STREAM_VALUES.len == std.enums.values(StreamMode).len);
+    for (table.CODEMODE_STREAM_VALUES) |text| assert(std.meta.stringToEnum(StreamMode, text) != null);
+}
+
 /// Keys the shared project file may never set: they belong to the user.
 const USER_OWNED = [_][]const u8{ "env", "secrets", "secret_grants", "policy_grants", "roots_file", "net_allow" };
 /// Keys the shared project file sets only when not wider than the layers below.
@@ -685,6 +702,19 @@ test "settings merge: sandbox keys" {
     try testing.expectEqualStrings("\"read\"", bash.value.?);
     try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "sandbox_bash", "\"none\""));
     try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .session, "sandbox_net", "\"allowlist\""));
+}
+
+test "settings merge: codemode stream" {
+    const gpa = testing.allocator;
+    var stack = empty_stack();
+    try testing.expectEqual(StreamMode.on, try codemode_stream(gpa, &stack, null));
+    stack.set(.global, .{ .members = &.{.{ .key = "codemode_stream", .value = "\"reads\"" }} });
+    try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, null));
+    try testing.expectEqual(StreamMode.off, try codemode_stream(gpa, &stack, "off"));
+    try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, "fast"));
+    stack.set(.session, .{ .members = &.{.{ .key = "codemode_stream", .value = "\"fast\"" }} });
+    try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, null));
+    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "codemode_stream", "\"fast\""));
 }
 
 test "settings merge: tools mode" {
