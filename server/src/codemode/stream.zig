@@ -353,7 +353,7 @@ pub const Stream = struct {
     fn run_main(stream: *Stream) void {
         const source: lexer.Source = .{ .context = stream, .more = more };
         const hold: codemode.Hold = .{ .context = stream, .check = held, .reads = held_reads };
-        const options: codemode.Options = .{ .stop = &stream.stop, .prerun = stream.config.prerun, .gate = stream.config.gate, .coordination = stream.config.coordination, .checks = stream.config.checks, .log_dir = stream.config.log_dir, .files = stream.config.files };
+        const options: codemode.Options = .{ .stop = &stream.stop, .io = stream.io, .prerun = stream.config.prerun, .gate = stream.config.gate, .coordination = stream.config.coordination, .checks = stream.config.checks, .log_dir = stream.config.log_dir, .files = stream.config.files };
         codemode.stream_run(stream.gpa, stream.run_memory.allocator(), stream.catalog, source, options, hold, &stream.run) catch |e| switch (e) {
             error.OutOfMemory => stream.run_failed = true,
         };

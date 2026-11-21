@@ -320,6 +320,57 @@ test "codemode: the call limit lists the calls that ran, counted per tool past i
     options.calls_max = 11;
     try r.go("for i = 1, 10 do tools.read{path='f' .. i} end\npcall(tools.bash, {command='x', fail=true})\ntools.read{path='g'}", options);
     try testing.expect(std.mem.find(u8, r.result.text, "already ran 11 calls: read 10 ok; bash 1 failed. The last 8: read f4 ok;") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "\nstopped at call 12 (read g): 11 calls ran, 10 of them read; the text above is kept.") != null);
+}
+
+test "codemode: a steer stops the run at its next call with the output so far" {
+    var r: Run = .init();
+    defer r.deinit();
+    var steered: std.atomic.Value(bool) = .init(true);
+    var o = r.opts();
+    o.steered = &steered;
+    try r.go("text('x')\ntools.read{path='a'}\ntools.read{path='b'}", o);
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings("x\n\n[stopped]\nsteered: a message came for you; it joins your conversation now", r.result.text);
+    try testing.expectEqual(0, r.fake.calls.items.len);
+    // No steer: the calls run.
+    steered.store(false, .release);
+    try r.go("tools.read{path='a'}", o);
+    try testing.expect(!r.result.failed);
+}
+
+test "codemode: the script's time limit stops the run and names the calls that ran" {
+    var r: Run = .init();
+    defer r.deinit();
+    var o = r.opts();
+    o.io = testing.io;
+    o.timeout_ms = 1000;
+    try r.go("tools.read{path='a'}\nwhile true do end", o);
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings("[stopped]\ntimed out after 1 s (the script's limit; a call's own timeout=N or seconds=N extends it, up to 1 h)\nalready ran: read a ok", r.result.text);
+    // A call that is no bash does not move the deadline with its own time.
+    try r.go("tools.read{path='a', timeout=120}\nwhile true do end", o);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[stopped]\ntimed out after 1 s "));
+    // A cancel is no time limit.
+    r.stop.store(true, .release);
+    try r.go("while true do end", o);
+    try testing.expectEqualStrings("[stopped]\ncancelled", r.result.text);
+}
+
+test "codemode: the call limit stops the run, names it, where it stopped and the calls that did not run" {
+    var r: Run = .init();
+    defer r.deinit();
+    var o = r.opts();
+    o.calls_max = 2;
+    try r.go("tools.read{path='a'}\ntools.read{path='b'}\ntools.read{path='c'}\ntools.read{path='d'}", o);
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(2, r.fake.calls.items.len);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[stopped]\ntool call limit (2) (a limit of one run: 2 tool calls, 16 MiB of call arguments and 16 MiB of results the script has not taken yet; this run made 2 calls, with 0 KiB of results not taken; split the work into more runs)\nstopped at call 3 (read c): 2 calls ran, 2 of them read; the text above is kept. Continue in a new run with the rest: a loop with one read per item did 2 items, so skip them (for i, x in ipairs(list) do if i > 2 then ... end end)\nhint: a script has a tool call limit: "));
+    try testing.expect(std.mem.endsWith(u8, r.result.text, "\nalready ran: read a ok; read b ok\ndid not run: tools.read{path='c'}; tools.read{path='d'}"));
+    // pcall does not catch the stop.
+    try r.go("pcall(function() for i = 1, 3 do tools.read{path='x'} end end)\nreturn 'after'", o);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[stopped]\ntool call limit (2) "));
+    try testing.expect(std.mem.find(u8, r.result.text, "after") == null);
 }
 
 test "codemode: an argument error before any call names the calls of a straight-line script that did not run" {

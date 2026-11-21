@@ -147,7 +147,7 @@ pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []co
         return "jsonl, lines, string.lines and gmatch return an iterator (a function), not a table: collect it first (local t = {}; for v in jsonl(p) do t[#t + 1] = v end), then #t and t[i] work.";
     }
     // a loop of reads or edits over many files: one call does many (the call limit's message)
-    if (has(msg, "tool calls, the limit of one run")) {
+    if (has(msg, "tool call limit (")) {
         return "a script has a tool call limit: do many files in one call (tools.grep over a folder, replace_all{find=..., with=..., glob=...}, one tools.bash with a loop), or split the list over scripts with store(key, value) and load(key).";
     }
     // return x .. y, then more statements: return is the last statement of a block

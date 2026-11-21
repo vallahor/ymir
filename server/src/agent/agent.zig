@@ -249,6 +249,8 @@ pub const Native = struct {
     thread: ?std.Thread = null,
 
     stop: std.atomic.Value(bool) = .init(false),
+    /// A steer waits for the next request: a running script stops at its next call.
+    steered: std.atomic.Value(bool) = .init(false),
     abort_call: transport.Abort = .{},
     answer_event: std.Io.Event = .unset,
     answer_allow: bool = false,
@@ -377,6 +379,7 @@ pub const Native = struct {
         const native = from(context);
         assert(native.running);
         try native.add_steer(text);
+        native.steered.store(true, .release);
     }
 
     fn vt_abort(context: *anyopaque) bool {
@@ -666,6 +669,7 @@ pub const Native = struct {
     fn clear_steers(native: *Native) void {
         for (native.steers.items) |text| native.gpa.free(text);
         native.steers.clearRetainingCapacity();
+        native.steered.store(false, .release);
     }
 
     fn clear_queue(native: *Native) void {
@@ -1195,7 +1199,9 @@ pub const Native = struct {
         if (native.stopped()) return;
         try native.push_tool_start(slot);
         if (try native.admit(slot)) {
-            slot.result = native.tools.run(slot.arena.allocator(), slot.call, &native.stop);
+            var call = slot.call;
+            call.steered = &native.steered;
+            slot.result = native.tools.run(slot.arena.allocator(), call, &native.stop);
             try native.mask(slot);
         }
         try native.push_tool_end(slot);

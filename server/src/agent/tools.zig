@@ -34,6 +34,9 @@ pub const Call = struct {
     id: []const u8,
     name: []const u8,
     args_json: []const u8,
+    /// True once a message came for the agent while the call runs: a script stops at its next
+    /// call. Null: no steer reaches the call.
+    steered: ?*const std.atomic.Value(bool) = null,
 };
 
 pub const Result = struct {
