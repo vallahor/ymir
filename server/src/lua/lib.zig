@@ -100,15 +100,20 @@ pub fn set_fn(ev: *Eval, t: TableId, name: []const u8, f: value.Builtin) Error!v
     try value.raw_set_str(&ev.o, ev.arena, t, name, try builtin(ev, name, f));
 }
 
+/// The output globals a script calls next to the base library.
+pub const OUTPUT = [_]struct { []const u8, value.Builtin }{
+    .{ "text", lib_text },
+    .{ "print", lib_print },
+};
+
 /// The globals of the base library.
 pub fn setup(ev: *Eval) Error!void {
     const g = try value.new_table(&ev.o, ev.arena, 0, .none);
     ev.globals = g;
     try value.raw_set_str(&ev.o, ev.arena, g, "_G", value.table_value(g));
     try value.raw_set_str(&ev.o, ev.arena, g, "_VERSION", try value.str_copy(&ev.o, ev.arena, "Lua 5.4"));
+    for (OUTPUT) |b| try set_fn(ev, g, b[0], b[1]);
     const base = [_]struct { []const u8, value.Builtin }{
-        .{ "print", lib_print },
-        .{ "text", lib_text },
         .{ "type", lib_type },
         .{ "tostring", lib_tostring },
         .{ "tonumber", lib_tonumber },

@@ -288,7 +288,7 @@ its methods are the string functions (`r:match(p)`).
   (`command`), or for a process to end (`pid`); `job` (an owned background job) raises "not available in this server
   yet". `check`, `tests`, `gate` and `headless` call the tool of the same name and
   raise "not available in this server yet" when the catalog has no such tool.
-- Flow: `await`, `outcome`. The calls of a script run in order. `outcome()` gives the details of the last call.
+- Flow: `outcome`. The calls of a script run in order. `outcome()` gives the details of the last call.
 - Coordination: `wait`, `start`, `plan`, `close`, `review`, `msg`, `query`, `me`, `parent`, `children`, `siblings`,
   `db`, `transcript`, `claim`, `worker`, `done`, `decide`, `decisions`, `ask_user`. They bind through an interface
   passed in (`server/src/codemode/helpers.zig:Coordination`). Without it each raises "NAME: not available in this

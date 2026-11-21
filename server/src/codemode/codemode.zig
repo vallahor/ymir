@@ -1271,3 +1271,19 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     const details = try std.fmt.allocPrint(arena, "{{\"engine\":\"native\",\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"error_line\":{d}}}", .{ runner.calls.items.len, code_bytes, text.len, line });
     return .{ .text = text, .details_json = details, .failed = end != .done, .nested = runner.nested.items };
 }
+
+test "codemode limits: the values of the model-facing limits table" {
+    const testing = std.testing;
+    // Source of a script, Lua memory, tool calls of one run.
+    try testing.expectEqual(@as(usize, 1 << 20), SOURCE_MAX);
+    try testing.expectEqual(@as(usize, 256 << 20), MEM_LIMIT);
+    try testing.expectEqual(@as(u32, 65536), CALLS_MAX);
+    // The text the model gets, a direct call's text and the script's output.
+    try testing.expectEqual(@as(u32, 50 * 1024), @import("../harness/cap.zig").OUT_MAX);
+    try testing.expectEqual(@as(u32, 2000), @import("../harness/cap.zig").OUT_LINES);
+    try testing.expectEqual(@as(usize, 4 << 20), lua_host.OUTPUT_LIMIT);
+    // One Lua value, a whole read and read_all.
+    try testing.expectEqual(@as(usize, 1 << 20), lua_host.VALUE_LIMIT);
+    try testing.expectEqual(@as(usize, 1 << 20), file_helpers.READ_WHOLE_MAX);
+    try testing.expectEqual(@as(usize, 8 << 20), @import("../harness/files.zig").RAW_BYTES_MAX);
+}
