@@ -1457,8 +1457,13 @@ pub fn exec_chunk(ev: *Eval, f: FuncId) Error![]const Value {
 }
 
 fn chunk_stmts(ev: *Eval, list: []const NodeId, lines: []const i32) Error![]const Value {
-    const tbase = ev.cs.tbc.items.len;
-    var i: usize = 0;
+    return (try chunk_from(ev, list, lines, 0, ev.cs.tbc.items.len)) orelse &.{};
+}
+
+/// The main chunk's statements from `start`: its returned values, or null at the end of `list`.
+/// `tbase`: the `<close>` values before the chunk.
+fn chunk_from(ev: *Eval, list: []const NodeId, lines: []const i32, start: usize, tbase: usize) Error!?[]const Value {
+    var i: usize = start;
     while (i < list.len) : (i += 1) {
         switch (try exec_stmt(ev, list[i])) {
             .normal => {},
@@ -1475,7 +1480,45 @@ fn chunk_stmts(ev: *Eval, list: []const NodeId, lines: []const i32) Error![]cons
             .ret => return ev.ret,
         }
     }
-    return &.{};
+    return null;
+}
+
+/// A main chunk that grows while it runs (engine.zig `run_streamed`): `stream_open` pushes its
+/// frame, each `stream_run` runs the new statements, `stream_close` or `stream_fail` ends it as
+/// `exec_chunk` does. Between two runs no other frame is on the main stack, so the frame grows
+/// in place and the locals of the earlier statements stay.
+pub fn stream_open(ev: *Eval, f: FuncId) Error!void {
+    assert(ev.cs.top == .none);
+    assert(ev.cs.tbc.items.len == 0);
+    ev.code = ev.o.funcs.items(.code)[@backingInt(f)];
+    try push_frame(ev, .{ .func = f, .nslots = 0, .line = 0 }, &.{});
+}
+
+/// Runs `list[start..]` with the frame grown to `nslots`: the chunk's returned values, or null
+/// at the end of `list`.
+pub fn stream_run(ev: *Eval, list: []const NodeId, start: usize, nslots: u32) Error!?[]const Value {
+    const cs = &ev.cs;
+    assert(cs.frames.len == 1);
+    const have = cs.frames.items(.nslots)[0];
+    assert(nslots >= have);
+    assert(cs.slots.items.len == cs.base + have);
+    try grow.list_unused(Value, &cs.slots, ev.arena, nslots - have);
+    @memset(cs.slots.addManyAsSliceAssumeCapacity(nslots - have), NIL);
+    cs.frames.items(.nslots)[0] = nslots;
+    return chunk_from(ev, list, ev.cur().nodes.items(.line), start, 0);
+}
+
+/// The end of a streamed chunk that returned `ret` (or ran to its end).
+pub fn stream_close(ev: *Eval, ret: []const Value) Error![]const Value {
+    defer pop_frame(ev);
+    return close.tbc_end(ev, ret, false);
+}
+
+/// The end of a streamed chunk that failed with `ev.err`: the `<close>` values left get it.
+pub fn stream_fail(ev: *Eval) Error!void {
+    defer pop_frame(ev);
+    _ = try close.tbc_end(ev, &.{}, true);
+    return error.LuaError;
 }
 
 // ---- arith helpers
