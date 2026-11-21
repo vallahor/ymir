@@ -387,3 +387,15 @@ test "codemode helpers: an empty list of a helper is [], a plain empty table is 
         .{ .source = "local a = {} tools.read{path='z', steps={{accept=a}}} return json.encode(a)", .text = "{}", .calls = "read {\"path\":\"z\",\"steps\":[{\"accept\":[]}]}\n" },
     });
 }
+
+test "codemode helpers: is_field takes each named field and expect, nothing else" {
+    for (std.enums.values(helpers.Helper)) |helper| {
+        try testing.expect(helpers.is_field(helper, "expect"));
+        const fields = helpers.SPECS.get(helper).fields orelse continue;
+        for (fields) |field| try testing.expect(helpers.is_field(helper, field));
+    }
+    try testing.expect(!helpers.is_field(.tail, "pth"));
+    try testing.expect(!helpers.is_field(.tail, "path "));
+    try testing.expect(!helpers.is_field(.pick, "path"));
+    try testing.expect(!helpers.is_field(.me, "id"));
+}

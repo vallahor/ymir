@@ -79,11 +79,7 @@ fn unknown_field(arena: Allocator, tree: *const Ast, id: u32) Allocator.Error!?[
         const key_node = tree.nodes.get(key);
         if (key_node.kind != .string) continue;
         const field = tree.str_text(@intCast(key_node.v));
-        if (std.mem.eql(u8, field, "expect")) continue;
-        const known = for (fields) |f| {
-            if (std.mem.eql(u8, f, field)) break true;
-        } else false;
-        if (known) continue;
+        if (helpers.is_field(helper, field)) continue;
         return try std.fmt.allocPrint(arena, "{s}: unknown field {s}; fields: {s}", .{ @tagName(helper), field, try std.mem.join(arena, ", ", fields) });
     }
     return null;

@@ -184,6 +184,26 @@ fn one_edit(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, long[i + 1 ..], short[i..]);
 }
 
+/// The named fields of each helper and `expect`, the field of every call, for one lookup.
+const FIELD_SETS = blk: {
+    @setEvalBranchQuota(20_000);
+    var sets = std.EnumArray(Helper, std.StaticStringMap(void)).initUndefined();
+    for (std.enums.values(Helper)) |helper| {
+        const fields = SPECS.get(helper).fields orelse &.{};
+        var pairs: [fields.len + 1]struct { []const u8 } = undefined;
+        pairs[0] = .{"expect"};
+        for (fields, 1..) |field, position| pairs[position] = .{field};
+        sets.set(helper, .initComptime(pairs));
+    }
+    const final = sets;
+    break :blk final;
+};
+
+/// A key the named argument table of the helper may hold: one of its fields, or `expect`.
+pub fn is_field(helper: Helper, key: []const u8) bool {
+    return FIELD_SETS.get(helper).has(key);
+}
+
 /// The fields of a helper as text, "path, lines".
 const FIELD_TEXT = blk: {
     var texts = std.EnumArray(Helper, []const u8).initFill("");
@@ -383,11 +403,7 @@ const Call = struct {
                 return c.failf("{s}: every argument needs a name, as in {{{s}=...}}; fields: {s}", .{ c.name(), fields[0], FIELD_TEXT.get(c.helper) });
             }
             const k = value.as_str(&ev.o, next.k);
-            if (std.mem.eql(u8, k, "expect")) continue;
-            const known = for (fields) |field| {
-                if (std.mem.eql(u8, field, k)) break true;
-            } else false;
-            if (known) continue;
+            if (is_field(c.helper, k)) continue;
             const field = c.near_field(t.u.t, k, taken[0..taken_count]) orelse
                 return c.failf("{s}: unknown field {s}; fields: {s}", .{ c.name(), k, FIELD_TEXT.get(c.helper) });
             // One entry a field: a field is taken at most once.
