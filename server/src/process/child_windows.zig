@@ -16,6 +16,8 @@ const loop_module = @import("../loop/loop.zig");
 const Event = loop_module.Event;
 
 const READ_CHUNK = 16 * 1024;
+/// A pause comes after the next read was issued, so one more chunk can land after it.
+pub const STDOUT_BURST_MAX: u32 = 2 * READ_CHUNK;
 const PIPE_BUFFER = 64 * 1024;
 const PATH_ENTRIES_MAX = 1024;
 const PATHEXT_DEFAULT = ".COM;.EXE;.BAT;.CMD";
@@ -289,7 +291,7 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     child.os.reaped = false;
 
     // The job is set while the child is suspended, so its own children start inside it.
-    const job_failure: ?StartFailure = make_job(child, info.hProcess);
+    const job_failure: ?StartFailure = make_job(child, info.hProcess, options.limits);
     if (job_failure) |failure| {
         _ = win32.TerminateProcess(info.hProcess, KILL_EXIT_CODE);
         _ = win32.CloseHandle(info.hThread);
@@ -310,12 +312,25 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     return null;
 }
 
-fn make_job(child: *Child, process: win32.HANDLE) ?StartFailure {
+fn make_job(child: *Child, process: win32.HANDLE, bounds: child_module.Limits) ?StartFailure {
     const job = win32.CreateJobObjectW(null, null) orelse return last_failure();
     child.os.job = job;
     var limits: win32.JOBOBJECT_EXTENDED_LIMIT_INFORMATION = .{};
     limits.BasicLimitInformation.LimitFlags = win32.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
         win32.JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    if (bounds.cpu_seconds != 0) {
+        // 100 ns units.
+        limits.BasicLimitInformation.PerJobUserTimeLimit = @as(i64, bounds.cpu_seconds) * 10_000_000;
+        limits.BasicLimitInformation.LimitFlags |= win32.JOB_OBJECT_LIMIT_JOB_TIME;
+    }
+    if (bounds.processes != 0) {
+        limits.BasicLimitInformation.ActiveProcessLimit = bounds.processes;
+        limits.BasicLimitInformation.LimitFlags |= win32.JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    }
+    if (bounds.memory_bytes != 0) {
+        limits.JobMemoryLimit = std.math.cast(usize, bounds.memory_bytes) orelse std.math.maxInt(usize);
+        limits.BasicLimitInformation.LimitFlags |= win32.JOB_OBJECT_LIMIT_JOB_MEMORY;
+    }
     if (win32.SetInformationJobObject(job, win32.JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, &limits, @sizeOf(win32.JOBOBJECT_EXTENDED_LIMIT_INFORMATION)) == 0) {
         return last_failure();
     }
@@ -360,7 +375,18 @@ pub fn on_stream(child: *Child, capture: *Capture, part: u32, ev: Event) void {
         return;
     }
     capture.append(child.os.buffers.?[index][0..ev.bytes]);
+    // A paused stdout gets no next read until resume_stdout.
+    if (part == child_module.PART_STDOUT and child.stdout_paused) return;
     issue_read(child, index);
+}
+
+/// The read in flight still completes; on_stream issues no next one while paused.
+pub fn pause_stdout(child: *Child) void {
+    _ = child;
+}
+
+pub fn resume_stdout(child: *Child) void {
+    if (!child.os.pending[0] and child.stdout.open) issue_read(child, 0);
 }
 
 fn close_stream(child: *Child, index: usize) void {

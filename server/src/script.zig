@@ -38,7 +38,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, er
     defer gpa.free(chunk);
     var ctx: script_lib.Context = .{ .gpa = gpa, .io = init.io, .env = init.environ_map, .args = args };
     defer ctx.deinit();
-    var w: host.WriterHost = .{ .text = out, .console = err, .err = err };
+    // Each line goes out when it is printed: a program that reads the script (proc.spawn) gets
+    // it then, not at the end.
+    var w: host.WriterHost = .{ .text = out, .console = err, .err = err, .flush_text = true };
     const end = try engine.run(gpa, w.host(), source, .{ .chunk = chunk, .setup = script_lib.setup, .lib_ctx = &ctx });
     return switch (end) {
         .done => 0,

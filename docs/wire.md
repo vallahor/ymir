@@ -337,8 +337,9 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 
 ## A minimal client
 
-The script library has no socket call, so a Lua script cannot connect to the host. The block below shows the real
-lines in two runs of the binary under test (`arg[1]`):
+The block below uses `proc.run` and drives the runner directly. For a client of the host socket, see `proc.spawn`
+and `sock.connect` in [scripts.md](scripts.md). The block shows the real lines in two runs of the binary under test
+(`arg[1]`):
 
 1. it starts a host with a private state root, reads its `ready` line, and checks that the socket exists;
 2. it drives one runner directly over stdin and stdout, the way the host does: `session/read`, `turn/start`, an

@@ -38,6 +38,9 @@ pub const ENV_MAX = 4096;
 pub const STDIN_MAX: u32 = 16 * 1024;
 /// Default capture bound per stream.
 pub const CAPTURE_MAX_DEFAULT: u32 = 1 << 20;
+/// The most bytes one stdout event adds to the capture. With `Options.stdout_flow`, stdout is
+/// read only while the capture has at least this much room.
+pub const STDOUT_BURST_MAX: u32 = Os.STDOUT_BURST_MAX;
 
 pub const Options = struct {
     /// argv[0] is the program: a path, or a name searched in the PATH of `env`.
@@ -50,10 +53,33 @@ pub const Options = struct {
     stdin: []const u8 = "",
     /// Bytes kept per stream; the rest is read and counted, not kept.
     capture_max: u32 = CAPTURE_MAX_DEFAULT,
+    /// Bytes kept of stderr when not 0; 0: `capture_max`.
+    stderr_capture_max: u32 = 0,
+    /// The owner consumes stdout as it comes (`Child.take_stdout`): when the capture has less
+    /// room than `STDOUT_BURST_MAX`, stdout is not read, the pipe fills and the program waits
+    /// on its writes; nothing is dropped. Needs `capture_max` over `STDOUT_BURST_MAX`.
+    stdout_flow: bool = false,
     /// The child's standard streams on fds of the caller instead of captured pipes: fd 0 and 1
     /// on `in_out` (one socket pair end), fd 2 on `err` (null: the null device). Nothing is
     /// captured; only the exit is watched. POSIX only for now.
     stdio: ?Stdio = null,
+    /// Bounds on the child and what it starts; 0 is no bound. The sandbox layer sets them.
+    limits: Limits = .{},
+};
+
+/// Process limits, set in the child before the program starts. POSIX: `setrlimit` (file size,
+/// CPU seconds, processes per user, address space). Windows: the job object (CPU seconds,
+/// active processes, job memory); the file size bound has no Windows form.
+pub const Limits = struct {
+    file_size_bytes: u64 = 0,
+    cpu_seconds: u32 = 0,
+    processes: u32 = 0,
+    memory_bytes: u64 = 0,
+
+    pub fn any(limits: Limits) bool {
+        return limits.file_size_bytes != 0 or limits.cpu_seconds != 0 or limits.processes != 0 or
+            limits.memory_bytes != 0;
+    }
 };
 
 pub const Stdio = struct {
@@ -122,6 +148,9 @@ pub const Child = struct {
     /// The wrapper ended the program (cancel or kill), so its end is not its own.
     killed: bool = false,
     grace_timer: ?TimerId = null,
+    stdout_flow: bool = false,
+    /// stdout is not read until `take_stdout` makes room (only with `stdout_flow`).
+    stdout_paused: bool = false,
     os: Os.State = .{},
 
     /// Starts the program. Never fails: a start that cannot happen sets `end` to
@@ -133,10 +162,12 @@ pub const Child = struct {
             .loop = loop,
             .token_base = token_base,
             .stdout = .{ .max = options.capture_max },
-            .stderr = .{ .max = options.capture_max },
+            .stderr = .{ .max = if (options.stderr_capture_max != 0) options.stderr_capture_max else options.capture_max },
+            .stdout_flow = options.stdout_flow,
         };
         if (options.argv.len == 0 or options.argv.len > ARGV_MAX or options.env.len > ENV_MAX or
-            options.stdin.len > STDIN_MAX or (options.stdio != null and options.stdin.len > 0))
+            options.stdin.len > STDIN_MAX or (options.stdio != null and options.stdin.len > 0) or
+            (options.stdout_flow and options.capture_max <= STDOUT_BURST_MAX))
         {
             self.end = .{ .failed_start = .{ .reason = .bad_argument, .code = 0 } };
             return;
@@ -149,7 +180,7 @@ pub const Child = struct {
             self.end = .{ .failed_start = .{ .reason = .system_resources, .code = 0 } };
             return;
         };
-        self.stderr.data.ensureTotalCapacityPrecise(gpa, options.capture_max) catch {
+        self.stderr.data.ensureTotalCapacityPrecise(gpa, self.stderr.max) catch {
             self.end = .{ .failed_start = .{ .reason = .system_resources, .code = 0 } };
             return;
         };
@@ -169,7 +200,10 @@ pub const Child = struct {
     pub fn handle(self: *Child, ev: Event) void {
         assert(self.owns(ev.token));
         switch (ev.token - self.token_base) {
-            PART_STDOUT => Os.on_stream(self, &self.stdout, PART_STDOUT, ev),
+            PART_STDOUT => {
+                Os.on_stream(self, &self.stdout, PART_STDOUT, ev);
+                self.flow_check();
+            },
             PART_STDERR => Os.on_stream(self, &self.stderr, PART_STDERR, ev),
             PART_EXIT => {
                 Os.on_exit(self);
@@ -183,6 +217,29 @@ pub const Child = struct {
                 if (self.end == null) Os.kill_group(self);
             },
             else => unreachable,
+        }
+    }
+
+    /// With `stdout_flow`: stops reading stdout when the capture has no room for one more burst.
+    fn flow_check(self: *Child) void {
+        if (!self.stdout_flow or self.stdout_paused or !self.stdout.open) return;
+        if (self.stdout.max - self.stdout.data.items.len >= STDOUT_BURST_MAX) return;
+        Os.pause_stdout(self);
+        self.stdout_paused = true;
+    }
+
+    /// Drops the first `n` kept stdout bytes, which the owner has consumed. A paused stdout
+    /// with room for a burst again is read again.
+    pub fn take_stdout(self: *Child, n: usize) void {
+        const data = &self.stdout.data;
+        assert(n <= data.items.len);
+        const rest = data.items.len - n;
+        std.mem.copyForwards(u8, data.items[0..rest], data.items[n..]);
+        data.shrinkRetainingCapacity(rest);
+        if (self.stdout_paused and self.stdout.max - rest >= STDOUT_BURST_MAX) {
+            // A resume that fails ends the stream; either way the stream is no longer paused.
+            if (self.stdout.open) Os.resume_stdout(self);
+            self.stdout_paused = false;
         }
     }
 
@@ -317,6 +374,28 @@ test "process child: exit code, success and output" {
     try testing.expect(!output.killed);
     try testing.expectEqualStrings("out\n", output.stdout);
     try testing.expectEqualStrings("err\n", output.stderr);
+}
+
+test "process child: the limits bind the child and what it starts" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    // A write past the file size bound fails (SIGXFSZ ends `head`); a smaller one passes.
+    const script = "cd \"$1\" && head -c 4096 /dev/zero > small && head -c 2000000 /dev/zero > big; echo $?";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(testing.io, &path_buffer);
+    var output = try run_for_test(.{
+        .argv = &.{ "/bin/sh", "-c", script, "sh", path_buffer[0..length] },
+        .env = &TEST_ENV,
+        .limits = .{ .file_size_bytes = 1 << 20 },
+    }, null);
+    defer output.deinit(testing.allocator);
+    try testing.expect(output.end.success());
+    try testing.expect(!std.mem.eql(u8, "0\n", output.stdout));
+    const small = try tmp.dir.statFile(testing.io, "small", .{});
+    try testing.expectEqual(@as(u64, 4096), small.size);
+    const big = try tmp.dir.statFile(testing.io, "big", .{});
+    try testing.expect(big.size <= 1 << 20);
 }
 
 test "process child: a signal is an end of its own, not an exit code" {

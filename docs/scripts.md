@@ -47,6 +47,7 @@ A script has the base libraries of the evaluator (`string`, `table`, `math`, `ut
 | `path.ext(p)` | the last part's extension with its dot (`.lua`), or `""` |
 | `path.sep` | `\` on Windows, else `/` |
 | `proc.run(argv [, options])` | runs a program and returns how it ended (below) |
+| `proc.spawn(argv [, options])` | starts a program beside the script and returns a handle to read its lines (below) |
 | `sqlite.read(file, sql)` | the rows and the column names of the first statement of sql, on the file opened read-only; or nil and a message |
 | `env.get(name)` | the variable's value, or nil |
 | `time.now()` | the wall clock in seconds since 1970, with a fraction |
@@ -101,6 +102,67 @@ local missing = proc.run({ "ymir-no-such-program" })
 assert(missing.started == false and missing.exit == nil and type(missing.error) == "string")
 ```
 
+### proc.spawn
+
+`proc.spawn(argv [, options])` starts `argv[1]` with the other items as its arguments and returns at once with a
+handle, or nil and a message when the program cannot start. Like `proc.run`, it never goes through a shell, and the
+program gets its own process group (POSIX) or job object (Windows). The options are `cwd`, `stdin` and `env`, as for
+`proc.run`; there is no `timeout`: each call of the handle has its own.
+
+| Handle | Result |
+|---|---|
+| `h.pid` | the process id |
+| `h:read_line(timeout_ms)` | the next stdout line without its newline (and without a `\r` before it); nil and `"timeout"` when no line came in time; nil and `"closed"` at the end of stdout |
+| `h:wait(timeout_ms)` | the exit code once the program ended; nil and `"timeout"` while it runs; nil and the reason when it ended without an exit code (`"killed"`, `"ended by signal 9"`) |
+| `h:kill()` | kills the program with its process group or job; true |
+| `h:stderr()` | the stderr text read so far |
+
+Limits:
+
+- A timeout is 0 to 3600000 ms.
+- A line has at most 1 MiB; a longer line comes in parts of 1 MiB. stdout is read only while the handle has room, so
+  a program that prints faster than the script reads waits on its writes; no line is lost.
+- `h:stderr()` keeps the first 64 KiB.
+- At most 8 handles are live at once; a ninth `proc.spawn` fails. A handle is released by `h:kill()`, or once its
+  program ended and its stdout was read to `"closed"`. A released handle keeps its `wait` result and its stderr.
+- When the script ends, every live handle is killed with its process group or job, so no program outlives the
+  script.
+
+The program reads stdout lines only when the script calls the handle: while the script does something else, the
+program waits on its writes. A script that runs `ymir-server script` as the program gets each line when the child
+prints it.
+
+The block below starts a host with a private state root, reads its `ready unix:PATH` line, connects with
+`sock.connect` and checks the reply to `initialize`. The socket folder is short and in `/tmp`, because a Unix socket
+path has about 100 bytes at most.
+
+```lua run
+local bin = assert(arg[1], "the binary under test")
+if path.sep == "\\" then return end -- the host does not run on Windows yet
+local root = ("/tmp/ymir-spawn-%d"):format(math.floor(time.now() * 1000) % 1000000000)
+assert(fs.mkdir(path.join(root, "home")))
+local host = assert(proc.spawn({ bin, "--host", "--listen", "unix:" .. path.join(root, "s"),
+  "--state", path.join(root, "state") }, { env = { HOME = path.join(root, "home") } }))
+local ready = host:read_line(10000)
+local socket = ready and ready:match("^ready unix:(%S+)$")
+assert(socket, tostring(ready) .. " " .. host:stderr())
+local c = assert(sock.connect(socket))
+assert(c:send(json.encode({ jsonrpc = "2.0", id = 1, method = "initialize",
+  params = { protocol_version = 1, client_info = { name = "scripts-md", version = "0" } } })))
+local reply
+for _ = 1, 16 do
+  local line = assert(c:recv(10000))
+  local message = json.decode(line)
+  if message.id == 1 then reply = message break end
+end
+assert(reply and reply.result, "no initialize reply")
+assert(reply.result.protocol_version == 1 and reply.result.server_info.name == "ymir-server")
+c:close()
+assert(host:kill())
+assert(host:wait(0) == nil)
+assert(fs.remove_tree(root))
+```
+
 ## Exit codes
 
 | Code | Meaning |
@@ -111,7 +173,8 @@ assert(missing.started == false and missing.exit == nil and type(missing.error) 
 | 2 | a usage error, or FILE cannot be read |
 
 The engine tests in `server/src/lua/engine.zig` "a run prints, returns and fails" cover the run results; the corpus
-of `tools/conformance.lua` covers the exit codes (`server/tests/script/exit_code.lua`).
+of `tools/conformance.lua` covers the exit codes (`server/tests/script/exit_code.lua`) and proc.spawn
+(`server/tests/script/spawn.lua`).
 
 ## Windows
 

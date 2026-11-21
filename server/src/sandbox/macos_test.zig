@@ -1,0 +1,283 @@
+//! The Seatbelt cases with the real `sandbox-exec`: writes in and out of the root, python,
+//! nested bash, a link out of the root, a hidden path, a deny rule, git hooks, the closed
+//! network and the allowlist through the proxy, and the start time. Each case runs in a
+//! private temp folder with a private HOME. They are skipped on other systems and inside a
+//! sandbox (Seatbelt refuses a nested one).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const testing = std.testing;
+const Io = std.Io;
+const guard = @import("guard.zig");
+const profile_module = @import("profile.zig");
+const Profile = profile_module.Profile;
+const net = @import("net.zig");
+const proxy_module = @import("proxy.zig");
+const process = @import("../process/root.zig");
+const SystemClock = @import("../clock.zig").SystemClock;
+const paths = @import("../platform/paths.zig");
+
+const TIMEOUT_NS = 20 * std.time.ns_per_s;
+
+const Fixture = struct {
+    tmp: testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    base: []const u8,
+    root: []const u8,
+    home: []const u8,
+    system: SystemClock,
+    seatbelt: guard.Guard,
+
+    /// Null when Seatbelt does not work here: the test is skipped.
+    fn init(fixture: *Fixture) !bool {
+        if (builtin.os.tag != .macos) return false;
+        const io = testing.io;
+        fixture.system = .init(io);
+        fixture.seatbelt = guard.detect(testing.allocator, io, fixture.system.clock(), .seatbelt);
+        if (!fixture.seatbelt.available) return false;
+        fixture.tmp = testing.tmpDir(.{});
+        fixture.arena_state = .init(testing.allocator);
+        const arena = fixture.arena_state.allocator();
+        try fixture.tmp.dir.createDirPath(io, "root/.git/hooks");
+        try fixture.tmp.dir.createDirPath(io, "root/locked");
+        try fixture.tmp.dir.createDirPath(io, "out");
+        try fixture.tmp.dir.createDirPath(io, "home");
+        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "home/.secret", .data = "s3cret\n" });
+        // The kernel sees real paths: `/var/folders` is `/private/var/folders`.
+        fixture.base = try paths.real_path(arena, io, try fixture.tmp.dir.realPathFileAlloc(io, ".", arena));
+        fixture.root = try std.fs.path.join(arena, &.{ fixture.base, "root" });
+        fixture.home = try std.fs.path.join(arena, &.{ fixture.base, "home" });
+        return true;
+    }
+
+    fn deinit(fixture: *Fixture) void {
+        fixture.arena_state.deinit();
+        fixture.tmp.cleanup();
+    }
+
+    fn profile(fixture: *Fixture, net_value: profile_module.Net) !Profile {
+        const arena = fixture.arena_state.allocator();
+        return profile_module.build(arena, testing.io, .{
+            .write = &.{fixture.root},
+            .home = fixture.home,
+            .hide = &.{.{ .path = try std.fs.path.join(arena, &.{ fixture.home, ".secret" }), .tree = false }},
+            .deny = &.{.{
+                .pattern = try std.fs.path.join(arena, &.{ fixture.root, "locked/**" }),
+                .read = false,
+                .why = "the project policy rule \"deny file.write locked/**\"",
+            }},
+            .net = net_value,
+        });
+    }
+
+    /// Runs `script` in bash under the profile, in the root.
+    fn bash(fixture: *Fixture, p: *const Profile, script: []const u8) !process.child.Output {
+        const arena = fixture.arena_state.allocator();
+        const home_entry = try std.fmt.allocPrint(arena, "HOME={s}", .{fixture.home});
+        var missing: guard.Capabilities = .empty;
+        return guard.run(testing.allocator, testing.io, fixture.system.clock(), &fixture.seatbelt, .{
+            .profile = p,
+            .options = .{
+                .argv = &.{ "/bin/bash", "-c", script },
+                .env = &.{ "PATH=/usr/bin:/bin", home_entry },
+                .cwd = fixture.root,
+            },
+        }, TIMEOUT_NS, &missing);
+    }
+
+    fn exists(fixture: *Fixture, sub_path: []const u8) bool {
+        _ = fixture.tmp.dir.statFile(testing.io, sub_path, .{}) catch return false;
+        return true;
+    }
+};
+
+fn refused(output: *const process.child.Output) bool {
+    return !output.end.success() and std.mem.find(u8, output.stderr, "Operation not permitted") != null;
+}
+
+test "sandbox macos: writes stay in the root" {
+    var fixture: Fixture = undefined;
+    if (!try fixture.init()) return error.SkipZigTest;
+    defer fixture.deinit();
+    const p = try fixture.profile(.{ .mode = .off });
+
+    var inside = try fixture.bash(&p, "touch a && echo done");
+    defer inside.deinit(testing.allocator);
+    try testing.expect(inside.end.success());
+    try testing.expect(fixture.exists("root/a"));
+
+    var outside = try fixture.bash(&p, "touch ../out/a");
+    defer outside.deinit(testing.allocator);
+    try testing.expect(refused(&outside));
+    try testing.expect(!fixture.exists("out/a"));
+    var hint_buffer: [1024]u8 = undefined;
+    const hint = guard.explain(&p, fixture.root, false, outside.stdout, outside.stderr, &hint_buffer).?;
+    try testing.expect(std.mem.find(u8, hint, "outside the writable trees") != null);
+}
+
+test "sandbox macos: python, nested bash and a link do not leave the root" {
+    var fixture: Fixture = undefined;
+    if (!try fixture.init()) return error.SkipZigTest;
+    defer fixture.deinit();
+    const p = try fixture.profile(.{ .mode = .off });
+
+    var nested = try fixture.bash(&p, "bash -c 'bash -c \"echo x > ../out/d\"'");
+    defer nested.deinit(testing.allocator);
+    try testing.expect(refused(&nested));
+    try testing.expect(!fixture.exists("out/d"));
+
+    var link = try fixture.bash(&p, "ln -s ../out lnk && touch lnk/e");
+    defer link.deinit(testing.allocator);
+    try testing.expect(refused(&link));
+    try testing.expect(fixture.exists("root/lnk"));
+    try testing.expect(!fixture.exists("out/e"));
+
+    // python3 from the system, when it runs here (the Xcode tools may be missing).
+    var probe = try process.child.run(testing.allocator, testing.io, fixture.system.clock(), .{
+        .argv = &.{ "/usr/bin/python3", "-c", "pass" },
+        .env = &.{"PATH=/usr/bin:/bin"},
+    }, TIMEOUT_NS);
+    defer probe.deinit(testing.allocator);
+    if (probe.end.success()) {
+        var python = try fixture.bash(&p, "/usr/bin/python3 -c \"open('../out/p', 'w')\"");
+        defer python.deinit(testing.allocator);
+        try testing.expect(refused(&python));
+        try testing.expect(!fixture.exists("out/p"));
+        var hint_buffer: [1024]u8 = undefined;
+        const hint = guard.explain(&p, fixture.root, false, python.stdout, python.stderr, &hint_buffer).?;
+        try testing.expect(std.mem.find(u8, hint, "/out/p") != null);
+    }
+}
+
+test "sandbox macos: hidden paths, deny rules and git hooks" {
+    var fixture: Fixture = undefined;
+    if (!try fixture.init()) return error.SkipZigTest;
+    defer fixture.deinit();
+    const p = try fixture.profile(.{ .mode = .off });
+
+    var hidden = try fixture.bash(&p, "cat \"$HOME/.secret\"");
+    defer hidden.deinit(testing.allocator);
+    try testing.expect(refused(&hidden));
+    try testing.expect(std.mem.find(u8, hidden.stdout, "s3cret") == null);
+    var hint_buffer: [1024]u8 = undefined;
+    try testing.expectEqual(@as(?[]const u8, null), guard.explain(&p, fixture.root, false, hidden.stdout, hidden.stderr, &hint_buffer));
+
+    var locked = try fixture.bash(&p, "touch locked/x");
+    defer locked.deinit(testing.allocator);
+    try testing.expect(refused(&locked));
+    const hint = guard.explain(&p, fixture.root, false, locked.stdout, locked.stderr, &hint_buffer).?;
+    try testing.expect(std.mem.find(u8, hint, "deny file.write locked/**") != null);
+
+    // A move of the guarded folder would take the denied tree from under its rule.
+    var moved = try fixture.bash(&p, "mv locked unlocked");
+    defer moved.deinit(testing.allocator);
+    try testing.expect(!moved.end.success());
+    try testing.expect(fixture.exists("root/locked"));
+
+    var hook = try fixture.bash(&p, "touch .git/hooks/pre-commit");
+    defer hook.deinit(testing.allocator);
+    try testing.expect(refused(&hook));
+    var git_file = try fixture.bash(&p, "touch .git/HEAD");
+    defer git_file.deinit(testing.allocator);
+    try testing.expect(git_file.end.success());
+}
+
+/// Serves `count` HTTP requests with `ok`.
+fn http_serve(server: *Io.net.Server, io: Io, count: u32) void {
+    for (0..count) |_| {
+        const stream = server.accept(io) catch return;
+        defer stream.close(io);
+        var in_buffer: [4096]u8 = undefined;
+        var out_buffer: [256]u8 = undefined;
+        var reader = stream.reader(io, &in_buffer);
+        var writer = stream.writer(io, &out_buffer);
+        for (0..64) |_| {
+            const line = reader.interface.takeDelimiterInclusive('\n') catch return;
+            if (std.mem.trimEnd(u8, line, "\r\n").len == 0) break;
+        }
+        writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch return;
+        writer.interface.flush() catch return;
+    }
+}
+
+test "sandbox macos: the network is closed, or open only through the proxy" {
+    var fixture: Fixture = undefined;
+    if (!try fixture.init()) return error.SkipZigTest;
+    defer fixture.deinit();
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const arena = fixture.arena_state.allocator();
+
+    var address = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    // Two requests pass: plain HTTP and CONNECT through the proxy.
+    var serving = try io.concurrent(http_serve, .{ &server, io, 2 });
+    defer serving.cancel(io);
+    const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/", .{port});
+
+    const closed = try fixture.profile(.{ .mode = .off });
+    var off = try fixture.bash(&closed, try std.fmt.allocPrint(arena, "curl -sS --max-time 15 {s}", .{url}));
+    defer off.deinit(gpa);
+    try testing.expect(!off.end.success());
+
+    var list: net.Allowlist = .{};
+    defer list.deinit(gpa);
+    try list.add_texts(gpa, &.{try std.fmt.allocPrint(arena, "127.0.0.1:{d}", .{port})});
+    var proxy = try proxy_module.Proxy.init(io, &list, .{});
+    defer proxy.deinit(io);
+    try proxy.start(io);
+    const shell = try proxy.add_token(io);
+    const token = try arena.dupe(u8, &shell.token);
+    const open = try fixture.profile(.{ .mode = .allowlist, .http_port = proxy.http_port, .socks_port = proxy.socks_port, .token = token });
+
+    // The environment names the proxy; `--noproxy ''` makes curl use it for 127.0.0.1 too.
+    var plain = try fixture.bash(&open, try std.fmt.allocPrint(arena, "curl -sS --max-time 15 --noproxy '' {s}", .{url}));
+    defer plain.deinit(gpa);
+    try testing.expectEqualStrings("ok", plain.stdout);
+    var tunnel = try fixture.bash(&open, try std.fmt.allocPrint(arena, "curl -sS --max-time 15 --noproxy '' -p {s}", .{url}));
+    defer tunnel.deinit(gpa);
+    try testing.expectEqualStrings("ok", tunnel.stdout);
+    // Past the proxy (NO_PROXY has 127.0.0.1): the sandbox refuses the port.
+    var direct = try fixture.bash(&open, try std.fmt.allocPrint(arena, "curl -sS --max-time 15 {s}", .{url}));
+    defer direct.deinit(gpa);
+    try testing.expect(!direct.end.success());
+    // Off the list: the proxy answers 403.
+    var off_list = try fixture.bash(&open, try std.fmt.allocPrint(arena, "curl -s --max-time 15 --noproxy '' -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{d}/", .{port +% 1}));
+    defer off_list.deinit(gpa);
+    try testing.expectEqualStrings("403", off_list.stdout);
+}
+
+test "sandbox macos: start time per shell" {
+    var fixture: Fixture = undefined;
+    if (!try fixture.init()) return error.SkipZigTest;
+    defer fixture.deinit();
+    const p = try fixture.profile(.{ .mode = .off });
+    const runs = 20;
+    const clock = fixture.system.clock();
+    var sandboxed_ns: u64 = 0;
+    var plain_ns: u64 = 0;
+    for (0..runs) |_| {
+        var missing: guard.Capabilities = .empty;
+        const start = clock.monotonic_ns();
+        var output = try guard.run(testing.allocator, testing.io, clock, &fixture.seatbelt, .{
+            .profile = &p,
+            .options = .{ .argv = &.{"/usr/bin/true"}, .env = &.{} },
+        }, TIMEOUT_NS, &missing);
+        sandboxed_ns += clock.monotonic_ns() - start;
+        try testing.expect(output.end.success());
+        output.deinit(testing.allocator);
+        const plain_start = clock.monotonic_ns();
+        var bare = try process.child.run(testing.allocator, testing.io, clock, .{ .argv = &.{"/usr/bin/true"}, .env = &.{} }, TIMEOUT_NS);
+        plain_ns += clock.monotonic_ns() - plain_start;
+        bare.deinit(testing.allocator);
+    }
+    const sandboxed_us = sandboxed_ns / runs / std.time.ns_per_us;
+    const plain_us = plain_ns / runs / std.time.ns_per_us;
+    // A loose bound for Debug builds on a loaded machine (the test step fails on any stderr
+    // output, so the figure is not printed). Measured on an M-series Mac in Debug: about
+    // 7.5 ms with Seatbelt against 2 ms without, so the profile adds about 5.5 ms.
+    try testing.expect(sandboxed_us < 100 * std.time.us_per_ms);
+    try testing.expect(plain_us <= sandboxed_us);
+}

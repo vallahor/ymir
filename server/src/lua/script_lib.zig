@@ -7,6 +7,8 @@
 //! - `fs`: whole-file reads and writes, folders.
 //! - `path`: path text (join, dir, base, ext).
 //! - `proc.run`: an argv process run, never through a shell, that returns how the program ended.
+//! - `proc.spawn`: an argv process that runs beside the script, read line by line; every handle
+//!   still live at the script's end is killed with its process group or job (Context.deinit).
 //! - `sqlite.read`: the rows of one statement on a database file opened read-only.
 //! - `env.get`: the environment.
 //! - `time`: wall and monotonic clocks, sleep.
@@ -26,6 +28,10 @@ const child = @import("../process/child.zig");
 const clock = @import("../clock.zig");
 const sqlite = @import("../store/sqlite.zig");
 const line_socket = @import("../loop/line_socket.zig");
+const loop_module = @import("../loop/loop.zig");
+const Loop = loop_module.Loop;
+const Event = loop_module.Event;
+const Token = loop_module.Token;
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -53,6 +59,22 @@ pub const SOCK_LINE_MAX: u32 = line_socket.LINE_BYTES_MAX;
 /// The longest wait of one recv, in milliseconds.
 pub const SOCK_TIMEOUT_MS_MAX: u32 = line_socket.TIMEOUT_MS_MAX;
 
+/// The most proc.spawn handles live at once.
+pub const SPAWNS_MAX: usize = 8;
+/// The longest line read_line returns, without its newline; a longer line comes in parts.
+pub const SPAWN_LINE_MAX: u32 = 1 << 20;
+/// The stdout bytes a handle holds. stdout is not read while less than a burst fits, so a
+/// held buffer always has a newline or a whole `SPAWN_LINE_MAX` part.
+const SPAWN_STDOUT_MAX: u32 = SPAWN_LINE_MAX + 2 * child.STDOUT_BURST_MAX;
+/// The stderr bytes a handle keeps; the rest is read and dropped.
+pub const SPAWN_STDERR_MAX: u32 = 64 << 10;
+/// The longest wait of one read_line or wait, in milliseconds.
+pub const SPAWN_TIMEOUT_MS_MAX: u32 = 3_600_000;
+/// How long kill waits for the end of the killed program before it releases the handle.
+const KILL_WAIT_NS: u64 = 5 * std.time.ns_per_s;
+/// Loop rounds of one wait; each round waits for at least one event or the deadline.
+const PUMP_ROUNDS_MAX: u32 = 10_000_000;
+
 /// What the script library needs from the process. It is `Eval.lib_ctx` during the run.
 pub const Context = struct {
     gpa: Allocator,
@@ -64,16 +86,38 @@ pub const Context = struct {
     /// slot is used again.
     sockets: [SOCKETS_MAX]SocketSlot = undefined,
     sockets_len: usize = 0,
+    /// The loop of the children of proc.run and proc.spawn, made at the first one.
+    loop: ?Loop = null,
+    system_clock: clock.SystemClock = undefined,
+    /// The next token base: each child gets new tokens, so an event left from a child that is
+    /// gone matches no other.
+    next_token: Token = 0,
+    spawns: [SPAWNS_MAX]SpawnSlot = @splat(.{}),
+    /// The child of the proc.run call in progress.
+    run: child.Child = undefined,
+    run_live: bool = false,
+    run_timeout_token: Token = 0,
+    run_timeout_fired: bool = false,
 
-    /// Closes the connections the script left open.
+    /// Closes the connections the script left open, and kills every live proc.spawn child
+    /// with its process group or job.
     pub fn deinit(ctx: *Context) void {
         for (ctx.sockets[0..ctx.sockets_len]) |*slot| {
             if (slot.socket) |*socket| socket.close(ctx.gpa);
             slot.socket = null;
         }
         ctx.sockets_len = 0;
+        for (&ctx.spawns) |*slot| {
+            if (slot.live) slot.child.deinit();
+            slot.live = false;
+        }
+        if (ctx.loop) |*loop| loop.deinit();
+        ctx.loop = null;
     }
 };
+
+/// One proc.spawn handle: its table and its child.
+pub const SpawnSlot = struct { live: bool = false, table: TableId = undefined, child: child.Child = undefined };
 
 pub const SocketSlot = struct { table: TableId, socket: ?line_socket.LineSocket };
 
@@ -103,7 +147,7 @@ pub fn setup(ev: *Eval) Error!void {
         .{ "join", path_join }, .{ "dir", path_dir }, .{ "base", path_base }, .{ "ext", path_ext },
     });
     try value.raw_set_str(&ev.o, ev.arena, p, "sep", try value.str_copy(&ev.o, ev.arena, if (builtin.os.tag == .windows) "\\" else "/"));
-    _ = try add_table(ev, "proc", &.{.{ "run", proc_run }});
+    _ = try add_table(ev, "proc", &.{ .{ "run", proc_run }, .{ "spawn", proc_spawn } });
     _ = try add_table(ev, "sqlite", &.{.{ "read", sqlite_read }});
     _ = try add_table(ev, "env", &.{.{ "get", env_get }});
     _ = try add_table(ev, "time", &.{ .{ "now", time_now }, .{ "clock", time_clock }, .{ "sleep", time_sleep } });
@@ -292,6 +336,104 @@ fn path_ext(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 
 // ---- proc ----
 
+/// The argv and the options cwd, stdin and env that proc.run and proc.spawn share; `env` is the
+/// child's whole environment. The text is in the run arena.
+const ProcOptions = struct {
+    argv: []const []const u8,
+    env: []const []const u8,
+    cwd: ?[]const u8 = null,
+    stdin: []const u8 = "",
+};
+
+/// Reads argv (argument 1) and the options cwd, stdin and env (argument 2) of `name`. The env
+/// option adds NAME = value pairs to the script's environment; a name that is there already
+/// gets the new value.
+fn proc_options(ev: *Eval, args: []const Value, name: []const u8) Error!ProcOptions {
+    const t = try lib.check_table(ev, args, 0, name);
+    const n = value.raw_len(&ev.o, t);
+    if (n < 1) return lib.arg_error(ev, 0, name, "argv is empty");
+    if (n > ARGV_MAX) return lib.arg_error(ev, 0, name, "argv has too many items");
+    const argv = try ev.arena.alloc([]const u8, @intCast(n));
+    for (argv, 1..) |*a, i| {
+        const v = value.raw_get(&ev.o, t, value.int_value(@intCast(i)));
+        var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+        a.* = switch (v.kind) {
+            .string, .int, .float => try ev.arena.dupe(u8, value.basic_tostring(&ev.o, &buf, v)),
+            else => return lib.arg_error(ev, 0, name, try std.fmt.allocPrint(ev.arena, "argv[{d}] is a {s}, not a string", .{ i, value.type_name(v) })),
+        };
+    }
+    var result: ProcOptions = .{ .argv = argv, .env = &.{} };
+    var extra: []const [2][]const u8 = &.{};
+    const opts = lib.arg(args, 1);
+    if (opts.kind == .table) {
+        const i = value.raw_get_str(&ev.o, opts.u.t, "stdin");
+        if (i.kind == .string) {
+            result.stdin = try ev.arena.dupe(u8, value.as_str(&ev.o, i));
+            if (result.stdin.len > child.STDIN_MAX) return lib.arg_error(ev, 1, name, try std.fmt.allocPrint(ev.arena, "stdin is over {d} bytes", .{child.STDIN_MAX}));
+        } else if (i.kind != .nil) return lib.arg_error(ev, 1, name, "stdin is not a string");
+        const e = value.raw_get_str(&ev.o, opts.u.t, "env");
+        if (e.kind == .table) extra = try env_extra(ev, e.u.t, name) else if (e.kind != .nil) return lib.arg_error(ev, 1, name, "env is not a table");
+        const c = value.raw_get_str(&ev.o, opts.u.t, "cwd");
+        if (c.kind == .string) result.cwd = try ev.arena.dupe(u8, value.as_str(&ev.o, c)) else if (c.kind != .nil) return lib.arg_error(ev, 1, name, "cwd is not a string");
+    } else if (opts.kind != .nil) return lib.type_error(ev, args, 1, name, "table");
+
+    const c = ctx_of(ev);
+    var env: std.ArrayList([]const u8) = .empty;
+    for (c.env.keys(), c.env.values()) |k, v| {
+        if (env_has(extra, k)) continue;
+        try env.append(ev.arena, try std.fmt.allocPrint(ev.arena, "{s}={s}", .{ k, v }));
+    }
+    for (extra) |kv| try env.append(ev.arena, try std.fmt.allocPrint(ev.arena, "{s}={s}", .{ kv[0], kv[1] }));
+    if (env.items.len > child.ENV_MAX) return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "{s}: the environment has too many variables", .{name}));
+    result.env = env.items;
+    return result;
+}
+
+fn wrapper_failed(ev: *Eval, name: []const u8, e: anyerror) Error {
+    return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "{s}: the process wrapper failed: {s}", .{ name, @errorName(e) }));
+}
+
+/// The loop of the script's children, made at the first call that needs it.
+fn loop_of(ev: *Eval, name: []const u8) Error!*Loop {
+    const c = ctx_of(ev);
+    if (c.loop == null) {
+        c.system_clock = .init(c.io);
+        c.loop = Loop.init(c.gpa, c.io, c.system_clock.clock(), .{ .post_max = 4 * (SPAWNS_MAX + 1) }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.LoopExists, error.SystemResources => return wrapper_failed(ev, name, e),
+        };
+    }
+    return &c.loop.?;
+}
+
+/// A new token base for one child (or one timer).
+fn take_tokens(c: *Context) Token {
+    if (c.next_token > loop_module.TOKEN_MAX - child.TOKEN_SPAN) c.next_token = 0;
+    const base = c.next_token;
+    c.next_token += child.TOKEN_SPAN;
+    return base;
+}
+
+/// One loop round: waits up to `timeout_ns` (null: no limit) for events, then hands each to
+/// the child it belongs to. The event of a child that is gone matches none and is dropped.
+fn pump(c: *Context, timeout_ns: ?u64) error{SystemResources}!void {
+    var events: [32]Event = undefined;
+    const ready = c.loop.?.wait(&events, timeout_ns) catch |e| switch (e) {
+        error.WrongThread => unreachable,
+        error.SystemResources => return error.SystemResources,
+    };
+    for (ready) |event| dispatch(c, event);
+}
+
+fn dispatch(c: *Context, event: Event) void {
+    for (&c.spawns) |*slot| {
+        if (slot.live and slot.child.owns(event.token)) return slot.child.handle(event);
+    }
+    if (!c.run_live) return;
+    if (c.run.owns(event.token)) return c.run.handle(event);
+    if (event.token == c.run_timeout_token) c.run_timeout_fired = true;
+}
+
 /// proc.run(argv [, options]): runs argv[1] with the other items as its arguments, never through
 /// a shell, with the script's environment. options: cwd (a folder), timeout (seconds; the
 /// program and its process group or job are killed after it), stdin (text the program reads,
@@ -303,64 +445,51 @@ fn path_ext(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 /// code that ended it), timed_out, stdout, stderr, truncated (an output was over
 /// `PROC_OUTPUT_MAX` bytes and was cut), error (why it did not start or did not exit with 0).
 fn proc_run(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
-    const t = try lib.check_table(ev, args, 0, "run");
-    const n = value.raw_len(&ev.o, t);
-    if (n < 1) return lib.arg_error(ev, 0, "run", "argv is empty");
-    if (n > ARGV_MAX) return lib.arg_error(ev, 0, "run", "argv has too many items");
-    const argv = try ev.arena.alloc([]const u8, @intCast(n));
-    for (argv, 1..) |*a, i| {
-        const v = value.raw_get(&ev.o, t, value.int_value(@intCast(i)));
-        var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
-        a.* = switch (v.kind) {
-            .string, .int, .float => try ev.arena.dupe(u8, value.basic_tostring(&ev.o, &buf, v)),
-            else => return lib.arg_error(ev, 0, "run", try std.fmt.allocPrint(ev.arena, "argv[{d}] is a {s}, not a string", .{ i, value.type_name(v) })),
-        };
-    }
-    var cwd: ?[]const u8 = null;
+    const o = try proc_options(ev, args, "run");
     var timeout_ns: ?u64 = null;
-    var stdin: []const u8 = "";
-    var extra: []const [2][]const u8 = &.{};
     const opts = lib.arg(args, 1);
     if (opts.kind == .table) {
-        const i = value.raw_get_str(&ev.o, opts.u.t, "stdin");
-        if (i.kind == .string) {
-            stdin = try ev.arena.dupe(u8, value.as_str(&ev.o, i));
-            if (stdin.len > child.STDIN_MAX) return lib.arg_error(ev, 1, "run", try std.fmt.allocPrint(ev.arena, "stdin is over {d} bytes", .{child.STDIN_MAX}));
-        } else if (i.kind != .nil) return lib.arg_error(ev, 1, "run", "stdin is not a string");
-        const e = value.raw_get_str(&ev.o, opts.u.t, "env");
-        if (e.kind == .table) extra = try env_extra(ev, e.u.t) else if (e.kind != .nil) return lib.arg_error(ev, 1, "run", "env is not a table");
-        const c = value.raw_get_str(&ev.o, opts.u.t, "cwd");
-        if (c.kind == .string) cwd = try ev.arena.dupe(u8, value.as_str(&ev.o, c)) else if (c.kind != .nil) return lib.arg_error(ev, 1, "run", "cwd is not a string");
         const s = value.raw_get_str(&ev.o, opts.u.t, "timeout");
         if (number(ev, s)) |secs| {
             if (!(secs > 0) or secs > 1e9) return lib.arg_error(ev, 1, "run", "timeout is not a positive number of seconds");
             timeout_ns = @intFromFloat(secs * 1e9);
         } else if (s.kind != .nil) return lib.arg_error(ev, 1, "run", "timeout is not a number");
-    } else if (opts.kind != .nil) return lib.type_error(ev, args, 1, "run", "table");
+    }
 
     const c = ctx_of(ev);
-    const names = c.env.keys();
-    const values = c.env.values();
-    var env: std.ArrayList([]const u8) = .empty;
-    for (names, values) |k, v| {
-        if (env_has(extra, k)) continue;
-        try env.append(ev.arena, try std.fmt.allocPrint(ev.arena, "{s}={s}", .{ k, v }));
-    }
-    for (extra) |kv| try env.append(ev.arena, try std.fmt.allocPrint(ev.arena, "{s}={s}", .{ kv[0], kv[1] }));
-    if (env.items.len > child.ENV_MAX) return eval.throw_at_caller(ev, "run: the environment has too many variables");
-
-    var system: clock.SystemClock = .init(c.io);
-    var out = child.run(c.gpa, c.io, system.clock(), .{
-        .argv = argv,
-        .env = env.items,
-        .cwd = cwd,
-        .stdin = stdin,
+    const loop = try loop_of(ev, "run");
+    c.run.start(c.gpa, loop, .{
+        .argv = o.argv,
+        .env = o.env,
+        .cwd = o.cwd,
+        .stdin = o.stdin,
         .capture_max = PROC_OUTPUT_MAX,
-    }, timeout_ns) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.LoopExists, error.SystemResources => return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "run: the process wrapper failed: {s}", .{@errorName(e)})),
+    }, take_tokens(c));
+    c.run_live = true;
+    defer {
+        c.run.deinit();
+        c.run_live = false;
+    }
+    c.run_timeout_fired = false;
+    var timer: ?loop_module.TimerId = null;
+    if (timeout_ns) |ns| {
+        if (!c.run.done()) {
+            c.run_timeout_token = take_tokens(c);
+            timer = loop.timer_after(ns, c.run_timeout_token) catch |e| return wrapper_failed(ev, "run", e);
+        }
+    }
+    defer if (timer) |id| {
+        _ = loop.timer_cancel(id) catch unreachable;
     };
-    defer out.deinit(c.gpa);
+    var timed_out = false;
+    while (!c.run.done()) {
+        pump(c, null) catch |e| return wrapper_failed(ev, "run", e);
+        if (c.run_timeout_fired and !timed_out and !c.run.done()) {
+            timed_out = true;
+            c.run.kill();
+        }
+    }
+    const end = c.run.end.?;
 
     const r = try value.new_table(&ev.o, ev.arena, 0, .none);
     const set = struct {
@@ -368,52 +497,263 @@ fn proc_run(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
             try value.raw_set_str(&e.o, e.arena, tab, k, v);
         }
     }.f;
-    try set(ev, r, "started", value.bool_value(out.end != .failed_start));
-    try set(ev, r, "ok", value.bool_value(out.end.success()));
-    try set(ev, r, "timed_out", value.bool_value(out.timed_out));
-    try set(ev, r, "stdout", try str(ev, out.stdout));
-    try set(ev, r, "stderr", try str(ev, out.stderr));
-    try set(ev, r, "truncated", value.bool_value(out.stdout_total > out.stdout.len or out.stderr_total > out.stderr.len));
+    try set(ev, r, "started", value.bool_value(end != .failed_start));
+    try set(ev, r, "ok", value.bool_value(end.success()));
+    try set(ev, r, "timed_out", value.bool_value(timed_out));
+    try set(ev, r, "stdout", try str(ev, c.run.stdout.data.items));
+    try set(ev, r, "stderr", try str(ev, c.run.stderr.data.items));
+    try set(ev, r, "truncated", value.bool_value(c.run.stdout.truncated() or c.run.stderr.truncated()));
+    const argv0 = o.argv[0];
     var why: ?[]const u8 = null;
-    switch (out.end) {
+    switch (end) {
         .exited => |code| {
             try set(ev, r, "exit", value.int_value(code));
-            if (code != 0) why = try std.fmt.allocPrint(ev.arena, "{s} exited with {d}", .{ argv[0], code });
+            if (code != 0) why = try std.fmt.allocPrint(ev.arena, "{s} exited with {d}", .{ argv0, code });
         },
         .signaled => |sig| {
             try set(ev, r, "signal", value.int_value(sig));
-            why = try std.fmt.allocPrint(ev.arena, "{s} ended by signal {d}", .{ argv[0], sig });
+            why = try std.fmt.allocPrint(ev.arena, "{s} ended by signal {d}", .{ argv0, sig });
         },
         .crashed => |code| {
             try set(ev, r, "crash", value.int_value(code));
-            why = try std.fmt.allocPrint(ev.arena, "{s} crashed (exception 0x{X})", .{ argv[0], code });
+            why = try std.fmt.allocPrint(ev.arena, "{s} crashed (exception 0x{X})", .{ argv0, code });
         },
-        .failed_start => |f| why = try std.fmt.allocPrint(ev.arena, "{s} did not start: {s} ({d})", .{ argv[0], @tagName(f.reason), f.code }),
+        .failed_start => |f| why = try start_failure_text(ev, argv0, f),
     }
-    if (out.timed_out) why = "the timeout passed; the program was killed";
+    if (timed_out) why = "the timeout passed; the program was killed";
     if (why) |w| try set(ev, r, "error", try str(ev, w));
     return lib.ret1(ev, value.table_value(r));
 }
 
-/// The NAME = value pairs of proc.run's env option. A name is a non-empty string without
+fn start_failure_text(ev: *Eval, argv0: []const u8, f: child.StartFailure) Error![]const u8 {
+    return std.fmt.allocPrint(ev.arena, "{s} did not start: {s} ({d})", .{ argv0, @tagName(f.reason), f.code });
+}
+
+/// proc.spawn(argv [, options]): starts argv[1] with the other items as its arguments, never
+/// through a shell, beside the script, in its own process group (POSIX) or job object
+/// (Windows). options: cwd, stdin and env as for proc.run. Returns a handle, or nil and a
+/// message when the program cannot start. The handle has `pid`, `read_line(timeout_ms)`,
+/// `wait(timeout_ms)`, `kill()` and `stderr()`. At most `SPAWNS_MAX` handles are live at once:
+/// a handle is released by kill, or once its program ended and its stdout was read to the end.
+/// Context.deinit kills every live handle with its group or job at the script's end.
+fn proc_spawn(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const o = try proc_options(ev, args, "spawn");
+    const c = ctx_of(ev);
+    const loop = try loop_of(ev, "spawn");
+    const index = try free_spawn_slot(ev) orelse {
+        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "proc.spawn: {d} handles are live; kill one or read one to its end first", .{SPAWNS_MAX}));
+    };
+    const t = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try lib.set_fn(ev, t, "read_line", spawn_read_line);
+    try lib.set_fn(ev, t, "wait", spawn_wait);
+    try lib.set_fn(ev, t, "kill", spawn_kill);
+    try lib.set_fn(ev, t, "stderr", spawn_stderr);
+    const slot = &c.spawns[index];
+    slot.table = t;
+    slot.child.start(c.gpa, loop, .{
+        .argv = o.argv,
+        .env = o.env,
+        .cwd = o.cwd,
+        .stdin = o.stdin,
+        .capture_max = SPAWN_STDOUT_MAX,
+        .stderr_capture_max = SPAWN_STDERR_MAX,
+        .stdout_flow = true,
+    }, take_tokens(c));
+    if (slot.child.end) |end| {
+        slot.child.deinit();
+        return lib.ret2(ev, NIL, try str(ev, try start_failure_text(ev, o.argv[0], end.failed_start)));
+    }
+    slot.live = true;
+    try value.raw_set_str(&ev.o, ev.arena, t, "pid", value.int_value(@intCast(slot.child.os.pid)));
+    return lib.ret1(ev, value.table_value(t));
+}
+
+/// A free handle slot, or null when `SPAWNS_MAX` handles are live. When all are live, the
+/// handles whose program ended and whose stdout was read to the end are released first.
+fn free_spawn_slot(ev: *Eval) Error!?usize {
+    const c = ctx_of(ev);
+    for (&c.spawns, 0..) |*slot, i| {
+        if (!slot.live) return i;
+    }
+    // Takes the stream ends that are ready, without waiting.
+    pump(c, 0) catch {};
+    for (&c.spawns, 0..) |*slot, i| {
+        if (slot.child.done() and slot.child.stdout.data.items.len == 0) {
+            try release_spawn(ev, i);
+            return i;
+        }
+    }
+    return null;
+}
+
+/// How a spawned program ended: its exit code, or why it has none.
+const SpawnEnd = union(enum) { code: u32, why: []const u8 };
+
+fn spawn_end(ev: *Eval, ch: *const child.Child) Error!SpawnEnd {
+    if (ch.killed) return .{ .why = "killed" };
+    const end = ch.end orelse return .{ .why = "killed" };
+    return switch (end) {
+        .exited => |code| .{ .code = code },
+        .signaled => |sig| .{ .why = try std.fmt.allocPrint(ev.arena, "ended by signal {d}", .{sig}) },
+        .crashed => |code| .{ .why = try std.fmt.allocPrint(ev.arena, "crashed (exception 0x{X})", .{code}) },
+        .failed_start => |f| .{ .why = try std.fmt.allocPrint(ev.arena, "did not start: {s} ({d})", .{ @tagName(f.reason), f.code }) },
+    };
+}
+
+fn spawn_end_values(ev: *Eval, end: SpawnEnd) Error![]const Value {
+    return switch (end) {
+        .code => |code| lib.ret1(ev, value.int_value(code)),
+        .why => |why| lib.ret2(ev, NIL, try str(ev, why)),
+    };
+}
+
+/// Releases handle `index`: its end and its stderr stay in its table (fields `_exit` or
+/// `_error`, and `_stderr`) for wait and stderr; its child is killed if it still runs, and freed.
+fn release_spawn(ev: *Eval, index: usize) Error!void {
+    const c = ctx_of(ev);
+    const slot = &c.spawns[index];
+    std.debug.assert(slot.live);
+    switch (try spawn_end(ev, &slot.child)) {
+        .code => |code| try value.raw_set_str(&ev.o, ev.arena, slot.table, "_exit", value.int_value(code)),
+        .why => |why| try value.raw_set_str(&ev.o, ev.arena, slot.table, "_error", try str(ev, why)),
+    }
+    try value.raw_set_str(&ev.o, ev.arena, slot.table, "_stderr", try str(ev, slot.child.stderr.data.items));
+    slot.child.deinit();
+    slot.live = false;
+}
+
+/// The handle of argument 1 (a method's self): its table, and its slot while it is live.
+const HandleArg = struct { table: TableId, slot: ?usize };
+
+fn handle_arg(ev: *Eval, args: []const Value, name: []const u8) Error!HandleArg {
+    const v = lib.arg(args, 0);
+    if (v.kind != .table) return lib.type_error(ev, args, 0, name, "handle");
+    for (&ctx_of(ev).spawns, 0..) |*slot, i| {
+        if (slot.live and slot.table == v.u.t) return .{ .table = v.u.t, .slot = i };
+    }
+    return .{ .table = v.u.t, .slot = null };
+}
+
+/// Argument 2 of a handle method: a timeout of 0 to `SPAWN_TIMEOUT_MS_MAX` ms, in ns.
+fn spawn_timeout_arg(ev: *Eval, args: []const Value, name: []const u8) Error!u64 {
+    const ms = number(ev, lib.arg(args, 1)) orelse return lib.type_error(ev, args, 1, name, "number");
+    if (!(ms >= 0) or ms > SPAWN_TIMEOUT_MS_MAX) {
+        return lib.arg_error(ev, 1, name, try std.fmt.allocPrint(ev.arena, "timeout out of range (0 to {d} ms)", .{SPAWN_TIMEOUT_MS_MAX}));
+    }
+    return @intFromFloat(ms * 1e6);
+}
+
+/// h:read_line(timeout_ms): the next stdout line without its newline (and without a "\r"
+/// before it); nil and "timeout" when no line came in time; nil and "closed" at the end of
+/// stdout or on a released handle. A line over `SPAWN_LINE_MAX` bytes comes in parts; the last
+/// text before the end comes as a line without a newline.
+fn spawn_read_line(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const h = try handle_arg(ev, args, "read_line");
+    const timeout_ns = try spawn_timeout_arg(ev, args, "read_line");
+    const index = h.slot orelse return lib.ret2(ev, NIL, try str(ev, "closed"));
+    const c = ctx_of(ev);
+    const ch = &c.spawns[index].child;
+    const deadline = c.loop.?.now_ns() +| timeout_ns;
+    var rounds: u32 = 0;
+    while (rounds < PUMP_ROUNDS_MAX) : (rounds += 1) {
+        const data = ch.stdout.data.items;
+        if (std.mem.findScalar(u8, data, '\n')) |nl| {
+            const line = if (nl > 0 and data[nl - 1] == '\r') data[0 .. nl - 1] else data[0..nl];
+            return take_line(ev, ch, line, nl + 1);
+        }
+        if (data.len >= SPAWN_LINE_MAX) return take_line(ev, ch, data[0..SPAWN_LINE_MAX], SPAWN_LINE_MAX);
+        if (!ch.stdout.open) {
+            if (data.len > 0) return take_line(ev, ch, data, data.len);
+            return lib.ret2(ev, NIL, try str(ev, "closed"));
+        }
+        const now = c.loop.?.now_ns();
+        if (rounds > 0 and now >= deadline) break;
+        pump(c, deadline -| now) catch |e| return wrapper_failed(ev, "read_line", e);
+    }
+    return lib.ret2(ev, NIL, try str(ev, "timeout"));
+}
+
+/// Returns `line` (a part of the stdout buffer) and drops the first `used` bytes of the buffer.
+fn take_line(ev: *Eval, ch: *child.Child, line: []const u8, used: usize) Error![]const Value {
+    const v = try str(ev, line);
+    ch.take_stdout(used);
+    return lib.ret1(ev, v);
+}
+
+/// h:wait(timeout_ms): the program's exit code once it ended; nil and "timeout" when it still
+/// runs; nil and the reason when it ended without an exit code ("killed", "ended by signal N").
+fn spawn_wait(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const h = try handle_arg(ev, args, "wait");
+    const timeout_ns = try spawn_timeout_arg(ev, args, "wait");
+    const index = h.slot orelse {
+        const code = value.raw_get_str(&ev.o, h.table, "_exit");
+        if (code.kind == .int) return lib.ret1(ev, code);
+        const why = value.raw_get_str(&ev.o, h.table, "_error");
+        return lib.ret2(ev, NIL, if (why.kind == .string) why else try str(ev, "closed"));
+    };
+    const c = ctx_of(ev);
+    const ch = &c.spawns[index].child;
+    const deadline = c.loop.?.now_ns() +| timeout_ns;
+    var rounds: u32 = 0;
+    while (rounds < PUMP_ROUNDS_MAX) : (rounds += 1) {
+        // The end of stderr follows the end of the program (its group is gone), so stderr()
+        // has all of it after wait.
+        if (ch.end != null and !ch.stderr.open) return spawn_end_values(ev, try spawn_end(ev, ch));
+        const now = c.loop.?.now_ns();
+        if (rounds > 0 and now >= deadline) break;
+        pump(c, deadline -| now) catch |e| return wrapper_failed(ev, "wait", e);
+    }
+    return lib.ret2(ev, NIL, try str(ev, "timeout"));
+}
+
+/// h:kill(): kills the program with its process group or job and releases the handle; true.
+/// A released handle gives true too.
+fn spawn_kill(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const h = try handle_arg(ev, args, "kill");
+    const index = h.slot orelse return lib.ret1(ev, value.TRUE);
+    const c = ctx_of(ev);
+    const ch = &c.spawns[index].child;
+    ch.kill();
+    const deadline = c.loop.?.now_ns() +| KILL_WAIT_NS;
+    var rounds: u32 = 0;
+    while (ch.end == null and rounds < PUMP_ROUNDS_MAX) : (rounds += 1) {
+        const now = c.loop.?.now_ns();
+        if (now >= deadline) break;
+        pump(c, deadline - now) catch break;
+    }
+    try release_spawn(ev, index);
+    return lib.ret1(ev, value.TRUE);
+}
+
+/// h:stderr(): the stderr text read so far, at most `SPAWN_STDERR_MAX` bytes.
+fn spawn_stderr(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const h = try handle_arg(ev, args, "stderr");
+    const index = h.slot orelse {
+        const text = value.raw_get_str(&ev.o, h.table, "_stderr");
+        return lib.ret1(ev, if (text.kind == .string) text else try str(ev, ""));
+    };
+    return lib.ret1(ev, try str(ev, ctx_of(ev).spawns[index].child.stderr.data.items));
+}
+
+/// The NAME = value pairs of the env option of proc.run and proc.spawn (`name_of_call`). A name is a non-empty string without
 /// "=" or a zero byte; a value is a string or a number.
-fn env_extra(ev: *Eval, t: TableId) Error![]const [2][]const u8 {
+fn env_extra(ev: *Eval, t: TableId, name_of_call: []const u8) Error![]const [2][]const u8 {
     var pairs: std.ArrayList([2][]const u8) = .empty;
     var key = NIL;
     while (true) {
-        const n = value.table_next(&ev.o, t, key) orelse return lib.arg_error(ev, 1, "run", "env changed during the call");
+        const n = value.table_next(&ev.o, t, key) orelse return lib.arg_error(ev, 1, name_of_call, "env changed during the call");
         if (n.k.kind == .nil) break;
-        if (pairs.items.len >= child.ENV_MAX) return lib.arg_error(ev, 1, "run", "env has too many variables");
+        if (pairs.items.len >= child.ENV_MAX) return lib.arg_error(ev, 1, name_of_call, "env has too many variables");
         key = n.k;
-        if (n.k.kind != .string) return lib.arg_error(ev, 1, "run", "an env name is not a string");
+        if (n.k.kind != .string) return lib.arg_error(ev, 1, name_of_call, "an env name is not a string");
         const name = try ev.arena.dupe(u8, value.as_str(&ev.o, n.k));
         if (name.len == 0 or std.mem.findAny(u8, name, "=\x00") != null) {
-            return lib.arg_error(ev, 1, "run", try std.fmt.allocPrint(ev.arena, "env name \"{s}\" is empty or holds \"=\" or a zero byte", .{name}));
+            return lib.arg_error(ev, 1, name_of_call, try std.fmt.allocPrint(ev.arena, "env name \"{s}\" is empty or holds \"=\" or a zero byte", .{name}));
         }
         var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
         const text = switch (n.v.kind) {
             .string, .int, .float => try ev.arena.dupe(u8, value.basic_tostring(&ev.o, &buf, n.v)),
-            else => return lib.arg_error(ev, 1, "run", try std.fmt.allocPrint(ev.arena, "env {s} is a {s}, not a string", .{ name, value.type_name(n.v) })),
+            else => return lib.arg_error(ev, 1, name_of_call, try std.fmt.allocPrint(ev.arena, "env {s} is a {s}, not a string", .{ name, value.type_name(n.v) })),
         };
         try pairs.append(ev.arena, .{ name, text });
     }
@@ -695,4 +1035,51 @@ test "script library: sock sends and receives lines, times out, ends and closes"
         "missing nil /tmp/ymir-no-such.sock: NotFound\n", out.written());
     // The connection the script left open is closed by deinit.
     try testing.expectEqual(@as(usize, 1), ctx.sockets_len);
+}
+
+/// A process that is gone answers kill(pid, 0) with ESRCH. An orphan is reaped by init
+/// shortly after it dies, so this waits up to 2 s.
+fn expect_process_gone(pid: std.c.pid_t) !void {
+    var tries: u32 = 0;
+    while (tries < 200) : (tries += 1) {
+        if (std.c.kill(pid, @fromBackingInt(0)) < 0) return;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.ProcessStillAlive;
+}
+
+test "script library: spawn reads long lines in parts and kills every live group at the end" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    // The program leaves a background child in its group, prints a line of 1.5 MiB and waits.
+    const source =
+        \\local h = assert(proc.spawn({ "/bin/sh", "-c", "sleep 100 & echo $!; head -c 1572864 /dev/zero | tr '\\000' x; echo; echo end; wait" }))
+        \\print(h.pid)
+        \\print(h:read_line(5000))
+        \\local a, b = h:read_line(5000), h:read_line(5000)
+        \\print(#a, #b, a == ("x"):rep(#a) and b == ("x"):rep(#b))
+        \\print(h:read_line(5000))
+        \\print(h:read_line(50))
+    ;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var ctx: Context = .{ .gpa = gpa, .io = testing.io, .env = &env, .args = &.{"t.lua"} };
+    defer ctx.deinit();
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    var w: @import("host.zig").WriterHost = .{ .text = &out.writer, .console = &err.writer, .err = &err.writer };
+    const end = try @import("engine.zig").run(gpa, w.host(), source, .{ .chunk = "@t.lua", .setup = setup, .lib_ctx = &ctx });
+    try testing.expectEqualStrings("", err.written());
+    try testing.expectEqual(@import("engine.zig").End.done, end);
+    var lines = std.mem.splitScalar(u8, out.written(), '\n');
+    const pid = try std.fmt.parseInt(std.c.pid_t, lines.next().?, 10);
+    const background = try std.fmt.parseInt(std.c.pid_t, lines.next().?, 10);
+    try testing.expectEqualStrings("1048576 524288 true\nend\nnil timeout\n", lines.rest());
+    // The script's end: the live handle is killed with its group and reaped.
+    try testing.expectEqual(true, ctx.spawns[0].live);
+    ctx.deinit();
+    try expect_process_gone(pid);
+    try expect_process_gone(background);
 }

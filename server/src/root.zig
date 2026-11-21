@@ -6,6 +6,8 @@ pub const store = @import("store/store.zig");
 pub const clock = @import("clock.zig");
 pub const loop = @import("loop/root.zig");
 pub const process = @import("process/root.zig");
+/// The sandbox layer: every agent process starts through it.
+pub const sandbox = @import("sandbox/root.zig");
 pub const paths = @import("platform/paths.zig");
 pub const project = @import("platform/project.zig");
 pub const settings = struct {
@@ -83,6 +85,7 @@ test {
     _ = clock;
     _ = loop;
     _ = process;
+    _ = sandbox;
     _ = script;
     _ = policy;
     _ = @import("lua/script_lib.zig");

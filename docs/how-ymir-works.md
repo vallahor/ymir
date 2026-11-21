@@ -117,6 +117,53 @@ subscribe(session, after_seq):
   then forward live events while seq > cursor
 ```
 
+## 6. Policy
+
+Every tool call meets one check before it runs (`server/src/policy/check.zig:check`). The check never matches tool
+names: a call becomes one or more actions first, and the policy decides on the actions. So `write`, `edit`, a
+`tools.write` inside a script and `echo x > f` in bash all meet the same `file.write` rule. A tool that has no
+actions is denied.
+
+| Kind | Target | Made by |
+|---|---|---|
+| `exec` | the program and its words | bash, after the parse |
+| `file.read`, `file.write` | the real path | read and write tools, bash redirects, readers and writers |
+| `git` | the sub-command and its risky flag (`push.force`) | git in bash |
+| `net`, `secret`, `signal`, `spawn`, `msg`, `plan`, `mcp` | words | the tools of that kind |
+
+**Layers.** A decision reads the layers in a fixed order (`server/src/policy/layers.zig:decide`):
+
+1. The floor. Nothing overrides it, also not the `full` mode: ymir's own state is written only by ymir, credentials
+   are not read, nothing runs as another user, `dd` and `mkfs` do not run.
+2. The user-owned layers decide: session, then project local, then global. The first layer with a matching rule
+   wins; inside a layer the strongest decision wins, then the longest pattern.
+3. The narrow layers only add a deny or an ask: the shared project file (it comes with the repository) and the
+   worker chain. A layer whose policy does not parse denies everything.
+4. The role: a worker writes only in its worktree and its temp folder and asks before a push.
+5. The mode when no rule matched: `auto` and `full` allow, `ask` asks (reads inside the workspace pass),
+   `read-only` allows only programs that read.
+
+Only the user widens a policy: a narrow layer can never turn a deny or an ask into an allow.
+
+**Asks.** In the main session an ask opens the user's card: the runner writes `request.opened` and sends
+`request/approval` to the host, which sends it to every drive client. The first answer wins; the runner writes
+`request.resolved` with the answer and its author, and the turn goes on. A later answer gets `conflict`. A worker
+cannot ask yet, so its ask is a deny with the rule's reason.
+
+**Scripts.** Before a codemode script runs, every call with a literal table argument is checked, in loops and
+functions too (`server/src/policy/prerun.zig:prerun`). One deny refuses the whole script before any statement runs,
+so nothing is half done, and the refusal names every refused call at once. A call with a computed argument is
+checked when it runs.
+
+**The audit log.** Each deny and each ask writes one `policy_event` row in the session database, with the action,
+the rule and its layer; an ask's row gets the answer and who gave it (`server/src/policy/audit.zig:write`). Secrets
+in commands are masked first.
+
+**The model sees the policy.** When a layer has a deny or ask rule, the system text ends with a
+`<security_policy>` block: the effective rules that the session's role can meet, at most 1024 bytes of rule lines
+(`server/src/policy/section.zig:write`). A change during the session reaches the model as one notice. The rules,
+the floor and the user's choices are in [security.md](security.md#policy).
+
 ## 8. Storage
 
 All state is in SQLite files. Each kind has one schema at one version; there is no upgrade path. A file at another

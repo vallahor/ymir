@@ -1,0 +1,207 @@
+# Security
+
+This page describes what ymir lets an agent do and how a user changes it. How the check works inside is chapter 6
+of [how-ymir-works.md](how-ymir-works.md#6-policy).
+
+## Policy
+
+The policy decides on every tool call before it runs: allow, ask or deny. It decides on actions, never on tool
+names, so the same rule holds for a direct call, a codemode script, a helper, bash and an MCP tool. A tool that
+ymir does not know is denied.
+
+## Rules
+
+A policy is the settings key `policy`, in any settings file:
+
+```json
+{
+  "policy": {
+    "rules": [
+      { "deny": "exec git push *", "why": "the parent merges" },
+      { "ask": "file.write docs/**" },
+      { "allow": "exec zig build *" }
+    ],
+    "ask_timeout_s": 600
+  }
+}
+```
+
+A rule is a decision and a pattern: `<kind> <target>`. The kinds are `exec`, `file.read`, `file.write`, `net`,
+`git`, `signal`, `secret`, `spawn`, `msg`, `plan` and `mcp`.
+
+- `exec` patterns are words in order. `*` as the last word matches the rest; `a|b` matches either word; a word with
+  `*` inside matches like a file name.
+- File patterns are paths. `*` matches inside one folder, `**` matches any depth, and `/` and `\` are the same
+  separator. A relative pattern starts at the workspace, and `~/` at the home folder. `@project`, `@workspace`
+  (also `@worktree`) and `@tmp` are named path sets; the floor uses `@ymir_state` and `@secrets`.
+- `git` patterns are the sub-command and its risky flag: `push.force`, `reset.hard`, `worktree.remove`.
+- `why` is shown to the model with the refusal.
+
+Inside one layer the strongest decision wins (deny over ask over allow), then the longest pattern.
+
+## Layers and the floor
+
+The settings files of the layers are in [configuration.md](configuration.md#layers).
+
+| Layer | From | It may |
+|---|---|---|
+| floor | built in | deny; nobody removes it |
+| global | the global settings file | decide |
+| project shared | the project file in the repository | only add a deny or an ask |
+| project local | the project's local file | decide |
+| session | the session's settings | decide |
+| worker chain | the parents of a worker | only add a deny or an ask |
+| role | built in | a worker writes only in its worktree and temp folder, and asks before a push |
+
+The most local user layer with a matching rule decides: session, then project local, then global. A shared file
+comes with a repository that someone else wrote, so it can only narrow: it never allows what a user layer denies or
+asks. A policy that does not parse closes its layer: the layer denies everything until it is fixed, and the error
+names the file.
+
+The floor holds in every mode, also in `full`:
+
+- ymir's own state (databases, settings, policy files) is written only by ymir;
+- credentials (`~/.ssh`, `~/.aws`, `.env` files and similar) are neither read nor written;
+- no command runs as another user (`sudo`, `doas`);
+- `dd` and `mkfs` do not run, and the keychain is not read.
+
+## Modes
+
+The settings key `mode` (or `YMIR_SECURITY`) gives the decision when no rule matches:
+
+| Mode | When no rule matches |
+|---|---|
+| `read-only` | only programs that read run; nothing is written |
+| `ask` | asks; reads inside the workspace pass |
+| `auto` (default) | allows |
+| `full` | allows |
+
+## Asks
+
+In the main session an ask shows a card to every client that drives the session. The first answer wins: `once`
+allows this call, `deny` refuses it. Any later answer gets `conflict`. An interrupt cancels an open card. A worker
+cannot show a card yet: its ask is a deny, and the refusal names the rule and its reason, so the worker can report
+the block to its parent.
+
+One call can hold more than one action (a bash command line with `&&` or `;`). The card names every asked action
+of the call at once. A refusal names every deny rule of the call once, then each asked action. An asked action
+that the user allowed for the session or the project (the `policy_grants` list) is allowed and left out of both
+texts; a grant never turns a deny into allow. The audit row names the action that the deciding rule covers, for
+example `exec git commit -m y` of `git add x && git commit -m y` under `ask exec git commit *`.
+
+## Scripts
+
+Before a codemode script runs, each call whose argument is a table of literals is checked. If one is denied, no
+statement of the script runs, and the refusal names every refused call (five, then a count) and each rule once,
+also each deny rule of a bash command line, so one rewrite fixes them all. A call with a computed argument is checked when it runs.
+
+## The audit log
+
+Every deny and every ask writes one row in the session's `policy_event` table: the time, the tool, the action, the
+rule and its layer, and for an ask the answer and who gave it. Tokens and keys in commands are masked before the
+row is written. Allowed calls write no row.
+
+## The policy block
+
+When a layer has a deny or ask rule, the model gets the rules in its system text, at most 1024 bytes of rule lines;
+the rest is counted. A rule that a more local user layer covers is left out. A change during a session reaches the
+model as one notice. `YMIR_POLICY_SECTION=0` turns the block off; it exists only for benchmark control runs.
+
+## OS sandbox
+
+Every agent process starts through one API: `server/src/sandbox/guard.zig:spawn` (on the caller's loop) or
+`server/src/sandbox/guard.zig:run` (to its end on a private loop). This covers the warm shells, the cold bash,
+check commands, plugin processes and the provider CLI child. The policy check runs before the start and is the
+same on every system. The OS sandbox is a second boundary below it.
+
+The sandbox is on by default in every mode. The `sandbox` setting turns it off for a session; the shared
+project file may only turn it on. A profile (`server/src/sandbox/profile.zig:Profile`) holds:
+
+- The write roots: the workspace, the session's temp folder, `/tmp`, the system temp folder and the tool
+  caches below the home folder (`.cache`, `Library/Caches`, `.npm`, `.cargo`, `go/pkg`).
+- Read-only trees inside the roots: in the git folder, the hooks folder, the files `config` and
+  `config.worktree`, and the `config.worktree` of each linked worktree. Git runs these later, outside the sandbox, and a diff does not
+  show them.
+- The deny rules of the policy that name a tree (`deny file.write <tree>/**`, or one file). A glob that is
+  wider (`**/.env`) stays with the policy check: a tree rule would deny more than the rule says.
+- The hidden paths: the floor sets `@ymir_state` and `@secrets`. A process can neither read nor write them.
+- The guarded folders: each folder and link on the way to a hidden, denied or read-only path. A process
+  cannot rename or remove them, so a path cannot move away from its rule.
+- The network mode (`sandbox_net`), the process limits and the environment keys.
+
+Every path in a profile is a real path, because the kernel matches real paths. On macOS, `/var/folders/...`
+is `/private/var/folders/...`.
+
+The backends (`server/src/sandbox/guard.zig:Kind`):
+
+| System | Backend | Confines |
+|---|---|---|
+| macOS | Seatbelt (`/usr/bin/sandbox-exec -p <profile>`) | writes, reads of hidden paths, the network, limits |
+| Linux | bwrap (`/usr/bin/bwrap`) | writes, reads of hidden paths, a closed network, limits |
+| Windows | pass-through: the command runs as it is, in a job object | limits and the process tree only |
+
+A backend that lacks a capability says so: `server/src/sandbox/guard.zig:Guard` gives a `Status` with the
+backend, its capabilities, the missing ones and the reason. The session header shows `sandbox`,
+`sandbox (writes only)` or `no sandbox`. A start whose profile needs a missing capability fails with
+`CapabilityMissing`, unless the caller passes that the user accepted it. On Windows this is the safe
+default: an `exec` card asks first (`sandbox_windows_exec_ask`). A card that the sandbox would make
+unnecessary is skipped only when the backend confines writes, so a missing boundary never skips a card.
+
+Two cases do not confine:
+
+- macOS inside a sandbox: Seatbelt refuses a second profile. The outer sandbox holds, and the status says
+  `already inside a sandbox (its rules apply)`.
+- Linux without bwrap: the status names the missing program.
+
+bwrap has no route from the network namespace to the proxy yet. With `sandbox_net` set to `allowlist`, a
+Linux process gets a closed network. This is stricter than the allowlist, so it needs no card.
+
+The process limits come from the process layer (`server/src/process/child.zig:Limits`): `setrlimit` on POSIX
+(file size, CPU seconds, processes, address space) and the job object on Windows (CPU time, active
+processes, job memory).
+
+When the sandbox refuses an operation, the command's result gets one line
+(`server/src/sandbox/guard.zig:explain`). The line names the path and what refused it: the deny rule and its
+layer, a read-only tree, or the writable trees. A hidden path gets no line, so its name stays private.
+
+The tests are in `server/src/sandbox/guard.zig` and `server/src/sandbox/macos_test.zig`. The macOS tests run
+the real `sandbox-exec` in a private temp folder with a private HOME, for example
+"sandbox macos: python, nested bash and a link do not leave the root". Seatbelt adds about 5.5 ms to a
+process start in a Debug build (7.5 ms against 2 ms).
+
+## Network allowlist and proxy
+
+`sandbox_net` sets the network of a sandboxed process:
+
+| Value | Network |
+|---|---|
+| `off` | none |
+| `localhost` | local addresses only |
+| `allowlist` (default) | only the proxy, which allows the listed hosts |
+| `on` | open |
+
+The OS sandbox filters addresses and ports; it cannot filter host names. So with `allowlist`, the profile
+allows only the two ports of the proxy on 127.0.0.1, and the proxy decides the host name
+(`server/src/sandbox/proxy.zig:Proxy`). The proxy has an HTTP port (CONNECT, and plain `http://` requests)
+and a SOCKS5 port. The sandbox layer sets `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (and their lower-case
+forms) in the process environment. `NO_PROXY` keeps local addresses off the proxy. A tool that ignores these
+keys gets no network: the allowlist fails closed.
+
+Each shell has its own token. The shell sends it as the proxy password (`ymir:<token>`). The token names the
+shell for the decision and its audit row, and a process without a token cannot use the proxy.
+
+The proxy decides each connection in this order (`server/src/sandbox/net.zig:decide`):
+
+1. A `net` policy rule (`allow net host:port`, `deny net host:port`).
+2. The allowlist.
+3. The mode: in `ask` mode a host off the list gets a card; in the other modes it is refused.
+
+A refused connection gets HTTP 403 (SOCKS5: reply 2), and the body names the host and the way to add it to
+`net_allow`. A name that resolves to an internal address (loopback, private, link-local, unique local,
+carrier-grade NAT, multicast) is refused, so DNS rebinding cannot reach a local service. An entry that
+names an address itself reaches it.
+
+The allowlist is the default list (`server/src/sandbox/net.zig:DEFAULT_HOSTS`) plus the `net_allow` of each
+layer; the list only grows. The default list has the git hosts and the package registries of the common
+languages. An entry is `host`, `host:port`, `*.host` (subdomains only, not `host` itself) or `host:*`
+(every port). An entry with no port number allows ports 80 and 443.

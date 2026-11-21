@@ -47,7 +47,15 @@ local docs = {
     },
   },
   -- The chapters written so far; later phases add theirs.
-  { path = "docs/how-ymir-works.md", headings = { "1. Architecture", "2. Sessions and events", "8. Storage" } },
+  {
+    path = "docs/how-ymir-works.md",
+    headings = { "1. Architecture", "2. Sessions and events", "6. Policy", "8. Storage" },
+  },
+  {
+    path = "docs/security.md",
+    headings = { "Policy", "Rules", "Layers and the floor", "Modes", "Asks", "Scripts", "The audit log", "The policy block",
+      "OS sandbox", "Network allowlist and proxy" },
+  },
 }
 
 -- Words the docs must not use: code is described in its own terms, never as derived from

@@ -1,0 +1,23 @@
+pid integer
+read line 1
+read line 2
+read line 3
+end nil closed
+wait 3
+stderr child done|
+timeout nil timeout
+wait timeout nil timeout
+kill true
+killed read nil closed
+killed wait nil killed
+kill again true
+env set 7 nil 0
+other line 1 line 2 nil 0
+bulk 3000 0 0
+missing nil ymir-no-such-program did not start: not_found (2)
+argv false spawn.lua:44: bad argument #1 to 'spawn' (argv is empty)
+ninth false spawn.lua:49: proc.spawn: 8 handles are live; kill one or read one to its end first
+after kill integer
+range false spawn.lua:54: bad argument #2 to 'read_line' (timeout out of range (0 to 3600000 ms))
+self false spawn.lua:55: bad argument #1 to 'wait' (handle expected, got string)
+--exit 0

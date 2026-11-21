@@ -79,6 +79,8 @@ pub const WriterHost = struct {
     text: *std.Io.Writer,
     console: *std.Io.Writer,
     err: *std.Io.Writer,
+    /// Flushes `text` after each output, so a reader of a pipe gets each line when it is made.
+    flush_text: bool = false,
 
     pub fn host(w: *WriterHost) Host {
         return .{ .ctx = w, .vtable = &.{ .out = writer_out, .stop = never_stop } };
@@ -87,7 +89,10 @@ pub const WriterHost = struct {
     fn writer_out(ctx: *anyopaque, kind: Kind, text: []const u8) std.Io.Writer.Error!void {
         const w: *WriterHost = @ptrCast(@alignCast(ctx));
         switch (kind) {
-            .text, .result => try w.text.print("{s}\n", .{text}),
+            .text, .result => {
+                try w.text.print("{s}\n", .{text});
+                if (w.flush_text) try w.text.flush();
+            },
             .console => try w.console.print("{s}\n", .{text}),
             .err => try w.err.print("error: {s}\n", .{text}),
         }
