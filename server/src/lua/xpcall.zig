@@ -67,9 +67,10 @@ pub fn lib_xpcall(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value
     if (ev.unsupported) return error.LuaError; // the engine's own limits are not Lua errors
     try eval.check_stop(ev, 0);
     if (r) |vals| {
-        const out = try ev.arena.alloc(Value, vals.len + 1);
+        const out = try eval.vals_result(ev, vals.len + 1);
+        // vals may be above the value stack's top too: @memmove takes the overlap
+        @memmove(out[1..], vals);
         out[0] = value.TRUE;
-        @memcpy(out[1..], vals);
         return out;
     }
     if (m.done and same_value(e, m.src)) return lib.ret2(ev, value.FALSE, m.out);

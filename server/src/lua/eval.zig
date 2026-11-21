@@ -76,7 +76,7 @@ comptime {
 }
 
 /// One coroutine's call state: the frames, the shared slot array, the
-/// running frame's shortcuts and the builtins' small result lists.
+/// running frame's shortcuts, the value stack and the builtins' small result lists.
 pub const CallStack = struct {
     frames: std.MultiArrayList(Frame) = .empty,
     slots: std.ArrayList(Value) = .empty,
@@ -89,7 +89,70 @@ pub const CallStack = struct {
     ret_buf: [3]Value = @splat(NIL),
     /// The `<close>` values in scope (close.zig).
     tbc: std.ArrayList(Value) = .empty,
+    /// The value stack: the arguments of the calls in progress and the value lists of the
+    /// running statements, pushed (`vals_push`) and popped (`vtop` set back) in call order. A
+    /// call's results may be above `vtop`, valid until the next push. The block does not move;
+    /// a list that does not fit is in the arena (vals_push).
+    vals: []Value = &.{},
+    vtop: u32 = 0,
+    /// A list did not fit: the next push on an empty stack takes a larger block.
+    vfull: bool = false,
 };
+
+/// The first block of the value stack, and the largest (values).
+const VALS_FIRST = 256;
+const VALS_MAX = 1 << 16;
+
+/// Room for n values on the value stack, pushed: the caller sets `vtop` back. A list that does
+/// not fit is in the arena. The block does not move while values are on it: a larger one is
+/// taken only when the stack is empty, and the old one stays (a call's results may be in it).
+pub fn vals_push(ev: *Eval, n: usize) Error![]Value {
+    const cs = &ev.cs;
+    if (cs.vtop == 0 and (cs.vfull or cs.vals.len == 0)) try vals_block(ev);
+    const top = cs.vtop;
+    if (n <= cs.vals.len - top) {
+        cs.vtop = top + @as(u32, @intCast(n));
+        return cs.vals[top..][0..n];
+    }
+    cs.vfull = true;
+    return grow.alloc(Value, ev.arena, n);
+}
+
+fn vals_block(ev: *Eval) Error!void {
+    @branchHint(.unlikely);
+    const cs = &ev.cs;
+    assert(cs.vtop == 0);
+    cs.vfull = false;
+    const size = @min(@max(VALS_FIRST, cs.vals.len * 2), VALS_MAX);
+    if (size > cs.vals.len) cs.vals = try grow.alloc(Value, ev.arena, size);
+}
+
+/// A builtin's result list of n values above the value stack's top, not pushed (valid until the
+/// next push), else in the arena.
+pub fn vals_result(ev: *Eval, n: usize) Error![]Value {
+    const cs = &ev.cs;
+    if (n <= cs.vals.len - cs.vtop) return cs.vals[cs.vtop..][0..n];
+    return grow.alloc(Value, ev.arena, n);
+}
+
+/// `out` (the last list pushed, or an arena list) followed by `rest`, in one list.
+fn vals_append(ev: *Eval, out: []Value, rest: []const Value) Error![]const Value {
+    if (rest.len == 0) return out;
+    const cs = &ev.cs;
+    const top = cs.vtop;
+    const on_top = out.len == 0 or (top >= out.len and out.ptr == cs.vals.ptr + (top - out.len));
+    if (on_top and rest.len <= cs.vals.len - top) {
+        // rest may be a call's results above the top: @memmove takes the overlap
+        @memmove(cs.vals[top..][0..rest.len], rest);
+        cs.vtop = top + @as(u32, @intCast(rest.len));
+        return cs.vals[top - out.len .. cs.vtop];
+    }
+    cs.vfull = true;
+    const all = try grow.alloc(Value, ev.arena, out.len + rest.len);
+    @memcpy(all[0..out.len], out);
+    @memcpy(all[out.len..], rest);
+    return all;
+}
 
 pub const Flow = enum(u8) { normal, brk, ret, goto };
 
@@ -499,24 +562,26 @@ fn eval_global(ev: *Eval, id: NodeId) Error!Value {
 }
 
 /// Every value of the list: the last expression gives all its values (a call or ...), the
-/// others one. The list is in the run arena.
+/// others one. The list is pushed on the value stack: the caller sets `vtop` back.
 pub fn eval_list(ev: *Eval, list: []const NodeId) Error![]const Value {
-    if (list.len == 0) return &.{};
-    const kinds = ev.cur().nodes.items(.kind);
-    const last = list[list.len - 1];
-    const lk = kinds[last];
-    if (lk != .call and lk != .method_call and lk != .vararg) {
-        // grow.alloc: Allocator.alloc fills the list with 0xaa first in safe builds
-        const out = try grow.alloc(Value, ev.arena, list.len);
-        for (list, out) |e, *x| x.* = try eval_expr(ev, e);
-        return out;
-    }
-    var head: std.ArrayList(Value) = .initBuffer(try grow.alloc(Value, ev.arena, list.len + 2));
-    for (list[0 .. list.len - 1]) |e| head.appendAssumeCapacity(try eval_expr(ev, e));
+    return eval_args(ev, null, list);
+}
+
+/// eval_list after `recv` (a method call's receiver).
+fn eval_args(ev: *Eval, recv: ?Value, list: []const NodeId) Error![]const Value {
+    const head: usize = @intFromBool(recv != null);
+    if (list.len == 0 and head == 0) return &.{};
+    // node 0 is none: no list
+    const last: NodeId = if (list.len > 0) list[list.len - 1] else 0;
+    const lk = ev.cur().nodes.items(.kind)[last];
+    const multi = lk == .call or lk == .method_call or lk == .vararg;
+    const singles = list[0 .. list.len - @intFromBool(multi)];
+    const out = try vals_push(ev, head + singles.len);
+    if (recv) |r| out[0] = r;
+    for (singles, out[head..]) |e, *x| x.* = try eval_expr(ev, e);
+    if (!multi) return out;
     const rest = if (lk == .vararg) varargs(ev) else try eval_call(ev, last, false);
-    try grow.list_unused(Value, &head, ev.arena, rest.len);
-    head.appendSliceAssumeCapacity(rest);
-    return head.items;
+    return vals_append(ev, out, rest);
 }
 
 /// eval_list into `buf` when every expression gives one value and the list fits: for values
@@ -670,9 +735,9 @@ fn env_set(ev: *Eval, id: NodeId, v: Value) Error!void {
 
 // ---- calls
 
-/// The arguments of a call to a Lua function that stay on the host stack (eval_call).
-const ARGS_SMALL = 4;
-
+/// The arguments are on the value stack for the call: a Lua function copies them into its frame
+/// (push_frame, set_local); a built-in that keeps them copies them. The results may be above
+/// the stack's top (vals_result), valid until the next push.
 pub fn eval_call(ev: *Eval, id: NodeId, tail: bool) Error![]const Value {
     const c = ev.cur();
     const kind = c.nodes.items(.kind)[id];
@@ -680,32 +745,18 @@ pub fn eval_call(ev: *Eval, id: NodeId, tail: bool) Error![]const Value {
     const line = c.nodes.items(.line)[id];
     const list = eval_ast.kids(c, c.nodes.items(.list)[id]);
     const name = c.nodes.items(.name)[id];
+    const mark = ev.cs.vtop;
+    defer ev.cs.vtop = mark;
     var fv: Value = undefined;
     var args: []const Value = undefined;
-    // A Lua function copies its arguments into its frame (push_frame, set_local) and keeps
-    // no reference to them, so they can live here; a built-in may return or keep its `args`,
-    // so it gets them in the run arena.
-    var small: [ARGS_SMALL]Value = undefined;
     if (kind == .method_call) {
         const key = eval_ast.name_value(c, name);
         const recv = try eval_expr(ev, a);
         fv = try index_value(ev, recv, key, .{ .line = line, .a = a });
-        const lua_fn = fv.kind == .function and ev.o.funcs.items(.builtin)[@backingInt(fv.u.func)] == null;
-        if (lua_fn and list.len < ARGS_SMALL) {
-            const rest = try eval_list_small(ev, list, small[1..]);
-            if (rest.len == 0 or rest.ptr == small[1..].ptr) {
-                small[0] = recv;
-                args = small[0 .. rest.len + 1];
-            } else {
-                args = try with_receiver(ev, recv, rest);
-            }
-        } else {
-            args = try with_receiver(ev, recv, try eval_list(ev, list));
-        }
+        args = try eval_args(ev, recv, list);
     } else {
         fv = try eval_expr(ev, a);
-        const lua_fn = fv.kind == .function and ev.o.funcs.items(.builtin)[@backingInt(fv.u.func)] == null;
-        args = if (lua_fn) try eval_list_small(ev, list, &small) else try eval_list(ev, list);
+        args = try eval_args(ev, null, list);
     }
     if (ev.cs.top != .none) ev.cs.line = line;
     var f: FuncId = undefined;
@@ -721,14 +772,6 @@ pub fn eval_call(ev: *Eval, id: NodeId, tail: bool) Error![]const Value {
     ev.call_site = id;
     ev.tail_call = tail;
     return call_function(ev, f, args);
-}
-
-/// A method call's arguments in the run arena: the receiver, then the others.
-fn with_receiver(ev: *Eval, recv: Value, rest: []const Value) Error![]const Value {
-    const all = try grow.alloc(Value, ev.arena, rest.len + 1);
-    all[0] = recv;
-    @memcpy(all[1..], rest);
-    return all;
 }
 
 fn call_error(ev: *Eval, id: NodeId, fv: Value) Error {
@@ -1194,6 +1237,9 @@ fn exec_stmt(ev: *Eval, id: NodeId) Error!Flow {
     const kind = c.nodes.items(.kind)[id];
     const line = c.nodes.items(.line)[id];
     ev.cs.line = line;
+    // The statement's value lists; a return's values stay above the top (vals_push).
+    const mark = ev.cs.vtop;
+    defer ev.cs.vtop = mark;
     switch (kind) {
         .local_decl => {
             var buf: [VALUES_SMALL]Value = undefined;
@@ -1428,7 +1474,7 @@ fn gen_for_loop(ev: *Eval, id: NodeId) Error!Flow {
     const st = if (vals.len > 1) vals[1] else NIL;
     var ctrl = if (vals.len > 2) vals[2] else NIL;
     if (vals.len > close.FOR_CLOSING) try close.tbc_push(ev, vals[close.FOR_CLOSING], "(for state)", line);
-    const args = try ev.arena.alloc(Value, 2);
+    const args = try vals_push(ev, 2);
     // A Lua loop: it ends when the iterator gives nil.
     while (true) {
         ev.cs.line = line;
@@ -1511,7 +1557,8 @@ fn chunk_from(ev: *Eval, list: []const NodeId, lines: []const i32, start: usize,
             },
             // a break outside a loop does not compile on the VM
             .brk => {},
-            .ret => return ev.ret,
+            // the values may be above the value stack's top: the run's end calls Lua again
+            .ret => return try ev.arena.dupe(Value, ev.ret),
         }
     }
     return null;

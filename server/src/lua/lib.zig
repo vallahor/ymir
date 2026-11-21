@@ -431,8 +431,9 @@ fn lib_pcall(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     };
     ev.protected -= 1;
     try eval.check_stop(ev, 0);
-    const out = try ev.arena.alloc(Value, r.len + 1);
+    const out = try eval.vals_result(ev, r.len + 1);
+    // r may be above the value stack's top too: @memmove takes the overlap
+    @memmove(out[1..], r);
     out[0] = value.TRUE;
-    @memcpy(out[1..], r);
     return out;
 }

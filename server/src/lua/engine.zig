@@ -171,6 +171,7 @@ pub fn run_tree_at(arena: Allocator, ev: *Eval, h: host.Host, tree: ast.Ast, opt
 /// again; `options.lib_ctx` and `h` replace the old run's. `tree` lives as long as `ev`.
 pub fn resume_tree(ev: *Eval, h: host.Host, tree: ast.Ast, from: u32, slots: []const Value, options: Options) Error!End {
     assert(ev.cs.frames.len == 0);
+    assert(ev.cs.vtop == 0);
     assert(ev.co.list.len <= 1);
     defer @import("coroutine.zig").shutdown(ev);
     ev.host = h;
@@ -583,6 +584,31 @@ test "a streamed run that does not parse at its end keeps what ran" {
     try testing.expect(r[0].end == .failed);
     try testing.expect(r[0].syntax_error);
     try testing.expectEqual(@as(u32, 2), r[0].statements);
+}
+
+test "a long loop of calls allocates nothing per call" {
+    // The arguments of builtins, the results of Lua functions, pcall's results and metamethod
+    // arguments are on the value stack. Before, this loop without the pcall and the __add failed
+    // with a live limit of 8 MiB (the bound counts every byte allocated); now 1 MiB is enough.
+    const source =
+        \\local t = {n = 0}
+        \\function t:add(x, y) self.n = self.n + 1 return x, y end
+        \\local function id(...) return ... end
+        \\local V = setmetatable({}, {__add = function(a, b) return b end})
+        \\local s = 0
+        \\for i = 1, 100000 do
+        \\  local a, b = t:add(i, math.abs(-i))
+        \\  local ok, c = pcall(id, a)
+        \\  s = s + select(2, id(a, b)) + math.max(a, b, 1, 2, 3) + (V + c) - i
+        \\end
+        \\print(s, t.n)
+    ;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var w: host.WriterHost = .{ .text = &out.writer, .console = &out.writer, .err = &out.writer };
+    const end = try run(testing.allocator, w.host(), source, .{ .mem_limit = 1 << 20 });
+    try testing.expectEqualStrings("10000100003 100000\n", out.written());
+    try testing.expect(end == .done);
 }
 
 test "deep recursion stops at the call depth" {
