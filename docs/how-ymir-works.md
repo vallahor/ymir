@@ -528,8 +528,7 @@ answer with a usage footer; its end notice is read mail. A consultant only reads
 spawn, and it cannot consult or start workers. An oracle answers the workers' calls for a busy main session and
 starts no workers; each reply sends main an `[ymir oracle]` notice with the question and the answer.
 
-**The oracle cycle.** Main is busy while a turn runs or a continuation is ready; a paused continuation is not
-busy. While main is busy, its runner checks about once a second (`server/src/runner/runner.zig:oracle_check`); the
+**The oracle cycle.** Main is busy while a turn runs; the server has no continuation states. While main is busy, its runner checks about once a second (`server/src/runner/runner.zig:oracle_check`); the
 decision is pure and reads the time through the clock (`server/src/workers/oracle.zig:check`):
 
 1. A call to `sup:<main>` that waited 30 s (`ORACLE_AFTER_MS`) while main is busy starts a cycle, at most one at a
