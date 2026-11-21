@@ -29,6 +29,7 @@ const history_module = @import("history.zig");
 const fold = @import("fold.zig");
 const prompt = @import("prompt.zig");
 const tools_module = @import("tools.zig");
+const catalog = @import("../harness/catalog.zig");
 const keepwarm_module = @import("keepwarm.zig");
 const guide_module = @import("guide.zig");
 const policy_section = @import("../policy/section.zig");
@@ -895,7 +896,8 @@ pub const Native = struct {
             const call = block.tool_call;
             slots[count_calls] = .{
                 .call = .{ .id = call.id, .name = call.name, .args_json = if (call.args_json.len > 0) call.args_json else "{}" },
-                .lane = native.tools.lane(call.name),
+                // A tool outside the catalog (codemode) may change the tree: it runs alone.
+                .lane = if (catalog.kind_of(call.name)) |kind| native.tools.lane(kind) else .bash,
                 .arena = .init(native.gpa),
             };
             lanes[count_calls] = slots[count_calls].lane;

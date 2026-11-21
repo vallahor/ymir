@@ -10,6 +10,7 @@ const fake = @import("../providers/fake.zig");
 const Descriptor = @import("../providers/descriptor.zig").Descriptor;
 const FakeClock = @import("../clock.zig").FakeClock;
 const tools_module = @import("tools.zig");
+const catalog = @import("../harness/catalog.zig");
 const history_module = @import("history.zig");
 const prompt = @import("prompt.zig");
 const transcript = @import("transcript.zig");
@@ -132,10 +133,12 @@ const TestTools = struct {
         return &SCHEMAS;
     }
 
-    fn lane(_: *anyopaque, name: []const u8) tools_module.Lane {
-        if (std.mem.eql(u8, name, "bash")) return .bash;
-        if (std.mem.eql(u8, name, "edit")) return .write;
-        return .read;
+    fn lane(_: *anyopaque, kind: catalog.Kind) tools_module.Lane {
+        return switch (kind) {
+            .bash => .bash,
+            .edit => .write,
+            else => .read,
+        };
     }
 
     fn run(context: *anyopaque, arena: std.mem.Allocator, call: tools_module.Call, stop: *const std.atomic.Value(bool)) tools_module.Result {

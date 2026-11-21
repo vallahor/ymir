@@ -1,0 +1,164 @@
+//! The harness: the file tools, the bash tool and the process thread behind one tool catalog.
+//! A catalog call runs on its own thread; `wait` joins it and frees its slot.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Io = std.Io;
+const catalog = @import("catalog.zig");
+const files = @import("files.zig");
+const bash = @import("bash.zig");
+const outcome = @import("outcome.zig");
+const procs_module = @import("procs.zig");
+const Procs = procs_module.Procs;
+const spill_module = @import("spill.zig");
+
+const Result = catalog.Result;
+
+/// The most catalog calls open at once.
+pub const CALLS_MAX: u32 = 32;
+
+const OUT_OF_MEMORY = "the tool ran out of memory";
+
+const Call = struct {
+    used: bool = false,
+    thread: ?std.Thread = null,
+    arena: std.heap.ArenaAllocator = undefined,
+    kind: catalog.Kind = .read,
+    args_json: []const u8 = "",
+    structured: bool = false,
+    stop: *const std.atomic.Value(bool) = undefined,
+    result: Result = .{ .text = "" },
+};
+
+pub const Harness = struct {
+    gpa: std.mem.Allocator,
+    context: files.Context,
+    /// Started only when the machine has bash (`has_bash`); else the bash tool says so.
+    procs: Procs = undefined,
+    has_bash: bool = false,
+    /// Where a cut text that the process thread did not spill goes.
+    spill: spill_module.Spill,
+    mutex: Io.Mutex = .init,
+    calls: [CALLS_MAX]Call = @splat(.{}),
+
+    /// Starts the process thread (when `options.bash` is not empty). `harness` must not move
+    /// until `deinit`.
+    pub fn init(harness: *Harness, options: procs_module.Options) error{ SystemResources, OutOfMemory }!void {
+        harness.* = .{
+            .gpa = options.gpa,
+            .context = .{ .io = options.io, .root = options.root },
+            .spill = .{ .io = options.io, .dir = options.spill_dir, .run = options.spill_run },
+        };
+        _ = spill_module.remove_old(options.io, options.spill_dir, Io.Timestamp.now(options.io, .real));
+        if (options.bash.len > 0) {
+            try harness.procs.start(options);
+            harness.has_bash = true;
+        }
+    }
+
+    /// No call may be open.
+    pub fn deinit(harness: *Harness) void {
+        for (harness.calls) |call| assert(!call.used);
+        if (harness.has_bash) harness.procs.deinit();
+        harness.* = undefined;
+    }
+
+    fn shells(harness: *Harness) ?*Procs {
+        if (harness.has_bash) return &harness.procs;
+        return null;
+    }
+
+    /// Runs one call here. A call that a cancel reached ends failed with "interrupted".
+    pub fn run(harness: *Harness, arena: std.mem.Allocator, kind: catalog.Kind, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) Result {
+        if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
+        const args = files.Args.parse(arena, args_json);
+        const context = &harness.context;
+        const result = switch (kind) {
+            .read => files.read(arena, context, args, structured),
+            .write => files.write(arena, context, args, structured),
+            .edit => files.edit(arena, context, args, structured),
+            .grep => files.grep(arena, context, args, structured),
+            .find => files.find(arena, context, args, structured),
+            .ls => files.ls(arena, context, args, structured),
+            .bash => bash.run(arena, harness.shells(), &harness.spill, args, structured, stop),
+        } catch return .{ .text = OUT_OF_MEMORY, .failed = true };
+        // The call was open at the interrupt (01 section 6.9).
+        if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
+        return result;
+    }
+
+    /// Runs one check, test or gate command (07: in the sandbox, like every shell).
+    pub fn check(harness: *Harness, arena: std.mem.Allocator, command: []const u8, timeout_s: u32, parser: outcome.Parser, stop: *const std.atomic.Value(bool)) (procs_module.RequestError || error{OutOfMemory})!outcome.Outcome {
+        const procs = harness.shells() orelse return .{ .state = .not_started, .report = "not started: " ++ bash.NO_BASH };
+        return bash.check(arena, procs, command, timeout_s, parser, stop);
+    }
+
+    pub fn tool_catalog(harness: *Harness) catalog.Catalog {
+        return .{ .context = harness, .vtable = &VTABLE };
+    }
+
+    const VTABLE: catalog.Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
+
+    fn list(_: *anyopaque) []const catalog.Tool {
+        return &catalog.TOOLS;
+    }
+
+    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog.StartError!catalog.CallId {
+        const harness: *Harness = @ptrCast(@alignCast(context));
+        const kind = catalog.kind_of(name) orelse return error.UnknownTool;
+        const index = blk: {
+            harness.mutex.lockUncancelable(harness.context.io);
+            defer harness.mutex.unlock(harness.context.io);
+            for (&harness.calls, 0..) |*call, index| {
+                if (call.used) continue;
+                call.used = true;
+                break :blk index;
+            }
+            return error.TooManyCalls;
+        };
+        const call = &harness.calls[index];
+        call.arena = .init(harness.gpa);
+        call.kind = kind;
+        call.structured = structured;
+        call.stop = stop;
+        call.thread = null;
+        call.args_json = call.arena.allocator().dupe(u8, args_json) catch {
+            call.arena.deinit();
+            harness.free_call(index);
+            return error.OutOfMemory;
+        };
+        call.thread = std.Thread.spawn(.{}, run_call, .{ harness, index }) catch null;
+        // No thread: the call runs here.
+        if (call.thread == null) run_call(harness, index);
+        return @fromBackingInt(@intCast(index));
+    }
+
+    fn run_call(harness: *Harness, index: usize) void {
+        const call = &harness.calls[index];
+        call.result = harness.run(call.arena.allocator(), call.kind, call.args_json, call.structured, call.stop);
+    }
+
+    fn wait(context: *anyopaque, id: catalog.CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result {
+        const harness: *Harness = @ptrCast(@alignCast(context));
+        const index: usize = @backingInt(id);
+        const call = &harness.calls[index];
+        assert(call.used);
+        if (call.thread) |thread| thread.join();
+        call.thread = null;
+        defer {
+            call.arena.deinit();
+            harness.free_call(index);
+        }
+        return .{
+            .text = try arena.dupe(u8, call.result.text),
+            .details_json = try arena.dupe(u8, call.result.details_json),
+            .failed = call.result.failed,
+        };
+    }
+
+    fn free_call(harness: *Harness, index: usize) void {
+        harness.mutex.lockUncancelable(harness.context.io);
+        defer harness.mutex.unlock(harness.context.io);
+        harness.calls[index] = .{};
+    }
+};

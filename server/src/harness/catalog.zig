@@ -1,0 +1,216 @@
+//! The tool catalog: the one seam between the callers of the harness tools (codemode and the
+//! native agent) and the tools. A caller lists the tools, starts a call by name and waits for its
+//! result. The catalog runs no policy check: the caller checks a call before it starts it, so one
+//! call writes one audit row.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const types = @import("../providers/types.zig");
+const agent_tools = @import("../agent/tools.zig");
+
+/// What a call may change, for the caller's run order.
+pub const Effect = enum(u8) {
+    /// Changes nothing: may run ahead and overlap other reads.
+    read,
+    /// Changes files: in call order; a later read of an overlapping path waits for it.
+    write,
+    /// Runs programs: waits for every earlier call.
+    process,
+    /// Coordination (mail, plans, workers): waits for every earlier call.
+    agents,
+};
+
+pub const Tool = struct {
+    name: []const u8,
+    description: []const u8,
+    schema_json: []const u8,
+    effect: Effect,
+    /// The argument fields the tool takes: a caller may refuse an unknown field before any
+    /// effect. Empty: no check.
+    fields: []const []const u8 = &.{},
+    /// The result depends only on the files under `args.path`: such a read waits only for a
+    /// pending write of an overlapping path.
+    path_scoped: bool = false,
+    /// Not callable from inside codemode: the reason; null: callable.
+    nested_refusal: ?[]const u8 = null,
+};
+
+pub const Result = struct {
+    /// The text the model reads. In the arena of `wait`.
+    text: []const u8,
+    /// The structured result as one JSON object; "" none.
+    details_json: []const u8 = "",
+    /// The tool failed (an error, a nonzero exit, a refusal): `text` says why.
+    failed: bool = false,
+};
+
+pub const CallId = enum(u32) { _ };
+
+pub const StartError = error{ OutOfMemory, UnknownTool, TooManyCalls };
+
+pub const Catalog = struct {
+    context: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// The tools in a fixed order. Lives as long as the catalog.
+        list: *const fn (context: *anyopaque) []const Tool,
+        /// Starts one call; it runs on another thread. `args_json` lives only for this call.
+        /// `stop` turns true on a cancel: a running call then ends failed with "interrupted".
+        /// `stop` must outlive the call. Every started call is waited for once.
+        start: *const fn (context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) StartError!CallId,
+        /// Blocks until the call ended and frees its slot; the texts go in `arena`.
+        wait: *const fn (context: *anyopaque, id: CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result,
+    };
+
+    pub fn list(catalog: Catalog) []const Tool {
+        return catalog.vtable.list(catalog.context);
+    }
+
+    pub fn start(catalog: Catalog, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) StartError!CallId {
+        return catalog.vtable.start(catalog.context, name, args_json, structured, stop);
+    }
+
+    pub fn wait(catalog: Catalog, id: CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result {
+        return catalog.vtable.wait(catalog.context, id, arena);
+    }
+};
+
+/// The harness tools, in catalog order.
+pub const Kind = enum(u8) { read, write, edit, bash, grep, find, ls };
+
+pub const KIND_COUNT = @typeInfo(Kind).@"enum".field_names.len;
+
+/// The result text of a call that a cancel stopped (01 section 6.9).
+pub const INTERRUPTED = agent_tools.INTERRUPTED;
+
+pub const TOOLS = [KIND_COUNT]Tool{
+    .{
+        .name = "read",
+        .description = "Read a text file; every line is numbered. offset: first line (1-based); limit: lines (at most 2000). raw=true: the exact bytes.",
+        .schema_json =
+        \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"raw":{"type":"boolean"}},"required":["path"]}
+        ,
+        .effect = .read,
+        .fields = &.{ "path", "offset", "limit", "raw" },
+        .path_scoped = true,
+    },
+    .{
+        .name = "write",
+        .description = "Write a whole file (its folders are made).",
+        .schema_json =
+        \\{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}
+        ,
+        .effect = .write,
+        .fields = &.{ "path", "content" },
+    },
+    .{
+        .name = "edit",
+        .description = "Replace text in a file. oldText must match exactly once. edits: several replacements, in order, written once.",
+        .schema_json =
+        \\{"type":"object","properties":{"path":{"type":"string"},"oldText":{"type":"string"},"newText":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"]}}},"required":["path"]}
+        ,
+        .effect = .write,
+        .fields = &.{ "path", "oldText", "newText", "edits" },
+    },
+    .{
+        .name = "bash",
+        .description = "Run a bash command in the working folder (sandboxed). timeout: seconds (default 120). background=true: returns a job id; job=ID with wait=seconds or kill=true: its state, exit and output tail.",
+        .schema_json =
+        \\{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number"},"background":{"type":"boolean"},"job":{"type":"string"},"wait":{"type":"number"},"kill":{"type":"boolean"}}}
+        ,
+        .effect = .process,
+        .fields = &.{ "command", "timeout", "background", "job", "wait", "kill" },
+    },
+    .{
+        .name = "grep",
+        .description = "Search file contents with a regex (RE2-like) or a literal. path: a file or folder; glob: file filter; limit: matches shown.",
+        .schema_json =
+        \\{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"literal":{"type":"boolean"},"ignore_case":{"type":"boolean"},"limit":{"type":"integer"}},"required":["pattern"]}
+        ,
+        .effect = .read,
+        .fields = &.{ "pattern", "path", "glob", "literal", "ignore_case", "limit" },
+        .path_scoped = true,
+    },
+    .{
+        .name = "find",
+        .description = "Find files by glob (* in a name, ** across folders). path: the folder; limit: paths shown.",
+        .schema_json =
+        \\{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer"}},"required":["pattern"]}
+        ,
+        .effect = .read,
+        .fields = &.{ "pattern", "path", "limit" },
+        .path_scoped = true,
+    },
+    .{
+        .name = "ls",
+        .description = "List a folder: its folders and files.",
+        .schema_json =
+        \\{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}}}
+        ,
+        .effect = .read,
+        .fields = &.{ "path", "limit" },
+        .path_scoped = true,
+    },
+};
+
+comptime {
+    for (TOOLS, 0..) |tool, index| {
+        assert(std.mem.eql(u8, tool.name, @tagName(@as(Kind, @fromBackingInt(@as(u8, index))))));
+    }
+}
+
+/// The schemas the native agent sends, in catalog order.
+pub const SCHEMAS: [KIND_COUNT]types.ToolSchema = blk: {
+    var out: [KIND_COUNT]types.ToolSchema = undefined;
+    for (TOOLS, 0..) |tool, index| {
+        out[index] = .{ .name = tool.name, .description = tool.description, .schema = tool.schema_json };
+    }
+    break :blk out;
+};
+
+pub fn kind_of(name: []const u8) ?Kind {
+    return std.meta.stringToEnum(Kind, name);
+}
+
+pub fn tool_of(kind: Kind) *const Tool {
+    return &TOOLS[@backingInt(kind)];
+}
+
+/// The lane of a call in the native agent's batch order (D11): reads run together, writes in
+/// a batch, bash alone.
+pub fn lane_of(kind: Kind) agent_tools.Lane {
+    return switch (kind) {
+        .read, .grep, .find, .ls => .read,
+        .write, .edit => .write,
+        .bash => .bash,
+    };
+}
+
+const testing = std.testing;
+const agent_module = @import("../agent/agent.zig");
+
+test "harness catalog: names, lanes and effects agree" {
+    for (TOOLS, 0..) |tool, index| {
+        const kind = kind_of(tool.name).?;
+        try testing.expectEqual(index, @backingInt(kind));
+        const lane = lane_of(kind);
+        switch (tool.effect) {
+            .read => try testing.expectEqual(agent_tools.Lane.read, lane),
+            .write => try testing.expectEqual(agent_tools.Lane.write, lane),
+            .process => try testing.expectEqual(agent_tools.Lane.bash, lane),
+            .agents => return error.TestUnexpectedResult,
+        }
+        // Each schema is one JSON object.
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, tool.schema_json, .{});
+        defer parsed.deinit();
+        try testing.expect(parsed.value == .object);
+    }
+    try testing.expectEqual(@as(?Kind, null), kind_of("scout"));
+}
+
+test "harness catalog: the tool payload stays under its ceilings" {
+    const payload = agent_module.tool_payload(&SCHEMAS);
+    try testing.expect(payload <= agent_module.TOOL_PAYLOAD_CEILING);
+    try testing.expect(payload <= agent_module.TOOL_PAYLOAD_DEFAULT_CEILING);
+}

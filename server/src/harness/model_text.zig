@@ -1,0 +1,349 @@
+//! The text a model reads for a tool result ("fx2"): TOON 4.4 cells plus named conventions.
+//! - sum: the first line is `summary: ...`, the totals of the whole result;
+//! - shown: `shown: all`, or `shown: S of T UNIT (limit=T shows all)` when the result is cut;
+//! - group: rows grouped per file under a quoted path key, `"path"[n]...:`;
+//! - samehdr: only the first group header names the fields; later groups use the same ones;
+//! - rawtail: a last field `name:raw` runs unquoted to the end of its line.
+//! The structured result of a call keeps every field; scripts read that, not this text.
+//!
+//! `clean` turns a program's raw bytes into text for the model: valid UTF-8, no escape
+//! sequences, no control characters but tab and newline.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Writer = std.Io.Writer;
+
+/// A primitive cell as TOON writes it with the comma delimiter: quoted when it is empty, has
+/// outer blanks, holds a delimiter, a quote, a bracket or a control byte, starts with `-`, or
+/// reads as a number, a boolean or null.
+pub fn cell(w: *Writer, text: []const u8) Writer.Error!void {
+    if (!needs_quotes(text)) return w.writeAll(text);
+    try key(w, text);
+}
+
+fn needs_quotes(text: []const u8) bool {
+    if (text.len == 0) return true;
+    if (text[0] == ' ' or text[text.len - 1] == ' ' or text[0] == '-') return true;
+    for (text) |c| {
+        if (c < 0x20 or c == 0x7f) return true;
+        switch (c) {
+            ',', ':', '"', '\\', '[', ']', '{', '}' => return true,
+            else => {},
+        }
+    }
+    for ([_][]const u8{ "true", "false", "null" }) |word| {
+        if (std.mem.eql(u8, text, word)) return true;
+    }
+    _ = std.fmt.parseFloat(f64, text) catch return false;
+    return true;
+}
+
+/// A quoted key (used for paths): "..." with \\ \" \n \r \t escaped.
+pub fn key(w: *Writer, text: []const u8) Writer.Error!void {
+    try w.writeByte('"');
+    for (text) |c| {
+        switch (c) {
+            '\\' => try w.writeAll("\\\\"),
+            '"' => try w.writeAll("\\\""),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => try w.writeByte(c),
+        }
+    }
+    try w.writeByte('"');
+}
+
+/// A rawtail value: one line, the outer blanks trimmed, line breaks as " / ".
+pub fn raw(w: *Writer, text: []const u8) Writer.Error!void {
+    var rest = std.mem.trim(u8, text, " \t\r\n");
+    while (rest.len > 0) {
+        const at = std.mem.findAny(u8, rest, "\r\n") orelse {
+            try w.writeAll(rest);
+            return;
+        };
+        try w.writeAll(rest[0..at]);
+        var next = at + 1;
+        if (rest[at] == '\r' and next < rest.len and rest[next] == '\n') next += 1;
+        rest = rest[next..];
+        if (rest.len > 0) try w.writeAll(" / ");
+    }
+}
+
+fn plural(n: u64, one: []const u8, many: []const u8) []const u8 {
+    return if (n == 1) one else many;
+}
+
+/// read: `path`, `lines: A-B of T`, then `text[N\t]{line\ttext:raw}` rows, tab-delimited, each
+/// line's bytes as they are. No line shown: `lines: none of T`.
+pub fn read(w: *Writer, path: []const u8, first: u32, total: u32, lines: []const []const u8) Writer.Error!void {
+    try w.writeAll("path: ");
+    try cell(w, path);
+    if (lines.len == 0) return w.print("\nlines: none of {d}\n", .{total});
+    const last = first + @as(u32, @intCast(lines.len)) - 1;
+    try w.print("\nlines: {d}-{d} of {d}\ntext[{d}\t]{{line\ttext:raw}}:\n", .{ first, last, total, lines.len });
+    for (lines, 0..) |line, index| {
+        try w.print("  {d}\t", .{first + index});
+        try w.writeAll(line);
+        try w.writeByte('\n');
+    }
+}
+
+pub const Hit = struct {
+    path: []const u8,
+    line: u32,
+    text: []const u8,
+};
+
+/// grep: summary, shown, then the hits grouped per file with `{line,text:raw}`. The rows carry
+/// no column: the structured items keep it.
+pub fn grep(w: *Writer, pattern: []const u8, total: u64, files: u64, hits: []const Hit) Writer.Error!void {
+    try w.print("summary: {d} {s} of ", .{ total, plural(total, "occurrence", "occurrences") });
+    try raw(w, pattern);
+    try w.print(" in {d} {s}\n", .{ files, plural(files, "file", "files") });
+    if (hits.len < total) {
+        try w.print("shown: {d} of {d} matches (limit={d} shows all)\n", .{ hits.len, total, total });
+    } else try w.writeAll("shown: all\n");
+    for (hits, 0..) |hit, index| {
+        if (index == 0 or !std.mem.eql(u8, hits[index - 1].path, hit.path)) {
+            var count: usize = 1;
+            while (index + count < hits.len and std.mem.eql(u8, hits[index + count].path, hit.path)) count += 1;
+            try key(w, hit.path);
+            try w.print("[{d}]", .{count});
+            if (index == 0) try w.writeAll("{line,text:raw}");
+            try w.writeAll(":\n");
+        }
+        try w.print("  {d},", .{hit.line});
+        try raw(w, hit.text);
+        try w.writeByte('\n');
+    }
+}
+
+/// An inline TOON array: `KEY[N]: a,b,c`.
+fn inline_array(w: *Writer, name: []const u8, items: []const []const u8) Writer.Error!void {
+    try w.print("{s}[{d}]:", .{ name, items.len });
+    for (items, 0..) |item, index| {
+        try w.writeByte(if (index == 0) ' ' else ',');
+        try cell(w, item);
+    }
+    try w.writeByte('\n');
+}
+
+/// find: `summary: T files in D folders`, `shown: S of T files (limit=T shows all)` when cut,
+/// then the files per folder in order of first appearance, `"dir/"[n]: name,name`. `paths` are
+/// sorted, as the caller reaches them; "./" holds the files of the working folder.
+pub fn find(w: *Writer, scratch: std.mem.Allocator, paths: []const []const u8, total: u64) (Writer.Error || error{OutOfMemory})!void {
+    var folders: u64 = 0;
+    for (paths, 0..) |path, index| {
+        if (index == 0 or !std.mem.eql(u8, folder_of(paths[index - 1]), folder_of(path))) folders += 1;
+    }
+    try w.print("summary: {d} {s} in {d} {s}\n", .{ total, plural(total, "file", "files"), folders, plural(folders, "folder", "folders") });
+    if (total > paths.len) try w.print("shown: {d} of {d} files (limit={d} shows all)\n", .{ paths.len, total, total });
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(scratch);
+    var start: usize = 0;
+    while (start < paths.len) {
+        const folder = folder_of(paths[start]);
+        names.clearRetainingCapacity();
+        var end = start;
+        while (end < paths.len and std.mem.eql(u8, folder_of(paths[end]), folder)) : (end += 1) {
+            try names.append(scratch, paths[end][folder.len..]);
+        }
+        var label: Writer.Allocating = .init(scratch);
+        defer label.deinit();
+        try key(&label.writer, if (folder.len == 0) "./" else folder);
+        try inline_array(w, label.written(), names.items);
+        start = end;
+    }
+}
+
+/// The folder part of a path with its last `/`; "" for a name alone.
+fn folder_of(path: []const u8) []const u8 {
+    const slash = std.mem.findScalarLast(u8, path, '/') orelse return "";
+    return path[0 .. slash + 1];
+}
+
+pub const Entry = struct {
+    name: []const u8,
+    folder: bool,
+};
+
+/// ls (no summary: the arrays' counts say it): `shown: S of T entries (limit=T shows all)` when
+/// cut, then `dirs[D]: a,b` (left out when none) and `files[F]: x,y`, each in name order.
+pub fn ls(w: *Writer, scratch: std.mem.Allocator, entries: []const Entry, total: u64) (Writer.Error || error{OutOfMemory})!void {
+    if (total > entries.len) try w.print("shown: {d} of {d} entries (limit={d} shows all)\n", .{ entries.len, total, total });
+    var folders: std.ArrayList([]const u8) = .empty;
+    defer folders.deinit(scratch);
+    var files: std.ArrayList([]const u8) = .empty;
+    defer files.deinit(scratch);
+    for (entries) |entry| try (if (entry.folder) &folders else &files).append(scratch, entry.name);
+    if (folders.items.len > 0) try inline_array(w, "dirs", folders.items);
+    if (files.items.len > 0) try inline_array(w, "files", files.items);
+    if (entries.len == 0) try w.writeAll("empty folder\n");
+}
+
+pub const Clean = struct {
+    text: []const u8,
+    /// The bytes look like binary data (a NUL, or more than a quarter of them invalid UTF-8 or
+    /// control bytes): the caller shows a note instead.
+    binary: bool,
+};
+
+/// A program's raw bytes as text for the model: valid UTF-8 (other bytes become U+FFFD), ANSI
+/// escape sequences, control characters (C0, DEL, C1) and \r removed; \n and \t kept. Clean
+/// bytes come back as they are (no copy).
+pub fn clean(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Clean {
+    if (is_clean(bytes)) return .{ .text = bytes, .binary = false };
+    var out: std.ArrayList(u8) = try .initCapacity(arena, bytes.len);
+    var bad: usize = 0;
+    var nul = false;
+    var index: usize = 0;
+    while (index < bytes.len) {
+        const b = bytes[index];
+        if (b == '\n' or b == '\t' or (b >= 0x20 and b < 0x7f)) {
+            out.appendAssumeCapacity(b);
+            index += 1;
+        } else if (b == 0x1b) {
+            index = escape_end(bytes, index + 1);
+        } else if (b < 0x80) {
+            if (b == 0) nul = true;
+            if (b != '\r') bad += 1;
+            index += 1;
+        } else {
+            const length = std.unicode.utf8ByteSequenceLength(b) catch 0;
+            const codepoint: ?u21 = if (length > 0 and index + length <= bytes.len)
+                std.unicode.utf8Decode(bytes[index..][0..length]) catch null
+            else
+                null;
+            if (codepoint) |point| {
+                if (dropped(point)) {
+                    bad += 1;
+                } else try out.appendSlice(arena, bytes[index..][0..length]);
+                index += length;
+            } else {
+                try out.appendSlice(arena, "\u{FFFD}");
+                bad += 1;
+                index += 1;
+            }
+        }
+    }
+    return .{ .text = out.items, .binary = nul or bad * 4 > bytes.len };
+}
+
+fn is_clean(bytes: []const u8) bool {
+    var index: usize = 0;
+    while (index < bytes.len) {
+        const b = bytes[index];
+        if (b == '\n' or b == '\t' or (b >= 0x20 and b < 0x7f)) {
+            index += 1;
+            continue;
+        }
+        if (b < 0x80) return false;
+        const length = std.unicode.utf8ByteSequenceLength(b) catch return false;
+        if (index + length > bytes.len) return false;
+        const point = std.unicode.utf8Decode(bytes[index..][0..length]) catch return false;
+        if (dropped(point)) return false;
+        index += length;
+    }
+    return true;
+}
+
+/// The index after an escape sequence whose ESC is just before `start`: a CSI (ESC [ ... final),
+/// an OSC (ESC ] ... BEL or ESC \) or a two-byte escape.
+fn escape_end(bytes: []const u8, start: usize) usize {
+    var index = start;
+    if (index >= bytes.len) return index;
+    switch (bytes[index]) {
+        '[' => {
+            index += 1;
+            while (index < bytes.len and (bytes[index] < 0x40 or bytes[index] > 0x7e) and bytes[index] >= 0x20) index += 1;
+            if (index < bytes.len and bytes[index] >= 0x40 and bytes[index] <= 0x7e) index += 1;
+        },
+        ']' => {
+            index += 1;
+            while (index < bytes.len and bytes[index] != 0x07 and
+                !(bytes[index] == 0x1b and index + 1 < bytes.len and bytes[index + 1] == '\\')) index += 1;
+            if (index < bytes.len) index += if (bytes[index] == 0x07) 1 else 2;
+        },
+        else => {
+            while (index < bytes.len and bytes[index] >= 0x20 and bytes[index] <= 0x2f) index += 1;
+            if (index < bytes.len and bytes[index] >= 0x30 and bytes[index] < 0x7f) index += 1;
+        },
+    }
+    return @min(index, bytes.len);
+}
+
+/// C1 controls and the interlinear annotation characters (they break string width).
+fn dropped(point: u21) bool {
+    return (point >= 0x80 and point <= 0x9f) or (point >= 0xfff9 and point <= 0xfffb);
+}
+
+const testing = std.testing;
+
+fn render(comptime function: anytype, args: anytype) ![]u8 {
+    var out: Writer.Allocating = .init(testing.allocator);
+    errdefer out.deinit();
+    try @call(.auto, function, .{&out.writer} ++ args);
+    return out.toOwnedSlice();
+}
+
+test "harness model text: read numbers every line" {
+    const text = try render(read, .{ "src/a.zig", @as(u32, 9), @as(u32, 40), &[_][]const u8{ "const a = 1;", "", "\tb" } });
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("path: src/a.zig\nlines: 9-11 of 40\ntext[3\t]{line\ttext:raw}:\n  9\tconst a = 1;\n  10\t\n  11\t\tb\n", text);
+    const none = try render(read, .{ "a b.txt", @as(u32, 1), @as(u32, 0), &[_][]const u8{} });
+    defer testing.allocator.free(none);
+    try testing.expectEqualStrings("path: a b.txt\nlines: none of 0\n", none);
+}
+
+test "harness model text: grep rows have no column" {
+    const hits = [_]Hit{
+        .{ .path = "a.zig", .line = 3, .text = "  fn main() void {" },
+        .{ .path = "a.zig", .line = 7, .text = "main();" },
+        .{ .path = "b/c.zig", .line = 1, .text = "// main" },
+    };
+    const text = try render(grep, .{ "main", @as(u64, 4), @as(u64, 2), &hits });
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\summary: 4 occurrences of main in 2 files
+        \\shown: 3 of 4 matches (limit=4 shows all)
+        \\"a.zig"[2]{line,text:raw}:
+        \\  3,fn main() void {
+        \\  7,main();
+        \\"b/c.zig"[1]:
+        \\  1,// main
+        \\
+    , text);
+}
+
+test "harness model text: find groups per folder, ls splits folders and files" {
+    const paths = [_][]const u8{ "a.zig", "b.zig", "src/c.zig", "src/x,y.zig" };
+    var found: Writer.Allocating = .init(testing.allocator);
+    defer found.deinit();
+    try find(&found.writer, testing.allocator, &paths, 5);
+    try testing.expectEqualStrings(
+        \\summary: 5 files in 2 folders
+        \\shown: 4 of 5 files (limit=5 shows all)
+        \\"./"[2]: a.zig,b.zig
+        \\"src/"[2]: c.zig,"x,y.zig"
+        \\
+    , found.written());
+    const entries = [_]Entry{ .{ .name = "src", .folder = true }, .{ .name = "README.md", .folder = false }, .{ .name = "1", .folder = false } };
+    var listed: Writer.Allocating = .init(testing.allocator);
+    defer listed.deinit();
+    try ls(&listed.writer, testing.allocator, &entries, 3);
+    try testing.expectEqualStrings("dirs[1]: src\nfiles[2]: README.md,\"1\"\n", listed.written());
+}
+
+test "harness model text: clean drops escapes and controls, keeps clean bytes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const plain = "ok\ttab\nnext é\n";
+    const same = try clean(arena, plain);
+    try testing.expectEqual(plain.ptr, same.text.ptr);
+    const colored = try clean(arena, "\x1b[31mred\x1b[0m\r\n\x1b]0;title\x07x\xffy");
+    try testing.expectEqualStrings("red\nx\u{FFFD}y", colored.text);
+    try testing.expect(!colored.binary);
+    try testing.expect((try clean(arena, "a\x00b")).binary);
+}

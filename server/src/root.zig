@@ -37,6 +37,8 @@ pub const script = @import("script.zig");
 /// The policy: actions, rules, layers, the floor, the check and the audit log.
 pub const policy = @import("policy/root.zig");
 pub const providers = @import("providers/root.zig");
+/// The harness tools behind the tool catalog.
+pub const harness = @import("harness/root.zig");
 /// session.db: the writer lock, durable appends, snapshot and replay reads.
 pub const session = @import("session/session.zig");
 /// The session runner: one writer per session, its queue, its agent and its folders.
@@ -134,6 +136,7 @@ test {
     _ = settings.languages;
     _ = settings.doc;
     _ = providers;
+    _ = harness;
     _ = session;
     _ = session.lock;
     _ = @import("session/session_test.zig");

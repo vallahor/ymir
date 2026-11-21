@@ -13,6 +13,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
+const catalog = @import("../harness/catalog.zig");
 
 /// The most calls of one batch.
 pub const CALLS_MAX: u32 = 64;
@@ -48,7 +49,7 @@ pub const Tools = struct {
     pub const VTable = struct {
         /// The schemas the request sends, in a fixed order.
         schemas: *const fn (context: *anyopaque) []const types.ToolSchema,
-        lane: *const fn (context: *anyopaque, name: []const u8) Lane,
+        lane: *const fn (context: *anyopaque, kind: catalog.Kind) Lane,
         /// Runs one call. `stop` turns true on a cancel: a long call ends with INTERRUPTED.
         /// Reads may run on several threads at once.
         run: *const fn (context: *anyopaque, arena: std.mem.Allocator, call: Call, stop: *const std.atomic.Value(bool)) Result,
@@ -62,8 +63,8 @@ pub const Tools = struct {
         return tools.vtable.schemas(tools.context);
     }
 
-    pub fn lane(tools: Tools, name: []const u8) Lane {
-        return tools.vtable.lane(tools.context, name);
+    pub fn lane(tools: Tools, kind: catalog.Kind) Lane {
+        return tools.vtable.lane(tools.context, kind);
     }
 
     pub fn run(tools: Tools, arena: std.mem.Allocator, call: Call, stop: *const std.atomic.Value(bool)) Result {
@@ -85,7 +86,7 @@ fn none_schemas(_: *anyopaque) []const types.ToolSchema {
     return &.{};
 }
 
-fn none_lane(_: *anyopaque, _: []const u8) Lane {
+fn none_lane(_: *anyopaque, _: catalog.Kind) Lane {
     return .read;
 }
 
