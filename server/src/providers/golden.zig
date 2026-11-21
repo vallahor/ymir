@@ -952,7 +952,7 @@ test "providers transport: a cancel during a blocked read stops the call within 
     defer collector.out.deinit();
     var url_buffer: [64]u8 = undefined;
     var calling: CallFuture = try io.concurrent(call_task, .{ &client, &detached, descriptor.find("openai").?, &collector, transport.Options{ .base_url = server.url(&url_buffer) } });
-    defer _ = calling.cancel(io) catch {};
+    defer if (calling.cancel(io)) |_| {} else |err| std.log.debug("call: {t}", .{err});
     try expect_cancel(io, &calling, &collector, &server.hanging);
     try testing.expectEqualStrings("stop cancelled\n", collector.out.written());
     try serving.await(io);
@@ -976,7 +976,7 @@ test "providers transport: a cancel mid-stream stops the call within 100 ms" {
     defer collector.out.deinit();
     var url_buffer: [64]u8 = undefined;
     var calling: CallFuture = try io.concurrent(call_task, .{ &client, &detached, descriptor.find("anthropic").?, &collector, transport.Options{ .base_url = server.url(&url_buffer) } });
-    defer _ = calling.cancel(io) catch {};
+    defer if (calling.cancel(io)) |_| {} else |err| std.log.debug("call: {t}", .{err});
     try expect_cancel(io, &calling, &collector, &collector.signal);
     try testing.expectEqual(@as(u32, 1), collector.content);
     try serving.await(io);
@@ -1031,7 +1031,7 @@ test "providers transport: a cancelled connection is not reused" {
     var first: Collector = .{ .out = .init(gpa) };
     defer first.out.deinit();
     var calling: CallFuture = try io.concurrent(call_task, .{ &client, &detached, entry, &first, options });
-    defer _ = calling.cancel(io) catch {};
+    defer if (calling.cancel(io)) |_| {} else |err| std.log.debug("call: {t}", .{err});
     try expect_cancel(io, &calling, &first, &server.hanging);
     try testing.expectEqual(@as(usize, 0), client.connection_pool.free_len);
     var second: Collector = .{ .out = .init(gpa) };
@@ -1102,7 +1102,7 @@ test "providers transport: a cancel during the connect returns at once and the d
     };
     const start = std.Io.Timestamp.now(io, .awake);
     var calling: CallFuture = try io.concurrent(call_task, .{ &client, &detached, descriptor.find("openai").?, &collector, options });
-    defer _ = calling.cancel(io) catch {};
+    defer if (calling.cancel(io)) |_| {} else |err| std.log.debug("call: {t}", .{err});
     try io.sleep(.fromMilliseconds(CANCEL_AT_MS), .awake);
     const cancelled_at = std.Io.Timestamp.now(io, .awake);
     collector.abort.set(io);
