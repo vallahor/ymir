@@ -58,31 +58,38 @@ fn is_separator(os: Os, c: u8) bool {
     return c == '/' or (os == .windows and c == '\\');
 }
 
-fn is_drive(path: []const u8) bool {
-    return path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':';
-}
-
 pub fn is_absolute(os: Os, path: []const u8) bool {
-    if (os != .windows) return path.len > 0 and path[0] == '/';
-    if (is_drive(path)) return path.len >= 3 and is_separator(os, path[2]);
-    return path.len >= 2 and is_separator(os, path[0]) and is_separator(os, path[1]);
+    if (os != .windows) return std.fs.path.isAbsolutePosix(path);
+    // `std.fs.path.isAbsoluteWindows` also takes a rooted path (`\x`), a folder of the current
+    // drive; the server needs the drive or the share, so a rooted path is relative here.
+    return switch (std.fs.path.getWin32PathType(u8, path)) {
+        .drive_absolute, .unc_absolute, .local_device, .root_local_device => true,
+        .rooted, .drive_relative, .relative => false,
+    };
 }
 
-/// The length of the root of an absolute path: `/`, `C:\` or `\\server\share`.
-fn root_len(os: Os, path: []const u8) usize {
-    assert(is_absolute(os, path));
-    if (os != .windows) return 1;
-    if (is_drive(path)) return 3;
-    // UNC: two separators, the server, a separator, the share.
-    var index: usize = 2;
-    var parts: u32 = 0;
-    while (index < path.len and parts < 2) {
-        const start = index;
-        while (index < path.len and !is_separator(os, path[index])) index += 1;
-        if (index > start) parts += 1;
-        if (parts < 2 and index < path.len) index += 1;
+/// The components after the root of an absolute path, `.` not counted, stay within
+/// COMPONENTS_MAX.
+fn check_components(os: Os, path: []const u8) Error!void {
+    assert(path.len <= PATH_BYTES_MAX);
+    const root = if (os == .windows) std.fs.path.parsePathWindows(u8, path).root.len else 0;
+    var parts = std.mem.tokenizeAny(u8, path[root..], if (os == .windows) "/\\" else "/");
+    var components: u32 = 0;
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        components += 1;
+        if (components > COMPONENTS_MAX) return error.TooManyComponents;
     }
-    return index;
+}
+
+/// The length of a Windows folder without the separator that std keeps after a UNC share
+/// (`\\server\share\`): a folder in normal form has no trailing separator. A bare `\\` keeps
+/// both, so the path stays absolute.
+fn share_trimmed_len(path: []const u8) usize {
+    if (path.len <= 2) return path.len;
+    if (std.fs.path.getWin32PathType(u8, path) != .unc_absolute) return path.len;
+    if (!is_separator(.windows, path[path.len - 1])) return path.len;
+    return path.len - 1;
 }
 
 /// The lexical normal form of an absolute path: one separator between components, no `.`
@@ -92,46 +99,13 @@ fn root_len(os: Os, path: []const u8) usize {
 pub fn normalize(gpa: std.mem.Allocator, os: Os, path: []const u8) Error![]u8 {
     if (path.len > PATH_BYTES_MAX) return error.PathTooLong;
     if (!is_absolute(os, path)) return error.NotAbsolute;
-    const sep = os.separator();
-    const root = root_len(os, path);
-    const out = try gpa.alloc(u8, path.len + 1);
-    errdefer gpa.free(out);
-    var count: usize = 0;
-    for (path[0..root]) |c| {
-        out[count] = if (is_separator(os, c)) sep else c;
-        count += 1;
-    }
-    if (os == .windows and is_drive(path)) out[0] = std.ascii.toUpper(out[0]);
-    if (os == .windows and !is_drive(path) and count > 0 and out[count - 1] != sep) {
-        out[count] = sep;
-        count += 1;
-    }
-    const base = count;
-    var components: u32 = 0;
-    var index = root;
-    while (index < path.len) {
-        while (index < path.len and is_separator(os, path[index])) index += 1;
-        const start = index;
-        while (index < path.len and !is_separator(os, path[index])) index += 1;
-        const part = path[start..index];
-        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
-        components += 1;
-        if (components > COMPONENTS_MAX) return error.TooManyComponents;
-        if (std.mem.eql(u8, part, "..")) {
-            while (count > base and out[count - 1] != sep) count -= 1;
-            if (count > base) count -= 1;
-            continue;
-        }
-        if (count > base) {
-            out[count] = sep;
-            count += 1;
-        }
-        @memcpy(out[count..][0..part.len], part);
-        count += part.len;
-    }
-    // A UNC root keeps no trailing separator, like any other folder.
-    if (os == .windows and !is_drive(path) and count == base and count > 2) count -= 1;
-    return gpa.realloc(out, count);
+    try check_components(os, path);
+    if (os != .windows) return std.fs.path.resolveAllocPosix(gpa, &.{path});
+    const resolved = try std.fs.path.resolveAllocWindows(gpa, &.{path});
+    errdefer gpa.free(resolved);
+    const trimmed = share_trimmed_len(resolved);
+    if (trimmed == resolved.len) return resolved;
+    return gpa.realloc(resolved, trimmed);
 }
 
 /// `path` made absolute against `base` (an absolute folder, the working folder), in normal form.
@@ -161,12 +135,10 @@ pub fn join(gpa: std.mem.Allocator, os: Os, parts: []const []const u8) Error![]u
 
 /// The folder that holds `path` (normal form); null for the root.
 pub fn parent(os: Os, path: []const u8) ?[]const u8 {
-    const root = root_len(os, path);
-    if (path.len <= root) return null;
-    var index = path.len;
-    while (index > root and !is_separator(os, path[index - 1])) index -= 1;
-    if (index <= root) return path[0..root];
-    return path[0 .. index - 1];
+    assert(is_absolute(os, path));
+    if (os != .windows) return std.fs.path.dirnamePosix(path);
+    const folder = std.fs.path.dirnameWindows(path) orelse return null;
+    return folder[0..share_trimmed_len(folder)];
 }
 
 fn fold(os: Os, c: u8) u8 {
@@ -491,6 +463,30 @@ test "paths: absolute, join and parent" {
     try testing.expectEqualStrings("C:\\", parent(.windows, "C:\\a").?);
     try testing.expect(parent(.windows, "C:\\") == null);
     try testing.expectEqualStrings("\\\\s\\share", parent(.windows, "\\\\s\\share\\a").?);
+}
+
+test "paths: the limits and the Windows roots around the std forms" {
+    const gpa = testing.allocator;
+    var deep: [2 * (COMPONENTS_MAX + 1)]u8 = undefined;
+    for (0..COMPONENTS_MAX + 1) |index| deep[2 * index ..][0..2].* = "/a".*;
+    try testing.expectError(error.TooManyComponents, normalize(gpa, .linux, &deep));
+    const at_limit = try normalize(gpa, .linux, deep[0 .. 2 * COMPONENTS_MAX]);
+    defer gpa.free(at_limit);
+    try testing.expectEqual(2 * COMPONENTS_MAX, at_limit.len);
+    const long = try gpa.alloc(u8, PATH_BYTES_MAX + 1);
+    defer gpa.free(long);
+    @memset(long, '/');
+    try testing.expectError(error.PathTooLong, normalize(gpa, .linux, long));
+
+    // A rooted or drive-relative Windows path is not absolute; a device path is.
+    try testing.expect(!is_absolute(.windows, "\\x"));
+    try testing.expect(!is_absolute(.windows, "C:x"));
+    try testing.expect(is_absolute(.windows, "\\\\?\\C:\\x"));
+    // A UNC root has no trailing separator; a bare `\\` stays absolute.
+    try expect_normal(.windows, "\\\\server", "\\\\server\\");
+    try expect_normal(.windows, "\\\\", "\\\\");
+    try testing.expect(parent(.windows, "\\\\s\\share") == null);
+    try testing.expectEqualStrings("C:\\a", parent(.windows, "C:\\a\\b").?);
 }
 
 fn test_env(pairs: []const [2][]const u8) !std.process.Environ.Map {
