@@ -597,8 +597,8 @@ end
 -- cleanup: a worker in a worktree leaves a file there. When its run ends, the host checks the tree off the loop:
 -- it holds work, so the host asks the parent by mail and the tree stays. The work is then committed on the run's
 -- branch (not merged), and the parent's approval (a cleanup request row; the sqlite3 command line writes it here)
--- removes the tree. The branch, not merged, stays. The start's copy option brings an ignored local file into the
--- tree; a missing one is named in the worker's first prompt.
+-- removes the tree. The branch, not merged, stays. The repository's .ymir/worktree-include list brings an ignored local
+-- file into the tree; a missing one is named in the worker's first prompt.
 local function case_cleanup(home, project)
   local git = function(dir, ...)
     return proc.run({ "git", "-C", dir, "-c", "user.email=t@t", "-c", "user.name=t", ... })
@@ -607,6 +607,8 @@ local function case_cleanup(home, project)
   assert(fs.write(path.join(project, "README"), "x"))
   assert(fs.write(path.join(project, ".gitignore"), "local.env\n.ymir/\n"))
   assert(fs.write(path.join(project, "local.env"), "KEY=1"))
+  assert(fs.mkdir(path.join(project, ".ymir")))
+  assert(fs.write(path.join(project, ".ymir", "worktree-include"), "local.env\nnope.txt\n"))
   git(project, "add", "README", ".gitignore")
   local base = git(project, "commit", "-qm", "init")
   local fake, url = fake_start({ "--tool", "echo work > made.txt", "--text", "DONE" })
@@ -623,7 +625,7 @@ local function case_cleanup(home, project)
   -- Opens the project's workers (project.db) before the row goes in.
   c:call("workers/start", { session = session, task = "warm up" })
   local started = insert(run, { kind = "start", run = { id = run, parent = "sup:" .. session, task = "make a file",
-    cwd = project, worktree = true, copy = "local.env\nnope.txt" } })
+    cwd = project, worktree = true } })
   local state, data = run_end(project, run)
   local tree = path.join(project, ".ymir", "local", "worktrees", run)
   local function cleanup_of()
@@ -668,7 +670,7 @@ local function case_cleanup(home, project)
   if waiting ~= "waiting" then return "before the approval the cleanup is " .. tostring(waiting) end
   if not kept then return "the tree went before the approval" end
   if not copied then return "local.env was not copied into the tree" end
-  if not (dumped.stdout or ""):find("not copied: nope.txt: not in the project", 1, true) then
+  if not (dumped.stdout or ""):find("skipped missing inputs: nope.txt", 1, true) then
     return "no copy notice in the worker's prompt"
   end
   if not committed.ok then return "git commit in the tree: " .. tostring(committed.error) end
