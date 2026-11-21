@@ -29,6 +29,8 @@ pub const wire = struct {
     pub const envelope = @import("wire/envelope.zig");
 };
 pub const script = @import("script.zig");
+/// session.db: the writer lock, durable appends, snapshot and replay reads.
+pub const session = @import("session/session.zig");
 
 test {
     _ = sqlite;
@@ -77,4 +79,7 @@ test {
     _ = settings.layers;
     _ = settings.files;
     _ = settings.doc;
+    _ = session;
+    _ = session.lock;
+    _ = @import("session/session_test.zig");
 }
