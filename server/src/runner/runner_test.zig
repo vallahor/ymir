@@ -108,22 +108,28 @@ test "runner: ready line, one fake turn, seq goes on after a reopen" {
         try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\""));
         try testing.expectEqual(@as(usize, 1), count(lines, "\"id\":1,\"result\":"));
         try testing.expect(count(lines, "fake reply: hi") >= 2);
-        // Six durable events have a seq; the delta has none.
-        try testing.expectEqual(@as(usize, 6), count(lines, "\"params\":{\"seq\":"));
-        try testing.expectEqual(@as(i64, 6), runner.last_seq());
+        // Seven durable events have a seq; the delta and the three statuses have none.
+        try testing.expectEqual(@as(usize, 7), count(lines, "\"params\":{\"seq\":"));
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"queue.updated\""));
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"data\":{\"busy\":true}"));
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"data\":{\"busy\":false}"));
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"data\":{\"busy\":true,\"x-ymir/running\":false}"));
+        // Both events of the user message carry the completed item.
+        try testing.expectEqual(@as(usize, 2), count(lines, "\"status\":\"completed\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{\"text\":\"hi\",\"mode\":\"steer\",\"client\":\"local\"}"));
+        try testing.expectEqual(@as(i64, 7), runner.last_seq());
         try testing.expect(!runner.busy());
     }
     {
         var runner = try fixture.open();
         defer runner.close();
-        try testing.expectEqual(@as(i64, 6), runner.last_seq());
+        try testing.expectEqual(@as(i64, 7), runner.last_seq());
         try testing.expectEqual(@as(i64, 1), runner.turns);
         try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"again\"}}}");
         try run_turn(&runner);
-        try testing.expectEqual(@as(i64, 12), runner.last_seq());
+        try testing.expectEqual(@as(i64, 14), runner.last_seq());
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
-        try testing.expectEqual(@as(usize, 1), count(lines, "\"params\":{\"seq\":7,"));
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"params\":{\"seq\":8,"));
     }
 }
 
