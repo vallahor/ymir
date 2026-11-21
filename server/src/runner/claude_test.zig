@@ -456,7 +456,7 @@ test "runner claude: open: the child starts at the session's open, and the first
     try testing.expectEqual(@as(usize, 1), starts(&fixture));
 }
 
-test "runner claude: open missing: a start failure at the open fails the first prompt with its text" {
+test "runner claude: open missing: when the prompt's new start fails too, the prompt fails with its text" {
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", "claude");
@@ -466,6 +466,20 @@ test "runner claude: open missing: a start failure at the open fails the first p
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectEqualStrings(claude_module.MISSING_TEXT, try agent_turn(&fixture.claude, arena_state.allocator(), "hi"));
+}
+
+test "runner claude: open retry: after a start failure at the open, the next prompt starts the child again" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", "claude");
+    defer fixture.deinit();
+    try fixture.claude.open();
+    try testing.expect(!fixture.claude.live);
+    // The program is there now: the prompt's new start succeeds.
+    fixture.claude.config.exe = fixture.exe;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings("fake claude: hi", try agent_turn(&fixture.claude, arena_state.allocator(), "hi"));
 }
 
 test "runner claude: cancel: the interrupt request ends Claude's turn and the same child takes the next prompt" {

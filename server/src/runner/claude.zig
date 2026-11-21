@@ -8,8 +8,8 @@
 //!   deny or an allow answers at once, an ask opens the user's card;
 //! - the child starts under the shells' sandbox profile, with the network on and Claude's own
 //!   config trees writable.
-//! The child starts at the session's open; a start failure is kept, and the first prompt fails
-//! with it. Claude's session id is kept (the `SessionKeep` seam) and given back with
+//! The child starts at the session's open; a start failure is kept, and the next prompt tries
+//! one new start: the prompt fails only when that start fails too. Claude's session id is kept (the `SessionKeep` seam) and given back with
 //! `--resume` to the next child: a crash ends the child, and the next prompt starts a new one.
 //! A cancel sends Claude's interrupt control request; only a child that does not end its turn
 //! within `interrupt_wait_ms` is ended.
@@ -261,7 +261,8 @@ pub const ClaudeAgent = struct {
     session_id: std.ArrayList(u8) = .empty,
     host: stdio.Host = undefined,
     live: bool = false,
-    /// The failure text of the start at `open`, kept for the first prompt; null: none.
+    /// The failure text of the last start; null: none. While it is kept, `open` does not
+    /// start the child: the next prompt does.
     start_failure: ?[]const u8 = null,
     /// When a cancel's wait for the end of Claude's turn runs out; null: no cancel waits.
     interrupt_deadline_ms: ?i64 = null,
@@ -336,7 +337,7 @@ pub const ClaudeAgent = struct {
     }
 
     /// Starts the child when none runs and no start failure waits for a prompt. A start that
-    /// fails is kept: the next prompt fails with its text.
+    /// fails is kept: the next prompt tries one new start.
     pub fn open(claude: *ClaudeAgent) error{OutOfMemory}!void {
         if (claude.live or claude.start_failure != null) return;
         claude.start_failure = try claude.start_child();
@@ -393,10 +394,10 @@ pub const ClaudeAgent = struct {
             if (claude.closed) claude.stop_child();
         }
         if (!claude.live) {
-            const kept = claude.start_failure;
-            claude.start_failure = null;
-            const failure = if (kept) |why| why else try claude.start_child();
-            if (failure) |why| return claude.fail(why);
+            // One new start, also after a failed start at the open. A failure is kept, so
+            // the open at the next turn does not start again before its prompt does.
+            claude.start_failure = try claude.start_child();
+            if (claude.start_failure) |why| return claude.fail(why);
         }
         try claude.send_user(text);
     }
