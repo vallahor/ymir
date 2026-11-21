@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const metric = @import("../metric.zig");
+const helpers = @import("helpers.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -89,6 +90,56 @@ const Fake = struct {
         return .{ .text = try arena.dupe(u8, r.text), .details_json = try arena.dupe(u8, r.details_json), .failed = r.failed };
     }
 };
+
+/// The coordination helpers of the golden: they write their calls to the fake's list, and each
+/// answer depends on the helper and the argument text.
+const Desk = struct {
+    fake: *Fake,
+
+    fn coordination(desk: *Desk) helpers.Coordination {
+        return .{ .context = desk, .call = call };
+    }
+
+    fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8) Allocator.Error!Result {
+        _ = arena;
+        const desk: *Desk = @ptrCast(@alignCast(context));
+        try desk.fake.calls.print(desk.fake.arena, "{s} {s}\n", .{ @tagName(helper), args_json });
+        return coordination_answer(helper, args_json);
+    }
+};
+
+const DB_ROWS = "{\"columns\":[\"n\",\"role\",\"tool\",\"text\",\"at\"],\"rows\":[{\"n\":1,\"role\":\"user\",\"tool\":\"\",\"text\":\"hi\\nthere\",\"at\":null},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"count\":2,\"more\":false,\"text\":\"n role\\n1 user\"}";
+
+fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
+    return switch (helper) {
+        .wait => if (has(args, "\"seconds\":7"))
+            .{ .text = "No mail after 7 s.", .details_json = "{\"outcome\":\"timeout\"}" }
+        else if (has(args, "\"mail\":true"))
+            .{ .text = "mail #4 from w1: done", .details_json = "{\"outcome\":\"found\",\"mail_id\":4}" }
+        else
+            .{ .text = "w1 · ended\n\nthe report\nline 2\nw2 · running", .details_json = "{\"runs\":[{\"id\":\"w1\",\"state\":\"ended\",\"reason\":\"pass\",\"report\":\"the report\\nline 2\"},{\"id\":\"w2\",\"state\":\"running\",\"reason\":\"working\"}]}" },
+        .plan => if (has(args, "\"title\""))
+            .{ .text = "plan P7", .details_json = "{\"plan\":7}" }
+        else if (has(args, "\"state\""))
+            .{ .text = "step done", .details_json = "{\"ended\":true,\"next_step\":2,\"plan\":7}" }
+        else
+            .{ .text = "plan P7: t\n  1. s · open" },
+        .start => .{ .text = "started yw_new", .details_json = "{\"run\":\"yw_new\",\"text\":\"started yw_new\"}" },
+        .close => .{ .text = "step 4 closed" },
+        .review => .{ .text = "review approve on step 2" },
+        .msg => if (has(args, "\"call\":true"))
+            .{ .text = "call #4 sent", .details_json = "{\"id\":4,\"state\":\"delivered\"}" }
+        else
+            .{ .text = "sent", .details_json = "{\"id\":3,\"state\":\"queued\"}" },
+        .query => .{ .text = "id\nw1", .details_json = "{\"rows\":[{\"id\":\"w1\"}],\"count\":1,\"more\":false,\"text\":\"id\\nw1\"}" },
+        .me => .{ .text = "w1", .details_json = "{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\":1,\"step\":2}" },
+        .parent => .{ .text = "no parent run", .failed = true },
+        .children, .siblings => .{ .text = "1 run", .details_json = "[{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\":1,\"step\":2}]" },
+        .db => if (has(args, "bad")) .{ .text = "db: near \"bad\": syntax error", .failed = true } else .{ .text = "n role\n1 user", .details_json = DB_ROWS },
+        .transcript => .{ .text = "#1 user: hi there\n#2 assistant [read,bash]: ok", .details_json = "{\"items\":[{\"n\":1,\"role\":\"user\",\"text\":\"hi\\nthere\"},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"more\":false}" },
+        else => .{ .text = "not a coordination helper", .failed = true },
+    };
+}
 
 fn has(args: []const u8, s: []const u8) bool {
     return std.mem.find(u8, args, s) != null;
@@ -281,8 +332,9 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         const arena = arena_state.allocator();
         const row = try std.json.parseFromSliceLeaky(Row, arena, line, .{ .ignore_unknown_fields = true });
         var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, row.catalog), .files = row.files };
+        var desk: Desk = .{ .fake = &fake };
         var stop: std.atomic.Value(bool) = .init(false);
-        const result = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, .{ .stop = &stop });
+        const result = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, .{ .stop = &stop, .coordination = desk.coordination() });
         const same_text = std.mem.eql(u8, row.text, result.text);
         const same_calls = std.mem.eql(u8, row.calls, fake.calls.items);
         if (same_text and same_calls) {
