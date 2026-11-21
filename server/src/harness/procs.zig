@@ -9,6 +9,9 @@
 //! the warm shell of its profile, and the thread starts a new one behind it. So the sandbox start
 //! cost is paid ahead of the call. Each shell and job runs in its own process group, so a cancel
 //! ends the whole group. Windows starts Git Bash per call, with captured pipes.
+//!
+//! A command keeps stderr apart from stdout (`Streams.split`) or in the same output, in write
+//! order (`Streams.merged`). On POSIX the shell also reports the folder the command ended in.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -76,23 +79,43 @@ const WARM_FAILURES_MAX: u32 = 3;
 /// A caller's wait checks its stop flag this often.
 const POLL_MS = 20;
 const READ_CHUNK = 64 * 1024;
+/// The longest folder a command reports it ended in; a longer one counts as unknown.
+const CWD_MAX: u32 = 4096;
 
 const PARTS: Token = 8;
-const PART_SOCKET: Token = 4;
-const PART_TIMER: Token = 5;
+const PART_TIMER: Token = 4;
+/// The first token part of the shell's channels, one part per `Channel`.
+const PART_CHANNEL: Token = 5;
 const TOKEN_WAKE: Token = SLOTS_MAX * PARTS;
 
 comptime {
-    assert(process.child.TOKEN_SPAN <= PART_SOCKET);
+    assert(process.child.TOKEN_SPAN <= PART_TIMER);
+    assert(PART_CHANNEL + std.enums.values(Channel).len <= PARTS);
     assert(HEAD_MAX <= TAIL_MAX);
 }
 
-/// The script of a warm shell: read one command up to a NUL from the socket, then run it with
-/// no stdin. The shell's exit code is the command's.
-const WARM_SCRIPT = "IFS= read -r -d '' __ymir_command || exit 125; exec </dev/null; eval \"$__ymir_command\"";
+/// The script of a warm shell. It enters the root by its name (`$1`), so `$PWD` keeps the
+/// root's own form, not the one with links resolved. Then it reads two fields from the socket,
+/// each up to a NUL: the `Streams` word and the command. `merged` sends stderr to the socket
+/// too, in write order. The command runs with no stdin and without fd 3; at the shell's exit a
+/// trap writes `$PWD` to fd 3: the folder the command ended in. The shell's exit code is the
+/// command's.
+const WARM_SCRIPT = "cd -- \"$1\" || exit 125; set --; " ++
+    "IFS= read -r -d '' __ymir_streams || exit 125; IFS= read -r -d '' __ymir_command || exit 125; " ++
+    "exec </dev/null; [ \"$__ymir_streams\" = split ] || exec 2>&1; " ++
+    "trap 'printf %s \"$PWD\" 2>/dev/null >&3' EXIT; eval \"$__ymir_command\" 3>&-";
 
 pub const SlotId = enum(u32) { _ };
 pub const Stop = outcome.Stop;
+
+/// Where a command's stderr goes: into the one output with stdout, in write order (checks and
+/// background jobs), or into an output of its own (the bash tool's command, whose text shows a
+/// `[stderr]` part).
+pub const Streams = enum { merged, split };
+
+/// The channels of a POSIX shell to the thread: the socket (the command in, stdout out), the
+/// stderr pipe and the pipe that carries the folder the command ended in.
+const Channel = enum(u8) { socket, err, cwd };
 
 pub const Request = struct {
     command: []const u8,
@@ -100,7 +123,9 @@ pub const Request = struct {
     profile: u8 = 0,
     /// 0: no limit.
     timeout_ns: u64 = 0,
+    /// A job's output is always merged: its file gets every byte in write order.
     job: bool = false,
+    streams: Streams = .merged,
 };
 
 pub const RequestError = error{ Busy, TooManyJobs, CommandTooLong, BadCommand };
@@ -227,6 +252,62 @@ const Output = struct {
     fn has_spill(output: *const Output) bool {
         return output.spill_path.items.len > 1;
     }
+
+    /// Closes and removes the spill file.
+    fn drop_spill(output: *Output, io: Io) void {
+        output.close(io);
+        if (output.has_spill()) {
+            Io.Dir.cwd().deleteFile(io, output.spill_path.items) catch |err| std.log.debug("procs: spill remove: {t}", .{err});
+        }
+        output.spill_path.clearRetainingCapacity();
+    }
+
+    /// The spill file of a split command holds both streams as its text shows them: stdout, a
+    /// line end when stdout has none, `[stderr]`, then stderr. It is made at the end, when
+    /// either stream went past HEAD_MAX; stderr's own spill file is copied in and removed. A
+    /// copy that fails leaves no spill file.
+    fn join(output: *Output, err: *Output, procs: *Procs) void {
+        if (!output.has_spill() and !err.has_spill()) return;
+        defer err.drop_spill(procs.io);
+        if (err.total == 0) return;
+        if (output.spill_path.items.len == 0) output.open_spill(procs);
+        if (output.spill_file == null) return;
+        if (output.total > 0 and output.tail.items.len > 0 and output.tail.items[output.tail.items.len - 1] != '\n') output.spill(procs, "\n");
+        output.spill(procs, "[stderr]\n");
+        if (!err.has_spill()) return output.spill(procs, err.head.items);
+        // The held tail of stderr's mask goes to its file before the copy.
+        err.finish(procs);
+        const file = Io.Dir.cwd().openFile(procs.io, err.spill_path.items, .{}) catch |open_err| {
+            std.log.debug("procs: stderr spill: {t}", .{open_err});
+            return output.drop_spill(procs.io);
+        };
+        defer file.close(procs.io);
+        var buffer: [READ_CHUNK]u8 = undefined;
+        var offset: u64 = 0;
+        // At most SPILL_MAX / READ_CHUNK reads: the file holds at most SPILL_MAX bytes.
+        while (offset < err.spill_written) {
+            const n = file.readPositionalAll(procs.io, &buffer, offset) catch |read_err| {
+                std.log.debug("procs: stderr spill: {t}", .{read_err});
+                return output.drop_spill(procs.io);
+            };
+            if (n == 0) break;
+            output.spill(procs, buffer[0..n]);
+            offset += n;
+        }
+    }
+
+    /// The output as `take` gives it, in `arena`.
+    fn stream(output: *const Output, arena: std.mem.Allocator) error{OutOfMemory}!Stream {
+        const cut = output.total > output.head.items.len;
+        const bytes = if (cut) output.tail.items[output.tail.items.len -| TAIL_MAX..] else output.head.items;
+        return .{
+            .output = try arena.dupe(u8, bytes),
+            .head = if (cut) try arena.dupe(u8, output.head.items) else "",
+            .total = output.total,
+            .newlines = output.newlines,
+            .cut = cut,
+        };
+    }
 };
 
 /// A timer that did not start is no timer: the caller then acts at once.
@@ -268,10 +349,19 @@ const Slot = struct {
     // The thread's side.
     child: Child = undefined,
     child_live: bool = false,
-    socket: Fd = -1,
+    streams: Streams = .merged,
+    /// The harness's ends of the shell's channels (POSIX); -1: closed.
+    fds: std.EnumArray(Channel, Fd) = .initFill(-1),
     timer: ?TimerId = null,
     draining: bool = false,
+    /// stdout; with `Streams.merged` also stderr.
     output: Output = .{},
+    /// stderr of a `Streams.split` command.
+    err_output: Output = .{},
+    /// The folder the command ended in, as the shell wrote it; at most CWD_MAX bytes.
+    cwd: std.ArrayList(u8) = .empty,
+    /// The folder came longer than CWD_MAX: unknown.
+    cwd_over: bool = false,
     stop: outcome.Stop = .none,
     missing: Capabilities = .empty,
     started_ns: u64 = 0,
@@ -290,6 +380,48 @@ const Slot = struct {
         if (slot.failed) |end| return end;
         return slot.child.end.?;
     }
+
+    fn has_channels(slot: *const Slot) bool {
+        for (std.enums.values(Channel)) |channel| {
+            if (slot.fds.get(channel) >= 0) return true;
+        }
+        return false;
+    }
+
+    /// Keeps bytes that came on `channel`. The caller holds the mutex.
+    fn keep(slot: *Slot, procs: *Procs, channel: Channel, bytes: []const u8) void {
+        switch (channel) {
+            .socket => slot.output.append(procs, bytes),
+            .err => switch (slot.streams) {
+                .merged => slot.output.append(procs, bytes),
+                .split => slot.err_output.append(procs, bytes),
+            },
+            .cwd => {
+                if (slot.cwd_over) return;
+                if (slot.cwd.items.len + bytes.len > CWD_MAX) {
+                    slot.cwd_over = true;
+                    return;
+                }
+                slot.cwd.appendSlice(procs.gpa, bytes) catch |err| switch (err) {
+                    error.OutOfMemory => slot.cwd_over = true,
+                };
+            },
+        }
+    }
+};
+
+/// One output stream of a finished command. Texts are in the arena of `take`.
+pub const Stream = struct {
+    /// The whole stream when it fit in memory; else its last bytes.
+    output: []const u8 = "",
+    /// When `cut`: the first bytes; else empty.
+    head: []const u8 = "",
+    /// Every byte of the stream.
+    total: u64 = 0,
+    /// The '\n' bytes of the whole stream.
+    newlines: u64 = 0,
+    /// `output` is not the whole stream.
+    cut: bool = false,
 };
 
 /// What a finished command left. Texts are in the arena of `take`.
@@ -299,7 +431,8 @@ pub const Finished = struct {
     machine: outcome.Machine,
     /// The capabilities the sandbox lacked when it refused the start; empty otherwise.
     missing: Capabilities,
-    /// The whole output when it fit in memory; else its last bytes.
+    /// stdout (with `Streams.merged` also stderr): the whole of it when it fit in memory; else
+    /// its last bytes.
     output: []const u8,
     /// When `cut`: the first output bytes; else empty.
     head: []const u8,
@@ -309,8 +442,14 @@ pub const Finished = struct {
     newlines: u64,
     /// `output` is not the whole output.
     cut: bool,
-    /// The file with the whole output; "" none.
+    /// stderr of a `Streams.split` command; empty otherwise.
+    err: Stream,
+    /// The file with the whole output; "" none. For a split command: stdout, a line end when
+    /// stdout has none, `[stderr]`, then stderr.
     spill: []const u8,
+    /// The folder the command ended in, as the shell's `$PWD` names it; "": unknown (Windows, a
+    /// shell that ended before its exit trap, a command that replaced the trap).
+    cwd: []const u8,
     ms: u64,
 };
 
@@ -517,6 +656,8 @@ pub const Procs = struct {
         slot.profile = request.profile;
         slot.timeout_ns = request.timeout_ns;
         slot.job = request.job;
+        if (request.job) assert(request.streams == .merged);
+        slot.streams = request.streams;
         slot.cancel = .none;
         slot.done.reset();
         if (request.job) {
@@ -577,20 +718,20 @@ pub const Procs = struct {
         }
         assert(slot.phase == .ended);
         const output = &slot.output;
-        const spilled = output.has_spill();
-        const cut = output.total > output.head.items.len;
-        const bytes = if (cut) output.tail.items[output.tail.items.len -| TAIL_MAX..] else output.head.items;
+        const out = try output.stream(arena);
         return .{
             .end = slot.end_of(),
             .stop = slot.stop,
-            .machine = output.machine,
+            .machine = if (output.machine != .none) output.machine else slot.err_output.machine,
             .missing = slot.missing,
-            .output = try arena.dupe(u8, bytes),
-            .head = if (cut) try arena.dupe(u8, output.head.items) else "",
-            .total = output.total,
-            .newlines = output.newlines,
-            .cut = cut,
-            .spill = if (spilled) try arena.dupe(u8, output.spill_path.items) else "",
+            .output = out.output,
+            .head = out.head,
+            .total = out.total,
+            .newlines = out.newlines,
+            .cut = out.cut,
+            .err = try slot.err_output.stream(arena),
+            .spill = if (output.has_spill()) try arena.dupe(u8, output.spill_path.items) else "",
+            .cwd = if (slot.cwd_over) "" else try arena.dupe(u8, slot.cwd.items),
             .ms = (slot.ended_ns -| slot.started_ns) / std.time.ns_per_ms,
         };
     }
@@ -693,18 +834,18 @@ pub const Procs = struct {
         const slot = &procs.slots[index];
         if (part < process.child.TOKEN_SPAN) {
             if (slot.child_live and slot.child.owns(ev.token)) slot.child.handle(ev);
-            if (slot.child_live and slot.child.end != null and slot.socket >= 0 and !slot.draining) {
+            if (slot.child_live and slot.child.end != null and slot.has_channels() and !slot.draining) {
                 procs.cancel_timer(index);
                 slot.draining = true;
                 slot.timer = timer_or_null(procs.loop.timer_after(DRAIN_NS, token(index, PART_TIMER)));
-                if (slot.timer == null) procs.close_socket(index);
+                if (slot.timer == null) procs.close_channels(index);
             }
-        } else if (part == PART_SOCKET) {
-            procs.read_socket(index);
+        } else if (part >= PART_CHANNEL and part < PART_CHANNEL + std.enums.values(Channel).len) {
+            procs.read_channel(index, @fromBackingInt(@as(u8, @intCast(part - PART_CHANNEL))));
         } else if (part == PART_TIMER) {
             slot.timer = null;
             if (slot.draining) {
-                procs.close_socket(index);
+                procs.close_channels(index);
             } else if (slot.phase == .running and slot.child_live and slot.child.end == null) {
                 slot.stop = .timeout;
                 slot.child.cancel(GRACE_NS);
@@ -816,6 +957,9 @@ pub const Procs = struct {
         const slot = &procs.slots[index];
         assert(!slot.child_live);
         slot.output = .{};
+        slot.err_output = .{};
+        slot.cwd.clearRetainingCapacity();
+        slot.cwd_over = false;
         slot.stop = .none;
         slot.missing = .empty;
         slot.draining = false;
@@ -872,24 +1016,44 @@ pub const Procs = struct {
             slot.fail_start(.system_resources);
             return;
         };
+        const err_pipe = fd_module.pipe_cloexec() catch {
+            fd_module.close_pair(pair);
+            slot.fail_start(.system_resources);
+            return;
+        };
+        const cwd_pipe = fd_module.pipe_cloexec() catch {
+            fd_module.close_pair(pair);
+            fd_module.close_pair(err_pipe);
+            slot.fail_start(.system_resources);
+            return;
+        };
         const options: process.child.Options = .{
-            .argv = &.{ procs.bash, "--noprofile", "--norc", "-c", WARM_SCRIPT },
+            // $0 stays the bash path (bash's own messages start with it); $1 is the root.
+            .argv = &.{ procs.bash, "--noprofile", "--norc", "-c", WARM_SCRIPT, procs.bash, procs.root },
             .env = procs.env,
             .cwd = procs.root,
-            .stdio = .{ .in_out = pair[1], .err = pair[1] },
+            .stdio = .{ .in_out = pair[1], .err = err_pipe[1], .fd3 = cwd_pipe[1] },
         };
         procs.spawn(index, arena, profile, options);
         fd_module.close(pair[1]);
-        if (!slot.child_live or slot.child.end != null) {
-            fd_module.close(pair[0]);
-            return;
+        fd_module.close(err_pipe[1]);
+        fd_module.close(cwd_pipe[1]);
+        const ends = std.EnumArray(Channel, Fd).init(.{ .socket = pair[0], .err = err_pipe[0], .cwd = cwd_pipe[0] });
+        const started = slot.child_live and slot.child.end == null;
+        for (std.enums.values(Channel)) |channel| {
+            const fd = ends.get(channel);
+            if (started and slot.child.end == null) {
+                if (fd_module.set_nonblock(fd)) |_| {
+                    if (procs.loop.watch_fd(fd, .{ .read = true }, token(index, PART_CHANNEL + @backingInt(channel)))) |_| {
+                        slot.fds.set(channel, fd);
+                        continue;
+                    } else |_| {}
+                } else |_| {}
+                // A channel the loop cannot watch: the shell cannot run a command.
+                slot.child.kill();
+            }
+            fd_module.close(fd);
         }
-        procs.loop.watch_fd(pair[0], .{ .read = true }, token(index, PART_SOCKET)) catch {
-            fd_module.close(pair[0]);
-            slot.child.kill();
-            return;
-        };
-        slot.socket = pair[0];
     }
 
     fn spawn(procs: *Procs, index: usize, arena: std.mem.Allocator, profile: ?*const Profile, options: process.child.Options) void {
@@ -923,9 +1087,10 @@ pub const Procs = struct {
             var attempt: u32 = 0;
             while (true) : (attempt += 1) {
                 if (slot.failed != null) return;
-                if (slot.child_live and slot.child.end == null and slot.socket >= 0) {
+                const socket = slot.fds.get(.socket);
+                if (slot.child_live and slot.child.end == null and socket >= 0) {
                     slot.started_ns = procs.clock.monotonic_ns();
-                    if (send_all(slot.socket, slot.command.items)) break;
+                    if (send_all(socket, &.{ @tagName(slot.streams), "\x00", slot.command.items, "\x00" })) break;
                 }
                 if (attempt == 1) {
                     // A fresh shell refused the command too: it ends with its own end.
@@ -949,17 +1114,18 @@ pub const Procs = struct {
         }
     }
 
-    fn read_socket(procs: *Procs, index: usize) void {
+    fn read_channel(procs: *Procs, index: usize, channel: Channel) void {
         if (IS_WINDOWS) return;
         const slot = &procs.slots[index];
-        if (slot.socket < 0) return;
+        const fd = slot.fds.get(channel);
+        if (fd < 0) return;
         var buffer: [READ_CHUNK]u8 = undefined;
         var reads: u32 = 0;
         while (reads < 64) : (reads += 1) {
-            const n = std.c.read(slot.socket, &buffer, buffer.len);
+            const n = std.c.read(fd, &buffer, buffer.len);
             if (n > 0) {
                 procs.mutex.lockUncancelable(procs.io);
-                slot.output.append(procs, buffer[0..@intCast(n)]);
+                slot.keep(procs, channel, buffer[0..@intCast(n)]);
                 procs.mutex.unlock(procs.io);
                 continue;
             }
@@ -970,18 +1136,23 @@ pub const Procs = struct {
                     else => {},
                 }
             }
-            procs.close_socket(index);
+            procs.close_channel(index, channel);
             return;
         }
     }
 
-    fn close_socket(procs: *Procs, index: usize) void {
+    fn close_channel(procs: *Procs, index: usize, channel: Channel) void {
         if (IS_WINDOWS) return;
         const slot = &procs.slots[index];
-        if (slot.socket < 0) return;
-        procs.loop.unwatch_fd(slot.socket) catch unreachable;
-        fd_module.close(slot.socket);
-        slot.socket = -1;
+        const fd = slot.fds.get(channel);
+        if (fd < 0) return;
+        procs.loop.unwatch_fd(fd) catch unreachable;
+        fd_module.close(fd);
+        slot.fds.set(channel, -1);
+    }
+
+    fn close_channels(procs: *Procs, index: usize) void {
+        for (std.enums.values(Channel)) |channel| procs.close_channel(index, channel);
     }
 
     fn cancel_timer(procs: *Procs, index: usize) void {
@@ -1012,7 +1183,7 @@ pub const Procs = struct {
                     if (slot.child.end == null) return;
                     if (IS_WINDOWS) {
                         if (!slot.child.done()) return;
-                    } else if (slot.socket >= 0) return;
+                    } else if (slot.has_channels()) return;
                 }
                 procs.finish(index);
             },
@@ -1023,15 +1194,21 @@ pub const Procs = struct {
     fn finish(procs: *Procs, index: usize) void {
         const slot = &procs.slots[index];
         procs.cancel_timer(index);
-        procs.close_socket(index);
+        procs.close_channels(index);
         procs.mutex.lockUncancelable(procs.io);
         if (IS_WINDOWS and slot.child_live) {
             slot.output.append(procs, slot.child.stdout.data.items);
             slot.output.total += slot.child.stdout.total - slot.child.stdout.data.items.len;
-            slot.output.append(procs, slot.child.stderr.data.items);
-            slot.output.total += slot.child.stderr.total - slot.child.stderr.data.items.len;
+            const err = switch (slot.streams) {
+                .merged => &slot.output,
+                .split => &slot.err_output,
+            };
+            err.append(procs, slot.child.stderr.data.items);
+            err.total += slot.child.stderr.total - slot.child.stderr.data.items.len;
         }
+        if (slot.streams == .split) slot.output.join(&slot.err_output, procs);
         slot.output.finish(procs);
+        slot.err_output.finish(procs);
         slot.ended_ns = procs.clock.monotonic_ns();
         slot.phase = .ended;
         procs.mutex.unlock(procs.io);
@@ -1042,12 +1219,15 @@ pub const Procs = struct {
     fn release(procs: *Procs, index: usize) void {
         const slot = &procs.slots[index];
         procs.cancel_timer(index);
-        procs.close_socket(index);
+        procs.close_channels(index);
         if (slot.child_live) {
             slot.child.deinit();
             slot.child_live = false;
         }
         slot.output.deinit(procs.gpa, procs.io);
+        slot.err_output.deinit(procs.gpa, procs.io);
+        slot.cwd.deinit(procs.gpa);
+        slot.cwd = .empty;
         if (slot.proxy_shell) |shell| {
             if (procs.proxy) |proxy| proxy.remove_token(procs.io, shell);
             slot.proxy_shell = null;
@@ -1057,11 +1237,10 @@ pub const Procs = struct {
     }
 };
 
-fn send_all(socket: Fd, command: []const u8) bool {
+fn send_all(socket: Fd, parts: []const []const u8) bool {
     if (IS_WINDOWS) return false;
-    var parts = [_][]const u8{ command, "\x00" };
-    for (&parts) |*part| {
-        var rest = part.*;
+    for (parts) |part| {
+        var rest = part;
         var attempts: u32 = 0;
         while (rest.len > 0) : (attempts += 1) {
             if (attempts > 1_000_000) return false;

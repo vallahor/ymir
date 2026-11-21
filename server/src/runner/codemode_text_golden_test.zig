@@ -2,9 +2,10 @@
 //! golden file runs on the normal batch path: a fake provider asks for one codemode call, and
 //! the native agent runs it over the session catalog in a new git repository that holds the
 //! golden tree in one commit. The tool result message of that batch must equal the recorded
-//! text and `is_error`. Three values of the run change first: the repository folder becomes
-//! ROOT, a duration " DIGITS ms" becomes " N ms" and a spill path becomes SPILL
-//! (docs: 03b section 8).
+//! text and `is_error`. Three values of the run change first: the repository folder (as given
+//! and cleaned) becomes ROOT, a duration " DIGITS ms" becomes " N ms" and a spill path becomes
+//! SPILL (docs: 03b section 8). The recorded texts come from a run whose folder was given with
+//! a doubled '/', which a shell's `$PWD` does not keep: so the folder is given that way here too.
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
@@ -57,9 +58,7 @@ const Gap = enum {
 
 /// The cases that wait for a gap: a listed case that fails counts as "later", a listed case that
 /// passes fails the test, so the list only shrinks.
-const LATER = std.StaticStringMap(Gap).initComptime(.{
-    .{ "bash_exit", .tool_text },
-});
+const LATER = std.StaticStringMap(Gap).initComptime(.{});
 
 fn git(io: std.Io, cwd: []const u8, args: []const []const u8) !void {
     var argv: [16][]const u8 = undefined;
@@ -83,7 +82,8 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8) !Got {
     try tmp.dir.createDirPath(io, "repo");
     try tmp.dir.createDirPath(io, "home");
     const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
-    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const clean_root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const root = try std.mem.concat(arena, u8, &.{ base, "//repo" });
     const home = try std.fs.path.join(arena, &.{ base, "home" });
     var entries = tree.iterator();
     while (entries.next()) |entry| {
@@ -91,9 +91,9 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8) !Got {
         if (std.fs.path.dirname(sub_path)) |folder| try tmp.dir.createDirPath(io, folder);
         try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = entry.value_ptr.string });
     }
-    try git(io, root, &.{ "init", "-q" });
-    try git(io, root, &.{ "add", "-A" });
-    try git(io, root, &.{ "commit", "-q", "-m", "init" });
+    try git(io, clean_root, &.{ "init", "-q" });
+    try git(io, clean_root, &.{ "add", "-A" });
+    try git(io, clean_root, &.{ "commit", "-q", "-m", "init" });
 
     const env = try arena.dupe([]const u8, &.{ "PATH=/usr/bin:/bin:/usr/sbin:/sbin", try std.fmt.allocPrint(arena, "HOME={s}", .{home}) });
     var harness: Harness = undefined;
@@ -164,13 +164,14 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8) !Got {
     const messages = native.history.items();
     if (messages.len < 3) return error.NoToolResult;
     const result = messages[2].blocks[0].tool_result;
-    return .{ .text = try normal(arena, result.parts[0].text, root), .is_error = result.is_error };
+    return .{ .text = try normal(arena, result.parts[0].text, &.{ root, clean_root }), .is_error = result.is_error };
 }
 
-/// The run's own values out: the repository folder becomes ROOT, a duration " N ms", a spill
-/// path (a word that holds "/ymir-out/") SPILL.
-fn normal(arena: Allocator, text: []const u8, root: []const u8) ![]const u8 {
-    var out = try std.mem.replaceOwned(u8, arena, text, root, "ROOT");
+/// The run's own values out: each form of the repository folder becomes ROOT, a duration
+/// " N ms", a spill path (a word that holds "/ymir-out/") SPILL.
+fn normal(arena: Allocator, text: []const u8, roots: []const []const u8) ![]const u8 {
+    var out: []u8 = try arena.dupe(u8, text);
+    for (roots) |root| out = try std.mem.replaceOwned(u8, arena, out, root, "ROOT");
     var timed: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < out.len) {

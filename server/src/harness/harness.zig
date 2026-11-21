@@ -44,9 +44,13 @@ pub const Harness = struct {
     /// Starts the process thread (when `options.bash` is not empty). `harness` must not move
     /// until `deinit`.
     pub fn init(harness: *Harness, options: procs_module.Options) error{ SystemResources, OutOfMemory }!void {
+        // The file tools show paths relative to the root in its clean form, also when it was
+        // given with a doubled or a final '/'. The shells get the root as given.
+        const root = try std.fs.path.resolve(options.gpa, &.{options.root});
+        errdefer options.gpa.free(root);
         harness.* = .{
             .gpa = options.gpa,
-            .context = .{ .io = options.io, .root = options.root },
+            .context = .{ .io = options.io, .root = root },
             .spill = .{ .io = options.io, .dir = options.spill_dir, .run = options.spill_run, .secrets = options.secrets },
         };
         if (options.bash.len > 0) {
@@ -59,6 +63,7 @@ pub const Harness = struct {
     pub fn deinit(harness: *Harness) void {
         for (harness.calls) |call| assert(!call.used);
         if (harness.has_bash) harness.procs.deinit();
+        harness.gpa.free(harness.context.root);
         harness.* = undefined;
     }
 
