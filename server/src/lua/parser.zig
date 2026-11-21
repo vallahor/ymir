@@ -164,6 +164,8 @@ pub const Parser = struct {
     name_env: NameId,
     name_break: NameId,
     name_self: NameId,
+    /// Streamed parse: the source offset where the last `stream_next` began.
+    batch_start: u32,
 
     pub fn init(p: *Parser, gpa: Allocator) void {
         p.* = undefined;
@@ -244,12 +246,7 @@ pub const Parser = struct {
 
     /// lparser.c mainfunc: a vararg function with the upvalue _ENV, then statements up to <eof>.
     fn chunk(p: *Parser) Fail!void {
-        p.ast.main = try p.add_proto(0);
-        try p.open_func(p.ast.main);
-        p.funcs[0].vararg = true;
-        try p.funcs[0].upvals.append(p.arena, .{ .from_local = true, .name = p.name_env });
-        try p.next();
-        const mark = p.stack.items.len;
+        try p.chunk_open();
         // Each statement consumes at least one token: bounded by the source.
         while (true) {
             if (p.block_follow(true)) break;
@@ -257,12 +254,96 @@ pub const Parser = struct {
             try p.statement();
             if (is_return) break;
         }
+        try p.chunk_close();
+    }
+
+    /// The main function before its first statement; its statements go on `stack` from 0.
+    fn chunk_open(p: *Parser) Fail!void {
+        assert(p.stack.items.len == 0);
+        p.ast.main = try p.add_proto(0);
+        try p.open_func(p.ast.main);
+        p.funcs[0].vararg = true;
+        p.ast.protos.items[p.ast.main].vararg = true;
+        try p.funcs[0].upvals.append(p.arena, .{ .from_local = true, .name = p.name_env });
+        try p.next();
+    }
+
+    fn chunk_close(p: *Parser) Fail!void {
         try p.check(.eos);
         try p.close_func();
         const b = try p.new_node(.block, 1);
-        p.set(b, .list, try p.flush(mark));
+        p.set(b, .list, try p.flush(0));
         p.ast.body = b;
         p.ast.protos.items[p.ast.main].body = b;
+    }
+
+    /// Starts the parse of a source that grows (engine.zig `run_streamed`): `stream_next`
+    /// parses the main chunk's next statements. false: `p.err()` holds the message.
+    pub fn stream_begin(p: *Parser, source: lexer.Source, options: Options) Allocator.Error!bool {
+        _ = p.arena_state.reset(.retain_capacity);
+        p.arena = p.arena_state.allocator();
+        try p.begin("", options);
+        p.lx.source = source;
+        p.batch_start = 0;
+        p.chunk_open() catch |e| switch (e) {
+            error.ParseFailed => return false,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        return true;
+    }
+
+    pub const Streamed = enum {
+        /// More statements can run: `stream_statements` has them.
+        statements,
+        /// The chunk ended: `p.ast` is the whole parse.
+        done,
+        /// A syntax error: `p.err()` holds the message.
+        failed,
+    };
+
+    /// Parses up to the next statements that can run. A main-block goto without its label
+    /// keeps its statement and the next ones waiting; a `return` waits for the end.
+    pub fn stream_next(p: *Parser) Allocator.Error!Streamed {
+        const step = p.stream_step() catch |e| switch (e) {
+            error.ParseFailed => {
+                assert(p.lx.err.kind != .none);
+                return .failed;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        if (step == .done) {
+            assert(p.func_count == 0);
+            assert(p.block_count == 0);
+        }
+        return step;
+    }
+
+    fn stream_step(p: *Parser) Fail!Streamed {
+        assert(p.func_count == 1);
+        p.batch_start = p.t.start;
+        // Each statement consumes at least one token: bounded by the source.
+        while (true) {
+            if (p.block_follow(true)) break;
+            const is_return = p.t.kind == .kw_return;
+            try p.statement();
+            if (is_return) break;
+            if (p.gotos.items.len == 0) return .statements;
+        }
+        try p.chunk_close();
+        return .done;
+    }
+
+    /// The main chunk's statements parsed so far: valid until the next `stream_next`.
+    pub fn stream_statements(p: *const Parser) []const NodeId {
+        if (p.ast.body != 0) return p.ast.span_ids(p.ast.nodes.items(.list)[p.ast.body]);
+        return p.stack.items;
+    }
+
+    /// The slots of the main function's locals declared so far.
+    pub fn stream_slots(p: *const Parser) u32 {
+        if (p.ast.body != 0) return @intCast(p.ast.protos.items[p.ast.main].nslots);
+        assert(p.func_count == 1);
+        return @intCast(p.funcs[0].nslots);
     }
 
     // ---- storage

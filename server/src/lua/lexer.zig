@@ -12,6 +12,17 @@ const ErrorKind = ast_mod.ErrorKind;
 /// A parse stops at its first error; `Lexer.err` holds the message.
 pub const Fail = error{ParseFailed} || Allocator.Error;
 
+/// The text of a source that grows while it is parsed (engine.zig, `run_streamed`). `more`
+/// waits until the text is longer than `known` bytes or ends, then gives all of it. Each text
+/// it gives starts at the same address and keeps the bytes given before. Until the last one,
+/// a text ends just after a '\n': a token that is not a long string, a long comment or a short
+/// string with a line break inside it ends inside the text, so only `cur` asks for more. When
+/// the run must stop, `more` gives the text it has at once and the source ends.
+pub const Source = struct {
+    context: *anyopaque,
+    more: *const fn (context: *anyopaque, known: usize) []const u8,
+};
+
 /// A token: a single byte (its value, below 256) or a reserved word or symbol (from 257, in
 /// llex.c's order).
 pub const Tk = enum(u16) {
@@ -170,6 +181,8 @@ pub const Lexer = struct {
     buf: std.ArrayList(u8), // llex.c's buffer: decoded strings and error texts
     chunk_id: []const u8,
     err: ast_mod.Error,
+    /// The rest of a growing source; null: `src` is all of it.
+    source: ?Source,
 
     pub fn init(lx: *Lexer, src: []const u8, ast: *Ast, arena: Allocator, chunk_id: []const u8) void {
         assert(src.len < std.math.maxInt(u32));
@@ -182,6 +195,7 @@ pub const Lexer = struct {
             .buf = .empty,
             .chunk_id = chunk_id,
             .err = .{},
+            .source = null,
         };
     }
 
@@ -203,9 +217,24 @@ pub const Lexer = struct {
         return error.ParseFailed;
     }
 
-    inline fn cur(lx: *const Lexer) i32 {
+    inline fn cur(lx: *Lexer) i32 {
         if (lx.pos < lx.src.len) return lx.src[lx.pos];
-        return EOZ;
+        return lx.refill();
+    }
+
+    /// At the end of `src`: the next byte of a growing source, else EOZ.
+    fn refill(lx: *Lexer) i32 {
+        @branchHint(.cold);
+        const source = lx.source orelse return EOZ;
+        const src = source.more(source.context, lx.src.len);
+        if (src.len <= lx.pos) {
+            lx.source = null;
+            return EOZ;
+        }
+        assert(lx.src.len == 0 or src.ptr == lx.src.ptr);
+        lx.src = src;
+        lx.ast.source = src;
+        return src[lx.pos];
     }
 
     inline fn is_newline(c: i32) bool {
@@ -239,13 +268,14 @@ pub const Lexer = struct {
 
     /// The next token (llex.c llex).
     pub fn scan(lx: *Lexer) Fail!Token {
-        const src = lx.src;
         var t: Token = .{ .kind = .eos, .start = lx.pos, .end = lx.pos, .line = lx.line };
         // Each turn consumes at least one byte: bounded by the source length.
         while (true) {
             t.start = lx.pos;
             t.line = lx.line;
             const c = lx.cur();
+            // After `cur`: a growing source may have more text now.
+            const src = lx.src;
             switch (c) {
                 '\n', '\r' => {
                     lx.inc_line();
@@ -283,7 +313,7 @@ pub const Lexer = struct {
                         return lx.fail(
                             .syntax,
                             "invalid long string delimiter",
-                            try lx.quote(src[t.start..lx.pos]),
+                            try lx.quote(lx.src[t.start..lx.pos]),
                         );
                     } else {
                         t.kind = ch('[');
@@ -397,7 +427,7 @@ pub const Lexer = struct {
             }
         }
         if (is_class(lx.cur(), CC_ALPHA)) lx.pos += 1;
-        const text = src[t.start..lx.pos];
+        const text = lx.src[t.start..lx.pos];
         if (str2int(text)) |i| {
             t.kind = .int;
             t.value = @bitCast(i);

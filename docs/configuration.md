@@ -88,7 +88,7 @@ table.
 | `env` | a JSON object | none | global, project local | Environment variables for the agent's processes. |
 | `secrets` | any JSON value | none | global, project local | Secret values the server masks and passes to tools. |
 | `roots_file` | a string: an absolute path or one that starts with "~/" | none | global, project local | The user's library roots file, in place of ~/.ymir/roots.json. |
-| `codemode_stream` | one of "on", "off" | `"on"` | global, project shared, project local, session | Run a codemode call's completed statements while the model still writes it. The environment variable YMIR_CODEMODE_STREAM overrides it. |
+| `codemode_stream` | one of "on", "reads", "off" | `"on"` | global, project shared, project local, session | What a codemode call runs while the model still writes it: on runs each complete statement at once, effects too, while no policy layer is set (under a layer, as reads); reads starts its literal reads early and the rest at the end; off runs it all at the end. The environment variable YMIR_CODEMODE_STREAM overrides it. |
 | `effort_escalate` | one of "off", "on", "force" | `"off"` | global, project shared, project local, session | After a structured failure, send the next request one effort level up: on where the prompt cache keeps, force always, off never. |
 | `session_start` | one of "launch_folder", "git_root" | `"launch_folder"` | global, project shared, project local | Where a new session starts: the folder where ymir was started (or the path given), or the project root (the first folder at or above it with a .git entry). |
 | `claim_policy` | any JSON value | none | global, project shared, project local | How workers claim files. |

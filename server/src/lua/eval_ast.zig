@@ -52,9 +52,32 @@ pub fn code_init(o: *value.Objects, arena: Allocator, tree: ast.Ast) Allocator.E
     const decoded_base: u32 = @intCast(o.bytes.items.len);
     o.bytes.appendSliceAssumeCapacity(tree.bytes.items);
     const names = try arena.alloc(Str, tree.names.items.len);
+    const name_env = try map_names(o, arena, tree, source_base, names, 0);
+    assert(name_env != 0);
+    return .{
+        .tree = tree,
+        .nodes = tree.nodes.slice(),
+        .name_env = name_env,
+        .source_base = source_base,
+        .decoded_base = decoded_base,
+        .names = names,
+    };
+}
+
+/// Each name of `tree` from `from` as bytes of the store: a name in the source is its offset
+/// there, another one is copied. The id of "_ENV" among them, else 0.
+fn map_names(
+    o: *value.Objects,
+    arena: Allocator,
+    tree: ast.Ast,
+    source_base: u32,
+    names: []Str,
+    from: usize,
+) Allocator.Error!NameId {
+    assert(names.len == tree.names.items.len);
     const src_start = @intFromPtr(tree.source.ptr);
     var name_env: NameId = 0;
-    for (tree.names.items, names, 0..) |n, *s, i| {
+    for (tree.names.items[from..], names[from..], from..) |n, *s, i| {
         const at = @intFromPtr(n.text.ptr);
         if (n.text.len > 0 and at >= src_start and at + n.text.len <= src_start + tree.source.len) {
             const offset: u32 = @intCast(at - src_start);
@@ -65,15 +88,54 @@ pub fn code_init(o: *value.Objects, arena: Allocator, tree: ast.Ast) Allocator.E
         }
         if (name_env == 0 and std.mem.eql(u8, n.text, "_ENV")) name_env = @intCast(i);
     }
-    assert(name_env != 0);
-    return .{
-        .tree = tree,
+    return name_env;
+}
+
+/// The Code of a parse that grows while it runs (engine.zig `run_streamed`). The byte store
+/// keeps room for the largest source and for as many decoded bytes, so `code_grow` copies each
+/// new byte once and the offsets of the literals stay valid.
+pub fn code_open(o: *value.Objects, arena: Allocator, tree: ast.Ast) Allocator.Error!Code {
+    const room: usize = 2 * @as(usize, ast.SOURCE_MAX);
+    if (o.bytes.items.len + room > std.math.maxInt(u32)) return error.OutOfMemory;
+    const source_base: u32 = @intCast(o.bytes.items.len);
+    try o.ensure_bytes(arena, room);
+    o.bytes.appendNTimesAssumeCapacity(0, room);
+    var c: Code = .{
+        .tree = .{},
         .nodes = tree.nodes.slice(),
-        .name_env = name_env,
+        .name_env = 0,
         .source_base = source_base,
-        .decoded_base = decoded_base,
-        .names = names,
+        .decoded_base = source_base + ast.SOURCE_MAX,
+        .names = &.{},
     };
+    try code_grow(o, arena, &c, tree);
+    assert(c.name_env != 0);
+    return c;
+}
+
+/// `c` after its parse grew to `tree`: the new source and decoded bytes and the new names go
+/// to the store. The caller checks the source against `ast.SOURCE_MAX`.
+pub fn code_grow(o: *value.Objects, arena: Allocator, c: *Code, tree: ast.Ast) Allocator.Error!void {
+    const old = c.tree;
+    assert(tree.source.len <= ast.SOURCE_MAX);
+    assert(tree.bytes.items.len <= ast.SOURCE_MAX);
+    assert(tree.source.len >= old.source.len);
+    assert(tree.bytes.items.len >= old.bytes.items.len);
+    if (old.source.len > 0) assert(tree.source.ptr == old.source.ptr);
+    const source = o.bytes.items[c.source_base..][0..ast.SOURCE_MAX];
+    @memcpy(source[old.source.len..tree.source.len], tree.source[old.source.len..]);
+    const decoded = o.bytes.items[c.decoded_base..][0..ast.SOURCE_MAX];
+    const bytes = tree.bytes.items;
+    @memcpy(decoded[old.bytes.items.len..bytes.len], bytes[old.bytes.items.len..]);
+    if (tree.names.items.len > c.names.len) {
+        const names = try arena.alloc(Str, tree.names.items.len);
+        @memcpy(names[0..c.names.len], c.names);
+        const name_env = try map_names(o, arena, tree, c.source_base, names, c.names.len);
+        if (c.name_env == 0) c.name_env = name_env;
+        c.names = names;
+    }
+    c.tree = tree;
+    c.nodes = tree.nodes.slice();
 }
 
 /// The node ids of a span (a list of children).

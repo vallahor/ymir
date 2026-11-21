@@ -8,6 +8,7 @@ const action = @import("action.zig");
 const layers = @import("layers.zig");
 const check_module = @import("check.zig");
 const audit = @import("audit.zig");
+const prerun_module = @import("prerun.zig");
 const sqlite = @import("../store/sqlite.zig");
 const settings_layers = @import("../settings/layers.zig");
 const agent_module = @import("../runner/agent.zig");
@@ -118,6 +119,27 @@ pub const PolicyGate = struct {
         std.mem.swap(Policy, &gate.policy, &next);
         gate.mutex.unlock(gate.io);
         next.deinit();
+    }
+
+    /// True when a policy layer has rules or does not parse; the floor does not count.
+    pub fn layered(gate: *PolicyGate) bool {
+        gate.mutex.lockUncancelable(gate.io);
+        defer gate.mutex.unlock(gate.io);
+        for (action.TEXT_LAYERS) |layer| {
+            if (gate.policy.ranges.get(layer).count > 0 or gate.policy.closed.contains(layer)) return true;
+        }
+        return false;
+    }
+
+    /// The pre-run check of a script's literal calls: the refusal text, or "" when the script
+    /// may run. Each refused call writes one audit row with `call_id`.
+    pub fn prerun(gate: *PolicyGate, arena: std.mem.Allocator, calls: []const prerun_module.LiteralCall, call_id: []const u8) std.mem.Allocator.Error![]const u8 {
+        gate.mutex.lockUncancelable(gate.io);
+        defer gate.mutex.unlock(gate.io);
+        const list: check_module.GrantList = .{ .items = gate.granted.items };
+        const result = try prerun_module.prerun(arena, &gate.policy, calls, gate.session, gate.resolver, list.grants(), call_id);
+        if (gate.db) |db| _ = prerun_module.write_audit(db, arena, &result, gate.clock.wall_ms(), gate.run) catch 0;
+        return result.text;
     }
 
     fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
@@ -260,6 +282,43 @@ test "policy gate: allow, deny and ask, each refusal audited" {
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 2), statement.column_int(0));
+}
+
+test "policy gate: layered is true only with a policy layer" {
+    var clock: FakeClock = .{ .wall = 5 };
+    var none: PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{}, .{ .workspace = "/p" }), .main, clock.clock());
+    defer none.deinit();
+    try testing.expect(!none.layered());
+    var one: PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"file.write /p/docs/**\"}]}"}, .{ .workspace = "/p" }), .main, clock.clock());
+    defer one.deinit();
+    try testing.expect(one.layered());
+}
+
+test "policy gate: the pre-run check refuses a literal denied call and audits it" {
+    var clock: FakeClock = .{ .wall = 5 };
+    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"file.write /p/docs/**\"}]}"}, .{ .workspace = "/p", .project = "/p" });
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    for (@import("../store/schema.zig").of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
+    }
+    gate.db = db;
+    var parser: @import("../lua/parser.zig").Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    try testing.expect(try parser.parse("tools.read{path='/p/a'} tools.write{path='/p/docs/a.md', content=''}", .{}));
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const calls = try prerun_module.literal_calls(arena, &parser.ast);
+    const text = try gate.prerun(arena, calls, "script-1");
+    try testing.expect(std.mem.startsWith(u8, text, prerun_module.REFUSED));
+    var statement = try db.prepare("SELECT count(*) FROM policy_event WHERE call_id = 'script-1'");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqual(@as(i64, 1), statement.column_int(0));
 }
 
 test "policy gate: the mode's ask has no rule line; what is command, else path, else the arguments" {

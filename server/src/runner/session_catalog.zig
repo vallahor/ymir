@@ -37,6 +37,9 @@ const mcp = @import("../mcp/root.zig");
 const guard_module = @import("../sandbox/guard.zig");
 const profile_module = @import("../sandbox/profile.zig");
 const Coordination = @import("coordination.zig").Coordination;
+const stream_module = @import("../codemode/stream.zig");
+const prerun_module = @import("../policy/prerun.zig");
+const PolicyGate = @import("../policy/gate.zig").PolicyGate;
 
 const Tools = tools_module.Tools;
 const Catalog = catalog_module.Catalog;
@@ -70,6 +73,10 @@ pub const Inputs = struct {
     /// The coordination tools (start{}, msg, wait and the others), put on top of the catalog
     /// that codemode calls; it outlives the catalog. Null: none.
     coordination: ?*Coordination = null,
+    /// What a codemode call runs while its arguments stream (setting `codemode_stream`).
+    stream_mode: stream_module.Mode = .on,
+    /// The policy of the pre-run check and of the stream's layer probe; null: neither.
+    policy: ?*PolicyGate = null,
 };
 
 /// The production catalog of one session. It must not move after `start`.
@@ -95,6 +102,7 @@ pub const SessionCatalog = struct {
     lsp_catalog: lsp_tool.LspCatalog,
     mcp_catalog: McpCatalog,
     codemode: agent_tool.AgentTool,
+    policy_hooks: PolicyHooks,
     agent_tools: AgentTools,
     probe: tooling.SystemProbe,
 
@@ -163,7 +171,12 @@ pub const SessionCatalog = struct {
         const inner = session.mcp_catalog.catalog();
         // The coordination owns its layer: its deinit frees it.
         const top = if (inputs.coordination) |coordination| try coordination.catalog(inner) else inner;
-        session.codemode = .{ .gpa = gpa, .catalog = top, .gate = inputs.gate };
+        session.codemode = .{ .gpa = gpa, .io = io, .catalog = top, .gate = inputs.gate, .mode = inputs.stream_mode };
+        if (inputs.policy) |policy| {
+            session.policy_hooks = .{ .gate = policy };
+            session.codemode.prerun = session.policy_hooks.prerun();
+            session.codemode.probe = session.policy_hooks.probe();
+        }
         errdefer session.codemode.deinit();
         session.agent_tools = try .init(gpa, inputs.mcp_set.tools(), &session.codemode);
         errdefer comptime unreachable;
@@ -413,6 +426,32 @@ const McpCatalog = struct {
     }
 };
 
+/// The session's policy as codemode's pre-run check and as the stream's layer probe.
+const PolicyHooks = struct {
+    gate: *PolicyGate,
+
+    /// The call id of the audit rows of a pre-run refusal.
+    const CALL_ID = "codemode";
+
+    fn prerun(hooks: *PolicyHooks) codemode_module.Prerun {
+        return .{ .context = hooks, .check = prerun_check };
+    }
+
+    fn probe(hooks: *PolicyHooks) stream_module.Probe {
+        return .{ .context = hooks, .layered = layered };
+    }
+
+    fn prerun_check(context: *anyopaque, arena: Allocator, calls: []const prerun_module.LiteralCall) Allocator.Error![]const u8 {
+        const hooks: *PolicyHooks = @ptrCast(@alignCast(context));
+        return hooks.gate.prerun(arena, calls, CALL_ID);
+    }
+
+    fn layered(context: *anyopaque) bool {
+        const hooks: *PolicyHooks = @ptrCast(@alignCast(context));
+        return hooks.gate.layered();
+    }
+};
+
 /// The agent's gate as codemode's gate: "" allows the call.
 const InstallGate = struct {
     gate: seam.Gate,
@@ -479,7 +518,7 @@ test "session catalog: MCP calls in a codemode script pass the policy gate on th
     defer gate.deinit();
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
     defer echo.arena.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .catalog = echo.catalog(), .gate = gate.agent_gate() };
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = echo.catalog(), .gate = gate.agent_gate() };
     defer tool.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

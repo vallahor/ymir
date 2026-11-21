@@ -111,6 +111,8 @@ pub const TOOLS_MODES = [_][]const u8{ "all", "codemode" };
 pub const THINKING_VALUES = [_][]const u8{ "adaptive", "off", "low", "medium", "high", "xhigh" };
 pub const ON_OFF = [_][]const u8{ "on", "off" };
 pub const OFF_ON = [_][]const u8{ "off", "on" };
+/// The tags of `stream.Mode` (codemode/stream.zig; layers.zig checks that they agree).
+pub const CODEMODE_STREAM_VALUES = [_][]const u8{ "on", "reads", "off" };
 pub const EFFORT_ESCALATE_VALUES = [_][]const u8{ "off", "on", "force" };
 pub const SESSION_START_VALUES = [_][]const u8{ "launch_folder", "git_root" };
 
@@ -136,7 +138,7 @@ pub const SETTINGS = [_]Setting{
     .{ .name = "env", .kind = .object, .layers = NO_SESSION, .effect = "Environment variables for the agent's processes." },
     .{ .name = "secrets", .kind = .any, .layers = NO_SESSION, .effect = "Secret values the server masks and passes to tools." },
     .{ .name = "roots_file", .kind = .file, .layers = NO_SESSION, .effect = "The user's library roots file, in place of ~/.ymir/roots.json." },
-    .{ .name = "codemode_stream", .kind = .choice, .choices = &ON_OFF, .default = "\"on\"", .layers = ALL, .effect = "Run a codemode call's completed statements while the model still writes it. The environment variable YMIR_CODEMODE_STREAM overrides it." },
+    .{ .name = "codemode_stream", .kind = .choice, .choices = &CODEMODE_STREAM_VALUES, .default = "\"on\"", .layers = ALL, .effect = "What a codemode call runs while the model still writes it: on runs each complete statement at once, effects too, while no policy layer is set (under a layer, as reads); reads starts its literal reads early and the rest at the end; off runs it all at the end. The environment variable YMIR_CODEMODE_STREAM overrides it." },
     .{ .name = "effort_escalate", .kind = .choice, .choices = &EFFORT_ESCALATE_VALUES, .default = "\"off\"", .layers = ALL, .effect = "After a structured failure, send the next request one effort level up: on where the prompt cache keeps, force always, off never." },
     .{ .name = "session_start", .kind = .choice, .choices = &SESSION_START_VALUES, .default = "\"launch_folder\"", .layers = PROJECT_TOO, .effect = "Where a new session starts: the folder where ymir was started (or the path given), or the project root (the first folder at or above it with a .git entry)." },
     .{ .name = "claim_policy", .kind = .any, .layers = PROJECT_TOO, .effect = "How workers claim files." },

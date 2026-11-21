@@ -366,6 +366,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .profile = if (session_tools.profiles[0]) |*profile| profile else null,
         .session = session_id,
         .coordination = if (coordinated) &coordination else null,
+        .stream_mode = try settings_layers.codemode_stream(arena, &loaded.stack, init.environ_map.get("YMIR_CODEMODE_STREAM")),
+        .policy = &gate,
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_catalog.deinit();
     var date_buffer: [24]u8 = undefined;
