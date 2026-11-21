@@ -359,7 +359,6 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         .jobs_max = work.SNAPSHOT_JOBS + work.FORK_JOBS + 4 * prep_module.PREP_MAX,
     }) catch return fail(config.error_out, "no pool");
     defer pool.deinit();
-    pool.start() catch return fail(config.error_out, "cannot start the pool threads");
     const signal_id = loop.signal_register(token(.stop, 0, 0, 0)) catch return fail(config.error_out, "no stop signal");
     stop_signal_id.store(signal_id, .release);
     stop_loop.store(&loop, .release);
