@@ -115,6 +115,10 @@ host. Its item data has `x-ymir/bypass: true`. Each one writes a row in the sess
 the item, the command (masked as in the audit log), the author, its `via` and the exit code (null when the command
 did not exit by itself). There is no setting that turns `!!` off.
 
+Both kinds: the next turn's prompt starts with each ended line, its command and its text, in the user message; the
+user item keeps the user's own text. A line with `exclude` stays out. The lines wait in the runner's memory (at most
+four times the bash tool's cap) and go to one turn only.
+
 ## The audit log
 
 Every deny and every ask writes one row in the session's `policy_event` table: the time, the tool, the action, the

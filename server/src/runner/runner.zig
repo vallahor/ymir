@@ -336,6 +336,9 @@ pub const Runner = struct {
     gate: agent_module.Gate,
     /// The user's shell line that waits for its card or runs; null: none.
     user_command: ?UserCommand = null,
+    /// The user's ended shell lines that the next turn's prompt starts with; at most
+    /// COMMAND_CONTEXT_BYTES_MAX.
+    command_context: std.ArrayList(u8) = .empty,
     /// Never set: the wait on an ended shell line has no stop.
     command_stop: std.atomic.Value(bool) = .init(false),
     /// The skills that `/ymir-skill` put in the context; the names are owned.
@@ -411,6 +414,11 @@ pub const Runner = struct {
 
     /// A user's shell line runs at most as long as the bash tool's longest time limit.
     const COMMAND_TIMEOUT_S: u32 = bash_tool.TIMEOUT_S_MAX;
+    /// The most bytes of shell lines that wait for the next turn: a few lines at the bash
+    /// tool's cap.
+    const COMMAND_CONTEXT_BYTES_MAX: u32 = 4 * @import("../harness/cap.zig").CAP;
+    /// The head of each shell line in the next prompt.
+    pub const COMMAND_CONTEXT_HEAD = "[the user ran a shell line]\n$ ";
     /// The output of a shell line whose card the user denied.
     pub const COMMAND_DENIED = "the user denied it";
 
@@ -700,6 +708,7 @@ pub const Runner = struct {
         runner.writer.close();
         runner.project_db.close();
         runner.queue.deinit(runner.gpa);
+        runner.command_context.deinit(runner.gpa);
         runner.turn.deinit(runner.gpa);
         runner.message_id.deinit(runner.gpa);
         runner.message_text.deinit(runner.gpa);
@@ -1129,7 +1138,11 @@ pub const Runner = struct {
         try runner.publish_busy();
         _ = try runner.publish_queue(arena_state.allocator());
         try runner.publish_user_item(user_id, text, mode, author);
-        try runner.agent.prompt(text);
+        if (runner.command_context.items.len == 0) return runner.agent.prompt(text);
+        // The model sees the user's shell lines first, in the user message; the user item
+        // keeps the user's own text.
+        defer runner.command_context.clearRetainingCapacity();
+        try runner.agent.prompt(try std.mem.concat(arena_state.allocator(), u8, &.{ runner.command_context.items, text }));
     }
 
     /// Ends the running turn. `drain`: the first queued prompt starts the next turn.
@@ -2015,7 +2028,25 @@ pub const Runner = struct {
     fn finish_command(runner: *Runner, status: protocol.ItemStatus, output: []const u8, exit: ?i64) !void {
         defer runner.drop_command();
         if (runner.user_command.?.bypass) runner.audit_bypass(exit);
+        try runner.keep_command_context(output);
         try runner.publish_command_item(.@"item.completed", status, output, exit);
+    }
+
+    /// Keeps the ended line for the next turn's prompt, unless it has `exclude`. A line past
+    /// COMMAND_CONTEXT_BYTES_MAX is left out.
+    fn keep_command_context(runner: *Runner, output: []const u8) !void {
+        const command = &runner.user_command.?;
+        if (command.exclude) return;
+        const context = &runner.command_context;
+        const size = COMMAND_CONTEXT_HEAD.len + command.command.len + output.len + 3;
+        if (context.items.len + size > COMMAND_CONTEXT_BYTES_MAX) return;
+        try context.ensureUnusedCapacity(runner.gpa, size);
+        context.appendSliceAssumeCapacity(COMMAND_CONTEXT_HEAD);
+        context.appendSliceAssumeCapacity(command.command);
+        context.appendAssumeCapacity('\n');
+        context.appendSliceAssumeCapacity(output);
+        if (output.len > 0 and output[output.len - 1] != '\n') context.appendAssumeCapacity('\n');
+        context.appendAssumeCapacity('\n');
     }
 
     /// Best effort, as every audit write: a lost row loses nothing else.

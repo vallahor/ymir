@@ -1673,6 +1673,37 @@ test "runner: a !! shell line runs with no policy check, has x-ymir/bypass and w
     try testing.expect(!try statement.step());
 }
 
+test "runner: the next turn's prompt has each ended shell line first, but not one with exclude" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .full);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    testing.allocator.free(try exec(fixture, &runner, 1, "echo seen"));
+    try wait_command(&runner);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"command/exec\",\"params\":{\"session\":\"s_1\",\"command\":\"echo hidden\",\"exclude\":true}}");
+    try wait_command(&runner);
+    testing.allocator.free(try fixture.take());
+    try start_turn(&runner, 3);
+    const turn = try fixture.take();
+    defer testing.allocator.free(turn);
+    // The fake agent replies with the prompt it got; the user item keeps only "go".
+    try testing.expect(count(turn, "fake reply: [the user ran a shell line]\\n$ echo seen\\nseen\\n\\ngo") >= 1);
+    try testing.expectEqual(@as(usize, 0), count(turn, "hidden"));
+    try testing.expectEqual(@as(usize, 2), count(turn, "\"data\":{\"text\":\"go\",\"mode\":\"steer\""));
+    // The lines go to one turn only.
+    try start_turn(&runner, 4);
+    const next = try fixture.take();
+    defer testing.allocator.free(next);
+    try testing.expectEqual(@as(usize, 0), count(next, "echo seen"));
+}
+
 test "runner: a !! shell line from a shared client gets forbidden; nothing runs" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
