@@ -22,6 +22,7 @@ const files = @import("../harness/files.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const agent_tool = @import("../codemode/agent_tool.zig");
 const codemode_module = @import("../codemode/codemode.zig");
+const description = @import("../codemode/description.zig");
 const InstallTools = @import("../syntax/install_tools.zig").InstallTools;
 const net = @import("../sandbox/net.zig");
 const tooling = @import("../codemode/tooling.zig");
@@ -259,14 +260,35 @@ pub const SessionCatalog = struct {
         return tooling.section(arena, file_types, session.probe.probe());
     }
 
+    /// The codemode description of `options` in the agent's schemas from now on, with the LSP
+    /// and tree-sitter lines of the file types `tooling_block` listed against the probe now.
+    pub fn describe(session: *SessionCatalog, options: description.Options) Allocator.Error!void {
+        const file_types = session.file_types orelse &.{};
+        var full = options;
+        full.lsp = tooling.covers_any(file_types, session.probe.probe(), .lsp);
+        full.tree_sitter = tooling.covers_any(file_types, session.probe.probe(), .tree_sitter);
+        return session.agent_tools.describe(full);
+    }
+
+    /// The codemode preference of a settings change: the next request sends the descriptions
+    /// built with it, and the pin adopts them. Any thread.
+    pub fn set_preferred(session: *SessionCatalog, preferred: bool) void {
+        session.agent_tools.set_preferred(preferred);
+    }
+
     /// The tooling recheck of the agent: the listed file types against the probe now.
     pub fn tooling_source(session: *SessionCatalog) tooling.Source {
         return .{ .context = session, .block = tooling_again };
     }
 
+    /// The block now; the codemode description follows the tooling too. The pin keeps the one
+    /// it sent; the notice names the lines it lacks (tooling.Block.notice).
     fn tooling_again(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
         const session: *SessionCatalog = @ptrCast(@alignCast(context));
-        return tooling.section(arena, session.file_types orelse &.{}, session.probe.probe());
+        const file_types = session.file_types orelse &.{};
+        const probe = session.probe.probe();
+        try session.agent_tools.retool(tooling.covers_any(file_types, probe, .lsp), tooling.covers_any(file_types, probe, .tree_sitter));
+        return tooling.section(arena, file_types, probe);
     }
 };
 
@@ -355,11 +377,22 @@ const AgentTools = struct {
     memory: std.heap.ArenaAllocator,
     /// The host generation `schemas` was made from; null: not made from the host yet.
     generation: ?u32 = null,
+    /// The codemode description of `describe`; "": codemode's own text.
+    codemode_text: []const u8 = "",
+    /// Bash's description ends with the preference line (`describe`).
+    bash_preferred: bool = false,
+    /// The options of the last `describe`; null: not described (codemode's own text).
+    options: ?description.Options = null,
+    /// The preference a settings change asks for (`set_preferred`): 0 none, 1 off, 2 on. The
+    /// next schema read on the agent's thread builds the descriptions with it.
+    preferred_next: std.atomic.Value(u8) = .init(0),
+    /// Holds `codemode_text`.
+    texts: std.heap.ArenaAllocator,
 
     const VTABLE: Tools.VTable = .{ .schemas = schemas_of, .lane = lane, .run = run, .stream = stream };
 
     fn init(gpa: Allocator, mcp_set: *mcp.tools.Set, codemode: *agent_tool.AgentTool, host: ?*plugin_host.Host) Allocator.Error!AgentTools {
-        var out: AgentTools = .{ .gpa = gpa, .inner = mcp_set.tools(), .mcp_count = mcp_set.entries.len, .codemode = codemode, .host = host, .memory = .init(gpa) };
+        var out: AgentTools = .{ .gpa = gpa, .inner = mcp_set.tools(), .mcp_count = mcp_set.entries.len, .codemode = codemode, .host = host, .memory = .init(gpa), .texts = .init(gpa) };
         errdefer out.memory.deinit();
         try out.make_schemas(&.{});
         return out;
@@ -368,7 +401,61 @@ const AgentTools = struct {
     fn deinit(agent_tools: *AgentTools, gpa: Allocator) void {
         assert(agent_tools.gpa.ptr == gpa.ptr);
         agent_tools.memory.deinit();
+        agent_tools.texts.deinit();
         agent_tools.* = undefined;
+    }
+
+    /// The schemas from now on: codemode's description is the one of `options` (docs 03b
+    /// section 1), and bash's ends with the preference line when the preference is on.
+    fn describe(agent_tools: *AgentTools, options: description.Options) Allocator.Error!void {
+        var next: std.heap.ArenaAllocator = .init(agent_tools.gpa);
+        errdefer next.deinit();
+        const previous_text = agent_tools.codemode_text;
+        const previous_preferred = agent_tools.bash_preferred;
+        agent_tools.codemode_text = try description.build(next.allocator(), options);
+        agent_tools.bash_preferred = options.preferred;
+        errdefer {
+            agent_tools.codemode_text = previous_text;
+            agent_tools.bash_preferred = previous_preferred;
+        }
+        if (agent_tools.host) |host| {
+            host.mutex.lockUncancelable(host.io);
+            defer host.mutex.unlock(host.io);
+            try agent_tools.make_schemas(host.tool_entries());
+            agent_tools.generation = host.registry.generation;
+        } else try agent_tools.make_schemas(&.{});
+        agent_tools.texts.deinit();
+        agent_tools.texts = next;
+        agent_tools.options = options;
+    }
+
+    /// The preference in force from the next request: any thread.
+    fn set_preferred(agent_tools: *AgentTools, preferred: bool) void {
+        agent_tools.preferred_next.store(if (preferred) 2 else 1, .release);
+    }
+
+    /// The descriptions with the LSP and tree-sitter lines of the tooling now; the same
+    /// descriptions when it did not change. The agent's thread only.
+    fn retool(agent_tools: *AgentTools, lsp: bool, tree_sitter: bool) Allocator.Error!void {
+        var next = agent_tools.options orelse return;
+        if (next.lsp == lsp and next.tree_sitter == tree_sitter) return;
+        next.lsp = lsp;
+        next.tree_sitter = tree_sitter;
+        try agent_tools.describe(next);
+    }
+
+    /// The descriptions with the preference a settings change asked for. Out of memory keeps
+    /// the old descriptions: the next request tries again.
+    fn follow_preference(agent_tools: *AgentTools) void {
+        var next = agent_tools.options orelse return;
+        const wanted = switch (agent_tools.preferred_next.load(.acquire)) {
+            0 => return,
+            1 => false,
+            else => true,
+        };
+        if (next.preferred == wanted) return;
+        next.preferred = wanted;
+        agent_tools.describe(next) catch {};
     }
 
     /// The harness schemas, the plugin tools of `entries`, the MCP schemas, then codemode's.
@@ -384,6 +471,9 @@ const AgentTools = struct {
         const room = @as(usize, prompt.PIN_TOOLS_MAX) -| (inner.len + last.len);
         var out: std.ArrayList(types.ToolSchema) = try .initCapacity(arena, inner.len + @min(entries.len, room) + last.len);
         out.appendSliceAssumeCapacity(inner[0..mcp_at]);
+        if (agent_tools.bash_preferred) for (out.items) |*schema| {
+            if (harness_catalog.kind_of(schema.name) == .bash) schema.description = try std.fmt.allocPrint(arena, "{s} {s}", .{ schema.description, description.BASH_PREFERENCE });
+        };
         var plugin_tools: usize = 0;
         for (entries) |entry| {
             if (entry.descriptor != .tool) continue;
@@ -398,6 +488,8 @@ const AgentTools = struct {
         }
         out.appendSliceAssumeCapacity(inner[mcp_at..]);
         out.appendSliceAssumeCapacity(last);
+        assert(last.len == 1);
+        if (agent_tools.codemode_text.len > 0) out.items[out.items.len - 1].description = agent_tools.codemode_text;
         errdefer comptime unreachable;
         agent_tools.memory.deinit();
         agent_tools.memory = next;
@@ -410,6 +502,7 @@ const AgentTools = struct {
 
     fn schemas_of(context: *anyopaque) []const types.ToolSchema {
         const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
+        agent_tools.follow_preference();
         const host = agent_tools.host orelse return agent_tools.schemas;
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
@@ -1041,6 +1134,95 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     try host.set(arena, "demo", .disable, null);
     try host.reload(arena, null);
     try testing.expectEqualStrings("codemode ", try schema_names(arena, tools.schemas()));
+}
+
+/// The schemas the agent sends after `describe(options)`, with the project lines of a
+/// `.ymir/notes.json`: bash's description and codemode's equal the expected bytes.
+fn expect_described(options: description.Options, expected: []const u8) !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = description.NOTES_FILE, .data =
+        \\{"codemode": ["zig build check -> check{}", "rg PATTERN src -> tools.grep{pattern=\"PATTERN\",path=\"src\"}"]}
+    });
+    var with_lines = options;
+    with_lines.project_lines = try description.project_lines(arena, testing.io, try tmp.dir.realPathFileAlloc(testing.io, ".", arena));
+    var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
+    defer echo.arena.deinit();
+    var codemode: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = echo.catalog() };
+    defer codemode.deinit();
+    var set: mcp.tools.Set = .{ .inner = Tools.none, .schemas = &.{.{ .name = "bash", .description = "Runs a command.", .schema = "{}" }}, .entries = &.{}, .refused = &.{} };
+    var agent_tools: AgentTools = try .init(testing.allocator, &set, &codemode, null);
+    defer agent_tools.deinit(testing.allocator);
+    try testing.expectEqualStrings(agent_tool.DESCRIPTION, agent_tools.tools().schemas()[1].description);
+    try agent_tools.describe(with_lines);
+    const sent = agent_tools.tools().schemas();
+    try testing.expectEqualStrings("bash codemode ", try schema_names(arena, sent));
+    try testing.expectEqualStrings(if (options.preferred) "Runs a command. " ++ description.BASH_PREFERENCE else "Runs a command.", sent[0].description);
+    try testing.expectEqualStrings(expected, sent[1].description);
+}
+
+test "session catalog: the codemode description of the main form equals the testdata" {
+    try expect_described(.{ .form = .main, .tree_sitter = true }, @embedFile("../codemode/testdata/description_main.txt"));
+}
+
+test "session catalog: the codemode description of the supervisor form equals the main testdata" {
+    try expect_described(.{ .form = .supervisor, .tree_sitter = true }, @embedFile("../codemode/testdata/description_main.txt"));
+}
+
+test "session catalog: the codemode description of a worker that files a report equals the testdata" {
+    try expect_described(.{ .form = .worker, .tree_sitter = true, .report = true }, @embedFile("../codemode/testdata/description_worker.txt"));
+}
+
+test "session catalog: the codemode description of a worker with no report equals the oracle testdata" {
+    try expect_described(.{ .form = .worker, .tree_sitter = true }, @embedFile("../codemode/testdata/description_oracle.txt"));
+}
+
+test "session catalog: the codemode description of the oracle form equals the testdata" {
+    try expect_described(.{ .form = .oracle, .tree_sitter = true }, @embedFile("../codemode/testdata/description_oracle.txt"));
+}
+
+test "session catalog: the preference off leaves bash's description and drops codemode's first line" {
+    const main = @embedFile("../codemode/testdata/description_main.txt");
+    try expect_described(.{ .form = .main, .preferred = false, .tree_sitter = true }, main[std.mem.findScalar(u8, main, '\n').? + 1 ..]);
+}
+
+test "session catalog: a settings change of the preference and a tooling change rebuild the descriptions" {
+    const main = @embedFile("../codemode/testdata/description_main.txt");
+    var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
+    defer echo.arena.deinit();
+    var codemode: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = echo.catalog() };
+    defer codemode.deinit();
+    var set: mcp.tools.Set = .{ .inner = Tools.none, .schemas = &.{.{ .name = "bash", .description = "Runs a command.", .schema = "{}" }}, .entries = &.{}, .refused = &.{} };
+    var agent_tools: AgentTools = try .init(testing.allocator, &set, &codemode, null);
+    defer agent_tools.deinit(testing.allocator);
+    // Not described yet: a retool and a preference change keep codemode's own text.
+    try agent_tools.retool(true, true);
+    agent_tools.set_preferred(false);
+    try testing.expectEqualStrings(agent_tool.DESCRIPTION, agent_tools.tools().schemas()[1].description);
+    agent_tools.preferred_next.store(0, .release);
+    try agent_tools.describe(.{ .form = .main, .tree_sitter = true });
+    const without_lines = try std.mem.replaceOwned(u8, testing.allocator, main, "\nShell to codemode in this project:\n  zig build check -> check{}\n  rg PATTERN src -> tools.grep{pattern=\"PATTERN\",path=\"src\"}", "");
+    defer testing.allocator.free(without_lines);
+    try testing.expectEqualStrings(without_lines, agent_tools.tools().schemas()[1].description);
+    // The preference off: the next schema read drops the head and bash's line.
+    agent_tools.set_preferred(false);
+    var sent = agent_tools.tools().schemas();
+    try testing.expectEqualStrings("Runs a command.", sent[0].description);
+    try testing.expectEqualStrings(without_lines[std.mem.findScalar(u8, without_lines, '\n').? + 1 ..], sent[1].description);
+    // On again: both come back.
+    agent_tools.set_preferred(true);
+    sent = agent_tools.tools().schemas();
+    try testing.expectEqualStrings("Runs a command. " ++ description.BASH_PREFERENCE, sent[0].description);
+    try testing.expectEqualStrings(without_lines, sent[1].description);
+    // The tooling: no grammar covers a type now, an LSP server does.
+    try agent_tools.retool(true, false);
+    sent = agent_tools.tools().schemas();
+    try testing.expect(std.mem.find(u8, sent[1].description, description.TS_LINE) == null);
+    try testing.expect(std.mem.find(u8, sent[1].description, description.LSP_LINE) != null);
 }
 
 test "session catalog: every native tool is a fields tool; another tool is not" {

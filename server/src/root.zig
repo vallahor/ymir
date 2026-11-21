@@ -175,6 +175,7 @@ test {
     _ = @import("codemode/test_report.zig");
     _ = @import("codemode/test_parsers.zig");
     _ = @import("codemode/lua_parsers.zig");
+    _ = @import("codemode/description.zig");
     _ = @import("scout/line_finder.zig");
     _ = @import("syntax/grammars.zig");
     _ = @import("syntax/tree_finder.zig");

@@ -505,12 +505,17 @@ pub const Native = struct {
         try native.set_tooling_block(try source.block(source.context, arena));
     }
 
-    /// A tooling block the model does not know yet: one notice, stored as the policy's is.
-    fn tooling_notice(native: *Native, arena: Allocator) TurnError!void {
+    /// A tooling block the model does not know yet: one notice, stored as the policy's is. The
+    /// notice names the codemode lines that the pinned codemode description lacks.
+    fn tooling_notice(native: *Native, arena: Allocator, pin: *const prompt.Pin) TurnError!void {
+        var sent: []const u8 = "";
+        for (pin.tools) |tool| {
+            if (std.mem.eql(u8, tool.name, "codemode")) sent = tool.description;
+        }
         const change = change: {
             native.lock();
             defer native.unlock();
-            break :change try native.tooling.notice(arena, native.gpa);
+            break :change try native.tooling.notice(arena, native.gpa, sent);
         } orelse return;
         try native.save(false);
         try native.append_user_text(change);
@@ -804,12 +809,15 @@ pub const Native = struct {
         }
         var tail: Writer.Allocating = .init(arena);
         prompt.write_tail(&tail.writer, native.config.parts) catch return error.OutOfMemory;
+        // The tools give their descriptions of now: the preference and the tooling in force.
+        const schemas = native.tools.schemas();
         const fresh: prompt.Prefix = .{
             .model = native.config.model,
             .user = prompt.user_digest(native.config.parts),
             .head = native.config.head,
             .tail = tail.written(),
-            .tools = native.tools.schemas(),
+            .tools = schemas,
+            .preferred = prompt.preferred_of(schemas),
         };
         const since: ?i64 = if (native.last_request_ms) |last| native.clock.wall_ms() - last else null;
         const held: ?*const prompt.Pin = if (native.pin) |*pin| pin else null;
@@ -878,7 +886,7 @@ pub const Native = struct {
         try native.save(false);
         native.capture_row.store(native.last_row, .release);
         try native.policy_notice(arena);
-        try native.tooling_notice(arena);
+        try native.tooling_notice(arena, pin);
         const sent = try native.request_of(arena, pin);
         try native.keep_payload(arena, &sent);
         var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
