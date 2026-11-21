@@ -126,7 +126,7 @@ const Desk = struct {
         return .{ .context = desk, .call = call };
     }
 
-    fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8) Allocator.Error!Result {
+    fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8, _: *const std.atomic.Value(bool)) Allocator.Error!Result {
         const desk: *Desk = @ptrCast(@alignCast(context));
         desk.seen = try std.fmt.allocPrint(desk.arena, "{s} {s}", .{ @tagName(helper), args_json });
         if (helper == .claim) {

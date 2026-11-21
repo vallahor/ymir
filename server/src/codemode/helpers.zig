@@ -172,7 +172,8 @@ pub fn helper_of(name: []const u8) ?Helper {
 /// one (no project coordination) raises "not available in this server yet" for each helper.
 pub const Coordination = struct {
     context: *anyopaque,
-    call: *const fn (context: *anyopaque, arena: Allocator, helper: Helper, args_json: []const u8) Allocator.Error!catalog_module.Result,
+    /// `stop` is the codemode run's stop: a call that waits (wait{}) ends when it is set.
+    call: *const fn (context: *anyopaque, arena: Allocator, helper: Helper, args_json: []const u8, stop: *const std.atomic.Value(bool)) Allocator.Error!catalog_module.Result,
 };
 
 // ---- the native helpers

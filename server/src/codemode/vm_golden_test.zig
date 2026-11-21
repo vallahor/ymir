@@ -102,7 +102,7 @@ const Desk = struct {
         return .{ .context = desk, .call = call };
     }
 
-    fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8) Allocator.Error!Result {
+    fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8, _: *const std.atomic.Value(bool)) Allocator.Error!Result {
         _ = arena;
         const desk: *Desk = @ptrCast(@alignCast(context));
         try desk.fake.calls.print(desk.fake.arena, "{s} {s}\n", .{ @tagName(helper), args_json });

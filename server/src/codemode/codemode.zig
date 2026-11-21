@@ -603,7 +603,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     var fields = try helpers.coordination_fields(ev, helper, lib.arg(args, 0));
     if (helper == .claim) fields = try helpers.claim_args(ev, fields) orelse return eval.throw_at_caller(ev, helpers.CLAIM_USAGE);
     const args_json = if (fields.kind == .nil) "{}" else try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, fields, 0)}));
-    const result = try link.call(link.context, ev.arena, helper, args_json);
+    const result = try link.call(link.context, ev.arena, helper, args_json, runner.options.stop);
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     if (result.failed) return eval.throw_at_caller(ev, result.text);
     if (helper == .claim) return claim_result(ev, result);

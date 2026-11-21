@@ -105,7 +105,7 @@ pub const Coordination = struct {
         return .{ .context = coordination, .call = helper_call };
     }
 
-    fn helper_call(context: *anyopaque, arena: Allocator, helper: helpers_module.Helper, args_json: []const u8) Allocator.Error!catalog_module.Result {
+    fn helper_call(context: *anyopaque, arena: Allocator, helper: helpers_module.Helper, args_json: []const u8, stop: *const std.atomic.Value(bool)) Allocator.Error!catalog_module.Result {
         const coordination: *Coordination = @ptrCast(@alignCast(context));
         return switch (helper) {
             .claim => coordination.claim(arena, args_json),
@@ -114,7 +114,7 @@ pub const Coordination = struct {
             .plan => coordination.plan(arena, args_json),
             .close => coordination.close(arena, args_json),
             .review => coordination.review(arena, args_json),
-            .wait => coordination.wait_helper(arena, args_json),
+            .wait => coordination.wait_helper(arena, args_json, stop),
             .query => coordination.query(arena, args_json),
             .me, .parent, .children, .siblings => coordination.runs_of(arena, helper),
             .worker => coordination.worker(arena, args_json),
@@ -384,7 +384,9 @@ pub const Coordination = struct {
     /// ends the wait: `notice` says so and the later runs get their state without a wait.
     /// wait{mail=true, seconds?, call?} or no ids: the first mail (or the reply to call
     /// `call`), taken; when none comes in time, its outcome is timeout: nil and the text.
-    fn wait_helper(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
+    /// A stop of the codemode run (the user's Stop, the script time limit) ends the wait
+    /// within one slice.
+    fn wait_helper(coordination: *Coordination, arena: Allocator, args_json: []const u8, stop: *const std.atomic.Value(bool)) Allocator.Error!catalog_module.Result {
         const args = parse_args(WaitArgs, arena, args_json) catch |err| return bad_args(arena, .wait, err);
         const seconds = args.seconds orelse args.timeout;
         const wait_ms: i64 = if (seconds) |s| @intFromFloat(@max(0, @min(s, 24 * 3600)) * 1000) else WAIT_DEFAULT_MS;
@@ -393,7 +395,7 @@ pub const Coordination = struct {
             .string => &.{given},
             else => return .{ .text = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}", .failed = true },
         } else &.{};
-        if (args.mail or ids.len == 0) return coordination.wait_mail(arena, args.call, wait_ms) catch |err| failed(arena, "wait", err);
+        if (args.mail or ids.len == 0) return coordination.wait_mail(arena, args.call, wait_ms, stop) catch |err| failed(arena, "wait", err);
         var out: std.Io.Writer.Allocating = .init(arena);
         var text: std.Io.Writer.Allocating = .init(arena);
         var notice: []const u8 = "";
@@ -403,7 +405,7 @@ pub const Coordination = struct {
                 .string => |s| s,
                 else => return .{ .text = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}", .failed = true },
             };
-            const ended = coordination.wait_run(arena, id, if (notice.len == 0) wait_ms else 0, &notice) catch |err| return failed(arena, "wait", err);
+            const ended = coordination.wait_run(arena, id, if (notice.len == 0) wait_ms else 0, &notice, stop) catch |err| return failed(arena, "wait", err);
             if (index > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
             std.json.Stringify.value(id, .{}, &out.writer) catch return error.OutOfMemory;
             out.writer.writeByte(':') catch return error.OutOfMemory;
@@ -866,8 +868,8 @@ pub const Coordination = struct {
     const RunState = struct { id: []const u8, state: []const u8, text: []const u8 };
 
     /// Waits up to `wait_ms` for run `name` (an id, or the name of the caller's child) to
-    /// end; mail for the caller sets `notice` and ends the wait.
-    fn wait_run(coordination: *Coordination, arena: Allocator, name: []const u8, wait_ms: i64, notice: *[]const u8) !RunState {
+    /// end; mail for the caller sets `notice` and ends the wait. A stop ends it too.
+    fn wait_run(coordination: *Coordination, arena: Allocator, name: []const u8, wait_ms: i64, notice: *[]const u8, stop: *const std.atomic.Value(bool)) !RunState {
         const deadline = coordination.clock.wall_ms() + wait_ms;
         while (true) {
             const found = try coordination.run_state(arena, name);
@@ -879,7 +881,7 @@ pub const Coordination = struct {
                 return found;
             }
             const left = deadline - coordination.clock.wall_ms();
-            if (left <= 0) return found;
+            if (left <= 0 or stop.load(.acquire)) return found;
             _ = coordination.bell.wait(coordination.io, @min(left, WAIT_SLICE_MS));
         }
     }
@@ -900,8 +902,9 @@ pub const Coordination = struct {
         };
     }
 
-    /// The first mail of the caller (or the reply to call `call`) within `wait_ms`, taken.
-    fn wait_mail(coordination: *Coordination, arena: Allocator, call: i64, wait_ms: i64) !catalog_module.Result {
+    /// The first mail of the caller (or the reply to call `call`) within `wait_ms`, taken. A
+    /// stop ends the wait with no mail taken.
+    fn wait_mail(coordination: *Coordination, arena: Allocator, call: i64, wait_ms: i64, stop: *const std.atomic.Value(bool)) !catalog_module.Result {
         const gpa = coordination.gpa;
         const deadline = coordination.clock.wall_ms() + wait_ms;
         while (true) {
@@ -919,6 +922,7 @@ pub const Coordination = struct {
                 got.write_prompt(&text.writer) catch return error.OutOfMemory;
                 return .{ .text = text.written() };
             }
+            if (stop.load(.acquire)) return .{ .text = "wait: stopped", .failed = true };
             const left = deadline - coordination.clock.wall_ms();
             if (left <= 0) break;
             _ = coordination.bell.wait(coordination.io, @min(left, WAIT_SLICE_MS));
@@ -1140,3 +1144,42 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     try testing.expect(std.mem.find(u8, run.policy, "exec rm *") != null);
     try testing.expect(std.mem.find(u8, run.policy, "exec git push *") != null);
 }
+
+test "runner coordination: a stop ends wait{} at once" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.fmt.bufPrintSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.fmt.bufPrintSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+    var system_clock: clock_module.SystemClock = .init(io);
+    const clock = system_clock.clock();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock, .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_w", .session = "s_1", .cwd = "/p", .policy = "" },
+    });
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{ .id = "yw_c", .parent = "yw_w", .state = .running }, "s_1", null);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var stop: std.atomic.Value(bool) = .init(true);
+
+    // A mail wait of an hour: the stop ends it before the first bell slice.
+    const started = clock.wall_ms();
+    const mail = try Coordination.helper_call(&coordination, arena.allocator(), .wait, "{\"mail\":true,\"seconds\":3600}", &stop);
+    try testing.expect(clock.wall_ms() - started < Coordination.WAIT_SLICE_MS);
+    try testing.expect(mail.failed);
+    try testing.expectEqualStrings("wait: stopped", mail.text);
+
+    // A run wait of an hour on a running child: the stop ends it with the child's state.
+    const run_started = clock.wall_ms();
+    const run_wait = try Coordination.helper_call(&coordination, arena.allocator(), .wait, "{\"ids\":[\"yw_c\"],\"seconds\":3600}", &stop);
+    try testing.expect(clock.wall_ms() - run_started < Coordination.WAIT_SLICE_MS);
+    try testing.expectEqualStrings("yw_c running\n", run_wait.text);
+}
+
