@@ -22,6 +22,21 @@ description: Zig version, std APIs and build commands of this repository. Load i
 - Renamed: `std.mem.find` (not `indexOf`), `std.fmt.bufPrintSentinel(buf, fmt, args, 0)` (not `bufPrintZ`).
 - A `const` that mixes with runtime values in an expression needs a type (`const FLAG: c_int = 1;`).
 
+## Comptime
+
+- Rule: use comptime where it removes run-time work or repeated code that must stay in step; no cleverness that
+  hides control flow. Details and compiled examples: the `zig-lang` skill, `references/comptime.md`.
+- A closed set of strings is an enum (AGENTS.md). Decode at the edge with `std.meta.stringToEnum` (tags are the
+  names, `@"session/read"` is a valid tag) or a `std.StaticStringMap(E).initComptime` (aliases, other names);
+  unknown text is an error. Encode with `@tagName` or a `std.EnumArray(E, []const u8)`.
+- Good examples here: `server/src/wire/methods.zig` (comptime `StaticStringMap`), `server/src/wire/codec.zig`
+  (codec driven by `@typeInfo`, enums decoded with `stringToEnum`).
+- To fix: `std.mem.eql(u8, x, "literal")` on a closed set past the edge (word lists in `policy/bash.zig`, JSON keys
+  in `providers/anthropic.zig`, `agent/transcript.zig`, `settings/layers.zig`, tool names). Key to struct field:
+  `stringToEnum(std.meta.FieldEnum(T), key)` and `switch` with `inline else`, not an `inline for` of compares.
+- Dispatch on a method or tool enum with `switch`; `inline else` + `@field(Handlers, @tagName(tag))` when every
+  arm is the same call shape.
+
 ## C libraries
 
 - SQLite: on macOS the system library (`linkSystemLibrary("sqlite3")`); on Linux and Windows the official
