@@ -343,6 +343,9 @@ fn lua_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     if (call.calls >= call.plugin.calls_max) {
         return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "ymir.call: {d} calls, the limit of one plugin call", .{call.calls}));
     }
+    if (std.mem.eql(u8, call.operation, "register")) {
+        return eval.throw_at_caller(ev, "ymir.call: registration only describes; a harness call belongs to an operation");
+    }
     call.calls += 1;
     try eval.check_stop(ev, 0);
     const name = try ev.arena.dupe(u8, value.as_str(&ev.o, name_value));

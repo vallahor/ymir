@@ -1,0 +1,240 @@
+//! The custom-wire examples, Lua and native, driven by the Zig custom-wire runner: the same
+//! NDJSON bytes give the same events, and every invalid record fails closed.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const build_options = @import("build_options");
+const custom_wire = @import("custom_wire.zig");
+const lua_plugin = @import("lua_plugin.zig");
+const native_plugin = @import("native_plugin.zig");
+const descriptor = @import("descriptor.zig");
+const invoke_module = @import("invoke.zig");
+
+const testing = std.testing;
+const Runtime = enum { lua, native };
+
+/// One loaded example of either runtime.
+const Fixture = struct {
+    arena: std.heap.ArenaAllocator,
+    runtime: Runtime,
+    lua: lua_plugin.LuaPlugin = undefined,
+    native: native_plugin.NativePlugin = undefined,
+
+    fn init(fixture: *Fixture, runtime: Runtime, config: []const u8) !void {
+        fixture.* = .{ .arena = .init(testing.allocator), .runtime = runtime };
+        errdefer fixture.arena.deinit();
+        const scratch = fixture.arena.allocator();
+        const why = switch (runtime) {
+            .lua => try fixture.lua.load(testing.allocator, scratch, "plugin.lua", @embedFile("custom_wire_lua"), config, null),
+            .native => try fixture.native.load(testing.allocator, scratch, build_options.custom_wire_native, config),
+        };
+        if (why) |text| {
+            std.debug.print("{s}\n", .{text});
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    fn deinit(fixture: *Fixture) void {
+        switch (fixture.runtime) {
+            .lua => fixture.lua.deinit(),
+            .native => fixture.native.deinit(),
+        }
+        fixture.arena.deinit();
+    }
+
+    fn plugin(fixture: *Fixture) invoke_module.Plugin {
+        return switch (fixture.runtime) {
+            .lua => fixture.lua.as_plugin(),
+            .native => fixture.native.as_plugin(),
+        };
+    }
+};
+
+/// The events of `bytes` as lines, or "failed: WHY".
+fn stream_text(runtime: Runtime, bytes: []const []const u8) ![]u8 {
+    var fixture: Fixture = undefined;
+    try fixture.init(runtime, "{}");
+    defer fixture.deinit();
+    const arena = fixture.arena.allocator();
+    var stream: custom_wire.Stream = try .init(testing.allocator, fixture.plugin(), "custom-wire", .ndjson, &.{"lookup"});
+    defer stream.deinit();
+    var events: std.ArrayList(@import("../providers/types.zig").Event) = .empty;
+    var failure: ?[]const u8 = null;
+    for (bytes) |chunk| {
+        failure = try stream.push(arena, chunk, &events);
+        if (failure != null) break;
+    }
+    if (failure == null) failure = try stream.finish(arena, &events);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    errdefer out.deinit();
+    for (events.items) |event| try out.writer.print("{f}\n", .{event});
+    if (failure) |why| try out.writer.print("failed: {s}\n", .{why});
+    return out.toOwnedSlice();
+}
+
+const GOOD = [_][]const u8{
+    "{\"kind\":\"thinking\",\"value\":\"Considering.\"}\n{\"kind\":\"text\",\"val",
+    "ue\":\"Hello\"}\n{\"kind\":\"usage\",\"input\":12,\"output\":3}\n",
+    "{\"kind\":\"tool\",\"id\":\"call-1\",\"name\":\"lookup\",\"arguments\":{\"query\":\"x\"}}\n{\"kind\":\"done\"}",
+};
+
+const GOOD_EVENTS =
+    \\thinking_delta "Considering."
+    \\text_delta "Hello"
+    \\usage input=12 output=3 cache_read=0 cache_write=0 cache_write_1h=0
+    \\tool_start 0 "call-1" "lookup"
+    \\tool_args_delta 0 "{\"query\":\"x\"}"
+    \\stop tool_use
+    \\
+;
+
+fn expect_stream(runtime: Runtime, expected: []const u8, bytes: []const []const u8) !void {
+    const text = try stream_text(runtime, bytes);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(expected, text);
+}
+
+fn expect_failure(runtime: Runtime, bytes: []const []const u8) !void {
+    const text = try stream_text(runtime, bytes);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.find(u8, text, "failed: ") != null);
+}
+
+fn register_text(runtime: Runtime, config: []const u8) ![]u8 {
+    var fixture: Fixture = undefined;
+    try fixture.init(runtime, config);
+    defer fixture.deinit();
+    const arena = fixture.arena.allocator();
+    const outcome = try fixture.plugin().invoke(arena, "register", "{}");
+    const parsed = try descriptor.parse_batch(arena, outcome.text);
+    const provider = parsed.descriptors[0].provider;
+    return std.fmt.allocPrint(testing.allocator, "{s} {t} {t} {s} {s}", .{ provider.id, provider.wire, provider.framing, provider.base, provider.models[0].id });
+}
+
+fn expect_register(runtime: Runtime) !void {
+    const text = try register_text(runtime, "{\"base\":\"http://127.0.0.1:9/x\"}");
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("custom-wire custom ndjson http://127.0.0.1:9/x custom-chat", text);
+}
+
+const REQUEST_INPUT =
+    \\{"version":1,"base":"http://h/infer","model":"custom-chat","credential":"","system":"Be brief.",
+    \\ "messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}],"tools":[],"max_tokens":100,"thinking":"off"}
+;
+
+fn request_text(runtime: Runtime, input: []const u8) ![]u8 {
+    var fixture: Fixture = undefined;
+    try fixture.init(runtime, "{}");
+    defer fixture.deinit();
+    const arena = fixture.arena.allocator();
+    return switch (try custom_wire.request(arena, fixture.plugin(), "custom-wire", input)) {
+        .request => |request| std.fmt.allocPrint(testing.allocator, "{s} {s}: {s}", .{ request.url, request.headers[1].name, request.headers[1].value }),
+        .failed => |why| std.fmt.allocPrint(testing.allocator, "failed: {s}", .{why}),
+    };
+}
+
+fn expect_request(runtime: Runtime) !void {
+    const text = try request_text(runtime, REQUEST_INPUT);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("http://h/infer Accept: application/x-ndjson", text);
+}
+
+fn expect_request_refused(runtime: Runtime) !void {
+    const input = "{\"version\":1,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\"}]}],\"tools\":[]}";
+    const text = try request_text(runtime, input);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.startsWith(u8, text, "failed: "));
+}
+
+fn expect_unsupported(runtime: Runtime) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(runtime, "{}");
+    defer fixture.deinit();
+    const outcome = try fixture.plugin().invoke(fixture.arena.allocator(), "provider.custom-wire.response", "{}");
+    try testing.expect(outcome.is_error);
+}
+
+test "custom wire lua: the example registers its provider" {
+    try expect_register(.lua);
+}
+test "custom wire native: the example registers its provider" {
+    try expect_register(.native);
+}
+test "custom wire lua: the request goes to the base with the NDJSON accept header" {
+    try expect_request(.lua);
+}
+test "custom wire native: the request goes to the base with the NDJSON accept header" {
+    try expect_request(.native);
+}
+test "custom wire lua: an unsupported content block fails the request" {
+    try expect_request_refused(.lua);
+}
+test "custom wire native: an unsupported content block fails the request" {
+    try expect_request_refused(.native);
+}
+test "custom wire lua: split NDJSON bytes stream as events" {
+    try expect_stream(.lua, GOOD_EVENTS, &GOOD);
+}
+test "custom wire native: split NDJSON bytes stream as events" {
+    try expect_stream(.native, GOOD_EVENTS, &GOOD);
+}
+test "custom wire lua: an unknown record kind fails" {
+    try expect_failure(.lua, &.{"{\"kind\":\"unknown\"}\n"});
+}
+test "custom wire native: an unknown record kind fails" {
+    try expect_failure(.native, &.{"{\"kind\":\"unknown\"}\n"});
+}
+test "custom wire lua: a negative usage count fails" {
+    try expect_failure(.lua, &.{"{\"kind\":\"usage\",\"input\":-1,\"output\":3}\n"});
+}
+test "custom wire native: a negative usage count fails" {
+    try expect_failure(.native, &.{"{\"kind\":\"usage\",\"input\":-1,\"output\":3}\n"});
+}
+test "custom wire lua: a fractional usage count fails" {
+    try expect_failure(.lua, &.{"{\"kind\":\"usage\",\"input\":1.5,\"output\":3}\n"});
+}
+test "custom wire native: a fractional usage count fails" {
+    try expect_failure(.native, &.{"{\"kind\":\"usage\",\"input\":1.5,\"output\":3}\n"});
+}
+test "custom wire lua: a stream without a terminal record fails" {
+    try expect_failure(.lua, &.{"{\"kind\":\"text\",\"value\":\"a\"}\n"});
+}
+test "custom wire native: a stream without a terminal record fails" {
+    try expect_failure(.native, &.{"{\"kind\":\"text\",\"value\":\"a\"}\n"});
+}
+test "custom wire lua: a record after the terminal record fails" {
+    try expect_failure(.lua, &.{"{\"kind\":\"done\"}\n{\"kind\":\"text\",\"value\":\"a\"}\n"});
+}
+test "custom wire native: a record after the terminal record fails" {
+    try expect_failure(.native, &.{"{\"kind\":\"done\"}\n{\"kind\":\"text\",\"value\":\"a\"}\n"});
+}
+test "custom wire lua: a tool that was not offered fails" {
+    try expect_failure(.lua, &.{"{\"kind\":\"tool\",\"id\":\"c\",\"name\":\"rm\",\"arguments\":{}}\n{\"kind\":\"done\"}\n"});
+}
+test "custom wire native: a tool that was not offered fails" {
+    try expect_failure(.native, &.{"{\"kind\":\"tool\",\"id\":\"c\",\"name\":\"rm\",\"arguments\":{}}\n{\"kind\":\"done\"}\n"});
+}
+test "custom wire lua: provider.custom-wire.response is unsupported" {
+    try expect_unsupported(.lua);
+}
+test "custom wire native: provider.custom-wire.response is unsupported" {
+    try expect_unsupported(.native);
+}
+
+test "plugin hello_c: the C example built from the header registers its tool" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var plugin: native_plugin.NativePlugin = undefined;
+    try testing.expectEqual(@as(?[]const u8, null), try plugin.load(testing.allocator, arena.allocator(), build_options.hello_c, "{}"));
+    defer plugin.deinit();
+    const parsed = try descriptor.parse_batch(arena.allocator(), (try plugin.invoke(arena.allocator(), "register", "{}")).text);
+    try testing.expectEqualStrings("greet", parsed.descriptors[0].tool.id);
+}
+
+test "plugin hello_c: the C example's tool answers" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var plugin: native_plugin.NativePlugin = undefined;
+    _ = try plugin.load(testing.allocator, arena.allocator(), build_options.hello_c, "{}");
+    defer plugin.deinit();
+    try testing.expectEqualStrings("{\"text\":\"hello, Ada\"}", (try plugin.invoke(arena.allocator(), "tool.greet", "{\"name\":\"Ada\"}")).text);
+}

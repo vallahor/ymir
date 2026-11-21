@@ -1,0 +1,1 @@
+{"id":"hello-c","version":"0.1.0","contract":1,"experimental":true,"runtime":"native","entry":"plugin.so","roles":"server"}

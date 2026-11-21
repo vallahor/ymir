@@ -44,8 +44,28 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("sdk/plugin/ymir_plugin.h"),
         .target = target,
         .optimize = optimize,
+    }).createModule();
+    server.addImport("ymir_plugin_h", plugin_header);
+    // The native plugin examples the plugin tests load: the custom wire in Zig and a tool in C.
+    const custom_wire_native = b.addLibrary(.{
+        .name = "custom_wire_native",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/plugins/custom_wire_native/plugin.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ymir_plugin_h", .module = plugin_header }},
+        }),
     });
-    server.addImport("ymir_plugin_h", plugin_header.createModule());
+    options.addOptionPath("custom_wire_native", custom_wire_native.getEmittedBin());
+    const hello_c = b.addLibrary(.{
+        .name = "hello_c",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    hello_c.root_module.addIncludePath(b.path("sdk/plugin"));
+    hello_c.root_module.addCSourceFile(.{ .file = b.path("examples/plugins/hello_c/plugin.c"), .flags = &.{"-std=c11"} });
+    options.addOptionPath("hello_c", hello_c.getEmittedBin());
 
     const exe = b.addExecutable(.{
         .name = "ymir-server",

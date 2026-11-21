@@ -7,6 +7,8 @@ pub const registry = @import("registry.zig");
 pub const invoke = @import("invoke.zig");
 pub const lua_plugin = @import("lua_plugin.zig");
 pub const native_plugin = @import("native_plugin.zig");
+pub const package = @import("package.zig");
+pub const custom_wire = @import("custom_wire.zig");
 
 test {
     _ = manifest;
@@ -15,4 +17,7 @@ test {
     _ = invoke;
     _ = lua_plugin;
     _ = native_plugin;
+    _ = package;
+    _ = custom_wire;
+    _ = @import("custom_wire_test.zig");
 }
