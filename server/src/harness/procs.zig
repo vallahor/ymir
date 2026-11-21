@@ -966,6 +966,58 @@ fn socket_pair() ?[2]Fd {
     return pair;
 }
 
+/// The most PATH folders `find_bash` looks in.
+const PATH_DIRS_MAX = 256;
+
+fn env_value(env: []const []const u8, name: []const u8) ?[]const u8 {
+    for (env) |entry| {
+        if (entry.len <= name.len or entry[name.len] != '=') continue;
+        const same = if (IS_WINDOWS) std.ascii.eqlIgnoreCase(entry[0..name.len], name) else std.mem.eql(u8, entry[0..name.len], name);
+        if (same) return entry[name.len + 1 ..];
+    }
+    return null;
+}
+
+/// System32\bash.exe starts WSL, not a bash of this machine: never use it.
+fn is_wsl_launcher(path: []const u8) bool {
+    return std.ascii.findIgnoreCase(path, "system32") != null;
+}
+
+/// The bash program: POSIX the usual places, then PATH; Windows Git Bash in its install
+/// folders, then PATH. Null: no bash here, and the bash tool says so.
+pub fn find_bash(arena: std.mem.Allocator, io: Io, env: []const []const u8) error{OutOfMemory}!?[]const u8 {
+    var candidates: std.ArrayList([]const u8) = .empty;
+    const name = if (IS_WINDOWS) "bash.exe" else "bash";
+    if (IS_WINDOWS) {
+        const roots = [_]struct { key: []const u8, sub: []const u8 }{
+            .{ .key = "ProgramW6432", .sub = "Git\\bin\\bash.exe" },
+            .{ .key = "ProgramFiles", .sub = "Git\\bin\\bash.exe" },
+            .{ .key = "ProgramFiles(x86)", .sub = "Git\\bin\\bash.exe" },
+            .{ .key = "LOCALAPPDATA", .sub = "Programs\\Git\\bin\\bash.exe" },
+        };
+        for (roots) |root| {
+            const value = env_value(env, root.key) orelse continue;
+            try candidates.append(arena, try std.fs.path.join(arena, &.{ value, root.sub }));
+        }
+    } else {
+        try candidates.appendSlice(arena, &.{ "/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash" });
+    }
+    if (env_value(env, "PATH")) |path| {
+        var folders = std.mem.tokenizeScalar(u8, path, std.fs.path.delimiter);
+        var count: u32 = 0;
+        while (folders.next()) |folder| : (count += 1) {
+            if (count >= PATH_DIRS_MAX) break;
+            try candidates.append(arena, try std.fs.path.join(arena, &.{ folder, name }));
+        }
+    }
+    for (candidates.items) |candidate| {
+        if (IS_WINDOWS and is_wsl_launcher(candidate)) continue;
+        const stat = Io.Dir.cwd().statFile(io, candidate, .{}) catch continue;
+        if (stat.kind == .file) return candidate;
+    }
+    return null;
+}
+
 /// Git Bash on Windows: it starts in the working folder (CHERE_INVOKING) and its home is the
 /// user's profile folder.
 fn windows_env(arena: std.mem.Allocator, env: []const []const u8) error{OutOfMemory}![]const []const u8 {
@@ -993,4 +1045,16 @@ test {
     _ = &Procs.cancel;
     _ = &Procs.find_job;
     _ = &Procs.warm_count;
+    _ = &find_bash;
+}
+
+test "harness procs: find_bash finds a bash and never the WSL launcher" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expect(is_wsl_launcher("C:\\Windows\\System32\\bash.exe"));
+    try std.testing.expect(!is_wsl_launcher("C:\\Program Files\\Git\\bin\\bash.exe"));
+    try std.testing.expectEqualStrings("a=b", env_value(&.{ "PATHX=1", "PATH=a=b" }, "PATH").?);
+    if (IS_WINDOWS) return error.SkipZigTest;
+    const found = (try find_bash(arena_state.allocator(), std.testing.io, &.{"PATH=/usr/bin:/bin"})).?;
+    try std.testing.expect(std.mem.endsWith(u8, found, "/bash"));
 }

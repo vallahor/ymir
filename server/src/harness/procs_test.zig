@@ -250,3 +250,53 @@ test "harness procs: live sandbox: a denied write fails, the proxy allows only t
     const refused = try fixture.run(.{ .command = try std.fmt.allocPrint(arena, "curl -s --max-time 15 --noproxy '' -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{d}/", .{port +% 1}) });
     try testing.expectEqualStrings("403", refused.output);
 }
+
+fn call_cost(fixture: *Fixture, sandbox: guard.Guard, profiles: []const ?Profile, warm: bool, calls: u32) !u64 {
+    try fixture.procs.start(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = fixture.system.clock(),
+        .guard = sandbox,
+        .profiles = profiles,
+        .root = fixture.root,
+        .env = fixture.env,
+        .spill_dir = fixture.spill,
+        .bash = BASH,
+        .warm = warm,
+    });
+    defer fixture.procs.deinit();
+    const clock = fixture.system.clock();
+    var total_ns: u64 = 0;
+    for (0..calls) |_| {
+        if (warm) try fixture.wait_warm(1);
+        const start_ns = clock.monotonic_ns();
+        const result = try fixture.run(.{ .command = "true" });
+        total_ns += clock.monotonic_ns() - start_ns;
+        try testing.expect(result.end.success());
+    }
+    return total_ns / calls;
+}
+
+test "harness procs: shell call cost, warm and cold" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const calls = 50;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer {
+        fixture.arena_state.deinit();
+        fixture.tmp.cleanup();
+    }
+    const plain = [_]?Profile{null};
+    const plain_warm = try call_cost(&fixture, PLAIN, &plain, true, calls);
+    const plain_cold = try call_cost(&fixture, PLAIN, &plain, false, calls);
+    std.debug.print("\nshell call cost ({d} calls, {s}): no sandbox: warm {d} us, cold {d} us\n", .{ calls, @tagName(builtin.mode), plain_warm / 1000, plain_cold / 1000 });
+    if (builtin.os.tag != .macos) return;
+    const seatbelt = guard.detect(testing.allocator, testing.io, fixture.system.clock(), .seatbelt);
+    if (!seatbelt.available) return;
+    const arena = fixture.arena_state.allocator();
+    const profile = try profile_module.build(arena, testing.io, .{ .write = &.{fixture.root}, .home = fixture.home, .net = .{ .mode = .off } });
+    const boxed = [_]?Profile{profile};
+    const boxed_warm = try call_cost(&fixture, seatbelt, &boxed, true, calls);
+    const boxed_cold = try call_cost(&fixture, seatbelt, &boxed, false, calls);
+    std.debug.print("shell call cost ({d} calls, {s}): seatbelt: warm {d} us, cold {d} us\n", .{ calls, @tagName(builtin.mode), boxed_warm / 1000, boxed_cold / 1000 });
+}
