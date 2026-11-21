@@ -20,6 +20,7 @@ const event = @import("../wire/event.zig");
 const errors = @import("../wire/errors.zig");
 const loop_module = @import("../loop/loop.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
+const policy_gate = @import("../policy/gate.zig");
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend fake] [--cwd DIR] [--state DIR]\n";
 const IS_WINDOWS = builtin.os.tag == .windows;
@@ -102,8 +103,16 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const settings_files = try files.files_of(arena, os, &layout, root, session_folder);
 
     var system_clock: SystemClock = .init(io);
+    // The policy: each settings layer's rules, and YMIR_SECURITY before the `mode` setting.
+    const loaded = files.load(arena, io, std.Io.Dir.cwd(), settings_files, false) catch return fail.send(out, session_id, "the session runner did not open: the settings did not load");
+    const tmp = paths.temp_folder(arena, os, init.environ_map, folders) catch return fail.send(out, session_id, "the session runner did not open: no temporary folder");
+    const roots: policy_gate.Roots = .{ .home = folders.home, .project = root, .workspace = root, .tmp = tmp };
+    const policy = try policy_gate.load_settings(gpa, &loaded.stack, roots, init.environ_map.get("YMIR_SECURITY"), .main);
+    var gate: policy_gate.PolicyGate = .init(gpa, policy, .main, system_clock.clock());
+    defer gate.deinit();
     var fake: FakeAgent = .init(gpa);
     defer fake.deinit();
+    fake.gate = gate.agent_gate();
     var runner = Runner.open(gpa, io, out, .{
         .root = root,
         .session = session_id,
@@ -121,6 +130,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         return fail.send(out, session_id, runner_module.open_error_text(&message_buffer, session_id, err, holder));
     };
     defer runner.close();
+    gate.db = runner.writer.db;
     try runner.write_ready();
     try out.flush();
 
