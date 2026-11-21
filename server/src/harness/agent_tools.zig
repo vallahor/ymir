@@ -18,8 +18,7 @@ fn schemas(_: *anyopaque) []const types.ToolSchema {
     return &catalog.SCHEMAS;
 }
 
-fn lane(_: *anyopaque, name: []const u8) tools_module.Lane {
-    const kind = catalog.kind_of(name) orelse return .read;
+fn lane(_: *anyopaque, kind: catalog.Kind) tools_module.Lane {
     return catalog.lane_of(kind);
 }
 

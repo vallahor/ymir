@@ -232,9 +232,9 @@ test "harness agent tools: schemas, lanes and calls through the seam" {
     defer fixture.deinit();
     const tools = agent_tools.of(&fixture.harness);
     try testing.expectEqual(catalog.KIND_COUNT, tools.schemas().len);
-    try testing.expectEqual(tools_module.Lane.read, tools.lane("grep"));
-    try testing.expectEqual(tools_module.Lane.write, tools.lane("edit"));
-    try testing.expectEqual(tools_module.Lane.bash, tools.lane("bash"));
+    try testing.expectEqual(tools_module.Lane.read, tools.lane(.grep));
+    try testing.expectEqual(tools_module.Lane.write, tools.lane(.edit));
+    try testing.expectEqual(tools_module.Lane.bash, tools.lane(.bash));
     const arena = fixture.arena_state.allocator();
     const echo = tools.run(arena, .{ .id = "1", .name = "bash", .args_json =
         \\{"command":"echo hi"}
