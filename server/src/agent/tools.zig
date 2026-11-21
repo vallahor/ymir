@@ -67,6 +67,9 @@ pub const Tools = struct {
         /// delta). Null: the tool waits for the end. The deltas of one answer come before
         /// any `run` of its calls.
         stream: ?*const fn (context: *anyopaque, call: Call) void = null,
+        /// A fold dropped calls of the history (codemode drops its kept run). Null: nothing
+        /// to do.
+        folded: ?*const fn (context: *anyopaque) void = null,
     };
 
     pub fn schemas(tools: Tools) []const types.ToolSchema {
@@ -83,6 +86,10 @@ pub const Tools = struct {
 
     pub fn stream(tools: Tools, call: Call) void {
         if (tools.vtable.stream) |stream_fn| stream_fn(tools.context, call);
+    }
+
+    pub fn folded(tools: Tools) void {
+        if (tools.vtable.folded) |folded_fn| folded_fn(tools.context);
     }
 
     /// No tools: the request sends none, and a call the model makes anyway gets an error.

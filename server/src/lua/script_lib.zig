@@ -176,8 +176,13 @@ fn str(ev: *Eval, s: []const u8) Error!Value {
     return value.str_copy(&ev.o, ev.arena, s);
 }
 
+/// The errors of the file, folder, database and socket calls whose failure `fail` reports.
+const FsError = Io.Dir.ReadFileAllocError || Io.Dir.WriteFileError || Io.Dir.OpenError || Io.Dir.Iterator.Error ||
+    Io.Dir.CreateDirPathError || Io.Dir.DeleteTreeError || Io.Dir.RealPathFileAllocError || sqlite.Error ||
+    line_socket.ConnectError;
+
 /// nil and a message naming the path and the error: the result of a call that failed.
-fn fail(ev: *Eval, path: []const u8, e: anyerror) Error![]const Value {
+fn fail(ev: *Eval, path: []const u8, e: FsError) Error![]const Value {
     const msg = switch (e) {
         error.FileNotFound => try std.fmt.allocPrint(ev.arena, "{s}: No such file or directory", .{path}),
         error.AccessDenied, error.PermissionDenied => try std.fmt.allocPrint(ev.arena, "{s}: Permission denied", .{path}),
@@ -389,7 +394,11 @@ fn proc_options(ev: *Eval, args: []const Value, name: []const u8) Error!ProcOpti
     return result;
 }
 
-fn wrapper_failed(ev: *Eval, name: []const u8, e: anyerror) Error {
+/// The errors of the event loop that runs the script's children.
+const WrapperError = error{ LoopExists, SystemResources, WrongThread, TooManyTimers } || Allocator.Error;
+
+fn wrapper_failed(ev: *Eval, name: []const u8, e: WrapperError) Error {
+    if (e == error.OutOfMemory) return error.OutOfMemory;
     return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "{s}: the process wrapper failed: {s}", .{ name, @errorName(e) }));
 }
 
@@ -576,7 +585,7 @@ fn free_spawn_slot(ev: *Eval) Error!?usize {
         if (!slot.live) return i;
     }
     // Takes the stream ends that are ready, without waiting.
-    pump(c, 0) catch {};
+    pump(c, 0) catch |e| return wrapper_failed(ev, "spawn", e);
     for (&c.spawns, 0..) |*slot, i| {
         if (slot.child.done() and slot.child.stdout.data.items.len == 0) {
             try release_spawn(ev, i);
@@ -993,7 +1002,7 @@ test "script library: sock sends and receives lines, times out, ends and closes"
     const listener = try unix_socket.listen(path);
     defer {
         @import("../loop/fd.zig").close(listener);
-        Io.Dir.cwd().deleteFile(io, path) catch {};
+        Io.Dir.cwd().deleteFile(io, path) catch |err| std.log.debug("sock test: remove {s}: {t}", .{ path, err });
     }
     const thread = try std.Thread.spawn(.{}, echo_peer, .{listener});
     defer thread.join();

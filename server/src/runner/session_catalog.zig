@@ -389,7 +389,7 @@ const AgentTools = struct {
     /// Holds `codemode_text`.
     texts: std.heap.ArenaAllocator,
 
-    const VTABLE: Tools.VTable = .{ .schemas = schemas_of, .lane = lane, .run = run, .stream = stream };
+    const VTABLE: Tools.VTable = .{ .schemas = schemas_of, .lane = lane, .run = run, .stream = stream, .folded = folded };
 
     fn init(gpa: Allocator, mcp_set: *mcp.tools.Set, codemode: *agent_tool.AgentTool, host: ?*plugin_host.Host) Allocator.Error!AgentTools {
         var out: AgentTools = .{ .gpa = gpa, .inner = mcp_set.tools(), .mcp_count = mcp_set.entries.len, .codemode = codemode, .host = host, .memory = .init(gpa), .texts = .init(gpa) };
@@ -544,6 +544,11 @@ const AgentTools = struct {
     fn stream(context: *anyopaque, call: tools_module.Call) void {
         const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
         agent_tools.codemode.tools().stream(call);
+    }
+
+    fn folded(context: *anyopaque) void {
+        const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
+        agent_tools.codemode.tools().folded();
     }
 };
 

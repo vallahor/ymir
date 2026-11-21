@@ -26,6 +26,7 @@ const codemode = @import("codemode.zig");
 const trace_module = @import("trace.zig");
 const helpers = @import("helpers.zig");
 const checks_config = @import("checks_config.zig");
+const resume_module = @import("resume.zig");
 
 const Catalog = catalog_module.Catalog;
 
@@ -316,6 +317,7 @@ pub const Stream = struct {
         stream.thread = null;
         if (stream.run_failed) return error.OutOfMemory;
         if (!same and stream.run.end.statements == 0) return null;
+        if (same and try codemode.repairs_streamed(&stream.run, stream.gpa, arena, code)) return null;
         const result = try codemode.stream_report(&stream.run, arena, stream.code.items);
         // Some texts of the report are the run's own: they go with the stream.
         const nested = try arena.alloc(codemode.Nested, result.nested.len);
@@ -446,7 +448,10 @@ pub const Stream = struct {
         // Under a policy layer the statements wait for the end; their reads start early.
         if (held(stream)) try stream.prefetch();
         const line_end = if (std.mem.findScalarLast(u8, stream.code.items, '\n')) |i| i + 1 else 0;
-        const end: u32 = @intCast(if (done) stream.code.items.len else line_end);
+        // A resume call waits for its whole arguments: none of it runs here (the call runs
+        // whole at its end).
+        const waits = resume_module.is_resume(stream.code.items);
+        const end: u32 = if (waits) stream.published else @intCast(if (done) stream.code.items.len else line_end);
         const io = stream.io;
         stream.mutex.lockUncancelable(io);
         defer stream.mutex.unlock(io);
