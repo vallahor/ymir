@@ -21,7 +21,7 @@ const lsp_config = @import("../lsp/config.zig");
 const policy_layers = @import("../policy/layers.zig");
 const Clock = @import("../clock.zig").Clock;
 const claude_settings = @import("claude_settings.zig");
-const plugin_descriptor = @import("../plugin/descriptor.zig");
+const plugin_registry = @import("../plugin/registry.zig");
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = stdio.Fd;
@@ -101,10 +101,12 @@ pub fn claude_argv(buffer: *[ARGV_MAX][]const u8, exe: []const u8, settings: []c
 /// `claude-subscription` credential strategy) or `child` (the `claude` CLI).
 pub const Route = enum { native, child };
 
-/// The route of a claude-code session with the enabled provider plugins `providers`.
-pub fn route_of(providers: []const plugin_descriptor.Provider) Route {
-    for (providers) |provider| {
-        const strategy = provider.credential_strategy orelse continue;
+/// The route of a claude-code session with the published plugin set `entries`: native when an
+/// enabled provider plugin has the `claude-subscription` strategy.
+pub fn route_of(entries: []const plugin_registry.Entry) Route {
+    for (entries) |entry| {
+        if (entry.descriptor != .provider) continue;
+        const strategy = entry.descriptor.provider.credential_strategy orelse continue;
         switch (strategy) {
             .@"claude-subscription" => return .native,
         }
@@ -119,51 +121,73 @@ pub const BackendAgent = struct {
     backend: Backend = .ymir,
     route: Route = .child,
     native: agent_module.Agent,
-    claude: agent_module.Agent,
+    claude: *ClaudeAgent,
+    /// The published plugin set; null: no plugins, so the child route.
+    registry: ?*const plugin_registry.Registry = null,
+    /// The registry generation of `route`; null: not settled yet.
+    generation: ?u32 = null,
 
     pub fn agent(backend_agent: *BackendAgent) agent_module.Agent {
         return .{ .context = backend_agent, .vtable = &vtable };
     }
 
+    /// Settles the route on the published plugin set: at the start, and at the first turn
+    /// after a plugin reload published a new generation. The runner reloads at an idle point
+    /// on its own thread, so no turn runs here. A move to the native route ends the idle
+    /// claude child.
+    pub fn refresh(backend_agent: *BackendAgent) void {
+        const registry = backend_agent.registry orelse return;
+        if (backend_agent.generation == registry.generation) return;
+        backend_agent.generation = registry.generation;
+        backend_agent.route = route_of(registry.entries);
+        if (backend_agent.route == .native) backend_agent.claude.close();
+    }
+
     const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model };
 
-    fn current(context: *anyopaque) agent_module.Agent {
-        const backend_agent: *BackendAgent = @ptrCast(@alignCast(context));
+    fn from(context: *anyopaque) *BackendAgent {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn current(backend_agent: *BackendAgent) agent_module.Agent {
         return switch (backend_agent.backend) {
             .ymir, .fake => backend_agent.native,
             .@"claude-code" => switch (backend_agent.route) {
                 .native => backend_agent.native,
-                .child => backend_agent.claude,
+                .child => backend_agent.claude.agent(),
             },
         };
     }
 
     fn forward_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return current(context).prompt(text);
+        return from(context).current().prompt(text);
     }
 
     fn forward_steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return current(context).steer(text);
+        return from(context).current().steer(text);
     }
 
     fn forward_abort(context: *anyopaque) bool {
-        return current(context).abort();
+        return from(context).current().abort();
     }
 
     fn forward_next(context: *anyopaque) ?Output {
-        return current(context).next();
+        return from(context).current().next();
     }
 
     fn forward_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
-        current(context).answer(call_id, allow);
+        from(context).current().answer(call_id, allow);
     }
 
     fn forward_stats(context: *anyopaque) agent_module.Stats {
-        return current(context).stats();
+        return from(context).current().stats();
     }
 
+    /// The runner gives the model at the start of each turn: the route settles first.
     fn forward_select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
-        return current(context).select_model(model);
+        const backend_agent = from(context);
+        backend_agent.refresh();
+        return backend_agent.current().select_model(model);
     }
 };
 
@@ -276,6 +300,12 @@ pub const ClaudeAgent = struct {
         var buffer: [256]u8 = undefined;
         const line = std.fmt.bufPrint(&buffer, "{{\"type\":\"control_request\",\"request_id\":\"ymir-mode-{d}\",\"request\":{{\"subtype\":\"set_permission_mode\",\"mode\":\"{s}\"}}}}", .{ claude.clock.wall_ms(), @tagName(next_mode) }) catch unreachable;
         claude.send(line) catch {};
+    }
+
+    /// Ends the child when no turn runs: the session moved to the native route.
+    pub fn close(claude: *ClaudeAgent) void {
+        if (claude.running) return;
+        claude.stop_child();
     }
 
     const vtable: agent_module.Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats, .select_model = select_model };
