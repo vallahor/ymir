@@ -734,6 +734,51 @@ test "runner: session_start picks the working folder; session/read reports it an
     fixture.out.clearRetainingCapacity();
 }
 
+/// The session's setting rows as "key=value\n" lines, in key order.
+fn setting_rows(arena: std.mem.Allocator, path: [:0]const u8) ![]const u8 {
+    var db = try @import("../store/sqlite.zig").Db.open(path, .read_only);
+    defer db.close();
+    var statement = try db.prepare("SELECT key, value FROM setting ORDER BY key");
+    defer statement.finalize();
+    var rows: std.ArrayList(u8) = .empty;
+    while (try statement.step()) {
+        try rows.print(arena, "{s}={s}\n", .{ statement.column_text(0), statement.column_text(1) });
+    }
+    return rows.items;
+}
+
+test "runner: opening a session with events and no backend row writes no setting row" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    {
+        var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, fixture.options(fixture.root, null));
+        defer runner.close();
+        try start_turn(&runner, 1);
+    }
+    fixture.out.clearRetainingCapacity();
+    const path = try fixture.db_path();
+    defer testing.allocator.free(path);
+    // As a server that stores no backend row wrote it.
+    {
+        var db = try @import("../store/sqlite.zig").Db.open(path, .read_write);
+        defer db.close();
+        try db.exec("DELETE FROM setting WHERE key = 'backend'");
+    }
+    const before = try setting_rows(arena, path);
+    {
+        var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, fixture.options(fixture.root, null));
+        defer runner.close();
+        try testing.expect(runner.writer.last_seq > 0);
+        try testing.expect(runner.backend == .ymir);
+    }
+    fixture.out.clearRetainingCapacity();
+    try testing.expectEqualStrings(before, try setting_rows(arena, path));
+    try testing.expectEqual(@as(usize, 0), count(before, runner_module.BACKEND_KEY ++ "="));
+}
+
 /// Opens the runner with a project local and a session settings file in the fixture's root.
 fn open_with_files(fixture: *Fixture, local: []const u8, session_file: []const u8) !Runner {
     var options = fixture.options(fixture.root, null);

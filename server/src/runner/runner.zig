@@ -70,8 +70,8 @@ pub const SESSION_ID_BYTES_MAX = 128;
 /// JSON strings. Without a work row the session works in its project root.
 pub const WORK_DIR_KEY = "x-ymir/work_dir";
 pub const PROJECT_ROOT_KEY = "x-ymir/project_root";
-/// session.db settings row of the session's agent backend, a JSON string: the first open stores
-/// it, later opens keep it. The app reads the same row to pick a session's agent.
+/// session.db settings row of the session's agent backend, a JSON string: the first open of a
+/// new session stores it, later opens keep it; a session with events and no row runs ymir. The app reads the same row to pick a session's agent.
 pub const BACKEND_KEY = "backend";
 /// The author of what the runner does on its own (and of requests without a host author).
 pub const LOCAL_AUTHOR: protocol.Author = .{ .id = "local", .name = "", .via = "local" };
@@ -628,8 +628,10 @@ pub const Runner = struct {
         return runner.gpa.dupe(u8, work);
     }
 
-    /// The session's backend: the stored one; at the first open the given one (else ymir) is
-    /// stored. A stored name that this build does not know is an error.
+    /// The session's backend: the stored one; at the first open of a new session the given one
+    /// (else ymir) is stored. A session with events and no row (another server wrote it) runs
+    /// ymir and gets no row: an open that reads a session writes nothing. A stored name that
+    /// this build does not know is an error.
     fn settle_backend(runner: *Runner, given: ?Backend) OpenError!Backend {
         var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
         defer arena_state.deinit();
@@ -637,6 +639,7 @@ pub const Runner = struct {
         if (runner.setting_row(arena, BACKEND_KEY) catch return error.Session) |text| {
             return claude_module.backend_of(layers.plain_string(text) orelse return error.Backend);
         }
+        if (runner.writer.last_seq > 0) return .ymir;
         const backend = given orelse .ymir;
         runner.store_setting_row(arena, BACKEND_KEY, @tagName(backend)) catch return error.Session;
         return backend;
