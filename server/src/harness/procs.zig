@@ -126,6 +126,9 @@ pub const Request = struct {
     /// A job's output is always merged: its file gets every byte in write order.
     job: bool = false,
     streams: Streams = .merged,
+    /// A plain child of the server: no sandbox profile, no proxy token, no warm shell. Only
+    /// a user's `!!` line asks for it.
+    plain: bool = false,
 };
 
 pub const RequestError = error{ Busy, TooManyJobs, CommandTooLong, BadCommand };
@@ -341,6 +344,8 @@ const Slot = struct {
     phase: Phase = .free,
     profile: u8 = 0,
     job: bool = false,
+    /// See `Request.plain`.
+    plain: bool = false,
     job_number: u32 = 0,
     /// Set by a caller; the thread acts on it.
     cancel: outcome.Stop = .none,
@@ -635,6 +640,7 @@ pub const Procs = struct {
         var chosen: ?usize = null;
         // A warm shell has the old environment while a new one waits.
         for (procs.slots, 0..) |slot, index| {
+            if (request.plain) break;
             if (procs.env_next == null and slot.phase == .warm and slot.profile == request.profile) {
                 chosen = index;
                 break;
@@ -658,6 +664,7 @@ pub const Procs = struct {
         slot.job = request.job;
         if (request.job) assert(request.streams == .merged);
         slot.streams = request.streams;
+        slot.plain = request.plain;
         slot.cancel = .none;
         slot.done.reset();
         if (request.job) {
@@ -971,7 +978,8 @@ pub const Procs = struct {
 
         var profile_copy: Profile = undefined;
         var profile: ?*const Profile = null;
-        if (procs.profiles[slot.profile]) |base| {
+        const base_profile = if (slot.plain) null else procs.profiles[slot.profile];
+        if (base_profile) |base| {
             profile_copy = base;
             if (procs.proxy) |proxy| {
                 if (base.net.mode == .allowlist and base.net.http_port != 0) {

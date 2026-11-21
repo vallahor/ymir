@@ -84,6 +84,20 @@ pub fn run_load(db: Db, gpa: std.mem.Allocator, live_only: bool) Error![]Run {
     return runs.toOwnedSlice(gpa);
 }
 
+/// The `kind` of the rows in project.db's `event` table.
+pub const EventKind = enum { limit, adopted };
+
+/// Writes one `event` row of run `run`.
+pub fn event_add(db: Db, at_ms: i64, run: []const u8, kind: EventKind, text: []const u8) Error!void {
+    var statement = try db.prepare("INSERT INTO event (at, run, kind, text) VALUES (?1, ?2, ?3, ?4)");
+    defer statement.finalize();
+    try statement.bind_int(1, at_ms);
+    try statement.bind_text(2, run);
+    try statement.bind_text(3, @tagName(kind));
+    try statement.bind_text(4, text);
+    _ = try statement.step();
+}
+
 /// Keeps `answer` as the run's full last answer; the row must exist.
 pub fn run_answer_put(db: Db, id: []const u8, answer: []const u8) Error!void {
     var statement = try db.prepare("UPDATE run SET answer = ?2 WHERE id = ?1");

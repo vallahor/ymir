@@ -8,6 +8,10 @@
 -- 2. The same with the roles swapped.
 -- 3. After the same workload on both binaries, project.db and session.db have the same
 --    user_version and the same sqlite_schema rows.
+-- 4. As 1, and the writer then runs a `!!` line: when it runs it as a bypass line, session.db has
+--    the `user_bypass` table with the 13a text and one row; the reader still opens the files and
+--    does not change them.
+-- 5. The same with the roles swapped.
 --
 -- The worker run, plan and lesson parts join in P7, the consent rows in P8.
 -- Each run gets a private HOME (and USERPROFILE) and YMIR_STATE_DIR under its root, never ~/.ymir.
@@ -100,11 +104,18 @@ local function query(file, sql)
   return table.concat(out, "\n")
 end
 
+-- The `user_bypass` table, made in place at a session's first `!!` line (13a, session.db).
+local USER_BYPASS =
+  "CREATE TABLE user_bypass (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, item TEXT NOT NULL,\n" ..
+  " author TEXT NOT NULL, client TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL, command TEXT NOT NULL,\n" ..
+  " exit INTEGER, ended_at INTEGER NOT NULL DEFAULT 0);"
+
 -- Tables made in place on first use (13a): a reader may add one when its text is this DDL.
 local IN_PLACE = {
   session = {
     "CREATE TABLE agent_message (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,\n" ..
       " data TEXT NOT NULL, ctx_window INTEGER NOT NULL DEFAULT 0);",
+    USER_BYPASS,
   },
   project = {},
 }
@@ -182,19 +193,37 @@ local WRITE = {
   ('{"jsonrpc":"2.0","id":1,"method":"session/update","params":{"session":"%s","title":"%s"}}'):format(SESSION, TITLE),
   ('{"jsonrpc":"2.0","id":2,"method":"session/read","params":{"session":"%s"}}'):format(SESSION),
 }
+-- The workload of checks 4 and 5: a `!!` line after the write. A writer that runs it as a bypass
+-- line (its item has `x-ymir/bypass`) has made `user_bypass` with the 13a text; EOF ends the line.
+local WRITE_BYPASS = {
+  WRITE[1],
+  WRITE[2],
+  ('{"jsonrpc":"2.0","id":4,"method":"command/exec","params":{"session":"%s","command":"echo conformance",' ..
+    '"x-ymir/bypass":true,"author":{"id":"u_conformance","name":"","via":"local"}}}'):format(SESSION),
+}
 local READ = {
   ('{"jsonrpc":"2.0","id":3,"method":"session/read","params":{"session":"%s"}}'):format(SESSION),
 }
 
 -- One writes, the other reads. Returns the root for the schema check.
-local function cross(check, writer, reader)
+local function cross(check, writer, reader, workload)
   local root = new_root("check" .. check)
-  local out, r = run_runner(writer, root, WRITE, "writer")
+  local out, r = run_runner(writer, root, workload, "writer")
   if ready_seq(out) == nil then
     fail(check, ("the writer did not open: %s %s"):format(out, r.stderr or ""))
     return root
   end
   if not out:find('"id":1,"result":', 1, true) then fail(check, "the writer's session/update failed: " .. out) end
+  if workload == WRITE_BYPASS and out:find('"x-ymir/bypass":true', 1, true) then
+    local ddl, err = query(db_file(root, "session"), "SELECT sql FROM sqlite_schema WHERE name = 'user_bypass';")
+    if not ddl or ddl == "" then
+      fail(check, "the writer ran a !! line but session.db has no user_bypass table: " .. tostring(err))
+    elseif ddl .. ";" ~= USER_BYPASS then
+      fail(check, "the user_bypass table is not the 13a text:\n" .. ddl)
+    elseif (query(db_file(root, "session"), "SELECT count(*) FROM user_bypass;")) ~= "1" then
+      fail(check, "the !! line did not write one user_bypass row")
+    end
+  end
   local before = {}
   for _, which in ipairs({ "project", "session" }) do
     local text, err = dump(db_file(root, which), which)
@@ -223,8 +252,10 @@ local function cross(check, writer, reader)
   return root
 end
 
-local root_a = cross(1, bins.writer, bins.reader)
-local root_b = cross(2, bins.reader, bins.writer)
+local root_a = cross(1, bins.writer, bins.reader, WRITE)
+local root_b = cross(2, bins.reader, bins.writer, WRITE)
+local root_c = cross(4, bins.writer, bins.reader, WRITE_BYPASS)
+local root_d = cross(5, bins.reader, bins.writer, WRITE_BYPASS)
 
 for _, which in ipairs({ "project", "session" }) do
   local a, err_a = schema(db_file(root_a, which))
@@ -238,5 +269,5 @@ for _, which in ipairs({ "project", "session" }) do
   end
 end
 
-print(("state conformance: %d failure(s); roots %s and %s"):format(failures, root_a, root_b))
+print(("state conformance: %d failure(s); roots %s, %s, %s and %s"):format(failures, root_a, root_b, root_c, root_d))
 os.exit(failures == 0 and 0 or 1)

@@ -63,7 +63,6 @@ pub const Helper = enum {
     lessons,
     lesson,
     // flow
-    await,
     outcome,
     // coordination (the Coordination interface)
     wait,
@@ -144,7 +143,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .search = .{ .fields = &.{ "query", "q", "text", "in", "limit", "k", "n" }, .usage = "search{query, in?, limit?}", .returns = "{items, text}" },
     .lessons = .{ .fields = &.{ "about", "query", "q", "text", "file", "path", "symbol", "since", "topic", "limit", "id", "full", "items" }, .usage = "lessons{about?, file?, symbol?, topic?, limit?}", .returns = "the lessons as text" },
     .lesson = .{ .fields = &.{ "id", "topic", "title", "symptom", "problem", "cause", "fix", "rule", "cites", "files", "paths", "body", "verified" }, .usage = "lesson{topic, title?, symptom, cause, fix, cites?}", .returns = "the saved lesson as text" },
-    .await = .{ .fields = null, .usage = "await(v)", .returns = "v, or the value of v() when v is a function" },
     .outcome = .{ .fields = null, .usage = "outcome()", .returns = "the details of the last call, null without details, nil before any call" },
     .wait = .{ .fields = &.{ "ids", "mail", "seconds", "call", "timeout" }, .usage = "wait{ids?, mail?, seconds?}", .returns = "the runs or mail that ended the wait" },
     // A start without a step needs a name (04 §2): the tool refuses it, so the helper takes it.
@@ -308,7 +306,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .search = lua_search,
     .lessons = lua_lessons,
     .lesson = lua_lesson,
-    .await = lua_await,
     .outcome = null,
     .wait = null,
     .start = null,
@@ -3542,16 +3539,6 @@ pub fn claim_args(ev: *Eval, given: Value) LuaFailure!?Value {
         try put(ev, t, "priority", get(ev, given.u.t, "priority"));
     } else return null;
     return value.table_value(t);
-}
-
-// ---- flow
-
-/// await(v): v, or the values of v() when v is a function.
-fn lua_await(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    _ = f;
-    const v = lib.arg(args, 0);
-    if (v.kind == .function) return eval.call_value(ev, v, &.{});
-    return lib.ret1(ev, v);
 }
 
 test "codemode helpers: every helper has a usage line and a return text" {

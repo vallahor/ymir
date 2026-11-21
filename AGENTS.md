@@ -51,4 +51,6 @@
   the cleanup again. Copy any uncommitted work you want to keep first.
 - Clean build measurements use empty caches without touching the shared ones:
   `ZIG_GLOBAL_CACHE_DIR=/tmp/zc-g zig build --cache-dir /tmp/zc-l -Doptimize=ReleaseFast`.
+- An empty `ZIG_GLOBAL_CACHE_DIR` or `ZIG_LOCAL_CACHE_DIR` puts the cache (`b/ h/ o/ z/ tmp/`) in the current
+  folder. Set them only to a path you checked is not empty; `zig env` prints ZON, not JSON.
 - Zig never prunes its caches; deleting them is safe (the next build recompiles).

@@ -4,9 +4,41 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const helpers = @import("helpers.zig");
+const lua_lib = @import("../lua/lib.zig");
+const lua_load = @import("../lua/load.zig");
 
-/// The helper names a misspelled name is compared with, in the order the closest are named.
-pub const HELPERS = [_][]const u8{ "text", "print", "store", "load", "around", "outline", "region", "refs", "where", "claim", "check", "tests", "headless", "steps", "gate", "git", "git_data", "stacks", "tail", "wait_for", "procs", "search", "wait_mail", "wait_workers", "plan_create", "worker_start", "decision", "step_done", "me", "parent", "children", "siblings", "workers", "worker_activity", "brief_of", "report", "db", "query", "transcript", "read_all", "read_json", "jsonl", "lines", "replace_all", "edit_files", "signature", "outcome", "await", "parallel", "fmt" };
+/// The helpers the closest names list first, in this order: the order of the recorded hint texts.
+/// The other helpers follow in the order of the helper table.
+const NEAR_FIRST = [_]helpers.Helper{ .around, .outline, .region, .refs, .where, .claim, .check, .tests, .headless, .steps, .gate, .git, .git_data, .stacks, .tail, .wait_for, .procs, .search, .me, .parent, .children, .siblings, .db, .query, .transcript, .read_all, .read_json, .jsonl, .lines, .replace_all, .edit_files, .signature, .outcome, .fmt };
+
+/// The global helpers a script calls, in the order the closest are named: the evaluator's output
+/// and store built-ins, the helpers of NEAR_FIRST, then the other helpers of the helper table.
+/// Built at compile time, so a helper added to or removed from the table changes the hints too.
+pub const HELPERS = blk: {
+    const all = std.enums.values(helpers.Helper);
+    @setEvalBranchQuota(all.len * NEAR_FIRST.len * 4);
+    var list: [lua_lib.OUTPUT.len + lua_load.GLOBALS.len + all.len][]const u8 = undefined;
+    var i: usize = 0;
+    for (lua_lib.OUTPUT ++ lua_load.GLOBALS) |builtin| {
+        list[i] = builtin[0];
+        i += 1;
+    }
+    for (NEAR_FIRST) |helper| {
+        list[i] = @tagName(helper);
+        i += 1;
+    }
+    for (all) |helper| {
+        if (std.mem.findScalar(helpers.Helper, &NEAR_FIRST, helper) == null) {
+            list[i] = @tagName(helper);
+            i += 1;
+        }
+    }
+    // A helper named twice in NEAR_FIRST leaves a slot unset.
+    if (i != list.len) @compileError("NEAR_FIRST names a helper twice");
+    const final = list;
+    break :blk final;
+};
 
 /// The longest name the edit distance compares; a longer one is near no name.
 const NAME_MAX = 64;
@@ -162,7 +194,6 @@ pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []co
     if (has(msg, ": %") and has(msg, "command not found")) {
         return "the shell split an unquoted format string: quote it, as in --format='%h %s' (| ; & and spaces end a word).";
     }
-    if (has(msg, "await requires a tool handle")) return "tools.NAME already waits for its result; await takes what async.NAME returns.";
     for ([_][]const u8{ "plan", "worker", "msg", "plan_create", "worker_start", "wait_workers", "step_done", "wait_mail" }) |t| {
         if (has(msg, try std.fmt.allocPrint(arena, "{s}: command not found", .{t}))) {
             return std.fmt.allocPrint(arena, "{s} is a script call, not a shell command: write it in Lua (tools.{s}{{...}} or the helper).", .{ t, t });
@@ -700,6 +731,39 @@ test "codemode hint: an unknown global names the closest helpers; a tool says to
     try testing.expectEqualStrings(
         "there is no tool \"raed\"; the closest is read: signature(\"read\") shows its arguments.",
         try hint(arena, "tools.raed{}", "[string \"codemode\"]:1: attempt to call a nil value (field 'raed')"),
+    );
+}
+
+test "codemode hint: an unknown global with no near name lists the built-ins, then the helper table" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const want = try std.fmt.allocPrint(arena, "there is no zzzzzzzzzz: the helpers are {s}; tools.NAME{{...}} calls a tool (ALL_TOOLS lists them).", .{try std.mem.join(arena, ", ", &HELPERS)});
+    try testing.expectEqualStrings(want, try hint(arena, "zzzzzzzzzz()", "[string \"codemode\"]:1: attempt to call a nil value (global 'zzzzzzzzzz')"));
+    // The built-ins first, then each helper of the table once.
+    for ([_][]const u8{ "text", "print", "store", "load", "around" }, 0..) |name, i| try testing.expectEqualStrings(name, HELPERS[i]);
+    try testing.expectEqual(lua_lib.OUTPUT.len + lua_load.GLOBALS.len + std.enums.values(helpers.Helper).len, HELPERS.len);
+    for (std.enums.values(helpers.Helper)) |h| {
+        var count: u32 = 0;
+        for (HELPERS) |name| {
+            if (std.mem.eql(u8, name, @tagName(h))) count += 1;
+        }
+        try testing.expectEqual(1, count);
+    }
+    // Names the server has no helper for are not in the list.
+    for ([_][]const u8{ "parallel", "await", "wait_mail", "plan_create", "worker_start", "wait_workers", "step_done", "decision", "workers", "worker_activity", "brief_of" }) |name| {
+        try testing.expect(!contains(&HELPERS, name));
+    }
+    for ([_][]const u8{ "text", "print", "store", "load", "fmt", "outcome" }) |name| try testing.expect(contains(&HELPERS, name));
+}
+
+test "codemode hint: a misspelt built-in names it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings(
+        "there is no txt; the closest: text, git, fmt. signature(name) shows a call's fields.",
+        try hint(arena, "txt('a')", "[string \"codemode\"]:1: attempt to call a nil value (global 'txt')"),
     );
 }
 

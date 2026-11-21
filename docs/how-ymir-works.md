@@ -288,7 +288,7 @@ its methods are the string functions (`r:match(p)`).
   (`command`), or for a process to end (`pid`); `job` (an owned background job) raises "not available in this server
   yet". `check`, `tests`, `gate` and `headless` call the tool of the same name and
   raise "not available in this server yet" when the catalog has no such tool.
-- Flow: `await`, `outcome`. The calls of a script run in order. `outcome()` gives the details of the last call.
+- Flow: `outcome`. The calls of a script run in order. `outcome()` gives the details of the last call.
 - Coordination: `wait`, `start`, `plan`, `close`, `review`, `msg`, `query`, `me`, `parent`, `children`, `siblings`,
   `db`, `transcript`, `claim`, `worker`, `done`, `decide`, `decisions`, `ask_user`. They bind through an interface
   passed in (`server/src/codemode/helpers.zig:Coordination`). Without it each raises "NAME: not available in this
@@ -454,6 +454,13 @@ allow it. When its turn ends in a wait (`message`, `reply`, `worker`, `children`
 run sleeps. When the wait ends, the scheduler starts a new runner from the run's own session, so a waiting worker
 holds no process. After a host restart, a run that was running is queued again with the cause `host_restart`
 (`server/src/workers/scheduler.zig:Scheduler`); a sleeping run stays asleep without a process.
+
+**A run row and the scheduler agree.** A run change whose row write does not reach `project.db` stays in memory,
+marked unsaved, with one log line; each tick writes the row again. A live row (`queued`, `running`, `sleeping`) that
+no scheduler entry holds is adopted at the tree check interval (`ADOPT_CHECK_MS`, 30 s), and before a cancel or a
+resume would answer "no such run" (`server/src/workers/scheduler.zig:Scheduler`). A running one has no process: it
+dies with the cause `crash` and the error "no scheduler held it (its record was lost); its agent is gone", and its
+parent gets the end notice. A queued or sleeping one goes on. Each adoption writes an `adopted` event.
 
 A runner is `<binary> --run --worker --session ID --cwd DIR --session-db <root>/.ymir/local/runs/ID/session.db`,
 started in the run's folder (its worktree, if it has one). Its first prompt is the task. A woken run's prompt says
