@@ -15,6 +15,7 @@ const json = @import("../lua/json.zig");
 const catalog_module = @import("catalog.zig");
 const file_helpers = @import("file_helpers.zig");
 const check_items = @import("check_items.zig");
+const tool_fields = @import("tool_fields.zig");
 const DefKind = @import("../scout/finder.zig").DefKind;
 
 const Eval = eval.Eval;
@@ -186,23 +187,6 @@ comptime {
     for (std.enums.values(Helper)) |helper| {
         if (SPECS.get(helper).fields) |fields| assert(fields.len <= FIELDS_MAX);
     }
-}
-
-/// Two names one edit apart: one letter added, dropped or changed, or two neighbours swapped.
-fn one_edit(a: []const u8, b: []const u8) bool {
-    if (a.len == b.len) {
-        var i: usize = 0;
-        while (i < a.len and a[i] == b[i]) i += 1;
-        if (i == a.len) return false;
-        if (std.mem.eql(u8, a[i + 1 ..], b[i + 1 ..])) return true;
-        return i + 1 < a.len and a[i] == b[i + 1] and a[i + 1] == b[i] and std.mem.eql(u8, a[i + 2 ..], b[i + 2 ..]);
-    }
-    const long = if (a.len > b.len) a else b;
-    const short = if (a.len > b.len) b else a;
-    if (long.len != short.len + 1) return false;
-    var i: usize = 0;
-    while (i < short.len and long[i] == short[i]) i += 1;
-    return std.mem.eql(u8, long[i + 1 ..], short[i..]);
 }
 
 /// The named fields of each helper and `expect`, the field of every call, for one lookup.
@@ -456,14 +440,15 @@ const Call = struct {
         return if (r.len > 0) r[0] else NIL;
     }
 
-    /// The table of named arguments: every key is a field of the helper (or expect). A key one
-    /// edit from a field that is not given is taken as that field (pth as path), in a copy.
+    /// The table of named arguments: every key is a field of the helper (or expect). A key that
+    /// is a typo of a field not given is taken as that field (pth as path), in a copy; the other
+    /// keys are the problems of one error, as the field check of a tool call names them.
     fn named(c: Call, t: Value) LuaFailure!TableId {
         const ev = c.ev;
         const fields = SPECS.get(c.helper).fields.?;
         if (!is_table(ev, t)) return c.failf("{s}{{...}}: give a table with fields {s}", .{ c.name(), FIELD_TEXT.get(c.helper) });
-        var taken: [FIELDS_MAX]struct { key: []const u8, field: []const u8 } = undefined;
-        var taken_count: usize = 0;
+        var unknown: [FIELDS_MAX][]const u8 = undefined;
+        var unknown_count: usize = 0;
         var key = NIL;
         // A table has fewer than 2^32 keys: the loop ends at its last one.
         while (value.table_next(&ev.o, t.u.t, key)) |next| {
@@ -474,14 +459,30 @@ const Call = struct {
             }
             const k = value.as_str(&ev.o, next.k);
             if (is_field(c.helper, k)) continue;
-            const field = c.near_field(t.u.t, k, taken[0..taken_count]) orelse
-                return c.failf("{s}: unknown field {s}; fields: {s}", .{ c.name(), k, FIELD_TEXT.get(c.helper) });
-            // One entry a field: a field is taken at most once.
-            assert(taken_count < FIELDS_MAX);
-            taken[taken_count] = .{ .key = k, .field = field };
-            taken_count += 1;
+            if (unknown_count == FIELDS_MAX) return c.failf("{s}: more than {d} unknown fields; fields: {s}", .{ c.name(), FIELDS_MAX, FIELD_TEXT.get(c.helper) });
+            unknown[unknown_count] = try ev.arena.dupe(u8, k);
+            unknown_count += 1;
         }
-        if (taken_count == 0) return t.u.t;
+        if (unknown_count == 0) return t.u.t;
+        std.mem.sort([]const u8, unknown[0..unknown_count], {}, text_less);
+        var taken: [FIELDS_MAX]struct { key: []const u8, field: []const u8 } = undefined;
+        var taken_count: usize = 0;
+        var problems: std.ArrayList([]const u8) = .empty;
+        for (unknown[0..unknown_count]) |k| {
+            const field = tool_fields.typo_of(k, fields, &.{}, true);
+            const given = field.len > 0 and (get(ev, t.u.t, field).kind != .nil or for (taken[0..taken_count]) |x| {
+                if (std.mem.eql(u8, x.field, field)) break true;
+            } else false);
+            if (field.len > 0 and !given) {
+                taken[taken_count] = .{ .key = k, .field = field };
+                taken_count += 1;
+            } else if (field.len > 0) {
+                try problems.append(ev.arena, try std.fmt.allocPrint(ev.arena, "unknown field {s} (did you mean {s}? it is given too)", .{ k, field }));
+            } else {
+                try problems.append(ev.arena, try std.fmt.allocPrint(ev.arena, "unknown field {s}", .{k}));
+            }
+        }
+        if (problems.items.len > 0) return c.failf("{s}: {s}; fields: {s}", .{ c.name(), try std.mem.join(ev.arena, "; ", problems.items), FIELD_TEXT.get(c.helper) });
         const copy = try new_table(ev);
         key = NIL;
         while (value.table_next(&ev.o, t.u.t, key)) |next| {
@@ -494,22 +495,6 @@ const Call = struct {
             try put(ev, copy, name_of, next.v);
         }
         return copy;
-    }
-
-    /// The one field of the helper one edit from key, not given and not taken yet; null: none
-    /// or more than one.
-    fn near_field(c: Call, t: TableId, key: []const u8, taken: anytype) ?[]const u8 {
-        var found: ?[]const u8 = null;
-        for (SPECS.get(c.helper).fields.?) |field| {
-            if (!one_edit(key, field) or get(c.ev, t, field).kind != .nil) continue;
-            const used = for (taken) |x| {
-                if (std.mem.eql(u8, x.field, field)) break true;
-            } else false;
-            if (used) continue;
-            if (found != null) return null;
-            found = field;
-        }
-        return found;
     }
 
     fn required(c: Call, t: TableId, field: []const u8) LuaFailure!Value {

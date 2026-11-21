@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const ast_module = @import("../lua/ast.zig");
 const Ast = ast_module.Ast;
 const helpers = @import("helpers.zig");
+const tool_fields = @import("tool_fields.zig");
 
 /// The most problems one check names; the rest are counted.
 pub const PROBLEMS_SHOWN: u32 = 8;
@@ -62,7 +63,7 @@ fn unknown_tool(arena: Allocator, tree: *const Ast, id: u32, tool_names: []const
 }
 
 /// `helper{...}` of a helper with named fields, where a literal key of the table is no field
-/// (`expect` is a field of every call).
+/// and no typo of one (`expect` is a field of every call). The run takes or names a typo.
 fn unknown_field(arena: Allocator, tree: *const Ast, id: u32) Allocator.Error!?[]const u8 {
     const node = tree.nodes.get(id);
     assert(node.kind == .call);
@@ -80,6 +81,7 @@ fn unknown_field(arena: Allocator, tree: *const Ast, id: u32) Allocator.Error!?[
         if (key_node.kind != .string) continue;
         const field = tree.str_text(@intCast(key_node.v));
         if (helpers.is_field(helper, field) or helpers.is_alias(helper, field)) continue;
+        if (tool_fields.typo_of(field, fields, &.{}, true).len > 0) continue;
         return try std.fmt.allocPrint(arena, "{s}: unknown field {s}; fields: {s}", .{ @tagName(helper), field, try std.mem.join(arena, ", ", fields) });
     }
     return null;

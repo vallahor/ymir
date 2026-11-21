@@ -267,6 +267,8 @@ const HarnessView = struct {
             },
             .fields = tool.fields,
             .path_scoped = tool.path_scoped,
+            // A native tool's schema lists every field it takes (tool_fields.zig).
+            .strict = harness_catalog.kind_of(tool.name) != null,
             .nested_refusal = tool.nested_refusal,
         };
         return .{ .inner = inner, .tools = converted };
@@ -901,4 +903,25 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     try testing.expectEqual(@as(?[]const u8, null), try host.set(arena, "demo", .disable));
     try testing.expectEqual(@as(?[]const u8, null), try host.reload(arena));
     try testing.expectEqualStrings("codemode ", try schema_names(arena, tools.schemas()));
+}
+
+test "session catalog: every native tool is a fields tool; another tool is not" {
+    const Native = struct {
+        const LISTED = harness_catalog.TOOLS ++ [_]harness_catalog.Tool{.{ .name = "mcp__notes__list", .description = "", .schema_json = "{}", .effect = .process }};
+        fn list(_: *anyopaque) []const harness_catalog.Tool {
+            return &LISTED;
+        }
+        fn start(_: *anyopaque, _: []const u8, _: []const u8, _: bool, _: *const std.atomic.Value(bool)) harness_catalog.StartError!harness_catalog.CallId {
+            return error.UnknownTool;
+        }
+        fn wait(_: *anyopaque, _: harness_catalog.CallId, _: Allocator) error{OutOfMemory}!harness_catalog.Result {
+            return .{ .text = "" };
+        }
+    };
+    var context: u8 = 0;
+    var view: HarnessView = try .init(testing.allocator, .{ .context = &context, .vtable = &.{ .list = Native.list, .start = Native.start, .wait = Native.wait } });
+    defer view.deinit(testing.allocator);
+    for (view.tools) |tool| try testing.expectEqual(harness_catalog.kind_of(tool.name) != null, tool.strict);
+    try testing.expect(view.tools[0].strict);
+    try testing.expect(!view.tools[view.tools.len - 1].strict);
 }

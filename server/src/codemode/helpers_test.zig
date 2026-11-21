@@ -22,7 +22,14 @@ const TOOLS = [_]Tool{
     .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
     .{ .name = "check", .description = "", .schema_json = "{}", .effect = .read },
     .{ .name = "msg", .description = "", .schema_json = "{}", .effect = .agents },
+    .{ .name = "probe", .description = "", .schema_json = PROBE_SCHEMA, .effect = .read, .strict = true },
 };
+
+/// A strict tool: mode is required and has choices; path and limit are behavior fields; offset
+/// is not.
+const PROBE_SCHEMA =
+    \\{"type":"object","properties":{"mode":{"enum":["a","b"]},"path":{"type":"string"},"limit":{"type":"integer"},"offset":{"type":"integer"}},"required":["mode"]}
+;
 
 /// One answer of the fake: the first rule whose tool is `name` and whose argument text holds
 /// `has` gives the result.
@@ -556,4 +563,38 @@ test "codemode helpers: claim sends its paths through the coordination interface
         try testing.expectEqualStrings(c.seen, desk.seen);
         try testing.expectEqualStrings("", fake.calls.items);
     }
+}
+
+test "codemode helpers: the field check of a strict tool call and of a helper" {
+    try expect_cases(&.{
+        // A typo of a behavior field is taken when the field is absent; the note names it.
+        .{ .source = "return tools.probe{mode='a', pth='x'}", .text = "probe {\"mode\":\"a\",\"path\":\"x\"}\n(took pth as path)", .calls = "probe {\"mode\":\"a\",\"path\":\"x\"}\n" },
+        // Names compare in ASCII lowercase: distance 0.
+        .{ .source = "return tools.probe{MODE='a'}", .text = "probe {\"mode\":\"a\"}\n(took MODE as mode)" },
+        // A swap of two neighbour bytes is a typo. A field that is neither required nor a
+        // behavior field (offset) is no typo target for a tool call.
+        .{ .source = "return tools.probe{mdoe='a', ofset=1}", .text = "probe {\"mode\":\"a\"}\n(took mdoe as mode)\n(ignored unknown field ofset; fields: limit, mode, offset, path)" },
+        // Two unknown fields: "fields" in the note; they are not sent.
+        .{ .source = "return tools.probe{mode='a', zz=1, yy=2}", .text = "probe {\"mode\":\"a\"}\n(ignored unknown fields yy, zz; fields: limit, mode, offset, path)", .calls = "probe {\"mode\":\"a\"}\n" },
+        // The real field given too: an error.
+        .{ .source = "return select(2, pcall(tools.probe, {mode='a', path='x', pth='y'}))", .text = "probe: unknown field pth (did you mean path? it is given too); fields: limit, mode, offset, path", .calls = "" },
+        // A missing required field with an enum names its choices.
+        .{ .source = "return select(2, pcall(tools.probe, {path='x'}))", .text = "probe: mode is required (a, b); fields: limit, mode, offset, path", .calls = "" },
+        // Every problem goes into one error.
+        .{ .source = "return select(2, pcall(tools.probe, {path='x', pth='y'}))", .text = "probe: unknown field pth (did you mean path? it is given too); mode is required (a, b); fields: limit, mode, offset, path", .calls = "" },
+        // Types are not checked.
+        .{ .source = "return tools.probe{mode=5}", .text = "probe {\"mode\":5}" },
+        // One positional value and one required field: the value is that field.
+        .{ .source = "return tools.probe{'b'}", .text = "probe {\"mode\":\"b\"}" },
+        // A name of more than 40 bytes is no typo.
+        .{ .source = "return tools.probe{mode='a', paaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaath=1}", .text = "probe {\"mode\":\"a\"}\n(ignored unknown field paaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaath; fields: limit, mode, offset, path)" },
+        // A helper: any valid field can be the one meant (match is no behavior field).
+        .{ .source = "return tostring(tail{path='a.txt', mtach='l'}.text)", .text = "     4\tfoo one\n     9\tfoo two", .calls = "bash {\"command\":\"[ -f 'a.txt' ] || { echo \\\"no such file: \\\"'a.txt'; exit 2; }; grep -nF -e 'l' -- 'a.txt' | tail -n 30\"}\n" },
+        // A helper: an unknown field is an error.
+        .{ .source = "local t = {path='a.txt'} t.zz = 1 return select(2, pcall(tail, t))", .text = "tail: unknown field zz; fields: path, n, match, regex" },
+        // A helper: a typo with its field given too is an error.
+        .{ .source = "return select(2, pcall(tail, {path='a.txt', pth='b'}))", .text = "tail: unknown field pth (did you mean path? it is given too); fields: path, n, match, regex" },
+        // The pre-run check refuses an unknown literal field of a helper, not a typo.
+        .{ .source = "return tail{path='a.txt', zz=1}", .text = "[script error: no code ran]\n[string \"codemode\"]:1: tail: unknown field zz; fields: path, n, match, regex" },
+    });
 }
