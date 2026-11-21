@@ -68,7 +68,8 @@ pub const END_CAUSE_COUNT = @typeInfo(EndCause).@"enum".field_names.len;
 
 /// Automatic retries spent per end cause. In the row it is an object keyed by the cause name
 /// (`{"none":0,"done":0,...}`): the app reads the row and decodes that form. A string of
-/// counts (rows written before) still decodes.
+/// counts (rows written before) still decodes. An unknown cause key (a row of a newer build) is
+/// ignored.
 pub const Retries = struct {
     counts: [END_CAUSE_COUNT]u8 = @splat(0),
 
@@ -87,7 +88,7 @@ pub const Retries = struct {
             .object => |object| {
                 var entries = object.iterator();
                 while (entries.next()) |entry| {
-                    const cause = std.meta.stringToEnum(EndCause, entry.key_ptr.*) orelse return error.InvalidEnumTag;
+                    const cause = std.meta.stringToEnum(EndCause, entry.key_ptr.*) orelse continue;
                     const count = switch (entry.value_ptr.*) {
                         .integer => |n| std.math.cast(u8, n) orelse return error.Overflow,
                         else => return error.UnexpectedToken,
@@ -555,7 +556,12 @@ test "workers run: the row round trips with enum names, an unknown name is refus
     var old = try Run.decode(gpa, "{\"retries\":\"\\u0000\\u0000\\u0000\\u0000\\u0002\"}");
     defer old.deinit(gpa);
     try testing.expectEqual(@as(u8, 2), old.retries.counts[@backingInt(EndCause.overload)]);
-    try testing.expectError(error.BadRow, Run.decode(gpa, "{\"retries\":{\"sleepy\":1}}"));
+    // An unknown cause key is ignored; the known ones still read.
+    var newer = try Run.decode(gpa, "{\"retries\":{\"sleepy\":1,\"overload\":3}}");
+    defer newer.deinit(gpa);
+    try testing.expectEqual(@as(u8, 3), newer.retries.counts[@backingInt(EndCause.overload)]);
+    // A count over u8 is refused.
+    try testing.expectError(error.BadRow, Run.decode(gpa, "{\"retries\":{\"overload\":256}}"));
     try testing.expectEqual(Security.default, back.security);
     // The security mode is the `mode` word in the row; "" is the default.
     var consultant: Run = .{ .security = .read_only };
