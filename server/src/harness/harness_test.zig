@@ -162,6 +162,36 @@ test "harness bash: a background job is started, read and killed" {
     try testing.expectEqualStrings("job 2 ended\ntwo\n", done.text);
 }
 
+test "harness bash: status_only needs a job, reads it and keeps it; kill=true still ends it" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const no_job = fixture.bash(
+        \\{"command":"echo touched","status_only":true}
+    );
+    try testing.expect(no_job.failed);
+    try testing.expectEqualStrings("status_only requires an owned background job; no command ran", no_job.text);
+    _ = fixture.bash(
+        \\{"command":"echo one; sleep 30","background":true}
+    );
+    const running = fixture.bash(
+        \\{"job":"1","status_only":true}
+    );
+    try testing.expect(std.mem.startsWith(u8, running.text, "job 1 running after "));
+    const killed = fixture.bash(
+        \\{"job":"1","kill":true,"status_only":true}
+    );
+    try testing.expect(std.mem.startsWith(u8, killed.text, "job 1 "));
+    try testing.expect(!std.mem.startsWith(u8, killed.text, "job 1 running"));
+    // The status read did not take the job: a plain read still finds it.
+    const taken = fixture.bash(
+        \\{"job":"1"}
+    );
+    try testing.expect(std.mem.startsWith(u8, taken.text, "job 1 ended\n"));
+}
+
 fn set_later(flag: *std.atomic.Value(bool)) void {
     testing.io.sleep(.fromMilliseconds(200), .awake) catch {};
     flag.store(true, .release);

@@ -185,6 +185,11 @@ const GATE_RUNNING =
     \\{"state":"running","ms":2500,"job":"g2","output":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\n3 passed\n\n@@ymir-gate-end 2 0 4\n@@ymir-gate 3 command - names_check\nchecking\n"}
 ;
 
+/// The gate job that hit its time limit in its first step.
+const GATE_TIMED_OUT =
+    \\{"state":"timed_out","ms":9000,"job":"g3","output":"@@ymir-gate 1 command - build\nbuilding\n"}
+;
+
 fn has(args: []const u8, s: []const u8) bool {
     return std.mem.find(u8, args, s) != null;
 }
@@ -200,6 +205,8 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, s
     if (eql(u8, name, "bash") and has(args, "ps -eo")) return .{ .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30" };
     if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"fail now\"")) return .{ .text = "bash failed", .failed = true };
     if (eql(u8, name, "bash") and structured and has(args, "\"status_only\":true")) return .{ .text = "job 1 passed after 0 s, exit 0", .details_json = "{\"state\":\"passed\",\"exit\":0,\"ms\":0,\"output\":\"start\\nready at 3\\n\",\"truncated\":false,\"job\":\"j1\"}" };
+    if (eql(u8, name, "bash") and structured and has(args, "\"background\":true") and !has(args, "\"timeout\":3000")) return .{ .text = "bash is busy", .details_json = "{\"state\":\"running\"}" };
+    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g3\"")) return .{ .text = "job 3 timed out", .details_json = GATE_TIMED_OUT, .failed = true };
     if (eql(u8, name, "bash") and structured and has(args, "\"background\":true")) return .{ .text = "job 1 started", .details_json = "{\"job\":\"g1\",\"state\":\"running\"}" };
     if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g2\"")) return .{ .text = "job 2 running", .details_json = GATE_RUNNING };
     if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g1\"")) return .{ .text = "job 1 ended", .details_json = GATE_ENDED, .failed = true };
@@ -408,4 +415,17 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
     try metric.line("vm_golden: {d} passed, {d} failed, {d} not run, of {d}", .{ passed, failed, skipped, number });
     try testing.expectEqual(@as(u32, 60), number);
     try testing.expectEqual(@as(u32, 0), failed);
+}
+
+test "codemode vm_golden: gate names a job that did not start and the state of a job that did not end" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
+    var desk: Desk = .{ .fake = &fake };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const code = "text(select(2, pcall(gate, {seconds = 7}))) text(gate{job = 'g3'}.text)";
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS });
+    try testing.expect(std.mem.startsWith(u8, result.text, "gate: the background job did not start: bash is busy\n"));
+    try testing.expect(std.mem.find(u8, result.text, "\ngate: FAIL at build (1 of 3 steps ran)\nthe job g3: timed_out\nbuild FAIL") != null);
 }

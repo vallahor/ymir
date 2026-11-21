@@ -147,6 +147,7 @@ fn job_arg(args: Args) ?u32 {
 pub fn run(arena: std.mem.Allocator, procs: ?*Procs, spill: *Spill, args: Args, structured: bool, stop: *const std.atomic.Value(bool)) error{OutOfMemory}!Result {
     const shells = procs orelse return files.fail(arena, NO_BASH, .{});
     if (args.get("job") != null) return run_job(arena, shells, spill, args, structured, stop);
+    if (args.boolean("status_only")) return files.fail(arena, "status_only requires an owned background job; no command ran", .{});
     const command = args.string("command") orelse return files.fail(arena, "bash needs command (or job)", .{});
     if (std.mem.trim(u8, command, " \t\r\n").len == 0) return files.fail(arena, "bash needs a command that is not empty", .{});
     const timeout_s = seconds_arg(args, "timeout", TIMEOUT_S_DEFAULT, TIMEOUT_S_MAX) orelse
@@ -178,7 +179,6 @@ fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, 
     const id = shells.find_job(number) orelse return files.fail(arena, "no job {d}: it ended and was read, or never started", .{number});
     const kill = args.boolean("kill");
     const status_only = args.boolean("status_only");
-    if (kill and status_only) return files.fail(arena, "status_only reads a job and kill=true ends it: give one of them", .{});
     if (kill) shells.cancel(id, .kill);
     const wait_s = seconds_arg(args, "wait", 0, WAIT_S_MAX) orelse 0;
     const wait_ns: u64 = if (kill) KILL_WAIT_NS else @as(u64, wait_s) * std.time.ns_per_s;

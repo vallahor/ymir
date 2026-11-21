@@ -485,6 +485,7 @@ test "lua parsers: a user's parser is a format, wins over a bundled one, never o
     const broken = try parse(arena, &parsers, "broken", "src/a.go:3: boom\n", .{});
     try testing.expectEqual(@as(u32, 2), broken.failed);
     try testing.expectEqualStrings("broken", broken.failures[0].name);
+    try testing.expect(std.mem.startsWith(u8, broken.failures[0].message, "the broken parser failed: "));
     try testing.expect(std.mem.find(u8, broken.failures[0].message, "no parse") != null);
     try testing.expectEqual(@as(u32, 3), broken.failures[1].line);
     try testing.expectEqual(@as(u32, 1), (try parse(arena, &parsers, "tap", "ok 1 - a\n", .{})).passed);
