@@ -286,8 +286,8 @@ local function case_workers(home, project)
     local rows = project_rows(project, ("SELECT state, data FROM run WHERE id = '%s'"):format(run))
     state = rows and rows[1] and rows[1][1]
     data = rows and rows[1] and rows[1][2]
-    -- A run that a session started tells the session's supervisor.
-    local mails = project_rows(project, "SELECT text FROM mail WHERE recipient = 'supervisor'")
+    -- A run that a session started tells the session (`sup:<session>`).
+    local mails = project_rows(project, ("SELECT text FROM mail WHERE recipient = 'sup:%s'"):format(session))
     mail = mails and mails[1] and mails[1][1]
     if mail then break end
     time.sleep(0.05)
@@ -297,7 +297,7 @@ local function case_workers(home, project)
   fake:kill()
   if type(run) ~= "string" or not run:find("^yw_") then return "workers/start: no run id: " .. tostring(run) end
   if state ~= "done" then return "the run is " .. tostring(state) .. ", not done: " .. tostring(data) end
-  if not mail then return "no end notice to the supervisor; the run: " .. tostring(data) end
+  if not mail then return "no end notice to sup:" .. session .. "; the run: " .. tostring(data) end
   if not mail:find("[ymir_worker completed]", 1, true) or not mail:find("WORKED", 1, true) then
     return "end notice: " .. mail
   end
@@ -407,7 +407,8 @@ local function case_consult(home, project)
   if inserted.ok then state, data = run_end(project, run) end
   local kept = fs.exists(victim)
   local answer = project_rows(project, ("SELECT answer FROM run WHERE id = '%s'"):format(run))
-  local notice = project_rows(project, ("SELECT read FROM mail WHERE recipient = 'supervisor' AND text LIKE '%%%s%%'"):format(run))
+  local notice = project_rows(project, ("SELECT read FROM mail WHERE recipient = 'sup:%s' AND sender = 'ymir' AND text LIKE '%%%s%%'")
+    :format(session, run))
   c.conn:close()
   host:kill()
   fake:kill()
@@ -442,11 +443,11 @@ local function child_of(project, parent)
   end
 end
 
--- The text of the first mail to `recipient` that names `run` (nil after WAIT_MS).
+-- The text of the first mail from ymir to `recipient` that names `run` (nil after WAIT_MS).
 local function mail_about(project, recipient, run)
   local deadline = time.now() + WAIT_MS / 1000
   while time.now() < deadline do
-    local rows = project_rows(project, ("SELECT text FROM mail WHERE recipient = '%s' AND text LIKE '%%%s%%'")
+    local rows = project_rows(project, ("SELECT text FROM mail WHERE recipient = '%s' AND sender = 'ymir' AND text LIKE '%%%s%%'")
       :format(recipient, run))
     if rows and rows[1] then return rows[1][1] end
     time.sleep(0.05)
@@ -612,8 +613,8 @@ local function case_cleanup(home, project)
   local asked, why
   local deadline = time.now() + WAIT_MS / 1000
   while time.now() < deadline do
-    local mails = project_rows(project, ("SELECT text FROM mail WHERE recipient = 'supervisor' AND text LIKE " ..
-      "'[ymir cleanup] %s%%'"):format(run))
+    local mails = project_rows(project, ("SELECT text FROM mail WHERE recipient = 'sup:%s' AND text LIKE " ..
+      "'[ymir cleanup] %s%%'"):format(session, run))
     asked = mails and mails[1] and mails[1][1]
     if asked then break end
     time.sleep(0.05)

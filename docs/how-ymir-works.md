@@ -471,7 +471,7 @@ stops, holds or asks to confirm a start.
 **End notice.** When a run ends, its parent gets one mail row from `ymir`:
 ``[ymir_worker completed|cancelled|FAILED] **agent** (runId `id`, exit N)``, a usage line, then the run's full last
 answer, which the scheduler keeps on the run row (`server/src/workers/scheduler.zig:end_text`). A session's own
-workers report to `supervisor`. A run that monitors it gets `[ymir down] <id> (<agent>) ended: <state> — <error>`.
+workers report to `sup:<session>`. A run that monitors it gets `[ymir down] <id> (<agent>) ended: <state> — <error>`.
 The scheduler has one hold point for this notice (`NoticeHook`): a hook can hold it, and the parent hears nothing
 until the scheduler releases it.
 
