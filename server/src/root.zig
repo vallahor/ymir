@@ -41,6 +41,8 @@ pub const providers = @import("providers/root.zig");
 pub const harness = @import("harness/root.zig");
 /// The MCP client: servers' tools in the tool catalog under the `mcp__` name space.
 pub const mcp = @import("mcp/root.zig");
+/// Plugins: their manifests, descriptors, registry and the Lua and native loaders.
+pub const plugin = @import("plugin/root.zig");
 /// session.db: the writer lock, durable appends, snapshot and replay reads.
 pub const session = @import("session/session.zig");
 pub const workers = @import("workers/workers.zig");
@@ -161,6 +163,7 @@ test {
     _ = providers;
     _ = harness;
     _ = mcp;
+    _ = plugin;
     _ = session;
     _ = session.lock;
     _ = @import("session/session_test.zig");

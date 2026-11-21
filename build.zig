@@ -34,8 +34,18 @@ pub fn build(b: *std.Build) void {
     server.addAnonymousImport("configuration_doc", .{ .root_source_file = b.path("docs/configuration.md") });
     // server_info.wire is the fnv64a hash of the wire schema text.
     server.addAnonymousImport("wire_schema", .{ .root_source_file = b.path("docs/api/schema-v1.json") });
+    // The Lua custom-wire example, loaded unchanged by the plugin tests.
+    server.addAnonymousImport("custom_wire_lua", .{ .root_source_file = b.path("examples/plugins/custom_wire_lua/plugin.lua") });
+    server.addAnonymousImport("custom_wire_lua_manifest", .{ .root_source_file = b.path("examples/plugins/custom_wire_lua/plugin.json") });
     link_sqlite(b, server, target);
     link_tree_sitter(b, server, target);
+    // The native plugin ABI: the server reads the header's own translation.
+    const plugin_header = b.addTranslateC(.{
+        .root_source_file = b.path("sdk/plugin/ymir_plugin.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    server.addImport("ymir_plugin_h", plugin_header.createModule());
 
     const exe = b.addExecutable(.{
         .name = "ymir-server",
