@@ -1474,6 +1474,8 @@ const Input = struct {
     loop: *loop_module.Loop,
     mutex: std.Io.Mutex = .init,
     pending: std.ArrayList(u8) = .empty,
+    /// Windows: signaled under the mutex when the loop takes bytes from `pending`.
+    room: std.Io.Condition = .init,
     /// Windows: the reader thread saw the end of stdin.
     eof: bool = false,
     /// macOS and Linux: stdin is a file that can seek (a redirected file). The kernel never
@@ -1518,6 +1520,7 @@ const Input = struct {
         const taken = try reader.feed(input.gpa, input.pending.items);
         std.mem.copyForwards(u8, input.pending.items[0 .. input.pending.items.len - taken], input.pending.items[taken..]);
         input.pending.shrinkRetainingCapacity(input.pending.items.len - taken);
+        if (taken > 0) input.room.signal(input.io);
         // Bytes left over wait for the next post.
         if (input.pending.items.len > 0) input.loop.post(STDIN_TOKEN) catch {};
         return input.eof and input.pending.items.len == 0;
@@ -1530,19 +1533,20 @@ const Input = struct {
         while (true) {
             const count = stdin.readStreaming(input.io, &.{&buffer}) catch 0;
             var offset: usize = 0;
-            // Waits while the loop has not taken enough; each pass moves bytes or sleeps 1 ms.
+            input.mutex.lockUncancelable(input.io);
+            if (count == 0) input.eof = true;
+            // Waits while the loop has not taken enough; each pass moves bytes, and the loop
+            // signals `room` when it takes bytes.
             while (true) {
-                input.mutex.lockUncancelable(input.io);
-                if (count == 0) input.eof = true;
                 const room = PENDING_BYTES_MAX - input.pending.items.len;
                 const moved = @min(room, count - offset);
                 input.pending.appendSliceAssumeCapacity(buffer[offset .. offset + moved]);
                 offset += moved;
-                input.mutex.unlock(input.io);
                 input.loop.post(STDIN_TOKEN) catch {};
                 if (offset == count) break;
-                input.io.sleep(.fromMilliseconds(1), .awake) catch {};
+                input.room.waitUncancelable(input.io, &input.mutex);
             }
+            input.mutex.unlock(input.io);
             if (count == 0) return;
         }
     }

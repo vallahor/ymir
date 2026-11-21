@@ -577,13 +577,10 @@ pub const Client = struct {
 
     /// The end of a server whose output closed, after a short wait for its exit.
     fn end_of(client: *Client, id: ServerId) ?End {
-        var waited: u32 = 0;
-        while (waited < END_WAIT_MS) : (waited += 10) {
-            const state = client.options.servers.state(id);
-            if (state.end) |end| return end;
-            client.options.io.sleep(.fromMilliseconds(10), .awake) catch return null;
-        }
-        return null;
+        return client.options.servers.wait_end(id, .{ .duration = .{
+            .raw = .fromMilliseconds(END_WAIT_MS),
+            .clock = .awake,
+        } });
     }
 
     fn drop(client: *Client, index: usize) void {
