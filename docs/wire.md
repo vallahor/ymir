@@ -186,6 +186,8 @@ Notes on the served methods:
 - `turn/start` takes `input.text` (not empty). Without a running turn it starts one. While a turn runs, the input
   goes in the queue: `mode: "steer"` (the default) goes in at the next message boundary of the running turn,
   `mode: "queue"` starts the next turn. A full queue (64 entries) gets `overloaded` with `retry_after_ms` 1000.
+  A text that starts with `/ymir-mode ` writes the session's `mode` setting. Another text that starts with `/ymir-`
+  is a client's own command: it is no prompt. Both reply with item `""`, start no turn and make no user item.
 - `turn/interrupt` ends the running turn as `interrupted`; without a running turn it gets `conflict`. With `then`, a
   new turn starts at once with that input; without it, the next queued entry starts.
 - `session/close` ends the session's runner so that its writer lock goes. A busy runner (a turn runs or a request

@@ -76,6 +76,9 @@ const GRANTS_KEY = "policy_grants";
 /// A `turn/start` text that starts with this is no prompt: it writes the session's security
 /// mode (the client's mode chip). The reply has item "".
 const MODE_COMMAND = "/ymir-mode ";
+/// A `turn/start` text that starts with this and is not a command of the runner is a client's
+/// own command for its agent (as `/ymir-workers {…}`): no prompt. The reply has item "".
+const CLIENT_COMMAND = "/ymir-";
 /// The session key of the client's start settings, `{env?, model?, thinking?, fallback?}`:
 /// write only, kept in memory.
 pub const START_KEY = "x-ymir/start";
@@ -1376,6 +1379,9 @@ pub const Runner = struct {
         if (std.mem.startsWith(u8, params.input.text, MODE_COMMAND)) {
             const word = std.mem.trim(u8, params.input.text[MODE_COMMAND.len..], " \t\r\n");
             return runner.mode_command(arena, message, caller, word);
+        }
+        if (std.mem.startsWith(u8, params.input.text, CLIENT_COMMAND)) {
+            return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
         }
         const was_busy = runner.busy();
         if (was_busy and runner.queue.full()) {

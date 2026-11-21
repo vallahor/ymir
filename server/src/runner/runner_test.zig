@@ -610,6 +610,33 @@ test "runner: /ymir-mode writes the session mode, starts no turn and makes the n
     try testing.expect(!runner.busy());
 }
 
+test "runner: another /ymir- text is no prompt: idle or busy, the reply has item \"\" and no event" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, fixture.options(fixture.root, null));
+    defer runner.close();
+
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-workers {}\"}}}");
+    try testing.expect(!runner.busy());
+    const idle = try fixture.take();
+    defer testing.allocator.free(idle);
+    try testing.expectEqual(@as(usize, 1), count(idle, "\"id\":1,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 0), count(idle, "\"type\":"));
+
+    // While a turn runs: no queue entry and no steer.
+    try start_turn(&runner, 2);
+    const started = try fixture.take();
+    testing.allocator.free(started);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-workers {}\"}}}");
+    const busy = try fixture.take();
+    defer testing.allocator.free(busy);
+    try testing.expectEqual(@as(usize, 1), count(busy, "\"id\":3,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 0), count(busy, "\"type\":"));
+    try testing.expectEqual(@as(u32, 0), runner.queue.len());
+    try run_turn(&runner);
+    try testing.expect(!runner.busy());
+}
+
 test "runner: session_start picks the working folder; session/read reports it and the root" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
