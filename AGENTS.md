@@ -19,7 +19,9 @@
 - Lua in this repo is only for auxiliary scripts: project scripts (`tools/*.lua`: checks, benches, worktree chores) and
   test or bench data. Everything else is Zig: server behavior, codemode helpers, preludes, built-in tools and built-in
   plugins are native Zig, never embedded Lua (no `@embedFile` of a Lua prelude). Lua plugins are written by users; the
-  server loads them on the one evaluator.
+  server loads them on the one evaluator. Plugins call the harness, codemode and other features through Zig functions
+  bound into the evaluator; a Lua connector file is allowed only when a plugin need has no other way, and it stays
+  small.
 - Lua is the main extension path. One evaluator: codemode, scripts and Lua plugins. Never add a C Lua VM, or `io`,
   `os`, `require` or FFI for plugins: a plugin's only effects are harness API calls through the policy check.
 - Closed sets are enums: a string with a closed set of values (kinds, states, modes, decisions, method names, error
