@@ -116,7 +116,7 @@ pub fn describe(arena: Allocator, err: LoadError, diagnostics: Diagnostics) Allo
         error.WindowsUnsupported => "plugin packages do not load on Windows yet",
         error.ManifestRefused => d.manifest,
         error.EntryUnreadable => std.fmt.allocPrint(arena, "{s}: entry {s} is not readable or over 1 MiB", .{ d.root, d.entry }),
-        error.EntryTooLarge, error.EntryParse, error.RemovedGlobal, error.NodesMax => |lua_error| lua_plugin.describe(arena, lua_error, d.lua),
+        error.EntryTooLarge, error.EntryParse, error.RemovedGlobal, error.NodesMax, error.InstsMax => |lua_error| lua_plugin.describe(arena, lua_error, d.lua),
         else => |native_error| native_plugin.describe(arena, native_error, d.native),
     };
 }

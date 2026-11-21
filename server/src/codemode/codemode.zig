@@ -789,7 +789,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         const f = try lib.builtin(ev, tool.name, tool_call);
         const vals = try ev.arena.alloc(Value, 1);
         vals[0] = value.int_value(@intCast(index));
-        ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
+        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
         try value.raw_set_str(&ev.o, ev.arena, table, tool.name, f);
     }
     try lib.set_fn(ev, ev.globals, "read_all", lua_read_all);
@@ -803,7 +803,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         const f = try lib.builtin(ev, @tagName(helper), lua_coordination);
         const vals = try ev.arena.alloc(Value, 1);
         vals[0] = value.int_value(@backingInt(helper));
-        ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
+        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
     try helpers.setup(ev, table, runner.tools, read_file, read_page, amend_record, runner.catalog_global, runner.options.checks, runner.options.log_dir, runner.options.coordination, runner.options.stop);
@@ -837,7 +837,7 @@ fn trace_helpers(ev: *Eval, table: TableId) LuaFailure!void {
         const vals = try ev.arena.alloc(Value, 2);
         vals[0] = value.int_value(@backingInt(helper));
         vals[1] = global;
-        ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
+        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
         const listed = value.raw_get_str(&ev.o, table, name);
         if (listed.kind == .function and listed.u.func == global.u.func) try value.raw_set_str(&ev.o, ev.arena, table, name, f);
@@ -847,10 +847,10 @@ fn trace_helpers(ev: *Eval, table: TableId) LuaFailure!void {
 /// A traced helper: runs the helper it wraps as a call of the running statement.
 fn lua_traced(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
-    const vals = ev.o.funcs.items(.vals)[@backingInt(f)];
+    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     const helper: helpers.Helper = @fromBackingInt(@intCast(vals[0].u.i));
     const inner = vals[1].u.func;
-    const call = ev.o.funcs.items(.builtin)[@backingInt(inner)].?;
+    const call = ev.o.natives.items(.builtin)[ev.o.native_index(@backingInt(inner))];
     const t = &runner.trace.?;
     const index = try t.entry_start(runner.arena, at_of(ev), helper);
     t.inner += 1;
@@ -897,7 +897,7 @@ const CallForm = struct {
 /// tools.NAME(args, options): starts the call, waits for it and gives its result.
 fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
-    const index: usize = @intCast(ev.o.funcs.items(.vals)[@backingInt(f)][0].u.i);
+    const index: usize = @intCast(ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i);
     const tool = runner.tools[index];
     var form: CallForm = .{};
     const fields = lib.arg(args, 0);
@@ -1190,7 +1190,7 @@ fn attach_revert(ev: *Eval, result: Value, index: u32) LuaFailure!void {
     const f = try lib.builtin(ev, "revert", lua_revert_change);
     const vals = try ev.arena.alloc(Value, 1);
     vals[0] = value.int_value(index);
-    ev.o.funcs.items(.vals)[@backingInt(f.u.func)] = vals;
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
     try value.raw_set_str(&ev.o, ev.arena, mt, "__revert", f);
 }
 
@@ -1252,7 +1252,7 @@ fn lua_revert(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
 fn lua_revert_change(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     _ = args;
     const runner = runner_of(ev);
-    const index: u32 = @intCast(ev.o.funcs.items(.vals)[@backingInt(f)][0].u.i);
+    const index: u32 = @intCast(ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i);
     var undone: revert_module.Report = .{};
     if (runner.revert.change_target(index)) |target| {
         const label = try std.fmt.allocPrint(runner.arena, "revert {s}", .{runner.revert.shown(target.path)});
@@ -1406,7 +1406,7 @@ fn store_key(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
 /// interface; its error raises, its details are a table, else its text.
 fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
-    const helper: helpers.Helper = @fromBackingInt(@intCast(ev.o.funcs.items(.vals)[@backingInt(f)][0].u.i));
+    const helper: helpers.Helper = @fromBackingInt(@intCast(ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i));
     const name = @tagName(helper);
     var fields = try helpers.coordination_fields(ev, helper, lib.arg(args, 0));
     if (helper == .claim) fields = try helpers.claim_args(ev, fields) orelse return eval.throw_at_caller(ev, helpers.CLAIM_USAGE);

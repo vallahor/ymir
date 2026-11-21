@@ -144,6 +144,20 @@ pub fn build(b: *std.Build) void {
     state_conformance.has_side_effects = true;
     b.step("state_conformance", "Check state conformance between two binaries (-- --writer BIN --reader BIN)").dependOn(&state_conformance.step);
 
+    // The parse bench: the Lua parser alone on the vm_golden scripts (and the files after --).
+    const parse_bench_module = b.createModule(.{
+        .root_source_file = b.path("server/src/lua/parse_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    parse_bench_module.addAnonymousImport("vm_golden", .{ .root_source_file = b.path("server/src/codemode/testdata/vm_golden.jsonl") });
+    const parse_bench = b.addExecutable(.{ .name = "lua-parse-bench", .root_module = parse_bench_module });
+    const parse_bench_run = b.addRunArtifact(parse_bench);
+    parse_bench_run.addPassthruArgs();
+    parse_bench_run.setCwd(b.path("."));
+    b.step("bench_lua_parse", "Run the Lua parse bench (REPS and FILE... after --)").dependOn(&parse_bench_run.step);
+
     // Not installed, so no binary is emitted: the fastest compile check.
     const check_exe = b.addExecutable(.{ .name = "ymir-server", .root_module = exe.root_module });
     const check_tests = b.addTest(.{ .root_module = server });

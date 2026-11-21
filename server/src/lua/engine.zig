@@ -8,6 +8,7 @@ const ast = @import("ast.zig");
 const value = @import("value.zig");
 const eval = @import("eval.zig");
 const eval_ast = @import("eval_ast.zig");
+const ir = @import("ir.zig");
 const host = @import("host.zig");
 const lib = @import("lib.zig");
 const Parser = @import("parser.zig").Parser;
@@ -161,8 +162,16 @@ pub fn run_tree_at(arena: Allocator, ev: *Eval, h: host.Host, tree: ast.Ast, opt
     if (options.check) |check| {
         if (try check(ev, &tree)) |message| return fail(h, message);
     }
-    ev.main = try chunk_func(ev, tree, options.chunk);
+    ev.main = chunk_func(ev, tree, options.chunk) catch |e| switch (e) {
+        error.TooLarge => return fail(h, try too_large(arena)),
+        else => |x| return x,
+    };
     return run_main(ev, options.on_return);
+}
+
+/// The refusal of a script with a function over `ir.INSTS_MAX` instructions.
+fn too_large(arena: Allocator) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "the script is over {d} instructions in one function; split it", .{ir.INSTS_MAX});
 }
 
 /// Runs `tree`'s main chunk again in the evaluator of a failed run (`run_tree_at`): the globals
@@ -171,6 +180,7 @@ pub fn run_tree_at(arena: Allocator, ev: *Eval, h: host.Host, tree: ast.Ast, opt
 /// again; `options.lib_ctx` and `h` replace the old run's. `tree` lives as long as `ev`.
 pub fn resume_tree(ev: *Eval, h: host.Host, tree: ast.Ast, from: u32, slots: []const Value, options: Options) Error!End {
     assert(ev.cs.frames.len == 0);
+    assert(ev.cs.vtop == 0);
     assert(ev.co.list.len <= 1);
     defer @import("coroutine.zig").shutdown(ev);
     ev.host = h;
@@ -200,7 +210,10 @@ pub fn resume_tree(ev: *Eval, h: host.Host, tree: ast.Ast, from: u32, slots: []c
         const m = try std.fmt.allocPrint(ev.arena, "the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
         return fail(h, m);
     }
-    ev.main = try chunk_func(ev, tree, options.chunk);
+    ev.main = chunk_func(ev, tree, options.chunk) catch |e| switch (e) {
+        error.TooLarge => return fail(h, try too_large(ev.arena)),
+        else => |x| return x,
+    };
     ev.resume_from = from;
     ev.resume_slots = slots;
     return run_main(ev, options.on_return);
@@ -228,7 +241,7 @@ fn fail(h: host.Host, msg: []const u8) Error!End {
 }
 
 /// The main proto's function, named `chunk`; its _ENV upvalue holds the globals.
-pub fn chunk_func(ev: *Eval, tree: ast.Ast, chunk: []const u8) Error!value.FuncId {
+pub fn chunk_func(ev: *Eval, tree: ast.Ast, chunk: []const u8) (Error || error{TooLarge})!value.FuncId {
     const code = try eval_ast.code_init(&ev.o, ev.arena, tree);
     return main_func(ev, code, chunk, eval_ast.proto_of(&code, tree.main).upvals.len);
 }
@@ -350,6 +363,7 @@ fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, options: Options, ga
     var returned: ?[]const Value = null;
     var first_node: u32 = @intCast(p.ast.nodes.len);
     var captures: StreamCaptures = .{};
+    var lowering: ir.Stream = .init(ev.arena);
     // Each step parses at least one statement or ends: bounded by the source.
     while (true) {
         const step = try p.stream_next();
@@ -374,7 +388,12 @@ fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, options: Options, ga
                     const start = s.statements;
                     s.statements = @intCast(list.len);
                     try captures.update(ev, p);
-                    returned = eval.stream_run(ev, list, start, p.stream_slots()) catch |e| {
+                    const nslots = p.stream_slots();
+                    const code_ir = lowering.batch(&ev.codes.items[cid], list, start, nslots) catch |e| switch (e) {
+                        error.TooLarge => return stream_error(ev, try too_large(ev.arena), true),
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    returned = eval.stream_run(ev, start, nslots, code_ir) catch |e| {
                         if (e != error.LuaError or ev.unsupported) return e;
                         return eval.stream_fail(ev);
                     };
@@ -463,6 +482,56 @@ test "a run prints, returns and fails" {
     try expect_run("local t = {} print(t.x.y)", "error: [string \"codemode\"]:1: attempt to index a nil value (field 'x')\n", 1);
     try expect_run("undefined_fn()", "error: [string \"codemode\"]:1: attempt to call a nil value (global 'undefined_fn')\n", 1);
     try expect_run("print(type())", "error: [string \"codemode\"]:1: bad argument #1 to 'type' (value expected)\n", 1);
+}
+
+test "constant keys hashed once find the same entries as computed keys" {
+    // Globals, fields, methods and constructor keys use the hash in the Code; a computed key
+    // ("k" .. "x") hashes at each lookup. Both reach one entry, also through the metamethods.
+    try expect_run(
+        \\local t = {kx = 1, ["ky"] = 2}
+        \\t.kz = 3
+        \\local k = "k"
+        \\print(t[k .. "x"], t.ky, t[k .. "z"])
+        \\t[k .. "x"] = 10
+        \\print(t.kx, ("ab"):upper())
+        \\local log = {}
+        \\local p = setmetatable({}, {__index = function(_, key) return key end, __newindex = function(_, key, v) log[#log + 1] = key .. v end})
+        \\p.w = 1
+        \\print(p.v, log[1], rawget(p, "w"))
+        \\function g() return "g" end
+        \\print(_G["g"](), g())
+        \\local o = {n = 0} function o:inc() self.n = self.n + 1 return self end
+        \\print(o:inc():inc().n)
+    ,
+        "1 2 3\n10 AB\nv w1 nil\ng g\n2\n",
+        0,
+    );
+}
+
+test "assignments and local lists keep their order on the value stack" {
+    // Ten targets (past any small buffer); a __newindex that runs Lua (and assigns) while the
+    // places and values are on the stack; a call last gives all its values.
+    try expect_run(
+        \\local log = {}
+        \\local p = setmetatable({}, {__newindex = function(t, k, v)
+        \\  local a, b = k, v
+        \\  log[#log + 1] = a .. "=" .. b
+        \\  rawset(t, k, v)
+        \\end})
+        \\local function three() return 7, 8, 9 end
+        \\local a, b, c, d, e, f, g, h, i, j = 1, 2, 3, 4, 5, 6, 7, 8, three()
+        \\print(a, b, c, d, e, f, g, h, i, j)
+        \\p.x, p.y, a, p.z, b, c, d, e, f, g = 1, 2, 3, three()
+        \\print(table.concat(log, " "), a, b, c, d, e, f, g)
+        \\local x = three()
+        \\x, p.w = three()
+        \\print(x, p.w, log[#log])
+    ,
+        "1 2 3 4 5 6 7 8 7 8\n" ++
+            "z=7 y=2 x=1 3 8 9 nil nil nil nil\n" ++
+            "7 8 w=8\n",
+        0,
+    );
 }
 
 test "closures get a fresh cell per iteration" {
@@ -567,6 +636,26 @@ test "a streamed run: a function of a later batch captures a local of an earlier
     try testing.expectEqualStrings("", r[1].seen[1]);
 }
 
+test "a streamed run: a goto back to an earlier batch after a later batch captured a local" {
+    // `n = n + 1` was lowered while n was a plain value; the second batch moves n to a cell,
+    // and the goto closes `c` before the first batch's code runs again.
+    const text =
+        \\local n = 0
+        \\::top::
+        \\n = n + 1
+        \\print('n', n)
+        \\local get = function() return n end
+        \\local c <close> = setmetatable({}, {__close = function() print('close', n) end})
+        \\if n < 2 then goto top end
+        \\print(get())
+        \\
+    ;
+    var r = try expect_streamed(text, &.{ 44, text.len }, "n 1\nclose 1\nn 2\n2\nclose 2\n");
+    defer r[1].deinit();
+    try testing.expect(r[0].end == .done);
+    try testing.expectEqualStrings("", r[1].seen[1]);
+}
+
 test "a streamed run holds a statement while its goto has no label" {
     const text = "local i = 0\n::top:: i = i + 1\nif i < 3 then goto top end\nprint('before', i)\ngoto done\nprint('skipped')\n::done:: print(i)\n";
     var r = try expect_streamed(text, &.{ 57, 103, text.len }, "before 3\n3\n");
@@ -583,6 +672,31 @@ test "a streamed run that does not parse at its end keeps what ran" {
     try testing.expect(r[0].end == .failed);
     try testing.expect(r[0].syntax_error);
     try testing.expectEqual(@as(u32, 2), r[0].statements);
+}
+
+test "a long loop of calls allocates nothing per call" {
+    // The arguments of builtins, the results of Lua functions, pcall's results and metamethod
+    // arguments are on the value stack. Before, this loop without the pcall and the __add failed
+    // with a live limit of 8 MiB (the bound counts every byte allocated); now 1 MiB is enough.
+    const source =
+        \\local t = {n = 0}
+        \\function t:add(x, y) self.n = self.n + 1 return x, y end
+        \\local function id(...) return ... end
+        \\local V = setmetatable({}, {__add = function(a, b) return b end})
+        \\local s = 0
+        \\for i = 1, 100000 do
+        \\  local a, b = t:add(i, math.abs(-i))
+        \\  local ok, c = pcall(id, a)
+        \\  s = s + select(2, id(a, b)) + math.max(a, b, 1, 2, 3) + (V + c) - i
+        \\end
+        \\print(s, t.n)
+    ;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var w: host.WriterHost = .{ .text = &out.writer, .console = &out.writer, .err = &out.writer };
+    const end = try run(testing.allocator, w.host(), source, .{ .mem_limit = 1 << 20 });
+    try testing.expectEqualStrings("10000100003 100000\n", out.written());
+    try testing.expect(end == .done);
 }
 
 test "deep recursion stops at the call depth" {

@@ -38,7 +38,7 @@ pub const Kept = struct {
         tree: ast.Ast,
         chunk: []const u8,
         setup: ?*const fn (ev: *Eval) Error!void,
-    ) Error!void {
+    ) (Error || error{TooLarge})!void {
         assert(tree.nodes.len <= ast.NODES_MAX);
         kept.* = .{ .template_arena = .init(gpa), .run_arena = .init(gpa), .template = undefined };
         errdefer kept.deinit();
@@ -55,7 +55,7 @@ pub const Kept = struct {
         assert(ev.load.dumps.items.len == 0);
         assert(ev.io.tables.items.len == 0);
         var with_state: u32 = 0;
-        for (ev.o.funcs.items(.state)) |state| {
+        for (ev.o.natives.items(.state)) |state| {
             if (state != null) with_state += 1;
         }
         assert(with_state <= STATE_FUNCS_MAX);
@@ -96,20 +96,22 @@ fn copy(template: *const Eval, arena: Allocator) Allocator.Error!Eval {
     try ev.o.ensure_bytes(arena, template.o.bytes.items.len);
     ev.o.bytes.appendSliceAssumeCapacity(template.o.bytes.items);
     ev.o.tables = try template.o.tables.clone(arena);
-    const context = ev.o.str_context();
     const tables = ev.o.tables.slice();
-    for (tables.items(.arr), tables.items(.keys), tables.items(.vals), tables.items(.skeys), tables.items(.okeys)) |*arr, *keys, *vals, *skeys, *okeys| {
+    for (tables.items(.arr), tables.items(.keys), tables.items(.vals), tables.items(.index)) |*arr, *keys, *vals, *index| {
         arr.* = try list_copy(Value, arena, arr.items);
         keys.* = try list_copy(Value, arena, keys.items);
         vals.* = try list_copy(Value, arena, vals.items);
-        skeys.* = try skeys.cloneContext(arena, context);
-        okeys.* = try okeys.clone(arena);
+        const context: value.IndexContext = .{ .bytes = ev.o.bytes.items, .keys = keys.items };
+        index.* = try index.cloneContext(arena, context);
     }
     ev.o.funcs = try template.o.funcs.clone(arena);
-    const funcs = ev.o.funcs.slice();
-    var rng: ?*lib_math.Rng = null;
-    for (funcs.items(.upvals), funcs.items(.vals), funcs.items(.state)) |*upvals, *vals, *state| {
+    for (ev.o.funcs.items(.upvals)) |*upvals| {
         if (upvals.len > 0) upvals.* = try arena.dupe(value.CellId, upvals.*);
+    }
+    ev.o.natives = try template.o.natives.clone(arena);
+    const natives = ev.o.natives.slice();
+    var rng: ?*lib_math.Rng = null;
+    for (natives.items(.vals), natives.items(.state)) |*vals, *state| {
         if (vals.len > 0) vals.* = try arena.dupe(Value, vals.*);
         const shared = state.* orelse continue;
         // The template's only built-in state is the random state of the math library.

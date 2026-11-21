@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const value = @import("value.zig");
+const ir = @import("ir.zig");
 
 pub const Node = ast.Node;
 pub const NodeId = ast.NodeId;
@@ -35,14 +36,20 @@ pub const Code = struct {
     /// Where the source and the decoded string bytes start in the run's byte store.
     source_base: u32,
     decoded_base: u32,
-    /// Each name's bytes in the byte store, by NameId.
-    names: []const Str,
+    /// Each name's bytes in the byte store and their hash, by NameId: a global or a method name
+    /// is hashed once per Code, not at each lookup.
+    names: []const value.StrKey,
+    /// The hash of each string literal's bytes, by StrId: a constant key (`t.x`, `{x = 1}`).
+    str_hashes: []const u64,
     /// An _ENV upvalue of this chunk may hold another table than the globals.
     env_moved: bool = false,
+    /// The IR of each proto, by ProtoId (ir.zig); a proto without one runs on the tree.
+    fns: []const ir.Fn = &.{},
 };
 
-/// The Code of a parse: its source, decoded strings and names go to the byte store once.
-pub fn code_init(o: *value.Objects, arena: Allocator, tree: ast.Ast) Allocator.Error!Code {
+/// The Code of a parse: its source, decoded strings and names go to the byte store once, and
+/// each function is lowered (error.TooLarge: one is over `ir.INSTS_MAX` instructions).
+pub fn code_init(o: *value.Objects, arena: Allocator, tree: ast.Ast) ir.Error!Code {
     assert(tree.names.items.len >= 2);
     const bytes_len = o.bytes.items.len + tree.source.len + tree.bytes.items.len;
     if (bytes_len > std.math.maxInt(u32)) return error.OutOfMemory;
@@ -51,17 +58,30 @@ pub fn code_init(o: *value.Objects, arena: Allocator, tree: ast.Ast) Allocator.E
     o.bytes.appendSliceAssumeCapacity(tree.source);
     const decoded_base: u32 = @intCast(o.bytes.items.len);
     o.bytes.appendSliceAssumeCapacity(tree.bytes.items);
-    const names = try arena.alloc(Str, tree.names.items.len);
+    const names = try arena.alloc(value.StrKey, tree.names.items.len);
     const name_env = try map_names(o, arena, tree, source_base, names, 0);
     assert(name_env != 0);
-    return .{
+    const str_hashes = try arena.alloc(u64, tree.strs.items.len);
+    hash_strs(tree, str_hashes, 0);
+    var c: Code = .{
         .tree = tree,
         .nodes = tree.nodes.slice(),
         .name_env = name_env,
         .source_base = source_base,
         .decoded_base = decoded_base,
         .names = names,
+        .str_hashes = str_hashes,
     };
+    c.fns = try ir.lower_all(arena, &c);
+    return c;
+}
+
+/// The hash of each string literal of `tree` from `from`. StrId 0 is no literal.
+fn hash_strs(tree: ast.Ast, hashes: []u64, from: usize) void {
+    assert(hashes.len == tree.strs.items.len);
+    for (hashes[from..], from..) |*h, i| {
+        h.* = if (i == 0) 0 else value.str_hash(tree.str_text(@intCast(i)));
+    }
 }
 
 /// Each name of `tree` from `from` as bytes of the store: a name in the source is its offset
@@ -71,7 +91,7 @@ fn map_names(
     arena: Allocator,
     tree: ast.Ast,
     source_base: u32,
-    names: []Str,
+    names: []value.StrKey,
     from: usize,
 ) Allocator.Error!NameId {
     assert(names.len == tree.names.items.len);
@@ -81,11 +101,12 @@ fn map_names(
         const at = @intFromPtr(n.text.ptr);
         if (n.text.len > 0 and at >= src_start and at + n.text.len <= src_start + tree.source.len) {
             const offset: u32 = @intCast(at - src_start);
-            s.* = .{ .id = @fromBackingInt(source_base + offset), .n = @intCast(n.text.len) };
+            s.s = .{ .id = @fromBackingInt(source_base + offset), .n = @intCast(n.text.len) };
         } else {
             // A name the parser interned from a literal ("_ENV", "self"): copied.
-            s.* = value.str_of(try value.str_copy(o, arena, n.text));
+            s.s = value.str_of(try value.str_copy(o, arena, n.text));
         }
+        s.hash = value.str_hash(n.text);
         if (name_env == 0 and std.mem.eql(u8, n.text, "_ENV")) name_env = @intCast(i);
     }
     return name_env;
@@ -107,6 +128,7 @@ pub fn code_open(o: *value.Objects, arena: Allocator, tree: ast.Ast) Allocator.E
         .source_base = source_base,
         .decoded_base = source_base + ast.SOURCE_MAX,
         .names = &.{},
+        .str_hashes = &.{},
     };
     try code_grow(o, arena, &c, tree);
     assert(c.name_env != 0);
@@ -128,14 +150,30 @@ pub fn code_grow(o: *value.Objects, arena: Allocator, c: *Code, tree: ast.Ast) A
     const bytes = tree.bytes.items;
     @memcpy(decoded[old.bytes.items.len..bytes.len], bytes[old.bytes.items.len..]);
     if (tree.names.items.len > c.names.len) {
-        const names = try arena.alloc(Str, tree.names.items.len);
+        const names = try arena.alloc(value.StrKey, tree.names.items.len);
         @memcpy(names[0..c.names.len], c.names);
         const name_env = try map_names(o, arena, tree, c.source_base, names, c.names.len);
         if (c.name_env == 0) c.name_env = name_env;
         c.names = names;
     }
+    if (tree.strs.items.len > c.str_hashes.len) {
+        const hashes = try arena.alloc(u64, tree.strs.items.len);
+        @memcpy(hashes[0..c.str_hashes.len], c.str_hashes);
+        hash_strs(tree, hashes, c.str_hashes.len);
+        c.str_hashes = hashes;
+    }
     c.tree = tree;
     c.nodes = tree.nodes.slice();
+}
+
+/// Field f of node id (ast.field): 0 or an empty span when its kind has none.
+pub inline fn field(c: *const Code, id: NodeId, comptime f: ast.Field) @FieldType(ast.Full, @tagName(f)) {
+    return ast.field(c.nodes, c.tree.ids.items, id, f);
+}
+
+/// Every field of node id.
+pub fn full(c: *const Code, id: NodeId) ast.Full {
+    return ast.full_of(c.nodes, c.tree.ids.items, id);
 }
 
 /// The node ids of a span (a list of children).
@@ -160,7 +198,12 @@ pub inline fn name_text(c: *const Code, id: NameId) []const u8 {
 
 /// A name as a string value in the byte store.
 pub inline fn name_value(c: *const Code, id: NameId) value.Value {
-    return value.str_value(c.names[id]);
+    return value.str_value(c.names[id].s);
+}
+
+/// A name as a table key with its hash.
+pub inline fn name_key(c: *const Code, id: NameId) value.StrKey {
+    return c.names[id];
 }
 
 /// The value of a String node, or a constant string key of an Index node, in the byte store.
@@ -168,6 +211,11 @@ pub inline fn str_of(c: *const Code, id: ast.StrId) value.Value {
     const s = c.tree.strs.items[id];
     const base = if (s.decoded) c.decoded_base else c.source_base;
     return value.str_value(.{ .id = @fromBackingInt(base + s.offset), .n = s.len });
+}
+
+/// A String node's value as a table key with its hash.
+pub inline fn str_key(c: *const Code, id: ast.StrId) value.StrKey {
+    return .{ .s = value.str_of(str_of(c, id)), .hash = c.str_hashes[id] };
 }
 
 /// A String node's text (the parser's bytes).
@@ -197,9 +245,9 @@ test "code_init puts literals and names in the byte store once" {
     const c = try code_init(&o, arena, p.ast);
     const used = o.bytes.items.len;
     var found: u32 = 0;
-    for (c.nodes.items(.kind), c.nodes.items(.v)) |k, v| {
+    for (c.nodes.items(.kind), c.nodes.items(.data)) |k, d| {
         if (k != .string) continue;
-        const s = str_of(&c, @intCast(v));
+        const s = str_of(&c, d.lhs);
         const t = value.as_str(&o, s);
         if (std.mem.eql(u8, t, "a\tb") or std.mem.eql(u8, t, "plain")) found += 1;
     }

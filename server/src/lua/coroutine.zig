@@ -562,14 +562,14 @@ fn lib_wrap(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const w = try lib.builtin(ev, "wrap", wrap_call);
     const vals = try ev.arena.alloc(Value, 1);
     vals[0] = co_value(id);
-    ev.o.funcs.items(.vals)[@backingInt(w.u.func)] = vals;
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(w.u.func))] = vals;
     return lib.ret1(ev, w);
 }
 
 /// Resume, with an error raised again; a string error gets the
 /// caller's position (auxwrap).
 fn wrap_call(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
-    const id = ev.o.funcs.items(.vals)[@backingInt(f)][0].u.co;
+    const id = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.co;
     const from_lua = ev.builtin_lua;
     const r = resume_co(ev, id, args) catch |e| {
         if (e != error.LuaError or ev.unsupported) return e;

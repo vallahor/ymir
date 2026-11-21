@@ -30,6 +30,7 @@ const coroutine = @import("coroutine.zig");
 const grow = @import("grow.zig");
 const host = @import("host.zig");
 const origin = @import("origin.zig");
+const ir = @import("ir.zig");
 
 const Value = value.Value;
 const NIL = value.NIL;
@@ -71,8 +72,12 @@ pub const Frame = struct {
     tail: bool,
 };
 
+comptime {
+    assert(@sizeOf(Frame) == 36);
+}
+
 /// One coroutine's call state: the frames, the shared slot array, the
-/// running frame's shortcuts and the builtins' small result lists.
+/// running frame's shortcuts, the value stack and the builtins' small result lists.
 pub const CallStack = struct {
     frames: std.MultiArrayList(Frame) = .empty,
     slots: std.ArrayList(Value) = .empty,
@@ -85,9 +90,51 @@ pub const CallStack = struct {
     ret_buf: [3]Value = @splat(NIL),
     /// The `<close>` values in scope (close.zig).
     tbc: std.ArrayList(Value) = .empty,
+    /// The value stack: the arguments of the calls in progress and the value lists of the
+    /// running statements, pushed (`vals_push`) and popped (`vtop` set back) in call order. A
+    /// call's results may be above `vtop`, valid until the next push. The block does not move;
+    /// a list that does not fit is in the arena (vals_push).
+    vals: []Value = &.{},
+    vtop: u32 = 0,
+    /// A list did not fit: the next push on an empty stack takes a larger block.
+    vfull: bool = false,
 };
 
-pub const Flow = enum(u8) { normal, brk, ret, goto };
+/// The first block of the value stack, and the largest (values).
+const VALS_FIRST = 256;
+const VALS_MAX = 1 << 16;
+
+/// Room for n values on the value stack, pushed: the caller sets `vtop` back. A list that does
+/// not fit is in the arena. The block does not move while values are on it: a larger one is
+/// taken only when the stack is empty, and the old one stays (a call's results may be in it).
+pub fn vals_push(ev: *Eval, n: usize) Error![]Value {
+    const cs = &ev.cs;
+    if (cs.vtop == 0 and (cs.vfull or cs.vals.len == 0)) try vals_block(ev);
+    const top = cs.vtop;
+    if (n <= cs.vals.len - top) {
+        cs.vtop = top + @as(u32, @intCast(n));
+        return cs.vals[top..][0..n];
+    }
+    cs.vfull = true;
+    return grow.alloc(Value, ev.arena, n);
+}
+
+fn vals_block(ev: *Eval) Error!void {
+    @branchHint(.unlikely);
+    const cs = &ev.cs;
+    assert(cs.vtop == 0);
+    cs.vfull = false;
+    const size = @min(@max(VALS_FIRST, cs.vals.len * 2), VALS_MAX);
+    if (size > cs.vals.len) cs.vals = try grow.alloc(Value, ev.arena, size);
+}
+
+/// A builtin's result list of n values above the value stack's top, not pushed (valid until the
+/// next push), else in the arena.
+pub fn vals_result(ev: *Eval, n: usize) Error![]Value {
+    const cs = &ev.cs;
+    if (n <= cs.vals.len - cs.vtop) return cs.vals[cs.vtop..][0..n];
+    return grow.alloc(Value, ev.arena, n);
+}
 
 /// The node a value came from, for index errors.
 pub const Site = struct {
@@ -149,6 +196,8 @@ pub const Eval = struct {
     note: origin.Note = .{},
     cs: CallStack = .{},
     ret: []const Value = &.{},
+    /// The values of the last call or `...` of an IR list, for the next instruction (ir.zig).
+    open: []const Value = &.{},
     depth: u32 = 0,
     ticks: u64 = 0,
     main: FuncId = .none,
@@ -156,7 +205,6 @@ pub const Eval = struct {
     tail_call: bool = false,
     builtin_lua: bool = false,
     call_site: NodeId = 0,
-    jump: ast.NameId = 0,
     /// The program that runs this evaluator: output, the stop poll (host.zig).
     host: host.Host,
     /// The embedder's library state (the script library's), or null.
@@ -277,14 +325,14 @@ pub fn var_info(ev: *Eval, id: NodeId) Error![]const u8 {
     @branchHint(.cold);
     if (id == 0) return "";
     const c = ev.cur();
-    const n = c.nodes.get(id);
+    const n = eval_ast.full(c, id);
     return switch (n.kind) {
         .local => try std.fmt.allocPrint(ev.arena, " (local '{s}')", .{eval_ast.name_text(c, n.name)}),
         .upvalue => try std.fmt.allocPrint(ev.arena, " (upvalue '{s}')", .{eval_ast.name_text(c, n.name)}),
         .global => try std.fmt.allocPrint(ev.arena, " (global '{s}')", .{eval_ast.name_text(c, n.name)}),
         .index => {
             if (c.nodes.items(.kind)[n.b] == .string) {
-                const key = eval_ast.str_text(c, @intCast(c.nodes.items(.v)[n.b]));
+                const key = eval_ast.str_text(c, @intCast(c.nodes.items(.data)[n.b].lhs));
                 return std.fmt.allocPrint(ev.arena, " (field '{s}')", .{key});
             }
             return " (field '?')";
@@ -428,101 +476,17 @@ inline fn upvals(ev: *const Eval) []const CellId {
 
 // ---- expressions
 
-/// An expression's value: one labeled switch over
-/// the node kinds; a parenthesised expression continues the switch instead of a new call.
-pub fn eval_expr(ev: *Eval, start: NodeId) Error!Value {
-    const c = ev.cur();
-    const kinds = c.nodes.items(.kind);
-    var id = start;
-    dispatch: switch (kinds[id]) {
-        .nil => return NIL,
-        .true => return value.TRUE,
-        .false => return value.FALSE,
-        .int => return value.int_value(eval_ast.int_of(c.nodes.items(.v)[id])),
-        .float => return value.float_value(eval_ast.float_of(c.nodes.items(.v)[id])),
-        .string => return eval_ast.str_of(c, @intCast(c.nodes.items(.v)[id])),
-        .vararg => {
-            const va = varargs(ev);
-            return if (va.len > 0) va[0] else NIL;
-        },
-        .function => return make_closure(ev, @intCast(c.nodes.items(.v)[id])),
-        .local => return get_local(ev, eval_ast.var_of(c, @intCast(c.nodes.items(.v)[id]))),
-        .upvalue => {
-            const cell = upvals(ev)[@intCast(c.nodes.items(.v)[id])];
-            return ev.o.cells.items[@backingInt(cell)];
-        },
-        .global => return eval_global(ev, id),
-        .index => {
-            const site: Site = .{ .line = c.nodes.items(.line)[id], .a = c.nodes.items(.a)[id] };
-            const b = c.nodes.items(.b)[id];
-            const t = try eval_expr(ev, site.a);
-            const k = try eval_expr(ev, b);
-            return index_value(ev, t, k, site);
-        },
-        .call, .method_call => {
-            const out = try eval_call(ev, id, false);
-            return if (out.len > 0) out[0] else NIL;
-        },
-        .paren => {
-            id = c.nodes.items(.a)[id];
-            continue :dispatch kinds[id];
-        },
-        .table => return eval_table(ev, id),
-        .binary => return eval_binary(ev, id),
-        .unary => return eval_unary(ev, id),
-        .none, .block, .local_decl, .assign, .call_stmt, .do_stmt, .while_stmt, .repeat_stmt, .if_stmt => {},
-        .num_for, .gen_for, .return_stmt, .break_stmt, .local_function, .goto_stmt, .label => {},
-    }
-    return unsupported_expr(ev, c.nodes.items(.line)[id]);
-}
-
-fn unsupported_expr(ev: *Eval, line: i32) Error {
-    @branchHint(.cold);
-    ev.unsupported = true;
-    return rt_error(ev, line, "native engine: unsupported a statement as an expression");
-}
-
 /// A global name reads the globals table while no _ENV can hold another
 /// value.
 fn eval_global(ev: *Eval, id: NodeId) Error!Value {
     const c = ev.cur();
-    if (c.nodes.items(.a)[id] != 0 or c.env_moved) return env_get(ev, id);
-    const v = value.raw_get(&ev.o, ev.globals, eval_ast.name_value(c, c.nodes.items(.name)[id]));
+    assert(c.nodes.items(.data)[id].lhs == 0);
+    if (c.env_moved) return env_get(ev, id);
+    const v = value.raw_get_key(&ev.o, ev.globals, eval_ast.name_key(c, c.nodes.items(.data)[id].rhs));
     if (v.kind == .nil and ev.o.tables.items(.mt)[@backingInt(ev.globals)] != .none) {
         return env_get(ev, id); // _G's __index (setmetatable(_G, ...))
     }
     return v;
-}
-
-/// Every value of the list: the last expression gives all its values (a call or ...), the
-/// others one. The list is in the run arena.
-pub fn eval_list(ev: *Eval, list: []const NodeId) Error![]const Value {
-    if (list.len == 0) return &.{};
-    const kinds = ev.cur().nodes.items(.kind);
-    const last = list[list.len - 1];
-    const lk = kinds[last];
-    if (lk != .call and lk != .method_call and lk != .vararg) {
-        // grow.alloc: Allocator.alloc fills the list with 0xaa first in safe builds
-        const out = try grow.alloc(Value, ev.arena, list.len);
-        for (list, out) |e, *x| x.* = try eval_expr(ev, e);
-        return out;
-    }
-    var head: std.ArrayList(Value) = .initBuffer(try grow.alloc(Value, ev.arena, list.len + 2));
-    for (list[0 .. list.len - 1]) |e| head.appendAssumeCapacity(try eval_expr(ev, e));
-    const rest = if (lk == .vararg) varargs(ev) else try eval_call(ev, last, false);
-    try grow.list_unused(Value, &head, ev.arena, rest.len);
-    head.appendSliceAssumeCapacity(rest);
-    return head.items;
-}
-
-/// eval_list into `buf` when every expression gives one value and the list fits: for values
-/// used at once (a local declaration, an assignment), with no allocation.
-fn eval_list_small(ev: *Eval, list: []const NodeId, buf: []Value) Error![]const Value {
-    if (list.len == 0 or list.len > buf.len) return eval_list(ev, list);
-    const lk = ev.cur().nodes.items(.kind)[list[list.len - 1]];
-    if (lk == .call or lk == .method_call or lk == .vararg) return eval_list(ev, list);
-    for (list, buf[0..list.len]) |e, *x| x.* = try eval_expr(ev, e);
-    return buf[0..list.len];
 }
 
 fn make_closure(ev: *Eval, pid: ast.ProtoId) Error!Value {
@@ -548,40 +512,6 @@ fn make_closure(ev: *Eval, pid: ast.ProtoId) Error!Value {
     return value.func_value(id);
 }
 
-fn eval_table(ev: *Eval, id: NodeId) Error!Value {
-    const c = ev.cur();
-    const vals_ids = eval_ast.kids(c, c.nodes.items(.list)[id]);
-    const keys = eval_ast.kids(c, c.nodes.items(.list2)[id]);
-    const kinds = c.nodes.items(.kind);
-    const lines = c.nodes.items(.line);
-    const t = try value.new_table(&ev.o, ev.arena, vals_ids.len, .none);
-    var pos: i64 = 0;
-    for (vals_ids, 0..) |v, i| {
-        const k = keys[i];
-        if (k != 0) {
-            const kv = try eval_expr(ev, k);
-            const vv = try eval_expr(ev, v);
-            if (kv.kind == .nil) return rt_error(ev, lines[k], "table index is nil");
-            if (kv.kind == .float and std.math.isNan(kv.u.f)) return rt_error(ev, lines[k], "table index is NaN");
-            try value.raw_set(&ev.o, ev.arena, t, kv, vv);
-            continue;
-        }
-        const vk = kinds[v];
-        if (i == vals_ids.len - 1 and (vk == .call or vk == .method_call or vk == .vararg)) {
-            const vals = if (vk == .vararg) varargs(ev) else try eval_call(ev, v, false);
-            for (vals) |x| {
-                pos += 1;
-                try value.raw_set(&ev.o, ev.arena, t, value.int_value(pos), x);
-            }
-            continue;
-        }
-        const vv = try eval_expr(ev, v);
-        pos += 1;
-        try value.raw_set(&ev.o, ev.arena, t, value.int_value(pos), vv);
-    }
-    return value.table_value(t);
-}
-
 /// t[k] with metatables. site null: no node.
 pub fn index_value(ev: *Eval, t: Value, k: Value, site: ?Site) Error!Value {
     switch (t.kind) {
@@ -600,6 +530,35 @@ pub fn index_value(ev: *Eval, t: Value, k: Value, site: ?Site) Error!Value {
         else => {},
     }
     return index_error(ev, t, site);
+}
+
+/// index_value for a constant string key, hashed once (eval_ast.Code).
+fn index_key(ev: *Eval, t: Value, key: value.StrKey, site: Site) Error!Value {
+    switch (t.kind) {
+        .table => {
+            const v = value.raw_get_key(&ev.o, t.u.t, key);
+            if (v.kind != .nil) return v;
+            if (ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) return meta.index_meta(ev, t, value.str_value(key.s), site);
+            return v;
+        },
+        .string => {
+            assert(ev.string_mt != .none);
+            const h = meta.string_mt_index(ev);
+            if (h.kind != .table or h.u.t != ev.string_lib) return meta.string_index_meta(ev, t, value.str_value(key.s), site);
+            return value.raw_get_key(&ev.o, ev.string_lib, key);
+        },
+        else => {},
+    }
+    return index_error(ev, t, site);
+}
+
+/// set_index for a constant string key, hashed once (eval_ast.Code).
+fn set_key(ev: *Eval, t: Value, key: value.StrKey, v: Value, site: Site) Error!void {
+    if (t.kind != .table or ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) {
+        @branchHint(.unlikely);
+        return meta.newindex_meta(ev, t, value.str_value(key.s), v, site);
+    }
+    try value.raw_set_key(&ev.o, ev.arena, t.u.t, key, v);
 }
 
 fn index_error(ev: *Eval, t: Value, site: ?Site) Error {
@@ -638,8 +597,8 @@ fn env_cell(ev: *Eval) CellId {
 
 fn env_of(ev: *Eval, id: NodeId) Error!Value {
     const c = ev.cur();
-    const a = c.nodes.items(.a)[id];
-    if (a != 0) return eval_expr(ev, a);
+    // a name under a local or upvalue _ENV is a get_env or set_env instruction (ir.zig)
+    assert(c.nodes.items(.data)[id].lhs == 0);
     const cell = env_cell(ev);
     const env = if (cell != .none) ev.o.cells.items[@backingInt(cell)] else NIL;
     if (env.kind != .table) {
@@ -650,92 +609,31 @@ fn env_of(ev: *Eval, id: NodeId) Error!Value {
 
 fn env_get(ev: *Eval, id: NodeId) Error!Value {
     const c = ev.cur();
-    const site: Site = .{ .line = c.nodes.items(.line)[id], .a = c.nodes.items(.a)[id] };
-    const key = eval_ast.name_value(c, c.nodes.items(.name)[id]);
+    const site: Site = .{ .line = c.nodes.items(.line)[id], .a = c.nodes.items(.data)[id].lhs };
+    const key = eval_ast.name_value(c, c.nodes.items(.data)[id].rhs);
     const env = try env_of(ev, id);
     return index_value(ev, env, key, site);
 }
 
 fn env_set(ev: *Eval, id: NodeId, v: Value) Error!void {
     const c = ev.cur();
-    const site: Site = .{ .line = c.nodes.items(.line)[id], .a = c.nodes.items(.a)[id] };
-    const key = eval_ast.name_value(c, c.nodes.items(.name)[id]);
+    const site: Site = .{ .line = c.nodes.items(.line)[id], .a = c.nodes.items(.data)[id].lhs };
+    const key = eval_ast.name_value(c, c.nodes.items(.data)[id].rhs);
     const env = try env_of(ev, id);
     return set_index(ev, env, key, v, site);
 }
 
 // ---- calls
 
-/// The arguments of a call to a Lua function that stay on the host stack (eval_call).
-const ARGS_SMALL = 4;
-
-pub fn eval_call(ev: *Eval, id: NodeId, tail: bool) Error![]const Value {
-    const c = ev.cur();
-    const kind = c.nodes.items(.kind)[id];
-    const a = c.nodes.items(.a)[id];
-    const line = c.nodes.items(.line)[id];
-    const list = eval_ast.kids(c, c.nodes.items(.list)[id]);
-    const name = c.nodes.items(.name)[id];
-    var fv: Value = undefined;
-    var args: []const Value = undefined;
-    // A Lua function copies its arguments into its frame (push_frame, set_local) and keeps
-    // no reference to them, so they can live here; a built-in may return or keep its `args`,
-    // so it gets them in the run arena.
-    var small: [ARGS_SMALL]Value = undefined;
-    if (kind == .method_call) {
-        const key = eval_ast.name_value(c, name);
-        const recv = try eval_expr(ev, a);
-        fv = try index_value(ev, recv, key, .{ .line = line, .a = a });
-        const lua_fn = fv.kind == .function and ev.o.funcs.items(.builtin)[@backingInt(fv.u.func)] == null;
-        if (lua_fn and list.len < ARGS_SMALL) {
-            const rest = try eval_list_small(ev, list, small[1..]);
-            if (rest.len == 0 or rest.ptr == small[1..].ptr) {
-                small[0] = recv;
-                args = small[0 .. rest.len + 1];
-            } else {
-                args = try with_receiver(ev, recv, rest);
-            }
-        } else {
-            args = try with_receiver(ev, recv, try eval_list(ev, list));
-        }
-    } else {
-        fv = try eval_expr(ev, a);
-        const lua_fn = fv.kind == .function and ev.o.funcs.items(.builtin)[@backingInt(fv.u.func)] == null;
-        args = if (lua_fn) try eval_list_small(ev, list, &small) else try eval_list(ev, list);
-    }
-    if (ev.cs.top != .none) ev.cs.line = line;
-    var f: FuncId = undefined;
-    if (fv.kind == .function) {
-        f = fv.u.func;
-    } else {
-        const t = try meta.call_target(ev, fv, args) orelse return call_error(ev, id, fv);
-        f = t.f;
-        args = t.args;
-    }
-    try tick(ev, line);
-    ev.lua_call = true;
-    ev.call_site = id;
-    ev.tail_call = tail;
-    return call_function(ev, f, args);
-}
-
-/// A method call's arguments in the run arena: the receiver, then the others.
-fn with_receiver(ev: *Eval, recv: Value, rest: []const Value) Error![]const Value {
-    const all = try grow.alloc(Value, ev.arena, rest.len + 1);
-    all[0] = recv;
-    @memcpy(all[1..], rest);
-    return all;
-}
-
 fn call_error(ev: *Eval, id: NodeId, fv: Value) Error {
     @branchHint(.cold);
     const c = ev.cur();
     const line = c.nodes.items(.line)[id];
     if (c.nodes.items(.kind)[id] == .method_call) {
-        const name = eval_ast.name_text(c, c.nodes.items(.name)[id]);
+        const name = eval_ast.name_text(c, eval_ast.field(c, id, .name));
         return rt_errorf(ev, line, "attempt to call a {s} value (method '{s}')", .{ value.type_name(fv), name });
     }
-    const a = c.nodes.items(.a)[id];
+    const a = c.nodes.items(.data)[id].lhs;
     return origin.type_errorf(ev, line, a, fv, "attempt to call a {s} value{s}", .{ value.type_name(fv), try var_info(ev, a) });
 }
 
@@ -762,9 +660,10 @@ pub fn call_function(ev: *Eval, f: FuncId, args: []const Value) Error![]const Va
     defer ev.depth -= 1;
     assert(ev.depth <= CALL_DEPTH_MAX);
     const fi = @backingInt(f);
-    if (ev.o.funcs.items(.builtin)[fi]) |b| {
+    const native = ev.o.funcs.items(.native)[fi];
+    if (native != .none) {
         ev.builtin_lua = from_lua;
-        return b(ev, args, f);
+        return ev.o.natives.items(.builtin)[@backingInt(native)](ev, args, f);
     }
     const pid = ev.o.funcs.items(.proto)[fi];
     const saved = ev.code;
@@ -772,12 +671,15 @@ pub fn call_function(ev: *Eval, f: FuncId, args: []const Value) Error![]const Va
     defer ev.code = saved;
     const c = ev.cur();
     const p = eval_ast.proto_of(c, pid);
+    // A streamed main chunk's own proto has no instructions (ir.zig `Stream`): its body is not
+    // made yet, so a call of it runs nothing.
+    const code_ir: ir.Fn = if (pid < c.fns.len) c.fns[pid] else .{};
     const params = eval_ast.kids(c, p.params);
     const vars = c.tree.vars.items;
     const va = if (p.vararg and args.len > params.len) args[params.len..] else &.{};
     try push_frame(ev, .{
         .func = f,
-        .nslots = @intCast(p.nslots),
+        .nslots = @max(code_ir.nregs, @as(u32, @intCast(p.nslots))),
         .line = p.line,
         .site = site,
         .from_lua = from_lua,
@@ -788,54 +690,29 @@ pub fn call_function(ev: *Eval, f: FuncId, args: []const Value) Error![]const Va
         try set_local(ev, &vars[v], if (i < args.len) args[i] else NIL, true);
     }
     ev.ret = &.{};
-    const flow = exec_block(ev, p.body) catch |e| {
+    const ran = run_ir(ev, code_ir, 0, false) catch |e| {
         @branchHint(.cold);
         // xpcall.zig: the handler runs while this function's frame is there
         if (e == error.LuaError and ev.msgh.items.len > 0) try xpcall.msgh_raise(ev);
         return e;
     };
-    if (flow == .ret) {
-        const r = ev.ret;
-        ev.ret = &.{};
-        return r;
-    }
-    return &.{};
+    ev.ret = &.{};
+    // a lowered function's instructions end with a return
+    if (code_ir.lowered()) assert(ran != null);
+    return ran orelse &.{};
 }
 
 /// A built-in called where Lua names it so in argument errors (the generic for's iterator).
 fn call_function_named(ev: *Eval, f: FuncId, args: []const Value, name: []const u8) Error![]const Value {
     const fi = @backingInt(f);
-    if (ev.o.funcs.items(.builtin)[fi] == null) return call_function(ev, f, args);
-    const saved = ev.o.funcs.items(.name)[fi];
-    ev.o.funcs.items(.name)[fi] = name;
-    defer ev.o.funcs.items(.name)[fi] = saved;
+    if (ev.o.funcs.items(.native)[fi] == .none) return call_function(ev, f, args);
+    const saved = ev.o.natives.items(.name)[ev.o.native_index(fi)];
+    ev.o.natives.items(.name)[ev.o.native_index(fi)] = name;
+    defer ev.o.natives.items(.name)[ev.o.native_index(fi)] = saved;
     return call_function(ev, f, args);
 }
 
 // ---- operators
-
-fn eval_binary(ev: *Eval, id: NodeId) Error!Value {
-    const c = ev.cur();
-    const op = c.nodes.items(.op)[id];
-    const a = c.nodes.items(.a)[id];
-    const b = c.nodes.items(.b)[id];
-    switch (op) {
-        .@"and" => {
-            const x = try eval_expr(ev, a);
-            if (!value.truthy(x)) return x;
-            return eval_expr(ev, b);
-        },
-        .@"or" => {
-            const x = try eval_expr(ev, a);
-            if (value.truthy(x)) return x;
-            return eval_expr(ev, b);
-        },
-        else => {},
-    }
-    const x = try eval_expr(ev, a);
-    const y = try eval_expr(ev, b);
-    return binary_op(ev, op, x, y, id);
-}
 
 /// A binary operator's value, one instance per operator (`inline` cases).
 pub fn binary_op(ev: *Eval, op: Op, a: Value, b: Value, id: NodeId) Error!Value {
@@ -892,7 +769,7 @@ fn bitwise_meta(ev: *Eval, op: Op, a: Value, b: Value, id: NodeId) Error!Value {
     const bok = value.to_number(&ev.o, b) != null;
     if (aok and bok) return rt_error(ev, line, "number has no integer representation");
     const culprit = if (aok) b else a;
-    const cn = if (aok) c.nodes.items(.b)[id] else c.nodes.items(.a)[id];
+    const cn = if (aok) c.nodes.items(.data)[id].rhs else c.nodes.items(.data)[id].lhs;
     return origin.type_errorf(ev, line, cn, culprit, "attempt to perform bitwise operation on a {s} value{s}", .{ value.type_name(culprit), try var_info(ev, cn) });
 }
 
@@ -908,7 +785,7 @@ fn arith_meta(ev: *Eval, op: Op, a: Value, b: Value, xok: bool, id: NodeId) Erro
         return rt_errorf(ev, line, "attempt to {s} a '{s}' with a '{s}'", .{ string_mm_name(op), value.type_name(a), value.type_name(b) });
     }
     const culprit = if (xok) b else a;
-    const cn = if (xok) c.nodes.items(.b)[id] else c.nodes.items(.a)[id];
+    const cn = if (xok) c.nodes.items(.data)[id].rhs else c.nodes.items(.data)[id].lhs;
     if (culprit.kind == .string) {
         return origin.type_errorf(ev, line, cn, culprit, "attempt to perform arithmetic on a string value{s}", .{try var_info(ev, cn)});
     }
@@ -1040,14 +917,12 @@ fn concat_meta(ev: *Eval, a: Value, b: Value, xok: bool, id: NodeId) Error!Value
     if (h.kind != .nil) return meta.mm_call1(ev, h, &.{ a, b });
     const c = ev.cur();
     const culprit = if (xok) b else a;
-    const cn = if (xok) c.nodes.items(.b)[id] else c.nodes.items(.a)[id];
+    const cn = if (xok) c.nodes.items(.data)[id].rhs else c.nodes.items(.data)[id].lhs;
     return origin.type_errorf(ev, c.nodes.items(.line)[id], cn, culprit, "attempt to concatenate a {s} value{s}", .{ value.type_name(culprit), try var_info(ev, cn) });
 }
 
-fn eval_unary(ev: *Eval, id: NodeId) Error!Value {
-    const c = ev.cur();
-    const op = c.nodes.items(.op)[id];
-    const x = try eval_expr(ev, c.nodes.items(.a)[id]);
+/// A unary operator's value; id is the unary node.
+fn unary_op(ev: *Eval, op: Op, x: Value, id: NodeId) Error!Value {
     switch (op) {
         .not => return value.bool_value(!value.truthy(x)),
         .len => switch (x.kind) {
@@ -1075,7 +950,7 @@ fn eval_unary(ev: *Eval, id: NodeId) Error!Value {
         },
         else => {
             @branchHint(.cold);
-            return rt_error(ev, c.nodes.items(.line)[id], "native engine: unsupported operator");
+            return rt_error(ev, ev.cur().nodes.items(.line)[id], "native engine: unsupported operator");
         },
     }
 }
@@ -1089,7 +964,7 @@ fn unary_meta(ev: *Eval, op: Op, x: Value, id: NodeId) Error!Value {
     }
     const c = ev.cur();
     const line = c.nodes.items(.line)[id];
-    const a = c.nodes.items(.a)[id];
+    const a = c.nodes.items(.data)[id].lhs;
     switch (op) {
         .len => return origin.type_errorf(ev, line, a, x, "attempt to get length of a {s} value{s}", .{ value.type_name(x), try var_info(ev, a) }),
         .neg => {
@@ -1106,215 +981,27 @@ fn unary_meta(ev: *Eval, op: Op, x: Value, id: NodeId) Error!Value {
 
 // ---- statements
 
-/// A normal end (its end, break, return, goto out) closes
-/// the `<close>` values the block declared (close.zig).
-pub fn exec_block(ev: *Eval, b: NodeId) Error!Flow {
-    const base = ev.cs.tbc.items.len;
-    const c = ev.cur();
-    const list = eval_ast.kids(c, c.nodes.items(.list)[b]);
-    const lines = c.nodes.items(.line);
-    var i: usize = 0;
-    while (i < list.len) : (i += 1) {
-        const f = try exec_stmt(ev, list[i]);
-        if (f == .normal) continue;
-        // goto (manual §3.3.4): a label of this block, else the enclosing one's
-        if (f == .goto) {
-            if (label_at(ev, list, ev.jump)) |j| {
-                try tick(ev, lines[list[i]]);
-                // a backward goto leaves the scope of the <close> locals declared after the label
-                if (j < i and ev.cs.tbc.items.len > base) try close.tbc_goto(ev, list, j, i);
-                i = j;
-                continue;
-            }
-        }
-        if (ev.cs.tbc.items.len > base) {
-            @branchHint(.unlikely);
-            const jump = ev.jump; // a __close may run gotos of its own
-            const flow = try close.tbc_leave(ev, base, f);
-            ev.jump = jump;
-            return flow;
-        }
-        return f;
-    }
-    if (ev.cs.tbc.items.len > base) {
-        @branchHint(.unlikely);
-        return close.tbc_leave(ev, base, .normal);
-    }
-    return .normal;
-}
-
-/// The index of the label statement name in a block's statements.
-fn label_at(ev: *const Eval, list: []const NodeId, name: ast.NameId) ?usize {
-    const c = ev.cur();
-    const kinds = c.nodes.items(.kind);
-    const names = c.nodes.items(.name);
-    for (list, 0..) |s, i| {
-        if (kinds[s] == .label and names[s] == name) return i;
-    }
-    return null;
-}
-
 fn assign_target(ev: *Eval, t: NodeId, v: Value) Error!void {
     const ci = @backingInt(ev.code);
     const c = ev.cur();
     switch (c.nodes.items(.kind)[t]) {
-        .local => return set_local(ev, eval_ast.var_of(c, @intCast(c.nodes.items(.v)[t])), v, false),
+        .local => return set_local(ev, eval_ast.var_of(c, @intCast(c.nodes.items(.data)[t].lhs)), v, false),
         .upvalue => {
-            const cell = upvals(ev)[@intCast(c.nodes.items(.v)[t])];
+            const cell = upvals(ev)[@intCast(c.nodes.items(.data)[t].lhs)];
             ev.o.cells.items[@backingInt(cell)] = v;
-            if (c.nodes.items(.name)[t] == c.name_env) ev.codes.items[ci].env_moved = true;
+            if (c.nodes.items(.data)[t].rhs == c.name_env) ev.codes.items[ci].env_moved = true;
         },
         .global => {
-            if (c.nodes.items(.a)[t] != 0 or c.env_moved or ev.o.tables.items(.mt)[@backingInt(ev.globals)] != .none) {
+            assert(c.nodes.items(.data)[t].lhs == 0);
+            if (c.env_moved or ev.o.tables.items(.mt)[@backingInt(ev.globals)] != .none) {
                 return env_set(ev, t, v);
             }
-            try value.raw_set(&ev.o, ev.arena, ev.globals, eval_ast.name_value(c, c.nodes.items(.name)[t]), v);
+            try value.raw_set_key(&ev.o, ev.arena, ev.globals, eval_ast.name_key(c, c.nodes.items(.data)[t].rhs), v);
         },
         else => {
             @branchHint(.cold);
             return rt_error(ev, c.nodes.items(.line)[t], "native engine: unsupported assignment target");
         },
-    }
-}
-
-/// The table and key of an assignment target `t[k]`.
-const Place = struct { t: Value = NIL, k: Value = NIL };
-
-/// Places kept on the stack up to this many targets.
-const PLACES_SMALL = 8;
-/// Values kept on the stack for a declaration or assignment (eval_list_small).
-const VALUES_SMALL = 8;
-
-fn exec_stmt(ev: *Eval, id: NodeId) Error!Flow {
-    const c = ev.cur();
-    const kind = c.nodes.items(.kind)[id];
-    const line = c.nodes.items(.line)[id];
-    ev.cs.line = line;
-    switch (kind) {
-        .local_decl => {
-            var buf: [VALUES_SMALL]Value = undefined;
-            const vars = c.tree.vars.items;
-            const ids = eval_ast.kids(c, c.nodes.items(.vars)[id]);
-            const vals = try eval_list_small(ev, eval_ast.kids(c, c.nodes.items(.list)[id]), &buf);
-            for (ids, 0..) |v, i| {
-                const lv = &vars[v];
-                const x = if (i < vals.len) vals[i] else NIL;
-                try set_local(ev, lv, x, true);
-                if (lv.attrib == .close) try close.tbc_push(ev, x, eval_ast.name_text(c, lv.name), line);
-            }
-        },
-        .local_function => {
-            const v = eval_ast.var_of(c, eval_ast.kids(c, c.nodes.items(.vars)[id])[0]);
-            try set_local(ev, v, NIL, true);
-            try set_local(ev, v, try make_closure(ev, @intCast(c.nodes.items(.v)[id])), false);
-        },
-        .assign => try exec_assign(ev, id),
-        .call_stmt => _ = try eval_call(ev, c.nodes.items(.a)[id], false),
-        .do_stmt => return exec_block(ev, c.nodes.items(.a)[id]),
-        .while_stmt => {
-            const cond = c.nodes.items(.a)[id];
-            const body = c.nodes.items(.b)[id];
-            // A Lua loop: bounded by the script, the memory bound (tick) and nothing else.
-            while (true) {
-                if (!value.truthy(try eval_expr(ev, cond))) break;
-                const f = try exec_block(ev, body);
-                if (f == .brk) break;
-                if (f != .normal) return f;
-                try tick(ev, line);
-            }
-        },
-        .repeat_stmt => {
-            const cond = c.nodes.items(.a)[id];
-            const body = c.nodes.items(.b)[id];
-            while (true) {
-                const f = try exec_block(ev, body);
-                if (f == .brk) break;
-                if (f != .normal) return f;
-                if (value.truthy(try eval_expr(ev, cond))) break;
-                try tick(ev, line);
-            }
-        },
-        .if_stmt => {
-            const blocks = eval_ast.kids(c, c.nodes.items(.list2)[id]);
-            const else_block = c.nodes.items(.d)[id];
-            for (eval_ast.kids(c, c.nodes.items(.list)[id]), 0..) |cond, i| {
-                if (value.truthy(try eval_expr(ev, cond))) return exec_block(ev, blocks[i]);
-            }
-            if (else_block != 0) return exec_block(ev, else_block);
-        },
-        .num_for => return exec_num_for(ev, id),
-        .gen_for => return exec_gen_for(ev, id),
-        .return_stmt => {
-            const list = eval_ast.kids(c, c.nodes.items(.list)[id]);
-            const kinds = c.nodes.items(.kind);
-            if (list.len == 1 and (kinds[list[0]] == .call or kinds[list[0]] == .method_call)) {
-                ev.ret = try eval_call(ev, list[0], true);
-            } else {
-                ev.ret = try eval_list(ev, list);
-            }
-            return .ret;
-        },
-        .break_stmt => return .brk,
-        .goto_stmt => {
-            ev.jump = c.nodes.items(.name)[id];
-            return .goto;
-        },
-        .label => {},
-        else => {
-            @branchHint(.cold);
-            ev.unsupported = true;
-            return rt_error(ev, line, "native engine: unsupported statement");
-        },
-    }
-    return .normal;
-}
-
-/// Lua evaluates the table and key expressions of the targets, then the values, then assigns
-/// from the last target to the first.
-fn exec_assign(ev: *Eval, id: NodeId) Error!void {
-    const c = ev.cur();
-    const targets = eval_ast.kids(c, c.nodes.items(.list2)[id]);
-    const kinds = c.nodes.items(.kind);
-    const as = c.nodes.items(.a);
-    const bs = c.nodes.items(.b);
-    const lines = c.nodes.items(.line);
-    const list = eval_ast.kids(c, c.nodes.items(.list)[id]);
-    if (targets.len == 1 and list.len == 1) {
-        // one target, one expression: the same order without the 8-entry buffers, which
-        // safe builds fill with 0xaa at every assignment
-        const t = targets[0];
-        var place: Place = .{};
-        if (kinds[t] == .index) {
-            place.t = try eval_expr(ev, as[t]);
-            place.k = try eval_expr(ev, bs[t]);
-        }
-        var one: [1]Value = undefined;
-        const vals = try eval_list_small(ev, list, &one);
-        const v = if (vals.len > 0) vals[0] else NIL;
-        if (kinds[t] == .index) return set_index(ev, place.t, place.k, v, .{ .line = lines[t], .a = as[t] });
-        return assign_target(ev, t, v);
-    }
-    var places_buf: [PLACES_SMALL]Place = undefined;
-    const places = if (targets.len <= PLACES_SMALL) places_buf[0..targets.len] else try ev.arena.alloc(Place, targets.len);
-    for (targets, places) |t, *place| {
-        place.* = .{};
-        if (kinds[t] == .index) {
-            place.t = try eval_expr(ev, as[t]);
-            place.k = try eval_expr(ev, bs[t]);
-        }
-    }
-    var buf: [VALUES_SMALL]Value = undefined;
-    const vals = try eval_list_small(ev, list, &buf);
-    var i = targets.len;
-    while (i > 0) {
-        i -= 1;
-        const t = targets[i];
-        const v = if (i < vals.len) vals[i] else NIL;
-        if (kinds[t] == .index) {
-            try set_index(ev, places[i].t, places[i].k, v, .{ .line = lines[t], .a = as[t] });
-        } else {
-            try assign_target(ev, t, v);
-        }
     }
 }
 
@@ -1324,134 +1011,39 @@ fn for_number(ev: *Eval, v: Value, what: []const u8, line: i32) Error!Value {
     return rt_errorf(ev, line, "'for' {s} must be a number", .{what});
 }
 
-/// Lua 5.4's iteration count for integers, the float loop
-/// else.
-fn exec_num_for(ev: *Eval, id: NodeId) Error!Flow {
-    const c = ev.cur();
-    const line = c.nodes.items(.line)[id];
-    const body = c.nodes.items(.d)[id];
-    const step_id = c.nodes.items(.c)[id];
-    const v = eval_ast.var_of(c, eval_ast.kids(c, c.nodes.items(.vars)[id])[0]);
-    const a = try eval_expr(ev, c.nodes.items(.a)[id]);
-    const b = try eval_expr(ev, c.nodes.items(.b)[id]);
-    const step = if (step_id != 0) try eval_expr(ev, step_id) else value.int_value(1);
-    const init = try for_number(ev, a, "initial value", line);
-    const limit = try for_number(ev, b, "limit", line);
-    const st = try for_number(ev, step, "step", line);
-    if (init.kind == .int and st.kind == .int) {
-        if (st.u.i == 0) return rt_error(ev, line, "'for' step is zero");
-        // the limit as an integer (forlimit), then the iteration count (forprep)
-        var lim: i64 = 0;
-        var skip = false;
-        if (limit.kind == .int) {
-            lim = limit.u.i;
-        } else {
-            const f = limit.u.f;
-            if (std.math.isNan(f)) {
-                skip = true;
-            } else if (st.u.i > 0) {
-                const fl = @floor(f);
-                if (fl >= value.TWO_63) {
-                    lim = std.math.maxInt(i64);
-                } else if (fl < -value.TWO_63) {
-                    skip = true;
-                } else {
-                    lim = @intFromFloat(fl);
-                }
+/// The iterations after the first of an integer for loop: the limit as an integer (forlimit),
+/// then the count (forprep). Null: the loop does not run.
+fn for_count(init: i64, limit: Value, si: i64) ?u64 {
+    assert(si != 0);
+    var lim: i64 = 0;
+    if (limit.kind == .int) {
+        lim = limit.u.i;
+    } else {
+        const f = limit.u.f;
+        if (std.math.isNan(f)) return null;
+        if (si > 0) {
+            const fl = @floor(f);
+            if (fl >= value.TWO_63) {
+                lim = std.math.maxInt(i64);
+            } else if (fl < -value.TWO_63) {
+                return null;
             } else {
-                const cl = @ceil(f);
-                if (cl < -value.TWO_63) {
-                    lim = std.math.minInt(i64);
-                } else if (cl >= value.TWO_63) {
-                    skip = true;
-                } else {
-                    lim = @intFromFloat(cl);
-                }
+                lim = @intFromFloat(fl);
+            }
+        } else {
+            const cl = @ceil(f);
+            if (cl < -value.TWO_63) {
+                lim = std.math.minInt(i64);
+            } else if (cl >= value.TWO_63) {
+                return null;
+            } else {
+                lim = @intFromFloat(cl);
             }
         }
-        if (skip or (st.u.i > 0 and init.u.i > lim) or (st.u.i < 0 and init.u.i < lim)) return .normal;
-        const si = st.u.i;
-        var count: u64 = if (si > 0)
-            (@as(u64, @bitCast(lim)) -% @as(u64, @bitCast(init.u.i))) / @as(u64, @intCast(si))
-        else
-            (@as(u64, @bitCast(init.u.i)) -% @as(u64, @bitCast(lim))) / (@as(u64, @intCast(-(si + 1))) + 1);
-        var i = init.u.i;
-        // Bounded by count (at most 2^64 - 1 iterations).
-        while (true) {
-            try set_local(ev, v, value.int_value(i), true);
-            const f = try exec_block(ev, body);
-            if (f == .brk) break;
-            if (f != .normal) return f;
-            try tick(ev, line);
-            if (count == 0) break;
-            count -= 1;
-            i +%= si;
-        }
-        return .normal;
     }
-    const fi = value.to_float(init);
-    const fl = value.to_float(limit);
-    const fs = value.to_float(st);
-    if (fs == 0) return rt_error(ev, line, "'for' step is zero");
-    var x = fi;
-    while ((fs > 0 and x <= fl) or (fs < 0 and x >= fl)) : (x += fs) {
-        try set_local(ev, v, value.float_value(x), true);
-        const f = try exec_block(ev, body);
-        if (f == .brk) break;
-        if (f != .normal) return f;
-        try tick(ev, line);
-    }
-    return .normal;
-}
-
-/// The loop's closing value (its fourth) closes when the
-/// loop ends (close.zig).
-fn exec_gen_for(ev: *Eval, id: NodeId) Error!Flow {
-    const base = ev.cs.tbc.items.len;
-    const f = try gen_for_loop(ev, id);
-    if (ev.cs.tbc.items.len > base) return close.tbc_leave(ev, base, f);
-    return f;
-}
-
-fn gen_for_loop(ev: *Eval, id: NodeId) Error!Flow {
-    const c = ev.cur();
-    const line = c.nodes.items(.line)[id];
-    const body = c.nodes.items(.d)[id];
-    const vars = c.tree.vars.items;
-    const ids = eval_ast.kids(c, c.nodes.items(.vars)[id]);
-    const vals = try eval_list(ev, eval_ast.kids(c, c.nodes.items(.list)[id]));
-    const f = if (vals.len > 0) vals[0] else NIL;
-    const st = if (vals.len > 1) vals[1] else NIL;
-    var ctrl = if (vals.len > 2) vals[2] else NIL;
-    if (vals.len > close.FOR_CLOSING) try close.tbc_push(ev, vals[close.FOR_CLOSING], "(for state)", line);
-    const args = try ev.arena.alloc(Value, 2);
-    // A Lua loop: it ends when the iterator gives nil.
-    while (true) {
-        ev.cs.line = line;
-        args[0] = st;
-        args[1] = ctrl;
-        var fid: FuncId = undefined;
-        var a: []const Value = args;
-        if (f.kind == .function) {
-            fid = f.u.func;
-        } else {
-            const t = try meta.call_target(ev, f, args) orelse
-                return rt_errorf(ev, line, "attempt to call a {s} value (for iterator 'for iterator')", .{value.type_name(f)});
-            fid = t.f;
-            a = t.args;
-        }
-        ev.lua_call = true;
-        const out = try call_function_named(ev, fid, a, "for iterator");
-        const first = if (out.len > 0) out[0] else NIL;
-        if (first.kind == .nil) break;
-        ctrl = first;
-        for (ids, 0..) |v, i| try set_local(ev, &vars[v], if (i < out.len) out[i] else NIL, true);
-        const flow = try exec_block(ev, body);
-        if (flow == .brk) break;
-        if (flow != .normal) return flow;
-        try tick(ev, line);
-    }
-    return .normal;
+    if ((si > 0 and init > lim) or (si < 0 and init < lim)) return null;
+    if (si > 0) return (@as(u64, @bitCast(lim)) -% @as(u64, @bitCast(init))) / @as(u64, @intCast(si));
+    return (@as(u64, @bitCast(init)) -% @as(u64, @bitCast(lim))) / (@as(u64, @intCast(-(si + 1))) + 1);
 }
 
 /// The main chunk's statements in order. Futures, the
@@ -1463,10 +1055,11 @@ pub fn exec_chunk(ev: *Eval, f: FuncId) Error![]const Value {
     defer ev.code = saved;
     const c = ev.cur();
     const p = eval_ast.proto_of(c, ev.o.funcs.items(.proto)[fi]);
-    const list = eval_ast.kids(c, c.nodes.items(.list)[p.body]);
-    const lines = c.nodes.items(.line);
+    const list = eval_ast.kids(c, eval_ast.field(c, p.body, .list));
     const nslots: u32 = @intCast(p.nslots);
-    try push_frame(ev, .{ .func = f, .nslots = nslots, .line = 0 }, &.{});
+    const code_ir = c.fns[ev.o.funcs.items(.proto)[fi]];
+    assert(code_ir.lowered());
+    try push_frame(ev, .{ .func = f, .nslots = code_ir.nregs, .line = 0 }, &.{});
     defer pop_frame(ev);
     const start = ev.resume_from;
     const given = ev.resume_slots;
@@ -1476,7 +1069,7 @@ pub fn exec_chunk(ev: *Eval, f: FuncId) Error![]const Value {
     assert(start <= list.len);
     @memcpy(ev.cs.slots.items[ev.cs.base..][0..given.len], given);
     // The run's end closes the <close> values left, with the error when it failed.
-    const r = chunk_from(ev, list, lines, start, ev.cs.tbc.items.len) catch |e| {
+    const r = chunk_ir(ev, code_ir, start) catch |e| {
         // Only the main frame is left after an error: its slots are the chunk's locals.
         if (ev.keep and e == error.LuaError and ev.cs.frames.len == 1) {
             ev.kept_slots = try ev.arena.dupe(Value, ev.cs.slots.items[ev.cs.base..][0..nslots]);
@@ -1487,30 +1080,13 @@ pub fn exec_chunk(ev: *Eval, f: FuncId) Error![]const Value {
     return close.tbc_end(ev, r orelse &.{}, false);
 }
 
-/// The main chunk's statements from `start`: its returned values, or null at the end of `list`.
-/// `tbase`: the `<close>` values before the chunk.
-fn chunk_from(ev: *Eval, list: []const NodeId, lines: []const i32, start: usize, tbase: usize) Error!?[]const Value {
-    var i: usize = start;
-    while (i < list.len) : (i += 1) {
-        ev.stmt_index = @intCast(i);
-        ev.stmt_line = @intCast(@max(lines[list[i]], 0));
-        if (ev.on_stmt) |on_stmt| try on_stmt(ev);
-        switch (try exec_stmt(ev, list[i])) {
-            .normal => {},
-            .goto => {
-                // a label of the chunk's block (the parser checked it exists)
-                const j = label_at(ev, list, ev.jump) orelse unreachable;
-                try tick(ev, lines[list[i]]);
-                // a backward goto leaves the scope of the <close> locals declared after the label
-                if (j < i and ev.cs.tbc.items.len > tbase) try close.tbc_goto(ev, list, j, i);
-                i = j;
-            },
-            // a break outside a loop does not compile on the VM
-            .brk => {},
-            .ret => return ev.ret,
-        }
-    }
-    return null;
+/// The lowered main chunk from its statement `start`: its returned values.
+fn chunk_ir(ev: *Eval, f: ir.Fn, start: usize) Error!?[]const Value {
+    if (start >= f.top_pcs.len) return null;
+    // a streamed batch's instructions run to their end
+    const out = try run_ir(ev, f, f.top_pcs[start], true) orelse return null;
+    // the values may be above the value stack's top: the run's end calls Lua again
+    return try ev.arena.dupe(Value, out);
 }
 
 /// A main chunk that grows while it runs (engine.zig `run_streamed`): `stream_open` pushes its
@@ -1524,18 +1100,19 @@ pub fn stream_open(ev: *Eval, f: FuncId) Error!void {
     try push_frame(ev, .{ .func = f, .nslots = 0, .line = 0 }, &.{});
 }
 
-/// Runs `list[start..]` with the frame grown to `nslots`: the chunk's returned values, or null
-/// at the end of `list`.
-pub fn stream_run(ev: *Eval, list: []const NodeId, start: usize, nslots: u32) Error!?[]const Value {
+/// Runs the statements from `start` with the frame grown to `nslots` locals: the chunk's returned
+/// values, or null at the end of the batch. `code_ir`: the chunk's IR with the batch (ir.zig
+/// `Stream`).
+pub fn stream_run(ev: *Eval, start: usize, nslots: u32, code_ir: ir.Fn) Error!?[]const Value {
     const cs = &ev.cs;
     assert(cs.frames.len == 1);
     const have = cs.frames.items(.nslots)[0];
-    assert(nslots >= have);
     assert(cs.slots.items.len == cs.base + have);
-    try grow.list_unused(Value, &cs.slots, ev.arena, nslots - have);
-    @memset(cs.slots.addManyAsSliceAssumeCapacity(nslots - have), NIL);
-    cs.frames.items(.nslots)[0] = nslots;
-    return chunk_from(ev, list, ev.cur().nodes.items(.line), start, 0);
+    const want = @max(have, nslots, code_ir.nregs);
+    try grow.list_unused(Value, &cs.slots, ev.arena, want - have);
+    @memset(cs.slots.addManyAsSliceAssumeCapacity(want - have), NIL);
+    cs.frames.items(.nslots)[0] = want;
+    return chunk_ir(ev, code_ir, start);
 }
 
 /// Moves the main chunk's local in `slot` from a plain value to a new cell: a function of a
@@ -1560,6 +1137,294 @@ pub fn stream_fail(ev: *Eval) Error!void {
     defer pop_frame(ev);
     _ = try close.tbc_end(ev, &.{}, true);
     return error.LuaError;
+}
+
+// ---- the IR (ir.zig)
+
+/// The running frame's registers (its slots). Read again after anything that can call: a
+/// call grows the slot array.
+inline fn regs_of(ev: *Eval) []Value {
+    return ev.cs.slots.items[ev.cs.base..];
+}
+
+inline fn site_at(lines: []const i32, datas: []const ast.Data, src: NodeId) Site {
+    return .{ .line = lines[src], .a = datas[src].lhs };
+}
+
+/// Runs the running frame's function from its IR at `start`: its returned values, valid until
+/// the next push of the value stack, or null at the end of the instructions (a streamed batch's
+/// end). `chunk`: the main chunk's run (`exec_chunk`, `stream_run`).
+fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error!?[]const Value {
+    const cs = &ev.cs;
+    const entry_vtop = cs.vtop;
+    defer cs.vtop = entry_vtop;
+    // The tree does not grow while a function runs (a streamed batch grows it between runs).
+    const nodes = ev.cur().nodes;
+    const lines = nodes.items(.line);
+    const datas = nodes.items(.data);
+    var pc: u32 = start;
+    // Bounded by the script: each backward jump ticks (loop, for_loop, the calls).
+    while (pc < f.tags.len) {
+        const a = f.a[pc];
+        const b = f.b[pc];
+        const c = f.c[pc];
+        const src = f.src[pc];
+        const tag = f.tags[pc];
+        pc += 1;
+        const r = regs_of(ev);
+        switch (tag) {
+            .nil => @memset(r[a..][0..b], NIL),
+            .true => r[a] = value.TRUE,
+            .false => r[a] = value.FALSE,
+            .konst => r[a] = f.consts[b],
+            .vararg_n => {
+                const va = varargs(ev);
+                for (r[a..][0..b], 0..) |*x, i| x.* = if (i < va.len) va[i] else NIL;
+            },
+            .vararg_open => ev.open = varargs(ev),
+            .closure => {
+                const v = try make_closure(ev, b);
+                regs_of(ev)[a] = v;
+            },
+            .move => r[a] = r[b],
+            .get_var => r[a] = get_local(ev, eval_ast.var_of(ev.cur(), b)),
+            .get_upval => r[a] = ev.o.cells.items[@backingInt(upvals(ev)[b])],
+            .get_global => {
+                const v = try eval_global(ev, src);
+                regs_of(ev)[a] = v;
+            },
+            .get_field => {
+                const v = try index_key(ev, r[b], eval_ast.str_key(ev.cur(), c), site_at(lines, datas, src));
+                regs_of(ev)[a] = v;
+            },
+            .get_index => {
+                const v = try index_value(ev, r[b], r[c], site_at(lines, datas, src));
+                regs_of(ev)[a] = v;
+            },
+            .new_table => {
+                const t = try value.new_table(&ev.o, ev.arena, b, .none);
+                regs_of(ev)[a] = value.table_value(t);
+            },
+            .init_field => try value.raw_set_key(&ev.o, ev.arena, r[a].u.t, eval_ast.str_key(ev.cur(), b), r[c]),
+            .init_index => {
+                const k = r[b];
+                if (k.kind == .nil) return rt_error(ev, lines[src], "table index is nil");
+                if (k.kind == .float and std.math.isNan(k.u.f)) return rt_error(ev, lines[src], "table index is NaN");
+                try value.raw_set(&ev.o, ev.arena, r[a].u.t, k, r[c]);
+            },
+            .init_pos => try value.raw_set(&ev.o, ev.arena, r[a].u.t, value.int_value(c), r[b]),
+            .init_list => for (ev.open, 0..) |x, i| {
+                const pos = @as(i64, b) + @as(i64, @intCast(i)) + 1;
+                try value.raw_set(&ev.o, ev.arena, r[a].u.t, value.int_value(pos), x);
+            },
+            .self => {
+                const v = try index_key(ev, r[a + 1], eval_ast.name_key(ev.cur(), b), site_at(lines, datas, src));
+                regs_of(ev)[a] = v;
+            },
+            .call => try ir_call(ev, a, b, c, src, lines[src]),
+            .ret => {
+                ev.ret = try ir_values(ev, a, b);
+                if (c != 0) {
+                    // the `<close>` values of the blocks it leaves, innermost first
+                    for (f.extra[c + 1 ..][0..f.extra[c]]) |m| {
+                        if (chunk and m == f.chunk_mark) continue;
+                        const base: usize = @intCast(regs_of(ev)[m].u.i);
+                        if (cs.tbc.items.len > base) try close.tbc_leave(ev, base, true);
+                    }
+                }
+                return ev.ret;
+            },
+            inline .add, .sub, .mul, .div, .idiv, .mod, .pow, .concat, .eq, .ne, .lt, .le, .gt, .ge, .band, .bor, .bxor, .shl, .shr => |t| {
+                const v = try binary_op(ev, @field(Op, @tagName(t)), r[b], r[c], src);
+                regs_of(ev)[a] = v;
+            },
+            inline .neg, .not, .len, .bnot => |t| {
+                const v = try unary_op(ev, @field(Op, @tagName(t)), r[b], src);
+                regs_of(ev)[a] = v;
+            },
+            .jump => pc = a,
+            .jump_if => if (value.truthy(r[a])) {
+                pc = b;
+            },
+            .jump_if_not => if (!value.truthy(r[a])) {
+                pc = b;
+            },
+            .loop => {
+                try tick(ev, lines[src]);
+                pc = a;
+            },
+            .bind => try set_local(ev, eval_ast.var_of(ev.cur(), a), r[b], c == 0),
+            .assign => try assign_target(ev, src, r[a]),
+            .set_field => try set_key(ev, r[a], eval_ast.str_key(ev.cur(), b), r[c], site_at(lines, datas, src)),
+            .set_index => try set_index(ev, r[a], r[b], r[c], site_at(lines, datas, src)),
+            .for_prep => if (!try for_prep(ev, r[a..][0..3], lines[src])) {
+                pc = b;
+            },
+            .for_loop => {
+                try tick(ev, lines[src]);
+                if (for_next(regs_of(ev)[a..][0..3])) pc = b;
+            },
+            .gfor_call => if (!try gfor_call(ev, a, b, lines[src])) {
+                pc = c;
+            },
+            .tbc => {
+                const name = if (b == 0) "(for state)" else eval_ast.name_text(ev.cur(), eval_ast.var_of(ev.cur(), b).name);
+                try close.tbc_push(ev, r[a], name, lines[src]);
+            },
+            .get_env => {
+                const key = eval_ast.name_value(ev.cur(), datas[src].rhs);
+                const v = try index_value(ev, r[b], key, site_at(lines, datas, src));
+                regs_of(ev)[a] = v;
+            },
+            .set_env => try set_index(ev, r[a], eval_ast.name_value(ev.cur(), datas[src].rhs), r[b], site_at(lines, datas, src)),
+            .tick => try tick(ev, lines[src]),
+            .mark => r[a] = value.int_value(@intCast(cs.tbc.items.len)),
+            .close => if (!chunk or a != f.chunk_mark) {
+                // A resumed chunk starts past the marks of its earlier labels; its `<close>`
+                // list starts empty, so such a mark is 0.
+                const base: usize = if (r[a].kind == .int) @intCast(r[a].u.i) else 0;
+                if (cs.tbc.items.len > base) try close.tbc_leave(ev, base, false);
+            },
+            .line => cs.line = lines[src],
+            .top => if (chunk) {
+                ev.stmt_index = a;
+                ev.stmt_line = @intCast(@max(lines[src], 0));
+                if (ev.on_stmt) |on_stmt| try on_stmt(ev);
+            },
+            .close_vars => {
+                var n: usize = 0;
+                for (f.extra[b + 1 ..][0..f.extra[b]]) |v| {
+                    if (value.truthy(get_local(ev, eval_ast.var_of(ev.cur(), v)))) n += 1;
+                }
+                try close.tbc_close_last(ev, n);
+            },
+        }
+    }
+    return null;
+}
+
+/// A call instruction: the function in R[a], the arguments after it and the open list.
+fn ir_call(ev: *Eval, a: u32, b: u32, want: u32, src: NodeId, line: i32) Error!void {
+    const cs = &ev.cs;
+    const n = b & ir.COUNT_MASK;
+    const rest: []const Value = if (b & ir.ARGS_OPEN != 0) ev.open else &.{};
+    const mark = cs.vtop;
+    defer cs.vtop = mark;
+    var args: []const Value = &.{};
+    if (n + rest.len > 0) {
+        const out = try vals_push(ev, n + rest.len);
+        // rest may be a call's results above the top: @memmove takes the overlap
+        @memmove(out[n..], rest);
+        @memcpy(out[0..n], regs_of(ev)[a + 1 ..][0..n]);
+        args = out;
+    }
+    const fv = regs_of(ev)[a];
+    if (cs.top != .none) cs.line = line;
+    var f: FuncId = undefined;
+    if (fv.kind == .function) {
+        f = fv.u.func;
+    } else {
+        const t = try meta.call_target(ev, fv, args) orelse return call_error(ev, src, fv);
+        f = t.f;
+        args = t.args;
+    }
+    try tick(ev, line);
+    ev.lua_call = true;
+    ev.call_site = src;
+    ev.tail_call = b & ir.CALL_TAIL != 0;
+    const out = try call_function(ev, f, args);
+    if (want == ir.OPEN) {
+        ev.open = out;
+        return;
+    }
+    for (regs_of(ev)[a..][0..want], 0..) |*x, i| x.* = if (i < out.len) out[i] else NIL;
+}
+
+/// A return's values: R[a ..] then the open list, on the value stack above its top.
+fn ir_values(ev: *Eval, a: u32, b: u32) Error![]const Value {
+    if (b & ir.RET_DIRECT != 0) return ev.open;
+    const n = b & ir.COUNT_MASK;
+    const rest: []const Value = if (b & ir.RET_OPEN != 0) ev.open else &.{};
+    if (n + rest.len == 0) return &.{};
+    const mark = ev.cs.vtop;
+    defer ev.cs.vtop = mark;
+    const out = try vals_push(ev, n + rest.len);
+    @memmove(out[n..], rest);
+    @memcpy(out[0..n], regs_of(ev)[a..][0..n]);
+    return out;
+}
+
+/// lvm.c forprep on r (start, limit, step): false when the loop does not run. An integer loop
+/// keeps the count of the iterations left in r[1].
+fn for_prep(ev: *Eval, r: []Value, line: i32) Error!bool {
+    const init = try for_number(ev, r[0], "initial value", line);
+    const limit = try for_number(ev, r[1], "limit", line);
+    const st = try for_number(ev, r[2], "step", line);
+    if (init.kind == .int and st.kind == .int) {
+        if (st.u.i == 0) return rt_error(ev, line, "'for' step is zero");
+        const count = for_count(init.u.i, limit, st.u.i) orelse return false;
+        r[0] = init;
+        r[1] = value.int_value(@bitCast(count));
+        r[2] = st;
+        return true;
+    }
+    const fi = value.to_float(init);
+    const fl = value.to_float(limit);
+    const fs = value.to_float(st);
+    if (fs == 0) return rt_error(ev, line, "'for' step is zero");
+    if (!((fs > 0 and fi <= fl) or (fs < 0 and fi >= fl))) return false;
+    r[0] = value.float_value(fi);
+    r[1] = value.float_value(fl);
+    r[2] = value.float_value(fs);
+    return true;
+}
+
+/// The next iteration of a numeric for: false at its end.
+fn for_next(r: []Value) bool {
+    if (r[2].kind == .int) {
+        const count: u64 = @bitCast(r[1].u.i);
+        if (count == 0) return false;
+        r[1] = value.int_value(@bitCast(count - 1));
+        r[0] = value.int_value(r[0].u.i +% r[2].u.i);
+        return true;
+    }
+    const x = r[0].u.f + r[2].u.f;
+    const fl = r[1].u.f;
+    const fs = r[2].u.f;
+    r[0] = value.float_value(x);
+    return (fs > 0 and x <= fl) or (fs < 0 and x >= fl);
+}
+
+/// One call of a generic for's function at R[a]: false when its first result is nil, else the
+/// control value and the nvars results from R[a+4] are set.
+fn gfor_call(ev: *Eval, a: u32, nvars: u32, line: i32) Error!bool {
+    const cs = &ev.cs;
+    cs.line = line;
+    const mark = cs.vtop;
+    defer cs.vtop = mark;
+    const args = try vals_push(ev, 2);
+    const r = regs_of(ev);
+    args[0] = r[a + 1];
+    args[1] = r[a + 2];
+    const f = r[a];
+    var fid: FuncId = undefined;
+    var call_args: []const Value = args;
+    if (f.kind == .function) {
+        fid = f.u.func;
+    } else {
+        const t = try meta.call_target(ev, f, args) orelse
+            return rt_errorf(ev, line, "attempt to call a {s} value (for iterator 'for iterator')", .{value.type_name(f)});
+        fid = t.f;
+        call_args = t.args;
+    }
+    ev.lua_call = true;
+    const out = try call_function_named(ev, fid, call_args, "for iterator");
+    const first = if (out.len > 0) out[0] else NIL;
+    if (first.kind == .nil) return false;
+    const after = regs_of(ev);
+    after[a + 2] = first;
+    for (after[a + 4 ..][0..nvars], 0..) |*x, i| x.* = if (i < out.len) out[i] else NIL;
+    return true;
 }
 
 // ---- arith helpers

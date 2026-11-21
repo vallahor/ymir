@@ -68,10 +68,10 @@ const Field = struct { key: []const u8, value: NodeId };
 
 /// The named fields of the table of a call's one argument; null: no table, or a table with a
 /// positional item or a computed key (its shape is dynamic). A field set to nil is absent.
-fn literal_fields(arena: Allocator, tree: *const Ast, call: ast_module.Node) Allocator.Error!?[]const Field {
+fn literal_fields(arena: Allocator, tree: *const Ast, call: ast_module.Full) Allocator.Error!?[]const Field {
     const args = tree.span_ids(call.list);
     if (args.len == 0) return null;
-    const table = tree.nodes.get(args[0]);
+    const table = tree.full(args[0]);
     if (table.kind != .table) return null;
     const keys = tree.span_ids(table.list2);
     const values = tree.span_ids(table.list);
@@ -79,7 +79,7 @@ fn literal_fields(arena: Allocator, tree: *const Ast, call: ast_module.Node) All
     for (values, 0..) |v, i| {
         const key = if (i < keys.len) keys[i] else 0;
         if (key == 0) return null;
-        const key_node = tree.nodes.get(key);
+        const key_node = tree.full(key);
         if (key_node.kind != .string) return null;
         if (tree.nodes.items(.kind)[v] == .nil) continue;
         fields.appendAssumeCapacity(.{ .key = tree.str_text(@intCast(key_node.v)), .value = v });
@@ -89,7 +89,7 @@ fn literal_fields(arena: Allocator, tree: *const Ast, call: ast_module.Node) All
 
 /// The problems of one call, each with its line prefix.
 fn call_problems(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const name_check.Defined, tools: []const Tool, problems: *std.ArrayList([]const u8)) Allocator.Error!void {
-    const node = tree.nodes.get(id);
+    const node = tree.full(id);
     assert(node.kind == .call);
     const prefix = try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: ", .{node.line});
     if (name_check.tools_field(tree, node.a)) |name| {
@@ -101,7 +101,7 @@ fn call_problems(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const
         const fields = try literal_fields(arena, tree, node) orelse return;
         return tool_problems(arena, tree, tool, fields, prefix, problems);
     }
-    const callee = tree.nodes.get(node.a);
+    const callee = tree.full(node.a);
     if (callee.kind != .global) return;
     const name = tree.name_text(callee.name);
     if (defined.has(name)) return;

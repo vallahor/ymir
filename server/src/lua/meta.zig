@@ -132,7 +132,10 @@ pub fn call_target(ev: *Eval, v: Value, args: []const Value) Error!?Target {
 /// Calls metamethod h as Lua code does (error level 2 names the operation's line); every result
 /// is returned.
 pub fn mm_call(ev: *Eval, h: Value, args: []const Value) Error![]const Value {
-    const copy = try ev.arena.dupe(Value, args);
+    const mark = ev.cs.vtop;
+    defer ev.cs.vtop = mark;
+    const copy = try eval.vals_push(ev, args.len);
+    @memcpy(copy, args);
     const t = try call_target(ev, h, copy) orelse
         return eval.rt_errorf(ev, eval.current_line(ev), "attempt to call a {s} value", .{value.type_name(h)});
     ev.lua_call = true;

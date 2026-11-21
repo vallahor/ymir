@@ -227,9 +227,10 @@ pub fn form(gpa: Allocator, arena: Allocator, code: []const u8) Allocator.Error!
     if (!try parser.parse(code, .{})) return .other;
     const tree = &parser.ast;
     const kinds = tree.nodes.items(.kind);
-    const names = tree.nodes.items(.name);
-    for (kinds, names) |kind, name| {
-        if (kind == .global and name != 0 and std.mem.eql(u8, tree.name_text(name), "resume")) break;
+    for (kinds, 0..) |kind, id| {
+        if (kind != .global) continue;
+        const name = tree.get(@intCast(id), .name);
+        if (name != 0 and std.mem.eql(u8, tree.name_text(name), "resume")) break;
     } else return .other;
     const call = only_call(tree) orelse return .alone;
     return args_of(arena, tree, call);
@@ -238,26 +239,26 @@ pub fn form(gpa: Allocator, arena: Allocator, code: []const u8) Allocator.Error!
 /// The call node of a chunk that is one call of the global resume; null: another chunk.
 fn only_call(tree: *const Ast) ?NodeId {
     const nodes = tree.nodes.slice();
-    const statements = tree.span_ids(nodes.items(.list)[tree.body]);
+    const statements = tree.span_ids(tree.get(tree.body, .list));
     if (statements.len != 1) return null;
     const statement = statements[0];
     if (nodes.items(.kind)[statement] != .call_stmt) return null;
-    const call = nodes.items(.a)[statement];
+    const call = tree.get(statement, .a);
     if (nodes.items(.kind)[call] != .call) return null;
-    const callee = nodes.items(.a)[call];
+    const callee = tree.get(call, .a);
     if (nodes.items(.kind)[callee] != .global) return null;
-    if (!std.mem.eql(u8, tree.name_text(nodes.items(.name)[callee]), "resume")) return null;
+    if (!std.mem.eql(u8, tree.name_text(tree.get(callee, .name)), "resume")) return null;
     return call;
 }
 
 fn args_of(arena: Allocator, tree: *const Ast, call: NodeId) Allocator.Error!Form {
     const nodes = tree.nodes.slice();
     const kinds = nodes.items(.kind);
-    const list = tree.span_ids(nodes.items(.list)[call]);
+    const list = tree.span_ids(tree.get(call, .list));
     if (list.len != 1 or kinds[list[0]] != .table) return .usage;
     const table = list[0];
-    const values = tree.span_ids(nodes.items(.list)[table]);
-    const keys = tree.span_ids(nodes.items(.list2)[table]);
+    const values = tree.span_ids(tree.get(table, .list));
+    const keys = tree.span_ids(tree.get(table, .list2));
     if (keys.len != values.len) return .usage;
     var run: []const u8 = "";
     var args: Args = .{ .id = 0 };
@@ -265,8 +266,8 @@ fn args_of(arena: Allocator, tree: *const Ast, call: NodeId) Allocator.Error!For
     var has_new = false;
     for (keys, values) |key, item| {
         if (key == 0 or kinds[key] != .string or kinds[item] != .string) return .usage;
-        const field = FIELDS.get(tree.str_text(@intCast(nodes.items(.v)[key]))) orelse return .usage;
-        const text = try arena.dupe(u8, tree.str_text(@intCast(nodes.items(.v)[item])));
+        const field = FIELDS.get(tree.str_text(@intCast(tree.get(key, .v)))) orelse return .usage;
+        const text = try arena.dupe(u8, tree.str_text(@intCast(tree.get(item, .v))));
         switch (field) {
             .run => run = text,
             .code => {

@@ -437,48 +437,6 @@ pub fn preflight(s: []const u8) ?[]const u8 {
     unreachable;
 }
 
-/// unquote_escapes (JSON): the bytes of the string token text `quoted` (checked by preflight)
-/// appended to out.
-pub fn unquote(gpa: Allocator, out: *std.ArrayList(u8), quoted: []const u8) Allocator.Error!void {
-    std.debug.assert(quoted.len >= 2);
-    const s = quoted[1 .. quoted.len - 1];
-    try out.ensureUnusedCapacity(gpa, s.len);
-    var i: usize = 0;
-    while (i < s.len) {
-        const c = s[i];
-        if (c != '\\') {
-            out.appendAssumeCapacity(c);
-            i += 1;
-            continue;
-        }
-        const e = s[i + 1];
-        i += 2;
-        switch (e) {
-            'b' => out.appendAssumeCapacity(0x08),
-            'f' => out.appendAssumeCapacity(0x0C),
-            'r' => out.appendAssumeCapacity('\r'),
-            't' => out.appendAssumeCapacity('\t'),
-            'n' => out.appendAssumeCapacity('\n'),
-            'u' => {
-                var r: u21 = @intCast(hex4(s[i..]).?);
-                i += 4;
-                if (r >= SURROGATE_HIGH and r < SURROGATE_LOW and i + 6 <= s.len and s[i] == '\\' and s[i + 1] == 'u') {
-                    if (hex4(s[i + 2 ..])) |lo| {
-                        if (lo >= SURROGATE_LOW and lo <= SURROGATE_END) {
-                            r = @intCast(0x10000 + ((r - SURROGATE_HIGH) << 10) + (lo - SURROGATE_LOW));
-                            i += 6;
-                        }
-                    }
-                }
-                var buf: [4]u8 = undefined;
-                const n = std.unicode.utf8Encode(r, &buf) catch unreachable; // preflight: no lone surrogate
-                out.appendSliceAssumeCapacity(buf[0..n]);
-            },
-            else => out.appendAssumeCapacity(e),
-        }
-    }
-}
-
 test "preflight follows the JSON tokens and the escape rules" {
     const expect = std.testing.expect;
     try expect(preflight("{\"a\":[1,2.5,-0,1E-2,true,null]}") == null);
@@ -491,12 +449,4 @@ test "preflight follows the JSON tokens and the escape rules" {
     try std.testing.expectEqualStrings("JSON Unicode/escape policy", preflight("\"\\ud800\"").?);
     try std.testing.expectEqualStrings("invalid or oversized JSON text", preflight("\x01").?);
     try std.testing.expectEqualStrings("JSON depth limit", preflight(&@as([65]u8, @splat('['))).?);
-}
-
-test "unquote combines surrogate pairs" {
-    const gpa = std.testing.allocator;
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try unquote(gpa, &out, "\"\\u0041\\u00e9\\ud83d\\ude00\\n\"");
-    try std.testing.expectEqualStrings("A\u{e9}\u{1F600}\n", out.items);
 }

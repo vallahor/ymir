@@ -96,6 +96,10 @@ pub const Token = struct {
     value: u64 = 0,
 };
 
+comptime {
+    assert(@sizeOf(Token) == 24);
+}
+
 const CC_ALPHA: u8 = 1; // letter or '_' (lislalpha)
 const CC_DIGIT: u8 = 2;
 const CC_XDIGIT: u8 = 4;

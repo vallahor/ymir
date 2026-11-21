@@ -103,7 +103,15 @@ fn compile_chunk(ev: *Eval, src: []const u8, name: []const u8, env: Value) Error
         try ev.load.cache.put(ev.arena, key, .{ .code = .none, .msg = m });
         return .{ .msg = m };
     }
-    var code = try eval_ast.code_init(&ev.o, ev.arena, p.ast);
+    var code = eval_ast.code_init(&ev.o, ev.arena, p.ast) catch |e| switch (e) {
+        error.TooLarge => {
+            const insts_max = @import("ir.zig").INSTS_MAX;
+            const m = try std.fmt.allocPrint(ev.arena, "{s}: a function is over {d} instructions", .{ chunk, insts_max });
+            try ev.load.cache.put(ev.arena, key, .{ .code = .none, .msg = m });
+            return .{ .msg = m };
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
     code.chunk = chunk;
     code.source = name_copy;
     const cid = try ev.add_code(code);
@@ -245,7 +253,7 @@ fn lib_dump(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const v = lib.arg(args, 0);
     if (v.kind != .function) return lib.type_error(ev, args, 0, "dump", "function");
     const fi = @backingInt(v.u.func);
-    if (ev.o.funcs.items(.builtin)[fi] != null) return eval.throw(ev, "unable to dump given function");
+    if (ev.o.funcs.items(.native)[fi] != .none) return eval.throw(ev, "unable to dump given function");
     try ev.load.dumps.append(ev.arena, .{ .code = ev.o.funcs.items(.code)[fi], .proto = ev.o.funcs.items(.proto)[fi] });
     return lib.ret1(ev, try eval.str_fmt(ev, "{s}{d}", .{ DUMP_HEAD, ev.load.dumps.items.len - 1 }));
 }

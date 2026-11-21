@@ -148,15 +148,15 @@ fn call_name(ev: *const Eval, view: View, at: usize) CallName {
     if (site == 0 or at == 0 or s.items(.tail)[k]) return .{};
     const c = code_of(ev, s.items(.func)[view.frames[at - 1]]);
     const kinds = c.nodes.items(.kind);
-    if (kinds[site] == .method_call) return .{ .name = eval_ast.name_text(c, c.nodes.items(.name)[site]), .what = "method" };
-    const callee = c.nodes.items(.a)[site];
+    if (kinds[site] == .method_call) return .{ .name = eval_ast.name_text(c, eval_ast.field(c, site, .name)), .what = "method" };
+    const callee = c.nodes.items(.data)[site].lhs;
     switch (kinds[callee]) {
-        .local => return .{ .name = eval_ast.name_text(c, c.nodes.items(.name)[callee]), .what = "local" },
-        .upvalue => return .{ .name = eval_ast.name_text(c, c.nodes.items(.name)[callee]), .what = "upvalue" },
-        .global => return .{ .name = eval_ast.name_text(c, c.nodes.items(.name)[callee]), .what = "global" },
+        .local => return .{ .name = eval_ast.name_text(c, c.nodes.items(.data)[callee].rhs), .what = "local" },
+        .upvalue => return .{ .name = eval_ast.name_text(c, c.nodes.items(.data)[callee].rhs), .what = "upvalue" },
+        .global => return .{ .name = eval_ast.name_text(c, c.nodes.items(.data)[callee].rhs), .what = "global" },
         .index => {
-            const b = c.nodes.items(.b)[callee];
-            if (kinds[b] == .string) return .{ .name = eval_ast.str_text(c, @intCast(c.nodes.items(.v)[b])), .what = "field" };
+            const b = c.nodes.items(.data)[callee].rhs;
+            if (kinds[b] == .string) return .{ .name = eval_ast.str_text(c, @intCast(c.nodes.items(.data)[b].lhs)), .what = "field" };
         },
         else => {},
     }

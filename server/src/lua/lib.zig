@@ -91,9 +91,7 @@ pub fn check_str(ev: *Eval, args: []const Value, i: usize, name: []const u8, buf
 }
 
 pub fn builtin(ev: *Eval, name: []const u8, f: value.Builtin) Error!Value {
-    const id: FuncId = @fromBackingInt(@as(u32, @intCast(ev.o.funcs.len)));
-    try ev.o.funcs.append(ev.arena, .{ .builtin = f, .name = name });
-    return value.func_value(id);
+    return value.func_value(try ev.o.new_native(ev.arena, .{ .builtin = f, .name = name }));
 }
 
 pub fn set_fn(ev: *Eval, t: TableId, name: []const u8, f: value.Builtin) Error!void {
@@ -302,7 +300,7 @@ fn lib_rawlen(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 /// next(t, k). Its name in errors is the name it is called by ("for
 /// iterator" in a generic for).
 fn lib_next(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
-    const t = try check_table(ev, args, 0, ev.o.funcs.items(.name)[@backingInt(f)]);
+    const t = try check_table(ev, args, 0, ev.o.natives.items(.name)[ev.o.native_index(@backingInt(f))]);
     const n = value.table_next(&ev.o, t, arg(args, 1)) orelse
         return eval.rt_error(ev, eval.current_line(ev), "invalid key to 'next'");
     if (n.k.kind == .nil) return ret1(ev, NIL);
@@ -329,7 +327,7 @@ fn ipairs_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 /// ipairs over an iterator function: i, v of what it yields. State: the function, the count.
 fn ipairs_fn_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = args;
-    const state = ev.o.funcs.items(.vals)[@backingInt(f)];
+    const state = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     // The step stands for the loop's own call of the function: called from Lua, error(msg, 2)
     // in the function gets the position of the loop line.
     ev.lua_call = ev.builtin_lua;
@@ -337,7 +335,7 @@ fn ipairs_fn_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value
     const v = if (r.len > 0) r[0] else NIL;
     if (v.kind == .nil) return ret1(ev, NIL);
     // resolved again: the call may have added functions
-    const vals = ev.o.funcs.items(.vals)[@backingInt(f)];
+    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     vals[1].u.i += 1;
     return ret2(ev, vals[1], v);
 }
@@ -353,7 +351,7 @@ fn lib_ipairs(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             const vals = try ev.arena.alloc(Value, 2);
             vals[0] = t;
             vals[1] = value.int_value(0);
-            ev.o.funcs.items(.vals)[@backingInt(step.u.func)] = vals;
+            ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(step.u.func))] = vals;
             return ret1(ev, step);
         },
         else => return ret3(ev, ev.ipairs_step, t, value.int_value(0)),
@@ -431,8 +429,9 @@ fn lib_pcall(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     };
     ev.protected -= 1;
     try eval.check_stop(ev, 0);
-    const out = try ev.arena.alloc(Value, r.len + 1);
+    const out = try eval.vals_result(ev, r.len + 1);
+    // r may be above the value stack's top too: @memmove takes the overlap
+    @memmove(out[1..], r);
     out[0] = value.TRUE;
-    @memcpy(out[1..], r);
     return out;
 }

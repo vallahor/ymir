@@ -222,12 +222,14 @@ pub const Parser = struct {
         const a = p.arena;
         p.options = options;
         p.ast = .{ .source = src };
-        // First capacities from the source size: an arena keeps a grown array's old block.
-        const nodes_guess = src.len / 5 + 16;
-        try p.ast.nodes.ensureTotalCapacity(a, nodes_guess);
-        try p.ast.ids.ensureTotalCapacity(a, nodes_guess);
-        try p.ast.vars.ensureTotalCapacity(a, src.len / 40 + 8);
-        try p.ast.strs.ensureTotalCapacity(a, src.len / 20 + 8);
+        // First capacities from the source size: an arena keeps a grown array's old block. The
+        // ratios are above the largest counts per source byte that `zig build bench_lua_parse --
+        // 1 tools/*.lua` gave (2026-11-21: nodes 0.132, ids 0.082, vars 0.012, strs 0.024); the
+        // constant covers the short scripts (vm_golden: up to 0.45 nodes per byte).
+        try p.ast.nodes.ensureTotalCapacity(a, src.len / 7 + 32);
+        try p.ast.ids.ensureTotalCapacity(a, src.len / 12 + 16);
+        try p.ast.vars.ensureTotalCapacity(a, src.len / 64 + 8);
+        try p.ast.strs.ensureTotalCapacity(a, src.len / 32 + 8);
         try p.ast.protos.ensureTotalCapacity(a, 16);
         try p.ast.upvals.ensureTotalCapacity(a, 16);
         try p.ast.names.ensureTotalCapacity(a, 64);
@@ -362,7 +364,7 @@ pub const Parser = struct {
 
     /// The main chunk's statements parsed so far: valid until the next `stream_next`.
     pub fn stream_statements(p: *const Parser) []const NodeId {
-        if (p.ast.body != 0) return p.ast.span_ids(p.ast.nodes.items(.list)[p.ast.body]);
+        if (p.ast.body != 0) return p.ast.span_ids(p.ast.get(p.ast.body, .list));
         return p.stack.items;
     }
 
@@ -376,27 +378,24 @@ pub const Parser = struct {
     // ---- storage
 
     fn new_node(p: *Parser, kind: NodeKind, line: i32) Allocator.Error!NodeId {
-        const id: NodeId = @intCast(p.ast.nodes.len);
-        try p.ast.nodes.append(p.arena, .{ .kind = kind, .line = line });
-        return id;
+        return p.ast.add_node(p.arena, kind, line);
     }
 
     inline fn set(
         p: *Parser,
         id: NodeId,
-        comptime field: std.MultiArrayList(Node).Field,
-        value: @FieldType(Node, @tagName(field)),
+        comptime field: ast_mod.Field,
+        value: @FieldType(ast_mod.Full, @tagName(field)),
     ) void {
-        assert(id != 0);
-        p.ast.nodes.items(field)[id] = value;
+        p.ast.set(id, field, value);
     }
 
     inline fn get(
         p: *const Parser,
         id: NodeId,
-        comptime field: std.MultiArrayList(Node).Field,
-    ) @FieldType(Node, @tagName(field)) {
-        return p.ast.nodes.items(field)[id];
+        comptime field: ast_mod.Field,
+    ) @FieldType(ast_mod.Full, @tagName(field)) {
+        return p.ast.get(id, field);
     }
 
     inline fn push(p: *Parser, id: u32) Allocator.Error!void {
@@ -785,7 +784,6 @@ pub const Parser = struct {
         const n = try p.new_node(.index, line);
         p.set(n, .a, tab.node);
         p.set(n, .b, key);
-        if (p.get(key, .kind) == .string) p.set(n, .v, p.get(key, .v));
         return .{ .node = n, .k = .variable };
     }
 

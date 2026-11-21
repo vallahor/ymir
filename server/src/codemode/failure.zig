@@ -73,16 +73,16 @@ pub fn statements(arena: Allocator, ast: *const Ast, catalog: catalog_module.Cat
     if (ast.body == 0) return &.{};
     const nodes = ast.nodes.slice();
     const lines = nodes.items(.line);
-    const ids = ast.span_ids(nodes.items(.list)[ast.body]);
+    const ids = ast.span_ids(ast.get(ast.body, .list));
     const out = try arena.alloc(Stmt, ids.len);
     for (ids, out) |id, *st| st.* = .{ .line = @intCast(@max(lines[id], 0)), .head = "", .effect = .none };
     for (out, 0..) |*st, i| {
         const next = if (i + 1 < out.len) out[i + 1].line else 0;
         st.head = try head(arena, ast.source, st.line, next);
     }
-    for (nodes.items(.kind), nodes.items(.a), lines) |kind, callee_id, line| {
+    for (nodes.items(.kind), nodes.items(.data), lines) |kind, data, line| {
         if (kind != .call) continue;
-        const callee = prerun.callee_name(ast, callee_id) orelse continue;
+        const callee = prerun.callee_name(ast, data.lhs) orelse continue;
         const effect = effect_of(catalog, callee);
         if (effect == .none) continue;
         const at = stmt_at(out, @intCast(@max(line, 0))) orelse continue;

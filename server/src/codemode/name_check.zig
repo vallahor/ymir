@@ -112,10 +112,10 @@ pub fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
     var defined: Defined = .{};
     const kinds = tree.nodes.items(.kind);
     for (kinds, 0..) |kind, index| {
-        const node = tree.nodes.get(index);
+        const node = tree.full(@intCast(index));
         switch (kind) {
             .assign => for (tree.span_ids(node.list2)) |target| {
-                const t = tree.nodes.get(target);
+                const t = tree.full(target);
                 if (t.kind == .global) try defined.assigned.put(arena, tree.name_text(t.name), {});
                 if (tools_field(tree, target)) |name| {
                     try defined.assigned.put(arena, try std.mem.concat(arena, u8, &.{ "tools.", name }), {});
@@ -141,8 +141,8 @@ pub fn protected_of(arena: Allocator, tree: *const Ast) Allocator.Error![]bool {
     const kinds = tree.nodes.items(.kind);
     for (kinds, 0..) |kind, index| {
         if (kind != .call) continue;
-        const node = tree.nodes.get(index);
-        const callee = tree.nodes.get(node.a);
+        const node = tree.full(@intCast(index));
+        const callee = tree.full(node.a);
         if (callee.kind != .global) continue;
         const name = tree.name_text(callee.name);
         if (!std.mem.eql(u8, name, "pcall") and !std.mem.eql(u8, name, "xpcall")) continue;
@@ -151,7 +151,7 @@ pub fn protected_of(arena: Allocator, tree: *const Ast) Allocator.Error![]bool {
         while (stack.pop()) |id| {
             if (id == 0 or protected[id]) continue;
             protected[id] = true;
-            const child = tree.nodes.get(id);
+            const child = tree.full(id);
             switch (child.kind) {
                 .function, .local_function => try stack.append(arena, tree.protos.items[@intCast(child.v)].body),
                 else => {},
@@ -173,9 +173,9 @@ const Reach = struct {
 
 /// NAME in `tools.NAME` (a constant key on the global tools), else null.
 pub fn tools_field(tree: *const Ast, id: NodeId) ?[]const u8 {
-    const node = tree.nodes.get(id);
+    const node = tree.full(id);
     if (node.kind != .index or node.v == 0) return null;
-    const table = tree.nodes.get(node.a);
+    const table = tree.full(node.a);
     if (table.kind != .global or !std.mem.eql(u8, tree.name_text(table.name), "tools")) return null;
     return tree.str_text(@intCast(node.v));
 }
@@ -184,9 +184,9 @@ pub fn tools_field(tree: *const Ast, id: NodeId) ?[]const u8 {
 /// the script makes, `tools.NAME(...)` of no tool, helper or alias, or a literal re pattern
 /// the regex engine refuses.
 fn call_problem(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const Defined, reach: Reach) Allocator.Error!?[]const u8 {
-    const node = tree.nodes.get(id);
+    const node = tree.full(id);
     assert(node.kind == .call);
-    const callee = tree.nodes.get(node.a);
+    const callee = tree.full(node.a);
     if (callee.kind == .global) {
         if (defined.runtime_names) return null;
         const name = tree.name_text(callee.name);
@@ -210,20 +210,20 @@ fn call_problem(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const 
 
 /// `re.FN(s, "pattern", ...)` with a literal pattern and literal or absent flags that the regex
 /// engine refuses: the error the call would raise, with the pattern.
-fn re_problem(arena: Allocator, tree: *const Ast, node: ast_module.Node, defined: *const Defined) Allocator.Error!?[]const u8 {
-    const callee = tree.nodes.get(node.a);
+fn re_problem(arena: Allocator, tree: *const Ast, node: ast_module.Full, defined: *const Defined) Allocator.Error!?[]const u8 {
+    const callee = tree.full(node.a);
     if (callee.kind != .index or callee.v == 0) return null;
-    const table = tree.nodes.get(callee.a);
+    const table = tree.full(callee.a);
     if (table.kind != .global or !std.mem.eql(u8, tree.name_text(table.name), "re") or defined.has("re")) return null;
     const function = std.meta.stringToEnum(ReFunction, tree.str_text(@intCast(callee.v))) orelse return null;
     const args = tree.span_ids(node.list);
     if (args.len < 2) return null;
-    const pattern_node = tree.nodes.get(args[1]);
+    const pattern_node = tree.full(args[1]);
     if (pattern_node.kind != .string) return null;
     var flags: []const u8 = "";
     const flags_at = function.flags_at();
     if (args.len > flags_at) {
-        const flags_node = tree.nodes.get(args[flags_at]);
+        const flags_node = tree.full(args[flags_at]);
         switch (flags_node.kind) {
             .string => flags = tree.str_text(@intCast(flags_node.v)),
             .nil => {},
@@ -244,7 +244,7 @@ fn re_problem(arena: Allocator, tree: *const Ast, node: ast_module.Node, defined
 /// `local x = <an iterator maker or a helper with values>`: the first use of x that the value
 /// cannot take.
 fn local_use(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const Defined) Allocator.Error!?[]const u8 {
-    const node = tree.nodes.get(id);
+    const node = tree.full(id);
     assert(node.kind == .local_decl);
     const vars = tree.span_ids(node.vars);
     const values = tree.span_ids(node.list);
@@ -252,9 +252,9 @@ fn local_use(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const Def
     const variable = vars[0];
     const declared = tree.vars.items[variable];
     if (declared.flags.assigned) return null;
-    const call = tree.nodes.get(values[0]);
+    const call = tree.full(values[0]);
     if (call.kind != .call) return null;
-    const callee = tree.nodes.get(call.a);
+    const callee = tree.full(call.a);
     if (callee.kind == .global) {
         const name = tree.name_text(callee.name);
         if (defined.has(name)) return null;
@@ -266,7 +266,7 @@ fn local_use(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const Def
         };
     }
     if (callee.kind != .index or callee.v == 0) return null;
-    const table = tree.nodes.get(callee.a);
+    const table = tree.full(callee.a);
     if (table.kind != .global) return null;
     const library = tree.name_text(table.name);
     if (defined.has(library)) return null;
@@ -281,7 +281,7 @@ fn local_use(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const Def
 /// True when `id` reads the local `variable`.
 fn reads(tree: *const Ast, id: NodeId, variable: u32) bool {
     if (id == 0) return false;
-    const node = tree.nodes.get(id);
+    const node = tree.full(id);
     return node.kind == .local and node.v == variable;
 }
 
@@ -291,7 +291,7 @@ fn iterator_use(arena: Allocator, tree: *const Ast, variable: u32, maker: Maker)
     const m = @tagName(maker);
     const kinds = tree.nodes.items(.kind);
     for (kinds, 0..) |kind, index| {
-        const node = tree.nodes.get(index);
+        const node = tree.full(@intCast(index));
         const length = kind == .unary and node.op == .len and reads(tree, node.a, variable);
         const indexed = kind == .index and reads(tree, node.a, variable) and node.v == 0;
         if (!length and !indexed) continue;
@@ -307,7 +307,7 @@ fn helper_use(arena: Allocator, tree: *const Ast, variable: u32, helper: Helper)
     const x = tree.name_text(tree.vars.items[variable].name);
     const kinds = tree.nodes.items(.kind);
     for (kinds, 0..) |kind, index| {
-        const node = tree.nodes.get(index);
+        const node = tree.full(@intCast(index));
         if (kind != .index or !reads(tree, node.a, variable) or node.v == 0) continue;
         const values = helper.values();
         // check's run-time hint: report is text, not a table
