@@ -129,9 +129,9 @@ const Run = struct {
     fn added_line(run: *const Run, out: *[ROW_BYTES_MAX]u8) ![]const u8 {
         for (0..run.r.front.rows) |y| {
             const text = run.row(@intCast(y), out);
-            if (std.mem.startsWith(u8, text, "   +")) return text;
-            const moved = std.mem.startsWith(u8, text, "   ") and
-                std.mem.find(u8, text, "0123") != null;
+            if (std.mem.startsWith(u8, text, "    +")) return text;
+            const moved = std.mem.startsWith(u8, text, "    ") and
+                std.mem.find(u8, text, "4567") != null;
             if (moved) return text;
         }
         return error.LineNotShown;
@@ -146,16 +146,16 @@ test "tui timeline: Right shows the later columns of a long diff line" {
     // Up puts the cursor on the file change: its line starts at the left, cut at the edge.
     try run.press(.up);
     try testing.expectEqual(@as(?u32, 1), run.app.view.cursor);
-    try testing.expectEqualStrings("   +" ++ LONG[0 .. COLS - 4], try run.added_line(&out));
+    try testing.expectEqualStrings("    +" ++ LONG[0 .. COLS - 6] ++ " ", try run.added_line(&out));
     // Right moves it by a step: the indent stays, the text starts at its ninth column.
     try run.press(.right);
     try testing.expectEqual(SHIFT_STEP_COLUMNS, run.app.view.shift);
     const shift = SHIFT_STEP_COLUMNS;
-    const moved = "   " ++ ("+" ++ LONG)[shift..][0 .. COLS - 3];
+    const moved = "    " ++ ("+" ++ LONG)[shift..][0 .. COLS - 5] ++ " ";
     try testing.expectEqualStrings(moved, try run.added_line(&out));
     // Left moves it back.
     try run.press(.left);
-    try testing.expectEqualStrings("   +" ++ LONG[0 .. COLS - 4], try run.added_line(&out));
+    try testing.expectEqualStrings("    +" ++ LONG[0 .. COLS - 6] ++ " ", try run.added_line(&out));
 }
 
 test "tui timeline: a press on the moved row keeps the move; a press on another row resets it" {
@@ -182,16 +182,16 @@ test "tui timeline: the move stops when the longest line ends at the edge; anoth
     var out: [ROW_BYTES_MAX]u8 = undefined;
     try run.press(.up);
     for (0..10) |_| try run.press(.right);
-    // The line is 64 columns after an indent of 3: 27 columns past the edge of 40.
-    try testing.expectEqual(@as(u32, 3 + LONG.len + 1 - COLS), run.app.view.shift);
+    // The left and right insets take one column each from the visible width.
+    try testing.expectEqual(@as(u32, 5 + LONG.len + 1 - COLS), run.app.view.shift);
     const text = try run.added_line(&out);
-    try testing.expect(std.mem.endsWith(u8, text, "WXYZ"));
+    try testing.expect(std.mem.endsWith(u8, text, "WXYZ "));
     // Up puts the cursor on the user message: the shift is gone.
     try run.press(.up);
     try testing.expectEqual(@as(?u32, 0), run.app.view.cursor);
     try testing.expectEqual(0, run.app.view.shift);
     try run.press(.down);
-    try testing.expectEqualStrings("   +" ++ LONG[0 .. COLS - 4], try run.added_line(&out));
+    try testing.expectEqualStrings("    +" ++ LONG[0 .. COLS - 6] ++ " ", try run.added_line(&out));
 }
 
 /// Two codemode calls with the same script shape: the first with its code spans (a keyword and a
@@ -217,14 +217,15 @@ test "tui timeline: a row's code spans paint the theme's role colors; a row with
     const number: cells.Color = rgb(theme.code.get(.number));
     try testing.expect(!std.meta.eql(text, keyword));
     try testing.expect(!std.meta.eql(text, number));
-    // The script starts after an indent and a space: column 3.
-    const spans_row = try run.row_with("local x = 1");
+    try run.click(try run.row_with("Show Work"));
+    // The inset and the script indent put its first character in column 4.
+    const spans_row = try run.row_with("    local x = 1");
     const front = &run.r.front;
-    for (3..8) |x| try testing.expectEqual(keyword, front.cell(@intCast(x), spans_row).style.fg);
-    try testing.expectEqual(text, front.cell(9, spans_row).style.fg);
-    try testing.expectEqual(number, front.cell(13, spans_row).style.fg);
-    const plain_row = try run.row_with("local y = 2");
-    for (3..14) |x| try testing.expectEqual(text, front.cell(@intCast(x), plain_row).style.fg);
+    for (4..9) |x| try testing.expectEqual(keyword, front.cell(@intCast(x), spans_row).style.fg);
+    try testing.expectEqual(text, front.cell(10, spans_row).style.fg);
+    try testing.expectEqual(number, front.cell(14, spans_row).style.fg);
+    const plain_row = try run.row_with("    local y = 2");
+    for (4..15) |x| try testing.expectEqual(text, front.cell(@intCast(x), plain_row).style.fg);
 }
 
 fn rgb(color: ymui.command.Rgba) cells.Color {
