@@ -102,8 +102,8 @@ pub const HttpSource = struct {
             .api => TIMEOUT_MS,
             .asset => ASSET_TIMEOUT_MS,
         };
-        var watch_future: ?std.Io.Future(void) = io.concurrent(watch, .{ io, &abort, timeout_ms }) catch |err|
-            switch (err) {
+        var watch_future: ?std.Io.Future(void) =
+            io.concurrent(watch, .{ io, &abort, timeout_ms }) catch |err| switch (err) {
                 error.ConcurrencyUnavailable => null,
             };
         defer if (watch_future) |*future| future.cancel(io);
@@ -171,7 +171,8 @@ pub const HttpSource = struct {
         }
         sent.accept_encoding = @splat(false);
         sent.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
-        sent.sendBodiless() catch |err| return .{ .done = try lost(arena, abort, kind, @errorName(err)) };
+        sent.sendBodiless() catch |err|
+            return .{ .done = try lost(arena, abort, kind, @errorName(err)) };
         var redirect_buffer: [0]u8 = undefined;
         var response = sent.receiveHead(&redirect_buffer) catch |err|
             return .{ .done = try lost(arena, abort, kind, @errorName(err)) };
@@ -183,7 +184,8 @@ pub const HttpSource = struct {
                 return .{ .done = .{ .failure = "a redirect of the download names no location" } };
             if (!redirect_allowed(location)) {
                 const text = "the download redirects outside GitHub's file hosts: {s}";
-                return .{ .done = .{ .failure = try std.fmt.allocPrint(arena, text, .{location}) } };
+                const why = try std.fmt.allocPrint(arena, text, .{location});
+                return .{ .done = .{ .failure = why } };
             }
             return .{ .redirect = try arena.dupe(u8, location) };
         }

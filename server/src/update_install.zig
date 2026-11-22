@@ -139,9 +139,10 @@ pub fn install(
     const sums_url = asset_url(release.assets, SUMS_NAME) orelse {
         return failure(arena, "the release {s} has no {s}; nothing changed", .{ tag, SUMS_NAME });
     };
-    const prefix = try std.mem.concat(arena, u8, &.{ "https://github.com/", repo, "/releases/download/" });
+    const prefix =
+        try std.mem.concat(arena, u8, &.{ "https://github.com/", repo, "/releases/download/" });
     for ([_][]const u8{ sums_url, archive_url }) |file_url| {
-        if (!std.mem.startsWith(u8, file_url, prefix)) {
+        if (!release_url_allowed(file_url, prefix)) {
             const why = "the release file {s} is not under {s}; nothing changed";
             return failure(arena, why, .{ file_url, prefix });
         }
@@ -153,7 +154,8 @@ pub fn install(
         },
     };
     const expected = sum_of(sums, archive) orelse {
-        return failure(arena, "{s} has no sha256 for {s}; nothing changed", .{ SUMS_NAME, archive });
+        const why = "{s} has no sha256 for {s}; nothing changed";
+        return failure(arena, why, .{ SUMS_NAME, archive });
     };
     const data = switch (try source.fetch(arena, archive_url, ARCHIVE_BYTES_MAX, .asset)) {
         .data => |data| data,
@@ -173,6 +175,37 @@ pub fn install(
 
 fn failure(arena: Allocator, comptime text: []const u8, args: anytype) Allocator.Error!Outcome {
     return .{ .failure = try std.fmt.allocPrint(arena, text, args) };
+}
+
+/// A release file URL: HTTPS on github.com with no user, no password and no port but 443,
+/// under `prefix` (https://github.com/OWNER/REPO/releases/download/), with a rest of plain
+/// parts: letters, digits, `.`, `-`, `_` and `+`, and no `.` or `..` part.
+pub fn release_url_allowed(url: []const u8, prefix: []const u8) bool {
+    const uri = std.Uri.parse(url) catch return false;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) return false;
+    if (uri.user != null or uri.password != null) return false;
+    if (uri.port) |port| {
+        if (port != 443) return false;
+    }
+    const host = uri.host orelse return false;
+    const name = switch (host) {
+        .raw => |raw| raw,
+        // A percent-encoded host has a `%` only when it is not github.com.
+        .percent_encoded => |encoded| encoded,
+    };
+    if (!std.mem.eql(u8, name, "github.com")) return false;
+    if (!std.mem.startsWith(u8, url, prefix)) return false;
+    var parts = std.mem.splitScalar(u8, url[prefix.len..], '/');
+    while (parts.next()) |part| {
+        if (part.len == 0) return false;
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        for (part) |byte| {
+            const plain = std.ascii.isAlphanumeric(byte) or
+                std.mem.findScalar(u8, ".-_+", byte) != null;
+            if (!plain) return false;
+        }
+    }
+    return true;
 }
 
 /// The release object of the API, or null when it has no usable tag or too many files.
@@ -224,17 +257,11 @@ fn apply(
     place: Place,
 ) Allocator.Error!Outcome {
     const unchanged = "{s} {s}: {s}; nothing changed";
-    place.dir.deleteTree(io, WORK_FOLDER) catch |err| {
-        return failure(arena, unchanged, .{ "cannot clear", WORK_FOLDER, @errorName(err) });
-    };
-    place.dir.createDirPath(io, WORK_FOLDER) catch |err| {
+    var work = make_work(io, place.dir) catch |err| {
         return failure(arena, unchanged, .{ "cannot make", WORK_FOLDER, @errorName(err) });
     };
     defer place.dir.deleteTree(io, WORK_FOLDER) catch |err| {
         std.log.warn("update: cannot remove {s}: {t}", .{ WORK_FOLDER, err });
-    };
-    var work = place.dir.openDir(io, WORK_FOLDER, .{}) catch |err| {
-        return failure(arena, unchanged, .{ "cannot open", WORK_FOLDER, @errorName(err) });
     };
     defer work.close(io);
     const found = unpack(io, work, data, folder, target.os) catch |err| {
@@ -267,6 +294,23 @@ fn apply(
         changes.appendAssumeCapacity(.{ .name = name, .action = .replaced });
     }
     return .{ .installed = .{ .tag = tag, .changes = changes.items } };
+}
+
+const WorkError = Io.Dir.DeleteTreeError || Io.Dir.CreateDirError || Io.Dir.OpenError;
+
+/// Makes WORK_FOLDER in `bin` fresh: a folder left by an earlier run goes first, and the new one
+/// has the mode 0700 where files have modes. An existing entry at the create is an error.
+fn make_work(io: Io, bin: Io.Dir) WorkError!Io.Dir {
+    try bin.deleteTree(io, WORK_FOLDER);
+    const permissions: Io.Dir.Permissions = if (comptime Io.File.Permissions.has_executable_bit)
+        .fromMode(0o700)
+    else
+        .default_dir;
+    try bin.createDir(io, WORK_FOLDER, permissions);
+    errdefer bin.deleteTree(io, WORK_FOLDER) catch |err| {
+        std.log.warn("update: cannot remove {s}: {t}", .{ WORK_FOLDER, err });
+    };
+    return bin.openDir(io, WORK_FOLDER, .{});
 }
 
 /// Writes the archive into `work` and unpacks its programs to `work`/FOLDER/NAME. Returns the
@@ -455,7 +499,8 @@ fn release_json(comptime archive_url: []const u8, comptime sums_url: []const u8)
         "{\"name\":\"ymir-1.3.0-macos-aarch64.zip\",\"browser_download_url\":\"" ++
         DOWNLOAD ++ "ymir-1.3.0-macos-aarch64.zip\"}," ++
         "{\"name\":\"" ++ SUMS_NAME ++ "\",\"browser_download_url\":\"" ++ sums_url ++ "\"}," ++
-        "{\"name\":\"" ++ TEST_ARCHIVE ++ "\",\"browser_download_url\":\"" ++ archive_url ++ "\"}]}";
+        "{\"name\":\"" ++ TEST_ARCHIVE ++ "\",\"browser_download_url\":\"" ++
+        archive_url ++ "\"}]}";
 }
 const RELEASE = release_json(ARCHIVE_URL, SUMS_URL);
 
@@ -530,7 +575,11 @@ const NEW_FILES = [_]File{
 fn old_bin(io: Io, tmp: *testing.TmpDir) !Io.Dir {
     try tmp.dir.createDirPath(io, "bin");
     const flags: Io.Dir.CreateFileOptions = .{ .permissions = .executable_file };
-    try tmp.dir.writeFile(io, .{ .sub_path = "bin/ymir-server", .data = "old server", .flags = flags });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bin/ymir-server",
+        .data = "old server",
+        .flags = flags,
+    });
     try tmp.dir.writeFile(io, .{ .sub_path = "bin/ymir-tui", .data = "old tui", .flags = flags });
     return tmp.dir.openDir(io, "bin", .{});
 }
@@ -563,7 +612,11 @@ test "update install: a good archive replaces the installed programs and keeps t
         const archive = try archive_of(arena, &NEW_FILES);
         var map: MapSource = .{
             .urls = &.{ API, SUMS_URL, ARCHIVE_URL },
-            .answers = &.{ .{ .data = RELEASE }, .{ .data = try sums_of(arena, archive) }, .{ .data = archive } },
+            .answers = &.{
+                .{ .data = RELEASE },
+                .{ .data = try sums_of(arena, archive) },
+                .{ .data = archive },
+            },
         };
         var target = TEST_TARGET;
         target.swap = swap;
@@ -609,22 +662,26 @@ test "update install: a wrong checksum or a cut download replaces nothing" {
         .{
             .sums = .{ .data = wrong_sums },
             .archive = .{ .data = archive },
-            .failure = "the sha256 of " ++ TEST_ARCHIVE ++ " is not the one in SHA256SUMS; nothing changed",
+            .failure = "the sha256 of " ++ TEST_ARCHIVE ++
+                " is not the one in SHA256SUMS; nothing changed",
         },
         .{
             .sums = .{ .data = good_sums },
             .archive = .{ .data = archive[0 .. archive.len / 2] },
-            .failure = "the sha256 of " ++ TEST_ARCHIVE ++ " is not the one in SHA256SUMS; nothing changed",
+            .failure = "the sha256 of " ++ TEST_ARCHIVE ++
+                " is not the one in SHA256SUMS; nothing changed",
         },
         .{
             .sums = .{ .data = good_sums },
             .archive = .{ .failure = "cannot reach GitHub: ReadFailed" },
-            .failure = "cannot download " ++ TEST_ARCHIVE ++ ": cannot reach GitHub: ReadFailed; nothing changed",
+            .failure = "cannot download " ++ TEST_ARCHIVE ++
+                ": cannot reach GitHub: ReadFailed; nothing changed",
         },
         .{
             .sums = .{ .failure = "the download did not end in 600 s" },
             .archive = .{ .data = archive },
-            .failure = "cannot download SHA256SUMS: the download did not end in 600 s; nothing changed",
+            .failure = "cannot download SHA256SUMS: the download did not end in 600 s; " ++
+                "nothing changed",
         },
         .{
             .sums = .{ .data = "not a sums file\n" },
@@ -642,7 +699,8 @@ test "update install: a wrong checksum or a cut download replaces nothing" {
             .answers = &.{ .{ .data = RELEASE }, case.sums, case.archive },
         };
         const place: Place = .{ .dir = bin, .path = "bin" };
-        const outcome = try install(arena, io, map.source(), TEST_REPO, "1.2.0", TEST_TARGET, place);
+        const outcome =
+            try install(arena, io, map.source(), TEST_REPO, "1.2.0", TEST_TARGET, place);
         try testing.expectEqualStrings(case.failure, outcome.failure);
         try expect_unchanged(io, bin);
     }
@@ -669,16 +727,25 @@ test "update install: no archive for this system, a file off the release page or
     const elsewhere = release_json("https://example.com/" ++ TEST_ARCHIVE, SUMS_URL);
     var off: MapSource = .{ .urls = &.{API}, .answers = &.{.{ .data = elsewhere }} };
     const refused = try install(arena, io, off.source(), TEST_REPO, "1.2.0", TEST_TARGET, place);
-    try testing.expect(std.mem.startsWith(u8, refused.failure, "the release file https://example.com/"));
+    const off_page = "the release file https://example.com/";
+    try testing.expect(std.mem.startsWith(u8, refused.failure, off_page));
     try testing.expectEqual(1, off.calls);
     // An archive without ymir-server changes nothing.
     const archive = try archive_of(arena, &.{.{ .name = "ymir-tui", .data = "new tui" }});
     var no_server: MapSource = .{
         .urls = &.{ API, SUMS_URL, ARCHIVE_URL },
-        .answers = &.{ .{ .data = RELEASE }, .{ .data = try sums_of(arena, archive) }, .{ .data = archive } },
+        .answers = &.{
+            .{ .data = RELEASE },
+            .{ .data = try sums_of(arena, archive) },
+            .{ .data = archive },
+        },
     };
-    const empty = try install(arena, io, no_server.source(), TEST_REPO, "1.2.0", TEST_TARGET, place);
-    try testing.expectEqualStrings("the archive has no " ++ TEST_FOLDER ++ "/ymir-server; nothing changed", empty.failure);
+    const empty =
+        try install(arena, io, no_server.source(), TEST_REPO, "1.2.0", TEST_TARGET, place);
+    try testing.expectEqualStrings(
+        "the archive has no " ++ TEST_FOLDER ++ "/ymir-server; nothing changed",
+        empty.failure,
+    );
     try expect_unchanged(io, bin);
 }
 
@@ -694,7 +761,8 @@ test "update install: an up-to-date build fetches nothing past the release objec
     const place: Place = .{ .dir = bin, .path = "bin" };
     for ([_][]const u8{ "1.3.0", "1.4.0" }) |build_id| {
         var map: MapSource = .{ .urls = &.{API}, .answers = &.{.{ .data = RELEASE }} };
-        const outcome = try install(arena, io, map.source(), TEST_REPO, build_id, TEST_TARGET, place);
+        const outcome =
+            try install(arena, io, map.source(), TEST_REPO, build_id, TEST_TARGET, place);
         try testing.expectEqualStrings("v1.3.0", outcome.current);
         try testing.expectEqual(1, map.calls);
     }
@@ -719,15 +787,170 @@ test "update install: a failed swap puts the files replaced before back" {
     const archive = try archive_of(arena, &NEW_FILES);
     var map: MapSource = .{
         .urls = &.{ API, SUMS_URL, ARCHIVE_URL },
-        .answers = &.{ .{ .data = RELEASE }, .{ .data = try sums_of(arena, archive) }, .{ .data = archive } },
+        .answers = &.{
+            .{ .data = RELEASE },
+            .{ .data = try sums_of(arena, archive) },
+            .{ .data = archive },
+        },
     };
     const place: Place = .{ .dir = bin, .path = "bin" };
     const outcome = try install(arena, io, map.source(), TEST_REPO, "1.2.0", TEST_TARGET, place);
     try testing.expect(std.mem.startsWith(u8, outcome.failure, "cannot replace ymir-tui: "));
-    try testing.expect(std.mem.endsWith(u8, outcome.failure, "the files replaced before it are back"));
+    const back = "the files replaced before it are back";
+    try testing.expect(std.mem.endsWith(u8, outcome.failure, back));
     try expect_file(io, bin, "ymir-server", "old server");
     try testing.expect(!exists(io, bin, "ymir-server.old"));
     try testing.expect(!exists(io, bin, WORK_FOLDER));
+}
+
+/// A zip of `files` with their full names, in the caller's arena, to change in place.
+fn zip_of(arena: Allocator, files: []const File) ![]u8 {
+    var out: Writer.Allocating = .init(arena);
+    var encoder: zip_pack.Encoder = .{};
+    defer encoder.deinit(arena);
+    for (files) |file| try encoder.add(arena, &out.writer, file.name, file.data, .executable);
+    try encoder.finish(&out.writer);
+    return out.written();
+}
+
+/// Replaces each `from` in `bytes` with `to` of the same length.
+fn patch(bytes: []u8, from: []const u8, to: []const u8) void {
+    std.debug.assert(from.len == to.len);
+    var start: usize = 0;
+    while (std.mem.findPos(u8, bytes, start, from)) |at| {
+        @memcpy(bytes[at..][0..to.len], to);
+        start = at + to.len;
+    }
+}
+
+/// Installs `archive` (with its right sha256) into a fresh old folder in `tmp`.
+fn install_archive(arena: Allocator, tmp: *testing.TmpDir, archive: []const u8) !Outcome {
+    const io = testing.io;
+    var bin = try old_bin(io, tmp);
+    defer bin.close(io);
+    var map: MapSource = .{
+        .urls = &.{ API, SUMS_URL, ARCHIVE_URL },
+        .answers = &.{
+            .{ .data = RELEASE },
+            .{ .data = try sums_of(arena, archive) },
+            .{ .data = archive },
+        },
+    };
+    const place: Place = .{ .dir = bin, .path = "bin" };
+    return install(arena, io, map.source(), TEST_REPO, "1.2.0", TEST_TARGET, place);
+}
+
+test "update install: an absolute, dot-dot or repeated entry name replaces nothing" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const server = TEST_FOLDER ++ "/ymir-server";
+    const Case = struct {
+        files: []const File,
+        from: []const u8,
+        to: []const u8,
+        failure: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .files = &.{
+                .{ .name = "_" ++ server, .data = "abs" },
+                .{ .name = server, .data = "new" },
+            },
+            .from = "_" ++ TEST_FOLDER,
+            .to = "/" ++ TEST_FOLDER,
+            .failure = "cannot unpack the archive: ZipBadFilename; nothing changed",
+        },
+        .{
+            .files = &.{
+                .{ .name = TEST_FOLDER ++ "/aa/ymir-tui", .data = "dots" },
+                .{ .name = server, .data = "new" },
+            },
+            .from = "/aa/",
+            .to = "/../",
+            .failure = "cannot unpack the archive: ZipBadFilename; nothing changed",
+        },
+        .{
+            .files = &.{
+                .{ .name = server, .data = "one" },
+                .{ .name = TEST_FOLDER ++ "/ymir-servez", .data = "two" },
+            },
+            .from = "ymir-servez",
+            .to = "ymir-server",
+            .failure = "cannot unpack the archive: DuplicateEntry; nothing changed",
+        },
+    };
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const archive = try zip_of(arena, case.files);
+        patch(archive, case.from, case.to);
+        const outcome = try install_archive(arena, &tmp, archive);
+        try testing.expectEqualStrings(case.failure, outcome.failure);
+        var bin = try tmp.dir.openDir(io, "bin", .{});
+        defer bin.close(io);
+        try expect_unchanged(io, bin);
+    }
+}
+
+test "update install: a link entry unpacks as a plain file, and the work folder is fresh and 0700" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tui = TEST_FOLDER ++ "/ymir-tui";
+    const archive = try zip_of(arena, &.{
+        .{ .name = TEST_FOLDER ++ "/ymir-server", .data = "new server" },
+        .{ .name = tui, .data = "/etc/passwd" },
+    });
+    // The central header of the last entry: its name is the last one in the archive.
+    const name_at = std.mem.findLast(u8, archive, tui).?;
+    const header = name_at - @sizeOf(std.zip.CentralDirectoryFileHeader);
+    const signature = &std.zip.central_file_header_sig;
+    try testing.expectEqualSlices(u8, signature, archive[header..][0..4]);
+    std.mem.writeInt(u32, archive[header + 38 ..][0..4], 0o120777 << 16, .little);
+    const outcome = try install_archive(arena, &tmp, archive);
+    try testing.expectEqual(2, outcome.installed.changes.len);
+    var bin = try tmp.dir.openDir(io, "bin", .{});
+    defer bin.close(io);
+    const stat = try bin.statFile(io, "ymir-tui", .{ .follow_symlinks = false });
+    try testing.expectEqual(Io.File.Kind.file, stat.kind);
+    try expect_file(io, bin, "ymir-tui", "/etc/passwd");
+    // A folder left by an earlier run goes; the new one has the mode 0700.
+    try bin.createDirPath(io, WORK_FOLDER ++ "/stale");
+    var work = try make_work(io, bin);
+    defer work.close(io);
+    try testing.expect(!exists(io, work, "stale"));
+    if (comptime Io.File.Permissions.has_executable_bit) {
+        const work_stat = try bin.statFile(io, WORK_FOLDER, .{});
+        try testing.expectEqual(0o700, work_stat.permissions.toMode() & 0o777);
+    }
+    try bin.deleteTree(io, WORK_FOLDER);
+}
+
+test "update install: a release file URL is HTTPS on github.com under the release page" {
+    const prefix = "https://github.com/o/ymir/releases/download/";
+    try testing.expect(release_url_allowed(ARCHIVE_URL, prefix));
+    try testing.expect(release_url_allowed(prefix ++ "v1.3.0-rc.1/ymir_a+b.zip", prefix));
+    const refused = [_][]const u8{
+        "https://github.com:443/o/ymir/releases/download/v1/x.zip",
+        "https://github.com.evil/o/ymir/releases/download/v1/x.zip",
+        "https://user@github.com/o/ymir/releases/download/v1/x.zip",
+        "https://github.com@evil.example/o/ymir/releases/download/v1/x.zip",
+        "https://github.com:8443/o/ymir/releases/download/v1/x.zip",
+        "http://github.com/o/ymir/releases/download/v1/x.zip",
+        "https://github.com/o/ymirx/releases/download/v1/x.zip",
+        prefix,
+        prefix ++ "v1/../../../../evil/r/releases/download/v1/x.zip",
+        prefix ++ "v1/%2e%2e/x.zip",
+        prefix ++ "v1/x.zip?u=1",
+        prefix ++ "v1/x.zip#f",
+        prefix ++ "v1//x.zip",
+    };
+    for (refused) |url| try testing.expect(!release_url_allowed(url, prefix));
 }
 
 test "update install: the sums lines, the program names and the report" {
@@ -753,7 +976,8 @@ test "update install: the sums lines, the program names and the report" {
     };
     const installed: Outcome = .{ .installed = .{ .tag = "v1.3.0", .changes = &changes } };
     try testing.expectEqual(0, try report(installed, "1.2.0", "/opt/ymir", &out, &err));
-    try testing.expectEqual(0, try report(.{ .current = "v1.3.0" }, "1.3.0", "/opt/ymir", &out, &err));
+    const current: Outcome = .{ .current = "v1.3.0" };
+    try testing.expectEqual(0, try report(current, "1.3.0", "/opt/ymir", &out, &err));
     try testing.expectEqualStrings(
         "installed v1.3.0 in /opt/ymir (this build: 1.2.0)\n" ++
             "  replaced ymir-server; the old one is ymir-server.old\n" ++

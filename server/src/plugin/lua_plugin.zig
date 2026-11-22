@@ -538,6 +538,14 @@ test "lua plugin: a library table changed in one call is whole in the next" {
     try testing.expectEqualStrings("false", try second_call(arena.allocator(), source));
 }
 
+test "lua plugin: the script library's fs.zip is not there" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const source =
+        "return function() local t = _G.fs; return tostring(t == nil or t.zip == nil) end";
+    try testing.expectEqualStrings("true", try second_call(arena.allocator(), source));
+}
+
 test "lua plugin: an upvalue changed in one call starts again in the next" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

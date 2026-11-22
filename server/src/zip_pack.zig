@@ -158,7 +158,9 @@ pub const Encoder = struct {
     pub fn finish(encoder: *Encoder, out: *Writer) Error!void {
         const directory_offset = encoder.offset;
         var directory_bytes: u64 = 0;
-        for (encoder.records.items) |record| directory_bytes += CENTRAL_HEADER_BYTES + record.name_len;
+        for (encoder.records.items) |record| {
+            directory_bytes += CENTRAL_HEADER_BYTES + record.name_len;
+        }
         const end_bytes = @sizeOf(zip.EndRecord);
         if (directory_offset + directory_bytes + end_bytes > ARCHIVE_BYTES_MAX) {
             return error.ArchiveTooLarge;
