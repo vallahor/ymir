@@ -95,7 +95,7 @@ fn is_space(c: u8) bool {
     return std.mem.findScalar(u8, SPACE, c) != null;
 }
 
-fn rune_start(c: u8) bool {
+fn code_point_start(c: u8) bool {
     return (c & 0xc0) != 0x80;
 }
 
@@ -162,7 +162,7 @@ fn short(arena: Allocator, line: []const u8) Allocator.Error![]const u8 {
     const t = trim(line);
     if (t.len <= SHORT_BYTES) return t;
     var cut = SHORT_BYTES;
-    while (cut > 0 and !rune_start(t[cut])) cut -= 1;
+    while (cut > 0 and !code_point_start(t[cut])) cut -= 1;
     return std.mem.concat(arena, u8, &.{ t[0..cut], "…" });
 }
 
@@ -233,7 +233,7 @@ fn equal_squashed(a: []const u8, b: []const u8) bool {
 fn prefix_length(a: []const u8, b: []const u8) usize {
     var p: usize = 0;
     while (p < a.len and p < b.len and a[p] == b[p]) p += 1;
-    while (p > 0 and p < b.len and !rune_start(b[p])) p -= 1;
+    while (p > 0 and p < b.len and !code_point_start(b[p])) p -= 1;
     return p;
 }
 
@@ -348,9 +348,9 @@ fn ambiguity(arena: Allocator, text: []const u8, old: []const u8, shown_path: []
             const end = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
             var lo = start;
             if (number == line) lo = @max(start, at -| AMBIGUITY_LINE_BYTES / 3);
-            while (lo > start and !rune_start(text[lo])) lo -= 1;
+            while (lo > start and !code_point_start(text[lo])) lo -= 1;
             var hi = @min(end, lo + AMBIGUITY_LINE_BYTES);
-            while (hi > lo and hi < end and !rune_start(text[hi])) hi -= 1;
+            while (hi > lo and hi < end and !code_point_start(text[hi])) hi -= 1;
             const clipped = lo > start or hi < end;
             const prefix = if (clipped) try std.fmt.allocPrint(arena, "[byte {d}; line clipped] ", .{lo - start + 1}) else "";
             const context_line = try std.fmt.allocPrint(arena, "{d:>6}\t{s}{s}\n", .{ number, prefix, text[lo..hi] });

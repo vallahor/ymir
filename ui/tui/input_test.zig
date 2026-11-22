@@ -48,7 +48,7 @@ fn expect_events(bytes: []const u8, expected: []const u8) !void {
     }
 }
 
-test "plain bytes are keys and UTF-8 is one key per rune" {
+test "plain bytes are keys and UTF-8 is one key per code point" {
     try expect_events("a", "key 'a' text=\"a\"");
     try expect_events("A", "key shift+'a' text=\"A\"");
     try expect_events(" ", "key ' ' text=\" \"");
@@ -208,7 +208,7 @@ test "a sequence over the limits is dropped and the input goes on" {
 test "broken UTF-8 is U+FFFD" {
     try expect_events("\xff", "key '\u{fffd}' text=\"\u{fffd}\"");
     try expect_events("\xc3a", "key '\u{fffd}' text=\"\u{fffd}\"\nkey 'a' text=\"a\"");
-    // A rune cut at the end of the input waits, then is broken.
+    // A code point cut at the end of the input waits, then is broken.
     try expect_events("\xe6\x97", "key '\u{fffd}' text=\"\u{fffd}\"");
 }
 

@@ -47,8 +47,8 @@ fn write_u16_escape(gpa: Allocator, out: *std.ArrayList(u8), c: u16) Allocator.E
 }
 
 /// s as a quoted JSON string: invalid UTF-8 runs as U+FFFD, '"' and '\\' escaped, \b \f \n \r
-/// \t, other control and not printable runes as \u escapes (a UTF-16 pair past U+FFFF), every
-/// other rune as it is.
+/// \t, other control and not printable code points as \u escapes (a UTF-16 pair past U+FFFF), every
+/// other code point as it is.
 pub fn write_string(gpa: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocator.Error!void {
     try out.ensureUnusedCapacity(gpa, s.len + 2);
     out.appendAssumeCapacity('"');

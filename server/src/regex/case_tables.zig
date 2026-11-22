@@ -1,6 +1,6 @@
 //! Unicode simple case mappings (UnicodeData.txt fields 12 and 13), as the Odin language's
 //! core:unicode tables (BSD-3-Clause) give them.
-//! ranges: (low, high, delta) triples; singlets: (rune, delta) pairs.
+//! ranges: (low, high, delta) triples; singlets: (code point, delta) pairs.
 pub const TO_UPPER_RANGES = [_]i32{
     0x0061,  0x007A,  -32,
     0x00E0,  0x00F6,  -32,
