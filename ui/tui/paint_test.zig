@@ -263,11 +263,11 @@ test "tui title: a frame writes OSC 2 with the clean title only when it changes"
     var r: Renderer = undefined;
     try r.init(gpa, std.testing.io, 4, 1, .{});
     defer r.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try ymui.Context.create(gpa, .{ .theme = ymui.themes.theme(.targino) });
     defer ctx.destroy(gpa);
     // The first frame: the screen, then the title without its control bytes.
     _ = try ymui.renderer.run_frame(ctx, &r, Titled{ .title = "fix\x1b]2;x\x07 it" });
-    const screen = "\x1b[?2026h\x1b[0m\x1b[2J\x1b[H\x1b[38;2;216;220;227mab\x1b[0m";
+    const screen = "\x1b[?2026h\x1b[0m\x1b[2J\x1b[H\x1b[38;2;169;141;146mab\x1b[0m";
     const end = "\x1b[?2026l";
     const clean = "\x1b]2;fix]2;x it\x1b\\";
     try std.testing.expectEqualStrings(screen ++ clean ++ end, r.output.written());

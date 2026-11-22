@@ -54,6 +54,8 @@ local LICENSES = {
   -- The published crate holds no licence file; the copy is the grammar repository's LICENSE.
   { name = "tree-sitter-zig", repo = "licenses/tree-sitter-zig-LICENSE" },
   { name = "clay", package = "clay", file = "LICENSE.md" },
+  -- The colors of the theme presets (ui/ymui/themes.zig).
+  { name = "catppuccin-palette", repo = "licenses/catppuccin-palette-LICENSE" },
   { name = "ghostty", package = "ghostty", file = "LICENSE", tui = true },
   { name = "uucode", package = "ghostty/uucode", file = "LICENSE.md", tui = true },
 }
@@ -157,7 +159,13 @@ local folder = path.join(out, name)
 local archive = path.join(out, name .. ".zip")
 local release_sums = path.join(out, "SHA256SUMS")
 -- The licences that the GUI build installs (build.zig, add_gui).
-local GUI_LICENSES = { "SDL-LICENSE.txt", "stb-LICENSE.txt", "SourceSans3-LICENSE.md", "SourceCodePro-LICENSE.md" }
+local GUI_LICENSES = {
+  "SDL-LICENSE.txt",
+  "stb-LICENSE.txt",
+  "SourceSans3-LICENSE.md",
+  "SourceCodePro-LICENSE.md",
+  "catppuccin-palette-LICENSE",
+}
 
 local build = { zig, "build", "-Doptimize=" .. optimize, "-Dbuild_id=" .. version, "--prefix", stage }
 if opts.gui then

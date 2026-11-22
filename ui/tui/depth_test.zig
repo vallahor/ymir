@@ -49,7 +49,8 @@ fn frame_text(arena: std.mem.Allocator, depth: diff.Depth) ![]const u8 {
     var r: Renderer = undefined;
     try r.init(gpa, testing.io, COLS, ROWS, .{ .depth = depth });
     defer r.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    // The colors of one preset, whatever the default.
+    const ctx = try ymui.Context.create(gpa, .{ .theme = ymui.themes.theme(.targino) });
     defer ctx.destroy(gpa);
     var settled = false;
     for (0..SETTLE_FRAMES_MAX) |_| {

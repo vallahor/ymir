@@ -364,6 +364,8 @@ fn add_ui(
     b.getInstallStep().dependOn(&b.addInstallFile(ghostty.path("LICENSE"), "share/licenses/ymir-tui/ghostty-LICENSE").step);
     const uucode = ghostty.builder.dependency("uucode", .{});
     b.getInstallStep().dependOn(&b.addInstallFile(uucode.path("LICENSE.md"), "share/licenses/ymir-tui/uucode-LICENSE.md").step);
+    // The colors of the theme presets (ui/ymui/themes.zig).
+    b.getInstallStep().dependOn(&b.addInstallFile(b.path("licenses/catppuccin-palette-LICENSE"), "share/licenses/ymir-tui/catppuccin-palette-LICENSE").step);
 
     const run_tui = b.addRunArtifact(exe);
     run_tui.addPassthruArgs();
@@ -493,6 +495,7 @@ fn add_gui(
         .{ stb.path("LICENSE"), "stb-LICENSE.txt" },
         .{ b.path("ui/gui/fonts/SourceSans3-LICENSE.md"), "SourceSans3-LICENSE.md" },
         .{ b.path("ui/gui/fonts/SourceCodePro-LICENSE.md"), "SourceCodePro-LICENSE.md" },
+        .{ b.path("licenses/catppuccin-palette-LICENSE"), "catppuccin-palette-LICENSE" },
     };
     for (licences) |licence| {
         const path, const name = licence;

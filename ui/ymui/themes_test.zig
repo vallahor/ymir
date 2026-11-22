@@ -1,0 +1,143 @@
+//! Tests of the built-in themes: Targino against the values of its sources, the contrast of
+//! each preset, and the ids of the `theme` setting.
+
+const std = @import("std");
+const themes = @import("themes.zig");
+const command = @import("command.zig");
+
+const testing = std.testing;
+const Rgba = command.Rgba;
+const ColorToken = command.ColorToken;
+const CodeRole = command.CodeRole;
+
+/// The least contrast of the text on the canvas (WCAG AA for body text).
+const TEXT_CONTRAST_MIN = 4.5;
+/// The least contrast of the dim text (`muted`) on the canvas.
+const DIM_CONTRAST_MIN = 3.0;
+/// The least difference of one channel between the selection fill and the focus or hover fill.
+const FILL_CHANNEL_DIFFERENCE_MIN = 8;
+
+fn parse_hex(text: []const u8) !Rgba {
+    if (text.len != 7 or text[0] != '#') return error.NotHex;
+    const value = try std.fmt.parseInt(u24, text[1..], 16);
+    return .{ .r = @truncate(value >> 16), .g = @truncate(value >> 8), .b = @truncate(value), .a = 0xff };
+}
+
+fn channel_linear(value: u8) f64 {
+    const v = @as(f64, @floatFromInt(value)) / 255.0;
+    return if (v <= 0.04045) v / 12.92 else std.math.pow(f64, (v + 0.055) / 1.055, 2.4);
+}
+
+/// The relative luminance of WCAG 2.
+fn luminance(color: Rgba) f64 {
+    return 0.2126 * channel_linear(color.r) + 0.7152 * channel_linear(color.g) +
+        0.0722 * channel_linear(color.b);
+}
+
+/// The contrast ratio of WCAG 2: 1 to 21.
+fn contrast(a: Rgba, b: Rgba) f64 {
+    const high = @max(luminance(a), luminance(b));
+    const low = @min(luminance(a), luminance(b));
+    return (high + 0.05) / (low + 0.05);
+}
+
+fn channel_difference(a: Rgba, b: Rgba) u8 {
+    const pairs = [3][2]u8{ .{ a.r, b.r }, .{ a.g, b.g }, .{ a.b, b.b } };
+    var most: u8 = 0;
+    for (pairs) |pair| most = @max(most, @max(pair[0], pair[1]) - @min(pair[0], pair[1]));
+    return most;
+}
+
+test "themes: Targino has the values of its source table" {
+    const targino = themes.preset(.targino);
+    // The role, then the value of the source table (Zed keys for the UI; the keys of the
+    // theme's own adaptation for danger, success, warning and the diff fills).
+    const ui_rows = [_]struct { ColorToken, []const u8 }{
+        .{ .background, "#121112" }, // background, panel.background, editor.background
+        .{ .surface, "#191319" }, // elevated_surface.background
+        .{ .raised, "#3f303f" }, // tab.active_background
+        .{ .border, "#382536" }, // border
+        .{ .text, "#a98d92" }, // text
+        .{ .focus, "#a98d92" }, // text (the focus ring)
+        .{ .muted, "#7e706c" }, // text.muted
+        .{ .faint, "#5d595d" }, // icon.disabled, text.disabled
+        .{ .strong, "#c2adb0" }, // terminal.bright_foreground
+        .{ .hover, "#20151f" }, // element.hover
+        .{ .selection, "#291c28" }, // element.selected
+        .{ .text_selection, "#2d1524" }, // element.selection_background
+        .{ .accent, "#995464" }, // text.accent
+        .{ .danger, "#d98592" }, // danger
+        .{ .success, "#82af5f" }, // add
+        .{ .warning, "#af7c55" }, // warn
+        .{ .diff_add, "#141a15" }, // add_bg
+        .{ .diff_remove, "#1c1519" }, // del_bg
+    };
+    for (ui_rows) |row| {
+        errdefer std.debug.print("{t}\n", .{row[0]});
+        try testing.expectEqual(try parse_hex(row[1]), targino.colors.get(row[0]));
+    }
+    // The tree-sitter groups of targino.nvim.
+    const code_rows = [_]struct { CodeRole, []const u8 }{
+        .{ .plain, "#a98d92" }, // Normal
+        .{ .keyword, "#a1495c" }, // @keyword
+        .{ .keyword_control, "#794966" }, // @keyword.return, .conditional, .repeat
+        .{ .type, "#806292" }, // @type
+        .{ .function, "#c58d5d" }, // @function
+        .{ .string, "#b16d8a" }, // @string
+        .{ .number, "#d16d8a" }, // @number
+        .{ .constant, "#a8899c" }, // @constant
+        .{ .comment, "#445544" }, // @comment
+        .{ .punctuation, "#794966" }, // @punctuation.delimiter, @operator
+    };
+    for (code_rows) |row| {
+        errdefer std.debug.print("{t}\n", .{row[0]});
+        try testing.expectEqual(try parse_hex(row[1]), targino.code.get(row[0]));
+    }
+    // No readability floor changes the dark code colors.
+    try testing.expectEqual(Rgba{ .r = 0x44, .g = 0x55, .b = 0x44, .a = 0xff }, targino.code.get(.comment));
+    try testing.expectEqual(Rgba{ .r = 0x79, .g = 0x49, .b = 0x66, .a = 0xff }, targino.code.get(.keyword_control));
+}
+
+test "themes: each preset has readable text and dim text, and a selection apart from focus and hover" {
+    for (std.enums.values(themes.ThemeId)) |id| {
+        const chosen = themes.preset(id);
+        // The terminal's own colors are the terminal's: the TUI tests check their attributes.
+        if (chosen.source == .terminal) continue;
+        errdefer std.debug.print("{t}\n", .{id});
+        const canvas = chosen.colors.get(.background);
+        // UI text roles only: code colors keep the values of their sources.
+        try testing.expect(contrast(chosen.colors.get(.text), canvas) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(chosen.colors.get(.muted), canvas) >= DIM_CONTRAST_MIN);
+        const selection = chosen.colors.get(.selection);
+        for ([_]ColorToken{ .hover, .focus }) |token| {
+            const other = chosen.colors.get(token);
+            try testing.expect(channel_difference(selection, other) >= FILL_CHANNEL_DIFFERENCE_MIN);
+        }
+    }
+}
+
+test "themes: an id parses from its name in the setting; another name is no id" {
+    for (std.enums.values(themes.ThemeId)) |id| {
+        try testing.expectEqual(id, themes.parse(themes.id_name(id)).?);
+    }
+    try testing.expectEqual(null, themes.parse("Targino"));
+    try testing.expectEqual(null, themes.parse(""));
+    try testing.expectEqual(null, themes.parse("no_such_theme"));
+}
+
+test "themes: the window default is Catppuccin Mocha with its palette values" {
+    const mocha = command.Theme.default;
+    try testing.expectEqual(try parse_hex("#1e1e2e"), mocha.rgba(.background)); // base
+    try testing.expectEqual(try parse_hex("#cdd6f4"), mocha.rgba(.text)); // text
+    try testing.expectEqual(try parse_hex("#a6adc8"), mocha.rgba(.muted)); // subtext0
+    try testing.expectEqual(try parse_hex("#cba6f7"), mocha.code.get(.keyword)); // mauve
+    try testing.expectEqual(command.ColorSource.rgb, mocha.source);
+}
+
+test "themes: mix rounds to the nearest" {
+    const black: Rgba = .{ .a = 0xff };
+    const white: Rgba = .{ .r = 255, .g = 255, .b = 255, .a = 0xff };
+    try testing.expectEqual(Rgba{ .r = 64, .g = 64, .b = 64, .a = 0xff }, themes.mix(black, white, 25));
+    try testing.expectEqual(white, themes.mix(black, white, 100));
+    try testing.expectEqual(black, themes.mix(black, white, 0));
+}

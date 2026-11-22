@@ -29,6 +29,7 @@ that goes into a binary into the `licenses/` folder of the release.
 | stb_truetype | nothings/stb, pinned commit | ymir (the GUI) | MIT or public domain | `LICENSE` of the package (installed as `share/licenses/ymir/stb-LICENSE.txt`) |
 | Source Sans 3 (Regular, Semibold) | 3.052R | ymir (the GUI), embedded | SIL OFL 1.1 | `ui/gui/fonts/SourceSans3-LICENSE.md` |
 | Source Code Pro (Regular) | 2.042R | ymir (the GUI), embedded | SIL OFL 1.1 | `ui/gui/fonts/SourceCodePro-LICENSE.md` |
+| Catppuccin palette (Mocha colors in `ui/ymui/themes.zig`) | v1.8.0, https://github.com/catppuccin/palette/blob/07d02aa110ef9eb7e7427afca5c73ba9cf7f8ebd/palette.json | ymir-tui, ymir (the GUI) | MIT | `licenses/catppuccin-palette-LICENSE` |
 
 ## Used by the build only
 
