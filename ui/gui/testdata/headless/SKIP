@@ -214,7 +214,6 @@ storage: settings: does not draw "<Oct_Gear>" (line 4)
 storage_worktrees: settings: does not draw "<Oct_Gear>" (line 6)
 surfaces: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 tab_stops: needs host state: workers
-table_scroll: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 6)
 tabs_follow: center tabs: the reference runner's tabs-native command (line 9)
 tabs_order: needs host state: workers
 tabs_scroll: needs host state: workers
@@ -233,7 +232,6 @@ thinking: does not draw "0 tools" (line 12)
 thinking_picker: menus: the palette has no model action (Actions, line 11)
 timeline_find: does not draw "Find in conversation" (line 16)
 toasts: does not draw "Copy" (line 5)
-tool_groups: the Working-for status: does not draw "Working for" (line 28)
 tool_output: drawn 1 times, want none (line 16)
 tool_running: does not draw "1 running shown" (line 13)
 tooltip: sidebar: the session … menu: does not draw "<Ellipsis>" (line 6)
@@ -297,7 +295,6 @@ workers_cleanup_modal: needs host state: workers
 workers_cleanup_pending: needs host state: workers
 workers_cleanup_resolve: needs host state: workers
 workers_near: needs host state: workers
-working: does not draw "1 running shown" (line 13)
 wrap_lines: the tool-group row (N tools): does not draw "1 tools" (line 40)
 ymir_sizes: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 ymir_tool_rows: the tool-group row (N tools): does not draw "1 tools" (line 9)

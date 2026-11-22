@@ -215,6 +215,8 @@ pub const View = struct {
     stats: FrameStats = .{},
     working_since_ms: ?u64 = null,
     follow_requested: bool = false,
+    last_list: ymui.Id = .none,
+    last_first: u32 = 0,
     /// The columns the cursor row's code, output, diff and script lines start to the right of
     /// their start. The frame clamps it to the longest of those lines in view.
     shift: u32 = 0,
@@ -242,6 +244,7 @@ pub const View = struct {
 
     /// Drops the cached lines: each row lays out again.
     fn forget(view: *View) void {
+        view.last_list = .none;
         view.rows.clearRetainingCapacity();
         view.line_starts.clearRetainingCapacity();
         view.starts_valid = 0;
@@ -1006,6 +1009,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     defer ymui.column_end(ctx);
     _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = top } });
     ymui.box_end(ctx);
+    // Fold against the layout the user pressed, before computing the visible range.
+    if (view.last_list != .none and view.starts_valid == view.rows.items.len) {
+        if (ctx.target_of(view.last_list)) |target| {
+            list_press(view, ctx, timeline, target, view.last_first, .groups);
+        }
+    }
     try view.build(gpa, timeline, .{
         .measure = ctx.measure.?,
         .width = width,
@@ -1111,7 +1120,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ymui.layer.layer_end(ctx);
     }
     ymui.scroll.scroll_list_end(ctx);
-    if (ctx.target_of(window.id)) |target| list_press(view, ctx, timeline, target, window.first);
+    view.last_first = window.first;
+    view.last_list = window.id;
+    if (ctx.target_of(window.id)) |target| list_press(view, ctx, timeline, target, window.first, .rows);
 }
 
 /// A left press on a line of the list (in the last layout) puts the cursor on its row; the
@@ -1122,6 +1133,7 @@ fn list_press(
     timeline: *const Timeline,
     target: ymui.context.Target,
     first: u32,
+    pass: enum { groups, rows },
 ) void {
     const line_height = ctx.metrics.line;
     for (ctx.frame_events()) |*event| {
@@ -1135,8 +1147,9 @@ fn list_press(
         if (offset < 0) continue;
         const index = @as(u64, first) + @as(u64, @intFromFloat(@min(offset, LINES_MAX)));
         if (index >= view.line_count()) continue;
-        ctx.handle(event, @src());
         const line = view.line_at(@intCast(index));
+        if ((line.kind == .work) != (pass == .groups)) continue;
+        ctx.handle(event, @src());
         if (line.kind == .blank) continue;
         if (line.kind == .work) {
             view.toggle_group(line.row);
