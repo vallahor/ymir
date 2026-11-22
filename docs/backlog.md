@@ -1,0 +1,79 @@
+# Backlog: work that is not essential
+
+This list holds the work that the Zig ymir does not need to be usable. Each item names its size (S, M, L)
+and the decision or the default that is on file. Do these items with the Zig ymir itself.
+
+Last update: 2026-11-22.
+
+## User interface
+
+- **Windows TUI** (M). On Windows only the GUI is the target now. The user may build the TUI with the Zig
+  ymir, as a performance test of it. Missing parts: the console API, VT mode, resize, Ctrl+C.
+- **Screen reader tree** (L). Build a tree each frame from the elements that have a semantic role. Add a
+  platform adapter (NSAccessibility on macOS, UIA on Windows) and a diff between frames. Also missing: a name
+  for icon buttons, a stored on and selected state, and a name for a text field without a placeholder.
+- **GUI fonts for CJK and emoji** (M). Today these draw as a tofu box of the right width.
+- **GUI image commands** (S). They draw a plain fill.
+- **GUI role sizes** (S). The sizes are fixed.
+- **Timeline paging** (L). Fetch only the visible window of a very long session from the server.
+- **`x-ymir/lua_display`** (L). A decision skips it.
+- **Settings palette UX** (S). The open questions: does the palette stay open after a choice (default: yes),
+  and does the better match win over the commands-first order (default: better match wins, commands first on
+  a tie). Today the palette stays open, and the commands come first, then the better match.
+- **Real-terminal checks**. Test kitty (OSC 66, mode 2027, Shift+Enter) and Ctrl+Z in a real shell.
+- **A person looks at the GUI**. Check the themes, the tofu, the shapes and the `--font-scale` captures.
+
+## Server
+
+- **Histogram diff** (M). It gives more readable patches. It is slower on typical edits in ReleaseFast, so
+  Myers stays. The branch `ymir/yw_9114bfcadd91cf24` keeps the work.
+- **H22 rare gap** (S). A notice skips the hold, but a restart reloads its run as held. If its told mark
+  fails, the notice goes only at the next restart.
+- **`run_summary` table** (S). Nothing fills it.
+- **`files/*` methods in schema-v1, and `session/export`**. These wait for a spec update.
+- **`worker_quota_confirm`** (L). The default is A: leave it as it is.
+- **Masking on the Claude child** (M). The default is A: do as the reference server does. Option B: hide the
+  granted secret files from the Claude sandbox, and add `Read(//path)` deny entries.
+- **`YMIR_OUTCOME` with a leading `-piece`** (S). The Zig server starts from the default set and the
+  reference server starts from empty. The eval arms of the reference server use `default,-x`, so both get the
+  same set today.
+- **Masking env file on Windows** (M). It is plain text.
+- **PNG decode memory** (S). A hostile 8192 x 8192 file can use about 1 GiB. Lower `FILE_BYTES_MAX`.
+- **`update --install` memory** (S). `std.zip` reads the whole archive into memory, up to 256 MiB. Use a
+  streaming unpack.
+- **Line diff budget** (S). No test uses a real-size input of 4 000 000 compares.
+- **`choices` in settings/schema** (S). This needs a spec update. Today the client keeps its own lists.
+
+## Release and platforms
+
+- **SQLite on macOS** (S). The decision is C: leave it as it is. macOS links the system SQLite and needs
+  3.51.0 or later, so macOS 15 and older cannot run the server. Options: A, build SQLite into the binary on
+  macOS too; B, lower the minimum.
+- **Linux and Windows runtime checks**. Today these are cross type checks only.
+- **Real release** (M). Do a ReleaseFast build, then `update --check` and `update --install` against
+  GitHub, and the Windows binary swap.
+- **Licence audit of the Windows runtime** (S). Check what mingw-w64 links in.
+- **`SECURITY.md` report channel** (S). It is an open placeholder that the user fills.
+- **Long markdown table rows** (S). Some rows in `docs/quickstart.md`, `docs/install.md`, `docs/scripts.md`
+  and `THIRD_PARTY.md` are wider than 120 columns.
+- **Font subset** (S). A subset of an OFL font is a modified version. The reserved name "Source" then needs
+  a new name.
+
+## Tooling and housekeeping
+
+- **Smoke log** (S). With `> file 2>&1`, the build runner writes stderr at offset 0 and hides the first ok
+  lines. A pipe shows all of them.
+- **Gate without `YMIR_FFF_LIB`** (S). The gate does not test the fff search backend.
+- **libfff copy on another volume** (S). No test covers it.
+- **`zig-pkg` per worktree** (S). The default is B: leave it as it is. Each worktree fetches about 260 MB.
+- **Old worktrees and `/tmp`**. `yw_46b5c27d003cf985` is not merged and has 7 uncommitted files.
+  `yw_5898a29a23a006af` has no unique work and can go. `/tmp/aud`, `/tmp/yp0` and `/tmp/p9probe-o` hold
+  about 2.8 GB.
+
+## Validation that decides done
+
+These items are essential. They are here for reference.
+
+- A real model end to end, after 2026-11-24 08:00 UTC, one run at a time. Then the bench against the reference
+  server.
+- OpenAI is not run.

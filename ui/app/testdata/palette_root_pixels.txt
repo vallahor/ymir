@@ -23,33 +23,59 @@ text 708,482 64x16 role=ui color=muted "no model" tag=status_model
 text 776,482 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
 text 860,482 40x16 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0
-rectangle 158,0 584x144 z=20 color=raised radius=round tag=palette
-text 162,4 8x16 z=20 role=ui color=accent "/"
+rectangle 158,0 584x244 z=20 color=raised radius=round tag=palette
+text 162,4 8x16 z=20 role=ui color=accent "/" tag=palette_path
 text 178,4 8x16 z=20 role=ui color=focus "▏"
 scissor_start 162,24 576x20 z=20
 rectangle 162,24 576x20 z=20 color=selection radius=none tag=palette_selected
 text 162,24 8x0 z=20 role=ui color=accent " "
-text 174,24 40x16 z=20 role=ui color=strong "model"
+text 174,24 48x16 z=20 role=ui color=strong "review"
+text 226,24 120x16 z=20 role=ui color=muted "Review the diff"
 scissor_end 0,0 0x0
 scissor_start 162,44 576x20 z=20
 text 162,44 8x0 z=20 role=ui color=accent " "
-text 174,44 40x16 z=20 role=ui color=text "theme"
-text 218,44 128x16 z=20 role=ui color=muted "Catppuccin Mocha"
+text 174,44 64x16 z=20 role=ui color=text "settings"
+text 242,44 232x16 z=20 role=ui color=muted "the settings and their values"
 scissor_end 0,0 0x0
 scissor_start 162,64 576x20 z=20
 text 162,64 8x0 z=20 role=ui color=accent " "
-text 174,64 64x16 z=20 role=ui color=text "settings"
-text 242,64 224x16 z=20 role=ui color=muted "the settings of this session"
+text 174,64 64x16 z=20 role=ui color=text "grammars"
+text 242,64 408x16 z=20 role=ui color=muted "the tree-sitter grammars of the project's languages"
 scissor_end 0,0 0x0
 scissor_start 162,84 576x20 z=20
 text 162,84 8x0 z=20 role=ui color=accent " "
-text 174,84 64x16 z=20 role=ui color=text "grammars"
-text 242,84 408x16 z=20 role=ui color=muted "the tree-sitter grammars of the project's languages"
+text 174,84 40x16 z=20 role=ui color=text "model"
+text 218,84 40x16 z=20 role=ui color=muted "unset"
 scissor_end 0,0 0x0
 scissor_start 162,104 576x20 z=20
 text 162,104 8x0 z=20 role=ui color=accent " "
-text 174,104 48x16 z=20 role=ui color=text "review"
-text 226,104 120x16 z=20 role=ui color=muted "Review the diff"
+text 174,104 32x16 z=20 role=ui color=text "mode"
+text 210,104 40x16 z=20 role=ui color=muted "unset"
 scissor_end 0,0 0x0
-text 162,124 352x16 z=20 role=ui color=faint "type to filter · ↑↓ · Enter open · Esc close"
-border 158,0 584x144 color=border kind=thin radius=round width=1,1,1,1 tag=palette
+scissor_start 162,124 576x20 z=20
+text 162,124 8x0 z=20 role=ui color=accent " "
+text 174,124 64x16 z=20 role=ui color=text "thinking"
+text 242,124 40x16 z=20 role=ui color=muted "unset"
+scissor_end 0,0 0x0
+scissor_start 162,144 576x20 z=20
+text 162,144 8x0 z=20 role=ui color=accent " "
+text 174,144 80x16 z=20 role=ui color=text "tools_mode"
+text 258,144 40x16 z=20 role=ui color=muted "unset"
+scissor_end 0,0 0x0
+scissor_start 162,164 576x20 z=20
+text 162,164 8x0 z=20 role=ui color=accent " "
+text 174,164 56x16 z=20 role=ui color=text "sandbox"
+text 234,164 40x16 z=20 role=ui color=muted "unset"
+scissor_end 0,0 0x0
+scissor_start 162,184 576x20 z=20
+text 162,184 8x0 z=20 role=ui color=accent " "
+text 174,184 88x16 z=20 role=ui color=text "sandbox_net"
+text 266,184 40x16 z=20 role=ui color=muted "unset"
+scissor_end 0,0 0x0
+scissor_start 162,204 576x20 z=20
+text 162,204 8x0 z=20 role=ui color=accent " "
+text 174,204 96x16 z=20 role=ui color=text "sandbox_bash"
+text 274,204 40x16 z=20 role=ui color=muted "unset"
+scissor_end 0,0 0x0
+text 162,224 344x16 z=20 role=ui color=faint "type to filter · ↑↓ · Enter run · Esc close"
+border 158,0 584x244 color=border kind=thin radius=round width=1,1,1,1 tag=palette
