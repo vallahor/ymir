@@ -106,6 +106,8 @@ pub const Method = enum {
     @"settings/read",
     @"settings/write",
     @"x-ymir/files/find",
+    @"workers/list",
+    @"workers/cancel",
 };
 
 /// The methods the server sends to this client.
@@ -502,6 +504,8 @@ pub fn Params(comptime method: Method) type {
         .@"session/read",
         .@"commands/list",
         .@"model/list",
+        .@"workers/list",
+        .@"workers/cancel",
         => SessionParams,
         .@"turn/start" => TurnStartParams,
         .@"turn/interrupt" => TurnInterruptParams,
@@ -522,7 +526,8 @@ pub fn Result(comptime method: Method) type {
         .@"project/sessions" => ProjectSessionsResult,
         .@"session/create", .@"session/fork" => SessionResult,
         .@"session/subscribe" => SubscribeResult,
-        .@"session/unsubscribe" => Empty,
+        .@"session/unsubscribe", .@"workers/cancel" => Empty,
+        .@"workers/list" => WorkersListResult,
         .@"session/stats" => SessionStats,
         .@"session/read" => SessionReadResult,
         .@"turn/start" => TurnStartResult,
@@ -624,6 +629,17 @@ pub const UsageData = struct {
 pub const WorkerUpdatedData = struct {
     session: []const u8,
     state: []const u8,
+};
+
+/// One worker of `workers/list`: its own session (the run id) and its run state.
+pub const WorkerInfo = struct {
+    session: []const u8,
+    state: []const u8,
+};
+
+/// `workers/list`: the workers whose tree has the session at its root. An empty list is left out.
+pub const WorkersListResult = struct {
+    workers: []const WorkerInfo = &.{},
 };
 
 pub const SessionUpdatedData = struct {

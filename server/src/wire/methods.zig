@@ -201,7 +201,8 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.none, get(find("session/items").?).served);
     try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
-    try testing.expectEqual(@as(usize, 41), advertised.len);
+    try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
+    try testing.expectEqual(@as(usize, 46), advertised.len);
     const finder = get(find("x-ymir/files/find").?);
     try testing.expectEqual(Level.view, finder.level);
     try testing.expect(finder.flags.experimental);

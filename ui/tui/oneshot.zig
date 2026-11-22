@@ -3,8 +3,8 @@
 //! one turn, answers every approval and dialog with no (nobody is there to answer), and waits
 //! until the session is idle with no live worker. The output is the answer (`text`), one result
 //! object (`json`), or each event of the session on its own line and then the result object
-//! (`stream-json`). With `--max-cost` it reads the `x-ymir/usage` events and interrupts the
-//! session's turn when the cost reaches the value.
+//! (`stream-json`). With `--max-cost` it reads the `x-ymir/usage` events; when the cost reaches
+//! the value it interrupts the session's turn and cancels each live worker of the session.
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
@@ -271,6 +271,8 @@ const Worker = struct {
     id_buffer: [ymir_client.client.SESSION_ID_BYTES_MAX]u8 = undefined,
     id_len: u8 = 0,
     live: bool = false,
+    /// `workers/cancel` went out for it.
+    cancel_sent: bool = false,
 
     fn id(worker: *const Worker) []const u8 {
         return worker.id_buffer[0..worker.id_len];
@@ -305,6 +307,8 @@ const Run = struct {
     capped: bool = false,
     /// A turn runs past the cap: the next pass interrupts it.
     interrupt_wanted: bool = false,
+    /// The cap was reached and `workers/list` was not read yet.
+    workers_wanted: bool = false,
 
     fn deinit(state: *Run) void {
         state.answer.deinit(state.gpa);
@@ -531,7 +535,18 @@ pub fn run(
         if (!state.capped and state.over_cap()) {
             state.capped = true;
             state.interrupt_wanted = true;
+            state.workers_wanted = true;
             capped_at_ms = now;
+        }
+        // Past the cap no worker goes on: each live one is cancelled, also one that starts later.
+        if (state.capped) {
+            cancel_workers(&state, client, pass) catch |err| switch (err) {
+                error.Closed, error.NotConnected => {
+                    host_closed = true;
+                    break;
+                },
+                else => |other| return other,
+            };
         }
         if (state.interrupt_wanted) {
             state.interrupt_wanted = false;
@@ -621,6 +636,32 @@ fn interrupt(client: *Client, arena: Allocator, session: []const u8) !void {
         error.Remote => {},
         else => |other| return other,
     };
+}
+
+/// Cancels each live worker of the session with `workers/cancel`, once per worker. The first
+/// call after the cap reads `workers/list` first: it has the workers that no event showed yet.
+/// A host that refuses a call (an older host, a worker that ended) leaves the rest to the events.
+fn cancel_workers(state: *Run, client: *Client, arena: Allocator) !void {
+    if (state.workers_wanted) {
+        state.workers_wanted = false;
+        if (client.call(arena, .@"workers/list", .{ .session = state.session })) |listed| {
+            for (listed.workers) |info| {
+                const live = std.meta.stringToEnum(LiveState, info.state) != null;
+                try state.set_worker(info.session, live);
+            }
+        } else |err| switch (err) {
+            error.Remote => {},
+            else => |other| return other,
+        }
+    }
+    for (state.workers[0..state.worker_count]) |*worker| {
+        if (!worker.live or worker.cancel_sent) continue;
+        worker.cancel_sent = true;
+        _ = client.call(arena, .@"workers/cancel", .{ .session = worker.id() }) catch |err| switch (err) {
+            error.Remote => {},
+            else => |other| return other,
+        };
+    }
 }
 
 /// `session/stats` into the run, then `session/unsubscribe`; the session stays on the host.

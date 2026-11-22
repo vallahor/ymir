@@ -422,7 +422,7 @@ fn publish_usage(context: *anyopaque, data: *const protocol.UsageData) void {
             try host.write_at(host_ptr, out);
             try out.writeAll(",\"data\":");
             try codec.encode(out, usage.*);
-            try out.writeAll("}");
+            try out.writeAll("}}");
         }
     }).build(h, w, data) catch return;
     const line = h.gpa.dupe(u8, h.written()) catch return;
@@ -452,7 +452,7 @@ fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) voi
             try host.write_at(host_ptr, out);
             try out.writeAll(",\"data\":");
             try codec.encode(out, update.*);
-            try out.writeAll("}");
+            try out.writeAll("}}");
         }
     }).build(h, w, session, &data) catch return;
     const line = h.gpa.dupe(u8, h.written()) catch return;
