@@ -786,6 +786,7 @@ pub fn end(ctx: *Context) (Error || error{LayoutFailed})!Frame {
         .data = ctx.data.items,
         .text = ctx.text.items,
         .extras = ctx.extras,
+        .source = ctx.options.theme.source,
         .refresh = ctx.refresh_source,
         .wake_at_ms = ctx.wake_at_ms,
     };

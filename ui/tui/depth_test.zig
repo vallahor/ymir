@@ -144,6 +144,56 @@ test "tui theme: the picker's preview changes the canvas color of the cells at o
     try testing.expect(try settle_holds(ctx, &r, &app, mocha));
 }
 
+/// True when `bytes` hold an SGR color of RGB or of the palette of 256.
+fn has_set_color(bytes: []const u8) bool {
+    const forms = [_][]const u8{ "38;2;", "48;2;", "38;5;", "48;5;" };
+    for (forms) |form| {
+        if (std.mem.find(u8, bytes, form) != null) return true;
+    }
+    return false;
+}
+
+test "tui theme: the terminal preset frames have only the terminal's own colors" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    // A terminal with no theme setting: its default is the terminal preset.
+    app.status.host = .terminal;
+    const sessions = [_]wire.SessionSummary{.{ .id = "s_a", .status = .idle }};
+    try app.set_sessions(&sessions);
+    try app.set_current("s_a");
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, snapshot_json, options);
+    try app.timeline.load(arena, snapshot);
+    var r: Renderer = undefined;
+    try r.init(gpa, testing.io, COLS, ROWS, .{ .depth = .truecolor });
+    defer r.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    // The timeline, then the theme picker with its selected row.
+    for (0..SETTLE_FRAMES_MAX) |_| {
+        const frame = try ymui.renderer.run_frame(ctx, &r, &app);
+        try testing.expect(!has_set_color(r.output.written()));
+        if (frame.refresh == null) break;
+    }
+    try testing.expectEqual(ymui.themes.ThemeId.terminal, app.theme_shown.?);
+    app.palette.open();
+    app.palette.open_themes(&app.status);
+    for (0..SETTLE_FRAMES_MAX) |_| {
+        const frame = try ymui.renderer.run_frame(ctx, &r, &app);
+        try testing.expect(!has_set_color(r.output.written()));
+        if (frame.refresh == null) break;
+    }
+    // The selected row is in reverse video.
+    var reverse = false;
+    for (r.front.cells.slice().items(.style)) |style| {
+        if (style.mods.reverse) reverse = true;
+    }
+    try testing.expect(reverse);
+}
+
 test "tui depth: the app frames at truecolor" {
     const golden = try expect_frame("app_truecolor.txt", .truecolor);
     try testing.expect(std.mem.find(u8, golden, "38;2;") != null);

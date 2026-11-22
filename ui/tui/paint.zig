@@ -32,7 +32,7 @@ pub const Options = struct {
 
 /// Draws the commands of `frame` into `buffer`, in order, over what it holds.
 pub fn paint(frame: *const Frame, buffer: *Buffer, options: Options) void {
-    var painter: Painter = .{ .buffer = buffer, .options = options };
+    var painter: Painter = .{ .buffer = buffer, .options = options, .source = frame.source };
     buffer.set_clip(buffer.screen());
     command.dispatch(frame, &painter) catch |err| switch (err) {};
     buffer.set_clip(buffer.screen());
@@ -61,6 +61,36 @@ pub fn text_mods(role: ymui.metrics.TextRole, modifiers: ymui.metrics.Modifiers)
 
 fn rgb(color: Rgba) cells.Color {
     return .rgb(color.r, color.g, color.b);
+}
+
+/// A color of the frame as a cell color. With the terminal's own colors, a color that is not
+/// opaque is the terminal's default color (SGR 39 and 49) and a color of `themes.ANSI_16` is
+/// its index.
+fn cell_color(source: command.ColorSource, color: Rgba) cells.Color {
+    switch (source) {
+        .rgb => return rgb(color),
+        .terminal => {
+            if (color.a != 0xff) return .default;
+            for (ymui.themes.ANSI_16, 0..) |ansi, index| {
+                if (ansi.r == color.r and ansi.g == color.g and ansi.b == color.b) {
+                    return .palette(@intCast(index));
+                }
+            }
+            return rgb(color);
+        },
+    }
+}
+
+/// The mods of a fill with the terminal's own colors: the selection is reverse video, the
+/// focus bold and the hover underlined; the other fills have none.
+fn terminal_fill_mods(token: command.ColorToken) cells.Mods {
+    return switch (token) {
+        .selection, .text_selection => .{ .reverse = true },
+        .focus => .{ .bold = true },
+        .hover => .{ .underline = .single },
+        .none, .background, .surface, .raised, .border, .text, .muted, .accent => .{},
+        .danger, .success, .warning, .diff_add, .diff_remove, .strong, .faint, .scrim => .{},
+    };
 }
 
 /// `top` over `base` with the alpha of `top`.
@@ -115,6 +145,7 @@ pub fn box_glyphs(radius: ymui.metrics.Radius, border: ymui.metrics.BorderKind) 
 const Painter = struct {
     buffer: *Buffer,
     options: Options,
+    source: command.ColorSource,
     clips: [CLIP_DEPTH_MAX]Clip = undefined,
     clips_len: u32 = 0,
     /// Scissors past the limit; while there are any, the clip is empty.
@@ -136,6 +167,11 @@ const Painter = struct {
                 const under = buffer.cell(@intCast(column), @intCast(y)).style;
                 style.bg = under.bg;
                 style.mods.selection = under.mods.selection;
+                if (painter.source == .rgb) return;
+                // The mods of a fill in the terminal's own colors.
+                if (under.mods.reverse) style.mods.reverse = true;
+                if (under.mods.bold) style.mods.bold = true;
+                if (style.mods.underline == .none) style.mods.underline = under.mods.underline;
                 return;
             }
         }
@@ -150,8 +186,22 @@ const Painter = struct {
         payload: anytype,
     ) Error!void {
         const color: Rgba = payload.color;
-        if (color.a == 0) return;
         const area = clip_of(ymui.cells.round_edges(item.box));
+        if (frame.source == .terminal) {
+            // No surface fills: a surface clears its cells to the terminal's default color.
+            const token = data_of(frame, item).color;
+            // No scrim: a fill of the whole screen would clear what is under a modal.
+            switch (token) {
+                .none, .scrim => return,
+                else => {},
+            }
+            const mods = terminal_fill_mods(token);
+            const plain = @as(u16, @bitCast(mods)) == 0;
+            const bg: cells.Color = if (plain) cell_color(.terminal, color) else .default;
+            painter.buffer.fill(area, .{ .bg = bg, .mods = mods });
+            return;
+        }
+        if (color.a == 0) return;
         if (color.a == 0xff) {
             const selection = data_of(frame, item).color == .selection;
             painter.buffer.fill(area, .{ .bg = rgb(color), .mods = .{ .selection = selection } });
@@ -214,7 +264,7 @@ const Painter = struct {
                     if (x < right) x = right - 1;
                     continue;
                 };
-                var style: Style = .{ .fg = rgb(color) };
+                var style: Style = .{ .fg = cell_color(frame.source, color) };
                 painter.put_fill(x, y, 1, &style);
                 painter.buffer.put(x, y, .codepoint(glyph), 1, style);
             }
@@ -241,7 +291,9 @@ const Painter = struct {
         const color: Rgba = payload.color;
         var style: Style = .{ .mods = text_mods(data.role, data.mods) };
         // A text with no color takes the terminal's default.
-        if (color.a > 0) style.fg = rgb(color);
+        if (color.a > 0) style.fg = cell_color(frame.source, color);
+        // The terminal's own colors have no strong text color: it is bold.
+        if (frame.source == .terminal and data.color == .strong) style.mods.bold = true;
         if (data.link.len > 0) style.link = painter.buffer.add_link(frame.bytes(data.link));
         const rect = ymui.cells.round_edges(item.box);
         painter.write(rect.x, rect.y, frame.bytes(payload.text), style);

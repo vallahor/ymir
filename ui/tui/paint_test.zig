@@ -92,6 +92,37 @@ test "tui paint: rule 3, the corners follow the radius and the focus" {
     try expect_row(&buffer, 2, "──────");
 }
 
+test "tui paint: the terminal's own colors, a selection apart from the focus and the hover" {
+    var buffer: Buffer = try .init(gpa, 4, 4);
+    defer buffer.deinit(gpa);
+    const colors = ymui.themes.theme(.terminal).colors;
+    const row: ymui.metrics.Rect = .{ .width = 4, .height = 1 };
+    const data = [_]UserData{ .{ .color = .selection }, .{ .color = .focus }, .{ .color = .hover }, .{ .color = .diff_add } };
+    var commands: [8]Command = undefined;
+    for (data, 0..) |item, index| {
+        var box = row;
+        box.y = @floatFromInt(index);
+        commands[index * 2] = .{ .box = box, .data = data_at(@intCast(index)), .kind = .{ .rectangle = .{ .color = colors.get(item.color) } } };
+        commands[index * 2 + 1] = .{ .box = box, .kind = .{ .text = .{ .text = .{ .start = 0, .len = 1 }, .color = colors.get(.text) } } };
+    }
+    var frame = frame_of(&commands, &data, "a");
+    frame.source = .terminal;
+    paint.paint(&frame, &buffer, .{});
+    const selection = buffer.cell(0, 0).style;
+    const focus = buffer.cell(0, 1).style;
+    const hover = buffer.cell(0, 2).style;
+    try expectEqual(cells.Mods{ .reverse = true }, selection.mods);
+    try expectEqual(cells.Mods{ .bold = true }, focus.mods);
+    try expectEqual(cells.Mods{ .underline = .single }, hover.mods);
+    // No surface fill: the text and the fills keep the terminal's default colors.
+    for ([_]cells.Style{ selection, focus, hover }) |style| {
+        try expectEqual(Color.default, style.fg);
+        try expectEqual(Color.default, style.bg);
+    }
+    // The diff fill is a color of the 16: green.
+    try expectEqual(Color.palette(2), buffer.cell(0, 3).style.bg);
+}
+
 test "tui paint: text roles, modifiers, links and the fill under the text" {
     var buffer: Buffer = try .init(gpa, 10, 4);
     defer buffer.deinit(gpa);

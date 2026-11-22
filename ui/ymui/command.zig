@@ -203,6 +203,8 @@ pub const Frame = struct {
     /// The bytes that the spans index: the events' text, the labels, the title.
     text: []const u8,
     extras: Extras = .{},
+    /// Where the colors of the frame come from: the theme's source.
+    source: ColorSource = .rgb,
     /// The call that asked for the next frame, if one did.
     refresh: ?std.lang.SourceLocation = null,
     /// The time (ms, the clock of the input) when a frame is due, if one is.
