@@ -190,9 +190,9 @@ pub fn build(b: *std.Build) void {
     add_ui(b, target, optimize, test_filters, test_step, check, exe);
 }
 
-/// The ui layer (`ui/ymui`), the wire client (`ui/client`) and the TUI client (`ui/tui`, binary
-/// `ymir-tui`). They never import server code: a client talks to the server only through the
-/// wire. `zig build ui_test` runs their tests, and `zig build test` runs them too.
+/// The ui layer (`ui/ymui`), the wire client (`ui/client`), the app screens (`ui/app`) and the
+/// TUI client (`ui/tui`, binary `ymir-tui`). They never import server code: a client talks to
+/// the server only through the wire. `zig build ui_test` runs their tests, and `zig build test` runs them too.
 fn add_ui(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -234,6 +234,29 @@ fn add_ui(
     client_test.addOptions("test_options", client_fixture_options);
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = client_test, .filters = test_filters })).step);
     check.dependOn(&b.addTest(.{ .root_module = client }).step);
+
+    // The app screens the TUI and the GUI share. Its real-host tests take the client module
+    // with the server binary.
+    const app = b.addModule("ymir_app", .{
+        .root_source_file = b.path("ui/app/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ymui", .module = ymui },
+            .{ .name = "ymir_client", .module = client },
+        },
+    });
+    const app_test = b.createModule(.{
+        .root_source_file = b.path("ui/app/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ymui", .module = ymui },
+            .{ .name = "ymir_client", .module = client_test },
+        },
+    });
+    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = app_test, .filters = test_filters })).step);
+    check.dependOn(&b.addTest(.{ .root_module = app }).step);
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
     if (target.result.os.tag == .windows) return;

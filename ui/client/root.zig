@@ -8,6 +8,7 @@ pub const wire = @import("wire.zig");
 pub const client = @import("client.zig");
 pub const discover = @import("discover.zig");
 pub const timeline = @import("timeline.zig");
+pub const fixture = @import("fixture.zig");
 
 pub const Client = client.Client;
 pub const Message = client.Message;
