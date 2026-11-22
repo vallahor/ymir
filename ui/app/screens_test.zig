@@ -558,10 +558,27 @@ test "timeline: show work fold and script rows" {
     try testing.expect(std.mem.find(u8, t.recorded(), "Hide Work · 3 tools") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "main.zig") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "Listed") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "icon=eye") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "icon=terminal") != null);
     try expect_golden("work_open_cells.txt", t.recorded());
     try t.click(click);
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "Hide Work") == null);
+    app.view.toggle_group(1);
+    var pixels: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer pixels.deinit();
+    _ = try pixels.settle(ctx, &app);
+    const edge = (try box_of(ctx, "timeline")).x;
+    for ([_][]const u8{ "\"Hide Work", "\"Read\"", "\"Listed\"" }) |needle| {
+        var lines = std.mem.tokenizeScalar(u8, pixels.recorded(), '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "text ")) continue;
+            if (std.mem.find(u8, line, needle) == null) continue;
+            const x, _ = std.mem.cutScalar(u8, line[5..], ',') orelse return error.MissingCoordinate;
+            try testing.expectEqual(edge + 28, try std.fmt.parseFloat(f32, x));
+            break;
+        } else return error.MissingLabel;
+    }
 }
 
 test "app timeline: messages, a code block, nested tool rows, and Enter opens a call" {
