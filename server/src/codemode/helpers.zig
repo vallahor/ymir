@@ -2231,8 +2231,8 @@ fn lua_headless(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     return lua_runner(ev, args, f, .headless);
 }
 
-/// The fields of tests{} and headless{} besides the list; names and its aliases are of tests{}.
-const RunnerField = enum { names, filter, only, run, seconds, expect };
+/// The additional names for the test name filter.
+const FilterAlias = enum { filter, only, run };
 
 fn lua_runner(ev: *Eval, args: []const Value, f: FuncId, kind: checks_config.Kind) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
@@ -2247,40 +2247,32 @@ fn lua_runner(ev: *Eval, args: []const Value, f: FuncId, kind: checks_config.Kin
     if (a.kind == .string) {
         try items.append(ev.arena, try text_of(ev, a));
     } else if (is_table(ev, a)) {
-        // The test name filter also comes as filter, only or run, when names is not given.
-        var alias = NIL;
-        var has_names = false;
+        // Separate the positional list and aliases before the common named-field check.
+        const fields = try new_table(ev);
+        var filter = get(ev, a.u.t, "names");
+        if (kind == .tests and filter.kind == .nil) {
+            for ([_][]const u8{ "filter", "only", "run" }) |alias| {
+                filter = get(ev, a.u.t, alias);
+                if (filter.kind != .nil) break;
+            }
+        }
         var key = NIL;
-        // A table has fewer than 2^32 keys: the loop ends at its last one.
         while (value.table_next(&ev.o, a.u.t, key)) |next| {
             if (next.k.kind == .nil) break;
             key = next.k;
-            if (next.k.kind != .string) {
-                if (next.v.kind == .string) try items.append(ev.arena, try text_of(ev, next.v));
-                continue;
+            if (key.kind != .string) continue;
+            const k = try text_of(ev, key);
+            if (kind == .tests) {
+                if (std.meta.stringToEnum(FilterAlias, k) != null) continue;
             }
-            const k = try text_of(ev, next.k);
-            if (std.mem.eql(u8, k, list_key)) {
-                try strings_into(ev, &items, next.v);
-                continue;
-            }
-            const field = std.meta.stringToEnum(RunnerField, k) orelse
-                return c.failf("{s}: unknown field {s}; fields: {s}", .{ c.name(), k, FIELD_TEXT.get(c.helper) });
-            switch (field) {
-                .names => {
-                    if (kind != .tests) return c.failf("{s}: unknown field {s}; fields: {s}", .{ c.name(), k, FIELD_TEXT.get(c.helper) });
-                    has_names = true;
-                    try strings_into(ev, &names, next.v);
-                },
-                .filter, .only, .run => {
-                    if (kind != .tests) return c.failf("{s}: unknown field {s}; fields: {s}", .{ c.name(), k, FIELD_TEXT.get(c.helper) });
-                    alias = next.v;
-                },
-                .seconds => seconds = next.v,
-                .expect => {},
-            }
+            try put(ev, fields, k, next.v);
         }
-        if (!has_names and alias.kind != .nil) try strings_into(ev, &names, alias);
+        if (kind == .tests and filter.kind != .nil) try put(ev, fields, "names", filter);
+        const checked = try c.named(value.table_value(fields));
+        const list = get(ev, checked, list_key);
+        try strings_into(ev, &items, if (list.kind == .nil) a else list);
+        try strings_into(ev, &names, get(ev, checked, "names"));
+        seconds = get(ev, checked, "seconds");
     } else if (a.kind != .nil) {
         return c.failf("{s}: a {s} name or a table of fields; fields: {s}", .{ c.name(), list_key, FIELD_TEXT.get(c.helper) });
     }
@@ -3020,7 +3012,11 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
                 try put(ev, row, "ms", try get_field(ev, r, "ms"));
                 try put(ev, row, "timed_out", bool_value(timed_out));
                 try put(ev, row, "spill", try get_field(ev, r, "spill"));
-                const output = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
+                try put(ev, row, "lines", try get_field(ev, r, "lines"));
+                const output = either(try get_field(ev, r, "tail"), either(
+                    try get_field(ev, r, "output"),
+                    try get_field(ev, r, "text"),
+                ));
                 try put_text(ev, row, "tail", try last_lines(ev.arena, try text_of(ev, output), STEP_TAIL_LINES));
                 if (timed_out and step.seconds.kind == .nil) try put_text(ev, row, "note", "timed out at the bash default limit: give the step seconds=N");
             }

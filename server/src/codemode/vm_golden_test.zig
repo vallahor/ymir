@@ -33,7 +33,7 @@ fn golden_options(stop: *std.atomic.Value(bool), desk: *Desk) codemode.Options {
     return .{
         .stop = stop,
         .coordination = desk.coordination(),
-        .checks = CHECKS,
+        .checks = if (desk.fake.process) PROCESS_CHECKS else CHECKS,
         .log_dir = LOG_DIR,
         .outcome = RECORDED_OUTCOME,
     };
@@ -83,6 +83,7 @@ const Fake = struct {
     arena: Allocator,
     tools: []const Tool,
     files: ?std.json.Value = null,
+    process: bool = false,
     calls: std.ArrayList(u8) = .empty,
     results: std.ArrayList(Result) = .empty,
 
@@ -100,7 +101,10 @@ const Fake = struct {
         const fake: *Fake = @ptrCast(@alignCast(context));
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
         const number = fake.results.items.len + 1;
-        const result = try answer(fake.arena, name, args_json, number, structured, fake.files);
+        const result = if (fake.process and std.mem.eql(u8, name, "bash"))
+            try process_answer(fake.arena, args_json)
+        else
+            try answer(fake.arena, name, args_json, number, structured, fake.files);
         const id: CallId = @fromBackingInt(@intCast(fake.results.items.len));
         try fake.results.append(fake.arena, result);
         return id;
@@ -190,6 +194,60 @@ const CHECKS: checks_config.Config = .{
     },
     .gate = &.{ "./build.sh", "tests", "sh tools/names_check.sh" },
 };
+
+/// Both kinds resolve to the same command in the recorded host, regardless of arguments.
+const PROCESS_CHECKS: checks_config.Config = .{
+    .runners = &.{
+        .{ .id = "tests", .run = &.{ "./test.sh", "pkg" }, .timeout_s = 60 },
+        .{ .id = "headless", .run = &.{ "./test.sh", "pkg" }, .timeout_s = 60 },
+    },
+    .gate = CHECKS.gate,
+};
+
+/// The process recording uses these exact bytes as both the spill name and its contents.
+const PROCESS_SPILL =
+    \\@@ymir-gate 1 command - build
+    \\building
+    \\
+    \\@@ymir-gate-end 1 0 3
+    \\@@ymir-gate 2 tests /tmp/t.log tests
+    \\running
+    \\
+    \\@@ymir-gate-end 2 1 4
+    \\@@ymir-gate 3 command - names
+    \\checking
+;
+
+/// Bash replies from process_test.odin. A completed call can report a nonzero exit.
+fn process_answer(arena: Allocator, args: []const u8) Allocator.Error!Result {
+    if (has(args, "fail")) return .{ .text = "bash failed\nstack of 42: frame", .failed = true };
+    if (has(args, "\"background\"")) return .{
+        .text = "started g1",
+        .details_json = "{\"exit\":0,\"ms\":1,\"job\":\"g1\",\"state\":\"running\"}",
+    };
+    const ended = has(args, "\"job\":\"g1\"");
+    if (ended or has(args, "\"job\":\"g2\"")) {
+        const details = .{
+            .exit = @as(u8, if (ended) 1 else 0),
+            .ms = @as(u32, if (ended) 9000 else 2500),
+            .job = @as([]const u8, if (ended) "g1" else "g2"),
+            .state = @as([]const u8, if (ended) "ended" else "running"),
+            .spill = PROCESS_SPILL,
+        };
+        return .{
+            .text = if (ended) "g1 ended" else "g2 runs",
+            .details_json = try std.json.Stringify.valueAlloc(arena, details, .{}),
+        };
+    }
+    if (has(args, "make test")) return .{
+        .text = "err1\nerr2",
+        .details_json = "{\"exit\":2,\"ms\":1200,\"lines\":2,\"tail\":\"err1\\nerr2\"}",
+    };
+    return .{
+        .text = "built",
+        .details_json = "{\"exit\":0,\"ms\":40,\"lines\":1,\"tail\":\"built\"}",
+    };
+}
 
 /// A structured bash answer: an ended command with its exit, its milliseconds and its output.
 fn ran(exit: u8, ms: u32, output: []const u8) Result {
@@ -304,6 +362,7 @@ fn refs_grep(arena: Allocator, args: []const u8) Allocator.Error!Result {
 
 /// The exact bytes a raw read (`raw=true`) gives, by path.
 const FILES = [_]struct { []const u8, []const u8 }{
+    .{ PROCESS_SPILL, PROCESS_SPILL },
     .{ "a.txt", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n" },
     .{ "l.txt", "x\r\ny\nz" },
     .{ "k.jsonl", "\"x\"\n\n" },
@@ -459,6 +518,7 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         const arena = arena_state.allocator();
         const row = try std.json.parseFromSliceLeaky(Row, arena, line, .{ .ignore_unknown_fields = true });
         var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, row.catalog), .files = row.files };
+        fake.process = number >= 57 and number <= 59;
         var desk: Desk = .{ .fake = &fake };
         var stop: std.atomic.Value(bool) = .init(false);
         const result = try codemode.run(
