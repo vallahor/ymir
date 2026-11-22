@@ -534,7 +534,8 @@ pub const Renderer = struct {
         r.last_paint.dirty_tiles = result.dirty_count;
         if (result.dirty_count != 0) {
             const copied = if (move) |h| try r.snapshot_overlap(b, h) else null;
-            if (!c.SDL_SetRenderTarget(r.sdl_renderer, texture)) return sdl_error("set cached target");
+            if (!c.SDL_SetRenderTarget(r.sdl_renderer, r.target_texture.?))
+                return sdl_error("set cached target");
             try b.clip(null);
             if (result.dirty_count == result.total_count and copied == null) {
                 r.last_paint.repaint_pixels = pixel_count(view);
@@ -578,6 +579,8 @@ pub const Renderer = struct {
         dst.y = 0;
         if (!c.SDL_RenderTexture(r.sdl_renderer, r.target_texture, &frect(source), &frect(dst)))
             return sdl_error("save scroll overlap");
+        // A target switch need not report a failed submission of the overlap copy.
+        try b.flush();
         r.last_paint.scroll_copies += 1;
         return .{ .source = source, .offset = hint.offset_y };
     }
