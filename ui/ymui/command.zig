@@ -120,9 +120,14 @@ pub const Icon = enum(u8) {
     }
 };
 
+/// What an element is to a screen reader. The accessible name of an element is the text of
+/// the labels in its box; a box with no semantic is a part of the layout only.
+pub const Semantic = enum(u8) { none, button, toggle, list_item, segmented, text_field };
+
 /// What a command carries beyond Clay's data. A box and its texts each have one.
 pub const UserData = struct {
     id: Id = .none,
+    semantic: Semantic = .none,
     role: metrics.TextRole = .ui,
     mods: metrics.Modifiers = .{},
     /// The text color of a text; the fill of a box.

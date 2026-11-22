@@ -54,6 +54,8 @@ pub const BoxOptions = struct {
     key: Key = .none,
     /// The test tag (G9): tests find the element by it.
     tag: []const u8 = "",
+    /// What the box is to a screen reader; the components set it.
+    semantic: command.Semantic = .none,
     direction: Direction = .row,
     width: Sizing = .fit,
     height: Sizing = .fit,
@@ -158,6 +160,7 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
 pub fn box_open(ctx: *Context, id: Id, options: BoxOptions) Error!void {
     const tag = try ctx.add_tag(id, options.tag);
     try ctx.open(id, box_declaration(ctx, options), .{
+        .semantic = options.semantic,
         .color = options.fill,
         .border_color = options.border_color,
         .border = options.border,
@@ -315,7 +318,7 @@ pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: But
     const id = try ctx.make_id(src, options.key);
     const hit = try interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
     const resolved = resolve(ctx, options.style, .xs, hit.states(options.on, options.disabled));
-    try styled_open(ctx, id, resolved, .{ .padding = .xs, .tag = options.tag });
+    try styled_open(ctx, id, resolved, .{ .padding = .xs, .tag = options.tag, .semantic = .button });
     _ = try label(ctx, src, text, .{ .role = options.role, .color = resolved.text() });
     ctx.close();
     return hit.fired();
