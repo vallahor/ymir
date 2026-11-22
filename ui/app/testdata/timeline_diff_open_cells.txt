@@ -46,7 +46,6 @@ text 3,18 4x1 role=mono color=text "+new"
 scissor_end 0,0 0x0
 scissor_start 0,20 80x3
 rectangle 0,20 80x3 color=surface radius=none tag=prompt
-text 1,21 6x1 role=ui color=faint "Prompt"
 border 0,20 80x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
 scissor_start 0,23 80x1
