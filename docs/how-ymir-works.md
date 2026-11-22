@@ -336,8 +336,8 @@ text. The order is fff, then ripgrep (rg), then the server's own walk; the `sear
 the walk alone (`server/src/search/backends.zig:Order`).
 
 - fff is a dynamic library with a C ABI that loads at the first search (`server/src/search/fff.zig:load_first`). It
-  is looked for at `YMIR_FFF_LIB`, then the installed version (`<state>/fff/<version>/`, named by `<state>/fff/current`),
-  then beside the server binary. A library that does not load, or whose index does not open, is skipped for the
+  is looked for only at `YMIR_FFF_LIB` when it is set; else at the installed version (`<state>/fff/<version>/`,
+  named by `<state>/fff/current`), then beside the server binary. A library that does not load, or whose index does not open, is skipped for the
   session. fff takes a grep of a plain word with case, under a folder with a plain name; another grep goes to the next
   backend. After write, edit or bash, the index rescans before its next search.
 - rg runs from PATH as `rg --files` or `rg --files-with-matches`, with hidden files but no hidden folders. A missing
