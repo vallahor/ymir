@@ -444,18 +444,33 @@ pub const Run = struct {
     pen: f32 = 0,
     /// The last glyph, for the kerning of the next one.
     previous: ?Glyph = null,
+    /// Only single scalars participate in native pair positioning.
+    previous_scalar: ?u21 = null,
 
     pub fn next(run: *Run) ?Placed {
         while (run.index < run.bytes.len and run.count < RUN_CODEPOINTS_MAX) {
             const codepoint, const len = decode(run.bytes[run.index..]);
             run.index += len;
             run.count += 1;
-            if (is_invisible(codepoint)) continue;
-            const glyph = run.fonts.glyph_at(run.sized.face, run.sized.slot, codepoint);
-            const item = run.join_emoji(run.index - len, codepoint, glyph);
-            if (run.previous) |previous| {
-                run.pen += run.fonts.kern(previous, item, run.sized.pixels);
+            if (is_invisible(codepoint)) {
+                run.previous_scalar = null;
+                continue;
             }
+            const glyph = run.fonts.glyph_at(run.sized.face, run.sized.slot, codepoint);
+            const end = run.index;
+            const item = run.join_emoji(end - len, codepoint, glyph);
+            const single = end == run.index;
+            if (run.previous) |previous| {
+                if (system.available and run.sized.slot != 0 and run.sized.face.kerns() and
+                    previous == .font and item == .font and previous.font.index > 0xffff and
+                    item.font.index > 0xffff and single and run.previous_scalar != null)
+                {
+                    run.pen += system.ym_fonts_pair(run.fonts.native.?, previous.font.index, item.font.index, run.previous_scalar.?, codepoint, run.sized.pixels);
+                } else {
+                    run.pen += run.fonts.kern(previous, item, run.sized.pixels);
+                }
+            }
+            run.previous_scalar = if (single) codepoint else null;
             const x = run.pen;
             run.pen += run.fonts.advance(item, run.sized.pixels);
             run.previous = item;
