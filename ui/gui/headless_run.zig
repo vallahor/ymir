@@ -706,6 +706,7 @@ const Runner = struct {
             .none,
             .create,
             .write_setting,
+            .load_diff,
             .find_files,
             .find_symbols,
             .grammars_status,
@@ -735,7 +736,7 @@ const Runner = struct {
         _ = app.grammars.take_census_wanted();
         switch (intent) {
             .none, .grammars_status, .grammars_install, .grammars_never => {},
-            .write_setting, .interrupt => {},
+            .write_setting, .interrupt, .load_diff => {},
             .palette_load => try app.palette.fill(runner.gpa, .{}, .{}, &.{}),
             .find_files => {
                 app.mention.asked = true;
