@@ -277,7 +277,7 @@ pub const SlashMenu = struct {
             const inner = @max(0, width - 2 * pad);
             const slash = ctx.text_size(role, "/").width;
             const label_width = slash + ctx.text_size(role, row.label).width +
-                (if (pixel) 2 / ctx.metrics.density else 0);
+                (if (pixel) ctx.metrics.pixel_padding(2) else 0);
             const cap = if (row.detail.len > 0) inner * 0.6 else inner;
             const name_width = @min(label_width, cap);
             _ = try ymui.row_begin(ctx, @src(), .{

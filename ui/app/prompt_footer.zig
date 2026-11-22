@@ -54,7 +54,7 @@ fn chip_widths(metrics: *const ymui.Metrics, card: f32, advances: Widths) Widths
         break :total sum;
     };
     const room = card - 3 * d - gaps * scale - 2 * inset;
-    const extra = 2 / metrics.density;
+    const extra = metrics.pixel_padding(2);
     const model = 2 * inset + @min(264 * scale, advances.model + extra);
     const access = 2 * inset + @min(264 * scale, advances.access + extra);
     if (model + access <= room) return .{ .model = model, .access = access };
