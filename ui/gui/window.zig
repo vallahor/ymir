@@ -108,6 +108,10 @@ pub const Renderer = struct {
             if (!c.SDL_SetHintWithPriority(driver, "dummy", c.SDL_HINT_OVERRIDE))
                 return sdl_error("SDL_SetHintWithPriority");
         }
+        // The window shows the IME's composition at the caret (compose events); the system
+        // shows its candidate list. SDL reads the hint at init.
+        if (!c.SDL_SetHint(c.SDL_HINT_IME_IMPLEMENTED_UI, "composition"))
+            log.info("SDL_SetHint IME: {s}", .{std.mem.span(c.SDL_GetError())});
         if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return sdl_error("SDL_Init");
         errdefer c.SDL_Quit();
         const flags = switch (options.target) {
