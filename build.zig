@@ -429,6 +429,7 @@ fn add_gui(
     const headless_text = "Run the GUI's headless scripts " ++
         "(with -Dgui; SCRIPT... after -- limits them)";
     const headless_step = b.step("headless", headless_text);
+    const cache_step = b.step("gui_cache_test", "Compare cached and full SDL frames (with -Dgui)");
     const option_text = "Fetch SDL3, stb_truetype and the fonts, and build ymir, the GUI, " ++
         "with its check and tests";
     const wanted = b.option(bool, "gui", option_text) orelse false;
@@ -438,6 +439,7 @@ fn add_gui(
         gui_step.dependOn(&fail.step);
         run_step.dependOn(&fail.step);
         headless_step.dependOn(&fail.step);
+        cache_step.dependOn(&fail.step);
         return;
     }
     // The headers do not depend on the target, so they come from a configure for the host: a
@@ -520,8 +522,15 @@ fn add_gui(
         gui_step.dependOn(&fail.step);
         run_step.dependOn(&fail.step);
         headless_step.dependOn(&fail.step);
+        cache_step.dependOn(&fail.step);
         return;
     }
+    var cache_options = main_options;
+    cache_options.root_source_file = b.path("ui/gui/cache_oracle.zig");
+    const cache_module = b.createModule(cache_options);
+    cache_module.linkLibrary(sdl_host.artifact("SDL3"));
+    const cache_test = b.addTest(.{ .root_module = cache_module });
+    cache_step.dependOn(&b.addRunArtifact(cache_test).step);
     const main = b.createModule(main_options);
     main.linkLibrary(sdl_host.artifact("SDL3"));
     const exe = b.addExecutable(.{ .name = "ymir", .root_module = main });
