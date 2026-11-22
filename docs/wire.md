@@ -188,8 +188,10 @@ The server sends three methods to clients:
 Notes on the served methods:
 
 - `session/create` makes a new id (`s_` and 16 hex digits) and starts the session's runner, which makes
-  session.db. With one known project, `project` may be left out. `backend` is `ymir` or `claude-code`. `title` and
-  `settings` are not applied here: `session/update` sets the title.
+  session.db. With one known project, `project` may be left out. `backend` is `ymir` or `claude-code`. A `title`
+  that is not empty is applied as `session/update` applies it: the runner writes it to session.db and sends
+  `session.updated`, and `project/sessions` lists it at once. The reply is still `{session}`. `settings` is not
+  applied.
 - `turn/start` takes `input.text` (not empty). Without a running turn it starts one. While a turn runs, the input
   goes in the queue: `mode: "steer"` (the default) goes in at the next message boundary of the running turn,
   `mode: "queue"` starts the next turn. A full queue (64 entries) gets `overloaded` with `retry_after_ms` 1000.
@@ -219,7 +221,8 @@ Notes on the served methods:
 - `session/close` ends the session's runner so that its writer lock goes. A busy runner (a turn runs or a request
   waits) gets `conflict` unless `force` is true. With `force`, open requests are resolved as `cancel`, waiting calls
   fail, and the subscribers are unsubscribed. A session without a runner replies `{closed: true}`.
-- `session/fork` writes the new session off the host loop (a copy of session.db). It replies `{session}`.
+- `session/fork` writes the new session off the host loop (a copy of session.db). It replies `{session}`. A `title`
+  that is not empty is applied as for `session/create`; without one the fork keeps its parent's title.
 - The `x-ymir/backlog/*` methods serve the project's backlog in planner.db: the user's questions and the work to
   do, with the user's answers, shared by every session of the project. An item is `{id, kind, text, state, answer,
   answer_ref, answer_by, need, done_ref, source, created, updated}`; `kind` is `question` or `task`, `state` is

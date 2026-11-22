@@ -215,7 +215,7 @@ test "tui app: the sidebar lists a session, a turn shows in the timeline, Ctrl+C
     const arena = arena_state.allocator();
     try client.connect(fixture.host.?.socket_path());
     const hello = try client.handshake(arena);
-    const created = try client.call(arena, .@"session/create", .{ .project = hello.host.?.projects[0].id });
+    const created = try client.call(arena, .@"session/create", .{ .project = hello.host.?.projects[0].id, .title = "a titled session" });
 
     var pty: Pty = undefined;
     try pty.open(COLUMNS, ROWS);
@@ -228,9 +228,9 @@ test "tui app: the sidebar lists a session, a turn shows in the timeline, Ctrl+C
     var tui: Tui = try .start(&pty, &fixture, test_options.ymir_tui, fixture.root(), .default);
     defer tui.stop();
 
-    // The sidebar lists the session the test made before the start (by its id: it has no
-    // title yet).
-    try screen.wait_for_text(&stream, &pty, &tui, created.session.id);
+    // The sidebar lists the session the test made before the start, by the title of its
+    // session/create.
+    try screen.wait_for_text(&stream, &pty, &tui, "a titled session");
     // Enter opens it; the turn starts over the test's own client.
     try write_all(pty.master, "\r");
     _ = try client.call(arena, .@"turn/start", .{ .session = created.session.id, .input = .{ .text = "hello" } });

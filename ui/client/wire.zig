@@ -695,12 +695,19 @@ test "wire: a session ref is a string or an object with an id" {
     const arena = arena_state.allocator();
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     // The client decodes a result from its JSON value.
-    const texts = [_][]const u8{ "{\"session\":\"s_1\"}", "{\"session\":{\"id\":\"s_2\",\"title\":\"\"}}", "{\"session\":7}" };
+    const texts = [_][]const u8{
+        "{\"session\":\"s_1\"}",
+        "{\"session\":{\"id\":\"s_2\",\"title\":\"\"}}",
+        "{\"session\":7}",
+    };
     var values: [texts.len]Value = undefined;
-    for (texts, &values) |text, *value| value.* = try std.json.parseFromSliceLeaky(Value, arena, text, .{});
+    for (texts, &values) |text, *value| {
+        value.* = try std.json.parseFromSliceLeaky(Value, arena, text, .{});
+    }
     const as_string = try std.json.parseFromValueLeaky(SessionResult, arena, values[0], options);
     try std.testing.expectEqualStrings("s_1", as_string.session.id);
     const as_object = try std.json.parseFromValueLeaky(SessionResult, arena, values[1], options);
     try std.testing.expectEqualStrings("s_2", as_object.session.id);
-    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromValueLeaky(SessionResult, arena, values[2], options));
+    const as_number = std.json.parseFromValueLeaky(SessionResult, arena, values[2], options);
+    try std.testing.expectError(error.UnexpectedToken, as_number);
 }

@@ -4,10 +4,12 @@
 //!
 //! When the host writes a row:
 //! - created: one row when session/create or session/fork made the session (`created` and
-//!   `last_active` are the same time; a fork takes its parent's title and backend);
+//!   `last_active` are the same time; the title of the request, else a fork takes its
+//!   parent's; a fork takes its parent's backend);
 //! - activity: `last_active` and `last_seq` at each turn.started and turn.completed event
 //!   of the session's runner, two writes a turn at most, never per event;
-//! - title: at each session.updated event that carries a title;
+//! - title: at each session.updated event that carries a title; and session.db's title when
+//!   the title of session/create or session/fork did not reach it (title_lost);
 //! - end: `last_seq` when the runner ends, when it moved since the last write; the end is no
 //!   activity, so `last_active` stays.
 //! Times are Unix milliseconds. Both columns only move forward.
@@ -38,12 +40,14 @@ pub const CURSOR_BYTES_MAX: u32 = 20 + 1 + ID_BYTES_MAX;
 /// The longest session id a cursor holds and a list returns: the host's longest id.
 pub const ID_BYTES_MAX: u32 = 128;
 
-/// A new row. `parent` empty: no parent. `backend` null: the parent's, else `ymir`.
+/// A new row. `parent` empty: no parent. `backend` null: the parent's, else `ymir`. `title`
+/// null: the parent's, else empty.
 pub const New = struct {
     id: []const u8,
     kind: Kind = .user,
     parent: []const u8 = "",
     backend: ?Backend = null,
+    title: ?[]const u8 = null,
     at_ms: i64,
 };
 
@@ -52,7 +56,7 @@ pub fn add(db: Db, row: New) Error!void {
     assert(row.id.len > 0);
     var statement = try db.prepare(
         \\INSERT OR IGNORE INTO session (id, kind, title, parent, backend, created, last_active)
-        \\ VALUES (?1, ?2, COALESCE((SELECT title FROM session WHERE id = ?3), ''), ?3,
+        \\ VALUES (?1, ?2, COALESCE(?6, (SELECT title FROM session WHERE id = ?3), ''), ?3,
         \\ COALESCE(?4, (SELECT backend FROM session WHERE id = ?3), 'ymir'), ?5, ?5)
     );
     defer statement.finalize();
@@ -61,6 +65,7 @@ pub fn add(db: Db, row: New) Error!void {
     try statement.bind_text(3, row.parent);
     if (row.backend) |backend| try statement.bind_text(4, @tagName(backend)) else try statement.bind_null(4);
     try statement.bind_int(5, row.at_ms);
+    if (row.title) |title| try statement.bind_text(6, title) else try statement.bind_null(6);
     _ = try statement.step();
 }
 
@@ -289,6 +294,7 @@ pub fn on_event(h: *Host, slot: u32, kind: protocol.EventType, line: []const u8)
         },
         .@"session.updated" => {
             const title = event_title(h, line) orelse return;
+            entry.title_pending = false;
             const db = project_db(h, entry.project) orelse return;
             set_title(db, entry.session, title) catch |err|
                 std.log.warn("host: the title of {s} was not written: {t}", .{ entry.session, err });
@@ -300,6 +306,7 @@ pub fn on_event(h: *Host, slot: u32, kind: protocol.EventType, line: []const u8)
 /// The end of runner `slot`: its last seq, when it moved since the last write.
 pub fn on_end(h: *Host, slot: u32) void {
     const entry = &h.runners[slot];
+    if (entry.title_pending) title_lost(h, slot);
     if (entry.observed <= entry.indexed_seq) return;
     const db = project_db(h, entry.project) orelse return;
     touch(db, entry.session, entry.observed, null) catch |err| {
@@ -307,6 +314,33 @@ pub fn on_end(h: *Host, slot: u32) void {
         return;
     };
     entry.indexed_seq = entry.observed;
+}
+
+/// The title of session/create or session/fork did not reach session.db through runner
+/// `slot`: it did not go out, or the runner ended before its session.updated came. The row
+/// takes session.db's title (none when the runner made no session.db), so the list and a
+/// snapshot show the same title.
+pub fn title_lost(h: *Host, slot: u32) void {
+    const entry = &h.runners[slot];
+    entry.title_pending = false;
+    const db = project_db(h, entry.project) orelse return;
+    title_from_store(h.gpa, db, h.projects.items[entry.project].root, entry.session) catch |err|
+        std.log.warn("host: the title of {s} was not checked: {t}", .{ entry.session, err });
+}
+
+fn title_from_store(gpa: std.mem.Allocator, db: Db, root: []const u8, id: []const u8) BackfillError!void {
+    const path = try session_module.db_path(gpa, root, id);
+    defer gpa.free(path);
+    var refusal: store.Refusal = undefined;
+    var session_db = store.open(.session, path, .read_only, &refusal) catch |err| switch (err) {
+        error.CantOpen => return set_title(db, id, ""),
+        else => |other| return other,
+    };
+    defer session_db.close();
+    var meta = try session_db.prepare("SELECT title FROM meta WHERE k = 0");
+    defer meta.finalize();
+    const title = if (try meta.step()) meta.column_text(0) else "";
+    try set_title(db, id, title);
 }
 
 /// data.title of an event line; null when the event has none.

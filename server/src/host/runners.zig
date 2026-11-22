@@ -69,6 +69,9 @@ pub const Runner = struct {
     started_ns: u64 = 0,
     /// The last request or answer sent to it.
     active_ns: u64 = 0,
+    /// The host's session/update of the title of session/create or session/fork went out,
+    /// and no session.updated with a title came back yet (session_index.title_lost).
+    title_pending: bool = false,
     /// runner/failed's message: why it ends instead of becoming ready.
     failed: []u8 = &.{},
     backlog: std.ArrayList(Backlog) = .empty,
@@ -536,6 +539,38 @@ pub fn forward(h: *Host, ref: Ref, slot: u32, id: []const u8, method: []const u8
         if (h.calls.fetchRemove(n)) |removed| host.call_free(h, removed.value);
         host.reply_overloaded(h, ref, id, "the session runner is busy");
     }
+}
+
+/// Gives the new session of runner `slot` the title of session/create or session/fork: a
+/// session/update of the host, which the runner serves as a client's (session.db's meta and
+/// the session.updated event). The runner reads its input only after runner/ready, so this
+/// line comes before any client request. Its id is in no call: the reply is dropped.
+pub fn send_title(h: *Host, slot: u32, title: []const u8) void {
+    std.debug.assert(title.len > 0);
+    const entry = &h.runners[slot];
+    std.debug.assert(entry.state == .live);
+    h.next_call += 1;
+    const w = h.begin();
+    (struct {
+        fn build(host_ptr: *Host, out: *std.Io.Writer, number: u64, session: []const u8, text: []const u8) std.Io.Writer.Error!void {
+            try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/update\",\"params\":{{\"session\":", .{number});
+            try host.quote(out, session);
+            try out.writeAll(",\"title\":");
+            try host.quote(out, text);
+            try out.writeByte(',');
+            try write_tail(host_ptr, out, .admin);
+        }
+    }).build(h, w, h.next_call, entry.session, title) catch {
+        std.log.warn("host: the title of {s} was not sent: too long", .{entry.session});
+        host.session_index.title_lost(h, slot);
+        return;
+    };
+    if (h.written().len > frame.MESSAGE_BYTES_MAX or !send(h, slot, h.written())) {
+        std.log.warn("host: the title of {s} was not sent", .{entry.session});
+        host.session_index.title_lost(h, slot);
+        return;
+    }
+    entry.title_pending = true;
 }
 
 /// The runner's reply to a forwarded request, to the client that sent it, as it came.
