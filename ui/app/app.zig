@@ -757,9 +757,12 @@ pub const App = struct {
             .row => |action| action,
         };
         switch (action) {
-            .insert => |index| {
-                const entry = app.palette.entries.items[index];
-                const name = app.palette.text(entry.name);
+            .builtin, .insert => {
+                const name = switch (action) {
+                    .builtin => |builtin| @tagName(builtin),
+                    .insert => |index| app.palette.text(app.palette.entries.items[index].name),
+                    else => unreachable,
+                };
                 var buffer: [palette_file.STORE_BYTES_MAX / 1024]u8 = undefined;
                 const value = std.mem.print(&buffer, "/{s} ", .{name}) catch name;
                 app.composer.set_text(value);
@@ -929,7 +932,7 @@ pub const App = struct {
         switch (action) {
             .chosen => |chosen| app.ask(.{ .write_setting = chosen }),
             // The navigation opens its own levels; the top rows are the menu's.
-            .settings, .themes, .open, .insert, .grammars => {},
+            .settings, .themes, .open, .builtin, .insert, .grammars => {},
         }
     }
 

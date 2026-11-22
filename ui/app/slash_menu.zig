@@ -65,13 +65,13 @@ pub const SlashMenu = struct {
         const typed = slash_word(text) orelse {
             const was_active = menu.active;
             menu.active = false;
+            menu.dismissed = false;
             return was_active;
         };
         if (menu.active and std.mem.eql(u8, typed, menu.word())) return false;
         @memcpy(menu.word_bytes[0..typed.len], typed);
         menu.word_len = @intCast(typed.len);
         menu.active = true;
-        menu.dismissed = false;
         menu.cursor = 0;
         return true;
     }
@@ -82,7 +82,9 @@ pub const SlashMenu = struct {
         status: *const Status,
         buffer: *[ROWS_MAX]Row,
     ) []const Row {
-        return palette.top_rows(menu.word(), status, buffer);
+        _ = status;
+        const ranked = palette.slash_rows(menu.word(), buffer);
+        return ranked[0..@min(ROWS_SHOWN, ranked.len)];
     }
 
     /// The menu shows: a word, a row for it, and no Escape.
@@ -186,8 +188,7 @@ pub const SlashMenu = struct {
             .escape => menu.dismissed = true,
             .tab, .enter => {
                 const row = listed[@min(menu.cursor, listed.len - 1)];
-                const names_it = std.mem.eql(u8, row.label, menu.word());
-                if (menu_key == .enter and row.action == .insert and names_it) return .submit;
+
                 return .{ .row = row.action };
             },
         }
@@ -289,7 +290,7 @@ const Guess = struct {
         @memcpy(guess.word_bytes[0..typed.len], typed);
         guess.word_len = @intCast(typed.len);
         guess.active = true;
-        guess.dismissed = menu.dismissed and menu.active and std.mem.eql(u8, typed, menu.word());
+        guess.dismissed = menu.dismissed and menu.active;
         return guess;
     }
 
@@ -315,7 +316,6 @@ const Guess = struct {
         }
         @memcpy(guess.word_bytes[guess.word_len..][0..bytes.len], bytes);
         guess.word_len += @intCast(bytes.len);
-        guess.dismissed = false;
     }
 
     fn backspace(guess: *Guess) void {
@@ -326,13 +326,13 @@ const Guess = struct {
             return;
         }
         guess.word_len = last_codepoint_start(guess.word());
-        guess.dismissed = false;
     }
 
     fn visible(guess: *const Guess, palette: *const Palette, status: *const Status) bool {
         if (!guess.active or guess.dismissed) return false;
         var buffer: [ROWS_MAX]Row = undefined;
-        return palette.top_rows(guess.word(), status, &buffer).len > 0;
+        _ = status;
+        return palette.slash_rows(guess.word(), &buffer).len > 0;
     }
 };
 
@@ -424,6 +424,20 @@ pub fn fit_text(
 }
 
 const testing = std.testing;
+
+test "slash menu: empty query lists builtins once in command order then session commands" {
+    var palette: Palette = .{};
+    defer palette.deinit(testing.allocator);
+    try palette.fill(testing.allocator, .{ .commands = &.{
+        .{ .name = "btw" }, .{ .name = "review" }, .{ .name = "compact" },
+    } }, .{}, &.{});
+    var buffer: [ROWS_MAX]Row = undefined;
+    const rows = palette.slash_rows("", &buffer);
+    try testing.expectEqual(4, rows.len);
+    for (rows, [_][]const u8{ "compact", "btw", "plan", "review" }) |row, name| {
+        try testing.expectEqualStrings(name, row.label);
+    }
+}
 
 test "slash menu: the word after / at the start of the text, with no space" {
     try testing.expectEqualStrings("", slash_word("/").?);
