@@ -41,6 +41,8 @@ A script has the base libraries of the evaluator (`string`, `table`, `math`, `ut
 | `fs.mkdir(path)` | makes the folder and its missing parents; true, or nil and a message |
 | `fs.remove_tree(path)` | removes a file, or a folder with all it holds; true also when nothing is there. It refuses `""`, `.` and `/` |
 | `fs.cwd()` | the current folder as an absolute path |
+| `fs.copy(from, to)` | copies a file with its permissions (an executable stays one) and replaces `to`; true, or nil and a message |
+| `fs.sha256(path)` | the sha256 of the file's bytes as 64 lower-case hex digits, or nil and a message |
 | `path.join(a, b, ...)` | the parts joined by `/`; an absolute part starts the path again |
 | `path.dir(p)` | the part before the last separator, or `.` |
 | `path.base(p)` | the last part |
@@ -194,7 +196,8 @@ file works on every OS. `zig build conformance` and `zig build doc_check` run th
 | `tools/conformance.lua` | runs each Lua file of `server/tests/parity` and `server/tests/script` and compares its stdout, stderr and exit code with the file's `.expected` | `zig build conformance` |
 | `tools/doc_check.lua` | checks the public docs: headings, links, code pointers, Lua blocks, forbidden words, cited tests, and that docs/wire.md lists every method, event and error kind of the wire schema; it builds the C plugin example of docs/plugins.md and runs the plugin check on it | `zig build doc_check` |
 | `tools/smoke.lua` | runs the one-shot client `ymir-tui -p` with the fake provider in a throwaway project that is not ymir's own (not git, no `.ymir/`, no `AGENTS.md`, Python files) under a private HOME and state folder in `/tmp`: one turn that reads a file, edits a file and runs a bash command, the exit codes 0, 1 and 2 and the result object. It skips the TUI screen (no pseudo terminal in the script library) and, on Windows, the whole run (no host and no ymir-tui there yet) | `zig build smoke` |
+| `tools/release.lua` | builds ymir-server and ymir-tui with ReleaseFast for this machine and makes the release folder: the binaries, the fff library and its licence, `LICENSE`, `THIRD_PARTY.md`, the licence of each package built in, and `SHA256SUMS`. `--dry` prints the plan and checks the licence files and packages; it builds nothing. `--debug` builds Debug, to check the script | `zig build release_dry` (the plan only) |
 | `tools/plugin_check.lua` | checks a plugin package: load, ABI refusal, registration, publication and one call (docs/plugins.md) | none: run it on your package |
 
-Each takes the binary under test as its first argument. `zig build conformance -- NAME` runs only the corpus files
+Each, except `tools/release.lua`, takes the binary under test as its first argument. `zig build conformance -- NAME` runs only the corpus files
 whose name contains NAME.

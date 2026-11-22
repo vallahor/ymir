@@ -1,0 +1,230 @@
+-- The release: builds ymir for this machine and lays out the folder that a release publishes.
+--
+--   ymir-server script tools/release.lua [--dry] [--debug] [--zig ZIG] [--version V] [--out DIR]
+--                                        [--fff FILE | --no-fff] [--repo OWNER/REPO] [--jobs N]
+--
+-- Run it from the repository root. It builds ymir-server and ymir-tui for the host target with ReleaseFast
+-- (`zig build --prefix OUT/stage`), then makes OUT/ymir-VERSION-OS-ARCH with:
+--   ymir-server, ymir-tui          the binaries (no ymir-tui on Windows yet)
+--   libfff_c.*, libfff_c-LICENSE   fff 0.11.0, the file search library the server loads beside its binary, and
+--                                  its MIT licence
+--   LICENSE, THIRD_PARTY.md        ymir's licence and the third-party notices
+--   licenses/NAME-LICENSE*         the licence of each package built into the binaries
+--   SHA256SUMS                     the sha256 of every other file, in the format of `sha256sum -c` and
+--                                  `shasum -a 256 -c`
+-- Options:
+--   --dry      prints the plan and checks the inputs of this repository (licence files, packages); builds and
+--              writes nothing. `zig build release_dry` runs it.
+--   --debug    builds Debug instead of ReleaseFast: a check of this script, never a release.
+--   --zig      the zig binary (default: zig on PATH).
+--   --version  the version (default from git: the tag vX.Y.Z at HEAD, else 0.0.0-dev+COMMIT; +dirty or .dirty
+--              when the tree has changes).
+--   --out      the output folder (default zig-out/release). The script replaces OUT/ymir-VERSION-OS-ARCH.
+--   --fff      the fff library to ship (default: the YMIR_FFF_LIB variable). --no-fff ships none.
+--   --repo     the GitHub repository whose releases `ymir-server update --check` reads (-Drelease_repo).
+--   --jobs N   passes -jN to zig build.
+-- Exit 0 when the plan holds (--dry) or the folder is made, 1 when an input or a step fails, 2 on a usage error.
+
+local FFF_VERSION = "0.11.0"
+local BUILD_SECONDS = 3600
+local USAGE = "usage: ymir-server script tools/release.lua [--dry] [--debug] [--zig ZIG] [--version V] [--out DIR]\n"
+  .. "                                             [--fff FILE | --no-fff] [--repo OWNER/REPO] [--jobs N]\n"
+
+-- The licences of the packages built into the binaries. `package` is a dependency of build.zig.zon (a
+-- path "ghostty/uucode" is a dependency of that package's build.zig.zon); `repo` is a file of this
+-- repository, for a package that has no licence file. `tui`: only in ymir-tui.
+local LICENSES = {
+  { name = "tree-sitter", package = "tree_sitter", file = "LICENSE" },
+  { name = "tree-sitter-icu", package = "tree_sitter", file = "src/unicode/LICENSE" },
+  { name = "tree-sitter-lua", package = "grammar_lua", file = "LICENSE.md" },
+  { name = "tree-sitter-go", package = "grammar_go", file = "LICENSE" },
+  { name = "tree-sitter-rust", package = "grammar_rust", file = "LICENSE" },
+  { name = "tree-sitter-cpp", package = "grammar_cpp", file = "LICENSE" },
+  { name = "tree-sitter-java", package = "grammar_java", file = "LICENSE" },
+  { name = "tree-sitter-c-sharp", package = "grammar_csharp", file = "LICENSE" },
+  { name = "tree-sitter-ruby", package = "grammar_ruby", file = "LICENSE" },
+  { name = "tree-sitter-php", package = "grammar_php", file = "LICENSE" },
+  { name = "tree-sitter-yaml", package = "grammar_yaml", file = "LICENSE" },
+  -- The published crate holds no licence file; the copy is the grammar repository's LICENSE.
+  { name = "tree-sitter-zig", repo = "licenses/tree-sitter-zig-LICENSE" },
+  { name = "clay", package = "clay", file = "LICENSE.md" },
+  { name = "ghostty", package = "ghostty", file = "LICENSE", tui = true },
+  { name = "uucode", package = "ghostty/uucode", file = "LICENSE.md", tui = true },
+}
+
+local function usage(why)
+  io.stderr:write("release: " .. why .. "\n" .. USAGE)
+  os.exit(2)
+end
+
+local FLAGS = { dry = true, debug = true, ["no-fff"] = true }
+local VALUES = { zig = true, version = true, out = true, fff = true, repo = true, jobs = true }
+local opts = {}
+local i = 1
+while arg[i] ~= nil do
+  local name = arg[i]:match("^%-%-([%w%-]+)$")
+  if name and FLAGS[name] then
+    opts[name] = true
+    i = i + 1
+  elseif name and VALUES[name] then
+    if arg[i + 1] == nil then usage("--" .. name .. " needs a value") end
+    opts[name] = arg[i + 1]
+    i = i + 2
+  else
+    usage("unknown argument " .. arg[i])
+  end
+end
+if opts.fff and opts["no-fff"] then usage("--fff and --no-fff exclude each other") end
+if opts.jobs and not opts.jobs:match("^%d+$") then usage("--jobs takes a number") end
+if opts.repo and not opts.repo:match("^[%w%-%._]+/[%w%-%._]+$") then usage("--repo takes OWNER/REPO") end
+if opts.version and not opts.version:match("^[%w%.%-%+]+$") then usage("--version takes letters, digits and . - +") end
+local zig = opts.zig or "zig"
+local out = opts.out or path.join("zig-out", "release")
+local optimize = opts.debug and "Debug" or "ReleaseFast"
+
+local failures = 0
+local function fail(msg)
+  failures = failures + 1
+  print("FAIL " .. msg)
+end
+local function stop(msg)
+  fail(msg)
+  print(("release: %d failures"):format(failures))
+  os.exit(1)
+end
+
+local function git(args)
+  local argv = { "git" }
+  for _, a in ipairs(args) do argv[#argv + 1] = a end
+  local r = proc.run(argv, { timeout = 60 })
+  if not r.ok then return nil end
+  return (r.stdout:gsub("%s+$", ""))
+end
+
+-- The version: --version, else the tag vX.Y.Z at HEAD, else 0.0.0-dev+COMMIT.
+local function version_of()
+  if opts.version then return opts.version end
+  local tag = git({ "describe", "--tags", "--exact-match", "--match", "v[0-9]*" })
+  local version = tag and tag:match("^v(%d+%.%d+%.%d+[%w%.%-%+]*)$")
+  if not version then version = "0.0.0-dev+" .. (git({ "rev-parse", "--short", "HEAD" }) or "unknown") end
+  local status = git({ "status", "--porcelain" })
+  if status and status ~= "" then version = version .. (version:find("+", 1, true) and ".dirty" or "+dirty") end
+  return version
+end
+
+-- The host target from `zig env`: its arch and os.
+local function host_target()
+  local r = proc.run({ zig, "env" }, { timeout = 60 })
+  if not r.ok then return nil, "zig env failed: " .. tostring(r.error) .. " " .. (r.stderr or "") end
+  local target = r.stdout:match('%.target%s*=%s*"([^"]+)"')
+  local arch, os_name = (target or ""):match("^([%w_]+)%-(%a+)")
+  if not arch then return nil, "zig env prints no target" end
+  return { arch = arch, os = os_name }
+end
+
+-- The package folder of a dependency: zig-pkg/HASH, with the hash from build.zig.zon.
+local zon_of = {}
+local function package_dir(dependency)
+  local zon, folder = "build.zig.zon", nil
+  for name in dependency:gmatch("[^/]+") do
+    if not zon_of[zon] then zon_of[zon] = fs.read(zon) or "" end
+    local body = zon_of[zon]:match("%." .. name .. "%s*=%s*%.{(.-)}")
+    local hash = body and body:match('%.hash%s*=%s*"([^"]+)"')
+    if not hash then return nil, zon .. " has no dependency " .. name end
+    folder = path.join("zig-pkg", hash)
+    if not fs.is_dir(folder) then return nil, folder .. " is missing (run zig build --fetch)" end
+    zon = path.join(folder, "build.zig.zon")
+  end
+  return folder
+end
+
+local version = version_of()
+local target, why = host_target()
+if not target then stop(why) end
+local windows = target.os == "windows"
+local exe = windows and ".exe" or ""
+local fff_name = ({ macos = "libfff_c.dylib", windows = "libfff_c.dll" })[target.os] or "libfff_c.so"
+local name = ("ymir-%s-%s-%s"):format(version, target.os, target.arch)
+local stage = path.join(out, "stage")
+local folder = path.join(out, name)
+
+local build = { zig, "build", "-Doptimize=" .. optimize, "-Dbuild_id=" .. version, "--prefix", stage }
+if opts.repo then build[#build + 1] = "-Drelease_repo=" .. opts.repo end
+if opts.jobs then build[#build + 1] = "-j" .. opts.jobs end
+
+-- The files of the folder: `dest` from `src`. `built`: the build makes src; `needs`: an input the run must get.
+local files = {}
+local function add(dest, src, kind) files[#files + 1] = { dest = dest, src = src, kind = kind } end
+add("ymir-server" .. exe, path.join(stage, "bin", "ymir-server" .. exe), "built")
+if not windows then add("ymir-tui", path.join(stage, "bin", "ymir-tui"), "built") end
+if not opts["no-fff"] then
+  add(fff_name, opts.fff or env.get("YMIR_FFF_LIB"), "needs")
+  add("libfff_c-LICENSE", path.join("licenses", "fff-LICENSE"), "repo")
+end
+add("LICENSE", "LICENSE", "repo")
+add("THIRD_PARTY.md", "THIRD_PARTY.md", "repo")
+for _, licence in ipairs(LICENSES) do
+  if not (licence.tui and windows) then
+    local src, ext = licence.repo, ""
+    if licence.package then
+      local dir, missing = package_dir(licence.package)
+      if dir then
+        src, ext = path.join(dir, licence.file), path.ext(licence.file)
+      else
+        fail(licence.name .. ": " .. missing)
+      end
+    end
+    if src then add(path.join("licenses", licence.name .. "-LICENSE" .. ext), src, "repo") end
+  end
+end
+
+-- The inputs of this repository exist now; a built file comes from the build; the fff library is an input.
+local notices = fs.read("THIRD_PARTY.md") or ""
+for _, licence in ipairs(LICENSES) do
+  if not notices:find(licence.name, 1, true) then fail("THIRD_PARTY.md does not name " .. licence.name) end
+end
+for _, f in ipairs(files) do
+  if f.kind == "repo" and not fs.exists(f.src) then fail(f.dest .. ": " .. f.src .. " is missing") end
+  if f.kind == "needs" and not opts.dry and not (f.src and fs.exists(f.src)) then
+    fail(f.dest .. ": no fff " .. FFF_VERSION .. " library (pass --fff FILE, set YMIR_FFF_LIB or pass --no-fff)")
+  end
+end
+
+print(("release %s%s"):format(name, opts.dry and " (dry: nothing is built or written)" or ""))
+print("optimize  " .. optimize .. (opts.debug and " (a check of the script, not a release)" or ""))
+print("build     " .. table.concat(build, " "))
+print("folder    " .. folder)
+for _, f in ipairs(files) do
+  local from = f.src or "(none yet)"
+  if f.kind == "built" then from = from .. " (built)" end
+  if f.kind == "needs" then from = from .. " (fff " .. FFF_VERSION .. ")" end
+  print(("file      %-34s from %s"):format(f.dest, from))
+end
+print("file      SHA256SUMS                         the sha256 of every file above")
+if not windows and target.os ~= "macos" then
+  print("note      SQLite is built in from its public-domain amalgamation; it has no licence file")
+end
+if failures > 0 or opts.dry then
+  print(("release: %d files, %d failures"):format(#files + 1, failures))
+  os.exit(failures == 0 and 0 or 1)
+end
+
+-- The run: build, copy, sum.
+local r = proc.run(build, { timeout = BUILD_SECONDS })
+if not r.ok then stop("zig build: " .. tostring(r.error) .. "\n" .. (r.stderr or ""):sub(-4000)) end
+assert(fs.remove_tree(folder))
+assert(fs.mkdir(path.join(folder, "licenses")))
+local sums = {}
+for _, f in ipairs(files) do
+  local dest = path.join(folder, f.dest)
+  local copied, copy_why = fs.copy(f.src, dest)
+  if not copied then stop(copy_why) end
+  local sum, sum_why = fs.sha256(dest)
+  if not sum then stop(sum_why) end
+  sums[#sums + 1] = sum .. "  " .. f.dest
+end
+table.sort(sums, function(a, b) return a:sub(67) < b:sub(67) end)
+assert(fs.write(path.join(folder, "SHA256SUMS"), table.concat(sums, "\n") .. "\n"))
+fs.remove_tree(stage)
+print(("release: %d files in %s"):format(#files + 1, folder))
+print("note      the binaries are unsigned (docs/install.md)")

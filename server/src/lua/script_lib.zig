@@ -4,7 +4,7 @@
 //! the script entry installs it (engine.Options.setup).
 //!
 //! - `io` and `os`: Lua's libraries on the real file system (io_lib.zig, os_lib.zig).
-//! - `fs`: whole-file reads and writes, folders.
+//! - `fs`: whole-file reads and writes, file copies, sha256 digests, folders.
 //! - `path`: path text (join, dir, base, ext).
 //! - `proc.run`: an argv process run, never through a shell, that returns how the program ended.
 //! - `proc.spawn`: an argv process that runs beside the script, read line by line; every handle
@@ -52,6 +52,8 @@ pub const JOIN_MAX: usize = 256;
 pub const SQLITE_ROWS_MAX: u32 = 1 << 20;
 /// The most column bytes sqlite.read returns in all.
 pub const SQLITE_BYTES_MAX: u64 = 64 << 20;
+/// The most bytes fs.sha256 reads from one file.
+pub const SHA256_BYTES_MAX: u64 = 1 << 36;
 /// The most sock connections open at once.
 pub const SOCKETS_MAX: usize = 64;
 /// The longest line a sock connection sends or receives, without its newline.
@@ -141,7 +143,8 @@ pub fn setup(ev: *Eval) Error!void {
     _ = try add_table(ev, "fs", &.{
         .{ "read", fs_read },               .{ "write", fs_write }, .{ "exists", fs_exists },
         .{ "is_dir", fs_is_dir },           .{ "list", fs_list },   .{ "mkdir", fs_mkdir },
-        .{ "remove_tree", fs_remove_tree }, .{ "cwd", fs_cwd },
+        .{ "remove_tree", fs_remove_tree }, .{ "cwd", fs_cwd },     .{ "copy", fs_copy },
+        .{ "sha256", fs_sha256 },
     });
     const p = try add_table(ev, "path", &.{
         .{ "join", path_join }, .{ "dir", path_dir }, .{ "base", path_base }, .{ "ext", path_ext },
@@ -179,7 +182,7 @@ fn str(ev: *Eval, s: []const u8) Error!Value {
 /// The errors of the file, folder, database and socket calls whose failure `fail` reports.
 const FsError = Io.Dir.ReadFileAllocError || Io.Dir.WriteFileError || Io.Dir.OpenError || Io.Dir.Iterator.Error ||
     Io.Dir.CreateDirPathError || Io.Dir.DeleteTreeError || Io.Dir.RealPathFileAllocError || sqlite.Error ||
-    line_socket.ConnectError;
+    line_socket.ConnectError || Io.Dir.CopyFileError || Io.Reader.ShortError || error{FileTooBig};
 
 /// nil and a message naming the path and the error: the result of a call that failed.
 fn fail(ev: *Eval, path: []const u8, e: FsError) Error![]const Value {
@@ -267,6 +270,40 @@ fn fs_remove_tree(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value
     }
     Io.Dir.cwd().deleteTree(ctx_of(ev).io, path) catch |e| return fail(ev, path, e);
     return lib.ret1(ev, value.TRUE);
+}
+
+/// fs.copy(from, to): copies a file with its permissions, so an executable stays one; replaces
+/// `to`. true, or nil and a message.
+fn fs_copy(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const from = try check_text(ev, args, 0, "copy");
+    const to = try check_text(ev, args, 1, "copy");
+    const cwd = Io.Dir.cwd();
+    Io.Dir.copyFile(cwd, from, cwd, to, ctx_of(ev).io, .{}) catch |e| {
+        return fail(ev, try std.fmt.allocPrint(ev.arena, "{s} to {s}", .{ from, to }), e);
+    };
+    return lib.ret1(ev, value.TRUE);
+}
+
+/// fs.sha256(path): the sha256 of the file's bytes as 64 lower-case hex digits, or nil and a
+/// message. The file is read in parts, up to SHA256_BYTES_MAX bytes.
+fn fs_sha256(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const path = try check_text(ev, args, 0, "sha256");
+    const io = ctx_of(ev).io;
+    const file = Io.Dir.cwd().openFile(io, path, .{}) catch |e| return fail(ev, path, e);
+    defer file.close(io);
+    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+    var buffer: [64 * 1024]u8 = undefined;
+    var reader = file.readerStreaming(io, &.{});
+    var total: u64 = 0;
+    while (true) {
+        const count = reader.interface.readSliceShort(&buffer) catch |e| return fail(ev, path, e);
+        if (count == 0) break;
+        total += count;
+        if (total > SHA256_BYTES_MAX) return fail(ev, path, error.FileTooBig);
+        hash.update(buffer[0..count]);
+    }
+    const digest = hash.finalResult();
+    return lib.ret1(ev, try str(ev, &std.fmt.bytesToHex(digest, .lower)));
 }
 
 /// fs.cwd(): the current folder as an absolute path.

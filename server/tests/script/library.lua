@@ -37,6 +37,12 @@ print("mkdir", fs.mkdir(path.join(d, "sub")), fs.is_dir(d), fs.exists(path.join(
 print("write", fs.write(path.join(d, "b.txt"), "two\n"), fs.write(path.join(d, "a.txt"), "one"))
 print("read", fs.read(path.join(d, "a.txt")), select(2, fs.read(path.join(d, "none"))))
 print("list", table.concat(fs.list(d), ","))
+print("copy", fs.copy(path.join(d, "a.txt"), path.join(d, "sub", "c.txt")), fs.read(path.join(d, "sub", "c.txt")))
+print("copy missing", fs.copy(path.join(d, "none"), path.join(d, "x")))
+print("sha256", fs.sha256(path.join(d, "a.txt")))
+assert(fs.write(path.join(d, "empty"), ""))
+print("sha256 empty", fs.sha256(path.join(d, "empty")))
+print("sha256 missing", fs.sha256(path.join(d, "none")))
 print("remove", fs.remove_tree(d), fs.exists(d))
 print("cwd", fs.cwd():sub(1, 1) == "/" or fs.cwd():match("^%a:") ~= nil)
 

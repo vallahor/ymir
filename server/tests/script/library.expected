@@ -21,6 +21,11 @@ mkdir true true false
 write true true
 read one library_tmp/none: No such file or directory
 list a.txt,b.txt,sub
+copy true one
+copy missing nil library_tmp/none to library_tmp/x: No such file or directory
+sha256 7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed
+sha256 empty e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+sha256 missing nil library_tmp/none: No such file or directory
 remove true false
 cwd true
 env nil nil
