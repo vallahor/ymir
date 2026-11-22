@@ -49,6 +49,10 @@ local at = 1
 if arg[1] and arg[1]:sub(1, 2) ~= "--" then at = 2 end
 while arg[at] do
   if arg[at] == "--scope" and arg[at + 1] then
+    if ("," .. arg[at + 1] .. ","):find(",,", 1, true) then
+      io.stderr:write(USAGE)
+      os.exit(2)
+    end
     for a in arg[at + 1]:gmatch("[^,]+") do
       if not AREAS[a] then
         io.stderr:write("parity_ledger: unknown area " .. a .. "\n")
@@ -124,13 +128,14 @@ if not names then
   os.exit(2)
 end
 local ledger, discovered = {}, {}
-local seen = {}
+local seen, area_of = {}, {}
 for _, name in ipairs(names) do
   if name:match("%.tsv$") and name:match("^ledger") then
     for _, row in ipairs(rows_of(path.join(DIR, name))) do
       local where = ("%s:%d"):format(row.file, row.line)
       if seen[row.id] then problem(where .. ": the id " .. row.id .. " is also at " .. seen[row.id]) end
       seen[row.id] = where
+      area_of[row.id] = row.area
       if not AREAS[row.area] then problem(where .. ": unknown area " .. row.area) end
       if not STATUSES[row.status] then problem(where .. ": unknown status " .. row.status) end
       if row.id == "" then problem(where .. ": no id") end
@@ -156,6 +161,19 @@ for _, name in ipairs(names) do
   end
 end
 
+-- A discovery is a denominator, not evidence. Join by ID once. Owners need only add a ledger row.
+local found = {}
+for _, row in ipairs(discovered) do
+  if found[row.id] then problem(row.file .. ": duplicate discovery " .. row.id) end
+  found[row.id] = true
+  if not AREAS[row.area] or row.id == "" then problem(row.file .. ": invalid discovery " .. row.id) end
+  if area_of[row.id] and area_of[row.id] ~= row.area then problem(row.file .. ": area mismatch for " .. row.id) end
+  if not seen[row.id] then
+    row.status = "unreviewed"
+    ledger[#ledger + 1] = row
+  end
+end
+
 -- The counts per area, in area order.
 local counts = {}
 local order = {}
@@ -177,11 +195,6 @@ for _, row in ipairs(ledger) do
 end
 for a in pairs(scope) do
   if not counts[a] then problem("the area " .. a .. " selects no row") end
-end
-for _, row in ipairs(discovered) do
-  if scope[row.area] and not seen[row.id] then
-    problem(("%s:%d: the discovered case %s is in no ledger file"):format(row.file, row.line, row.id))
-  end
 end
 
 table.sort(order)
