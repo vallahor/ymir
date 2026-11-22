@@ -190,6 +190,8 @@ because a problem found in design costs less than the same problem found in prod
 - Related names get the same length (`source`/`target`, not `src`/`dest`). A helper takes the
   name of its caller as a prefix: `read_sector`, `read_sector_callback`.
 - One name has one meaning in the whole project.
+- Use the terms of Zig and its std: a `u21` is a `code_point` (`std.unicode`), a byte is a
+  `byte`, a user-perceived character is a `grapheme`. The reader looks for the std name.
 - Order: the important part first. In a struct: fields, then types, then methods.
 - Comments say why, in full sentences. A test starts with its goal and its method. A number
   that was measured once gets a comment with the method and the machine.
