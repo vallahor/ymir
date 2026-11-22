@@ -210,6 +210,10 @@ pub const PolicyGate = struct {
         _ = gate.arena.reset(.retain_capacity);
         const arena = gate.arena.allocator();
         const call: check_module.Call = .{ .tool = tool_call.name, .args = tool_call.args, .id = tool_call.id };
+        if (try check_module.inline_code_outcome(arena, gate.io, &gate.policy, call)) |refused| {
+            _ = try gate.write_audit(arena, call, &refused);
+            return .{ .result = .{ .deny = refused.text } };
+        }
         const list: check_module.GrantList = .{ .items = gate.granted.items };
         const outcome = try check_module.check(arena, &gate.policy, call, gate.session, gate.resolver, list.grants());
         if (outcome.decision == .allow) return .{ .result = .allow };
@@ -433,6 +437,32 @@ test "policy gate: allow, deny and ask, each refusal audited" {
     try testing.expectEqualStrings("The global policy asks: ask exec git push *", asked.ask.policy);
     try testing.expectEqualStrings("exec git push origin\x00", asked.ask.asked);
     var statement = try db.prepare("SELECT count(*) FROM policy_event");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqual(@as(i64, 2), statement.column_int(0));
+}
+
+test "policy gate: inline code is refused before the rules, with one audit row of layer inline_code" {
+    var clock: FakeClock = .{ .wall = 5 };
+    const workspace = "/nonexistent/ymir-gate-inline-code";
+    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"exec *\"}]}"}, .{ .workspace = workspace, .project = workspace });
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    for (@import("../store/schema.zig").of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
+    }
+    gate.db = db;
+    const inline_code = @import("inline_code.zig");
+    const want = inline_code.REFUSAL_HEAD ++ "recognized inline Python (-c)" ++ inline_code.REFUSAL_TAIL;
+    // An allow rule does not open it, and the user's own line gets the same text.
+    const model = gate.agent_gate().check(.{ .id = "c1", .name = "bash", .args = "{\"command\":\"python3 -c x\"}" });
+    try testing.expectEqualStrings(want, model.deny);
+    const user = gate.user_gate().check(.{ .id = "c2", .name = "bash", .args = "{\"command\":\"python3 -c x\"}" });
+    try testing.expectEqualStrings(want, user.deny);
+    try testing.expect(gate.agent_gate().check(.{ .id = "c3", .name = "bash", .args = "{\"command\":\"python3 tools/project.py\"}" }) == .allow);
+    var statement = try db.prepare("SELECT count(*) FROM policy_event WHERE layer = 'inline_code' AND decision = 'deny' AND rule = ''");
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 2), statement.column_int(0));

@@ -79,6 +79,10 @@ const BAD_PERCENT = "invalid use of '%' in replacement string (%% is a %)";
 
 const BAD_REGEX_TEXT = "bad regex: check ( ) [ ] { } and escapes; RE2-like syntax: \\d \\w \\s \\b, (?:...), (?i) at the start, *? +?; no backreferences, lookaround or \\x escapes; at most 9 groups";
 
+/// The rewrite a script needs (a model that knows "no lookaround" otherwise reaches for perl):
+/// match the neighbour too and put it back from a group.
+const LOOKAROUND_TEXT = "bad regex: no lookaround; match the neighbour too and put it back from a group: (?<=_)x -> (_)x with %1y; x(?=_) -> x(_) with y%1; (?<![A-Za-z])x -> ([^A-Za-z])x with %1y (or \\bx when a word edge is enough)";
+
 /// The script's text of a failed call.
 pub fn describe(err: Error, diagnostics: Diagnostics) []const u8 {
     return switch (err) {
@@ -108,6 +112,7 @@ pub fn describe(err: Error, diagnostics: Diagnostics) []const u8 {
         error.NestTooDeep => "pattern nests groups too deep (64)",
         error.ProgramTooBig => "pattern too large once compiled (repeat counts multiply it)",
         error.BadRegex => BAD_REGEX_TEXT,
+        error.Lookaround => LOOKAROUND_TEXT,
         error.SubjectTooLarge => "regex subject too large for this pattern: match per line (for l in string.lines(s)), or simplify the pattern",
         error.MemoryLimit => "regex memory limit: match per line (for l in string.lines(s)), or use fewer groups ((?:...) does not capture)",
         error.WorkLimit => "regex work limit for one call: match per line (for l in string.lines(s)), or simplify the pattern",
@@ -370,6 +375,31 @@ test "gsub requests replace with captures, counts and limits" {
     const failed = run(testing.allocator, .{ .op = 's', .lua = true, .pattern = "b", .repl = "%2", .s = "abc" }, &res, &diagnostics);
     try testing.expectError(error.InvalidReplacementIndex, failed);
     try testing.expectEqualStrings("invalid capture index %2 in replacement string", describe(error.InvalidReplacementIndex, diagnostics));
+}
+
+test "a pattern with lookaround gets the rewrite; another bad pattern the syntax text" {
+    // Goal: the rewrite, not only "no lookaround"; method: each lookaround form and one plain error.
+    const cases = [_]struct { op: u8, s: []const u8, p: []const u8, r: []const u8 = "", want: []const u8 }{
+        .{ .op = 'f', .s = "a", .p = "(a", .want = "bad regex: check" },
+        .{ .op = 's', .s = "a_rune", .p = "(?<=_)rune\\b", .r = "x", .want = "(?<=_)x -> (_)x with %1y" },
+        .{ .op = 'f', .s = "rune_a", .p = "rune(?=_)", .want = "x(?=_) -> x(_) with y%1" },
+        .{ .op = 'f', .s = "a", .p = "(?<![A-Za-z])rune", .want = "([^A-Za-z])x with %1y" },
+        .{ .op = 'f', .s = "a", .p = "(?!x)a", .want = "no lookaround" },
+    };
+    for (cases) |c| {
+        var res: Result = .{};
+        defer res.deinit(testing.allocator);
+        var diagnostics: Diagnostics = .{};
+        const failed = run(testing.allocator, .{ .op = c.op, .pattern = c.p, .repl = c.r, .s = c.s }, &res, &diagnostics);
+        if (failed) |_| return error.TestExpectedError else |err| {
+            const text = describe(@errorCast(err), diagnostics);
+            if (std.mem.find(u8, text, c.want) == null) {
+                std.debug.print("{s}: {s}\n", .{ c.p, text });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    try testing.expectEqualStrings(LOOKAROUND_TEXT, describe(error.Lookaround, .{}));
 }
 
 test "a gsub past one batch runs in two passes" {

@@ -181,6 +181,29 @@ test "file helpers: edit_files keeps CRLF, marks a missing anchor and names a fa
     try testing.expect(std.mem.startsWith(u8, out.text, "edit_files: step 1 takes find (a replacement), insert or delete, one of them"));
 }
 
+test "file helpers: edit_files runs the description's Refactor example: a regex in code only" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fake: Fake = .{
+        .arena = arena,
+        .paths = &.{ "src/r.c", "src/s.c" },
+        .texts = &.{
+            "#include <stdio.h>\n// old_name stays in comments\nint old_name(void);\nint use(void) { return old_name(); }\n",
+            "#include <stdio.h>\nint s(void) { return old_name(); }\n",
+        },
+    };
+    const out = try helpers.edit_files(arena, fake.files(), try args(arena,
+        \\{"glob":"src/**/*.c","steps":[{"find":"\\bold_name\\b","with":"new_name","regex":true,"kinds":["code"]},{"insert":"#include <new.h>","after":"^#include ","last":true}]}
+    ));
+    try testing.expect(!out.failed);
+    try testing.expectStringStartsWith(out.text, "3 replacements, 2 inserts and 0 deleted lines in 2 files\nskipped by kind: 1 (comment 1)");
+    // The regex engine reads "#" outside a group as the start of a comment, so the anchor
+    // "^#include " is "^": its last match is the empty line after the last newline.
+    try testing.expectEqualStrings("#include <stdio.h>\n// old_name stays in comments\nint new_name(void);\nint use(void) { return new_name(); }\n#include <new.h>\n", fake.contents.items[0]);
+    try testing.expectEqualStrings("#include <stdio.h>\nint s(void) { return new_name(); }\n#include <new.h>\n", fake.contents.items[1]);
+}
+
 test "file helpers: a statement end counts brackets; has_line takes whole lines only" {
     try testing.expectEqual(@as(?usize, 10), helpers.statement_end("f(a,\n  b)\nx\n", 0));
     try testing.expectEqual(@as(?usize, null), helpers.statement_end("f(a,\n", 0));
