@@ -1,0 +1,284 @@
+//! Frames through the whole layer: the golden box with a label in both metric sets, the cell
+//! rules on real layouts, and the id, event and refresh rules.
+
+const std = @import("std");
+const metrics = @import("metrics.zig");
+const context = @import("context.zig");
+const element = @import("element.zig");
+const renderer = @import("renderer.zig");
+const cells = @import("cells.zig");
+const Testing = @import("testing.zig").Testing;
+const Id = @import("id.zig").Id;
+const Key = @import("id.zig").Key;
+const Event = @import("event.zig").Event;
+
+const Context = context.Context;
+const Error = context.Error;
+const Metrics = metrics.Metrics;
+const gpa = std.testing.allocator;
+
+const BoxWithLabel = struct {
+    pub fn run(_: BoxWithLabel, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{
+            .padding = .md,
+            .border = .thin,
+            .fill = .surface,
+            .radius = .round,
+        });
+        _ = try element.label(ctx, @src(), "save", .{});
+        element.box_end(ctx);
+    }
+};
+
+fn expect_golden(frame_metrics: Metrics, build: anytype, golden: []const u8) !void {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    _ = try renderer.run_frame(ctx, &t, build);
+    try std.testing.expectEqualStrings(golden, t.recorded());
+}
+
+test "ymui frame: a box with a label in cells" {
+    try expect_golden(.cells(20, 5), BoxWithLabel{}, @embedFile("testdata/box_label_cells.txt"));
+}
+
+test "ymui frame: a box with a label in pixels" {
+    const size: metrics.Size = .{ .width = 320, .height = 200 };
+    try expect_golden(.pixels(size, 1), BoxWithLabel{}, @embedFile("testdata/box_label_pixels.txt"));
+}
+
+const ThreeColumns = struct {
+    pub fn run(_: ThreeColumns, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+        for (0..3) |index| {
+            _ = try element.box_begin(ctx, @src(), .{
+                .key = .{ .number = index },
+                .width = .grow,
+                .height = .grow,
+                .fill = .surface,
+            });
+            element.box_end(ctx);
+        }
+        element.box_end(ctx);
+    }
+};
+
+test "ymui frame: rule 1, grow splits in floats and the cell edges meet" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(10, 1));
+    defer t.deinit();
+    const frame = try renderer.run_frame(ctx, &t, ThreeColumns{});
+    try std.testing.expectEqual(3, frame.commands.len);
+    var next_x: i32 = 0;
+    var fractional: u32 = 0;
+    for (frame.commands) |item| {
+        if (item.box.width != @round(item.box.width)) fractional += 1;
+        const cell = cells.round_edges(item.box);
+        try std.testing.expectEqual(next_x, cell.x);
+        next_x = cell.x + cell.width;
+    }
+    try std.testing.expect(fractional > 0);
+    try std.testing.expectEqual(10, next_x);
+    try std.testing.expectEqual(0, ctx.duplicate_ids);
+}
+
+const BorderNoPadding = struct {
+    pub fn run(_: BorderNoPadding, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{ .border = .thin });
+        _ = try element.label(ctx, @src(), "ok", .{});
+        element.box_end(ctx);
+    }
+};
+
+test "ymui frame: rule 2, a bordered box keeps its border width inside" {
+    const cell_metrics: Metrics = .cells(10, 3);
+    try std.testing.expectEqual(1, element.box_padding(&cell_metrics, .none, .thin));
+    try std.testing.expectEqual(2, element.box_padding(&cell_metrics, .lg, .thin));
+    try std.testing.expectEqual(0, element.box_padding(&cell_metrics, .none, .none));
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, cell_metrics);
+    defer t.deinit();
+    const frame = try renderer.run_frame(ctx, &t, BorderNoPadding{});
+    for (frame.commands) |item| {
+        switch (item.kind) {
+            .text => {
+                try std.testing.expectEqual(1, item.box.x);
+                try std.testing.expectEqual(1, item.box.y);
+            },
+            .border => try std.testing.expectEqual(4, item.box.width),
+            else => {},
+        }
+    }
+}
+
+const Wrapped = struct {
+    pub fn run(_: Wrapped, ctx: *Context) Error!void {
+        _ = try element.box_begin(ctx, @src(), .{ .width = .grow });
+        _ = try element.label(ctx, @src(), "ab cd", .{});
+        element.box_end(ctx);
+    }
+};
+
+test "ymui frame: rule 4, text wraps by words with the cell measure" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(3, 4));
+    defer t.deinit();
+    const frame = try renderer.run_frame(ctx, &t, Wrapped{});
+    var lines: [2][]const u8 = undefined;
+    var count: u32 = 0;
+    for (frame.commands) |*item| {
+        switch (item.kind) {
+            .text => |text| {
+                try std.testing.expect(count < lines.len);
+                lines[count] = frame.bytes(text.text);
+                try std.testing.expectEqual(@as(f32, @floatFromInt(count)), item.box.y);
+                count += 1;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(2, count);
+    try std.testing.expectEqualStrings("ab", lines[0]);
+    try std.testing.expectEqualStrings("cd", lines[1]);
+}
+
+const OneButton = struct {
+    clicks: *u32,
+
+    pub fn run(screen: OneButton, ctx: *Context) Error!void {
+        if (try element.button(ctx, @src(), "go", .{})) screen.clicks.* += 1;
+    }
+};
+
+test "ymui frame: rule 5 and G2, a press and its release in one frame are one click, in cells" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 5));
+    defer t.deinit();
+    var clicks: u32 = 0;
+    const screen: OneButton = .{ .clicks = &clicks };
+    // The first frame lays the button out: 2 cells of text, 1 of padding, at 0,0 to 4,3.
+    _ = try renderer.run_frame(ctx, &t, screen);
+    try t.type_char('a');
+    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = .{ .x = 2, .y = 1 } } });
+    try t.type_char('b');
+    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = .{ .x = 3, .y = 2 } } });
+    try t.type_char('c');
+    _ = try renderer.run_frame(ctx, &t, screen);
+    try std.testing.expectEqual(1, clicks);
+    try std.testing.expectEqual(Id.none, ctx.capture);
+    // The keys typed during the click stay for the key map, in their order.
+    var typed: [3]u21 = undefined;
+    var count: u32 = 0;
+    for (ctx.frame_events()) |item| {
+        if (item.handled) continue;
+        typed[count] = item.data.key.codepoint;
+        count += 1;
+    }
+    try std.testing.expectEqual(3, count);
+    try std.testing.expectEqualSlices(u21, &.{ 'a', 'b', 'c' }, &typed);
+    // A click outside the button is no click.
+    try t.click(.{ .x = 10, .y = 4 });
+    _ = try renderer.run_frame(ctx, &t, screen);
+    try std.testing.expectEqual(1, clicks);
+}
+
+test "ymui frame: G2, the match rules" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    const a: Id = @fromBackingInt(1);
+    const b: Id = @fromBackingInt(2);
+    const target: context.Target = .{
+        .id = a,
+        .box = .{ .x = 0, .y = 0, .width = 4, .height = 2 },
+        .clip = .{ .x = 0, .y = 0, .width = 2, .height = 2 },
+    };
+    const inside: metrics.Point = .{ .x = 1, .y = 1 };
+    const press: Event = .{ .data = .{ .mouse = .{ .button = .left, .action = .press, .position = inside } } };
+    try std.testing.expectEqual(context.Match.yes, ctx.match(&press, target));
+    var handled = press;
+    handled.handled = true;
+    try std.testing.expectEqual(context.Match.handled, ctx.match(&handled, target));
+    const key: Event = .{ .data = .{ .key = .{ .code = .enter } } };
+    try std.testing.expectEqual(context.Match.not_focused, ctx.match(&key, target));
+    ctx.focus = a;
+    try std.testing.expectEqual(context.Match.yes, ctx.match(&key, target));
+    const outside: Event = .{ .data = .{ .motion = .{ .position = .{ .x = 9, .y = 9 } } } };
+    try std.testing.expectEqual(context.Match.outside, ctx.match(&outside, target));
+    const clipped: Event = .{ .data = .{ .motion = .{ .position = .{ .x = 3, .y = 1 } } } };
+    try std.testing.expectEqual(context.Match.clipped, ctx.match(&clipped, target));
+    // The holder of the capture gets the pointer outside its box, but not the wheel.
+    ctx.capture = a;
+    try std.testing.expectEqual(context.Match.yes, ctx.match(&outside, target));
+    const wheel: Event = .{ .data = .{ .wheel = .{ .position = .{ .x = 9, .y = 9 }, .delta = .{ .x = 0, .y = 1 } } } };
+    try std.testing.expectEqual(context.Match.outside, ctx.match(&wheel, target));
+    ctx.capture = b;
+    try std.testing.expectEqual(context.Match.captured, ctx.match(&press, target));
+}
+
+const Loop = struct {
+    keyed: bool,
+
+    pub fn run(screen: Loop, ctx: *Context) Error!void {
+        for (0..3) |index| {
+            const key: Key = if (screen.keyed) .{ .number = index } else .none;
+            _ = try element.label(ctx, @src(), "x", .{ .key = key });
+        }
+    }
+};
+
+test "ymui frame: G1, a call in a loop needs a key" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 5));
+    defer t.deinit();
+    _ = try renderer.run_frame(ctx, &t, Loop{ .keyed = false });
+    try std.testing.expectEqual(2, ctx.duplicate_ids);
+    _ = try renderer.run_frame(ctx, &t, Loop{ .keyed = true });
+    try std.testing.expectEqual(0, ctx.duplicate_ids);
+}
+
+const Counter = struct {
+    pub fn run(_: Counter, ctx: *Context) Error!void {
+        const id = try element.box_begin(ctx, @src(), .{});
+        element.box_end(ctx);
+        const steps = try ctx.state(u32, id, 0, 0);
+        if (steps.* < 3) {
+            steps.* += 1;
+            ctx.refresh(@src());
+        }
+    }
+};
+
+test "ymui frame: G5 and G8, a refresh names its source and settle runs until none" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 5));
+    defer t.deinit();
+    const first = try renderer.run_frame(ctx, &t, Counter{});
+    const source = first.refresh.?;
+    try std.testing.expectEqualStrings("run", source.fn_name);
+    try std.testing.expect(std.mem.endsWith(u8, source.file, "frame_test.zig"));
+    // Two more frames step the counter to 3; the next one asks for nothing.
+    try std.testing.expectEqual(3, try t.settle(ctx, Counter{}));
+    try std.testing.expectEqual(1, try t.settle(ctx, BoxWithLabel{}));
+    try std.testing.expectEqual(0, ctx.store.count());
+}
+
+const Forever = struct {
+    pub fn run(_: Forever, ctx: *Context) Error!void {
+        ctx.refresh(@src());
+    }
+};
+
+test "ymui frame: settle stops at its limit" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 5));
+    defer t.deinit();
+    try std.testing.expectError(error.NotSettled, t.settle(ctx, Forever{}));
+}

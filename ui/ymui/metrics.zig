@@ -1,0 +1,144 @@
+//! The units of a frame. Clay has no unit of its own: each renderer gives a Metrics value at the
+//! start of a frame (cells for the TUI, logical pixels for the GUI), and the ui layer turns the
+//! tokens of the elements (spacing, borders, radius) into numbers with it. Screens and
+//! components use the tokens only.
+
+const std = @import("std");
+const event = @import("event.zig");
+
+pub const Unit = enum(u8) { cell, pixel };
+
+/// The spacing scale.
+pub const Space = enum(u8) { none, xs, sm, md, lg, xl };
+
+/// A border: none, a thin line, or the focus ring.
+pub const BorderKind = enum(u8) { none, thin, focus };
+
+/// Corners: square, or round (╭ ╮ ╰ ╯ in cells).
+pub const Radius = enum(u8) { none, round };
+
+/// The text role picks a font in pixels and SGR attributes in cells.
+pub const TextRole = enum(u8) { ui, mono, small, bold, h1, h2, h3 };
+
+pub const Modifiers = packed struct(u8) {
+    bold: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    strike: bool = false,
+    _padding: u4 = 0,
+};
+
+pub const Point = event.Point;
+pub const Size = event.Size;
+
+pub const Rect = struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    width: f32 = 0,
+    height: f32 = 0,
+
+    /// The left and top edges are in the box, the right and bottom edges are not.
+    pub fn contains(rect: Rect, point: Point) bool {
+        if (point.x < rect.x) return false;
+        if (point.y < rect.y) return false;
+        if (point.x >= rect.x + rect.width) return false;
+        return point.y < rect.y + rect.height;
+    }
+
+    pub fn center(rect: Rect) Point {
+        return .{ .x = rect.x + rect.width / 2, .y = rect.y + rect.height / 2 };
+    }
+};
+
+/// What a renderer can do beyond the required calls (its `support_*` declarations).
+pub const Support = packed struct(u8) {
+    mouse: bool = false,
+    hover: bool = false,
+    overlay_color: bool = false,
+    images: bool = false,
+    ime_rect: bool = false,
+    open_url: bool = false,
+    accessibility: bool = false,
+    _padding: u1 = 0,
+};
+
+pub const Metrics = struct {
+    unit: Unit,
+    /// The layout area of the frame, in the unit.
+    size: Size,
+    spacing: std.EnumArray(Space, u16),
+    borders: std.EnumArray(BorderKind, u16),
+    radii: std.EnumArray(Radius, f32),
+    /// One text line in the unit: the step of one wheel line.
+    line: f32,
+
+    /// A terminal of `columns` × `rows` cells.
+    pub fn cells(columns: u16, rows: u16) Metrics {
+        return .{
+            .unit = .cell,
+            .size = .{ .width = @floatFromInt(columns), .height = @floatFromInt(rows) },
+            .spacing = .init(.{ .none = 0, .xs = 0, .sm = 1, .md = 1, .lg = 2, .xl = 3 }),
+            .borders = .init(.{ .none = 0, .thin = 1, .focus = 1 }),
+            .radii = .init(.{ .none = 0, .round = 1 }),
+            .line = 1,
+        };
+    }
+
+    /// A window of `size` logical pixels at the UI `scale`.
+    pub fn pixels(size: Size, scale: f32) Metrics {
+        std.debug.assert(scale > 0);
+        const base = [_]f32{ 0, 2, 4, 8, 12, 16 };
+        var spacing: std.EnumArray(Space, u16) = .initFill(0);
+        for (std.enums.values(Space), base) |token, value| {
+            spacing.set(token, @intFromFloat(@round(value * scale)));
+        }
+        return .{
+            .unit = .pixel,
+            .size = size,
+            .spacing = spacing,
+            .borders = .init(.{ .none = 0, .thin = 1, .focus = 2 }),
+            .radii = .init(.{ .none = 0, .round = 6 * scale }),
+            .line = 20 * scale,
+        };
+    }
+
+    pub fn space(metrics: *const Metrics, token: Space) u16 {
+        return metrics.spacing.get(token);
+    }
+
+    pub fn border(metrics: *const Metrics, kind: BorderKind) u16 {
+        return metrics.borders.get(kind);
+    }
+
+    pub fn radius(metrics: *const Metrics, token: Radius) f32 {
+        return metrics.radii.get(token);
+    }
+};
+
+test "ymui metrics: the cell and pixel scales" {
+    const cells = Metrics.cells(80, 24);
+    try std.testing.expectEqual(Unit.cell, cells.unit);
+    try std.testing.expectEqual(80, cells.size.width);
+    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3 };
+    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16 };
+    const pixels = Metrics.pixels(.{ .width = 800, .height = 600 }, 1);
+    const doubled = Metrics.pixels(.{ .width = 800, .height = 600 }, 2);
+    for (std.enums.values(Space), cell_steps, pixel_steps) |token, cell_step, pixel_step| {
+        try std.testing.expectEqual(cell_step, cells.space(token));
+        try std.testing.expectEqual(pixel_step, pixels.space(token));
+        try std.testing.expectEqual(pixel_step * 2, doubled.space(token));
+    }
+    try std.testing.expectEqual(1, cells.border(.thin));
+    try std.testing.expectEqual(1, cells.border(.focus));
+    try std.testing.expectEqual(2, pixels.border(.focus));
+    try std.testing.expectEqual(1, cells.line);
+}
+
+test "ymui metrics: a rect holds its left and top edges only" {
+    const rect: Rect = .{ .x = 1, .y = 1, .width = 2, .height = 2 };
+    try std.testing.expect(rect.contains(.{ .x = 1, .y = 1 }));
+    try std.testing.expect(rect.contains(.{ .x = 2.5, .y = 2.5 }));
+    try std.testing.expect(!rect.contains(.{ .x = 3, .y = 1 }));
+    try std.testing.expect(!rect.contains(.{ .x = 1, .y = 3 }));
+    try std.testing.expect(!rect.contains(.{ .x = 0.5, .y = 1 }));
+}

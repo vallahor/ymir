@@ -126,7 +126,8 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run ymir-server").dependOn(&run_cmd.step);
 
     const server_tests = b.addTest(.{ .root_module = server_test, .filters = test_filters });
-    b.step("test", "Run the tests").dependOn(&b.addRunArtifact(server_tests).step);
+    const test_step = b.step("test", "Run the tests");
+    test_step.dependOn(&b.addRunArtifact(server_tests).step);
 
     // The project scripts run on the binary just built, from the repository root, on every OS.
     const conformance = script_step(b, exe, "tools/conformance.lua");
@@ -164,6 +165,45 @@ pub fn build(b: *std.Build) void {
     const check = b.step("check", "Type check the server and its tests");
     check.dependOn(&check_exe.step);
     check.dependOn(&check_tests.step);
+
+    add_ui(b, target, optimize, test_filters, test_step, check);
+}
+
+/// The ui layer (`ui/ymui`). It never imports server code: a client talks to the server only
+/// through the wire. `zig build ui_test` runs its tests, and `zig build test` runs them too.
+fn add_ui(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    test_filters: []const []const u8,
+    test_step: *std.Build.Step,
+    check: *std.Build.Step,
+) void {
+    const ymui = b.addModule("ymui", .{
+        .root_source_file = b.path("ui/ymui/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    link_clay(b, ymui, target);
+    const ui_test = b.step("ui_test", "Run the tests of the ui layer");
+    test_step.dependOn(ui_test);
+    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ymui, .filters = test_filters })).step);
+    check.dependOn(&b.addTest(.{ .root_module = ymui }).step);
+}
+
+/// Clay (layout) from its C source, pinned by its build.zig.zon hash. Its licence (zlib) goes
+/// with the installed files.
+fn link_clay(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    // The archive keeps its top folder.
+    const source_dir = "clay-e6cc36941ab2af5d81107617039d6f527a1c660b";
+    const source = b.dependency("clay", .{});
+    const library = c_library(b, target, "clay");
+    library.root_module.addIncludePath(source.path(source_dir));
+    library.root_module.addCSourceFile(.{ .file = b.path("ui/ymui/clay.c"), .flags = &.{"-std=c11"} });
+    module.linkLibrary(library);
+    const licence = b.addInstallFile(source.path(source_dir ++ "/LICENSE.md"), "share/licenses/clay/LICENSE.md");
+    b.getInstallStep().dependOn(&licence.step);
 }
 
 /// The fixture paths of `test_options`: binaries and libraries the tests start or load.

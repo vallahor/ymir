@@ -49,6 +49,10 @@
             .url = "https://static.crates.io/crates/tree-sitter/tree-sitter-0.27.1.crate",
             .hash = "N-V-__8AALOwEQD2qyW5NVHOztOmKXPWlltSPpQ-c9XwtINF",
         },
+        .clay = .{
+            .url = "https://github.com/nicbarker/clay/archive/e6cc36941ab2af5d81107617039d6f527a1c660b.tar.gz",
+            .hash = "N-V-__8AAJD1dwDYq6nDRT3OVPsNBaP4-T7QNHcaSEBZmzwJ",
+        },
         .grammar_zig = .{
             .url = "https://static.crates.io/crates/tree-sitter-zig/tree-sitter-zig-1.1.2.crate",
             .hash = "N-V-__8AAPIxXQAiBF4ZuU8WhivjhYqZTSEmksWrzRQWd30R",
@@ -58,5 +62,6 @@
         "build.zig",
         "build.zig.zon",
         "server",
+        "ui",
     },
 }
