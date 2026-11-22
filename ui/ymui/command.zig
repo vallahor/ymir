@@ -260,9 +260,8 @@ pub const Icon = enum(u8) {
 
 pub const FileIcon = @import("file_icon.zig").FileIcon;
 
-/// What an element is to a screen reader. The accessible name of an element is the text of
-/// the labels in its box; a box with no semantic is a part of the layout only.
-pub const Semantic = enum(u8) { none, button, toggle, list_item, segmented, text_field };
+/// Layout and decoration need no accessibility node. Named groups and text do.
+pub const Semantic = enum(u8) { none, button, toggle, list_item, segmented, text_field, group, text, link, choice };
 
 /// A complete label reserves whole device pixels. Adjacent spans use fractional
 /// advances so a color or emphasis change does not move the rest of the line.
@@ -275,6 +274,8 @@ pub const BottomJoin = enum(u8) { none, curved, flush_left };
 pub const UserData = struct {
     id: Id = .none,
     semantic: Semantic = .none,
+    label: Span = .empty,
+    states: style.States = .{},
     role: metrics.TextRole = .ui,
     mods: metrics.Modifiers = .{},
     /// The text color of a text; the fill of a box.

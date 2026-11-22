@@ -105,7 +105,7 @@ pub fn layer_begin(ctx: *Context, src: SourceLocation, options: LayerOptions) Er
         var declaration = element.box_declaration(ctx, options.card);
         declaration.floating = floating;
         const tag = try ctx.add_tag(id, options.card.tag);
-        try ctx.open(id, declaration, card_data(options.card, tag));
+        try ctx.open(id, declaration, card_data(options.card, tag, try ctx.add_text(options.card.accessible_label)));
         try ctx.layer_push(options.layer, id, 1, trap);
         return id;
     }
@@ -148,12 +148,15 @@ pub fn layer_end(ctx: *Context) void {
     ctx.layer_pop();
 }
 
-fn card_data(options: element.BoxOptions, tag: @import("event.zig").Span) @import("command.zig").UserData {
+fn card_data(options: element.BoxOptions, tag: @import("event.zig").Span, label: @import("event.zig").Span) @import("command.zig").UserData {
     return .{
         .color = options.fill,
         .border_color = options.border_color,
         .border = options.border,
         .radius = options.radius,
         .tag = tag,
+        .semantic = options.semantic,
+        .states = options.states,
+        .label = label,
     };
 }

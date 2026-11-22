@@ -388,7 +388,7 @@ fn worker_menu(
     pinned: bool,
 ) Error!bool {
     if (hit.target) |target| for (ctx.frame_events()) |*event| {
-        if (event.data != .mouse or ctx.match(event, target) != .yes) continue;
+        if (event.data != .mouse or ctx.match(event, target, @src()) != .yes) continue;
         const mouse = event.data.mouse;
         if (mouse.button != .right or mouse.action != .press) continue;
         ctx.handle(event, @src());

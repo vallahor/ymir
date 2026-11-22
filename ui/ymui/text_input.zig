@@ -139,6 +139,7 @@ pub const EnterKey = enum(u8) {
 };
 
 pub const InputOptions = struct {
+    accessible_label: ?[]const u8 = null,
     key: Key = .none,
     tag: []const u8 = "",
     role: metrics.TextRole = .ui,
@@ -279,6 +280,8 @@ pub fn text_input(
     const box: element.BoxOptions = .{
         .tag = options.tag,
         .semantic = .text_field,
+        .states = resolved.states,
+        .accessible_label = options.accessible_label orelse options.placeholder,
         .direction = .column,
         .padding = if (options.embedded) .none else .xs,
         .width = options.width,
@@ -558,7 +561,7 @@ fn pointer(
         switch (event.data) {
             .mouse => |mouse| {
                 if (mouse.button != .left) continue;
-                if (ctx.match(event, target) != .yes) continue;
+                if (ctx.match(event, target, @src()) != .yes) continue;
                 ctx.handle(event, src);
                 switch (mouse.action) {
                     .press => {
@@ -571,7 +574,7 @@ fn pointer(
             },
             .motion => |motion| {
                 if (ctx.capture != target.id) continue;
-                if (ctx.match(event, target) != .yes) continue;
+                if (ctx.match(event, target, @src()) != .yes) continue;
                 ctx.handle(event, src);
                 edit.caret = byte_at(ctx, text, edit.*, origin, line_height, role, motion.position);
             },
