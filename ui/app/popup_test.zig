@@ -324,7 +324,7 @@ test "app themes: /theme shows the chip and the placeholder; the filter keeps na
     // cursor.
     var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
     const listed = app.palette.rows(&app.status, &buffer);
-    try testing.expectEqual(2, listed.len);
+    try testing.expectEqual(std.enums.values(ymui.themes.ThemeId).len - 1, listed.len);
     try testing.expectEqualStrings("Targino", listed[0].label);
     try testing.expectEqualStrings("Catppuccin Mocha", listed[1].label);
     try testing.expect(!listed[0].marked);

@@ -194,6 +194,26 @@ test "tui theme: the terminal preset frames have only the terminal's own colors"
     try testing.expect(reverse);
 }
 
+test "tui theme: a light preset keeps its text apart from its canvas at 16 colors" {
+    for (std.enums.values(ymui.themes.ThemeId)) |id| {
+        const chosen = ymui.themes.preset(id);
+        if (chosen.tone != .light) continue;
+        errdefer std.debug.print("{t}\n", .{id});
+        const colors = chosen.colors;
+        const canvas = base_16(colors.get(.background));
+        try testing.expect(canvas != base_16(colors.get(.text)));
+        try testing.expect(canvas != base_16(colors.get(.muted)));
+        try testing.expect(canvas != base_16(colors.get(.strong)));
+    }
+}
+
+/// The base color of 16 that a color of a theme falls to.
+fn base_16(color: ymui.command.Rgba) u8 {
+    const resolved = diff.resolve_color(.rgb(color.r, color.g, color.b), .palette_16);
+    std.debug.assert(resolved.kind == .palette);
+    return resolved.r;
+}
+
 test "tui depth: the app frames at truecolor" {
     const golden = try expect_frame("app_truecolor.txt", .truecolor);
     try testing.expect(std.mem.find(u8, golden, "38;2;") != null);

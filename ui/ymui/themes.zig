@@ -23,6 +23,9 @@ pub const ThemeId = enum(u8) {
     terminal,
     targino,
     catppuccin_mocha,
+    catppuccin_macchiato,
+    catppuccin_frappe,
+    catppuccin_latte,
 };
 
 /// A dark theme has light text on a dark canvas; a light theme the reverse.
@@ -77,6 +80,9 @@ pub const PRESETS: std.EnumArray(ThemeId, Preset) = .init(.{
     .terminal = TERMINAL,
     .targino = TARGINO,
     .catppuccin_mocha = catppuccin(CATPPUCCIN_MOCHA, "Catppuccin Mocha", .dark),
+    .catppuccin_macchiato = catppuccin(CATPPUCCIN_MACCHIATO, "Catppuccin Macchiato", .dark),
+    .catppuccin_frappe = catppuccin(CATPPUCCIN_FRAPPE, "Catppuccin Frappé", .dark),
+    .catppuccin_latte = catppuccin(CATPPUCCIN_LATTE, "Catppuccin Latte", .light),
 });
 
 pub fn preset(id: ThemeId) *const Preset {
@@ -240,14 +246,13 @@ pub const CatppuccinPalette = struct {
     overlay1: Rgba,
     overlay0: Rgba,
     surface1: Rgba,
-    surface0: Rgba,
     base: Rgba,
     mantle: Rgba,
     crust: Rgba,
 };
 
 /// Catppuccin (MIT): https://github.com/catppuccin/palette/blob/
-/// 07d02aa110ef9eb7e7427afca5c73ba9cf7f8ebd/palette.json (v1.8.0).
+/// 07d02aa110ef9eb7e7427afca5c73ba9cf7f8ebd/palette.json (v1.8.0), the four flavors.
 const CATPPUCCIN_MOCHA: CatppuccinPalette = .{
     .rosewater = hex("#f5e0dc"),
     .mauve = hex("#cba6f7"),
@@ -263,10 +268,69 @@ const CATPPUCCIN_MOCHA: CatppuccinPalette = .{
     .overlay1 = hex("#7f849c"),
     .overlay0 = hex("#6c7086"),
     .surface1 = hex("#45475a"),
-    .surface0 = hex("#313244"),
     .base = hex("#1e1e2e"),
     .mantle = hex("#181825"),
     .crust = hex("#11111b"),
+};
+
+const CATPPUCCIN_MACCHIATO: CatppuccinPalette = .{
+    .rosewater = hex("#f4dbd6"),
+    .mauve = hex("#c6a0f6"),
+    .red = hex("#ed8796"),
+    .peach = hex("#f5a97f"),
+    .yellow = hex("#eed49f"),
+    .green = hex("#a6da95"),
+    .blue = hex("#8aadf4"),
+    .lavender = hex("#b7bdf8"),
+    .text = hex("#cad3f5"),
+    .subtext0 = hex("#a5adcb"),
+    .overlay2 = hex("#939ab7"),
+    .overlay1 = hex("#8087a2"),
+    .overlay0 = hex("#6e738d"),
+    .surface1 = hex("#494d64"),
+    .base = hex("#24273a"),
+    .mantle = hex("#1e2030"),
+    .crust = hex("#181926"),
+};
+
+const CATPPUCCIN_FRAPPE: CatppuccinPalette = .{
+    .rosewater = hex("#f2d5cf"),
+    .mauve = hex("#ca9ee6"),
+    .red = hex("#e78284"),
+    .peach = hex("#ef9f76"),
+    .yellow = hex("#e5c890"),
+    .green = hex("#a6d189"),
+    .blue = hex("#8caaee"),
+    .lavender = hex("#babbf1"),
+    .text = hex("#c6d0f5"),
+    .subtext0 = hex("#a5adce"),
+    .overlay2 = hex("#949cbb"),
+    .overlay1 = hex("#838ba7"),
+    .overlay0 = hex("#737994"),
+    .surface1 = hex("#51576d"),
+    .base = hex("#303446"),
+    .mantle = hex("#292c3c"),
+    .crust = hex("#232634"),
+};
+
+const CATPPUCCIN_LATTE: CatppuccinPalette = .{
+    .rosewater = hex("#dc8a78"),
+    .mauve = hex("#8839ef"),
+    .red = hex("#d20f39"),
+    .peach = hex("#fe640b"),
+    .yellow = hex("#df8e1d"),
+    .green = hex("#40a02b"),
+    .blue = hex("#1e66f5"),
+    .lavender = hex("#7287fd"),
+    .text = hex("#4c4f69"),
+    .subtext0 = hex("#6c6f85"),
+    .overlay2 = hex("#7c7f93"),
+    .overlay1 = hex("#8c8fa1"),
+    .overlay0 = hex("#9ca0b0"),
+    .surface1 = hex("#bcc0cc"),
+    .base = hex("#eff1f5"),
+    .mantle = hex("#e6e9ef"),
+    .crust = hex("#dce0e8"),
 };
 
 /// The Catppuccin rule, from its style guide (docs/style-guide.md of catppuccin/catppuccin):
@@ -275,9 +339,10 @@ const CATPPUCCIN_MOCHA: CatppuccinPalette = .{
 /// active border `lavender`, the cursor `rosewater`, success `green`, warnings `yellow`,
 /// errors `red`, the selection `overlay2` at 25 % (the guide: 20 to 30 %), the scrim
 /// `crust`. The code: keywords `mauve`, strings `green`, numbers and constants `peach`, types
-/// `yellow`, functions `blue`, comments and punctuation `overlay2`. The selected text of an
-/// input is `overlay2` at 40 %, the diff fills `green` and `red` at 15 %: the guide has no
-/// value for them.
+/// `yellow`, functions `blue`, comments and punctuation `overlay2`. The guide has no value for
+/// the hover fill, the selected text of an input and the diff fills: they are `overlay2` at
+/// 10 % (below the selection, so the two stay apart in Latte too), `overlay2` at 40 %, and
+/// `green` and `red` at 15 %.
 fn catppuccin(palette: CatppuccinPalette, name: []const u8, tone: Tone) Preset {
     return .{
         .name = name,
@@ -299,7 +364,7 @@ fn catppuccin(palette: CatppuccinPalette, name: []const u8, tone: Tone) Preset {
             .text_selection = mix(palette.base, palette.overlay2, 40),
             .diff_add = mix(palette.base, palette.green, 15),
             .diff_remove = mix(palette.base, palette.red, 15),
-            .hover = palette.surface0,
+            .hover = mix(palette.base, palette.overlay2, 10),
             .strong = palette.rosewater,
             .faint = palette.overlay1,
             .scrim = with_alpha(palette.crust, 0xa0),

@@ -132,7 +132,14 @@ pub const SESSION_START_VALUES = [_][]const u8{ "launch_folder", "git_root" };
 pub const SEARCH_VALUES = [_][]const u8{ "fff", "rg", "builtin" };
 /// The ids of the theme presets of the clients (`ThemeId` in ui/ymui/themes.zig, in its order).
 /// A client that does not know a stored id shows its default theme and a note.
-pub const THEME_VALUES = [_][]const u8{ "terminal", "targino", "catppuccin_mocha" };
+pub const THEME_VALUES = [_][]const u8{
+    "terminal",
+    "targino",
+    "catppuccin_mocha",
+    "catppuccin_macchiato",
+    "catppuccin_frappe",
+    "catppuccin_latte",
+};
 
 /// Keys that no layer may set any more: they are not merged and a write of them is refused.
 pub const REMOVED = [_][]const u8{"workers_budget"};
