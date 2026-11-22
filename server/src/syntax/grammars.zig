@@ -6,11 +6,12 @@ const ts = @import("ts.zig");
 const DefKind = @import("../scout/finder.zig").DefKind;
 
 /// The grammars compiled into the binary. build.zig lists the same ids (`BUILTIN_GRAMMARS`).
-pub const Builtin = enum { lua, go, rust, cpp, java, csharp, ruby, php, zig, yaml };
+pub const Builtin = enum { lua, go, rust, cpp, java, csharp, ruby, php, zig, yaml, odin };
 
 /// The grammars ymir downloads and compiles when a file needs one.
 pub const Download = enum { c, python, javascript, json };
 
+extern fn tree_sitter_odin() *const ts.Language;
 extern fn tree_sitter_lua() *const ts.Language;
 extern fn tree_sitter_go() *const ts.Language;
 extern fn tree_sitter_rust() *const ts.Language;
@@ -32,12 +33,19 @@ pub const BuiltinEntry = struct {
     /// The outline query (Zed's `outline.scm` captures: @item, @name, @context).
     outline: []const u8,
     extensions: []const []const u8,
-    /// The package's `queries/highlights.scm` (build.zig embeds it as `<dependency>_highlights`).
+    /// The pinned highlight query (build.zig embeds it as `<dependency>_highlights`).
     highlights: []const u8,
     precedence: Precedence = .first,
 };
 
 pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
+    .odin = .{
+        .language = tree_sitter_odin,
+        .outline = @embedFile("queries/odin/outline.scm"),
+        .extensions = &.{"odin"},
+        .highlights = @embedFile("grammar_odin_highlights"),
+        .precedence = .last,
+    },
     .lua = .{
         .language = tree_sitter_lua,
         .outline = @embedFile("queries/lua/outline.scm"),
@@ -111,6 +119,16 @@ pub const MANIFEST = [_]ManifestEntry{
     .{ .package = "tree_sitter", .path = "src/lib.c", .sha256 = "a9830f5a1e72db564afef45f690510cf0aa751075ed855789e26c9f25f087b80" },
     .{ .package = "grammar_lua", .path = "src/parser.c", .sha256 = "933206d96a78f7785c13b2600182f1527dcd755c200b1271bb5bc4d8da4b17b3" },
     .{ .package = "grammar_lua", .path = "src/scanner.c", .sha256 = "35bbd630b5a7421d46d2e91185eeea09bf78565d44cb676b63ca20d0f1b54bbd" },
+    .{
+        .package = "grammar_odin",
+        .path = "src/parser.c",
+        .sha256 = "f868d2f5d30ce78764b9476a76f07be4d425cb2ac9740c7bde84501281adc332",
+    },
+    .{
+        .package = "grammar_odin",
+        .path = "src/scanner.c",
+        .sha256 = "e342d07d3e35c3865a6bda0587f3a3b46a7b2411fd93cbee01dc40ab7631c93b",
+    },
     .{ .package = "grammar_go", .path = "src/parser.c", .sha256 = "3dbf6ed1238b5dfcf2be4d2f2d4cb27a14d34f34d7784eccccbfd532fd4a6d85" },
     .{ .package = "grammar_rust", .path = "src/parser.c", .sha256 = "9602518f9e57919910bf0e777e52f6bfc9325d4c182e998bdb4efd5682b76e4a" },
     .{ .package = "grammar_rust", .path = "src/scanner.c", .sha256 = "9609a2f92dbb7c32bc056fd8fb94e5478428f04496696aa08b048a9b66caf283" },
@@ -397,7 +415,7 @@ const testing = std.testing;
 test "syntax grammars: ids, extensions and node kinds" {
     try testing.expectEqual(Known{ .builtin = .rust }, known_of_extension("rs").?);
     try testing.expectEqual(Known{ .download = .python }, known_of_extension("py").?);
-    try testing.expectEqual(@as(?Known, null), known_of_extension("odin"));
+    try testing.expectEqual(Known{ .builtin = .odin }, known_of_extension("odin").?);
     try testing.expectEqual(Known{ .download = .c }, known_of_extension("H").?);
     try testing.expectEqual(@as(?Known, null), known_of_extension("a_very_long_extension_name"));
     // Each extension of a grammar maps back to it.

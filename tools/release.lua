@@ -49,6 +49,8 @@ local LICENSES = {
   { name = "tree-sitter", package = "tree_sitter", file = "LICENSE", into = { SERVER } },
   { name = "tree-sitter-icu", package = "tree_sitter", file = "src/unicode/LICENSE", into = { SERVER } },
   { name = "tree-sitter-lua", package = "grammar_lua", file = "LICENSE.md", into = { SERVER } },
+  { name = "tree-sitter-d2ca8efb", package = "grammar_odin", file = "LICENSE", into = { SERVER } },
+  { name = "zed-queries-d2ca8efb", repo = "server/src/syntax/queries/odin/LICENSE-zed", into = { SERVER } },
   { name = "tree-sitter-go", package = "grammar_go", file = "LICENSE", into = { SERVER } },
   { name = "tree-sitter-rust", package = "grammar_rust", file = "LICENSE", into = { SERVER } },
   { name = "tree-sitter-cpp", package = "grammar_cpp", file = "LICENSE", into = { SERVER } },

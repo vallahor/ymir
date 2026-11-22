@@ -1437,8 +1437,8 @@ test "runner: highlight: a streaming message gets item.updated spans at most eve
             .args = "{\"code\":\"local x = 1\"}",
         } },
         .{ .tool_end = .{ .call_id = "c1", .output = "done" } },
-        .{ .tool_start = .{ .call_id = "c2", .name = "read", .args = "{\"path\":\"a.odin\"}" } },
-        .{ .tool_end = .{ .call_id = "c2", .output = "path: a.odin\n  1\tx :: 1\n" } },
+        .{ .tool_start = .{ .call_id = "c2", .name = "read", .args = "{\"path\":\"a.unknown\"}" } },
+        .{ .tool_end = .{ .call_id = "c2", .output = "path: a.unknown\n  1\tx :: 1\n" } },
         .message_start,
         // 40 ms apart: the highlights are due at the first delta and at the fourth.
         .{ .delta = "```lua\nlocal a\n" },
@@ -1466,7 +1466,7 @@ test "runner: highlight: a streaming message gets item.updated spans at most eve
     try run_turn(&runner);
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
-    // The script's started and completed items colour its code; the .odin read has no grammar.
+    // The script's started and completed items colour its code; the .unknown read has no grammar.
     try testing.expectEqual(
         @as(usize, 2),
         count(

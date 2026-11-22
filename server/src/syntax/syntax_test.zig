@@ -76,6 +76,15 @@ test "syntax builtin zig: a struct constant is a struct" {
     try expect_def(.zig, "const Point = struct {\n    x: u32,\n};\n", .{ .name = "Point", .kind = .@"struct", .first = 1, .last = 3 });
 }
 
+test "syntax builtin odin: a procedure" {
+    try expect_def(.odin, "package x\nfoo :: proc() {}\n", .{
+        .name = "foo",
+        .kind = .function,
+        .first = 2,
+        .last = 2,
+    });
+}
+
 test "syntax builtin yaml: a key" {
     try expect_def(.yaml, "server:\n  port: 8080\n", .{ .name = "port", .kind = .section, .first = 2, .last = 2 });
 }
@@ -139,12 +148,13 @@ test "syntax finder: a language with no grammar gets the line finder's definitio
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const source = "package p\ntarget :: proc() -> int {\n\treturn 1\n}\n";
+    const source = "function target(): number {\n    return 1;\n}\n";
     var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     var lines: line_finder.LineFinder = .{};
-    const from_tree = (try finder_state.finder().defs(arena, "a/p.odin", source)).?;
-    const from_lines = (try lines.finder().defs(arena, "a/p.odin", source)).?;
+    const from_tree = (try finder_state.finder().defs(arena, "a/p.ts", source)).?;
+    const from_lines = (try lines.finder().defs(arena, "a/p.ts", source)).?;
+    try testing.expect(from_lines.len > 0);
     try testing.expectEqualDeep(from_lines, from_tree);
 }
 
@@ -410,7 +420,7 @@ test "syntax store: only an installed grammar with an outline query counts as in
     try testing.expect(fixture.store.has_installed("json"));
     try testing.expectEqual(@as(u32, 0), network.fetches);
     // No grammar at all: no.
-    try testing.expect(!fixture.store.has_installed("odin"));
+    try testing.expect(!fixture.store.has_installed("nim"));
 }
 
 test "syntax census: the status of each language: built in, installed, a user grammar, missing, unknown" {
@@ -423,7 +433,7 @@ test "syntax census: the status of each language: built in, installed, a user gr
     var fixture: StoreFixture = undefined;
     try fixture.init_with(arena, network.network(), compiler.compiler(), false);
     defer fixture.deinit();
-    // The json library is in the store; the user brings an odin grammar with its own query.
+    // The json library is in the store; the user brings a nim grammar with its own query.
     const library = try std.fs.path.join(arena, &.{
         fixture.root,
         "json",
@@ -432,11 +442,11 @@ test "syntax census: the status of each language: built in, installed, a user gr
     });
     try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(library).?);
     try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = library, .data = "" });
-    const local = try std.fs.path.join(arena, &.{ fixture.root, "odin", "local" });
+    const local = try std.fs.path.join(arena, &.{ fixture.root, "nim", "local" });
     try Io.Dir.cwd().createDirPath(testing.io, try std.fs.path.join(arena, &.{ local, "queries" }));
     try Io.Dir.cwd().writeFile(testing.io, .{
         .sub_path = try std.fs.path.join(arena, &.{ local, "meta.json" }),
-        .data = "{\"extensions\":[\"odin\"]}",
+        .data = "{\"extensions\":[\"nim\"]}",
     });
     try Io.Dir.cwd().writeFile(testing.io, .{
         .sub_path = try std.fs.path.join(arena, &.{ local, "queries", "outline.scm" }),
@@ -453,7 +463,7 @@ test "syntax census: the status of each language: built in, installed, a user gr
     });
     const counted = try census.count(
         arena,
-        &.{ "a.zig", "b.json", "c.json", "d.c", "e.h", "f.odin", "g.md" },
+        &.{ "a.zig", "b.json", "c.json", "d.c", "e.h", "f.nim", "g.md" },
     );
     census.classify(counted.languages, &fixture.store);
     const expected = [_]struct { []const u8, census.Status, u32 }{
@@ -461,7 +471,7 @@ test "syntax census: the status of each language: built in, installed, a user gr
         .{ "json", .installed, 2 },
         .{ "zig", .builtin, 1 },
         .{ "md", .unknown, 1 },
-        .{ "odin", .installed, 1 },
+        .{ "nim", .installed, 1 },
     };
     try testing.expectEqual(expected.len, counted.languages.len);
     for (expected) |want| {
@@ -737,6 +747,7 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
     // query is cached.
     const SAMPLES = std.EnumArray(grammars.Builtin, []const u8).init(.{
         .lua = "local x = 1\nfunction M.greet(name)\n  return name\nend\n",
+        .odin = "package x\nfoo :: proc() {}\n",
         .go = "package main\n\nfunc (s *S) Run() {\n}\n",
         .rust = "fn run() {}\n\nstruct Point {\n    x: u32,\n}\n",
         .cpp = "int run() { return 0; }\nclass Point {\n  int x;\n};\n",
