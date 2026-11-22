@@ -48,6 +48,11 @@ const Tui = struct {
     /// `tui_path`: the ymir-tui binary; it starts the server next to it when no host listens.
     /// `state_dir`: its YMIR_STATE_DIR, where it looks for the host's socket.
     fn start(pty: *const Pty, fixture: *const Fixture, tui_path: []const u8, state_dir: []const u8, hangup: Hangup) !Tui {
+        return start_in(pty, fixture, tui_path, state_dir, hangup, null);
+    }
+
+    /// `folder`: the argument FOLDER of ymir-tui; null: none, the project is the working folder.
+    fn start_in(pty: *const Pty, fixture: *const Fixture, tui_path: []const u8, state_dir: []const u8, hangup: Hangup, folder: ?[]const u8) !Tui {
         // The child gets everything ready before the fork: after it, the child calls only
         // async-signal-safe functions, then exec.
         var tui_buffer: [PATH_BYTES_MAX]u8 = undefined;
@@ -60,7 +65,9 @@ const Tui = struct {
         const home = try std.mem.printSentinel(&home_buffer, "HOME={s}/h", .{fixture.root()}, 0);
         var state_buffer: [PATH_BYTES_MAX]u8 = undefined;
         const state = try std.mem.printSentinel(&state_buffer, "YMIR_STATE_DIR={s}", .{state_dir}, 0);
-        const argv = [_:null]?[*:0]const u8{program.ptr};
+        var folder_buffer: [PATH_BYTES_MAX]u8 = undefined;
+        const folder_z: ?[*:0]const u8 = if (folder) |text| (try std.mem.printSentinel(&folder_buffer, "{s}", .{text}, 0)).ptr else null;
+        const argv = [_:null]?[*:0]const u8{ program.ptr, folder_z };
         const envp = [_:null]?[*:0]const u8{ home.ptr, state.ptr, "PATH=/usr/bin:/bin", "TERM=xterm-256color" };
         const terminal = pty.path();
         const pid = c.fork();
@@ -537,4 +544,142 @@ test "tui app: Escape interrupts a running turn" {
         break;
     } else return error.TurnNotCompleted;
     try run.quit();
+}
+
+/// One ymir-tui on a terminal of its own, against the fixture's host. It does not move after
+/// `start`: the stream points into the screen.
+const Side = struct {
+    pty: Pty = undefined,
+    screen: Screen = undefined,
+    stream: @TypeOf(@as(*vt.Terminal, undefined).vtStream()) = undefined,
+    tui: Tui = undefined,
+
+    fn start(side: *Side, fixture: *const Fixture, folder: ?[]const u8) !void {
+        const gpa = testing.allocator;
+        try side.pty.open(COLUMNS, ROWS);
+        errdefer side.pty.close();
+        side.screen = .{ .terminal = try .init(testing.io, gpa, .{ .cols = COLUMNS, .rows = ROWS }) };
+        errdefer side.screen.terminal.deinit(gpa);
+        side.stream = side.screen.terminal.vtStream();
+        errdefer side.stream.deinit();
+        side.tui = try .start_in(&side.pty, fixture, test_options.ymir_tui, fixture.root(), .default, folder);
+    }
+
+    fn stop(side: *Side) void {
+        side.tui.stop();
+        side.stream.deinit();
+        side.screen.terminal.deinit(testing.allocator);
+        side.pty.close();
+    }
+
+    fn wait_for(side: *Side, needle: []const u8) !void {
+        try side.screen.wait_for_text(&side.stream, &side.pty, &side.tui, needle);
+    }
+
+    fn write(side: *Side, bytes: []const u8) !void {
+        try write_all(side.pty.master, bytes);
+    }
+
+    /// Waits for the end; the screen keeps what ymir-tui wrote before it.
+    fn wait_end(side: *Side) !std.process.Child.Term {
+        try side.screen.wait_end(&side.stream, &side.pty, &side.tui);
+        return side.tui.term();
+    }
+
+    fn shows(side: *Side, needle: []const u8) !bool {
+        const text = try side.screen.terminal.plainString(testing.allocator);
+        defer testing.allocator.free(text);
+        return std.mem.find(u8, text, needle) != null;
+    }
+
+    /// Ctrl+C ends ymir-tui with exit 0.
+    fn quit(side: *Side) !void {
+        try side.write("\x03");
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try side.wait_end());
+    }
+};
+
+test "tui app: two ymir-tui for two folders on one host; FOLDER that the host does not list gets n and a prompt" {
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "Reply in the second folder" });
+    var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    try std.Io.Dir.cwd().createDirPath(io, try std.mem.print(&path_buffer, "{s}/q/.git", .{fixture.root()}));
+    var folder_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const folder = try std.mem.print(&folder_buffer, "{s}/q", .{fixture.root()});
+
+    // The second folder: the host lists no project for it, so ymir-tui names it by its root.
+    var second: Side = .{};
+    try second.start(&fixture, folder);
+    defer second.stop();
+    try second.wait_for("No sessions");
+    try second.write("n");
+    try second.wait_for("No items yet");
+    try testing.expect(!try second.shows("No sessions"));
+    try testing.expect(!try second.shows("failed"));
+    // The new session is open and the composer has the keys.
+    try second.write("hello from the second folder");
+    try second.wait_for("hello from the second folder");
+    try second.write("\r");
+    try second.wait_for("Reply in the second folder");
+
+    // The first folder, at the same time: its list does not have the second folder's session.
+    var first: Side = .{};
+    try first.start(&fixture, null);
+    defer first.stop();
+    try first.wait_for("No sessions");
+    try first.write("n");
+    try first.wait_for("No items yet");
+
+    // The host lists the second folder now, with its one session.
+    var client: Client = try .init(gpa, io, .{ .name = "tui-folders-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    try testing.expectEqual(2, hello.host.?.projects.len);
+    var real_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const real = try ymir_client.discover.real_folder(io, folder, &real_buffer);
+    const found = ymir_client.discover.project_of(io, hello.host.?.projects, real) orelse return error.FolderNotListed;
+    const listed = try client.call(arena, .@"project/sessions", .{ .project = found.id });
+    try testing.expectEqual(1, listed.sessions.len);
+    try first.quit();
+    try second.quit();
+}
+
+test "tui app: a folder the host refuses gives notices and the app goes on; a missing folder stops ymir-tui" {
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+
+    // The home folder is no project: each refused call is one notice line, not an end.
+    var home_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const home = try std.mem.print(&home_buffer, "{s}/h", .{fixture.root()});
+    var refused: Side = .{};
+    try refused.start(&fixture, home);
+    defer refused.stop();
+    try refused.wait_for("project/sessions failed: ");
+    try refused.wait_for("No sessions");
+    try refused.write("n");
+    try refused.wait_for("session/create failed: ");
+    try refused.write("typed after the failure");
+    try refused.wait_for("typed after the failure");
+    try refused.quit();
+
+    var missing_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const missing = try std.mem.print(&missing_buffer, "{s}/nope", .{fixture.root()});
+    var gone: Side = .{};
+    try gone.start(&fixture, missing);
+    defer gone.stop();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, try gone.wait_end());
+    var line_buffer: [PATH_BYTES_MAX + 64]u8 = undefined;
+    try testing.expect(try gone.shows(try std.mem.print(&line_buffer, "ymir-tui: no such folder: {s}", .{missing})));
 }
