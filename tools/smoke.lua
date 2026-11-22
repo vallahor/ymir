@@ -166,6 +166,11 @@ local function tui_screen(vars)
   wait_for("tui: the edit diff shows under the tool row", "+GREETING = 'hello, smoke'")
   local edited = fs.read(path.join(project, "greet.py")) or ""
   check("tui: greet.py changed on disk", edited:find("GREETING = 'hello, smoke'", 1, true), edited)
+  -- Tab twice goes to the timeline; Up and Enter open each row from the end, the read under the codemode call too.
+  -- Only the read's output holds the last line of greet.py: the diff's context ends before it.
+  h:send("\t\t")
+  for _ = 1, 6 do h:send("\x1b[A\r") end
+  wait_for("tui: the read row under the tool row opens and shows its text", "return f'{GREETING}, {name}'")
   h:send("\x02")
   local gone, why = h:wait_gone("Sessions", SCREEN_MS)
   check("tui: Ctrl+B hides the sidebar", gone, tostring(why) .. shot())

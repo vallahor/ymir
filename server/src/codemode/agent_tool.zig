@@ -260,16 +260,14 @@ pub const AgentTool = struct {
                     // The streamed run was another codemode call: the kept run goes.
                     tool.kept.drop(.call);
                     // The calls ran before the call's item started: the observer sees them now,
-                    // in run order, so a client shows them under the call as after a whole run.
+                    // in run order, with their output, so a client shows them under the call as
+                    // after a whole run.
                     if (call.observer) |observer| {
-                        // A record has the number its call had in the run: a helper's record
-                        // stands in place of several calls.
-                        for (result.nested, 1..) |nested, index| {
-                            const number: u32 =
-                                if (nested.number > 0) nested.number else @intCast(index);
-                            const target = observer.context;
-                            observer.started(target, number, nested.name, nested.args_json);
-                            observer.ended(target, number, nested.text, "", nested.failed);
+                        const target = observer.context;
+                        for (s.recorded_calls()) |recorded| {
+                            observer.started(target, recorded.number, recorded.name, recorded.args_json);
+                            if (!recorded.ended) continue;
+                            observer.ended(target, recorded.number, recorded.text, recorded.details_json, recorded.failed);
                         }
                     }
                     const text = tool.capped(arena, call.id, result.text) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };

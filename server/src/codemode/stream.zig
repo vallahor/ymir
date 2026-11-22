@@ -27,6 +27,7 @@ const trace_module = @import("trace.zig");
 const helpers = @import("helpers.zig");
 const checks_config = @import("checks_config.zig");
 const resume_module = @import("resume.zig");
+const cap = @import("../harness/cap.zig");
 
 const Catalog = catalog_module.Catalog;
 
@@ -42,6 +43,12 @@ const KEY_MAX: u32 = 16;
 const ESCAPE_MAX: u32 = 12;
 /// The end of a call looks at the interrupt flag at least this often while the run goes on.
 const WAKE_MS: i64 = 20;
+/// The output bytes (texts and details) the recorded calls of one `on` run keep; a call past
+/// them keeps the cut mark in place of its output. Each text is cut to the tool limit first.
+pub const RECORDED_BYTES_MAX: u32 = 1 << 20;
+/// The text of a recorded call whose output did not fit in RECORDED_BYTES_MAX.
+pub const RECORDED_CUT =
+    std.fmt.comptimePrint("[output not kept: the calls of this script passed {d} KiB of output]", .{RECORDED_BYTES_MAX >> 10});
 
 /// What a codemode call runs while its arguments stream (setting `codemode_stream`).
 pub const Mode = enum {
@@ -273,6 +280,23 @@ pub const Stream = struct {
     run: codemode.Streamed = undefined,
     /// The run ran out of memory.
     run_failed: bool = false,
+    /// The calls of the run as its observer saw them, in `run_memory`: the call's items at its
+    /// end. Only the run thread writes them; the run's call limit bounds their count.
+    recorded: std.ArrayList(Recorded) = .empty,
+    /// The output bytes `recorded` keeps, at most RECORDED_BYTES_MAX.
+    recorded_bytes: u32 = 0,
+
+    /// One call of the `on` run: what an observer of a whole run gets for it.
+    pub const Recorded = struct {
+        number: u32,
+        name: []const u8,
+        args_json: []const u8,
+        /// False: the call never ended (the run stopped inside it).
+        ended: bool = false,
+        text: []const u8 = "",
+        details_json: []const u8 = "",
+        failed: bool = false,
+    };
 
     pub fn create(gpa: Allocator, io: std.Io, catalog: Catalog, config: Config) Allocator.Error!*Stream {
         assert(config.mode != .off);
@@ -363,7 +387,8 @@ pub const Stream = struct {
     fn run_main(stream: *Stream) void {
         const source: lexer.Source = .{ .context = stream, .more = more };
         const hold: codemode.Hold = .{ .context = stream, .check = held, .reads = held_reads };
-        const options: codemode.Options = .{ .stop = &stream.stop, .io = stream.io, .prerun = stream.config.prerun, .gate = stream.config.gate, .coordination = stream.config.coordination, .checks = stream.config.checks, .log_dir = stream.config.log_dir, .files = stream.config.files, .root = stream.config.root, .notes = stream.config.notes, .rewrite_noted = stream.config.rewrite_noted, .explore = stream.config.explore };
+        const observer: catalog_module.Observer = .{ .context = stream, .started = record_started, .ended = record_ended };
+        const options: codemode.Options = .{ .stop = &stream.stop, .observer = observer, .io = stream.io, .prerun = stream.config.prerun, .gate = stream.config.gate, .coordination = stream.config.coordination, .checks = stream.config.checks, .log_dir = stream.config.log_dir, .files = stream.config.files, .root = stream.config.root, .notes = stream.config.notes, .rewrite_noted = stream.config.rewrite_noted, .explore = stream.config.explore };
         codemode.stream_run(stream.gpa, stream.run_memory.allocator(), stream.catalog, source, options, hold, &stream.run) catch |e| switch (e) {
             error.OutOfMemory => stream.run_failed = true,
         };
@@ -372,6 +397,55 @@ pub const Stream = struct {
         defer stream.mutex.unlock(io);
         stream.finished = true;
         stream.changed.broadcast(io);
+    }
+
+    /// The calls of the `on` run, in run order, after `finish`; they live until `destroy`.
+    pub fn recorded_calls(stream: *const Stream) []const Recorded {
+        assert(stream.thread == null);
+        return stream.recorded.items;
+    }
+
+    /// The run thread starts a call: a record, unless memory ran out (its item does not show).
+    fn record_started(context: *anyopaque, number: u32, name: []const u8, args_json: []const u8) void {
+        const stream: *Stream = @ptrCast(@alignCast(context));
+        const arena = stream.run_memory.allocator();
+        stream.add_record(arena, number, name, args_json) catch |e| switch (e) {
+            error.OutOfMemory => return,
+        };
+    }
+
+    fn add_record(stream: *Stream, arena: Allocator, number: u32, name: []const u8, args_json: []const u8) Allocator.Error!void {
+        try stream.recorded.ensureUnusedCapacity(arena, 1);
+        const record: Recorded = .{ .number = number, .name = try arena.dupe(u8, name), .args_json = try arena.dupe(u8, args_json) };
+        stream.recorded.appendAssumeCapacity(record);
+    }
+
+    /// The run thread ends a call: its record keeps the text, cut to the tool limit, and the
+    /// details, while the run's records hold less than RECORDED_BYTES_MAX; past it the cut mark.
+    fn record_ended(context: *anyopaque, number: u32, text: []const u8, details_json: []const u8, failed: bool) void {
+        const stream: *Stream = @ptrCast(@alignCast(context));
+        const records = stream.recorded.items;
+        if (records.len == 0) return;
+        const record = &records[records.len - 1];
+        if (record.number != number or record.ended) return;
+        record.ended = true;
+        record.failed = failed;
+        record.text = RECORDED_CUT;
+        const arena = stream.run_memory.allocator();
+        const kept = cap.cap_text(arena, text, "") catch |e| switch (e) {
+            error.OutOfMemory => return,
+        };
+        const bytes = kept.len + details_json.len;
+        if (bytes > RECORDED_BYTES_MAX - stream.recorded_bytes) return;
+        const kept_text = arena.dupe(u8, kept) catch |e| switch (e) {
+            error.OutOfMemory => return,
+        };
+        const kept_details = arena.dupe(u8, details_json) catch |e| switch (e) {
+            error.OutOfMemory => return,
+        };
+        stream.recorded_bytes += @intCast(bytes);
+        record.text = kept_text;
+        record.details_json = kept_details;
     }
 
     /// The run's source: waits for a line end past `known`, the end or a stop.

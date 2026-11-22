@@ -20,6 +20,7 @@ const Fake = struct {
     gpa: std.mem.Allocator,
     /// Set at each call: a test waits for a call of a streamed run.
     started: std.Io.Event = .unset,
+    tools: []const Tool = &TOOLS,
 
     const TOOLS = [_]Tool{
         .{ .name = "read", .description = "", .schema_json = "{}", .effect = .read, .path_scoped = true },
@@ -27,6 +28,11 @@ const Fake = struct {
         .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
         .{ .name = "find", .description = "", .schema_json = "{}", .effect = .read, .path_scoped = true },
         .{ .name = "plan", .description = "", .schema_json = "{}", .effect = .agents, .nested_refusal = "plan is a direct call only" },
+    };
+    /// TOOLS with a search and an edit.
+    const WIDE = TOOLS ++ [_]Tool{
+        .{ .name = "grep", .description = "", .schema_json = "{}", .effect = .read },
+        .{ .name = "edit", .description = "", .schema_json = "{}", .effect = .write },
     };
 
     fn deinit(fake: *Fake) void {
@@ -40,8 +46,9 @@ const Fake = struct {
         return .{ .context = fake, .vtable = &.{ .list = list, .start = start, .wait = wait } };
     }
 
-    fn list(_: *anyopaque) []const Tool {
-        return &TOOLS;
+    fn list(context: *anyopaque) []const Tool {
+        const fake: *Fake = @ptrCast(@alignCast(context));
+        return fake.tools;
     }
 
     fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
@@ -615,6 +622,7 @@ test "codemode: a syntax error quotes the line of the bracket it left open and n
 
 const agent_tool = @import("agent_tool.zig");
 const agent_tools = @import("../agent/tools.zig");
+const stream_module = @import("stream.zig");
 const agent_seam = @import("../runner/agent.zig");
 
 fn gate_seam(_: ?*anyopaque, call: agent_seam.ToolCall) agent_seam.GateResult {
@@ -851,10 +859,96 @@ test "codemode stream on: the calls that ran while the arguments streamed reach 
     try testing.expectEqualStrings("1", result.text);
     try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
     try testing.expectEqualStrings(
-        "start 1 read {\"path\":\"a\"}\nend 1  []\n" ++
-            "start 2 write {\"content\":\"x\",\"path\":\"b.txt\"}\nend 2  []\n",
+        "start 1 read {\"path\":\"a\"}\nend 1 read {\"path\":\"a\"} []\n" ++
+            "start 2 write {\"content\":\"x\",\"path\":\"b.txt\"}\n" ++
+            "end 2 write {\"content\":\"x\",\"path\":\"b.txt\"} [{\"n\":1}]\n",
         observed.lines.items,
     );
+}
+
+/// The observer's lines for one codemode call of `code` in stream mode `mode`.
+fn observed_calls(mode: stream_module.Mode, code: []const u8) ![]u8 {
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .mode = mode };
+    defer tool.deinit();
+    const tools = tool.tools();
+    var observed: Observed = .{};
+    errdefer observed.lines.deinit(testing.allocator);
+    const args = try std.fmt.allocPrint(r.arena.allocator(), "{{\"code\":\"{s}\"}}", .{code});
+    stream_in_pieces(tools, "p1", args);
+    const result = tools.run(r.arena.allocator(), .{ .id = "p1", .name = "codemode", .args_json = args, .observer = observed.observer() }, &r.stop);
+    try testing.expect(!result.is_error);
+    return observed.lines.toOwnedSlice(testing.allocator);
+}
+
+test "codemode stream on: each call's item has the output and details of a run with stream off" {
+    const code = "tools.read{path='a'}\\ntools.grep{pattern='x'}\\ntools.edit{path='b.txt', oldText='x', newText='y'}\\n";
+    const off = try observed_calls(.off, code);
+    defer testing.allocator.free(off);
+    const on = try observed_calls(.on, code);
+    defer testing.allocator.free(on);
+    try testing.expectEqualStrings(
+        "start 1 read {\"path\":\"a\"}\nend 1 read {\"path\":\"a\"} []\n" ++
+            "start 2 grep {\"pattern\":\"x\"}\nend 2 grep {\"pattern\":\"x\"} []\n" ++
+            "start 3 edit {\"newText\":\"y\",\"oldText\":\"x\",\"path\":\"b.txt\"}\n" ++
+            "end 3 edit {\"newText\":\"y\",\"oldText\":\"x\",\"path\":\"b.txt\"} [{\"n\":1}]\n",
+        off,
+    );
+    try testing.expectEqualStrings(off, on);
+}
+
+/// Keeps the text of each call the observer sees end.
+const Ended = struct {
+    texts: std.ArrayList([]u8) = .empty,
+
+    fn deinit(ended: *Ended) void {
+        for (ended.texts.items) |text| testing.allocator.free(text);
+        ended.texts.deinit(testing.allocator);
+    }
+
+    fn observer(ended: *Ended) catalog_module.Observer {
+        return .{ .context = ended, .started = started, .ended = end };
+    }
+
+    fn started(_: *anyopaque, _: u32, _: []const u8, _: []const u8) void {}
+
+    fn end(context: *anyopaque, _: u32, text: []const u8, _: []const u8, _: bool) void {
+        const ended: *Ended = @ptrCast(@alignCast(context));
+        const copy = testing.allocator.dupe(u8, text) catch return;
+        ended.texts.append(testing.allocator, copy) catch testing.allocator.free(copy);
+    }
+};
+
+test "codemode stream on: an item's text is cut to the tool limit; past the run's budget it is the cut mark" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog() };
+    defer tool.deinit();
+    const tools = tool.tools();
+    var ended: Ended = .{};
+    defer ended.deinit();
+    const args = "{\"code\":\"for i = 1, 25 do tools.read{path=string.rep('x', 60000)} end\\n\"}";
+    stream_in_pieces(tools, "c1", args);
+    const result = tools.run(r.arena.allocator(), .{ .id = "c1", .name = "codemode", .args_json = args, .observer = ended.observer() }, &r.stop);
+    try testing.expect(!result.is_error);
+    const texts = ended.texts.items;
+    try testing.expectEqual(25, texts.len);
+    // The first call's 60000 bytes: its head and end with the cut line between them.
+    try testing.expect(texts[0].len < 60000);
+    try testing.expect(std.mem.startsWith(u8, texts[0], "read {\"path\":\"xxx"));
+    try testing.expect(std.mem.find(u8, texts[0], " bytes cut (lines 1–1)]\n") != null);
+    try testing.expect(std.mem.endsWith(u8, texts[0], "xxx\"}"));
+    // The kept texts stay under the budget; the calls past it get the cut mark.
+    var kept: usize = 0;
+    for (texts) |text| {
+        if (std.mem.eql(u8, text, stream_module.RECORDED_CUT)) continue;
+        kept += text.len;
+    }
+    try testing.expect(kept <= stream_module.RECORDED_BYTES_MAX);
+    try testing.expect(kept > stream_module.RECORDED_BYTES_MAX - texts[0].len);
+    try testing.expectEqualStrings("[output not kept: the calls of this script passed 1024 KiB of output]", texts[24]);
 }
 
 test "codemode stream off: nothing starts before the end; the write runs once" {
