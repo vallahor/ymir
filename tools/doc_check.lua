@@ -87,6 +87,11 @@ local docs = {
   { path = "CONTRIBUTING.md", headings = { "Before you start", "Build and test", "Rules", "Commits and pull requests", "Security problems" } },
   { path = "SECURITY.md", headings = { "Supported versions", "Report a problem", "What ymir protects", "What ymir does not protect" } },
   { path = "THIRD_PARTY.md", headings = { "Shipped in the binaries or beside them", "Used by the build only", "Flags" } },
+  {
+    path = "docs/backlog.md",
+    headings = { "User interface", "Server", "Release and platforms", "Tooling and housekeeping",
+      "Validation that decides done" },
+  },
 }
 
 -- Words the docs must not use: code is described in its own terms, never as derived from
