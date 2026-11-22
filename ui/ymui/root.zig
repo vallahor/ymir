@@ -21,6 +21,7 @@ pub const animation = @import("animation.zig");
 pub const component = @import("component.zig");
 pub const text_input = @import("text_input.zig");
 pub const scroll = @import("scroll.zig");
+pub const text_wrap = @import("text_wrap.zig");
 pub const gallery = @import("gallery.zig");
 pub const renderer = @import("renderer.zig");
 pub const cells = @import("cells.zig");
