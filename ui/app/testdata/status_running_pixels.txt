@@ -32,17 +32,35 @@ scissor_end 0,0 0x0
 scissor_start 260,32 638x466
 rectangle 260,32 638x466 color=surface radius=round tag=center_card
 text 272,34 176x16 role=ui color=muted "Send a prompt to start"
-scissor_start 260,452 638x20
-rectangle 260,452 638x20 color=surface radius=none tag=prompt
-border 260,452 638x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+scissor_start 268,372 622x100
+rectangle 268,372 622x100 color=background radius=pill tag=prompt_card
+scissor_start 276,380 606x16
+scissor_end 0,0 0x0
+scissor_start 276,436 606x28
+scissor_start 276,436 28x28
+text 286,442 8x16 role=ui color=muted "⌕" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 308,436 64x28
+text 312,443 56x14 role=small color=muted "fake/m ▾"
+scissor_end 0,0 0x0
+scissor_start 775,436 43x28
+text 779,443 35x14 role=small color=muted "Ask ▾"
+scissor_end 0,0 0x0
+scissor_start 822,436 28x28
+text 832,442 8x16 role=ui color=muted "♩" icon=mic
+scissor_end 0,0 0x0
+scissor_start 854,436 28x28
+rectangle 854,436 28x28 color=text radius=pill tag=stop
+text 864,442 8x16 role=ui color=danger "■" icon=square
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 268,372 622x100 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_start 260,472 638x20
 text 260,474 8x16 role=ui color=accent "⠋" tag=spinner
-text 272,474 56x16 role=ui color=muted "running"
-text 622,474 48x16 role=ui color=text "fake/m" tag=status_model
-text 674,474 24x16 role=ui color=accent "ask" tag=status_mode
-text 702,474 152x16 role=ui color=muted "12.3k/200.0k tokens" tag=status_tokens
-text 858,474 40x16 role=ui color=muted "$0.50" tag=status_cost
+text 272,475 119x14 role=small color=muted "◔ 6% · 12.3k/200k"
+text 395,475 35x14 role=small color=muted "$0.50"
+text 434,475 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 262,454 1x16 shape=bar
+caret 276,380 1x16 shape=bar

@@ -39,57 +39,69 @@ text 22,440 8x16 role=ui color=muted "⚙"
 scissor_end 0,0 0x0
 scissor_start 164,32 634x446
 rectangle 164,32 634x446 color=surface radius=round tag=center_card
-scissor_start 164,32 634x400
-text 164,32 8x16 role=ui color=accent "›"
-text 176,32 88x16 role=ui color=strong "Rename them"
-rectangle 164,52 634x20 color=selection radius=none
-text 164,52 8x16 role=ui color=muted "▾" icon=chevron_down
-text 176,52 8x16 role=ui color=success "✓"
-text 188,52 32x16 role=bold color=text "edit"
-text 224,52 1872x16 role=ui color=muted "{\"path\":\"a.zig\",\"edits\":[{\"oldText\":\"const a = 1;\\nconst b = 2;\",\"newText\":\"const alpha = 1;\\nconst beta = 2;\"},{\"oldText\":\"fn f() void {}\\nfn g() void {}\\n\",\"newText\":\"fn first() void {}\\nfn second() void {}\\nfn third() void {}\\n\"}]}"
+scissor_start 164,32 634x320
+rectangle 164,32 634x20 color=selection radius=none
+text 164,32 8x16 role=ui color=muted "▾" icon=chevron_down
+text 176,32 8x16 role=ui color=success "✓"
+text 188,32 32x16 role=bold color=text "edit"
+text 224,32 1872x16 role=ui color=muted "{\"path\":\"a.zig\",\"edits\":[{\"oldText\":\"const a = 1;\\nconst b = 2;\",\"newText\":\"const alpha = 1;\\nconst beta = 2;\"},{\"oldText\":\"fn f() void {}\\nfn g() void {}\\n\",\"newText\":\"fn first() void {}\\nfn second() void {}\\nfn third() void {}\\n\"}]}"
+rectangle 164,52 634x20 color=diff_remove radius=none
+text 184,52 104x16 role=mono color=text "-const a = 1;"
 rectangle 164,72 634x20 color=diff_remove radius=none
-text 184,72 104x16 role=mono color=text "-const a = 1;"
-rectangle 164,92 634x20 color=diff_remove radius=none
-text 184,92 104x16 role=mono color=text "-const b = 2;"
+text 184,72 104x16 role=mono color=text "-const b = 2;"
+rectangle 164,92 634x20 color=diff_add radius=none
+text 184,92 136x16 role=mono color=text "+const alpha = 1;"
 rectangle 164,112 634x20 color=diff_add radius=none
-text 184,112 136x16 role=mono color=text "+const alpha = 1;"
-rectangle 164,132 634x20 color=diff_add radius=none
-text 184,132 128x16 role=mono color=text "+const beta = 2;"
+text 184,112 128x16 role=mono color=text "+const beta = 2;"
+rectangle 164,132 634x20 color=diff_remove radius=none
+text 184,132 120x16 role=mono color=text "-fn f() void {}"
 rectangle 164,152 634x20 color=diff_remove radius=none
-text 184,152 120x16 role=mono color=text "-fn f() void {}"
-rectangle 164,172 634x20 color=diff_remove radius=none
-text 184,172 120x16 role=mono color=text "-fn g() void {}"
+text 184,152 120x16 role=mono color=text "-fn g() void {}"
+rectangle 164,172 634x20 color=diff_add radius=none
+text 184,172 152x16 role=mono color=text "+fn first() void {}"
 rectangle 164,192 634x20 color=diff_add radius=none
-text 184,192 152x16 role=mono color=text "+fn first() void {}"
+text 184,192 160x16 role=mono color=text "+fn second() void {}"
 rectangle 164,212 634x20 color=diff_add radius=none
-text 184,212 160x16 role=mono color=text "+fn second() void {}"
-rectangle 164,232 634x20 color=diff_add radius=none
-text 184,232 152x16 role=mono color=text "+fn third() void {}"
-rectangle 164,252 634x20 color=selection radius=none
-text 184,252 192x16 role=mono color=muted "Edited a.zig (2 changes)"
+text 184,212 152x16 role=mono color=text "+fn third() void {}"
+rectangle 164,232 634x20 color=selection radius=none
+text 184,232 192x16 role=mono color=muted "Edited a.zig (2 changes)"
+text 164,252 8x16 role=ui color=muted "›" icon=chevron_right
+text 176,252 8x16 role=ui color=danger "✗"
+text 188,252 32x16 role=bold color=text "edit"
+text 224,252 352x16 role=ui color=muted "{\"path\":\"b.zig\",\"oldText\":\"x\",\"newText\":\"y\"}"
 text 164,272 8x16 role=ui color=muted "›" icon=chevron_right
-text 176,272 8x16 role=ui color=danger "✗"
-text 188,272 32x16 role=bold color=text "edit"
-text 224,272 352x16 role=ui color=muted "{\"path\":\"b.zig\",\"oldText\":\"x\",\"newText\":\"y\"}"
-text 164,292 8x16 role=ui color=muted "›" icon=chevron_right
-text 176,292 8x16 role=ui color=success "✓"
-text 188,292 40x16 role=bold color=text "c.zig"
-text 232,292 48x16 role=ui color=muted "modify"
-text 184,312 88x16 role=mono color=text "--- a/c.zig"
-text 184,332 88x16 role=mono color=text "+++ b/c.zig"
-text 184,352 88x16 role=mono color=text "@@ -1 +1 @@"
-rectangle 164,372 634x20 color=diff_remove radius=none
-text 184,372 32x16 role=mono color=text "-old"
-rectangle 164,392 634x20 color=diff_add radius=none
-text 184,392 32x16 role=mono color=text "+new"
+text 176,272 8x16 role=ui color=success "✓"
+text 188,272 40x16 role=bold color=text "c.zig"
+text 232,272 48x16 role=ui color=muted "modify"
+text 184,292 88x16 role=mono color=text "--- a/c.zig"
+text 184,312 88x16 role=mono color=text "+++ b/c.zig"
+text 184,332 88x16 role=mono color=text "@@ -1 +1 @@"
 scissor_end 0,0 0x0
-scissor_start 164,432 634x20
-rectangle 164,432 634x20 color=surface radius=none tag=prompt
-border 164,432 634x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_start 172,352 618x100
+rectangle 172,352 618x100 color=background radius=pill tag=prompt_card
+scissor_start 180,360 602x16
+scissor_end 0,0 0x0
+scissor_start 180,416 602x28
+scissor_start 180,416 28x28
+text 190,422 8x16 role=ui color=muted "⌕" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 212,416 78x28
+text 216,423 70x14 role=small color=muted "no model ▾"
+scissor_end 0,0 0x0
+scissor_start 654,416 64x28
+text 658,423 56x14 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 722,416 28x28
+text 732,422 8x16 role=ui color=muted "♩" icon=mic
+scissor_end 0,0 0x0
+scissor_start 754,416 28x28
+rectangle 754,416 28x28 color=border radius=pill tag=send
+text 764,422 8x16 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 172,352 618x100 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_start 164,452 634x20
-text 606,454 64x16 role=ui color=muted "no model" tag=status_model
-text 674,454 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 758,454 40x16 role=ui color=muted "$0.00" tag=status_cost
+text 164,455 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
