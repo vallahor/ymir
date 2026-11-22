@@ -1,5 +1,5 @@
 arg library.lua
-version true true 0 true
+version true true 0 true true
 usage true false 2 true
 exit false 3 before exit
 

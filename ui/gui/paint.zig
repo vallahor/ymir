@@ -110,6 +110,31 @@ pub fn measure(fonts: *const font.Fonts, role: TextRole, text: []const u8, scale
     };
 }
 
+/// What the text measure depends on besides the text and its role: the font of each role and
+/// the scales. `generation` changes when one of them changes, so a cache of measured text (the
+/// timeline's wrapped lines) lays out again at the same width. The window size is not in it: the
+/// measure does not read it.
+pub const MeasureState = struct {
+    roles: std.EnumArray(TextRole, font.RoleFont),
+    density: f32,
+    ui: f32,
+    generation: u32 = 0,
+
+    pub fn of(fonts: *const font.Fonts, scale: Scale) MeasureState {
+        return .{ .roles = fonts.roles, .density = scale.density, .ui = scale.ui };
+    }
+
+    /// Takes the fonts and the scale of the next frame: a change starts a new generation.
+    pub fn update(state: *MeasureState, fonts: *const font.Fonts, scale: Scale) void {
+        const same = state.density == scale.density and state.ui == scale.ui and
+            std.meta.eql(state.roles, fonts.roles);
+        if (same) return;
+        const generation = state.generation +% 1;
+        state.* = .of(fonts, scale);
+        state.generation = generation;
+    }
+};
+
 /// What the text and the shapes draw with. The atlas fills as the paint asks for glyphs and
 /// masks.
 pub const Resources = struct {
@@ -119,8 +144,11 @@ pub const Resources = struct {
 
 /// Paints `frame` and its caret on `backend`, which has `fill(PixelRect, Rgba)`,
 /// `clip(?PixelRect)`, `upload(*const font.Atlas, font.Area)` (the atlas area changed),
-/// `image(font.Area, PixelRect, Rgba)` (an atlas area as coverage in the color) and an
-/// `Error` set. An image comes after the upload of every atlas change before it.
+/// `image(font.Area, PixelRect, Rgba)` (an atlas area as coverage in the color), `flush()`
+/// (draw every image sent so far) and an `Error` set. An image comes after the upload of every
+/// atlas change before it. When the atlas starts empty in a frame (more glyphs than it holds),
+/// `flush` comes before the upload of the empty atlas, so the images sent before it draw from
+/// the pixels they were sent with.
 pub fn paint(
     frame: *const Frame,
     backend: anytype,
@@ -132,6 +160,7 @@ pub fn paint(
         .backend = backend,
         .resources = resources,
         .scale = scale,
+        .resets_uploaded = resources.atlas.resets,
     };
     try ymui.dispatch(frame, &painter);
     if (painter.depth != 0) try backend.clip(null);
@@ -179,6 +208,8 @@ pub fn Painter(comptime Backend: type) type {
         scale: Scale,
         clips: [CLIP_DEPTH_MAX]PixelRect = undefined,
         depth: u8 = 0,
+        /// The atlas resets that the backend has the pixels of.
+        resets_uploaded: u32,
 
         pub const Error = Backend.Error || error{ ClipTooDeep, ClipUnbalanced };
 
@@ -327,10 +358,16 @@ pub fn Painter(comptime Backend: type) type {
             }
         }
 
-        /// The atlas changes go to the backend before the next image.
+        /// The atlas changes go to the backend before the next image. After a reset the
+        /// images sent so far draw first: the upload clears the pixels they read.
         fn upload(p: *P) Error!void {
-            const area = p.resources.atlas.take_dirty() orelse return;
-            try p.backend.upload(p.resources.atlas, area);
+            const atlas = p.resources.atlas;
+            const area = atlas.take_dirty() orelse return;
+            if (atlas.resets != p.resets_uploaded) {
+                try p.backend.flush();
+                p.resets_uploaded = atlas.resets;
+            }
+            try p.backend.upload(atlas, area);
         }
 
         /// The text starts at the box's left edge and its line sits in the middle of the box.

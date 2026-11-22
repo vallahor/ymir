@@ -48,6 +48,18 @@ pub fn main(os_init: std.process.Init) !u8 {
     var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
     const err = &stderr_file.interface;
     defer err.flush() catch |flush_err| std.log.debug("main: stderr: {t}", .{flush_err});
+    // Every command but --version opens a store; --version still reports the library.
+    const asks_version = args.len == 2 and std.meta.stringToEnum(Command, args[1]) == .@"--version";
+    const sqlite = ymir_server.sqlite;
+    if (!asks_version and !sqlite.library_supported()) {
+        try err.print("ymir-server: SQLite {s} is too old: " ++
+            "ymir-server needs SQLite {s} or later. " ++
+            "Update the system SQLite, or use a build that compiles SQLite in.\n", .{
+            sqlite.library_version(),
+            sqlite.LIBRARY_VERSION_MIN_TEXT,
+        });
+        return 1;
+    }
     // `--trust DIR` first records DIR's working tree as trusted, then runs the command, if any.
     var first: usize = 1;
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--trust")) {
@@ -82,9 +94,9 @@ pub fn main(os_init: std.process.Init) !u8 {
             return ymir_server.update.run(init, rest, out, err, repo, ymir_server.build_id);
         },
         .@"--version" => {
-            try out.print("ymir-server {s} (sqlite {s})\n", .{
+            try out.print("ymir-server {s}\nsqlite_version {s}\n", .{
                 ymir_server.build_id,
-                ymir_server.sqlite.library_version(),
+                sqlite.library_version(),
             });
             return 0;
         },

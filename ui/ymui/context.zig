@@ -64,8 +64,12 @@ pub const Options = struct {
 pub const MeasureText = struct {
     function: *const fn (renderer: *anyopaque, role: TextRole, text: []const u8) Size,
     renderer: *anyopaque,
+    /// Changes when the measure of a text changes (a new density, ui scale or font): a cache
+    /// of measured text keys on it with the width.
+    generation: u32 = 0,
 
-    /// The measure of a renderer type with `fn measure_text(*R, TextRole, []const u8) Size`.
+    /// The measure of a renderer type with `fn measure_text(*R, TextRole, []const u8) Size`,
+    /// and `fn measure_generation(*const R) u32` if its measure can change (else 0).
     pub fn of(renderer: anytype) MeasureText {
         const R = @TypeOf(renderer.*);
         const Adapter = struct {
@@ -74,7 +78,9 @@ pub const MeasureText = struct {
                 return typed.measure_text(role, text);
             }
         };
-        return .{ .function = Adapter.measure, .renderer = renderer };
+        const has_generation = @hasDecl(R, "measure_generation");
+        const generation = if (has_generation) renderer.measure_generation() else 0;
+        return .{ .function = Adapter.measure, .renderer = renderer, .generation = generation };
     }
 };
 
@@ -164,6 +170,8 @@ pub const Context = struct {
 
     metrics: Metrics = .cells(0, 0),
     measure: ?MeasureText = null,
+    /// The generation of the measures in Clay's text cache.
+    measure_generation: u32 = 0,
     now_ms: u64 = 0,
     in_frame: bool = false,
     frame_index: u64 = 0,
@@ -616,6 +624,22 @@ pub const Context = struct {
         log.debug("{s}:{d}: handled {t}", .{ src.file, src.line, event.data });
     }
 
+    /// Takes every pointer press of this frame and its focus event, for a layer that opens in
+    /// this frame: it has no box in the last layout, so no occluder keeps the presses from the
+    /// elements under it, and no element there takes the focus.
+    pub fn drop_presses(ctx: *Context, src: SourceLocation) void {
+        assert(ctx.in_frame);
+        for (ctx.events.items) |*event| {
+            if (event.handled) continue;
+            const mouse = switch (event.data) {
+                .mouse => |mouse| mouse,
+                else => continue,
+            };
+            if (mouse.action == .press) ctx.handle(event, src);
+        }
+        for (ctx.pointer_focus.items) |*item| item.handled = true;
+    }
+
     /// Asks for one more frame after this one (G5).
     pub fn refresh(ctx: *Context, src: SourceLocation) void {
         if (ctx.options.log_refresh) refresh_log.info("refresh from {s}:{d}", .{ src.file, src.line });
@@ -749,6 +773,11 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     clay.Clay_SetCurrentContext(ctx.clay_context);
     clay.Clay_SetLayoutDimensions(.{ .width = input.metrics.size.width, .height = input.metrics.size.height });
     clay.Clay_SetMeasureTextFunction(measure_text, ctx);
+    // Clay keeps the measure of a text across frames: a new measure drops them.
+    if (input.measure.generation != ctx.measure_generation) {
+        clay.Clay_ResetMeasureTextCache();
+        ctx.measure_generation = input.measure.generation;
+    }
     clay.Clay_SetPointerState(.{ .x = ctx.pointer.x, .y = ctx.pointer.y }, ctx.pointer_down);
     clay.Clay_BeginLayout();
 }

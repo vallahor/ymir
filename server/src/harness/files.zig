@@ -327,7 +327,9 @@ fn json(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 
 }
 
 /// The details of a write or an edit: `patch` is the unified line diff from the old text to
-/// the new one, left out when a side is binary or too long to diff.
+/// the new one, left out when a side is binary or too long to diff; `patch_coarse` is true
+/// (else left out) when the diff search stopped at its budget and the patch removes and adds
+/// the changed middle whole.
 fn change_details(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 {
     const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
     return std.json.Stringify.valueAlloc(arena, value, options) catch |err| switch (err) {
@@ -335,15 +337,19 @@ fn change_details(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![
     };
 }
 
-/// The patch from `old` to `new`; null when a side is binary or has too many lines.
+/// The patch fields of a change's details; null fields are left out.
+const ChangePatch = struct { patch: ?[]const u8 = null, patch_coarse: ?bool = null };
+
+/// The patch from `old` to `new`; no patch when a side is binary or has too many lines.
 fn change_patch(
     arena: std.mem.Allocator,
     old: []const u8,
     new: []const u8,
-) error{OutOfMemory}!?[]const u8 {
-    if (try is_binary(arena, old)) return null;
-    if (try is_binary(arena, new)) return null;
-    return line_diff.patch(arena, old, new);
+) error{OutOfMemory}!ChangePatch {
+    if (try is_binary(arena, old)) return .{};
+    if (try is_binary(arena, new)) return .{};
+    const made = (try line_diff.patch(arena, old, new)) orelse return .{};
+    return .{ .patch = made.text, .patch_coarse = if (made.coarse) true else null };
 }
 
 // read ---------------------------------------------------------------------------------------
@@ -475,11 +481,13 @@ pub fn write(arena: std.mem.Allocator, context: *const Context, args: Args, stru
     store(context, full, content) catch |err| return file_error(arena, shown_path, err);
     const lines = std.mem.count(u8, content, "\n") + @intFromBool(content.len > 0 and content[content.len - 1] != '\n');
     const text = try std.fmt.allocPrint(arena, "{s} {s} ({d} lines)", .{ if (existed) "Wrote" else "Created", shown_path, lines });
+    const change = if (structured) try change_patch(arena, old, content) else ChangePatch{};
     const details = if (structured) try change_details(arena, .{
         .path = shown_path,
         .bytes = content.len,
         .created = !existed,
-        .patch = try change_patch(arena, old, content),
+        .patch = change.patch,
+        .patch_coarse = change.patch_coarse,
     }) else "";
     return .{ .text = text, .details_json = details };
 }
@@ -580,11 +588,13 @@ fn edit_batch(arena: std.mem.Allocator, context: *const Context, args: Args, str
             try text.print(arena, "; edit {d} matched the original text; applied after edits 1-{d}", .{ number, number - 1 });
         }
     }
+    const change = if (structured) try change_patch(arena, original, content) else ChangePatch{};
     const details = if (structured) try change_details(arena, .{
         .path = shown_path,
         .edits = count,
         .line = first_line,
-        .patch = try change_patch(arena, original, content),
+        .patch = change.patch,
+        .patch_coarse = change.patch_coarse,
     }) else "";
     return .{ .text = text.items, .details_json = details };
 }
@@ -1470,6 +1480,20 @@ test "harness files: the details of a write and an edit carry the unified patch"
     // A binary side gets no patch.
     const binary = try fixture.call(write, "{\"path\":\"p.txt\",\"content\":\"a\\u0000b\"}", true);
     try testing.expectEqualStrings("{\"path\":\"p.txt\",\"bytes\":3,\"created\":false}", binary.details_json);
+    // Two texts that share no line are past the diff budget: the patch is marked coarse.
+    const arena = fixture.arena_state.allocator();
+    var old: std.ArrayList(u8) = .empty;
+    var args: std.ArrayList(u8) = .empty;
+    try args.appendSlice(arena, "{\"path\":\"q.txt\",\"content\":\"");
+    for (0..2000) |i| {
+        try old.print(arena, "a{d}\n", .{i});
+        try args.print(arena, "b{d}\\n", .{i});
+    }
+    try args.appendSlice(arena, "\"}");
+    try fixture.put("q.txt", old.items);
+    const coarse = try fixture.call(write, args.items, true);
+    try testing.expect(std.mem.endsWith(u8, coarse.details_json, ",\"patch_coarse\":true}"));
+    try testing.expect(std.mem.find(u8, coarse.details_json, "\"patch\":\"@@ -1,") != null);
 }
 
 /// n lines "l1".."lN", with "x = 1" at the lines in `at`.

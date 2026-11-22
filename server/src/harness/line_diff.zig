@@ -1,8 +1,9 @@
 //! The unified patch of a file change: the line hunks that differ from the old text to the new
 //! one, with CONTEXT lines around each. The diff is Myers' greedy O((N+M)D) shortest edit
 //! script (E. Myers, "An O(ND) Difference Algorithm and Its Variations", 1986), run on the lines
-//! between the common head and tail. Past EDITS_MAX the middle goes out whole as removed and
-//! added lines: still a true patch, not the shortest one.
+//! between the common head and tail. Past EDITS_MAX edits or COMPARES_MAX line compares the
+//! middle goes out whole as removed and added lines: a coarse patch, still true but not the
+//! shortest one.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -14,6 +15,9 @@ pub const CONTEXT: u32 = 3;
 pub const LINES_MAX: u32 = 200_000;
 /// The most line edits the search tries; its trace holds about EDITS_MAX² entries.
 pub const EDITS_MAX: u32 = 1000;
+/// The most line compares the search makes. Without it, EDITS_MAX steps over long runs of
+/// equal lines make up to (2 * EDITS_MAX + 1) * LINES_MAX compares, about 4e8.
+pub const COMPARES_MAX: u32 = 4_000_000;
 /// The most lines of a patch after its headers; the rest is cut with CUT_MARK.
 pub const PATCH_LINES_MAX: u32 = 2000;
 /// The most bytes of a patch; the rest is cut with CUT_MARK.
@@ -29,13 +33,21 @@ const OpKind = enum(u8) { equal, delete, insert };
 /// One line of the edit script: `equal` and `delete` name an old line, `insert` a new line.
 const Op = struct { kind: OpKind, line: u32 };
 
+/// A patch and how it was made.
+pub const Patch = struct {
+    text: []const u8,
+    /// The search stopped at EDITS_MAX or COMPARES_MAX: the lines between the common head and
+    /// tail go out as one removed and added block.
+    coarse: bool,
+};
+
 /// The patch from `old` to `new`; "" when no line differs; null when a side has more than
 /// LINES_MAX lines.
-pub fn patch(arena: Allocator, old: []const u8, new: []const u8) error{OutOfMemory}!?[]const u8 {
+pub fn patch(arena: Allocator, old: []const u8, new: []const u8) error{OutOfMemory}!?Patch {
     const a = (try split_lines(arena, old)) orelse return null;
     const b = (try split_lines(arena, new)) orelse return null;
-    const ops = try script(arena, a, b);
-    return try render(arena, a, b, ops);
+    const made = try script(arena, a, b, COMPARES_MAX);
+    return .{ .text = try render(arena, a, b, made.ops), .coarse = made.coarse };
 }
 
 /// The lines of `text` without their line ends; a last line end makes no empty line. Null:
@@ -52,12 +64,17 @@ fn split_lines(arena: Allocator, text: []const u8) error{OutOfMemory}!?[]const [
     return lines;
 }
 
-/// The edit script from `a` to `b`, in order.
+/// An edit script, with the line compares its search made.
+const Script = struct { ops: []const Op, coarse: bool, compares: u32 };
+
+/// The edit script from `a` to `b`, in order, from a search of at most `compares_max` line
+/// compares.
 fn script(
     arena: Allocator,
     a: []const []const u8,
     b: []const []const u8,
-) error{OutOfMemory}![]const Op {
+    compares_max: u32,
+) error{OutOfMemory}!Script {
     var head: u32 = 0;
     while (head < a.len and head < b.len and std.mem.eql(u8, a[head], b[head])) head += 1;
     var tail: u32 = 0;
@@ -69,7 +86,13 @@ fn script(
     var ops: std.ArrayList(Op) = .empty;
     try ops.ensureTotalCapacity(arena, a.len + b.len);
     for (0..head) |line| ops.appendAssumeCapacity(.{ .kind = .equal, .line = @intCast(line) });
-    if (!try middle(arena, a[head..a_end], b[head..b_end], head, &ops)) {
+    var compares: u32 = 0;
+    const search: Search = .{ .compares_max = compares_max };
+    const a_middle = a[head..a_end];
+    const b_middle = b[head..b_end];
+    const shortest = try middle(arena, a_middle, b_middle, head, &ops, search, &compares);
+    assert(compares <= compares_max);
+    if (!shortest) {
         for (head..a_end) |line| {
             ops.appendAssumeCapacity(.{ .kind = .delete, .line = @intCast(line) });
         }
@@ -78,17 +101,23 @@ fn script(
         }
     }
     for (a_end..a.len) |line| ops.appendAssumeCapacity(.{ .kind = .equal, .line = @intCast(line) });
-    return ops.items;
+    return .{ .ops = ops.items, .coarse = !shortest, .compares = compares };
 }
 
+/// The limits of one search.
+const Search = struct { compares_max: u32 };
+
 /// Appends the shortest edit script of `a` to `b` to `ops` (capacity reserved), with the
-/// lines offset by `base`. False: more than EDITS_MAX edits; `ops` is unchanged.
+/// lines offset by `base`, and counts its line compares in `compares`. False: more than
+/// EDITS_MAX edits or `search.compares_max` compares; `ops` is unchanged.
 fn middle(
     arena: Allocator,
     a: []const []const u8,
     b: []const []const u8,
     base: u32,
     ops: *std.ArrayList(Op),
+    search: Search,
+    compares: *u32,
 ) error{OutOfMemory}!bool {
     const n: i32 = @intCast(a.len);
     const m: i32 = @intCast(b.len);
@@ -110,7 +139,10 @@ fn middle(
             const at: usize = @intCast(offset + k);
             var x = if (k == -d or (k != d and v[at - 1] < v[at + 1])) v[at + 1] else v[at - 1] + 1;
             var y = x - k;
-            while (x < n and y < m and std.mem.eql(u8, a[@intCast(x)], b[@intCast(y)])) {
+            while (x < n and y < m) {
+                if (compares.* == search.compares_max) return false;
+                compares.* += 1;
+                if (!std.mem.eql(u8, a[@intCast(x)], b[@intCast(y)])) break;
                 x += 1;
                 y += 1;
             }
@@ -313,7 +345,9 @@ const testing = std.testing;
 fn expect_patch(expected: []const u8, old: []const u8, new: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    try testing.expectEqualStrings(expected, (try patch(arena_state.allocator(), old, new)).?);
+    const made = (try patch(arena_state.allocator(), old, new)).?;
+    try testing.expectEqualStrings(expected, made.text);
+    try testing.expect(!made.coarse);
 }
 
 test "line diff: one changed line in the middle has 3 lines of context" {
@@ -334,7 +368,9 @@ test "line diff: lines kept between two changes are context; far changes are two
     var old: std.ArrayList(u8) = .empty;
     for (0..20) |i| try old.print(arena, "l{d}\n", .{i});
     const new = try std.mem.replaceOwned(u8, arena, try std.mem.replaceOwned(u8, arena, old.items, "l1\n", "x\n"), "l18\n", "y\n");
-    try testing.expectEqualStrings("@@ -1,5 +1,5 @@\n l0\n-l1\n+x\n l2\n l3\n l4\n@@ -16,5 +16,5 @@\n l15\n l16\n l17\n-l18\n+y\n l19\n", (try patch(arena, old.items, new)).?);
+    const expected = "@@ -1,5 +1,5 @@\n l0\n-l1\n+x\n l2\n l3\n l4\n" ++
+        "@@ -16,5 +16,5 @@\n l15\n l16\n l17\n-l18\n+y\n l19\n";
+    try testing.expectEqualStrings(expected, (try patch(arena, old.items, new)).?.text);
 }
 
 test "line diff: invalid UTF-8 in a line goes out as U+FFFD; valid text is kept" {
@@ -344,7 +380,7 @@ test "line diff: invalid UTF-8 in a line goes out as U+FFFD; valid text is kept"
     try expect_patch(replaced, "", "a\xffb\n\xe2\x82\xac\xe2\x82\n\xed\xa0\x80\n\xc0\xaf\n");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const text = (try patch(arena_state.allocator(), "\xff\n", "ok\n")).?;
+    const text = (try patch(arena_state.allocator(), "\xff\n", "ok\n")).?.text;
     try testing.expect(std.unicode.utf8ValidateSlice(text));
     try testing.expectEqualStrings("@@ -1,1 +1,1 @@\n-\u{FFFD}\n+ok\n", text);
 }
@@ -359,7 +395,7 @@ test "line diff: a long patch is cut at PATCH_LINES_MAX lines with the mark" {
     const arena = arena_state.allocator();
     var new: std.ArrayList(u8) = .empty;
     for (0..PATCH_LINES_MAX + 10) |i| try new.print(arena, "n{d}\n", .{i});
-    const text = (try patch(arena, "", new.items)).?;
+    const text = (try patch(arena, "", new.items)).?.text;
     try testing.expect(std.mem.startsWith(u8, text, "@@ -0,0 +1,2000 @@\n+n0\n"));
     try testing.expect(std.mem.endsWith(u8, text, "+n1999\n\\ patch cut: 10 more lines not shown\n"));
     try testing.expectEqual(@as(usize, PATCH_LINES_MAX + 2), std.mem.countScalar(u8, text, '\n'));
@@ -376,7 +412,7 @@ test "line diff: a patch is cut at PATCH_BYTES_MAX bytes" {
         try new.appendSlice(arena, line);
         try new.append(arena, '\n');
     }
-    const text = (try patch(arena, "", new.items)).?;
+    const text = (try patch(arena, "", new.items)).?.text;
     try testing.expect(text.len <= PATCH_BYTES_MAX);
     try testing.expect(std.mem.startsWith(u8, text, "@@ -0,0 +1,16 @@\n"));
     try testing.expect(std.mem.endsWith(u8, text, "\\ patch cut: 84 more lines not shown\n"));
@@ -388,8 +424,8 @@ test "line diff: a side with more than LINES_MAX lines gets no patch" {
     const arena = arena_state.allocator();
     const lines = try arena.alloc(u8, LINES_MAX + 1);
     @memset(lines, '\n');
-    try testing.expectEqual(@as(?[]const u8, null), try patch(arena, "", lines));
-    try testing.expectEqual(@as(?[]const u8, null), try patch(arena, lines, ""));
+    try testing.expectEqual(@as(?Patch, null), try patch(arena, "", lines));
+    try testing.expectEqual(@as(?Patch, null), try patch(arena, lines, ""));
     // At LINES_MAX lines the patch is made.
     try testing.expect((try patch(arena, "", lines[0..LINES_MAX])) != null);
 }
@@ -404,10 +440,87 @@ test "line diff: past EDITS_MAX the middle is removed and added whole" {
         try old.print(arena, "a{d}\nk\n", .{i});
         try new.print(arena, "b{d}\nk\n", .{i});
     }
-    const text = (try patch(arena, old.items, new.items)).?;
+    const made = (try patch(arena, old.items, new.items)).?;
+    try testing.expect(made.coarse);
+    const text = made.text;
     // The last "k" is the common tail; the 1999 lines before it are removed first.
     try testing.expectEqual(@as(usize, EDITS_MAX * 2 - 1), std.mem.count(u8, text, "\n-"));
     // The cut hunk's header counts the lines it shows: 1999 removed and 1 added.
     try testing.expect(std.mem.startsWith(u8, text, "@@ -1,1999 +1,1 @@\n-a0\n-k\n"));
     try testing.expect(std.mem.endsWith(u8, text, "\n+b0\n\\ patch cut: 1999 more lines not shown\n"));
+    // The interleaved changes stay in the compare budget.
+    const searched = try script_of(arena, old.items, new.items, COMPARES_MAX);
+    try testing.expect(searched.coarse);
+    try testing.expect(searched.compares <= COMPARES_MAX);
+}
+
+fn script_of(arena: Allocator, old: []const u8, new: []const u8, compares_max: u32) !Script {
+    const a = (try split_lines(arena, old)).?;
+    const b = (try split_lines(arena, new)).?;
+    return script(arena, a, b, compares_max);
+}
+
+test "line diff: two 2000-line files that share nothing give a coarse patch in the budget" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var old: std.ArrayList(u8) = .empty;
+    var new: std.ArrayList(u8) = .empty;
+    for (0..2000) |i| {
+        try old.print(arena, "a{d}\n", .{i});
+        try new.print(arena, "b{d}\n", .{i});
+    }
+    const searched = try script_of(arena, old.items, new.items, COMPARES_MAX);
+    try testing.expect(searched.coarse);
+    try testing.expect(searched.compares <= COMPARES_MAX);
+    // One replace hunk: every old line is removed before the first new line is added.
+    try testing.expectEqual(4000, searched.ops.len);
+    for (searched.ops[0..2000]) |op| try testing.expectEqual(OpKind.delete, op.kind);
+    for (searched.ops[2000..]) |op| try testing.expectEqual(OpKind.insert, op.kind);
+    const made = (try patch(arena, old.items, new.items)).?;
+    try testing.expect(made.coarse);
+    try testing.expect(std.mem.startsWith(u8, made.text, "@@ -1,"));
+    try testing.expect(std.mem.find(u8, made.text, "\n-a0\n-a1\n") != null);
+}
+
+test "line diff: the compare budget stops the search with the coarse script" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const budget = 10_000;
+    // Two 2000-line texts that share nothing: all removed, then all added.
+    var old: std.ArrayList(u8) = .empty;
+    var new: std.ArrayList(u8) = .empty;
+    for (0..2000) |i| {
+        try old.print(arena, "a{d}\n", .{i});
+        try new.print(arena, "b{d}\n", .{i});
+    }
+    const apart = try script_of(arena, old.items, new.items, budget);
+    try testing.expect(apart.coarse);
+    try testing.expectEqual(budget, apart.compares);
+    try testing.expectEqual(4000, apart.ops.len);
+    for (apart.ops[0..2000]) |op| try testing.expectEqual(OpKind.delete, op.kind);
+    for (apart.ops[2000..]) |op| try testing.expectEqual(OpKind.insert, op.kind);
+    // Interleaved changes: the common tail "k" stays, the 1999 lines before it are replaced.
+    old.clearRetainingCapacity();
+    new.clearRetainingCapacity();
+    for (0..1000) |i| {
+        try old.print(arena, "a{d}\nk\n", .{i});
+        try new.print(arena, "b{d}\nk\n", .{i});
+    }
+    const interleaved = try script_of(arena, old.items, new.items, budget);
+    try testing.expect(interleaved.coarse);
+    try testing.expectEqual(budget, interleaved.compares);
+    try testing.expectEqual(1999 + 1999 + 1, interleaved.ops.len);
+    for (interleaved.ops[0..1999]) |op| try testing.expectEqual(OpKind.delete, op.kind);
+    for (interleaved.ops[1999..3998]) |op| try testing.expectEqual(OpKind.insert, op.kind);
+    try testing.expectEqual(OpKind.equal, interleaved.ops[3998].kind);
+    // One changed line in 2000 stays in the same budget: the shortest script.
+    old.clearRetainingCapacity();
+    for (0..2000) |i| try old.print(arena, "l{d}\n", .{i});
+    const one = try std.mem.replaceOwned(u8, arena, old.items, "\nl1000\n", "\nx\n");
+    const small = try script_of(arena, old.items, one, budget);
+    try testing.expect(!small.coarse);
+    try testing.expect(small.compares <= budget);
+    try testing.expectEqual(2001, small.ops.len);
 }

@@ -15,6 +15,8 @@ const Event = @import("event.zig").Event;
 const Context = context.Context;
 const Error = context.Error;
 const Metrics = metrics.Metrics;
+const TextRole = metrics.TextRole;
+const Size = metrics.Size;
 const gpa = std.testing.allocator;
 
 const BoxWithLabel = struct {
@@ -144,6 +146,74 @@ test "ymui frame: rule 4, text wraps by words with the cell measure" {
     try std.testing.expectEqual(2, count);
     try std.testing.expectEqualStrings("ab", lines[0]);
     try std.testing.expectEqualStrings("cd", lines[1]);
+}
+
+/// The testing renderer with a measure that a test scales: a new factor comes with a new
+/// generation, as from a renderer whose density or font changed.
+const ScaledRenderer = struct {
+    t: Testing,
+    factor: f32 = 1,
+    generation: u32 = 0,
+
+    pub fn metrics(s: *ScaledRenderer) Metrics {
+        return s.t.metrics();
+    }
+
+    pub fn measure_text(s: *ScaledRenderer, role: TextRole, text: []const u8) Size {
+        var size = s.t.measure_text(role, text);
+        size.width *= s.factor;
+        return size;
+    }
+
+    pub fn measure_generation(s: *const ScaledRenderer) u32 {
+        return s.generation;
+    }
+
+    pub fn begin_frame(s: *ScaledRenderer) !void {
+        try s.t.begin_frame();
+    }
+
+    pub fn end_frame(s: *ScaledRenderer, frame: anytype) !void {
+        try s.t.end_frame(frame);
+    }
+
+    pub fn events(s: *ScaledRenderer) @TypeOf(s.t.events()) {
+        return s.t.events();
+    }
+
+    pub fn wait(s: *ScaledRenderer, timeout_ms: u32, handles: []const u32) renderer.Wake {
+        return s.t.wait(timeout_ms, handles);
+    }
+
+    pub fn clipboard_set(s: *ScaledRenderer, text: []const u8) void {
+        s.t.clipboard_set(text);
+    }
+
+    pub fn title_set(s: *ScaledRenderer, text: []const u8) void {
+        s.t.title_set(text);
+    }
+};
+
+/// The width of the frame's first text command.
+fn first_text_width(frame: anytype) !f32 {
+    for (frame.commands) |*item| {
+        if (item.kind == .text) return item.box.width;
+    }
+    return error.NoText;
+}
+
+test "ymui frame: a new measure generation drops the text measures Clay keeps" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var scaled: ScaledRenderer = .{ .t = .init(gpa, .pixels(.{ .width = 320, .height = 200 }, 1)) };
+    defer scaled.t.deinit();
+    const first = try renderer.run_frame(ctx, &scaled, BoxWithLabel{});
+    try std.testing.expectEqual(32, try first_text_width(first));
+    // The same text, measured twice as wide from now on.
+    scaled.factor = 2;
+    scaled.generation = 1;
+    const second = try renderer.run_frame(ctx, &scaled, BoxWithLabel{});
+    try std.testing.expectEqual(64, try first_text_width(second));
 }
 
 const OneButton = struct {

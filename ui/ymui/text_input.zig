@@ -266,6 +266,7 @@ pub fn text_input(
     const height = line_height * @as(f32, @floatFromInt(options.lines)) + padding * 2;
     try element.styled_open(ctx, id, resolved, .{
         .tag = options.tag,
+        .semantic = .text_field,
         .direction = .column,
         .padding = .xs,
         .width = options.width,

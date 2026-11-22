@@ -171,6 +171,62 @@ fn count_kind(view: *const timeline_view.View, row: u32, kind: timeline_view.Lin
     return count;
 }
 
+/// A cell measure whose width a test scales; a new scale comes with a new generation, as from a
+/// renderer whose density or font changed.
+const ScaledMeasure = struct {
+    factor: f32 = 1,
+    generation: u32 = 0,
+
+    pub fn measure_text(
+        measure: *ScaledMeasure,
+        _: ymui.metrics.TextRole,
+        text: []const u8,
+    ) ymui.metrics.Size {
+        const count: f32 = @floatFromInt(std.unicode.utf8CountCodepoints(text) catch text.len);
+        return .{ .width = count * measure.factor, .height = 1 };
+    }
+
+    pub fn measure_generation(measure: *const ScaledMeasure) u32 {
+        return measure.generation;
+    }
+};
+
+test "timeline_view: a new measure generation at the same width lays out every row again" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+        \\ {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"one two"}},
+        \\ {"id":"i_2","kind":"agent_message","status":"completed","data":{"text":"one two three four"}}]}
+    ;
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    try timeline.load(arena, try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options));
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    var measure: ScaledMeasure = .{};
+    const narrow: timeline_view.Layout = .{ .measure = .of(&measure), .width = 20, .user_mark = 2 };
+    try view.build(gpa, &timeline, narrow);
+    try testing.expectEqual(2, view.stats.rows_laid_out);
+    const lines_before = view.row_lines(1).len;
+    // The same measure and width: no row lays out again.
+    try view.build(gpa, &timeline, narrow);
+    try testing.expectEqual(0, view.stats.rows_laid_out);
+
+    // The same width, but each text measures twice as wide: every row wraps again.
+    measure.factor = 2;
+    measure.generation = 1;
+    const wide: timeline_view.Layout = .{ .measure = .of(&measure), .width = 20, .user_mark = 2 };
+    try view.build(gpa, &timeline, wide);
+    try testing.expectEqual(2, view.stats.rows_laid_out);
+    try testing.expect(view.row_lines(1).len > lines_before);
+    try expect_fresh_equal(&view, &timeline, wide);
+    try view.build(gpa, &timeline, wide);
+    try testing.expectEqual(0, view.stats.rows_laid_out);
+}
+
 test "timeline_view: the cache after deltas, new rows, Enter and a parent's patch equals a fresh layout" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();

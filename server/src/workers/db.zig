@@ -86,6 +86,16 @@ pub fn run_load_held(db: Db, gpa: std.mem.Allocator) Error![]Run {
     return runs_read(&statement, gpa);
 }
 
+/// True when `run_load_held` loads the row of `run` again while it is not told: a restart
+/// then sends its end notice again. The same test as the query's.
+pub fn held_on_load(run: *const Run) bool {
+    if (run.state != .done) return false;
+    return switch (run.risk_review_state) {
+        .pending, .running, .done, .failed => true,
+        .none => false,
+    };
+}
+
 /// Marks the end notice of run `id` as told on its row. The caller writes the notice in the
 /// same transaction: a crash then leaves both or neither, and a restart never sends it twice.
 pub fn run_told_mark(db: Db, id: []const u8) Error!void {

@@ -18,8 +18,9 @@
 -- `ymir-server update --install` checks. A line of another archive in OUT/SHA256SUMS stays, so the runs on each
 -- system can share one OUT.
 -- Options:
---   --dry      prints the plan and checks the inputs of this repository (licence files, packages); builds and
---              writes nothing. `zig build release_dry` runs it.
+--   --dry      prints the plan and checks the inputs of this repository (licence files, packages, and a
+--              licence entry or a reason for each dependency); builds and writes nothing.
+--              `zig build release_dry` runs it.
 --   --debug    builds Debug instead of ReleaseFast: a check of this script, never a release.
 --   --gui      also builds ymir, the GUI (-Dgui), and ships it with its licences.
 --   --zig      the zig binary (default: zig on PATH).
@@ -36,37 +37,83 @@ local BUILD_SECONDS = 3600
 local USAGE = "usage: ymir-server script tools/release.lua [--dry] [--debug] [--gui] [--zig ZIG] [--version V] [--out DIR]\n"
   .. "                                             [--fff FILE | --no-fff] [--repo OWNER/REPO] [--jobs N]\n"
 
--- The licences of the packages built into the binaries. `package` is a dependency of build.zig.zon (a
--- path "ghostty/uucode" is a dependency of that package's build.zig.zon); `repo` is a file of this
--- repository, for a package that has no licence file. `tui`: only in ymir-tui.
+-- The licences of the packages linked into the binaries, one entry per licence file. `package` is a
+-- dependency of build.zig.zon (a path "ghostty/uucode" is a dependency of that package's build.zig.zon).
+-- The licence is `file` of the package, or `repo`, a file of this repository for a package that has
+-- no licence file, or none for a `public_domain` package. `into`: the binaries that link the package
+-- (ymir is the GUI, which a release does not ship yet); `posix`: not linked on Windows. `name` is the
+-- name THIRD_PARTY.md uses and the release file licenses/NAME-LICENSE.
+local SERVER, TUI, GUI = "ymir-server", "ymir-tui", "ymir"
 local LICENSES = {
-  { name = "tree-sitter", package = "tree_sitter", file = "LICENSE" },
-  { name = "tree-sitter-icu", package = "tree_sitter", file = "src/unicode/LICENSE" },
-  { name = "tree-sitter-lua", package = "grammar_lua", file = "LICENSE.md" },
-  { name = "tree-sitter-go", package = "grammar_go", file = "LICENSE" },
-  { name = "tree-sitter-rust", package = "grammar_rust", file = "LICENSE" },
-  { name = "tree-sitter-cpp", package = "grammar_cpp", file = "LICENSE" },
-  { name = "tree-sitter-java", package = "grammar_java", file = "LICENSE" },
-  { name = "tree-sitter-c-sharp", package = "grammar_csharp", file = "LICENSE" },
-  { name = "tree-sitter-ruby", package = "grammar_ruby", file = "LICENSE" },
-  { name = "tree-sitter-php", package = "grammar_php", file = "LICENSE" },
-  { name = "tree-sitter-yaml", package = "grammar_yaml", file = "LICENSE" },
+  { name = "tree-sitter", package = "tree_sitter", file = "LICENSE", into = { SERVER } },
+  { name = "tree-sitter-icu", package = "tree_sitter", file = "src/unicode/LICENSE", into = { SERVER } },
+  { name = "tree-sitter-lua", package = "grammar_lua", file = "LICENSE.md", into = { SERVER } },
+  { name = "tree-sitter-go", package = "grammar_go", file = "LICENSE", into = { SERVER } },
+  { name = "tree-sitter-rust", package = "grammar_rust", file = "LICENSE", into = { SERVER } },
+  { name = "tree-sitter-cpp", package = "grammar_cpp", file = "LICENSE", into = { SERVER } },
+  { name = "tree-sitter-java", package = "grammar_java", file = "LICENSE", into = { SERVER } },
+  { name = "tree-sitter-c-sharp", package = "grammar_csharp", file = "LICENSE", into = { SERVER } },
+  { name = "tree-sitter-ruby", package = "grammar_ruby", file = "LICENSE", into = { SERVER } },
+  { name = "tree-sitter-php", package = "grammar_php", file = "LICENSE", into = { SERVER } },
+  { name = "tree-sitter-yaml", package = "grammar_yaml", file = "LICENSE", into = { SERVER } },
   -- The published crate holds no licence file; the copy is the grammar repository's LICENSE.
-  { name = "tree-sitter-zig", repo = "licenses/tree-sitter-zig-LICENSE" },
-  { name = "clay", package = "clay", file = "LICENSE.md" },
+  { name = "tree-sitter-zig", package = "grammar_zig", repo = "licenses/tree-sitter-zig-LICENSE", into = { SERVER } },
+  -- macOS links the system library instead; the amalgamation goes into the other targets.
+  { name = "SQLite", package = "sqlite", public_domain = true, into = { SERVER } },
+  { name = "clay", package = "clay", file = "LICENSE.md", into = { TUI, GUI } },
+  -- ghostty-vt: the TUI's terminal and the script library's pty.spawn in the server.
+  -- `covers`: Ghostty's own package folders, under the same licence.
+  { name = "ghostty", package = "ghostty", file = "LICENSE", into = { SERVER, TUI }, posix = true,
+    covers = { "ghostty/wuffs" } },
+  { name = "uucode", package = "ghostty/uucode", file = "LICENSE.md", into = { SERVER, TUI }, posix = true },
+  -- uucode's LICENSE.md names these two files, which its package does not hold: the copies are the
+  -- files of the uucode repository at the commit Ghostty pins.
+  { name = "uucode-unicode", package = "ghostty/uucode", repo = "licenses/uucode-LICENSE_unicode",
+    into = { SERVER, TUI }, posix = true },
+  { name = "uucode-hoehrmann", package = "ghostty/uucode", repo = "licenses/uucode-LICENSE_Bjoern_Hoehrmann",
+    into = { SERVER, TUI }, posix = true },
+  -- The image decoders of ghostty-vt's Kitty graphics: MIT or Apache-2.0; the release takes MIT.
+  { name = "wuffs", package = "ghostty/wuffs/wuffs", file = "LICENSE-MIT", into = { SERVER, TUI }, posix = true },
+  { name = "SDL", package = "sdl", file = "LICENSE.txt", into = { GUI } },
+  { name = "stb_truetype", package = "stb", file = "LICENSE", into = { GUI } },
+  { name = "SourceSans3", package = "font_sans", repo = "ui/gui/fonts/SourceSans3-LICENSE.md", into = { GUI } },
+  { name = "SourceCodePro", package = "font_mono", repo = "ui/gui/fonts/SourceCodePro-LICENSE.md", into = { GUI } },
   -- The colors of the theme presets (ui/ymui/themes.zig).
-  { name = "catppuccin-palette", repo = "licenses/catppuccin-palette-LICENSE" },
-  { name = "rose-pine-neovim", repo = "licenses/rose-pine-neovim-LICENSE" },
-  { name = "nord", repo = "licenses/nord-LICENSE" },
-  { name = "dracula-visual-studio-code", repo = "licenses/dracula-visual-studio-code-LICENSE" },
-  { name = "kanagawa-nvim", repo = "licenses/kanagawa-nvim-LICENSE" },
-  { name = "everforest", repo = "licenses/everforest-LICENSE" },
-  { name = "onedark-vim", repo = "licenses/onedark-vim-LICENSE" },
-  { name = "solarized", repo = "licenses/solarized-LICENSE" },
-  { name = "github-nvim-theme", repo = "licenses/github-nvim-theme-LICENSE" },
-  { name = "ghostty", package = "ghostty", file = "LICENSE", tui = true },
-  { name = "uucode", package = "ghostty/uucode", file = "LICENSE.md", tui = true },
+  { name = "catppuccin-palette", repo = "licenses/catppuccin-palette-LICENSE", into = { TUI, GUI } },
+  { name = "rose-pine-neovim", repo = "licenses/rose-pine-neovim-LICENSE", into = { TUI, GUI } },
+  { name = "nord", repo = "licenses/nord-LICENSE", into = { TUI, GUI } },
+  { name = "dracula-visual-studio-code", repo = "licenses/dracula-visual-studio-code-LICENSE", into = { TUI, GUI } },
+  { name = "kanagawa-nvim", repo = "licenses/kanagawa-nvim-LICENSE", into = { TUI, GUI } },
+  { name = "everforest", repo = "licenses/everforest-LICENSE", into = { TUI, GUI } },
+  { name = "onedark-vim", repo = "licenses/onedark-vim-LICENSE", into = { TUI, GUI } },
+  { name = "solarized", repo = "licenses/solarized-LICENSE", into = { TUI, GUI } },
+  { name = "github-nvim-theme", repo = "licenses/github-nvim-theme-LICENSE", into = { TUI, GUI } },
 }
+
+-- The dependencies that no binary links, each with the reason. Every dependency of build.zig.zon,
+-- and of each package that LICENSES names, is in LICENSES or here: --dry fails on any other.
+local NOT_LINKED = {}
+local function not_linked(reason, packages)
+  for _, package in ipairs(packages) do NOT_LINKED[package] = reason end
+end
+not_linked("a tool of the build: the C header translation", { "ghostty/translate_c", "ghostty/aro",
+  "ghostty/wuffs/translate_c" })
+not_linked("the test images of Ghostty's wuffs package", { "ghostty/wuffs/pixels" })
+not_linked("the SIMD code, which ymir turns off (-Dsimd=false)", { "ghostty/highway", "ghostty/simdutf" })
+not_linked("ghostty-vt is built without Oniguruma", { "ghostty/oniguruma" })
+not_linked("the Ghostty application, not the ghostty-vt module", {
+  "ghostty/libxev", "ghostty/vaxis", "ghostty/zigimg", "ghostty/z2d", "ghostty/zig_objc", "ghostty/zig_js",
+  "ghostty/zig_wayland", "ghostty/zf", "ghostty/zf_vaxis", "ghostty/zf_vaxis_zigimg", "ghostty/zf_vaxis_uucode",
+  "ghostty/gobject", "ghostty/dcimgui", "ghostty/fontconfig", "ghostty/freetype", "ghostty/gtk4_layer_shell",
+  "ghostty/harfbuzz", "ghostty/libintl", "ghostty/libpng", "ghostty/macos", "ghostty/opengl", "ghostty/sentry",
+  "ghostty/zlib", "ghostty/glslang", "ghostty/spirv_cross", "ghostty/wayland", "ghostty/wayland_protocols",
+  "ghostty/plasma_wayland_protocols", "ghostty/jetbrains_mono", "ghostty/nerd_fonts_symbols_only",
+  "ghostty/apple_sdk", "ghostty/android_ndk", "ghostty/iterm2_themes",
+})
+not_linked("the Linux headers of SDL's build", { "sdl/sdl_linux_deps" })
+-- The walk over the build.zig.zon files stops at these limits.
+local DEPTH_MAX = 4
+local DEPENDENCIES_MAX = 256
 
 local function usage(why)
   io.stderr:write("release: " .. why .. "\n" .. USAGE)
@@ -138,20 +185,82 @@ local function host_target()
   return { arch = arch, os = os_name }
 end
 
--- The package folder of a dependency: zig-pkg/HASH, with the hash from build.zig.zon.
-local zon_of = {}
+-- The dependencies of a build.zig.zon: `names` in file order, and `body` of each by name.
+local deps_of_zon = {}
+local function deps_of(zon)
+  if deps_of_zon[zon] then return deps_of_zon[zon] end
+  local text, why = fs.read(zon)
+  if not text then return nil, zon .. ": " .. tostring(why) end
+  -- No comment holds a brace that counts; a URL loses its tail, which the walk does not read.
+  local block = text:gsub("//[^\n]*", ""):match("%.dependencies%s*=%s*%.(%b{})")
+  local deps = { names = {}, body = {} }
+  for name, body in (block or ""):gmatch("%.([%w_]+)%s*=%s*%.(%b{})") do
+    deps.names[#deps.names + 1] = name
+    deps.body[name] = body
+  end
+  deps_of_zon[zon] = deps
+  return deps
+end
+
+-- The package folder of a dependency: zig-pkg/HASH, with the hash from build.zig.zon, or the folder
+-- of a `.path` dependency inside its package.
 local function package_dir(dependency)
-  local zon, folder = "build.zig.zon", nil
+  local zon, folder = "build.zig.zon", "."
   for name in dependency:gmatch("[^/]+") do
-    if not zon_of[zon] then zon_of[zon] = fs.read(zon) or "" end
-    local body = zon_of[zon]:match("%." .. name .. "%s*=%s*%.{(.-)}")
-    local hash = body and body:match('%.hash%s*=%s*"([^"]+)"')
-    if not hash then return nil, zon .. " has no dependency " .. name end
-    folder = path.join("zig-pkg", hash)
+    local deps, why = deps_of(zon)
+    if not deps then return nil, why end
+    local body = deps.body[name]
+    if not body then return nil, zon .. " has no dependency " .. name end
+    local hash = body:match('%.hash%s*=%s*"([^"]+)"')
+    local relative = body:match('%.path%s*=%s*"%.?/?([^"]+)"')
+    if hash then
+      folder = path.join("zig-pkg", hash)
+    elseif relative then
+      folder = path.join(folder, relative)
+    else
+      return nil, zon .. ": the dependency " .. name .. " has no hash and no path"
+    end
     if not fs.is_dir(folder) then return nil, folder .. " is missing (run zig build --fetch)" end
     zon = path.join(folder, "build.zig.zon")
   end
   return folder
+end
+
+-- Every dependency of build.zig.zon, and of each package in LICENSES, is in LICENSES or NOT_LINKED.
+-- A linked package whose folder is missing (a lazy package not fetched) is noted, not walked.
+local function check_dependencies()
+  local linked = {}
+  for _, licence in ipairs(LICENSES) do
+    if licence.package then linked[licence.package] = true end
+    for _, package in ipairs(licence.covers or {}) do linked[package] = true end
+  end
+  local queue, head, count = { { prefix = "", zon = "build.zig.zon", depth = 1 } }, 1, 0
+  while queue[head] do
+    local item = queue[head]
+    head = head + 1
+    local deps, why = deps_of(item.zon)
+    if not deps then return fail(why) end
+    for _, name in ipairs(deps.names) do
+      count = count + 1
+      if count > DEPENDENCIES_MAX then return fail(("more than %d dependencies"):format(DEPENDENCIES_MAX)) end
+      local dependency = item.prefix .. name
+      if NOT_LINKED[dependency] then
+        -- no code of it goes into a binary
+      elseif not linked[dependency] then
+        fail(dependency .. ": " .. item.zon .. " names it, but LICENSES has no entry for it and NOT_LINKED no reason")
+      elseif item.depth < DEPTH_MAX then
+        local dir = package_dir(dependency)
+        local zon = dir and path.join(dir, "build.zig.zon")
+        if not dir then
+          print("note      " .. dependency .. " is not fetched: its dependencies are not checked")
+        elseif fs.exists(zon) then
+          queue[#queue + 1] = { prefix = dependency .. "/", zon = zon, depth = item.depth + 1 }
+        end
+      else
+        fail(dependency .. ": deeper than " .. DEPTH_MAX .. " packages")
+      end
+    end
+  end
 end
 
 local version = version_of()
@@ -210,20 +319,32 @@ if not opts["no-fff"] then
 end
 add("LICENSE", "LICENSE", "repo")
 add("THIRD_PARTY.md", "THIRD_PARTY.md", "repo")
+-- The binaries of this release; the GUI is not in a release yet.
+local ships = { [SERVER] = true, [TUI] = not windows, [GUI] = false }
+local function shipped(licence)
+  if licence.posix and windows then return false end
+  for _, binary in ipairs(licence.into) do
+    if ships[binary] then return true end
+  end
+  return false
+end
 for _, licence in ipairs(LICENSES) do
-  if not (licence.tui and windows) then
-    local src, ext = licence.repo, ""
-    if licence.package then
-      local dir, missing = package_dir(licence.package)
-      if dir then
-        src, ext = path.join(dir, licence.file), path.ext(licence.file)
-      else
-        fail(licence.name .. ": " .. missing)
-      end
+  local src = licence.repo
+  if licence.file then
+    local dir, missing = package_dir(licence.package)
+    if dir then
+      src = path.join(dir, licence.file)
+    elseif shipped(licence) then
+      fail(licence.name .. ": " .. missing)
     end
-    if src then add(path.join("licenses", licence.name .. "-LICENSE" .. ext), src, "repo") end
+  end
+  if src and shipped(licence) then
+    add(path.join("licenses", licence.name .. "-LICENSE" .. path.ext(src)), src, "repo")
+  elseif licence.repo and not fs.exists(licence.repo) then
+    fail(licence.name .. ": " .. licence.repo .. " is missing")
   end
 end
+check_dependencies()
 
 -- The inputs of this repository exist now; a built file comes from the build; the fff library is an input.
 local notices = fs.read("THIRD_PARTY.md") or ""

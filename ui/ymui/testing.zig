@@ -130,6 +130,11 @@ pub fn Driver(comptime Inner: type) type {
             return d.inner.measure_text(role, text);
         }
 
+        pub fn measure_generation(d: *const D) u32 {
+            if (@hasDecl(Inner, "measure_generation")) return d.inner.measure_generation();
+            return 0;
+        }
+
         pub fn begin_frame(d: *D) !void {
             try d.inner.begin_frame();
         }
