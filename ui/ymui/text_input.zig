@@ -12,6 +12,7 @@ const event_file = @import("event.zig");
 const id_file = @import("id.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
+const text_wrap = @import("text_wrap.zig");
 const text_edit = @import("text_edit.zig");
 
 const Context = context.Context;
@@ -90,6 +91,59 @@ fn line_index(bytes: []const u8, at: u32) u32 {
     return @intCast(std.mem.count(u8, bytes[0..at], "\n"));
 }
 
+/// A view of the original bytes. Soft breaks never enter the edit or undo buffer.
+const Rows = struct {
+    start: u32 = 0,
+    hard_end: u32 = 0,
+    finished: bool = false,
+
+    fn init(text: []const u8) Rows {
+        return .{ .hard_end = line_end(text, 0) };
+    }
+
+    fn next(rows: *Rows, ctx: *const Context, text: []const u8, role: metrics.TextRole, width: ?f32) ?text_wrap.Piece {
+        if (rows.finished) return null;
+        const start = rows.start;
+        const end = if (width) |w| soft_end(ctx, text, role, start, rows.hard_end, w) else rows.hard_end;
+        if (end < rows.hard_end) {
+            rows.start = end;
+        } else if (end < text.len) {
+            rows.start = end + 1;
+            rows.hard_end = line_end(text, rows.start);
+        } else rows.finished = true;
+        return .{ .start = start, .end = end };
+    }
+};
+
+/// Keep whitespace editable (unlike display-only wrapping). Break after the last fitting
+/// separator, or between renderer graphemes in a word wider than the field.
+fn soft_end(ctx: *const Context, text: []const u8, role: metrics.TextRole, start: u32, end: u32, width: f32) u32 {
+    var at = start;
+    var word = start;
+    while (at < end) {
+        const next = at + text_wrap.cut_start(ctx.measure.?, role, text[at..end], std.math.floatEps(f32));
+        if (ctx.text_size(role, text[start..next]).width > width) {
+            if (at == start) return next;
+            return if (word > start) word else at;
+        }
+        if (text[at] == ' ' or text[at] == '\t') word = next;
+        at = next;
+    }
+    return end;
+}
+
+/// Counts at most `lines_max` visual rows without allocating or changing the input state.
+pub fn desired_line_count(ctx: *const Context, text: []const u8, role: metrics.TextRole, wrap_width: f32, lines_max: u16) u16 {
+    if (lines_max == 0) return 0;
+    var rows = Rows.init(text);
+    var count: u16 = 1;
+    while (count < lines_max) : (count += 1) {
+        _ = rows.next(ctx, text, role, wrap_width);
+        if (rows.finished) break;
+    }
+    return count;
+}
+
 fn codepoints(bytes: []const u8) u32 {
     return @intCast(std.unicode.utf8CountCodepoints(bytes) catch bytes.len);
 }
@@ -145,6 +199,8 @@ pub const InputOptions = struct {
     /// Many lines: Enter types a new line. One line: Enter submits, and a paste puts spaces for
     /// its new lines.
     multiline: bool = false,
+    /// Available text width after insets and the caret. Null keeps hard lines.
+    wrap_width: ?f32 = null,
     enter: EnterKey = .new_line,
     /// Many lines: Up on the first line and Down on the last line stay for the caller, which
     /// steps a history with them.
