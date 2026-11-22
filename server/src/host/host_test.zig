@@ -580,9 +580,15 @@ test "host: session/create and session/fork apply their title: the index row lis
     const fork: []const u8 = &fork_buffer;
     try testing.expect(starts_reach(&stub, 2));
     var fork_runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
-    defer host.fd_module.close(fork_runner.fd);
+    var fork_open = true;
+    defer if (fork_open) host.fd_module.close(fork_runner.fd);
     try expect_title_update(&fork_runner, fork, "plan B");
     try expect_listed(&client, &line, 210, all_params, try std.mem.print(&params, "{{\"id\":\"{s}\",\"title\":\"plan B\",", .{fork}));
+    // The runner applies the title and ends: the row keeps it.
+    var event: [256]u8 = undefined;
+    try fork_runner.send(try std.mem.print(&event, "{s}{{\"seq\":1,\"session\":\"{s}\",\"type\":\"session.updated\",\"data\":{{\"title\":\"plan B\"}}}}}}\n", .{ host.EVENT_PREFIX, fork }));
+    host.fd_module.close(fork_runner.fd);
+    fork_open = false;
 
     // Create without a title: an empty title, as before.
     const plain = try send_request(&client, &line, 400, "session/create", all_params);
@@ -593,6 +599,20 @@ test "host: session/create and session/fork apply their title: the index row lis
     const plain_fd = stub.runner_fd.load(.acquire);
     defer host.fd_module.close(plain_fd);
     try expect_listed(&client, &line, 410, all_params, try std.mem.print(&params, "{{\"id\":\"{s}\",\"title\":\"\",", .{&plain_buffer}));
+
+    // A runner that ends before it applies the title: the row takes session.db's title again
+    // (none: this runner made no session.db).
+    const lost = try send_request(&client, &line, 600, "session/create", try std.mem.print(&params, "{{\"project\":\"{s}\",\"title\":\"plan C\"}}", .{&resolved.id}));
+    const lost_start = (std.mem.find(u8, lost, id_key) orelse return error.NoSession) + id_key.len;
+    var lost_buffer: [18]u8 = undefined;
+    @memcpy(&lost_buffer, lost[lost_start..][0..18]);
+    try testing.expect(starts_reach(&stub, 4));
+    var lost_runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
+    try expect_title_update(&lost_runner, &lost_buffer, "plan C");
+    try expect_listed(&client, &line, 610, all_params, try std.mem.print(&params, "{{\"id\":\"{s}\",\"title\":\"plan C\",", .{&lost_buffer}));
+    host.fd_module.close(lost_runner.fd);
+    try expect_listed(&client, &line, 710, all_params, try std.mem.print(&params, "{{\"id\":\"{s}\",\"title\":\"\",", .{&lost_buffer}));
+    try expect_listed(&client, &line, 810, all_params, try std.mem.print(&params, "{{\"id\":\"{s}\",\"title\":\"plan B\",", .{fork}));
 
     host.request_stop();
     thread.join();

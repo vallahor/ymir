@@ -69,6 +69,9 @@ pub const Runner = struct {
     started_ns: u64 = 0,
     /// The last request or answer sent to it.
     active_ns: u64 = 0,
+    /// The host's session/update of the title of session/create or session/fork went out,
+    /// and no session.updated with a title came back yet (session_index.title_lost).
+    title_pending: bool = false,
     /// runner/failed's message: why it ends instead of becoming ready.
     failed: []u8 = &.{},
     backlog: std.ArrayList(Backlog) = .empty,
@@ -559,11 +562,15 @@ pub fn send_title(h: *Host, slot: u32, title: []const u8) void {
         }
     }).build(h, w, h.next_call, entry.session, title) catch {
         std.log.warn("host: the title of {s} was not sent: too long", .{entry.session});
+        host.session_index.title_lost(h, slot);
         return;
     };
     if (h.written().len > frame.MESSAGE_BYTES_MAX or !send(h, slot, h.written())) {
         std.log.warn("host: the title of {s} was not sent", .{entry.session});
+        host.session_index.title_lost(h, slot);
+        return;
     }
+    entry.title_pending = true;
 }
 
 /// The runner's reply to a forwarded request, to the client that sent it, as it came.

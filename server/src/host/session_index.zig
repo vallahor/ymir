@@ -8,7 +8,8 @@
 //!   parent's; a fork takes its parent's backend);
 //! - activity: `last_active` and `last_seq` at each turn.started and turn.completed event
 //!   of the session's runner, two writes a turn at most, never per event;
-//! - title: at each session.updated event that carries a title;
+//! - title: at each session.updated event that carries a title; and session.db's title when
+//!   the title of session/create or session/fork did not reach it (title_lost);
 //! - end: `last_seq` when the runner ends, when it moved since the last write; the end is no
 //!   activity, so `last_active` stays.
 //! Times are Unix milliseconds. Both columns only move forward.
@@ -293,6 +294,7 @@ pub fn on_event(h: *Host, slot: u32, kind: protocol.EventType, line: []const u8)
         },
         .@"session.updated" => {
             const title = event_title(h, line) orelse return;
+            entry.title_pending = false;
             const db = project_db(h, entry.project) orelse return;
             set_title(db, entry.session, title) catch |err|
                 std.log.warn("host: the title of {s} was not written: {t}", .{ entry.session, err });
@@ -304,6 +306,7 @@ pub fn on_event(h: *Host, slot: u32, kind: protocol.EventType, line: []const u8)
 /// The end of runner `slot`: its last seq, when it moved since the last write.
 pub fn on_end(h: *Host, slot: u32) void {
     const entry = &h.runners[slot];
+    if (entry.title_pending) title_lost(h, slot);
     if (entry.observed <= entry.indexed_seq) return;
     const db = project_db(h, entry.project) orelse return;
     touch(db, entry.session, entry.observed, null) catch |err| {
@@ -311,6 +314,33 @@ pub fn on_end(h: *Host, slot: u32) void {
         return;
     };
     entry.indexed_seq = entry.observed;
+}
+
+/// The title of session/create or session/fork did not reach session.db through runner
+/// `slot`: it did not go out, or the runner ended before its session.updated came. The row
+/// takes session.db's title (none when the runner made no session.db), so the list and a
+/// snapshot show the same title.
+pub fn title_lost(h: *Host, slot: u32) void {
+    const entry = &h.runners[slot];
+    entry.title_pending = false;
+    const db = project_db(h, entry.project) orelse return;
+    title_from_store(h.gpa, db, h.projects.items[entry.project].root, entry.session) catch |err|
+        std.log.warn("host: the title of {s} was not checked: {t}", .{ entry.session, err });
+}
+
+fn title_from_store(gpa: std.mem.Allocator, db: Db, root: []const u8, id: []const u8) BackfillError!void {
+    const path = try session_module.db_path(gpa, root, id);
+    defer gpa.free(path);
+    var refusal: store.Refusal = undefined;
+    var session_db = store.open(.session, path, .read_only, &refusal) catch |err| switch (err) {
+        error.CantOpen => return set_title(db, id, ""),
+        else => |other| return other,
+    };
+    defer session_db.close();
+    var meta = try session_db.prepare("SELECT title FROM meta WHERE k = 0");
+    defer meta.finalize();
+    const title = if (try meta.step()) meta.column_text(0) else "";
+    try set_title(db, id, title);
 }
 
 /// data.title of an event line; null when the event has none.
