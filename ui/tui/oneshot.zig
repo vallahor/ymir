@@ -55,7 +55,8 @@ const PASSES_MAX: u64 = 1 << 40;
 const PATH_BYTES_MAX = 4096;
 const NOTE_BYTES_MAX = 512;
 const NAME = "ymir-tui -p";
-const CAP_NOTE = "the run reached its cost cap (--max-cost)";
+const CAP_NOTE = "the one-shot run reached its cost cap (--max-cost)";
+const NOT_ENDED = "the turn did not end";
 const HOST_CLOSED = "the host closed the connection";
 
 pub const Options = struct {
@@ -448,8 +449,23 @@ fn decode(comptime T: type, arena: Allocator, value: wire.Value) error{OutOfMemo
     };
 }
 
-/// The status in the result object: the last turn's, or the cap.
-pub const ResultStatus = enum { completed, interrupted, failed, running, cost_cap, none };
+/// The status in the result object: the last turn's, or the cap. `none`: no turn ended; the
+/// object has an empty string.
+pub const ResultStatus = enum {
+    completed,
+    interrupted,
+    failed,
+    running,
+    cost_cap,
+    none,
+
+    pub fn jsonStringify(status: ResultStatus, jw: anytype) !void {
+        try jw.write(switch (status) {
+            .none => "",
+            else => @tagName(status),
+        });
+    }
+};
 
 /// The result object of `json` and the last line of `stream-json`.
 const ResultLine = struct {
@@ -602,14 +618,25 @@ fn read_messages(
             .request, .unknown => continue,
         };
         if (!std.mem.eql(u8, event.session, state.session)) continue;
-        if (format == .@"stream-json") {
-            try std.json.Stringify.value(event, ENCODE, out);
-            try out.writeByte('\n');
-        }
-        const request = try state.apply(arena, event) orelse continue;
+        const request = try take_event(state, arena, format, out, event) orelse continue;
         try answer_no(client, arena, state.session, request);
     }
     return count;
+}
+
+/// One event of the session: its line on `out` for stream-json, then into the run.
+fn take_event(
+    state: *Run,
+    arena: Allocator,
+    format: OutputFormat,
+    out: *Writer,
+    event: wire.Event,
+) !?wire.Request {
+    if (format == .@"stream-json") {
+        try std.json.Stringify.value(event, ENCODE, out);
+        try out.writeByte('\n');
+    }
+    return state.apply(arena, event);
 }
 
 /// `request/respond` with no: an approval is denied, a dialog cancelled (the agent goes on
@@ -708,7 +735,7 @@ fn write_result(state: *const Run, format: OutputFormat, out: *Writer, err_out: 
                 .tokens = state.tokens(),
                 .turns = state.turns_done,
                 .is_error = !state.ok(),
-                .@"error" = if (state.ok()) null else note(state, &note_buffer),
+                .@"error" = result_error(state),
             };
             try std.json.Stringify.value(line, ENCODE, out);
             try out.writeByte('\n');
@@ -718,15 +745,131 @@ fn write_result(state: *const Run, format: OutputFormat, out: *Writer, err_out: 
     try err_out.flush();
 }
 
-/// Why the run did not go well.
+/// Why the run did not go well: the stderr line of `text`.
 fn note(state: *const Run, buffer: []u8) []const u8 {
     if (state.capped) {
         const costs = .{ state.cost(), state.max_cost orelse 0 };
-        return std.mem.print(buffer, CAP_NOTE ++ ": ${d:.4} of ${d:.4}", costs) catch CAP_NOTE;
+        return std.mem.print(buffer, CAP_NOTE ++ " (${d:.4} of ${d:.4})", costs) catch CAP_NOTE;
     }
     if (state.failure.items.len > 0) return state.failure.items;
-    const status = state.status orelse return "the turn did not end";
+    const status = state.status orelse return NOT_ENDED;
     return std.mem.print(buffer, "the turn ended {t}", .{status}) catch "the turn did not complete";
+}
+
+/// The `error` of the result object: the run's error text; with none, the cap or a turn that
+/// did not end. A turn that ended interrupted or failed with no error text has no `error`: its
+/// `status` and `is_error` say how it ended.
+fn result_error(state: *const Run) ?[]const u8 {
+    if (state.failure.items.len > 0) return state.failure.items;
+    if (state.capped) return CAP_NOTE;
+    if (state.status == null) return NOT_ENDED;
+    return null;
+}
+
+const testing = std.testing;
+
+/// The events one golden run feeds.
+const GOLDEN_EVENTS_MAX = 16;
+
+/// Feeds each line of `events` (an event of session "s1") to a run in `format`, ends it as the
+/// run loop does and writes its result. `expected`: stdout, a line "--", then stderr.
+fn expect_output(
+    format: OutputFormat,
+    max_cost: ?f64,
+    events: []const u8,
+    expected: []const u8,
+) !void {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err_out: Writer.Allocating = .init(gpa);
+    defer err_out.deinit();
+    var state: Run = .{ .gpa = gpa, .session = "s1", .max_cost = max_cost };
+    defer state.deinit();
+    var lines = std.mem.splitScalar(u8, events, '\n');
+    for (0..GOLDEN_EVENTS_MAX) |_| {
+        const line = lines.next() orelse break;
+        const event = try std.json.parseFromSliceLeaky(wire.Event, arena, line, .{});
+        _ = try take_event(&state, arena, format, &out.writer, event);
+    } else return error.TooManyEvents;
+    if (state.over_cap()) state.capped = true;
+    try write_result(&state, format, &out.writer, &err_out.writer);
+    const got = try std.mem.concat(gpa, u8, &.{ out.written(), "--\n", err_out.written() });
+    defer gpa.free(got);
+    try testing.expectEqualStrings(expected, got);
+}
+
+test "oneshot: a run with no ended turn has an empty status and the error that says so" {
+    const events =
+        \\{"session":"s1","type":"turn.started","at":"t","data":{}}
+    ;
+    try expect_output(.text, null, events,
+        \\--
+        \\ymir-tui -p: the turn did not end
+        \\
+    );
+    try expect_output(.json, null, events,
+        \\{"type":"result","result":"","session_id":"s1","status":"","cost":0,"tokens":0,"turns":0,"is_error":true,"error":"the turn did not end"}
+        \\--
+        \\
+    );
+    try expect_output(.@"stream-json", null, events,
+        \\{"session":"s1","type":"turn.started","at":"t","data":{}}
+        \\{"type":"result","result":"","session_id":"s1","status":"","cost":0,"tokens":0,"turns":0,"is_error":true,"error":"the turn did not end"}
+        \\--
+        \\
+    );
+}
+
+test "oneshot: a run that --max-cost stops has the cap note: with the costs on stderr, alone in error" {
+    const events =
+        \\{"session":"s1","type":"turn.started","at":"t","data":{}}
+        \\{"session":"s1","type":"item.completed","at":"t","data":{"id":"i1","kind":"agent_message","status":"completed","data":{"text":"half"}}}
+        \\{"session":"s1","type":"turn.completed","at":"t","data":{"status":"interrupted","usage":{"input":10,"output":2,"cost":1.5}}}
+    ;
+    try expect_output(.text, 1.0, events,
+        \\half
+        \\--
+        \\ymir-tui -p: the one-shot run reached its cost cap (--max-cost) ($1.5000 of $1.0000)
+        \\
+    );
+    try expect_output(.json, 1.0, events,
+        \\{"type":"result","result":"half","session_id":"s1","status":"cost_cap","cost":1.5,"tokens":12,"turns":1,"is_error":true,"error":"the one-shot run reached its cost cap (--max-cost)"}
+        \\--
+        \\
+    );
+    try expect_output(.@"stream-json", 1.0, events, events ++ "\n" ++
+        \\{"type":"result","result":"half","session_id":"s1","status":"cost_cap","cost":1.5,"tokens":12,"turns":1,"is_error":true,"error":"the one-shot run reached its cost cap (--max-cost)"}
+        \\--
+        \\
+    );
+}
+
+test "oneshot: an interrupted turn with no error text is an error with no error field" {
+    const events =
+        \\{"session":"s1","type":"turn.started","at":"t","data":{}}
+        \\{"session":"s1","type":"item.completed","at":"t","data":{"id":"i1","kind":"agent_message","status":"completed","data":{"text":"half"}}}
+        \\{"session":"s1","type":"turn.completed","at":"t","data":{"status":"interrupted","usage":{"input":10,"output":2,"cost":0.5}}}
+    ;
+    try expect_output(.text, null, events,
+        \\half
+        \\--
+        \\ymir-tui -p: the turn ended interrupted
+        \\
+    );
+    try expect_output(.json, null, events,
+        \\{"type":"result","result":"half","session_id":"s1","status":"interrupted","cost":0.5,"tokens":12,"turns":1,"is_error":true}
+        \\--
+        \\
+    );
+    try expect_output(.@"stream-json", null, events, events ++ "\n" ++
+        \\{"type":"result","result":"half","session_id":"s1","status":"interrupted","cost":0.5,"tokens":12,"turns":1,"is_error":true}
+        \\--
+        \\
+    );
 }
 
 /// A call before the turn failed: its method and why on `err_out`.
