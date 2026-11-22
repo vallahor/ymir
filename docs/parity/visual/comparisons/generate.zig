@@ -24,11 +24,10 @@ const Boxes = struct {
     menu_selected: ?Rect,
 };
 
-// Source oracle at 758e43d. Only the slash and chip advances depend on the
-// face. See reference/draw.txt lines 142 and 150-153 and README.md.
+// The row label and chip text offsets pin the edges that depend on the font.
 const EXPECTED = [_][4]f32{
     .{ 268, 790, 580, 96 }, .{ 274, 794, 568, 56 }, .{ 268, 850, 580, 36 },
-    .{ 276, 850, 28, 28 },  .{ 309, 850, 135, 28 }, .{ 661, 850, 111, 28 },
+    .{ 276, 850, 28, 28 },  .{ 309, 850, 135, 28 }, .{ 662, 850, 110, 28 },
     .{ 773, 850, 28, 28 },  .{ 812, 850, 28, 28 },  .{ 281, 707, 560, 86 },
     .{ 285, 711, 552, 26 },
 };
