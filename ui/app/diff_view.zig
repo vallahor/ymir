@@ -645,7 +645,12 @@ fn icon_cell(
         .align_x = icon_align(ctx),
         .align_y = .center,
     });
-    _ = try ymui.label(ctx, src, icon.glyph(), .{ .color = color, .icon = icon, .file_icon = file_icon, .wrap = .none });
+    _ = try ymui.label(ctx, src, icon.glyph(), .{
+        .color = color,
+        .icon = icon,
+        .file_icon = file_icon,
+        .wrap = .none,
+    });
     ymui.box_end(ctx);
 }
 

@@ -326,7 +326,14 @@ pub fn Painter(comptime Backend: type) type {
         }
 
         /// The four quarters of a 2 × radius mask at the four corners of `box`.
-        fn corners(p: *P, box: PixelRect, mask: Area, radius: u16, color: Rgba, square_bottom: bool) Error!void {
+        fn corners(
+            p: *P,
+            box: PixelRect,
+            mask: Area,
+            radius: u16,
+            color: Rgba,
+            square_bottom: bool,
+        ) Error!void {
             assert(mask.width == 2 * radius and mask.height == 2 * radius);
             const r: i32 = radius;
             const right = box.x + box.width - r;
@@ -408,7 +415,13 @@ pub fn Painter(comptime Backend: type) type {
                             .a = @truncate(rgba),
                         });
                     }
-                } else try p.icon_layer(box, .lucide, @import("icon.zig").codepoint(item.icon), px, payload.color);
+                } else try p.icon_layer(
+                    box,
+                    .lucide,
+                    @import("icon.zig").codepoint(item.icon),
+                    px,
+                    payload.color,
+                );
                 return;
             };
             const sized = fonts.sized(role, p.scale.ui * p.scale.density);
@@ -446,7 +459,14 @@ pub fn Painter(comptime Backend: type) type {
             }
         }
 
-        fn icon_layer(p: *P, box: PixelRect, face: font.IconFace, codepoint: u21, px: u16, color: Rgba) Error!void {
+        fn icon_layer(
+            p: *P,
+            box: PixelRect,
+            face: font.IconFace,
+            codepoint: u21,
+            px: u16,
+            color: Rgba,
+        ) Error!void {
             const entry = p.resources.atlas.icon(p.resources.fonts, face, codepoint, px);
             if (entry.area.is_empty()) return;
             try p.upload();

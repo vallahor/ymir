@@ -113,11 +113,26 @@ test "gui font: every action icon has ink and every file layer has an atlas entr
     }
     const layers = @import("file_layers.zig");
     for (0..layers.COLORS.len) |i| {
-        const rune = layers.FIRST + @as(u21, @intCast(i));
-        const entry = atlas.icon(&fonts, .files, rune, 16);
+        const codepoint = layers.FIRST + @as(u21, @intCast(i));
+        const entry = atlas.icon(&fonts, .files, codepoint, 16);
+        try std.testing.expect(!entry.area.is_empty());
         try std.testing.expect(inside(entry.area));
     }
-    try std.testing.expectEqual(font.Glyph{ .tofu = .one }, fonts.glyph(.sans, map.codepoint(.search)));
+    try std.testing.expectEqual(
+        font.Glyph{ .tofu = .one },
+        fonts.glyph(.sans, map.codepoint(.search)),
+    );
+}
+
+test "gui font: the bundled fallback draws braille patterns in one cell" {
+    const fonts = try Fonts.init();
+    var atlas = try Atlas.init(gpa);
+    defer atlas.deinit(gpa);
+    try std.testing.expectEqual(font.Glyph{ .braille = 0x0b }, fonts.glyph(.sans, 0x280b));
+    try std.testing.expect(atlas.glyph(&fonts, .{ .braille = 0 }, 28).area.is_empty());
+    try std.testing.expectApproxEqAbs(fonts.cell(28), fonts.advance(.{ .braille = 0 }, 28), 0.001);
+    const full = atlas.glyph(&fonts, .{ .braille = 0xff }, 28);
+    try std.testing.expect(full.area.height > full.area.width);
 }
 
 test "gui font: format characters and variation selectors have no glyph and no width" {
