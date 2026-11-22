@@ -79,12 +79,21 @@ pub const GrammarCard = struct {
     mode: Mode = .hidden,
     /// The first open asked for the census once in this run.
     checked: bool = false,
+    /// The census of the first open waits for `link.perform`, after the frame's intent.
+    census_wanted: bool = false,
     languages: [LANGUAGES_MAX]Language = undefined,
     count: u8 = 0,
     /// The census stopped at a limit, or the card kept LANGUAGES_MAX languages.
     truncated: bool = false,
     /// The cursor of the `choose` mode: an index among the installable languages.
     cursor: u8 = 0,
+
+    /// The first open's census is wanted; it is asked for once.
+    pub fn take_census_wanted(card: *GrammarCard) bool {
+        const wanted = card.census_wanted;
+        card.census_wanted = false;
+        return wanted;
+    }
 
     pub fn visible(card: *const GrammarCard) bool {
         return card.mode != .hidden;

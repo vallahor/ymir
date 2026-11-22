@@ -69,7 +69,7 @@ pub const Intent = union(enum) {
     respond: card_file.Answer,
     /// Load the palette's lists: `commands/list` and `model/list`.
     palette_load,
-    /// The palette's choice: `settings/write` at the session layer.
+    /// The palette's choice: `settings/write` at the scope of its key.
     write_setting: palette_file.Chosen,
     /// The files for the composer's `@` word: `x-ymir/files/find`.
     find_files,
@@ -281,6 +281,7 @@ pub const App = struct {
     /// its default theme and a notice.
     pub fn take_setting(app: *App, key: []const u8, value: wire.Value) void {
         app.status.set_setting(key, value);
+        app.palette.schema.take(key, value);
         if (!std.mem.eql(u8, key, "theme")) return;
         const name = switch (value) {
             .string => |name| name,
@@ -313,11 +314,12 @@ pub const App = struct {
     }
 
     /// The first open session of the run asks for the project's languages: the grammar card
-    /// shows when a grammar is missing.
+    /// shows when a grammar is missing. It does not take the intent, so no key of the user's
+    /// waits behind it.
     pub fn offer_grammars(app: *App) void {
         if (app.grammars.checked) return;
         app.grammars.checked = true;
-        app.ask(.{ .grammars_status = .open });
+        app.grammars.census_wanted = true;
     }
 
     /// The intent of the last frames, which the caller now performs.
@@ -561,7 +563,8 @@ pub const App = struct {
             },
             .chosen => |chosen| app.ask(.{ .write_setting = chosen }),
             .grammars => app.ask(.{ .grammars_status = .asked }),
-            .level, .values => {},
+            // The palette opens its own levels.
+            .settings, .open => {},
         }
     }
 

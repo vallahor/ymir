@@ -226,10 +226,12 @@ test "grammar card: the first open asks for the census once; the palette's gramm
     try screen.init();
     defer screen.deinit();
     const app = &screen.app;
-    app.offer_grammars();
-    try testing.expectEqual(Intent{ .grammars_status = .open }, app.take_intent());
+    // The first open's census takes no intent: a key's intent of the same frame stays.
     app.offer_grammars();
     try testing.expectEqual(Intent.none, app.take_intent());
+    try testing.expect(app.grammars.take_census_wanted());
+    app.offer_grammars();
+    try testing.expect(!app.grammars.take_census_wanted());
     try screen.t.type_char('/');
     try screen.settle();
     try testing.expectEqual(Intent.palette_load, app.take_intent());

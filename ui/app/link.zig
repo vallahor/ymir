@@ -97,6 +97,7 @@ pub fn perform(app: *App, client: *Client, arena: Allocator, project: []const u8
         .grammars_install => try grammars_install(app, client, arena),
         .grammars_never => try grammars_never(app, client, arena),
     }
+    if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
 }
 
 fn create(app: *App, client: *Client, arena: Allocator, project: []const u8) Error!void {
@@ -179,8 +180,8 @@ fn respond(app: *App, client: *Client, arena: Allocator, answer: card_file.Answe
     };
 }
 
-/// The palette's lists of the open session: its commands and skills, and the models. A
-/// refusal of one shows its reason; the palette keeps what came.
+/// The palette's lists of the open session: its commands and skills, the models, the settings
+/// and their values in force. A refusal of one shows its reason; the palette keeps what came.
 fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
     const params: wire.SessionParams = .{ .session = session };
@@ -198,11 +199,25 @@ fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
         error.Remote => app.composer.refused(&client.last_error),
         else => |other| return other,
     }
-    try app.palette.fill(app.gpa, commands, models);
+    var settings: []const wire.SettingSchema = &.{};
+    if (client.call(arena, .@"settings/schema", params)) |schema| {
+        settings = schema.settings;
+    } else |err| switch (err) {
+        error.Remote => app.composer.refused(&client.last_error),
+        else => |other| return other,
+    }
+    try app.palette.fill(app.gpa, commands, models, settings);
+    // No keys: the values of every key.
+    if (client.call(arena, .@"settings/read", .{ .session = session })) |values| {
+        for (values.settings) |setting| app.take_setting(setting.key, setting.value);
+    } else |err| switch (err) {
+        error.Remote => app.composer.refused(&client.last_error),
+        else => |other| return other,
+    }
 }
 
-/// `settings/write` of the palette's choice at the session layer. The status row shows the
-/// new value when `settings.updated` comes; the notice says what was set.
+/// `settings/write` of the palette's choice at the scope of its key. The value counts at once;
+/// the notice says what was set and where.
 fn write_setting(
     app: *App,
     client: *Client,
@@ -210,28 +225,16 @@ fn write_setting(
     chosen: palette_file.Chosen,
 ) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
-    var key: []const u8 = undefined;
-    var value: wire.Value = undefined;
-    switch (chosen) {
-        .model => |index| {
-            if (index >= app.palette.entries.items.len) return;
-            const name = app.palette.text(app.palette.entries.items[index].name);
-            key = "model";
-            value = .{ .string = try arena.dupe(u8, name) };
-        },
-        .typed => {
-            key = "model";
-            value = .{ .string = try arena.dupe(u8, app.palette.typed_model()) };
-        },
-        .setting => |setting| {
-            const entry = &status_file.SETTINGS[setting.setting];
-            key = entry.key;
-            value = status_file.value_json(entry, setting.value);
-        },
-    }
+    const write = app.palette.write_of(chosen) orelse return;
+    // The palette's texts change with its lists: the call and the notice keep copies.
+    const key = try arena.dupe(u8, write.key);
+    const value: wire.Value = switch (write.value) {
+        .string => |name| .{ .string = try arena.dupe(u8, name) },
+        else => |other| other,
+    };
     const params: wire.Params(.@"settings/write") = .{
         .session = session,
-        .scope = .session,
+        .scope = write.scope,
         .key = key,
         .value = value,
     };
@@ -241,12 +244,19 @@ fn write_setting(
     };
     // The value counts at once: a chosen theme stays, with no frame of the one before it.
     app.take_setting(key, value);
+    var number_buffer: [24]u8 = undefined;
     const shown = switch (value) {
         .string => |name| name,
         .bool => |on| if (on) "on" else "off",
+        .integer => |number| std.mem.print(&number_buffer, "{d}", .{number}) catch "",
         else => "",
     };
-    app.composer.set_notice(.info, "{s}: {s} for this session", .{ key, shown });
+    const place = switch (write.scope) {
+        .session => "for this session",
+        .project => "for the project",
+        .global => "for every project",
+    };
+    app.composer.set_notice(.info, "{s}: {s} {s}", .{ key, shown, place });
 }
 
 /// `x-ymir/files/find` for the composer's `@` word. A refusal (a busy search) shows its
