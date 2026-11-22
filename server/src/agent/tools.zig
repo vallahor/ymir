@@ -132,6 +132,13 @@ pub const Hooks = struct {
         before_writes: *const fn (context: *anyopaque, calls: []const Call) void,
         after_writes: *const fn (context: *anyopaque, calls: []const Call) void,
         turn_end: *const fn (context: *anyopaque) void,
+        /// A checkpoint call ran: a rewind with files goes back to the files of now. Null: no
+        /// file snapshots.
+        checkpoint: ?*const fn (context: *anyopaque) void = null,
+        /// A rewind with files: puts back the files changed since the checkpoint (`force`:
+        /// also over changes made outside ymir). Returns the line that says what it did, in
+        /// `arena`. Null: no file snapshots.
+        rewind_files: ?*const fn (context: *anyopaque, arena: std.mem.Allocator, force: bool) []const u8 = null,
     };
 
     pub const none: Hooks = .{ .context = @ptrCast(@constCast(&none_state)), .vtable = &hooks_none_vtable };

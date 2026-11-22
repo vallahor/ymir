@@ -35,6 +35,7 @@ const server_db = @import("../store/server_db.zig");
 const prices = @import("../spend/prices.zig");
 const tooling = @import("../codemode/tooling.zig");
 const notes = @import("notes.zig");
+const rewind = @import("rewind.zig");
 
 const Native = native_module.Native;
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
@@ -725,6 +726,85 @@ test "agent core: effort escalation: a failed edit sends the next request one le
     try testing.expect(std.mem.find(u8, bodies[0], "reasoning_effort") == null);
     try testing.expect(std.mem.find(u8, bodies[1], "\"reasoning_effort\":\"high\"") != null);
     try testing.expectEqualStrings(cached_of(bodies[0]), cached_of(bodies[1]));
+}
+
+/// A recorded chat stream whose answer makes one call; `args` is escaped for a JSON string.
+fn one_call(comptime id: []const u8, comptime name: []const u8, comptime args: []const u8) []const u8 {
+    return "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"" ++ id ++
+        "\",\"type\":\"function\",\"function\":{\"name\":\"" ++ name ++ "\",\"arguments\":\"" ++ args ++ "\"}}]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+}
+
+/// Checkpoint, one exploring bash call, rewind with a report, then the text answer.
+const REWIND_REPLIES = [_]fake.Reply{
+    .{ .recorded = one_call("k1", "checkpoint", "{\\\"goal\\\":\\\"find the bug\\\"}") },
+    .{ .recorded = one_call("c2", "bash", "{\\\"command\\\":\\\"explore-cmd\\\"}") },
+    .{ .recorded = one_call("r3", "rewind", "{\\\"report\\\":\\\"the bug is at a.zig:7\\\"}") },
+    .{ .script = .{ .text = "done" } },
+};
+
+test "agent core: rewind: the messages since the checkpoint leave the context and the report takes their place" {
+    var h: Harness = undefined;
+    try h.start(&REWIND_REPLIES, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("fix it");
+    try pull(&h.native, &out, null);
+    // The agent runs checkpoint and rewind itself.
+    try testing.expectEqualStrings("bash ", t.runs.items);
+    try testing.expect(std.mem.find(u8, out.written(), "Rewound 4 messages (~0K tokens) into a report") != null);
+    try testing.expect(h.native.rewind.mark == .none);
+    try testing.expect(h.native.rewind.rewound);
+    try testing.expectEqual(@as(usize, 4), h.native.history.items().len);
+    // A fresh prefix follows the rewritten history.
+    try testing.expectEqual(prompt.Why.rewrite, h.native.pin_why.?);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 4), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"checkpoint\"") != null);
+    try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"rewind\"") != null);
+    try testing.expect(std.mem.find(u8, bodies[2], "explore-cmd") != null);
+    try testing.expect(std.mem.find(u8, bodies[3], "explore-cmd") == null);
+    try testing.expect(std.mem.find(u8, bodies[3], "Checkpoint set (find the bug).") != null);
+    try testing.expect(std.mem.find(u8, bodies[3], "[ymir rewind] Exploration report (the 4 messages since the checkpoint left the context):\\nthe bug is at a.zig:7\\n(Rewind done: do not call rewind again.)") != null);
+}
+
+test "agent core: rewind: the log keeps the exploration; a reopened session has it and the report" {
+    var log: MemoryLog = .{};
+    defer log.deinit();
+    testing.allocator.free(try run_session(&log, &REWIND_REPLIES, &.{.{ .prompt = "fix it" }}));
+    const after = [_]fake.Reply{.{ .script = .{ .text = "second answer" } }};
+    const body = try run_session(&log, &after, &.{.{ .prompt = "second question" }});
+    defer testing.allocator.free(body);
+    const explored = std.mem.find(u8, body, "explore-cmd") orelse return error.TestUnexpectedResult;
+    const report = std.mem.find(u8, body, "the bug is at a.zig:7") orelse return error.TestUnexpectedResult;
+    try testing.expect(explored < report and report < std.mem.find(u8, body, "second question").?);
+}
+
+test "agent core: rewind with files and no file snapshots says so; a rewind with no checkpoint fails" {
+    const replies = [_]fake.Reply{
+        .{ .recorded = one_call("r1", "rewind", "{\\\"report\\\":\\\"early\\\"}") },
+        .{ .recorded = one_call("k2", "checkpoint", "{\\\"goal\\\":\\\"try\\\"}") },
+        .{ .recorded = one_call("r3", "rewind", "{\\\"report\\\":\\\"it failed\\\",\\\"files\\\":true}") },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("go");
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 4), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[1], "rewind: no checkpoint (call checkpoint first)") != null);
+    try testing.expect(std.mem.find(u8, bodies[3], "the 2 messages since the checkpoint left the context):\\nit failed\\n" ++ rewind.FILES_OFF) != null);
 }
 
 test "agent core: N turns keep the cached prefix byte-equal; the policy goes after the pin" {

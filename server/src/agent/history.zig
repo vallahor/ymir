@@ -76,6 +76,13 @@ pub const History = struct {
         history.arena = next;
     }
 
+    /// The messages from `from` on leave the history (a rewind). Their memory goes back with
+    /// the next fold.
+    pub fn truncate(history: *History, from: usize) void {
+        assert(from <= history.messages.items.len);
+        history.messages.shrinkRetainingCapacity(from);
+    }
+
     /// The ids of the last assistant message's tool calls that have no result yet.
     pub fn open_calls(history: *const History, out: [][]const u8) [][]const u8 {
         const messages = history.messages.items;

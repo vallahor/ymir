@@ -42,6 +42,7 @@ const secret_mask = @import("secret_mask.zig");
 const notes_module = @import("notes.zig");
 const notice_nonce = @import("notice.zig");
 const explore = @import("../harness/explore.zig");
+const rewind_module = @import("rewind.zig");
 
 const History = history_module.History;
 const Tools = tools_module.Tools;
@@ -214,6 +215,8 @@ pub const Native = struct {
     keepwarm: keepwarm_module.Keepwarm = .{},
     guide: guide_module.Guide,
     effort: effort_escalate.State,
+    /// The checkpoint and the rewind the last batch asked for (rewind.zig).
+    rewind: rewind_module.State = .{},
     /// The previous request's one direct call, for the chain hint.
     chain: notes_module.Chain = .{},
     /// The policy block in force: `set_policy_block` changes it (under `mutex`). The caller
@@ -295,6 +298,7 @@ pub const Native = struct {
         if (native.current) |*item| item.free(native.gpa);
         if (native.pin) |*pin| pin.deinit();
         native.guide.deinit();
+        native.rewind.deinit(native.gpa);
         native.history.deinit();
         var keys = native.script_calls.keyIterator();
         while (keys.next()) |key| native.gpa.free(key.*);
@@ -833,7 +837,8 @@ pub const Native = struct {
         var tail: Writer.Allocating = .init(arena);
         prompt.write_tail(&tail.writer, native.config.parts) catch return error.OutOfMemory;
         // The tools give their descriptions of now: the preference and the tooling in force.
-        const schemas = native.tools.schemas();
+        // Checkpoint and rewind go last: the agent runs them itself.
+        const schemas = try std.mem.concat(arena, types.ToolSchema, &.{ native.tools.schemas(), &rewind_module.SCHEMAS });
         const fresh: prompt.Prefix = .{
             .model = native.config.model,
             .user = prompt.user_digest(native.config.parts),
@@ -1057,6 +1062,7 @@ pub const Native = struct {
         };
         try native.history.fold(note, keep);
         native.tools.folded();
+        native.rewind.folded();
         try native.save_fold(keep);
         native.folds += 1;
         native.rewritten = true;
@@ -1094,8 +1100,8 @@ pub const Native = struct {
             slots[count_calls] = .{
                 .call = .{ .id = call.id, .name = call.name, .args_json = if (call.args_json.len > 0) call.args_json else "{}" },
                 // A tool outside the catalog (codemode, an MCP tool) may change the tree: it
-                // runs alone.
-                .lane = if (catalog.kind_of(call.name)) |kind| native.tools.lane(kind) else .bash,
+                // runs alone. Checkpoint and rewind change no file: they go with the reads.
+                .lane = if (rewind_module.name_of(call.name) != null) .read else if (catalog.kind_of(call.name)) |kind| native.tools.lane(kind) else .bash,
                 .arena = .init(native.gpa),
             };
             const args = try notes_module.check_args(slots[count_calls].arena.allocator(), slots[count_calls].call.args_json);
@@ -1201,6 +1207,71 @@ pub const Native = struct {
             block.* = .{ .tool_result = .{ .call_id = slot.call.id, .parts = parts, .is_error = slot.result.is_error } };
         }
         try native.history.append(.{ .role = .user, .blocks = blocks });
+        try native.rewind_after();
+    }
+
+    /// After a batch's results: a rewind drops the messages since the checkpoint and puts its
+    /// report in their place; a checkpoint of the batch marks the end of its results. The log
+    /// keeps every row: a session read again has the exploration and the report.
+    fn rewind_after(native: *Native) TurnError!void {
+        const state = &native.rewind;
+        if (state.report.items.len > 0) {
+            var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var files: []const u8 = "";
+            if (state.files) files = if (native.hooks.vtable.rewind_files) |rewind_files| rewind_files(native.hooks.context, arena, state.force) else rewind_module.FILES_OFF;
+            const report = try arena.dupe(u8, state.report.items);
+            const mark = state.mark;
+            state.report.clearRetainingCapacity();
+            state.mark = .none;
+            state.rewound = true;
+            state.files = false;
+            state.force = false;
+            const messages = native.history.items();
+            const start: ?usize = switch (mark) {
+                .at => |at| if (at > 0 and at <= messages.len) at else null,
+                .none, .folded => null,
+            };
+            if (start) |at| {
+                // The exploration's rows go into the log before its messages leave.
+                try native.save(false);
+                const dropped = messages[at..];
+                const said = try rewind_module.notice(arena, dropped);
+                for (dropped) |message| for (message.blocks) |block| {
+                    if (block != .tool_call) continue;
+                    if (native.script_calls.fetchRemove(block.tool_call.id)) |entry| native.gpa.free(entry.key);
+                };
+                native.history.truncate(at);
+                if (native.log.append_fn != null) {
+                    native.message_rows.shrinkRetainingCapacity(@min(at, native.message_rows.items.len));
+                    native.saved_messages = @intCast(at);
+                    native.saved_blocks = @intCast(messages[at - 1].blocks.len);
+                }
+                native.tools.folded();
+                native.rewritten = true;
+                native.context_tokens = 0;
+                try native.append_user_text(try rewind_module.note(arena, dropped.len, report, files));
+                try native.push_text(.notice, said);
+            } else {
+                // No mark, or a fold after the checkpoint: the messages stay, the report too.
+                try native.append_user_text(try rewind_module.note(arena, null, report, files));
+            }
+        }
+        if (state.pending) {
+            state.pending = false;
+            state.mark = .{ .at = @intCast(native.history.items().len) };
+        }
+    }
+
+    /// Runs one call: checkpoint and rewind here, any other name with the tools.
+    fn run_tool(native: *Native, arena: Allocator, call: tools_module.Call) tools_module.Result {
+        const name = rewind_module.name_of(call.name) orelse return native.tools.run(arena, call, &native.stop);
+        const result = native.rewind.call(native.gpa, arena, name, call.args_json) catch return .{ .text = "out of memory", .is_error = true };
+        if (name == .checkpoint) {
+            if (native.hooks.vtable.checkpoint) |checkpoint| checkpoint(native.hooks.context);
+        }
+        return .{ .text = result.text, .is_error = result.is_error };
     }
 
     /// The lines the last result of a batch ends with: the status lines, the focus note and
@@ -1291,6 +1362,11 @@ pub const Native = struct {
         var group: std.Io.Group = .init;
         for (order) |index| {
             if (!slots[index].allowed or native.stopped()) continue;
+            // Checkpoint and rewind change the agent's own state: here, one at a time.
+            if (rewind_module.name_of(slots[index].call.name) != null) {
+                run_read(native, &slots[index]);
+                continue;
+            }
             group.async(native.io, run_read, .{ native, &slots[index] });
         }
         // The turn runs on its own thread, so no Io cancel request reaches it. If one does, every
@@ -1305,7 +1381,7 @@ pub const Native = struct {
     }
 
     fn run_read(native: *Native, slot: *Slot) void {
-        slot.result = native.tools.run(slot.arena.allocator(), slot.call, &native.stop);
+        slot.result = native.run_tool(slot.arena.allocator(), slot.call);
         native.mask(slot) catch {
             slot.result = .{ .text = MASK_OUT_OF_MEMORY, .is_error = true };
         };
