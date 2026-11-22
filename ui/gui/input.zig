@@ -1,8 +1,8 @@
 //! SDL3 events as ymui events, in the order they came. A key press and the text it types come
 //! from SDL as two events (a key, then the text): the text joins its key, so the ui layer gets
 //! one key with its text, as from the terminal. Text with no key before it (an IME commit) is a
-//! key of its own. Pointer positions are in SDL window coordinates, which are the logical
-//! pixels of the layout.
+//! key of its own. The IME's text that is not committed yet comes as a compose event. Pointer
+//! positions are in SDL window coordinates, which are the logical pixels of the layout.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -147,6 +147,7 @@ pub fn translate(
         c.SDL_EVENT_WINDOW_FOCUS_LOST => try list.append(gpa, .focus_lost),
         c.SDL_EVENT_KEY_DOWN => return key_down(list, gpa, &sdl_event.key, options),
         c.SDL_EVENT_TEXT_INPUT => try text_input(list, gpa, std.mem.span(sdl_event.text.text)),
+        c.SDL_EVENT_TEXT_EDITING => try compose(list, gpa, &sdl_event.edit),
         c.SDL_EVENT_MOUSE_BUTTON_DOWN, c.SDL_EVENT_MOUSE_BUTTON_UP => {
             const button_event = &sdl_event.button;
             const button = mouse_button(button_event.button) orelse return .none;
@@ -230,6 +231,32 @@ fn text_input(list: *EventList, gpa: std.mem.Allocator, text: []const u8) event.
         gpa,
         .{ .key = .{ .code = .codepoint, .codepoint = first_codepoint(kept), .text = span } },
     );
+}
+
+/// The IME's composition: its text, with the cursor at SDL's start (in codepoints) as a byte
+/// offset. An empty text ends the composition.
+fn compose(
+    list: *EventList,
+    gpa: std.mem.Allocator,
+    edit: *const c.SDL_TextEditingEvent,
+) event.Error!void {
+    const text: []const u8 = if (edit.text == null) "" else std.mem.span(edit.text);
+    const kept = paint.utf8_prefix(text, TEXT_BYTES_MAX);
+    const span = try list.append_text(gpa, kept);
+    const cursor = if (edit.start < 0) kept.len else byte_of_codepoint(kept, @intCast(edit.start));
+    try list.append(gpa, .{ .compose = .{ .text = span, .cursor = @intCast(cursor) } });
+}
+
+/// The byte offset of codepoint `index` of `text`; the end when the text is shorter.
+pub fn byte_of_codepoint(text: []const u8, index: u32) usize {
+    var at: usize = 0;
+    var count: u32 = 0;
+    // Each step passes at least one byte.
+    while (count < index and at < text.len) : (count += 1) {
+        const length = std.unicode.utf8ByteSequenceLength(text[at]) catch 1;
+        at = @min(text.len, at + length);
+    }
+    return at;
 }
 
 /// The first codepoint of non-empty `text`; U+FFFD when it is not UTF-8.
