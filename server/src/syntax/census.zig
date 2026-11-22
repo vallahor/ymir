@@ -14,8 +14,8 @@ const backends = @import("../search/backends.zig");
 
 /// The most files one census counts; the rest are not read.
 pub const FILES_MAX: u32 = 20_000;
-/// The longest one census runs.
-pub const MS_MAX: u64 = 1_500;
+/// The longest one census runs (off the runner's thread).
+pub const MS_MAX: u64 = 5_000;
 /// The most languages one census keeps: every known grammar, then the unknown extensions with
 /// the most files.
 pub const LANGUAGES_MAX: u32 = 32;

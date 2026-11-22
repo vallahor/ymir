@@ -75,6 +75,10 @@ pub const EventType = enum {
     @"x-ymir/usage",
     @"x-ymir/grammar.notice",
     @"x-ymir/backlog.changed",
+    /// One grammar of an `x-ymir/grammars/install`: it runs, it is installed or it failed.
+    @"x-ymir/grammar.progress",
+    /// The end of an `x-ymir/grammars/install`: the grammars installed and the ones that failed.
+    @"x-ymir/grammars.installed",
 
     /// A durable event has a seq and is stored in the session log.
     pub fn durable(event_type: EventType) bool {
@@ -102,6 +106,8 @@ pub const EventType = enum {
             .@"x-ymir/usage",
             .@"x-ymir/grammar.notice",
             .@"x-ymir/backlog.changed",
+            .@"x-ymir/grammar.progress",
+            .@"x-ymir/grammars.installed",
             => false,
         };
     }
@@ -595,6 +601,26 @@ pub const XGrammarNoticeData = struct {
     extensions: []const []const u8,
 };
 
+/// Where one grammar of an install is.
+pub const XGrammarProgressState = enum { running, installed, failed };
+
+pub const XGrammarProgressData = struct {
+    id: []const u8,
+    state: XGrammarProgressState,
+    /// A failure: its one line.
+    note: ?[]const u8 = null,
+};
+
+pub const XGrammarFailure = struct {
+    id: []const u8,
+    note: []const u8,
+};
+
+pub const XGrammarsInstalledData = struct {
+    installed: []const []const u8,
+    failed: []const XGrammarFailure,
+};
+
 /// The data type of an event type.
 pub fn EventData(comptime event_type: EventType) type {
     return switch (event_type) {
@@ -619,6 +645,8 @@ pub fn EventData(comptime event_type: EventType) type {
         .@"x-ymir/usage" => UsageData,
         .@"x-ymir/grammar.notice" => XGrammarNoticeData,
         .@"x-ymir/backlog.changed" => XBacklogChangedData,
+        .@"x-ymir/grammar.progress" => XGrammarProgressData,
+        .@"x-ymir/grammars.installed" => XGrammarsInstalledData,
     };
 }
 
@@ -978,6 +1006,42 @@ pub const XFilesFindResult = struct {
     /// Relative to the project root, with `/` separators, best first.
     paths: []const []const u8,
     backend: SearchBackend,
+};
+
+/// The grammar of a language of the project: built into the binary, installed in the store
+/// (pinned, or the user's own), pinned but not installed, or none known.
+pub const XGrammarStatus = enum { builtin, installed, missing, unknown };
+
+pub const XGrammarLanguage = struct {
+    /// The grammar id; with no grammar known, the file extension.
+    name: []const u8,
+    status: XGrammarStatus,
+    /// The project's files of this language that the census counted.
+    files: i64,
+    /// A pinned grammar: the version an install gets.
+    version: ?[]const u8 = null,
+    /// A pinned grammar: the bytes an install downloads.
+    bytes: ?i64 = null,
+};
+
+pub const XGrammarsStatusResult = struct {
+    /// Known grammars first, then the most files first.
+    languages: []const XGrammarLanguage,
+    /// The files counted.
+    files: i64,
+    /// The census did not count every file (its file limit or its deadline).
+    truncated: bool,
+};
+
+pub const XGrammarsInstallParams = struct {
+    session: []const u8,
+    /// Pinned grammar ids; at most one of each.
+    ids: []const []const u8,
+};
+
+pub const XGrammarsInstallResult = struct {
+    /// The ids the install takes, in order; their events follow.
+    ids: []const []const u8,
 };
 
 pub const XBacklogListResult = struct {
@@ -1569,6 +1633,8 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/backlog/set", XBacklogSetParams, XBacklogItemResult),
     types("x-ymir/backlog/clear", XBacklogClearParams, XBacklogClearResult),
     types("x-ymir/files/find", XFilesFindParams, XFilesFindResult),
+    types("x-ymir/grammars/status", SessionParams, XGrammarsStatusResult),
+    types("x-ymir/grammars/install", XGrammarsInstallParams, XGrammarsInstallResult),
 };
 
 comptime {
@@ -1712,6 +1778,10 @@ fn expect_json(expected: []const u8, value: anytype) !void {
 test "protocol: the grammar Install notice is an x-ymir event that is not stored" {
     try testing.expect(!EventType.@"x-ymir/grammar.notice".durable());
     try expect_json("{\"id\":\"json\",\"version\":\"v1\",\"extensions\":[\"json\"]}", XGrammarNoticeData{ .id = "json", .version = "v1", .extensions = &.{"json"} });
+    try testing.expect(!EventType.@"x-ymir/grammar.progress".durable());
+    try testing.expect(!EventType.@"x-ymir/grammars.installed".durable());
+    try expect_json("{\"id\":\"c\",\"state\":\"failed\",\"note\":\"c: no compiler\"}", XGrammarProgressData{ .id = "c", .state = .failed, .note = "c: no compiler" });
+    try expect_json("{\"installed\":[\"json\"],\"failed\":[{\"id\":\"c\",\"note\":\"x\"}]}", XGrammarsInstalledData{ .installed = &.{"json"}, .failed = &.{.{ .id = "c", .note = "x" }} });
 }
 
 test "protocol: backlog changes are an x-ymir event that is not stored; an item leaves out empty texts" {

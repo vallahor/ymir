@@ -743,6 +743,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .gate = gate.user_gate(),
         .undo = &undo,
         .search = &session_tools.harness.search,
+        .grammars = &session_catalog.store,
         .state_root = layout.root,
         .approvals = gate.approval_server(),
         .untrusted_root = if (workspace_trust.trusted) null else loads.untrusted_root,
@@ -822,6 +823,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     question_card.wake = .{ .context = &loop, .function = wake_loop };
     runner.ask_card = &question_card;
     runner.find_wake = .{ .context = &loop, .function = wake_loop };
+    // The project's languages for the grammar offer: counted off the loop from the open on.
+    try runner.grammars_census_start();
     // Before the loop goes: the agent's thread may still post to it.
     defer models.halt();
 
@@ -866,6 +869,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             else => {},
         };
         try runner.find_poll();
+        try runner.grammar_poll();
         runner.oracle_check() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},

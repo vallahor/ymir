@@ -124,6 +124,7 @@ pub const TOOLS_MODES = [_][]const u8{ "all", "codemode" };
 pub const THINKING_VALUES = [_][]const u8{ "adaptive", "off", "low", "medium", "high", "xhigh" };
 pub const ON_OFF = [_][]const u8{ "on", "off" };
 pub const OFF_ON = [_][]const u8{ "off", "on" };
+pub const GRAMMAR_OFFER_VALUES = [_][]const u8{ "ask", "never" };
 /// The tags of `stream.Mode` (codemode/stream.zig; layers.zig checks that they agree).
 pub const CODEMODE_STREAM_VALUES = [_][]const u8{ "on", "reads", "off" };
 pub const EFFORT_ESCALATE_VALUES = [_][]const u8{ "off", "on", "force" };
@@ -190,6 +191,7 @@ pub const Key = enum(u8) {
     languages,
     test_parsers,
     auto_download,
+    grammar_offer,
     search,
     theme,
 };
@@ -236,6 +238,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .languages = .{ .kind = .languages, .layers = ALL, .effect = "What the server knows per language, merged over the built-in list: an entry with a known id replaces the fields it gives, \"remove\": true removes the id, a new id goes first." },
         .test_parsers = .{ .kind = .test_parsers, .layers = ALL, .effect = "Test-output parsers in Lua by format name, over the bundled ones; null removes a name. Only the global layer may name a .lua file." },
         .auto_download = .{ .kind = .choice, .choices = &OFF_ON, .default = "\"off\"", .layers = NO_SESSION, .effect = "Install a pinned tree-sitter grammar the first time a file needs it: the server downloads its files and compiles them. Off, nothing downloads or compiles by itself; the grammar stays not installed and its files get the line finder." },
+        .grammar_offer = .{ .kind = .choice, .choices = &GRAMMAR_OFFER_VALUES, .default = "\"ask\"", .layers = NO_SESSION, .effect = "Whether a client offers the missing tree-sitter grammars of the project's languages when it opens the project. never: no offer card; the grammars command still shows it." },
         .search = .{ .kind = .choice, .choices = &SEARCH_VALUES, .default = "\"fff\"", .layers = ALL, .effect = "Where grep and find look for files first: fff, then rg, then the server's own walk. rg starts at rg, builtin uses the walk alone. A backend that is missing or cannot take a search gives way to the next one. Every backend skips the files that .gitignore (in each folder from the project root down) or .git/info/exclude ignores; read and edit still take them by path." },
         .theme = .{ .kind = .choice, .choices = &THEME_VALUES, .layers = ALL, .effect = "The color theme of the clients. Unset, the terminal client uses terminal (the terminal's own colors) and the window client catppuccin_mocha; the window client does not list terminal and shows its default for it." },
     });

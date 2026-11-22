@@ -501,6 +501,45 @@ test "syntax store: a failure is kept, so the next file starts no second install
     try testing.expectEqual(@as(u32, 1), compiler.runs);
 }
 
+test "syntax install_now: a user install with a good file, a bad sha and no compiler" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var network: FakeNetwork = .{ .parser_override = "int x;\n" };
+    defer network.deinit();
+    var compiler: FakeCompiler = .{ .mode = .none };
+    var fixture: StoreFixture = undefined;
+    // auto_download off: the user's install runs all the same.
+    try fixture.init_with(arena, network.network(), compiler.compiler(), false);
+    defer fixture.deinit();
+    const rev = grammars.DOWNLOADS.get(.json).rev;
+    // A bad sha: refused, with its one line; nothing compiles and no version folder stays.
+    const bad = fixture.store.install_now(.json);
+    try testing.expectEqualStrings("grammar json: src/parser.c does not match its sha256; it is not installed; the line finder reads its files", bad.failed);
+    try testing.expectEqual(@as(u32, 0), compiler.runs);
+    try testing.expect(!try fixture.exists(arena, &.{ "json", rev }));
+    // No compiler: the earlier failure is tried again and gives its own line.
+    network.parser_override = null;
+    const fetches = network.fetches;
+    const none = fixture.store.install_now(.json);
+    try testing.expect(network.fetches > fetches);
+    const name = if (builtin.os.tag == .windows) "zig cc, clang" else "zig cc, clang, cc";
+    const expected = try std.fmt.allocPrint(arena, "grammar json: no C compiler found ({s}); install one to read these files with the grammar; the line finder reads its files", .{name});
+    try testing.expectEqualStrings(expected, none.failed);
+    try testing.expect(!fixture.store.has_installed("json"));
+    // Good files and a compiler: installed with its query files, and the store says so.
+    if (!have_zig(arena)) return error.SkipZigTest;
+    compiler.mode = .real;
+    try testing.expect(fixture.store.install_now(.json) == .installed);
+    try testing.expect(try fixture.exists(arena, &.{ "json", rev, installer.library_name(builtin.os.tag) }));
+    try testing.expect(try fixture.exists(arena, &.{ "json", rev, "queries", "highlights.scm" }));
+    try testing.expect(fixture.store.has_installed("json"));
+    // Installed: a second install is the loaded grammar, with no fetch.
+    const installed_fetches = network.fetches;
+    try testing.expect(fixture.store.install_now(.json) == .installed);
+    try testing.expectEqual(installed_fetches, network.fetches);
+}
+
 /// `zig` on the PATH, for the tests that compile a real grammar.
 fn have_zig(arena: Allocator) bool {
     const result = std.process.run(arena, testing.io, .{ .argv = &.{ "zig", "version" } }) catch return false;

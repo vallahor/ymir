@@ -135,6 +135,9 @@ pub const table = [_]Method{
     entry("x-ymir/backlog/clear", .drive, .client, experimental, .runner),
     // The file finder of clients (`@`): the project's files ranked for a query.
     entry("x-ymir/files/find", .view, .client, experimental, .runner),
+    // The project's languages and their grammars; the user's install of pinned grammars.
+    entry("x-ymir/grammars/status", .view, .client, experimental, .runner),
+    entry("x-ymir/grammars/install", .drive, .client, experimental, .runner),
 };
 
 /// A method of `table`: the tag is the method name and the value is its position in `table`.
@@ -189,7 +192,7 @@ comptime {
 
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    try testing.expectEqual(@as(usize, 78), table.len);
+    try testing.expectEqual(@as(usize, 80), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -202,7 +205,7 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
-    try testing.expectEqual(@as(usize, 47), advertised.len);
+    try testing.expectEqual(@as(usize, 49), advertised.len);
     try testing.expectEqual(Served.runner, get(find("settings/schema").?).served);
     const finder = get(find("x-ymir/files/find").?);
     try testing.expectEqual(Level.view, finder.level);
@@ -216,6 +219,12 @@ test "methods: table lookups and the advertised list" {
         try testing.expectEqual(Served.runner, backlog.served);
     }
     try testing.expectEqual(Level.view, get(find("x-ymir/backlog/list").?).level);
+    // The grammar census is a view; the install drives the store.
+    try testing.expectEqual(Level.view, get(find("x-ymir/grammars/status").?).level);
+    const install = get(find("x-ymir/grammars/install").?);
+    try testing.expectEqual(Level.drive, install.level);
+    try testing.expect(install.flags.experimental);
+    try testing.expectEqual(Served.runner, install.served);
     try testing.expectEqual(Level.drive, get(find("x-ymir/backlog/answer").?).level);
     try testing.expect(find("backlog/list") == null);
     const undo = get(find("files/undo").?);

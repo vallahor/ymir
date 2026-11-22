@@ -305,7 +305,7 @@ pub const Store = struct {
         store.mutex.lockUncancelable(store.io);
         defer store.mutex.unlock(store.io);
         const index = store.find_user(extension) orelse return null;
-        return store.ready(index);
+        return store.ready(index, false);
     }
 
     /// Whether an installed grammar with an outline query reads `extension`: a user grammar
@@ -347,7 +347,29 @@ pub const Store = struct {
         store.mutex.lockUncancelable(store.io);
         defer store.mutex.unlock(store.io);
         const index = store.find_download(download) orelse return null;
-        return store.ready(index);
+        return store.ready(index, false);
+    }
+
+    pub const InstallOutcome = union(enum) {
+        installed,
+        /// Its one line; it lives as long as the store.
+        failed: []const u8,
+    };
+
+    /// The user's install of a pinned grammar: it runs whatever `auto_download` says, and an
+    /// earlier failure is tried again. The network and the compiler keep their own checks.
+    pub fn install_now(store: *Store, download: Download) InstallOutcome {
+        store.mutex.lockUncancelable(store.io);
+        defer store.mutex.unlock(store.io);
+        const index = store.find_download(download) orelse return .{ .failed = "the grammar store is full" };
+        const slot = &store.slots[index];
+        if (slot.state != .ready) {
+            slot.state = .unknown;
+            slot.note = null;
+            slot.announced = false;
+        }
+        if (store.ready(index, true) != null) return .installed;
+        return .{ .failed = slot.note orelse "the install failed" };
     }
 
     /// The one line about the failed grammar of `extension`, or null.
@@ -388,19 +410,21 @@ pub const Store = struct {
     }
 
     /// The grammar of a slot, loaded on its first use. A failure is kept: the next call gets
-    /// null at once.
-    fn ready(store: *Store, index: u32) ?Grammar {
+    /// null at once. `user_asked`: the user asked for the install, so `auto_download` does not
+    /// apply.
+    fn ready(store: *Store, index: u32, user_asked: bool) ?Grammar {
         const slot = &store.slots[index];
+        const may_install = user_asked or store.auto_download.load(.monotonic);
         switch (slot.state) {
             .ready => return .{ .name = slot.id, .language = slot.language.?, .outline = slot.outline },
             .failed => return null,
-            .missing => if (!store.auto_download.load(.monotonic)) return null,
+            .missing => if (!may_install) return null,
             .unknown => {},
         }
         var scratch: std.heap.ArenaAllocator = .init(store.gpa);
         defer scratch.deinit();
         if (!slot.user) {
-            if (store.auto_download.load(.monotonic)) {
+            if (may_install) {
                 if (slot.state == .missing) slot.note = null;
             } else if (!store.library_present(scratch.allocator(), slot)) {
                 // Nothing downloads or compiles: no process starts and no folder is made.
