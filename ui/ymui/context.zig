@@ -64,8 +64,12 @@ pub const Options = struct {
 pub const MeasureText = struct {
     function: *const fn (renderer: *anyopaque, role: TextRole, text: []const u8) Size,
     renderer: *anyopaque,
+    /// Changes when the measure of a text changes (a new density, ui scale or font): a cache
+    /// of measured text keys on it with the width.
+    generation: u32 = 0,
 
-    /// The measure of a renderer type with `fn measure_text(*R, TextRole, []const u8) Size`.
+    /// The measure of a renderer type with `fn measure_text(*R, TextRole, []const u8) Size`,
+    /// and `fn measure_generation(*const R) u32` if its measure can change (else 0).
     pub fn of(renderer: anytype) MeasureText {
         const R = @TypeOf(renderer.*);
         const Adapter = struct {
@@ -74,7 +78,8 @@ pub const MeasureText = struct {
                 return typed.measure_text(role, text);
             }
         };
-        return .{ .function = Adapter.measure, .renderer = renderer };
+        const generation = if (@hasDecl(R, "measure_generation")) renderer.measure_generation() else 0;
+        return .{ .function = Adapter.measure, .renderer = renderer, .generation = generation };
     }
 };
 
@@ -164,6 +169,8 @@ pub const Context = struct {
 
     metrics: Metrics = .cells(0, 0),
     measure: ?MeasureText = null,
+    /// The generation of the measures in Clay's text cache.
+    measure_generation: u32 = 0,
     now_ms: u64 = 0,
     in_frame: bool = false,
     frame_index: u64 = 0,
@@ -749,6 +756,11 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     clay.Clay_SetCurrentContext(ctx.clay_context);
     clay.Clay_SetLayoutDimensions(.{ .width = input.metrics.size.width, .height = input.metrics.size.height });
     clay.Clay_SetMeasureTextFunction(measure_text, ctx);
+    // Clay keeps the measure of a text across frames: a new measure drops them.
+    if (input.measure.generation != ctx.measure_generation) {
+        clay.Clay_ResetMeasureTextCache();
+        ctx.measure_generation = input.measure.generation;
+    }
     clay.Clay_SetPointerState(.{ .x = ctx.pointer.x, .y = ctx.pointer.y }, ctx.pointer_down);
     clay.Clay_BeginLayout();
 }
