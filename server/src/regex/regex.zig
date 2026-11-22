@@ -31,6 +31,8 @@ pub const ExecError = error{
     NestTooDeep,
     ProgramTooBig,
     BadRegex,
+    /// A pattern that does not compile and holds lookaround: its text gives the rewrite.
+    Lookaround,
     SubjectTooLarge,
     MemoryLimit,
     WorkLimit,
@@ -90,7 +92,10 @@ pub fn exec(gpa: Allocator, s: []const u8, pattern_in: []const u8, flag_text_in:
         }
         compiled = b.items;
     }
-    const program = try pike.create(arena, compiled, flags);
+    const program = pike.create(arena, compiled, flags) catch |err| switch (err) {
+        error.BadRegex => return if (has_lookaround(pattern)) error.Lookaround else error.BadRegex,
+        else => |rest| return rest,
+    };
     const groups = program.save_top / 2 + 1;
     var m = try pike.Machine.init(gpa, &program, RUN_BYTES);
     defer m.deinit(gpa);
@@ -119,6 +124,14 @@ pub fn exec(gpa: Allocator, s: []const u8, pattern_in: []const u8, flag_text_in:
 }
 
 /// POSIX classes and the group depth, checked before the parse.
+/// Whether pattern holds a lookaround opener: (?= (?! (?<= (?<!.
+fn has_lookaround(pattern: []const u8) bool {
+    for ([_][]const u8{ "(?=", "(?!", "(?<=", "(?<!" }) |opener| {
+        if (std.mem.find(u8, pattern, opener) != null) return true;
+    }
+    return false;
+}
+
 fn check_syntax(pattern: []const u8) error{ PosixClass, NestTooDeep }!void {
     var depth: usize = 0;
     var escaped = false;

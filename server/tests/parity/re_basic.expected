@@ -6,4 +6,6 @@ smith john 1
 x2,y4 2
 ABC 7 11
 false re.find: bad regex: check ( ) [ ] { } and escapes; RE2-like syntax: \d \w \s \b, (?:...), (?i) at the start, *? +?; no backreferences, lookaround or \x escapes; at most 9 groups
+false re_basic.lua:9: re.gsub: bad regex: no lookaround; match the neighbour too and put it back from a group: (?<=_)x -> (_)x with %1y; x(?=_) -> x(_) with y%1; (?<![A-Za-z])x -> ([^A-Za-z])x with %1y (or \bx when a word edge is enough)
+false re.find: bad regex: no lookaround; match the neighbour too and put it back from a group: (?<=_)x -> (_)x with %1y; x(?=_) -> x(_) with y%1; (?<![A-Za-z])x -> ([^A-Za-z])x with %1y (or \bx when a word edge is enough)
 --exit 0
