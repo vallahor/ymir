@@ -287,7 +287,9 @@ pub fn read(arena: Allocator, context: *const files.Context, args: Args, structu
     const names = (try names_of(arena, args)) orelse return files.fail(arena, "read takes at most {d} symbols", .{NAMES_MAX});
     const full = try files.resolve(arena, context, args.string("path") orelse ".");
     const shown = files.display(context, full);
-    const kind = files.kind_of_path(context.io, full) orelse return files.fail(arena, "{s}: no such file or folder", .{shown});
+    const stat = Io.Dir.cwd().statFile(context.io, full, .{}) catch |err|
+        return files.open_error(arena, context, "read", full, err);
+    const kind = stat.kind;
     const region = args.int("region");
     const kinds = outline_kinds(args) orelse return files.fail(arena, "read: kinds must name definition kinds, as in kinds=[\"function\",\"method\"]", .{});
     const callers = args.boolean("callers");
@@ -973,6 +975,23 @@ test "read defs: outline=true lists a file's definitions, nested by depth" {
         \\    8-10,method,go
         \\
     , result.text);
+}
+
+test "read defs: a missing file has the same spelling hint in an outline and a region" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for ([_][]const u8{
+        \\{"path":"src/a.odin","outline":true}
+        ,
+        \\{"path":"src/a.odin","region":4}
+        ,
+    }) |args| {
+        const result = try fixture.call(files.read, args, false);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings("cannot read src/a.odin: Not_Exist\n" ++
+            "Nearest folder that exists: src. Close names there: a.zig, b.zig.", result.text);
+    }
 }
 
 test "read defs: kinds filters file and folder outlines" {

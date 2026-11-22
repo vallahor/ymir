@@ -286,7 +286,7 @@ fn page_failed(arena: std.mem.Allocator, shown_path: []const u8, err: ?Io.File.R
 pub const LoadError = Io.Dir.ReadFileAllocError;
 const StoreError = Io.Dir.CreateDirPathError || Io.Dir.WriteFileError;
 /// The failures of a file tool that the model reads as one line.
-pub const FileError = LoadError || StoreError || Io.Dir.OpenError;
+pub const FileError = LoadError || StoreError || Io.Dir.OpenError || Io.Dir.StatFileError;
 
 pub fn file_error(arena: std.mem.Allocator, path: []const u8, err: FileError) error{OutOfMemory}!Result {
     return switch (err) {
@@ -303,7 +303,13 @@ pub fn file_error(arena: std.mem.Allocator, path: []const u8, err: FileError) er
 
 /// The failure of a file tool that opens `full`: "cannot VERB PATH: WORD", with the nearest
 /// folder that exists when the path does not.
-fn open_error(arena: std.mem.Allocator, context: *const Context, comptime verb: []const u8, full: []const u8, err: FileError) error{OutOfMemory}!Result {
+pub fn open_error(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    comptime verb: []const u8,
+    full: []const u8,
+    err: FileError,
+) error{OutOfMemory}!Result {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     const shown_path = display(context, full);
     const near = if (err == error.FileNotFound) try missing_path.hint(arena, context, full) else "";
