@@ -1,7 +1,8 @@
 //! The popups and the status row through the ymui testing renderer, in both metric sets: the
 //! card of an approval and of a select dialog (a trap with its keys), the `/` menu over the
-//! composer, the settings navigation with its levels and Escape back, the `@` file list, the tag of a shell line, and the status row with
-//! the spinner that stops when the terminal loses the focus, and its model with a "no key" mark.
+//! composer, the settings navigation with its levels and Escape back, the `@` file list, the tag
+//! of a shell line, and the status row with the spinner that stops when the terminal loses the
+//! focus, and its model with a "no key" mark.
 //! The theme picker: its filter, its preview, Escape back to the theme in force and Enter.
 
 const std = @import("std");
