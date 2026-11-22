@@ -183,6 +183,8 @@ pub const PolicyGate = struct {
         audit_id: i64,
         question: []const u8,
         timeout_s: u32,
+        /// The stop of the asking turn: a stop ends the wait at once, as a deny.
+        stop: ?*const std.atomic.Value(bool),
     };
 
     const Decided = union(enum) {
@@ -278,7 +280,7 @@ pub const PolicyGate = struct {
             .posted => |id| approval.settle(asker.db, scratch, gate.io, gate.clock, id, gate.run, nonce, .{
                 .unattended = asker.unattended,
                 .timeout_ms = @as(u64, up.timeout_s) * std.time.ms_per_s,
-            }, null),
+            }, up.stop),
         };
     }
 
@@ -333,6 +335,7 @@ fn up_of(scratch: std.mem.Allocator, tool_call: agent_module.ToolCall, outcome: 
         .audit_id = audit_id,
         .question = try check_module.ask_text(scratch, outcome.verdict, outcome.subject),
         .timeout_s = timeout_s,
+        .stop = tool_call.stop,
     };
 }
 
@@ -591,6 +594,41 @@ test "policy gate: a worker's ask goes up its chain; no user, or no answer in ti
         try testing.expectEqualStrings("policy", statement.column_text(2));
     }
     try testing.expect(!try statement.step());
+}
+
+fn stop_later(flag: *std.atomic.Value(bool)) void {
+    defer flag.store(true, .release);
+    testing.io.sleep(.fromMilliseconds(50), .awake) catch return;
+}
+
+test "policy gate: a stop ends a worker's open ask at once, as a deny that closes the row" {
+    const db_module = @import("../workers/db.zig");
+    var clock: FakeClock = .{ .wall = 5 };
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    try db_module.run_put(t.db, testing.allocator, &.{ .id = "yw_b", .parent = "sup:s1", .state = .running }, "s1", null);
+    try db_module.bell_put(t.db, 40001, "sup:s1", 1);
+    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec git push *\"}]}"}, .{ .workspace = "/p" });
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .worker, clock.clock());
+    defer gate.deinit();
+    gate.run = "yw_b";
+    gate.asker = .{ .db = t.db };
+    // The ask waits up to the default timeout (600 s); the stop comes while it is open.
+    try testing.expectEqual(layers.ASK_TIMEOUT_S_DEFAULT, gate.policy.ask_timeout_s);
+    var stop: std.atomic.Value(bool) = .init(false);
+    const thread = try std.Thread.spawn(.{}, stop_later, .{&stop});
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    const result = gate.agent_gate().check(.{ .id = "c1", .name = "bash", .args = "{\"command\":\"git push\"}", .stop = &stop });
+    const spent_ms = start.untilNow(testing.io, .awake).toMilliseconds();
+    thread.join();
+    try testing.expect(spent_ms < 5_000);
+    try testing.expect(std.mem.find(u8, result.deny, "the run was stopped") != null);
+    var rows = try t.db.prepare("SELECT answer, note FROM approval");
+    defer rows.finalize();
+    try testing.expect(try rows.step());
+    try testing.expectEqualStrings("deny", rows.column_text(0));
+    try testing.expectEqualStrings("the run was stopped", rows.column_text(1));
+    try testing.expect(!try rows.step());
 }
 
 test "policy gate: MCP tools allow, ask and deny by server and tool, each refusal audited" {

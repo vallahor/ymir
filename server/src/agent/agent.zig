@@ -1504,7 +1504,7 @@ pub const Native = struct {
             slot.refused = true;
             return false;
         }
-        switch (native.gate.check(.{ .id = slot.call.id, .name = slot.call.name, .args = slot.call.args_json })) {
+        switch (native.gate.check(.{ .id = slot.call.id, .name = slot.call.name, .args = slot.call.args_json, .stop = &native.stop })) {
             .allow => return true,
             .deny => |why| {
                 slot.result = .{ .text = try arena.dupe(u8, why), .is_error = true };
