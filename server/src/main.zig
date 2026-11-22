@@ -18,7 +18,11 @@ const USAGE =
 /// The first argument: a subcommand or a mode flag.
 const Command = enum { script, @"fake-provider", @"provider-check", @"plugin-check", plugin, @"--run", @"--host", @"net-relay", @"--version" };
 
-pub fn main(init: std.process.Init) !u8 {
+pub fn main(os_init: std.process.Init) !u8 {
+    // First: no core files, no loader injection variables for children, no debugger in release.
+    var hardened_io: ?std.Io.Threaded = null;
+    defer if (hardened_io) |*threaded| threaded.deinit();
+    const init = try ymir_server.harden.process_harden(os_init, &hardened_io);
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
