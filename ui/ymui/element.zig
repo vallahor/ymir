@@ -89,7 +89,6 @@ pub const LabelOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
     role: metrics.TextRole = .ui,
-    type_style: metrics.TypeStyle = .normal,
     color: ColorToken = .text,
     /// The code role of the text: the theme's code color replaces `color`'s.
     code: command.CodeRole = .none,
@@ -229,7 +228,6 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
         },
     }, .{
         .role = options.role,
-        .type_style = options.type_style,
         .mods = options.mods,
         .color = options.color,
         .code = options.code,

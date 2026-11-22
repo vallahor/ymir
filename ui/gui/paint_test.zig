@@ -429,10 +429,6 @@ const WrapMeasure = struct {
     fonts: *const font.Fonts,
     scale: paint.Scale,
 
-    pub fn measure_label(m: *WrapMeasure, kind: ymui.metrics.LabelType, bytes: []const u8) ymui.metrics.Size {
-        return paint.measure_label(m.fonts, kind, bytes, m.scale);
-    }
-
     pub fn measure_text(
         m: *WrapMeasure,
         role: ymui.metrics.TextRole,
@@ -441,61 +437,6 @@ const WrapMeasure = struct {
         return paint.measure(m.fonts, role, text, m.scale);
     }
 };
-
-test "gui paint: compact typography uses its measured type in the frame and atlas" {
-    if (!@import("system_font.zig").available) return error.SkipZigTest;
-    var fonts = try font.Fonts.init_system();
-    defer fonts.deinit();
-    try std.testing.expect(fonts.native != null);
-    const ctx = try ymui.Context.create(gpa, .{});
-    defer ctx.destroy(gpa);
-    const events: ymui.EventList = .empty;
-    const samples = [_]struct {
-        bytes: []const u8,
-        role: ymui.metrics.TextRole,
-        style: ymui.metrics.TypeStyle,
-        width: ?f32,
-        height: f32,
-        em: u16,
-    }{
-        .{ .bytes = "Diff", .role = .small, .style = .normal, .width = null, .height = 20, .em = 12 },
-        .{ .bytes = "Diff", .role = .small, .style = .caption, .width = 20, .height = 18, .em = 13 },
-        .{ .bytes = "feat", .role = .small, .style = .caption, .width = 22, .height = 18, .em = 13 },
-        .{ .bytes = "main", .role = .small, .style = .caption, .width = 28, .height = 18, .em = 13 },
-        .{ .bytes = "+1", .role = .mono, .style = .stat, .width = 14, .height = 17, .em = 12 },
-        .{ .bytes = "-1", .role = .mono, .style = .stat, .width = 14, .height = 17, .em = 12 },
-        .{ .bytes = "Changes", .role = .ui, .style = .body, .width = null, .height = 22, .em = 14 },
-    };
-    const scale: paint.Scale = .{ .logical = .{ .width = 1400, .height = 900 }, .density = 2 };
-    var measure: WrapMeasure = .{ .fonts = &fonts, .scale = scale };
-    try ymui.begin(ctx, .{ .events = &events, .metrics = .pixels(scale.logical, scale.ui), .measure = .of(&measure) });
-    _ = try ymui.box_begin(ctx, @src(), .{});
-    for (samples, 0..) |s, i| {
-        _ = try ymui.label(ctx, @src(), s.bytes, .{ .key = .{ .number = i }, .role = s.role, .type_style = s.style });
-    }
-    ymui.box_end(ctx);
-    const frame = try ymui.end(ctx);
-    var atlas = try font.Atlas.init(gpa);
-    defer atlas.deinit(gpa);
-    var recorder: Recorder = .init();
-    defer recorder.deinit();
-    try paint.paint(&frame, &recorder, .{ .fonts = &fonts, .atlas = &atlas }, scale, RED);
-    var n: usize = 0;
-    for (frame.commands) |*cmd| {
-        if (cmd.kind != .text) continue;
-        const s = samples[n];
-        n += 1;
-        const data = frame.user_data(cmd).?;
-        try std.testing.expectEqualStrings(s.bytes, frame.bytes(cmd.kind.text.text));
-        try std.testing.expectEqual(s.role, data.role);
-        try std.testing.expectEqual(s.style, data.type_style);
-        try std.testing.expectEqual(s.height, cmd.box.height);
-        if (s.width) |width| try std.testing.expectEqual(width, cmd.box.width);
-        const glyph = fonts.glyph(fonts.roles.get(s.role).face, s.bytes[0]);
-        try std.testing.expect(atlas.entries.contains(.{ .glyph = .{ .glyph = glyph, .pixels = 2 * s.em } }));
-    }
-    try std.testing.expectEqual(samples.len, n);
-}
 
 test "gui paint: each wrapped line measures at most the width as drawn; the next word does not fit" {
     const fonts: font.Fonts = try .init();
