@@ -19,6 +19,7 @@ const input = @import("input.zig");
 const font = @import("font.zig");
 const png = @import("png.zig");
 const frame_stats = @import("frame_stats.zig");
+const settings = @import("settings.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.gui);
@@ -41,6 +42,8 @@ pub const Options = struct {
     target: Target = .window,
     /// Physical pixels per logical pixel of an offscreen target; a window takes its display's.
     density: u8 = 1,
+    /// The theme and the font scale.
+    display: settings.Display = .{},
 };
 
 /// Where the frames go: a window on the display, or a surface in memory (a capture).
@@ -75,6 +78,7 @@ pub const Renderer = struct {
     upload_buffer: []u8,
     scale: paint.Scale,
     theme: ymui.command.Theme = .default,
+    display: settings.Display = .{},
     event_list: ymui.EventList = .empty,
     /// The window closed or the app quit: the loop ends.
     quit_requested: bool = false,
@@ -160,13 +164,15 @@ pub const Renderer = struct {
             .atlas = atlas,
             .atlas_texture = atlas_texture,
             .upload_buffer = upload_buffer,
-            .scale = .{
+            .scale = options.display.scaled(.{
                 .logical = .{
                     .width = @floatFromInt(options.width),
                     .height = @floatFromInt(options.height),
                 },
                 .density = @floatFromInt(options.density),
-            },
+            }),
+            .theme = options.display.theme(),
+            .display = options.display,
             .wake_type = wake_type,
             .surface = surface,
         };
@@ -214,7 +220,8 @@ pub const Renderer = struct {
             .width = @floatFromInt(width),
             .height = @floatFromInt(height),
         };
-        r.scale = .of(logical, @floatFromInt(pixel_width), c.SDL_GetWindowDisplayScale(r.window));
+        const display_scale = c.SDL_GetWindowDisplayScale(r.window);
+        r.scale = r.display.scaled(.of(logical, @floatFromInt(pixel_width), display_scale));
     }
 
     pub fn atlas_use(r: *const Renderer) frame_stats.AtlasUse {

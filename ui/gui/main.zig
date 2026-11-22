@@ -17,6 +17,9 @@
 //! `--metrics` writes, for the frames in a window, one line per 120 frames and one at the end
 //! on the standard error: the frame time, the draw commands of each kind and the glyph atlas
 //! use. Nothing leaves the machine.
+//!
+//! Display flags for the window and the capture: `--high-contrast` (the high-contrast theme),
+//! `--reduce-motion` (every animation ends at once) and `--font-scale PERCENT` (50 to 300).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -38,11 +41,13 @@ const wire = ymir_client.wire;
 pub const std_options: std.Options = .{ .log_level = .warn };
 
 const USAGE =
-    \\usage: ymir [--frames N] [--metrics] [FOLDER]
-    \\       ymir (--gallery | --fixture FILE) [--frames N] [--metrics]
+    \\usage: ymir [--frames N] [--metrics] [DISPLAY] [FOLDER]
+    \\       ymir (--gallery | --fixture FILE) [--frames N] [--metrics] [DISPLAY]
     \\       ymir (--gallery | --fixture FILE) --capture FILE [--size WxH] [--scale N] [--frames N]
+    \\            [DISPLAY]
     \\       ymir --conformance [--size WxH] [--scale N]
     \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
+    \\DISPLAY: [--high-contrast] [--reduce-motion] [--font-scale PERCENT]
     \\
 ;
 /// The project folder and the server binary's path.
@@ -105,10 +110,11 @@ const Arguments = struct {
     changed_max: u64 = 0,
     /// Write the frame stats of a window (`gui.frame_stats`) on the standard error.
     metrics: bool = false,
+    display: gui.settings.Display = .{},
 };
 
 /// The flags that take a value, and which mode or flag they need.
-const Flag = enum { frames, capture, size, scale, out, tolerance, changed_max };
+const Flag = enum { frames, capture, size, scale, out, tolerance, changed_max, font_scale };
 
 const flag_names = std.StaticStringMap(Flag).initComptime(.{
     .{ "--frames", .frames },
@@ -118,6 +124,7 @@ const flag_names = std.StaticStringMap(Flag).initComptime(.{
     .{ "--out", .out },
     .{ "--tolerance", .tolerance },
     .{ "--changed-max", .changed_max },
+    .{ "--font-scale", .font_scale },
 });
 
 /// The arguments after the program name.
@@ -157,6 +164,7 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
                     return error.Usage,
                 .changed_max => options.changed_max = std.fmt.parseInt(u64, value, 10) catch
                     return error.Usage,
+                .font_scale => options.display.font_scale_percent = try gui.settings.font_scale_of(value),
             }
             if (flag == .out or flag == .tolerance or flag == .changed_max) diff_given = true;
         } else if (std.mem.eql(u8, arg, "--gallery") or std.mem.eql(u8, arg, "--conformance")) {
@@ -179,6 +187,10 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
             index += values;
         } else if (std.mem.eql(u8, arg, "--metrics")) {
             options.metrics = true;
+        } else if (std.mem.eql(u8, arg, "--high-contrast")) {
+            options.display.high_contrast = true;
+        } else if (std.mem.eql(u8, arg, "--reduce-motion")) {
+            options.display.reduce_motion = true;
         } else if (!folder_given and !std.mem.startsWith(u8, arg, "-")) {
             options.folder = arg;
             folder_given = true;
@@ -203,6 +215,9 @@ fn check_options(
     if (offscreen_given and !drawn_offscreen) return error.Usage;
     // The stats are of the frames in a window.
     if (options.metrics and (drawn_offscreen or options.mode == .diff)) return error.Usage;
+    // The conformance trace is of the default display.
+    const display_given = !std.meta.eql(options.display, gui.settings.Display{});
+    if (display_given and (options.mode == .conformance or options.mode == .diff)) return error.Usage;
     const frames = options.mode != .conformance and options.mode != .diff;
     if (options.frames_max != null and !frames) return error.Usage;
     if (options.scale < 1 or options.scale > gui.window.DENSITY_MAX) return error.Usage;
@@ -223,9 +238,9 @@ fn show(
     const title = if (options.mode == .gallery) "ymir gallery" else "ymir";
     const path = options.capture orelse {
         var renderer: Renderer = undefined;
-        try renderer.init(gpa, io, .{ .title = title });
+        try renderer.init(gpa, io, .{ .title = title, .display = options.display });
         defer renderer.deinit();
-        const ctx = try ymui.Context.create(gpa, .{});
+        const ctx = try ymui.Context.create(gpa, options.display.context_options());
         defer ctx.destroy(gpa);
         var report: gui.frame_stats.Report = .{ .out = err_out };
         const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
@@ -235,7 +250,7 @@ fn show(
     };
     var driver: Driver = try offscreen(gpa, io, title, options);
     defer close_offscreen(&driver);
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try ymui.Context.create(gpa, options.display.context_options());
     defer ctx.destroy(gpa);
     var frames: u32 = 0;
     if (options.frames_max) |limit| {
@@ -269,6 +284,7 @@ fn offscreen(gpa: std.mem.Allocator, io: std.Io, title: [:0]const u8, options: A
         .height = options.height,
         .target = .offscreen,
         .density = options.scale,
+        .display = options.display,
     });
     return driver;
 }
@@ -452,9 +468,9 @@ fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, options: Argument
     _ = arena_state.reset(.retain_capacity);
 
     var renderer: Renderer = undefined;
-    try renderer.init(gpa, io, .{});
+    try renderer.init(gpa, io, .{ .display = options.display });
     defer renderer.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
+    const ctx = try ymui.Context.create(gpa, options.display.context_options());
     defer ctx.destroy(gpa);
     var report: gui.frame_stats.Report = .{ .out = err_out };
     const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;

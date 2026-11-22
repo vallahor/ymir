@@ -84,7 +84,7 @@ pub fn icon_button(ctx: *Context, src: SourceLocation, icon: command.Icon, optio
     const id = try ctx.make_id(src, options.key);
     const hit = try element.interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
     const resolved = element.resolve(ctx, .icon, .xs, hit.states(options.on, options.disabled));
-    try element.styled_open(ctx, id, resolved, .{ .padding = .xs, .tag = options.tag });
+    try element.styled_open(ctx, id, resolved, .{ .padding = .xs, .tag = options.tag, .semantic = .button });
     _ = try element.label(ctx, src, icon.glyph(), .{ .color = resolved.text(), .icon = icon, .wrap = .none });
     ctx.close();
     return hit.fired();
@@ -110,6 +110,7 @@ pub fn list_item(ctx: *Context, src: SourceLocation, text: []const u8, options: 
         .gap = .sm,
         .width = .grow,
         .tag = options.tag,
+        .semantic = .list_item,
     });
     if (options.icon != .none) {
         _ = try element.label(ctx, src, options.icon.glyph(), .{
@@ -142,7 +143,7 @@ pub fn toggle(ctx: *Context, src: SourceLocation, text: []const u8, on: *bool, o
     const flipped = hit.fired();
     if (flipped) on.* = !on.*;
     const row = element.resolve(ctx, .subtle, .xs, hit.states(false, options.disabled));
-    try element.styled_open(ctx, id, row, .{ .padding = .xs, .gap = .sm, .tag = options.tag });
+    try element.styled_open(ctx, id, row, .{ .padding = .xs, .gap = .sm, .tag = options.tag, .semantic = .toggle });
     const track = element.resolve(ctx, .toggle, .none, .{
         .hover = hit.hovered,
         .on = on.*,
@@ -196,7 +197,7 @@ pub fn segmented(
         }
     }
     const frame = element.resolve(ctx, .segmented, .none, hit.states(false, options.disabled));
-    try element.styled_open(ctx, id, frame, .{ .tag = options.tag });
+    try element.styled_open(ctx, id, frame, .{ .tag = options.tag, .semantic = .segmented });
     for (options_text, 0..) |text, index| {
         const option_id = try ctx.make_id(src, .{ .number = index });
         const option_hit = try element.interact(ctx, src, option_id, .{ .tab = null, .disabled = options.disabled });
