@@ -18,14 +18,14 @@ fn mark(ctx: *const a.Context, key: []const u8, is_icon: bool) ?Mark {
 
 fn caption(r: *a.Report, ctx: *const a.Context, comptime name: []const u8, label: []const u8, rect: a.Rect, face: []const u8, ink: []const u8) void {
     const m = mark(ctx, label, false);
-    r.rect(name ++ ".run", rect, if (m) |v| v.rect else null, 0.5);
+    r.draw_rect(name ++ ".run", rect, if (m) |v| v.rect else null);
     r.string(name ++ ".face", face, if (m) |v| v.face else "missing");
     r.string(name ++ ".ink", ink, if (m) |v| v.ink else "missing");
 }
 
 fn icon(r: *a.Report, ctx: *const a.Context, comptime name: []const u8, x: f32, y: f32, ink: []const u8) void {
     const m = mark(ctx, name, true);
-    r.rect(name ++ ".icon", a.box(x, y, 14, 14), if (m) |v| v.rect else null, 0.5);
+    r.draw_rect(name ++ ".icon", a.box(x, y, 14, 14), if (m) |v| v.rect else null);
     r.string(name ++ ".ink", ink, if (m) |v| v.ink else "missing");
 }
 

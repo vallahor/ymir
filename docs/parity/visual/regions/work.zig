@@ -20,7 +20,7 @@ fn inspect_label(r: *a.Report, ctx: *const a.Context, comptime name: []const u8,
     r.string(name ++ "-text", want, if (drawn) |v| v.text else "missing");
     r.string(name ++ "-face", "ui", if (drawn) |v| v.role else "missing");
     const actual = if (drawn) |v| v.box else null;
-    r.rect(name ++ "-rect", rect, actual, 0.5);
+    r.draw_rect(name ++ "-rect", rect, actual);
     return actual;
 }
 
@@ -50,11 +50,11 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     const path = inspect_label(r, ctx, "work-path", "src/main.odin", "src/main.odin", a.box(375, 220, 87, 22));
     const list = inspect_label(r, ctx, "work-list", "Listed", "Listed", a.box(312, 243, 40, 22));
     _ = inspect_label(r, ctx, "work-directory", ".", ".", a.box(360, 243, 4, 22));
-    r.rect("work-leading-disclosure", a.box(288, 199, 16, 16), icon_box(ctx, head, "chevron_left"), 0.5);
-    r.rect("work-trailing-disclosure", a.box(817, 199, 16, 16), icon_box(ctx, head, "chevron_down"), 0.5);
-    r.rect("work-read-eye", a.box(288, 222, 16, 16), icon_box(ctx, read, "eye"), 0.5);
-    r.rect("work-file-icon", a.box(353, 222, 16, 16), icon_box(ctx, read, "file"), 0.5);
-    r.rect("work-list-search", a.box(288, 246, 16, 16), icon_box(ctx, list, "search"), 0.5);
+    r.draw_rect("work-leading-disclosure", a.box(288, 199, 16, 16), icon_box(ctx, head, "chevron_left"));
+    r.draw_rect("work-trailing-disclosure", a.box(817, 199, 16, 16), icon_box(ctx, head, "chevron_down"));
+    r.draw_rect("work-read-eye", a.box(288, 222, 16, 16), icon_box(ctx, read, "eye"));
+    r.draw_rect("work-file-icon", a.box(353, 222, 16, 16), icon_box(ctx, read, "file"));
+    r.draw_rect("work-list-search", a.box(288, 246, 16, 16), icon_box(ctx, list, "search"));
     r.flag("work-rounded-file-chip", chip(ctx, path));
     try d.script.press_key(.escape, .{});
     _ = try d.settle(ctx, app);

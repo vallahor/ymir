@@ -27,7 +27,7 @@ fn text_box(ctx: *const a.Context, value: []const u8) ?a.Rect {
 
 fn compare(r: *a.Report, ctx: *const a.Context, comptime id: []const u8, text: []const u8, rect: a.Rect, role: []const u8, color: ?[]const u8, near: ?a.Rect) void {
     const h = find(ctx, text, near, false, false);
-    r.rect(id, rect, hit_box(h), 0.5);
+    r.draw_rect(id, rect, hit_box(h));
     r.string(id ++ "-face", role, if (h) |v| v.role else "missing");
     if (color) |c| r.string(id ++ "-color", c, if (h) |v| v.color else "missing");
 }
@@ -45,7 +45,7 @@ fn hunk(r: *a.Report, ctx: *const a.Context, comptime id: []const u8, marker: []
     else
         find(ctx, marker, null, false, false) orelse find(ctx, marker, null, false, true);
     const g = if (anchor) |v| find(ctx, n, v.box, false, false) else null;
-    r.rect(id ++ "-gutter", a.box(869, y, 8, 20), hit_box(g), 0.5);
+    r.draw_rect(id ++ "-gutter", a.box(869, y, 8, 20), hit_box(g));
     r.string(id ++ "-gutter-color", ink, if (g) |v| v.color else "missing");
     var bytes: [128]u8 = undefined;
     var used: usize = 0;
@@ -113,7 +113,7 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     compare(r, ctx, "diff-total-add", "+3", a.box(1164, 72, 14, 17), "mono", "success", bar);
     compare(r, ctx, "diff-total-del", "-1", a.box(1182, 72, 14, 17), "mono", "danger", bar);
     inline for (.{ "collapse_all", "stacked", "split", "wrap", "whitespace", "tree" }, .{ 1239, 1267, 1289, 1317, 1345, 1373 }) |icon, x| {
-        r.rect("diff-toolbar-" ++ icon, a.box(x, 74, 14, 14), if (bar != null) hit_box(find(ctx, icon, bar, true, false)) else null, 0.5);
+        r.draw_rect("diff-toolbar-" ++ icon, a.box(x, 74, 14, 14), if (bar != null) hit_box(find(ctx, icon, bar, true, false)) else null);
     }
     const notes = text_box(ctx, "notes.txt");
     const main = text_box(ctx, "main.odin");
@@ -125,7 +125,7 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     compare(r, ctx, "diff-main-del", "-1", a.box(1371, 157, 14, 17), "mono", "danger", main);
     inline for (.{ notes, main }, .{ "diff-notes", "diff-main" }, .{ 106, 158 }, .{ 970, 1000 }) |row, id, y, copy_x| {
         inline for (.{ "chevron_down", "file", "copy" }, .{ "arrow", "file-icon", "copy" }, .{ 866, 882, copy_x }, .{ 16, 16, 12 }, .{ 0, 0, 2 }) |icon, key, x, side, dy| {
-            r.rect(id ++ "-" ++ key, a.box(x, y + dy, side, side), if (row != null) hit_box(find(ctx, icon, row, true, false)) else null, 0.5);
+            r.draw_rect(id ++ "-" ++ key, a.box(x, y + dy, side, side), if (row != null) hit_box(find(ctx, icon, row, true, false)) else null);
         }
     }
     hunk(r, ctx, "diff-note", note, note, "1", 130, .added);

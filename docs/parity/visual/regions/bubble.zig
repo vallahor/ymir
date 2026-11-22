@@ -47,8 +47,8 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     const body = caption(ctx, prompt);
     const next = caption(ctx, "Let me read it.");
     const card = a.bounds(ctx, "user_bubble");
-    r.rect("bubble.user-run", a.box(690, 88, 128, 22), if (body) |b| b.rect else null, 0.5);
-    r.rect("bubble.reply-run", a.box(284, 150, 93, 22), if (next) |b| b.rect else null, 0.5);
+    r.draw_rect("bubble.user-run", a.box(690, 88, 128, 22), if (body) |b| b.rect else null);
+    r.draw_rect("bubble.reply-run", a.box(284, 150, 93, 22), if (next) |b| b.rect else null);
     r.string("bubble.user-face", "ui", if (body) |b| b.role else "missing");
     r.string("bubble.user-ink", "strong", if (body) |b| b.color else "missing");
     r.string("bubble.reply-face", "ui", if (next) |b| b.role else "missing");

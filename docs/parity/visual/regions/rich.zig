@@ -132,8 +132,8 @@ fn grid(r: *a.Report, ctx: *const a.Context) void {
         }
     };
     const value = same_line(ctx, "proc", body);
-    r.rect("rich.table-main", a.box(296, 568, 31, 22), if (body) |b| b.rect else null, 0.5);
-    r.rect("rich.table-proc", a.box(360, 568, 29, 22), if (value) |b| b.rect else null, 0.5);
+    r.draw_rect("rich.table-main", a.box(296, 568, 31, 22), if (body) |b| b.rect else null);
+    r.draw_rect("rich.table-proc", a.box(360, 568, 29, 22), if (value) |b| b.rect else null);
     r.string("rich.table-main-face", "ui", if (body) |b| b.role else "missing");
     r.string("rich.table-proc-face", "ui", if (value) |b| b.role else "missing");
     var border: ?a.Rect = null;
@@ -178,7 +178,7 @@ fn file_link(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
 pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     inline for (runs) |e| {
         const hit = find(ctx, e.text, e.ordinal);
-        r.rect("rich." ++ e.name ++ "-run", e.rect, if (hit) |h| h.rect else null, 0.5);
+        r.draw_rect("rich." ++ e.name ++ "-run", e.rect, if (hit) |h| h.rect else null);
         r.string("rich." ++ e.name ++ "-face", e.role, if (hit) |h| h.role else "missing");
         if (e.code) |want| r.string("rich." ++ e.name ++ "-syntax", want, if (hit) |h| h.code else "missing");
     }
@@ -186,7 +186,7 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     const heading = find(ctx, "Summary", 0);
     r.number("rich.heading-after", 10, if (paragraph != null and heading != null) paragraph.?.rect.y - heading.?.rect.y - heading.?.rect.height else null, 0.5);
     const chip = same_line(ctx, "main.odin", paragraph);
-    r.rect("rich.file-label", a.box(362, 312, 63, 22), if (chip) |v| v.rect else null, 0.5);
+    r.draw_rect("rich.file-label", a.box(362, 312, 63, 22), if (chip) |v| v.rect else null);
     const pill = if (chip) |v| surface(ctx, v.rect, 150, 32) else null;
     r.flag("rich.file-chip", pill != null and pill.?.x < chip.?.rect.x - 16 and pill.?.width > chip.?.rect.width + 16);
     r.rect("rich.fence-surface", a.box(284, 400.5, 548, 118), fence(ctx), 0.5);
