@@ -128,7 +128,8 @@ In one-shot use, nobody answers a question: each approval gets no.
 
 ymir sends no telemetry. It keeps sessions, settings and state in files on your machine. Each request sends the
 conversation and the tool results to the provider you chose. The server makes no other request of its own; the
-update check runs only when you run `ymir-server update --check`. The full list: [docs/privacy.md](docs/privacy.md).
+update check and the update install run only when you run `ymir-server update --check` or `--install`. The full
+list: [docs/privacy.md](docs/privacy.md).
 
 ## How it works
 

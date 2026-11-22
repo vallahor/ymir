@@ -31,6 +31,7 @@ const clock = @import("../clock.zig");
 const sqlite = @import("../store/sqlite.zig");
 const line_socket = @import("../loop/line_socket.zig");
 const script_pty = @import("script_pty.zig");
+const zip_pack = @import("../zip_pack.zig");
 const loop_module = @import("../loop/loop.zig");
 const Loop = loop_module.Loop;
 const Event = loop_module.Event;
@@ -168,7 +169,7 @@ pub fn setup(ev: *Eval) Error!void {
         .{ "read", fs_read },               .{ "write", fs_write }, .{ "exists", fs_exists },
         .{ "is_dir", fs_is_dir },           .{ "list", fs_list },   .{ "mkdir", fs_mkdir },
         .{ "remove_tree", fs_remove_tree }, .{ "cwd", fs_cwd },     .{ "copy", fs_copy },
-        .{ "sha256", fs_sha256 },
+        .{ "sha256", fs_sha256 },           .{ "zip", fs_zip },
     });
     const p = try add_table(ev, "path", &.{
         .{ "join", path_join }, .{ "dir", path_dir }, .{ "base", path_base }, .{ "ext", path_ext },
@@ -329,6 +330,23 @@ fn fs_sha256(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     }
     const digest = hash.finalResult();
     return lib.ret1(ev, try str(ev, &std.fmt.bytesToHex(digest, .lower)));
+}
+
+/// fs.zip(folder, archive): packs every file under folder into the zip file archive (replaced),
+/// each named FOLDER/PATH with FOLDER the folder's last part, in byte order of the names, with
+/// one fixed time and the Unix mode 755 or 644; true, or nil and a message.
+fn fs_zip(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const folder = try check_text(ev, args, 0, "zip");
+    const archive = try check_text(ev, args, 1, "zip");
+    const c = ctx_of(ev);
+    zip_pack.pack_folder(c.gpa, c.io, folder, archive) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            const msg = try std.fmt.allocPrint(ev.arena, "{s}: {s}", .{ folder, @errorName(e) });
+            return lib.ret2(ev, NIL, try str(ev, msg));
+        },
+    };
+    return lib.ret1(ev, value.TRUE);
 }
 
 /// fs.cwd(): the current folder as an absolute path.
@@ -1462,6 +1480,45 @@ test "script library: pty runs a program in a terminal, reads its screen, takes 
     try testing.expectEqual(true, ctx.ptys[1].live);
     ctx.deinit();
     try expect_process_gone(pid);
+}
+
+test "script library: fs.zip packs a folder that std.zip reads, with the same bytes twice" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "rel/licenses");
+    try tmp.dir.writeFile(io, .{ .sub_path = "rel/LICENSE", .data = "MIT" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rel/licenses/a-LICENSE", .data = "zlib" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const source =
+        \\local root = arg[1]
+        \\print(fs.zip(path.join(root, "rel"), path.join(root, "one.zip")))
+        \\print(fs.zip(path.join(root, "rel"), path.join(root, "two.zip")))
+        \\print(fs.sha256(path.join(root, "one.zip")) == fs.sha256(path.join(root, "two.zip")))
+        \\local ok, why = fs.zip(path.join(root, "missing"), path.join(root, "three.zip"))
+        \\print(ok, why:find("FileNotFound", 1, true) ~= nil)
+    ;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var ctx: Context = .{ .gpa = gpa, .io = io, .env = &env, .args = &.{ "t.lua", root } };
+    defer ctx.deinit();
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try run_script(&ctx, source, &out);
+    try testing.expectEqualStrings("true\ntrue\ntrue\nnil true\n", out.written());
+    const file = try tmp.dir.openFile(io, "one.zip", .{});
+    defer file.close(io);
+    var read_buffer: [1024]u8 = undefined;
+    var reader = file.reader(io, &read_buffer);
+    var iterator = try std.zip.Iterator.init(&reader);
+    var name_buffer: [64]u8 = undefined;
+    for ([_][]const u8{ "rel/LICENSE", "rel/licenses/a-LICENSE" }) |name| {
+        const entry = (try iterator.next()).?;
+        try testing.expectEqualStrings(name, try entry.getFilename(&reader, &name_buffer, .{}));
+    }
+    try testing.expectEqual(null, try iterator.next());
 }
 
 test "script library: only the script entry installs it; a run without its setup has no pty, proc or fs" {

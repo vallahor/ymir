@@ -1,21 +1,27 @@
 -- The release: builds ymir for this machine and lays out the folder that a release publishes.
 --
---   ymir-server script tools/release.lua [--dry] [--debug] [--zig ZIG] [--version V] [--out DIR]
+--   ymir-server script tools/release.lua [--dry] [--debug] [--gui] [--zig ZIG] [--version V] [--out DIR]
 --                                        [--fff FILE | --no-fff] [--repo OWNER/REPO] [--jobs N]
 --
 -- Run it from the repository root. It builds ymir-server and ymir-tui for the host target with ReleaseFast
 -- (`zig build --prefix OUT/stage`), then makes OUT/ymir-VERSION-OS-ARCH with:
 --   ymir-server, ymir-tui          the binaries (no ymir-tui on Windows yet)
+--   ymir, share/licenses/ymir/     with --gui: the GUI and the licences of SDL, stb_truetype and the fonts
 --   libfff_c.*, libfff_c-LICENSE   fff 0.11.0, the file search library the server loads beside its binary, and
 --                                  its MIT licence
 --   LICENSE, THIRD_PARTY.md        ymir's licence and the third-party notices
 --   licenses/NAME-LICENSE*         the licence of each package built into the binaries
 --   SHA256SUMS                     the sha256 of every other file, in the format of `sha256sum -c` and
 --                                  `shasum -a 256 -c`
+-- Then it packs that folder into OUT/ymir-VERSION-OS-ARCH.zip (fs.zip: the same bytes for the same files) and
+-- puts the archive's sha256 in OUT/SHA256SUMS, the file that the release publishes beside the archives and that
+-- `ymir-server update --install` checks. A line of another archive in OUT/SHA256SUMS stays, so the runs on each
+-- system can share one OUT.
 -- Options:
 --   --dry      prints the plan and checks the inputs of this repository (licence files, packages); builds and
 --              writes nothing. `zig build release_dry` runs it.
 --   --debug    builds Debug instead of ReleaseFast: a check of this script, never a release.
+--   --gui      also builds ymir, the GUI (-Dgui), and ships it with its licences.
 --   --zig      the zig binary (default: zig on PATH).
 --   --version  the version (default from git: the tag vX.Y.Z at HEAD, else 0.0.0-dev+COMMIT; +dirty or .dirty
 --              when the tree has changes).
@@ -27,7 +33,7 @@
 
 local FFF_VERSION = "0.11.0"
 local BUILD_SECONDS = 3600
-local USAGE = "usage: ymir-server script tools/release.lua [--dry] [--debug] [--zig ZIG] [--version V] [--out DIR]\n"
+local USAGE = "usage: ymir-server script tools/release.lua [--dry] [--debug] [--gui] [--zig ZIG] [--version V] [--out DIR]\n"
   .. "                                             [--fff FILE | --no-fff] [--repo OWNER/REPO] [--jobs N]\n"
 
 -- The licences of the packages built into the binaries. `package` is a dependency of build.zig.zon (a
@@ -57,7 +63,7 @@ local function usage(why)
   os.exit(2)
 end
 
-local FLAGS = { dry = true, debug = true, ["no-fff"] = true }
+local FLAGS = { dry = true, debug = true, gui = true, ["no-fff"] = true }
 local VALUES = { zig = true, version = true, out = true, fff = true, repo = true, jobs = true }
 local opts = {}
 local i = 1
@@ -148,7 +154,17 @@ local name = ("ymir-%s-%s-%s"):format(version, target.os, target.arch)
 local stage = path.join(out, "stage")
 local folder = path.join(out, name)
 
+local archive = path.join(out, name .. ".zip")
+local release_sums = path.join(out, "SHA256SUMS")
+-- The licences that the GUI build installs (build.zig, add_gui).
+local GUI_LICENSES = { "SDL-LICENSE.txt", "stb-LICENSE.txt", "SourceSans3-LICENSE.md", "SourceCodePro-LICENSE.md" }
+
 local build = { zig, "build", "-Doptimize=" .. optimize, "-Dbuild_id=" .. version, "--prefix", stage }
+if opts.gui then
+  build[#build + 1] = "install"
+  build[#build + 1] = "gui"
+  build[#build + 1] = "-Dgui"
+end
 if opts.repo then build[#build + 1] = "-Drelease_repo=" .. opts.repo end
 if opts.jobs then build[#build + 1] = "-j" .. opts.jobs end
 
@@ -157,6 +173,13 @@ local files = {}
 local function add(dest, src, kind) files[#files + 1] = { dest = dest, src = src, kind = kind } end
 add("ymir-server" .. exe, path.join(stage, "bin", "ymir-server" .. exe), "built")
 if not windows then add("ymir-tui", path.join(stage, "bin", "ymir-tui"), "built") end
+if opts.gui then
+  add("ymir" .. exe, path.join(stage, "bin", "ymir" .. exe), "built")
+  for _, licence in ipairs(GUI_LICENSES) do
+    local rel = path.join("share", "licenses", "ymir", licence)
+    add(rel, path.join(stage, rel), "built")
+  end
+end
 if not opts["no-fff"] then
   add(fff_name, opts.fff or env.get("YMIR_FFF_LIB"), "needs")
   add("libfff_c-LICENSE", path.join("licenses", "fff-LICENSE"), "repo")
@@ -201,6 +224,8 @@ for _, f in ipairs(files) do
   print(("file      %-34s from %s"):format(f.dest, from))
 end
 print("file      SHA256SUMS                         the sha256 of every file above")
+print("archive   " .. archive .. " (the folder, packed)")
+print("sums      " .. release_sums .. " (the archive's sha256; the lines of other archives stay)")
 if not windows and target.os ~= "macos" then
   print("note      SQLite is built in from its public-domain amalgamation; it has no licence file")
 end
@@ -217,6 +242,7 @@ assert(fs.mkdir(path.join(folder, "licenses")))
 local sums = {}
 for _, f in ipairs(files) do
   local dest = path.join(folder, f.dest)
+  assert(fs.mkdir(path.dir(dest)))
   local copied, copy_why = fs.copy(f.src, dest)
   if not copied then stop(copy_why) end
   local sum, sum_why = fs.sha256(dest)
@@ -227,4 +253,18 @@ table.sort(sums, function(a, b) return a:sub(67) < b:sub(67) end)
 assert(fs.write(path.join(folder, "SHA256SUMS"), table.concat(sums, "\n") .. "\n"))
 fs.remove_tree(stage)
 print(("release: %d files in %s"):format(#files + 1, folder))
+
+-- The archive and its line in the release's SHA256SUMS.
+local packed, pack_why = fs.zip(folder, archive)
+if not packed then stop("fs.zip: " .. tostring(pack_why)) end
+local archive_sum, archive_why = fs.sha256(archive)
+if not archive_sum then stop(archive_why) end
+local archive_name = path.base(archive)
+local lines = { archive_sum .. "  " .. archive_name }
+for line in (fs.read(release_sums) or ""):gmatch("[^\n]+") do
+  if line:sub(67) ~= archive_name then lines[#lines + 1] = line end
+end
+table.sort(lines, function(a, b) return a:sub(67) < b:sub(67) end)
+assert(fs.write(release_sums, table.concat(lines, "\n") .. "\n"))
+print(("release: %s and its sha256 in %s"):format(archive, release_sums))
 print("note      the binaries are unsigned (docs/install.md)")
