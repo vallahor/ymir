@@ -3,17 +3,17 @@ rectangle 0,0 700x200 color=background radius=none tag=app
 scissor_start 290.5,5 98x24
 text 294.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-text 398.5,9 8x16 role=ui color=muted "⋯" icon=more
-rectangle 649,5 46x24 color=surface radius=round tag=panel_pair
-text 657,9 8x16 role=ui color=muted "◧" icon=panel_left
-text 679,9 8x16 role=ui color=muted "◨" icon=panel_right
+text 394.5,9 16x16 role=ui color=muted "⋯" icon=more
+rectangle 649,5 46x24 color=surface radius=group tag=panel_pair
+text 653,9 16x16 role=ui color=muted "◧" icon=panel_left
+text 675,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 696x166
-rectangle 2,32 696x166 color=surface radius=round tag=center_card
 rectangle 2,32 696x32 color=background radius=none tag=center_tabs
-rectangle 2,35.5 48x25 color=surface radius=round tag=main_tab
-text 12,41 28x14 role=small color=text "Main"
-text 54,40 8x16 role=ui color=muted "+" icon=plus
-text 262,82 176x16 role=ui color=muted "Send a prompt to start"
+rectangle 2,34 52x30 color=surface radius=round tag=main_tab
+text 12,41 32x16 role=ui color=strong "Main"
+text 61,38 16x16 role=ui color=muted "+" icon=plus
+rectangle 2,64 696x134 color=surface radius=card
+text 14,66 176x16 role=ui color=muted "Send a prompt to start"
 scissor_start 2,144 696x20
 rectangle 2,144 696x20 color=surface radius=none tag=prompt
 border 2,144 696x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt

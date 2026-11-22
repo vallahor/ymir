@@ -483,6 +483,12 @@ fn add_gui(
         .file = b.path("ui/gui/stb_truetype.c"),
         .flags = &.{"-std=c11"},
     });
+    if (target.result.os.tag == .macos) {
+        rasterizer.root_module.addCSourceFile(.{ .file = b.path("ui/gui/system_font.m") });
+        gui.linkSystemLibrary("objc", .{});
+        for ([_][]const u8{ "AppKit", "CoreFoundation", "CoreText", "CoreGraphics" }) |framework|
+            gui.linkFramework(framework, .{});
+    }
     gui.linkLibrary(rasterizer);
     // The tests use the SDL types and constants only: no window, and no SDL library to link.
     // They link the rasterizer: the font tests draw glyphs.
@@ -525,6 +531,9 @@ fn add_gui(
     const licences = [_]struct { std.Build.LazyPath, []const u8 }{
         .{ sdl_host.path("LICENSE.txt"), "SDL-LICENSE.txt" },
         .{ stb.path("LICENSE"), "stb-LICENSE.txt" },
+        .{ b.path("ui/gui/icons/LICENSE"), "lucide-LICENSE.txt" },
+        .{ b.path("ui/gui/icons/LICENSE-jetbrains-icons"), "JetBrains-icons-LICENSE.txt" },
+        .{ b.path("ui/gui/icons/LICENSE-octicons"), "octicons-LICENSE.txt" },
         .{ b.path("ui/gui/fonts/SourceSans3-LICENSE.md"), "SourceSans3-LICENSE.md" },
         .{ b.path("ui/gui/fonts/SourceCodePro-LICENSE.md"), "SourceCodePro-LICENSE.md" },
     };

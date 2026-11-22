@@ -20,19 +20,19 @@ rectangle 10,72 184x126 color=hover radius=round
 text 28,80 8x16 role=ui color=muted "▱"
 scissor_start 44,88 118x0
 scissor_end 0,0 0x0
-text 170,80 8x16 role=ui color=faint "▾" icon=chevron_down
-text 36,111 8x16 role=ui color=accent "△"
-scissor_start 52,111 94x16
-text 52,111 48x16 role=ui color=text "Fix t…"
+text 164,81 14x14 role=ui color=faint "▾" icon=oct_chevron_down
+text 32,112 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 56,111 96x16
+text 56,111 48x16 role=ui color=text "Fix t…"
 scissor_end 0,0 0x0
-rectangle 10,134 184x30 color=selection radius=round tag=session_1
-text 36,141 8x16 role=ui color=focus "△"
-scissor_start 52,141 94x16
-text 52,141 48x16 role=ui color=strong "s_beta"
+rectangle 14,134 180x30 color=selection radius=round tag=session_1
+text 32,142 14x14 role=ui color=focus "△" icon=pyramid
+scissor_start 56,141 96x16
+text 56,141 48x16 role=ui color=strong "s_beta"
 scissor_end 0,0 0x0
-text 36,171 8x16 role=ui color=warning "△"
-scissor_start 52,171 94x16
-text 52,171 48x16 role=ui color=text "Write…"
+text 32,172 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 56,171 96x16
+text 56,171 48x16 role=ui color=text "Write…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 text 22,440 8x16 role=ui color=muted "⚙"

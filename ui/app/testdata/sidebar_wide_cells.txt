@@ -10,32 +10,32 @@ text 117,0 1x1 role=ui color=strong "◧" icon=panel_left
 text 118,0 1x1 role=ui color=muted "◨" icon=panel_right
 scissor_start 0,1 28x9
 rectangle 0,1 28x9 color=surface radius=none tag=sidebar_card
-text 0,1 1x1 role=ui color=muted "⌕" icon=search
+text 0,1 1x1 role=ui color=muted "⌕" icon=oct_search
 text 2,1 6x1 role=ui color=muted "Search"
-text 24,1 1x1 role=ui color=muted "◉"
-text 25,1 1x1 role=ui color=muted "⊞"
-text 26,1 1x1 role=ui color=muted "✎"
+text 24,1 1x1 role=ui color=muted "◉" icon=eye
+text 25,1 1x1 role=ui color=muted "⊞" icon=folder_plus
+text 26,1 1x1 role=ui color=muted "✎" icon=square_pen
 scissor_start 0,2 27x7
 rectangle 0,2 27x4 color=hover radius=round
-text 0,2 1x1 role=ui color=muted "▱"
+text 0,2 1x1 role=ui color=muted "▱" icon=oct_folder
 scissor_start 2,2.5 23x0
 scissor_end 0,0 0x0
-text 26,2 1x1 role=ui color=faint "▾" icon=chevron_down
-text 2,3 1x1 role=ui color=accent "△"
+text 26,2 1x1 role=ui color=faint "▾" icon=oct_chevron_down
+text 2,3 1x1 role=ui color=accent "△" icon=pyramid
 scissor_start 4,3 19x1
 text 4,3 14x1 role=ui color=text "Fix the parser"
 scissor_end 0,0 0x0
 rectangle 0,4 27x1 color=selection radius=round tag=session_1
-text 2,4 1x1 role=ui color=focus "△"
+text 2,4 1x1 role=ui color=focus "△" icon=pyramid
 scissor_start 4,4 19x1
 text 4,4 6x1 role=ui color=strong "s_beta"
 scissor_end 0,0 0x0
-text 2,5 1x1 role=ui color=warning "△"
+text 2,5 1x1 role=ui color=warning "△" icon=pyramid
 scissor_start 4,5 19x1
 text 4,5 14x1 role=ui color=text "Write the docs"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 0,9 1x1 role=ui color=muted "⚙"
+text 0,9 1x1 role=ui color=muted "⚙" icon=oct_gear
 border 0,1 28x9 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
 scissor_end 0,0 0x0
 scissor_start 28,1 92x9

@@ -3,10 +3,10 @@ rectangle 0,0 400x800 color=background radius=none tag=app
 scissor_start 140.5,5 98x24
 text 144.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-text 248.5,9 8x16 role=ui color=muted "⋯" icon=more
-rectangle 349,5 46x24 color=surface radius=round tag=panel_pair
-text 357,9 8x16 role=ui color=muted "◧" icon=panel_left
-text 379,9 8x16 role=ui color=muted "◨" icon=panel_right
+text 244.5,9 16x16 role=ui color=muted "⋯" icon=more
+rectangle 349,5 46x24 color=surface radius=group tag=panel_pair
+text 353,9 16x16 role=ui color=muted "◧" icon=panel_left
+text 375,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 396x766
 rectangle 2,32 396x766 color=surface radius=round tag=center_card
 rectangle 2,32 396x32 color=background radius=none tag=center_tabs

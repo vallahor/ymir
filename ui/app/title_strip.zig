@@ -59,7 +59,7 @@ pub fn draw(ctx: *Context, sizes: Sizes, crumbs: Crumbs, panels: *const Panels) 
         .padding = .xs,
         .gap = .xs,
         .fill = .surface,
-        .radius = .round,
+        .radius = if (ctx.metrics.unit == .pixel) .group else .round,
         .align_y = .center,
     });
     if (try icon_box(ctx, @src(), .panel_left, sizes.toggle, panels.shown(.left), "toggle_side")) {
@@ -100,7 +100,7 @@ fn crumb_part(
         .semantic = .button,
         .width = .{ .fixed = width },
         .height = .{ .fixed = sizes.chip },
-        .padding = .sm,
+        .padding_x = .sm,
         .fill = if (hit.hovered) .hover else .none,
         .radius = .round,
         .align_y = .center,
@@ -141,7 +141,8 @@ fn icon_box(
     assert(icon != .none);
     const id = try ctx.make_id(src, .none);
     const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
-    const resolved = ymui.element.resolve(ctx, .icon, .none, hit.states(on, false));
+    var resolved = ymui.element.resolve(ctx, .icon, .none, hit.states(on, false));
+    if (ctx.metrics.unit == .pixel and icon != .more) resolved.radius = .inner;
     try ymui.element.styled_open(ctx, id, resolved, .{
         .tag = tag,
         .semantic = .toggle,
