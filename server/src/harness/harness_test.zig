@@ -150,7 +150,10 @@ test "harness bash: a background job is started, read and killed" {
     const gone = fixture.bash(
         \\{"job":"1"}
     );
-    try testing.expectEqualStrings("no background job \"1\" in this session (jobs: none); a job ends with the session", gone.text);
+    try testing.expectEqualStrings(
+        "no background job \"1\" in this session (jobs: none); a job ends with the session",
+        gone.text,
+    );
 
     const quick = fixture.bash(
         \\{"command":"echo two","background":true}

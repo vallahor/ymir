@@ -1136,7 +1136,9 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
         .integer => |n| n,
         else => -1,
     };
-    if (context_given < 0 or context_given > std.math.maxInt(u32)) return fail(arena, "context must be an integer from 0 to 4294967295", .{});
+    if (context_given < 0 or context_given > std.math.maxInt(u32)) {
+        return fail(arena, "context must be an integer from 0 to 4294967295", .{});
+    }
     const context_lines: u32 = @intCast(@min(context_given, CONTEXT_MAX));
     // A context shows the plain lines; without expand they name their definitions.
     const nav = form == .model and context_lines > 0;
@@ -1224,7 +1226,10 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
     }
     if (run.total == 0) {
         const hint = args.boolean("literal") and std.mem.findAny(u8, pattern, "|*+?()[]\\") != null;
-        const details = if (structured) try json(arena, .{ .items = [_]GrepItem{}, .truncated = truncated }) else "";
+        const details = if (structured)
+            try json(arena, .{ .items = [_]GrepItem{}, .truncated = truncated })
+        else
+            "";
         return .{ .text = if (hint) NO_MATCHES ++ ". " ++ LITERAL_HINT else NO_MATCHES, .details_json = details };
     }
     var out: Io.Writer.Allocating = .init(arena);
@@ -1904,15 +1909,42 @@ test "harness files: grep with no match gives an empty items list; a context out
     try fixture.put("src/a.zig", "fn main() void {}\n");
     var flag: std.atomic.Value(bool) = .init(false);
     const search: Search = .{ .stop = .{ .io = testing.io, .flag = &flag } };
-    const none = try grep(arena, &fixture.context, Args.parse(arena, "{\"pattern\":\"absent_name\"}"), true, search);
+    const none = try grep(
+        arena,
+        &fixture.context,
+        Args.parse(arena, "{\"pattern\":\"absent_name\"}"),
+        true,
+        search,
+    );
     try testing.expect(!none.failed);
     try testing.expectEqualStrings("{\"items\":[],\"truncated\":false}", none.details_json);
-    const text_context = try grep(arena, &fixture.context, Args.parse(arena, "{\"pattern\":\"main\",\"context\":\"2\"}"), true, search);
+    const text_context = try grep(
+        arena,
+        &fixture.context,
+        Args.parse(arena, "{\"pattern\":\"main\",\"context\":\"2\"}"),
+        true,
+        search,
+    );
     try testing.expect(text_context.failed);
-    try testing.expectEqualStrings("context must be an integer from 0 to 4294967295", text_context.text);
-    const negative_context = try grep(arena, &fixture.context, Args.parse(arena, "{\"pattern\":\"main\",\"context\":-1}"), false, search);
+    try testing.expectEqualStrings(
+        "context must be an integer from 0 to 4294967295",
+        text_context.text,
+    );
+    const negative_context = try grep(
+        arena,
+        &fixture.context,
+        Args.parse(arena, "{\"pattern\":\"main\",\"context\":-1}"),
+        false,
+        search,
+    );
     try testing.expect(negative_context.failed);
-    const number_context = try grep(arena, &fixture.context, Args.parse(arena, "{\"pattern\":\"main\",\"context\":2}"), false, search);
+    const number_context = try grep(
+        arena,
+        &fixture.context,
+        Args.parse(arena, "{\"pattern\":\"main\",\"context\":2}"),
+        false,
+        search,
+    );
     try testing.expect(!number_context.failed);
 }
 

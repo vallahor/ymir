@@ -840,14 +840,28 @@ fn setup(ev: *Eval) LuaFailure!void {
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, mt, "__index", alias);
     ev.o.tables.items(.mt)[@backingInt(table)] = mt;
-    try helpers.setup(ev, table, runner.tools, read_file, read_page, tool_error, amend_record, runner.catalog_global, runner.options.checks, runner.options.log_dir, runner.options.coordination, runner.options.stop);
+    try helpers.setup(
+        ev,
+        table,
+        runner.tools,
+        read_file,
+        read_page,
+        tool_error,
+        amend_record,
+        runner.catalog_global,
+        runner.options.checks,
+        runner.options.log_dir,
+        runner.options.coordination,
+        runner.options.stop,
+    );
     if (runner.trace != null) try trace_helpers(ev, table);
 }
 
 /// The values a native function `f` reads from its `vals`, copied to the run's arena.
 fn set_vals(ev: *Eval, f: Value, vals: []const Value) LuaFailure!void {
     assert(f.kind == .function);
-    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = try ev.arena.dupe(Value, vals);
+    const slots = ev.o.natives.items(.vals);
+    slots[ev.o.native_index(@backingInt(f.u.func))] = try ev.arena.dupe(Value, vals);
 }
 
 /// __index of `tools`: `tools.wait` and `tools.read_mail` give `lua_wait_any`;
@@ -860,7 +874,9 @@ fn tools_alias(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
     if (k.kind != .string) return lib.ret1(ev, NIL);
     const name = value.as_str(&ev.o, k);
     for (name_check.WAIT_ALIASES) |alias| {
-        if (std.mem.eql(u8, name, alias)) return lib.ret1(ev, ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0]);
+        if (!std.mem.eql(u8, name, alias)) continue;
+        const wait_any = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0];
+        return lib.ret1(ev, wait_any);
     }
     const base = name_check.unprefixed(name) orelse return lib.ret1(ev, NIL);
     for (runner_of(ev).tools) |tool| {
@@ -877,7 +893,11 @@ fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     const given: ?TableId = switch (a.kind) {
         .table => a.u.t,
         .nil, .string, .int, .float => null,
-        else => return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "attempt to index a {s} value (local 'a')", .{value.type_name(a)})),
+        else => return eval.throw_at_caller(ev, try std.fmt.allocPrint(
+            ev.arena,
+            "attempt to index a {s} value (local 'a')",
+            .{value.type_name(a)},
+        )),
     };
     var ids = NIL;
     var seconds = if (a.kind == .int or a.kind == .float) a else NIL;
@@ -908,7 +928,11 @@ fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     }
     try value.raw_set_str(&ev.o, ev.arena, q, "ids", list);
     const wait = value.raw_get_str(&ev.o, ev.globals, "wait");
-    if (wait.kind != .function) return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "attempt to call a {s} value (global 'wait')", .{value.type_name(wait)}));
+    if (wait.kind != .function) return eval.throw_at_caller(ev, try std.fmt.allocPrint(
+        ev.arena,
+        "attempt to call a {s} value (global 'wait')",
+        .{value.type_name(wait)},
+    ));
     return eval.call_value(ev, wait, &.{value.table_value(q)});
 }
 
@@ -1545,14 +1569,24 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     const helper: helpers.Helper = @fromBackingInt(@intCast(ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i));
     const name = @tagName(helper);
     var fields = try helpers.coordination_fields(ev, helper, lib.arg(args, 0));
-    if (helper == .claim) fields = try helpers.claim_args(ev, fields) orelse return eval.throw(ev, helpers.CLAIM_USAGE);
+    if (helper == .claim) {
+        const claimed = try helpers.claim_args(ev, fields);
+        fields = claimed orelse return eval.throw(ev, helpers.CLAIM_USAGE);
+    }
     const args_json = if (fields.kind == .nil) "{}" else try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, fields, 0)}));
     // Without a Coordination interface, the catalog's coordination tool of the same name
     // (a session runner's start, msg, wait, ...) serves the helper, through the gate.
     var call_json = args_json;
     if (helper == .wait) {
         const cap_ms = runner.options.script_wait_cap_ms;
-        if (runner.waited_ms >= cap_ms) return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "this script waited {s} in all: end it; wait waits longer and wakes on mail", .{try duration_text(ev.arena, cap_ms)}));
+        if (runner.waited_ms >= cap_ms) {
+            const cap_text = try duration_text(ev.arena, cap_ms);
+            return eval.throw(ev, try std.fmt.allocPrint(
+                ev.arena,
+                "this script waited {s} in all: end it; wait waits longer and wakes on mail",
+                .{cap_text},
+            ));
+        }
         call_json = try wait_within(ev.arena, args_json, cap_ms - runner.waited_ms);
     }
     const untimed_from = runner.clock.mark();
@@ -1561,7 +1595,10 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, call_json, true)
     else
-        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "{s}: not available in this server yet", .{name}));
+        return eval.throw(
+            ev,
+            try std.fmt.allocPrint(ev.arena, "{s}: not available in this server yet", .{name}),
+        );
     const took_ms = runner.clock.since(untimed_from);
     if (UNTIMED.has(name)) runner.clock.add_untimed(took_ms);
     if (helper == .wait) runner.waited_ms += took_ms;
@@ -1855,7 +1892,9 @@ fn give_result(ev: *Eval, runner: *Runner, name: []const u8, result: Result, for
     const text = if (form.note.len > 0) try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ result.text, form.note }) else result.text;
     const v = if (form.structured) try structured_value(ev, result) else try value.str_copy(&ev.o, ev.arena, text);
     if (form.structured and form.note.len > 0) try value.raw_set_str(&ev.o, ev.arena, v.u.t, "note", try value.str_copy(&ev.o, ev.arena, form.note));
-    if (result.failed and form.expect == .ok and !form.structured) return tool_error(ev, name, result.text);
+    if (result.failed and form.expect == .ok and !form.structured) {
+        return tool_error(ev, name, result.text);
+    }
     const missed = (form.expect == .ok and result.failed) or (form.expect == .fail and !result.failed);
     if (missed and !runner.miss.set) {
         runner.miss = .{
@@ -2155,14 +2194,17 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
             // A streamed run reports a run error as if it had no code: its hint reads only the
             // error, it quotes no line and names no call it did not run. A syntax error and the
             // check before the run quote the line they name.
-            const pre_check = syntax or std.mem.find(u8, runner.err, name_check.PRE_CHECK_NOTE) != null;
+            const pre_check = syntax or
+                std.mem.find(u8, runner.err, name_check.PRE_CHECK_NOTE) != null;
             const code = if (runner.streamed and !pre_check) "" else source;
             // A note of the error may hold its own hint and quote its line already.
             if (std.mem.find(u8, runner.err, "\nhint: ") == null) {
-                const hint = try hint_module.hint_for(arena, code, runner.err, try tool_names(arena, runner.catalog));
+                const catalog_names = try tool_names(arena, runner.catalog);
+                const hint = try hint_module.hint_for(arena, code, runner.err, catalog_names);
                 if (hint.len > 0) try w.print(arena, "\nhint: {s}", .{hint});
             }
-            if (code.len > 0 and line > 0 and std.mem.find(u8, runner.err, try std.fmt.allocPrint(arena, "\n> {d:>4} | ", .{line})) == null) {
+            const quoted = try std.fmt.allocPrint(arena, "\n> {d:>4} | ", .{line});
+            if (code.len > 0 and line > 0 and std.mem.find(u8, runner.err, quoted) == null) {
                 try w.appendSlice(arena, try hint_module.error_excerpt(arena, code, open, line));
             }
             if (try failure_of(runner, tool_failed)) |f| {
@@ -2178,7 +2220,14 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
             } else {
                 const ran = try ran_list(arena, runner.calls.items);
                 if (ran.len > 0) try w.print(arena, "\n{s}", .{ran});
-                const not_run = try failure_module.not_run_line(arena, code, runner.err, runner.calls.items.len, tool_failed, RAN_MAX);
+                const not_run = try failure_module.not_run_line(
+                    arena,
+                    code,
+                    runner.err,
+                    runner.calls.items.len,
+                    tool_failed,
+                    RAN_MAX,
+                );
                 if (!syntax and not_run.len > 0) try w.print(arena, "\n{s}", .{not_run});
             }
         },
@@ -2196,12 +2245,21 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
             if (why == .timed_out or why == .run_limit) {
                 const code = if (runner.streamed) "" else source;
                 if (why == .run_limit) {
-                    const hint = try hint_module.hint_for(arena, code, runner.limit_err, try tool_names(arena, runner.catalog));
+                    const catalog_names = try tool_names(arena, runner.catalog);
+                    const hint =
+                        try hint_module.hint_for(arena, code, runner.limit_err, catalog_names);
                     if (hint.len > 0) try w.print(arena, "\nhint: {s}", .{hint});
                 }
                 const ran = try ran_list(arena, runner.calls.items);
                 if (ran.len > 0) try w.print(arena, "\n{s}", .{ran});
-                const not_run = try failure_module.not_run_line(arena, code, "", runner.calls.items.len, true, RAN_MAX);
+                const not_run = try failure_module.not_run_line(
+                    arena,
+                    code,
+                    "",
+                    runner.calls.items.len,
+                    true,
+                    RAN_MAX,
+                );
                 if (not_run.len > 0) try w.print(arena, "\n{s}", .{not_run});
             }
         },

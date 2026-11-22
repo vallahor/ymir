@@ -365,7 +365,20 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets
 /// `tools.NAME` to the global helper of each helper name that no catalog tool has. Call it after
 /// the other helpers are bound.
-pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, read_page: ReadPage, tool_error: ToolError, amend: ?Amend, with_catalog: bool, checks: checks_config.Config, log_dir: []const u8, coordination: ?Coordination, stop: *const std.atomic.Value(bool)) LuaFailure!void {
+pub fn setup(
+    ev: *Eval,
+    tools: TableId,
+    catalog_tools: []const catalog_module.Tool,
+    read_file: ReadFile,
+    read_page: ReadPage,
+    tool_error: ToolError,
+    amend: ?Amend,
+    with_catalog: bool,
+    checks: checks_config.Config,
+    log_dir: []const u8,
+    coordination: ?Coordination,
+    stop: *const std.atomic.Value(bool),
+) LuaFailure!void {
     const context = try ev.arena.create(Context);
     const re = value.raw_get_str(&ev.o, ev.globals, "re");
     context.* = .{
@@ -462,7 +475,13 @@ const NamedFields = struct { table: TableId, note: []const u8 = "" };
 
 fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailure!NamedFields {
     const fields = SPECS.get(helper).fields.?;
-    if (!is_table(ev, t)) return fail_at(ev, helper, from_lua, "{s}{{...}}: give a table with fields {s}", .{ @tagName(helper), FIELD_TEXT.get(helper) });
+    if (!is_table(ev, t)) return fail_at(
+        ev,
+        helper,
+        from_lua,
+        "{s}{{...}}: give a table with fields {s}",
+        .{ @tagName(helper), FIELD_TEXT.get(helper) },
+    );
     var unknown: [FIELDS_MAX][]const u8 = undefined;
     var unknown_count: usize = 0;
     var key = NIL;
@@ -471,11 +490,23 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
         if (next.k.kind == .nil) break;
         key = next.k;
         if (next.k.kind != .string) {
-            return fail_at(ev, helper, from_lua, "{s}: every argument needs a name, as in {{{s}=...}}; fields: {s}", .{ @tagName(helper), fields[0], FIELD_TEXT.get(helper) });
+            return fail_at(
+                ev,
+                helper,
+                from_lua,
+                "{s}: every argument needs a name, as in {{{s}=...}}; fields: {s}",
+                .{ @tagName(helper), fields[0], FIELD_TEXT.get(helper) },
+            );
         }
         const k = value.as_str(&ev.o, next.k);
         if (is_field(helper, k)) continue;
-        if (unknown_count == FIELDS_MAX) return fail_at(ev, helper, from_lua, "{s}: more than {d} unknown fields; fields: {s}", .{ @tagName(helper), FIELDS_MAX, FIELD_TEXT.get(helper) });
+        if (unknown_count == FIELDS_MAX) return fail_at(
+            ev,
+            helper,
+            from_lua,
+            "{s}: more than {d} unknown fields; fields: {s}",
+            .{ @tagName(helper), FIELDS_MAX, FIELD_TEXT.get(helper) },
+        );
         unknown[unknown_count] = try ev.arena.dupe(u8, k);
         unknown_count += 1;
     }
@@ -498,7 +529,16 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
             try problems.append(ev.arena, try std.fmt.allocPrint(ev.arena, "unknown field {s}", .{k}));
         }
     }
-    if (problems.items.len > 0) return fail_at(ev, helper, from_lua, "{s}: {s}; fields: {s}", .{ @tagName(helper), try std.mem.join(ev.arena, "; ", problems.items), FIELD_TEXT.get(helper) });
+    if (problems.items.len > 0) {
+        const joined = try std.mem.join(ev.arena, "; ", problems.items);
+        return fail_at(
+            ev,
+            helper,
+            from_lua,
+            "{s}: {s}; fields: {s}",
+            .{ @tagName(helper), joined, FIELD_TEXT.get(helper) },
+        );
+    }
     const copy = try new_table(ev);
     key = NIL;
     while (value.table_next(&ev.o, t.u.t, key)) |next| {
@@ -544,7 +584,13 @@ fn at_caller(helper: Helper, from_lua: bool) bool {
 
 /// A helper's error: at the line of the Lua call when `at_caller` says so, else without a
 /// position.
-fn fail_at(ev: *Eval, helper: Helper, from_lua: bool, comptime format: []const u8, args: anytype) LuaFailure {
+fn fail_at(
+    ev: *Eval,
+    helper: Helper,
+    from_lua: bool,
+    comptime format: []const u8,
+    args: anytype,
+) LuaFailure {
     const msg = try std.fmt.allocPrint(ev.arena, format, args);
     return if (at_caller(helper, from_lua)) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
 }
@@ -594,7 +640,8 @@ const Call = struct {
     }
 
     fn fail(c: Call, msg: []const u8) LuaFailure {
-        return if (at_caller(c.helper, c.from_lua)) eval.throw_at_caller(c.ev, msg) else eval.throw(c.ev, msg);
+        if (at_caller(c.helper, c.from_lua)) return eval.throw_at_caller(c.ev, msg);
+        return eval.throw(c.ev, msg);
     }
 
     fn failf(c: Call, comptime format: []const u8, args: anytype) LuaFailure {
@@ -1226,7 +1273,9 @@ fn lua_read_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
     // The exact bytes once: the raw read gives the whole file. A failed read is the read's
     // own tool error.
     const read = try c.context.read_file(ev, try c.path_of(path));
-    if (read.binary) return c.failf("read_lines({s}): is a binary file", .{value.as_str(&ev.o, path)});
+    if (read.binary) {
+        return c.failf("read_lines({s}): is a binary file", .{value.as_str(&ev.o, path)});
+    }
     if (read.err.len > 0) return c.context.tool_error(ev, "read", read.err);
     var all: std.ArrayList([]const u8) = .empty;
     var it: LineIter = .{ .s = read.content };
@@ -1306,7 +1355,10 @@ fn lua_around(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     try put(ev, grep_args, "path", get(ev, t, "path"));
     try put(ev, grep_args, "limit", value.int_value(max));
     const found = try c.call_tool("grep", value.table_value(grep_args), true);
-    if (!value.truthy(try get_field(ev, found, "ok"))) return c.context.tool_error(ev, "grep", try tostring(ev, try get_field(ev, found, "text")));
+    if (!value.truthy(try get_field(ev, found, "ok"))) {
+        const why = try tostring(ev, try get_field(ev, found, "text"));
+        return c.context.tool_error(ev, "grep", why);
+    }
     const hits = try get_field(ev, found, "items");
     const count: i64 = if (hits.kind == .table) value.raw_len(&ev.o, hits.u.t) else 0;
     if (count == 0) return lib.ret1(ev, try get_field(ev, found, "text"));
@@ -3119,7 +3171,8 @@ fn lua_wait_for(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     // The loop's last command can end nonzero (no such log, no such pid): its whole text, the
     // exit line included, is the wait's evidence. A call that ran no command fails with its text.
     var output = try text_of(ev, try get_field(ev, r, "text"));
-    if (!value.truthy(try get_field(ev, r, "ok")) and (try get_field(ev, r, "exit")).kind == .nil) return c.fail(output);
+    const exited = (try get_field(ev, r, "exit")).kind != .nil;
+    if (!value.truthy(try get_field(ev, r, "ok")) and !exited) return c.fail(output);
     const spill = try get_field(ev, r, "spill");
     if (spill.kind == .string) {
         const file = try c.context.read_file(ev, try text_of(ev, spill));
@@ -3145,7 +3198,8 @@ fn lua_wait_for(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     if (found and pid.kind != .nil) {
         try text.print(ev.arena, "pid {d} ended after {s} s", .{ pid.u.i, marker.?.seconds });
     } else if (found) {
-        try text.print(ev.arena, "found after {s} s: {s}", .{ marker.?.seconds, line orelse try tostring(ev, pattern) });
+        const matched = line orelse try tostring(ev, pattern);
+        try text.print(ev.arena, "found after {s} s: {s}", .{ marker.?.seconds, matched });
     } else {
         const waited = if (marker) |m| m.seconds else try std.fmt.allocPrint(ev.arena, "{d}", .{s});
         const what = if (pid.kind != .nil) "the process still runs" else try tostring(ev, pattern);
@@ -3156,7 +3210,10 @@ fn lua_wait_for(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     try put(ev, out, "found", bool_value(found));
     if (line) |l| try put_text(ev, out, "line", l);
     try put_text(ev, out, "reason", if (found) "matched" else "timeout");
-    if (marker) |m| try put(ev, out, "seconds", value.int_value(std.fmt.parseInt(i64, m.seconds, 10) catch 0));
+    if (marker) |m| {
+        const seconds_waited = std.fmt.parseInt(i64, m.seconds, 10) catch 0;
+        try put(ev, out, "seconds", value.int_value(seconds_waited));
+    }
     try put_text(ev, out, "tail", tail_text.items);
     try put_text(ev, out, "text", text.items);
     return lib.ret1(ev, text_result(ev, out));
@@ -3363,7 +3420,10 @@ fn job_status(c: Call, id: Value, wait: ?f64) LuaFailure!Value {
     try put(ev, bash_args, "status_only", value.TRUE);
     const r = try c.call_tool("bash", value.table_value(bash_args), true);
     // A refused status read (an unknown job) fails with the tool's own text.
-    if (try job_state_or_null(c, r) == null) return c.fail(try tostring(ev, either(try get_field(ev, r, "text"), try get_field(ev, r, "state"))));
+    if (try job_state_or_null(c, r) == null) {
+        const refusal = either(try get_field(ev, r, "text"), try get_field(ev, r, "state"));
+        return c.fail(try tostring(ev, refusal));
+    }
     return r;
 }
 

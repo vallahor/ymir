@@ -1189,7 +1189,14 @@ test "codemode streamed run: the name check waits for the end, then stops the ru
         // Nothing ran: no code ran.
         .{ .text = "text(lenn('x'))\nprint(1)\n", .end = 16, .calls = 0, .want = "[script error]\n[string \"codemode\"]:1: attempt to call a nil value (global 'lenn')\nno code ran: the check before the run found it\nhint: there is no lenn" },
         // A statement that ran made no call: its output goes and no code ran.
-        .{ .text = "text(type(parallel))\ntext(parallel{})\n", .end = 21, .calls = 0, .want = "[script error]\n[string \"codemode\"]:2: attempt to call a nil value (global 'parallel')\nno code ran: the check before the run found it\nhint: there is no parallel" },
+        .{
+            .text = "text(type(parallel))\ntext(parallel{})\n",
+            .end = 21,
+            .calls = 0,
+            .want = "[script error]\n[string \"codemode\"]:2: attempt to call a nil value " ++
+                "(global 'parallel')\nno code ran: the check before the run found it\nhint: " ++
+                "there is no parallel",
+        },
         // A write ran: the statements after it did not run.
         .{ .text = "tools.write{path='b.txt', content='x'}\nlenn()\n", .end = 39, .calls = 1, .want = "[script error: these statements did not run]\n[string \"codemode\"]:2: attempt to call a nil value (global 'lenn')\nhint: there is no lenn" },
     };

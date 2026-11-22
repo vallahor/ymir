@@ -237,14 +237,24 @@ fn seconds_arg(args: Args, name: []const u8, fallback: u32, max: u32) ?u32 {
 
 /// A job id that names no job of this session: the id as given and the jobs it can read.
 fn unknown_job(arena: std.mem.Allocator, shells: *Procs, args: Args) error{OutOfMemory}!Result {
-    const given = if (args.string("job")) |text| text else if (args.int("job")) |n| try std.fmt.allocPrint(arena, "{d}", .{n}) else "";
+    const given = if (args.string("job")) |text|
+        text
+    else if (args.int("job")) |n|
+        try std.fmt.allocPrint(arena, "{d}", .{n})
+    else
+        "";
     var numbers: [procs_module.SLOTS_MAX]u32 = undefined;
     var known: std.Io.Writer.Allocating = .init(arena);
     for (shells.job_numbers(&numbers), 0..) |n, i| {
-        known.writer.print("{s}{d}", .{ if (i > 0) ", " else "", n }) catch return error.OutOfMemory;
+        const comma = if (i > 0) ", " else "";
+        known.writer.print("{s}{d}", .{ comma, n }) catch return error.OutOfMemory;
     }
     const list = if (known.written().len > 0) known.written() else "none";
-    return files.fail(arena, "no background job \"{s}\" in this session (jobs: {s}); a job ends with the session", .{ given, list });
+    return files.fail(
+        arena,
+        "no background job \"{s}\" in this session (jobs: {s}); a job ends with the session",
+        .{ given, list },
+    );
 }
 
 fn job_arg(args: Args) ?u32 {

@@ -48,7 +48,12 @@ const RULES = [_]Rule{
     .{ .name = "read", .has = "\"q.txt\"", .text = "q.txt: read failed", .failed = true },
     .{ .name = "read", .has = "\"b.json\"", .details = "{\"path\":\"b.json\",\"content\":\"{\\\"k\\\":[1,2]}\"}" },
     .{ .name = "read", .has = "\"c.jsonl\"", .details = "{\"path\":\"c.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n[2]\\nnot json\\n\"}" },
-    .{ .name = "grep", .has = "\"path\":\"gone\"", .text = "gone: no such file or folder", .failed = true },
+    .{
+        .name = "grep",
+        .has = "\"path\":\"gone\"",
+        .text = "gone: no such file or folder",
+        .failed = true,
+    },
     .{ .name = "grep", .has = "near", .text = "2 hits", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":5,\"text\":\"x\"},{\"path\":\"a.zig\",\"line\":30,\"text\":\"y\"}]}" },
     .{ .name = "grep", .has = "none", .text = "No matches", .details = "{\"items\":[]}" },
     .{ .name = "read", .has = "\"region\":6", .text = "function alpha · a.zig:5-7 · 3 lines", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
@@ -84,12 +89,37 @@ const RULES = [_]Rule{
     .{ .name = "read", .has = "\"limit\":3,\"offset\":5", .details = "{\"path\":\"a.zig\",\"first\":5,\"last\":7,\"total\":7,\"lines\":[\"fn alpha() void {\",\"    go();\",\"go\"]}" },
     .{ .name = "check", .has = "a.zig", .text = "1 error", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":1}]}", .failed = true },
     .{ .name = "bash", .has = "-ge 1 ]", .text = "__TIMEOUT__ 1\nlog a", .details = "{\"exit\":0}" },
-    // wait_for{pid=7, seconds=4}: ps of an ended pid exits 1; seconds=6: the loop ends with no marker.
-    .{ .name = "bash", .has = "-ge 4 ]", .text = "__FOUND__ 0\n[exit 1 · 3 ms]", .details = "{\"exit\":1}", .failed = true },
-    .{ .name = "bash", .has = "-ge 6 ]", .text = "partial\n[exit 1 · 3 ms]", .details = "{\"exit\":1}", .failed = true },
-    .{ .name = "bash", .has = "\"job\":\"j9\"", .text = "no background job \"j9\" in this session (jobs: none); a job ends with the session", .failed = true },
+    // wait_for{pid=7, seconds=4}: ps of an ended pid exits 1; seconds=6: the loop ends with no
+    // marker.
+    .{
+        .name = "bash",
+        .has = "-ge 4 ]",
+        .text = "__FOUND__ 0\n[exit 1 · 3 ms]",
+        .details = "{\"exit\":1}",
+        .failed = true,
+    },
+    .{
+        .name = "bash",
+        .has = "-ge 6 ]",
+        .text = "partial\n[exit 1 · 3 ms]",
+        .details = "{\"exit\":1}",
+        .failed = true,
+    },
+    .{
+        .name = "bash",
+        .has = "\"job\":\"j9\"",
+        .text = "no background job \"j9\" in this session (jobs: none); a job ends with the " ++
+            "session",
+        .failed = true,
+    },
     .{ .name = "bash", .has = "__FOUND__", .text = "__FOUND__ 2\n__LINE__ 7:ready now\nlog a\nlog b", .details = "{\"exit\":0}" },
-    .{ .name = "bash", .has = "'gone.log'", .text = "no such file: gone.log\n[exit 2 · 3 ms]", .details = "{\"exit\":2,\"output\":\"no such file: gone.log\\n\"}", .failed = true },
+    .{
+        .name = "bash",
+        .has = "'gone.log'",
+        .text = "no such file: gone.log\n[exit 2 · 3 ms]",
+        .details = "{\"exit\":2,\"output\":\"no such file: gone.log\\n\"}",
+        .failed = true,
+    },
     .{ .name = "bash", .has = "awk", .text = "12\nalpha\nbeta", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "grep -n", .text = "4:foo one\n9:foo two", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "ps -eo", .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30\n  303   101    00:01    64 ps -eo pid=,ppid=,etime=,rss=,args=", .details = "{\"exit\":0}" },
@@ -312,11 +342,27 @@ test "codemode helpers: read_lines gives the numbered lines and the lines past t
         .{ .source = "return select(2, pcall(read_lines, 'a.txt'))", .text = "read_lines{...}: give a table with fields path, lines" },
         // a failed read is the read's own error: pcall gives its text, uncaught it ends the run
         // as the read's tool error
-        .{ .source = "return select(2, pcall(read_lines, {path='missing', lines=1}))", .text = "missing: no such file" },
-        .{ .source = "return read_lines{path='missing', lines=1}", .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line 1): read missing; 0 ok; 0 not run" },
+        .{
+            .source = "return select(2, pcall(read_lines, {path='missing', lines=1}))",
+            .text = "missing: no such file",
+        },
+        .{
+            .source = "return read_lines{path='missing', lines=1}",
+            .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
+                "1): read missing; 0 ok; 0 not run",
+        },
         // the statements not run are the ones after the failed one, also on its line
-        .{ .source = "local r = read_lines{path='missing', lines=1} text(r) text(r)", .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line 1): read missing; 0 ok; 0 not run" },
-        .{ .source = "text(read_lines{path='missing', lines=1}) text(read_lines{path='a.txt', lines=1})", .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line 1): read missing; 0 ok; 1 not run (1 read-only)" },
+        .{
+            .source = "local r = read_lines{path='missing', lines=1} text(r) text(r)",
+            .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
+                "1): read missing; 0 ok; 0 not run",
+        },
+        .{
+            .source = "text(read_lines{path='missing', lines=1}) text(read_lines{path='a.txt', " ++
+                "lines=1})",
+            .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
+                "1): read missing; 0 ok; 1 not run (1 read-only)",
+        },
         .{ .source = "local t = {path='a.txt', lines=1, zz=1} return select(2, pcall(read_lines, t))", .text = "read_lines: unknown field zz; fields: path, lines" },
         .{ .source = "local t = {path='a.txt', 1} return select(2, pcall(read_lines, t))", .text = "read_lines: every argument needs a name, as in {path=...}; fields: path, lines" },
     });
@@ -331,8 +377,15 @@ test "codemode helpers: around reads a window around each match" {
         },
         .{ .source = "return around{path='a.zig', pattern='none'}", .text = "No matches" },
         // a failed grep is the grep's own error, as read_lines gives a failed read
-        .{ .source = "return select(2, pcall(around, {path='gone', pattern='x'}))", .text = "gone: no such file or folder" },
-        .{ .source = "return around{path='gone', pattern='x'}", .text = "[tool error: grep]\ngone: no such file or folder\nsummary: call 1 failed (line 1): grep gone; 0 ok; 0 not run" },
+        .{
+            .source = "return select(2, pcall(around, {path='gone', pattern='x'}))",
+            .text = "gone: no such file or folder",
+        },
+        .{
+            .source = "return around{path='gone', pattern='x'}",
+            .text = "[tool error: grep]\ngone: no such file or folder\nsummary: call 1 failed " ++
+                "(line 1): grep gone; 0 ok; 0 not run",
+        },
         .{ .source = "return select(2, pcall(around, 5))", .text = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}" },
         .{ .source = "return select(2, pcall(around, {path='a.zig', pattern='near', before={}}))", .text = "around: before is a count of lines (3)" },
         // called from Lua code, a helper's error names the line of the call
@@ -529,7 +582,13 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
         },
         .{ .source = "return select(2, pcall(tail, {path='run.log', n=0}))", .text = "tail: n is a count of lines (30)" },
         // A failed command gives the whole bash text, its exit line included.
-        .{ .source = "return select(2, pcall(tail, 'gone.log'))", .text = "tail: no such file: gone.log\n[exit 2 · 3 ms]", .calls = "bash {\"command\":\"[ -f 'gone.log' ] || { echo \\\"no such file: \\\"'gone.log'; exit 2; }; awk 'END{print NR}' 'gone.log' && tail -n 30 'gone.log'\"}\n" },
+        .{
+            .source = "return select(2, pcall(tail, 'gone.log'))",
+            .text = "tail: no such file: gone.log\n[exit 2 · 3 ms]",
+            .calls = "bash {\"command\":\"[ -f 'gone.log' ] || { echo \\\"no such file: " ++
+                "\\\"'gone.log'; exit 2; }; awk 'END{print NR}' 'gone.log' && tail -n 30 " ++
+                "'gone.log'\"}\n",
+        },
         .{ .source = "return select(2, pcall(tail, {}))", .text = "tail: path is required; fields: path, n, match, regex" },
         .{ .source = "return select(2, pcall(tail, {path=5}))", .text = "tail: path is a file path" },
         // a key one edit from a field that is not given is taken as that field
@@ -551,10 +610,22 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
         },
         .{ .source = "local r = wait_for{path='a', match='x', seconds=1} return tostring(r)..' | '..tostring(r.found)..' '..r.reason", .text = "not found in 1 s (x)\nlog a | false timeout" },
         // A nonzero exit of the loop's last command is evidence, not a failure.
-        .{ .source = "local r = wait_for{pid=7, seconds=4} return r.text..' | '..tostring(r.found)..' '..r.reason..' '..r.seconds", .text = "pid 7 ended after 0 s\n[exit 1 · 3 ms] | true matched 0" },
-        .{ .source = "local r = wait_for{path='a', match='x', seconds=6} return r.text..' | '..tostring(r.seconds)", .text = "not found in 6 s (x)\npartial\n[exit 1 · 3 ms] | nil" },
+        .{
+            .source = "local r = wait_for{pid=7, seconds=4} return r.text..' | " ++
+                "'..tostring(r.found)..' '..r.reason..' '..r.seconds",
+            .text = "pid 7 ended after 0 s\n[exit 1 · 3 ms] | true matched 0",
+        },
+        .{
+            .source = "local r = wait_for{path='a', match='x', seconds=6} return r.text..' | " ++
+                "'..tostring(r.seconds)",
+            .text = "not found in 6 s (x)\npartial\n[exit 1 · 3 ms] | nil",
+        },
         // An unknown job fails with the status read's own text.
-        .{ .source = "return select(2, pcall(wait_for, {job='j9', match='x'}))", .text = "no background job \"j9\" in this session (jobs: none); a job ends with the session" },
+        .{
+            .source = "return select(2, pcall(wait_for, {job='j9', match='x'}))",
+            .text = "no background job \"j9\" in this session (jobs: none); a job ends with the " ++
+                "session",
+        },
         .{ .source = "return select(2, pcall(wait_for, {path='a', command='b', match='x'}))", .text = "wait_for: give one of path, command or pid: wait_for{path=\"/tmp/run.log\", match=\"EXIT\"}" },
         .{ .source = "return select(2, pcall(wait_for, {path='a'}))", .text = "wait_for: match is required with path or command (the text to wait for)" },
         .{ .source = "return select(2, pcall(wait_for, {pid='x'}))", .text = "wait_for: pid is a process id (a whole number from 1)" },
@@ -645,18 +716,49 @@ test "codemode helpers: tools.wait and tools.read_mail wait for runs or mail thr
     var stop: std.atomic.Value(bool) = .init(false);
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
         // Its own function: not the wait global; the prefix form names no helper.
-        .{ .source = "return tostring(tools.wait == wait)..' '..type(tools.read_mail)..' '..type(tools.mcp__ymir__wait)", .text = "false function nil", .seen = "" },
-        .{ .source = "tools.wait{timeout=1}", .text = "(no output)", .seen = "wait {\"seconds\":1}" },
+        .{
+            .source = "return tostring(tools.wait == wait)..' '..type(tools.read_mail)..' " ++
+                "'..type(tools.mcp__ymir__wait)",
+            .text = "false function nil",
+            .seen = "",
+        },
+        .{
+            .source = "tools.wait{timeout=1}",
+            .text = "(no output)",
+            .seen = "wait {\"seconds\":1}",
+        },
         .{ .source = "tools.read_mail(5)", .text = "(no output)", .seen = "wait {\"seconds\":5}" },
-        .{ .source = "tools.wait{mail=true, call=9}", .text = "(no output)", .seen = "wait {\"call\":9}" },
-        .{ .source = "tools.wait{id='w1', seconds=3}", .text = "(no output)", .seen = "wait {\"ids\":[\"w1\"],\"seconds\":3}" },
-        .{ .source = "tools.wait{run='w2'}", .text = "(no output)", .seen = "wait {\"ids\":[\"w2\"]}" },
-        .{ .source = "return select(2, pcall(tools.wait, true))", .text = "[string \"codemode\"]:1: attempt to index a boolean value (local 'a')", .seen = "" },
+        .{
+            .source = "tools.wait{mail=true, call=9}",
+            .text = "(no output)",
+            .seen = "wait {\"call\":9}",
+        },
+        .{
+            .source = "tools.wait{id='w1', seconds=3}",
+            .text = "(no output)",
+            .seen = "wait {\"ids\":[\"w1\"],\"seconds\":3}",
+        },
+        .{
+            .source = "tools.wait{run='w2'}",
+            .text = "(no output)",
+            .seen = "wait {\"ids\":[\"w2\"]}",
+        },
+        .{
+            .source = "return select(2, pcall(tools.wait, true))",
+            .text = "[string \"codemode\"]:1: attempt to index a boolean value (local 'a')",
+            .seen = "",
+        },
     };
     for (cases) |c| {
         var desk: Desk = .{ .arena = arena };
         var fake: Fake = .{ .arena = arena };
-        const result = try codemode.run(testing.allocator, arena, fake.catalog(), c.source, .{ .stop = &stop, .coordination = desk.coordination() });
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            c.source,
+            .{ .stop = &stop, .coordination = desk.coordination() },
+        );
         try testing.expectEqualStrings(c.text, result.text);
         try testing.expectEqualStrings(c.seen, desk.seen);
     }

@@ -290,9 +290,9 @@ are comptime tables (`server/src/codemode/helpers.zig:SPECS`). `signature(name)`
 the same as a table. An error of a helper called from the script names the line of that call
 (`[string "codemode"]:N:`); a coordination helper (all but `transcript`) gives its error with no position
 (`server/src/codemode/helpers.zig:at_caller`). When `read_lines` cannot read its file, or the grep of `around`
-fails, the run fails as that `read` or `grep` call would, with the tool's own text. A named field one edit from a field that is not given is taken as that field (`pth` as
-`path`); another unknown field is an error that lists the fields. A text result of a helper prints as its `text`, and
-its methods are the string functions (`r:match(p)`).
+fails, the run fails as that `read` or `grep` call would, with the tool's own text. A named field one edit from a field
+that is not given is taken as that field (`pth` as `path`); another unknown field is an error that lists the fields. A
+text result of a helper prints as its `text`, and its methods are the string functions (`r:match(p)`).
 
 - Data: `pick`, `lines`, `read_lines`, `around`, `region`, `outline`, `refs`, `where`, `read_all`, `read_json`,
   `jsonl`, `fmt`, `signature`, `contract`, `replace_all`, `edit_files`. `lines`, `read_lines`, `read_json` and `jsonl`
