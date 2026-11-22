@@ -1344,6 +1344,50 @@ test "host work: stopping cancels a running and a queued snapshot before their s
     try testing.expectEqual(0, t.pool.in_flight);
 }
 
+test "host work: the host's stop interrupts a SQL statement that already runs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = try TestHost.create();
+    defer t.destroy();
+    const Query = struct {
+        started: std.Io.Event = .unset,
+        /// Set by the test after its checks: a statement that the stop missed ends all the same.
+        release: std.atomic.Value(bool) = .init(false),
+        failure: ?sqlite.Error = null,
+
+        fn run(context: *anyopaque) void {
+            const query: *@This() = @ptrCast(@alignCast(context));
+            const interrupt: sqlite.Interrupt = .{ .io = testing.io, .flag = &query.release };
+            var db = sqlite.Db.open(":memory:", .read_write_create) catch |err| {
+                query.failure = err;
+                return;
+            };
+            defer db.close();
+            db.interrupt_with(&interrupt);
+            // No end of its own: only an interrupt stops it.
+            var statement = db.prepare("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count(*) FROM n") catch |err| {
+                query.failure = err;
+                return;
+            };
+            defer statement.finalize();
+            query.started.set(testing.io);
+            _ = statement.step() catch |err| {
+                query.failure = err;
+            };
+        }
+    };
+    var query: Query = .{};
+    // Before `t.destroy`: a failed check does not leave the statement running.
+    defer query.release.store(true, .release);
+    // A token kind that `on_pool` does not take.
+    try t.pool.submit(.{ .run = Query.run, .context = &query, .token = host.token(.stop, 0, 0, 0) });
+    try query.started.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    t.h.stopping = true;
+    try wait_all(&t.h);
+    try testing.expect(!query.release.load(.acquire));
+    try testing.expectEqual(@as(?sqlite.Error, error.Interrupted), query.failure);
+    try testing.expectEqual(0, t.pool.in_flight);
+}
+
 test "host work: a fork that the stop interrupted mid-statement leaves no session folder" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
