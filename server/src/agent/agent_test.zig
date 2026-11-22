@@ -120,7 +120,11 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
                 in_delta = true;
             },
             .message_end => |text| try w.print("end {s}\n", .{text}),
-            .tool_start => |start| try w.print("tool {s} {s}\n", .{ start.name, start.args }),
+            .tool_start => |start| {
+                try w.print("{s} {s} {s}", .{ if (start.pending) "asked" else "tool", start.name, start.args });
+                if (start.parent.len > 0) try w.print(" in {s} as {s}", .{ start.parent, start.call_id });
+                try w.writeAll("\n");
+            },
             .tool_end => |end| try w.print("result {s}{s}{s}{s}\n", .{ end.output, if (end.is_error) " (error)" else "", if (end.details.len > 0) " details " else "", end.details }),
             .approval => |approval| {
                 try w.print("approval {s}\n", .{approval.what});
@@ -155,6 +159,8 @@ const TestTools = struct {
     text: []const u8 = "",
     /// Each call fails.
     failed: bool = false,
+    /// Each call runs one call of its own, as a script does, and shows it to the observer.
+    script_call: bool = false,
 
     const NESTED = [_]tools_module.Nested{
         .{ .name = "read", .args_json = "{}", .text = "", .failed = false },
@@ -202,6 +208,12 @@ const TestTools = struct {
         }
         t.runs.appendSlice(testing.allocator, call.name) catch {};
         t.runs.append(testing.allocator, ' ') catch {};
+        if (t.script_call) {
+            if (call.observer) |observer| {
+                observer.started(observer.context, 1, "read", "{\"path\":\"a\"}");
+                observer.ended(observer.context, 1, "alpha", "", false);
+            }
+        }
         // A script with 3 nested calls.
         const nested: []const tools_module.Nested = if (std.mem.eql(u8, call.name, "codemode")) &NESTED else &.{};
         if (t.text.len > 0) return .{ .text = t.text, .details = t.details, .nested = nested, .is_error = t.failed };
@@ -285,6 +297,24 @@ test "agent core: the tool's result details go out with its end" {
     try h.native.agent().prompt("list the files");
     try pull(&h.native, &out, null);
     try testing.expect(std.mem.find(u8, out.written(), "result ran {\"command\":\"ls\"} details {\"engine\":\"native\",\"calls\":0}\n") != null);
+    try h.finish();
+}
+
+test "agent core: nested script call: a script's call goes out under the call that runs it" {
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "done" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .script_call = true };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("list the files");
+    try pull(&h.native, &out, null);
+    // The script's call starts and ends inside the call that runs it; its id is the parent's
+    // id, "/" and its number.
+    try testing.expect(std.mem.startsWith(u8, out.written(), "tool bash {\"command\":\"ls\"}\ntool read {\"path\":\"a\"} in call_fake_1 as call_fake_1/1\nresult alpha\nresult ran {\"command\":\"ls\"}\n"));
     try h.finish();
 }
 
@@ -507,6 +537,8 @@ test "agent core: writes batch with a hook before and after, bash alone with its
     try h.native.agent().prompt("go");
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings("edit edit bash read ", t.runs.items);
+    // Each call of the batch shows as asked, in call order, before the first one runs.
+    try testing.expect(std.mem.startsWith(u8, out.written(), "asked read {}\nasked edit {}\nasked edit {}\nasked bash {}\ntool edit {}\n"));
     try testing.expectEqual(@as(u32, 2), t.before);
     try testing.expectEqual(@as(u32, 2), t.after);
     // The results go back in call order.

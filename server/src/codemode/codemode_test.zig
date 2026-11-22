@@ -502,6 +502,40 @@ test "codemode: a steer stops the run at its next call with the output so far" {
     try testing.expect(!r.result.failed);
 }
 
+/// Writes a line for each call the observer sees start and end.
+const Observed = struct {
+    lines: std.ArrayList(u8) = .empty,
+
+    fn observer(observed: *Observed) catalog_module.Observer {
+        return .{ .context = observed, .started = started, .ended = ended };
+    }
+
+    fn started(context: *anyopaque, number: u32, name: []const u8, args_json: []const u8) void {
+        const observed: *Observed = @ptrCast(@alignCast(context));
+        observed.lines.print(testing.allocator, "start {d} {s} {s}\n", .{ number, name, args_json }) catch {};
+    }
+
+    fn ended(context: *anyopaque, number: u32, text: []const u8, details_json: []const u8, failed: bool) void {
+        const observed: *Observed = @ptrCast(@alignCast(context));
+        observed.lines.print(testing.allocator, "end {d} {s} [{s}]{s}\n", .{ number, text, details_json, if (failed) " failed" else "" }) catch {};
+    }
+};
+
+test "codemode: nested script call: the observer sees each call start and end, numbered from 1" {
+    var r: Run = .init();
+    defer r.deinit();
+    var observed: Observed = .{};
+    defer observed.lines.deinit(testing.allocator);
+    var o = r.opts();
+    o.observer = observed.observer();
+    try r.go("tools.read{path='a'}\npcall(tools.bash, {command='x', fail=true})", o);
+    try testing.expectEqualStrings(
+        "start 1 read {\"path\":\"a\"}\nend 1 read {\"path\":\"a\"} []\n" ++
+            "start 2 bash {\"command\":\"x\",\"fail\":true}\nend 2 bash {\"command\":\"x\",\"fail\":true} [] failed\n",
+        observed.lines.items,
+    );
+}
+
 test "codemode: the script's time limit stops the run and names the calls that ran" {
     var r: Run = .init();
     defer r.deinit();

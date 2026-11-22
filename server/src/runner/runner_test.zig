@@ -1241,6 +1241,152 @@ test "runner: the agent's notice is stored once as a session item; the fake agen
     try testing.expectEqual(@as(i64, 1), try notice_items(fixture));
 }
 
+/// The fake agent whose turn first gives `outputs`, then the fake's own outputs. By default
+/// the turn runs a script call that makes one call of its own.
+const ScriptCallsAgent = struct {
+    fake: *FakeAgent,
+    outputs: []const agent_seam.Output = &OUTPUTS,
+    /// The outputs given so far in this turn.
+    given: u32 = std.math.maxInt(u32),
+
+    const OUTPUTS = [_]agent_seam.Output{
+        .{ .tool_start = .{ .call_id = "c1", .name = "codemode", .args = "{\"code\":\"tools.read{path='a'}\"}" } },
+        .{ .tool_start = .{ .call_id = "c1/1", .name = "read", .args = "{\"path\":\"a\"}", .parent = "c1" } },
+        .{ .tool_end = .{ .call_id = "c1/1", .output = "alpha" } },
+        .{ .tool_end = .{ .call_id = "c1", .output = "done" } },
+    };
+
+    fn agent(script_agent: *ScriptCallsAgent) Agent {
+        return .{ .context = script_agent, .vtable = &vtable };
+    }
+
+    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats };
+
+    fn of(context: *anyopaque) *ScriptCallsAgent {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        of(context).given = 0;
+        return of(context).fake.agent().prompt(text);
+    }
+
+    fn steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+        return of(context).fake.agent().steer(text);
+    }
+
+    fn abort(context: *anyopaque) bool {
+        return of(context).fake.agent().abort();
+    }
+
+    fn next(context: *anyopaque) ?agent_seam.Output {
+        const script_agent = of(context);
+        if (script_agent.given < script_agent.outputs.len) {
+            script_agent.given += 1;
+            return script_agent.outputs[script_agent.given - 1];
+        }
+        return script_agent.fake.agent().next();
+    }
+
+    fn answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
+        of(context).fake.agent().answer(call_id, allow);
+    }
+
+    fn stats(context: *anyopaque) agent_seam.Stats {
+        return of(context).fake.agent().stats();
+    }
+};
+
+test "runner: nested script call: a script's call is its own tool item under the script's item" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var script_agent: ScriptCallsAgent = .{ .fake = &fixture.fake };
+    var options = fixture.options(fixture.root, null);
+    options.agent = script_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try run_turn(&runner);
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    // The item id of the script's call.
+    const script_at = std.mem.find(u8, lines, "\"tool\":\"codemode\"") orelse return error.TestUnexpectedResult;
+    const id_key = "\"item\":\"";
+    const id_at = (std.mem.findLast(u8, lines[0..script_at], id_key) orelse return error.TestUnexpectedResult) + id_key.len;
+    const id_end = id_at + (std.mem.findScalar(u8, lines[id_at..], '"') orelse return error.TestUnexpectedResult);
+    const parent = try std.fmt.allocPrint(testing.allocator, "\"parent\":\"{s}\",\"x-ymir/call_id\":\"c1/1\"", .{lines[id_at..id_end]});
+    defer testing.allocator.free(parent);
+    // The nested call's started and completed events name the script's item as their parent.
+    try testing.expectEqual(@as(usize, 2), count(lines, parent));
+    try testing.expectEqual(@as(usize, 2), count(lines, "\"parent\":"));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"output\":\"alpha\",\"parent\":"));
+}
+
+test "runner: a call the model asked for opens its item as pending; its start reuses the item" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const outputs = [_]agent_seam.Output{
+        .{ .tool_start = .{ .call_id = "c1", .name = "read", .args = "{}", .pending = true } },
+        .{ .tool_start = .{ .call_id = "c2", .name = "read", .args = "{}", .pending = true } },
+        .{ .tool_start = .{ .call_id = "c1", .name = "read", .args = "{}" } },
+        .{ .tool_end = .{ .call_id = "c1", .output = "one" } },
+        .{ .tool_start = .{ .call_id = "c2", .name = "read", .args = "{}" } },
+        .{ .tool_end = .{ .call_id = "c2", .output = "two" } },
+    };
+    var batch_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var options = fixture.options(fixture.root, null);
+    options.agent = batch_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try run_turn(&runner);
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    // Two pending starts, then a start of each call when it runs; the pending flag is only
+    // on the first start.
+    try testing.expectEqual(@as(usize, 2), count(lines, "\"x-ymir/pending\":true"));
+    try testing.expectEqual(@as(usize, 4), count(lines, "\"type\":\"item.started\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{\"id\":\"t"));
+    // The pending item and the running item of c1 are one item.
+    const pending_at = std.mem.find(u8, lines, "\"x-ymir/pending\":true,\"x-ymir/call_id\":\"c1\"") orelse return error.TestUnexpectedResult;
+    const id_key = "\"item\":\"";
+    const id_at = (std.mem.findLast(u8, lines[0..pending_at], id_key) orelse return error.TestUnexpectedResult) + id_key.len;
+    const id_end = id_at + (std.mem.findScalar(u8, lines[id_at..], '"') orelse return error.TestUnexpectedResult);
+    const c1_item = try std.fmt.allocPrint(testing.allocator, "\"item\":\"{s}\",\"type\":\"item.", .{lines[id_at..id_end]});
+    defer testing.allocator.free(c1_item);
+    try testing.expectEqual(@as(usize, 3), count(lines, c1_item));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"output\":\"one\""));
+}
+
+test "runner: an approval names the item of the tool call that waits on it" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var gate = try ask_gate(fixture);
+    defer gate.deinit();
+    fixture.fake.tool = .{ .id = "c1", .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}" };
+    fixture.fake.gate = gate.agent_gate();
+    const outputs = [_]agent_seam.Output{.{ .tool_start = .{ .call_id = "c1", .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}" } }};
+    var start_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var options = fixture.options(fixture.root, null);
+    options.agent = start_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    gate.db = runner.writer.db;
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"write out.txt\"}}}");
+    try run_turn(&runner);
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    // The item id of the tool call.
+    const tool_at = std.mem.find(u8, lines, "\"x-ymir/call_id\":\"c1\"") orelse return error.TestUnexpectedResult;
+    const id_key = "\"item\":\"";
+    const id_at = (std.mem.findLast(u8, lines[0..tool_at], id_key) orelse return error.TestUnexpectedResult) + id_key.len;
+    const id_end = id_at + (std.mem.findScalar(u8, lines[id_at..], '"') orelse return error.TestUnexpectedResult);
+    const item = try std.fmt.allocPrint(testing.allocator, "\"session\":\"s_1\",\"item\":\"{s}\",\"kind\":\"tool\"", .{lines[id_at..id_end]});
+    defer testing.allocator.free(item);
+    // request.opened and request/approval both carry the item.
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"request.opened\""));
+    try testing.expectEqual(@as(usize, 2), count(lines, item));
+}
+
 test "runner: a settings/write of mode and a policy rule applies both to the next decision" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -1375,7 +1521,7 @@ const ListAgent = struct {
 
 const LIST = [_]agent_seam.Model{.{ .provider = "fake", .id = "m", .name = "m" }};
 
-test "runner: model/list lists the agent's models; commands/list lists the mode command and the project's skills" {
+test "runner: model/list lists the agent's models; commands/list lists the mode and undo commands and the project's skills" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     try fixture.tmp.dir.createDirPath(testing.io, ".git");
@@ -1394,6 +1540,8 @@ test "runner: model/list lists the agent's models; commands/list lists the mode 
     const commands = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"commands/list\",\"params\":{\"session\":\"s_1\"}}");
     defer testing.allocator.free(commands);
     try testing.expectEqual(@as(usize, 1), count(commands, "\"id\":2,\"result\":{\"commands\":[{\"name\":\"ymir-mode\""));
+    // The runner serves /ymir-undo itself, so the client offers it.
+    try testing.expectEqual(@as(usize, 1), count(commands, "},{\"name\":\"ymir-undo\",\"description\":\"put back the files the last turn changed"));
     const skill = try std.fmt.allocPrint(testing.allocator, "\"skills\":[{{\"name\":\"probe-skill\",\"description\":\"a probe skill\",\"path\":\"{s}/.ymir/skills/probe-skill/SKILL.md\",\"on\":true}}]", .{fixture.root});
     defer testing.allocator.free(skill);
     try testing.expectEqual(@as(usize, 1), count(commands, skill));

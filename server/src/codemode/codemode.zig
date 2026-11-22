@@ -172,6 +172,8 @@ pub const Options = struct {
     explore: ?*Explore = null,
     /// The time of all the waits of the run (SCRIPT_WAIT_CAP_MS; tests make it short).
     script_wait_cap_ms: i64 = SCRIPT_WAIT_CAP_MS,
+    /// Sees each call start and end; null: nobody.
+    observer: ?catalog_module.Observer = null,
 };
 
 /// A call that ended, for the failure summary or the "already ran" list.
@@ -278,6 +280,8 @@ const Runner = struct {
     nested: std.ArrayList(catalog_module.Nested) = .empty,
     /// The bytes of the arguments and texts `nested` keeps (nested_record).
     nested_bytes: usize = 0,
+    /// The calls the observer saw start.
+    observed: u32 = 0,
     /// The gate refused the last call.
     gate_refused: bool = false,
     /// The tool whose error ended the run, and that error.
@@ -1009,7 +1013,11 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     runner.gate_refused = false;
     const untimed_from = runner.clock.mark();
     const change = try runner.revert.before(runner.arena, name, try call_path(runner.arena, args_json), effect == .read);
+    runner.observed += 1;
+    const number = runner.observed;
+    if (runner.options.observer) |observer| observer.started(observer.context, number, name, args_json);
     var result = try call_catalog(ev, runner, name, args_json, structured);
+    if (runner.options.observer) |observer| observer.ended(observer.context, number, result.text, result.details_json, result.failed);
     const result_bytes = result.text.len + result.details_json.len;
     if (runner.stop == null and result_bytes > runner.options.job_bytes) {
         runner.limit_err = "Lua live result budget exhausted";

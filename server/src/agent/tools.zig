@@ -17,6 +17,8 @@ const catalog = @import("../harness/catalog.zig");
 
 /// A call a script made (codemode), for the guide.
 pub const Nested = @import("../codemode/catalog.zig").Nested;
+/// Sees each call of a script start and end (codemode).
+pub const Observer = @import("../codemode/catalog.zig").Observer;
 
 /// The most calls of one batch.
 pub const CALLS_MAX: u32 = 64;
@@ -37,6 +39,8 @@ pub const Call = struct {
     /// True once a message came for the agent while the call runs: a script stops at its next
     /// call. Null: no steer reaches the call.
     steered: ?*const std.atomic.Value(bool) = null,
+    /// Sees each call a script runs inside this call; null: nobody.
+    observer: ?Observer = null,
 };
 
 pub const Result = struct {

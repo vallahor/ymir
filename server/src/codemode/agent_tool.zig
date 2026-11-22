@@ -267,6 +267,7 @@ pub const AgentTool = struct {
         const result = codemode.run(tool.gpa, arena, tool.catalog, args.code, .{
             .stop = stop,
             .steered = call.steered,
+            .observer = call.observer,
             .io = tool.io,
             .prerun = tool.prerun,
             .gate = .{ .context = tool, .check = gate_check },
