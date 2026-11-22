@@ -15,7 +15,9 @@
 -- provider is gone (exit 1, an error result); ymir-tui in a pseudo terminal of 120 by 40 (`pty.spawn`), driven by keys:
 -- a new session, a prompt, the reply and the edit's diff, Ctrl+B hides the sidebar, Ctrl+C exits 0 and restores the
 -- terminal; ymir with SDL's dummy video driver (no display): the gallery and the app screen on the same host draw 3
--- frames each and exit 0 within 2 s. Prints `ok NAME`, `FAIL NAME: why` or `skip NAME: why` per check
+-- frames each and exit 0 within 2 s; offscreen captures of the gallery and the app screen equal the goldens in
+-- ui/gui/testdata (run the script from the repository root), and the ymui conformance script on the real renderer
+-- gives the cell trace. Prints `ok NAME`, `FAIL NAME: why` or `skip NAME: why` per check
 -- and a summary. Exit 0 when no check failed, 1 when one failed, 2 on a usage error. The root, the host and the
 -- fake provider go away also when a check fails.
 
@@ -189,6 +191,41 @@ end
 
 -- The GUI with no display: SDL's dummy video driver has a software renderer and no window on the screen.
 local GUI_MS = 2000
+-- The golden captures and the app screen's fixture, in the repository (the working folder of the run).
+local GOLDENS = path.join(fs.cwd(), "ui", "gui", "testdata")
+
+-- The gallery and the app screen (from a fixture, no host) drawn offscreen at 1280x800, scale 1 and 2, must equal
+-- their golden captures pixel for pixel; the gallery script on the real renderer must give the cell trace.
+local function gui_captures(gui_vars)
+  if not fs.exists(GOLDENS) then return skip("gui: captures", "no goldens at " .. GOLDENS) end
+  local function run(args)
+    local argv = { gui }
+    for _, a in ipairs(args) do argv[#argv + 1] = a end
+    return proc.run(clean(argv, gui_vars), { cwd = root, timeout = RUN_SECONDS })
+  end
+  for _, screen in ipairs({ "gallery", "app" }) do
+    for _, scale in ipairs({ "1", "2" }) do
+      local name = ("%s_1280x800_s%s.png"):format(screen, scale)
+      local out = path.join(root, name)
+      local args = screen == "gallery" and { "--gallery" } or { "--fixture", path.join(GOLDENS, "app_fixture.json") }
+      for _, a in ipairs({ "--capture", out, "--size", "1280x800", "--scale", scale }) do args[#args + 1] = a end
+      local r = run(args)
+      if r.exit ~= 0 then
+        check("gui: capture " .. name, false, ("exit %s: %s"):format(exit_of(r), (r.stderr or ""):sub(1, 400)))
+      else
+        local d = run({ "--diff", path.join(GOLDENS, name), out, "--out", path.join(root, "diff_" .. name) })
+        check("gui: capture " .. name .. " equals its golden", d.exit == 0,
+          ("exit %s: %s%s"):format(exit_of(d), d.stdout or "", (d.stderr or ""):sub(1, 400)))
+      end
+    end
+  end
+  for _, scale in ipairs({ "1", "2" }) do
+    local r = run({ "--conformance", "--scale", scale })
+    check("gui: conformance at scale " .. scale, r.exit == 0,
+      ("exit %s: %s%s"):format(exit_of(r), r.stdout or "", (r.stderr or ""):sub(1, 400)))
+  end
+end
+
 local function gui_runs(vars)
   if not fs.exists(gui) then return skip("gui", "no ymir at " .. gui .. ": run `zig build gui -Dgui` first") end
   local gui_vars = { SDL_VIDEODRIVER = "dummy" }
@@ -208,6 +245,7 @@ local function gui_runs(vars)
       ("exit %s: %s"):format(exit_of(r), (r.stderr or ""):sub(1, 400)))
     check("gui: " .. run.name .. " runs under 2 s", ms < GUI_MS, ("%.0f ms"):format(ms))
   end
+  gui_captures(gui_vars)
 end
 
 local function body()
