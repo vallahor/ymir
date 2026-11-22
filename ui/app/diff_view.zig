@@ -315,10 +315,11 @@ fn strip_end(ctx: *Context) void {
     ymui.row_end(ctx);
 }
 
-fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
+fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8, insets: ymui.element.Insets) Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = tag,
         .height = .{ .fixed = sizes.tab_height },
+        .insets = insets,
         .square_bottom = ctx.metrics.unit == .pixel,
         .fill = if (ctx.metrics.unit == .pixel) .surface else .raised,
         .radius = .round,
@@ -329,7 +330,7 @@ fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
 
 pub fn main_strip(ctx: *Context, sizes: Sizes) Error!void {
     try strip_begin(ctx, sizes, "center_tabs");
-    try tab_begin(ctx, sizes, "main_tab");
+    try tab_begin(ctx, sizes, "main_tab", .{});
     _ = try ymui.label(ctx, @src(), "Main", .{ .color = .strong, .wrap = .none });
     try space(ctx, @src(), sizes.tab_pad);
     ymui.row_end(ctx);
@@ -340,15 +341,21 @@ pub fn main_strip(ctx: *Context, sizes: Sizes) Error!void {
 fn draw_strip(ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
     var action: Action = .none;
     try strip_begin(ctx, sizes, "panel_tabs");
-    try tab_begin(ctx, sizes, "panel_tab");
+    try tab_begin(ctx, sizes, "panel_tab", .{ .top = .xs, .bottom = .tab_gap });
     const icon: Icon = .file_diff;
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
         .color = .strong,
         .icon = icon,
+        .icon_size = .small,
         .wrap = .none,
     });
     try space(ctx, @src(), sizes.tab_gap);
-    _ = try ymui.label(ctx, @src(), "Diff", .{ .color = .strong, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), "Diff", .{
+        .color = .text,
+        .role = .small,
+        .type_style = .caption,
+        .wrap = .none,
+    });
     try space(ctx, @src(), sizes.tab_gap);
     if (try square(ctx, @src(), .close, sizes.tab_close, false, false, "tab_close")) {
         action = .close;
@@ -398,11 +405,11 @@ fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32) E
         const totals = view.totals();
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "diff_counts",
-            .gap = .xs,
             .align_y = .center,
         });
-        try counts(ctx, totals.add, totals.del);
+        try counts(ctx, totals.add, totals.del, ctx.metrics.gap(.sm));
         ymui.row_end(ctx);
+        try space(ctx, @src(), ctx.metrics.gap(.xs));
     }
     const button = sizes.tool_button;
     view.wants_refresh = try square(ctx, @src(), .refresh, button, false, false, "refresh");
@@ -446,7 +453,8 @@ fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32) E
 /// `head → base`: the head branch (dim, cut at `head_max`), an arrow ("vs" in a narrow pane)
 /// and the base branch's picker.
 fn draw_branches(view: *const DiffView, ctx: *Context, sizes: Sizes, pane_width: f32) Error!void {
-    const head_width = @min(ctx.text_size(.small, view.head()).width, sizes.head_max);
+    const head = ctx.label_size(.{ .role = .small, .style = .caption }, view.head()).width;
+    const head_width = @min(head + ctx.metrics.gap(.xs), sizes.head_max);
     _ = try ymui.box_begin(ctx, @src(), .{
         .tag = "head",
         .width = .{ .fixed = head_width },
@@ -454,6 +462,7 @@ fn draw_branches(view: *const DiffView, ctx: *Context, sizes: Sizes, pane_width:
     });
     _ = try ymui.label(ctx, @src(), view.head(), .{
         .role = .small,
+        .type_style = .caption,
         .color = .muted,
         .wrap = .none,
     });
@@ -466,6 +475,7 @@ fn draw_branches(view: *const DiffView, ctx: *Context, sizes: Sizes, pane_width:
             .role = .small,
             .color = .faint,
             .icon = arrow,
+            .icon_size = .small,
             .wrap = .none,
         });
     }
@@ -546,6 +556,7 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32) Error!bool
         .width = .{ .percent = 1 },
         .height = .{ .fixed = sizes.row },
         .padding_x = .md,
+        .insets = .{ .right = if (ctx.metrics.unit == .pixel) .lg else null },
         .gap = .none,
         .fill = .raised,
         .align_y = .center,
@@ -554,22 +565,30 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32) Error!bool
     const arrow: Icon = if (file.open) .chevron_down else .chevron_right;
     try icon_cell(ctx, @src(), arrow, null, sizes.row_icon, .muted);
     try icon_cell(ctx, @src(), .file, file.icon, sizes.row_icon, .muted);
-    if (ctx.metrics.unit == .pixel) try space(ctx, @src(), sizes.tab_pad * 0.6);
+    if (ctx.metrics.unit == .pixel) try space(ctx, @src(), ctx.metrics.gap(.toolbar_pad));
     const full = view.path(index);
     const cut = std.mem.findScalarLast(u8, full, '/');
     const folder = if (cut) |at| full[0 .. at + 1] else "";
     const name = if (cut) |at| full[at + 1 ..] else full;
-    _ = try ymui.row_begin(ctx, @src(), .{ .clip_x = true });
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .clip_x = true,
+        .insets = .{ .right = .label_overhang },
+    });
     if (folder.len > 0) {
-        _ = try ymui.label(ctx, @src(), folder, .{ .color = .muted, .wrap = .none });
+        _ = try ymui.label(ctx, @src(), folder, .{
+            .type_style = .body,
+            .color = .muted,
+            .wrap = .none,
+        });
     }
     const color: ColorToken = switch (view.rows.section(index).kind) {
         .added => .success,
         .deleted => .danger,
         .changed => .strong,
     };
-    _ = try ymui.label(ctx, @src(), name, .{ .color = color, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), name, .{ .type_style = .body, .color = color, .wrap = .none });
     ymui.row_end(ctx);
+    if (ctx.metrics.unit == .pixel) try space(ctx, @src(), ctx.metrics.gap(.sm));
     const copied = view.copied == index;
     const copy_icon: Icon = if (copied) .check else .copy;
     var copy_tag: [TAG_BYTES_MAX]u8 = undefined;
@@ -585,6 +604,7 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32) Error!bool
     // The file's own tab comes with the surfaces.
     var open_tag: [TAG_BYTES_MAX]u8 = undefined;
     const open_name = std.mem.print(&open_tag, "open_{d}", .{index}) catch unreachable;
+    if (ctx.metrics.unit == .pixel) try space(ctx, @src(), ctx.metrics.gap(.sm));
     const open_clicked = try square_keyed(
         ctx,
         @src(),
@@ -595,7 +615,11 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32) Error!bool
         open_name,
     );
     try ymui.spacer(ctx, @src(), .none);
-    try counts(ctx, file.add, file.del);
+    const pixels = ctx.metrics.unit == .pixel;
+    const overhang = ctx.metrics.gap(.label_overhang);
+    const gap = if (pixels) ctx.metrics.gap(.toolbar_pad) + overhang else 0;
+    try counts(ctx, file.add, file.del, gap);
+    try space(ctx, @src(), overhang);
     ymui.box_end(ctx);
     // The row takes the press after its buttons: a press on a button is the button's.
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
@@ -634,21 +658,24 @@ fn draw_tree(view: *const DiffView, ctx: *Context, sizes: Sizes) Error!void {
 }
 
 /// `+N` in the add color and `-M` in the remove color; a zero total does not show.
-fn counts(ctx: *Context, add: u64, del: u64) Error!void {
+fn counts(ctx: *Context, add: u64, del: u64, gap: f32) Error!void {
     var add_buffer: [COUNT_BYTES_MAX]u8 = undefined;
     var del_buffer: [COUNT_BYTES_MAX]u8 = undefined;
     if (add > 0) {
         const text = signed_count(&add_buffer, '+', add);
         _ = try ymui.label(ctx, @src(), text, .{
             .role = .mono,
+            .type_style = .stat,
             .color = .success,
             .wrap = .none,
         });
     }
     if (del > 0) {
+        if (add > 0) try space(ctx, @src(), gap);
         const text = signed_count(&del_buffer, '-', del);
         _ = try ymui.label(ctx, @src(), text, .{
             .role = .mono,
+            .type_style = .stat,
             .color = .danger,
             .wrap = .none,
         });
@@ -703,16 +730,22 @@ fn label_button(
         .tag = tag,
         .semantic = .button,
         .height = .{ .fixed = sizes.label_button },
-        .padding = .sm,
-        .gap = .xs,
+        .insets = .{ .left = .picker_lead, .right = .picker_tail },
+        .gap = if (ctx.metrics.unit == .pixel) .sm else .xs,
         .align_y = .center,
     });
-    _ = try ymui.label(ctx, src, text, .{ .role = role, .color = resolved.text(), .wrap = .none });
+    _ = try ymui.label(ctx, @src(), text, .{
+        .role = role,
+        .type_style = if (role == .small) .caption else .body,
+        .color = resolved.text(),
+        .wrap = .none,
+    });
     const chevron: Icon = .chevron_down;
-    _ = try ymui.label(ctx, src, chevron.glyph(), .{
+    _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
         .role = .small,
         .color = .faint,
         .icon = chevron,
+        .icon_size = .small,
         .wrap = .none,
     });
     ymui.box_end(ctx);
@@ -752,7 +785,8 @@ fn square(
     disabled: bool,
     tag: []const u8,
 ) Error!bool {
-    return square_with(ctx, src, .none, icon, size, on, disabled, tag);
+    const face: ymui.command.IconSize = if (icon == .close) .small else .medium;
+    return square_with(ctx, src, .none, icon, face, size, on, disabled, tag);
 }
 
 /// A square button of a list row: the row's index keeps its id apart.
@@ -765,7 +799,7 @@ fn square_keyed(
     on: bool,
     tag: []const u8,
 ) Error!bool {
-    return square_with(ctx, src, .{ .number = index }, icon, size, on, false, tag);
+    return square_with(ctx, src, .{ .number = index }, icon, .small, size, on, false, tag);
 }
 
 fn square_with(
@@ -773,6 +807,7 @@ fn square_with(
     src: SourceLocation,
     key: Key,
     icon: Icon,
+    icon_size: ymui.command.IconSize,
     size: f32,
     on: bool,
     disabled: bool,
@@ -796,6 +831,7 @@ fn square_with(
     });
     _ = try ymui.label(ctx, src, icon.glyph(), .{
         .color = resolved.text(),
+        .icon_size = icon_size,
         .icon = icon,
         .wrap = .none,
     });
