@@ -88,7 +88,17 @@ pub const Role = enum(u8) { user, assistant, custom, toolResult, bashExecution }
 
 pub const StopReason = enum(u8) { none, stop, length, toolUse, @"error", aborted };
 
-pub const UiMethod = enum(u8) { select, confirm, input, editor, notify, setStatus, setWidget, setTitle, set_editor_text };
+pub const UiMethod = enum(u8) {
+    select,
+    confirm,
+    input,
+    editor,
+    notify,
+    setStatus,
+    setWidget,
+    setTitle,
+    set_editor_text,
+};
 
 pub const Message = struct {
     role: Role,
@@ -287,7 +297,9 @@ pub const EventList = struct {
     fn intern(list: *EventList, gpa: Allocator, word: []const u8) DecodeError!CallId {
         if (word.len == 0) return .none;
         for (list.calls.items, 0..) |span, index| {
-            if (std.mem.eql(u8, list.text(span), word)) return @fromBackingInt(@as(u32, @intCast(index)));
+            if (std.mem.eql(u8, list.text(span), word)) {
+                return @fromBackingInt(@as(u32, @intCast(index)));
+            }
         }
         if (list.calls.items.len >= CALLS_MAX) return error.ScriptTooLarge;
         const span = try list.add(gpa, word);
@@ -328,11 +340,14 @@ pub fn decode_line(list: *EventList, gpa: Allocator, line: []const u8) DecodeErr
         // A turn inside a run: the app shows the run only.
         .turn_start, .turn_end => .agent_settled,
         .message_start, .message_end => message: {
-            const message = try decoder.message(object.get("message") orelse return error.BadAgentLine);
-            break :message if (kind == .message_start) .{ .message_start = message } else .{ .message_end = message };
+            const value = object.get("message") orelse return error.BadAgentLine;
+            const message = try decoder.message(value);
+            if (kind == .message_start) break :message .{ .message_start = message };
+            break :message .{ .message_end = message };
         },
         .message_update => update: {
-            const inner = object_of(object.get("assistantMessageEvent")) orelse return error.BadAgentLine;
+            const inner = object_of(object.get("assistantMessageEvent")) orelse
+                return error.BadAgentLine;
             const delta_kind = std.meta.stringToEnum(DeltaKind, string_of(inner.get("type"))) orelse
                 return error.BadAgentLine;
             const delta = try decoder.add(string_of(inner.get("delta")));
@@ -375,7 +390,9 @@ pub fn decode_line(list: *EventList, gpa: Allocator, line: []const u8) DecodeErr
             const result = object_of(object.get("result"));
             break :end .{ .compaction_end = .{
                 .reason = try decoder.add(string_of(object.get("reason"))),
-                .summary = try decoder.add(if (result) |item| string_of(item.get("summary")) else ""),
+                .summary = try decoder.add(
+                    if (result) |item| string_of(item.get("summary")) else "",
+                ),
                 .tokens_before = if (result) |item| int_of(item.get("tokensBefore")) else 0,
                 .tokens_after = if (result) |item| int_of(item.get("tokensAfter")) else 0,
                 .aborted = bool_of(object.get("aborted")),
@@ -451,7 +468,8 @@ const Decoder = struct {
                 var out: std.ArrayList(u8) = .empty;
                 for (array.items) |part| {
                     const object = object_of(part) orelse continue;
-                    const kind = std.meta.stringToEnum(PartKind, string_of(object.get("type"))) orelse
+                    const type_name = string_of(object.get("type"));
+                    const kind = std.meta.stringToEnum(PartKind, type_name) orelse
                         return error.BadAgentLine;
                     if (kind != part_kind) continue;
                     try out.appendSlice(decoder.arena, string_of(object.get(@tagName(part_kind))));
@@ -464,13 +482,15 @@ const Decoder = struct {
 
     fn message(decoder: Decoder, value: Value) DecodeError!Message {
         const object = object_of(value) orelse return error.BadAgentLine;
-        const role = std.meta.stringToEnum(Role, string_of(object.get("role"))) orelse return error.UnknownRole;
+        const role = std.meta.stringToEnum(Role, string_of(object.get("role"))) orelse
+            return error.UnknownRole;
         const content = object.get("content");
         return .{
             .role = role,
             .text = try decoder.content_text(content, .text),
             .thinking = try decoder.content_text(content, .thinking),
-            .stop = std.meta.stringToEnum(StopReason, string_of(object.get("stopReason"))) orelse .none,
+            .stop = std.meta.stringToEnum(StopReason, string_of(object.get("stopReason"))) orelse
+                .none,
             .error_message = try decoder.add(string_of(object.get("errorMessage"))),
             .custom_type = try decoder.add(string_of(object.get("customType"))),
             .display = if (object.get("display")) |shown| shown != .bool or shown.bool else true,
@@ -479,12 +499,19 @@ const Decoder = struct {
 
     /// A tool line; `field` holds its arguments (start), its result (update, end) or its
     /// status text.
-    fn tool(decoder: Decoder, object: std.json.ObjectMap, comptime field: []const u8) DecodeError!Tool {
+    fn tool(
+        decoder: Decoder,
+        object: std.json.ObjectMap,
+        comptime field: []const u8,
+    ) DecodeError!Tool {
         const call = try decoder.list.intern(decoder.gpa, string_of(object.get("toolCallId")));
         if (call == .none) return error.BadAgentLine;
         var result: Tool = .{
             .call = call,
-            .parent = try decoder.list.intern(decoder.gpa, string_of(object.get("parentToolCallId"))),
+            .parent = try decoder.list.intern(
+                decoder.gpa,
+                string_of(object.get("parentToolCallId")),
+            ),
             .name = try decoder.add(string_of(object.get("toolName"))),
             .failed = bool_of(object.get("isError")),
         };
@@ -551,7 +578,11 @@ pub const Translator = struct {
     compactions: u32 = 0,
     /// The name, arguments and output of each call id, by `CallId`.
     tools: std.ArrayList(ToolState) = .empty,
-    pub const ToolState = struct { name: Span = .empty, args: Span = .empty, parent: CallId = .none };
+    pub const ToolState = struct {
+        name: Span = .empty,
+        args: Span = .empty,
+        parent: CallId = .none,
+    };
 
     pub fn deinit(translator: *Translator, gpa: Allocator) void {
         translator.tools.deinit(gpa);
@@ -570,7 +601,8 @@ pub const Translator = struct {
         w: *std.Io.Writer,
     ) Error!void {
         if (translator.tools.items.len < list.calls.items.len) {
-            try translator.tools.appendNTimes(gpa, .{}, list.calls.items.len - translator.tools.items.len);
+            const missing = list.calls.items.len - translator.tools.items.len;
+            try translator.tools.appendNTimes(gpa, .{}, missing);
         }
         const line: Line = .{ .w = w, .session = session, .list = list, .translator = translator };
         switch (list.get(index)) {
@@ -593,7 +625,8 @@ pub const Translator = struct {
             .message_text => |delta| {
                 if (!translator.agent_open) try translator.open_agent(line);
                 try line.begin(.@"item.delta", null);
-                try w.print("{{\"item\":\"a{d}\",\"field\":\"text\",\"offset\":{d},\"text\":{f}}}", .{
+                try w.print("{{\"item\":\"a{d}\",\"field\":\"text\"," ++
+                    "\"offset\":{d},\"text\":{f}}}", .{
                     translator.agents,
                     translator.text_offset,
                     std.json.fmt(list.text(delta), .{}),
@@ -611,7 +644,8 @@ pub const Translator = struct {
                     try line.end_item();
                 }
                 try line.begin(.@"item.delta", null);
-                try w.print("{{\"item\":\"r{d}\",\"field\":\"text\",\"offset\":{d},\"text\":{f}}}", .{
+                try w.print("{{\"item\":\"r{d}\",\"field\":\"text\"," ++
+                    "\"offset\":{d},\"text\":{f}}}", .{
                     translator.agents,
                     translator.reasoning_offset,
                     std.json.fmt(list.text(delta), .{}),
@@ -627,7 +661,9 @@ pub const Translator = struct {
                 };
                 try translator.tool_item(line, tool, .@"item.started", "running");
             },
-            .tool_update => |tool| try translator.tool_item(line, tool, .@"item.started", "running"),
+            .tool_update => |tool| {
+                try translator.tool_item(line, tool, .@"item.started", "running");
+            },
             .tool_status => |tool| {
                 try line.begin(.@"item.updated", null);
                 try w.print("{{\"item\":\"c{d}\",\"status_text\":{f}}}", .{
@@ -642,7 +678,10 @@ pub const Translator = struct {
             },
             .response => |response| {
                 if (response.success) return;
-                const text = if (response.message.len > 0) list.text(response.message) else "failed";
+                const text = if (response.message.len > 0)
+                    list.text(response.message)
+                else
+                    "failed";
                 try translator.notice(line, "error", text);
             },
             .ui_request => |request| try translator.ui_request(line, request),
@@ -650,8 +689,10 @@ pub const Translator = struct {
             .compaction_start => {},
             .compaction_end => |compaction| {
                 translator.compactions += 1;
-                try line.item(.@"item.completed", "k", translator.compactions, "compaction", "completed");
-                try w.print("{{\"summary\":{f}}}", .{std.json.fmt(list.text(compaction.summary), .{})});
+                const count = translator.compactions;
+                try line.item(.@"item.completed", "k", count, "compaction", "completed");
+                const summary = list.text(compaction.summary);
+                try w.print("{{\"summary\":{f}}}", .{std.json.fmt(summary, .{})});
                 try line.end_item();
             },
             .retry_start => |retry| {
@@ -690,7 +731,8 @@ pub const Translator = struct {
         var buffer: [NOTICE_BYTES_MAX]u8 = undefined;
         var text: std.Io.Writer = .fixed(&buffer);
         // A longer notice keeps what fits.
-        text.print("The agent exited with code {d}: {s}", .{ code, stderr }) catch |err| switch (err) {
+        const format = "The agent exited with code {d}: {s}";
+        text.print(format, .{ code, stderr }) catch |err| switch (err) {
             error.WriteFailed => {},
         };
         try translator.notice(line, "error", text.buffered());
@@ -707,7 +749,8 @@ pub const Translator = struct {
     ) Error!void {
         const line: Line = .{ .w = w, .session = session, .list = list, .translator = translator };
         try line.begin(.@"request.resolved", null);
-        try w.print("{{\"request\":{f},\"decision\":{s}}}", .{ std.json.fmt(request, .{}), decision_json });
+        const format = "{{\"request\":{f},\"decision\":{s}}}";
+        try w.print(format, .{ std.json.fmt(request, .{}), decision_json });
         try line.end();
     }
 
@@ -739,7 +782,8 @@ pub const Translator = struct {
             .user => {
                 if (!ended) translator.users += 1;
                 if (translator.users == 0) translator.users = 1;
-                try line.item(.@"item.completed", "u", translator.users, "user_message", "completed");
+                const count = translator.users;
+                try line.item(.@"item.completed", "u", count, "user_message", "completed");
                 try w.print("{{\"text\":{f}}}", .{std.json.fmt(list.text(item.text), .{})});
                 try line.end_item();
             },
@@ -750,7 +794,8 @@ pub const Translator = struct {
                 }
                 translator.agent_open = false;
                 if (translator.reasoning_open or item.thinking.len > 0) {
-                    try line.item(.@"item.completed", "r", translator.agents, "reasoning", "completed");
+                    const count = translator.agents;
+                    try line.item(.@"item.completed", "r", count, "reasoning", "completed");
                     try w.print("{{\"text\":{f}}}", .{std.json.fmt(list.text(item.thinking), .{})});
                     try line.end_item();
                     translator.reasoning_open = false;
@@ -772,7 +817,8 @@ pub const Translator = struct {
             .custom => {
                 if (ended) return;
                 translator.customs += 1;
-                try line.item(.@"item.completed", "x", translator.customs, "x-ymir/custom", "completed");
+                const count = translator.customs;
+                try line.item(.@"item.completed", "x", count, "x-ymir/custom", "completed");
                 try w.print("{{\"custom_type\":{f},\"display\":{},\"text\":{f}}}", .{
                     std.json.fmt(list.text(item.custom_type), .{}),
                     item.display,
@@ -840,7 +886,8 @@ pub const Translator = struct {
             .setStatus, .setWidget, .set_editor_text => return,
         };
         try line.begin(.@"request.opened", null);
-        try w.print("{{\"request\":{f},\"session\":{f},\"kind\":\"{s}\",\"title\":{f},\"message\":{f},\"options\":[", .{
+        try w.print("{{\"request\":{f},\"session\":{f},\"kind\":\"{s}\"," ++
+            "\"title\":{f},\"message\":{f},\"options\":[", .{
             std.json.fmt(list.text(request.id), .{}),
             std.json.fmt(line.session, .{}),
             kind,
@@ -849,7 +896,8 @@ pub const Translator = struct {
         });
         for (0..request.options.len) |option| {
             if (option > 0) try w.writeByte(',');
-            try w.print("{f}", .{std.json.fmt(list.string(request.options, @intCast(option)), .{})});
+            const value = list.string(request.options, @intCast(option));
+            try w.print("{f}", .{std.json.fmt(value, .{})});
         }
         try w.writeAll("]}");
         try line.end();
@@ -882,11 +930,14 @@ const Line = struct {
     translator: *const Translator,
 
     fn begin(line: Line, kind: WireEvent, item_id: ?[]const u8) std.Io.Writer.Error!void {
-        try line.w.print("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":{f},\"type\":\"{s}\"", .{
+        try line.w.print("{{\"jsonrpc\":\"2.0\",\"method\":\"event\"," ++
+            "\"params\":{{\"session\":{f},\"type\":\"{s}\"", .{
             std.json.fmt(line.session, .{}),
             @tagName(kind),
         });
-        if (line.translator.turns > 0) try line.w.print(",\"turn\":\"t{d}\"", .{line.translator.turns});
+        if (line.translator.turns > 0) {
+            try line.w.print(",\"turn\":\"t{d}\"", .{line.translator.turns});
+        }
         if (item_id) |id| try line.w.print(",\"item\":\"{s}\"", .{id});
         try line.w.writeAll(",\"data\":");
     }
@@ -917,7 +968,9 @@ const Line = struct {
             item_kind,
             status,
         });
-        if (line.translator.turns > 0) try line.w.print(",\"turn\":\"t{d}\"", .{line.translator.turns});
+        if (line.translator.turns > 0) {
+            try line.w.print(",\"turn\":\"t{d}\"", .{line.translator.turns});
+        }
         try line.w.writeAll(",\"data\":");
     }
 
@@ -1010,7 +1063,8 @@ test "headless agent: an unknown type, role or method is an error at the edge" {
     const gpa = std.testing.allocator;
     var list: EventList = .empty;
     defer list.deinit(gpa);
-    try std.testing.expectError(error.UnknownEventType, decode_line(&list, gpa, "{\"type\":\"later\"}"));
+    const later = decode_line(&list, gpa, "{\"type\":\"later\"}");
+    try std.testing.expectError(error.UnknownEventType, later);
     try std.testing.expectError(error.UnknownRole, decode_line(&list, gpa,
         \\{"type":"message_start","message":{"role":"robot"}}
     ));
