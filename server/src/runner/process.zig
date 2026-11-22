@@ -2559,9 +2559,12 @@ test "runner process: the secret sources read the env file, the secrets setting 
     sources.refresh();
     try testing.expectEqualStrings("[secret: gh_token] [secret: api_key] [secret: deploy] [secret: granted_secret]", (try secret_mask.replace(arena, text, &sources.known)).text);
     // A grant written under the home folder as ~/ reads the same file.
-    try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = "{\"secret_grants\":[\"~/granted.txt\"]}" });
+    const home_grant = "{\"secret_grants\":[\"~/granted.txt\"]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = home_grant });
     sources.refresh();
-    try testing.expectEqualStrings("[secret: gh_token] [secret: api_key] [secret: deploy] [secret: granted_secret]", (try secret_mask.replace(arena, text, &sources.known)).text);
+    const masked = "[secret: gh_token] [secret: api_key] [secret: deploy] [secret: granted_secret]";
+    const replaced = try secret_mask.replace(arena, text, &sources.known);
+    try testing.expectEqualStrings(masked, replaced.text);
     // A removed grant stops counting at the next refresh.
     try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = "{\"secret_grants\":[]}" });
     sources.refresh();
@@ -3552,7 +3555,8 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "repo/.ymir");
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/AGENTS.md", .data = "TRUSTED-RULES-517" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.ymir/checks.json", .data = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"make\",\"test\"]}]}" });
+    const checks_json = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"make\",\"test\"]}]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.ymir/checks.json", .data = checks_json });
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const root = try std.fs.path.join(arena, &.{ base, "repo" });
     const user_checks = try std.fs.path.join(arena, &.{ base, "checks.json" });
@@ -3585,11 +3589,24 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     defer harness.deinit();
     harness.checks = .{ .io = io, .files = &.{user_checks} };
     // The feed reads no catalog: the tool runs no call here.
-    var codemode: AgentTool = .{ .gpa = gpa, .io = io, .catalog = undefined, .checks = harness.checks, .notes = false };
+    var codemode: AgentTool = .{
+        .gpa = gpa,
+        .io = io,
+        .catalog = undefined,
+        .checks = harness.checks,
+        .notes = false,
+    };
     defer codemode.deinit();
     var note_sources: NoteSources = .{
         .project_hints = .{ .io = io, .root = "" },
         .lesson_hints = .init(gpa, io, clock.clock(), null, root),
+        .focus = .{
+            .state = .init(gpa, .worker, clock.wall),
+            .clock = clock.clock(),
+            .io = io,
+            .cwd = root,
+            .notes = false,
+        },
     };
     defer note_sources.deinit();
     var secrets: SecretSources = .{
@@ -3613,11 +3630,25 @@ test "runner process: the trust feed loads the tree's instructions, project chec
         .tree_trusted = .init(false),
         .read_trusted = false,
     };
-    var claude: claude_module.ClaudeAgent = .init(gpa, io, clock.clock(), .{ .env = &.{}, .path_env = "" });
+    const claude_options: claude_module.Config = .{ .env = &.{}, .path_env = "" };
+    var claude: claude_module.ClaudeAgent = .init(gpa, io, clock.clock(), claude_options);
     defer claude.deinit();
     claude.tree_trusted = false;
 
-    var feed: TrustFeed = .{ .arena = arena, .io = io, .user_checks = user_checks, .root = root, .launch = root, .models = &models, .harness = &harness, .codemode = &codemode, .note_sources = &note_sources, .secrets = &secrets, .sandbox = &sandbox, .claude = &claude };
+    var feed: TrustFeed = .{
+        .arena = arena,
+        .io = io,
+        .user_checks = user_checks,
+        .root = root,
+        .launch = root,
+        .models = &models,
+        .harness = &harness,
+        .codemode = &codemode,
+        .note_sources = &note_sources,
+        .secrets = &secrets,
+        .sandbox = &sandbox,
+        .claude = &claude,
+    };
     const checks_files = try feed.sink().trusted();
 
     // The project's checks file joins the user's, and both readers take its runner.
@@ -3634,6 +3665,8 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     // The tree's notes give codemode lines and project hints.
     try testing.expect(codemode.notes);
     try testing.expectEqualStrings(root, note_sources.project_hints.root);
+    // A worker's focus note takes the tree's focus paths.
+    try testing.expect(note_sources.focus.?.notes);
     // The readers of the local settings file read it whole from now.
     try testing.expect(secrets.tree_trusted.load(.acquire));
     try testing.expect(sandbox.tree_trusted.load(.acquire));

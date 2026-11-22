@@ -97,7 +97,8 @@ fn valid_document(document: *const Document, setting: *const table.Setting) bool
                 if (document.tag(item) != .string) return false;
                 const text = document.string(item);
                 const ok = switch (setting.kind) {
-                    .paths => paths.is_absolute(paths.Os.native, text) or std.mem.startsWith(u8, text, HOME_PREFIX),
+                    .paths => paths.is_absolute(paths.Os.native, text) or
+                        std.mem.startsWith(u8, text, HOME_PREFIX),
                     .grants => text.len > 0,
                     .hosts => is_host(text),
                     else => unreachable,
@@ -499,7 +500,11 @@ pub const HOME_PREFIX = "~/";
 /// The granted secret paths of the project local and session layers, each once, with a
 /// leading `~/` read as `home`, the home folder of the process. A `~/` path is left out when
 /// `home` is empty. The strings live in `arena`.
-pub fn secret_grants_of(arena: std.mem.Allocator, stack: *const Stack, home: []const u8) std.mem.Allocator.Error![]const []const u8 {
+pub fn secret_grants_of(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+    home: []const u8,
+) std.mem.Allocator.Error![]const []const u8 {
     const grants = try grants_of(arena, stack, "secret_grants");
     var out: std.ArrayList([]const u8) = try .initCapacity(arena, grants.len);
     for (grants) |grant| {
@@ -1306,10 +1311,12 @@ test "settings merge: secret_grants: a leading ~/ is the home folder; ~user is a
     const home = if (windows) "C:\\h" else "/h";
     const absolute = if (windows) "C:\\\\p\\\\a" else "/p/a";
     var stack = empty_stack();
-    stack.set(.project, .{ .members = &.{.{ .key = "secret_grants", .value = "[\"~/.config/x\",\"" ++ absolute ++ "\"]" }} });
+    const project_grants = "[\"~/.config/x\",\"" ++ absolute ++ "\"]";
+    stack.set(.project, .{ .members = &.{.{ .key = "secret_grants", .value = project_grants }} });
     // The same file by its expanded path: one grant.
     const expanded = try std.fs.path.join(arena, &.{ home, ".config/x" });
-    stack.set(.session, .{ .members = &.{.{ .key = "secret_grants", .value = try std.json.Stringify.valueAlloc(arena, &[_][]const u8{expanded}, .{}) }} });
+    const session_grants = try std.json.Stringify.valueAlloc(arena, &[_][]const u8{expanded}, .{});
+    stack.set(.session, .{ .members = &.{.{ .key = "secret_grants", .value = session_grants }} });
     const grants = try secret_grants_of(arena, &stack, home);
     try testing.expectEqual(@as(usize, 2), grants.len);
     try testing.expectEqualStrings(expanded, grants[0]);
@@ -1319,10 +1326,14 @@ test "settings merge: secret_grants: a leading ~/ is the home folder; ~user is a
     const no_home = try secret_grants_of(arena, &stack, "");
     try testing.expectEqual(@as(usize, 1), no_home.len);
     // ~user and a bare ~ are refused at the write, and a layer that holds one gives nothing.
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(testing.allocator, .session, "secret_grants", "[\"~root/.ssh/id\"]"));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(testing.allocator, .session, "secret_grants", "[\"~\"]"));
-    try testing.expectEqual(WriteCheck.ok, try write_check(testing.allocator, .session, "secret_grants", "[\"~/.config/x\"]"));
-    stack.set(.session, .{ .members = &.{.{ .key = "secret_grants", .value = "[\"~root/.ssh/id\"]" }} });
+    const gpa = testing.allocator;
+    const other_user = "[\"~root/.ssh/id\"]";
+    const key = "secret_grants";
+    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, key, other_user));
+    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, key, "[\"~\"]"));
+    const home_path = "[\"~/.config/x\"]";
+    try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .session, key, home_path));
+    stack.set(.session, .{ .members = &.{.{ .key = "secret_grants", .value = other_user }} });
     try testing.expectEqual(@as(usize, 2), (try secret_grants_of(arena, &stack, home)).len);
 }
 
