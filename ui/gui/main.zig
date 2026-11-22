@@ -2,6 +2,17 @@
 //! (the working folder by default) in the sidebar and the open session's timeline, from the
 //! host of this machine. `ymir --gallery` draws the ymui gallery. `--frames N` draws N frames
 //! one after the other and exits 0: a smoke run with no person at the window.
+//!
+//! Checks with no display and no person at the window:
+//! - `--capture FILE` draws the gallery (`--gallery`) or the app screen of a fixture file
+//!   (`--fixture FILE`: sessions and a snapshot as wire JSON, no host) offscreen at `--size WxH`
+//!   logical pixels (1280x800) and `--scale N` physical pixels per logical pixel (1), until a
+//!   frame asks for no refresh or for `--frames N` frames, and writes the last frame as PNG.
+//! - `--conformance` runs the gallery script of the ymui conformance check on the real
+//!   renderer (offscreen, the real fonts) and compares its trace with the cell trace.
+//! - `--diff A B` compares two PNG captures: a pixel changed when a channel differs by more
+//!   than `--tolerance N` (0). It writes the diff image to `--out FILE` and exits 1 when more
+//!   than `--changed-max N` (0) pixels changed.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,59 +24,356 @@ const ymir_client = @import("ymir_client");
 const App = ymir_app.App;
 const Client = ymir_client.Client;
 const Renderer = gui.window.Renderer;
+const Driver = ymui.testing.Driver(Renderer);
+const Image = gui.png.Image;
 const discover = ymir_client.discover;
 const link = ymir_app.link;
+const wire = ymir_client.wire;
 
 /// The debug log of a Debug build (ymui logs each handled key) is noise for a window.
 pub const std_options: std.Options = .{ .log_level = .warn };
 
-const USAGE = "usage: ymir [--frames N] [FOLDER] | ymir --gallery [--frames N]\n";
+const USAGE =
+    \\usage: ymir [--frames N] [FOLDER]
+    \\       ymir (--gallery | --fixture FILE) [--frames N]
+    \\       ymir (--gallery | --fixture FILE) --capture FILE [--size WxH] [--scale N] [--frames N]
+    \\       ymir --conformance [--size WxH] [--scale N]
+    \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
+    \\
+;
 /// The project folder and the server binary's path.
 const PATH_BYTES_MAX = 4096;
 /// The host watch needs a socket that `poll` takes: not on Windows yet.
 const WATCH_HOST = builtin.os.tag != .windows;
+/// The largest fixture file.
+const FIXTURE_BYTES_MAX = 4 << 20;
+/// The smallest capture side in logical pixels; the largest is `gui.png.SIDE_MAX` physical.
+const SIDE_MIN = 64;
 
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var stderr_buffer: [1024]u8 = undefined;
     var stderr = std.Io.File.stderr().writer(init.io, &stderr_buffer);
     const err_out = &stderr.interface;
+    var stdout_buffer: [1024]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(init.io, &stdout_buffer);
+    const out = &stdout.interface;
+    defer out.flush() catch {};
     const options = options_of(args[1..]) catch return fail(err_out, USAGE, .{});
-    if (options.gallery) {
-        try gallery(init.gpa, init.io, options.frames_max);
-        return 0;
+    switch (options.mode) {
+        .app => return app_screen(init, err_out, options.folder, options.frames_max),
+        .gallery => {
+            var screen: ymui.gallery.Gallery = .{};
+            return show(init.gpa, init.io, err_out, out, &screen, options);
+        },
+        .fixture => {
+            var arena_state: std.heap.ArenaAllocator = .init(init.gpa);
+            defer arena_state.deinit();
+            var app: App = .init(init.gpa);
+            defer app.deinit();
+            load_fixture(&app, init.io, arena_state.allocator(), options.fixture) catch |err|
+                return fail(err_out, "ymir: {s}: {t}\n", .{ options.fixture, err });
+            return show(init.gpa, init.io, err_out, out, &app, options);
+        },
+        .conformance => return conformance(init.gpa, init.io, out, options),
+        .diff => return diff_files(init.gpa, init.io, err_out, out, options),
     }
-    return app_screen(init, err_out, options.folder, options.frames_max);
 }
 
+const Mode = enum { app, gallery, fixture, conformance, diff };
+
 const Arguments = struct {
-    gallery: bool = false,
+    mode: Mode = .app,
     frames_max: ?u32 = null,
     folder: []const u8 = ".",
+    fixture: []const u8 = "",
+    /// The PNG file of a capture: the frames go offscreen.
+    capture: ?[]const u8 = null,
+    /// The offscreen size in logical pixels and the physical pixels per logical pixel.
+    width: u16 = 1280,
+    height: u16 = 800,
+    scale: u8 = 1,
+    /// The two captures of `--diff`.
+    first: []const u8 = "",
+    second: []const u8 = "",
+    out: ?[]const u8 = null,
+    tolerance: u8 = 0,
+    changed_max: u64 = 0,
 };
+
+/// The flags that take a value, and which mode or flag they need.
+const Flag = enum { frames, capture, size, scale, out, tolerance, changed_max };
+
+const flag_names = std.StaticStringMap(Flag).initComptime(.{
+    .{ "--frames", .frames },
+    .{ "--capture", .capture },
+    .{ "--size", .size },
+    .{ "--scale", .scale },
+    .{ "--out", .out },
+    .{ "--tolerance", .tolerance },
+    .{ "--changed-max", .changed_max },
+});
 
 /// The arguments after the program name.
 fn options_of(args: []const []const u8) error{Usage}!Arguments {
     var options: Arguments = .{};
     var folder_given = false;
+    var mode_given = false;
+    var offscreen_given = false;
+    var diff_given = false;
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
         const arg = args[index];
-        if (std.mem.eql(u8, arg, "--gallery")) {
-            options.gallery = true;
-        } else if (std.mem.eql(u8, arg, "--frames")) {
+        if (flag_names.get(arg)) |flag| {
             index += 1;
             if (index == args.len) return error.Usage;
-            const frames = std.fmt.parseInt(u32, args[index], 10) catch return error.Usage;
-            if (frames == 0) return error.Usage;
-            options.frames_max = frames;
+            const value = args[index];
+            switch (flag) {
+                .frames => {
+                    const frames = std.fmt.parseInt(u32, value, 10) catch return error.Usage;
+                    if (frames == 0) return error.Usage;
+                    options.frames_max = frames;
+                },
+                .capture => options.capture = value,
+                .size => {
+                    const width, const height = std.mem.cutScalar(u8, value, 'x') orelse
+                        return error.Usage;
+                    options.width = std.fmt.parseInt(u16, width, 10) catch return error.Usage;
+                    options.height = std.fmt.parseInt(u16, height, 10) catch return error.Usage;
+                    offscreen_given = true;
+                },
+                .scale => {
+                    options.scale = std.fmt.parseInt(u8, value, 10) catch return error.Usage;
+                    offscreen_given = true;
+                },
+                .out => options.out = value,
+                .tolerance => options.tolerance = std.fmt.parseInt(u8, value, 10) catch
+                    return error.Usage,
+                .changed_max => options.changed_max = std.fmt.parseInt(u64, value, 10) catch
+                    return error.Usage,
+            }
+            if (flag == .out or flag == .tolerance or flag == .changed_max) diff_given = true;
+        } else if (std.mem.eql(u8, arg, "--gallery") or std.mem.eql(u8, arg, "--conformance")) {
+            if (mode_given) return error.Usage;
+            mode_given = true;
+            options.mode = if (arg[2] == 'g') .gallery else .conformance;
+        } else if (std.mem.eql(u8, arg, "--fixture") or std.mem.eql(u8, arg, "--diff")) {
+            if (mode_given) return error.Usage;
+            mode_given = true;
+            const values: usize = if (arg[2] == 'f') 1 else 2;
+            if (args.len - index - 1 < values) return error.Usage;
+            if (values == 1) {
+                options.mode = .fixture;
+                options.fixture = args[index + 1];
+            } else {
+                options.mode = .diff;
+                options.first = args[index + 1];
+                options.second = args[index + 2];
+            }
+            index += values;
         } else if (!folder_given and !std.mem.startsWith(u8, arg, "-")) {
             options.folder = arg;
             folder_given = true;
         } else return error.Usage;
     }
-    if (options.gallery and folder_given) return error.Usage;
+    try check_options(options, folder_given, offscreen_given, diff_given);
     return options;
+}
+
+/// The rules between the flags: each flag goes with its mode only.
+fn check_options(
+    options: Arguments,
+    folder_given: bool,
+    offscreen_given: bool,
+    diff_given: bool,
+) error{Usage}!void {
+    if (folder_given and options.mode != .app) return error.Usage;
+    if (diff_given and options.mode != .diff) return error.Usage;
+    const screen = options.mode == .gallery or options.mode == .fixture;
+    if (options.capture != null and !screen) return error.Usage;
+    const drawn_offscreen = options.capture != null or options.mode == .conformance;
+    if (offscreen_given and !drawn_offscreen) return error.Usage;
+    const frames = options.mode != .conformance and options.mode != .diff;
+    if (options.frames_max != null and !frames) return error.Usage;
+    if (options.scale < 1 or options.scale > gui.window.DENSITY_MAX) return error.Usage;
+    if (options.width < SIDE_MIN or options.height < SIDE_MIN) return error.Usage;
+    if (@as(u32, options.width) * options.scale > gui.png.SIDE_MAX) return error.Usage;
+    if (@as(u32, options.height) * options.scale > gui.png.SIDE_MAX) return error.Usage;
+}
+
+/// A screen in a window, or offscreen into a PNG file with `--capture`.
+fn show(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    err_out: *std.Io.Writer,
+    out: *std.Io.Writer,
+    screen: anytype,
+    options: Arguments,
+) !u8 {
+    const title = if (options.mode == .gallery) "ymir gallery" else "ymir";
+    const path = options.capture orelse {
+        var renderer: Renderer = undefined;
+        try renderer.init(gpa, io, .{ .title = title });
+        defer renderer.deinit();
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        try gui.window.run(&renderer, ctx, screen, options.frames_max);
+        return 0;
+    };
+    var driver: Driver = try offscreen(gpa, io, title, options);
+    defer close_offscreen(&driver);
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var frames: u32 = 0;
+    if (options.frames_max) |limit| {
+        for (0..limit) |_| _ = try ymui.renderer.run_frame(ctx, &driver, screen);
+        frames = limit;
+    } else {
+        frames = driver.settle(ctx, screen) catch |err| switch (err) {
+            error.NotSettled => return fail(
+                err_out,
+                "ymir: the screen did not settle in {d} frames\n",
+                .{ymui.testing.settle_frames_max},
+            ),
+            else => |other| return other,
+        };
+    }
+    var image = try driver.inner.capture(gpa);
+    defer image.deinit(gpa);
+    write_png(gpa, io, path, image) catch |err|
+        return fail(err_out, "ymir: {s}: {t}\n", .{ path, err });
+    const size = .{ image.width, image.height };
+    try out.print("{s}: {d}x{d} pixels after {d} frames\n", .{path} ++ size ++ .{frames});
+    return 0;
+}
+
+/// The real renderer offscreen, with scripted events and the frame clock.
+fn offscreen(gpa: std.mem.Allocator, io: std.Io, title: [:0]const u8, options: Arguments) !Driver {
+    var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa } };
+    try driver.inner.init(gpa, io, .{
+        .title = title,
+        .width = options.width,
+        .height = options.height,
+        .target = .offscreen,
+        .density = options.scale,
+    });
+    return driver;
+}
+
+fn close_offscreen(driver: *Driver) void {
+    driver.script.deinit();
+    driver.inner.deinit();
+}
+
+fn write_png(gpa: std.mem.Allocator, io: std.Io, path: []const u8, image: Image) !void {
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    var buffer: [64 << 10]u8 = undefined;
+    var file_writer = file.writer(io, &buffer);
+    try gui.png.encode(gpa, image, &file_writer.interface);
+    try file_writer.interface.flush();
+}
+
+fn read_png(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Image {
+    const limit: std.Io.Limit = .limited(gui.png.FILE_BYTES_MAX);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, limit);
+    defer gpa.free(bytes);
+    return gui.png.decode(gpa, bytes);
+}
+
+/// A fixture file: what a host would send, for a capture with no host.
+const Fixture = struct {
+    sessions: []const wire.SessionSummary = &.{},
+    current: ?[]const u8 = null,
+    snapshot: ?wire.Snapshot = null,
+    focus: ?ymir_app.app.Pane = null,
+};
+
+fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u8) !void {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(FIXTURE_BYTES_MAX));
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const fixture = try std.json.parseFromSliceLeaky(Fixture, arena, bytes, options);
+    try app.set_sessions(fixture.sessions);
+    if (fixture.current) |id| try app.set_current(id);
+    if (fixture.snapshot) |snapshot| try app.timeline.load(arena, snapshot);
+    if (fixture.focus) |pane| app.focus = pane;
+}
+
+/// The gallery script on the real renderer: its trace must equal the cell trace.
+fn conformance(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options: Arguments) !u8 {
+    var driver: Driver = try offscreen(gpa, io, "ymir conformance", options);
+    defer close_offscreen(&driver);
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var trace: std.Io.Writer.Allocating = .init(gpa);
+    defer trace.deinit();
+    try ymui.conformance.run_gallery(ctx, &driver, &driver.script, &trace.writer);
+    const expected = ymui.conformance.gallery_trace;
+    const size = .{ options.width, options.height, options.scale };
+    if (ymui.conformance.first_difference(expected, trace.written())) |line| {
+        try out.print("conformance at {d}x{d} scale {d}: line {d} differs\n", size ++ .{line});
+        try out.print("  expected: {s}\n  actual:   {s}\n", .{
+            line_of(expected, line),
+            line_of(trace.written(), line),
+        });
+        return 1;
+    }
+    if (!std.mem.eql(u8, ymui.conformance.gallery_clipboard, driver.clipboard_text())) {
+        try out.print("conformance at {d}x{d} scale {d}: the clipboard differs: {f}\n", size ++ .{
+            std.json.fmt(driver.clipboard_text(), .{}),
+        });
+        return 1;
+    }
+    const steps = ymui.conformance.gallery_script.len;
+    const message = "conformance at {d}x{d} scale {d}: {d} steps, the trace equals the cell trace\n";
+    try out.print(message, size ++ .{steps});
+    return 0;
+}
+
+/// Line `number` (from 1) of `text`, or "" past its end.
+fn line_of(text: []const u8, number: u32) []const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var index: u32 = 1;
+    while (lines.next()) |line| : (index += 1) {
+        if (index == number) return line;
+    }
+    return "";
+}
+
+fn diff_files(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    err_out: *std.Io.Writer,
+    out: *std.Io.Writer,
+    options: Arguments,
+) !u8 {
+    var first = read_png(gpa, io, options.first) catch |err|
+        return fail(err_out, "ymir: {s}: {t}\n", .{ options.first, err });
+    defer first.deinit(gpa);
+    var second = read_png(gpa, io, options.second) catch |err|
+        return fail(err_out, "ymir: {s}: {t}\n", .{ options.second, err });
+    defer second.deinit(gpa);
+    if (first.width != second.width or first.height != second.height) {
+        try out.print("the sizes differ: {d}x{d} and {d}x{d}\n", .{
+            first.width,
+            first.height,
+            second.width,
+            second.height,
+        });
+        return 1;
+    }
+    var image: ?Image = null;
+    if (options.out != null) image = try .init(gpa, first.width, first.height);
+    defer if (image) |*item| item.deinit(gpa);
+    const result = try gui.frame_diff.diff(first, second, options.tolerance, image);
+    if (options.out) |path| {
+        write_png(gpa, io, path, image.?) catch |err|
+            return fail(err_out, "ymir: {s}: {t}\n", .{ path, err });
+    }
+    try out.print("{d} of {d} pixels changed (tolerance {d}, largest channel difference {d})\n", .{
+        result.changed, result.total, options.tolerance, result.channel_max,
+    });
+    return if (result.changed > options.changed_max) 1 else 0;
 }
 
 fn fail(
@@ -76,16 +384,6 @@ fn fail(
     try err_out.print(format, args);
     try err_out.flush();
     return 2;
-}
-
-fn gallery(gpa: std.mem.Allocator, io: std.Io, frames_max: ?u32) !void {
-    var renderer: Renderer = undefined;
-    try renderer.init(gpa, io, .{ .title = "ymir gallery" });
-    defer renderer.deinit();
-    const ctx = try ymui.Context.create(gpa, .{});
-    defer ctx.destroy(gpa);
-    var screen: ymui.gallery.Gallery = .{};
-    try gui.window.run(&renderer, ctx, &screen, frames_max);
 }
 
 /// The app screen until the window closes. It connects to the host of the state folder, or

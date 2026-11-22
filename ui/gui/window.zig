@@ -3,6 +3,10 @@
 //! event, a timer of the frame or a wake of the host watch. The layout unit is the logical pixel
 //! (SDL window coordinates); the paint is in physical pixels, so HiDPI text and edges are sharp.
 //!
+//! An offscreen renderer (a frame capture) draws with SDL's software renderer into a surface in
+//! memory, at a fixed size and density, under the dummy video driver: it needs no display,
+//! and `capture` reads its pixels.
+//!
 //! The tests do not open a window: they cover `paint.zig` and `input.zig`, which take the SDL
 //! types only. This file calls SDL and is not in a test build.
 
@@ -13,6 +17,7 @@ const c = @import("sdl");
 const paint = @import("paint.zig");
 const input = @import("input.zig");
 const font = @import("font.zig");
+const png = @import("png.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.gui);
@@ -32,7 +37,16 @@ pub const Options = struct {
     /// The first size of the window, in logical pixels.
     width: u16 = 1200,
     height: u16 = 800,
+    target: Target = .window,
+    /// Physical pixels per logical pixel of an offscreen target; a window takes its display's.
+    density: u8 = 1,
 };
+
+/// Where the frames go: a window on the display, or a surface in memory (a capture).
+pub const Target = enum { window, offscreen };
+
+/// The highest density of an offscreen target.
+pub const DENSITY_MAX = 4;
 
 /// The SDL events one wait takes; the rest wake the next wait.
 const EVENTS_PER_WAIT_MAX = 1024;
@@ -72,6 +86,8 @@ pub const Renderer = struct {
     title_len: u16 = 0,
     /// Started at the first wait with a handle.
     watch: ?*HostWatch = null,
+    /// The frames of an offscreen target, in physical pixels; null for a window.
+    surface: ?*c.SDL_Surface = null,
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -84,9 +100,20 @@ pub const Renderer = struct {
         errdefer atlas.deinit(gpa);
         const upload_buffer = try gpa.alloc(u8, font.ATLAS_SIDE * UPLOAD_ROWS * 4);
         errdefer gpa.free(upload_buffer);
+        assert(options.density >= 1 and options.density <= DENSITY_MAX);
+        if (options.target == .offscreen) {
+            // No display: the window exists for the text input and the cursor calls only.
+            // It overrides SDL_VIDEODRIVER: an offscreen target never takes a display.
+            const driver = c.SDL_HINT_VIDEO_DRIVER;
+            if (!c.SDL_SetHintWithPriority(driver, "dummy", c.SDL_HINT_OVERRIDE))
+                return sdl_error("SDL_SetHintWithPriority");
+        }
         if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return sdl_error("SDL_Init");
         errdefer c.SDL_Quit();
-        const flags = c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        const flags = switch (options.target) {
+            .window => c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY,
+            .offscreen => c.SDL_WINDOW_HIDDEN,
+        };
         const window = c.SDL_CreateWindow(
             options.title,
             options.width,
@@ -94,11 +121,23 @@ pub const Renderer = struct {
             flags,
         ) orelse return sdl_error("SDL_CreateWindow");
         errdefer c.SDL_DestroyWindow(window);
-        const sdl_renderer = c.SDL_CreateRenderer(window, null) orelse
-            return sdl_error("SDL_CreateRenderer");
+        const surface: ?*c.SDL_Surface = switch (options.target) {
+            .window => null,
+            .offscreen => c.SDL_CreateSurface(
+                @as(c_int, options.width) * options.density,
+                @as(c_int, options.height) * options.density,
+                c.SDL_PIXELFORMAT_RGBA32,
+            ) orelse return sdl_error("SDL_CreateSurface"),
+        };
+        errdefer if (surface) |item| c.SDL_DestroySurface(item);
+        const created = if (surface) |item|
+            c.SDL_CreateSoftwareRenderer(item)
+        else
+            c.SDL_CreateRenderer(window, null);
+        const sdl_renderer = created orelse return sdl_error("SDL_CreateRenderer");
         errdefer c.SDL_DestroyRenderer(sdl_renderer);
         // Present waits for the display; without vsync (a driver that has none) it does not.
-        if (!c.SDL_SetRenderVSync(sdl_renderer, 1))
+        if (surface == null and !c.SDL_SetRenderVSync(sdl_renderer, 1))
             log.info("no vsync: {s}", .{std.mem.span(c.SDL_GetError())});
         if (!c.SDL_SetRenderDrawBlendMode(sdl_renderer, c.SDL_BLENDMODE_BLEND))
             return sdl_error("SDL_SetRenderDrawBlendMode");
@@ -121,8 +160,10 @@ pub const Renderer = struct {
                     .width = @floatFromInt(options.width),
                     .height = @floatFromInt(options.height),
                 },
+                .density = @floatFromInt(options.density),
             },
             .wake_type = wake_type,
+            .surface = surface,
         };
         r.take_scale();
     }
@@ -140,6 +181,7 @@ pub const Renderer = struct {
         r.atlas.deinit(r.gpa);
         r.gpa.free(r.upload_buffer);
         c.SDL_DestroyRenderer(r.sdl_renderer);
+        if (r.surface) |surface| c.SDL_DestroySurface(surface);
         c.SDL_DestroyWindow(r.window);
         c.SDL_Quit();
         r.* = undefined;
@@ -154,6 +196,8 @@ pub const Renderer = struct {
 
     /// The window's size in logical and physical pixels and its display scale.
     fn take_scale(r: *Renderer) void {
+        // An offscreen target keeps the size and the density it was made with.
+        if (r.surface != null) return;
         var width: c_int = 0;
         var height: c_int = 0;
         var pixel_width: c_int = 0;
@@ -199,10 +243,37 @@ pub const Renderer = struct {
         if (!c.SDL_RenderClear(r.sdl_renderer)) return sdl_error("SDL_RenderClear");
         const resources: paint.Resources = .{ .fonts = &r.fonts, .atlas = &r.atlas };
         try paint.paint(frame, &backend, resources, r.scale, r.theme.rgba(.text));
-        if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
+        if (r.surface == null) {
+            if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
+        } else {
+            // A surface has no present: the draws only have to reach its pixels.
+            if (!c.SDL_FlushRenderer(r.sdl_renderer)) return sdl_error("SDL_FlushRenderer");
+        }
         r.text_input_at(frame.extras.caret);
         r.pointer_set(frame.extras.pointer);
         r.event_list.clear();
+    }
+
+    /// The pixels of the last frame of an offscreen target, as RGBA rows in physical pixels.
+    pub fn capture(
+        r: *Renderer,
+        gpa: std.mem.Allocator,
+    ) (Error || error{ OutOfMemory, TooLarge })!png.Image {
+        const surface = r.surface orelse unreachable;
+        if (!c.SDL_LockSurface(surface)) return sdl_error("SDL_LockSurface");
+        defer c.SDL_UnlockSurface(surface);
+        const width: u32 = @intCast(surface.w);
+        const height: u32 = @intCast(surface.h);
+        const pitch: usize = @intCast(surface.pitch);
+        const pixels = surface.pixels orelse return sdl_error("SDL_LockSurface");
+        const source: [*]const u8 = @ptrCast(pixels);
+        var image: png.Image = try .init(gpa, width, height);
+        const row_bytes = @as(usize, width) * 4;
+        for (0..height) |row| {
+            const target = image.pixels[row * row_bytes ..][0..row_bytes];
+            @memcpy(target, source[row * pitch ..][0..row_bytes]);
+        }
+        return image;
     }
 
     /// Text input (and the IME) is on while a text field has the caret; the IME opens at it.

@@ -26,6 +26,7 @@ pub const gallery = @import("gallery.zig");
 pub const renderer = @import("renderer.zig");
 pub const cells = @import("cells.zig");
 pub const testing = @import("testing.zig");
+pub const conformance = @import("conformance.zig");
 
 pub const Event = event.Event;
 pub const EventList = event.EventList;
