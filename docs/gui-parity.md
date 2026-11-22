@@ -4,8 +4,9 @@ This file maps each feature of the reference GUI to the Zig GUI, lists the wire 
 feature needs, and cuts the work into worker-sized slices. It is a plan, not a contract: the wire
 contract stays [wire.md](wire.md) and [api/schema-v1.json](api/schema-v1.json).
 
-- REF: the reference repository, `/Users/vallahor/projects/odin/ymir`. Reference paths below are
-  relative to `REF/src` (for example `gui/app_sidebar.odin:717` is the line of the main entry).
+- REF: the reference repository, outside this one (a worker's brief gives its folder). Reference
+  paths below are relative to `REF/src` and leave out the file extension (for example
+  `gui/app_sidebar:717` is the line of the main entry).
   The number in brackets is the file's line count.
 - Zig paths are relative to this repository: `ui/app/`, `ui/gui/`, `ui/ymui/`, `ui/client/`.
 - The reference GUI calls much of its data in-process (git, project.db, planner.db, skills,
@@ -44,202 +45,202 @@ These change the reference behaviour on purpose. The rows they touch say "user d
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F01 | Window layout | `gui/app_layout.odin:87` build_ui [1181], `gui/app_spacing.odin` [84] | Three cards: sidebar, center, right pane, with the theme's pane border and one spacing table. | none | partial: `ui/app/app.zig` run (sidebar, timeline, composer; no right pane, no cards) | M |
-| F02 | Title bar | `gui/app_titlebar.odin` [59] | The content goes under a transparent title bar; the macOS window buttons float over the top strip; the strip drags the window. | none | missing: `ui/gui/window.zig` | S |
-| F03 | Pane toggles | `gui/app_tabs.odin` [559], `gui/app_state.odin` [452] | Top right: toggle the left sidebar (⌘B) and the right pane (⌘D); expand or restore the right pane; cycle the chat width (⌘\\). | none | partial: Ctrl+B in `ui/app/app.zig` | S |
-| F04 | Breadcrumb | `gui/app_header.odin:144` draw_header_menu [948] | Centred `project ▾ › session ▾ › Main ⋯`; each part opens a menu of the level under it (projects, sessions, workers). | `project/sessions` ✓, `workers/list` ✓ | missing (only the window title) | M |
-| F05 | Header `⋯` menu | `gui/app_header.odin`, `gui/app_rebuild.odin` [194] | Session actions: rename, fork, export, end; Rebuild & reload (⌘⇧R). | `session/update` ✓, `session/fork` ✓, `session/close` ✓ | missing | S |
-| F06 | Stale host strip | `gui/app_host_restart.odin:33` [153] | A strip when the host is of another build; a refusal when it is of another wire. | `initialize` ✓ | missing | S |
-| F07 | Live resize, display sync | `gui/app_live_resize.odin` [36], `gui/app_display.odin` [22] | The window redraws while the user drags its edge; frames wait for the display refresh. | none | partial: `ui/gui/window.zig` | S |
+| F01 | Window layout | `gui/app_layout:87` build_ui [1181], `gui/app_spacing` [84] | Three cards: sidebar, center, right pane, with the theme's pane border and one spacing table. | none | partial: `ui/app/app.zig` run (sidebar, timeline, composer; no right pane, no cards) | M |
+| F02 | Title bar | `gui/app_titlebar` [59] | The content goes under a transparent title bar; the macOS window buttons float over the top strip; the strip drags the window. | none | missing: `ui/gui/window.zig` | S |
+| F03 | Pane toggles | `gui/app_tabs` [559], `gui/app_state` [452] | Top right: toggle the left sidebar (⌘B) and the right pane (⌘D); expand or restore the right pane; cycle the chat width (⌘\\). | none | partial: Ctrl+B in `ui/app/app.zig` | S |
+| F04 | Breadcrumb | `gui/app_header:144` draw_header_menu [948] | Centred `project ▾ › session ▾ › Main ⋯`; each part opens a menu of the level under it (projects, sessions, workers). | `project/sessions` ✓, `workers/list` ✓ | missing (only the window title) | M |
+| F05 | Header `⋯` menu | `gui/app_header`, `gui/app_rebuild` [194] | Session actions: rename, fork, export, end; Rebuild & reload (⌘⇧R). | `session/update` ✓, `session/fork` ✓, `session/close` ✓ | missing | S |
+| F06 | Stale host strip | `gui/app_host_restart:33` [153] | A strip when the host is of another build; a refusal when it is of another wire. | `initialize` ✓ | missing | S |
+| F07 | Live resize, display sync | `gui/app_live_resize` [36], `gui/app_display` [22] | The window redraws while the user drags its edge; frames wait for the display refresh. | none | partial: `ui/gui/window.zig` | S |
 
 ### Tabs and split (user decision 3)
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F08 | Center tab strip | `gui/app_tabs.odin` [559], `gui/app_tab_order.odin` [252] | User decision: Main is the only permanent tab; `+` right after it opens the view menu; ⌘W closes a tab; Ctrl+Tab and Ctrl+Shift+Tab walk the tabs; drag moves a tab. | none | missing | M |
-| F09 | Worker tab on click, pin | `gui/app_workers.odin:465` open_worker [936] | User decision: a click on a worker opens its tab as a preview; the next click replaces it; pin keeps it. The reference opens a tab for each running worker. | `session/subscribe` ✓ on the worker's session | missing | M |
-| F10 | `+` view menu | `gui/app_surfaces.odin` [278] | User decision: Diff, Files, Plan, Terminal, an image, /btw; no Git, no pull requests. The reference launcher has keys D F G P L A T. | per view | missing | S |
-| F11 | Split view | `gui/app_panel.odin` [708] | User decision: the right pane is a split with the same tab rules; a tab dragged from one split to the other moves there. Expand or restore the split. | none | missing | L |
-| F12 | Panel keeps its view | `gui/app_panel_keep.odin` [247] | Back to a session, the right pane shows the view and scroll the user left. | none | missing | S |
+| F08 | Center tab strip | `gui/app_tabs` [559], `gui/app_tab_order` [252] | User decision: Main is the only permanent tab; `+` right after it opens the view menu; ⌘W closes a tab; Ctrl+Tab and Ctrl+Shift+Tab walk the tabs; drag moves a tab. | none | missing | M |
+| F09 | Worker tab on click, pin | `gui/app_workers:465` open_worker [936] | User decision: a click on a worker opens its tab as a preview; the next click replaces it; pin keeps it. The reference opens a tab for each running worker. | `session/subscribe` ✓ on the worker's session | missing | M |
+| F10 | `+` view menu | `gui/app_surfaces` [278] | User decision: Diff, Files, Plan, Terminal, an image, /btw; no Git, no pull requests. The reference launcher has keys D F G P L A T. | per view | missing | S |
+| F11 | Split view | `gui/app_panel` [708] | User decision: the right pane is a split with the same tab rules; a tab dragged from one split to the other moves there. Expand or restore the split. | none | missing | L |
+| F12 | Panel keeps its view | `gui/app_panel_keep` [247] | Back to a session, the right pane shows the view and scroll the user left. | none | missing | S |
 
 ### Sidebar
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F13 | Sidebar top row | `gui/app_sidebar.odin` [1259] | A Search field; icons: eye (show hidden sessions), folder (open a project, ⌘O), compose (new session, ⌘⇧N). | `session/create` ✓ (a new `root` registers) | partial: `ui/app/sidebar.zig` (list, `n`) | M |
-| F14 | Pinned section | `gui/app_state.odin` (pins), `gui/app_ctxmenu.odin` | A "Pinned" group with a pin icon, its sessions and their age. | none (client state) | missing | S |
-| F15 | Project groups | `gui/app_project_list.odin` [71], `gui/app_sidebar.odin` | One collapsible group per project: name and branch (`ymir main`), its sessions, "Show 18 more"; hide a project. | `initialize` ✓, `project/sessions` ✓ (paged); branch: G01 | missing | M |
-| F16 | Session row | `gui/app_sidebar.odin:717` draw_session | Status icon, title cut with "…", age (`1d`, `3m`), unread dot, busy spinner; the open row marked. | `project/sessions` ✓ (`status`, `last_active`) | partial: `ui/app/sidebar.zig` (title, status) | S |
-| F17 | Worker tree of a session | `gui/app_sidebar.odin:828` draw_worker, `gui/app_sidebar_card.odin` [214], `gui/app_worker_activity.odin` [89], `gui/app_worker_repo_counts.odin` [156] | The open row shows `^ 15` (worker count, collapse); under it: indent arrow, status square, name, age, a state line ("Running", "Done") in colour, `+N −M` in green and red. | `workers/list` ✓, `worker.updated` ✓; name, activity, line counts: G06 | missing | M |
-| F18 | Sidebar menus | `gui/app_ctxmenu.odin:123` [298], `gui/app_sidebar_actions.odin` [105] | Right click on a session: clone, rename, mark unread, close, continue in another project, copy id, reveal, export as Markdown, pin. On a project: new session, copy path, pin, hide. | `session/fork` ✓, `session/update` ✓, `session/close` ✓; move: G15; trash: G14 | missing | M |
-| F19 | Sidebar hover card | `gui/app_sidebar_detail.odin` [90] | Hover a row: the session's or worker's detail. | `workers/list` ✓ | missing | S |
-| F20 | End session, trash | `gui/app_end_session.odin:169` [229] | Stop turn, End session, Move to Trash of a busy session, with a confirm. | `turn/interrupt` ✓, `session/close` ✓; `session/end`: G13; trash: G14 | missing | S |
-| F21 | Unseen divider | `gui/app_unseen.odin` [114] | "New since 14:05 — 2 turns · 3 files changed · 1 failed" above the first item the user did not see. | snapshot ✓ | missing | S |
+| F13 | Sidebar top row | `gui/app_sidebar` [1259] | A Search field; icons: eye (show hidden sessions), folder (open a project, ⌘O), compose (new session, ⌘⇧N). | `session/create` ✓ (a new `root` registers) | partial: `ui/app/sidebar.zig` (list, `n`) | M |
+| F14 | Pinned section | `gui/app_state` (pins), `gui/app_ctxmenu` | A "Pinned" group with a pin icon, its sessions and their age. | none (client state) | missing | S |
+| F15 | Project groups | `gui/app_project_list` [71], `gui/app_sidebar` | One collapsible group per project: name and branch (`ymir main`), its sessions, "Show 18 more"; hide a project. | `initialize` ✓, `project/sessions` ✓ (paged); branch: G01 | missing | M |
+| F16 | Session row | `gui/app_sidebar:717` draw_session | Status icon, title cut with "…", age (`1d`, `3m`), unread dot, busy spinner; the open row marked. | `project/sessions` ✓ (`status`, `last_active`) | partial: `ui/app/sidebar.zig` (title, status) | S |
+| F17 | Worker tree of a session | `gui/app_sidebar:828` draw_worker, `gui/app_sidebar_card` [214], `gui/app_worker_activity` [89], `gui/app_worker_repo_counts` [156] | The open row shows `^ 15` (worker count, collapse); under it: indent arrow, status square, name, age, a state line ("Running", "Done") in colour, `+N −M` in green and red. | `workers/list` ✓, `worker.updated` ✓; name, activity, line counts: G06 | missing | M |
+| F18 | Sidebar menus | `gui/app_ctxmenu:123` [298], `gui/app_sidebar_actions` [105] | Right click on a session: clone, rename, mark unread, close, continue in another project, copy id, reveal, export as Markdown, pin. On a project: new session, copy path, pin, hide. | `session/fork` ✓, `session/update` ✓, `session/close` ✓; move: G15; trash: G14 | missing | M |
+| F19 | Sidebar hover card | `gui/app_sidebar_detail` [90] | Hover a row: the session's or worker's detail. | `workers/list` ✓ | missing | S |
+| F20 | End session, trash | `gui/app_end_session:169` [229] | Stop turn, End session, Move to Trash of a busy session, with a confirm. | `turn/interrupt` ✓, `session/close` ✓; `session/end`: G13; trash: G14 | missing | S |
+| F21 | Unseen divider | `gui/app_unseen` [114] | "New since 14:05 — 2 turns · 3 files changed · 1 failed" above the first item the user did not see. | snapshot ✓ | missing | S |
 
 ### Sessions
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F22 | Many open sessions | `gui/app_sessions.odin:251` show_open [752], `gui/app_session_handle.odin` [72] | Each opened session keeps running in the background; a switch is instant. ⌘⇧[ and ⌘⇧] go to the previous and next session. | `session/subscribe` ✓ (one per session) | partial: one subscription in `ui/app/link.zig` | M |
-| F23 | Big histories | `gui/app_hist.odin` [300] | A long session opens at once; older items load on scroll. | `session/items`: G12 (snapshot `history_cursor` ✓) | partial | M |
-| F24 | Export, copy turn | `gui/app_session_export.odin` [90], `gui/app_turn_md.odin` [95] | Export a session as Markdown; copy one turn as Markdown. | snapshot ✓ | missing | S |
-| F25 | /btw side chat | `gui/app_btw.odin` [161] | /btw or ⌘N: a side chat in a copy of the session, in a tab. | `session/fork` ✓ (`side`) | missing | M |
-| F26 | Continue, continuation | `gui/app_continue.odin:28` [81] | `-c` opens the last session; an extension command continues a run. | `x-ymir/continuation` ✓ | missing | S |
-| F27 | Quit with live workers | `gui/app_quit.odin:197` [278] | A dialog: Stop and save · Keep running · Cancel. | `workers/list` ✓, `workers/pause` ✓, `workers/cancel` ✓ | missing | S |
-| F28 | Queue and drafts survive a quit | `gui/app_queue_keep.odin` [123] | Queued prompts and the composer's images come back after a crash. | queue ✓ (durable `queue.updated`); drafts are client state | missing | S |
+| F22 | Many open sessions | `gui/app_sessions:251` show_open [752], `gui/app_session_handle` [72] | Each opened session keeps running in the background; a switch is instant. ⌘⇧[ and ⌘⇧] go to the previous and next session. | `session/subscribe` ✓ (one per session) | partial: one subscription in `ui/app/link.zig` | M |
+| F23 | Big histories | `gui/app_hist` [300] | A long session opens at once; older items load on scroll. | `session/items`: G12 (snapshot `history_cursor` ✓) | partial | M |
+| F24 | Export, copy turn | `gui/app_session_export` [90], `gui/app_turn_md` [95] | Export a session as Markdown; copy one turn as Markdown. | snapshot ✓ | missing | S |
+| F25 | /btw side chat | `gui/app_btw` [161] | /btw or ⌘N: a side chat in a copy of the session, in a tab. | `session/fork` ✓ (`side`) | missing | M |
+| F26 | Continue, continuation | `gui/app_continue:28` [81] | `-c` opens the last session; an extension command continues a run. | `x-ymir/continuation` ✓ | missing | S |
+| F27 | Quit with live workers | `gui/app_quit:197` [278] | A dialog: Stop and save · Keep running · Cancel. | `workers/list` ✓, `workers/pause` ✓, `workers/cancel` ✓ | missing | S |
+| F28 | Queue and drafts survive a quit | `gui/app_queue_keep` [123] | Queued prompts and the composer's images come back after a crash. | queue ✓ (durable `queue.updated`); drafts are client state | missing | S |
 
 ### Timeline (center)
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F29 | Center column | `gui/app_center.odin:108` draw_center_body [458] | The timeline, a "Scroll to end" pill over its bottom, the queue at its end, the composer card under it. | snapshot and events ✓ | partial: `ui/app/timeline_view.zig` | M |
-| F30 | User bubble, message actions | `gui/app_msg_actions.odin` [189] | A user message is a right-aligned rounded bubble. Hover: Copy link, Copy, Fork, time; Option shows every time. | `session/fork` ✓ (`before_item`) | partial: a text line | M |
-| F31 | Markdown | `gui/app_markdown.odin` [1190], `gui/app_md_grow.odin` [134] | Headings, bold, italic, numbered and bullet lists, inline code chips, links, tables, quotes, code blocks with a language icon and Copy and Wrap on hover, file chips. A streamed reply lays out only the changed block. | `x-ymir/highlight` ✓ | partial: `ui/app/markdown.zig` (headings, lists, fences, inline code, bold, links) | L |
-| F32 | Mermaid | `gui/app_mermaid.odin` [119] | A mermaid fence draws as a diagram; a button shows its source. | none | missing | L |
-| F33 | Thinking row | `gui/app_thinking.odin` [83] | "Thinking" while it thinks, "Thought for 12s" after, a one-line preview, open on click. | `reasoning` items ✓ | partial | S |
-| F34 | Working line | `gui/app_working.odin:71` working_line [137], `gui/app_shimmer.odin` [59] | "● Working for 0:14 · Thinking" or "Running `cargo test`" at the end, with a moving shine. | `turn.started` ✓, `status.updated` ✓ | missing (spinner in the status row only) | S |
-| F35 | Show Work folds | `gui/app_timeline_cache.odin` [263], `gui/app_compact_live.odin` [140] | "Show Work · 2 tools · 0 retained calls · 0 running shown": the tool rows of a turn fold into one row; a click opens them. | items ✓ | missing | M |
-| F36 | Tool rows | `gui/app_tools.odin` [931], `term/term.odin` [153] | An icon per tool kind, a verb in the tense of its state, `exit N` and ✗ on a failure; open: the output with its terminal colours in a box that scrolls. | tool call and command items ✓, `item.delta` ✓ | partial: one line, Enter opens the output | M |
-| F37 | Tool groups | `gui/app_tool_groups.odin` [188] | "Explored 2 files, ran 4 commands, 1 failed ›". | items ✓ | missing | S |
-| F38 | Script rows and nested calls | `gui/app_tools.odin`, `gui/app_detail_state.odin` [50] | "Script <first line> … ✗ +11 lines"; nested rows "• Lesson store <title>"; a native run shows its executed structure. | `x-ymir/nested` ✓ | partial: nested indent, script text | M |
-| F39 | Live command output | `gui/app_tools.odin` | A running bash shows its output as it comes. | `item.delta` ✓ | partial | S |
-| F40 | Turn card | `gui/app_turn_card.odin:71` [148] | At the end of a turn: "N changed files +A −D", Open diff, the folder tree of the changes. | `file_change` items ✓ | missing | S |
-| F41 | Extra rows | `gui/app_extra_rows.odin:58` [105] | A compaction, a branch summary or an extension message: one dim row that opens. | `compaction`, `x-ymir/custom` ✓ | partial | S |
-| F42 | Notices | `gui/app_notices.odin:19` [204] | Automatic notices, batched, each can be dismissed. | `notice` items ✓ | partial | S |
-| F43 | Sideways scroll | `gui/app_hscroll.odin` [75] | A wide code block or output scrolls sideways (wheel x, a thin bar on hover). | none | partial: `ui/app/pointer_test.zig` | S |
-| F44 | Minimap rail | `gui/app_rail.odin:53` [266] | A rail at the right edge: one strip per user message; hover shows a card; click jumps. | none | missing | M |
-| F45 | Agent exit, errors, retry | `gui/app_center.odin:173` draw_ymir_exited | The agent ended: a row with the reason and Restart; an error line; an auto-retry row. | `status.updated` `x-ymir/exit` ✓; the retry status: to confirm | partial | S |
-| F46 | Plugin display rows | `lua_display/` (3 files), `gui/app_lua_display_test.odin` | A plugin draws rows in the timeline. | `x-ymir/custom` ✓ (shape to confirm) | missing | M |
+| F29 | Center column | `gui/app_center:108` draw_center_body [458] | The timeline, a "Scroll to end" pill over its bottom, the queue at its end, the composer card under it. | snapshot and events ✓ | partial: `ui/app/timeline_view.zig` | M |
+| F30 | User bubble, message actions | `gui/app_msg_actions` [189] | A user message is a right-aligned rounded bubble. Hover: Copy link, Copy, Fork, time; Option shows every time. | `session/fork` ✓ (`before_item`) | partial: a text line | M |
+| F31 | Markdown | `gui/app_markdown` [1190], `gui/app_md_grow` [134] | Headings, bold, italic, numbered and bullet lists, inline code chips, links, tables, quotes, code blocks with a language icon and Copy and Wrap on hover, file chips. A streamed reply lays out only the changed block. | `x-ymir/highlight` ✓ | partial: `ui/app/markdown.zig` (headings, lists, fences, inline code, bold, links) | L |
+| F32 | Mermaid | `gui/app_mermaid` [119] | A mermaid fence draws as a diagram; a button shows its source. | none | missing | L |
+| F33 | Thinking row | `gui/app_thinking` [83] | "Thinking" while it thinks, "Thought for 12s" after, a one-line preview, open on click. | `reasoning` items ✓ | partial | S |
+| F34 | Working line | `gui/app_working:71` working_line [137], `gui/app_shimmer` [59] | "● Working for 0:14 · Thinking" or "Running `cargo test`" at the end, with a moving shine. | `turn.started` ✓, `status.updated` ✓ | missing (spinner in the status row only) | S |
+| F35 | Show Work folds | `gui/app_timeline_cache` [263], `gui/app_compact_live` [140] | "Show Work · 2 tools · 0 retained calls · 0 running shown": the tool rows of a turn fold into one row; a click opens them. | items ✓ | missing | M |
+| F36 | Tool rows | `gui/app_tools` [931], `term/term` [153] | An icon per tool kind, a verb in the tense of its state, `exit N` and ✗ on a failure; open: the output with its terminal colours in a box that scrolls. | tool call and command items ✓, `item.delta` ✓ | partial: one line, Enter opens the output | M |
+| F37 | Tool groups | `gui/app_tool_groups` [188] | "Explored 2 files, ran 4 commands, 1 failed ›". | items ✓ | missing | S |
+| F38 | Script rows and nested calls | `gui/app_tools`, `gui/app_detail_state` [50] | "Script <first line> … ✗ +11 lines"; nested rows "• Lesson store <title>"; a native run shows its executed structure. | `x-ymir/nested` ✓ | partial: nested indent, script text | M |
+| F39 | Live command output | `gui/app_tools` | A running bash shows its output as it comes. | `item.delta` ✓ | partial | S |
+| F40 | Turn card | `gui/app_turn_card:71` [148] | At the end of a turn: "N changed files +A −D", Open diff, the folder tree of the changes. | `file_change` items ✓ | missing | S |
+| F41 | Extra rows | `gui/app_extra_rows:58` [105] | A compaction, a branch summary or an extension message: one dim row that opens. | `compaction`, `x-ymir/custom` ✓ | partial | S |
+| F42 | Notices | `gui/app_notices:19` [204] | Automatic notices, batched, each can be dismissed. | `notice` items ✓ | partial | S |
+| F43 | Sideways scroll | `gui/app_hscroll` [75] | A wide code block or output scrolls sideways (wheel x, a thin bar on hover). | none | partial: `ui/app/pointer_test.zig` | S |
+| F44 | Minimap rail | `gui/app_rail:53` [266] | A rail at the right edge: one strip per user message; hover shows a card; click jumps. | none | missing | M |
+| F45 | Agent exit, errors, retry | `gui/app_center:173` draw_ymir_exited | The agent ended: a row with the reason and Restart; an error line; an auto-retry row. | `status.updated` `x-ymir/exit` ✓; the retry status: to confirm | partial | S |
+| F46 | Plugin display rows | `lua_display/` (3 files), `gui/app_lua_display_test` | A plugin draws rows in the timeline. | `x-ymir/custom` ✓ (shape to confirm) | missing | M |
 
 ### Composer, prompt box and its menus
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F47 | Prompt box | `gui/app_history.odin` [230], `ui/text_area.odin` [527], `ui/edit.odin` [481] | A rounded card with a focus border; Enter sends, Shift+Enter a new line; Up and Down walk the history; a draft per session; undo and redo. | `turn/start` ✓ | partial: `ui/app/composer.zig` (no card, no per-session draft) | M |
-| F48 | Composer footer | `gui/app_attach.odin:305` draw_attach_buttons, `gui/app_center.odin` | User decision 4: paperclip; model chip "Claude Opus 5.5 · high ▾"; no profile chip; right: access chip "Full access ▾" with the sandbox off, "Full access · sandbox ▾" with it on (the same rule for each mode), mic, a round send button that is a stop button while a turn runs. | `settings/write` ✓, `turn/interrupt` ✓ | missing | M |
-| F49 | Model menu | `gui/app_header.odin:203` draw_model_menu, `gui/app_thinking_levels.odin` [200], `gui/app_provider_catalogs.odin` [99] | Models grouped by provider, a thinking band, "no key" marks. | `model/list` ✓, `settings/write` ✓ | partial: the palette's models level in `ui/app/palette.zig` | M |
-| F50 | Mode menu | `gui/app_security.odin` [306], `gui/app_sandbox.odin` [208] | Read-only, Ask, Auto, Full access; the sandbox on or off. | `settings/write` ✓ (`mode`, `sandbox`) | partial: palette | S |
-| F51 | Profile chip | `gui/app_workers_cfg.odin` [293] | User decision 4: not cloned. The reference shows the session's workers profile ("Balanced ▾"). The profiles stay in the Workers settings page (F108). | none | excluded | – |
-| F52 | Field menu | `gui/app_field_menu.odin` [59] | Right click on any text field: Cut, Copy, Paste, Select All. | none | missing | S |
-| F53 | Inline tokens | `gui/app_tokens.odin:332` [516], `gui/app_context_tokens.odin` [290] | Chips in the prompt: "a.odin L3–9" for diff lines, "Pasted text · 200 lines" for a big paste; sent as a context block. | `turn/start` ✓ (the block goes in `input.text`) | missing | M |
-| F54 | Queue and steer | `gui/app_queue.odin:342` layout_queue [943] | Queued prompts at the end of the timeline; edit, cancel, clear; steer goes in at the next boundary. | `queue/list` ✓, `queue/cancel` ✓, `queue/clear` ✓, `turn/start` `mode` ✓ | partial: `queue/clear` in `ui/app/link.zig`; no rows | M |
-| F55 | Held mail | `gui/app_held.odin:15` [33] | Continue in the status row when mail for Main waited. | G08 | missing | S |
-| F56 | Trust | `gui/app_trust.odin:15` [31] | Trust in the status row for an untrusted tree; its tooltip says what is not loaded. | `/ymir-trust` ✓; trust state: G27 | missing | S |
-| F57 | Grammar notice | `gui/app_grammars.odin:100` [134] | The project's missing grammars, Install per language, progress. | `x-ymir/grammars/*` ✓ | present: `ui/app/grammar_card.zig` (a card, not a strip) | S |
+| F47 | Prompt box | `gui/app_history` [230], `ui/text_area` [527], `ui/edit` [481] | A rounded card with a focus border; Enter sends, Shift+Enter a new line; Up and Down walk the history; a draft per session; undo and redo. | `turn/start` ✓ | partial: `ui/app/composer.zig` (no card, no per-session draft) | M |
+| F48 | Composer footer | `gui/app_attach:305` draw_attach_buttons, `gui/app_center` | User decision 4: paperclip; model chip "Claude Opus 5.5 · high ▾"; no profile chip; right: access chip "Full access ▾" with the sandbox off, "Full access · sandbox ▾" with it on (the same rule for each mode), mic, a round send button that is a stop button while a turn runs. | `settings/write` ✓, `turn/interrupt` ✓ | missing | M |
+| F49 | Model menu | `gui/app_header:203` draw_model_menu, `gui/app_thinking_levels` [200], `gui/app_provider_catalogs` [99] | Models grouped by provider, a thinking band, "no key" marks. | `model/list` ✓, `settings/write` ✓ | partial: the palette's models level in `ui/app/palette.zig` | M |
+| F50 | Mode menu | `gui/app_security` [306], `gui/app_sandbox` [208] | Read-only, Ask, Auto, Full access; the sandbox on or off. | `settings/write` ✓ (`mode`, `sandbox`) | partial: palette | S |
+| F51 | Profile chip | `gui/app_workers_cfg` [293] | User decision 4: not cloned. The reference shows the session's workers profile ("Balanced ▾"). The profiles stay in the Workers settings page (F108). | none | excluded | – |
+| F52 | Field menu | `gui/app_field_menu` [59] | Right click on any text field: Cut, Copy, Paste, Select All. | none | missing | S |
+| F53 | Inline tokens | `gui/app_tokens:332` [516], `gui/app_context_tokens` [290] | Chips in the prompt: "a L3–9" for diff lines, "Pasted text · 200 lines" for a big paste; sent as a context block. | `turn/start` ✓ (the block goes in `input.text`) | missing | M |
+| F54 | Queue and steer | `gui/app_queue:342` layout_queue [943] | Queued prompts at the end of the timeline; edit, cancel, clear; steer goes in at the next boundary. | `queue/list` ✓, `queue/cancel` ✓, `queue/clear` ✓, `turn/start` `mode` ✓ | partial: `queue/clear` in `ui/app/link.zig`; no rows | M |
+| F55 | Held mail | `gui/app_held:15` [33] | Continue in the status row when mail for Main waited. | G08 | missing | S |
+| F56 | Trust | `gui/app_trust:15` [31] | Trust in the status row for an untrusted tree; its tooltip says what is not loaded. | `/ymir-trust` ✓; trust state: G27 | missing | S |
+| F57 | Grammar notice | `gui/app_grammars:100` [134] | The project's missing grammars, Install per language, progress. | `x-ymir/grammars/*` ✓ | present: `ui/app/grammar_card.zig` (a card, not a strip) | S |
 
 ### Mentions, slash menu and palette
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F58 | `@` files | `gui/app_mention.odin:618` mention_draw [707] | A popup above the caret with the project's files; Up, Down, Enter, Tab, Esc. | `x-ymir/files/find` ✓ | present: `ui/app/finder.zig` | S |
-| F59 | `@` chips, kinds, symbols | `gui/app_mention_chips.odin` [150], `gui/app_mention_nav.odin` [107], `gui/prompt_mentions.odin` [26] | A mention becomes a chip; kinds: file, folder, symbol, session; arrows step over chips. | symbols: G22 | missing | M |
-| F60 | `/` menu | `gui/app_mention.odin` | `/` opens the commands above the caret (/btw, /compact, /plan, the agent's commands). | `commands/list` ✓ | partial: `ui/app/palette.zig` (one centred palette with settings) | S |
-| F61 | `$` skills | `gui/app_mention.odin` | `$` opens the skills. | `commands/list` ✓ (`skills`) | missing | S |
-| F62 | ⌘K palette | `gui/app_palette.odin:222` [532], `gui/main.odin:817` run_action [1425] | "Search sessions (title or project) and actions": sessions, then actions with their keys: New session (⌘⇧N), New session in…, Open folder… (⌘O), Settings (⌘,), Settings pages, Model…, Mode, Thinking level, Toggle panels, Find in changes, Close tab, Plugins: Reload and Inspect. | `project/sessions` ✓, `x-ymir/plugin/*` ✓ | partial: `ui/app/palette.zig` (commands and settings only) | M |
+| F58 | `@` files | `gui/app_mention:618` mention_draw [707] | A popup above the caret with the project's files; Up, Down, Enter, Tab, Esc. | `x-ymir/files/find` ✓ | present: `ui/app/finder.zig` | S |
+| F59 | `@` chips, kinds, symbols | `gui/app_mention_chips` [150], `gui/app_mention_nav` [107], `gui/prompt_mentions` [26] | A mention becomes a chip; kinds: file, folder, symbol, session; arrows step over chips. | symbols: G22 | missing | M |
+| F60 | `/` menu | `gui/app_mention` | `/` opens the commands above the caret (/btw, /compact, /plan, the agent's commands). | `commands/list` ✓ | partial: `ui/app/palette.zig` (one centred palette with settings) | S |
+| F61 | `$` skills | `gui/app_mention` | `$` opens the skills. | `commands/list` ✓ (`skills`) | missing | S |
+| F62 | ⌘K palette | `gui/app_palette:222` [532], `gui/main:817` run_action [1425] | "Search sessions (title or project) and actions": sessions, then actions with their keys: New session (⌘⇧N), New session in…, Open folder… (⌘O), Settings (⌘,), Settings pages, Model…, Mode, Thinking level, Toggle panels, Find in changes, Close tab, Plugins: Reload and Inspect. | `project/sessions` ✓, `x-ymir/plugin/*` ✓ | partial: `ui/app/palette.zig` (commands and settings only) | M |
 
 ### Approvals, dialogs, ask, oracle
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F63 | Approval card | `gui/app_dialogs.odin:282` draw_dialog [629] | A card above the status row: allow once, the session, the project, deny. | `request/approval` ✓, `request/respond` ✓ | present: `ui/app/card.zig` (style differs) | S |
-| F64 | Dialogs | `gui/app_dialogs.odin` | select, confirm, input, editor. | `request/dialog` ✓ | present: `ui/app/card.zig` | S |
-| F65 | ask_user card | `gui/app_ask.odin:277` [834], `gui/app_ask_refs.odin` [334] | One question at a time over the composer: numbered options, "Other", header tabs, refs chips that jump to the quote. | `request/dialog` ✓ (title `ymir.ask_user `, `server/src/runner/ask_card.zig`) | partial: a plain select | M |
-| F66 | Worker bar | `gui/app_dialogs.odin:217` draw_worker_bar | A worker's open request shows as a bar on Main. | worker session's `request.opened` ✓ | missing | S |
-| F67 | Oracle | `gui/app_oracle.odin` [199] | A busy session's workers ask an oracle; its row and its end. | G09 (`x-ymir/oracle` event ✓) | missing | M |
+| F63 | Approval card | `gui/app_dialogs:282` draw_dialog [629] | A card above the status row: allow once, the session, the project, deny. | `request/approval` ✓, `request/respond` ✓ | present: `ui/app/card.zig` (style differs) | S |
+| F64 | Dialogs | `gui/app_dialogs` | select, confirm, input, editor. | `request/dialog` ✓ | present: `ui/app/card.zig` | S |
+| F65 | ask_user card | `gui/app_ask:277` [834], `gui/app_ask_refs` [334] | One question at a time over the composer: numbered options, "Other", header tabs, refs chips that jump to the quote. | `request/dialog` ✓ (title `ymir.ask_user `, `server/src/runner/ask_card.zig`) | partial: a plain select | M |
+| F66 | Worker bar | `gui/app_dialogs:217` draw_worker_bar | A worker's open request shows as a bar on Main. | worker session's `request.opened` ✓ | missing | S |
+| F67 | Oracle | `gui/app_oracle` [199] | A busy session's workers ask an oracle; its row and its end. | G09 (`x-ymir/oracle` event ✓) | missing | M |
 
 ### Diff (user decision 1: the only part of git that stays)
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F68 | Diff tab header | `gui/app_panel.odin` [708], `gui/app_diff.odin` [1248] | Tab "Diff ×"; header "Changes ▾" (the source: the session, a turn, uncommitted), "main → main ▾" (base, read only), "+238"; toolbar: refresh, collapse or expand all, unified or split, wrap, whitespace, tree. | session source: `file_change` ✓, `files/history` ✓; uncommitted and base: G01, G02 | missing | M |
-| F69 | Diff file list | `gui/app_diff.odin:838` draw_section, `gui/app_panel.odin:591` draw_tree | File sections with an arrow, a file icon, the path (folder dim, name bright), Copy and Open, "+17"; stacked or split; the file tree beside. | as F68 | missing | M |
-| F70 | Diff highlight | `gui/app_diff_ts.odin` [333] | Syntax colours on the added and context rows. | G03 | missing (spans ✓ for items) | M |
-| F71 | Diff selection to prompt | `gui/app_diff_sel.odin` [326] | The number column picks lines; they go to the prompt as a token; a sent message shows them as chips with a hover card. | `turn/start` ✓ | missing | M |
-| F72 | Diff text select, copy | `gui/app_diff_text.odin` [205] | Drag over code, double and triple click, ⌘C. | none | missing | S |
-| F73 | Diff find | `gui/app_diff_find.odin` [188] | ⌘F in the diff: a bar, hits tinted, Enter and Shift+Enter, Esc. | none | missing | S |
-| F74 | Worker diff | `gui/app_worker_diff.odin` [168] | A worker's own edits in the diff. | the worker's `file_change` items ✓ | missing | S |
-| F75 | Branch picker, commits source | `gui/app_branches.odin` [314], `gui/app_commits.odin` [437] | Excluded, user decision: switch, create branch, commit lists, cherry-pick. The base chip stays, read only. | none | excluded | – |
+| F68 | Diff tab header | `gui/app_panel` [708], `gui/app_diff` [1248] | Tab "Diff ×"; header "Changes ▾" (the source: the session, a turn, uncommitted), "main → main ▾" (base, read only), "+238"; toolbar: refresh, collapse or expand all, unified or split, wrap, whitespace, tree. | session source: `file_change` ✓, `files/history` ✓; uncommitted and base: G01, G02 | missing | M |
+| F69 | Diff file list | `gui/app_diff:838` draw_section, `gui/app_panel:591` draw_tree | File sections with an arrow, a file icon, the path (folder dim, name bright), Copy and Open, "+17"; stacked or split; the file tree beside. | as F68 | missing | M |
+| F70 | Diff highlight | `gui/app_diff_ts` [333] | Syntax colours on the added and context rows. | G03 | missing (spans ✓ for items) | M |
+| F71 | Diff selection to prompt | `gui/app_diff_sel` [326] | The number column picks lines; they go to the prompt as a token; a sent message shows them as chips with a hover card. | `turn/start` ✓ | missing | M |
+| F72 | Diff text select, copy | `gui/app_diff_text` [205] | Drag over code, double and triple click, ⌘C. | none | missing | S |
+| F73 | Diff find | `gui/app_diff_find` [188] | ⌘F in the diff: a bar, hits tinted, Enter and Shift+Enter, Esc. | none | missing | S |
+| F74 | Worker diff | `gui/app_worker_diff` [168] | A worker's own edits in the diff. | the worker's `file_change` items ✓ | missing | S |
+| F75 | Branch picker, commits source | `gui/app_branches` [314], `gui/app_commits` [437] | Excluded, user decision: switch, create branch, commit lists, cherry-pick. The base chip stays, read only. | none | excluded | – |
 
 ### Git and jj (excluded, user decision 1)
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F76 | Git panel and tabs | `gui/app_git_panel.odin` [504], `gui/app_git_tabs.odin` [1666], `gui/app_git.odin` [448] | Status, Files, Branches, Commits, Stash, Fetch, Pull, Push, agent actions. | none | excluded | – |
-| F77 | Stage, jj | `gui/app_stage.odin` [607], `gui/app_jj.odin` [124], `gui/app_worker_git.odin` [129] | Stage hunks and lines; jj changes. | none | excluded | – |
-| F78 | Pull requests, GitHub page | `gui/app_pr.odin` [792] | The branch's pull request and the repo's list. | none | excluded | – |
+| F76 | Git panel and tabs | `gui/app_git_panel` [504], `gui/app_git_tabs` [1666], `gui/app_git` [448] | Status, Files, Branches, Commits, Stash, Fetch, Pull, Push, agent actions. | none | excluded | – |
+| F77 | Stage, jj | `gui/app_stage` [607], `gui/app_jj` [124], `gui/app_worker_git` [129] | Stage hunks and lines; jj changes. | none | excluded | – |
+| F78 | Pull requests, GitHub page | `gui/app_pr` [792] | The branch's pull request and the repo's list. | none | excluded | – |
 
 ### Workers and plans
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F79 | Worker view | `gui/app_workers.odin:594` worker_view_enter [936], `gui/app_statusrow.odin:86` draw_worker_status_row | A worker's timeline in its tab, "Runs on its own", its own status row. | `session/subscribe` ✓ | missing | M |
-| F80 | Worker actions | `gui/app_worker_model.odin` [238], `gui/app_workers_dismiss_test.odin` | Cancel, pause, resume, discard, dismiss, change model. | `workers/*` ✓, `settings/write` ✓ | missing (`workers/cancel` in `ui/app/link.zig`) | M |
-| F81 | Worker refs and activity | `gui/app_worker_refs.odin` [278], `gui/app_worker_poll.odin` [314], `gui/app_activity.odin` [108] | Worker chips in the timeline; what each worker does now. | G06 | missing | S |
-| F82 | Agent cards | `gui/app_turn_card.odin`, shot `human_agent_cards-*` | Oracle, worker and supervisor cards. | `worker` items ✓ | missing | S |
-| F83 | Cleanup panel | `gui/app_cleanup.odin:220` [331] | Workers whose cleanup waits: Keep files, Retry cleanup, Discard changes. | `workers/discard` ✓; keep and retry: G19 | missing | M |
-| F84 | Plan tab and /plan | `gui/app_plan.odin` [349], `gui/app_plan_progress.odin` [89] | The project's plans, their steps and who runs them; /plan shows the plan in the chat. | G07 | missing | M |
-| F85 | Plan popup | `gui/app_plan_popup.odin` [454] | A card with one row per step; a hover card with the rest. | G07 | missing | M |
+| F79 | Worker view | `gui/app_workers:594` worker_view_enter [936], `gui/app_statusrow:86` draw_worker_status_row | A worker's timeline in its tab, "Runs on its own", its own status row. | `session/subscribe` ✓ | missing | M |
+| F80 | Worker actions | `gui/app_worker_model` [238], `gui/app_workers_dismiss_test` | Cancel, pause, resume, discard, dismiss, change model. | `workers/*` ✓, `settings/write` ✓ | missing (`workers/cancel` in `ui/app/link.zig`) | M |
+| F81 | Worker refs and activity | `gui/app_worker_refs` [278], `gui/app_worker_poll` [314], `gui/app_activity` [108] | Worker chips in the timeline; what each worker does now. | G06 | missing | S |
+| F82 | Agent cards | `gui/app_turn_card`, shot `human_agent_cards-*` | Oracle, worker and supervisor cards. | `worker` items ✓ | missing | S |
+| F83 | Cleanup panel | `gui/app_cleanup:220` [331] | Workers whose cleanup waits: Keep files, Retry cleanup, Discard changes. | `workers/discard` ✓; keep and retry: G19 | missing | M |
+| F84 | Plan tab and /plan | `gui/app_plan` [349], `gui/app_plan_progress` [89] | The project's plans, their steps and who runs them; /plan shows the plan in the chat. | G07 | missing | M |
+| F85 | Plan popup | `gui/app_plan_popup` [454] | A card with one row per step; a hover card with the rest. | G07 | missing | M |
 
 ### Images, mic, find, files, terminal
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F86 | Attach images | `gui/app_attach.odin` [314] | Paperclip, drop, paste: image chips above the text; queued rows keep their images. | `turn/start` `input.images` ✓ | missing | M |
-| F87 | Images in chat | `gui/app_images.odin:612` [692], `gui/app_img_load.odin` [178] | Right click an image: small under its line, or big in a tab (wheel zooms, drag pans). | image bytes: G05 | missing | M |
-| F88 | Mic | `gui/app_mic.odin` [371], `gui/app_settings_mic.odin` [137] | Dictation with a local model; ⌘⇧D push to talk; level and partial text. | none (client side) | missing | L |
-| F89 | Find in timeline | `gui/app_find.odin` [344] | ⌘F: a bar over the timeline; hits in messages and tool outputs. | none | missing | M |
-| F90 | Files view | `gui/app_files.odin` [859] | The project's tree (read only) and a tab per opened file. | G04, G05, G03 | missing | M |
-| F91 | Terminal | `gui/app_term.odin` [461] | A login shell per tab. | G11 | missing | L |
+| F86 | Attach images | `gui/app_attach` [314] | Paperclip, drop, paste: image chips above the text; queued rows keep their images. | `turn/start` `input.images` ✓ | missing | M |
+| F87 | Images in chat | `gui/app_images:612` [692], `gui/app_img_load` [178] | Right click an image: small under its line, or big in a tab (wheel zooms, drag pans). | image bytes: G05 | missing | M |
+| F88 | Mic | `gui/app_mic` [371], `gui/app_settings_mic` [137] | Dictation with a local model; ⌘⇧D push to talk; level and partial text. | none (client side) | missing | L |
+| F89 | Find in timeline | `gui/app_find` [344] | ⌘F: a bar over the timeline; hits in messages and tool outputs. | none | missing | M |
+| F90 | Files view | `gui/app_files` [859] | The project's tree (read only) and a tab per opened file. | G04, G05, G03 | missing | M |
+| F91 | Terminal | `gui/app_term` [461] | A login shell per tab. | G11 | missing | L |
 
 ### Status row, usage and toasts
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F92 | Status row | `gui/app_statusrow.odin:382` draw_status_row [734] | From a format string: spinner, context ring "13% · 132k/1M", "↑4.5k ↓1.1M", "$1.67", "…"; right: "wk" quota bar and "61%". | `session/stats` ✓, `stats.updated` ✓; quota: G10 | partial: `ui/app/status.zig` (spinner, model, mode, tokens, cost) | M |
-| F93 | Context popover | `gui/app_ctxmeter.odin:49` [122] | Click the ring: tokens, cost, Compact. | `context/compact` ✓ | missing | S |
-| F94 | `…` menu, payload | `gui/app_payload.odin:44` [126] | The last request's segments in K tokens. | `x-ymir/payload` ✓ | missing | S |
-| F95 | Usage popup | `gui/app_usage.odin:413` [524] | The plan's 5 h and weekly use, reset times. | G10 | missing | S |
-| F96 | Skills dropdown | `gui/app_queue.odin:576` draw_skills_popup | The skills in force; turn one on or off. | `commands/list` ✓; on or off: G16 | missing | S |
-| F97 | Spend alerts | `gui/app_spend_watch.odin` [85] | A toast when a run loses its cache or a worker costs far more. | `x-ymir/usage` event ✓ | missing | S |
-| F98 | Toasts | `gui/app_toasts.odin:167` [250] | A stack bottom right; errors with Copy and ✕; undo for a reversible action; Recent errors. | none | missing (`ui/ymui/layer.zig` has layers) | S |
-| F99 | Disk toast | `gui/app_disk.odin` [200], `gui/app_scratch.odin` [77] | "Only 19.5 GB left on the disk · See what takes it ×". | G18 | missing | S |
+| F92 | Status row | `gui/app_statusrow:382` draw_status_row [734] | From a format string: spinner, context ring "13% · 132k/1M", "↑4.5k ↓1.1M", "$1.67", "…"; right: "wk" quota bar and "61%". | `session/stats` ✓, `stats.updated` ✓; quota: G10 | partial: `ui/app/status.zig` (spinner, model, mode, tokens, cost) | M |
+| F93 | Context popover | `gui/app_ctxmeter:49` [122] | Click the ring: tokens, cost, Compact. | `context/compact` ✓ | missing | S |
+| F94 | `…` menu, payload | `gui/app_payload:44` [126] | The last request's segments in K tokens. | `x-ymir/payload` ✓ | missing | S |
+| F95 | Usage popup | `gui/app_usage:413` [524] | The plan's 5 h and weekly use, reset times. | G10 | missing | S |
+| F96 | Skills dropdown | `gui/app_queue:576` draw_skills_popup | The skills in force; turn one on or off. | `commands/list` ✓; on or off: G16 | missing | S |
+| F97 | Spend alerts | `gui/app_spend_watch` [85] | A toast when a run loses its cache or a worker costs far more. | `x-ymir/usage` event ✓ | missing | S |
+| F98 | Toasts | `gui/app_toasts:167` [250] | A stack bottom right; errors with Copy and ✕; undo for a reversible action; Recent errors. | none | missing (`ui/ymui/layer.zig` has layers) | S |
+| F99 | Disk toast | `gui/app_disk` [200], `gui/app_scratch` [77] | "Only 19.5 GB left on the disk · See what takes it ×". | G18 | missing | S |
 
 ### Settings (user decision 2: the whole window)
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F100 | Settings screen | `gui/app_settings.odin` [720], `gui/app_settings_nav.odin` [535] | User decision: the whole window. Gear bottom left or ⌘,; Close or Esc goes back. Nav at the left with "Search settings /"; rows: title, description, control, ↺ when not the default. | `settings/schema` ✓, `settings/read` ✓ (layers), `settings/write` ✓ | missing (settings in the palette only) | L |
-| F101 | General | `gui/app_settings.odin`, `gui/app_search.odin` [153] | Agent (ymir or Claude Code), start folder, prefer codemode, streamed codemode, search tool. | settings ✓ | missing | S |
-| F102 | Appearance | `gui/app_themes.odin` [166], `gui/app_fonts.odin` [151], `gui/app_spacing.odin` | Theme, fonts and sizes, spacing, reduce motion, sync to display. | none (client) | partial: `ui/ymui/themes.zig`, `ui/gui/font.zig`, `ui/gui/settings.zig` | M |
-| F103 | Chat, Status bar, Keyboard | `gui/app_settings.odin`, `gui/app_state.odin` | Chat options; the status row format; the list of keys. | none (client) | missing | S |
-| F104 | Context | `gui/app_context_settings.odin` [54] | When to summarize and how much to keep. | settings ✓ (`context`) | missing | S |
-| F105 | Models | `gui/app_settings_models.odin` [155], `gui/app_model_prices.odin` [105] | The start model (global, project), reopen on own model, fallback; refresh prices. | settings ✓, `model/list` ✓; prices: G24 | missing | S |
-| F106 | Providers | `gui/app_providers.odin` [872] | Add a key, sign in (Claude subscription, others), remove. | G17 | missing | L |
-| F107 | Security | `gui/app_security.odin`, `gui/app_sandbox.odin` | Mode, sandbox, sandbox network and bash per layer. | settings ✓ | missing | S |
-| F108 | Workers | `gui/app_settings_workers.odin` [577], `gui/app_workers_cfg.odin` | Profiles (role → model, fallback), accounts' use, role map. | G23, G10 | missing | M |
-| F109 | Skills | `gui/app_skills.odin` [276], `gui/app_skills_job.odin` [442] | Install from a git link or a folder, check for updates, update, remove. | G16 | missing | M |
-| F110 | Plugins | `gui/app_settings_plugins.odin` [51], `gui/app_plugin_runtime.odin` [270], `gui/app_plugins.odin` [50] | Installed plugins, each with a Sandbox switch; plugin commands. | `x-ymir/plugin/*` ✓; sandbox switch: G20 | missing | S |
-| F111 | Code checks | `gui/app_settings_checks.odin` [44] | Checkers, formatters, language servers. | G21 | missing | S |
-| F112 | GitHub | `gui/app_settings.odin` | Excluded with the pull requests (user decision 1). | none | excluded | – |
-| F113 | Projects | `gui/app_settings.odin`, `gui/app_project_list.odin` | Known projects: pin, hide, forget. | `initialize` ✓; forget: G26 | missing | S |
-| F114 | Storage | `gui/app_storage.odin` [139], `gui/app_disk.odin` | What ymir keeps on disk; drop what it can rebuild; worktrees. | G18 | missing | M |
-| F115 | Voice | `gui/app_settings_mic.odin` | The local speech model and language. | none (client) | missing | S |
-| F116 | Advanced, About | `gui/app_update.odin` [75], `gui/app_settings.odin` | Check for updates, recent errors; versions. | `initialize` ✓; update check: G24 | missing | S |
+| F100 | Settings screen | `gui/app_settings` [720], `gui/app_settings_nav` [535] | User decision: the whole window. Gear bottom left or ⌘,; Close or Esc goes back. Nav at the left with "Search settings /"; rows: title, description, control, ↺ when not the default. | `settings/schema` ✓, `settings/read` ✓ (layers), `settings/write` ✓ | missing (settings in the palette only) | L |
+| F101 | General | `gui/app_settings`, `gui/app_search` [153] | Agent (ymir or Claude Code), start folder, prefer codemode, streamed codemode, search tool. | settings ✓ | missing | S |
+| F102 | Appearance | `gui/app_themes` [166], `gui/app_fonts` [151], `gui/app_spacing` | Theme, fonts and sizes, spacing, reduce motion, sync to display. | none (client) | partial: `ui/ymui/themes.zig`, `ui/gui/font.zig`, `ui/gui/settings.zig` | M |
+| F103 | Chat, Status bar, Keyboard | `gui/app_settings`, `gui/app_state` | Chat options; the status row format; the list of keys. | none (client) | missing | S |
+| F104 | Context | `gui/app_context_settings` [54] | When to summarize and how much to keep. | settings ✓ (`context`) | missing | S |
+| F105 | Models | `gui/app_settings_models` [155], `gui/app_model_prices` [105] | The start model (global, project), reopen on own model, fallback; refresh prices. | settings ✓, `model/list` ✓; prices: G24 | missing | S |
+| F106 | Providers | `gui/app_providers` [872] | Add a key, sign in (Claude subscription, others), remove. | G17 | missing | L |
+| F107 | Security | `gui/app_security`, `gui/app_sandbox` | Mode, sandbox, sandbox network and bash per layer. | settings ✓ | missing | S |
+| F108 | Workers | `gui/app_settings_workers` [577], `gui/app_workers_cfg` | Profiles (role → model, fallback), accounts' use, role map. | G23, G10 | missing | M |
+| F109 | Skills | `gui/app_skills` [276], `gui/app_skills_job` [442] | Install from a git link or a folder, check for updates, update, remove. | G16 | missing | M |
+| F110 | Plugins | `gui/app_settings_plugins` [51], `gui/app_plugin_runtime` [270], `gui/app_plugins` [50] | Installed plugins, each with a Sandbox switch; plugin commands. | `x-ymir/plugin/*` ✓; sandbox switch: G20 | missing | S |
+| F111 | Code checks | `gui/app_settings_checks` [44] | Checkers, formatters, language servers. | G21 | missing | S |
+| F112 | GitHub | `gui/app_settings` | Excluded with the pull requests (user decision 1). | none | excluded | – |
+| F113 | Projects | `gui/app_settings`, `gui/app_project_list` | Known projects: pin, hide, forget. | `initialize` ✓; forget: G26 | missing | S |
+| F114 | Storage | `gui/app_storage` [139], `gui/app_disk` | What ymir keeps on disk; drop what it can rebuild; worktrees. | G18 | missing | M |
+| F115 | Voice | `gui/app_settings_mic` | The local speech model and language. | none (client) | missing | S |
+| F116 | Advanced, About | `gui/app_update` [75], `gui/app_settings` | Check for updates, recent errors; versions. | `initialize` ✓; update check: G24 | missing | S |
 
 ### Input, look and tools
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F117 | Keys | `gui/app_state.odin`, `gui/main.odin` | ⌘K, ⌘,, ⌘B, ⌘D, ⌘\\, ⌘F, ⌘W, ⌘O, ⌘N, ⌘⇧N, ⌘⇧[, ⌘⇧], ⌘⇧R, ⌘⇧D, ⇧Esc, Ctrl+Tab. | none | partial: `ui/app/app.zig` command_of | M |
-| F118 | Timeline selection | `gui/app_select.odin` [593] | Drag over messages, double click a word, triple click a paragraph, ⌘C, Esc; right click: Copy, Cite. | none | partial: row select, composer selection (`ui/app/pointer_test.zig`) | M |
-| F119 | Popups and focus | `gui/app_popups.odin` [146], `ui/input_layers.odin` [288], `ui/menu.odin` [76], `ui/tooltip.odin` [47] | One registry of menus and modals, Esc rules, keyboard in menus, tooltips, the focus ring after Tab. | none | partial: `ui/ymui/layer.zig`, `ui/ymui/focus.zig` | S |
-| F120 | Themes | `gui/app_themes.odin`, `themes/` | Built-in themes and the user's theme files, reloaded on change. | none | partial: `ui/ymui/themes.zig` (built-in only) | S |
-| F121 | Fonts | `gui/app_fonts.odin`, `ui/rich.odin` [124], `ui/segment.odin` [58] | System families, fallback for CJK and symbols, file-type icons. | none | partial: `ui/gui/font.zig` (bundled fonts) | M |
-| F122 | Headless driver | `gui/app_headless.odin` [1503], `gui/app_serve.odin` [179], `gui/app_headless_host.odin` [425] | A script plays the user and the agent and takes shots; `--serve` and `--ctl`. | none | partial: `--fixture`, `--capture` in `ui/gui/main.zig` | L |
-| F123 | Bench, frame checks | `gui/app_bench.odin` [321], `gui/app_blit_check.odin` [94], `gui/app_input.odin` [386], `gui/app_audit.odin` [110], `gui/app_tl_ring.odin` [46] | Scroll bench, blit check, frame reasons (F1), centring audit, timeline ring log. | none | partial: `--metrics`, `ui/gui/frame_stats.zig` | M |
-| F124 | Profiler | `gui/app_profiler.odin:457` [1238] | A modal: the session's numbers, a strip of turns, a timeline with zoom and pan, plans on top. | G25 | missing | L |
-| F125 | Memory, wake | `gui/app_memory.odin` [43], `gui/wake_sdl.odin` [18] | Return freed memory; worker threads wake the loop. | none | partial: `ui/gui/window.zig` (host watch) | S |
-| F126 | CLI modes | `gui/app_cleanup_cli.odin` [68], `gui/app_spend.odin` [33] | `--cleanup`, `--spend`, `-p`. | none | not GUI: `ymir-server` and `ui/tui/oneshot.zig` | – |
+| F117 | Keys | `gui/app_state`, `gui/main` | ⌘K, ⌘,, ⌘B, ⌘D, ⌘\\, ⌘F, ⌘W, ⌘O, ⌘N, ⌘⇧N, ⌘⇧[, ⌘⇧], ⌘⇧R, ⌘⇧D, ⇧Esc, Ctrl+Tab. | none | partial: `ui/app/app.zig` command_of | M |
+| F118 | Timeline selection | `gui/app_select` [593] | Drag over messages, double click a word, triple click a paragraph, ⌘C, Esc; right click: Copy, Cite. | none | partial: row select, composer selection (`ui/app/pointer_test.zig`) | M |
+| F119 | Popups and focus | `gui/app_popups` [146], `ui/input_layers` [288], `ui/menu` [76], `ui/tooltip` [47] | One registry of menus and modals, Esc rules, keyboard in menus, tooltips, the focus ring after Tab. | none | partial: `ui/ymui/layer.zig`, `ui/ymui/focus.zig` | S |
+| F120 | Themes | `gui/app_themes`, `themes/` | Built-in themes and the user's theme files, reloaded on change. | none | partial: `ui/ymui/themes.zig` (built-in only) | S |
+| F121 | Fonts | `gui/app_fonts`, `ui/rich` [124], `ui/segment` [58] | System families, fallback for CJK and symbols, file-type icons. | none | partial: `ui/gui/font.zig` (bundled fonts) | M |
+| F122 | Headless driver | `gui/app_headless` [1503], `gui/app_serve` [179], `gui/app_headless_host` [425] | A script plays the user and the agent and takes shots; `--serve` and `--ctl`. | none | partial: `--fixture`, `--capture` in `ui/gui/main.zig` | L |
+| F123 | Bench, frame checks | `gui/app_bench` [321], `gui/app_blit_check` [94], `gui/app_input` [386], `gui/app_audit` [110], `gui/app_tl_ring` [46] | Scroll bench, blit check, frame reasons (F1), centring audit, timeline ring log. | none | partial: `--metrics`, `ui/gui/frame_stats.zig` | M |
+| F124 | Profiler | `gui/app_profiler:457` [1238] | A modal: the session's numbers, a strip of turns, a timeline with zoom and pan, plans on top. | G25 | missing | L |
+| F125 | Memory, wake | `gui/app_memory` [43], `gui/wake_sdl` [18] | Return freed memory; worker threads wake the loop. | none | partial: `ui/gui/window.zig` (host watch) | S |
+| F126 | CLI modes | `gui/app_cleanup_cli` [68], `gui/app_spend` [33] | `--cleanup`, `--spend`, `-p`. | none | not GUI: `ymir-server` and `ui/tui/oneshot.zig` | – |
 
 ## 2. Visual targets
 
@@ -254,7 +255,7 @@ env -i PATH=... HOME=/tmp/yg/home YMIR_STATE_DIR=/tmp/yg/state TZ=UTC \
 - A private HOME and state folder under `/tmp/yg`, no inherited `YMIR_*` variable. The agent is
   the scripted fake inside the app: no host socket, no provider, no tokens. `/tmp/yg` is deleted.
 - The repo is a new git repository: two commits, branch `feat` checked out, an edit of
-  `src/main.odin` and a new `notes.txt`.
+  `src/main` and a new `notes.txt`.
 - The window is 1400×900 points at density 2 (2800×1800 pixels), the GPU renderer offscreen.
 - The shots are in `.ymir/local/runs/yw_7d8d3e05bc02c5ac/ref-shots/` of the main checkout (not in
   git). I checked each by its size and the texts the app drew (`dump`), not by eye.
@@ -317,13 +318,13 @@ with tokens up and down and cost, a quota, a diff file list and a toast.
 
 | Part | Deliverable | Reference | Zig | Needs | Check |
 |---|---|---|---|---|---|
-| 1a | Frame: three cards, title strip with the centred breadcrumb (`project › session › Main ⋯`), the two pane toggles, ⌘B and ⌘D, the narrow rules | F01 F02 F03 F04 (static), `gui/app_layout.odin` | `ui/app/app.zig`, `ui/gui/window.zig`, `ui/gui/main.zig` (fixture format) | none | test "app frame: three cards, breadcrumb and toggles"; golden `app_frame_1400x900_s2.png` beside `04`, `27`, `28` (M) |
-| 1b | Sidebar: Search field and its three icons, Pinned, project groups with branch and "Show N more", session rows with icon, ellipsis and age, the open row's worker tree (count, status square, name, age, coloured state line, `+N −M`), gear bottom left | F13 to F17, `gui/app_sidebar.odin` | `ui/app/sidebar.zig` | fixture; live: G01 (branch), G06 | test "sidebar: sections, rows and worker tree"; golden `sidebar_1400x900_s2.png` (M) |
-| 1c | Center chrome: the tab strip (Main, `+`, a pinned worker tab with its square icon and ×), the right-aligned user bubble, the working line, the "Scroll to end" pill | F08 (static), F30, F34, F29 | `ui/app/timeline_view.zig`, new `ui/app/tabs.zig` | none | test "center: tabs, bubble and working line" (M) |
+| 1a | Frame: three cards, title strip with the centred breadcrumb (`project › session › Main ⋯`), the two pane toggles, ⌘B and ⌘D, the narrow rules | F01 F02 F03 F04 (static), `gui/app_layout` | `ui/app/app.zig`, `ui/gui/window.zig`, `ui/gui/main.zig` (fixture format) | none | test "app frame: three cards, breadcrumb and toggles"; golden `app_frame_1400x900_s2.png` beside `04`, `27`, `28` (M) |
+| 1b | Sidebar: Search field and its three icons, Pinned, project groups with branch and "Show N more", session rows with icon, ellipsis and age, the open row's worker tree (count, status square, name, age, coloured state line, `+N −M`), gear bottom left | F13 to F17, `gui/app_sidebar` | `ui/app/sidebar.zig` | fixture; live: G01 (branch), G06 | test "sidebar: sections, rows and worker tree"; golden `sidebar_1400x900_s2.png` (M) |
+| 1c | Center chrome: the tab strip (Main, `+`, a pinned worker tab with its square icon and ×), the right-aligned user bubble, the working line, the "Scroll to end" pill | F08 (static), F30, F34, F29 | `ui/app/timeline_view.zig`, new ui/app/tabs.zig | none | test "center: tabs, bubble and working line" (M) |
 | 1d | Markdown: numbered and bullet lists, bold and italic, inline code chips, tables, quotes, the code block header with its language | F31 | `ui/app/markdown.zig`, `ui/app/timeline_view.zig` | none | test "markdown: lists, chips, tables, quotes" (M) |
 | 1e | Work folds and tool rows: the "Show Work · N tools · N retained calls · N running shown" row, a tool icon and verb per state, ✗ and `exit N`, "Script <first line> … +N lines", nested "•" rows | F35 F36 F38 | `ui/app/timeline_view.zig`, `ui/client/timeline.zig` | none | test "timeline: show work fold and script rows"; golden beside `05` (M) |
 | 1f | Status row and prompt box: spinner, ring "13% · 132k/1M", "↑ ↓", cost, `…`, the "wk" quota bar; the rounded prompt card with the focus border and its footer chips (paperclip, model · thinking ▾, access chip: the mode, plus "· sandbox" only when the sandbox is on (user decision 4), mic, round send or stop) | F92 F47 F48 | `ui/app/status.zig`, `ui/app/composer.zig` | fixture; live quota: G10 | test "status row and prompt footer"; golden beside `02` (M) |
-| 1g | Right pane shell and toasts: tab "Diff ×", `+`, expand; "Changes ▾", "main → main ▾", "+238", the toolbar icons; file rows (arrow, file icon, dim folder, bright name, Copy, Open, `+N`); the toast stack with the disk toast | F11 (one pane), F68 F69 (static), F98 F99 | new `ui/app/diff_view.zig`, new `ui/app/toasts.zig` | fixture | test "right pane: diff header, file rows and a toast"; golden of the whole first screen beside the user's screenshot and `04` (M) |
+| 1g | Right pane shell and toasts: tab "Diff ×", `+`, expand; "Changes ▾", "main → main ▾", "+238", the toolbar icons; file rows (arrow, file icon, dim folder, bright name, Copy, Open, `+N`); the toast stack with the disk toast | F11 (one pane), F68 F69 (static), F98 F99 | new ui/app/diff_view.zig, new ui/app/toasts.zig | fixture | test "right pane: diff header, file rows and a toast"; golden of the whole first screen beside the user's screenshot and `04` (M) |
 
 ### Then, the rest of the first minute
 
@@ -332,8 +333,8 @@ with tokens up and down and cost, a quota, a diff file list and a toast.
 | 2 | Footer menus: model (providers, thinking band), access (mode and sandbox; no profile menu: user decision 4); breadcrumb menus | F49 F50 F04, `16` `18` | `ui/app/composer.zig`, `ui/app/palette.zig` (lists) | none | test "footer menus write the setting" | M |
 | 3 | Trigger popups above the caret: `/` commands, `$` skills, `@` files with the same look; `@` chips | F58 F60 F61, part of F59, `06` | `ui/app/palette.zig`, `ui/app/finder.zig` | none | test "trigger popups: slash, dollar, at" | M |
 | 4 | ⌘K palette: sessions by title or project, then the actions with their keys | F62, `07` | `ui/app/palette.zig` | none | test "command palette: sessions and actions" | M |
-| 5a | Full-window settings screen (user decision): nav with search, row kinds (switch, choice, number, text, ↺), Close, Esc, ⌘, | F100, `08` | new `ui/app/settings_view.zig`, `ui/app/schema.zig` | none | test "settings: full window, nav and rows"; golden beside `08` | M |
-| 5b | Settings pages from the schema: General, Context, Security, Models, Chat, Status bar, Keyboard | F101 F103 F104 F105 F107 | `ui/app/settings_view.zig` | G24 for prices (late) | test "settings pages list their keys" | M |
+| 5a | Full-window settings screen (user decision): nav with search, row kinds (switch, choice, number, text, ↺), Close, Esc, ⌘, | F100, `08` | new ui/app/settings_view.zig, `ui/app/schema.zig` | none | test "settings: full window, nav and rows"; golden beside `08` | M |
+| 5b | Settings pages from the schema: General, Context, Security, Models, Chat, Status bar, Keyboard | F101 F103 F104 F105 F107 | ui/app/settings_view.zig | G24 for prices (late) | test "settings pages list their keys" | M |
 | 5c | Appearance: theme picker with preview, font sizes, spacing, reduce motion | F102 F120 | `ui/ymui/themes.zig`, `ui/gui/settings.zig` | none | test "appearance writes the display settings" | M |
 | 6a | Typing: per-session drafts, history, field menu, big paste token, IME, undo | F47 F52 F53 (paste) | `ui/app/composer.zig`, `ui/ymui/text_input.zig` | none | test "composer: drafts, field menu, paste token" | M |
 | 6b | Focus and selection: Tab order through the new panes, focus ring, timeline drag selection, double and triple click, ⌘C, Cite | F118 F119 | `ui/app/app.zig`, `ui/ymui/focus.zig` | none | test "timeline selection and copy" | M |
@@ -344,39 +345,39 @@ with tokens up and down and cost, a quota, a diff file list and a toast.
 |---|---|---|---|---|---|---|
 | 7 | Many open sessions: one subscription each, instant switch, ⌘⇧[ ⌘⇧], unread dots, unseen divider | F22 F21 | `ui/app/link.zig`, `ui/client/client.zig` | none | test "two sessions stay subscribed" (host fixture, `ui/app/host_test.zig`) | M |
 | 8 | Sidebar menus, end session, export, pin and hide | F18 F20 F24 F14 | `ui/app/sidebar.zig` | G13 G14 G15 | test "session menu actions" | M |
-| 9 | Center tabs model (user decision): Main permanent, `+` menu, worker preview tab on click, pin, ⌘W, Ctrl+Tab, drag reorder | F08 F09 F10, `24` | `ui/app/tabs.zig` | none | test "tabs: preview, pin, close, order" | M |
-| 10 | Split view (user decision): two splits with the same rules, drag a tab into the split, expand and restore | F11 F12 | `ui/app/tabs.zig`, `ui/app/app.zig` | slice 9 | test "split: drag a tab across" | M |
+| 9 | Center tabs model (user decision): Main permanent, `+` menu, worker preview tab on click, pin, ⌘W, Ctrl+Tab, drag reorder | F08 F09 F10, `24` | ui/app/tabs.zig | none | test "tabs: preview, pin, close, order" | M |
+| 10 | Split view (user decision): two splits with the same rules, drag a tab into the split, expand and restore | F11 F12 | ui/app/tabs.zig, `ui/app/app.zig` | slice 9 | test "split: drag a tab across" | M |
 | 11 | Worker view and actions: the worker's timeline in its tab, its status row, cancel, pause, resume, discard, change model; live worker tree | F79 F80 F81 F17 (live), `25` | `ui/app/link.zig`, `ui/app/sidebar.zig` | G06 | test "worker tab subscribes and acts" | M |
-| 12 | Diff of the session: sections from `file_change` items and `files/history`, stacked and split, tree, collapse, wrap, whitespace | F68 F69 F74 | `ui/app/diff_view.zig` | none | test "diff: session source, split and tree" | M |
-| 13 | Diff of the tree: uncommitted and base sources, base chip read only | F68 | `ui/app/diff_view.zig` | G01 G02 | test "diff: uncommitted source" (host fixture) | M |
-| 14 | Diff highlight, find, select and copy, sideways scroll | F70 F72 F73 F43 | `ui/app/diff_view.zig` | G03 | test "diff: spans, find, copy" | M |
-| 15 | Diff selection to prompt: line pick, token, chips in a sent message, hover card | F71 F53 | `ui/app/diff_view.zig`, `ui/app/composer.zig` | none | test "diff lines become a prompt token" | M |
+| 12 | Diff of the session: sections from `file_change` items and `files/history`, stacked and split, tree, collapse, wrap, whitespace | F68 F69 F74 | ui/app/diff_view.zig | none | test "diff: session source, split and tree" | M |
+| 13 | Diff of the tree: uncommitted and base sources, base chip read only | F68 | ui/app/diff_view.zig | G01 G02 | test "diff: uncommitted source" (host fixture) | M |
+| 14 | Diff highlight, find, select and copy, sideways scroll | F70 F72 F73 F43 | ui/app/diff_view.zig | G03 | test "diff: spans, find, copy" | M |
+| 15 | Diff selection to prompt: line pick, token, chips in a sent message, hover card | F71 F53 | ui/app/diff_view.zig, `ui/app/composer.zig` | none | test "diff lines become a prompt token" | M |
 | 16 | Turn card, tool groups, thinking row, extra rows, notices, agent exit | F40 F37 F33 F41 F42 F45 | `ui/app/timeline_view.zig` | none | test "timeline: turn card and groups" | M |
 | 17 | Queue rows and steer; held mail Continue; trust button | F54 F55 F56 F28 | `ui/app/timeline_view.zig`, `ui/app/status.zig` | G08 G27 | test "queue rows edit and cancel" | M |
 | 18 | ask_user card (questions, Other, refs chips), dialogs and approval restyle, worker bar | F63 to F66, `22` `23` | `ui/app/card.zig` | none | test "ask card: two questions and other" | M |
-| 19 | Toasts: errors with Copy, undo, recent errors; spend and disk toasts | F98 F97 F99 | `ui/app/toasts.zig` | G18 for the disk toast | test "toasts: stack, copy, undo" | S |
+| 19 | Toasts: errors with Copy, undo, recent errors; spend and disk toasts | F98 F97 F99 | ui/app/toasts.zig | G18 for the disk toast | test "toasts: stack, copy, undo" | S |
 | 20 | Status row details: context popover with Compact, `…` menu with payload, usage popup, skills dropdown | F93 F94 F95 F96, `20` | `ui/app/status.zig` | G10 G16 | test "status popovers" | M |
 | 21a | Attach images: paperclip, drop, paste, chips, queued images | F86 | `ui/app/composer.zig`, `ui/gui/input.zig` | none | test "attach images go in turn/start" | M |
-| 21b | Images in chat: inline and in a tab, zoom and pan | F87 | new `ui/app/image_view.zig`, `ui/gui/paint.zig` | G05 | test "image tab zooms" | M |
+| 21b | Images in chat: inline and in a tab, zoom and pan | F87 | new ui/app/image_view.zig, `ui/gui/paint.zig` | G05 | test "image tab zooms" | M |
 | 22 | Find in timeline | F89, `21` | `ui/app/timeline_view.zig` | none | test "find: hits and next" | M |
-| 23 | Files view: tree and file tab with highlight | F90, `12` | new `ui/app/files_view.zig` | G04 G05 G03 | test "files: tree and viewer" | M |
-| 24 | Plan tab, /plan, plan popup | F84 F85, `13` `26` | new `ui/app/plan_view.zig` | G07 | test "plan view lists steps" | M |
+| 23 | Files view: tree and file tab with highlight | F90, `12` | new ui/app/files_view.zig | G04 G05 G03 | test "files: tree and viewer" | M |
+| 24 | Plan tab, /plan, plan popup | F84 F85, `13` `26` | new ui/app/plan_view.zig | G07 | test "plan view lists steps" | M |
 | 25 | Oracle row and agent cards | F67 F82 | `ui/app/timeline_view.zig` | G09 | test "oracle row" | M |
-| 26 | /btw side chat in a tab | F25 | `ui/app/tabs.zig` | slice 9 | test "btw forks into a tab" | S |
-| 27a | Providers page | F106 | `ui/app/settings_view.zig` | G17 | test "providers page adds a key" | M |
-| 27b | Skills and Plugins pages, skills on or off | F109 F110 F96 | `ui/app/settings_view.zig` | G16 G20 | test "skills page" | M |
-| 27c | Workers profiles, Code checks, Projects, Advanced, About | F108 F111 F113 F116 | `ui/app/settings_view.zig` | G21 G23 G24 G26 | test "settings: workers and checks pages" | M |
-| 27d | Storage page and cleanup panel | F114 F83 | `ui/app/settings_view.zig` | G18 G19 | test "storage and cleanup" | M |
-| 28a | Terminal model: a VT grid fed by pty output | F91 | new `ui/app/terminal.zig` | G11 | test "terminal grid from output" | M |
-| 28b | Terminal tab: keys, resize, scrollback | F91, `15` | `ui/app/terminal.zig` | 28a | test "terminal tab writes keys" | M |
+| 26 | /btw side chat in a tab | F25 | ui/app/tabs.zig | slice 9 | test "btw forks into a tab" | S |
+| 27a | Providers page | F106 | ui/app/settings_view.zig | G17 | test "providers page adds a key" | M |
+| 27b | Skills and Plugins pages, skills on or off | F109 F110 F96 | ui/app/settings_view.zig | G16 G20 | test "skills page" | M |
+| 27c | Workers profiles, Code checks, Projects, Advanced, About | F108 F111 F113 F116 | ui/app/settings_view.zig | G21 G23 G24 G26 | test "settings: workers and checks pages" | M |
+| 27d | Storage page and cleanup panel | F114 F83 | ui/app/settings_view.zig | G18 G19 | test "storage and cleanup" | M |
+| 28a | Terminal model: a VT grid fed by pty output | F91 | new ui/app/terminal.zig | G11 | test "terminal grid from output" | M |
+| 28b | Terminal tab: keys, resize, scrollback | F91, `15` | ui/app/terminal.zig | 28a | test "terminal tab writes keys" | M |
 | 29 | Minimap rail | F44 | `ui/app/timeline_view.zig` | none | test "rail strips and jump" | M |
 | 30 | Quit dialog, stale host strip, continuation, `-c` | F27 F06 F26 | `ui/app/app.zig`, `ui/gui/main.zig` | none | test "quit dialog with live workers" | S |
 | 31 | Headless driver: a script of keys, clicks and waits against a host with the fake provider, with shots | F122 | `ui/gui/main.zig` | none | test "headless script runs and shoots" | L (2 parts) |
 | 32 | Fonts: system families, CJK and symbol fallback | F121 | `ui/gui/font.zig` | none | test "font fallback draws CJK" | M |
-| 33 | Mermaid diagrams | F32 | new `ui/app/mermaid.zig` | none | test "mermaid flowchart layout" | L (2 parts) |
+| 33 | Mermaid diagrams | F32 | new ui/app/mermaid.zig | none | test "mermaid flowchart layout" | L (2 parts) |
 | 34 | Plugin display rows | F46 | `ui/app/timeline_view.zig` | none (confirm the `x-ymir/custom` shape) | test "plugin rows draw" | M |
-| 35 | Profiler modal | F124 | new `ui/app/profiler.zig` | G25 | test "profiler turns strip" | L (2 parts) |
-| 36 | Mic: a local speech engine in a helper process, push to talk, Voice page | F88 F115 | new `ui/gui/mic.zig` | none | test "mic events fill the prompt" | L (2 parts) |
+| 35 | Profiler modal | F124 | new ui/app/profiler.zig | G25 | test "profiler turns strip" | L (2 parts) |
+| 36 | Mic: a local speech engine in a helper process, push to talk, Voice page | F88 F115 | new ui/gui/mic.zig | none | test "mic events fill the prompt" | L (2 parts) |
 | 37 | Bench and frame checks: scroll bench, frame reasons, centring audit | F123 | `ui/gui/frame_stats.zig` | none | test "scroll bench counts frames" | M |
 
 ## 4. Server gaps
@@ -414,9 +415,6 @@ The git and jj views need none: they are excluded.
 | G25 | profiler data: a run's turns and calls on a time line (new `x-ymir/profile`) | F124 | M |
 | G26 | forget a project root (new `x-ymir/projects/forget`) | F113 | S |
 | G27 | the session's trust state and what it did not load, in `session/read` | F56 | S |
-
-Also: the Methods table of [wire.md](wire.md) says the `workers/*` methods are unsupported, but
-`server/src/wire/methods.zig` serves them on the host. The table needs a fix (S).
 
 Not gaps: the mic, the fonts, the themes and the client's own state (pins, hidden projects,
 drafts, layout, tab order) stay in the client; the Zig GUI keeps them in its own state file.
