@@ -10,20 +10,37 @@ fn mark(ctx: *const a.Context, key: []const u8, is_icon: bool) ?Mark {
         const data = ctx.data.items[@backingInt(c.data)];
         if (is_icon) {
             if (!std.mem.eql(u8, @tagName(data.icon), key)) continue;
-        } else if (c.kind != .text or !std.mem.eql(u8, ctx.event_text(c.kind.text.text), key)) continue;
+        } else if (c.kind != .text or !std.mem.eql(u8, ctx.event_text(c.kind.text.text), key)) {
+            continue;
+        }
         return .{ .rect = c.box, .face = @tagName(data.role), .ink = @tagName(data.color) };
     }
     return null;
 }
 
-fn caption(r: *a.Report, ctx: *const a.Context, comptime name: []const u8, label: []const u8, rect: a.Rect, face: []const u8, ink: []const u8) void {
+fn caption(
+    r: *a.Report,
+    ctx: *const a.Context,
+    comptime name: []const u8,
+    label: []const u8,
+    rect: a.Rect,
+    face: []const u8,
+    ink: []const u8,
+) void {
     const m = mark(ctx, label, false);
     r.draw_rect(name ++ ".run", rect, if (m) |v| v.rect else null);
     r.string(name ++ ".face", face, if (m) |v| v.face else "missing");
     r.string(name ++ ".ink", ink, if (m) |v| v.ink else "missing");
 }
 
-fn icon(r: *a.Report, ctx: *const a.Context, comptime name: []const u8, x: f32, y: f32, ink: []const u8) void {
+fn icon(
+    r: *a.Report,
+    ctx: *const a.Context,
+    comptime name: []const u8,
+    x: f32,
+    y: f32,
+    ink: []const u8,
+) void {
     const m = mark(ctx, name, true);
     r.draw_rect(name ++ ".icon", a.box(x, y, 14, 14), if (m) |v| v.rect else null);
     r.string(name ++ ".ink", ink, if (m) |v| v.ink else "missing");
@@ -35,8 +52,12 @@ fn project_folded(ctx: *const a.Context) ?bool {
     for (ctx.commands.items) |c| {
         if (c.kind != .text or c.data == .none or !header.contains(c.box.center())) continue;
         const name = @tagName(ctx.data.items[@backingInt(c.data)].icon);
-        if (std.mem.eql(u8, name, "oct_chevron_right") or std.mem.eql(u8, name, "chevron_right")) return true;
-        if (std.mem.eql(u8, name, "oct_chevron_down") or std.mem.eql(u8, name, "chevron_down")) return false;
+        if (std.mem.eql(u8, name, "oct_chevron_right") or std.mem.eql(u8, name, "chevron_right")) {
+            return true;
+        }
+        if (std.mem.eql(u8, name, "oct_chevron_down") or std.mem.eql(u8, name, "chevron_down")) {
+            return false;
+        }
     }
     return null;
 }
@@ -87,8 +108,15 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     var radius: ?f32 = null;
     var fill: []const u8 = "missing";
     if (row) |b| for (ctx.commands.items) |c| {
-        if (c.z != 0 or c.kind != .rectangle or c.kind.rectangle.color.a == 0 or !std.meta.eql(c.box, b)) continue;
-        fill = if (c.data != .none) @tagName(ctx.data.items[@backingInt(c.data)].color) else "untagged";
+        if (c.z != 0 or
+            c.kind != .rectangle or c.kind.rectangle.color.a == 0 or !std.meta.eql(c.box, b))
+        {
+            continue;
+        }
+        fill = if (c.data != .none)
+            @tagName(ctx.data.items[@backingInt(c.data)].color)
+        else
+            "untagged";
         radius = surfaces.lower_radius(c.kind.rectangle);
     };
     r.string("session.fill", "selection", fill);

@@ -549,7 +549,8 @@ fn add_gui(
     scene_run.addPassthruArgs();
     scene_run.has_side_effects = true;
     scene_run.step.dependOn(&b.addInstallArtifact(scene, .{}).step);
-    b.step("visual_scene", "Capture the real GUI scene (-Dgui -- OUTPUT_DIR)").dependOn(&scene_run.step);
+    b.step("visual_scene", "Capture the real GUI scene (-Dgui -- OUTPUT_DIR)")
+        .dependOn(&scene_run.step);
 
     const main = b.createModule(main_options);
     main.linkLibrary(sdl_host.artifact("SDL3"));

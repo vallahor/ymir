@@ -7,7 +7,10 @@ const Run = struct { rect: a.Rect, role: []const u8, color: []const u8 };
 fn caption(ctx: *const a.Context, name: []const u8) ?Run {
     const pane = a.bounds(ctx, "timeline") orelse return null;
     for (ctx.commands.items) |c| {
-        if (c.z != 0 or c.kind != .text or c.data == .none or !pane.contains(c.box.center())) continue;
+        if (c.z != 0 or
+            c.kind != .text or
+            c.data == .none or
+            !pane.contains(c.box.center())) continue;
         if (!std.mem.eql(u8, ctx.event_text(c.kind.text.text), name)) continue;
         const data = ctx.data.items[@backingInt(c.data)];
         return .{ .rect = c.box, .role = @tagName(data.role), .color = @tagName(data.color) };
@@ -38,7 +41,10 @@ fn timestamp(ctx: *const a.Context) bool {
         if (c.kind != .text or c.data == .none or !band.contains(c.box.center())) continue;
         const s = ctx.event_text(c.kind.text.text);
         if (ctx.data.items[@backingInt(c.data)].role == .small and s.len == 5 and s[2] == ':' and
-            std.ascii.isDigit(s[0]) and std.ascii.isDigit(s[1]) and std.ascii.isDigit(s[3]) and std.ascii.isDigit(s[4])) return true;
+            std.ascii.isDigit(s[0]) and
+            std.ascii.isDigit(s[1]) and
+            std.ascii.isDigit(s[3]) and
+            std.ascii.isDigit(s[4])) return true;
     }
     return false;
 }
@@ -66,10 +72,14 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
             .rectangle => |rect| if (rect.color.a != 0) {
                 radius = @import("surfaces.zig").lower_radius(rect);
             },
-            .border => |edge| if (edge.color.a != 0 and @max(edge.width.top, edge.width.bottom, edge.width.left, edge.width.right) > 0) {
+            .border => |edge| if (edge.color.a != 0 and
+                @max(edge.width.top, edge.width.bottom, edge.width.left, edge.width.right) > 0)
+            {
                 edge_radius = edge.radius;
                 border = @floatFromInt(edge.width.top);
-                uniform = edge.width.top == edge.width.bottom and edge.width.top == edge.width.left and edge.width.top == edge.width.right;
+                uniform = edge.width.top == edge.width.bottom and
+                    edge.width.top == edge.width.left and
+                    edge.width.top == edge.width.right;
             },
             else => {},
         }
@@ -86,13 +96,19 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
         const line = body.?.rect;
         chip_paints = 0;
         for (ctx.commands.items) |c| {
-            if (c.z != 0 or c.box.x <= b.x or c.box.y <= b.y or c.box.x + c.box.width >= b.x + b.width or
-                c.box.y + c.box.height >= b.y + b.height or !line.contains(c.box.center())) continue;
+            if (c.z != 0 or
+                c.box.x <= b.x or
+                c.box.y <= b.y or
+                c.box.x + c.box.width >= b.x + b.width or
+                c.box.y + c.box.height >= b.y + b.height or
+                !line.contains(c.box.center())) continue;
             switch (c.kind) {
                 .rectangle => |v| if (v.color.a != 0) {
                     chip_paints = chip_paints.? + 1;
                 },
-                .border => |v| if (v.color.a != 0 and @max(v.width.top, v.width.bottom, v.width.left, v.width.right) > 0) {
+                .border => |v| if (v.color.a != 0 and
+                    @max(v.width.top, v.width.bottom, v.width.left, v.width.right) > 0)
+                {
                     chip_paints = chip_paints.? + 1;
                 },
                 else => {},
@@ -102,8 +118,18 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     r.number("bubble.plain-prompt-chip-paints", 0, chip_paints, 0);
     r.number("bubble.text-left", 12, if (both) body.?.rect.x - card.?.x else null, 0);
     r.number("bubble.text-top", 8, if (both) body.?.rect.y - card.?.y else null, 0);
-    r.number("bubble.text-bottom", 8, if (both) card.?.y + card.?.height - body.?.rect.y - body.?.rect.height else null, 0.5);
-    r.number("bubble.text-right", 13, if (both) card.?.x + card.?.width - body.?.rect.x - body.?.rect.width else null, 0.5);
+    r.number(
+        "bubble.text-bottom",
+        8,
+        if (both) card.?.y + card.?.height - body.?.rect.y - body.?.rect.height else null,
+        0.5,
+    );
+    r.number(
+        "bubble.text-right",
+        13,
+        if (both) card.?.x + card.?.width - body.?.rect.x - body.?.rect.width else null,
+        0.5,
+    );
     try d.script.press_key(.escape, .{});
     _ = try d.settle(ctx, app);
     const before = caption(ctx, "Let me read it.");
@@ -116,10 +142,19 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     const copy = copy_icon(ctx);
     r.flag("bubble.hover-copy", target != null and copy != null);
     const after = caption(ctx, "Let me read it.");
-    if (before) |b| r.rect("bubble.hover-keeps-next", b.rect, if (target != null and after != null) after.?.rect else null, 0) else r.flag("bubble.hover-keeps-next", false);
+    if (before) |b| r.rect(
+        "bubble.hover-keeps-next",
+        b.rect,
+        if (target != null and after != null) after.?.rect else null,
+        0,
+    ) else r.flag("bubble.hover-keeps-next", false);
     if (copy) |b| {
         try d.script.click(b.center());
         _ = try d.settle(ctx, app);
     }
-    r.string("bubble.copy-result", prompt, if (copy != null) d.clipboard_text() else "missing action");
+    r.string(
+        "bubble.copy-result",
+        prompt,
+        if (copy != null) d.clipboard_text() else "missing action",
+    );
 }

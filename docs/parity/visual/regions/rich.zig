@@ -8,7 +8,10 @@ fn find(ctx: *const a.Context, text: []const u8, ordinal: usize) ?Run {
     const tl = a.bounds(ctx, "timeline") orelse return null;
     var i: usize = 0;
     for (ctx.commands.items) |c| {
-        if (c.z != 0 or c.kind != .text or c.data == .none or !tl.contains(c.box.center())) continue;
+        if (c.z != 0 or
+            c.kind != .text or
+            c.data == .none or
+            !tl.contains(c.box.center())) continue;
         const s = std.mem.trim(u8, ctx.event_text(c.kind.text.text), " ");
         if (!std.mem.eql(u8, s, text)) continue;
         if (i == ordinal) {
@@ -33,16 +36,63 @@ const runs = [_]Expected{
     .{ .name = "paragraph", .text = "The file", .role = "ui", .rect = a.box(284, 312, 48, 22) },
     .{ .name = "one", .text = "one", .role = "bold", .rect = a.box(485, 312, 25, 22) },
     .{ .name = "bullet-1", .text = "•", .role = "ui", .rect = a.box(288, 344, 6, 22) },
-    .{ .name = "bullet-2", .text = "•", .role = "ui", .ordinal = 1, .rect = a.box(288, 369, 6, 22) },
+    .{
+        .name = "bullet-2",
+        .text = "•",
+        .role = "ui",
+        .ordinal = 1,
+        .rect = a.box(288, 369, 6, 22),
+    },
     .{ .name = "bullet-code", .text = "main", .role = "mono", .rect = a.box(313, 344, 32, 20) },
-    .{ .name = "bullet-tail", .text = "prints two lines", .role = "ui", .rect = a.box(350, 344, 101, 22) },
-    .{ .name = "bullet-body", .text = "it has no imports", .role = "ui", .rect = a.box(308, 369, 108, 22) },
+    .{
+        .name = "bullet-tail",
+        .text = "prints two lines",
+        .role = "ui",
+        .rect = a.box(350, 344, 101, 22),
+    },
+    .{
+        .name = "bullet-body",
+        .text = "it has no imports",
+        .role = "ui",
+        .rect = a.box(308, 369, 108, 22),
+    },
     .{ .name = "language", .text = "odin", .role = "small", .rect = a.box(298, 405, 24, 18) },
-    .{ .name = "keyword", .text = "proc", .role = "mono", .code = "keyword", .rect = a.box(362, 428, 32, 20) },
-    .{ .name = "call-1", .text = "println", .role = "mono", .code = "function", .rect = a.box(330, 448, 56, 20) },
-    .{ .name = "literal-1", .text = "\"hello\"", .role = "mono", .code = "string", .rect = a.box(394, 448, 56, 20) },
-    .{ .name = "call-2", .text = "println", .role = "mono", .code = "function", .ordinal = 1, .rect = a.box(330, 468, 56, 20) },
-    .{ .name = "literal-2", .text = "\"world\"", .role = "mono", .code = "string", .rect = a.box(394, 468, 56, 20) },
+    .{
+        .name = "keyword",
+        .text = "proc",
+        .role = "mono",
+        .code = "keyword",
+        .rect = a.box(362, 428, 32, 20),
+    },
+    .{
+        .name = "call-1",
+        .text = "println",
+        .role = "mono",
+        .code = "function",
+        .rect = a.box(330, 448, 56, 20),
+    },
+    .{
+        .name = "literal-1",
+        .text = "\"hello\"",
+        .role = "mono",
+        .code = "string",
+        .rect = a.box(394, 448, 56, 20),
+    },
+    .{
+        .name = "call-2",
+        .text = "println",
+        .role = "mono",
+        .code = "function",
+        .ordinal = 1,
+        .rect = a.box(330, 468, 56, 20),
+    },
+    .{
+        .name = "literal-2",
+        .text = "\"world\"",
+        .role = "mono",
+        .code = "string",
+        .rect = a.box(394, 468, 56, 20),
+    },
     .{ .name = "end", .text = "}", .role = "mono", .rect = a.box(298, 487, 8, 20) },
     .{ .name = "table-key", .text = "Name", .role = "bold", .rect = a.box(296, 534, 39, 22) },
     .{ .name = "table-value", .text = "Kind", .role = "bold", .rect = a.box(360, 534, 30, 22) },
@@ -78,7 +128,12 @@ const Paint = struct {
             r.flag(name ++ "-matching-bounds", p.fill != null and p.outline != null and
                 std.meta.eql(p.fill.?.box, p.outline.?.box));
         } else {
-            r.number(name ++ "-outline-present", 0, if (p.outline != null) 1 else if (p.fill != null) 0 else null, 0);
+            r.number(
+                name ++ "-outline-present",
+                0,
+                if (p.outline != null) 1 else if (p.fill != null) 0 else null,
+                0,
+            );
         }
     }
 };
@@ -92,16 +147,25 @@ fn surface(ctx: *const a.Context, first: ?Run, last: ?Run, max_w: f32, max_h: f3
     const end = (last orelse return .{}).rect;
     var p: Paint = .{};
     for (ctx.commands.items) |c| {
-        if (c.z != 0 or c.box.width > max_w or c.box.height > max_h or c.box.height < top.height / 2) continue;
+        if (c.z != 0 or
+            c.box.width > max_w or
+            c.box.height > max_h or
+            c.box.height < top.height / 2) continue;
         if (!c.box.contains(top.center()) or !c.box.contains(end.center()) or
             c.box.x > top.x + 1 or c.box.x + c.box.width < end.x + end.width - 1) continue;
         switch (c.kind) {
             .rectangle => |v| if (v.color.a > 0 and smaller(c.box, p.fill)) {
                 p.fill = .{ .box = c.box, .radius = @import("surfaces.zig").lower_radius(v) };
             },
-            .border => |v| if (v.color.a > 0 and @max(v.width.top, v.width.bottom, v.width.left, v.width.right) > 0 and smaller(c.box, p.outline)) {
+            .border => |v| if (v.color.a > 0 and
+                @max(v.width.top, v.width.bottom, v.width.left, v.width.right) > 0 and
+                smaller(c.box, p.outline))
+            {
                 p.outline = .{ .box = c.box, .radius = v.radius };
-                p.thin = v.width.top == 1 and v.width.bottom == 1 and v.width.left == 1 and v.width.right == 1;
+                p.thin = v.width.top == 1 and
+                    v.width.bottom == 1 and
+                    v.width.left == 1 and
+                    v.width.right == 1;
             },
             else => {},
         }
@@ -130,7 +194,11 @@ fn icon(ctx: *const a.Context, area: a.Rect, comptime name: []const u8) ?a.Rect 
 
 fn small_fill(ctx: *const a.Context, control: a.Rect) bool {
     for (ctx.commands.items) |c| {
-        if (c.kind == .rectangle and c.kind.rectangle.color.a > 0 and c.box.width <= 28 and c.box.height <= 28 and c.box.contains(control.center())) return true;
+        if (c.kind == .rectangle and
+            c.kind.rectangle.color.a > 0 and
+            c.box.width <= 28 and
+            c.box.height <= 28 and
+            c.box.contains(control.center())) return true;
     }
     return false;
 }
@@ -148,7 +216,11 @@ fn controls(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
         try d.script.click(c.center());
         _ = try d.settle(ctx, app);
     }
-    r.string("rich.copy-body", "main :: proc() {\n\tprintln(\"hello\")\n\tprintln(\"world\")\n}", if (copy != null) d.clipboard_text() else "missing action");
+    r.string(
+        "rich.copy-body",
+        "main :: proc() {\n\tprintln(\"hello\")\n\tprintln(\"world\")\n}",
+        if (copy != null) d.clipboard_text() else "missing action",
+    );
     const wrap = icon(ctx, region, "wrap");
     var toggled = false;
     if (wrap) |w| {
@@ -187,11 +259,24 @@ fn grid(r: *a.Report, ctx: *const a.Context) void {
         for (ctx.commands.items) |c| {
             if (c.z != 0) continue;
             if (c.kind != .rectangle or c.kind.rectangle.color.a == 0) continue;
-            if (c.box.height == 1 and c.box.y > name.?.rect.center().y and c.box.y < body.?.rect.center().y and c.box.x <= name.?.rect.x and c.box.x + c.box.width >= kind.?.rect.x + kind.?.rect.width) horizontal = true;
-            if (c.box.width == 1 and c.box.x >= name.?.rect.x + name.?.rect.width and c.box.x < kind.?.rect.x and c.box.y <= name.?.rect.y and c.box.y + c.box.height >= body.?.rect.y + body.?.rect.height) vertical = true;
+            if (c.box.height == 1 and
+                c.box.y > name.?.rect.center().y and
+                c.box.y < body.?.rect.center().y and
+                c.box.x <= name.?.rect.x and
+                c.box.x + c.box.width >= kind.?.rect.x + kind.?.rect.width) horizontal = true;
+            if (c.box.width == 1 and
+                c.box.x >= name.?.rect.x + name.?.rect.width and
+                c.box.x < kind.?.rect.x and
+                c.box.y <= name.?.rect.y and
+                c.box.y + c.box.height >= body.?.rect.y + body.?.rect.height) vertical = true;
         }
     }
-    r.rect("rich.table-border", a.box(284, 528.5, 120, 67.5), if (table.outline) |o| o.box else null, 0.5);
+    r.rect(
+        "rich.table-border",
+        a.box(284, 528.5, 120, 67.5),
+        if (table.outline) |o| o.box else null,
+        0.5,
+    );
     r.flag("rich.row-rule", horizontal);
     r.flag("rich.column-rule", vertical);
 }
@@ -224,11 +309,23 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
         const hit = find(ctx, e.text, e.ordinal);
         r.draw_rect("rich." ++ e.name ++ "-run", e.rect, if (hit) |h| h.rect else null);
         r.string("rich." ++ e.name ++ "-face", e.role, if (hit) |h| h.role else "missing");
-        if (e.code) |want| r.string("rich." ++ e.name ++ "-syntax", want, if (hit) |h| h.code else "missing");
+        if (e.code) |want| r.string(
+            "rich." ++ e.name ++ "-syntax",
+            want,
+            if (hit) |h| h.code else "missing",
+        );
     }
     const paragraph = find(ctx, "The file", 0);
     const heading = find(ctx, "Summary", 0);
-    r.number("rich.heading-after", 10, if (paragraph != null and heading != null) paragraph.?.rect.y - heading.?.rect.y - heading.?.rect.height else null, 0.5);
+    r.number(
+        "rich.heading-after",
+        10,
+        if (paragraph != null and heading != null)
+            paragraph.?.rect.y - heading.?.rect.y - heading.?.rect.height
+        else
+            null,
+        0.5,
+    );
     const chip = same_line(ctx, "main.odin", paragraph);
     r.draw_rect("rich.file-label", a.box(362, 312, 63, 22), if (chip) |v| v.rect else null);
     const file = surface(ctx, chip, chip, 150, 32);
@@ -237,7 +334,10 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     const code = same_line(ctx, "main", find(ctx, "prints two lines", 0));
     surface(ctx, code, code, 80, 32).report(r, "rich.inline-code", 4, false);
     fence_paint(ctx).report(r, "rich.fence", 8, false);
-    r.flag("rich.file-chip", pill != null and pill.?.x < chip.?.rect.x - 16 and pill.?.width > chip.?.rect.width + 16);
+    r.flag(
+        "rich.file-chip",
+        pill != null and pill.?.x < chip.?.rect.x - 16 and pill.?.width > chip.?.rect.width + 16,
+    );
     r.rect("rich.fence-surface", a.box(284, 400.5, 548, 118), fence(ctx), 0.5);
     grid(r, ctx);
     try d.script.press_key(.escape, .{});

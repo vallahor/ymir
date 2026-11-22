@@ -15,7 +15,9 @@ pub fn radius(ctx: *const a.Context, b: a.Rect, comptime pair: enum { upper, low
     var found: ?f32 = null;
     for (ctx.commands.items) |c| {
         if (c.z != 0 or c.kind != .rectangle or c.kind.rectangle.color.a == 0) continue;
-        if (std.meta.eql(c.box, b)) found = if (pair == .upper) c.kind.rectangle.radius else lower_radius(c.kind.rectangle);
+        if (std.meta.eql(c.box, b)) {
+            found = if (pair == .upper) c.kind.rectangle.radius else lower_radius(c.kind.rectangle);
+        }
     }
     return found;
 }
