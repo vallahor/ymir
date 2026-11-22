@@ -198,6 +198,7 @@ pub const Context = struct {
     drag: @import("drag.zig").State = .{},
     pointer: Point = .{ .x = -1, .y = -1 },
     pointer_down: bool = false,
+    window_focused: bool = true,
     store: state_file.Store,
     tabs: focus_file.Tabs,
     pointer_focus: std.ArrayList(PointerFocus),
@@ -808,7 +809,9 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
             .key => |key| {
                 if (key.text.len > 0) ctx.composition_len = 0;
             },
-            .paste, .drop, .resize, .focus_gained, .focus_lost, .wake => {},
+            .focus_gained => ctx.window_focused = true,
+            .focus_lost => ctx.window_focused = false,
+            .paste, .drop, .resize, .wake => {},
         }
     }
 
@@ -878,6 +881,20 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         }
         if (ctx.commands.items.len >= ctx.options.commands_max) return error.CommandsFull;
         ctx.commands.appendAssumeCapacity(item);
+        if (item.kind != .text or item.data == .none) continue;
+        if (ctx.data.items[@backingInt(item.data)].shine) |sweep| {
+            const left = sweep.left(item.box.width);
+            if (left >= item.box.width or left + sweep.width <= 0) continue;
+            var overlay = item;
+            overlay.kind = .{ .custom = .{ .shimmer = .{
+                .sweep = sweep,
+                .text = item.kind.text.text,
+                .base = item.kind.text.color,
+                .peak = ctx.options.theme.rgba(.strong),
+            } } };
+            if (ctx.commands.items.len == ctx.options.commands_max) return error.CommandsFull;
+            ctx.commands.appendAssumeCapacity(overlay);
+        }
     }
     return .{
         .metrics = ctx.metrics,
@@ -974,7 +991,7 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
         .none => return null,
         .rectangle => .{ .rectangle = .{
             .color = color: {
-                var fill = theme.rgba(data.color);
+                var fill = data.fill_override orelse theme.rgba(data.color);
                 fill.a = @min(fill.a, data.fill_alpha_max);
                 break :color fill;
             },

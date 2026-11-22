@@ -36,7 +36,8 @@ text 270,41.5 28x14 role=small color=text "Main"
 text 316,39 14x14 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x434 color=surface radius=card
 scissor_start 284,80 590x280
-text 284,80 112x16 role=ui color=muted "Working for 0s"
+rectangle 293,85 6x6 color=accent radius=round tag=working_dot
+text 312,80 112x16 role=ui color=muted "Working for 0s"
 scissor_end 0,0 0x0
 scissor_start 268,364 622x100
 rectangle 268,364 622x100 color=background radius=pill tag=prompt_card

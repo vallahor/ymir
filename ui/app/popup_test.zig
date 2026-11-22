@@ -809,11 +809,43 @@ fn status_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     app.status.set_setting("model", .{ .string = "fake/m" });
     app.status.set_setting("mode", .{ .string = "ask" });
     app.status.update_stats(.{ .context_tokens = 12_345, .context_window = 200_000, .cost = 0.5 });
+    // Record a fixed animation phase, not the number of preceding layout passes.
+    screen.t.clock_ms = 0;
+    screen.t.frame_ms = 0;
     app.timeline.turn_status = .running;
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("spinner") != null);
     try testing.expect(screen.ctx.find_tag("access") != null);
     try expect_golden(golden, screen.t.recorded());
+    if (frame_metrics.unit == .pixel) {
+        screen.t.clock_ms = 1000;
+        const dot = screen.ctx.find_tag("working_dot").?;
+        for ([_]bool{ false, true }) |reduced| {
+            screen.ctx.reduce_motion = reduced;
+            const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, app);
+            var dot_alpha: ?u8 = null;
+            var shimmer = false;
+            for (frame.commands) |item| switch (item.kind) {
+                .custom => |custom| if (custom == .shimmer) {
+                    shimmer = true;
+                    try testing.expectEqualStrings("Working for 1s", frame.bytes(custom.shimmer.text));
+                },
+                .rectangle => |rect| if (frame.user_data(&item)) |data| {
+                    if (data.id == dot) dot_alpha = rect.color.a;
+                },
+                else => {},
+            };
+            try testing.expectEqual(!reduced, shimmer);
+            if (reduced) {
+                try testing.expectEqual(255, dot_alpha.?);
+                // The elapsed-time label still changes once a second.
+                try testing.expectEqual(2000, frame.wake_at_ms.?);
+            } else {
+                try testing.expectEqual(89, dot_alpha.?);
+                try testing.expectEqual(1023, frame.wake_at_ms.?);
+            }
+        }
+    }
     try screen.t.push(.focus_lost);
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("spinner") == null);
