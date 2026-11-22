@@ -302,6 +302,8 @@ pub const UserData = struct {
     join: BottomJoin = .none,
     /// A run keeps its full hit box and line height while its surface sits inside the line.
     paint_inset_y: f32 = 0,
+    /// Align the surface to logical points without moving its text or hit target.
+    snap_fill_origin: bool = false,
     fill_alpha_max: u8 = 255,
     contents: Span = .empty,
     text_width: TextWidth = .label,
