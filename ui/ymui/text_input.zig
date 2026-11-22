@@ -155,7 +155,10 @@ pub const InputOptions = struct {
     /// The lines in view (many lines); the view follows the caret.
     lines: u16 = 1,
     width: element.Sizing = .grow,
-    /// The parent draws the border and owns the inset.
+    /// Null sizes the field from its visible lines; a container can supply the height.
+    height: ?element.Sizing = null,
+    embedded_padding: metrics.Space = .none,
+    /// The parent draws the border.
     embedded: bool = false,
     placeholder: []const u8 = "",
     disabled: bool = false,
@@ -226,7 +229,7 @@ pub fn text_input(
     var result: InputResult = .{};
     const line_height = ctx.text_size(options.role, " ").height;
     const padding: f32 = if (options.embedded)
-        0
+        @floatFromInt(ctx.metrics.space(options.embedded_padding))
     else
         @floatFromInt(element.box_padding(&ctx.metrics, .xs, .thin));
     const caret_width: f32 = @floatFromInt(ctx.metrics.border(.thin));
@@ -280,9 +283,9 @@ pub fn text_input(
         .tag = options.tag,
         .semantic = .text_field,
         .direction = .column,
-        .padding = if (options.embedded) .none else .xs,
+        .padding = if (options.embedded) options.embedded_padding else .xs,
         .width = options.width,
-        .height = .{ .fixed = height },
+        .height = options.height orelse .{ .fixed = height },
         .clip_x = true,
         .clip_y = true,
     };
