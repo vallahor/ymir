@@ -33,6 +33,9 @@ that goes into a binary into the `licenses/` folder of the release.
 | Rosé Pine palette (the main, Moon and Dawn colors in `ui/ymui/themes.zig`) | https://github.com/rose-pine/neovim/blob/ff483051a47e27d84bdef47703538df1ed9f4a47/lua/rose-pine/palette.lua | ymir-tui, ymir (the GUI) | MIT | `licenses/rose-pine-neovim-LICENSE` |
 | Nord palette (the colors in `ui/ymui/themes.zig`) | https://github.com/nordtheme/nord/blob/1cef71605416a222e57225b544540ce0fcec18d4/src/nord.css | ymir-tui, ymir (the GUI) | MIT | `licenses/nord-LICENSE` |
 | Dracula palette (the colors in `ui/ymui/themes.zig`) | https://github.com/dracula/visual-studio-code/blob/b50e62e320906d5f57a8bf05fd6ddf23b890d6dd/src/dracula.yml | ymir-tui, ymir (the GUI) | MIT | `licenses/dracula-visual-studio-code-LICENSE` |
+| Kanagawa palette (the Wave colors in `ui/ymui/themes.zig`) | https://github.com/rebelot/kanagawa.nvim/blob/bb85e4bfc8d89b0e62c8fa53ccdd13d12e2f77b3/lua/kanagawa/colors.lua | ymir-tui, ymir (the GUI) | MIT | `licenses/kanagawa-nvim-LICENSE` |
+| Everforest palette (the dark, medium colors in `ui/ymui/themes.zig`) | https://github.com/sainnhe/everforest/blob/85a86eb62409e3ec88713bff3d1b9d7374e112e4/autoload/everforest.vim | ymir-tui, ymir (the GUI) | MIT | `licenses/everforest-LICENSE` |
+| One Dark palette (the colors in `ui/ymui/themes.zig`) | https://github.com/joshdick/onedark.vim/blob/47bec7a6196a843dad195d2666c3ac84c6e80c78/autoload/onedark.vim | ymir-tui, ymir (the GUI) | MIT | `licenses/onedark-vim-LICENSE` |
 
 ## Used by the build only
 

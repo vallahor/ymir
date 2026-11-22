@@ -557,6 +557,9 @@ const THEME_LICENSES = [_][]const u8{
     "rose-pine-neovim-LICENSE",
     "nord-LICENSE",
     "dracula-visual-studio-code-LICENSE",
+    "kanagawa-nvim-LICENSE",
+    "everforest-LICENSE",
+    "onedark-vim-LICENSE",
 };
 
 const FIXTURE_NAMES = [_][]const u8{ "fake_lsp", "fake_mcp", "fake_claude", "custom_wire_native", "hello_c", "fake_fff", "fake_rg" };

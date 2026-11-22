@@ -31,6 +31,9 @@ pub const ThemeId = enum(u8) {
     rose_pine_dawn,
     nord,
     dracula,
+    kanagawa_wave,
+    everforest_dark,
+    one_dark,
 };
 
 /// A dark theme has light text on a dark canvas; a light theme the reverse.
@@ -93,6 +96,9 @@ pub const PRESETS: std.EnumArray(ThemeId, Preset) = .init(.{
     .rose_pine_dawn = rose_pine(ROSE_PINE_DAWN, "Rosé Pine Dawn", .light),
     .nord = NORD,
     .dracula = DRACULA,
+    .kanagawa_wave = KANAGAWA_WAVE,
+    .everforest_dark = EVERFOREST_DARK,
+    .one_dark = ONE_DARK,
 });
 
 pub fn preset(id: ThemeId) *const Preset {
@@ -652,6 +658,223 @@ const DRACULA: Preset = dracula: {
             .constant = purple,
             .comment = comment,
             .punctuation = pink,
+        }),
+    };
+};
+
+/// Kanagawa Wave (MIT): https://github.com/rebelot/kanagawa.nvim/blob/
+/// bb85e4bfc8d89b0e62c8fa53ccdd13d12e2f77b3/lua/kanagawa/colors.lua for the colors and
+/// lua/kanagawa/themes.lua (`wave`) for the rule: the canvas is ui.bg, panels ui.bg_dim,
+/// raised elements ui.bg_p1, the border ui.float.fg_border, the text ui.fg, the dim text
+/// ui.fg_dim, the faint text ui.nontext, the accent syn.fun, the focus ring ui.special, errors
+/// diag.error, success diag.ok, warnings diag.warning, the selection ui.bg_visual, the
+/// selected text of an input ui.bg_search, the hover ui.bg_p2, the diff fills diff.add and
+/// diff.delete, the scrim ui.float.bg. The code: keywords syn.keyword, control keywords
+/// syn.statement, types syn.type, functions syn.fun, strings syn.string, numbers syn.number,
+/// constants syn.constant, comments syn.comment, punctuation syn.punct. The theme has no
+/// strong text apart from ui.fg: it is ui.fg.
+const KANAGAWA_WAVE: Preset = kanagawa: {
+    const sumi_ink0 = hex("#16161d");
+    const sumi_ink1 = hex("#181820");
+    const sumi_ink3 = hex("#1f1f28");
+    const sumi_ink4 = hex("#2a2a37");
+    const sumi_ink5 = hex("#363646");
+    const sumi_ink6 = hex("#54546d");
+    const wave_blue1 = hex("#223249");
+    const wave_blue2 = hex("#2d4f67");
+    const winter_green = hex("#2b3328");
+    const winter_red = hex("#43242b");
+    const samurai_red = hex("#e82424");
+    const ronin_yellow = hex("#ff9e3b");
+    const old_white = hex("#c8c093");
+    const fuji_white = hex("#dcd7ba");
+    const fuji_gray = hex("#727169");
+    const oni_violet = hex("#957fb8");
+    const crystal_blue = hex("#7e9cd8");
+    const spring_violet1 = hex("#938aa9");
+    const spring_violet2 = hex("#9cabca");
+    const wave_aqua2 = hex("#7aa89f");
+    const spring_green = hex("#98bb6c");
+    const sakura_pink = hex("#d27e99");
+    const surimi_orange = hex("#ffa066");
+    break :kanagawa .{
+        .name = "Kanagawa Wave",
+        .tone = .dark,
+        .colors = .init(.{
+            .none = .{},
+            .background = sumi_ink3,
+            .surface = sumi_ink1,
+            .raised = sumi_ink4,
+            .border = sumi_ink6,
+            .text = fuji_white,
+            .muted = old_white,
+            .accent = crystal_blue,
+            .focus = spring_violet1,
+            .danger = samurai_red,
+            .success = spring_green,
+            .warning = ronin_yellow,
+            .selection = wave_blue1,
+            .text_selection = wave_blue2,
+            .diff_add = winter_green,
+            .diff_remove = winter_red,
+            .hover = sumi_ink5,
+            .strong = fuji_white,
+            .faint = sumi_ink6,
+            .scrim = with_alpha(sumi_ink0, 0xa0),
+        }),
+        .code = .init(.{
+            .none = .{},
+            .plain = fuji_white,
+            .keyword = oni_violet,
+            .keyword_control = oni_violet,
+            .type = wave_aqua2,
+            .function = crystal_blue,
+            .string = spring_green,
+            .number = sakura_pink,
+            .constant = surimi_orange,
+            .comment = fuji_gray,
+            .punctuation = spring_violet2,
+        }),
+    };
+};
+
+/// Everforest dark, medium contrast (MIT): https://github.com/sainnhe/everforest/blob/
+/// 85a86eb62409e3ec88713bff3d1b9d7374e112e4/autoload/everforest.vim for the colors and
+/// colors/everforest.vim for the rule: the canvas is bg0 (Normal), panels bg_dim
+/// (NormalFloat), raised elements bg2 (Pmenu), the border bg4 (VertSplit), the text fg, the
+/// dim text grey1 (StatusLine), the faint text grey0 (LineNr), the accent blue (Identifier),
+/// the focus ring green (PmenuSel, TabLineSel), errors red (ErrorMsg), warnings yellow
+/// (WarningMsg), success green, the selection bg_visual (Visual), the selected text of an
+/// input bg3, the hover bg1 (CursorLine), the diff fills bg_green and bg_red (DiffAdd,
+/// DiffDelete), the scrim bg_dim. The code: keywords and control keywords red (Keyword,
+/// Conditional), types yellow, functions and strings green, numbers purple, constants aqua,
+/// comments grey1, punctuation orange (Operator). The strong text is fg.
+const EVERFOREST_DARK: Preset = everforest: {
+    const bg_dim = hex("#232a2e");
+    const bg0 = hex("#2d353b");
+    const bg1 = hex("#343f44");
+    const bg2 = hex("#3d484d");
+    const bg3 = hex("#475258");
+    const bg4 = hex("#4f585e");
+    const bg_visual = hex("#543a48");
+    const bg_red = hex("#514045");
+    const bg_green = hex("#425047");
+    const fg = hex("#d3c6aa");
+    const red = hex("#e67e80");
+    const orange = hex("#e69875");
+    const yellow = hex("#dbbc7f");
+    const green = hex("#a7c080");
+    const aqua = hex("#83c092");
+    const blue = hex("#7fbbb3");
+    const purple = hex("#d699b6");
+    const grey0 = hex("#7a8478");
+    const grey1 = hex("#859289");
+    break :everforest .{
+        .name = "Everforest Dark",
+        .tone = .dark,
+        .colors = .init(.{
+            .none = .{},
+            .background = bg0,
+            .surface = bg_dim,
+            .raised = bg2,
+            .border = bg4,
+            .text = fg,
+            .muted = grey1,
+            .accent = blue,
+            .focus = green,
+            .danger = red,
+            .success = green,
+            .warning = yellow,
+            .selection = bg_visual,
+            .text_selection = bg3,
+            .diff_add = bg_green,
+            .diff_remove = bg_red,
+            .hover = bg1,
+            .strong = fg,
+            .faint = grey0,
+            .scrim = with_alpha(bg_dim, 0xa0),
+        }),
+        .code = .init(.{
+            .none = .{},
+            .plain = fg,
+            .keyword = red,
+            .keyword_control = red,
+            .type = yellow,
+            .function = green,
+            .string = green,
+            .number = purple,
+            .constant = aqua,
+            .comment = grey1,
+            .punctuation = orange,
+        }),
+    };
+};
+
+/// One Dark (MIT): https://github.com/joshdick/onedark.vim/blob/
+/// 47bec7a6196a843dad195d2666c3ac84c6e80c78/autoload/onedark.vim for the colors and
+/// colors/onedark.vim for the rule: the canvas is background (Normal), panels cursor_grey
+/// (StatusLine), raised elements menu_grey (Pmenu), the border vertsplit, the text
+/// foreground, the faint text comment_grey (Folded), the accent and the focus ring blue
+/// (PmenuSel), errors red, warnings yellow, success green, the selection visual_grey
+/// (Visual), the hover cursor_grey (CursorLine), the scrim black. The code: keywords,
+/// control keywords and operators purple, types yellow, functions blue, strings green,
+/// numbers dark_yellow, constants cyan, comments comment_grey. The theme has no dim text that
+/// the canvas keeps readable (comment_grey is too dark): it is foreground at 70 % over
+/// background. Its diff fills are full colors with black text: the fills here are green and
+/// red at 15 %, the selected text of an input blue at 25 %. The strong text is foreground.
+const ONE_DARK: Preset = one_dark: {
+    const red = hex("#e06c75");
+    const green = hex("#98c379");
+    const yellow = hex("#e5c07b");
+    const dark_yellow = hex("#d19a66");
+    const blue = hex("#61afef");
+    const purple = hex("#c678dd");
+    const cyan = hex("#56b6c2");
+    const black = hex("#282c34");
+    const foreground = hex("#abb2bf");
+    const background = hex("#282c34");
+    const comment_grey = hex("#5c6370");
+    const cursor_grey = hex("#2c323c");
+    const visual_grey = hex("#3e4452");
+    const menu_grey = hex("#3e4452");
+    const vertsplit = hex("#3e4452");
+    break :one_dark .{
+        .name = "One Dark",
+        .tone = .dark,
+        .colors = .init(.{
+            .none = .{},
+            .background = background,
+            .surface = cursor_grey,
+            .raised = menu_grey,
+            .border = vertsplit,
+            .text = foreground,
+            .muted = mix(background, foreground, 70),
+            .accent = blue,
+            .focus = blue,
+            .danger = red,
+            .success = green,
+            .warning = yellow,
+            .selection = visual_grey,
+            .text_selection = mix(background, blue, 25),
+            .diff_add = mix(background, green, 15),
+            .diff_remove = mix(background, red, 15),
+            .hover = cursor_grey,
+            .strong = foreground,
+            .faint = comment_grey,
+            .scrim = with_alpha(black, 0xa0),
+        }),
+        .code = .init(.{
+            .none = .{},
+            .plain = foreground,
+            .keyword = purple,
+            .keyword_control = purple,
+            .type = yellow,
+            .function = blue,
+            .string = green,
+            .number = dark_yellow,
+            .constant = cyan,
+            .comment = comment_grey,
+            .punctuation = purple,
         }),
     };
 };

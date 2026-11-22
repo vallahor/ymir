@@ -59,6 +59,9 @@ local LICENSES = {
   { name = "rose-pine-neovim", repo = "licenses/rose-pine-neovim-LICENSE" },
   { name = "nord", repo = "licenses/nord-LICENSE" },
   { name = "dracula-visual-studio-code", repo = "licenses/dracula-visual-studio-code-LICENSE" },
+  { name = "kanagawa-nvim", repo = "licenses/kanagawa-nvim-LICENSE" },
+  { name = "everforest", repo = "licenses/everforest-LICENSE" },
+  { name = "onedark-vim", repo = "licenses/onedark-vim-LICENSE" },
   { name = "ghostty", package = "ghostty", file = "LICENSE", tui = true },
   { name = "uucode", package = "ghostty/uucode", file = "LICENSE.md", tui = true },
 }
@@ -171,6 +174,9 @@ local GUI_LICENSES = {
   "rose-pine-neovim-LICENSE",
   "nord-LICENSE",
   "dracula-visual-studio-code-LICENSE",
+  "kanagawa-nvim-LICENSE",
+  "everforest-LICENSE",
+  "onedark-vim-LICENSE",
 }
 
 local build = { zig, "build", "-Doptimize=" .. optimize, "-Dbuild_id=" .. version, "--prefix", stage }

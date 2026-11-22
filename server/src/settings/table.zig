@@ -144,6 +144,9 @@ pub const THEME_VALUES = [_][]const u8{
     "rose_pine_dawn",
     "nord",
     "dracula",
+    "kanagawa_wave",
+    "everforest_dark",
+    "one_dark",
 };
 
 /// Keys that no layer may set any more: they are not merged and a write of them is refused.
