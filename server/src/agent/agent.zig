@@ -963,15 +963,15 @@ pub const Native = struct {
             mark[0] = @intCast(messages.len - 1);
             marks = mark;
         }
-        const sent = thinking_module.sent(native.config.descriptor, native.config.model, native.thinking_level.load(.acquire));
-        const effort = native.effort.request_effort(native.config.descriptor, native.config.model, sent.effort);
+        const level = native.thinking_level.load(.acquire);
+        const sent = thinking_module.sent(native.config.descriptor, native.config.model, level);
         return .{
             .model = native.config.model,
             .system = try native.system_of(arena, pin),
             .messages = messages,
             .tools = pin.tools,
             .thinking = sent.thinking,
-            .effort = if (sent.thinking == .off) null else effort,
+            .effort = thinking_module.request_effort(native.config.descriptor, native.config.model, level, &native.effort),
             .cache_marks = marks,
             .cache_key = native.config.session,
         };
