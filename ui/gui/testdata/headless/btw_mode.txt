@@ -1,0 +1,34 @@
+# A /btw runs in its session's security mode: the session is in Full access, so is its /btw (it never asks
+# "Allow bash?" where the session would not). Lowering the session's mode lowers its open /btw's too; raising it
+# leaves the /btw where it is. Fixture btw_mode.sh.
+size 1400 900
+wait "Parser refactored." 5000
+wait "=Full access · sandbox ▾" 3000
+key cmd+n
+wait "=/btw" 3000
+agent-expect get_messages 3000
+
+wait "=Full access · sandbox ▾" 3000
+expect-not "=Ask · sandbox ▾"
+# Main keeps its own; down to Ask there
+click "=Main"
+wait "=Full access · sandbox ▾" 3000
+click "=Full access · sandbox ▾"
+wait "=Read-only" 3000
+key home down enter
+agent-expect prompt 2000 "/ymir-mode ask"
+wait "=Ask · sandbox ▾" 3000
+# the /btw came down with it
+click "=/btw"
+wait-gone "=Full access · sandbox ▾" 3000
+expect "=Ask · sandbox ▾"
+# up again in Main: the /btw stays in Ask
+click "=Main"
+wait "=Ask · sandbox ▾" 3000
+click "=Ask · sandbox ▾"
+wait "=Read-only" 3000
+key end enter
+wait "=Full access · sandbox ▾" 3000
+click "=/btw"
+wait "=Ask · sandbox ▾" 3000
+quit

@@ -1,0 +1,22 @@
+# Independent synthetic grants: Codex zero is real quota; ChatGPT must not reuse it.
+wait "Send a prompt to start"
+fake-model openai-codex gpt-6.1-sol
+# The context meter also contains "0%" before the async quota response arrives.
+wait "=0%" 5000
+expect "42%"
+move "=0%"
+wait "ChatGPT usage"
+expect "0% used"
+move 10 10
+fake-model openai-chatgpt gpt
+wait "View usage in ChatGPT"
+expect-not "37%"
+expect-not "=0%"
+expect-not "no answer"
+move "View usage in ChatGPT"
+wait "This sign-in shows plan usage in your browser."
+expect-not "0% used"
+click "View usage in ChatGPT"
+wait 100
+# open_url writes the target to headless stdout, not drawn text.
+quit

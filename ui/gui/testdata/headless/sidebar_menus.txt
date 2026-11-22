@@ -1,0 +1,55 @@
+# The sidebar's right-click menus (sidebar_menus.sh makes the projects): a session row's Rename, Mark as unread, Reveal in
+# Finder; a project header's New session, Copy path, Pin, Hide. projB was left unfolded in state.json: it still is.
+wait "Send a prompt to start"
+expect "beta one"
+# rename a session no agent has open: kept by ymir
+rclick "alpha two"
+expect "Rename"
+expect "Mark as unread"
+expect "Reveal in Finder"
+click "=Rename"
+type "Renamed work"
+key enter
+expect "Renamed work"
+expect-not "alpha two"
+# Esc leaves the title as it was
+rclick "alpha one"
+click "=Rename"
+type "dropped"
+key esc
+expect "alpha one"
+expect-not "dropped"
+# Mark as unread: the row says so on hover
+rclick "Renamed work"
+click "Mark as unread"
+move "Renamed work"
+wait "Done"
+rclick "Renamed work"
+click "Reveal in Finder"
+move 700 600
+expect-not "Done"
+# an open session: agent names it (the header and the timeline name it first)
+click "alpha one"
+wait 300
+rclick "alpha one" #3
+expect-not "Mark as unread"
+click "=Rename"
+type "Named by agent"
+key enter
+agent-expect set_session_name
+expect "Named by agent"
+# opening the one ymir named hands its name to agent
+click "Renamed work"
+agent-expect set_session_name
+# a project header's menu
+rclick "projB"
+expect "New session"
+expect "Copy path"
+expect "Hide"
+click "Pin project"
+rclick "projB"
+expect "Unpin project"
+key esc
+# its fold is kept
+click "projB"
+expect-not "beta one"

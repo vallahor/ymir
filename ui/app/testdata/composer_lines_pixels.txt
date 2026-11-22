@@ -31,7 +31,7 @@ text 22,260 8x16 role=ui color=muted "⚙"
 scissor_end 0,0 0x0
 scissor_start 260,32 638x266
 rectangle 260,32 638x266 color=surface radius=round tag=center_card
-text 272,34 96x16 role=ui color=muted "No items yet"
+text 272,34 176x16 role=ui color=muted "Send a prompt to start"
 scissor_start 260,220 638x52
 rectangle 260,220 638x52 color=surface radius=none tag=prompt
 text 262,222 56x16 role=ui color=text "Fix the"

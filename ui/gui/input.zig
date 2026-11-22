@@ -148,6 +148,7 @@ pub fn translate(
         c.SDL_EVENT_KEY_DOWN => return key_down(list, gpa, &sdl_event.key, options),
         c.SDL_EVENT_TEXT_INPUT => try text_input(list, gpa, std.mem.span(sdl_event.text.text)),
         c.SDL_EVENT_TEXT_EDITING => try compose(list, gpa, &sdl_event.edit),
+        c.SDL_EVENT_DROP_FILE => try drop_file(list, gpa, &sdl_event.drop),
         c.SDL_EVENT_MOUSE_BUTTON_DOWN, c.SDL_EVENT_MOUSE_BUTTON_UP => {
             const button_event = &sdl_event.button;
             const button = mouse_button(button_event.button) orelse return .none;
@@ -231,6 +232,19 @@ fn text_input(list: *EventList, gpa: std.mem.Allocator, text: []const u8) event.
         gpa,
         .{ .key = .{ .code = .codepoint, .codepoint = first_codepoint(kept), .text = span } },
     );
+}
+
+/// A file dropped on the window: its path at the drop's point. A longer path keeps what fits.
+fn drop_file(
+    list: *EventList,
+    gpa: std.mem.Allocator,
+    drop: *const c.SDL_DropEvent,
+) event.Error!void {
+    if (drop.data == null) return;
+    const kept = paint.utf8_prefix(std.mem.span(drop.data), TEXT_BYTES_MAX);
+    const span = try list.append_text(gpa, kept);
+    const position: ymui.metrics.Point = .{ .x = drop.x, .y = drop.y };
+    try list.append(gpa, .{ .drop = .{ .path = span, .position = position } });
 }
 
 /// The IME's composition: its text, with the cursor at SDL's start (in codepoints) as a byte

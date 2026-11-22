@@ -1,0 +1,70 @@
+# The Skills popover (the status row's … bar → Skills): what is loaded (Remove takes it out), "Available skills" → the others beside it (click: /skill in
+# the prompt, Inject: into the context), menus as wide as their names, a hovered row shows its whole description,
+# "Manage skills…" opens Settings → Skills.
+size 1050 900
+wait "Send a prompt to start"
+agent {"type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"ymir-mode","source":"extension","description":"ymir security mode"},{"name":"skill:pdf","source":"skill","description":"Read, fill and merge PDF files with the bundled scripts; long descriptions are cut in the row and shown whole in the card","sourceInfo":{"path":"/tmp/skills/pdf/SKILL.md"}},{"name":"skill:odin","source":"skill","description":"Odin language help","sourceInfo":{"path":"/tmp/skills/odin/SKILL.md"}},{"name":"skill:gamedev","source":"skill","description":"Game development router","sourceInfo":{"path":"/tmp/skills/gamedev/SKILL.md"}},{"name":"skill:accessibility-checklist","source":"skill","description":"WCAG checks","sourceInfo":{"path":"/tmp/skills/accessibility-checklist/SKILL.md"}}]}}
+click "<Ellipsis>" #2
+wait "Skills (0)"
+click "Skills (0)"
+wait "No skills loaded in this session"
+expect "Available skills (4)"
+expect "Manage skills…"
+expect-not "=pdf"
+# agent says a skill went in (the hidden message of /ymir-skill)
+agent {"type":"message_start","message":{"role":"custom","customType":"ymir-skill","display":false,"content":"<skill name=\"odin\">","details":{"name":"odin","path":"/tmp/skills/odin/SKILL.md","pack":false}}}
+wait "Skills (1)"
+expect "=odin"
+expect "=Remove"
+expect "Available skills (3)"
+# the submenu opens on hover; the longest name whole (the menu fits it)
+move "Available skills (3)"
+wait "=pdf"
+expect "=gamedev"
+expect "=accessibility-checklist"
+# crossing the list on the way to the submenu keeps it; staying on the list closes it
+move "=odin"
+move "=gamedev"
+wait 600
+expect "=pdf"
+move "=odin"
+wait-gone "=gamedev" 2000
+move "Available skills (3)"
+wait "=pdf"
+# a hovered row's card beside the menus: its whole description and what a click does (rows keep their height)
+move "=pdf"
+wait "long descriptions are cut"
+expect "Click to insert /skill:pdf"
+# resting on another row shows that row's card
+move "=odin"
+wait "In the context of this session." 2000
+expect-not "long descriptions are cut"
+move "Available skills (3)"
+wait "=pdf"
+# Inject: straight into the context, listed there at once (the first is accessibility-checklist's)
+click "Inject" #1
+agent-expect prompt 5000 "SKILL.md"
+wait "Skills (2)"
+expect "Available skills (2)"
+# Remove: out of the context at once, back with the available ones
+click "Remove" #1
+agent-expect prompt 5000 "/ymir-skill-off"
+wait "Skills (1)"
+expect "Available skills (3)"
+key escape
+wait-gone "Manage skills…"
+# "Manage skills…" opens Settings → Skills
+click "Skills (1)"
+click "Manage skills…"
+wait-gone "Manage skills…"
+wait "Install skills"
+key escape
+# a click on an available skill's row puts /skill in the prompt
+click "<Ellipsis>" #2
+click "Skills (1)"
+move "Available skills (3)"
+wait "=gamedev"
+click "=gamedev"
+wait "/skill:gamedev"
+key escape
+wait-gone "Available skills"

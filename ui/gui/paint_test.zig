@@ -735,3 +735,36 @@ test "gui paint: the gallery frame paints with balanced clips" {
     try std.testing.expect(std.mem.count(u8, written, "fill ") > 10);
     try std.testing.expect(std.mem.count(u8, written, "clip none\n") > 0);
 }
+
+test "gui paint: a drawn missing-glyph box counts when the resources take the count" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    // U+1F600 has no face: one box; the letters count nothing.
+    const text = "a\u{1f600}b";
+    const commands = [_]Command{
+        .{
+            .box = .{ .x = 3, .y = 5, .width = 300, .height = 24 },
+            .data = @fromBackingInt(0),
+            .kind = .{
+                .text = .{ .text = .{ .start = 0, .len = @intCast(text.len) }, .color = WHITE },
+            },
+        },
+    };
+    const data = [_]ymui.command.UserData{.{ .role = .ui }};
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &data,
+        .text = text,
+    };
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    var boxes: u32 = 0;
+    var resources = fixture.resources();
+    resources.notdef_drawn = &boxes;
+    try paint.paint(&frame, &recorder, resources, scale_of(1), RED);
+    try std.testing.expectEqual(1, boxes);
+    // Without the count the paint is the same and counts nothing.
+    try paint.paint(&frame, &recorder, fixture.resources(), scale_of(1), RED);
+    try std.testing.expectEqual(1, boxes);
+}

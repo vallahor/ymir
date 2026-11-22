@@ -1,0 +1,12 @@
+# agent/ymir.ts' usage line: meters in the status row, the popover on hover.
+wait "Send a prompt to start"
+agent {"type":"extension_ui_request","id":"u1","method":"setStatus","statusKey":"ymir-usage","statusText":"YMIR_USAGE_JSON:{\"provider\":\"anthropic\",\"at\":4102185600000,\"windows\":[{\"label\":\"5h\",\"pct\":13,\"resets_at\":4102193580000,\"mins\":300},{\"label\":\"wk\",\"pct\":41,\"resets_at\":4102459200000,\"mins\":10080}],\"stale\":false,\"error\":null}"}
+wait "41%"
+expect "5h"
+move "41%"
+wait "Weekly limit"
+expect "5-hour limit"
+expect "13% used"
+expect "41% used"
+move 10 10
+wait-gone "Weekly limit"

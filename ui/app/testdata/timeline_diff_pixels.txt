@@ -81,7 +81,6 @@ text 184,372 32x16 role=mono color=text "+new"
 scissor_end 0,0 0x0
 scissor_start 164,432 634x20
 rectangle 164,432 634x20 color=surface radius=none tag=prompt
-text 166,434 48x16 role=ui color=faint "Prompt"
 border 164,432 634x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
 scissor_start 164,452 634x20

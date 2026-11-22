@@ -13,6 +13,7 @@ pub const composer = @import("composer.zig");
 pub const grammar_card = @import("grammar_card.zig");
 pub const diff_view = @import("diff_view.zig");
 pub const toasts = @import("toasts.zig");
+pub const card = @import("card.zig");
 
 pub const App = app.App;
 pub const frame = app.frame;

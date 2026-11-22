@@ -1,0 +1,1723 @@
+//! The headless runner: `ymir --headless SCRIPT [--new | --session ID] [--fixture FILE]
+//! [FOLDER]` draws the app offscreen (no window on the desktop, no focus taken) and plays a
+//! script (`gui.headless`): the user's input as ymui events, the agent's lines as wire session
+//! events, and checks on the drawn texts of the last frame. It exits 1 when a command fails.
+//!
+//! The agent is scripted: the runner is the app's link. It does what a frame asks
+//! (`App.take_intent`) without a host, logs each request as the agent command it stands for
+//! (`agent-expect` reads the log), and turns each `agent {...}` line into the wire lines a host
+//! would send (`headless_agent.Translator`), which the app reads with the client's decoder and
+//! `link.apply`, as it reads a host's. `--fixture FILE` gives it the host's sessions to start
+//! with (`gui.headless_fixture`).
+
+const std = @import("std");
+const gui = @import("gui");
+const ymui = @import("ymui");
+const ymir_app = @import("ymir_app");
+const ymir_client = @import("ymir_client");
+
+const headless = gui.headless;
+const agent = gui.headless_agent;
+const Renderer = gui.window.Renderer;
+const App = ymir_app.App;
+const link = ymir_app.link;
+const card_file = ymir_app.card;
+const wire = ymir_client.wire;
+const discover = ymir_client.discover;
+const Client = ymir_client.Client;
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+const Rect = ymui.metrics.Rect;
+const Point = ymui.metrics.Point;
+const Icon = ymui.command.Icon;
+const Script = headless.Script;
+const Target = headless.Target;
+const CommandType = agent.CommandType;
+const log = std.log.scoped(.headless);
+
+pub const Options = struct {
+    script: []const u8,
+    folder: []const u8 = ".",
+    new: bool = false,
+    session: ?[]const u8 = null,
+    /// `--fixture FILE`: the host's sessions the script starts with (`gui.headless_fixture`).
+    fixture: ?[]const u8 = null,
+    display: gui.settings.Display = .{},
+    /// `YMIR_HEADLESS_REAL=1`: the app talks to the real host (started for the folder when
+    /// none listens), whose agents run on the model the environment names.
+    real: bool = false,
+    /// The environment, for the host's socket path: needed when `real`.
+    environ_map: ?*const std.process.Environ.Map = null,
+};
+
+/// The real host the runner's app talks to.
+const Real = struct {
+    client: *Client,
+    project: link.Project,
+};
+
+/// The project folder's real path.
+const PATH_BYTES_MAX = 4096;
+/// The project id of the real host.
+const PROJECT_ID_BYTES_MAX = 256;
+
+/// The texts one frame may draw; more are left out of the targets.
+const TEXTS_MAX = 50_000;
+/// The text bytes one frame keeps for the targets.
+const TEXT_BYTES_MAX = 16 << 20;
+/// The clipboard keeps this much of a copy.
+const CLIPBOARD_BYTES_MAX = 16 << 20;
+/// A paste from a file reads at most this much.
+const PASTE_FILE_BYTES_MAX = 8 << 20;
+/// The commands the app sent the agent that the log keeps.
+const SENT_MAX = 10_000;
+/// The pause between the frames of a wait: about 60 frames a second.
+const POLL_MS = 16;
+/// The pause between the frames of a settle.
+const SETTLE_POLL_MS = 4;
+/// The steps of a drag between its press and its release.
+const DRAG_STEPS = 8;
+/// The longest failure message.
+const MESSAGE_BYTES_MAX = 1024;
+/// The largest side of the offscreen target in physical pixels: a frame may be taller than a
+/// PNG side (`gui.png.SIDE_MAX`), which a shot checks for its own area.
+const SURFACE_SIDE_MAX = 16384;
+/// The host the scripted link plays: a host of the app's own build.
+const SCRIPTED_HOST: wire.ServerInfo = .{
+    .name = "ymir-server",
+    .version = "scripted",
+    .build = ymir_client.client.BUILD_ID,
+};
+/// The build id `host-build` gives the app.
+const BUILD_ID_BYTES_MAX = 64;
+/// The session the scripted link opens; a new session takes the next number.
+const SESSION_PREFIX = "s_headless_";
+const SESSION_ID_BYTES_MAX = 64;
+const SESSIONS_MAX = 64;
+/// The wire lines one scripted session keeps for its next open.
+const SESSION_LINES_BYTES_MAX = 16 << 20;
+/// The title bytes the scripted sessions keep, all updates together.
+const TITLES_BYTES_MAX = 1 << 20;
+
+/// The ymui icon of each script icon name; `.none`: the GUI does not draw it.
+const icon_table = table: {
+    const names = @typeInfo(headless.IconId).@"enum".field_names;
+    var result: [names.len]Icon = undefined;
+    for (names, 0..) |name, index| {
+        result[index] = if (@hasField(Icon, name)) @field(Icon, name) else .none;
+    }
+    break :table result;
+};
+
+fn icon_of(id: headless.IconId) Icon {
+    return icon_table[@backingInt(id)];
+}
+
+/// The script name of a ymui icon, or null.
+fn icon_id_of(icon: Icon) ?headless.IconId {
+    for (icon_table, 0..) |item, index| {
+        if (item == icon and icon != .none) return @fromBackingInt(@as(u8, @intCast(index)));
+    }
+    return null;
+}
+
+const TextRecord = struct {
+    box: Rect,
+    role: ymui.metrics.TextRole,
+    color: ymui.command.Rgba,
+    icon: Icon,
+    start: u32,
+    len: u32,
+};
+
+/// The offscreen renderer with the script's events, its own clipboard, and a record of the
+/// texts of the last frame for the targets.
+const Screen = struct {
+    inner: Renderer,
+    gpa: Allocator,
+    event_list: ymui.EventList = .empty,
+    clipboard: std.ArrayList(u8) = .empty,
+    texts: std.MultiArrayList(TextRecord) = .empty,
+    text_bytes: std.ArrayList(u8) = .empty,
+    /// The texts top to bottom, then left to right: indices into `texts`.
+    order: std.ArrayList(u32) = .empty,
+    /// What `advance` added to the app's clock.
+    skew_ms: u64 = 0,
+    /// `window hide`: the frames draw nothing until `window show`.
+    hidden: bool = false,
+
+    pub const support_mouse = true;
+    pub const support_hover = true;
+    pub const support_ime_rect = true;
+
+    fn deinit(screen: *Screen) void {
+        screen.event_list.deinit(screen.gpa);
+        screen.clipboard.deinit(screen.gpa);
+        screen.texts.deinit(screen.gpa);
+        screen.text_bytes.deinit(screen.gpa);
+        screen.order.deinit(screen.gpa);
+        screen.inner.deinit();
+    }
+
+    pub fn metrics(screen: *Screen) ymui.Metrics {
+        return screen.inner.metrics();
+    }
+
+    pub fn measure_text(
+        screen: *Screen,
+        role: ymui.metrics.TextRole,
+        text: []const u8,
+    ) ymui.metrics.Size {
+        return screen.inner.measure_text(role, text);
+    }
+
+    pub fn measure_generation(screen: *const Screen) u32 {
+        return screen.inner.measure_generation();
+    }
+
+    pub fn begin_frame(screen: *Screen) !void {
+        try screen.inner.begin_frame();
+    }
+
+    /// A hidden window draws nothing: no text is on screen.
+    pub fn end_frame(screen: *Screen, frame: *const ymui.Frame) !void {
+        if (screen.hidden) {
+            screen.texts.clearRetainingCapacity();
+            screen.text_bytes.clearRetainingCapacity();
+            screen.order.clearRetainingCapacity();
+        } else {
+            try screen.inner.end_frame(frame);
+            try screen.record(frame);
+        }
+        screen.event_list.clear();
+    }
+
+    /// The app's clock: the real one plus what `advance` added.
+    pub fn now_ms(screen: *const Screen) u64 {
+        return screen.inner.now_ms() + screen.skew_ms;
+    }
+
+    pub fn events(screen: *const Screen) *const ymui.EventList {
+        return &screen.event_list;
+    }
+
+    pub fn wait(_: *Screen, _: ?u32, _: []const u32) ymui.renderer.Wake {
+        return .timeout;
+    }
+
+    pub fn clipboard_set(screen: *Screen, text: []const u8) void {
+        screen.clipboard.clearRetainingCapacity();
+        const kept = text[0..@min(text.len, CLIPBOARD_BYTES_MAX)];
+        screen.clipboard.appendSlice(screen.gpa, kept) catch |err| switch (err) {
+            error.OutOfMemory => log.warn("no memory for a copy of {d} bytes", .{text.len}),
+        };
+    }
+
+    pub fn title_set(screen: *Screen, text: []const u8) void {
+        screen.inner.title_set(text);
+    }
+
+    fn text_of(screen: *const Screen, index: u32) []const u8 {
+        const start = screen.texts.items(.start)[index];
+        const len = screen.texts.items(.len)[index];
+        return screen.text_bytes.items[start..][0..len];
+    }
+
+    fn record(screen: *Screen, frame: *const ymui.Frame) error{OutOfMemory}!void {
+        screen.texts.clearRetainingCapacity();
+        screen.text_bytes.clearRetainingCapacity();
+        screen.order.clearRetainingCapacity();
+        for (frame.commands) |*command| {
+            const payload = switch (command.kind) {
+                .text => |payload| payload,
+                else => continue,
+            };
+            if (screen.texts.len >= TEXTS_MAX) break;
+            const bytes = frame.bytes(payload.text);
+            if (bytes.len > TEXT_BYTES_MAX - screen.text_bytes.items.len) break;
+            const data: ymui.command.UserData =
+                if (frame.user_data(command)) |item| item.* else .{};
+            const start: u32 = @intCast(screen.text_bytes.items.len);
+            try screen.text_bytes.appendSlice(screen.gpa, bytes);
+            try screen.texts.append(screen.gpa, .{
+                .box = command.box,
+                .role = data.role,
+                .color = payload.color,
+                .icon = data.icon,
+                .start = start,
+                .len = @intCast(bytes.len),
+            });
+            try screen.order.append(screen.gpa, @intCast(screen.texts.len - 1));
+        }
+        const boxes = screen.texts.items(.box);
+        std.mem.sort(u32, screen.order.items, boxes, struct {
+            fn less(items: []const Rect, a: u32, b: u32) bool {
+                if (items[a].y != items[b].y) return items[a].y < items[b].y;
+                return items[a].x < items[b].x;
+            }
+        }.less);
+    }
+};
+
+const Match = enum { none, contains, equal };
+
+/// One command the app sent the agent, as the agent's JSON line.
+const Sent = struct {
+    command: CommandType,
+    start: u32,
+    len: u32,
+    consumed: bool = false,
+};
+
+const Failure = error{Failed};
+
+/// One session of the scripted link. Its translator and the wire lines it got stay while
+/// another session is open: a line to it lands off screen, and its timeline loads again from
+/// the lines when it opens. The launch's session is lazy: the sidebar lists it once it starts
+/// (its first prompt, its first agent line or `agent-start`).
+const ScriptedSession = struct {
+    id: [SESSION_ID_BYTES_MAX]u8,
+    id_len: u8,
+    started: bool,
+    status: wire.SessionStatus,
+    /// The last title a `session.updated` gave, in `Runner.titles`; the sidebar lists it.
+    title: headless.Span,
+    translator: agent.Translator,
+    lines: std.ArrayList(u8),
+};
+
+const Runner = struct {
+    gpa: Allocator,
+    io: std.Io,
+    out: *Writer,
+    script: *const Script,
+    screen: *Screen,
+    ctx: *ymui.Context,
+    app: *App,
+    arena_state: std.heap.ArenaAllocator,
+    options: Options,
+    width: f32 = headless.SIZE_WIDTH,
+    height: f32 = headless.SIZE_HEIGHT,
+    density: f32 = headless.DENSITY,
+    held: headless.Mods = .none,
+    scripted: std.MultiArrayList(ScriptedSession) = .empty,
+    sent: std.MultiArrayList(Sent) = .empty,
+    sent_bytes: std.ArrayList(u8) = .empty,
+    titles: std.ArrayList(u8) = .empty,
+    /// The error text of the next command of each type (`agent-fail`).
+    fails: std.EnumArray(CommandType, ?headless.Span) = .initFill(null),
+    message: [MESSAGE_BYTES_MAX]u8 = undefined,
+    message_len: u32 = 0,
+    quit: bool = false,
+    /// The real host (`YMIR_HEADLESS_REAL=1`); null: the scripted agent.
+    real: ?Real = null,
+    /// The real host's build, for `host-build`.
+    host_build: [BUILD_ID_BYTES_MAX]u8 = undefined,
+    host_build_len: u8 = 0,
+
+    fn deinit(runner: *Runner) void {
+        const slice = runner.scripted.slice();
+        for (slice.items(.translator), slice.items(.lines)) |*translator, *lines| {
+            translator.deinit(runner.gpa);
+            lines.deinit(runner.gpa);
+        }
+        runner.scripted.deinit(runner.gpa);
+        runner.sent.deinit(runner.gpa);
+        runner.sent_bytes.deinit(runner.gpa);
+        runner.titles.deinit(runner.gpa);
+        runner.arena_state.deinit();
+    }
+
+    /// Ends the script with `message` as its failure line; a longer one keeps what fits.
+    fn fail(runner: *Runner, message: []const u8) Failure {
+        const len = @min(message.len, runner.message.len);
+        @memmove(runner.message[0..len], message[0..len]);
+        runner.message_len = @intCast(len);
+        return error.Failed;
+    }
+
+    /// Memory for one command's failure line or sent line: freed at the next frame.
+    fn scratch(runner: *Runner) Allocator {
+        return runner.arena_state.allocator();
+    }
+
+    fn text(runner: *const Runner, span: headless.Span) []const u8 {
+        return runner.script.text(span);
+    }
+
+    /// The real time, for the waits: `advance` does not end them.
+    fn now_ms(runner: *const Runner) u64 {
+        return runner.screen.inner.now_ms();
+    }
+
+    fn sleep(runner: *Runner, ms: u32) !void {
+        try runner.io.sleep(.fromMilliseconds(ms), .awake);
+    }
+
+    // Sessions of the scripted link.
+
+    fn scripted_id(runner: *const Runner, index: u32) []const u8 {
+        const slice = runner.scripted.slice();
+        return slice.items(.id)[index][0..slice.items(.id_len)[index]];
+    }
+
+    /// The scripted session named `id`, or null.
+    fn scripted_find(runner: *const Runner, id: []const u8) ?u32 {
+        for (0..runner.scripted.len) |index| {
+            if (std.mem.eql(u8, runner.scripted_id(@intCast(index)), id)) return @intCast(index);
+        }
+        return null;
+    }
+
+    /// The first scripted session whose id holds `part`, open or off screen.
+    fn scripted_holding(runner: *const Runner, part: []const u8) ?u32 {
+        for (0..runner.scripted.len) |index| {
+            const id = runner.scripted_id(@intCast(index));
+            if (std.mem.find(u8, id, part) != null) return @intCast(index);
+        }
+        return null;
+    }
+
+    /// The open scripted session, or null.
+    fn scripted_current(runner: *const Runner) ?u32 {
+        return runner.scripted_find(runner.app.current() orelse return null);
+    }
+
+    /// Adds a session to the scripted link; a `started` one is listed at once.
+    fn scripted_add(runner: *Runner, id: []const u8, started: bool) !u32 {
+        if (runner.scripted.len >= SESSIONS_MAX) return runner.fail("too many sessions");
+        if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) {
+            return runner.fail(std.fmt.comptimePrint(
+                "a session id has 1 to {d} bytes",
+                .{SESSION_ID_BYTES_MAX},
+            ));
+        }
+        var session: ScriptedSession = .{
+            .id = undefined,
+            .id_len = @intCast(id.len),
+            .started = started,
+            .status = .idle,
+            .title = .empty,
+            .translator = .{},
+            .lines = .empty,
+        };
+        @memcpy(session.id[0..id.len], id);
+        try runner.scripted.append(runner.gpa, session);
+        if (started) try runner.list_sessions();
+        return @intCast(runner.scripted.len - 1);
+    }
+
+    /// The started sessions in the sidebar, the newest first.
+    fn list_sessions(runner: *Runner) !void {
+        const arena = runner.arena_state.allocator();
+        const summaries = try arena.alloc(wire.SessionSummary, runner.scripted.len);
+        const started = runner.scripted.items(.started);
+        const statuses = runner.scripted.items(.status);
+        const titles = runner.scripted.items(.title);
+        var listed: usize = 0;
+        var index = runner.scripted.len;
+        while (index > 0) {
+            index -= 1;
+            if (!started[index]) continue;
+            const id = runner.scripted_id(@intCast(index));
+            const title = runner.titles.items[titles[index].start..][0..titles[index].len];
+            summaries[listed] = .{ .id = id, .title = title, .status = statuses[index] };
+            listed += 1;
+        }
+        try runner.app.set_sessions(summaries[0..listed]);
+    }
+
+    /// Starts a lazy session, as its first prompt does: the sidebar lists it.
+    fn start_session(runner: *Runner, index: u32) !void {
+        const started = runner.scripted.items(.started);
+        if (started[index]) return;
+        started[index] = true;
+        try runner.list_sessions();
+    }
+
+    /// A new session, started and open.
+    fn new_session(runner: *Runner) !void {
+        var buffer: [SESSION_ID_BYTES_MAX]u8 = undefined;
+        const number = runner.scripted.len + 1;
+        const id = std.fmt.bufPrint(&buffer, SESSION_PREFIX ++ "{d}", .{number}) catch unreachable;
+        const index = try runner.scripted_add(id, true);
+        try runner.open_session(index);
+    }
+
+    /// Opens a scripted session: its timeline loads from the lines it got so far.
+    fn open_session(runner: *Runner, index: u32) !void {
+        const arena = runner.arena_state.allocator();
+        const id = try arena.dupe(u8, runner.scripted_id(index));
+        const snapshot: wire.Snapshot = .{
+            .snapshot_seq = 0,
+            .session = .{ .id = id, .status = .idle, .last_seq = 0 },
+        };
+        try runner.app.timeline.load(arena, snapshot);
+        try runner.app.set_current(id);
+        try runner.apply_lines(runner.scripted.items(.lines)[index].items);
+    }
+
+    /// Wire lines for scripted session `index`: kept for its next open and drawn when it is
+    /// open. Its status in the sidebar follows them, also off screen.
+    fn deliver(runner: *Runner, index: u32, lines: []const u8) !void {
+        const kept = &runner.scripted.items(.lines)[index];
+        if (lines.len > SESSION_LINES_BYTES_MAX - kept.items.len) {
+            return runner.fail(std.fmt.comptimePrint(
+                "a session got more than {d} bytes of agent lines",
+                .{SESSION_LINES_BYTES_MAX},
+            ));
+        }
+        try kept.appendSlice(runner.gpa, lines);
+        try runner.take_updates(index, lines);
+        const open = runner.scripted_current() orelse return;
+        if (open == index) try runner.apply_lines(lines);
+    }
+
+    /// The status and the title of each `session.updated` in `lines`, for session `index`: the
+    /// sidebar lists them, as a host's list does.
+    fn take_updates(runner: *Runner, index: u32, lines: []const u8) !void {
+        const arena = runner.arena_state.allocator();
+        const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+        var rest = std.mem.splitScalar(u8, lines, '\n');
+        while (rest.next()) |line| {
+            if (line.len == 0) continue;
+            const message = try runner.decode_line(line) orelse continue;
+            const event = switch (message) {
+                .event => |event| event,
+                .request, .unknown => continue,
+            };
+            if (event.type != .@"session.updated") continue;
+            const Data = wire.SessionUpdatedData;
+            const parsed = std.json.parseFromValueLeaky(Data, arena, event.data, options);
+            const data = parsed catch continue;
+            if (data.title) |title| try runner.set_title(index, title);
+            const status = data.status orelse continue;
+            runner.scripted.items(.status)[index] = status;
+            runner.app.set_status(runner.scripted_id(index), status);
+        }
+    }
+
+    fn set_title(runner: *Runner, index: u32, title: []const u8) !void {
+        if (title.len > TITLES_BYTES_MAX - runner.titles.items.len) {
+            return runner.fail(std.fmt.comptimePrint(
+                "the sessions got more than {d} bytes of titles",
+                .{TITLES_BYTES_MAX},
+            ));
+        }
+        const start: u32 = @intCast(runner.titles.items.len);
+        try runner.titles.appendSlice(runner.gpa, title);
+        runner.scripted.items(.title)[index] = .{ .start = start, .len = @intCast(title.len) };
+        if (runner.scripted.items(.started)[index]) try runner.list_sessions();
+    }
+
+    /// `--fixture FILE`: each line goes to its session, which is listed at once. A session's
+    /// place in the list is where its first line comes: a later one is above, as in a host's
+    /// list of the newest first. Its lines replay when it opens.
+    fn load_fixture(runner: *Runner, path: []const u8) !void {
+        const fixture = gui.headless_fixture;
+        const limit: std.Io.Limit = .limited(fixture.FILE_BYTES_MAX);
+        const read = std.Io.Dir.cwd().readFileAlloc(runner.io, path, runner.gpa, limit);
+        const bytes = read catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return runner.fail(try runner.scratch().print(
+                "fixture {s}: {t}",
+                .{ path, err },
+            )),
+        };
+        defer runner.gpa.free(bytes);
+        var rest = std.mem.splitScalar(u8, bytes, '\n');
+        var number: u32 = 0;
+        while (rest.next()) |line| {
+            number += 1;
+            if (number > fixture.LINES_MAX) {
+                return runner.fail(std.fmt.comptimePrint(
+                    "a fixture has more than {d} lines",
+                    .{fixture.LINES_MAX},
+                ));
+            }
+            if (line.len == 0) continue;
+            defer _ = runner.arena_state.reset(.retain_capacity);
+            var unknown: []const u8 = "";
+            const decoded = fixture.decode_line(runner.scratch(), line, &unknown);
+            const kept = decoded catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |bad| return runner.fail(try runner.scratch().print(
+                    "fixture {s}:{d}: {t} {s}",
+                    .{ path, number, bad, unknown },
+                )),
+            };
+            const index = runner.scripted_find(kept.session) orelse
+                try runner.scripted_add(kept.session, true);
+            try runner.deliver(index, try runner.scratch().print("{s}\n", .{line}));
+        }
+    }
+
+    // Frames.
+
+    /// One frame, then what it asked. True: the app wants another frame.
+    fn step(runner: *Runner) !bool {
+        defer _ = runner.arena_state.reset(.retain_capacity);
+        var host_changed = false;
+        if (runner.real) |real| {
+            const arena = runner.arena_state.allocator();
+            host_changed = try link.read_host(runner.app, real.client, arena, real.project);
+        }
+        const frame = try ymui.renderer.run_frame(runner.ctx, runner.screen, runner.app);
+        const busy = host_changed or frame.refresh != null or runner.app.intent != .none;
+        try runner.perform();
+        return busy;
+    }
+
+    /// Frames until one asks for no other (at most SETTLE_MS).
+    fn settle(runner: *Runner) !void {
+        const start = runner.now_ms();
+        const frames_max = headless.SETTLE_MS / SETTLE_POLL_MS + 1;
+        for (0..frames_max) |_| {
+            if (!try runner.step()) return;
+            if (runner.now_ms() - start >= headless.SETTLE_MS) return;
+            try runner.sleep(SETTLE_POLL_MS);
+        }
+    }
+
+    const Until = union(enum) {
+        drawn: struct { target: Target, count: u16 },
+        gone: Target,
+        idle,
+        sent: CommandType,
+        /// The sidebar lists the open session.
+        listed,
+        /// The open session's id ends with this text.
+        session: []const u8,
+        time,
+    };
+
+    /// Frames until the condition holds; false: the time ran out.
+    fn wait_until(runner: *Runner, until: Until, timeout_ms: u32) !bool {
+        const start = runner.now_ms();
+        const frames_max = timeout_ms / POLL_MS + 2;
+        for (0..frames_max) |_| {
+            _ = try runner.step();
+            const done = switch (until) {
+                .drawn => |item| runner.count(item.target) >= item.count,
+                .gone => |target| runner.count(target) == 0,
+                .idle => !runner.app.turn_running(),
+                .sent => |command| runner.first_sent(command) != null,
+                .listed => listed: {
+                    const id = runner.app.current() orelse break :listed false;
+                    break :listed runner.app.find_session(id) != null;
+                },
+                .session => |suffix| session: {
+                    const id = runner.app.current() orelse break :session false;
+                    break :session std.mem.endsWith(u8, id, suffix);
+                },
+                .time => false,
+            };
+            if (done) return true;
+            if (runner.now_ms() - start >= timeout_ms) return false;
+            try runner.sleep(POLL_MS);
+        }
+        return false;
+    }
+
+    // The scripted link.
+
+    /// What the frame asks, as the agent command it stands for: logged for `agent-expect`.
+    const Asked = struct {
+        command: ?CommandType = null,
+        /// The answer of a `respond`, as JSON.
+        decision: []const u8 = "",
+        request: []const u8 = "",
+    };
+
+    /// Logs the frame's intent as the agent command it stands for. Null: it sends none.
+    fn log_intent(runner: *Runner) !Asked {
+        const arena = runner.arena_state.allocator();
+        const app = runner.app;
+        switch (app.intent) {
+            .submit => {
+                const typed = app.composer.text();
+                if (std.mem.trim(u8, typed, " \t\r\n").len == 0) return .{};
+                if (app.composer.shell()) |_| {
+                    const command = app.composer.shell_command();
+                    if (command.len == 0) return .{};
+                    const line = try arena.print("{{\"type\":\"bash\",\"command\":{f}}}", .{
+                        std.json.fmt(command, .{}),
+                    });
+                    try runner.log_sent(.bash, line);
+                    return .{ .command = .bash };
+                }
+                const steer = app.turn_running();
+                const line = try arena.print("{{\"type\":\"prompt\",\"message\":{f}{s}}}", .{
+                    std.json.fmt(typed, .{}),
+                    if (steer) ",\"streamingBehavior\":\"steer\"" else "",
+                });
+                try runner.log_sent(.prompt, line);
+                return .{ .command = .prompt };
+            },
+            .interrupt => {
+                if (app.current() == null) return .{};
+                const command: CommandType = if (app.command_running()) .abort_bash else .abort;
+                try runner.log_sent(command, try arena.print("{{\"type\":\"{t}\"}}", .{command}));
+                return .{ .command = command };
+            },
+            .respond => |answer| {
+                if (app.current() == null) return .{};
+                const request = try arena.dupe(u8, app.card.request());
+                const index = app.timeline.find(request) orelse return .{};
+                const row = app.timeline.row(index);
+                const decision = try card_file.decision_json(arena, &app.card, row, answer);
+                const decision_text = try std.json.Stringify.valueAlloc(arena, decision, .{});
+                const format = "{{\"type\":\"extension_ui_response\",\"id\":{f},\"value\":{s}}}";
+                const line = try arena.print(format, .{
+                    std.json.fmt(request, .{}),
+                    decision_text,
+                });
+                try runner.log_sent(.extension_ui_response, line);
+                return .{
+                    .command = .extension_ui_response,
+                    .decision = decision_text,
+                    .request = request,
+                };
+            },
+            .palette_load => {
+                try runner.log_sent(.get_commands, "{\"type\":\"get_commands\"}");
+                return .{ .command = .get_commands };
+            },
+            // An open asks the host for the session's history.
+            .open => {
+                try runner.log_sent(.get_messages, "{\"type\":\"get_messages\"}");
+                return .{ .command = .get_messages };
+            },
+            .none,
+            .create,
+            .write_setting,
+            .find_files,
+            .grammars_status,
+            .grammars_install,
+            .grammars_never,
+            => return .{},
+        }
+    }
+
+    /// Logs what the frame asks as the agent command it stands for, then does it: on the real
+    /// host through the app's link, else here.
+    fn perform(runner: *Runner) !void {
+        const arena = runner.arena_state.allocator();
+        const app = runner.app;
+        if (app.intent == .submit and app.current() == null and runner.real == null) {
+            try runner.new_session();
+        }
+        const asked = try runner.log_intent();
+        if (asked.command) |command| {
+            if (runner.refused(command)) {
+                _ = app.take_intent();
+                return;
+            }
+        }
+        if (runner.real) |real| return link.perform(app, real.client, arena, real.project);
+        const intent = app.take_intent();
+        _ = app.grammars.take_census_wanted();
+        switch (intent) {
+            .none, .find_files, .grammars_status, .grammars_install, .grammars_never => {},
+            .write_setting, .palette_load, .interrupt => {},
+            .open => |index| {
+                if (index >= app.session_count()) return;
+                try runner.open_session(runner.scripted_find(app.session_id(index)) orelse return);
+            },
+            .create => try runner.new_session(),
+            .submit => {
+                if (asked.command == null) return;
+                if (runner.scripted_current()) |open| try runner.start_session(open);
+                if (asked.command == .bash) app.set_shell_item("headless-command");
+                try app.composer.sent(runner.gpa, false);
+            },
+            .respond => {
+                const open = runner.scripted_current() orelse return;
+                if (asked.command == null) return;
+                app.card.answered = true;
+                var lines: Writer.Allocating = .init(arena);
+                const list = &runner.script.events;
+                const id = try arena.dupe(u8, runner.scripted_id(open));
+                const translator = &runner.scripted.items(.translator)[open];
+                try translator.resolved(id, list, asked.request, asked.decision, &lines.writer);
+                try runner.deliver(open, lines.written());
+            },
+        }
+    }
+
+    /// An armed `agent-fail` refuses this command: the composer shows the error.
+    fn refused(runner: *Runner, command: CommandType) bool {
+        const span = runner.fails.get(command) orelse return false;
+        runner.fails.set(command, null);
+        runner.app.composer.set_notice(.failure, "{s}", .{runner.text(span)});
+        return true;
+    }
+
+    fn log_sent(runner: *Runner, command: CommandType, line: []const u8) !void {
+        if (runner.sent.len >= SENT_MAX) {
+            const format = "the app sent more than {d} commands";
+            return runner.fail(std.fmt.comptimePrint(format, .{SENT_MAX}));
+        }
+        const start: u32 = @intCast(runner.sent_bytes.items.len);
+        try runner.sent_bytes.appendSlice(runner.gpa, line);
+        const sent: Sent = .{ .command = command, .start = start, .len = @intCast(line.len) };
+        try runner.sent.append(runner.gpa, sent);
+    }
+
+    fn sent_text(runner: *const Runner, index: u32) []const u8 {
+        const start = runner.sent.items(.start)[index];
+        const len = runner.sent.items(.len)[index];
+        return runner.sent_bytes.items[start..][0..len];
+    }
+
+    fn first_sent(runner: *const Runner, command: CommandType) ?u32 {
+        const commands = runner.sent.items(.command);
+        const consumed = runner.sent.items(.consumed);
+        for (commands, consumed, 0..) |item, done, index| {
+            if (item == command and !done) return @intCast(index);
+        }
+        return null;
+    }
+
+    /// One wire line the translator wrote; null: not a message.
+    fn decode_line(runner: *Runner, line: []const u8) !?ymir_client.Message {
+        const arena = runner.arena_state.allocator();
+        return ymir_client.client.decode_message(arena, line) catch |err| switch (err) {
+            error.BadMessage => return runner.fail(try runner.scratch().print(
+                "the translator wrote a bad line: {s}",
+                .{line},
+            )),
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+
+    /// Wire lines into the app, as `link.read_host` gives a host's.
+    fn apply_lines(runner: *Runner, lines: []const u8) !void {
+        const arena = runner.arena_state.allocator();
+        var rest = std.mem.splitScalar(u8, lines, '\n');
+        while (rest.next()) |line| {
+            if (line.len == 0) continue;
+            const message = try runner.decode_line(line) orelse continue;
+            _ = try link.apply(runner.app, arena, message);
+        }
+    }
+
+    /// The scripted session that `agent` and `agent-exit` (`word`) go to: the one on screen,
+    /// or, when `session` is given, the one whose id ends with it (also in the background).
+    fn agent_session(runner: *Runner, word: []const u8, session: headless.Span) !u32 {
+        if (runner.real != null) {
+            return runner.fail(try runner.scratch().print(
+                "{s}: the real host runs the agent",
+                .{word},
+            ));
+        }
+        if (session.len > 0) {
+            const suffix = runner.text(session);
+            for (0..runner.scripted.len) |index| {
+                const id = runner.scripted_id(@intCast(index));
+                if (std.mem.endsWith(u8, id, suffix)) return @intCast(index);
+            }
+            const format = "{s}@{s}: no session matches";
+            return runner.fail(try runner.scratch().print(format, .{ word, suffix }));
+        }
+        const current = runner.app.current() orelse
+            return runner.fail(try runner.scratch().print("{s}: no session is open", .{word}));
+        return runner.scripted_find(current) orelse
+            runner.fail(try runner.scratch().print(
+                "{s}: the open session is not scripted",
+                .{word},
+            ));
+    }
+
+    /// `fake-model`: the open session runs `provider/model` from now on, as the host's
+    /// `settings.updated` of its model says.
+    fn fake_model(runner: *Runner, provider: headless.Span, model: headless.Span) !void {
+        const index = try runner.agent_session("fake-model", .{});
+        const arena = runner.arena_state.allocator();
+        const name = try arena.print("{s}/{s}", .{ runner.text(provider), runner.text(model) });
+        const data: wire.SettingsUpdatedData = .{
+            .scope = .session,
+            .key = "model",
+            .value = .{ .string = name },
+        };
+        const format = "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":" ++
+            "{{\"session\":{f},\"type\":\"settings.updated\",\"data\":{f}}}}}\n";
+        const line = try arena.print(format, .{
+            std.json.fmt(runner.scripted_id(index), .{}),
+            std.json.fmt(data, .{}),
+        });
+        try runner.deliver(index, line);
+        try runner.settle();
+    }
+
+    /// `host-build`: the app's build (empty: its real one) against the host's, as a link
+    /// compares them: a host of another build shows its notice. The app links once, at the
+    /// start, so the id holds for this check only.
+    fn set_own_build(runner: *Runner, build: []const u8) !void {
+        const own = if (build.len > 0) build else ymir_client.client.BUILD_ID;
+        var host = SCRIPTED_HOST;
+        if (runner.real != null) host.build = runner.host_build[0..runner.host_build_len];
+        runner.app.composer.clear_notice();
+        link.host_notice(runner.app, host, own);
+        try runner.settle();
+    }
+
+    /// Agent event `event` to scripted session `index`, open or off screen; a lazy session
+    /// starts, as at its first prompt.
+    fn agent_event(runner: *Runner, index: u32, event: u32) !void {
+        const arena = runner.arena_state.allocator();
+        try runner.start_session(index);
+        var lines: Writer.Allocating = .init(arena);
+        const id = try arena.dupe(u8, runner.scripted_id(index));
+        const translator = &runner.scripted.items(.translator)[index];
+        try translator.translate(runner.gpa, &runner.script.events, event, id, &lines.writer);
+        try runner.deliver(index, lines.written());
+    }
+
+    // Targets.
+
+    fn match_of(runner: *const Runner, index: u32, target: Target) Match {
+        const screen = runner.screen;
+        switch (target) {
+            .text => |span| {
+                const needle = runner.text(span);
+                const drawn = screen.text_of(index);
+                if (std.mem.eql(u8, drawn, needle)) return .equal;
+                if (std.mem.find(u8, drawn, needle) != null) return .contains;
+                return .none;
+            },
+            .exact => |span| {
+                if (std.mem.eql(u8, screen.text_of(index), runner.text(span))) return .equal;
+                return .none;
+            },
+            .icon => |id| {
+                const icon = icon_of(id);
+                if (icon != .none and screen.texts.items(.icon)[index] == icon) return .equal;
+                return .none;
+            },
+            .point => return .none,
+        }
+    }
+
+    /// The drawn texts that match: an exact target or an icon counts equal ones only.
+    fn count(runner: *const Runner, target: Target) u32 {
+        var total: u32 = 0;
+        for (runner.screen.order.items) |index| {
+            if (runner.match_of(index, target) != .none) total += 1;
+        }
+        return total;
+    }
+
+    /// The `nth` match (from 1): an equal text first, else one that contains it.
+    fn find(runner: *const Runner, target: Target, nth: u16) ?u32 {
+        var seen: u32 = 0;
+        for (runner.screen.order.items) |index| {
+            if (runner.match_of(index, target) != .equal) continue;
+            seen += 1;
+            if (seen == nth) return index;
+        }
+        seen = 0;
+        for (runner.screen.order.items) |index| {
+            if (runner.match_of(index, target) == .none) continue;
+            seen += 1;
+            if (seen == nth) return index;
+        }
+        return null;
+    }
+
+    fn describe(runner: *const Runner, target: Target, w: *Writer) Writer.Error!void {
+        switch (target) {
+            .text => |span| try w.print("{f}", .{std.json.fmt(runner.text(span), .{})}),
+            .exact => |span| try w.print("\"={s}\"", .{runner.text(span)}),
+            .icon => |id| try w.print("\"{f}\"", .{id}),
+            .point => |point| try w.print("{d} {d}", .{ point.x, point.y }),
+        }
+    }
+
+    fn box_of(runner: *Runner, target: Target, nth: u16) Failure!Rect {
+        if (runner.find(target, nth)) |index| return runner.screen.texts.items(.box)[index];
+        var buffer: [MESSAGE_BYTES_MAX]u8 = undefined;
+        var w: Writer = .fixed(&buffer);
+        // A longer target keeps what fits.
+        write: {
+            w.writeAll("not drawn: ") catch break :write;
+            runner.describe(target, &w) catch break :write;
+            w.print(" #{d}", .{nth}) catch break :write;
+        }
+        return runner.fail(w.buffered());
+    }
+
+    fn point_of(runner: *Runner, at: headless.Locator) Failure!Point {
+        const box = switch (at.target) {
+            .point => |point| return .{ .x = point.x, .y = point.y },
+            else => try runner.box_of(at.target, at.nth),
+        };
+        const center = box.center();
+        return .{ .x = at.x orelse center.x, .y = center.y };
+    }
+
+    // Input.
+
+    fn push(runner: *Runner, data: ymui.event.Data) !void {
+        try runner.screen.event_list.append(runner.gpa, data);
+    }
+
+    fn pointer(
+        runner: *Runner,
+        action: headless.PointerAction,
+        at: headless.Locator,
+        held: headless.Mods,
+    ) !void {
+        const position = try runner.point_of(at);
+        const mods = modifiers_of(held.join(runner.held));
+        try runner.push(.{ .motion = .{ .position = position, .mods = mods } });
+        const press: ymui.event.Mouse = .{
+            .button = .left,
+            .action = .press,
+            .position = position,
+            .mods = mods,
+        };
+        var release = press;
+        release.action = .release;
+        switch (action) {
+            .move => {},
+            .down => try runner.push(.{ .mouse = press }),
+            .up => try runner.push(.{ .mouse = release }),
+            .click => {
+                try runner.push(.{ .mouse = press });
+                try runner.push(.{ .mouse = release });
+            },
+            .rclick => {
+                var right = press;
+                right.button = .right;
+                try runner.push(.{ .mouse = right });
+                right.action = .release;
+                try runner.push(.{ .mouse = right });
+            },
+            .dclick => {
+                try runner.push(.{ .mouse = press });
+                try runner.push(.{ .mouse = release });
+                var second = press;
+                second.clicks = 2;
+                try runner.push(.{ .mouse = second });
+                second.action = .release;
+                try runner.push(.{ .mouse = second });
+            },
+        }
+        try runner.settle();
+    }
+
+    fn drag(runner: *Runner, from: headless.Locator, to: headless.Locator) !void {
+        const start = try runner.point_of(from);
+        const end = try runner.point_of(to);
+        const mods = modifiers_of(runner.held);
+        try runner.push(.{ .motion = .{ .position = start, .mods = mods } });
+        const press: ymui.event.Mouse = .{
+            .button = .left,
+            .action = .press,
+            .position = start,
+            .mods = mods,
+        };
+        try runner.push(.{ .mouse = press });
+        try runner.settle();
+        for (1..DRAG_STEPS + 1) |index| {
+            const part: f32 = @as(f32, @floatFromInt(index)) / DRAG_STEPS;
+            const position: Point = .{
+                .x = start.x + (end.x - start.x) * part,
+                .y = start.y + (end.y - start.y) * part,
+            };
+            const motion: ymui.event.Motion = .{
+                .position = position,
+                .mods = mods,
+                .button = .left,
+            };
+            try runner.push(.{ .motion = motion });
+            try runner.settle();
+        }
+        const release: ymui.event.Mouse = .{
+            .button = .left,
+            .action = .release,
+            .position = end,
+            .mods = mods,
+        };
+        try runner.push(.{ .mouse = release });
+        try runner.settle();
+    }
+
+    fn keys(runner: *Runner, range: headless.Range) !void {
+        for (runner.script.keys.items[range.start..][0..range.len]) |spec| {
+            const all = spec.mods.join(runner.held);
+            const mods = modifiers_of(all);
+            var key: ymui.event.Key = .{ .code = key_code(spec.key), .mods = mods };
+            if (spec.key == .char) {
+                key.codepoint = spec.char;
+                const typing = !all.ctrl and !all.alt and !all.cmd;
+                if (typing) {
+                    const char = if (all.shift) std.ascii.toUpper(spec.char) else spec.char;
+                    key.text = try runner.screen.event_list.append_text(runner.gpa, &.{char});
+                }
+            }
+            try runner.push(.{ .key = key });
+            try runner.settle();
+        }
+    }
+
+    fn type_text(runner: *Runner, typed: []const u8) !void {
+        const view = std.unicode.Utf8View.init(typed) catch return runner.fail("type: not UTF-8");
+        var codepoints = view.iterator();
+        var buffer: [4]u8 = undefined;
+        for (0..typed.len) |_| {
+            const codepoint = codepoints.nextCodepoint() orelse break;
+            const len = std.unicode.utf8Encode(codepoint, &buffer) catch unreachable;
+            const span = try runner.screen.event_list.append_text(runner.gpa, buffer[0..len]);
+            const key: ymui.event.Key = .{
+                .code = .codepoint,
+                .codepoint = codepoint,
+                .text = span,
+            };
+            try runner.push(.{ .key = key });
+        }
+        try runner.settle();
+    }
+
+    fn paste(runner: *Runner, pasted: []const u8) !void {
+        runner.screen.clipboard_set(pasted);
+        const span = try runner.screen.event_list.append_text(runner.gpa, pasted);
+        try runner.push(.{ .paste = .{ .text = span } });
+        try runner.settle();
+    }
+
+    /// A new offscreen target at this size and density: the frames lay out again.
+    fn resize(runner: *Runner, width: f32, height: f32, density: f32) !void {
+        if (width < headless.SIDE_MIN or height < headless.SIDE_MIN) {
+            return runner.fail("size: too small");
+        }
+        if (width * density > SURFACE_SIDE_MAX or height * density > SURFACE_SIDE_MAX) {
+            return runner.fail("size: too large");
+        }
+        if (density < 1 or density > gui.window.DENSITY_MAX) {
+            const format = "density: 1 to {d} here";
+            return runner.fail(try runner.scratch().print(format, .{gui.window.DENSITY_MAX}));
+        }
+        runner.screen.inner.deinit();
+        try runner.screen.inner.init(runner.gpa, runner.io, .{
+            .title = "ymir headless",
+            .width = @intFromFloat(width),
+            .height = @intFromFloat(height),
+            .target = .offscreen,
+            .density = @intFromFloat(density),
+            .display = runner.options.display,
+        });
+        runner.width = width;
+        runner.height = height;
+        runner.density = density;
+        try runner.push(.{ .resize = .{ .width = width, .height = height } });
+        try runner.settle();
+    }
+
+    // Output.
+
+    fn dump(runner: *Runner, filter: []const u8, colors: bool) !void {
+        const screen = runner.screen;
+        const boxes = screen.texts.items(.box);
+        const roles = screen.texts.items(.role);
+        const icons = screen.texts.items(.icon);
+        const colors_of = screen.texts.items(.color);
+        for (screen.order.items) |index| {
+            const drawn = screen.text_of(index);
+            const icon = icons[index];
+            if (filter.len > 0 and std.mem.find(u8, drawn, filter) == null) continue;
+            const box = boxes[index];
+            try runner.out.print("{d:.0} {d:.0} {d:.0} {d:.0} {t} ", .{
+                box.x,
+                box.y,
+                box.width,
+                box.height,
+                roles[index],
+            });
+            if (icon == .none) {
+                try runner.out.print("{f}", .{std.json.fmt(drawn, .{})});
+            } else if (icon_id_of(icon)) |id| {
+                try runner.out.print("\"{f}\"", .{id});
+            } else {
+                try runner.out.print("\"<{t}>\"", .{icon});
+            }
+            if (colors) {
+                const color = colors_of[index];
+                try runner.out.print(" #{x:0>2}{x:0>2}{x:0>2}", .{ color.r, color.g, color.b });
+            }
+            try runner.out.writeByte('\n');
+        }
+    }
+
+    fn shot(runner: *Runner, path: []const u8, area: ?headless.Rect, scale: f32) !void {
+        var image = try runner.screen.inner.capture(runner.gpa);
+        defer image.deinit(runner.gpa);
+        const density = runner.density;
+        const full: headless.Rect = .{
+            .x = 0,
+            .y = 0,
+            .width = runner.width,
+            .height = runner.height,
+        };
+        const rect = area orelse full;
+        const x0: u32 = @intFromFloat(@max(rect.x * density, 0));
+        const y0: u32 = @intFromFloat(@max(rect.y * density, 0));
+        const right: u32 = @intFromFloat(@max((rect.x + rect.width) * density, 0));
+        const x1: u32 = @min(image.width, right);
+        const bottom: u32 = @intFromFloat(@max((rect.y + rect.height) * density, 0));
+        const y1: u32 = @min(image.height, bottom);
+        if (x1 <= x0 or y1 <= y0) return runner.fail("shot: the area is outside the frame");
+        const width_in: f32 = @floatFromInt(x1 - x0);
+        const height_in: f32 = @floatFromInt(y1 - y0);
+        const width_out: u32 = @max(1, @as(u32, @intFromFloat(@round(width_in * scale))));
+        const height_out: u32 = @max(1, @as(u32, @intFromFloat(@round(height_in * scale))));
+        if (width_out > gui.png.SIDE_MAX or height_out > gui.png.SIDE_MAX) {
+            return runner.fail("shot: too large");
+        }
+        var cropped: gui.png.Image = try .init(runner.gpa, width_out, height_out);
+        defer cropped.deinit(runner.gpa);
+        // The nearest source pixel of each pixel.
+        for (0..height_out) |row| {
+            const row_in: u32 = @intFromFloat(@as(f32, @floatFromInt(row)) / scale);
+            const source_row: u32 = y0 + @min(y1 - y0 - 1, row_in);
+            for (0..width_out) |column| {
+                const column_in: u32 = @intFromFloat(@as(f32, @floatFromInt(column)) / scale);
+                const source_column: u32 = x0 + @min(x1 - x0 - 1, column_in);
+                const from = (@as(usize, source_row) * image.width + source_column) * 4;
+                const to = (row * width_out + column) * 4;
+                @memcpy(cropped.pixels[to..][0..4], image.pixels[from..][0..4]);
+            }
+        }
+        if (std.fs.path.dirname(path)) |dir| {
+            std.Io.Dir.cwd().createDirPath(runner.io, dir) catch |err|
+                return runner.fail(try runner.scratch().print("shot: {s}: {t}", .{ dir, err }));
+        }
+        const file = std.Io.Dir.cwd().createFile(runner.io, path, .{}) catch |err|
+            return runner.fail(try runner.scratch().print("shot: {s}: {t}", .{ path, err }));
+        defer file.close(runner.io);
+        var buffer: [64 << 10]u8 = undefined;
+        var file_writer = file.writer(runner.io, &buffer);
+        try gui.png.encode(runner.gpa, cropped, &file_writer.interface);
+        try file_writer.interface.flush();
+    }
+
+    // Checks on two texts.
+
+    fn pair_boxes(runner: *Runner, pair: headless.Pair) Failure![2]Rect {
+        return .{
+            try runner.box_of(pair.first, pair.first_nth),
+            try runner.box_of(pair.second, pair.second_nth),
+        };
+    }
+
+    fn exec(runner: *Runner, command: headless.Command) !void {
+        switch (command) {
+            .echo => |span| try runner.out.print("{s}\n", .{runner.text(span)}),
+            .quit => runner.quit = true,
+            .settle => try runner.settle(),
+            .size => |size| {
+                const width = size.width orelse runner.width;
+                try runner.resize(width, size.height orelse runner.height, runner.density);
+            },
+            .density => |density| try runner.resize(runner.width, runner.height, density),
+            .wait_text => |item| {
+                const drawn: Until = .{ .drawn = .{ .target = item.target, .count = item.count } };
+                if (!try runner.wait_until(drawn, item.timeout_ms)) {
+                    _ = try runner.box_of(item.target, item.count);
+                }
+            },
+            .wait_ms => |ms| _ = try runner.wait_until(.time, ms),
+            .wait_session => |item| {
+                const suffix = runner.text(item.session);
+                if (!try runner.wait_until(.{ .session = suffix }, item.timeout_ms)) {
+                    return runner.fail(try runner.scratch().print(
+                        "the open session is not {s} after {d} ms",
+                        .{ suffix, item.timeout_ms },
+                    ));
+                }
+            },
+            .wait_gone => |item| {
+                if (!try runner.wait_until(.{ .gone = item.target }, item.timeout_ms)) {
+                    return runner.fail(try runner.scratch().print(
+                        "still drawn after {d} ms",
+                        .{item.timeout_ms},
+                    ));
+                }
+            },
+            .expect => |item| {
+                const least = item.count orelse 1;
+                if (runner.count(item.target) < least) _ = try runner.box_of(item.target, least);
+            },
+            .expect_not => |item| {
+                const total = runner.count(item.target);
+                if (item.count) |limit| {
+                    if (total >= limit) return runner.fail(try runner.scratch().print(
+                        "drawn {d} times, want fewer than {d}",
+                        .{ total, limit },
+                    ));
+                } else if (total > 0) return runner.fail(try runner.scratch().print(
+                    "drawn {d} times, want none",
+                    .{total},
+                ));
+            },
+            .expect_order => |range| {
+                var last_x: ?f32 = null;
+                const targets = runner.script.targets.items[range.start..][0..range.len];
+                for (targets, 0..) |target, index| {
+                    const box = try runner.box_of(target, 1);
+                    if (last_x) |x| {
+                        if (box.x <= x) return runner.fail(try runner.scratch().print(
+                            "item {d} is not right of the one before ({d} <= {d})",
+                            .{ index + 1, box.x, x },
+                        ));
+                    }
+                    last_x = box.x;
+                }
+            },
+            .expect_indent => |pair| {
+                const boxes = try runner.pair_boxes(pair);
+                const indent = boxes[1].x - boxes[0].x;
+                if (indent <= 0 or indent < pair.limit) {
+                    const format = "indent {d}, want at least {d}";
+                    return runner.fail(try runner.scratch().print(format, .{ indent, pair.limit }));
+                }
+            },
+            .expect_x => |pair| {
+                const boxes = try runner.pair_boxes(pair);
+                const delta = @abs(boxes[1].x - boxes[0].x);
+                if (delta > pair.limit) return runner.fail(try runner.scratch().print(
+                    "x differs by {d} (tolerance {d})",
+                    .{ delta, pair.limit },
+                ));
+            },
+            .expect_y => |pair| {
+                const boxes = try runner.pair_boxes(pair);
+                const delta = @abs(boxes[1].center().y - boxes[0].center().y);
+                if (delta > pair.limit) return runner.fail(try runner.scratch().print(
+                    "y differs by {d} (tolerance {d})",
+                    .{ delta, pair.limit },
+                ));
+            },
+            .expect_gap => |pair| {
+                const boxes = try runner.pair_boxes(pair);
+                const gap = boxes[1].y - (boxes[0].y + boxes[0].height);
+                if (boxes[1].y <= boxes[0].y) {
+                    return runner.fail("the second is not below the first");
+                }
+                if (gap > pair.limit) return runner.fail(try runner.scratch().print(
+                    "gap {d}, want at most {d}",
+                    .{ gap, pair.limit },
+                ));
+            },
+            .expect_clip => |target| {
+                const clip = runner.screen.clipboard.items;
+                const ok = switch (target) {
+                    .text => |span| std.mem.find(u8, clip, runner.text(span)) != null,
+                    .exact => |span| std.mem.eql(u8, clip, runner.text(span)),
+                    .icon, .point => false,
+                };
+                if (!ok) return runner.fail(try runner.scratch().print(
+                    "the clipboard is {f}",
+                    .{std.json.fmt(clip, .{})},
+                ));
+            },
+            .expect_not_clip => |span| {
+                if (std.mem.find(u8, runner.screen.clipboard.items, runner.text(span)) != null) {
+                    return runner.fail("the clipboard has it");
+                }
+            },
+            .expect_color => |item| {
+                const index = runner.find(item.target, item.nth) orelse {
+                    _ = try runner.box_of(item.target, item.nth);
+                    unreachable;
+                };
+                const color = runner.screen.texts.items(.color)[index];
+                const want = item.color;
+                if (color.r != want.r or color.g != want.g or color.b != want.b) {
+                    return runner.fail(try runner.scratch().print(
+                        "color #{x:0>2}{x:0>2}{x:0>2}, want #{x:0>2}{x:0>2}{x:0>2}",
+                        .{ color.r, color.g, color.b, want.r, want.g, want.b },
+                    ));
+                }
+            },
+            .shot => |item| try runner.shot(runner.text(item.path), item.area, item.scale),
+            .dump => |item| try runner.dump(runner.text(item.filter), item.colors),
+            .pointer => |item| try runner.pointer(item.action, item.at, item.mods),
+            .wheel => |item| {
+                const position = try runner.point_of(item.at);
+                const mods = modifiers_of(runner.held);
+                try runner.push(.{ .motion = .{ .position = position, .mods = mods } });
+                // A script's dy > 0 scrolls toward the start; ymui's y > 0 scrolls down.
+                const delta: Point = .{ .x = -item.dx, .y = -item.dy };
+                const wheel: ymui.event.Wheel = .{
+                    .position = position,
+                    .mods = mods,
+                    .delta = delta,
+                };
+                try runner.push(.{ .wheel = wheel });
+                try runner.settle();
+            },
+            .drag => |item| try runner.drag(item.from, item.to),
+            .key => |item| {
+                // ymui has no key releases: `key-up` only ends a held key.
+                if (!item.up) try runner.keys(item.keys);
+            },
+            .hold => |mods| runner.held = mods,
+            .type => |span| try runner.type_text(runner.text(span)),
+            .paste => |item| {
+                if (!item.from_file) return runner.paste(runner.text(item.text));
+                const path = runner.text(item.text);
+                const limit: std.Io.Limit = .limited(PASTE_FILE_BYTES_MAX);
+                const cwd = std.Io.Dir.cwd();
+                const bytes = cwd.readFileAlloc(runner.io, path, runner.gpa, limit) catch |err|
+                    return runner.fail(try runner.scratch().print(
+                        "paste file {s}: {t}",
+                        .{ path, err },
+                    ));
+                defer runner.gpa.free(bytes);
+                try runner.paste(bytes);
+            },
+            .agent => |item| {
+                const index = try runner.agent_session("agent", item.session);
+                try runner.agent_event(index, item.event);
+                try runner.settle();
+            },
+            .agent_bg => |item| {
+                // Any session of the scripted link, also one off screen.
+                const part = runner.text(item.session);
+                if (runner.real != null) {
+                    return runner.fail("agent-bg: the real host runs the agent");
+                }
+                const index = runner.scripted_holding(part) orelse return runner.fail(
+                    try runner.scratch().print("agent-bg {s}: no session matches", .{part}),
+                );
+                try runner.agent_event(index, item.event);
+                try runner.settle();
+            },
+            .agent_file => |range| {
+                const open = try runner.agent_session("agent-file", .empty);
+                for (range.start..range.start + range.len) |index| {
+                    try runner.agent_event(open, @intCast(index));
+                }
+                try runner.settle();
+            },
+            .agent_fail => |item| runner.fails.set(item.command, item.message),
+            .agent_exit => |item| {
+                const open = try runner.agent_session("agent-exit", item.session);
+                try runner.start_session(open);
+                const arena = runner.arena_state.allocator();
+                var lines: Writer.Allocating = .init(arena);
+                const id = try arena.dupe(u8, runner.scripted_id(open));
+                const translator = &runner.scripted.items(.translator)[open];
+                const stderr = runner.text(item.stderr);
+                try translator.exit(id, &runner.script.events, item.code, stderr, &lines.writer);
+                try runner.deliver(open, lines.written());
+                try runner.settle();
+            },
+            .agent_start => {
+                // The open session starts as at a first prompt, without one; on the real host
+                // the launch made it. Then its runner: the sidebar lists it.
+                if (runner.real == null) {
+                    if (runner.scripted_current()) |open| {
+                        try runner.start_session(open);
+                    } else {
+                        try runner.new_session();
+                    }
+                }
+                if (!try runner.wait_until(.listed, headless.WAIT_MS)) {
+                    return runner.fail(std.fmt.comptimePrint(
+                        "agent-start: no session started in {d} ms",
+                        .{headless.WAIT_MS},
+                    ));
+                }
+            },
+            .agent_expect => |item| {
+                if (!try runner.wait_until(.{ .sent = item.command }, item.timeout_ms)) {
+                    const format = "the app sent no {t} in {d} ms";
+                    return runner.fail(try runner.scratch().print(
+                        format,
+                        .{ item.command, item.timeout_ms },
+                    ));
+                }
+                const index = runner.first_sent(item.command).?;
+                runner.sent.items(.consumed)[index] = true;
+                const line = runner.sent_text(index);
+                try runner.out.print("agent-expect {s}\n", .{line});
+                if (item.has.len > 0) {
+                    const has = runner.text(item.has);
+                    const ok = switch (item.match) {
+                        .contains => std.mem.find(u8, line, has) != null,
+                        .equal => std.mem.eql(u8, line, has),
+                    };
+                    if (!ok) {
+                        const format = "{t} has no {s}{s}: {s}";
+                        const mode = switch (item.match) {
+                            .contains => "",
+                            .equal => " as the whole line",
+                        };
+                        return runner.fail(try runner.scratch().print(
+                            format,
+                            .{ item.command, has, mode, line },
+                        ));
+                    }
+                }
+            },
+            .agent_expect_not => |unwanted| {
+                if (runner.first_sent(unwanted)) |index| {
+                    return runner.fail(try runner.scratch().print(
+                        "the app sent {s}",
+                        .{runner.sent_text(index)},
+                    ));
+                }
+            },
+            .idle => |ms| {
+                if (!try runner.wait_until(.idle, ms)) {
+                    const format = "a turn still runs after {d} ms";
+                    return runner.fail(try runner.scratch().print(format, .{ms}));
+                }
+            },
+            .client_state => {
+                const current = runner.app.current() orelse "";
+                const status = runner.app.timeline.turn_status;
+                const word = if (status) |value| @tagName(value) else "none";
+                try runner.out.print("session {s} turn {s}\n", .{ current, word });
+            },
+            .agent_sent => {
+                for (0..runner.sent.len) |index| {
+                    try runner.out.print("{s}\n", .{runner.sent_text(@intCast(index))});
+                }
+            },
+            .clip => try runner.out.print("{s}\n", .{runner.screen.clipboard.items}),
+            .advance => |ms| {
+                runner.screen.skew_ms += ms;
+                try runner.settle();
+            },
+            .fake_model => |model| try runner.fake_model(model.provider, model.model),
+            .drop => |range| {
+                const spans = runner.script.spans.items[range.start..][0..range.len];
+                const center: Point = .{ .x = runner.width / 2, .y = runner.height / 2 };
+                for (spans) |span| {
+                    const list = &runner.screen.event_list;
+                    const path = try list.append_text(runner.gpa, runner.text(span));
+                    try runner.push(.{ .drop = .{ .path = path, .position = center } });
+                }
+                try runner.settle();
+            },
+            .expect_notdef => |most| {
+                const boxes = runner.screen.inner.notdef_drawn;
+                runner.screen.inner.notdef_drawn = 0;
+                if (boxes > most) {
+                    const format = "{d} missing-glyph boxes drawn (at most {d})";
+                    return runner.fail(try runner.scratch().print(format, .{ boxes, most }));
+                }
+            },
+            .host_build => |span| try runner.set_own_build(runner.text(span)),
+            .window => |action| {
+                switch (action) {
+                    .blur => try runner.push(.focus_lost),
+                    .focus => try runner.push(.focus_gained),
+                    .hide => runner.screen.hidden = true,
+                    .show => runner.screen.hidden = false,
+                    // The GUI has no quit dialog: a close ends the app, as `quit`.
+                    .close => {
+                        runner.quit = true;
+                        return;
+                    },
+                }
+                try runner.settle();
+            },
+            .unsupported => |word| return runner.fail(try runner.scratch().print(
+                "{t}: this GUI has no such command",
+                .{word},
+            )),
+        }
+    }
+};
+
+/// Connects to the host of `folder` (started when none listens) and returns its project id.
+fn connect_real(
+    client: *Client,
+    io: std.Io,
+    arena: Allocator,
+    environ_map: *const std.process.Environ.Map,
+    folder: []const u8,
+    project_buffer: *[PROJECT_ID_BYTES_MAX]u8,
+    build_buffer: *[BUILD_ID_BYTES_MAX]u8,
+    build_len: *u8,
+) !link.Project {
+    var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
+    const socket_path = try discover.default_socket_path(&socket_buffer, environ_map);
+    var folder_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const folder_len = try std.Io.Dir.cwd().realPathFile(io, folder, &folder_buffer);
+    const project_folder = folder_buffer[0..folder_len];
+    var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const server_path = try discover.server_next_to_self(io, &server_buffer);
+    _ = try discover.connect_or_start(client, io, socket_path, .{
+        .server_path = server_path,
+        .args = &.{ "--project", project_folder },
+    });
+    const hello = try client.handshake(arena);
+    const host = hello.host orelse return error.NotAHost;
+    const build = hello.server_info.build;
+    if (build.len > build_buffer.len) return error.NoSpaceLeft;
+    @memcpy(build_buffer[0..build.len], build);
+    build_len.* = @intCast(build.len);
+    const project = discover.project_of(io, host.projects, project_folder) orelse
+        return error.NoProject;
+    if (project.id.len > project_buffer.len) return error.NoSpaceLeft;
+    @memcpy(project_buffer[0..project.id.len], project.id);
+    return .{ .id = project_buffer[0..project.id.len] };
+}
+
+fn modifiers_of(mods: headless.Mods) ymui.event.Modifiers {
+    return .{ .shift = mods.shift, .alt = mods.alt, .ctrl = mods.ctrl, .super = mods.cmd };
+}
+
+fn key_code(key: headless.Key) ymui.event.KeyCode {
+    return switch (key) {
+        .enter => .enter,
+        .escape => .escape,
+        .tab => .tab,
+        .backspace => .backspace,
+        .delete => .delete,
+        .up => .up,
+        .down => .down,
+        .left => .left,
+        .right => .right,
+        .home => .home,
+        .end => .end,
+        .f1 => .f1,
+        .f2 => .f2,
+        .f5 => .f5,
+        .char => .codepoint,
+    };
+}
+
+/// Runs the script; the exit code: 0 passed, 1 a command failed (or the script does not parse).
+pub fn run(
+    gpa: Allocator,
+    io: std.Io,
+    out: *Writer,
+    err_out: *Writer,
+    options: Options,
+) !u8 {
+    var diagnostics: headless.Diagnostics = .{};
+    var script = headless.parse_file(gpa, io, options.script, &diagnostics) catch |err| {
+        try err_out.print("FAIL {s}:{d}: {s} {s} ({t})\n", .{
+            options.script,
+            diagnostics.line,
+            diagnostics.message,
+            diagnostics.subject_text(),
+            err,
+        });
+        try err_out.flush();
+        return 1;
+    };
+    defer script.deinit(gpa);
+
+    var screen: Screen = .{ .inner = undefined, .gpa = gpa };
+    try screen.inner.init(gpa, io, .{
+        .title = "ymir headless",
+        .width = headless.SIZE_WIDTH,
+        .height = headless.SIZE_HEIGHT,
+        .target = .offscreen,
+        .density = headless.DENSITY,
+        .display = options.display,
+    });
+    defer screen.deinit();
+    const ctx = try ymui.Context.create(gpa, options.display.context_options());
+    defer ctx.destroy(gpa);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    // The window starts with the keys in the prompt.
+    app.focus = .composer;
+    var runner: Runner = .{
+        .gpa = gpa,
+        .io = io,
+        .out = out,
+        .script = &script,
+        .screen = &screen,
+        .ctx = ctx,
+        .app = &app,
+        .arena_state = .init(gpa),
+        .options = options,
+    };
+    defer runner.deinit();
+    var client: Client = undefined;
+    var client_live = false;
+    defer if (client_live) client.deinit();
+    var project_buffer: [PROJECT_ID_BYTES_MAX]u8 = undefined;
+    if (options.fixture) |path| {
+        if (options.real) {
+            try err_out.print("FAIL {s}: a fixture is for the scripted link\n", .{options.script});
+            try err_out.flush();
+            return 1;
+        }
+        runner.load_fixture(path) catch |err| switch (err) {
+            error.Failed => {
+                const message = runner.message[0..runner.message_len];
+                try err_out.print("FAIL {s}: {s}\n", .{ options.script, message });
+                try err_out.flush();
+                return 1;
+            },
+            else => |other| return other,
+        };
+    }
+    if (options.real) {
+        const environ_map = options.environ_map.?;
+        client = try .init(gpa, io, .{ .name = "ymir" });
+        client_live = true;
+        const arena = runner.arena_state.allocator();
+        const folder = options.folder;
+        const connected = connect_real(
+            &client,
+            io,
+            arena,
+            environ_map,
+            folder,
+            &project_buffer,
+            &runner.host_build,
+            &runner.host_build_len,
+        );
+        const project = connected catch |err| {
+            try err_out.print("FAIL {s}: the real host: {t}\n", .{ options.script, err });
+            try err_out.flush();
+            return 1;
+        };
+        runner.real = .{ .client = &client, .project = project };
+        try link.load_sessions(&app, &client, arena, project);
+        if (options.session) |id| {
+            try link.open(&app, &client, arena, id);
+        } else {
+            app.intent = .create;
+            try runner.perform();
+        }
+    } else if (options.session) |id| {
+        const index = runner.scripted_find(id) orelse try runner.scripted_add(id, true);
+        try runner.open_session(index);
+    } else {
+        // The launch's session is lazy: it starts at its first prompt, its first agent line or
+        // `agent-start`.
+        const index = try runner.scripted_add(SESSION_PREFIX ++ "1", false);
+        try runner.open_session(index);
+    }
+    try runner.settle();
+    const commands = script.entries.items(.command);
+    const lines = script.entries.items(.line);
+    for (commands, lines) |command, line| {
+        runner.exec(command) catch |err| switch (err) {
+            error.Failed => {
+                try out.flush();
+                const message = runner.message[0..runner.message_len];
+                try err_out.print("FAIL {s}:{d}: {s}\n", .{ options.script, line, message });
+                try err_out.flush();
+                return 1;
+            },
+            else => |other| return other,
+        };
+        try out.flush();
+        if (runner.quit) break;
+    }
+    return 0;
+}

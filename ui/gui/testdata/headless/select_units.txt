@@ -1,0 +1,30 @@
+# Selection across thinking, an answer and a tool's output: a double click in each, a drag over all three; Cmd+C copies
+# them a blank line apart.
+wait "Send a prompt to start"
+type "list"
+key enter
+agent-expect prompt
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"list"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"list"}],"timestamp":1761700000000}}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"I should list files carefully"},{"type":"text","text":"Sure"},{"type":"toolCall","id":"t1","name":"bash","arguments":{"command":"ls -la"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"t1","toolName":"bash","args":{"command":"ls -la"}}
+agent {"type":"tool_execution_end","toolCallId":"t1","toolName":"bash","result":{"content":[{"type":"text","text":"total 8\nfoo.txt\nbar.txt"}]},"isError":false}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+click "1 tools"
+click "ls -la"
+expect "foo.txt"
+dclick "foo.txt"
+key cmd+c
+expect-clip "=foo.txt"
+expect "Sure"
+click "Thought"
+expect "carefully"
+dclick "carefully"
+key cmd+c
+expect-clip "=files"
+drag "carefully" "bar.txt"
+key cmd+c
+expect-clip "=iles carefully\n\nSure\n\ntotal 8\nfoo.txt\nbar."

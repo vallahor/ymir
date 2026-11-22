@@ -1,0 +1,68 @@
+# P5: open sessions beyond the RELEASE_KEEP (8) most recently viewed let go of their history (their agent stays): packed
+# (LZFSE, on the hist thread); viewed again it thaws at once, no get_messages. A history that changed while packed
+# (agent wrote in the background) is reloaded: the end of the file, then get_messages. memory_release.sh makes projA
+# with 10 sessions.
+wait "Send a prompt to start"
+click "Show 5 more"
+click "=topic 0"
+agent-expect get_messages
+idle 5000
+wait "answer 0"
+click "=topic 1"
+agent-expect get_messages
+idle 5000
+wait "answer 1"
+click "=topic 2"
+agent-expect get_messages
+idle 5000
+wait "answer 2"
+click "=topic 3"
+agent-expect get_messages
+idle 5000
+wait "answer 3"
+click "=topic 4"
+agent-expect get_messages
+idle 5000
+wait "answer 4"
+click "=topic 5"
+agent-expect get_messages
+idle 5000
+wait "answer 5"
+click "=topic 6"
+agent-expect get_messages
+idle 5000
+wait "answer 6"
+click "=topic 7"
+agent-expect get_messages
+idle 5000
+wait "answer 7"
+click "=topic 8"
+agent-expect get_messages
+idle 5000
+wait "answer 8"
+click "=topic 9"
+agent-expect get_messages
+idle 5000
+wait "answer 9"
+# 0 and 1 are packed now: back on 0, its history thaws (nothing asked of agent)
+wait 300
+mem
+click "=topic 0"
+expect "answer 0"
+expect "=topic 0" #2
+agent-expect-not get_messages
+# 5 kept its history: shown at once
+click "=topic 5"
+expect "answer 5"
+click "=topic 1"
+expect "answer 1"
+agent-expect-not get_messages
+# 2 was packed when 0 came back; then its agent writes in the background: viewed again it is reloaded, with what the
+# agent wrote (its runner stored it; the turn's last answer, so "answer 2" goes under Show Work)
+agent@s2 {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"late note"}]}}
+click "=topic 2"
+agent-expect get_messages
+idle 5000
+wait "late note"
+expect "Show Work"
+mem

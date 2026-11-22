@@ -1,0 +1,12 @@
+# Settings → Storage: the sizes on disk, Delete drops the old pasted texts, Show reveals a folder.
+size 1400 1000
+wait "Send a prompt to start"
+click "<Oct_Gear>"
+click "=Storage"
+wait "Pasted texts"
+expect "=3 KB"
+expect "=1 KB"
+click "=Delete"
+wait-gone "=3 KB"
+click "=Show"
+quit

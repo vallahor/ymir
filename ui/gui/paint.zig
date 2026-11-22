@@ -140,6 +140,8 @@ pub const MeasureState = struct {
 pub const Resources = struct {
     fonts: *const font.Fonts,
     atlas: *font.Atlas,
+    /// Counts the missing-glyph boxes (tofu) drawn, when set: a check of the fonts.
+    notdef_drawn: ?*u32 = null,
 };
 
 /// Paints `frame` and its caret on `backend`, which has `fill(PixelRect, Rgba)`,
@@ -400,6 +402,9 @@ pub fn Painter(comptime Backend: type) type {
             while (run.next()) |placed| {
                 const origin = box.x + @as(i32, @intFromFloat(@round(placed.x)));
                 if (origin > clip_right) break;
+                if (placed.glyph == .tofu) {
+                    if (p.resources.notdef_drawn) |count| count.* +|= 1;
+                }
                 const entry = p.resources.atlas.glyph(fonts, placed.glyph, sized.pixels);
                 if (entry.area.is_empty()) continue;
                 try p.upload();

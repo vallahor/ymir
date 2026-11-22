@@ -1,0 +1,35 @@
+# Pending work and a parent that can resume it must not open cleanup.
+size 1400 900
+wait "split the cleanup"
+click "split the cleanup"
+# Expose the public cleanup title before waiting for its complete text.
+drag 260 300 480 300
+wait "Tune the parse" 8000
+click "pending_review"
+expect-not "Keep files"
+key esc
+# pending_bring's session (mmm) works in another window: its supervisor decides, no cleanup offered
+click "bring it back"
+wait "pending_bring" 8000
+click "pending_bring"
+expect-not "Keep files"
+key esc
+click "split the cleanup"
+wait "pending_review"
+click "pending_child"
+expect-not "Keep files"
+key esc
+click "pending_parent"
+expect-not "Keep files"
+key esc
+click "pending_running"
+expect-not "Keep files"
+key esc
+# Expose the unique actionable sidebar task, then restore the narrow width.
+wait "worker: Tune the parse" 5000
+click "worker: Tune the parse"
+wait "Keep files"
+expect "Retry cleanup"
+key esc
+drag 480 300 260 300
+quit
