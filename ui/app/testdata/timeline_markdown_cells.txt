@@ -23,16 +23,16 @@ scissor_end 0,0 0x0
 text 26,2 1x1 role=ui color=faint "▾" icon=oct_chevron_down
 text 2,3 1x1 role=ui color=accent "△" icon=pyramid
 scissor_start 4,3 19x1
-text 4,3 14x1 role=ui color=text "Fix the parser"
+text 4,3 14x1 role=medium color=text "Fix the parser"
 scissor_end 0,0 0x0
 rectangle 0,4 27x1 color=selection radius=round tag=session_1
 text 2,4 1x1 role=ui color=focus "△" icon=pyramid
 scissor_start 4,4 19x1
-text 4,4 6x1 role=ui color=strong "s_beta"
+text 4,4 6x1 role=medium color=strong "s_beta"
 scissor_end 0,0 0x0
 text 2,5 1x1 role=ui color=warning "△" icon=pyramid
 scissor_start 4,5 19x1
-text 4,5 14x1 role=ui color=text "Write the docs"
+text 4,5 14x1 role=medium color=text "Write the docs"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 text 0,15 1x1 role=ui color=muted "⚙" icon=oct_gear

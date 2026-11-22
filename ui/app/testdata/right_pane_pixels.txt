@@ -15,33 +15,33 @@ rectangle 1373,7 20x20 color=selection radius=inner tag=toggle_diff
 text 1375,9 16x16 role=ui color=strong "◨" icon=panel_right
 scissor_start 2,32 256x866
 rectangle 2,34 256x864 color=surface radius=card
-text 18,43 14x14 role=ui color=muted "⌕" icon=oct_search
-text 40,42 48x16 role=ui color=muted "Search"
-text 158,42 16x16 role=ui color=muted "◉" icon=eye
-text 192,42 16x16 role=ui color=muted "⊞" icon=folder_plus
-text 226,42 16x16 role=ui color=muted "✎" icon=square_pen
+text 19,43 14x14 role=ui color=muted "⌕" icon=oct_search
+text 42,42 48x16 role=ui color=muted "Search"
+text 159,43 14x14 role=ui color=muted "◉" icon=eye
+text 193,43 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 227,43 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,72 240x782
 rectangle 10,72 240x126 color=surface radius=card
-text 32,81 14x14 role=ui color=muted "▱" icon=oct_folder
-scissor_start 54,80 154x16
-text 54,80 32x16 role=bold color=strong "ymir"
+text 25,81 14x14 role=ui color=muted "▱" icon=oct_folder
+scissor_start 50,80 162x16
+text 50,80 32x16 role=bold color=strong "ymir"
 scissor_end 0,0 0x0
-text 216,81 14x14 role=ui color=faint "▾" icon=oct_chevron_down
-text 32,112 14x14 role=ui color=accent "△" icon=pyramid
-scissor_start 56,111 148x16
-text 56,111 112x16 role=ui color=text "Fix the parser"
+text 223,81 14x14 role=ui color=faint "▾" icon=oct_chevron_down
+text 33,112 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 58,111 146x16
+text 58,111 112x16 role=medium color=text "Fix the parser"
 scissor_end 0,0 0x0
 rectangle 14,134 232x30 color=selection radius=round tag=session_1
-text 32,142 14x14 role=ui color=focus "△" icon=pyramid
-scissor_start 56,141 148x16
-text 56,141 48x16 role=ui color=strong "s_beta"
+text 33,142 14x14 role=ui color=focus "△" icon=pyramid
+scissor_start 58,141 146x16
+text 58,141 48x16 role=medium color=strong "s_beta"
 scissor_end 0,0 0x0
-text 32,172 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 56,171 148x16
-text 56,171 112x16 role=ui color=text "Write the docs"
+text 33,172 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 58,171 146x16
+text 58,171 112x16 role=medium color=text "Write the docs"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 18,868 16x16 role=ui color=muted "⚙" icon=oct_gear
+text 19,869 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 260,32 596x866
 rectangle 260,32 596x32 color=background radius=none tag=center_tabs
