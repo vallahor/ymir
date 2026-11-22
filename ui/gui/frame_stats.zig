@@ -115,9 +115,17 @@ test "gui frame stats: a window of frames is one bounded line, and the next star
     const commands = [_]ymui.Command{
         .{ .box = .{}, .kind = .{ .rectangle = .{ .color = color } } },
         .{ .box = .{}, .kind = .{ .rectangle = .{ .color = color } } },
-        .{ .box = .{}, .kind = .{ .text = .{ .text = .{ .start = 0, .len = 2 }, .color = color } } },
+        .{
+            .box = .{},
+            .kind = .{ .text = .{ .text = .{ .start = 0, .len = 2 }, .color = color } },
+        },
     };
-    const frame: Frame = .{ .metrics = .cells(10, 2), .commands = &commands, .data = &.{}, .text = "hi" };
+    const frame: Frame = .{
+        .metrics = .cells(10, 2),
+        .commands = &commands,
+        .data = &.{},
+        .text = "hi",
+    };
     var stats: Stats = .{};
     var buffer: [512]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buffer);

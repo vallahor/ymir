@@ -5,6 +5,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const paint = @import("paint.zig");
 const font = @import("font.zig");
+const settings = @import("settings.zig");
 
 const gpa = std.testing.allocator;
 const Frame = ymui.Frame;
@@ -509,6 +510,10 @@ test "gui paint: the measure generation changes with the density, the ui scale o
     try std.testing.expectEqual(3, state.generation);
     state.update(&fonts, .{ .logical = base.logical, .density = 1.5, .ui = 1.25 });
     try std.testing.expectEqual(3, state.generation);
+    // A font scale (`--font-scale`) grows the ui scale: a new generation.
+    const display: settings.Display = .{ .font_scale_percent = 150 };
+    state.update(&fonts, display.scaled(.{ .logical = base.logical, .density = 1.5, .ui = 1.25 }));
+    try std.testing.expectEqual(4, state.generation);
 }
 
 test "gui paint: a fill with a radius takes its corners from a disc mask" {

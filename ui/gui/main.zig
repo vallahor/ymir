@@ -164,7 +164,9 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
                     return error.Usage,
                 .changed_max => options.changed_max = std.fmt.parseInt(u64, value, 10) catch
                     return error.Usage,
-                .font_scale => options.display.font_scale_percent = try gui.settings.font_scale_of(value),
+                .font_scale => {
+                    options.display.font_scale_percent = try gui.settings.font_scale_of(value);
+                },
             }
             if (flag == .out or flag == .tolerance or flag == .changed_max) diff_given = true;
         } else if (std.mem.eql(u8, arg, "--gallery") or std.mem.eql(u8, arg, "--conformance")) {
@@ -215,7 +217,8 @@ fn check_options(
     if (options.metrics and (drawn_offscreen or options.mode == .diff)) return error.Usage;
     // The conformance trace is of the default display.
     const display_given = !std.meta.eql(options.display, gui.settings.Display{});
-    if (display_given and (options.mode == .conformance or options.mode == .diff)) return error.Usage;
+    const display_mode = options.mode != .conformance and options.mode != .diff;
+    if (display_given and !display_mode) return error.Usage;
     const frames = options.mode != .conformance and options.mode != .diff;
     if (options.frames_max != null and !frames) return error.Usage;
     if (options.scale < 1 or options.scale > gui.window.DENSITY_MAX) return error.Usage;

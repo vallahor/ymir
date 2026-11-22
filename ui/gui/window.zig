@@ -657,7 +657,10 @@ pub fn run(
         if (schedule.due(r.now_ms())) {
             const start = std.Io.Timestamp.now(r.io, .awake);
             const frame = try ymui.renderer.run_frame(ctx, r, screen);
-            if (report) |item| try item.add(&frame, frame_stats.elapsed_us(r.io, start), r.atlas_use());
+            if (report) |item| {
+                const time_us = frame_stats.elapsed_us(r.io, start);
+                try item.add(&frame, time_us, r.atlas_use());
+            }
             schedule = .after_frame(&frame, r.now_ms());
             frames += 1;
             if (frames_max) |limit| {

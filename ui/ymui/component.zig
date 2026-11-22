@@ -84,7 +84,11 @@ pub fn icon_button(ctx: *Context, src: SourceLocation, icon: command.Icon, optio
     const id = try ctx.make_id(src, options.key);
     const hit = try element.interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
     const resolved = element.resolve(ctx, .icon, .xs, hit.states(options.on, options.disabled));
-    try element.styled_open(ctx, id, resolved, .{ .padding = .xs, .tag = options.tag, .semantic = .button });
+    try element.styled_open(ctx, id, resolved, .{
+        .padding = .xs,
+        .tag = options.tag,
+        .semantic = .button,
+    });
     _ = try element.label(ctx, src, icon.glyph(), .{ .color = resolved.text(), .icon = icon, .wrap = .none });
     ctx.close();
     return hit.fired();
@@ -143,7 +147,12 @@ pub fn toggle(ctx: *Context, src: SourceLocation, text: []const u8, on: *bool, o
     const flipped = hit.fired();
     if (flipped) on.* = !on.*;
     const row = element.resolve(ctx, .subtle, .xs, hit.states(false, options.disabled));
-    try element.styled_open(ctx, id, row, .{ .padding = .xs, .gap = .sm, .tag = options.tag, .semantic = .toggle });
+    try element.styled_open(ctx, id, row, .{
+        .padding = .xs,
+        .gap = .sm,
+        .tag = options.tag,
+        .semantic = .toggle,
+    });
     const track = element.resolve(ctx, .toggle, .none, .{
         .hover = hit.hovered,
         .on = on.*,

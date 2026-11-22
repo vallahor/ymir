@@ -1,5 +1,6 @@
-//! The display settings of the GUI from its flags: reduced motion and the font scale. The font scale multiplies the display's UI scale, so the text, the spacing
-//! and the line grow together and the layout keeps its proportions.
+//! The display settings of the GUI from its flags: reduced motion and the font scale. The font
+//! scale multiplies the display's UI scale, so the text, the spacing and the line grow together
+//! and the layout keeps its proportions.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -47,7 +48,11 @@ test "gui settings: the font scale takes a percent in its limits" {
 }
 
 test "gui settings: the font scale grows the UI scale, the line and the spacing, not the window" {
-    const base: paint.Scale = .{ .logical = .{ .width = 800, .height = 600 }, .density = 2, .ui = 1.5 };
+    const base: paint.Scale = .{
+        .logical = .{ .width = 800, .height = 600 },
+        .density = 2,
+        .ui = 1.5,
+    };
     const display: Display = .{ .font_scale_percent = 150 };
     const scale = display.scaled(base);
     try std.testing.expectEqual(2.25, scale.ui);
