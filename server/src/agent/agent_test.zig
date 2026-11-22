@@ -1043,6 +1043,35 @@ test "agent core: a fold note ends with the codemode digest, not a block the sum
     try h.finish();
 }
 
+test "agent core: a fold note gets the backlog block from its source; a block the summary wrote goes" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "the summary\n\n" ++ fold.BACKLOG_HEAD ++ "\n#9 approved: stale" } },
+        .{ .script = .{ .text = "second" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    const Lines = struct {
+        fn block(_: *anyopaque, _: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
+            return "#1 approved: Use SQLite?; answer: yes";
+        }
+    };
+    var context: u8 = 0;
+    h.native.fold_block = .{ .context = &context, .block = Lines.block };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("one");
+    try pull(&h.native, &out, null);
+    try h.native.agent().prompt("two");
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(@as(u32, 1), h.native.folds);
+    const note = h.native.history.items()[0].blocks[0].text;
+    try testing.expect(std.mem.endsWith(u8, note, "the summary\n\n" ++ fold.BACKLOG_HEAD ++ "\n#1 approved: Use SQLite?; answer: yes"));
+    try testing.expect(std.mem.find(u8, note, "stale") == null);
+    try h.finish();
+}
+
 test "agent core: a fold after a policy change sends the new block and no notice" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },

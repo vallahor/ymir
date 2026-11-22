@@ -23,6 +23,8 @@ const paths = @import("../platform/paths.zig");
 const oracle_seed = @import("oracle_seed.zig");
 const lesson_calls = @import("../lessons/calls.zig");
 const ask_card = @import("ask_card.zig");
+const backlog = @import("../workers/backlog.zig");
+const fold = @import("../agent/fold.zig");
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -61,6 +63,8 @@ pub const Coordination = struct {
     coord_ready: bool = false,
     /// The user's question card of ask_user{}; null: this run has none (a worker).
     ask_card: ?*ask_card.Card = null,
+    /// The project key of the backlog in planner.db; empty: the backlog is not read.
+    backlog_project: []const u8 = "",
 
     pub const OpenError = store.OpenError || db_module.Error || std.Io.net.IpAddress.BindError;
 
@@ -145,6 +149,7 @@ pub const Coordination = struct {
             .decisions => coordination.decisions(arena, args_json),
             .ask_user => coordination.ask_user(arena, args_json, stop),
             .consult => coordination.consult(arena, args_json, stop),
+            .backlog => coordination.backlog_call(arena, args_json),
             .search, .lessons, .lesson => coordination.lessons_call(arena, helper, args_json),
             else => .{ .text = try std.fmt.allocPrint(arena, "{t}: not available in this server yet", .{helper}), .failed = true },
         };
@@ -968,7 +973,80 @@ pub const Coordination = struct {
             .cwd = caller.cwd,
             .session = caller.session,
             .clock = coordination.clock,
+            .backlog = if (coordination.backlog_project.len > 0) .{ .db = coordination.planner_db, .project = coordination.backlog_project } else null,
         }, args_json, stop);
+    }
+
+    const BacklogArgs = struct {
+        add: ?[]const u8 = null,
+        kind: ?backlog.Kind = null,
+        id: ?i64 = null,
+        done: ?[]const u8 = null,
+        blocked: ?[]const u8 = null,
+        // Only the user sets these: a call with them is refused.
+        state: ?std.json.Value = null,
+        answer: ?std.json.Value = null,
+    };
+
+    const BACKLOG_USER_ONLY = "backlog refused: only the user answers, approves, rejects, opens or removes an item; the agent adds items and marks them done or blocked. Ask with ask_user{} instead.";
+
+    /// backlog{add=TEXT, kind?}, backlog{id=N, done=REF}, backlog{id=N, blocked=NEED}: the agent's
+    /// part of the project's backlog (workers/backlog.zig).
+    fn backlog_call(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
+        const usage = comptime helpers_module.SPECS.get(.backlog).usage;
+        const args = parse_args(BacklogArgs, arena, args_json) catch |err| return bad_args(arena, .backlog, err);
+        if (args.state != null or args.answer != null) return .{ .text = BACKLOG_USER_ONLY, .failed = true };
+        if (coordination.backlog_project.len == 0) return .{ .text = "backlog: this run has no project backlog", .failed = true };
+        const db = coordination.planner_db;
+        const project = coordination.backlog_project;
+        const now = coordination.clock.wall_ms();
+        if (args.add) |text| {
+            if (args.id != null or args.done != null or args.blocked != null) return .{ .text = "backlog: add takes no id, done or blocked; " ++ usage, .failed = true };
+            const new: backlog.New = .{ .kind = args.kind orelse .task, .text = text, .source = coordination.coordinator.caller.id };
+            const added = backlog.add(db, project, new, now) catch |err| return backlog_failed(arena, err);
+            return switch (added) {
+                .ok => |id| backlog_result(arena, db, project, id, "added"),
+                .refused => |refusal| .{ .text = try std.fmt.allocPrint(arena, "backlog: {s}", .{refusal.text()}), .failed = true },
+            };
+        }
+        const id = args.id orelse return .{ .text = "backlog: give add, or id with done or blocked; " ++ usage, .failed = true };
+        if ((args.done == null) == (args.blocked == null)) return .{ .text = "backlog: give one of done or blocked with id; " ++ usage, .failed = true };
+        const change: backlog.Change = if (args.done) |ref| .{ .done = ref } else .{ .blocked = args.blocked.? };
+        const result = backlog.set(db, project, id, change, now) catch |err| return backlog_failed(arena, err);
+        return switch (result) {
+            .ok => backlog_result(arena, db, project, id, @tagName(change)),
+            .refused => |refusal| .{ .text = try std.fmt.allocPrint(arena, "backlog: #{d}: {s}", .{ id, refusal.text() }), .failed = true },
+        };
+    }
+
+    fn backlog_failed(arena: Allocator, err: backlog.Error) Allocator.Error!catalog_module.Result {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{ .text = try std.fmt.allocPrint(arena, "backlog: planner.db failed: {t}", .{err}), .failed = true };
+    }
+
+    /// "backlog #3 added (task, open): Write the docs" and its details.
+    fn backlog_result(arena: Allocator, db: db_module.Db, project: []const u8, id: i64, what: []const u8) Allocator.Error!catalog_module.Result {
+        const found = backlog.get(db, arena, project, id) catch |err| return backlog_failed(arena, err);
+        const item = found orelse return .{ .text = try std.fmt.allocPrint(arena, "backlog: #{d}: {s}", .{ id, backlog.Refusal.no_item.text() }), .failed = true };
+        const text = try std.fmt.allocPrint(arena, "backlog #{d} {s} ({t}, {t}): {s}", .{ item.id, what, item.kind, item.state, item.text });
+        return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = item.id, .state = item.state, .text = text }, .{}) };
+    }
+
+    /// The backlog block of a fold note, read on the agent's thread as the tools are.
+    pub fn fold_block(coordination: *Coordination) fold.BlockSource {
+        return .{ .context = coordination, .block = backlog_block };
+    }
+
+    fn backlog_block(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+        const coordination: *Coordination = @ptrCast(@alignCast(context));
+        if (coordination.backlog_project.len == 0) return "";
+        return backlog.block_lines(coordination.planner_db, arena, coordination.backlog_project) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                std.log.warn("fold: the backlog block is left out: {t}", .{err});
+                return "";
+            },
+        };
     }
 
     /// state null: no run has that id or name.
@@ -1441,4 +1519,54 @@ test "runner coordination: consult{} with context=full seeds the consultant with
     try testing.expectEqual(@as(usize, 3), loaded.messages.len);
     try testing.expectEqualStrings("which db?", loaded.messages[0].blocks[0].text);
     try testing.expectEqualStrings("and the port?", loaded.messages[2].blocks[0].text);
+}
+
+test "runner coordination: backlog{} adds, marks done or blocked; an answer or a state is the user's and is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.fmt.bufPrintSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.fmt.bufPrintSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, fake_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .policy = "" },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    // No project key: the backlog is not read.
+    try testing.expect((try Coordination.helper_call(&coordination, arena, .backlog, "{\"add\":\"x\"}", &stop)).failed);
+    coordination.backlog_project = "p1";
+    const added = try Coordination.helper_call(&coordination, arena, .backlog, "{\"add\":\"Use SQLite?\",\"kind\":\"question\"}", &stop);
+    try testing.expectEqualStrings("backlog #1 added (question, open): Use SQLite?", added.text);
+    try testing.expectEqualStrings("{\"id\":1,\"state\":\"open\",\"text\":\"backlog #1 added (question, open): Use SQLite?\"}", added.details_json);
+    const task = try Coordination.helper_call(&coordination, arena, .backlog, "{\"add\":\"Write the docs\"}", &stop);
+    try testing.expectEqualStrings("backlog #2 added (task, open): Write the docs", task.text);
+    try testing.expectEqualStrings("backlog #2 blocked (task, blocked): Write the docs", (try Coordination.helper_call(&coordination, arena, .backlog, "{\"id\":2,\"blocked\":\"a key\"}", &stop)).text);
+    try testing.expectEqualStrings("backlog #2 done (task, done): Write the docs", (try Coordination.helper_call(&coordination, arena, .backlog, "{\"id\":2,\"done\":\"abc123\"}", &stop)).text);
+    const item = (try backlog.get(coordination.planner_db, arena, "p1", 2)).?;
+    try testing.expectEqualStrings("abc123", item.done_ref);
+    try testing.expectEqualStrings("sup:s_1", item.source);
+    // The user's part: approve or answer is refused, and the item stays open.
+    const approve = try Coordination.helper_call(&coordination, arena, .backlog, "{\"id\":1,\"state\":\"approved\"}", &stop);
+    try testing.expect(approve.failed);
+    try testing.expectEqualStrings(Coordination.BACKLOG_USER_ONLY, approve.text);
+    try testing.expect((try Coordination.helper_call(&coordination, arena, .backlog, "{\"id\":1,\"answer\":\"yes\"}", &stop)).failed);
+    try testing.expectEqual(backlog.State.open, (try backlog.get(coordination.planner_db, arena, "p1", 1)).?.state);
+    // An unknown id, no op, or both ops.
+    try testing.expectEqualStrings("backlog: #9: no such backlog item", (try Coordination.helper_call(&coordination, arena, .backlog, "{\"id\":9,\"done\":\"\"}", &stop)).text);
+    try testing.expect((try Coordination.helper_call(&coordination, arena, .backlog, "{\"id\":1}", &stop)).failed);
+    try testing.expect((try Coordination.helper_call(&coordination, arena, .backlog, "{\"id\":1,\"done\":\"a\",\"blocked\":\"b\"}", &stop)).failed);
+    // The fold block reads the same rows.
+    const block = try Coordination.backlog_block(&coordination, arena);
+    try testing.expectEqualStrings("#1 open question: Use SQLite?", block);
 }

@@ -16,6 +16,7 @@ const catalog_module = @import("../codemode/catalog.zig");
 const clock_module = @import("../clock.zig");
 const sqlite = @import("../store/sqlite.zig");
 const server_db = @import("../store/server_db.zig");
+const backlog = @import("../workers/backlog.zig");
 
 /// The title prefix that tells a client the select is ask_user's card.
 pub const ASK_TITLE = "ymir.ask_user ";
@@ -383,6 +384,11 @@ pub const Place = struct {
     session: []const u8,
     clock: clock_module.Clock,
     wait_ms_max: i64 = WAIT_MS_MAX,
+    /// The project's backlog: a question that names an answered item (`#N`) gets its answer
+    /// and no card. Null: none.
+    backlog: ?Backlog = null,
+
+    pub const Backlog = struct { db: sqlite.Db, project: []const u8 };
 };
 
 /// ask_user{questions}: the remembered answers first; the other questions go on one card and
@@ -396,14 +402,27 @@ pub fn ask_user(arena: Allocator, place: Place, args_json: []const u8, stop: *co
     if (list.len > QUESTIONS_MAX) return .{ .text = "ask_user: at most 20 questions on one card", .failed = true };
     var questions: std.ArrayList(Question) = try .initCapacity(arena, list.len);
     for (list) |value| questions.appendAssumeCapacity(try read_question(arena, value) orelse return .{ .text = UNREADABLE, .failed = true });
+    // The user answered these in the backlog already: no card asks them again.
+    var known: std.Io.Writer.Allocating = .init(arena);
+    var asked_values: std.ArrayList(std.json.Value) = try .initCapacity(arena, list.len);
+    var asked: std.ArrayList(Question) = try .initCapacity(arena, list.len);
+    for (questions.items, list) |question, value| {
+        if (try backlog_answer(arena, place, question.text)) |item| {
+            write_field(&known.writer, "Q: ", question.text) catch return error.OutOfMemory;
+            write_field(&known.writer, "A: ", try answered_text(arena, item)) catch return error.OutOfMemory;
+            continue;
+        }
+        asked_values.appendAssumeCapacity(value);
+        asked.appendAssumeCapacity(question);
+    }
+    if (asked.items.len == 0) return .{ .text = try std.mem.concat(arena, u8, &.{ "The user answered:\n", known.written() }) };
     const card = place.card orelse return .{ .text = NO_CARD, .failed = true };
     if (stop.load(.acquire)) return .{ .text = STOPPED, .failed = true };
 
     const now = place.clock.wall_ms();
-    var known: std.Io.Writer.Allocating = .init(arena);
     var left_values: std.ArrayList(std.json.Value) = try .initCapacity(arena, list.len);
     var left: std.ArrayList(Question) = try .initCapacity(arena, list.len);
-    for (questions.items, list) |question, value| {
+    for (asked.items, asked_values.items) |question, value| {
         if (try remembered(arena, place, question.key, now)) |answer| {
             write_field(&known.writer, "Q: ", question.text) catch return error.OutOfMemory;
             write_field(&known.writer, "A: ", try std.mem.concat(arena, u8, &.{ answer, " (remembered: the user asked ymir to keep this answer)" })) catch return error.OutOfMemory;
@@ -426,6 +445,24 @@ pub fn ask_user(arena: Allocator, place: Place, args_json: []const u8, stop: *co
     const reply = try reply_of(arena, left.items, answer) orelse return .{ .text = "ask_user: the answer could not be read", .failed = true };
     log_answers(arena, place, left.items, reply.given, now);
     return .{ .text = try std.mem.concat(arena, u8, &.{ reply.text, known.written() }) };
+}
+
+/// The backlog item with the user's verdict that `text` names (`#N`); null: none, or no backlog.
+fn backlog_answer(arena: Allocator, place: Place, text: []const u8) Allocator.Error!?backlog.Item {
+    const source = place.backlog orelse return null;
+    return backlog.answered_in(source.db, arena, source.project, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            std.log.warn("ask_user: the backlog did not read: {t}", .{err});
+            return null;
+        },
+    };
+}
+
+/// "yes, do it (already answered (#3): approved)": the user's answer and verdict of a backlog item.
+fn answered_text(arena: Allocator, item: backlog.Item) Allocator.Error![]const u8 {
+    if (item.answer.len == 0) return std.fmt.allocPrint(arena, "{t} (already answered (#{d}))", .{ item.state, item.id });
+    return std.fmt.allocPrint(arena, "{s} (already answered (#{d}): {t})", .{ item.answer, item.id, item.state });
 }
 
 fn questions_of(args: std.json.Value) ?[]const std.json.Value {
@@ -722,4 +759,34 @@ test "ask card: a second card while one is open, a run with no card and bad ques
     const worker = try ask_user(arena, place, DATABASE_ARGS, &stop);
     try testing.expect(worker.failed);
     try testing.expectEqualStrings(NO_CARD, worker.text);
+}
+
+test "ask card: a question that names an answered backlog item gets its answer and no card" {
+    const store = @import("../store/store.zig");
+    var refusal: store.Refusal = .{};
+    var planner_db = try store.open(.planner, ":memory:", .read_write, &refusal);
+    defer planner_db.close();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const approved = (try backlog.add(planner_db, "p1", .{ .kind = .question, .text = "Use SQLite?" }, 1)).ok;
+    _ = try backlog.answer(planner_db, "p1", approved, .{ .verdict = .approved, .text = "yes, do it" }, 2);
+    const rejected = (try backlog.add(planner_db, "p1", .{ .kind = .question, .text = "Drop Windows?" }, 3)).ok;
+    _ = try backlog.answer(planner_db, "p1", rejected, .{ .verdict = .rejected }, 4);
+    const open = (try backlog.add(planner_db, "p1", .{ .kind = .question, .text = "Ship Friday?" }, 5)).ok;
+    var fake_clock: clock_module.FakeClock = .{ .wall = 10 };
+    // No card at all: the answers come from the backlog, so the call needs none.
+    const place: Place = .{ .card = null, .answers = null, .cwd = "/here", .session = "s_1", .clock = fake_clock.clock(), .backlog = .{ .db = planner_db, .project = "p1" } };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const args = try std.fmt.allocPrint(arena, "{{\"questions\":[{{\"question\":\"Use SQLite (#{d})?\",\"kind\":\"confirm\"}},{{\"question\":\"Drop it, #{d}?\",\"kind\":\"confirm\"}}]}}", .{ approved, rejected });
+    const result = try ask_user(arena, place, args, &stop);
+    try testing.expect(!result.failed);
+    const expected = try std.fmt.allocPrint(arena, "The user answered:\nQ: Use SQLite (#{d})?\nA: yes, do it (already answered (#{d}): approved)\nQ: Drop it, #{d}?\nA: rejected (already answered (#{d}))\n", .{ approved, approved, rejected, rejected });
+    try testing.expectEqualStrings(expected, result.text);
+    // An open item, or another project's id, has no answer: the card is needed (none here).
+    const open_args = try std.fmt.allocPrint(arena, "{{\"questions\":[{{\"question\":\"Ship #{d}?\",\"kind\":\"confirm\"}}]}}", .{open});
+    try testing.expectEqualStrings(NO_CARD, (try ask_user(arena, place, open_args, &stop)).text);
+    var other = place;
+    other.backlog = .{ .db = planner_db, .project = "p2" };
+    try testing.expectEqualStrings(NO_CARD, (try ask_user(arena, other, args, &stop)).text);
 }

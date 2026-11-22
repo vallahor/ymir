@@ -85,10 +85,11 @@ pub const Helper = enum {
     decisions,
     ask_user,
     consult,
+    backlog,
 };
 
 /// The coordination helpers: each calls `Coordination.call`.
-pub const COORDINATION = [_]Helper{ .wait, .start, .plan, .close, .review, .msg, .query, .me, .parent, .children, .siblings, .db, .transcript, .claim, .worker, .done, .decide, .decisions, .ask_user, .consult };
+pub const COORDINATION = [_]Helper{ .wait, .start, .plan, .close, .review, .msg, .query, .me, .parent, .children, .siblings, .db, .transcript, .claim, .worker, .done, .decide, .decisions, .ask_user, .consult, .backlog };
 
 pub fn is_coordination(helper: Helper) bool {
     for (COORDINATION) |c| {
@@ -165,6 +166,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .decisions = .{ .fields = &.{ "query", "limit", "id", "offset" }, .usage = "decisions{query?, limit?}", .returns = "the user's earlier answers as text" },
     .ask_user = .{ .fields = &.{"questions"}, .usage = "ask_user{questions={{question, options or kind}}}", .returns = "the user's answers as text" },
     .consult = .{ .fields = &.{ "question", "handoff", "context", "model" }, .usage = "consult{question, handoff?, context?, model?}", .returns = "the consultant's answer as text" },
+    .backlog = .{ .fields = &.{ "add", "kind", "id", "done", "blocked", "state", "answer" }, .usage = "backlog{add=TEXT, kind?=\"task\"|\"question\"} or backlog{id=N, done=REF} or backlog{id=N, blocked=NEED}", .returns = "{id, state, text}" },
 });
 
 /// The helper of a global name; null: no helper.
@@ -348,6 +350,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .decisions = null,
     .ask_user = null,
     .consult = null,
+    .backlog = null,
 });
 
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets

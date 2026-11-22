@@ -92,6 +92,22 @@ that the user allowed for the session or the project (the `policy_grants` list) 
 texts; a grant never turns a deny into allow. The audit row names the action that the deciding rule covers, for
 example `exec git commit -m y` of `git add x && git commit -m y` under `ask exec git commit *`.
 
+## The question card
+
+ask_user{} shows the user a question card in the main session only; a worker has none and asks its parent. The
+answer is data for the model: it never allows a tool call, and the policy check does not read it. Each answer is
+logged in server.db (`ask_log`: the time, the folder, the question key, the question and the answer). A kept answer
+("remember") answers the same key in the same folder for 90 days, and only when the user chose to keep it; it is
+marked "remembered" in the text the model gets.
+
+## The backlog
+
+The project's backlog (planner.db) holds the user's answers so that a fold does not lose them. Only a client of the
+user writes an answer, an approval, a rejection, a reopen or a removal (the `x-ymir/backlog/*` methods); the agent's
+`backlog{}` only adds items and marks them done or blocked, and a call that tries to set a state or an answer is
+refused. An approved item never grants a tool permission: the policy check does not read the backlog. `clear` with
+`state: "all"` removes every item of the project and needs `confirm: true`.
+
 ## Scripts
 
 Before a codemode script runs, each call whose argument is a table of literals is checked. If one is denied, no

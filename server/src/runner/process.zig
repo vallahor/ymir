@@ -605,6 +605,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         note_sources.focus = .{ .state = state, .clock = system_clock.clock(), .io = io, .cwd = launch };
     };
     models.notes = note_sources.sources();
+    if (coordinated) models.fold_block = coordination.fold_block();
     // The model at the start; the runner gives the model in force again before each turn.
     const start_model = parsed.model orelse start_model: {
         const value = try settings_layers.merge(arena, &loaded.stack, "model");
@@ -668,6 +669,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         return fail.send(out, session_id, runner_module.open_error_text(&message_buffer, session_id, err, holder));
     };
     defer runner.close();
+    // The backlog's project key: the runner's, so the wire methods and the agent see one list.
+    if (coordinated) coordination.backlog_project = try arena.dupe(u8, runner.backlog_project());
     gate.db = runner.writer.db;
     backend_agent.backend = runner.backend;
     var claude_session: ClaudeSession = .{ .db = runner.writer.db, .clock = system_clock.clock() };
@@ -1125,6 +1128,8 @@ const Models = struct {
     notes: notes_module.Sources = .none,
     /// The turn loop's hooks: file undo.
     hooks: tools_module.Hooks = .none,
+    /// The backlog block of a fold note; null: no coordination.
+    fold_block: ?@import("../agent/fold.zig").BlockSource = null,
     /// The published plugin set: its providers name models too. The runner reloads it on its
     /// own thread, the one that selects.
     registry: ?*const plugin.registry.Registry = null,
@@ -1253,6 +1258,7 @@ const Models = struct {
             models.native.log = models.log;
             models.native.notes = models.notes;
             models.native.hooks = models.hooks;
+            models.native.fold_block = models.fold_block;
             // No memory for the block: the agent runs without it.
             models.native.set_tooling_block(models.tooling_text) catch |err| std.log.warn("runner: the tooling block is left out: {t}", .{err});
             if (models.tooling_source) |source| models.native.set_tooling_source(source);

@@ -134,6 +134,10 @@ later `initialize` replies.
 | `x-ymir/plugin/reload` | drive | runner | `session` | `{value}` |
 | `x-ymir/plugin/command` | drive | runner | `session`, `plugin`, `command`, `args` | `{value}` |
 | `x-ymir/payload` | view | runner | `session`, `value` | `{value}` |
+| `x-ymir/backlog/list` | view | runner | `session`, `state`, `id`, `limit` | `{items}` |
+| `x-ymir/backlog/answer` | drive | runner | `session`, `id`, `state`, `answer`, `answer_ref` | `{item}` |
+| `x-ymir/backlog/set` | drive | runner | `session`, `op`, `id`, `kind`, `text`, `ref`, `need` | `{item}` |
+| `x-ymir/backlog/clear` | drive | runner | `session`, `state`, `id`, `confirm` | `{removed}` |
 | `session/policy_log` | view | runner | `session`, `limit` | `{events}` |
 | `session/items` | view | unsupported | `session`, `before`, `limit`, `kinds` | `{items, next}` |
 | `session/end` | admin | unsupported | `session` | `{}` |
@@ -212,6 +216,19 @@ Notes on the served methods:
   waits) gets `conflict` unless `force` is true. With `force`, open requests are resolved as `cancel`, waiting calls
   fail, and the subscribers are unsubscribed. A session without a runner replies `{closed: true}`.
 - `session/fork` writes the new session off the host loop (a copy of session.db). It replies `{session}`.
+- The `x-ymir/backlog/*` methods serve the project's backlog in planner.db: the user's questions and the work to
+  do, with the user's answers, shared by every session of the project. An item is `{id, kind, text, state, answer,
+  answer_ref, answer_by, need, done_ref, source, created, updated}`; `kind` is `question` or `task`, `state` is
+  `open`, `approved`, `rejected`, `done` or `blocked`, and empty texts are left out. `list` gives the `open` and
+  `approved` items, newest first; `state` gives one state or `all`, `id` gives one item (at most 500 items).
+  `answer` sets `approved` or `rejected` with the user's answer; only a client sends it, no agent tool sets an
+  answer. `set` takes `op` `add` (`kind` `task` by default, `text`), `edit` (`id`, `text`), `done` (`id`, `ref`),
+  `blocked` (`id`, `need`) or `open` (`id`; the answer goes). `clear` removes the `done` and `rejected` items, the
+  items of one `state`, or one `id`; `state: "all"` needs `confirm: true`. An id is never given again. An unknown id
+  gets `not_found` that names the forms; empty text gets `invalid_params`. Each change sends
+  `x-ymir/backlog.changed` and one notice line to the running agent. The event is not stored, so the replies have
+  no `seq`. Test:
+  `server/src/runner/runner_test.zig` "runner: the backlog methods add, answer, set, list and clear; each change sends backlog.changed".
 
 The method table is tested in `server/src/wire/methods.zig` "methods: table lookups and the advertised list".
 
@@ -256,8 +273,9 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `x-ymir/pty.output` | no | PtyOutputData |
 | `x-ymir/oracle` | no | XOracleData |
 | `x-ymir/grammar.notice` | no | XGrammarNoticeData: `id`, `version`, `extensions` of a pinned grammar that is not installed while `auto_download` is off (the Install notice) |
+| `x-ymir/backlog.changed` | no | XBacklogChangedData: `change` (`added`, `answered`, `set`, `cleared`), `id` of the item, or `removed` of a clear |
 
-`x-ymir/usage`, `files/history` and `files/undo` are not in the schema file: until the extensions join the schema,
+`x-ymir/usage`, `files/history`, `files/undo`, the `x-ymir/backlog/*` methods and `x-ymir/backlog.changed` are not in the schema file: until the extensions join the schema,
 the schema file and its wire id stay the ones of the app (`server/src/host/host_test.zig` "host: the wire id is the app's wire id").
 
 Order rules:

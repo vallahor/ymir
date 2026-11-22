@@ -234,6 +234,8 @@ pub const Native = struct {
     /// Gives the tooling block again at a request, at most every `tooling.RECHECK_NS`.
     tooling_source: ?tooling.Source = null,
     tooling_checked_ns: u64 = 0,
+    /// The backlog block of a fold note; null: none.
+    fold_block: ?fold.BlockSource = null,
     /// The last fold's id (0: none).
     fold_id: u64 = 0,
     folds: u32 = 0,
@@ -1025,7 +1027,7 @@ pub const Native = struct {
             prev = cut.prev;
             const copy = try arena.dupe(types.Message, span);
             const first = try arena.alloc(types.Block, 1);
-            first[0] = .{ .text = cut.rest };
+            first[0] = .{ .text = try fold.backlog_cut(arena, cut.rest) };
             copy[0] = .{ .role = span[0].role, .blocks = first };
             span = copy;
         }
@@ -1054,8 +1056,10 @@ pub const Native = struct {
         if (!ok or collect.failure != null or collect.text.items.len == 0 or native.stopped()) return;
         native.fold_id = fold.fold_id(rendered.written());
         // A block that the summary wrote anyway goes; the digest built here goes last.
-        const kept = (try fold.codemode_cut(arena, collect.text.items)).rest;
-        const note = try std.mem.concat(arena, u8, &.{ fold.NOTE_PREFIX, kept, if (digest.len > 0) "\n\n" else "", digest });
+        const kept = try fold.backlog_cut(arena, (try fold.codemode_cut(arena, collect.text.items)).rest);
+        const backlog_lines = if (native.fold_block) |source| try source.block(source.context, arena) else "";
+        const backlog_block = if (backlog_lines.len > 0) try std.mem.concat(arena, u8, &.{ "\n\n", fold.BACKLOG_HEAD, "\n", backlog_lines }) else "";
+        const note = try std.mem.concat(arena, u8, &.{ fold.NOTE_PREFIX, kept, backlog_block, if (digest.len > 0) "\n\n" else "", digest });
         // The folded calls leave the history: their counts are in the digest now.
         for (span) |message| for (message.blocks) |block| {
             if (block != .tool_call) continue;
