@@ -818,8 +818,9 @@ fn next_pane(pane: Pane, show_sidebar: bool) Pane {
 /// keys go to its text input. A held Cmd+B or Cmd+D does not repeat its toggle.
 pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
     const command_letter = key.code == .codepoint and key.mods.is_command();
-    if (command_letter and key.codepoint == 'b') return if (key.action == .press) .toggle_sidebar else null;
-    if (command_letter and key.codepoint == 'd') return if (key.action == .press) .toggle_right else null;
+    const pressed = key.action == .press;
+    if (command_letter and key.codepoint == 'b') return if (pressed) .toggle_sidebar else null;
+    if (command_letter and key.codepoint == 'd') return if (pressed) .toggle_right else null;
     const letter_c = key.code == .codepoint and key.codepoint == 'c';
     if (pane == .timeline and letter_c and key.mods.is_command()) return .copy;
     if (!key.mods.is_none()) return null;

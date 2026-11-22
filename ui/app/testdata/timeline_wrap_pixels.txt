@@ -10,23 +10,23 @@ text 717,9 8x16 role=ui color=strong "◧" icon=panel_left
 text 739,9 8x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 120x766
 rectangle 2,32 120x766 color=surface radius=round tag=sidebar_card
-text 2,34 64x16 role=bold color=text "Sessions"
-text 82,34 40x16 role=ui color=muted "n new"
-scissor_start 2,52 120x740
-scissor_start 14,54 48x16
+text 14,34 64x16 role=bold color=text "Sessions"
+text 86,34 40x16 role=ui color=muted "n new"
+scissor_start 2,52 124x740
+scissor_start 14,54 52x16
 text 14,54 112x16 role=ui color=text "Fix the parser"
 scissor_end 0,0 0x0
-text 66,54 56x16 role=ui color=accent "running"
-rectangle 2,72 120x20 color=selection radius=none tag=session_1
+text 70,54 56x16 role=ui color=accent "running"
+rectangle 2,72 124x20 color=selection radius=none tag=session_1
 text 2,74 8x16 role=ui color=accent "●"
-scissor_start 14,74 72x16
+scissor_start 14,74 76x16
 text 14,74 48x16 role=ui color=strong "s_beta"
 scissor_end 0,0 0x0
-text 90,74 32x16 role=ui color=muted "idle"
-scissor_start 14,94 16x16
+text 94,74 32x16 role=ui color=muted "idle"
+scissor_start 14,94 20x16
 text 14,94 112x16 role=ui color=text "Write the docs"
 scissor_end 0,0 0x0
-text 34,94 88x16 role=ui color=warning "interrupted"
+text 38,94 88x16 role=ui color=warning "interrupted"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 124,32 634x766

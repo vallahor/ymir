@@ -213,7 +213,12 @@ pub fn frame_end(ctx: *Context) void {
 
 /// Opens the row of the cards under the title strip. `cards_end` closes it.
 pub fn cards_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
-    _ = try ymui.row_begin(ctx, src, .{ .tag = "cards", .width = .grow, .height = .grow, .gap = .xs });
+    _ = try ymui.row_begin(ctx, src, .{
+        .tag = "cards",
+        .width = .grow,
+        .height = .grow,
+        .gap = .xs,
+    });
 }
 
 pub fn cards_end(ctx: *Context) void {
@@ -223,7 +228,12 @@ pub fn cards_end(ctx: *Context) void {
 /// Opens the card of `region` (the sidebar, the center or the right pane), `width` wide (the
 /// center grows). In pixels a card is a rounded panel; in cells the side cards have a line
 /// toward the center. `card_end` closes it.
-pub fn card_begin(ctx: *Context, src: std.lang.SourceLocation, region: Region, width: f32) Error!void {
+pub fn card_begin(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    region: Region,
+    width: f32,
+) Error!void {
     assert(region != .title);
     const cells = ctx.metrics.unit == .cell;
     var options: ymui.element.BoxOptions = .{

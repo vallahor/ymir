@@ -65,7 +65,8 @@ pub fn draw(ctx: *Context, sizes: Sizes, crumbs: Crumbs, panels: *const Panels) 
     if (try icon_box(ctx, @src(), .panel_left, sizes.toggle, panels.shown(.left), "toggle_side")) {
         toggled = .left;
     }
-    if (try icon_box(ctx, @src(), .panel_right, sizes.toggle, panels.shown(.right), "toggle_diff")) {
+    const right_shown = panels.shown(.right);
+    if (try icon_box(ctx, @src(), .panel_right, sizes.toggle, right_shown, "toggle_diff")) {
         toggled = .right;
     }
     ymui.row_end(ctx);
@@ -105,7 +106,8 @@ fn crumb_part(
         .align_y = .center,
         .clip_x = true,
     });
-    _ = try ymui.label(ctx, src, text, .{ .color = if (hit.hovered) .strong else color, .wrap = .none });
+    const text_color: ColorToken = if (hit.hovered) .strong else color;
+    _ = try ymui.label(ctx, src, text, .{ .color = text_color, .wrap = .none });
     ymui.box_end(ctx);
 }
 
@@ -128,7 +130,14 @@ fn separator(ctx: *Context, sizes: Sizes) Error!void {
 }
 
 /// A square button `size` wide with an icon in its middle, lit while `on`. True on a click.
-fn icon_box(ctx: *Context, src: SourceLocation, icon: Icon, size: f32, on: bool, tag: []const u8) Error!bool {
+fn icon_box(
+    ctx: *Context,
+    src: SourceLocation,
+    icon: Icon,
+    size: f32,
+    on: bool,
+    tag: []const u8,
+) Error!bool {
     assert(icon != .none);
     const id = try ctx.make_id(src, .none);
     const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
@@ -141,7 +150,11 @@ fn icon_box(ctx: *Context, src: SourceLocation, icon: Icon, size: f32, on: bool,
         .align_x = .center,
         .align_y = .center,
     });
-    _ = try ymui.label(ctx, src, icon.glyph(), .{ .color = resolved.text(), .icon = icon, .wrap = .none });
+    _ = try ymui.label(ctx, src, icon.glyph(), .{
+        .color = resolved.text(),
+        .icon = icon,
+        .wrap = .none,
+    });
     ymui.box_end(ctx);
     return hit.fired();
 }

@@ -1,54 +1,66 @@
 frame pixel 900x500
 rectangle 0,0 900x500 color=background radius=none tag=app
-rectangle 0,0 224x500 color=surface radius=none tag=sidebar
-text 12,2 64x16 role=bold color=text "Sessions"
-text 183,2 40x16 role=ui color=muted "n new"
-scissor_start 0,20 223x480
-rectangle 0,20 223x20 color=raised radius=none tag=session_0
-text 0,22 8x16 role=ui color=accent "●"
-scissor_start 12,22 175x16
-text 12,22 112x16 role=ui color=strong "Fix the parser"
+scissor_start 378.5,5 122x24
+text 382.5,9 112x16 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
-text 191,22 32x16 role=ui color=muted "idle"
+text 510.5,9 8x16 role=ui color=muted "⋯" icon=more
+rectangle 849,5 46x24 color=surface radius=round tag=panel_pair
+rectangle 851,7 20x20 color=selection radius=round tag=toggle_side
+text 857,9 8x16 role=ui color=strong "◧" icon=panel_left
+text 879,9 8x16 role=ui color=muted "◨" icon=panel_right
+scissor_start 2,32 256x466
+rectangle 2,32 256x466 color=surface radius=round tag=sidebar_card
+text 14,34 64x16 role=bold color=text "Sessions"
+text 218,34 40x16 role=ui color=muted "n new"
+scissor_start 2,52 256x440
+rectangle 2,52 256x20 color=raised radius=none tag=session_0
+text 2,54 8x16 role=ui color=accent "●"
+scissor_start 14,54 208x16
+text 14,54 112x16 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
-border 0,0 224x500 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
-text 236,2 96x16 role=ui color=muted "No items yet"
-scissor_start 224,460 676x20
-rectangle 224,460 676x20 color=surface radius=none tag=prompt
-text 226,462 8x16 role=ui color=text "/"
-border 224,460 676x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+text 226,54 32x16 role=ui color=muted "idle"
 scissor_end 0,0 0x0
-scissor_start 224,480 676x20
-text 708,482 64x16 role=ui color=muted "no model" tag=status_model
-text 776,482 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 860,482 40x16 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0
-rectangle 224,352 584x108 z=10 color=raised radius=round tag=menu
-scissor_start 228,356 576x20 z=10
-rectangle 228,356 576x20 z=10 color=selection radius=none tag=menu_selected
-text 228,356 8x16 z=10 role=mono color=strong "/"
-text 236,356 48x16 z=10 role=mono color=strong "review"
-text 288,356 105x14 z=10 role=small color=faint "Review the diff" tag=menu_detail
+scissor_start 260,32 638x466
+rectangle 260,32 638x466 color=surface radius=round tag=center_card
+text 272,34 96x16 role=ui color=muted "No items yet"
+scissor_start 260,452 638x20
+rectangle 260,452 638x20 color=surface radius=none tag=prompt
+text 262,454 8x16 role=ui color=text "/"
+border 260,452 638x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
 scissor_end 0,0 0x0
-scissor_start 228,376 576x20 z=10
-text 228,376 8x16 z=10 role=mono color=text "/"
-text 236,376 112x16 z=10 role=mono color=text "skill:zig-lang"
-text 352,376 196x14 z=10 role=small color=faint "Zig 0.17.1 core for any task" tag=menu_detail
+scissor_start 260,472 638x20
+text 706,474 64x16 role=ui color=muted "no model" tag=status_model
+text 774,474 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 858,474 40x16 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0
-scissor_start 228,396 576x20 z=10
-text 228,396 8x16 z=10 role=mono color=text "/"
-text 236,396 64x16 z=10 role=mono color=text "settings"
-text 304,396 203x14 z=10 role=small color=faint "the settings and their values" tag=menu_detail
 scissor_end 0,0 0x0
-scissor_start 228,416 576x20 z=10
-text 228,416 8x16 z=10 role=mono color=text "/"
-text 236,416 40x16 z=10 role=mono color=text "theme"
-text 280,416 217x14 z=10 role=small color=faint "the color theme, with a preview" tag=menu_detail
+rectangle 260,344 584x108 z=10 color=raised radius=round tag=menu
+scissor_start 264,348 576x20 z=10
+rectangle 264,348 576x20 z=10 color=selection radius=none tag=menu_selected
+text 264,348 8x16 z=10 role=mono color=strong "/"
+text 272,348 48x16 z=10 role=mono color=strong "review"
+text 324,348 105x14 z=10 role=small color=faint "Review the diff" tag=menu_detail
 scissor_end 0,0 0x0
-scissor_start 228,436 576x20 z=10
-text 228,436 8x16 z=10 role=mono color=text "/"
-text 236,436 64x16 z=10 role=mono color=text "grammars"
-text 304,436 357x14 z=10 role=small color=faint "the tree-sitter grammars of the project's languages" tag=menu_detail
+scissor_start 264,368 576x20 z=10
+text 264,368 8x16 z=10 role=mono color=text "/"
+text 272,368 112x16 z=10 role=mono color=text "skill:zig-lang"
+text 388,368 196x14 z=10 role=small color=faint "Zig 0.17.1 core for any task" tag=menu_detail
 scissor_end 0,0 0x0
-border 224,352 584x108 color=border kind=thin radius=round width=1,1,1,1 tag=menu
-caret 234,462 1x16 shape=bar
+scissor_start 264,388 576x20 z=10
+text 264,388 8x16 z=10 role=mono color=text "/"
+text 272,388 64x16 z=10 role=mono color=text "settings"
+text 340,388 203x14 z=10 role=small color=faint "the settings and their values" tag=menu_detail
+scissor_end 0,0 0x0
+scissor_start 264,408 576x20 z=10
+text 264,408 8x16 z=10 role=mono color=text "/"
+text 272,408 40x16 z=10 role=mono color=text "theme"
+text 316,408 217x14 z=10 role=small color=faint "the color theme, with a preview" tag=menu_detail
+scissor_end 0,0 0x0
+scissor_start 264,428 576x20 z=10
+text 264,428 8x16 z=10 role=mono color=text "/"
+text 272,428 64x16 z=10 role=mono color=text "grammars"
+text 340,428 357x14 z=10 role=small color=faint "the tree-sitter grammars of the project's languages" tag=menu_detail
+scissor_end 0,0 0x0
+border 260,344 584x108 color=border kind=thin radius=round width=1,1,1,1 tag=menu
+caret 270,454 1x16 shape=bar

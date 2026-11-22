@@ -10,7 +10,7 @@ text 757,9 8x16 role=ui color=strong "◧" icon=panel_left
 text 779,9 8x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 160x606
 rectangle 2,32 160x606 color=surface radius=round tag=sidebar_card
-text 2,34 64x16 role=bold color=text "Sessions"
+text 14,34 64x16 role=bold color=text "Sessions"
 text 122,34 40x16 role=ui color=muted "n new"
 scissor_start 2,52 160x580
 scissor_start 14,54 88x16
