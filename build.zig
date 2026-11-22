@@ -237,7 +237,10 @@ fn add_ui(
             .root_source_file = b.path("ui/tui/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "tui", .module = tui }},
+            .imports = &.{
+                .{ .name = "tui", .module = tui },
+                .{ .name = "ymui", .module = ymui },
+            },
         }),
     });
     b.installArtifact(exe);
