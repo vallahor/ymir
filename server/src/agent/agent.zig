@@ -1238,20 +1238,23 @@ pub const Native = struct {
                 try native.save(false);
                 const dropped = messages[at..];
                 const said = try rewind_module.notice(arena, dropped);
+                const dropped_count = dropped.len;
+                const kept_blocks = messages[at - 1].blocks.len;
                 for (dropped) |message| for (message.blocks) |block| {
                     if (block != .tool_call) continue;
                     if (native.script_calls.fetchRemove(block.tool_call.id)) |entry| native.gpa.free(entry.key);
                 };
-                native.history.truncate(at);
+                // `messages` and `dropped` point into the old arena: no use after this.
+                try native.history.truncate(at);
                 if (native.log.append_fn != null) {
                     native.message_rows.shrinkRetainingCapacity(@min(at, native.message_rows.items.len));
                     native.saved_messages = @intCast(at);
-                    native.saved_blocks = @intCast(messages[at - 1].blocks.len);
+                    native.saved_blocks = @intCast(kept_blocks);
                 }
                 native.tools.folded();
                 native.rewritten = true;
                 native.context_tokens = 0;
-                try native.append_user_text(try rewind_module.note(arena, dropped.len, report, files));
+                try native.append_user_text(try rewind_module.note(arena, dropped_count, report, files));
                 try native.push_text(.notice, said);
             } else {
                 // No mark, or a fold after the checkpoint: the messages stay, the report too.

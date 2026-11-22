@@ -76,11 +76,20 @@ pub const History = struct {
         history.arena = next;
     }
 
-    /// The messages from `from` on leave the history (a rewind). Their memory goes back with
-    /// the next fold.
-    pub fn truncate(history: *History, from: usize) void {
+    /// The messages from `from` on leave the history (a rewind). As with a fold, the kept
+    /// messages move to a new arena, so the memory of the others goes back at once.
+    pub fn truncate(history: *History, from: usize) error{OutOfMemory}!void {
         assert(from <= history.messages.items.len);
-        history.messages.shrinkRetainingCapacity(from);
+        var next: std.heap.ArenaAllocator = .init(history.gpa);
+        errdefer next.deinit();
+        var list: std.ArrayList(Message) = .empty;
+        errdefer list.deinit(history.gpa);
+        try list.ensureTotalCapacity(history.gpa, from);
+        for (history.messages.items[0..from]) |message| list.appendAssumeCapacity(try clone_message(next.allocator(), message));
+        history.messages.deinit(history.gpa);
+        history.arena.deinit();
+        history.messages = list;
+        history.arena = next;
     }
 
     /// The ids of the last assistant message's tool calls that have no result yet.
@@ -171,4 +180,9 @@ test "agent history: append, fold and the results of calls that never ran" {
     try testing.expectEqualStrings("c1", history.items()[1].blocks[0].tool_call.id);
     try history.add_to_last("notice");
     try testing.expectEqualStrings("notice", history.items()[2].blocks[1].text);
+    // A rewind keeps the messages before its mark, in a new arena.
+    try history.truncate(2);
+    try testing.expectEqual(@as(usize, 2), history.items().len);
+    try testing.expectEqualStrings("[ymir summary] note", history.items()[0].blocks[0].text);
+    try testing.expectEqualStrings("c1", history.items()[1].blocks[0].tool_call.id);
 }
