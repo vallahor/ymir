@@ -374,7 +374,8 @@ pub const Context = struct {
         var text_config = config;
         text_config.user_data = encode(index);
         // Keep differently sized labels apart in Clay's measurement cache.
-        text_config.font_id = (@as(u16, @backingInt(data.icon)) << 4) | @backingInt(data.role);
+        text_config.font_id = (@as(u16, @backingInt(data.icon_size)) << 14) |
+            (@as(u16, @backingInt(data.icon)) << 4) | @backingInt(data.role);
         clay.Clay__OpenTextElement(.{
             .length = @intCast(span.len),
             .chars = ctx.text.items.ptr + span.start,
@@ -703,9 +704,9 @@ fn measure_text(
     const index = decode(config.user_data);
     const role: TextRole = if (index == .none) .ui else ctx.data.items[@backingInt(index)].role;
     if (index != .none and ctx.metrics.unit == .pixel) {
-        const icon = ctx.data.items[@backingInt(index)].icon;
-        if (icon != .none) {
-            const side = icon.side(&ctx.metrics);
+        const data = ctx.data.items[@backingInt(index)];
+        if (data.icon != .none) {
+            const side = data.icon_size.pixels(data.icon) * ctx.metrics.line / 20;
             return .{ .width = side, .height = side };
         }
     }
