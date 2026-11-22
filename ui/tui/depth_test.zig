@@ -63,6 +63,7 @@ fn frame_text(arena: std.mem.Allocator, depth: diff.Depth) ![]const u8 {
         }
     }
     try testing.expect(settled);
+    app.view.toggle_group(1);
     // The settled frame again, whole: on a blank front buffer, as after a resize.
     r.front.clear();
     r.clear_next = true;
