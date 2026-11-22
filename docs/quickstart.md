@@ -12,7 +12,8 @@ zig build -Doptimize=ReleaseFast
 ```
 
 The binaries `ymir-server` and `ymir-tui` are in `zig-out/bin`. Keep them in the same folder: `ymir-tui` starts the
-`ymir-server` that is next to it. To put them on PATH, read [install.md](install.md#put-it-on-path).
+`ymir-server` that is next to it. To put them on PATH, read [install.md](install.md#put-it-on-path). The GUI,
+`ymir`, has its own build flag and page: [gui.md](gui.md).
 
 ## Start ymir-tui
 

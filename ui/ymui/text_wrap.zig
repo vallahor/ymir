@@ -8,6 +8,13 @@
 //! The text that shows is a list of runs, each in its text role. Bytes between two runs (the
 //! marks of markdown) do not show and do not break a word.
 //!
+//! An emoji sequence is one grapheme whatever its measure (`EmojiJoin`): a sequence joined by
+//! U+200D, an emoji with its skin tone, a flag (two regional indicators) and a keycap. A
+//! renderer that draws such a grapheme as one glyph reads the same rule.
+//!
+//! A piece's width is the measure of its text, run by run, as the line draws: a kerning pair
+//! across a space or a grapheme boundary counts, so a wrapped line fits its width as drawn.
+//!
 //! `cut_start` gives the first byte of a line moved sideways: the same grapheme rule, so a
 //! view never starts on a combining mark, a joined emoji's tail or the half of a wide
 //! character.
@@ -109,7 +116,102 @@ fn measure_width(measure: MeasureText, role: TextRole, bytes: []const u8) f32 {
     return measure.function(measure.renderer, role, bytes).width;
 }
 
-/// The end of the grapheme at `position`: the next codepoints that add no width.
+/// The codepoints that join an emoji grapheme after its first codepoint, whatever their
+/// measure: U+200D and the pictograph after it, a skin tone after a pictograph, the second
+/// regional indicator of a flag, U+20E3 after a keycap base (a digit, # or *), a tag after a
+/// pictograph, and a variation selector after any codepoint. Feed the codepoints in order;
+/// the first that does not join starts the next grapheme.
+pub const EmojiJoin = struct {
+    first: u21,
+    last: u21,
+    /// The codepoints taken, the first one included.
+    count: u32 = 1,
+    /// A codepoint that shows joined: a joined pictograph, a skin tone, the second indicator
+    /// of a flag, or the keycap mark. The grapheme draws as one wide emoji.
+    sequence: bool = false,
+    /// U+FE0F joined: the emoji presentation, two cells wide.
+    presentation: bool = false,
+
+    pub fn init(first: u21) EmojiJoin {
+        return .{ .first = first, .last = first };
+    }
+
+    /// Takes `codepoint` when it joins the grapheme; false: it starts the next one.
+    pub fn take(join: *EmojiJoin, codepoint: u21) bool {
+        if (join.count >= GRAPHEME_CODEPOINTS_MAX) return false;
+        const joins = switch (codepoint) {
+            0xfe0e => true,
+            0xfe0f => presentation: {
+                join.presentation = true;
+                break :presentation true;
+            },
+            ZERO_WIDTH_JOINER => is_pictographic(join.first) and join.last != ZERO_WIDTH_JOINER,
+            0x1f3fb...0x1f3ff => skin: {
+                const after = is_pictographic(join.last);
+                join.sequence = join.sequence or after;
+                break :skin after;
+            },
+            0x1f1e6...0x1f1ff => flag: {
+                const second = join.count == 1 and is_regional_indicator(join.first);
+                join.sequence = join.sequence or second;
+                break :flag second;
+            },
+            0x20e3 => keycap: {
+                const after = is_keycap_base(join.first) and
+                    (join.last == join.first or join.last == 0xfe0f);
+                join.sequence = join.sequence or after;
+                break :keycap after;
+            },
+            0xe0020...0xe007f => is_pictographic(join.first),
+            else => joined: {
+                const after = join.last == ZERO_WIDTH_JOINER and is_pictographic(codepoint);
+                join.sequence = join.sequence or after;
+                break :joined after;
+            },
+        };
+        if (!joins) return false;
+        join.last = codepoint;
+        join.count += 1;
+        assert(join.count <= GRAPHEME_CODEPOINTS_MAX);
+        return true;
+    }
+};
+
+const ZERO_WIDTH_JOINER: u21 = 0x200d;
+
+fn is_regional_indicator(codepoint: u21) bool {
+    return codepoint >= 0x1f1e6 and codepoint <= 0x1f1ff;
+}
+
+fn is_keycap_base(codepoint: u21) bool {
+    return switch (codepoint) {
+        '0'...'9', '#', '*' => true,
+        else => false,
+    };
+}
+
+/// The pictographs that start or continue an emoji sequence: the emoji blocks and the older
+/// symbols that have an emoji form. A close cover of the Unicode Extended_Pictographic
+/// property; the regional indicators and the skin tones are not in it.
+pub fn is_pictographic(codepoint: u21) bool {
+    return switch (codepoint) {
+        0xa9, 0xae, 0x203c, 0x2049, 0x2122, 0x2139 => true,
+        0x2194...0x21aa, 0x231a...0x23ff, 0x24c2, 0x25aa...0x25fe => true,
+        0x2600...0x27bf, 0x2934...0x2935, 0x2b05...0x2b55 => true,
+        0x3030, 0x303d, 0x3297, 0x3299 => true,
+        0x1f000...0x1f1e5, 0x1f200...0x1f3fa, 0x1f400...0x1faff, 0x1fc00...0x1fffd => true,
+        else => false,
+    };
+}
+
+/// The codepoint at `position`; a bad or cut sequence is U+FFFD.
+fn codepoint_at(text: []const u8, position: u32, stop: u32) u21 {
+    const end = codepoint_end(text, position, stop);
+    return std.unicode.utf8Decode(text[position..end]) catch std.unicode.replacement_character;
+}
+
+/// The end of the grapheme at `position`: the next codepoints that join an emoji grapheme
+/// (`EmojiJoin`) or add no width.
 fn grapheme_end(
     measure: MeasureText,
     role: TextRole,
@@ -121,12 +223,14 @@ fn grapheme_end(
     var end = codepoint_end(text, position, stop);
     // An ASCII byte before an ASCII byte (or the end): nothing joins it.
     if (text[position] < 0x80 and (end == stop or text[end] < 0x80)) return end;
+    var join: EmojiJoin = .init(codepoint_at(text, position, stop));
     var unit_width = measure_width(measure, role, text[position..end]);
     for (1..GRAPHEME_CODEPOINTS_MAX) |_| {
         if (end == stop) break;
         const next = codepoint_end(text, end, stop);
+        const joins = join.take(codepoint_at(text, end, stop));
         const joined = measure_width(measure, role, text[position..next]);
-        if (joined > unit_width) break;
+        if (!joins and joined > unit_width) break;
         unit_width = joined;
         end = next;
     }
@@ -140,19 +244,30 @@ const Wrapper = struct {
     runs: []const Run,
     width: f32,
     out: *std.ArrayList(Piece),
-    /// The open piece: its start, the end of its last word and its width.
+    /// The open piece: its start and the end of its last word.
     piece_start: u32 = 0,
     piece_end: u32 = 0,
-    x: f32 = 0,
     /// The open piece has a word or the indent.
     filled: bool = false,
-    /// The width of the spaces after the last word: they show only before the next word.
-    pending: f32 = 0,
     /// A word came: later spaces are not the indent.
     started: bool = false,
 
     fn width_of(wrapper: *const Wrapper, role: TextRole, bytes: []const u8) f32 {
         return measure_width(wrapper.measure, role, bytes);
+    }
+
+    /// The width of the open piece up to `end` as it draws: the measure of each run's part,
+    /// so the kerning across a space or a grapheme boundary counts.
+    fn piece_width(wrapper: *const Wrapper, end: u32) f32 {
+        var total: f32 = 0;
+        for (wrapper.runs) |run| {
+            if (run.end() <= wrapper.piece_start) continue;
+            if (run.start >= end) break;
+            const from = @max(run.start, wrapper.piece_start);
+            const to = @min(run.end(), end);
+            total += wrapper.width_of(run.role, wrapper.text[from..to]);
+        }
+        return total;
     }
 
     /// Reads the runs as words and spaces; a word or a space goes on across two runs.
@@ -197,11 +312,9 @@ const Wrapper = struct {
     ) Allocator.Error!void {
         assert(start < end);
         if (space) {
-            if (wrapper.started) {
-                wrapper.pending += token_width;
-            } else {
-                // The indent stays on the first line.
-                wrapper.x += token_width;
+            // The spaces after a word show only before the next word, in its piece's width.
+            // The indent stays on the first line.
+            if (!wrapper.started) {
                 wrapper.piece_end = end;
                 wrapper.filled = true;
             }
@@ -209,11 +322,9 @@ const Wrapper = struct {
         }
         wrapper.started = true;
         if (token_width > wrapper.width) return wrapper.split(start, end);
-        if (wrapper.filled and wrapper.x + wrapper.pending + token_width > wrapper.width) {
+        if (wrapper.filled and wrapper.piece_width(end) > wrapper.width) {
             try wrapper.emit(start);
         }
-        wrapper.x += wrapper.pending + token_width;
-        wrapper.pending = 0;
         wrapper.piece_end = end;
         wrapper.filled = true;
     }
@@ -224,29 +335,38 @@ const Wrapper = struct {
         try wrapper.out.append(wrapper.gpa, piece);
         wrapper.piece_start = start;
         wrapper.piece_end = start;
-        wrapper.x = 0;
-        wrapper.pending = 0;
         wrapper.filled = false;
     }
 
     /// A word wider than the width fills the open piece and the next ones grapheme by
-    /// grapheme; a piece takes at least one grapheme.
+    /// grapheme; a piece takes at least one grapheme. The width a grapheme adds is the
+    /// measure of it with the grapheme before it, less that grapheme: the pair's kerning
+    /// counts, and the cost stays linear in the word.
     fn split(wrapper: *Wrapper, start: u32, end: u32) Allocator.Error!void {
+        const text = wrapper.text;
         for (wrapper.runs) |run| {
             if (run.end() <= start) continue;
             if (run.start >= end) break;
             var position = @max(start, run.start);
             const stop = @min(end, run.end());
+            // The open piece's width up to `position`, and the grapheme before it in this run.
+            var x = wrapper.piece_width(position);
+            var previous: ?u32 = null;
             // Each round moves on at least one byte.
             while (position < stop) {
-                const unit_end =
-                    grapheme_end(wrapper.measure, run.role, wrapper.text, position, stop);
-                const unit_width = wrapper.width_of(run.role, wrapper.text[position..unit_end]);
-                if (wrapper.filled and wrapper.x + wrapper.pending + unit_width > wrapper.width) {
+                const unit_end = grapheme_end(wrapper.measure, run.role, text, position, stop);
+                const added = if (previous) |before|
+                    wrapper.width_of(run.role, text[before..unit_end]) -
+                        wrapper.width_of(run.role, text[before..position])
+                else
+                    wrapper.piece_width(unit_end) - x;
+                if (wrapper.filled and x + added > wrapper.width) {
                     try wrapper.emit(position);
+                    x = wrapper.width_of(run.role, text[position..unit_end]);
+                } else {
+                    x += added;
                 }
-                wrapper.x += wrapper.pending + unit_width;
-                wrapper.pending = 0;
+                previous = position;
                 wrapper.piece_end = unit_end;
                 wrapper.filled = true;
                 position = unit_end;
@@ -380,6 +500,89 @@ test "ymui text_wrap: a cut never starts on the second half of a wide character"
     try expect_cut("文b", "a中文b", 2);
     try expect_cut("中文b", "a中文b", 1);
     try expect_cut("文b", "a中文b", 3);
+}
+
+/// A cell measure that kerns: a letter next to a space, and the pair "ab", are a quarter and a
+/// half cell narrower than their cells.
+const KernMeasure = struct {
+    calls: u32 = 0,
+
+    pub fn measure_text(_: *KernMeasure, _: TextRole, bytes: []const u8) Size {
+        var width: f32 = @floatFromInt(bytes.len);
+        for (bytes[0..bytes.len -| 1], bytes[@min(1, bytes.len)..]) |left, right| {
+            if (is_space(left) != is_space(right)) width -= 0.25;
+            if (left == 'a' and right == 'b') width -= 0.5;
+        }
+        return .{ .width = width, .height = 1 };
+    }
+};
+
+/// Each piece of `text` wrapped at `width` measures, as one run, at most `width`; with the
+/// next word it measures more. Returns the pieces joined by `|`.
+fn expect_kern_wrap(expected: []const u8, text: []const u8, width: f32) !void {
+    const gpa = std.testing.allocator;
+    var measure_state: KernMeasure = .{};
+    const measure: MeasureText = .of(&measure_state);
+    var pieces: std.ArrayList(Piece) = .empty;
+    defer pieces.deinit(gpa);
+    try wrap_plain(gpa, measure, text, width, &pieces);
+    var joined: std.Io.Writer.Allocating = .init(gpa);
+    defer joined.deinit();
+    for (pieces.items, 0..) |piece, index| {
+        if (index > 0) try joined.writer.writeByte('|');
+        try joined.writer.writeAll(text[piece.start..piece.end]);
+        try std.testing.expect(measure_width(measure, .ui, text[piece.start..piece.end]) <= width);
+    }
+    try std.testing.expectEqualStrings(expected, joined.written());
+}
+
+test "ymui text_wrap: a line's width is its joined measure, with the kerning at the spaces" {
+    // "ab ab ab" measures 8 - 4 × 0.25 - 3 × 0.5 = 5.5; the sum of its words and spaces is
+    // 6.5. At 6 it fits as drawn.
+    try expect_kern_wrap("ab ab ab", "ab ab ab", 6);
+    try expect_kern_wrap("ab ab|ab", "ab ab ab", 5.25);
+    // "ab ab" measures 3.5: at 3.4 each word goes on its own line.
+    try expect_kern_wrap("ab|ab|ab", "ab ab ab", 3.4);
+}
+
+test "ymui text_wrap: a split word counts the kerning of each pair it keeps" {
+    // "abab" measures 3: the sum of its graphemes, 4, would break it after "aba".
+    try expect_kern_wrap("abab|abab", "abababab", 3);
+    try expect_kern_wrap("ab|ab|ab|ab", "abababab", 2);
+}
+
+test "ymui text_wrap: an emoji sequence is one grapheme whatever its measure" {
+    // The keycap mark adds a cell in this measure; the keycap stays one grapheme.
+    try expect_wrap("x|1\u{fe0f}\u{20e3}|y", "x1\u{fe0f}\u{20e3}y", 1);
+    try expect_cut("y", "x1\u{fe0f}\u{20e3}y", 2);
+    var join: EmojiJoin = .init(0x1f1ef);
+    try std.testing.expect(join.take(0x1f1f5));
+    try std.testing.expect(join.sequence);
+    // A third indicator starts the next flag.
+    try std.testing.expect(!join.take(0x1f1fa));
+    // U+200D joins a pictograph, not a letter.
+    var family: EmojiJoin = .init(0x1f468);
+    try std.testing.expect(family.take(0x200d));
+    try std.testing.expect(!family.sequence);
+    try std.testing.expect(family.take(0x1f469));
+    try std.testing.expect(family.sequence);
+    var letter: EmojiJoin = .init('a');
+    try std.testing.expect(!letter.take(0x200d));
+    try std.testing.expect(!letter.take(0x1f3fd));
+    // A skin tone after a pictograph; a presentation selector after anything.
+    var thumb: EmojiJoin = .init(0x1f44d);
+    try std.testing.expect(thumb.take(0x1f3fd));
+    var heart: EmojiJoin = .init(0x2764);
+    try std.testing.expect(heart.take(0xfe0f));
+    try std.testing.expect(heart.presentation and !heart.sequence);
+    // A long sequence stops at GRAPHEME_CODEPOINTS_MAX codepoints.
+    var long: EmojiJoin = .init(0x1f468);
+    var taken: u32 = 1;
+    for (0..2 * GRAPHEME_CODEPOINTS_MAX) |_| {
+        if (!long.take(0xfe0f)) break;
+        taken += 1;
+    }
+    try std.testing.expectEqual(GRAPHEME_CODEPOINTS_MAX, taken);
 }
 
 test "ymui text_wrap: a word goes on across two runs; bytes between runs do not show" {

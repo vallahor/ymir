@@ -1,6 +1,7 @@
 //! The app with the pointer, the clipboard and the IME, through the ymui testing renderer: a
 //! press gives a pane the keys, a press on a timeline row selects it, a double press or a press
-//! on the chevron opens it, the wheel scrolls the pane under the pointer, a press and a drag
+//! on the chevron opens it, the wheel scrolls the pane under the pointer, the sideways wheel
+//! and Shift with the wheel move the selected row's code sideways, a press and a drag
 //! in the composer place the caret and select, Ctrl+C and Cmd+C copy, a paste stops at the
 //! composer's limit, the window title follows the session, and an IME composition shows at
 //! the caret until it commits.
@@ -227,6 +228,45 @@ test "app pointer: the wheel scrolls the timeline under it, not over the sidebar
     try screen.press(try screen.timeline_point(top, first, 4), 1);
     try screen.settle();
     try testing.expectEqual(screen.app.view.line_at(top).row, screen.app.view.cursor.?);
+}
+
+test "app pointer: the sideways wheel and Shift with the wheel move the selected row's code" {
+    var screen: Screen = undefined;
+    // A narrow frame: the code line "zig build test" is wider than the timeline.
+    try screen.init(.cells(10, 30));
+    defer screen.deinit();
+    const view = &screen.app.view;
+    const code = try screen.line_of(1, .code);
+    try screen.press(try screen.timeline_point(code, 0, 4), 1);
+    try screen.settle();
+    try testing.expectEqual(@as(?u32, 1), view.cursor);
+    const center = try Testing.center_of(screen.ctx, "timeline");
+    // A horizontal wheel (a trackpad swipe) of one unit: one Left or Right step.
+    try screen.t.push(.{ .wheel = .{ .position = center, .delta = .{ .x = 1, .y = 0 } } });
+    try screen.settle();
+    const step = @import("timeline_view.zig").SHIFT_STEP_COLUMNS;
+    const after_swipe = view.shift;
+    try testing.expect(after_swipe > 0);
+    try testing.expect(after_swipe <= step);
+    // The list does not scroll with a sideways wheel.
+    try testing.expectEqual(@as(?u32, 1), view.cursor);
+    // Shift with the vertical wheel goes back to the left; fractions add up.
+    for (0..4) |_| {
+        try screen.t.push(.{ .wheel = .{
+            .position = center,
+            .delta = .{ .x = 0, .y = -0.25 },
+            .mods = .{ .shift = true },
+        } });
+    }
+    try screen.settle();
+    try testing.expectEqual(0, view.shift);
+    try screen.t.push(.{ .wheel = .{
+        .position = center,
+        .delta = .{ .x = 0, .y = 1 },
+        .mods = .{ .shift = true },
+    } });
+    try screen.settle();
+    try testing.expectEqual(after_swipe, view.shift);
 }
 
 test "app pointer: a press places the composer's caret; a drag selects and Cmd+C copies" {

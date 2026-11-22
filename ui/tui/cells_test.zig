@@ -64,6 +64,17 @@ test "tui cells: width, a flag is one cluster, or its first indicator for wcwidt
     try expect_graphemes(flag, .wcwidth, &.{"\u{1f1ef}"}, &.{2});
 }
 
+test "tui cells: width, a keycap, a skin tone and a tag flag are one wide cluster" {
+    const keycap = "1\u{fe0f}\u{20e3}";
+    try expect_graphemes(keycap, .grapheme_cluster, &.{keycap}, &.{2});
+    const thumb = "\u{1f44d}\u{1f3fd}";
+    try expect_graphemes(thumb, .grapheme_cluster, &.{thumb}, &.{2});
+    const england = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}";
+    try expect_graphemes(england, .grapheme_cluster, &.{england}, &.{2});
+    const flags = "\u{1f1ef}\u{1f1f5}\u{1f1fa}\u{1f1f8}";
+    try expect_graphemes(flags, .grapheme_cluster, &.{ flags[0..8], flags[8..] }, &.{ 2, 2 });
+}
+
 test "tui cells: width, controls and lone marks draw nothing; bad UTF-8 is U+FFFD" {
     try expect_graphemes("a\x1b[31mb\n", .grapheme_cluster, &.{ "a", "[", "3", "1", "m", "b" }, &.{ 1, 1, 1, 1, 1, 1 });
     try expect_graphemes("\u{301}x", .grapheme_cluster, &.{"x"}, &.{1});
