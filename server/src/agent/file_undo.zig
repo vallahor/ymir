@@ -200,8 +200,8 @@ pub const Undo = struct {
     /// the turn's end went out: no turn waits for it).
     pruned: bool = false,
 
-    /// `key`: the session id. `env`: the environment of the store's git calls; it outlives
-    /// the undo.
+    /// `key`: the session id. `env`: the environment of the store's git calls; the store
+    /// copies it.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, agent: Agent, probe: paths.Probe, key: []const u8, env: *const std.process.Environ.Map) error{OutOfMemory}!Undo {
         const off: Undo = .{ .gpa = gpa, .io = io, .store = null };
         if (!snap_wanted(agent)) return off;

@@ -120,6 +120,30 @@ pub const RestoredEach = struct {
     now: TreeId,
 };
 
+/// The variables of `parent` that the git calls get (all but `GIT_*` and `LC_ALL`), as
+/// `NAME\x00VALUE\x00` records in one allocation of `gpa`.
+fn inherited_of(gpa: Allocator, parent: *const Environ.Map) error{OutOfMemory}![]u8 {
+    assert(parent.count() < 1 << 20);
+    var bytes: usize = 0;
+    var sizes = parent.iterator();
+    while (sizes.next()) |entry| {
+        if (git_inherits(entry.key_ptr.*)) bytes += entry.key_ptr.len + entry.value_ptr.len + 2;
+    }
+    const out = try gpa.alloc(u8, bytes);
+    var writer: std.Io.Writer = .fixed(out);
+    var entries = parent.iterator();
+    while (entries.next()) |entry| {
+        if (!git_inherits(entry.key_ptr.*)) continue;
+        writer.print("{s}\x00{s}\x00", .{ entry.key_ptr.*, entry.value_ptr.* }) catch unreachable;
+    }
+    assert(writer.end == bytes);
+    return out;
+}
+
+fn git_inherits(name: []const u8) bool {
+    return name.len > 0 and !std.mem.startsWith(u8, name, "GIT_") and !std.mem.eql(u8, name, "LC_ALL");
+}
+
 pub const Store = struct {
     gpa: Allocator,
     io: Io,
@@ -132,10 +156,11 @@ pub const Store = struct {
     index: []u8,
     input: []u8,
     key: []u8,
-    /// The caller's environment; it outlives the store.
-    parent: *const Environ.Map,
-    /// The environment of every git call: the parent's without `GIT_*` and `LC_ALL`, then the
-    /// store's own. Made at the first git call: a session that never writes makes none.
+    /// The caller's environment without `GIT_*` and `LC_ALL`, as `NAME\x00VALUE\x00` records;
+    /// owned. A copy of the bytes only: the map of the git calls is made from it later.
+    inherited: []u8,
+    /// The environment of every git call: `inherited`, then the store's own. Made at the
+    /// first git call: a session that never writes makes none.
     env: ?Environ.Map = null,
     limits: Limits,
     why_buffer: [WHY_BYTES_MAX]u8 = undefined,
@@ -155,6 +180,7 @@ pub const Store = struct {
         errdefer gpa.free(index);
         const input = try std.fmt.allocPrint(gpa, "{s}.in", .{index});
         errdefer gpa.free(input);
+        const inherited = try inherited_of(gpa, parent);
         return .{
             .gpa = gpa,
             .io = io,
@@ -164,7 +190,7 @@ pub const Store = struct {
             .index = index,
             .input = input,
             .key = owned_key,
-            .parent = parent,
+            .inherited = inherited,
             .limits = limits,
         };
     }
@@ -172,6 +198,7 @@ pub const Store = struct {
     pub fn deinit(store: *Store) void {
         const gpa = store.gpa;
         if (store.env) |*env| env.deinit();
+        gpa.free(store.inherited);
         gpa.free(store.root);
         gpa.free(store.dir);
         gpa.free(store.git_dir);
@@ -588,13 +615,10 @@ pub const Store = struct {
         if (store.env) |*env| return env;
         var env: Environ.Map = .init(store.gpa);
         errdefer env.deinit();
-        var entries = store.parent.iterator();
-        var copied: u32 = 0;
-        while (entries.next()) |entry| : (copied += 1) {
-            assert(copied < 1 << 20);
-            const name = entry.key_ptr.*;
-            if (std.mem.startsWith(u8, name, "GIT_") or std.mem.eql(u8, name, "LC_ALL")) continue;
-            try env.put(name, entry.value_ptr.*);
+        var fields = std.mem.splitScalar(u8, store.inherited, 0);
+        while (fields.next()) |name| {
+            if (name.len == 0) break;
+            try env.put(name, fields.next().?);
         }
         try env.put("GIT_DIR", store.git_dir);
         try env.put("GIT_WORK_TREE", store.root);
