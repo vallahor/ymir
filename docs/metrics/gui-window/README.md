@@ -112,6 +112,46 @@ overlap). It repainted 141,192 px in dirty tiles, including the newly exposed ba
 tiles outside the viewport. A cell that intersects stationary ink at either endpoint cannot move.
 This pass proves identical pixels, not a GPU speedup. It still walks the frame's paint commands.
 
+### Warm wheel: same scene, two independent checks
+
+The probes use `testdata/app_fixture.json`, 1200 × 680 drawable pixels, density 1, 200% font
+scale and reduced motion. Both visit rows 0 and 1, return to row 0, then move to row 1. The
+absolute drawn offset and text anchor both move 58 px in magnitude. The viewport stays at
+`(52,160) 1096×240`. The cached and direct software frames matched in all **3,264,000 RGBA
+bytes** at each position; the positions differ. The separate native probe delivered a wheel
+event through its own window's SDL queue. Two captures of that window show **66,053 of
+263,040** timeline pixels changed in RGB, excluding the title bar. The native captures prove
+a visible change; the independent full-paint comparison proves byte equality on software.
+
+| Stage | Work on this wheel step |
+|---|---|
+| App and layout | Both paths built the frame and ran Clay; both emitted 57 commands. |
+| Text measurement | Both made 11 renderer measure calls for 58 bytes. No saving here. |
+| Paint traversal | The cache visited the commands to record resolved fills and images. |
+| Retained target | 51 of 209 tiles were dirty. Of 208,896 dirty px, 163,768 needed repaint. |
+| SDL painter calls | Full: 42 fills, 132 images. Cached: 80 fills, 80 images, 2 explicit flushes. |
+| Texture copies | One scratch save, 7 restores and one whole-target composite on cached paint. |
+| Atlas and present | Both warm paths uploaded zero bytes. The real window presented once (6→7). |
+
+Of **199,472 geometric overlap px**, 126,080 were already clean and needed no copy. The
+renderer copied **45,128 of 73,392 dirty overlap px** (61.49%; 22.62% of all overlap).
+The remaining 28,264 dirty overlap px needed repaint. Clean plus copied is 85.83% of the
+overlap, not the copy ratio. Repaint also covers the exposed strip and dirty tile parts outside
+the viewport. The scratch save reads the whole overlap; it is not free. Fewer repainted pixels
+do not imply fewer fills, less layout, GPU time saved, or partial display presentation.
+
+Reproduce the [software counters](scroll-warm-software.txt) with
+`zig build gui_cache_test -Dgui -j1 --summary all` at `f292a1c` (29/29). The second wheel
+size and all 31 mixed-sequence frames also match full paint. When only a tile outside a
+uniform scrolling viewport changed, the renderer made **zero** scratch saves and restores.
+
+For the [real-window counters and hashes](scroll-warm-window.txt), build `gui_scroll_probe`
+with `-Dgui -j1 -p OUTPUT` and follow `tools/gui_scroll_probe.lua` on macOS. The run used
+`a88718d`, the same renderer and probe as `f292a1c`. An earlier run on an occluded window
+returned identical captures and failed. The passing probe orders only its own window forward,
+without activating it, pumps Cocoa, checks visibility, and captures only that window ID.
+These counts describe submissions to SDL, not hardware draws or scanout.
+
 ### Region checks on the same production head
 
 The frozen composer/slash, tabs and Diff oracles from `ce8b674` ran on `c6ce173`, once cached and
