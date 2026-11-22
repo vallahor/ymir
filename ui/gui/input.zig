@@ -98,7 +98,10 @@ pub fn key_codepoint(key: c.SDL_Keycode) ?u21 {
 fn is_paste(key: event.Key, options: Options) bool {
     if (key.code == .insert) return key.mods.eql(.{ .shift = true });
     if (key.code != .codepoint or key.codepoint != 'v') return false;
-    const wanted: Modifiers = if (options.paste_with_super) .{ .super = true } else .{ .ctrl = true };
+    const wanted: Modifiers = if (options.paste_with_super)
+        .{ .super = true }
+    else
+        .{ .ctrl = true };
     return key.mods.eql(wanted);
 }
 
@@ -126,7 +129,12 @@ fn held_button(state: c.SDL_MouseButtonFlags) ?event.MouseButton {
 }
 
 /// Appends what `sdl_event` means to `list`, or tells the window what to do.
-pub fn translate(list: *EventList, gpa: std.mem.Allocator, sdl_event: *const c.SDL_Event, options: Options) event.Error!Outcome {
+pub fn translate(
+    list: *EventList,
+    gpa: std.mem.Allocator,
+    sdl_event: *const c.SDL_Event,
+    options: Options,
+) event.Error!Outcome {
     const kind = sdl_event.type;
     if (options.wake_type != 0 and kind == options.wake_type) return .wake;
     switch (kind) {
@@ -158,7 +166,10 @@ pub fn translate(list: *EventList, gpa: std.mem.Allocator, sdl_event: *const c.S
                 .button = held_button(motion.state),
             } });
         },
-        c.SDL_EVENT_MOUSE_WHEEL => try list.append(gpa, .{ .wheel = wheel(&sdl_event.wheel, options.pointer_mods) }),
+        c.SDL_EVENT_MOUSE_WHEEL => try list.append(
+            gpa,
+            .{ .wheel = wheel(&sdl_event.wheel, options.pointer_mods) },
+        ),
         else => {},
     }
     return .none;
@@ -175,7 +186,12 @@ fn wheel(sdl_wheel: *const c.SDL_MouseWheelEvent, mods: Modifiers) event.Wheel {
     };
 }
 
-fn key_down(list: *EventList, gpa: std.mem.Allocator, key_event: *const c.SDL_KeyboardEvent, options: Options) event.Error!Outcome {
+fn key_down(
+    list: *EventList,
+    gpa: std.mem.Allocator,
+    key_event: *const c.SDL_KeyboardEvent,
+    options: Options,
+) event.Error!Outcome {
     const mods = modifiers(key_event.mod);
     var key: event.Key = .{
         .code = .codepoint,
@@ -203,19 +219,25 @@ fn text_input(list: *EventList, gpa: std.mem.Allocator, text: []const u8) event.
         const last = &items[items.len - 1];
         if (last.data == .key) {
             const key = &last.data.key;
-            if (key.code == .codepoint and key.text.len == 0 and !key.mods.ctrl and !key.mods.super) {
+            const plain = !key.mods.ctrl and !key.mods.super;
+            if (key.code == .codepoint and key.text.len == 0 and plain) {
                 key.text = span;
                 return;
             }
         }
     }
-    try list.append(gpa, .{ .key = .{ .code = .codepoint, .codepoint = first_codepoint(kept), .text = span } });
+    try list.append(
+        gpa,
+        .{ .key = .{ .code = .codepoint, .codepoint = first_codepoint(kept), .text = span } },
+    );
 }
 
 /// The first codepoint of non-empty `text`; U+FFFD when it is not UTF-8.
 fn first_codepoint(text: []const u8) u21 {
     assert(text.len > 0);
-    const length = std.unicode.utf8ByteSequenceLength(text[0]) catch return std.unicode.replacement_character;
+    const length = std.unicode.utf8ByteSequenceLength(
+        text[0],
+    ) catch return std.unicode.replacement_character;
     if (length > text.len) return std.unicode.replacement_character;
     return std.unicode.utf8Decode(text[0..length]) catch std.unicode.replacement_character;
 }
