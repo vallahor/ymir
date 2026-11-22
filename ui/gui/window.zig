@@ -541,6 +541,9 @@ pub const Renderer = struct {
         r.last_paint.total_tiles = result.total_count;
         r.last_paint.dirty_tiles = result.dirty_count;
         if (result.dirty_count != 0) {
+            if (move) |h| {
+                if (!r.has_dirty_scroll_pixels(h.box)) move = null;
+            }
             const copied = if (move) |h| try r.snapshot_overlap(b, h) else null;
             if (!c.SDL_SetRenderTarget(r.sdl_renderer, r.target_texture.?))
                 return sdl_error("set cached target");
@@ -561,6 +564,33 @@ pub const Renderer = struct {
         if (!c.SDL_RenderTexture(r.sdl_renderer, texture, null, null))
             return sdl_error("composite cached target");
         r.last_paint.composites += 1;
+    }
+
+    // A reusable cell only needs a snapshot if update_dirty will write part of it.
+    fn has_dirty_scroll_pixels(r: *const Renderer, viewport: PixelRect) bool {
+        const side: i32 = damage.TILE_SIZE;
+        const right = viewport.x + viewport.width;
+        const bottom = viewport.y + viewport.height;
+        var top = viewport.y;
+        while (top < bottom) {
+            const end = @min(bottom, top + side - @mod(top, side));
+            var left = viewport.x;
+            while (left < right) {
+                const edge = @min(right, left + side - @mod(left, side));
+                if (r.grid.is_dirty(@intCast(@divFloor(left, side)), @intCast(@divFloor(top, side)))) {
+                    var y = top;
+                    while (y < end) : (y = r.cells.row_end(y, end)) {
+                        var x = left;
+                        while (x < edge) : (x = r.cells.column_end(x, edge)) {
+                            if (r.cells.source_at(x, y) != null) return true;
+                        }
+                    }
+                }
+                left = edge;
+            }
+            top = end;
+        }
+        return false;
     }
 
     // SDL cannot sample the active render target. Save the overlap before any dirty
