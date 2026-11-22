@@ -134,6 +134,23 @@ pub const SETTING_KEYS: [SETTINGS.len][]const u8 = keys: {
     break :keys keys;
 };
 
+const THINKING_SETTING = setting_index("thinking").?;
+const THINKING_SOURCES: std.EnumArray(wire.SettingLayer, []const u8) = .init(.{
+    .default = "",
+    .session = "",
+    .global = "General",
+    .project = "Project",
+    .project_shared = "Shared project",
+});
+
+pub const THINKING_LABEL_BYTES_MAX = size: {
+    var max: usize = 0;
+    for (SETTINGS[THINKING_SETTING].values) |level| {
+        for (THINKING_SOURCES.values) |source| max = @max(max, level.len + " · ".len + source.len);
+    }
+    break :size max;
+};
+
 /// The index of `mode` in SETTINGS.
 pub const MODE_SETTING: u8 = 0;
 pub const SANDBOX_SETTING: u8 = 3;
@@ -188,6 +205,7 @@ pub const Status = struct {
     no_key: bool = false,
     /// The value in force of each of SETTINGS, as an index in its values; null: unknown.
     current: [SETTINGS.len]?u8 = @splat(null),
+    thinking_scope: ?wire.SettingLayer = null,
     context_tokens: ?i64 = null,
     context_window: i64 = 0,
     input: i64 = 0,
@@ -225,6 +243,19 @@ pub const Status = struct {
         };
     }
 
+    pub fn thinking_label(status: *const Status, buf: *[THINKING_LABEL_BYTES_MAX]u8) ?[]const u8 {
+        const level = status.value_name(THINKING_SETTING) orelse return null;
+        const scope = status.thinking_scope orelse .default;
+        const adaptive = comptime value_index(
+            &SETTINGS[THINKING_SETTING],
+            .{ .string = "adaptive" },
+        ).?;
+        if (scope == .default and status.current[THINKING_SETTING] == adaptive) return null;
+        const source = THINKING_SOURCES.get(scope);
+        if (source.len == 0) return level;
+        return std.mem.print(buf, "{s} · {s}", .{ level, source }) catch unreachable;
+    }
+
     pub fn model(status: *const Status) []const u8 {
         return status.model_bytes[0..status.model_len];
     }
@@ -237,7 +268,9 @@ pub const Status = struct {
 
     /// A value of `session/read` or of `settings.updated`. A key the status does not show is
     /// left out.
-    pub fn set_setting(status: *Status, key: []const u8, value: wire.Value) void {
+    pub fn set_setting(status: *Status, setting: wire.SettingValue) void {
+        const key = setting.key;
+        const value = setting.value;
         if (std.mem.eql(u8, key, "model")) {
             const name = switch (value) {
                 .string => |text| markdown.clip_utf8(text, MODEL_BYTES_MAX),
@@ -252,6 +285,7 @@ pub const Status = struct {
             return;
         }
         const index = setting_index(key) orelse return;
+        if (index == THINKING_SETTING) status.thinking_scope = setting.scope;
         status.current[index] = value_index(&SETTINGS[index], value);
     }
 
@@ -417,19 +451,48 @@ fn write_count(w: *std.Io.Writer, count: ?i64) std.Io.Writer.Error!void {
 
 const testing = std.testing;
 
+test "status: the thinking label shows the level and its source" {
+    var status: Status = .{};
+    var buf: [THINKING_LABEL_BYTES_MAX]u8 = undefined;
+    const Case = struct { level: []const u8, scope: ?wire.SettingLayer, label: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .level = "", .scope = .project, .label = null },
+        .{ .level = "adaptive", .scope = null, .label = null },
+        .{ .level = "adaptive", .scope = .default, .label = null },
+        .{ .level = "adaptive", .scope = .session, .label = "adaptive" },
+        .{ .level = "medium", .scope = null, .label = "medium" },
+        .{ .level = "medium", .scope = .default, .label = "medium" },
+        .{ .level = "high", .scope = .session, .label = "high" },
+        .{ .level = "adaptive", .scope = .project, .label = "adaptive · Project" },
+        .{ .level = "high", .scope = .project_shared, .label = "high · Shared project" },
+        .{ .level = "low", .scope = .global, .label = "low · General" },
+    };
+    for (cases) |case| {
+        status.set_setting(.{
+            .key = "thinking",
+            .value = .{ .string = case.level },
+            .scope = case.scope,
+        });
+        if (case.label) |label| {
+            const actual = status.thinking_label(&buf) orelse return error.NoLevel;
+            try std.testing.expectEqualStrings(label, actual);
+        } else try std.testing.expectEqual(null, status.thinking_label(&buf));
+    }
+}
+
 test "status: a setting value maps to its index; the model and the stats are kept" {
     var status: Status = .{};
-    status.set_setting("mode", .{ .string = "ask" });
+    status.set_setting(.{ .key = "mode", .value = .{ .string = "ask" } });
     try testing.expectEqualStrings("ask", status.value_name(MODE_SETTING).?);
-    status.set_setting("mode", .{ .string = "nothing" });
+    status.set_setting(.{ .key = "mode", .value = .{ .string = "nothing" } });
     try testing.expectEqual(null, status.value_name(MODE_SETTING));
     const preferred = setting_index("codemode_preferred").?;
-    status.set_setting("codemode_preferred", .{ .bool = false });
+    status.set_setting(.{ .key = "codemode_preferred", .value = .{ .bool = false } });
     try testing.expectEqualStrings("false", status.value_name(preferred).?);
     try testing.expectEqual(wire.Value{ .bool = true }, value_json(&SETTINGS[preferred], 0));
-    status.set_setting("model", .{ .string = "fake/one" });
+    status.set_setting(.{ .key = "model", .value = .{ .string = "fake/one" } });
     try testing.expectEqualStrings("fake/one", status.model());
-    status.set_setting("other", .{ .string = "x" });
+    status.set_setting(.{ .key = "other", .value = .{ .string = "x" } });
     status.update_stats(.{ .context_tokens = 12_345, .context_window = 200_000, .cost = 0.5 });
     var buffer: [PART_BYTES_MAX]u8 = undefined;
     const tokens = format_tokens(&buffer, status.context_tokens, status.context_window);

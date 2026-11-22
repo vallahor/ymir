@@ -62,31 +62,31 @@ text 276,184 144x16 role=ui color=text " and an open `tick"
 rectangle 164,204 634x20 color=surface radius=none
 text 164,204 120x16 role=mono color=text "# not a heading"
 scissor_end 0,0 0x0
-scissor_start 172,264 618x100
-rectangle 172,264 618x100 color=background radius=pill tag=prompt_card
-scissor_start 180,272 602x16
+scissor_start 164,270 634x20
+text 164,273 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
-scissor_start 180,328 602x28
-scissor_start 180,328 28x28
-text 186,334 16x16 role=ui color=muted "&" icon=paperclip
+scissor_start 172,290 618x96
+rectangle 172,290 618x96 color=background radius=pill tag=prompt_card
+scissor_start 178,294 606x56
 scissor_end 0,0 0x0
-scissor_start 212,328 78x28
-text 216,335 70x14 role=small color=muted "no model ▾"
+scissor_start 172,350 618x36
+scissor_start 180,350 28x28
+text 186,356 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 654,328 64x28
-text 658,335 56x14 role=small color=muted "Access ▾"
+scissor_start 213,350 88x28
+text 221,357 70x14 role=small color=muted "no model ▾"
 scissor_end 0,0 0x0
-scissor_start 722,328 28x28
-text 728,334 16x16 role=ui color=muted "♪" icon=mic
+scissor_start 640,350 74x28
+text 648,357 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 754,328 28x28
-rectangle 754,328 28x28 color=border radius=pill tag=send
-text 760,334 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_start 715,350 28x28
+text 721,356 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 754,350 28x28
+rectangle 754,350 28x28 color=border radius=pill tag=send
+text 760,356 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-border 172,264 618x100 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
-scissor_end 0,0 0x0
-scissor_start 164,364 634x20
-text 164,367 7x14 role=small color=muted "…"
+border 172,290 618x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

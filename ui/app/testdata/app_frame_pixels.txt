@@ -50,32 +50,32 @@ text 270,41 32x16 role=ui color=strong "Main"
 text 319,38 16x16 role=ui color=muted "+" icon=plus
 rectangle 260,64 596x834 color=surface radius=card
 text 272,66 176x16 role=ui color=muted "Send a prompt to start"
-scissor_start 268,764 580x100
-rectangle 268,764 580x100 color=background radius=pill tag=prompt_card
-scissor_start 276,772 564x16
+scissor_start 260,770 596x20
+text 260,773 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
-scissor_start 276,828 564x28
-scissor_start 276,828 28x28
-text 282,834 16x16 role=ui color=muted "&" icon=paperclip
+scissor_start 268,790 580x96
+rectangle 268,790 580x96 color=background radius=pill tag=prompt_card
+scissor_start 274,794 568x56
 scissor_end 0,0 0x0
-scissor_start 308,828 78x28
-text 312,835 70x14 role=small color=muted "no model ▾"
+scissor_start 268,850 580x36
+scissor_start 276,850 28x28
+text 282,856 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 712,828 64x28
-text 716,835 56x14 role=small color=muted "Access ▾"
+scissor_start 309,850 88x28
+text 317,857 70x14 role=small color=muted "no model ▾"
 scissor_end 0,0 0x0
-scissor_start 780,828 28x28
-text 786,834 16x16 role=ui color=muted "♪" icon=mic
+scissor_start 698,850 74x28
+text 706,857 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 812,828 28x28
-rectangle 812,828 28x28 color=border radius=pill tag=send
-text 818,834 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_start 773,850 28x28
+text 779,856 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 812,850 28x28
+rectangle 812,850 28x28 color=border radius=pill tag=send
+text 818,856 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-border 268,764 580x100 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
-scissor_end 0,0 0x0
-scissor_start 260,864 596x20
-text 260,867 7x14 role=small color=muted "…"
+border 268,790 580x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 858,32 540x866

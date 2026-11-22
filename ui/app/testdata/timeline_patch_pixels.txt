@@ -92,31 +92,31 @@ text 184,464 16x16 role=mono color=text "-x"
 rectangle 164,484 634x20 color=diff_add radius=none
 text 184,484 16x16 role=mono color=text "+y"
 scissor_end 0,0 0x0
-scissor_start 172,504 618x100
-rectangle 172,504 618x100 color=background radius=pill tag=prompt_card
-scissor_start 180,512 602x16
+scissor_start 164,510 634x20
+text 164,513 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
-scissor_start 180,568 602x28
-scissor_start 180,568 28x28
-text 186,574 16x16 role=ui color=muted "&" icon=paperclip
+scissor_start 172,530 618x96
+rectangle 172,530 618x96 color=background radius=pill tag=prompt_card
+scissor_start 178,534 606x56
 scissor_end 0,0 0x0
-scissor_start 212,568 78x28
-text 216,575 70x14 role=small color=muted "no model ▾"
+scissor_start 172,590 618x36
+scissor_start 180,590 28x28
+text 186,596 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 654,568 64x28
-text 658,575 56x14 role=small color=muted "Access ▾"
+scissor_start 213,590 88x28
+text 221,597 70x14 role=small color=muted "no model ▾"
 scissor_end 0,0 0x0
-scissor_start 722,568 28x28
-text 728,574 16x16 role=ui color=muted "♪" icon=mic
+scissor_start 640,590 74x28
+text 648,597 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 754,568 28x28
-rectangle 754,568 28x28 color=border radius=pill tag=send
-text 760,574 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_start 715,590 28x28
+text 721,596 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 754,590 28x28
+rectangle 754,590 28x28 color=border radius=pill tag=send
+text 760,596 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-border 172,504 618x100 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
-scissor_end 0,0 0x0
-scissor_start 164,604 634x20
-text 164,607 7x14 role=small color=muted "…"
+border 172,530 618x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

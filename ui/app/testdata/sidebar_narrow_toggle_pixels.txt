@@ -13,32 +13,32 @@ rectangle 2,34 52x30 color=surface radius=round tag=main_tab
 text 12,41 32x16 role=ui color=strong "Main"
 text 61,38 16x16 role=ui color=muted "+" icon=plus
 rectangle 2,64 696x134 color=surface radius=card
-scissor_start 10,64 680x100
-rectangle 10,64 680x100 color=background radius=pill tag=prompt_card
-scissor_start 18,72 664x16
+scissor_start 2,70 696x20
+text 2,73 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
-scissor_start 18,128 664x28
-scissor_start 18,128 28x28
-text 24,134 16x16 role=ui color=muted "&" icon=paperclip
+scissor_start 10,90 680x96
+rectangle 10,90 680x96 color=background radius=pill tag=prompt_card
+scissor_start 16,94 668x56
 scissor_end 0,0 0x0
-scissor_start 50,128 78x28
-text 54,135 70x14 role=small color=muted "no model ▾"
+scissor_start 10,150 680x36
+scissor_start 18,150 28x28
+text 24,156 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 554,128 64x28
-text 558,135 56x14 role=small color=muted "Access ▾"
+scissor_start 51,150 88x28
+text 59,157 70x14 role=small color=muted "no model ▾"
 scissor_end 0,0 0x0
-scissor_start 622,128 28x28
-text 628,134 16x16 role=ui color=muted "♪" icon=mic
+scissor_start 540,150 74x28
+text 548,157 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 654,128 28x28
-rectangle 654,128 28x28 color=border radius=pill tag=send
-text 660,134 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_start 615,150 28x28
+text 621,156 16x16 role=ui color=muted "♪" icon=mic
 scissor_end 0,0 0x0
-scissor_end 0,0 0x0
-border 10,64 680x100 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
-scissor_end 0,0 0x0
-scissor_start 2,164 696x20
-text 2,167 7x14 role=small color=muted "…"
+scissor_start 654,150 28x28
+rectangle 654,150 28x28 color=border radius=pill tag=send
+text 660,156 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 18,72 1x16 shape=bar
+border 10,90 680x96 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+caret 22,100 1x16 shape=bar
