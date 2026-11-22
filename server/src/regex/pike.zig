@@ -17,8 +17,8 @@ pub const CLASSES_MAX = std.math.maxInt(u8);
 const OPTIMIZE_PASSES_MAX = 1 << 16;
 
 const ENDIAN = builtin.cpu.arch.endian();
-const RUNE_ERROR: i32 = 0xFFFD;
-const RUNE_MAX: i32 = std.math.maxInt(i32);
+const CODE_POINT_ERROR: i32 = 0xFFFD;
+const CODE_POINT_MAX: i32 = std.math.maxInt(i32);
 const NONE: u32 = std.math.maxInt(u32);
 
 pub const Flags = struct {
@@ -32,17 +32,19 @@ const ParseError = error{ BadRegex, UnexpectedEof } || Allocator.Error;
 
 pub const Range = struct { lower: i32, upper: i32 };
 
-// ---------------------------------------------------------------- runes and case
+// ---------------------------------------------------------------- code points and case
 
 const Decoded = struct { r: i32, size: u32 };
 
-/// utf8.decode_rune: (RUNE_ERROR, 0) on empty input, (RUNE_ERROR, 1) on a bad sequence.
+/// Decodes one code point: (CODE_POINT_ERROR, 0) on empty input, (CODE_POINT_ERROR, 1) on a bad
+/// sequence.
 fn decode(s: []const u8) Decoded {
-    if (s.len == 0) return .{ .r = RUNE_ERROR, .size = 0 };
+    if (s.len == 0) return .{ .r = CODE_POINT_ERROR, .size = 0 };
     if (s[0] < 0x80) return .{ .r = s[0], .size = 1 };
-    const n = std.unicode.utf8ByteSequenceLength(s[0]) catch return .{ .r = RUNE_ERROR, .size = 1 };
-    if (n > s.len) return .{ .r = RUNE_ERROR, .size = 1 };
-    const c = std.unicode.utf8Decode(s[0..n]) catch return .{ .r = RUNE_ERROR, .size = 1 };
+    const n = std.unicode.utf8ByteSequenceLength(s[0]) catch
+        return .{ .r = CODE_POINT_ERROR, .size = 1 };
+    if (n > s.len) return .{ .r = CODE_POINT_ERROR, .size = 1 };
+    const c = std.unicode.utf8Decode(s[0..n]) catch return .{ .r = CODE_POINT_ERROR, .size = 1 };
     return .{ .r = @intCast(c), .size = n };
 }
 
@@ -84,7 +86,7 @@ pub fn to_upper(c: i32) i32 {
 const TokenKind = enum(u8) {
     invalid,
     eof,
-    rune,
+    code_point,
     wildcard,
     alternate,
     concatenate,
@@ -95,7 +97,7 @@ const TokenKind = enum(u8) {
     repeat_n,
     optional,
     optional_lazy,
-    rune_class,
+    code_point_class,
     open_paren,
     open_paren_non_capture,
     close_paren,
@@ -116,16 +118,16 @@ const Tokenizer = struct {
     read_offset: usize = 0,
     last_kind: TokenKind = .invalid,
     held: ?Token = null,
-    /// The rune after a token is read when the next token starts: a bad rune there makes the
-    /// next token invalid, not the one before it.
+    /// The code point after a token is read when the next token starts: a bad code point there
+    /// makes the next token invalid, not the one before it.
     advance_pending: bool = false,
     paren_depth: i32 = 0,
 };
 
 /// A NUL, a bad UTF-8 sequence or a BOM past the start: the scan gives an invalid token.
-const ScanError = error{BadRune};
+const ScanError = error{BadCodePoint};
 
-fn advance_rune(t: *Tokenizer) ScanError!void {
+fn advance_code_point(t: *Tokenizer) ScanError!void {
     if (t.read_offset < t.src.len) {
         t.offset = t.read_offset;
         var r: i32 = t.src[t.read_offset];
@@ -137,13 +139,13 @@ fn advance_rune(t: *Tokenizer) ScanError!void {
             const d = decode(t.src[t.read_offset..]);
             r = d.r;
             w = d.size;
-            if (r == RUNE_ERROR and w == 1) {
+            if (r == CODE_POINT_ERROR and w == 1) {
                 bad = true;
             } else if (r == 0xFEFF and t.offset > 0) bad = true;
         }
         t.read_offset += w;
         t.ch = r;
-        if (bad) return error.BadRune;
+        if (bad) return error.BadCodePoint;
     } else {
         t.offset = t.src.len;
         t.ch = -1;
@@ -157,23 +159,23 @@ fn peek_byte(t: *const Tokenizer, offset: usize) u8 {
 
 fn scan_class(t: *Tokenizer) ScanError!?[]const u8 {
     const start = t.read_offset;
-    // bounded: each pass reads a rune or returns
+    // bounded: each pass reads a code point or returns
     while (true) {
-        try advance_rune(t);
+        try advance_code_point(t);
         if (t.ch == -1) return null;
         if (t.ch == '\\') {
-            try advance_rune(t);
+            try advance_code_point(t);
             continue;
         }
         if (t.ch == ']') return t.src[start..t.offset];
     }
 }
 
-/// A bad rune returns its error; this loop stops on it.
+/// A bad code point returns its error; this loop stops on it.
 fn scan_repeat(t: *Tokenizer) ScanError!?[]const u8 {
     const start = t.read_offset;
     while (true) {
-        try advance_rune(t);
+        try advance_code_point(t);
         if (t.ch == -1) return null;
         if (t.ch == '}') return t.src[start..t.offset];
     }
@@ -181,7 +183,7 @@ fn scan_repeat(t: *Tokenizer) ScanError!?[]const u8 {
 
 fn scan_lazy(t: *Tokenizer) ScanError!bool {
     if (peek_byte(t, 0) == '?') {
-        try advance_rune(t);
+        try advance_code_point(t);
         return true;
     }
     return false;
@@ -189,16 +191,16 @@ fn scan_lazy(t: *Tokenizer) ScanError!bool {
 
 fn scan_comment(t: *Tokenizer) ScanError!void {
     while (true) {
-        try advance_rune(t); // a bad rune ends the reads
+        try advance_code_point(t); // a bad code point ends the reads
         switch (t.ch) {
             -1 => return,
             '\n' => {
-                try advance_rune(t);
+                try advance_code_point(t);
                 return;
             },
             '\r' => {
-                try advance_rune(t);
-                if (t.ch == '\n') try advance_rune(t);
+                try advance_code_point(t);
+                if (t.ch == '\n') try advance_code_point(t);
                 return;
             },
             else => {},
@@ -208,8 +210,8 @@ fn scan_comment(t: *Tokenizer) ScanError!void {
 
 fn scan_non_capture_group(t: *Tokenizer) ScanError!bool {
     if (peek_byte(t, 0) == '?' and peek_byte(t, 1) == ':') {
-        try advance_rune(t);
-        try advance_rune(t);
+        try advance_code_point(t);
+        try advance_code_point(t);
         return true;
     }
     return false;
@@ -217,7 +219,7 @@ fn scan_non_capture_group(t: *Tokenizer) ScanError!bool {
 
 fn scan(t: *Tokenizer) Token {
     const token = scan_token(t) catch |err| switch (err) {
-        error.BadRune => Token{ .kind = .invalid, .pos = t.offset },
+        error.BadCodePoint => Token{ .kind = .invalid, .pos = t.offset },
     };
     t.last_kind = token.kind;
     return token;
@@ -226,7 +228,7 @@ fn scan(t: *Tokenizer) Token {
 fn scan_token(t: *Tokenizer) ScanError!Token {
     if (t.advance_pending) {
         t.advance_pending = false;
-        try advance_rune(t);
+        try advance_code_point(t);
     }
     var pos = t.offset;
     if (t.held) |h| {
@@ -240,54 +242,54 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
         switch (t.ch) {
             -1 => return .{ .kind = .eof, .pos = pos },
             '\\' => {
-                try advance_rune(t);
+                try advance_code_point(t);
                 if (t.ch == -1) return .{ .kind = .eof, .pos = pos };
                 pos = t.offset;
                 switch (t.ch) {
                     'b' => kind = .word_boundary,
                     'B' => kind = .non_word_boundary,
                     'f' => {
-                        kind = .rune;
+                        kind = .code_point;
                         lit = "\x0c";
                     },
                     'n' => {
-                        kind = .rune;
+                        kind = .code_point;
                         lit = "\n";
                     },
                     'r' => {
-                        kind = .rune;
+                        kind = .code_point;
                         lit = "\r";
                     },
                     't' => {
-                        kind = .rune;
+                        kind = .code_point;
                         lit = "\t";
                     },
                     'd' => {
-                        kind = .rune_class;
+                        kind = .code_point_class;
                         lit = "0-9";
                     },
                     's' => {
-                        kind = .rune_class;
+                        kind = .code_point_class;
                         lit = "\t\n\x0c\r ";
                     },
                     'w' => {
-                        kind = .rune_class;
+                        kind = .code_point_class;
                         lit = "0-9A-Z_a-z";
                     },
                     'D' => {
-                        kind = .rune_class;
+                        kind = .code_point_class;
                         lit = "^0-9";
                     },
                     'S' => {
-                        kind = .rune_class;
+                        kind = .code_point_class;
                         lit = "^\t\n\x0c\r ";
                     },
                     'W' => {
-                        kind = .rune_class;
+                        kind = .code_point_class;
                         lit = "^0-9A-Z_a-z";
                     },
                     else => {
-                        kind = .rune;
+                        kind = .code_point;
                         lit = t.src[t.offset..t.read_offset];
                     },
                 }
@@ -298,7 +300,7 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
             '+' => kind = if (try scan_lazy(t)) .repeat_one_lazy else .repeat_one,
             '?' => kind = if (try scan_lazy(t)) .optional_lazy else .optional,
             '[' => if (try scan_class(t)) |text| {
-                kind = .rune_class;
+                kind = .code_point_class;
                 lit = text;
             } else {
                 kind = .eof;
@@ -323,7 +325,7 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
                 if (t.ignore_whitespace) {
                     switch (t.ch) {
                         ' ', '\r', '\n', '\t', 0x0c => {
-                            try advance_rune(t);
+                            try advance_code_point(t);
                             continue;
                         },
                         else => {},
@@ -333,7 +335,7 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
                     try scan_comment(t);
                     continue;
                 }
-                kind = .rune;
+                kind = .code_point;
                 lit = t.src[t.offset..t.read_offset];
             },
         }
@@ -357,7 +359,7 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
 // ---------------------------------------------------------------- AST
 
 const Tag = enum(u8) {
-    rune,
+    code_point,
     class,
     wildcard,
     concat,
@@ -375,8 +377,8 @@ const Tag = enum(u8) {
     match_all,
 };
 
-/// One AST node. rune: a = the rune. class: flag = negating, (a, b) = runes span, (c, d) =
-/// ranges span. concat: (a, b) = its nodes in extra. alternation: a, b = left, right. repeats,
+/// One AST node. code_point: a = the code point. class: flag = negating, (a, b) = code points
+/// span, (c, d) = ranges span. concat: (a, b) = its nodes in extra. alternation: a, b = left, right. repeats,
 /// optionals: a = inner. repeat_n: a = inner, lower, upper. group: a = inner, b = capture id,
 /// flag = capture. anchor: flag = start. word_boundary: flag = non-word. NONE: a nil node.
 const Node = struct {
@@ -399,7 +401,7 @@ const Builder = struct {
     flags: Flags,
     nodes: std.MultiArrayList(Node) = .empty,
     extra: std.ArrayList(u32) = .empty,
-    runes: std.ArrayList(i32) = .empty,
+    code_points: std.ArrayList(i32) = .empty,
     ranges: std.ArrayList(Range) = .empty,
     t: Tokenizer,
     cur: Token = .{ .kind = .invalid },
@@ -451,13 +453,13 @@ fn concat_append(b: *Builder, n: u32, item: u32) Allocator.Error!void {
     s.items(.clean)[n] = false;
 }
 
-/// A class's runes and ranges as lists to edit (copies).
+/// A class's code points and ranges as lists to edit (copies).
 const ClassEdit = struct {
-    runes: std.ArrayList(i32) = .empty,
+    code_points: std.ArrayList(i32) = .empty,
     ranges: std.ArrayList(Range) = .empty,
 
     fn clear(e: *ClassEdit) void {
-        e.runes.clearRetainingCapacity();
+        e.code_points.clearRetainingCapacity();
         e.ranges.clearRetainingCapacity();
     }
 };
@@ -467,21 +469,24 @@ fn class_load(b: *Builder, n: u32) Allocator.Error!void {
     const x = b.nodes.get(n);
     assert(x.tag == .class);
     b.edit.clear();
-    try b.edit.runes.appendSlice(b.arena, b.runes.items[x.a..][0..x.b]);
+    try b.edit.code_points.appendSlice(b.arena, b.code_points.items[x.a..][0..x.b]);
     try b.edit.ranges.appendSlice(b.arena, b.ranges.items[x.c..][0..x.d]);
 }
 
 /// Sets class n to e: in its own spans when e fits there (a class's spans are its own), else
-/// at the end of runes and ranges.
+/// at the end of code points and ranges.
 fn class_store(b: *Builder, n: u32, e: *const ClassEdit) Allocator.Error!void {
     const s = b.nodes.slice();
-    if (e.runes.items.len <= s.items(.b)[n]) {
-        @memcpy(b.runes.items[s.items(.a)[n]..][0..e.runes.items.len], e.runes.items);
+    if (e.code_points.items.len <= s.items(.b)[n]) {
+        @memcpy(
+            b.code_points.items[s.items(.a)[n]..][0..e.code_points.items.len],
+            e.code_points.items,
+        );
     } else {
-        s.items(.a)[n] = @intCast(b.runes.items.len);
-        try b.runes.appendSlice(b.arena, e.runes.items);
+        s.items(.a)[n] = @intCast(b.code_points.items.len);
+        try b.code_points.appendSlice(b.arena, e.code_points.items);
     }
-    s.items(.b)[n] = @intCast(e.runes.items.len);
+    s.items(.b)[n] = @intCast(e.code_points.items.len);
     if (e.ranges.items.len <= s.items(.d)[n]) {
         @memcpy(b.ranges.items[s.items(.c)[n]..][0..e.ranges.items.len], e.ranges.items);
     } else {
@@ -550,52 +555,52 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
             assert(next.size > 0); // the tokenizer passes whole escapes
             i += next.size;
             switch (next.r) {
-                'f' => try e.runes.append(a, 0x0c),
-                'n' => try e.runes.append(a, '\n'),
-                'r' => try e.runes.append(a, '\r'),
-                't' => try e.runes.append(a, '\t'),
+                'f' => try e.code_points.append(a, 0x0c),
+                'n' => try e.code_points.append(a, '\n'),
+                'r' => try e.code_points.append(a, '\r'),
+                't' => try e.code_points.append(a, '\t'),
                 'd' => try e.ranges.append(a, .{ .lower = '0', .upper = '9' }),
-                's' => try e.runes.appendSlice(a, &.{ '\t', '\n', 0x0c, '\r', ' ' }),
+                's' => try e.code_points.appendSlice(a, &.{ '\t', '\n', 0x0c, '\r', ' ' }),
                 'w' => {
                     try e.ranges.appendSlice(a, &.{ .{ .lower = '0', .upper = '9' }, .{ .lower = 'A', .upper = 'Z' } });
-                    try e.runes.append(a, '_');
+                    try e.code_points.append(a, '_');
                     try e.ranges.append(a, .{ .lower = 'a', .upper = 'z' });
                 },
-                'D' => try e.ranges.appendSlice(a, &.{ .{ .lower = 0, .upper = '0' - 1 }, .{ .lower = '9' + 1, .upper = RUNE_MAX } }),
+                'D' => try e.ranges.appendSlice(a, &.{ .{ .lower = 0, .upper = '0' - 1 }, .{ .lower = '9' + 1, .upper = CODE_POINT_MAX } }),
                 'S' => {
                     try e.ranges.append(a, .{ .lower = 0, .upper = '\t' - 1 });
-                    try e.runes.append(a, 0x0b);
-                    try e.ranges.appendSlice(a, &.{ .{ .lower = '\r' + 1, .upper = ' ' - 1 }, .{ .lower = ' ' + 1, .upper = RUNE_MAX } });
+                    try e.code_points.append(a, 0x0b);
+                    try e.ranges.appendSlice(a, &.{ .{ .lower = '\r' + 1, .upper = ' ' - 1 }, .{ .lower = ' ' + 1, .upper = CODE_POINT_MAX } });
                 },
                 'W' => try e.ranges.appendSlice(a, &.{
                     .{ .lower = 0, .upper = '0' - 1 },
                     .{ .lower = '9' + 1, .upper = 'A' - 1 },
                     .{ .lower = 'Z' + 1, .upper = '_' - 1 },
                     .{ .lower = '_' + 1, .upper = 'a' - 1 },
-                    .{ .lower = 'z' + 1, .upper = RUNE_MAX },
+                    .{ .lower = 'z' + 1, .upper = CODE_POINT_MAX },
                 }),
-                else => try e.runes.append(a, next.r),
+                else => try e.code_points.append(a, next.r),
             }
             continue;
         }
-        if (d.r == '-' and e.runes.items.len > 0) {
+        if (d.r == '-' and e.code_points.items.len > 0) {
             const next = decode(text[i..]);
             if (next.size > 0) {
-                const last = e.runes.pop().?;
+                const last = e.code_points.pop().?;
                 i += next.size;
                 try e.ranges.append(a, .{ .lower = last, .upper = next.r });
                 continue;
             }
         }
-        try e.runes.append(a, d.r);
+        try e.code_points.append(a, d.r);
     }
     if (b.flags.case_insensitive) {
-        const nrunes = e.runes.items.len;
-        for (0..nrunes) |k| {
-            const r = e.runes.items[k];
+        const code_point_count = e.code_points.items.len;
+        for (0..code_point_count) |k| {
+            const r = e.code_points.items[k];
             const lower = to_lower(r);
             const upper = to_upper(r);
-            if (lower != upper) try e.runes.append(a, if (lower != r) lower else upper);
+            if (lower != upper) try e.code_points.append(a, if (lower != r) lower else upper);
         }
         const nranges = e.ranges.items.len;
         for (0..nranges) |k| {
@@ -615,7 +620,7 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
 
 fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
     switch (token.kind) {
-        .rune => {
+        .code_point => {
             const r = decode(token.text).r;
             assert(r != 0);
             if (b.flags.case_insensitive) {
@@ -623,13 +628,13 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
                 const upper = to_upper(r);
                 if (lower != upper) {
                     b.edit.clear();
-                    try b.edit.runes.appendSlice(b.arena, &.{ lower, upper });
+                    try b.edit.code_points.appendSlice(b.arena, &.{ lower, upper });
                     return new_class(b, false);
                 }
             }
-            return add(b, .{ .tag = .rune, .a = @bitCast(r) });
+            return add(b, .{ .tag = .code_point, .a = @bitCast(r) });
         },
-        .rune_class => {
+        .code_point_class => {
             if (token.text.len == 0) return NONE;
             return class_node(b, token.text);
         },
@@ -648,7 +653,7 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
             try expect(b, .close_paren);
             return add(b, .{ .tag = .group, .a = inner, .b = 0 });
         },
-        .close_paren => return add(b, .{ .tag = .rune, .a = ')' }),
+        .close_paren => return add(b, .{ .tag = .code_point, .a = ')' }),
         .anchor_start => return add(b, .{ .tag = .anchor, .flag = true }),
         .anchor_end => return add(b, .{ .tag = .anchor }),
         .word_boundary => return add(b, .{ .tag = .word_boundary }),
@@ -773,31 +778,31 @@ fn optimize_class(b: *Builder, tree: u32) Allocator.Error!Opt {
     const negating = b.nodes.items(.flag)[tree];
     var changes: u32 = 0;
     // Class Simplification: [aab] => [ab]
-    sort_runes(e.runes.items);
+    sort_code_points(e.code_points.items);
     var unique: usize = 0;
-    for (e.runes.items, 0..) |r, k| {
-        if (k > 0 and r == e.runes.items[unique - 1]) continue;
-        e.runes.items[unique] = r;
+    for (e.code_points.items, 0..) |r, k| {
+        if (k > 0 and r == e.code_points.items[unique - 1]) continue;
+        e.code_points.items[unique] = r;
         unique += 1;
     }
-    if (unique != e.runes.items.len) {
-        e.runes.items.len = unique;
+    if (unique != e.code_points.items.len) {
+        e.code_points.items.len = unique;
         changes += 1;
     }
     // Class Reduction: [a] => a
-    if (!negating and e.runes.items.len == 1 and e.ranges.items.len == 0) {
-        return .{ .node = try add(b, .{ .tag = .rune, .a = @bitCast(e.runes.items[0]) }), .changes = changes + 1 };
+    if (!negating and e.code_points.items.len == 1 and e.ranges.items.len == 0) {
+        return .{ .node = try add(b, .{ .tag = .code_point, .a = @bitCast(e.code_points.items[0]) }), .changes = changes + 1 };
     }
-    // Range Construction: [abc] => [a-c]. The runes left are moved down in one pass (the list
+    // Range Construction: [abc] => [a-c]. The code points left are moved down in one pass (the list
     // keeps its order).
-    if (e.runes.items.len > 1) {
-        const runes = e.runes.items;
-        var nr: Range = .{ .lower = runes[0], .upper = runes[0] };
+    if (e.code_points.items.len > 1) {
+        const code_points = e.code_points.items;
+        var nr: Range = .{ .lower = code_points[0], .upper = code_points[0] };
         var kept: usize = 1;
-        for (runes[1..]) |r| {
+        for (code_points[1..]) |r| {
             if (nr.lower == -1) {
                 nr = .{ .lower = r, .upper = r };
-                runes[kept] = r;
+                code_points[kept] = r;
                 kept += 1;
             } else if (r == nr.lower - 1) {
                 nr.lower -= 1;
@@ -809,33 +814,34 @@ fn optimize_class(b: *Builder, tree: u32) Allocator.Error!Opt {
                 try e.ranges.append(a, nr);
                 nr = .{ .lower = -1, .upper = -1 };
                 changes += 1;
-                runes[kept] = r;
+                code_points[kept] = r;
                 kept += 1;
             } else {
-                runes[kept] = r;
+                code_points[kept] = r;
                 kept += 1;
             }
         }
-        e.runes.items.len = kept;
+        e.code_points.items.len = kept;
         if (nr.lower != nr.upper) {
             try e.ranges.append(a, nr);
             changes += 1;
         }
     }
-    // Rune Merging into Range: [aa-c] => [a-c]; one pass, each rune a range holds counts once
+    // Code Point Merging into Range: [aa-c] => [a-c]; one pass, each code point a range holds
+    // counts once
     var kept: usize = 0;
-    for (e.runes.items) |r| {
+    for (e.code_points.items) |r| {
         const inside = for (e.ranges.items) |range| {
             if (range.lower <= r and r <= range.upper) break true;
         } else false;
         if (inside) {
             changes += 1;
         } else {
-            e.runes.items[kept] = r;
+            e.code_points.items[kept] = r;
             kept += 1;
         }
     }
-    e.runes.items.len = kept;
+    e.code_points.items.len = kept;
     // Range Merging: [a-cc-e] => [a-e]; each range merges into the last one kept, or is kept
     sort_ranges(e.ranges.items);
     if (e.ranges.items.len > 1) {
@@ -856,18 +862,18 @@ fn optimize_class(b: *Builder, tree: u32) Allocator.Error!Opt {
         e.ranges.items.len = last + 1;
     }
     // NOP: [] => nil
-    if (e.ranges.items.len + e.runes.items.len == 0) return .{ .node = NONE, .changes = 1 };
-    sort_runes(e.runes.items);
+    if (e.ranges.items.len + e.code_points.items.len == 0) return .{ .node = NONE, .changes = 1 };
+    sort_code_points(e.code_points.items);
     sort_ranges(e.ranges.items);
     try class_store(b, tree, e);
     return .{ .node = tree, .changes = changes };
 }
 
 /// Stable sorts (as std.mem.sort): insertion for the short lists classes have.
-fn sort_runes(runes: []i32) void {
-    if (runes.len <= SORT_INSERTION_MAX) {
-        std.sort.insertion(i32, runes, {}, std.sort.asc(i32));
-    } else std.mem.sort(i32, runes, {}, std.sort.asc(i32));
+fn sort_code_points(code_points: []i32) void {
+    if (code_points.len <= SORT_INSERTION_MAX) {
+        std.sort.insertion(i32, code_points, {}, std.sort.asc(i32));
+    } else std.mem.sort(i32, code_points, {}, std.sort.asc(i32));
 }
 
 fn sort_ranges(ranges: []Range) void {
@@ -951,40 +957,44 @@ fn optimize_alternation(b: *Builder, tree: u32) Allocator.Error!Opt {
     const lt = tag_of(b, left).?;
     const rt = tag_of(b, right).?;
     const as = b.nodes.items(.a);
-    if (lt == .rune and rt == .rune) {
+    if (lt == .code_point and rt == .code_point) {
         // `a|a` => `a`
         if (as[left] == as[right]) return .{ .node = left, .changes = 1 };
         // `a|b` => `[ab]`
         b.edit.clear();
-        try b.edit.runes.appendSlice(b.arena, &.{ @bitCast(as[left]), @bitCast(as[right]) });
+        try b.edit.code_points.appendSlice(b.arena, &.{ @bitCast(as[left]), @bitCast(as[right]) });
         return .{ .node = try new_class(b, false), .changes = 1 };
     }
     // Class Union: `[a0]|[b1]` => `[a0b1]`
     if (lt == .class and rt == .class) {
         try class_load(b, left);
         const r = b.nodes.get(right);
-        try b.edit.runes.appendSlice(b.arena, b.runes.items[r.a..][0..r.b]);
+        try b.edit.code_points.appendSlice(b.arena, b.code_points.items[r.a..][0..r.b]);
         try b.edit.ranges.appendSlice(b.arena, b.ranges.items[r.c..][0..r.d]);
         try class_store(b, left, &b.edit);
         return .{ .node = left, .changes = 1 };
     }
     // `[a-b]|c` => `[a-bc]`
-    if (lt == .class and rt == .rune) {
+    if (lt == .class and rt == .code_point) {
         try class_load(b, left);
-        try b.edit.runes.append(b.arena, @bitCast(as[right]));
+        try b.edit.code_points.append(b.arena, @bitCast(as[right]));
         try class_store(b, left, &b.edit);
         return .{ .node = left, .changes = 1 };
     }
     // `a|[b-c]` => `[b-ca]`
-    if (lt == .rune and rt == .class) {
+    if (lt == .code_point and rt == .class) {
         try class_load(b, right);
-        try b.edit.runes.append(b.arena, @bitCast(as[left]));
+        try b.edit.code_points.append(b.arena, @bitCast(as[left]));
         try class_store(b, right, &b.edit);
         return .{ .node = right, .changes = 1 };
     }
     // Wildcard Reduction: `a|.`, `.|a`, `[ab]|.`, `.|[ab]` => `.`
-    if ((lt == .rune or lt == .class) and rt == .wildcard) return .{ .node = right, .changes = 1 };
-    if (lt == .wildcard and (rt == .rune or rt == .class)) return .{ .node = left, .changes = 1 };
+    if ((lt == .code_point or lt == .class) and rt == .wildcard) {
+        return .{ .node = right, .changes = 1 };
+    }
+    if (lt == .wildcard and (rt == .code_point or rt == .class)) {
+        return .{ .node = left, .changes = 1 };
+    }
     if (lt == .concat and rt == .concat) {
         if (try common_suffix(b, tree, left, right)) |n| return .{ .node = n, .changes = 1 };
         if (try common_prefix(b, tree, left, right)) |n| return .{ .node = n, .changes = 1 };
@@ -992,8 +1002,8 @@ fn optimize_alternation(b: *Builder, tree: u32) Allocator.Error!Opt {
     return .{ .node = tree, .changes = changes };
 }
 
-fn same_rune(b: *const Builder, x: u32, y: u32) bool {
-    if (tag_of(b, x) != .rune or tag_of(b, y) != .rune) return false;
+fn same_code_point(b: *const Builder, x: u32, y: u32) bool {
+    if (tag_of(b, x) != .code_point or tag_of(b, y) != .code_point) return false;
     const as = b.nodes.items(.a);
     return as[x] == as[y];
 }
@@ -1005,9 +1015,10 @@ fn common_suffix(b: *Builder, alt: u32, left: u32, right: u32) Allocator.Error!?
     const least = @min(ll.len, rl.len);
     var same: usize = 0;
     for (1..least + 1) |i| {
-        // one of the nodes is not a rune, or no more similarities: stop
-        if (tag_of(b, ll[ll.len - i]) != .rune or tag_of(b, rl[rl.len - i]) != .rune) break;
-        if (!same_rune(b, ll[ll.len - i], rl[rl.len - i])) break;
+        // one of the nodes is not a code point, or no more similarities: stop
+        if (tag_of(b, ll[ll.len - i]) != .code_point) break;
+        if (tag_of(b, rl[rl.len - i]) != .code_point) break;
+        if (!same_code_point(b, ll[ll.len - i], rl[rl.len - i])) break;
         same += 1;
     }
     if (same == 0) return null;
@@ -1030,8 +1041,8 @@ fn common_prefix(b: *Builder, alt: u32, left: u32, right: u32) Allocator.Error!?
     const least = @min(ll.len, rl.len);
     var same: usize = 0;
     for (0..least) |i| {
-        if (tag_of(b, ll[i]) != .rune or tag_of(b, rl[i]) != .rune) break;
-        if (!same_rune(b, ll[i], rl[i])) break;
+        if (tag_of(b, ll[i]) != .code_point or tag_of(b, rl[i]) != .code_point) break;
+        if (!same_code_point(b, ll[i], rl[i])) break;
         same = i + 1;
     }
     if (same == 0) return null;
@@ -1066,7 +1077,7 @@ fn optimize_subtree(b: *Builder, tree: u32) Allocator.Error!Opt {
 
 fn optimize_node(b: *Builder, tree: u32) Allocator.Error!Opt {
     switch (b.nodes.items(.tag)[tree]) {
-        .rune, .wildcard, .anchor, .word_boundary, .match_all => return .{ .node = tree, .changes = 0 },
+        .code_point, .wildcard, .anchor, .word_boundary, .match_all => return .{ .node = tree, .changes = 0 },
         .concat => return optimize_concat(b, tree),
         .repeat_zero, .repeat_zero_lazy, .repeat_one, .repeat_one_lazy, .repeat_n, .optional, .optional_lazy => {
             const o = try optimize_subtree(b, b.nodes.items(.a)[tree]);
@@ -1101,9 +1112,9 @@ fn optimize(b: *Builder, tree: u32) Error!u32 {
 pub const Opcode = enum(u8) {
     match,
     byte,
-    rune,
-    rune_class,
-    rune_class_negated,
+    code_point,
+    code_point_class,
+    code_point_class_negated,
     wildcard,
     jump,
     split,
@@ -1113,9 +1124,9 @@ pub const Opcode = enum(u8) {
     assert_word_boundary,
     assert_non_word_boundary,
     wait_for_byte,
-    wait_for_rune,
-    wait_for_rune_class,
-    wait_for_rune_class_negated,
+    wait_for_code_point,
+    wait_for_code_point_class,
+    wait_for_code_point_class_negated,
     match_all_and_escape,
 };
 
@@ -1123,21 +1134,21 @@ pub const Opcode = enum(u8) {
 fn op_size(op: Opcode) usize {
     return switch (op) {
         .match, .wildcard, .assert_start, .assert_end, .assert_word_boundary, .assert_non_word_boundary, .match_all_and_escape => 1,
-        .byte, .rune_class, .rune_class_negated, .save, .wait_for_byte, .wait_for_rune_class, .wait_for_rune_class_negated => 2,
+        .byte, .code_point_class, .code_point_class_negated, .save, .wait_for_byte, .wait_for_code_point_class, .wait_for_code_point_class_negated => 2,
         .jump => 3,
-        .rune, .wait_for_rune, .split => 5,
+        .code_point, .wait_for_code_point, .split => 5,
     };
 }
 
 const SPLIT_SIZE = 5;
 const JUMP_SIZE = 3;
 
-pub const ClassSpan = struct { runes_start: u32, runes_len: u32, ranges_start: u32, ranges_len: u32 };
+pub const ClassSpan = struct { code_points_start: u32, code_points_len: u32, ranges_start: u32, ranges_len: u32 };
 
 /// A compiled pattern. Its slices are of the arena given to compile.
 pub const Program = struct {
     code: []const u8,
-    class_runes: []const i32,
+    class_code_points: []const i32,
     class_ranges: []const Range,
     classes: []const ClassSpan,
     /// The opcode count.
@@ -1158,18 +1169,18 @@ const SKIP_BYTES_MAX = 192;
 pub const Facts = struct {
     /// The mode the program was compiled for (the literal's encoding depends on it).
     unicode: bool = true,
-    /// A pure literal program (wait, Save 0, Byte or Rune opcodes, Save 1, Match): its text as
-    /// the subject holds it (UTF-8 in unicode mode); empty: not one.
+    /// A pure literal program (wait, Save 0, Byte or code_point opcodes, Save 1, Match): its text
+    /// as the subject holds it (UTF-8 in unicode mode); empty: not one.
     literal: []const u8 = "",
-    /// The bytes of the literal's first rune in the subject.
+    /// The bytes of the literal's first code point in the subject.
     literal_first_len: u8 = 0,
-    /// The text of the Byte or Rune opcodes right after Save 0, when it has two bytes or more
-    /// and its first rune is the one the opening wait opcode waits for: every match starts
+    /// The text of the Byte or code_point opcodes right after Save 0, when it has two bytes or more
+    /// and its first code point is the one the opening wait opcode waits for: every match starts
     /// with it. Empty: NONE.
     prefix: []const u8 = "",
-    /// The bytes of the prefix's first rune in the subject.
+    /// The bytes of the prefix's first code point in the subject.
     prefix_first_len: u8 = 0,
-    /// A program that opens with a wait opcode: the first bytes of the positions whose rune
+    /// A program that opens with a wait opcode: the first bytes of the positions whose code point
     /// can pass the wait (a superset).
     skip: Skip = .{},
 };
@@ -1185,8 +1196,8 @@ pub const Skip = struct {
 
 fn class_exact(b: *const Builder, span: ClassSpan, n: u32) bool {
     const x = b.nodes.get(n);
-    if (span.runes_len != x.b or span.ranges_len != x.d) return false;
-    if (!std.mem.eql(i32, b.runes.items[span.runes_start..][0..span.runes_len], b.runes.items[x.a..][0..x.b])) return false;
+    if (span.code_points_len != x.b or span.ranges_len != x.d) return false;
+    if (!std.mem.eql(i32, b.code_points.items[span.code_points_start..][0..span.code_points_len], b.code_points.items[x.a..][0..x.b])) return false;
     for (b.ranges.items[span.ranges_start..][0..span.ranges_len], b.ranges.items[x.c..][0..x.d]) |p, q| {
         if (p.lower != q.lower or p.upper != q.upper) return false;
     }
@@ -1197,7 +1208,7 @@ fn map_all_classes(b: *Builder, tree: u32, out: *std.ArrayList(ClassSpan)) Alloc
     if (tree == NONE) return;
     const x = b.nodes.get(tree);
     switch (x.tag) {
-        .rune, .wildcard, .anchor, .word_boundary, .match_all => {},
+        .code_point, .wildcard, .anchor, .word_boundary, .match_all => {},
         .concat => for (list(b, tree)) |n| try map_all_classes(b, n, out),
         .repeat_zero, .repeat_zero_lazy, .repeat_one, .repeat_one_lazy, .repeat_n, .optional, .optional_lazy, .group => try map_all_classes(b, x.a, out),
         .alternation => {
@@ -1213,7 +1224,7 @@ fn map_all_classes(b: *Builder, tree: u32, out: *std.ArrayList(ClassSpan)) Alloc
                 }
             }
             b.class_index[tree] = @truncate(out.items.len);
-            try out.append(b.arena, .{ .runes_start = x.a, .runes_len = x.b, .ranges_start = x.c, .ranges_len = x.d });
+            try out.append(b.arena, .{ .code_points_start = x.a, .code_points_len = x.b, .ranges_start = x.c, .ranges_len = x.d });
         },
     }
 }
@@ -1247,19 +1258,19 @@ fn emit(b: *Builder, node: u32) Error!void {
     const code = &b.code;
     const x = b.nodes.get(node);
     switch (x.tag) {
-        .rune => {
+        .code_point => {
             const r: i32 = @bitCast(x.a);
             if (!b.flags.unicode or r < 0xFF) {
                 try code.appendSlice(a, &.{ @backingInt(Opcode.byte), @truncate(@as(u32, @bitCast(r))) });
             } else {
                 var buf: [5]u8 = undefined;
-                buf[0] = @backingInt(Opcode.rune);
+                buf[0] = @backingInt(Opcode.code_point);
                 std.mem.writeInt(i32, buf[1..5], r, ENDIAN);
                 try code.appendSlice(a, &buf);
             }
         },
         .class => {
-            const op = if (x.flag) Opcode.rune_class_negated else Opcode.rune_class;
+            const op = if (x.flag) Opcode.code_point_class_negated else Opcode.code_point_class;
             try code.appendSlice(a, &.{ @backingInt(op), b.class_index[node] });
         },
         .wildcard => try code.append(a, @backingInt(Opcode.wildcard)),
@@ -1399,15 +1410,18 @@ fn compile(b: *Builder, tree: u32) Error!Program {
         ops += 1;
         pc += op_size(op);
     }
-    var runes: std.ArrayList(i32) = .empty;
+    var code_points: std.ArrayList(i32) = .empty;
     var ranges: std.ArrayList(Range) = .empty;
     const spans = try a.alloc(ClassSpan, classes.items.len);
     for (classes.items, spans) |c, *s| {
-        s.* = .{ .runes_start = @intCast(runes.items.len), .runes_len = c.runes_len, .ranges_start = @intCast(ranges.items.len), .ranges_len = c.ranges_len };
-        try runes.appendSlice(a, b.runes.items[c.runes_start..][0..c.runes_len]);
+        s.* = .{ .code_points_start = @intCast(code_points.items.len), .code_points_len = c.code_points_len, .ranges_start = @intCast(ranges.items.len), .ranges_len = c.ranges_len };
+        try code_points.appendSlice(
+            a,
+            b.code_points.items[c.code_points_start..][0..c.code_points_len],
+        );
         try ranges.appendSlice(a, b.ranges.items[c.ranges_start..][0..c.ranges_len]);
     }
-    var program: Program = .{ .code = code.items, .class_runes = runes.items, .class_ranges = ranges.items, .classes = spans, .ops = ops, .save_top = save_top };
+    var program: Program = .{ .code = code.items, .class_code_points = code_points.items, .class_ranges = ranges.items, .classes = spans, .ops = ops, .save_top = save_top };
     program.facts = try facts_of(a, &program, b.flags.unicode);
     return program;
 }
@@ -1418,7 +1432,11 @@ fn facts_of(arena: Allocator, p: *const Program, unicode: bool) Allocator.Error!
     const code = p.code;
     const op0: Opcode = @fromBackingInt(code[0]);
     switch (op0) {
-        .wait_for_byte, .wait_for_rune, .wait_for_rune_class, .wait_for_rune_class_negated => {},
+        .wait_for_byte,
+        .wait_for_code_point,
+        .wait_for_code_point_class,
+        .wait_for_code_point_class_negated,
+        => {},
         else => return facts,
     }
     facts.skip = skip_of(p, op0, unicode);
@@ -1432,13 +1450,14 @@ fn facts_of(arena: Allocator, p: *const Program, unicode: bool) Allocator.Error!
         const op: Opcode = @fromBackingInt(code[pc]);
         const r: i32 = switch (op) {
             .byte => code[pc + 1],
-            .rune => std.mem.readInt(i32, code[pc + 1 ..][0..4], ENDIAN),
+            .code_point => std.mem.readInt(i32, code[pc + 1 ..][0..4], ENDIAN),
             else => break,
         };
-        // the rune the run reads at the subject's end (byte mode 0, unicode RUNE_ERROR) and
-        // inside a broken rune (RUNE_ERROR) would match there: no fast path
+        // the code point the run reads at the subject's end (byte mode 0, unicode
+        // CODE_POINT_ERROR) and inside a broken code point (CODE_POINT_ERROR) would match
+        // there: no fast path
         if (unicode) {
-            if (r == RUNE_ERROR or r < 0) return facts;
+            if (r == CODE_POINT_ERROR or r < 0) return facts;
             var buf: [4]u8 = undefined;
             const n = std.unicode.utf8Encode(@intCast(r), &buf) catch return facts;
             try text.appendSlice(arena, buf[0..n]);
@@ -1449,7 +1468,9 @@ fn facts_of(arena: Allocator, p: *const Program, unicode: bool) Allocator.Error!
         if (first_len == 0) first_len = text.items.len;
         pc += op_size(op);
     }
-    if (text.items.len >= 2 and wait_rune(code, op0) == first_rune(code, op_size(op0) + 2)) {
+    if (text.items.len >= 2 and
+        wait_code_point(code, op0) == first_code_point(code, op_size(op0) + 2))
+    {
         facts.prefix = text.items;
         facts.prefix_first_len = @intCast(first_len);
     }
@@ -1461,28 +1482,28 @@ fn facts_of(arena: Allocator, p: *const Program, unicode: bool) Allocator.Error!
     return facts;
 }
 
-/// The rune of an opening wait_for_byte or wait_for_rune; null for the class waits.
-fn wait_rune(code: []const u8, op0: Opcode) ?i32 {
+/// The code point of an opening wait_for_byte or wait_for_code_point; null for the class waits.
+fn wait_code_point(code: []const u8, op0: Opcode) ?i32 {
     return switch (op0) {
         .wait_for_byte => code[1],
-        .wait_for_rune => std.mem.readInt(i32, code[1..5], ENDIAN),
+        .wait_for_code_point => std.mem.readInt(i32, code[1..5], ENDIAN),
         else => null,
     };
 }
 
-/// The rune of the Byte or Rune opcode at pc.
-fn first_rune(code: []const u8, pc: usize) i32 {
+/// The code point of the Byte or code_point opcode at pc.
+fn first_code_point(code: []const u8, pc: usize) i32 {
     const op: Opcode = @fromBackingInt(code[pc]);
     return switch (op) {
         .byte => code[pc + 1],
-        .rune => std.mem.readInt(i32, code[pc + 1 ..][0..4], ENDIAN),
+        .code_point => std.mem.readInt(i32, code[pc + 1 ..][0..4], ENDIAN),
         else => unreachable,
     };
 }
 
-/// The first bytes that can start a position whose rune passes the opening wait op0. In
-/// unicode mode a non-ASCII rune counts by every lead byte; continuation bytes are left out
-/// (the skip lands only on rune starts).
+/// The first bytes that can start a position whose code point passes the opening wait op0. In
+/// unicode mode a non-ASCII code point counts by every lead byte; continuation bytes are left out
+/// (the skip lands only on code point starts).
 fn skip_of(p: *const Program, op0: Opcode, unicode: bool) Skip {
     const code = p.code;
     var set: std.StaticBitSet(256) = .empty;
@@ -1491,15 +1512,15 @@ fn skip_of(p: *const Program, op0: Opcode, unicode: bool) Skip {
             const b = code[1];
             if (!unicode or b < 0x80) set.set(b) else set.set(0xC0 | (b >> 6));
         },
-        .wait_for_rune => {
+        .wait_for_code_point => {
             const r = std.mem.readInt(i32, code[1..5], ENDIAN);
             if (r < 0) return .{};
             var buf: [4]u8 = undefined;
             _ = std.unicode.utf8Encode(@intCast(r), &buf) catch return .{};
             set.set(buf[0]);
         },
-        .wait_for_rune_class, .wait_for_rune_class_negated => {
-            const negated = op0 == .wait_for_rune_class_negated;
+        .wait_for_code_point_class, .wait_for_code_point_class_negated => {
+            const negated = op0 == .wait_for_code_point_class_negated;
             const index = code[1];
             const top: usize = if (unicode) 0x80 else 0x100;
             for (0..top) |x| {
@@ -1536,7 +1557,7 @@ fn skip_of(p: *const Program, op0: Opcode, unicode: bool) Skip {
 
 fn class_has_non_ascii(p: *const Program, index: u8) bool {
     const span = p.classes[index];
-    for (p.class_runes[span.runes_start..][0..span.runes_len]) |r| {
+    for (p.class_code_points[span.code_points_start..][0..span.code_points_len]) |r| {
         if (r >= 0x80) return true;
     }
     for (p.class_ranges[span.ranges_start..][0..span.ranges_len]) |range| {
@@ -1559,20 +1580,20 @@ fn compile_opening(a: Allocator, code: *Code) Allocator.Error!void {
     seek: while (pc < code.items.len) {
         const op: Opcode = @fromBackingInt(code.items[pc]);
         switch (op) {
-            .byte, .rune_class, .rune_class_negated => {
+            .byte, .code_point_class, .code_point_class_negated => {
                 const wait: Opcode = switch (op) {
                     .byte => .wait_for_byte,
-                    .rune_class => .wait_for_rune_class,
-                    else => .wait_for_rune_class_negated,
+                    .code_point_class => .wait_for_code_point_class,
+                    else => .wait_for_code_point_class_negated,
                 };
                 try code.insertSlice(a, 0, &.{ @backingInt(wait), code.items[pc + 1] });
                 pc_open += 2;
                 prefix = false;
                 break :seek;
             },
-            .rune => {
+            .code_point => {
                 var buf: [5]u8 = undefined;
-                buf[0] = @backingInt(Opcode.wait_for_rune);
+                buf[0] = @backingInt(Opcode.wait_for_code_point);
                 @memcpy(buf[1..5], code.items[pc + 1 .. pc + 5]);
                 try code.insertSlice(a, 0, &buf);
                 pc_open += 5;
@@ -1667,10 +1688,10 @@ pub const Machine = struct {
     over: bool = false,
     /// The run's subject and position state.
     string_pointer: usize = 0,
-    current_rune: i32 = 0,
-    current_rune_size: u32 = 0,
-    next_rune: i32 = 0,
-    next_rune_size: u32 = 0,
+    current_code_point: i32 = 0,
+    current_code_point_size: u32 = 0,
+    next_code_point: i32 = 0,
+    next_code_point_size: u32 = 0,
 
     /// create: buffers for program p; bytes_max bounds the run's memory.
     pub fn init(gpa: Allocator, p: *const Program, bytes_max: usize) Allocator.Error!Machine {
@@ -1715,7 +1736,7 @@ fn is_word_class(r: i32) bool {
 
 fn class_has(p: *const Program, index: u8, r: i32) bool {
     const span = p.classes[index];
-    for (p.class_runes[span.runes_start..][0..span.runes_len]) |x| {
+    for (p.class_code_points[span.code_points_start..][0..span.code_points_len]) |x| {
         if (r == x) return true;
     }
     for (p.class_ranges[span.ranges_start..][0..span.ranges_len]) |range| {
@@ -1741,7 +1762,7 @@ fn new_save(gpa: Allocator, m: *Machine, from: u32) error{ OutOfMemory, Over }!u
 }
 
 /// add_thread: follows jumps, splits, saves and assertions from pc; the threads that wait on
-/// a rune go to next_threads. The first branch of a split goes first (an explicit
+/// a code point go to next_threads. The first branch of a split goes first (an explicit
 /// stack, no recursion).
 fn add_thread(gpa: Allocator, m: *Machine, p: *const Program, len: usize, saved_in: u32, pc_in: usize) error{ OutOfMemory, Over }!void {
     const code = p.code;
@@ -1757,7 +1778,7 @@ fn add_thread(gpa: Allocator, m: *Machine, p: *const Program, len: usize, saved_
             const bit = @as(u64, 1) << @intCast(pc & 63);
             if (m.busy[slot] & bit != 0) break :resolve;
             m.busy[slot] |= bit;
-            const sp = m.string_pointer + m.current_rune_size;
+            const sp = m.string_pointer + m.current_code_point_size;
             const op: Opcode = @fromBackingInt(code[pc]);
             switch (op) {
                 .jump => {
@@ -1787,15 +1808,15 @@ fn add_thread(gpa: Allocator, m: *Machine, p: *const Program, len: usize, saved_
                     continue :resolve;
                 },
                 .assert_word_boundary, .assert_non_word_boundary => {
-                    const left = sp > 0 and is_word_class(m.current_rune);
-                    const right = sp < len and is_word_class(m.next_rune);
+                    const left = sp > 0 and is_word_class(m.current_code_point);
+                    const right = sp < len and is_word_class(m.next_code_point);
                     if ((left != right) == (op == .assert_word_boundary)) {
                         pc += 1;
                         continue :resolve;
                     }
                 },
-                .wait_for_byte, .wait_for_rune, .wait_for_rune_class, .wait_for_rune_class_negated => {
-                    if (wait_passes(p, op, pc, m.next_rune)) {
+                .wait_for_byte, .wait_for_code_point, .wait_for_code_point_class, .wait_for_code_point_class_negated => {
+                    if (wait_passes(p, op, pc, m.next_code_point)) {
                         assert(m.stack.items.len < m.stack.capacity);
                         // add_thread runs before the wait thread is queued
                         try add_thread_nested(gpa, m, p, len, saved, pc + op_size(op));
@@ -1818,9 +1839,9 @@ fn wait_passes(p: *const Program, op: Opcode, pc: usize, r: i32) bool {
     const code = p.code;
     return switch (op) {
         .wait_for_byte => r == code[pc + 1],
-        .wait_for_rune => r == std.mem.readInt(i32, code[pc + 1 ..][0..4], ENDIAN),
-        .wait_for_rune_class => class_has(p, code[pc + 1], r),
-        .wait_for_rune_class_negated => !class_has(p, code[pc + 1], r),
+        .wait_for_code_point => r == std.mem.readInt(i32, code[pc + 1 ..][0..4], ENDIAN),
+        .wait_for_code_point_class => class_has(p, code[pc + 1], r),
+        .wait_for_code_point_class_negated => !class_has(p, code[pc + 1], r),
         else => unreachable,
     };
 }
@@ -1842,7 +1863,7 @@ pub fn run(gpa: Allocator, m: *Machine, p: *const Program, memory: []const u8, p
 }
 
 /// The Pike VM. skip: move past the frames where only the opening wait thread lives and the
-/// next rune cannot pass it (false: every frame, the reference of the tests).
+/// next code point cannot pass it (false: every frame, the reference of the tests).
 fn run_pike(gpa: Allocator, m: *Machine, p: *const Program, memory: []const u8, pos: usize, unicode: bool, comptime skip: bool) error{ OutOfMemory, Over }!RunResult {
     assert(pos <= memory.len);
     var result: RunResult = .{ .stop = pos };
@@ -1852,18 +1873,18 @@ fn run_pike(gpa: Allocator, m: *Machine, p: *const Program, memory: []const u8, 
     m.over = false;
     m.top = 0;
     m.string_pointer = pos;
-    m.current_rune = 0;
-    m.current_rune_size = 0;
-    m.next_rune = 0;
-    m.next_rune_size = 0;
+    m.current_code_point = 0;
+    m.current_code_point_size = 0;
+    m.next_code_point = 0;
+    m.next_code_point_size = 0;
     if (unicode) {
         const d = decode(memory[pos..]);
-        m.next_rune = d.r;
-        m.next_rune_size = d.size;
+        m.next_code_point = d.r;
+        m.next_code_point_size = d.size;
     } else if (memory.len > 0) {
         // at the end the reference engine reads one byte past the subject; only threads never run see it
-        m.next_rune = if (pos < memory.len) memory[pos] else 0;
-        m.next_rune_size = 1;
+        m.next_code_point = if (pos < memory.len) memory[pos] else 0;
+        m.next_code_point_size = 1;
     }
     @memset(m.busy, 0);
     if (m.save_budget == 0) {
@@ -1874,20 +1895,20 @@ fn run_pike(gpa: Allocator, m: *Machine, p: *const Program, memory: []const u8, 
     try add_thread(gpa, m, p, memory.len, 0, 0);
     std.mem.swap([]Thread, &m.threads, &m.next_threads);
     const code = p.code;
-    // bounded: one frame per rune of the subject
+    // bounded: one frame per code point of the subject
     while (true) {
         if (skip and p.facts.skip.on and m.top == 1 and m.threads[0].pc == 0) try skip_quiet_frames(m, p, memory, unicode);
         @memset(m.busy, 0);
         assert(m.string_pointer <= memory.len);
-        const current = m.next_rune;
-        m.current_rune = current;
-        m.current_rune_size = m.next_rune_size;
+        const current = m.next_code_point;
+        m.current_code_point = current;
+        m.current_code_point_size = m.next_code_point_size;
         const next = if (unicode)
-            decode(memory[@min(m.string_pointer + m.current_rune_size, memory.len)..])
+            decode(memory[@min(m.string_pointer + m.current_code_point_size, memory.len)..])
         else
             decode_at(memory, m.string_pointer + 1, false);
-        m.next_rune = next.r;
-        m.next_rune_size = next.size;
+        m.next_code_point = next.r;
+        m.next_code_point_size = next.size;
         const count = m.top;
         m.top = 0;
         threads: for (m.threads[0..count]) |t| {
@@ -1900,12 +1921,12 @@ fn run_pike(gpa: Allocator, m: *Machine, p: *const Program, memory: []const u8, 
                     break :threads;
                 },
                 .byte => if (current == code[pc + 1]) try add_thread(gpa, m, p, memory.len, t.saved, pc + 2),
-                .rune => if (current == std.mem.readInt(i32, code[pc + 1 ..][0..4], ENDIAN)) try add_thread(gpa, m, p, memory.len, t.saved, pc + 5),
-                .rune_class => if (class_has(p, code[pc + 1], current)) try add_thread(gpa, m, p, memory.len, t.saved, pc + 2),
-                .rune_class_negated => if (!class_has(p, code[pc + 1], current)) try add_thread(gpa, m, p, memory.len, t.saved, pc + 2),
+                .code_point => if (current == std.mem.readInt(i32, code[pc + 1 ..][0..4], ENDIAN)) try add_thread(gpa, m, p, memory.len, t.saved, pc + 5),
+                .code_point_class => if (class_has(p, code[pc + 1], current)) try add_thread(gpa, m, p, memory.len, t.saved, pc + 2),
+                .code_point_class_negated => if (!class_has(p, code[pc + 1], current)) try add_thread(gpa, m, p, memory.len, t.saved, pc + 2),
                 .wildcard => try add_thread(gpa, m, p, memory.len, t.saved, pc + 1),
-                .wait_for_byte, .wait_for_rune, .wait_for_rune_class, .wait_for_rune_class_negated => {
-                    if (wait_passes(p, op, pc, m.next_rune)) try add_thread(gpa, m, p, memory.len, t.saved, pc + op_size(op));
+                .wait_for_byte, .wait_for_code_point, .wait_for_code_point_class, .wait_for_code_point_class_negated => {
+                    if (wait_passes(p, op, pc, m.next_code_point)) try add_thread(gpa, m, p, memory.len, t.saved, pc + op_size(op));
                     push_next(m, pc, t.saved);
                 },
                 .match_all_and_escape => {
@@ -1921,18 +1942,18 @@ fn run_pike(gpa: Allocator, m: *Machine, p: *const Program, memory: []const u8, 
         }
         std.mem.swap([]Thread, &m.threads, &m.next_threads);
         if (m.string_pointer == memory.len or m.top == 0) break;
-        m.string_pointer += m.current_rune_size;
+        m.string_pointer += m.current_code_point_size;
     }
     result.stop = m.string_pointer;
     return result;
 }
 
-/// Only the opening wait thread lives, at the frame on string_pointer (its next rune already
-/// read). A frame whose next rune cannot pass the wait only re-queues the wait, so the run
+/// Only the opening wait thread lives, at the frame on string_pointer (its next code point already
+/// read). A frame whose next code point cannot pass the wait only re-queues the wait, so the run
 /// moves to the frame before the next position whose first byte is in the skip set (or before
-/// the end). In unicode mode the frame must be on a rune start: then every later frame is.
+/// the end). In unicode mode the frame must be on a code point start: then every later frame is.
 /// With a prefix the run moves to the next position that starts with it; the positions left
-/// out whose rune is the prefix's first start a thread each that dies inside the prefix after
+/// out whose code point is the prefix's first start a thread each that dies inside the prefix after
 /// one capture copy (Save 0): saves_skipped counts these copies against the budget.
 fn skip_quiet_frames(m: *Machine, p: *const Program, memory: []const u8, unicode: bool) error{Over}!void {
     const at = m.string_pointer;
@@ -1942,19 +1963,19 @@ fn skip_quiet_frames(m: *Machine, p: *const Program, memory: []const u8, unicode
     assert(q > at);
     var r = q - 1;
     if (unicode) {
-        // bounded: memory[at] is a rune start and r >= at
+        // bounded: memory[at] is a code point start and r >= at
         while (is_continuation(memory[r])) r -= 1;
     }
     if (r <= at) return;
     const d = decode_at(memory, r, unicode);
     assert(r + d.size == q);
     m.string_pointer = r;
-    m.next_rune = d.r;
-    m.next_rune_size = d.size;
+    m.next_code_point = d.r;
+    m.next_code_point_size = d.size;
 }
 
 /// The first position >= from that starts with the prefix (memory.len: NONE); counts the
-/// starts of the prefix's first rune before it in saves_skipped. error.Over: the copies of
+/// starts of the prefix's first code point before it in saves_skipped. error.Over: the copies of
 /// these starts pass the budget, as they would in the plain run.
 fn skip_to_prefix(m: *Machine, p: *const Program, memory: []const u8, from: usize) error{Over}!usize {
     const prefix = p.facts.prefix;
@@ -2037,8 +2058,8 @@ fn find_literal(hay: []const u8, from: usize, needle: []const u8) ?usize {
 }
 
 /// A pure literal program without the VM. The VM's run: the wait thread starts a thread at
-/// each position whose rune is the literal's first, each with one capture copy (Save 0), until
-/// the leftmost match; the match takes one more (Save 1) and is the first thread of its frame,
+/// each position whose code point is the literal's first, each with one capture copy (Save 0),
+/// until the leftmost match; the match takes one more (Save 1) and is the first thread of its frame,
 /// so the run stops at the match end; with no match the wait thread lives to the end.
 fn run_literal(m: *Machine, p: *const Program, memory: []const u8, pos: usize) error{Over}!RunResult {
     assert(pos <= memory.len);
@@ -2128,7 +2149,7 @@ test "bad patterns fail to compile" {
     try testing.expectError(error.ProgramTooBig, create(arena.allocator(), "a{40000}", .{}));
 }
 
-/// regex.zig's compile: byte mode compiles each pattern byte as its rune.
+/// regex.zig's compile: byte mode compiles each pattern byte as its code point.
 fn create_as_exec(arena: Allocator, pattern: []const u8, flags: Flags) Error!Program {
     if (flags.unicode) return create(arena, pattern, flags);
     var b: std.ArrayList(u8) = .empty;
@@ -2316,7 +2337,7 @@ fn program_digest(result: Error!Program) u64 {
         return h.final();
     };
     h.update(p.code);
-    h.update(std.mem.sliceAsBytes(p.class_runes));
+    h.update(std.mem.sliceAsBytes(p.class_code_points));
     h.update(std.mem.sliceAsBytes(p.class_ranges));
     h.update(std.mem.sliceAsBytes(p.classes));
     h.update(std.mem.asBytes(&p.ops));

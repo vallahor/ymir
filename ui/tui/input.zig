@@ -71,7 +71,7 @@ pub const Parser = struct {
     escape_ends_string: bool = false,
     /// ESC O came: the next byte is an SS3 key.
     ss3: bool = false,
-    /// ESC came before a non-ASCII byte: the rune gets Alt.
+    /// ESC came before a non-ASCII byte: the code point gets Alt.
     alt_next: bool = false,
     utf8: [4]u8 = @splat(0),
     utf8_len: u8 = 0,
@@ -131,7 +131,7 @@ pub const Parser = struct {
     }
 
     /// End what waits once its deadline has passed: a lone ESC is Esc, ESC and one byte is
-    /// Alt and that key, an unfinished UTF-8 rune is U+FFFD, a longer sequence is dropped.
+    /// Alt and that key, an unfinished UTF-8 code point is U+FFFD, a longer sequence is dropped.
     pub fn flush(p: *Parser, gpa: std.mem.Allocator, now_ms: i64, events: *ev.EventList) Error!void {
         const deadline = p.deadline_ms() orelse return;
         if (now_ms < deadline) return;
@@ -143,7 +143,7 @@ pub const Parser = struct {
         if (p.utf8_need > 0) {
             p.utf8_need = 0;
             p.utf8_len = 0;
-            return p.emit_rune(gpa, REPLACEMENT_CHARACTER, events);
+            return p.emit_code_point(gpa, REPLACEMENT_CHARACTER, events);
         }
         const len = p.sequence_len;
         const second = p.sequence_second;
@@ -206,15 +206,15 @@ pub const Parser = struct {
                 p.utf8[p.utf8_len] = byte;
                 p.utf8_len += 1;
                 if (p.utf8_len < p.utf8_need) return;
-                const rune = std.unicode.utf8Decode(p.utf8[0..p.utf8_len]) catch REPLACEMENT_CHARACTER;
+                const code_point = std.unicode.utf8Decode(p.utf8[0..p.utf8_len]) catch REPLACEMENT_CHARACTER;
                 p.utf8_need = 0;
                 p.utf8_len = 0;
-                return p.emit_rune(gpa, rune, events);
+                return p.emit_code_point(gpa, code_point, events);
             }
-            // The rune ended early: it is broken, and this byte starts again.
+            // The code point ended early: it is broken, and this byte starts again.
             p.utf8_need = 0;
             p.utf8_len = 0;
-            try p.emit_rune(gpa, REPLACEMENT_CHARACTER, events);
+            try p.emit_code_point(gpa, REPLACEMENT_CHARACTER, events);
         }
         if (byte < 0x80) {
             const alt = p.alt_next;
@@ -228,7 +228,7 @@ pub const Parser = struct {
             0xf0...0xf4 => 4,
             else => 0,
         };
-        if (need == 0) return p.emit_rune(gpa, REPLACEMENT_CHARACTER, events);
+        if (need == 0) return p.emit_code_point(gpa, REPLACEMENT_CHARACTER, events);
         p.utf8[0] = byte;
         p.utf8_len = 1;
         p.utf8_need = need;
@@ -511,13 +511,23 @@ pub const Parser = struct {
         return p.emit_key(gpa, key, "", events);
     }
 
-    fn emit_rune(p: *Parser, gpa: std.mem.Allocator, rune: u21, events: *ev.EventList) Error!void {
+    fn emit_code_point(
+        p: *Parser,
+        gpa: std.mem.Allocator,
+        code_point: u21,
+        events: *ev.EventList,
+    ) Error!void {
         const alt = p.alt_next;
         p.alt_next = false;
-        if (alt) return p.emit_key(gpa, .{ .code = .codepoint, .codepoint = rune, .mods = .{ .alt = true } }, "", events);
+        if (alt) return p.emit_key(gpa, .{ .code = .codepoint, .codepoint = code_point, .mods = .{ .alt = true } }, "", events);
         var buffer: [4]u8 = undefined;
-        const len = std.unicode.utf8Encode(rune, &buffer) catch unreachable;
-        return p.emit_key(gpa, .{ .code = .codepoint, .codepoint = rune }, buffer[0..len], events);
+        const len = std.unicode.utf8Encode(code_point, &buffer) catch unreachable;
+        return p.emit_key(
+            gpa,
+            .{ .code = .codepoint, .codepoint = code_point },
+            buffer[0..len],
+            events,
+        );
     }
 };
 
