@@ -237,7 +237,8 @@ pub const App = struct {
         try app.store.ensureUnusedCapacity(app.gpa, id.len);
         errdefer comptime unreachable;
         const span = app.put(id);
-        app.sessions.insertAssumeCapacity(0, .{ .id = span, .title = .{ .start = span.start, .len = 0 }, .status = .idle });
+        const title: Span = .{ .start = span.start, .len = 0 };
+        app.sessions.insertAssumeCapacity(0, .{ .id = span, .title = title, .status = .idle });
         if (app.current() != null) app.selected = app.find_session(app.current().?) orelse 0;
     }
 

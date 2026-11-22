@@ -230,7 +230,8 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
     var dir_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const dir = discover.real_folder(io, options.dir, &dir_buffer) catch |err| {
         var text_buffer: [PATH_BYTES_MAX + 64]u8 = undefined;
-        return fail(err_out, "{s}\n", .{discover.folder_error_text(&text_buffer, options.dir, err)});
+        const folder_text = discover.folder_error_text(&text_buffer, options.dir, err);
+        return fail(err_out, "{s}\n", .{folder_text});
     };
 
     var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;

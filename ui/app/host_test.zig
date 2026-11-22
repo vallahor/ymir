@@ -111,7 +111,7 @@ test "app: a real host: the prompt takes keys after a click, after a send and af
     const arena = arena_state.allocator();
     try client.connect(fixture.host.?.socket_path());
     const hello = try client.handshake(arena);
-    const project = hello.host.?.projects[0].id;
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
 
     var app: App = .init(gpa);
     defer app.deinit();
@@ -245,7 +245,8 @@ test "app: a real host: two clients for two folders; the second folder is regist
     const other_git = try std.mem.print(&path_buffer, "{s}/q/.git", .{fixture.root()});
     try std.Io.Dir.cwd().createDirPath(io, other_git);
     var folder_buffer: [256]u8 = undefined;
-    const other = try ymir_client.discover.real_folder(io, other_git[0 .. other_git.len - "/.git".len], &folder_buffer);
+    const other_folder = other_git[0 .. other_git.len - "/.git".len];
+    const other = try ymir_client.discover.real_folder(io, other_folder, &folder_buffer);
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -255,7 +256,8 @@ test "app: a real host: two clients for two folders; the second folder is regist
     try first.connect(fixture.host.?.socket_path());
     const first_hello = try first.handshake(arena);
     try testing.expectEqual(1, first_hello.host.?.projects.len);
-    try testing.expect(ymir_client.discover.project_of(io, first_hello.host.?.projects, other) == null);
+    const first_projects = first_hello.host.?.projects;
+    try testing.expect(ymir_client.discover.project_of(io, first_projects, other) == null);
     const first_project: link.Project = .{ .id = first_hello.host.?.projects[0].id };
 
     var second: Client = try .init(gpa, io, .{ .name = "app-test-q", .timeout_ms = TIMEOUT_MS });

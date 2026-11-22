@@ -54,7 +54,8 @@ fn file_bytes(gpa: std.mem.Allocator, path: []const u8) ![2][]u8 {
     errdefer gpa.free(main);
     const wal_path = try std.mem.concat(gpa, u8, &.{ path, "-wal" });
     defer gpa.free(wal_path);
-    const wal = std.Io.Dir.cwd().readFileAlloc(testing.io, wal_path, gpa, limit) catch |err| switch (err) {
+    const wal_read = std.Io.Dir.cwd().readFileAlloc(testing.io, wal_path, gpa, limit);
+    const wal = wal_read catch |err| switch (err) {
         error.FileNotFound => try gpa.alloc(u8, 0),
         else => |other| return other,
     };
@@ -73,7 +74,8 @@ test "session: the writer lock refuses a second writer before it writes a byte" 
     const before = try file_bytes(gpa, path);
     defer for (before) |bytes| gpa.free(bytes);
     // A later clock: a write of the second writer would change the meta row.
-    try testing.expectError(error.Busy, session.Writer.open(gpa, testing.io, path, "s_1", T0 + 60_000));
+    const later_open = session.Writer.open(gpa, testing.io, path, "s_1", T0 + 60_000);
+    try testing.expectError(error.Busy, later_open);
     const after = try file_bytes(gpa, path);
     defer for (after) |bytes| gpa.free(bytes);
     try testing.expectEqualSlices(u8, before[0], after[0]);

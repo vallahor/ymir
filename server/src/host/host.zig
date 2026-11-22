@@ -523,7 +523,11 @@ fn take_state_lock(gpa: std.mem.Allocator, io: std.Io, config: Config) ?WriterLo
         error.Busy => {
             var buffer: [std.fs.max_path_bytes + 128]u8 = undefined;
             const pid = file_holder(gpa, lock_path);
-            const message = std.fmt.bufPrint(&buffer, "another host (pid {d}) serves the state folder {s}", .{ pid, config.state_root }) catch "another host serves the state folder";
+            const message = std.fmt.bufPrint(
+                &buffer,
+                "another host (pid {d}) serves the state folder {s}",
+                .{ pid, config.state_root },
+            ) catch "another host serves the state folder";
             _ = fail(config.error_out, message);
             return null;
         },

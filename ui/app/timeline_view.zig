@@ -895,7 +895,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .height = .{ .fixed = @as(f32, @floatFromInt(options.lines)) * ctx.metrics.line },
         });
         const hint = if (options.open) "No items yet" else "Open a session, or press n for a new one";
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .{ .fixed = ctx.metrics.line }, .gap = .sm, .align_y = .center });
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .{ .fixed = ctx.metrics.line },
+            .gap = .sm,
+            .align_y = .center,
+        });
         try app_file.blank(ctx, @src(), app_file.OPEN_MARK);
         _ = try ymui.label(ctx, @src(), hint, .{ .color = .muted, .wrap = .none });
         ymui.row_end(ctx);

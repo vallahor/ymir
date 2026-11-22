@@ -669,12 +669,14 @@ test "host: a second host for the same state folder stops before it listens; the
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/ys_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base_suffix = std.mem.readInt(u32, &random, .little);
+    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/ys_{x:0>8}", .{base_suffix});
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const state = try paths.real_path(gpa, io, base);
     defer gpa.free(state);
-    const lock_path = try paths.join(gpa, .native, &.{ state, "run", "host", host.STATE_LOCK_FILE });
+    const lock_path =
+        try paths.join(gpa, .native, &.{ state, "run", "host", host.STATE_LOCK_FILE });
     defer gpa.free(lock_path);
     const first_listen = try paths.join(gpa, .native, &.{ state, "a" });
     defer gpa.free(first_listen);
@@ -705,8 +707,10 @@ test "host: a second host for the same state folder stops before it listens; the
         sleep_ms(10);
     }
     try testing.expect(ready.done.load(.acquire));
-    try testing.expectError(error.Busy, session_module.lock.WriterLock.acquire_file(gpa, lock_path));
-    try testing.expectEqual(@as(u32, @intCast(c.getpid())), session_module.lock.file_holder(gpa, lock_path));
+    const second_lock = session_module.lock.WriterLock.acquire_file(gpa, lock_path);
+    try testing.expectError(error.Busy, second_lock);
+    const holder_pid = session_module.lock.file_holder(gpa, lock_path);
+    try testing.expectEqual(@as(u32, @intCast(c.getpid())), holder_pid);
 
     // Another socket folder does not help: the state folder is held.
     var error_buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
@@ -723,7 +727,12 @@ test "host: a second host for the same state folder stops before it listens; the
     });
     try testing.expectEqual(@as(u8, 1), second_code);
     var line_buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
-    try testing.expectEqualStrings(try std.fmt.bufPrint(&line_buffer, "ymir-server: another host (pid {d}) serves the state folder {s}\n", .{ c.getpid(), state }), errors.buffered());
+    const busy_line = try std.fmt.bufPrint(
+        &line_buffer,
+        "ymir-server: another host (pid {d}) serves the state folder {s}\n",
+        .{ c.getpid(), state },
+    );
+    try testing.expectEqualStrings(busy_line, errors.buffered());
     const second_socket = try paths.join(gpa, .native, &.{ second_listen, host.SOCKET_FILE });
     defer gpa.free(second_socket);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, second_socket, .{}));

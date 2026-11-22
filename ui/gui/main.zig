@@ -460,7 +460,8 @@ fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, options: Argument
     );
     // A host that another client started for another folder: the folder goes as `root`, and
     // the host registers it.
-    const project: link.Project = if (discover.project_of(io, host.projects, project_folder)) |found|
+    const listed_project = discover.project_of(io, host.projects, project_folder);
+    const project: link.Project = if (listed_project) |found|
         .{ .id = try init.arena.allocator().dupe(u8, found.id) }
     else
         .{ .root = project_folder };
