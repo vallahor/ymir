@@ -279,7 +279,8 @@ fn check_pixel_wheel(density: f32) !f32 {
     const pixels = after.scroll_hint.?.offset_y * density;
     try testing.expectEqual(@round(pixels), pixels);
     try testing.expectEqual(list, after.scroll_hint.?.box);
-    if (density == 2) for ([_]f32{ list.x, list.y, list.x + list.width, list.y + list.height }) |edge| {
+    const edges = [_]f32{ list.x, list.y, list.x + list.width, list.y + list.height };
+    if (density == 2) for (edges) |edge| {
         const physical = edge * metrics.density;
         try testing.expectEqual(@trunc(physical), physical);
     };
