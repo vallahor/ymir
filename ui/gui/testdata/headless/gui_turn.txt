@@ -1,7 +1,6 @@
 # A sent prompt reaches the agent; its events draw the user's message and the reply; the turn ends.
 size 1400 900
-wait "Prompt"
-click "Prompt"
+wait "Send a prompt to start"
 type "Hello agent"
 key enter
 agent-expect prompt 2000 "Hello agent"

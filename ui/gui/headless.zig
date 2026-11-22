@@ -1378,6 +1378,24 @@ test "headless: a lone # starts a comment, #2 is a count; agent-expect takes a t
     try std.testing.expectEqual(2, commands[3].pointer.at.nth);
 }
 
+test "headless: a command this GUI lacks parses, so the run fails on its line with its name" {
+    const gpa = std.testing.allocator;
+    var diagnostics: Diagnostics = .{};
+    const source =
+        \\advance 100
+        \\expect-notdef "x"
+        \\window hide
+        \\host-build stale
+        \\drop a.png
+    ;
+    var script = try parse(gpa, std.testing.io, source, "", &diagnostics);
+    defer script.deinit(gpa);
+    const commands = script.entries.items(.command);
+    const expected = [_]Unsupported{ .advance, .@"expect-notdef", .window, .@"host-build", .drop };
+    try std.testing.expectEqual(expected.len, commands.len);
+    for (expected, commands) |word, command| try std.testing.expectEqual(word, command.unsupported);
+}
+
 test {
     _ = agent;
 }

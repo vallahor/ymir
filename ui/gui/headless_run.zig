@@ -1106,6 +1106,8 @@ pub fn run(
     defer ctx.destroy(gpa);
     var app: App = .init(gpa);
     defer app.deinit();
+    // The window starts with the keys in the prompt.
+    app.focus = .composer;
     var runner: Runner = .{
         .gpa = gpa,
         .io = io,

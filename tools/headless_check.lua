@@ -248,13 +248,20 @@ local function body()
     while #running < jobs_max and next_index <= #queue do
       local job = queue[next_index]
       local vars, work, extra
+      local ready, why = true, nil
       if job.real then
-        vars, work, extra = real_setup(job, next_index)
+        -- A host or provider that does not start fails this script only.
+        ready, why = pcall(function() vars, work, extra = real_setup(job, next_index) end)
       else
         vars, work = vars_of(next_index)
       end
       job.extra = extra
-      if start(job, next_index, vars, work) then running[#running + 1] = job end
+      if not ready then
+        failed = failed + 1
+        print("FAIL " .. job.name .. ": " .. tostring(why))
+      elseif start(job, next_index, vars, work) then
+        running[#running + 1] = job
+      end
       next_index = next_index + 1
     end
     if #running == 0 then break end
