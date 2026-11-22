@@ -21,6 +21,7 @@ pub const Space = enum(u8) {
     row_gap,
     picker_lead,
     picker_tail,
+    label_overhang,
 };
 
 /// A border: none, a thin line, or the focus ring.
@@ -127,6 +128,7 @@ pub const Metrics = struct {
                 .row_gap = 1,
                 .picker_lead = 1,
                 .picker_tail = 1,
+                .label_overhang = 0,
             }),
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 1 }),
             .radii = .init(.{ .none = 0, .round = 1, .card = 1, .group = 1, .inner = 1 }),
@@ -139,7 +141,7 @@ pub const Metrics = struct {
     /// A window of `size` logical pixels at the UI `scale`.
     pub fn pixels(size: Size, scale: f32) Metrics {
         std.debug.assert(scale > 0);
-        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5 };
+        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5, 1 };
         var spacing: std.EnumArray(Space, u16) = .initFill(0);
         for (std.enums.values(Space), base) |token, value| {
             spacing.set(token, @intFromFloat(@round(value * scale)));
@@ -190,8 +192,8 @@ test "ymui metrics: the cell and pixel scales" {
     const cells = Metrics.cells(80, 24);
     try std.testing.expectEqual(Unit.cell, cells.unit);
     try std.testing.expectEqual(80, cells.size.width);
-    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1, 1, 1 };
-    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5 };
+    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1, 1, 1, 0 };
+    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5, 1 };
     const pixels = Metrics.pixels(.{ .width = 800, .height = 600 }, 1);
     const doubled = Metrics.pixels(.{ .width = 800, .height = 600 }, 2);
     for (std.enums.values(Space), cell_steps, pixel_steps) |token, cell_step, pixel_step| {

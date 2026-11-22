@@ -422,6 +422,12 @@ pub const Context = struct {
         return measure.function(measure.renderer, role, bytes);
     }
 
+    /// The same type and advances as the corresponding label command.
+    pub fn label_size(ctx: *const Context, kind: metrics_file.LabelType, bytes: []const u8) Size {
+        assert(ctx.in_frame);
+        return ctx.measure.?.label(kind, bytes);
+    }
+
     /// Puts `bytes` on the clipboard at the end of the frame (`Extras.clipboard`).
     pub fn copy(ctx: *Context, bytes: []const u8) Error!void {
         ctx.extras.clipboard = try ctx.add_text(bytes);
@@ -719,12 +725,9 @@ fn measure_text(
     const ctx: *Context = @ptrCast(@alignCast(user_data.?));
     const index = decode(config.user_data);
     const data: UserData = if (index == .none) .{} else ctx.data.items[@backingInt(index)];
-    if (index != .none and ctx.metrics.unit == .pixel) {
-        const data = ctx.data.items[@backingInt(index)];
-        if (data.icon != .none) {
-            const side = data.icon_size.pixels(data.icon) * ctx.metrics.line / 20;
-            return .{ .width = side, .height = side };
-        }
+    if (data.icon != .none and ctx.metrics.unit == .pixel) {
+        const side = data.icon_size.pixels(data.icon) * ctx.metrics.line / 20;
+        return .{ .width = side, .height = side };
     }
     const bytes = if (slice.chars) |chars| chars[0..@intCast(slice.length)] else "";
     const measure = ctx.measure.?;
