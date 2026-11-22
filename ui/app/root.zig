@@ -29,6 +29,7 @@ test {
     _ = @import("palette.zig");
     _ = @import("schema.zig");
     _ = @import("mention.zig");
+    _ = @import("skills_menu.zig");
     _ = @import("slash_menu.zig");
     _ = @import("grammar_card.zig");
     _ = @import("grammar_card_test.zig");

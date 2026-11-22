@@ -691,6 +691,63 @@ test "app mention: a name after a colon asks for the declarations; Enter puts on
     try testing.expectEqual(Intent.none, app.take_intent());
 }
 
+test "app skills menu: Cmd+K opens it in the window; Available opens the others; Enter puts /skill:NAME" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    app.palette.skill_rows = false;
+    try screen.t.write_text("fix it");
+    const cmd_k: ymui.event.Key = .{ .code = .codepoint, .codepoint = 'k', .mods = .{ .super = true } };
+    try screen.t.push(.{ .key = cmd_k });
+    try screen.settle();
+    try testing.expect(app.skills.shown);
+    try testing.expectEqual(Intent.palette_load, app.take_intent());
+    try app.palette.fill(gpa, .{
+        .commands = &.{.{ .name = "review" }},
+        .skills = &.{
+            .{ .name = "pdf", .description = "Read PDF files" },
+            .{ .name = "odin", .description = "Odin language help", .on = true },
+        },
+    }, .{}, &.{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("skill_selected") != null);
+    try screen.t.press_key(.down, .{});
+    try screen.t.press_key(.right, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("skills_sub") != null);
+    try expect_golden("skills_menu_cells.txt", screen.t.recorded());
+    try screen.t.press_key(.left, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("skills_sub") == null);
+    try screen.t.press_key(.right, .{});
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("/skill:pdf fix it", app.composer.text());
+    try testing.expect(!app.skills.shown);
+    // The window's `/` menu has no skill rows; the terminal's keeps them.
+    var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
+    for (app.palette.top_rows("", &app.status, &buffer)) |row| {
+        try testing.expect(!std.mem.startsWith(u8, row.label, palette_file.SKILL_PREFIX));
+    }
+    app.palette.skill_rows = true;
+    try testing.expectEqualStrings("skill:pdf", app.palette.top_rows("pdf", &app.status, &buffer)[0].label);
+    // Escape closes the submenu first, then the menu.
+    try screen.t.push(.{ .key = cmd_k });
+    try screen.settle();
+    try testing.expect(!app.skills.shown);
+    app.palette.skill_rows = false;
+    try screen.t.push(.{ .key = cmd_k });
+    try screen.t.press_key(.down, .{});
+    try screen.t.press_key(.enter, .{});
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(app.skills.shown and !app.skills.sub_shown);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!app.skills.shown);
+}
+
 /// `!!cmd` shows its tag before Enter; Enter asks for the send.
 fn shell_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     var screen: Screen = .{};
