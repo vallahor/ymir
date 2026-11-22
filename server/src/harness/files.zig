@@ -660,7 +660,7 @@ fn search_files(arena: std.mem.Allocator, io: Io, search: Search, top: []const u
     const searcher = search.searcher orelse return walk_until(arena, io, top, start, search.stop);
     var found = try searcher.files(arena, start, query, WALK_FILES_MAX, search.stop) orelse
         return walk_until(arena, io, top, start, search.stop);
-    if (found.backend == .fff and query == .grep) {
+    if (found.backend == .fff) {
         if (!try fff_covers(arena, io, searcher, top, start, search.stop)) {
             found = try searcher.files_after_fff(arena, start, query, WALK_FILES_MAX, search.stop) orelse
                 return walk_until(arena, io, top, start, search.stop);
@@ -676,29 +676,43 @@ fn search_files(arena: std.mem.Allocator, io: Io, search: Search, top: []const u
     return result;
 }
 
-/// fff greps only the files of its index and skips the ones it calls binary, so its grep
-/// answers only when every file the walk keeps under `start` is indexed, and each indexed one
-/// it calls binary grep skips too. A walk or an index past its limit is not covered. The check
-/// costs a walk (no file reads but the binary ones' first bytes).
+/// fff searches only the files of its index, with its own ignore rules, and its grep skips the
+/// ones it calls binary. So its answer counts only when its index under `start` (outside the
+/// walk's skipped folders) holds the files the walk keeps and no other, and each indexed one it
+/// calls binary grep skips too. A walk or an index past its limit is not covered. The check
+/// costs a walk (no file reads but the binary ones' first bytes), so the searcher keeps its
+/// verdict per folder until the next rescan or `backends.COVER_MS_MAX`.
 fn fff_covers(arena: std.mem.Allocator, io: Io, searcher: *backends.Searcher, top: []const u8, start: []const u8, stop: Stop) backends.Error!bool {
-    const walked = try walk_until(arena, io, top, start, stop);
-    if (walked.truncated) return false;
-    const indexed = try searcher.fff_indexed(arena, start, WALK_FILES_MAX, stop) orelse return false;
-    return fff_covered(arena, io, start, walked.files.items, indexed);
+    const rescans = switch (try searcher.cover_get(start)) {
+        .kept => |covered| return covered,
+        .check => |rescans| rescans,
+    };
+    const covered = covered: {
+        const walked = try walk_until(arena, io, top, start, stop);
+        if (walked.truncated) break :covered false;
+        const indexed = try searcher.fff_indexed(arena, start, WALK_FILES_MAX, stop) orelse break :covered false;
+        break :covered try fff_covered(arena, io, start, walked.files.items, indexed);
+    };
+    try searcher.cover_put(start, rescans, covered);
+    return covered;
 }
 
-/// Each of `files` (from `start`) is in `indexed`, and each one there marked binary is a file
-/// grep skips.
+/// `files` (the walk's, from `start`) and the files of `indexed` outside the skipped folders are
+/// the same set, and each indexed one marked binary is a file grep skips.
 fn fff_covered(arena: std.mem.Allocator, io: Io, start: []const u8, files: []const []const u8, indexed: []const fff.IndexedFile) error{OutOfMemory}!bool {
     assert(indexed.len <= fff.RESULTS_MAX);
-    var binary: std.StringHashMapUnmanaged(bool) = .empty;
-    try binary.ensureTotalCapacity(arena, @intCast(indexed.len));
-    for (indexed) |file| binary.putAssumeCapacity(file.path, file.binary);
-    for (files) |file| {
-        const marked_binary = binary.get(file) orelse return false;
-        if (marked_binary and !grep_skips(io, try std.fs.path.join(arena, &.{ start, file }))) return false;
+    var walked: std.StringHashMapUnmanaged(void) = .empty;
+    try walked.ensureTotalCapacity(arena, @intCast(files.len));
+    for (files) |file| walked.putAssumeCapacity(file, {});
+    // The index holds each path once: a count equal to the walk's means the same set.
+    var kept: usize = 0;
+    for (indexed) |file| {
+        if (in_skipped_folder(file.path)) continue;
+        if (!walked.contains(file.path)) return false;
+        kept += 1;
+        if (file.binary and !grep_skips(io, try std.fs.path.join(arena, &.{ start, file.path }))) return false;
     }
-    return true;
+    return kept == files.len;
 }
 
 /// grep reads no line of the file: it does not open, it is over GREP_FILE_BYTES_MAX, or its
@@ -1663,7 +1677,7 @@ test "harness files: grep and find skip the .gitignore'd files on every backend;
     if (try expect_backends_agree(&fixture, &calls, &walk_texts) == 0) return error.SkipZigTest;
 }
 
-test "harness files: fff covers a grep only when it indexes every walked file and grep skips its binary ones" {
+test "harness files: fff covers a search only when it indexes the walked files and no other, and grep skips its binary ones" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1677,9 +1691,15 @@ test "harness files: fff covers a grep only when it indexes every walked file an
     try fixture.put("late.bin", &late_nul);
     const files: []const []const u8 = &.{ "a.txt", "src/b.txt" };
     const all: []const fff.IndexedFile = &.{ .{ .path = "a.txt", .binary = false }, .{ .path = "src/b.txt", .binary = false }, .{ .path = "x.txt", .binary = false } };
-    try testing.expect(try fff_covered(arena, testing.io, root, files, all));
+    try testing.expect(try fff_covered(arena, testing.io, root, files, all[0..2]));
     // A walked file the index lacks.
     try testing.expect(!try fff_covered(arena, testing.io, root, files, all[0..1]));
+    // An indexed file the walk does not keep (an ignore rule fff does not follow).
+    try testing.expect(!try fff_covered(arena, testing.io, root, files, all));
+    // An indexed file in a folder the walk skips: the walk's folder rules drop it from fff's
+    // answer too.
+    const skipped: []const fff.IndexedFile = &.{ all[0], all[1], .{ .path = "node_modules/m.txt", .binary = false }, .{ .path = ".hidden/c.txt", .binary = false } };
+    try testing.expect(try fff_covered(arena, testing.io, root, files, skipped));
     // A binary file grep skips too: a NUL in its first bytes.
     const head: []const fff.IndexedFile = &.{.{ .path = "head.bin", .binary = true }};
     try testing.expect(try fff_covered(arena, testing.io, root, &.{"head.bin"}, head));

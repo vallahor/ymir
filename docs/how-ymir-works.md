@@ -339,10 +339,12 @@ the walk alone (`server/src/search/backends.zig:Order`).
   is looked for only at `YMIR_FFF_LIB` when it is set; else at the installed version (`<state>/fff/<version>/`,
   named by `<state>/fff/current`), then beside the server binary. A library that does not load, or whose index does
   not open, is skipped for the session. fff takes a grep of a plain word with case, under a folder with a plain
-  name; another grep goes to the next backend. A grep answer from fff counts only when every file the walk keeps
-  under the folder is in fff's index, and each one fff calls binary is one grep skips too; else the grep goes to the
-  next backend (`server/src/harness/files.zig:fff_covers`). After write, edit or bash, the index rescans before its
-  next search.
+  name; another grep goes to the next backend. An answer from fff (grep or find) counts only when fff's index under
+  the folder, outside the walk's skipped folders, holds the files the walk keeps and no other, and each one fff calls
+  binary is one grep skips too; else the search goes to the next backend (`server/src/harness/files.zig:fff_covers`).
+  The check costs a walk, so the verdict is kept per folder until the next rescan or for 10 s
+  (`server/src/search/backends.zig:COVER_MS_MAX`). After write, edit or bash, the index rescans before its next
+  search.
 - rg runs from PATH as `rg --files` or `rg --files-with-matches`, with hidden files but no hidden folders, and with
   `.gitignore` and `.git/info/exclude` also outside a git repository (no `.ignore`, `.rgignore` or global file). For a
   folder under the root, the root's exclude and `.gitignore` go in as `--ignore-file`; a `.gitignore` between the root
@@ -372,6 +374,8 @@ The tests: `server/src/codemode/codemode_test.zig` "codemode: an unread structur
 `server/src/harness/files.zig` "harness files: grep and find give the walk's answer from fff and from rg",
 `server/src/harness/files.zig` "harness files: grep and find skip the .gitignore'd files on every backend; read and edit still take them",
 `server/src/search/ignore.zig` "ignore: each pattern form matches its paths and no other",
+`server/src/harness/files.zig` "harness files: fff covers a search only when it indexes the walked files and no other, and grep skips its binary ones",
+`server/src/search/backends.zig` "search backends: a coverage verdict holds per folder until a rescan or its time ends",
 `server/src/search/backends.zig` "search backends: a cancel and the deadline end an rg that hangs, and its process ends" and
 `server/src/runner/runner_test.zig` "runner: x-ymir/files/find ranks the project's files for a query and checks its params".
 

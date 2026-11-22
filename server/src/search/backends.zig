@@ -67,6 +67,11 @@ const RG_READS_MAX: u32 = 1_000_000;
 const RG_ARGS_MAX = 24;
 /// The most folders between the root and a scoped rg search; a deeper scope goes to the walk.
 const RG_SCOPE_DEPTH_MAX = 256;
+/// The most search folders whose fff coverage verdict is kept.
+const COVERS_MAX = 8;
+/// How long a coverage verdict holds when no rescan comes: a file that changes outside the
+/// tools (an editor, a checkout) reaches the verdict at the next check.
+pub const COVER_MS_MAX: u64 = 10_000;
 
 pub const Setup = struct {
     order: Order = .fff,
@@ -91,6 +96,13 @@ pub const Searcher = struct {
     fff_state: FffState = .untried,
     /// A tool may have changed files since the last fff search: the next one rescans first.
     changed: std.atomic.Value(bool) = .init(false),
+    /// The rescans of fff's index so far: a coverage verdict from before the last one is stale.
+    /// Guarded by `mutex`, as `covers` and `cover_next` are.
+    rescans: u32 = 0,
+    /// The kept verdicts of fff's coverage of a grep (`cover_get`, `cover_put`).
+    covers: [COVERS_MAX]Cover = @splat(.{}),
+    /// The entry the next new folder takes when none is free.
+    cover_next: u8 = 0,
 
     const FffState = union(enum) {
         untried,
@@ -100,6 +112,20 @@ pub const Searcher = struct {
     };
 
     const Open = struct { library: fff.Library, index: fff.Index, scanned: bool };
+
+    const Cover = struct {
+        /// The search folder, owned by `gpa`; empty: a free entry.
+        start: []u8 = &.{},
+        /// `rescans` when the check started.
+        rescans: u32 = 0,
+        /// On the awake clock: the verdict is stale after it.
+        expires: Io.Clock.Timestamp = undefined,
+        covered: bool = false,
+    };
+
+    /// What `cover_get` knows of a folder: a kept verdict, or the rescan count that a new
+    /// check gives to `cover_put`.
+    pub const CoverLookup = union(enum) { kept: bool, check: u32 };
 
     /// A searcher that uses the walk alone until `configure`.
     pub fn init(gpa: Allocator, io: Io, root: []const u8) Searcher {
@@ -115,6 +141,7 @@ pub const Searcher = struct {
             },
             .untried, .absent => {},
         }
+        for (searcher.covers) |cover| searcher.gpa.free(cover.start);
         searcher.setup_arena.deinit();
         searcher.* = undefined;
     }
@@ -202,6 +229,46 @@ pub const Searcher = struct {
     }
 
     // fff --------------------------------------------------------------------------------------
+
+    /// The kept verdict of fff's coverage of a grep under `start`, while no rescan came and
+    /// COVER_MS_MAX did not pass; else the rescan count for the new check.
+    pub fn cover_get(searcher: *Searcher, start: []const u8) Error!CoverLookup {
+        try searcher.mutex.lock(searcher.io);
+        defer searcher.mutex.unlock(searcher.io);
+        for (searcher.covers) |cover| {
+            if (!std.mem.eql(u8, cover.start, start) or cover.start.len == 0) continue;
+            if (cover.rescans != searcher.rescans) break;
+            if (cover.expires.durationFromNow(searcher.io).raw.nanoseconds <= 0) break;
+            return .{ .kept = cover.covered };
+        }
+        return .{ .check = searcher.rescans };
+    }
+
+    /// Keeps the verdict of a check of `start` that started at rescan count `rescans`: in the
+    /// folder's entry, else a free one, else the next one in turn.
+    pub fn cover_put(searcher: *Searcher, start: []const u8, rescans: u32, covered: bool) Error!void {
+        assert(start.len > 0);
+        try searcher.mutex.lock(searcher.io);
+        defer searcher.mutex.unlock(searcher.io);
+        const index = for (searcher.covers, 0..) |cover, index| {
+            if (std.mem.eql(u8, cover.start, start)) break index;
+        } else for (searcher.covers, 0..) |cover, index| {
+            if (cover.start.len == 0) break index;
+        } else taken: {
+            const index = searcher.cover_next;
+            searcher.cover_next = @intCast((index + 1) % COVERS_MAX);
+            break :taken index;
+        };
+        const cover = &searcher.covers[index];
+        if (!std.mem.eql(u8, cover.start, start)) {
+            const copy = try searcher.gpa.dupe(u8, start);
+            searcher.gpa.free(cover.start);
+            cover.start = copy;
+        }
+        cover.rescans = rescans;
+        cover.expires = .fromNow(searcher.io, .{ .raw = .fromMilliseconds(COVER_MS_MAX), .clock = .awake });
+        cover.covered = covered;
+    }
 
     /// fff's indexed files under `start`, relative to it with `/` separators; null: fff is
     /// absent or fails, `start` is outside the root, or it holds more than `files_max`.
@@ -321,6 +388,7 @@ pub const Searcher = struct {
                 try searcher.mutex.lock(searcher.io);
                 defer searcher.mutex.unlock(searcher.io);
                 open.index.rescan(api);
+                searcher.rescans +%= 1;
             }
             open.index.wait_scan(api, stop) catch |err| {
                 // The next search waits again.
@@ -524,6 +592,38 @@ test "search backends: the order, the scope and what fff takes" {
     try testing.expect(!fff_word("", true));
     try testing.expect(fff_scope("src/sub_1"));
     try testing.expect(!fff_scope("src/a-b"));
+}
+
+test "search backends: a coverage verdict holds per folder until a rescan or its time ends" {
+    var searcher: Searcher = .init(testing.allocator, testing.io, "/r");
+    defer searcher.deinit();
+    try testing.expectEqual(Searcher.CoverLookup{ .check = 0 }, try searcher.cover_get("/r/a"));
+    try searcher.cover_put("/r/a", 0, true);
+    try testing.expectEqual(Searcher.CoverLookup{ .kept = true }, try searcher.cover_get("/r/a"));
+    // Another folder has its own verdict.
+    try testing.expectEqual(Searcher.CoverLookup{ .check = 0 }, try searcher.cover_get("/r/b"));
+    try searcher.cover_put("/r/b", 0, false);
+    try testing.expectEqual(Searcher.CoverLookup{ .kept = false }, try searcher.cover_get("/r/b"));
+    // A rescan (fff_open counts it) makes both stale.
+    searcher.rescans += 1;
+    try testing.expectEqual(Searcher.CoverLookup{ .check = 1 }, try searcher.cover_get("/r/a"));
+    try testing.expectEqual(Searcher.CoverLookup{ .check = 1 }, try searcher.cover_get("/r/b"));
+    // A check that started before the rescan gives a stale verdict.
+    try searcher.cover_put("/r/a", 0, true);
+    try testing.expectEqual(Searcher.CoverLookup{ .check = 1 }, try searcher.cover_get("/r/a"));
+    try searcher.cover_put("/r/a", 1, true);
+    try testing.expectEqual(Searcher.CoverLookup{ .kept = true }, try searcher.cover_get("/r/a"));
+    // The time of a verdict ends.
+    try testing.expectEqualStrings("/r/a", searcher.covers[0].start);
+    searcher.covers[0].expires = .fromNow(testing.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake });
+    try testing.expectEqual(Searcher.CoverLookup{ .check = 1 }, try searcher.cover_get("/r/a"));
+    // More folders than entries: a new one takes the next entry in turn.
+    for (0..COVERS_MAX + 2) |n| {
+        var path_buffer: [16]u8 = undefined;
+        try searcher.cover_put(try std.fmt.bufPrint(&path_buffer, "/r/f{d}", .{n}), 1, false);
+    }
+    try testing.expectEqual(Searcher.CoverLookup{ .kept = false }, try searcher.cover_get("/r/f9"));
+    try testing.expectEqual(Searcher.CoverLookup{ .check = 1 }, try searcher.cover_get("/r/f0"));
 }
 
 /// The searcher of a test folder with `setup`.
