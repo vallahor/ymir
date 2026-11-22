@@ -199,5 +199,5 @@ file works on every OS. `zig build conformance` and `zig build doc_check` run th
 | `tools/release.lua` | builds ymir-server and ymir-tui with ReleaseFast for this machine and makes the release folder: the binaries, the fff library and its licence, `LICENSE`, `THIRD_PARTY.md`, the licence of each package built in, and `SHA256SUMS`. `--dry` prints the plan and checks the licence files and packages; it builds nothing. `--debug` builds Debug, to check the script | `zig build release_dry` (the plan only) |
 | `tools/plugin_check.lua` | checks a plugin package: load, ABI refusal, registration, publication and one call (docs/plugins.md) | none: run it on your package |
 
-Each, except `tools/release.lua`, takes the binary under test as its first argument. `zig build conformance -- NAME` runs only the corpus files
-whose name contains NAME.
+Each, except `tools/release.lua`, takes the binary under test as its first argument. `zig build conformance -- NAME`
+runs only the corpus files whose name contains NAME.

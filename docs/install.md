@@ -74,7 +74,8 @@ zig build -Doptimize=ReleaseFast
 ```
 
 The binaries go to `zig-out/bin`. The first build fetches the packages of `build.zig.zon` into `zig-pkg/`. To make a
-release folder with the checksums and the licences, run `ymir-server script tools/release.lua` ([docs/scripts.md](scripts.md#project-scripts)).
+release folder with the checksums and the licences, run `ymir-server script tools/release.lua`
+([docs/scripts.md](scripts.md#project-scripts)).
 
 ## Updates
 
@@ -86,7 +87,8 @@ ymir-server update --check
 
 It reads the latest release of the repository that the build names (the build option `-Drelease_repo`) from GitHub
 and compares its tag with this build's version (`server/src/update.zig`). It only reports: download the new folder,
-verify it and replace the old files. A build with no repository says so and stops.
+verify it and replace the old files. A build with no repository says so and stops. The check waits at most 30 s
+for GitHub.
 
 ## Uninstall
 

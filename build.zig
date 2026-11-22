@@ -184,7 +184,8 @@ pub fn build(b: *std.Build) void {
     release_dry.setCwd(b.path("."));
     release_dry.addArgs(&.{ "script", "tools/release.lua", "--dry", "--zig", b.graph.zig_exe });
     release_dry.has_side_effects = true;
-    b.step("release_dry", "Print the release plan and check its inputs").dependOn(&release_dry.step);
+    const release_dry_text = "Print the release plan and check its inputs";
+    b.step("release_dry", release_dry_text).dependOn(&release_dry.step);
 
     // The parse bench: the Lua parser alone on the vm_golden scripts (and the files after --).
     const parse_bench_module = b.createModule(.{

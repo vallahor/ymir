@@ -18,7 +18,18 @@ const USAGE =
 ;
 
 /// The first argument: a subcommand or a mode flag.
-const Command = enum { script, @"fake-provider", @"provider-check", @"plugin-check", plugin, @"--run", @"--host", @"net-relay", update, @"--version" };
+const Command = enum {
+    script,
+    @"fake-provider",
+    @"provider-check",
+    @"plugin-check",
+    plugin,
+    @"--run",
+    @"--host",
+    @"net-relay",
+    update,
+    @"--version",
+};
 
 pub fn main(os_init: std.process.Init) !u8 {
     // First: no core files, no loader injection variables for children, no debugger in release.
@@ -66,7 +77,10 @@ pub fn main(os_init: std.process.Init) !u8 {
             } else return ymir_server.host.serve.run(init, rest, out, err);
         },
         .@"net-relay" => return ymir_server.sandbox.relay.run(io, rest, err),
-        .update => return ymir_server.update.run(init, rest, out, err, ymir_server.release_repo, ymir_server.build_id),
+        .update => {
+            const repo = ymir_server.release_repo;
+            return ymir_server.update.run(init, rest, out, err, repo, ymir_server.build_id);
+        },
         .@"--version" => {
             try out.print("ymir-server {s} (sqlite {s})\n", .{
                 ymir_server.build_id,
