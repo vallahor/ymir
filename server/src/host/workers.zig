@@ -430,8 +430,11 @@ fn publish_usage(context: *anyopaque, data: *const protocol.UsageData) void {
     host.fan_out(h, data.session, line, null);
 }
 
-/// Sends a `worker.updated` event to the subscribers of the run's root session. It is live
-/// only: the session's runner owns its log, so the event has no seq.
+/// Sends a `worker.updated` event to the subscribers of the run's root session. The session's
+/// runner owns its log: a ready runner gets the change as a host note and stores the event, so
+/// it has a seq and a client that subscribes again with after_seq gets it. With no ready runner
+/// (none runs, or it starts) the event goes out live with no seq; a later subscribe reads the
+/// change in its snapshot's `workers`.
 fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) void {
     const project: *Project = @ptrCast(@alignCast(context));
     const h = project.h;
@@ -442,6 +445,10 @@ fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) voi
         .plan = if (run.plan > 0) run.plan else null,
         .step = if (run.step > 0) run.step else null,
         .usage = usage_of(run.usage()),
+    };
+    if (host.runners.runner_of(h, session)) |slot| if (h.runners[slot].ready) {
+        if (host.runners.send_worker_update(h, slot, &data)) return;
+        std.log.warn("workers: the change of {s} goes out with no seq: its runner did not take it", .{run.id});
     };
     const w = h.begin();
     (struct {

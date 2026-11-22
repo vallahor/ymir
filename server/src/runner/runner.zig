@@ -146,6 +146,14 @@ const SkillState = enum { active, pending };
 /// The session key of the client's start settings, `{env?, model?, thinking?, fallback?}`:
 /// write only, kept in memory.
 pub const START_KEY = "x-ymir/start";
+
+/// The notes the host sends to a runner: no id and no reply. A client cannot send one: the
+/// host forwards only the methods of the table.
+pub const HostNote = enum {
+    /// `{data: WorkerUpdatedData}`: a worker of this session changed. The runner stores the
+    /// `worker.updated` event, so it has a seq like the session's own events.
+    @"host/worker.updated",
+};
 /// Words of an x-ymir/start environment name that may hold a credential.
 const START_SECRET_WORDS = [_][]const u8{ "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "COOKIE", "SESSION_ID" };
 /// x-ymir/start environment names that the host sets for a runner.
@@ -2039,6 +2047,12 @@ pub const Runner = struct {
             if (runner.is_ask_reply(message)) return runner.ask_reply(arena, message);
             return runner.approval_reply(arena, message);
         }
+        if (message.kind == .notification) {
+            const note = std.meta.stringToEnum(HostNote, message.method) orelse return;
+            return switch (note) {
+                .@"host/worker.updated" => runner.worker_updated(arena, message),
+            };
+        }
         if (message.kind != .request) return;
         const index = methods.find(message.method) orelse {
             return runner.reply_error(message.id, envelope.method_not_found(message.method));
@@ -2084,6 +2098,14 @@ pub const Runner = struct {
             .@"x-ymir/files/find" => runner.files_find(arena, message),
             else => runner.reply_unsupported(message.id, message.method, "not served by the fake agent"),
         };
+    }
+
+    /// The host's note of a worker change: the `worker.updated` event is stored and goes out
+    /// with its seq. A note that does not decode is dropped.
+    fn worker_updated(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const Note = struct { data: protocol.WorkerUpdatedData };
+        const note = codec.decode(Note, arena, message.params.json, null) catch return;
+        _ = try runner.publish(.@"worker.updated", null, null, null, note.data, null);
     }
 
     fn reply(runner: *Runner, id: codec.Raw, result: anytype) !void {
