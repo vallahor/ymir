@@ -1,0 +1,150 @@
+//! Compare the two production paint paths on SDL's software renderer. Each pass owns SDL
+//! from init through quit; only captured RGBA rows survive the first pass.
+const std = @import("std");
+const gui = @import("gui");
+const ymui = @import("ymui");
+const ymir_app = @import("ymir_app");
+
+const testing = std.testing;
+const gpa = testing.allocator;
+const Command = ymui.command.Command;
+const Rect = ymui.metrics.Rect;
+const Renderer = gui.window.Renderer;
+const Mode = @FieldType(gui.window.Options, "paint_mode");
+const Stage = enum { initial, settle, ready, edit, show, move, dismiss, invalidate, stable };
+const stages = std.enums.values(Stage);
+const Captures = [stages.len]?gui.png.Image;
+
+fn rect(x: f32, y: f32, width: f32, height: f32) Rect {
+    return .{ .x = x, .y = y, .width = width, .height = height };
+}
+
+// Append an overlay to the app frame. The second fill extends outside the inner clip
+// after its pop, but the outer clip still cuts it. Both fills cross tile edges.
+fn overlay(x: f32) [6]Command {
+    const clip: Command.Kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } };
+    return .{
+        .{ .box = rect(x, 87, 107, 83), .kind = clip },
+        .{ .box = rect(x - 7, 100, 79, 81), .kind = clip },
+        .{ .box = rect(x - 9, 92, 134, 101), .kind = .{ .rectangle = .{
+            .color = .{ .r = 214, .g = 32, .b = 65, .a = 124 },
+        } } },
+        .{ .box = .{}, .kind = .scissor_end },
+        .{ .box = rect(x + 33, 77, 92, 76), .kind = .{ .rectangle = .{
+            .color = .{ .r = 40, .g = 92, .b = 232, .a = 176 },
+        } } },
+        .{ .box = .{}, .kind = .scissor_end },
+    };
+}
+
+fn check_work(renderer: *const Renderer, ctx: *const ymui.Context, stage: Stage) !void {
+    const work = renderer.last_paint;
+    try testing.expect(!work.fallback);
+    try testing.expect(work.total_tiles > 1);
+    try testing.expectEqual(1, work.composites);
+    switch (stage) {
+        .initial, .invalidate => try testing.expectEqual(work.total_tiles, work.dirty_tiles),
+        .edit, .show, .move, .dismiss => {
+            try testing.expect(work.dirty_tiles > 0);
+            try testing.expect(work.dirty_tiles < work.total_tiles);
+            if (stage == .edit) {
+                try testing.expect(work.replay_images > 0);
+                const painted = work.replay_bounds orelse return error.MissingReplay;
+                const left = try tag_box(ctx, "sidebar_card");
+                const right = try tag_box(ctx, "right_card");
+                _ = try tag_box(ctx, "diff_view");
+                // Density is one: card edges and effective replay destinations share units.
+                try testing.expect(@as(f32, @floatFromInt(painted.x)) >= left.x + left.width);
+                try testing.expect(@as(f32, @floatFromInt(painted.x + painted.width)) <= right.x);
+            }
+        },
+        .stable => {
+            try testing.expectEqual(0, work.dirty_tiles);
+            try testing.expectEqual(0, work.replay_fills);
+            try testing.expectEqual(0, work.replay_images);
+            try testing.expect(work.replay_bounds == null);
+        },
+        .settle, .ready => {},
+    }
+}
+
+fn tag_box(ctx: *const ymui.Context, name: []const u8) !Rect {
+    const id = ctx.find_tag(name) orelse return error.MissingPane;
+    return ctx.box_of(id) orelse error.MissingPane;
+}
+
+fn sequence(mode: Mode, reference: *Captures) !void {
+    var renderer: Renderer = undefined;
+    try renderer.init(gpa, testing.io, .{
+        .target = .offscreen,
+        .paint_mode = mode,
+        .width = 1280,
+        .height = 360,
+        // Leave the left edge of the prompt's tile outside the sidebar card.
+        .display = .{ .font_scale_percent = 98, .reduce_motion = true },
+    });
+    defer renderer.deinit();
+    var app: ymir_app.App = .init(gpa);
+    defer app.deinit();
+    try app.set_sessions(&.{.{ .id = "s_cache", .title = "Paint the frame", .status = .idle }});
+    try app.set_current("s_cache");
+    app.focus = .composer;
+    app.composer.set_text("Cache");
+    const ctx = try ymui.Context.create(gpa, renderer.display.context_options());
+    defer ctx.destroy(gpa);
+    var commands: std.ArrayList(Command) = .empty;
+    defer commands.deinit(gpa);
+
+    for (stages, 0..) |stage, i| {
+        errdefer std.debug.print("cache oracle: {t}, frame {t}\n", .{ mode, stage });
+        if (stage == .edit) try renderer.event_list.append(gpa, .{ .key = .{
+            .code = .codepoint,
+            .codepoint = 's',
+        } });
+        if (stage == .invalidate) renderer.invalidate_target();
+        try renderer.begin_frame();
+        var frame = try ymir_app.frame(&app, ctx, .{
+            .metrics = renderer.metrics(),
+            .measure = .of(&renderer),
+            .events = renderer.events(),
+            .now_ms = 1000,
+        });
+        if (stage == .edit) try testing.expectEqualStrings("Caches", app.composer.text());
+        if (stage == .show or stage == .move) {
+            commands.clearRetainingCapacity();
+            try commands.appendSlice(gpa, frame.commands);
+            try commands.appendSlice(gpa, &overlay(if (stage == .show) 375 else 509));
+            frame.commands = commands.items;
+        }
+        try renderer.end_frame(&frame);
+        if (mode == .cached) try check_work(&renderer, ctx, stage);
+        var image = try renderer.capture(gpa);
+        if (mode == .full) {
+            reference[i] = image;
+        } else {
+            defer image.deinit(gpa);
+            const expected = reference[i].?;
+            try testing.expectEqual(expected.width, image.width);
+            try testing.expectEqual(expected.height, image.height);
+            try testing.expectEqualSlices(u8, expected.pixels, image.pixels);
+        }
+    }
+}
+
+test "cached SDL frames match full paint through edits, overlays and target loss" {
+    var reference: Captures = @splat(null);
+    defer for (&reference) |*entry| {
+        if (entry.*) |*image| image.deinit(gpa);
+    };
+    try sequence(.full, &reference);
+    // A blank or stale reference cannot establish equivalence. Check the transitions too.
+    for ([_]Stage{ .edit, .show, .move, .dismiss }) |stage| {
+        const i = @backingInt(stage);
+        try testing.expect(!std.mem.eql(u8, reference[i - 1].?.pixels, reference[i].?.pixels));
+    }
+    const edited = reference[@backingInt(Stage.edit)].?.pixels;
+    for ([_]Stage{ .dismiss, .invalidate, .stable }) |stage| {
+        try testing.expectEqualSlices(u8, edited, reference[@backingInt(stage)].?.pixels);
+    }
+    try sequence(.cached, &reference);
+}
