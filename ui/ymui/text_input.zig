@@ -155,6 +155,8 @@ pub const InputOptions = struct {
     /// The lines in view (many lines); the view follows the caret.
     lines: u16 = 1,
     width: element.Sizing = .grow,
+    /// The parent draws the border and owns the inset.
+    embedded: bool = false,
     placeholder: []const u8 = "",
     disabled: bool = false,
     tab_index: u16 = 0,
@@ -223,7 +225,7 @@ pub fn text_input(
     edit.anchor = @min(edit.anchor, buffer.len);
     var result: InputResult = .{};
     const line_height = ctx.text_size(options.role, " ").height;
-    const padding: f32 = @floatFromInt(element.box_padding(&ctx.metrics, .xs, .thin));
+    const padding: f32 = if (options.embedded) 0 else @floatFromInt(element.box_padding(&ctx.metrics, .xs, .thin));
     const caret_width: f32 = @floatFromInt(ctx.metrics.border(.thin));
     if (hit.target) |target| {
         const origin: Point = .{ .x = target.box.x + padding, .y = target.box.y + padding };
@@ -271,16 +273,17 @@ pub fn text_input(
         .disabled = options.disabled,
     });
     const height = line_height * @as(f32, @floatFromInt(options.lines)) + padding * 2;
-    try element.styled_open(ctx, id, resolved, .{
+    const box: element.BoxOptions = .{
         .tag = options.tag,
         .semantic = .text_field,
         .direction = .column,
-        .padding = .xs,
+        .padding = if (options.embedded) .none else .xs,
         .width = options.width,
         .height = .{ .fixed = height },
         .clip_x = true,
         .clip_y = true,
-    });
+    };
+    if (options.embedded) try element.box_open(ctx, id, box) else try element.styled_open(ctx, id, resolved, box);
     if (buffer.len == 0 and !hit.focused and options.placeholder.len > 0) {
         _ = try element.label(ctx, src, options.placeholder, .{ .role = options.role, .color = .faint, .wrap = .none });
     } else {

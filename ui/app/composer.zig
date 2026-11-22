@@ -53,7 +53,12 @@ pub const Draft = struct {
     caret: u32,
 };
 
+const footer = @import("prompt_footer.zig");
+
 pub const DrawOptions = struct {
+    status: *const @import("status.zig").Status,
+    running: bool,
+    width: f32,
     /// The composer takes the keys.
     focused: bool,
     /// The open session's timeline: its user messages are the history of Up and Down.
@@ -63,6 +68,7 @@ pub const DrawOptions = struct {
 };
 
 pub const DrawResult = struct {
+    action: footer.Action,
     /// Enter: send the text.
     submitted: bool = false,
     /// The box holds the focus (a press may give it).
@@ -441,8 +447,13 @@ pub const Composer = struct {
     pub fn frame_lines(composer: *const Composer, ctx: *const Context) u16 {
         const frame_metrics = &ctx.metrics;
         const line_height = ctx.text_size(.ui, " ").height;
-        const padding: f32 = @floatFromInt(ymui.element.box_padding(frame_metrics, .xs, .thin));
-        const box = line_height * @as(f32, @floatFromInt(composer.text_lines())) + 2 * padding;
+        const padding: f32 = @floatFromInt(frame_metrics.space(.md));
+        const text_height = line_height * @as(f32, @floatFromInt(composer.text_lines()));
+        const minimum: f32 = switch (frame_metrics.unit) {
+            .cell => line_height,
+            .pixel => frame_metrics.line * 3 - padding,
+        };
+        const box = @max(minimum, text_height) + 2 * padding + footer.diameter(frame_metrics);
         const tagged = composer.notice_len > 0 or composer.shell() != null;
         const notice_height: f32 = if (tagged) frame_metrics.line else 0;
         return @intFromFloat(@ceil((box + notice_height) / frame_metrics.line));
@@ -500,6 +511,17 @@ pub const Composer = struct {
             });
             ymui.row_end(ctx);
         }
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "prompt_card",
+            .width = .grow,
+            .height = .grow,
+            .padding = .md,
+            .border = if (options.focused) .focus else .thin,
+            .border_color = if (options.focused) .focus else .border,
+            .fill = .background,
+            .radius = .pill,
+            .clip_y = true,
+        });
         try composer.undo.reserve(gpa);
         var paste_chip: PasteChip = .{ .tokens = &composer.tokens, .gpa = gpa };
         var buffer: TextBuffer = .{
@@ -510,6 +532,7 @@ pub const Composer = struct {
         };
         const input = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
             .tag = "prompt",
+            .embedded = true,
             .multiline = true,
             .enter = .submit,
             .history_keys = true,
@@ -520,6 +543,9 @@ pub const Composer = struct {
             .chips = mention_file.chip_next,
             .paste_hook = .{ .context = &paste_chip, .function = PasteChip.hook },
         });
+        try ymui.spacer(ctx, @src(), .none);
+        const action = try footer.draw(ctx, options.status, options.width, options.running, buffer.len > 0);
+        ymui.column_end(ctx);
         if (paste_chip.failed) |err| return err;
         composer.len = buffer.len;
         composer.caret_to = buffer.caret_to;
@@ -532,7 +558,7 @@ pub const Composer = struct {
         if (composer.frame_lines(ctx) != composer.lines_drawn) ctx.refresh(@src());
         if (input.changed and composer.notice_level == .info) composer.clear_notice();
         if (input.focused) try composer.history_keys(gpa, ctx, options.timeline);
-        return .{ .submitted = input.submitted, .focused = input.focused };
+        return .{ .action = action, .submitted = input.submitted, .focused = input.focused };
     }
 
     /// The Up and Down keys the box left: the history. Escape gives the user's own text back.

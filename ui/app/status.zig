@@ -136,6 +136,9 @@ pub const SETTING_KEYS: [SETTINGS.len][]const u8 = keys: {
 
 /// The index of `mode` in SETTINGS.
 pub const MODE_SETTING: u8 = 0;
+pub const SANDBOX_SETTING: u8 = 3;
+pub const Mode = enum(u8) { read_only, ask, auto, full };
+pub const MODE_NAMES = [_][]const u8{ "Read-only", "Ask", "Auto", "Full access" };
 
 comptime {
     assert(std.mem.eql(u8, SETTINGS[MODE_SETTING].key, "mode"));
@@ -204,6 +207,17 @@ pub const Status = struct {
         const index = status.current[THEME_SETTING] orelse return default;
         const id: themes.ThemeId = @fromBackingInt(index);
         return if (themes.listed(id, status.host)) id else default;
+    }
+
+    pub fn access_label(status: *const Status) []const u8 {
+        const index = status.current[MODE_SETTING] orelse return "Access";
+        const mode: Mode = @fromBackingInt(index);
+        return switch (mode) {
+            inline else => |each| if (status.current[SANDBOX_SETTING] == 0)
+                MODE_NAMES[@backingInt(each)] ++ " · sandbox"
+            else
+                MODE_NAMES[@backingInt(each)],
+        };
     }
 
     pub fn model(status: *const Status) []const u8 {

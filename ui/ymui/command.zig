@@ -156,6 +156,10 @@ pub const Icon = enum(u8) {
     file_diff,
     /// An arrow to the right: from one side to the other.
     arrow_right,
+    paperclip,
+    mic,
+    arrow_up,
+    square,
 
     /// One cell wide in a terminal.
     pub fn glyph(icon: Icon) []const u8 {
@@ -187,6 +191,10 @@ pub const Icon = enum(u8) {
             .file => "▯",
             .file_diff => "±",
             .arrow_right => "→",
+            .paperclip => "⌕",
+            .mic => "♩",
+            .arrow_up => "↑",
+            .square => "■",
         };
     }
 };
