@@ -42,7 +42,8 @@ pub const Scale = struct {
     /// From the window size in logical and in physical pixels, and the display scale (the
     /// density times the content scale). A zero or unknown value counts as 1.
     pub fn of(logical: Size, physical_width: f32, display_scale: f32) Scale {
-        const density = if (logical.width > 0 and physical_width > 0) physical_width / logical.width else 1;
+        const sized = logical.width > 0 and physical_width > 0;
+        const density = if (sized) physical_width / logical.width else 1;
         const ui = if (display_scale > 0) display_scale / density else 1;
         return .{ .logical = logical, .density = density, .ui = @max(ui, 0.25) };
     }
@@ -125,7 +126,10 @@ pub fn utf8_prefix(text: []const u8, bytes_max: usize) []const u8 {
 /// The text measure in logical pixels: one line, the font's cells at the role's scale, and at
 /// least the line of the metrics in height.
 pub fn measure(role: TextRole, text: []const u8, scale: Scale) Size {
-    const cell: f32 = @as(f32, @floatFromInt(@as(u32, GLYPH_PIXELS) * glyph_scale(role, scale))) / scale.density;
+    const cell: f32 = @as(
+        f32,
+        @floatFromInt(@as(u32, GLYPH_PIXELS) * glyph_scale(role, scale)),
+    ) / scale.density;
     const line = ymui.Metrics.pixels(scale.logical, scale.ui).line;
     return .{
         .width = @as(f32, @floatFromInt(cell_count(text))) * cell,
@@ -152,7 +156,12 @@ pub fn icon_text(icon: Icon) []const u8 {
 
 /// Paints `frame` and its caret on `backend`, which has `fill(PixelRect, Rgba)`,
 /// `clip(?PixelRect)`, `text(x, y, glyph_scale, Rgba, bytes)` and an `Error` set.
-pub fn paint(frame: *const Frame, backend: anytype, scale: Scale, caret_color: Rgba) Painter(@TypeOf(backend.*)).Error!void {
+pub fn paint(
+    frame: *const Frame,
+    backend: anytype,
+    scale: Scale,
+    caret_color: Rgba,
+) Painter(@TypeOf(backend.*)).Error!void {
     var painter: Painter(@TypeOf(backend.*)) = .{ .backend = backend, .scale = scale };
     try ymui.dispatch(frame, &painter);
     if (painter.depth != 0) try backend.clip(null);
@@ -165,7 +174,12 @@ fn paint_caret(backend: anytype, caret: Caret, scale: Scale, color: Rgba) !void 
     const rect: PixelRect = switch (caret.shape) {
         .bar => .{ .x = box.x, .y = box.y, .width = thickness, .height = box.height },
         .block => box,
-        .underline => .{ .x = box.x, .y = box.y + box.height - thickness, .width = box.width, .height = thickness },
+        .underline => .{
+            .x = box.x,
+            .y = box.y + box.height - thickness,
+            .width = box.width,
+            .height = thickness,
+        },
     };
     if (!rect.is_empty()) try backend.fill(rect, color);
 }
@@ -183,14 +197,24 @@ pub fn Painter(comptime Backend: type) type {
 
         pub const Error = Backend.Error || error{ ClipTooDeep, ClipUnbalanced };
 
-        pub fn rectangle(p: *P, _: *const Frame, command: *const Command, payload: anytype) Error!void {
+        pub fn rectangle(
+            p: *P,
+            _: *const Frame,
+            command: *const Command,
+            payload: anytype,
+        ) Error!void {
             const rect = pixel_rect(command.box, p.scale.density);
             if (rect.is_empty() or payload.color.a == 0) return;
             try p.backend.fill(rect, payload.color);
         }
 
         /// Four bands inside the box; the top and bottom bands take the corners.
-        pub fn border(p: *P, _: *const Frame, command: *const Command, payload: anytype) Error!void {
+        pub fn border(
+            p: *P,
+            _: *const Frame,
+            command: *const Command,
+            payload: anytype,
+        ) Error!void {
             if (payload.color.a == 0) return;
             const box = pixel_rect(command.box, p.scale.density);
             const width = payload.width;
@@ -201,9 +225,19 @@ pub fn Painter(comptime Backend: type) type {
             const middle = box.height - top - bottom;
             const bands = [_]PixelRect{
                 .{ .x = box.x, .y = box.y, .width = box.width, .height = top },
-                .{ .x = box.x, .y = box.y + box.height - bottom, .width = box.width, .height = bottom },
+                .{
+                    .x = box.x,
+                    .y = box.y + box.height - bottom,
+                    .width = box.width,
+                    .height = bottom,
+                },
                 .{ .x = box.x, .y = box.y + top, .width = left, .height = middle },
-                .{ .x = box.x + box.width - right, .y = box.y + top, .width = right, .height = middle },
+                .{
+                    .x = box.x + box.width - right,
+                    .y = box.y + top,
+                    .width = right,
+                    .height = middle,
+                },
             };
             for (bands) |rect| {
                 if (!rect.is_empty()) try p.backend.fill(rect, payload.color);
@@ -212,7 +246,12 @@ pub fn Painter(comptime Backend: type) type {
 
         /// The text starts at the box's left edge and sits in the middle of its height. Bold
         /// draws twice, one physical pixel apart.
-        pub fn text(p: *P, frame: *const Frame, command: *const Command, payload: anytype) Error!void {
+        pub fn text(
+            p: *P,
+            frame: *const Frame,
+            command: *const Command,
+            payload: anytype,
+        ) Error!void {
             const data = frame.user_data(command);
             const role: TextRole = if (data) |item| item.role else .ui;
             const icon: Icon = if (data) |item| item.icon else .none;
@@ -228,12 +267,22 @@ pub fn Painter(comptime Backend: type) type {
         }
 
         /// No images yet: the box shows its color.
-        pub fn image(p: *P, frame: *const Frame, command: *const Command, payload: anytype) Error!void {
+        pub fn image(
+            p: *P,
+            frame: *const Frame,
+            command: *const Command,
+            payload: anytype,
+        ) Error!void {
             return p.rectangle(frame, command, payload);
         }
 
         /// A clip is the box inside the clip around it.
-        pub fn scissor_start(p: *P, _: *const Frame, command: *const Command, _: anytype) Error!void {
+        pub fn scissor_start(
+            p: *P,
+            _: *const Frame,
+            command: *const Command,
+            _: anytype,
+        ) Error!void {
             if (p.depth >= CLIP_DEPTH_MAX) return error.ClipTooDeep;
             var rect = pixel_rect(command.box, p.scale.density);
             if (p.depth > 0) rect = rect.intersect(p.clips[p.depth - 1]);

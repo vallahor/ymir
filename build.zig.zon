@@ -61,6 +61,7 @@
         .sdl = .{
             .url = "https://github.com/castholm/SDL/archive/ce475292f172d506468218f939ef607d9be5e083.tar.gz",
             .hash = "sdl-0.6.1+3.4.20-SDL--rskqQH3W9l4AJX-kdZ93M9XuhsqLrUsd2fnUE_X",
+            .lazy = true,
         },
         .ghostty = .{
             .url = "https://github.com/ghostty-org/ghostty/archive/9ad3c422222e45b32c5f9ab9f4cd32e0e3694ef7.tar.gz",

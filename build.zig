@@ -289,7 +289,8 @@ fn add_ui(
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = app_test, .filters = test_filters })).step);
     check.dependOn(&b.addTest(.{ .root_module = app }).step);
 
-    add_gui(b, target, optimize, test_filters, ui_test, check, .{ .ymui = ymui, .client = client, .app = app });
+    const ui_modules: UiModules = .{ .ymui = ymui, .client = client, .app = app };
+    add_gui(b, target, optimize, test_filters, ui_test, check, ui_modules);
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
     if (target.result.os.tag == .windows) return;
@@ -374,11 +375,17 @@ fn add_ui(
 }
 
 /// The modules of the ui layer that the GUI imports.
-const UiModules = struct { ymui: *std.Build.Module, client: *std.Build.Module, app: *std.Build.Module };
+const UiModules = struct {
+    ymui: *std.Build.Module,
+    client: *std.Build.Module,
+    app: *std.Build.Module,
+};
 
 /// The GUI client (`ui/gui`, binary `ymir`) on SDL3, which its Zig package builds from source
-/// (build.zig.zon). `zig build gui` installs it; the default install does not, until it is
-/// complete. The tests and `check` need the SDL headers only, not the library.
+/// (build.zig.zon). `zig build gui -Dgui` installs it; the default install does not, until it is
+/// complete. SDL is a lazy package: only `-Dgui` fetches it, so the server and the TUI build
+/// without it, and `check` and the tests cover the GUI with `-Dgui` only. The tests and
+/// `check` need the SDL headers only, not the library.
 fn add_gui(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -388,9 +395,23 @@ fn add_gui(
     check: *std.Build.Step,
     modules: UiModules,
 ) void {
+    const gui_text = "Build and install ymir, the GUI (with -Dgui; the native target only for now)";
+    const gui_step = b.step("gui", gui_text);
+    const run_step = b.step("run_gui", "Run ymir, the GUI (with -Dgui; arguments after --)");
+    const option_text = "Fetch SDL3 and build ymir, the GUI, with its check and tests";
+    const wanted = b.option(bool, "gui", option_text) orelse false;
+    if (!wanted) {
+        const fail = b.addFail("ymir (the GUI) needs SDL3, which only -Dgui fetches: " ++
+            "zig build gui -Dgui");
+        gui_step.dependOn(&fail.step);
+        run_step.dependOn(&fail.step);
+        return;
+    }
     // The headers do not depend on the target, so they come from a configure for the host: a
     // configure for another target needs more (an SDK path for macOS, the Linux headers package).
-    const sdl_host = b.dependency("sdl", .{ .target = b.graph.host, .optimize = optimize });
+    // Null: the build fetches SDL and configures again.
+    const sdl_options = .{ .target = b.graph.host, .optimize = optimize };
+    const sdl_host = b.lazyDependency("sdl", sdl_options) orelse return;
     const sdl_header = b.addTranslateC(.{
         .root_source_file = b.path("ui/gui/sdl.h"),
         .target = target,
@@ -409,7 +430,9 @@ fn add_gui(
         },
     });
     // The tests use the SDL types and constants only: no window, and no SDL library to link.
-    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gui, .filters = test_filters })).step);
+    ui_test.dependOn(
+        &b.addRunArtifact(b.addTest(.{ .root_module = gui, .filters = test_filters })).step,
+    );
     check.dependOn(&b.addTest(.{ .root_module = gui }).step);
     const main_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("ui/gui/main.zig"),
@@ -426,10 +449,10 @@ fn add_gui(
     };
     // The check emits no binary, so it links nothing (it does not wait for the SDL build) and
     // works for every target.
-    check.dependOn(&b.addExecutable(.{ .name = "ymir", .root_module = b.createModule(main_options) }).step);
+    check.dependOn(
+        &b.addExecutable(.{ .name = "ymir", .root_module = b.createModule(main_options) }).step,
+    );
 
-    const gui_step = b.step("gui", "Build and install ymir, the GUI (the native target only for now)");
-    const run_step = b.step("run_gui", "Run ymir, the GUI (arguments after --)");
     if (!target.query.isNative()) {
         const fail = b.addFail("ymir (the GUI) builds for the native target only for now: " ++
             "drop -Dtarget, or use `zig build check` for a type check");
@@ -442,7 +465,10 @@ fn add_gui(
     const exe = b.addExecutable(.{ .name = "ymir", .root_module = main });
     gui_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     // The licence of SDL (zlib) goes with the binary.
-    const licence = b.addInstallFile(sdl_host.path("LICENSE.txt"), "share/licenses/ymir/SDL-LICENSE.txt");
+    const licence = b.addInstallFile(
+        sdl_host.path("LICENSE.txt"),
+        "share/licenses/ymir/SDL-LICENSE.txt",
+    );
     gui_step.dependOn(&licence.step);
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();

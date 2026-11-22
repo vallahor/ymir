@@ -68,7 +68,11 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
     return options;
 }
 
-fn fail(err_out: *std.Io.Writer, comptime format: []const u8, args: anytype) std.Io.Writer.Error!u8 {
+fn fail(
+    err_out: *std.Io.Writer,
+    comptime format: []const u8,
+    args: anytype,
+) std.Io.Writer.Error!u8 {
     try err_out.print(format, args);
     try err_out.flush();
     return 2;
@@ -86,12 +90,24 @@ fn gallery(gpa: std.mem.Allocator, io: std.Io, frames_max: ?u32) !void {
 
 /// The app screen until the window closes. It connects to the host of the state folder, or
 /// starts one that serves `folder`.
-fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, folder: []const u8, frames_max: ?u32) !u8 {
+fn app_screen(
+    init: std.process.Init,
+    err_out: *std.Io.Writer,
+    folder: []const u8,
+    frames_max: ?u32,
+) !u8 {
     const gpa = init.gpa;
     const io = init.io;
     var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
-    const socket_path = discover.default_socket_path(&socket_buffer, init.environ_map) catch |err| switch (err) {
-        error.NoStateFolder => return fail(err_out, "ymir: no state folder: set HOME or YMIR_STATE_DIR\n", .{}),
+    const socket_path = discover.default_socket_path(
+        &socket_buffer,
+        init.environ_map,
+    ) catch |err| switch (err) {
+        error.NoStateFolder => return fail(
+            err_out,
+            "ymir: no state folder: set HOME or YMIR_STATE_DIR\n",
+            .{},
+        ),
         error.NoSpaceLeft => return fail(err_out, "ymir: the host socket path is too long\n", .{}),
     };
     var folder_buffer: [PATH_BYTES_MAX]u8 = undefined;
@@ -110,9 +126,17 @@ fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, folder: []const u
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const hello = try client.handshake(arena_state.allocator());
-    const host = hello.host orelse return fail(err_out, "ymir: the server at {s} is not a host\n", .{socket_path});
+    const host = hello.host orelse return fail(
+        err_out,
+        "ymir: the server at {s} is not a host\n",
+        .{socket_path},
+    );
     const project_ref = discover.project_of(io, host.projects, project_folder) orelse
-        return fail(err_out, "ymir: the host at {s} serves no project at {s}\n", .{ socket_path, project_folder });
+        return fail(
+            err_out,
+            "ymir: the host at {s} serves no project at {s}\n",
+            .{ socket_path, project_folder },
+        );
     const project = try init.arena.allocator().dupe(u8, project_ref.id);
     var app: App = .init(gpa);
     defer app.deinit();
