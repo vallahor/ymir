@@ -11,6 +11,8 @@ pub const markdown = @import("markdown.zig");
 pub const link = @import("link.zig");
 pub const composer = @import("composer.zig");
 pub const grammar_card = @import("grammar_card.zig");
+pub const diff_view = @import("diff_view.zig");
+pub const toasts = @import("toasts.zig");
 
 pub const App = app.App;
 pub const frame = app.frame;
@@ -34,4 +36,6 @@ test {
     _ = @import("grammar_card_test.zig");
     _ = @import("frame_layout.zig");
     _ = @import("title_strip.zig");
+    _ = @import("diff_view.zig");
+    _ = @import("toasts.zig");
 }

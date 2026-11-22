@@ -7,6 +7,7 @@ const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const timeline_view = @import("timeline_view.zig");
+const toasts_file = @import("toasts.zig");
 
 const wire = ymir_client.wire;
 const testing = std.testing;
@@ -994,4 +995,230 @@ test "app timeline: wide characters, combining marks and a long word wrap at a c
     const calls = measure.calls;
     try view.build(gpa, &timeline, layout);
     try testing.expectEqual(calls, measure.calls);
+}
+
+/// The app frame with the right pane's files: four files, 238 added lines.
+fn diff_app(app: *App) !void {
+    try frame_app(app);
+    try app.diff.load(&.{
+        .{ .path = "ui/app/diff_view.zig", .add = 142 },
+        .{ .path = "ui/app/toasts.zig", .add = 61 },
+        .{ .path = "docs/gui-parity.md", .add = 23 },
+        .{ .path = "build.zig", .add = 12 },
+    }, "main", "main");
+}
+
+test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    app.toasts.observe_disk(15 << 30);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const card = try box_of(ctx, "right_card");
+    // The strip: the Diff tab, `+` beside it, the expand button at the right end.
+    const strip = try box_of(ctx, "panel_tabs");
+    try testing.expectEqual(32, strip.height);
+    try testing.expectEqual(card.x, strip.x);
+    const tab = try box_of(ctx, "panel_tab");
+    const close = try box_of(ctx, "tab_close");
+    const plus = try box_of(ctx, "surf_plus");
+    const max = try box_of(ctx, "panel_max");
+    try testing.expectEqual(25, tab.height);
+    try testing.expect(close.x > tab.x and close.x + close.width < tab.x + tab.width);
+    try testing.expect(plus.x > tab.x + tab.width);
+    try testing.expectEqual(24, max.width);
+    try testing.expectEqual(strip.x + strip.width - 2, max.x + max.width);
+    // The toolbar: source, head → base, the totals, then the icon buttons in this order on
+    // one line.
+    const toolbar = try box_of(ctx, "diff_toolbar");
+    try testing.expectEqual(34, toolbar.height);
+    try testing.expectEqual(strip.y + strip.height, toolbar.y);
+    const order = [_][]const u8{
+        "source",  "head",  "base", "diff_counts", "refresh", "all",
+        "stacked", "split", "wrap", "ws",          "tree",
+    };
+    var last_x: f32 = toolbar.x;
+    for (order) |tag| {
+        const box = try box_of(ctx, tag);
+        try testing.expect(box.x >= last_x);
+        try testing.expectApproxEqAbs(toolbar.y + toolbar.height / 2, box.y + box.height / 2, 1);
+        last_x = box.x + box.width;
+    }
+    try testing.expectEqual(24, (try box_of(ctx, "wrap")).width);
+    // The file rows under the toolbar, one per file.
+    const first = try box_of(ctx, "file_0");
+    try testing.expectEqual(toolbar.y + toolbar.height, first.y);
+    try testing.expectEqual(32, first.height);
+    try testing.expectEqual(first.y + 32, (try box_of(ctx, "file_1")).y);
+    try testing.expect(ctx.find_tag("file_3") != null);
+    try testing.expect(ctx.find_tag("file_4") == null);
+    // The disk toast at the bottom right of the frame.
+    const toast = try box_of(ctx, "toast");
+    try testing.expectEqual(380, toast.width);
+    try testing.expectEqual(36, toast.height);
+    try testing.expectEqual(1400 - 16, toast.x + toast.width);
+    try testing.expectEqual(900 - 16, toast.y + toast.height);
+    try expect_golden("right_pane_pixels.txt", t.recorded());
+}
+
+test "app right pane: the terminal form at 150 columns" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    app.toasts.push_error("model not found: foo", 0);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(150, 16));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(45, (try box_of(ctx, "right_card")).width);
+    try testing.expectEqual(1, (try box_of(ctx, "diff_toolbar")).height);
+    try testing.expectEqual(1, (try box_of(ctx, "file_0")).height);
+    try expect_golden("right_pane_cells.txt", t.recorded());
+}
+
+test "app right pane: a row's buttons copy its path and toggle its section" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "copy_1");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqualStrings("ui/app/toasts.zig", t.clipboard_text());
+    try testing.expectEqual(1, app.diff.copied.?);
+    // The section stays open: the copy button took the click.
+    try testing.expect(app.diff.files[1].open);
+    // The check goes back to the copy icon after a while.
+    t.clock_ms += 2000;
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(null, app.diff.copied);
+    // Design gap: the file's own tab comes with the surfaces; Open changes nothing yet.
+    try t.click_tag(ctx, "open_1");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.diff.files[1].open);
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+    // A click on the row closes its section; the toolbar then still collapses all.
+    try t.click_tag(ctx, "file_1");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.diff.files[1].open);
+    try t.click_tag(ctx, "all");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.diff.any_open());
+    try t.click_tag(ctx, "all");
+    _ = try t.settle(ctx, &app);
+    for (app.diff.files[0..app.diff.count]) |file| try testing.expect(file.open);
+}
+
+test "app right pane: the toolbar toggles, the file tree and the tab's buttons" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.diff.wrap);
+    try t.click_tag(ctx, "wrap");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.diff.wrap);
+    try t.click_tag(ctx, "split");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.diff.split);
+    try t.click_tag(ctx, "stacked");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.diff.split);
+    try t.click_tag(ctx, "ws");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.diff.whitespace);
+    try testing.expect(ctx.find_tag("files_tree") == null);
+    try t.click_tag(ctx, "tree");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("files_tree") != null);
+    // The expand button: the pane covers the frame and the strip offers the way back.
+    try t.click_tag(ctx, "panel_max");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("center_card") == null);
+    try testing.expect(ctx.find_tag("sidebar_card") == null);
+    try testing.expectEqual(1396, (try box_of(ctx, "right_card")).width);
+    try testing.expect(ctx.find_tag("panel_max") == null);
+    try t.click_tag(ctx, "panel_restore");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("center_card") != null);
+    // Shift+Escape expands it and gives the place back; Escape gives it back.
+    try t.press_key(.escape, .{ .shift = true });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.panel_maxed);
+    try t.press_key(.escape, .{ .shift = true });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.panel_maxed);
+    try t.press_key(.escape, .{ .shift = true });
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(!app.panel_maxed);
+    // The tab's ✕ hides the pane, as Cmd+D does.
+    try t.click_tag(ctx, "tab_close");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("right_card") == null);
+    try testing.expect(app.panels.hidden.get(.right));
+}
+
+test "app right pane: design gaps: refresh, `+`, the source button and the disk toast's button change nothing" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    app.toasts.observe_disk(15 << 30);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    // Design gap: refresh needs a wire diff, `+` needs the other surfaces, the source menu
+    // needs the other sources, "See what takes it" needs the storage view.
+    for ([_][]const u8{ "refresh", "surf_plus", "source", "toast_button" }) |tag| {
+        try t.click_tag(ctx, tag);
+        _ = try t.settle(ctx, &app);
+    }
+    try testing.expectEqual(4, app.diff.count);
+    try testing.expect(app.diff.any_open());
+    try testing.expect(!app.diff.tree);
+    try testing.expect(!app.panel_maxed);
+    try testing.expectEqual(1, app.toasts.count);
+    try testing.expect(ctx.find_tag("diff_list") != null);
+}
+
+test "app toasts: Copy, then Copied; the ✕ closes; the time runs out" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    app.toasts.push_error("model not found: foo", t.clock_ms);
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "toast_button");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqualStrings("model not found: foo", t.clipboard_text());
+    try testing.expect(app.toasts.items()[0].copied);
+    try t.click_tag(ctx, "toast_x");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(0, app.toasts.count);
+    try testing.expect(ctx.find_tag("toast") == null);
+    app.toasts.push_error("second failure", t.clock_ms);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("toast") != null);
+    t.clock_ms += toasts_file.ERROR_MS;
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(0, app.toasts.count);
+    try testing.expect(ctx.find_tag("toast") == null);
 }

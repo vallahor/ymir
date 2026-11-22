@@ -128,6 +128,42 @@ test "gui font: the UI symbols no face has draw as shapes, never another letter"
     try std.testing.expect(full.area.height > full.area.width);
 }
 
+test "gui font: the toolbar icons no face has draw as shapes inside their cell" {
+    const fonts: Fonts = try .init();
+    var atlas: Atlas = try .init(gpa);
+    defer atlas.deinit(gpa);
+    const icons = [_]struct { []const u8, font.Symbol }{
+        .{ "⤢", .expand },
+        .{ "↻", .refresh },
+        .{ "⊟", .collapse_all },
+        .{ "⊞", .expand_all },
+        .{ "☰", .stacked },
+        .{ "◫", .split },
+        .{ "↩", .wrap },
+        .{ "⊢", .tree },
+        .{ "⧉", .copy },
+        .{ "▯", .file },
+    };
+    for (icons) |icon| {
+        const codepoint, _ = font.decode(icon[0]);
+        const glyph = fonts.glyph(.sans, codepoint);
+        try std.testing.expectEqual(font.Glyph{ .symbol = icon[1] }, glyph);
+        const entry = atlas.glyph(&fonts, glyph, 28);
+        try std.testing.expect(!entry.area.is_empty());
+        try std.testing.expect(inside(entry.area));
+        // The cell, plus the stroke and one pixel of edge on each side.
+        const cell_max: u16 = @intFromFloat(@ceil(fonts.cell(28)));
+        try std.testing.expect(entry.area.width <= cell_max + 6);
+    }
+    // The refresh ring is closed on its left side.
+    const ring = atlas.glyph(&fonts, .{ .symbol = .refresh }, 28);
+    var left: u32 = 0;
+    for (0..ring.area.width / 3) |column| {
+        left = @max(left, coverage_at(&atlas, ring.area, @intCast(column), ring.area.height / 2));
+    }
+    try std.testing.expect(left > 128);
+}
+
 test "gui font: format characters and variation selectors have no glyph and no width" {
     const fonts: Fonts = try .init();
     const sized = fonts.sized(.ui, 1);
