@@ -195,14 +195,12 @@ fn add_ui(
 /// Clay (layout) from its C source, pinned by its build.zig.zon hash. Its licence (zlib) goes
 /// with the installed files.
 fn link_clay(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
-    // The archive keeps its top folder.
-    const source_dir = "clay-e6cc36941ab2af5d81107617039d6f527a1c660b";
     const source = b.dependency("clay", .{});
     const library = c_library(b, target, "clay");
-    library.root_module.addIncludePath(source.path(source_dir));
+    library.root_module.addIncludePath(source.path("."));
     library.root_module.addCSourceFile(.{ .file = b.path("ui/ymui/clay.c"), .flags = &.{"-std=c11"} });
     module.linkLibrary(library);
-    const licence = b.addInstallFile(source.path(source_dir ++ "/LICENSE.md"), "share/licenses/clay/LICENSE.md");
+    const licence = b.addInstallFile(source.path("LICENSE.md"), "share/licenses/clay/LICENSE.md");
     b.getInstallStep().dependOn(&licence.step);
 }
 
