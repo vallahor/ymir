@@ -69,8 +69,9 @@ pub const ANSI_16 = [16]Rgba{
     rgb(92, 92, 255),   rgb(255, 0, 255), rgb(0, 255, 255), rgb(255, 255, 255),
 };
 
-/// The terminal's default color (SGR 39 and 49).
-const TERMINAL_DEFAULT: Rgba = .{};
+/// The terminal's default color (SGR 39 and 49). Alpha 1, not 0: the layout keeps a fill of
+/// this color, so a popup still covers what is under it.
+const TERMINAL_DEFAULT: Rgba = .{ .a = 1 };
 
 pub const PRESETS: std.EnumArray(ThemeId, Preset) = .init(.{
     .terminal = TERMINAL,
