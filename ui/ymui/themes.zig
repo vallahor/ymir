@@ -38,6 +38,11 @@ pub const ThemeId = enum(u8) {
     solarized_light,
     github_dark,
     github_light,
+    tokyo_night,
+    tokyo_night_storm,
+    tokyo_night_day,
+    gruvbox_dark,
+    gruvbox_light,
 };
 
 /// A dark theme has light text on a dark canvas; a light theme the reverse.
@@ -110,6 +115,11 @@ pub const PRESETS: std.EnumArray(ThemeId, Preset) = presets: {
         .solarized_light = solarized(SOLARIZED_LIGHT, "Solarized Light", .light),
         .github_dark = github(GITHUB_DARK, "GitHub Dark", .dark),
         .github_light = github(GITHUB_LIGHT, "GitHub Light", .light),
+        .tokyo_night = tokyo_night(TOKYO_NIGHT_NIGHT, "Tokyo Night", .dark),
+        .tokyo_night_storm = tokyo_night(TOKYO_NIGHT_STORM, "Tokyo Night Storm", .dark),
+        .tokyo_night_day = tokyo_night(TOKYO_NIGHT_DAY, "Tokyo Night Day", .light),
+        .gruvbox_dark = gruvbox(GRUVBOX_DARK, "Gruvbox Dark", .dark),
+        .gruvbox_light = gruvbox(GRUVBOX_LIGHT, "Gruvbox Light", .light),
     });
 };
 
@@ -201,9 +211,21 @@ const TERMINAL: Preset = .{
         .plain = TERMINAL_DEFAULT,
         .keyword = ANSI_16[5],
         .keyword_control = ANSI_16[5],
+        .keyword_import = ANSI_16[5],
+        .type = ANSI_16[3],
+        .function = ANSI_16[4],
+        .constant = ANSI_16[3],
+        .constant_builtin = ANSI_16[3],
         .string = ANSI_16[2],
+        .string_escape = ANSI_16[6],
         .number = ANSI_16[3],
+        .boolean = ANSI_16[3],
         .comment = ANSI_16[8],
+        .punctuation = TERMINAL_DEFAULT,
+        .punct_bracket = TERMINAL_DEFAULT,
+        .variable_builtin = ANSI_16[6],
+        .property = TERMINAL_DEFAULT,
+        .attribute = ANSI_16[6],
     }),
 };
 
@@ -241,18 +263,31 @@ const TARGINO: Preset = .{
     }),
     .code = .init(.{
         .none = .{},
-        .plain = hex("#a98d92"), // nvim Normal
+        .plain = hex("#a98d92"), // nvim Normal, @variable
         .keyword = hex("#a1495c"), // nvim @keyword
         .keyword_control = hex("#794966"), // nvim @keyword.return, .conditional, .repeat
+        .keyword_import = hex("#96674e"), // nvim @keyword.import
+        .type = hex("#806292"), // nvim @type
+        .function = hex("#c58d5d"), // nvim @function, @function.call, @function.builtin
+        .constant = hex("#a8899c"), // nvim @constant
+        .constant_builtin = hex("#9b668f"), // nvim @constant.builtin, @function.macro
         .string = hex("#b16d8a"), // nvim @string
+        .string_escape = hex("#794966"), // nvim @string.escape
         .number = hex("#d16d8a"), // nvim @number
+        .boolean = hex("#d16d8a"), // nvim @boolean
         .comment = hex("#445544"), // nvim @comment
+        .punctuation = hex("#794966"), // nvim @punctuation.delimiter, @operator
+        .punct_bracket = hex("#95667c"), // nvim @punctuation.bracket
+        .variable_builtin = hex("#806292"), // nvim @variable.builtin
+        .property = hex("#926c83"), // nvim @property, @variable.member
+        .attribute = hex("#a8899c"), // nvim @attribute
     }),
 };
 
 /// The colors of one Catppuccin flavor, by their names in palette.json.
 pub const CatppuccinPalette = struct {
     rosewater: Rgba,
+    pink: Rgba,
     mauve: Rgba,
     red: Rgba,
     peach: Rgba,
@@ -275,6 +310,7 @@ pub const CatppuccinPalette = struct {
 /// 07d02aa110ef9eb7e7427afca5c73ba9cf7f8ebd/palette.json (v1.8.0), the four flavors.
 const CATPPUCCIN_MOCHA: CatppuccinPalette = .{
     .rosewater = hex("#f5e0dc"),
+    .pink = hex("#f5c2e7"),
     .mauve = hex("#cba6f7"),
     .red = hex("#f38ba8"),
     .peach = hex("#fab387"),
@@ -295,6 +331,7 @@ const CATPPUCCIN_MOCHA: CatppuccinPalette = .{
 
 const CATPPUCCIN_MACCHIATO: CatppuccinPalette = .{
     .rosewater = hex("#f4dbd6"),
+    .pink = hex("#f5bde6"),
     .mauve = hex("#c6a0f6"),
     .red = hex("#ed8796"),
     .peach = hex("#f5a97f"),
@@ -315,6 +352,7 @@ const CATPPUCCIN_MACCHIATO: CatppuccinPalette = .{
 
 const CATPPUCCIN_FRAPPE: CatppuccinPalette = .{
     .rosewater = hex("#f2d5cf"),
+    .pink = hex("#f4b8e4"),
     .mauve = hex("#ca9ee6"),
     .red = hex("#e78284"),
     .peach = hex("#ef9f76"),
@@ -335,6 +373,7 @@ const CATPPUCCIN_FRAPPE: CatppuccinPalette = .{
 
 const CATPPUCCIN_LATTE: CatppuccinPalette = .{
     .rosewater = hex("#dc8a78"),
+    .pink = hex("#ea76cb"),
     .mauve = hex("#8839ef"),
     .red = hex("#d20f39"),
     .peach = hex("#fe640b"),
@@ -358,8 +397,10 @@ const CATPPUCCIN_LATTE: CatppuccinPalette = .{
 /// inactive border `overlay0`, the body text `text`, labels `subtext0`, links `blue`, the
 /// active border `lavender`, the cursor `rosewater`, success `green`, warnings `yellow`,
 /// errors `red`, the selection `overlay2` at 25 % (the guide: 20 to 30 %), the scrim
-/// `crust`. The code: keywords `mauve`, strings `green`, numbers and constants `peach`, types
-/// `yellow`, functions `blue`, comments and punctuation `overlay2`. The guide has no value for
+/// `crust`. The code: keywords `mauve`, strings `green`, escape sequences `pink`, numbers,
+/// booleans and constants `peach`, types and attributes `yellow`, functions `blue`, builtins
+/// `red`, properties `lavender`, comments, punctuation and brackets `overlay2`, the rest
+/// `text`. The guide has no value for
 /// the hover fill, the selected text of an input and the diff fills: they are `overlay2` at
 /// 10 % (below the selection, so the two stay apart in Latte too), `overlay2` at 40 %, and
 /// `green` and `red` at 15 %.
@@ -394,9 +435,21 @@ fn catppuccin(palette: CatppuccinPalette, name: []const u8, tone: Tone) Preset {
             .plain = palette.text,
             .keyword = palette.mauve,
             .keyword_control = palette.mauve,
+            .keyword_import = palette.mauve,
+            .type = palette.yellow,
+            .function = palette.blue,
+            .constant = palette.peach,
+            .constant_builtin = palette.peach,
             .string = palette.green,
+            .string_escape = palette.pink,
             .number = palette.peach,
+            .boolean = palette.peach,
             .comment = palette.overlay2,
+            .punctuation = palette.overlay2,
+            .punct_bracket = palette.overlay2,
+            .variable_builtin = palette.red,
+            .property = palette.lavender,
+            .attribute = palette.yellow,
         }),
     };
 }
@@ -481,8 +534,10 @@ const ROSE_PINE_DAWN: RosePinePalette = .{
 /// success and additions `foam` (groups.git_add), the selection `iris` at 15 % (Visual), the
 /// hover `highlight_low`, the selected text of an input `highlight_med`, the diff fills
 /// `foam` and `love` at 20 % (DiffAdd, DiffDelete). The code: keywords and control keywords
-/// `pine`, types `foam`, functions `rose`, strings, numbers and constants `gold`, comments and
-/// punctuation `subtle`. The sources have no focus ring or strong text: they are `rose` and
+/// `pine`, types and properties `foam`, functions and booleans `rose`, strings, numbers and
+/// constants `gold`, escape sequences `pine`, builtin constants and variables `love`,
+/// attributes `iris`, comments, punctuation and brackets `subtle`, the rest `text`. The
+/// sources have no focus ring or strong text: they are `rose` and
 /// `text`; the scrim is `base`, dimmed.
 fn rose_pine(palette: RosePinePalette, name: []const u8, tone: Tone) Preset {
     return .{
@@ -515,9 +570,21 @@ fn rose_pine(palette: RosePinePalette, name: []const u8, tone: Tone) Preset {
             .plain = palette.text,
             .keyword = palette.pine,
             .keyword_control = palette.pine,
+            .keyword_import = palette.pine,
+            .type = palette.foam,
+            .function = palette.rose,
+            .constant = palette.gold,
+            .constant_builtin = palette.love,
             .string = palette.gold,
+            .string_escape = palette.pine,
             .number = palette.gold,
+            .boolean = palette.rose,
             .comment = palette.subtle,
+            .punctuation = palette.subtle,
+            .punct_bracket = palette.subtle,
+            .variable_builtin = palette.love,
+            .property = palette.foam,
+            .attribute = palette.iris,
         }),
     };
 }
@@ -528,8 +595,11 @@ fn rose_pine(palette: RosePinePalette, name: []const u8, tone: Tone) Preset {
 /// bars, `nord2` the selection and line highlight, `nord3` comments and disabled elements,
 /// `nord4` the text, variables and constants, `nord6` the brightest text, `nord7` types,
 /// `nord8` the accent, primary UI elements and functions, `nord9` keywords, operators and
-/// punctuation, `nord11` errors and deletions, `nord13` warnings, `nord14` strings, success
-/// and additions, `nord15` numbers. Nord has no color for dim text that `nord0` keeps
+/// punctuation, `nord11` errors and deletions, `nord12` annotations and decorators
+/// (attributes), `nord13` warnings and escape characters, `nord14` strings, success and
+/// additions, `nord15` numbers. Booleans, builtin constants and `self` are keywords
+/// (`nord9`); brackets and properties are text (`nord4`). Nord has no color for dim text that
+/// `nord0` keeps
 /// readable (`nord3` is too dark): it is `nord4` at 60 % over `nord0`. The hover is `nord1`,
 /// the selected text of an input `nord3`, the diff fills `nord14` and `nord11` at 15 %, the
 /// scrim `nord0`, dimmed.
@@ -540,9 +610,11 @@ const NORD: Preset = nord: {
     const nord3 = hex("#4c566a");
     const nord4 = hex("#d8dee9");
     const nord6 = hex("#eceff4");
+    const nord7 = hex("#8fbcbb");
     const nord8 = hex("#88c0d0");
     const nord9 = hex("#81a1c1");
     const nord11 = hex("#bf616a");
+    const nord12 = hex("#d08770");
     const nord13 = hex("#ebcb8b");
     const nord14 = hex("#a3be8c");
     const nord15 = hex("#b48ead");
@@ -576,9 +648,21 @@ const NORD: Preset = nord: {
             .plain = nord4,
             .keyword = nord9,
             .keyword_control = nord9,
+            .keyword_import = nord9,
+            .type = nord7,
+            .function = nord8,
+            .constant = nord4,
+            .constant_builtin = nord9,
             .string = nord14,
+            .string_escape = nord13,
             .number = nord15,
+            .boolean = nord9,
             .comment = nord3,
+            .punctuation = nord9,
+            .punct_bracket = nord4,
+            .variable_builtin = nord9,
+            .property = nord4,
+            .attribute = nord12,
         }),
     };
 };
@@ -593,8 +677,9 @@ const NORD: Preset = nord: {
 /// (list.activeSelectionBackground), the hover LineHighlight #44475A75 over BG, 46 %
 /// (list.hoverBackground), the diff fills GREEN at 0x20 and RED at 0x50 over BG, 13 % and
 /// 31 % (diffEditor.insertedTextBackground, removedTextBackground), the strong text WHITE.
-/// The code: keywords, storage and operators PINK, types CYAN, functions GREEN, strings
-/// YELLOW, numbers and constants PURPLE, comments COMMENT. The source has no success color and
+/// The code: keywords, storage, operators and escape sequences PINK, types CYAN, functions and
+/// attributes (decorators) GREEN, strings YELLOW, numbers, booleans, constants and `this`
+/// PURPLE, comments COMMENT, brackets and properties FG. The source has no success color and
 /// no selected text of an input apart from the selection: they are GREEN and COMMENT at 50 %
 /// over BG. The scrim is BGDarker, dimmed.
 const DRACULA: Preset = dracula: {
@@ -642,9 +727,21 @@ const DRACULA: Preset = dracula: {
             .plain = fg,
             .keyword = pink,
             .keyword_control = pink,
+            .keyword_import = pink,
+            .type = cyan,
+            .function = green,
+            .constant = purple,
+            .constant_builtin = purple,
             .string = yellow,
+            .string_escape = pink,
             .number = purple,
+            .boolean = purple,
             .comment = comment,
+            .punctuation = pink,
+            .punct_bracket = fg,
+            .variable_builtin = purple,
+            .property = fg,
+            .attribute = green,
         }),
     };
 };
@@ -657,8 +754,10 @@ const DRACULA: Preset = dracula: {
 /// diag.error, success diag.ok, warnings diag.warning, the selection ui.bg_visual, the
 /// selected text of an input ui.bg_search, the hover ui.bg_p2, the diff fills diff.add and
 /// diff.delete, the scrim ui.float.bg. The code: keywords syn.keyword, control keywords
-/// syn.statement, types syn.type, functions syn.fun, strings syn.string, numbers syn.number,
-/// constants syn.constant, comments syn.comment, punctuation syn.punct. The theme has no
+/// syn.statement, imports syn.preproc, types syn.type, functions syn.fun, strings
+/// syn.string, escape sequences syn.regex, numbers syn.number, booleans and constants
+/// syn.constant, builtin variables syn.special2, properties syn.identifier, attributes
+/// syn.constant, comments syn.comment, punctuation and brackets syn.punct. The theme has no
 /// strong text apart from ui.fg: it is ui.fg.
 const KANAGAWA_WAVE: Preset = kanagawa: {
     const sumi_ink0 = hex("#16161d");
@@ -679,8 +778,14 @@ const KANAGAWA_WAVE: Preset = kanagawa: {
     const oni_violet = hex("#957fb8");
     const crystal_blue = hex("#7e9cd8");
     const spring_violet1 = hex("#938aa9");
+    const spring_violet2 = hex("#9cabca");
+    const wave_aqua2 = hex("#7aa89f");
+    const wave_red = hex("#e46876");
+    const carp_yellow = hex("#e6c384");
+    const boat_yellow2 = hex("#c0a36e");
     const spring_green = hex("#98bb6c");
     const sakura_pink = hex("#d27e99");
+    const surimi_orange = hex("#ffa066");
     break :kanagawa .{
         .name = "Kanagawa Wave",
         .tone = .dark,
@@ -711,9 +816,21 @@ const KANAGAWA_WAVE: Preset = kanagawa: {
             .plain = fuji_white,
             .keyword = oni_violet,
             .keyword_control = oni_violet,
+            .keyword_import = wave_red,
+            .type = wave_aqua2,
+            .function = crystal_blue,
+            .constant = surimi_orange,
+            .constant_builtin = surimi_orange,
             .string = spring_green,
+            .string_escape = boat_yellow2,
             .number = sakura_pink,
+            .boolean = surimi_orange,
             .comment = fuji_gray,
+            .punctuation = spring_violet2,
+            .punct_bracket = spring_violet2,
+            .variable_builtin = wave_red,
+            .property = carp_yellow,
+            .attribute = surimi_orange,
         }),
     };
 };
@@ -727,8 +844,10 @@ const KANAGAWA_WAVE: Preset = kanagawa: {
 /// (WarningMsg), success green, the selection bg_visual (Visual), the selected text of an
 /// input bg3, the hover bg1 (CursorLine), the diff fills bg_green and bg_red (DiffAdd,
 /// DiffDelete), the scrim bg_dim. The code: keywords and control keywords red (Keyword,
-/// Conditional), types yellow, functions and strings green, numbers purple, constants aqua,
-/// comments grey1, punctuation orange (Operator). The strong text is fg.
+/// Conditional), imports, numbers, booleans, builtin constants, builtin variables and
+/// attributes purple (Include, Number, Boolean), types and escape sequences yellow
+/// (SpecialChar), functions and strings green, constants aqua, properties blue, comments
+/// grey1, punctuation orange (Operator), brackets fg. The strong text is fg.
 const EVERFOREST_DARK: Preset = everforest: {
     const bg_dim = hex("#232a2e");
     const bg0 = hex("#2d353b");
@@ -741,8 +860,10 @@ const EVERFOREST_DARK: Preset = everforest: {
     const bg_green = hex("#425047");
     const fg = hex("#d3c6aa");
     const red = hex("#e67e80");
+    const orange = hex("#e69875");
     const yellow = hex("#dbbc7f");
     const green = hex("#a7c080");
+    const aqua = hex("#83c092");
     const blue = hex("#7fbbb3");
     const purple = hex("#d699b6");
     const grey0 = hex("#7a8478");
@@ -777,9 +898,21 @@ const EVERFOREST_DARK: Preset = everforest: {
             .plain = fg,
             .keyword = red,
             .keyword_control = red,
+            .keyword_import = purple,
+            .type = yellow,
+            .function = green,
+            .constant = aqua,
+            .constant_builtin = purple,
             .string = green,
+            .string_escape = yellow,
             .number = purple,
+            .boolean = purple,
             .comment = grey1,
+            .punctuation = orange,
+            .punct_bracket = fg,
+            .variable_builtin = purple,
+            .property = blue,
+            .attribute = purple,
         }),
     };
 };
@@ -791,8 +924,11 @@ const EVERFOREST_DARK: Preset = everforest: {
 /// foreground, the faint text comment_grey (Folded), the accent and the focus ring blue
 /// (PmenuSel), errors red, warnings yellow, success green, the selection visual_grey
 /// (Visual), the hover cursor_grey (CursorLine), the scrim black. The code: keywords,
-/// control keywords and operators purple, types yellow, functions blue, strings green,
-/// numbers dark_yellow, constants cyan, comments comment_grey. The theme has no dim text that
+/// control keywords and operators purple, imports and functions blue (Include, Function),
+/// types and attributes yellow, strings green, numbers, booleans, builtin constants and escape
+/// sequences dark_yellow (Number, Boolean, SpecialChar), constants cyan, builtin variables and
+/// properties red (Identifier), comments comment_grey, brackets foreground. The theme has no
+/// dim text that
 /// the canvas keeps readable (comment_grey is too dark): it is foreground at 70 % over
 /// background. Its diff fills are full colors with black text: the fills here are green and
 /// red at 15 %, the selected text of an input blue at 25 %. The strong text is foreground.
@@ -803,6 +939,7 @@ const ONE_DARK: Preset = one_dark: {
     const dark_yellow = hex("#d19a66");
     const blue = hex("#61afef");
     const purple = hex("#c678dd");
+    const cyan = hex("#56b6c2");
     const black = hex("#282c34");
     const foreground = hex("#abb2bf");
     const background = hex("#282c34");
@@ -841,9 +978,21 @@ const ONE_DARK: Preset = one_dark: {
             .plain = foreground,
             .keyword = purple,
             .keyword_control = purple,
+            .keyword_import = blue,
+            .type = yellow,
+            .function = blue,
+            .constant = cyan,
+            .constant_builtin = dark_yellow,
             .string = green,
+            .string_escape = dark_yellow,
             .number = dark_yellow,
+            .boolean = dark_yellow,
             .comment = comment_grey,
+            .punctuation = purple,
+            .punct_bracket = foreground,
+            .variable_builtin = red,
+            .property = red,
+            .attribute = yellow,
         }),
     };
 };
@@ -871,6 +1020,7 @@ const SOLARIZED_BASE1 = hex("#93a1a1");
 const SOLARIZED_BASE2 = hex("#eee8d5");
 const SOLARIZED_BASE3 = hex("#fdf6e3");
 const SOLARIZED_YELLOW = hex("#b58900");
+const SOLARIZED_ORANGE = hex("#cb4b16");
 const SOLARIZED_RED = hex("#dc322f");
 const SOLARIZED_BLUE = hex("#268bd2");
 const SOLARIZED_CYAN = hex("#2aa198");
@@ -908,9 +1058,11 @@ const SOLARIZED_LIGHT: SolarizedBase = .{
 /// text, and `rebase2` the strong text. The accent is blue (Identifier), the focus ring cyan,
 /// errors red, warnings yellow, success green. The README has no fill for the selected text
 /// of an input or for the diff: they are blue at 25 %, and green and red at 15 %. The code:
-/// keywords, control keywords and operators green (Statement), types yellow (Type), functions
-/// blue (Identifier), strings, numbers and constants cyan (Constant), comments `rebase01`, the
-/// rest `rebase0` (Normal). The scrim is `rebase03`, dimmed.
+/// keywords, control keywords and operators green (Statement), imports and attributes orange
+/// (PreProc), types yellow (Type), functions, builtin variables and properties blue
+/// (Identifier), strings, numbers, booleans and constants cyan (Constant), escape sequences red
+/// (Special), comments `rebase01`, brackets and the rest `rebase0` (Normal). The scrim is
+/// `rebase03`, dimmed.
 fn solarized(base: SolarizedBase, name: []const u8, tone: Tone) Preset {
     return .{
         .name = name,
@@ -942,9 +1094,21 @@ fn solarized(base: SolarizedBase, name: []const u8, tone: Tone) Preset {
             .plain = base.rebase0,
             .keyword = SOLARIZED_GREEN,
             .keyword_control = SOLARIZED_GREEN,
+            .keyword_import = SOLARIZED_ORANGE,
+            .type = SOLARIZED_YELLOW,
+            .function = SOLARIZED_BLUE,
+            .constant = SOLARIZED_CYAN,
+            .constant_builtin = SOLARIZED_CYAN,
             .string = SOLARIZED_CYAN,
+            .string_escape = SOLARIZED_RED,
             .number = SOLARIZED_CYAN,
+            .boolean = SOLARIZED_CYAN,
             .comment = base.rebase01,
+            .punctuation = SOLARIZED_GREEN,
+            .punct_bracket = base.rebase0,
+            .variable_builtin = SOLARIZED_BLUE,
+            .property = SOLARIZED_BLUE,
+            .attribute = SOLARIZED_ORANGE,
         }),
     };
 }
@@ -1044,8 +1208,10 @@ const GITHUB_LIGHT: GitHubPalette = .{
 /// numbers), the hover spec.bg3 (the cursor line), the selection spec.sel0 (`accent.fg` over
 /// the canvas), the diff fills spec.diff.add and .delete, errors, warnings and success
 /// spec.diag (`danger.fg`, `attention.fg`) and `success.fg`. The code is spec.syntax:
-/// keywords and control keywords `keyword`, types `variable`, functions `entity`, strings
-/// `string`, numbers, constants and operators `constant`, comments `comment`. The spec has
+/// keywords, control keywords and imports `keyword`, types `variable`, functions and
+/// attributes `entity`, strings `string`, numbers, booleans, constants, escape sequences,
+/// operators, `this` and properties `constant`, comments `comment`, brackets `fg.default`.
+/// The spec has
 /// no panel, raised, border, focus, faint, strong or scrim color: they are `canvas.inset`,
 /// `canvas.subtle`, `border.default`, `accent.fg`, `fg.disabled`, `fg.default` and
 /// `canvas.backdrop`; the selected text of an input is `accent.fg` at 50 %. A blend of the
@@ -1082,9 +1248,324 @@ fn github(palette: GitHubPalette, name: []const u8, tone: Tone) Preset {
             .plain = palette.fg_default,
             .keyword = palette.syntax_keyword,
             .keyword_control = palette.syntax_keyword,
+            .keyword_import = palette.syntax_keyword,
+            .type = palette.syntax_variable,
+            .function = palette.syntax_entity,
+            .constant = palette.syntax_constant,
+            .constant_builtin = palette.syntax_constant,
             .string = palette.syntax_string,
+            .string_escape = palette.syntax_constant,
             .number = palette.syntax_constant,
+            .boolean = palette.syntax_constant,
             .comment = palette.syntax_comment,
+            .punctuation = palette.syntax_constant,
+            .punct_bracket = palette.fg_default,
+            .variable_builtin = palette.syntax_constant,
+            .property = palette.syntax_constant,
+            .attribute = palette.syntax_entity,
+        }),
+    };
+}
+
+/// The colors of a Tokyo Night style that the rule below reads, by their names in the source.
+pub const TokyoNightPalette = struct {
+    bg: Rgba,
+    bg_dark: Rgba,
+    bg_highlight: Rgba,
+    bg_visual: Rgba,
+    bg_search: Rgba,
+    black: Rgba,
+    blue: Rgba,
+    blue1: Rgba,
+    blue5: Rgba,
+    comment: Rgba,
+    cyan: Rgba,
+    fg: Rgba,
+    fg_dark: Rgba,
+    fg_gutter: Rgba,
+    green: Rgba,
+    green1: Rgba,
+    magenta: Rgba,
+    orange: Rgba,
+    purple: Rgba,
+    red: Rgba,
+    @"error": Rgba,
+    warning: Rgba,
+    diff_add: Rgba,
+    diff_delete: Rgba,
+};
+
+/// Tokyo Night (Apache-2.0): https://github.com/folke/tokyonight.nvim/blob/
+/// cdc07ac78467a233fd62c493de29a17e0cf2b2b6/extras/lua/tokyonight_night.lua, the `colors`
+/// table with the computed values (`diff`, `bg_visual`, `black`, `error`).
+const TOKYO_NIGHT_NIGHT: TokyoNightPalette = .{
+    .bg = hex("#1a1b26"),
+    .bg_dark = hex("#16161e"),
+    .bg_highlight = hex("#292e42"),
+    .bg_visual = hex("#283457"),
+    .bg_search = hex("#3d59a1"),
+    .black = hex("#15161e"),
+    .blue = hex("#7aa2f7"),
+    .blue1 = hex("#2ac3de"),
+    .blue5 = hex("#89ddff"),
+    .comment = hex("#565f89"),
+    .cyan = hex("#7dcfff"),
+    .fg = hex("#c0caf5"),
+    .fg_dark = hex("#a9b1d6"),
+    .fg_gutter = hex("#3b4261"),
+    .green = hex("#9ece6a"),
+    .green1 = hex("#73daca"),
+    .magenta = hex("#bb9af7"),
+    .orange = hex("#ff9e64"),
+    .purple = hex("#9d7cd8"),
+    .red = hex("#f7768e"),
+    .@"error" = hex("#db4b4b"),
+    .warning = hex("#e0af68"),
+    .diff_add = hex("#243e4a"),
+    .diff_delete = hex("#4a272f"),
+};
+
+/// Tokyo Night Storm: the same repository and commit, extras/lua/tokyonight_storm.lua.
+const TOKYO_NIGHT_STORM: TokyoNightPalette = .{
+    .bg = hex("#24283b"),
+    .bg_dark = hex("#1f2335"),
+    .bg_highlight = hex("#292e42"),
+    .bg_visual = hex("#2e3c64"),
+    .bg_search = hex("#3d59a1"),
+    .black = hex("#1d202f"),
+    .blue = hex("#7aa2f7"),
+    .blue1 = hex("#2ac3de"),
+    .blue5 = hex("#89ddff"),
+    .comment = hex("#565f89"),
+    .cyan = hex("#7dcfff"),
+    .fg = hex("#c0caf5"),
+    .fg_dark = hex("#a9b1d6"),
+    .fg_gutter = hex("#3b4261"),
+    .green = hex("#9ece6a"),
+    .green1 = hex("#73daca"),
+    .magenta = hex("#bb9af7"),
+    .orange = hex("#ff9e64"),
+    .purple = hex("#9d7cd8"),
+    .red = hex("#f7768e"),
+    .@"error" = hex("#db4b4b"),
+    .warning = hex("#e0af68"),
+    .diff_add = hex("#2b485a"),
+    .diff_delete = hex("#52313f"),
+};
+
+/// Tokyo Night Day: the same repository and commit, extras/lua/tokyonight_day.lua (the source
+/// computes Day from Night; the file holds the result).
+const TOKYO_NIGHT_DAY: TokyoNightPalette = .{
+    .bg = hex("#e1e2e7"),
+    .bg_dark = hex("#d0d5e3"),
+    .bg_highlight = hex("#c4c8da"),
+    .bg_visual = hex("#b7c1e3"),
+    .bg_search = hex("#7890dd"),
+    .black = hex("#b4b5b9"),
+    .blue = hex("#2e7de9"),
+    .blue1 = hex("#188092"),
+    .blue5 = hex("#006a83"),
+    .comment = hex("#848cb5"),
+    .cyan = hex("#007197"),
+    .fg = hex("#3760bf"),
+    .fg_dark = hex("#6172b0"),
+    .fg_gutter = hex("#a8aecb"),
+    .green = hex("#587539"),
+    .green1 = hex("#387068"),
+    .magenta = hex("#9854f1"),
+    .orange = hex("#b15c00"),
+    .purple = hex("#7847bd"),
+    .red = hex("#f52a65"),
+    .@"error" = hex("#c64343"),
+    .warning = hex("#8c6c3e"),
+    .diff_add = hex("#b7ced5"),
+    .diff_delete = hex("#dababe"),
+};
+
+/// The Tokyo Night rule, from its highlight groups (the `highlights` table of the same files):
+/// the canvas is bg (Normal), panels and raised elements bg_dark and bg_highlight (StatusLine,
+/// Pmenu, CursorLine), the text fg, the dim text fg_dark, the faint text comment, the accent
+/// blue (Title), the focus ring blue1 (FloatBorder), errors `error`, warnings `warning`,
+/// success green, the selection bg_visual (Visual), the selected text of an input bg_search
+/// (Search), the diff fills diff.add and diff.delete, the hover bg_highlight, the scrim black.
+/// The source's border is black, which the canvas hides: the border here is fg_gutter
+/// (LineNr). The code: keywords purple (@keyword), control keywords magenta (Conditional, which
+/// is Statement), imports and attributes cyan (Include and PreProc), types and builtin
+/// constants blue1 (Type, Special), functions blue, constants, numbers and booleans orange
+/// (Constant), strings green, escape sequences magenta, comments comment, delimiters and
+/// operators blue5, brackets fg_dark, builtin variables red, properties green1, the rest fg.
+fn tokyo_night(palette: TokyoNightPalette, name: []const u8, tone: Tone) Preset {
+    return .{
+        .name = name,
+        .tone = tone,
+        .colors = .init(.{
+            .none = .{},
+            .background = palette.bg,
+            .surface = palette.bg_dark,
+            .raised = palette.bg_highlight,
+            .border = palette.fg_gutter,
+            .text = palette.fg,
+            .muted = palette.fg_dark,
+            .accent = palette.blue,
+            .focus = palette.blue1,
+            .danger = palette.@"error",
+            .success = palette.green,
+            .warning = palette.warning,
+            .selection = palette.bg_visual,
+            .text_selection = palette.bg_search,
+            .diff_add = palette.diff_add,
+            .diff_remove = palette.diff_delete,
+            .hover = palette.bg_highlight,
+            .strong = palette.fg,
+            .faint = palette.comment,
+            .scrim = with_alpha(palette.black, 0xa0),
+        }),
+        .code = .init(.{
+            .none = .{},
+            .plain = palette.fg,
+            .keyword = palette.purple,
+            .keyword_control = palette.magenta,
+            .keyword_import = palette.cyan,
+            .type = palette.blue1,
+            .function = palette.blue,
+            .constant = palette.orange,
+            .constant_builtin = palette.blue1,
+            .string = palette.green,
+            .string_escape = palette.magenta,
+            .number = palette.orange,
+            .boolean = palette.orange,
+            .comment = palette.comment,
+            .punctuation = palette.blue5,
+            .punct_bracket = palette.fg_dark,
+            .variable_builtin = palette.red,
+            .property = palette.green1,
+            .attribute = palette.cyan,
+        }),
+    };
+}
+
+/// The colors of a Gruvbox mode after its choice of tones (`s:bg0` to `s:orange`), at medium
+/// contrast.
+pub const GruvboxPalette = struct {
+    bg0: Rgba,
+    bg1: Rgba,
+    bg2: Rgba,
+    bg3: Rgba,
+    gray: Rgba,
+    fg0: Rgba,
+    fg1: Rgba,
+    fg4: Rgba,
+    red: Rgba,
+    green: Rgba,
+    yellow: Rgba,
+    blue: Rgba,
+    purple: Rgba,
+    aqua: Rgba,
+    orange: Rgba,
+    /// dark0_hard: the darkest tone, for the scrim.
+    shade: Rgba,
+};
+
+/// Gruvbox (MIT): https://github.com/gruvbox-community/gruvbox/blob/
+/// 180ad85971343df68be3422a5630fa84e45a9ab2/colors/gruvbox.vim, the palette (`s:Color`) and
+/// the dark tones (`if s:is_dark`): bg0 dark0, fg1 light1, the bright colors.
+const GRUVBOX_DARK: GruvboxPalette = .{
+    .bg0 = hex("#282828"),
+    .bg1 = hex("#3c3836"),
+    .bg2 = hex("#504945"),
+    .bg3 = hex("#665c54"),
+    .gray = hex("#928374"),
+    .fg0 = hex("#fbf1c7"),
+    .fg1 = hex("#ebdbb2"),
+    .fg4 = hex("#a89984"),
+    .red = hex("#fb4934"),
+    .green = hex("#b8bb26"),
+    .yellow = hex("#fabd2f"),
+    .blue = hex("#83a598"),
+    .purple = hex("#d3869b"),
+    .aqua = hex("#8ec07c"),
+    .orange = hex("#fe8019"),
+    .shade = hex("#1d2021"),
+};
+
+/// Gruvbox light: the same file, the light tones: bg0 light0, fg1 dark1, the faded colors.
+const GRUVBOX_LIGHT: GruvboxPalette = .{
+    .bg0 = hex("#fbf1c7"),
+    .bg1 = hex("#ebdbb2"),
+    .bg2 = hex("#d5c4a1"),
+    .bg3 = hex("#bdae93"),
+    .gray = hex("#928374"),
+    .fg0 = hex("#282828"),
+    .fg1 = hex("#3c3836"),
+    .fg4 = hex("#7c6f64"),
+    .red = hex("#9d0006"),
+    .green = hex("#79740e"),
+    .yellow = hex("#b57614"),
+    .blue = hex("#076678"),
+    .purple = hex("#8f3f71"),
+    .aqua = hex("#427b58"),
+    .orange = hex("#af3a03"),
+    .shade = hex("#1d2021"),
+};
+
+/// The Gruvbox rule, from the highlight groups of colors/gruvbox.vim: the canvas is bg0
+/// (Normal), panels bg1 (CursorLine, Folded), raised elements bg2 (Pmenu), the border bg3
+/// (VertSplit), the text fg1, the dim text fg4, the faint text gray (Comment), the strong
+/// text fg0, the accent and the focus ring blue (PmenuSel), errors red, warnings yellow,
+/// success green, the hover bg1. Its Visual is bg3 in reverse video and its diff and search
+/// groups are full colors in reverse video: the selection here is bg3, the diff fills green
+/// and red at 20 %, the selected text of an input blue at 40 %, the scrim dark0_hard. The code:
+/// keywords and control keywords red (Keyword, Conditional), imports, attributes and
+/// properties aqua (Include, PreProc, Field), types yellow, functions and strings green,
+/// constants, numbers and booleans purple, escape sequences and builtin variables orange
+/// (Special), comments gray, delimiters and brackets blue (Punctuation), the rest fg1
+/// (Identifier).
+fn gruvbox(palette: GruvboxPalette, name: []const u8, tone: Tone) Preset {
+    return .{
+        .name = name,
+        .tone = tone,
+        .colors = .init(.{
+            .none = .{},
+            .background = palette.bg0,
+            .surface = palette.bg1,
+            .raised = palette.bg2,
+            .border = palette.bg3,
+            .text = palette.fg1,
+            .muted = palette.fg4,
+            .accent = palette.blue,
+            .focus = palette.blue,
+            .danger = palette.red,
+            .success = palette.green,
+            .warning = palette.yellow,
+            .selection = palette.bg3,
+            .text_selection = mix(palette.bg0, palette.blue, 40),
+            .diff_add = mix(palette.bg0, palette.green, 20),
+            .diff_remove = mix(palette.bg0, palette.red, 20),
+            .hover = palette.bg1,
+            .strong = palette.fg0,
+            .faint = palette.gray,
+            .scrim = with_alpha(palette.shade, 0xa0),
+        }),
+        .code = .init(.{
+            .none = .{},
+            .plain = palette.fg1,
+            .keyword = palette.red,
+            .keyword_control = palette.red,
+            .keyword_import = palette.aqua,
+            .type = palette.yellow,
+            .function = palette.green,
+            .constant = palette.purple,
+            .constant_builtin = palette.purple,
+            .string = palette.green,
+            .string_escape = palette.orange,
+            .number = palette.purple,
+            .boolean = palette.purple,
+            .comment = palette.gray,
+            .punctuation = palette.blue,
+            .punct_bracket = palette.blue,
+            .variable_builtin = palette.orange,
+            .property = palette.aqua,
+            .attribute = palette.aqua,
         }),
     };
 }

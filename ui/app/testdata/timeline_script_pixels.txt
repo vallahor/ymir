@@ -24,31 +24,34 @@ scissor_start 224,0 576x360
 text 224,0 8x16 role=ui color=muted "›" icon=chevron_right
 text 236,0 8x16 role=ui color=success "✓"
 text 248,0 64x16 role=bold color=text "codemode"
-text 248,20 176x16 role=mono color=faint "-- rename in two files"
-text 248,40 40x16 role=mono color=accent "local"
-text 288,40 80x16 role=mono color=text " paths = {"
-text 368,40 56x16 role=mono color=success "\"a.zig\""
+text 248,20 176x16 role=mono color=text "-- rename in two files" code=comment
+text 248,40 40x16 role=mono color=text "local" code=keyword
+text 288,40 72x16 role=mono color=text " paths = "
+text 360,40 8x16 role=mono color=text "{" code=punct_bracket
+text 368,40 56x16 role=mono color=text "\"a.zig\"" code=string
 text 424,40 16x16 role=mono color=text ", "
-text 440,40 56x16 role=mono color=success "'b.zig'"
-text 496,40 8x16 role=mono color=text "}"
-text 248,60 24x16 role=mono color=accent "for"
+text 440,40 56x16 role=mono color=text "'b.zig'" code=string
+text 496,40 8x16 role=mono color=text "}" code=punct_bracket
+text 248,60 24x16 role=mono color=text "for" code=keyword_control
 text 272,60 40x16 role=mono color=text " i = "
-text 312,60 8x16 role=mono color=warning "1"
+text 312,60 8x16 role=mono color=text "1" code=number
 text 320,60 72x16 role=mono color=text ", #paths "
-text 392,60 16x16 role=mono color=accent "do"
-text 248,80 320x16 role=mono color=text "  tools.edit{path = paths[i], oldText = "
-text 568,80 24x16 role=mono color=success "\"x\""
+text 392,60 16x16 role=mono color=text "do" code=keyword_control
+text 248,80 64x16 role=mono color=text "  tools."
+text 312,80 32x16 role=mono color=text "edit" code=function
+text 344,80 224x16 role=mono color=text "{path = paths[i], oldText = "
+text 568,80 24x16 role=mono color=text "\"x\"" code=string
 text 592,80 96x16 role=mono color=text ", newText = "
-text 688,80 24x16 role=mono color=success "[[y"
-text 248,100 24x16 role=mono color=success "z]]"
+text 688,80 24x16 role=mono color=text "[[y" code=string
+text 248,100 24x16 role=mono color=text "z]]" code=string
 text 272,100 8x16 role=mono color=text "}"
-text 248,120 24x16 role=mono color=accent "end"
-text 248,140 104x16 role=mono color=faint "--[==[ a long"
-text 248,160 96x16 role=mono color=faint "comment ]==]"
-text 344,160 56x16 role=mono color=accent " return"
-text 400,160 40x16 role=mono color=warning " 0x1F"
+text 248,120 24x16 role=mono color=text "end" code=keyword
+text 248,140 104x16 role=mono color=text "--[==[ a long" code=comment
+text 248,160 96x16 role=mono color=text "comment ]==]" code=comment
+text 344,160 56x16 role=mono color=text " return" code=keyword_control
+text 400,160 40x16 role=mono color=text " 0x1F" code=number
 text 440,160 24x16 role=mono color=text " + "
-text 464,160 40x16 role=mono color=warning "2.5e3"
+text 464,160 40x16 role=mono color=text "2.5e3" code=number
 text 244,180 104x16 role=mono color=faint "… 1 more line"
 text 244,200 8x16 role=ui color=muted "›" icon=chevron_right
 text 256,200 8x16 role=ui color=success "✓"

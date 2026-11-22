@@ -23,6 +23,8 @@ package and its licence, and its table `NOT_LINKED` gives the reason for each pa
 | tree-sitter-php | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
 | tree-sitter-yaml | tree-sitter-grammars, pinned commit | ymir-server | MIT | `LICENSE` of the package |
 | tree-sitter-zig | crate 1.1.2 | ymir-server | MIT | `licenses/tree-sitter-zig-LICENSE` (the crate has no licence file) |
+| highlights.scm of each built-in grammar | `queries/highlights.scm` of the grammar's package above, at its pinned version | ymir-server, embedded (server/src/syntax/grammars.zig) | the licence of its grammar package (MIT) | the licence file of the grammar package, as above |
+| highlights.scm of the downloadable grammars (tree-sitter-c, -python, -javascript, -json) | the pinned commit and sha256 of each file in `DOWNLOADS` of server/src/syntax/grammars.zig | not shipped: ymir-server downloads it into `~/.ymir/grammars/<id>/<version>/queries/` with its grammar | MIT | `LICENSE` of each tree-sitter repository |
 | SQLite | amalgamation 3.51.0 | ymir-server on Linux and Windows (macOS uses the system library) | public domain | none: the source says the author disclaims copyright |
 | clay | pinned commit | ymir-tui, ymir (the GUI) | zlib | `LICENSE.md` of the package |
 | ghostty (the `ghostty-vt` module) | 1.4.1-dev, pinned commit | ymir-tui; ymir-server on macOS and Linux (the script library's `pty.spawn`) | MIT | `LICENSE` of the package |
@@ -44,6 +46,8 @@ package and its licence, and its table `NOT_LINKED` gives the reason for each pa
 | One Dark palette (the colors in `ui/ymui/themes.zig`) | https://github.com/joshdick/onedark.vim/blob/47bec7a6196a843dad195d2666c3ac84c6e80c78/autoload/onedark.vim | ymir-tui, ymir (the GUI) | MIT | `licenses/onedark-vim-LICENSE` |
 | Solarized palette (the dark and light colors in `ui/ymui/themes.zig`) | https://github.com/altercation/solarized/blob/62f656a02f93c5190a8753159e34b385588d5ff3/README.md | ymir-tui, ymir (the GUI) | MIT | `licenses/solarized-LICENSE` |
 | GitHub palette (the Dark Default and Light Default colors in `ui/ymui/themes.zig`) | https://github.com/projekt0n/github-nvim-theme/blob/c106c9472154d6b2c74b74565616b877ae8ed31d/lua/github-theme/palette/github_dark_default.lua and `github_light_default.lua` | ymir-tui, ymir (the GUI) | MIT | `licenses/github-nvim-theme-LICENSE` |
+| Tokyo Night palette (the Night, Storm and Day colors in `ui/ymui/themes.zig`) | https://github.com/folke/tokyonight.nvim/blob/cdc07ac78467a233fd62c493de29a17e0cf2b2b6/extras/lua/tokyonight_night.lua, `tokyonight_storm.lua` and `tokyonight_day.lua` | ymir-tui, ymir (the GUI) | Apache-2.0 (the repository has no NOTICE file) | `licenses/tokyonight-nvim-LICENSE` |
+| Gruvbox palette (the dark and light colors in `ui/ymui/themes.zig`) | https://github.com/gruvbox-community/gruvbox/blob/180ad85971343df68be3422a5630fa84e45a9ab2/colors/gruvbox.vim | ymir-tui, ymir (the GUI) | MIT | `licenses/gruvbox-LICENSE` |
 
 A release has ymir-server and ymir-tui (ymir-server only on Windows). `tools/release.lua --gui` also ships ymir,
 the GUI, and puts the licences of clay, SDL, stb_truetype, Source Sans 3 and Source Code Pro into the release's

@@ -181,10 +181,10 @@ pub const Highlighter = struct {
         if (language.len == 0 or language.len > buffer.len) return null;
         const lower = std.ascii.lowerString(&buffer, language);
         const ALIASES = std.StaticStringMap([]const u8).initComptime(.{
-            .{ "c++", "cpp" },      .{ "c#", "cs" },        .{ "golang", "go" },
-            .{ "python3", "py" },   .{ "node", "js" },      .{ "luau", "lua" },
-            .{ "javascript", "js" }, .{ "python", "py" },   .{ "csharp", "cs" },
-            .{ "ruby", "rb" },      .{ "rust", "rs" },      .{ "yaml", "yml" },
+            .{ "c++", "cpp" },       .{ "c#", "cs" },     .{ "golang", "go" },
+            .{ "python3", "py" },    .{ "node", "js" },   .{ "luau", "lua" },
+            .{ "javascript", "js" }, .{ "python", "py" }, .{ "csharp", "cs" },
+            .{ "ruby", "rb" },       .{ "rust", "rs" },   .{ "yaml", "yml" },
         });
         const name = ALIASES.get(lower) orelse lower;
         if (grammars.known_of_id(name)) |known| return highlighter.grammar_of_extension(grammars.extensions_of(known)[0]);

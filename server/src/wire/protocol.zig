@@ -274,8 +274,8 @@ pub const ToolCallData = struct {
     @"x-ymir/nested": Raw = .{},
     @"x-ymir/highlight": []const Highlight = &.{},
     pub const omit_empty = .{
-        "output",         "result",         "x-ymir/pending", "x-ymir/call_id",
-        "x-ymir/no_id",   "x-ymir/message", "x-ymir/nested",  "x-ymir/highlight",
+        "output",       "result",         "x-ymir/pending", "x-ymir/call_id",
+        "x-ymir/no_id", "x-ymir/message", "x-ymir/nested",  "x-ymir/highlight",
     };
 };
 

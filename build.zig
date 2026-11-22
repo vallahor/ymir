@@ -578,6 +578,8 @@ const THEME_LICENSES = [_][]const u8{
     "onedark-vim-LICENSE",
     "solarized-LICENSE",
     "github-nvim-theme-LICENSE",
+    "tokyonight-nvim-LICENSE",
+    "gruvbox-LICENSE",
 };
 
 /// The fixture paths of `test_options`: binaries and libraries the tests start or load.
