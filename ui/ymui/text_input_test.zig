@@ -17,6 +17,7 @@ const testing = std.testing;
 const gpa = testing.allocator;
 
 const Field = struct {
+    wrap_width: ?f32 = null,
     buffer: *text_input.TextBuffer,
     undo: ?*text_input.Undo = null,
     word_scope: ?text_edit.WordScope = null,
@@ -27,6 +28,8 @@ const Field = struct {
             .tag = "field",
             .multiline = true,
             .lines = 3,
+            .embedded = screen.wrap_width != null,
+            .wrap_width = screen.wrap_width,
             .focus = true,
             .undo = screen.undo,
             .word_scope = screen.word_scope,
@@ -36,6 +39,7 @@ const Field = struct {
 };
 
 const Harness = struct {
+    wrap_width: ?f32 = null,
     ctx: *Context,
     t: Testing,
     bytes: [128]u8 = undefined,
@@ -70,6 +74,7 @@ const Harness = struct {
             .undo = &harness.undo,
             .word_scope = harness.word_scope,
             .chips = harness.chips,
+            .wrap_width = harness.wrap_width,
         };
     }
 
@@ -273,6 +278,47 @@ test "ymui text keys: in a word scope Alt and Super step code words" {
     try harness.start(text, 3);
     try harness.key(.backspace, 0, .{ .alt = true });
     try harness.expect_marked("| @src/mainLoop.zig");
+}
+
+test "ymui text wrap: the viewport, pointer and vertical keys use pixel rows; undo keeps bytes" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    harness.t.frame_metrics = .pixels(.{ .width = 200, .height = 100 }, 1);
+    harness.wrap_width = 24; // Three letters at 8 pixels each, three rows in view.
+    try harness.start("abcdefghijk", 11);
+    var frame = try renderer.run_frame(harness.ctx, &harness.t, harness.screen());
+    const field = harness.ctx.box_of(harness.ctx.focus).?;
+    try testing.expectEqual(field.x + 16, frame.extras.caret.?.box.x);
+    try testing.expectEqual(field.y + 32, frame.extras.caret.?.box.y);
+    // "def" is the first visible row. A click after its last letter stays on this row.
+    try harness.t.click(.{ .x = field.x + 25, .y = field.y + 5 });
+    frame = try renderer.run_frame(harness.ctx, &harness.t, harness.screen());
+    try testing.expectEqual(field.x + 24, frame.extras.caret.?.box.x);
+    try testing.expectEqual(field.y, frame.extras.caret.?.box.y);
+    try harness.key(.down, 0, .{});
+    try harness.expect_marked("abcdefghi|jk");
+    try harness.key(.codepoint, 'z', .{ .ctrl = true });
+    try testing.expectEqualStrings("abcdefghijk", harness.buffer.text());
+    try harness.key(.codepoint, 'z', .{ .ctrl = true, .shift = true });
+    try testing.expectEqualStrings("abcdefghi|jk", harness.buffer.text());
+}
+
+test "ymui text wrap: desired rows include whitespace, graphemes and empty hard lines, up to the cap" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    const ctx = harness.ctx;
+    try context.begin(ctx, .{
+        .metrics = harness.t.metrics(),
+        .measure = .of(&harness.t),
+        .events = harness.t.events(),
+    });
+    const count = text_input.desired_line_count;
+    try testing.expectEqual(1, count(ctx, "", .ui, 1, 8));
+    try testing.expectEqual(0, count(ctx, "", .ui, 1, 0));
+    try testing.expectEqual(3, count(ctx, "ab   \n", .ui, 3, 8));
+    try testing.expectEqual(2, count(ctx, "ab   \n", .ui, 3, 2));
+    try testing.expectEqual(3, count(ctx, "a👩‍💻b", .ui, 0, 8));
+    _ = try context.end(ctx);
 }
 
 const TOKEN = "[paste #1]";
