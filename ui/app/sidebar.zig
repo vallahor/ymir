@@ -37,17 +37,6 @@ const TEXT_BYTES_MAX = app_file.TITLE_BYTES_MAX + "…".len;
 /// The bytes of a test tag (`session_N`, `project_N`) or of a short number text.
 const TAG_BYTES_MAX = 24;
 
-/// The icons of the sidebar. The window draws them as shapes; a terminal shows the characters.
-const GLYPH_STATUS = "△";
-const GLYPH_EYE = "◉";
-const GLYPH_EYE_OFF = "⊘";
-const GLYPH_OPEN_FOLDER = "⊞";
-const GLYPH_COMPOSE = "✎";
-const GLYPH_PIN = "⌖";
-const GLYPH_FOLDER = "▱";
-const GLYPH_GEAR = "⚙";
-const GLYPH_DOT = "●";
-
 /// The line height of the pixel metrics at the ui scale 1: the metrics give the scale by it.
 const PIXEL_LINE: f32 = 20;
 
@@ -480,7 +469,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     });
     try space(ctx, @src(), sizes.row_left);
     const color: ColorToken = if (hit.hovered) .strong else .muted;
-    const search: Icon = .search;
+    const search: Icon = .oct_search;
     _ = try ymui.label(ctx, @src(), search.glyph(), .{
         .color = color,
         .icon = search,
@@ -488,15 +477,15 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     });
     _ = try ymui.label(ctx, @src(), "Search", .{ .color = color, .wrap = .none });
     ymui.box_end(ctx);
-    const eye = if (app.side.active_only) GLYPH_EYE_OFF else GLYPH_EYE;
+    const eye: Icon = if (app.side.active_only) .eye_off else .eye;
     if (try icon_button(ctx, @src(), eye, sizes.search, "side_active_only")) {
         app.side.active_only = !app.side.active_only;
         app.side.first = 0;
         ctx.refresh(@src());
     }
     // Opening another folder needs a host call that does not exist yet: the button only shows.
-    _ = try icon_button(ctx, @src(), GLYPH_OPEN_FOLDER, sizes.search, "side_open_folder");
-    if (try icon_button(ctx, @src(), GLYPH_COMPOSE, sizes.search, "side_new_session")) {
+    _ = try icon_button(ctx, @src(), .folder_plus, sizes.search, "side_open_folder");
+    if (try icon_button(ctx, @src(), .square_pen, sizes.search, "side_new_session")) {
         app.intent = .create;
         app.focus = .composer;
     }
@@ -512,7 +501,7 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
         .align_y = .center,
     });
     const button = @min(sizes.foot, sizes.search);
-    if (try icon_button(ctx, @src(), GLYPH_GEAR, button, "side_settings")) {
+    if (try icon_button(ctx, @src(), .oct_gear, button, "side_settings")) {
         app.palette.open_settings();
         ctx.refresh(@src());
     }
@@ -636,7 +625,7 @@ fn draw_line(app: *App, ctx: *Context, sizes: Sizes, item: Item, frame: Frame) E
                 .align_y = .center,
             });
             try space(ctx, @src(), sizes.row_left);
-            _ = try ymui.label(ctx, @src(), GLYPH_PIN, .{ .color = .faint, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), Icon.oct_pin.glyph(), .{ .icon = .oct_pin, .color = .faint, .wrap = .none });
             _ = try ymui.label(ctx, @src(), "Pinned", .{
                 .role = .small,
                 .color = .muted,
@@ -675,7 +664,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     });
     try space(ctx, @src(), sizes.row_left);
     const folder_color: ColorToken = if (hit.hovered) .text else .muted;
-    _ = try ymui.label(ctx, @src(), GLYPH_FOLDER, .{ .color = folder_color, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), Icon.oct_folder.glyph(), .{ .icon = .oct_folder, .color = folder_color, .wrap = .none });
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .grow,
         .gap = .md,
@@ -699,7 +688,8 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     ymui.row_end(ctx);
     if (head.folded) {
         if (head.status != .idle) {
-            _ = try ymui.label(ctx, @src(), GLYPH_DOT, .{
+            _ = try ymui.label(ctx, @src(), Icon.circle_dot.glyph(), .{
+                .icon = .circle_dot,
                 .role = .small,
                 .color = status_color(head.status),
                 .wrap = .none,
@@ -715,7 +705,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
             });
         }
     }
-    const chevron: Icon = if (head.folded) .chevron_right else .chevron_down;
+    const chevron: Icon = if (head.folded) .oct_chevron_right else .oct_chevron_down;
     _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
         .color = .faint,
         .icon = chevron,
@@ -765,14 +755,14 @@ fn draw_session(
     var icon_color = status_color(status);
     if (status == .idle and hit.hovered) icon_color = .muted;
     if (current and status != .interrupted) icon_color = .focus;
-    _ = try ymui.label(ctx, @src(), GLYPH_STATUS, .{ .color = icon_color, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), Icon.pyramid.glyph(), .{ .icon = .pyramid, .color = icon_color, .wrap = .none });
     // The title takes the room the icon, the project and the age leave, with a gap after
     // each box before it and before the age.
     const gap: f32 = @floatFromInt(ctx.metrics.space(.md));
     var gaps: f32 = 2;
     if (left > 0) gaps += 1;
     if (sizes.row_right > 0) gaps += 1;
-    var room = frame.width - left - ctx.text_size(.ui, GLYPH_STATUS).width - gaps * gap -
+    var room = frame.width - left - Icon.pyramid.side(&ctx.metrics) - gaps * gap -
         sizes.age - sizes.row_right;
     var project_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     var project_text: []const u8 = "";
@@ -867,11 +857,11 @@ fn link(ctx: *Context, src: SourceLocation, text: []const u8, tag: []const u8) E
 fn icon_button(
     ctx: *Context,
     src: SourceLocation,
-    glyph: []const u8,
+    icon: Icon,
     size: f32,
     tag: []const u8,
 ) Error!bool {
-    assert(glyph.len > 0);
+    assert(icon != .none);
     const id = try ctx.make_id(src, .none);
     const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
     try ymui.element.box_open(ctx, id, .{
@@ -885,7 +875,7 @@ fn icon_button(
         .align_y = .center,
     });
     const color: ColorToken = if (hit.hovered) .strong else .muted;
-    _ = try ymui.label(ctx, src, glyph, .{ .color = color, .wrap = .none });
+    _ = try ymui.label(ctx, src, icon.glyph(), .{ .icon = icon, .color = color, .wrap = .none });
     ymui.element.box_end(ctx);
     return hit.fired();
 }

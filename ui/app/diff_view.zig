@@ -46,6 +46,7 @@ pub const FileInput = struct {
 
 /// A changed file of the list.
 pub const File = struct {
+    icon: ymui.command.FileIcon,
     path_start: u32,
     path_len: u32,
     add: u32,
@@ -184,6 +185,7 @@ pub const DiffView = struct {
             @memcpy(view.paths[start..][0..file.path.len], file.path);
             view.paths_len += @intCast(file.path.len);
             view.files[index] = .{
+                .icon = .from_path(file.path),
                 .path_start = start,
                 .path_len = @intCast(file.path.len),
                 .add = file.add,
@@ -438,8 +440,8 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32) Error!bool
         .clip_x = true,
     });
     const arrow: Icon = if (file.open) .chevron_down else .chevron_right;
-    try icon_cell(ctx, @src(), arrow, sizes.row_icon, .muted);
-    try icon_cell(ctx, @src(), .file, sizes.row_icon, .muted);
+    try icon_cell(ctx, @src(), arrow, null, sizes.row_icon, .muted);
+    try icon_cell(ctx, @src(), .file, file.icon, sizes.row_icon, .muted);
     const full = view.path(index);
     const cut = std.mem.findScalarLast(u8, full, '/');
     const folder = if (cut) |at| full[0 .. at + 1] else "";
@@ -601,6 +603,7 @@ fn icon_cell(
     ctx: *Context,
     src: SourceLocation,
     icon: Icon,
+    file_icon: ?ymui.command.FileIcon,
     width: f32,
     color: ColorToken,
 ) Error!void {
@@ -609,7 +612,7 @@ fn icon_cell(
         .align_x = icon_align(ctx),
         .align_y = .center,
     });
-    _ = try ymui.label(ctx, src, icon.glyph(), .{ .color = color, .icon = icon, .wrap = .none });
+    _ = try ymui.label(ctx, src, icon.glyph(), .{ .color = color, .icon = icon, .file_icon = file_icon, .wrap = .none });
     ymui.box_end(ctx);
 }
 

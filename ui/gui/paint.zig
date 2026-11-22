@@ -389,6 +389,24 @@ pub fn Painter(comptime Backend: type) type {
             const bytes = frame.bytes(payload.text);
             if (bytes.len == 0 or payload.color.a == 0) return;
             const box = pixel_rect(command.box, p.scale.density);
+            if (data) |item| if (item.icon != .none) {
+                const px: u16 = @intFromFloat(std.math.clamp(@round(item.icon.pixels() *
+                    p.scale.ui * p.scale.density), font.PIXELS_MIN, font.PIXELS_MAX));
+                if (item.file_icon) |file_icon| {
+                    const layers = @import("file_layers.zig");
+                    const span = layers.LAYERS.get(file_icon);
+                    for (span.first..@as(usize, span.first) + span.count) |k| {
+                        const rgba = layers.COLORS[k];
+                        try p.icon_layer(box, .files, layers.FIRST + @as(u21, @intCast(k)), px, .{
+                            .r = @truncate(rgba >> 24),
+                            .g = @truncate(rgba >> 16),
+                            .b = @truncate(rgba >> 8),
+                            .a = @truncate(rgba),
+                        });
+                    }
+                } else try p.icon_layer(box, .lucide, @import("icon.zig").codepoint(item.icon), px, payload.color);
+                return;
+            };
             const sized = fonts.sized(role, p.scale.ui * p.scale.density);
             const box_height: f32 = @floatFromInt(box.height);
             const top = @as(f32, @floatFromInt(box.y)) + (box_height - sized.line) / 2;
@@ -422,6 +440,18 @@ pub fn Painter(comptime Backend: type) type {
                     .height = target.height,
                 }, payload.color);
             }
+        }
+
+        fn icon_layer(p: *P, box: PixelRect, face: font.IconFace, codepoint: u21, px: u16, color: Rgba) Error!void {
+            const entry = p.resources.atlas.icon(p.resources.fonts, face, codepoint, px);
+            if (entry.area.is_empty()) return;
+            try p.upload();
+            try p.backend.image(entry.area, .{
+                .x = box.x + @divFloor(box.width - px, 2) + entry.offset_x,
+                .y = box.y + @divFloor(box.height - px, 2) + entry.offset_y,
+                .width = entry.area.width,
+                .height = entry.area.height,
+            }, color);
         }
 
         /// No images yet: the box shows its color.
