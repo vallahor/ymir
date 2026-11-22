@@ -70,7 +70,7 @@ test "link: an error reply to project/sessions and to session/create is a notice
 
     var app: App = .init(gpa);
     defer app.deinit();
-    try link.start_sessions(&app, &client, arena, "p_1");
+    try link.start_sessions(&app, &client, arena, .{ .id = "p_1" });
     try testing.expectEqual(0, app.session_count());
     try testing.expectEqualStrings("project/sessions failed: project/sessions", app.composer.notice());
 
@@ -84,7 +84,7 @@ test "link: an error reply to project/sessions and to session/create is a notice
 
     // A user action whose call fails: a notice, no error.
     app.intent = .create;
-    try link.perform(&app, &client, arena, "p_1");
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
     try testing.expectEqualStrings("session/create failed: session s_1 is busy", app.composer.notice());
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "session/create failed: session s_1 is busy") != null);
@@ -93,7 +93,7 @@ test "link: an error reply to project/sessions and to session/create is a notice
     peer.close(io);
     peer_open = false;
     app.intent = .create;
-    const lost = link.perform(&app, &client, arena, "p_1");
+    const lost = link.perform(&app, &client, arena, .{ .id = "p_1" });
     try testing.expect(lost == error.Closed or lost == error.NotConnected);
 }
 
@@ -134,11 +134,11 @@ test "link: a host that does not list project/sessions or settings/read gets nei
         "host: ymir-server 0.1.0-dev, build ccc640b3188f; this client: build " ++ ymir_client.client.BUILD_ID,
         app.composer.notice(),
     );
-    try link.start_sessions(&app, &client, arena, "p_1");
+    try link.start_sessions(&app, &client, arena, .{ .id = "p_1" });
     try testing.expectEqual(0, app.session_count());
 
     app.intent = .create;
-    try link.perform(&app, &client, arena, "p_1");
+    try link.perform(&app, &client, arena, .{ .id = "p_1" });
     try testing.expectEqual(1, app.session_count());
     try testing.expectEqualStrings("s_1", app.session_id(0));
     try testing.expectEqualStrings("session/subscribe failed: the session is held by another runner", app.composer.notice());
