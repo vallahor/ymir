@@ -656,7 +656,7 @@ fn app_loop(
         const timeout_ms: ?u32 = if (pending != null) 0 else schedule.timeout_ms(renderer.now_ms());
         if (loop.report) |report| try report.wait(timeout_ms);
         const wake = try renderer.wait(timeout_ms, handles[0..handle_count]);
-        if (loop.report) |report| try report.wake(wake, renderer.wait_events);
+        if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);
         if (wake == .input) schedule.input = true;
     }
 }

@@ -379,7 +379,11 @@ pub const Renderer = struct {
             .atlas = &r.atlas,
             .notdef_drawn = &r.notdef_drawn,
         };
-        const cached = if (r.paint_mode == .full) false else r.repaint(frame, &backend, resources) catch |err| {
+        const cached = if (r.paint_mode == .full) false else r.repaint(
+            frame,
+            &backend,
+            resources,
+        ) catch |err| {
             // Do not commit a partially painted target. Restore the output and blend mode
             // before another frame; a failed replacement clear may have disabled blending.
             r.grid.invalidate();
@@ -997,7 +1001,7 @@ pub fn run(
         const timeout_ms: ?u32 = if (frames_max != null) 0 else schedule.timeout_ms(r.now_ms());
         if (report) |item| try item.wait(timeout_ms);
         const wake = try r.wait(timeout_ms, &.{});
-        if (report) |item| try item.wake(wake, r.wait_events);
+        if (report) |item| try item.wake(wake, r.wait_events, r.presents);
         schedule.input = wake == .input or frames_max != null;
     }
 }
