@@ -321,19 +321,18 @@ const Repair = enum {
 
 /// After a refused add of the run. A stop that ended an earlier add of the run can leave its
 /// worktree (still locked by git, part checked out), a whole worktree that no run recorded,
-/// or its branch. They are the run's own: at its path, on its branch, with no commit that
-/// HEAD does not have. A locked worktree and such a branch are removed; a whole, clean
-/// worktree on the branch is used again. A folder that git does not list at the path, a
-/// worktree of another branch, a branch with commits of its own or one checked out
-/// elsewhere is refused, and stays as it is.
+/// git's entry of a worktree whose folder is gone, or its branch. They are the run's own: at
+/// its path, on its branch, with no commit that HEAD does not have. A locked worktree, a
+/// stale entry and such a branch are removed; a whole, clean worktree on the branch is used
+/// again. A folder that git does not list at the path, a worktree of another branch, a
+/// branch with commits of its own or one checked out elsewhere is refused, and stays as it
+/// is. Only the run's own entry is touched: git's entries of other worktrees stay, also when
+/// their folder is missing now (a drive that is not mounted).
 fn leftover_repair(job: *Job) std.process.RunError!Repair {
     var fixed: std.heap.FixedBufferAllocator = .init(job.memory);
     const scratch = fixed.allocator();
     var ref_buffer: ["refs/heads/".len + BRANCH_PREFIX.len + ID_MAX]u8 = undefined;
     const ref = std.fmt.bufPrint(&ref_buffer, "refs/heads/{s}", .{job.branch}) catch unreachable;
-    // A worktree whose folder is gone leaves only git's entry; prune drops it.
-    _ = try git_run(job.io, scratch, job.root, &.{ "worktree", "prune" }, OUTPUT_MAX);
-    fixed.reset();
     const listed = switch (try git_run(job.io, scratch, job.root, &.{ "worktree", "list", "--porcelain" }, LIST_OUTPUT_MAX)) {
         .succeeded => |stdout| worktree_find(stdout, job.path, ref),
         .failed => return .none,
@@ -341,16 +340,18 @@ fn leftover_repair(job: *Job) std.process.RunError!Repair {
     if (listed.branch_elsewhere) return refuse(job, "the branch {s} is checked out in another worktree", .{job.branch});
     if (listed.found) {
         if (listed.branch != .run and listed.branch != .none) return refuse(job, "the worktree path {s} holds a worktree of another branch", .{job.path});
-        if (!listed.locked) {
+        if (!listed.locked and !listed.prunable) {
             if (listed.branch != .run) return refuse(job, "the worktree path {s} holds a detached worktree", .{job.path});
             // An add that ended but that no run recorded: a clean tree is the run's to use.
             fixed.reset();
             switch (try git_run(job.io, scratch, job.path, &.{ "status", "--porcelain" }, OUTPUT_MAX)) {
                 .succeeded => |stdout| if (std.mem.trim(u8, stdout, " \r\n").len == 0) return .reused,
-                .failed => {},
+                .failed => |stderr| return refuse(job, "git status failed in the worktree {s}: {s}", .{ job.path, first_line(stderr) }),
             }
             return refuse(job, "the worktree {s} of the run's branch has changes", .{job.path});
         }
+        // A locked tree, or git's entry of a tree whose folder is gone: the run's own entry,
+        // removed alone.
         fixed.reset();
         switch (try git_run(job.io, scratch, job.root, &.{ "worktree", "remove", "--force", "--force", job.path }, OUTPUT_MAX)) {
             .succeeded => {},
@@ -387,6 +388,8 @@ const Listed = struct {
     branch: enum { none, run, other } = .none,
     /// git locks a tree while its add runs: a lock that stays means the add did not end.
     locked: bool = false,
+    /// The folder of the tree is gone: only git's entry stays.
+    prunable: bool = false,
     /// A worktree at another path has the run's branch checked out.
     branch_elsewhere: bool = false,
 };
@@ -411,6 +414,8 @@ fn worktree_find(list: []const u8, path: []const u8, ref: []const u8) Listed {
             }
         } else if (at_path and (std.mem.eql(u8, line, "locked") or std.mem.startsWith(u8, line, "locked "))) {
             listed.locked = true;
+        } else if (at_path and (std.mem.eql(u8, line, "prunable") or std.mem.startsWith(u8, line, "prunable "))) {
+            listed.prunable = true;
         }
     }
     return listed;
@@ -925,6 +930,11 @@ test "workers prep: the leftovers of an add that a stop ended are the run's own:
     const tree_e = try std.fs.path.join(gpa, &.{ root, TREES_DIR, "yw_e" });
     defer gpa.free(tree_e);
     try git(io, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_e", tree_e, "HEAD" });
+    // yw_f: the folder of the run's tree is gone; git's entry of it and the branch stay.
+    const tree_f = try std.fs.path.join(gpa, &.{ root, TREES_DIR, "yw_f" });
+    defer gpa.free(tree_f);
+    try git(io, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_f", tree_f, "HEAD" });
+    try tmp.dir.deleteTree(io, TREES_DIR ++ "/yw_f");
 
     var t = try db_module.TestDb.init();
     defer t.deinit();
@@ -939,7 +949,7 @@ test "workers prep: the leftovers of an add that a stop ended are the run's own:
     });
     defer scheduler.deinit();
 
-    const ids = [_][]const u8{ "yw_a", "yw_b", "yw_e" };
+    const ids = [_][]const u8{ "yw_a", "yw_b", "yw_e", "yw_f" };
     for (ids, 0..) |id, i| {
         const index = try scheduler.start(try owned(id));
         try prep.finish(&scheduler, inline_executor.tokens[i]);
@@ -1054,4 +1064,42 @@ test "workers prep: a stop while the repair reads the run's folder keeps the run
     try testing.expectEqual(@as(usize, 1), prep.waiting.items.len);
     var buffer: [16]u8 = undefined;
     try testing.expectEqualStrings("mine", try tmp.dir.readFile(io, TREES_DIR ++ "/yw_c/mine.txt", &buffer));
+}
+
+test "workers prep: the repair keeps git's link to another worktree whose folder is missing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try test_repository(io, root, tmp.dir);
+    // A worktree of the user on a drive that is not mounted now: its folder is missing.
+    const other = try std.fs.path.join(gpa, &.{ root, "other" });
+    defer gpa.free(other);
+    try git(io, root, &.{ "worktree", "add", "-q", "-b", "other", other, "HEAD" });
+    try tmp.dir.rename("other", tmp.dir, "away", io);
+    // The ended add of yw_b left its branch: the next prepare repairs it.
+    try git(io, root, &.{ "branch", "ymir/yw_b" });
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var inline_executor: InlineExecutor = .{};
+    var prep: Prep = try .init(gpa, io, inline_executor.executor(), root, "", 500);
+    defer prep.deinit();
+    var context: u8 = 0;
+    var scheduler: Scheduler = .init(gpa, t.db, fake_clock.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .preparer = prep.preparer(),
+    });
+    defer scheduler.deinit();
+
+    const b = try scheduler.start(try owned("yw_b"));
+    try prep.finish(&scheduler, inline_executor.tokens[0]);
+    try testing.expectEqualStrings("", scheduler.actor.get(b).@"error");
+    try testing.expectEqual(run_module.State.running, scheduler.actor.get(b).state);
+    // The drive is back: git still knows the worktree.
+    try tmp.dir.rename("away", tmp.dir, "other", io);
+    try git(io, other, &.{ "status", "--porcelain" });
 }
