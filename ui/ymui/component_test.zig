@@ -98,7 +98,8 @@ const Semantics = struct {
         _ = try component.icon_button(ctx, @src(), .close, .{ .tag = "close" });
         _ = try component.list_item(ctx, @src(), "inbox", .{ .tag = "inbox" });
         _ = try component.toggle(ctx, @src(), "wrap", screen.on, .{ .tag = "wrap" });
-        _ = try component.segmented(ctx, @src(), &.{ "a", "b" }, screen.selected, .{ .tag = "choice" });
+        const choices: []const []const u8 = &.{ "a", "b" };
+        _ = try component.segmented(ctx, @src(), choices, screen.selected, .{ .tag = "choice" });
         _ = try text_input.text_input(ctx, @src(), screen.buffer, .{ .tag = "field" });
         _ = try element.label(ctx, @src(), "note", .{ .tag = "note" });
         component.column_end(ctx);

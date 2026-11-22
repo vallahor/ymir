@@ -318,7 +318,11 @@ pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: But
     const id = try ctx.make_id(src, options.key);
     const hit = try interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
     const resolved = resolve(ctx, options.style, .xs, hit.states(options.on, options.disabled));
-    try styled_open(ctx, id, resolved, .{ .padding = .xs, .tag = options.tag, .semantic = .button });
+    try styled_open(ctx, id, resolved, .{
+        .padding = .xs,
+        .tag = options.tag,
+        .semantic = .button,
+    });
     _ = try label(ctx, src, text, .{ .role = options.role, .color = resolved.text() });
     ctx.close();
     return hit.fired();
