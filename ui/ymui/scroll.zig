@@ -61,6 +61,9 @@ pub const ScrollListOptions = struct {
     /// Scroll so that this row is in view.
     reveal: ?u32 = null,
     force_reveal: bool = false,
+    /// For unequal row heights the caller measures the visible span. These are the first
+    /// rows of windows that end at the last row and at the reveal row, respectively.
+    measured: ?struct { last_first: u32, reveal_first: u32 } = null,
 };
 
 /// The rows to draw: `first` up to `end` (not included).
@@ -122,7 +125,10 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
         }
     }
     const reveal = if (scroll.wheeled) null else options.reveal;
-    scroll.offset = clamp_offset(moved, count, options.rows, reveal);
+    if (options.measured) |bounds| {
+        scroll.offset = @intCast(std.math.clamp(moved, 0, bounds.last_first));
+        if (reveal) |row| scroll.offset = std.math.clamp(scroll.offset, bounds.reveal_first, row);
+    } else scroll.offset = clamp_offset(moved, count, options.rows, reveal);
     // At an edge the rest of a row does not wait for the next event.
     if (scroll.offset != moved) scroll.remainder = 0;
     const row_height = options.row_height orelse ctx.metrics.line;
