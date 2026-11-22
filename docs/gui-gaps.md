@@ -114,7 +114,7 @@ These are counts of individual behaviors, not a percentage of engineering effort
 | Session hover details | `src/gui/app_sidebar.odin:757` | missing | `ui/app/sidebar.zig:751` Hover only changes row appearance; no full title or status tooltip. | S | row tooltip |
 | Worker count/fold | `src/gui/app_sidebar.odin:768` | missing | `ui/app/sidebar.zig:363` Session row has no worker count or fold control. | S | worker tree |
 | Nested worker rows | `src/gui/app_sidebar.odin:855` | missing | `ui/app/sidebar.zig:363` No child rows, role/attention icons, objective or age. | M | worker hierarchy |
-| Worker state and line counts | `src/gui/app_sidebar.odin:876` | missing | `ui/app/sidebar.zig:363` No colored detail line or additions/deletions in the tree. | S | worker metadata |
+| Worker state and line counts | `src/gui/app_sidebar.odin:876` | missing | `ui/app/sidebar.zig:363` No colored detail line or additions/deletions in the tree. Follow the host state for the same run on each update, without checking a client PID. Test Failed → Queued → Running and Done → Queued → Running with the sidebar open and no restart (reference fix `ad0c8cf45`). | S | worker metadata |
 | Select worker from tree | `src/gui/app_sidebar.odin:842` | partial | `ui/app/diff_view.zig:550` Only the center launcher has a worker target; cannot open one under another owner in the sidebar. | M | worker tree and owner switch |
 | Worker hover card | `src/gui/app_sidebar.odin:1248` | missing | `ui/app/sidebar.zig:620` Row dispatcher has no worker hover target. | S | worker tree |
 | Side-chat child row | `src/gui/app_sidebar.odin:920` | missing | `ui/app/sidebar.zig:620` No /btw question row to select under its owner. | M | side-session model |
