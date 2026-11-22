@@ -856,7 +856,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         .secret_grants, .policy_grants, .env, .secrets, .roots_file, .codemode_stream, .codemode_preferred => null,
         .effort_escalate => null,
         .session_start, .claim_policy, .checks, .gate, .share_policy, .review_risky, .review_model => null,
-        .review_timeout, .languages, .test_parsers, .auto_download, .search => null,
+        .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
     };
 }
 

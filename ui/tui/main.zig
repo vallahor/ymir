@@ -105,6 +105,7 @@ fn app_screen(init: std.process.Init) !u8 {
     const project = try init.arena.allocator().dupe(u8, project_ref.id);
     var app: App = .init(gpa);
     defer app.deinit();
+    app.status.host = .terminal;
     try link.load_sessions(&app, &client, arena_state.allocator(), project);
     _ = arena_state.reset(.retain_capacity);
 

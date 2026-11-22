@@ -9,6 +9,7 @@ const ymir_client = @import("ymir_client");
 const markdown = @import("markdown.zig");
 
 const wire = ymir_client.wire;
+const themes = ymui.themes;
 const Context = ymui.Context;
 const Error = ymui.context.Error;
 const assert = std.debug.assert;
@@ -104,7 +105,27 @@ pub const SETTINGS = [_]Setting{
         .about = "where grep and find look for files first",
         .values = &.{ "fff", "rg", "builtin" },
     },
+    .{
+        .key = "theme",
+        .about = "the color theme",
+        .values = &THEME_NAMES,
+    },
 };
+
+/// The ids of the theme presets, in the order of `themes.ThemeId`: the index of a name is the
+/// value of its id.
+const THEME_NAMES = names: {
+    const ids = std.enums.values(themes.ThemeId);
+    var names: [ids.len][]const u8 = undefined;
+    for (ids, &names, 0..) |id, *name, index| {
+        assert(@backingInt(id) == index);
+        name.* = themes.id_name(id);
+    }
+    break :names names;
+};
+
+/// The index of `theme` in SETTINGS.
+pub const THEME_SETTING: u8 = SETTINGS.len - 1;
 
 /// The keys of SETTINGS, for `settings/read`.
 pub const SETTING_KEYS: [SETTINGS.len][]const u8 = keys: {
@@ -118,6 +139,7 @@ pub const MODE_SETTING: u8 = 0;
 
 comptime {
     assert(std.mem.eql(u8, SETTINGS[MODE_SETTING].key, "mode"));
+    assert(std.mem.eql(u8, SETTINGS[THEME_SETTING].key, "theme"));
     assert(SETTINGS.len < std.math.maxInt(u8));
     for (SETTINGS) |setting| assert(setting.values.len < std.math.maxInt(u8));
 }
@@ -164,10 +186,21 @@ pub const Status = struct {
     cost: f64 = 0,
     /// The terminal has the focus: the spinner turns only then.
     terminal_focused: bool = true,
+    /// The kind of front end: it gives the themes it lists and its default theme.
+    host: themes.Host = .window,
 
-    /// Forgets the session's values; the terminal's focus stays.
+    /// Forgets the session's values; the terminal's focus and the host stay.
     pub fn clear(status: *Status) void {
-        status.* = .{ .terminal_focused = status.terminal_focused };
+        status.* = .{ .terminal_focused = status.terminal_focused, .host = status.host };
+    }
+
+    /// The theme that shows: the setting's preset when this front end lists it, else the
+    /// front end's default.
+    pub fn theme(status: *const Status) themes.ThemeId {
+        const default = themes.default_of(status.host);
+        const index = status.current[THEME_SETTING] orelse return default;
+        const id: themes.ThemeId = @fromBackingInt(index);
+        return if (themes.listed(id, status.host)) id else default;
     }
 
     pub fn model(status: *const Status) []const u8 {

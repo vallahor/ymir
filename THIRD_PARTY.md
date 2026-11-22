@@ -35,6 +35,15 @@ package and its licence, and its table `NOT_LINKED` gives the reason for each pa
 | stb_truetype | nothings/stb, pinned commit | ymir (the GUI) | MIT or public domain | `LICENSE` of the package (installed as `share/licenses/ymir/stb-LICENSE.txt`) |
 | Source Sans 3 (Regular, Semibold) | 3.052R | ymir (the GUI), embedded | SIL OFL 1.1 | `ui/gui/fonts/SourceSans3-LICENSE.md` |
 | Source Code Pro (Regular) | 2.042R | ymir (the GUI), embedded | SIL OFL 1.1 | `ui/gui/fonts/SourceCodePro-LICENSE.md` |
+| Catppuccin palette (the colors of the four flavors in `ui/ymui/themes.zig`) | v1.8.0, https://github.com/catppuccin/palette/blob/07d02aa110ef9eb7e7427afca5c73ba9cf7f8ebd/palette.json | ymir-tui, ymir (the GUI) | MIT | `licenses/catppuccin-palette-LICENSE` |
+| Rosé Pine palette (the main, Moon and Dawn colors in `ui/ymui/themes.zig`) | https://github.com/rose-pine/neovim/blob/ff483051a47e27d84bdef47703538df1ed9f4a47/lua/rose-pine/palette.lua | ymir-tui, ymir (the GUI) | MIT | `licenses/rose-pine-neovim-LICENSE` |
+| Nord palette (the colors in `ui/ymui/themes.zig`) | https://github.com/nordtheme/nord/blob/1cef71605416a222e57225b544540ce0fcec18d4/src/nord.css | ymir-tui, ymir (the GUI) | MIT | `licenses/nord-LICENSE` |
+| Dracula palette (the colors in `ui/ymui/themes.zig`) | https://github.com/dracula/visual-studio-code/blob/b50e62e320906d5f57a8bf05fd6ddf23b890d6dd/src/dracula.yml | ymir-tui, ymir (the GUI) | MIT | `licenses/dracula-visual-studio-code-LICENSE` |
+| Kanagawa palette (the Wave colors in `ui/ymui/themes.zig`) | https://github.com/rebelot/kanagawa.nvim/blob/bb85e4bfc8d89b0e62c8fa53ccdd13d12e2f77b3/lua/kanagawa/colors.lua | ymir-tui, ymir (the GUI) | MIT | `licenses/kanagawa-nvim-LICENSE` |
+| Everforest palette (the dark, medium colors in `ui/ymui/themes.zig`) | https://github.com/sainnhe/everforest/blob/85a86eb62409e3ec88713bff3d1b9d7374e112e4/autoload/everforest.vim | ymir-tui, ymir (the GUI) | MIT | `licenses/everforest-LICENSE` |
+| One Dark palette (the colors in `ui/ymui/themes.zig`) | https://github.com/joshdick/onedark.vim/blob/47bec7a6196a843dad195d2666c3ac84c6e80c78/autoload/onedark.vim | ymir-tui, ymir (the GUI) | MIT | `licenses/onedark-vim-LICENSE` |
+| Solarized palette (the dark and light colors in `ui/ymui/themes.zig`) | https://github.com/altercation/solarized/blob/62f656a02f93c5190a8753159e34b385588d5ff3/README.md | ymir-tui, ymir (the GUI) | MIT | `licenses/solarized-LICENSE` |
+| GitHub palette (the Dark Default and Light Default colors in `ui/ymui/themes.zig`) | https://github.com/projekt0n/github-nvim-theme/blob/c106c9472154d6b2c74b74565616b877ae8ed31d/lua/github-theme/palette/github_dark_default.lua and `github_light_default.lua` | ymir-tui, ymir (the GUI) | MIT | `licenses/github-nvim-theme-LICENSE` |
 
 A release has ymir-server and ymir-tui (ymir-server only on Windows). `tools/release.lua --gui` also ships ymir,
 the GUI, and puts the licences of clay, SDL, stb_truetype, Source Sans 3 and Source Code Pro into the release's

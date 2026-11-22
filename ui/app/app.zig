@@ -32,6 +32,8 @@ pub const SESSION_ID_BYTES_MAX: u32 = ymir_client.client.SESSION_ID_BYTES_MAX;
 pub const TITLE_BYTES_MAX: u32 = 256;
 /// A longer item id of a shell line is not kept: Escape does not interrupt that line.
 pub const ITEM_ID_BYTES_MAX: u32 = 128;
+/// A longer theme name in a notice shows its start.
+const THEME_NAME_BYTES_MAX = 64;
 
 pub const Error = ymui.context.Error || Allocator.Error;
 pub const FrameError = Error || error{LayoutFailed};
@@ -127,6 +129,8 @@ pub const App = struct {
     /// The box of each pane in the last frame (`.none`: not drawn): a left press on a pane
     /// gives it the keys.
     pane_ids: std.EnumArray(Pane, ymui.Id) = .initFill(.none),
+    /// The theme the context has; null: the app set none yet.
+    theme_shown: ?ymui.themes.ThemeId = null,
     /// The last frame showed a modal popup (the card or the palette in a layer): its box is
     /// in the last layout and keeps the presses from the panes under it.
     modal_shown: bool = false,
@@ -264,6 +268,35 @@ pub const App = struct {
         return app.timeline.row(index).state == .running;
     }
 
+    /// A setting's value from the server. A theme that this front end does not list shows
+    /// its default theme and a notice.
+    pub fn take_setting(app: *App, key: []const u8, value: wire.Value) void {
+        app.status.set_setting(key, value);
+        if (!std.mem.eql(u8, key, "theme")) return;
+        const name = switch (value) {
+            .string => |name| name,
+            else => return,
+        };
+        if (ymui.themes.parse(name)) |id| {
+            if (ymui.themes.listed(id, app.status.host)) return;
+        }
+        const shown = ymui.themes.preset(app.status.theme()).name;
+        const kept = markdown.clip_utf8(name, THEME_NAME_BYTES_MAX);
+        app.composer.set_notice(.info, "theme {s} is not a theme here: {s} shows", .{ kept, shown });
+    }
+
+    /// The theme of the palette's preview, else the theme in force, into the context.
+    fn show_theme(app: *App, ctx: *Context) void {
+        const wanted = app.palette.preview(&app.status) orelse app.status.theme();
+        if (app.theme_shown == wanted) return;
+        app.theme_shown = wanted;
+        const chosen = ymui.themes.theme(wanted);
+        const theme = &ctx.options.theme;
+        theme.colors = chosen.colors;
+        theme.code = chosen.code;
+        theme.source = chosen.source;
+    }
+
     /// Asks the server for `intent` unless the frame asked for another one first.
     fn ask(app: *App, intent: Intent) void {
         if (app.intent == .none) app.intent = intent;
@@ -318,6 +351,7 @@ pub const App = struct {
                 if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
             }
         }
+        app.show_theme(ctx);
         const popup: Popup = if (card_row != null)
             .card
         else if (app.palette.shown)

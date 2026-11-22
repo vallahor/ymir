@@ -80,6 +80,16 @@ local LICENSES = {
   { name = "stb_truetype", package = "stb", file = "LICENSE", into = { GUI } },
   { name = "SourceSans3", package = "font_sans", repo = "ui/gui/fonts/SourceSans3-LICENSE.md", into = { GUI } },
   { name = "SourceCodePro", package = "font_mono", repo = "ui/gui/fonts/SourceCodePro-LICENSE.md", into = { GUI } },
+  -- The colors of the theme presets (ui/ymui/themes.zig).
+  { name = "catppuccin-palette", repo = "licenses/catppuccin-palette-LICENSE", into = { TUI, GUI } },
+  { name = "rose-pine-neovim", repo = "licenses/rose-pine-neovim-LICENSE", into = { TUI, GUI } },
+  { name = "nord", repo = "licenses/nord-LICENSE", into = { TUI, GUI } },
+  { name = "dracula-visual-studio-code", repo = "licenses/dracula-visual-studio-code-LICENSE", into = { TUI, GUI } },
+  { name = "kanagawa-nvim", repo = "licenses/kanagawa-nvim-LICENSE", into = { TUI, GUI } },
+  { name = "everforest", repo = "licenses/everforest-LICENSE", into = { TUI, GUI } },
+  { name = "onedark-vim", repo = "licenses/onedark-vim-LICENSE", into = { TUI, GUI } },
+  { name = "solarized", repo = "licenses/solarized-LICENSE", into = { TUI, GUI } },
+  { name = "github-nvim-theme", repo = "licenses/github-nvim-theme-LICENSE", into = { TUI, GUI } },
 }
 
 -- The dependencies that no binary links, each with the reason. Every dependency of build.zig.zon,
