@@ -15,6 +15,8 @@
 -- - the wire schema has a method, an event or an error kind that docs/wire.md does not list;
 -- - a doc uses a forbidden word (the list below);
 -- - a cited test (`path` and the test name in quotes) does not exist.
+-- It warns, and does not fail, on a TODO outside code blocks: a placeholder a maintainer must fill
+-- before a release (the report channel of SECURITY.md).
 -- Exit 0 when every check holds, 1 when one fails, 2 on a usage error.
 
 local bin, zig = arg[1], arg[2]
@@ -101,6 +103,12 @@ local failures = 0
 local function fail(doc, line, msg)
   failures = failures + 1
   print(("FAIL %s:%d: %s"):format(doc, line, msg))
+end
+
+local warnings = 0
+local function warn(doc, line, msg)
+  warnings = warnings + 1
+  print(("WARN %s:%d: %s"):format(doc, line, msg))
 end
 
 local function read(p)
@@ -248,6 +256,7 @@ local function check_doc(d)
     elseif l:match("^%s*```(%a+) plugin%s*$") then
       block, block_line, block_language = {}, n, l:match("^%s*```(%a+) plugin%s*$")
     elseif not fenced[n] then
+      if l:find("%f[%w]TODO%f[^%w]") then warn(d.path, n, "an open placeholder: " .. l:gsub("^%s+", "")) end
       local h = l:match("^#+%s+(.-)%s*$")
       if h then have[h] = true end
       for target in l:gmatch("%]%(([^%)%s]+)%)") do check_link(d.path, n, target) end
@@ -285,5 +294,5 @@ for _, d in ipairs(docs) do check_doc(d) end
 check_schema()
 check_plugin_example()
 fs.remove_tree(scratch)
-print(("doc_check: %d docs, %d Lua blocks, %d failures"):format(#docs, block_count, failures))
+print(("doc_check: %d docs, %d Lua blocks, %d failures, %d warnings"):format(#docs, block_count, failures, warnings))
 os.exit(failures == 0 and 0 or 1)

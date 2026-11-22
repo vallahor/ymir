@@ -32,6 +32,7 @@ const c = struct {
     const TRANSIENT: isize = -1;
 
     extern fn sqlite3_libversion() [*:0]const u8;
+    extern fn sqlite3_libversion_number() c_int;
     extern fn sqlite3_open_v2(
         filename: [*:0]const u8,
         db: *?*sqlite3,
@@ -141,6 +142,23 @@ fn check(code: c_int) Error!void {
 /// The runtime library version, for example "3.51.0".
 pub fn library_version() []const u8 {
     return std.mem.span(c.sqlite3_libversion());
+}
+
+/// The oldest SQLite the server runs on, in the form of sqlite3_libversion_number (major *
+/// 1000000 + minor * 1000 + patch): 3.51.0, the release that build.zig.zon pins. Linux and Windows
+/// build that release in; macOS links the system library, which can be older.
+pub const LIBRARY_VERSION_MIN: c_int = 3_051_000;
+/// LIBRARY_VERSION_MIN as text, for the error that names it.
+pub const LIBRARY_VERSION_MIN_TEXT = "3.51.0";
+
+/// Whether a library of this version number is new enough for the stores.
+pub fn version_supported(version_number: c_int) bool {
+    return version_number >= LIBRARY_VERSION_MIN;
+}
+
+/// Whether the linked library is new enough: the server checks it at startup.
+pub fn library_supported() bool {
+    return version_supported(c.sqlite3_libversion_number());
 }
 
 pub const OpenMode = enum { read_only, read_write, read_write_create };
@@ -407,6 +425,23 @@ pub const Statement = struct {
 };
 
 const testing = std.testing;
+
+test "sqlite: the minimum version is 3.51.0 and the linked library meets it" {
+    var buffer: [16]u8 = undefined;
+    const min = LIBRARY_VERSION_MIN;
+    const text = try std.mem.print(&buffer, "{d}.{d}.{d}", .{
+        @divFloor(min, 1_000_000),
+        @mod(@divFloor(min, 1_000), 1_000),
+        @mod(min, 1_000),
+    });
+    try testing.expectEqualStrings(LIBRARY_VERSION_MIN_TEXT, text);
+    try testing.expectEqualStrings("3.51.0", LIBRARY_VERSION_MIN_TEXT);
+    try testing.expect(!version_supported(3_050_004));
+    try testing.expect(!version_supported(3_043_002));
+    try testing.expect(version_supported(3_051_000));
+    try testing.expect(version_supported(3_052_001));
+    try testing.expect(library_supported());
+}
 
 test "sqlite: insert and read back every column type" {
     var db = try Db.open(":memory:", .read_write_create);
