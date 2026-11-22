@@ -1,11 +1,15 @@
 //! The card of the project's tree-sitter grammars (`x-ymir/grammars/status`): its languages with
 //! their file counts, the grammars to install with their sizes, and why they help. On the first
 //! open of a session it shows only when a language with files has a missing grammar and the
-//! project's `grammar_offer` is not `never`; the palette's `grammars` row shows it always. Keys:
+//! project's `grammar_offer` is not `never`; the `/grammars` command shows it always.
+//!
+//! The card of the first open is a notice: it floats above the composer and takes no key, so
+//! the prompt keeps the keys; its buttons install all, choose, hide it (not now) or hide it for
+//! this project (`never`). The card that the user asked for takes every key while it shows:
 //! `a` installs all the missing grammars, `c` chooses them (Up, Down, Space, Enter), `l` or
-//! Escape hides it (not now), `n` hides it for this project (`never`). While it shows it takes
-//! every key. An install shows each grammar's step (`x-ymir/grammar.progress`) and a failure
-//! in one line each.
+//! Escape hides it, `n` hides it for this project. The choose mode takes the keys in both
+//! cases. An install shows each grammar's step (`x-ymir/grammar.progress`) and a failure in one
+//! line each.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -88,6 +92,8 @@ pub const GrammarCard = struct {
     truncated: bool = false,
     /// The cursor of the `choose` mode: an index among the installable languages.
     cursor: u8 = 0,
+    /// Why the card shows: the first open makes it a notice that takes no key.
+    reason: Reason = .asked,
 
     /// The first open's census is wanted; it is asked for once.
     pub fn take_census_wanted(card: *GrammarCard) bool {
@@ -98,6 +104,13 @@ pub const GrammarCard = struct {
 
     pub fn visible(card: *const GrammarCard) bool {
         return card.mode != .hidden;
+    }
+
+    /// The card of the first open, in its offer or its install: it floats above the composer,
+    /// takes no key and answers by its buttons.
+    pub fn notice(card: *const GrammarCard) bool {
+        if (card.reason != .open) return false;
+        return card.mode == .offer or card.mode == .progress;
     }
 
     pub fn listed(card: *const GrammarCard) []const Language {
@@ -114,6 +127,7 @@ pub const GrammarCard = struct {
     ) void {
         card.count = 0;
         card.cursor = 0;
+        card.reason = reason;
         card.truncated = census.truncated;
         for (census.languages) |language| {
             if (language.files <= 0) continue;
@@ -227,25 +241,10 @@ pub const GrammarCard = struct {
         switch (card.mode) {
             .hidden => return null,
             .offer => {
-                if (key.code == .escape or letter == 'l') {
-                    card.mode = .hidden;
-                    return .later;
-                }
-                if (letter == 'n') {
-                    card.mode = .hidden;
-                    return .never;
-                }
-                if (letter == 'a') {
-                    for (card.languages[0..card.count]) |*language| {
-                        language.chosen = language.installable();
-                    }
-                    return card.start();
-                }
-                if (letter == 'c' and card.installable_count() > 0) {
-                    for (card.languages[0..card.count]) |*language| language.chosen = false;
-                    card.cursor = 0;
-                    card.mode = .choose;
-                }
+                if (key.code == .escape or letter == 'l') return card.choose_offer(.later);
+                if (letter == 'n') return card.choose_offer(.never);
+                if (letter == 'a') return card.choose_offer(.all);
+                if (letter == 'c') return card.choose_offer(.choose);
                 return null;
             },
             .choose => {
@@ -266,6 +265,34 @@ pub const GrammarCard = struct {
             },
             .progress => {
                 if (key.code == .escape or key.code == .enter) card.mode = .hidden;
+                return null;
+            },
+        }
+    }
+
+    /// A choice of the offer, by a key or by a button.
+    fn choose_offer(card: *GrammarCard, choice: OfferChoice) ?Answer {
+        assert(card.mode == .offer);
+        switch (choice) {
+            .later => {
+                card.mode = .hidden;
+                return .later;
+            },
+            .never => {
+                card.mode = .hidden;
+                return .never;
+            },
+            .all => {
+                for (card.languages[0..card.count]) |*language| {
+                    language.chosen = language.installable();
+                }
+                return card.start();
+            },
+            .choose => {
+                if (card.installable_count() == 0) return null;
+                for (card.languages[0..card.count]) |*language| language.chosen = false;
+                card.cursor = 0;
+                card.mode = .choose;
                 return null;
             },
         }
@@ -296,8 +323,9 @@ pub const GrammarCard = struct {
     }
 
     /// The card's elements: the heading, why grammars help, a row per language, the failures,
-    /// and a line of the keys.
-    pub fn draw(card: *const GrammarCard, ctx: *Context) Error!void {
+    /// and a line of the keys; a notice has its buttons in place of the keys. Returns the
+    /// answer of a button.
+    pub fn draw(card: *GrammarCard, ctx: *Context) Error!?Answer {
         const char_width = ctx.text_size(.ui, "x").width;
         const width = @min(char_width * WIDTH_CHARS, ctx.metrics.size.width - 2 * char_width);
         _ = try ymui.column_begin(ctx, @src(), .{
@@ -346,8 +374,49 @@ pub const GrammarCard = struct {
             const cut_line = "The count stopped at a limit: more languages may be in the project.";
             _ = try ymui.label(ctx, @src(), cut_line, .{ .color = .faint, .wrap = .none });
         }
-        _ = try ymui.label(ctx, @src(), card.hint(), .{ .color = .faint, .wrap = .none });
+        const answer = if (card.notice())
+            try card.draw_buttons(ctx)
+        else blk: {
+            _ = try ymui.label(ctx, @src(), card.hint(), .{ .color = .faint, .wrap = .none });
+            break :blk null;
+        };
         ymui.column_end(ctx);
+        return answer;
+    }
+
+    /// The notice's buttons: install all, choose, not now and never in the offer; close in
+    /// the install.
+    fn draw_buttons(card: *GrammarCard, ctx: *Context) Error!?Answer {
+        assert(card.notice());
+        var answer: ?Answer = null;
+        _ = try ymui.row_begin(ctx, @src(), .{ .tag = "grammar_buttons", .gap = .sm });
+        switch (card.mode) {
+            .offer => {
+                const installable = card.installable_count() > 0;
+                for (OFFER_BUTTONS) |button| {
+                    if (!installable and (button.choice == .all or button.choice == .choose)) {
+                        continue;
+                    }
+                    const pressed = try ymui.button(ctx, @src(), button.text, .{
+                        .key = .{ .number = @backingInt(button.choice) },
+                        .tag = button.tag,
+                        .style = if (button.choice == .all) .filled else .subtle,
+                    });
+                    // One answer per frame: the first pressed button's.
+                    if (pressed and answer == null and card.mode == .offer) {
+                        answer = card.choose_offer(button.choice);
+                    }
+                }
+            },
+            .progress => {
+                if (try ymui.button(ctx, @src(), "Close", .{ .tag = "grammar_close" })) {
+                    card.mode = .hidden;
+                }
+            },
+            .hidden, .choose => unreachable,
+        }
+        ymui.row_end(ctx);
+        return answer;
     }
 
     fn heading(card: *const GrammarCard) []const u8 {
@@ -394,6 +463,22 @@ pub const GrammarCard = struct {
             }
         }
     }
+};
+
+/// A choice of the offer.
+const OfferChoice = enum(u8) { all, choose, later, never };
+
+const OfferButton = struct {
+    choice: OfferChoice,
+    text: []const u8,
+    tag: []const u8,
+};
+
+const OFFER_BUTTONS = [_]OfferButton{
+    .{ .choice = .all, .text = "Install all", .tag = "grammar_install" },
+    .{ .choice = .choose, .text = "Choose", .tag = "grammar_choose" },
+    .{ .choice = .later, .text = "Not now", .tag = "grammar_later" },
+    .{ .choice = .never, .text = "Never for this project", .tag = "grammar_never" },
 };
 
 fn clamp(value: i64) u32 {

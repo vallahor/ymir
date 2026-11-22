@@ -28,6 +28,7 @@ test {
     _ = @import("palette.zig");
     _ = @import("schema.zig");
     _ = @import("finder.zig");
+    _ = @import("slash_menu.zig");
     _ = @import("grammar_card.zig");
     _ = @import("grammar_card_test.zig");
 }

@@ -1,0 +1,452 @@
+//! The slash menu: while the composer's text is `/` and a word, the top rows of the palette
+//! (the commands, the skills, `settings`, `theme` and `grammars`) that the word keeps float
+//! above the composer, left-aligned with it. The text stays in the composer: the word after `/`
+//! is the filter. A row shows its command in the code font and its description, cut with "…"
+//! at the menu's width. The first row is under the cursor. Up and Down move and wrap; Tab puts
+//! a command in the text; Enter does too, and runs a command that the text already names;
+//! Tab or Enter on an own row runs it. Escape closes the menu for this word and keeps the text.
+//!
+//! The menu takes its keys before the composer. A key that comes after a typed character in
+//! one frame waits until the composer has the character: the menu then reads the new word.
+
+const std = @import("std");
+const ymui = @import("ymui");
+const palette_file = @import("palette.zig");
+const status_file = @import("status.zig");
+
+const Context = ymui.Context;
+const Error = ymui.context.Error;
+const Palette = palette_file.Palette;
+const Row = palette_file.Row;
+const Status = status_file.Status;
+const assert = std.debug.assert;
+
+const FILTER_BYTES_MAX = palette_file.FILTER_BYTES_MAX;
+const ROWS_MAX = palette_file.ROWS_MAX;
+/// The rows in view.
+pub const ROWS_SHOWN = 8;
+/// The keys of one frame that wait for the composer.
+pub const PENDING_MAX = 16;
+/// The width of the menu in characters, at most; a narrow composer gives less.
+const WIDTH_CHARS = 72;
+/// The bytes of a cut description: the longest text of an entry and "…".
+const DETAIL_BYTES_MAX = 160 + "…".len;
+
+/// A key of the menu.
+pub const MenuKey = enum(u8) { up, down, escape, tab, enter };
+
+/// What a key of the menu asks of the app.
+pub const Choice = union(enum) {
+    /// The row's action: a command or a skill goes into the composer; an own row runs.
+    row: palette_file.Action,
+    /// Enter on a command that the text already names: send the text.
+    submit,
+};
+
+pub const SlashMenu = struct {
+    /// The word after `/` that the rows are for.
+    word_bytes: [FILTER_BYTES_MAX]u8 = undefined,
+    word_len: u8 = 0,
+    /// The text is `/` and a word.
+    active: bool = false,
+    /// Escape closed the menu for this word.
+    dismissed: bool = false,
+    cursor: u32 = 0,
+    /// The keys of this frame after a typed character, for `take_pending`.
+    pending: [PENDING_MAX]MenuKey = undefined,
+    pending_len: u8 = 0,
+
+    pub fn word(menu: *const SlashMenu) []const u8 {
+        return menu.word_bytes[0..menu.word_len];
+    }
+
+    /// Follows the composer's text. True when the menu changed: the frame draws it again.
+    pub fn follow(menu: *SlashMenu, text: []const u8) bool {
+        const typed = slash_word(text) orelse {
+            const was_active = menu.active;
+            menu.active = false;
+            return was_active;
+        };
+        if (menu.active and std.mem.eql(u8, typed, menu.word())) return false;
+        @memcpy(menu.word_bytes[0..typed.len], typed);
+        menu.word_len = @intCast(typed.len);
+        menu.active = true;
+        menu.dismissed = false;
+        menu.cursor = 0;
+        return true;
+    }
+
+    pub fn rows(
+        menu: *const SlashMenu,
+        palette: *const Palette,
+        status: *const Status,
+        buffer: *[ROWS_MAX]Row,
+    ) []const Row {
+        return palette.top_rows(menu.word(), status, buffer);
+    }
+
+    /// The menu shows: a word, a row for it, and no Escape.
+    pub fn visible(menu: *const SlashMenu, palette: *const Palette, status: *const Status) bool {
+        if (!menu.active or menu.dismissed) return false;
+        var buffer: [ROWS_MAX]Row = undefined;
+        return menu.rows(palette, status, &buffer).len > 0;
+    }
+
+    /// The menu's keys, before the composer sees them. A key before any typed character of the
+    /// frame acts at once; a later one waits in `pending`. `text` is the composer's text before
+    /// the frame's keys.
+    pub fn take_keys(
+        menu: *SlashMenu,
+        ctx: *Context,
+        palette: *const Palette,
+        status: *const Status,
+        text: []const u8,
+    ) ?Choice {
+        menu.pending_len = 0;
+        var guess: Guess = .init(menu, text);
+        var typed = false;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled) continue;
+            const key = switch (event.data) {
+                .key => |key| key,
+                // A paste changes the text in a way the menu does not follow.
+                .paste => return null,
+                else => continue,
+            };
+            const menu_key = menu_key_of(key) orelse {
+                if (!typed_key(key)) {
+                    // A key that edits the text or moves the caret: the menu leaves the
+                    // frame's later keys to the composer.
+                    if (edit_key(key)) return null;
+                    continue;
+                }
+                if (key.code == .backspace) {
+                    guess.backspace();
+                } else {
+                    guess.type_text(ctx.event_text(key.text));
+                }
+                typed = true;
+                continue;
+            };
+            if (!typed) {
+                if (!menu.visible(palette, status)) continue;
+                ctx.handle(event, @src());
+                if (menu.press(menu_key, palette, status)) |choice| return choice;
+                continue;
+            }
+            if (!guess.visible(palette, status)) continue;
+            if (menu.pending_len == PENDING_MAX) return null;
+            ctx.handle(event, @src());
+            menu.pending[menu.pending_len] = menu_key;
+            menu.pending_len += 1;
+            switch (menu_key) {
+                .escape => guess.dismissed = true,
+                // The row's choice changes the text: the later keys go to the composer.
+                .tab, .enter => return null,
+                .up, .down => {},
+            }
+        }
+        return null;
+    }
+
+    /// The keys that waited for the composer, on the text it now has (`follow` came first).
+    /// Enter with no menu left sends the text, as the composer would.
+    pub fn take_pending(
+        menu: *SlashMenu,
+        palette: *const Palette,
+        status: *const Status,
+    ) ?Choice {
+        const pending = menu.pending[0..menu.pending_len];
+        menu.pending_len = 0;
+        for (pending) |menu_key| {
+            if (!menu.visible(palette, status)) {
+                if (menu_key == .enter) return .submit;
+                continue;
+            }
+            if (menu.press(menu_key, palette, status)) |choice| return choice;
+        }
+        return null;
+    }
+
+    fn press(
+        menu: *SlashMenu,
+        menu_key: MenuKey,
+        palette: *const Palette,
+        status: *const Status,
+    ) ?Choice {
+        var buffer: [ROWS_MAX]Row = undefined;
+        const listed = menu.rows(palette, status, &buffer);
+        assert(listed.len > 0);
+        switch (menu_key) {
+            .up, .down => menu.cursor = palette_file.step_cursor(
+                menu.cursor,
+                listed.len,
+                menu_key == .up,
+            ),
+            .escape => menu.dismissed = true,
+            .tab, .enter => {
+                const row = listed[@min(menu.cursor, listed.len - 1)];
+                const names_it = std.mem.eql(u8, row.label, menu.word());
+                if (menu_key == .enter and row.action == .insert and names_it) return .submit;
+                return .{ .row = row.action };
+            },
+        }
+        return null;
+    }
+
+    /// The lines of the menu in the frame flow (the inline style): the rows and the border.
+    pub fn frame_lines(menu: *const SlashMenu, palette: *const Palette, status: *const Status) u16 {
+        var buffer: [ROWS_MAX]Row = undefined;
+        const count = menu.rows(palette, status, &buffer).len;
+        return @intCast(@min(count, ROWS_SHOWN) + 2);
+    }
+
+    /// The rows in view: `/` and the command in the code font, the matched characters in the
+    /// accent color, then the description, cut with "…" at the menu's width.
+    pub fn draw(
+        menu: *SlashMenu,
+        ctx: *Context,
+        palette: *const Palette,
+        status: *const Status,
+    ) (Error || std.mem.Allocator.Error)!void {
+        var buffer: [ROWS_MAX]Row = undefined;
+        const listed = menu.rows(palette, status, &buffer);
+        if (listed.len > 0) menu.cursor = @min(menu.cursor, @as(u32, @intCast(listed.len - 1)));
+        const line = ctx.metrics.line;
+        const width = menu_width(ctx);
+        const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "menu_body",
+            .width = .{ .fixed = width },
+        });
+        const first = if (menu.cursor >= ROWS_SHOWN) menu.cursor + 1 - ROWS_SHOWN else 0;
+        const end = @min(listed.len, first + ROWS_SHOWN);
+        for (listed[first..end], first..) |row, index| {
+            const selected = index == menu.cursor;
+            const color: ymui.command.ColorToken = if (selected) .strong else .text;
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .key = .{ .number = @intCast(index) },
+                .tag = if (selected) "menu_selected" else "",
+                .width = .grow,
+                .height = .{ .fixed = line },
+                .gap = .sm,
+                .clip_x = true,
+                .fill = if (selected) .selection else .none,
+            });
+            _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = line } });
+            _ = try ymui.label(ctx, @src(), "/", .{ .role = .mono, .color = color, .wrap = .none });
+            try palette_file.draw_matched(ctx, row.label, menu.word(), color, .mono);
+            ymui.row_end(ctx);
+            const name_width = ctx.text_size(.mono, "/").width +
+                ctx.text_size(.mono, row.label).width;
+            var detail_buffer: [DETAIL_BYTES_MAX]u8 = undefined;
+            const room = @max(0, width - name_width - gap);
+            const detail = fit_text(ctx, first_line(row.detail), room, &detail_buffer);
+            _ = try ymui.label(ctx, @src(), detail, .{
+                .tag = "menu_detail",
+                .role = .small,
+                .color = .faint,
+                .wrap = .none,
+            });
+            ymui.row_end(ctx);
+        }
+        ymui.column_end(ctx);
+    }
+};
+
+/// The width of the rows: the composer's width inside the menu's card (the last frame's), at
+/// most `WIDTH_CHARS` characters; before the composer has a box, the frame's width.
+fn menu_width(ctx: *const Context) f32 {
+    const char_width = ctx.text_size(.ui, "x").width;
+    const card_inset: f32 = @floatFromInt(2 * ymui.element.box_padding(&ctx.metrics, .sm, .thin));
+    const most = char_width * WIDTH_CHARS;
+    const area_id = ctx.find_tag("composer_area") orelse
+        return @min(most, ctx.metrics.size.width - 2 * char_width);
+    const area = ctx.box_of(area_id) orelse
+        return @min(most, ctx.metrics.size.width - 2 * char_width);
+    return @max(char_width, @min(most, area.width - card_inset));
+}
+
+/// The text before its first line break: a row shows one line.
+fn first_line(text: []const u8) []const u8 {
+    const end = std.mem.findScalar(u8, text, '\n') orelse return text;
+    return text[0..end];
+}
+
+/// The composer's text as the frame's typed characters change it, to know whether the menu
+/// shows when a menu key comes.
+const Guess = struct {
+    word_bytes: [FILTER_BYTES_MAX]u8 = undefined,
+    word_len: u8 = 0,
+    active: bool,
+    dismissed: bool,
+    /// The text is empty: a typed `/` starts a word.
+    empty: bool,
+
+    fn init(menu: *const SlashMenu, text: []const u8) Guess {
+        var guess: Guess = .{ .active = false, .dismissed = false, .empty = text.len == 0 };
+        const typed = slash_word(text) orelse return guess;
+        @memcpy(guess.word_bytes[0..typed.len], typed);
+        guess.word_len = @intCast(typed.len);
+        guess.active = true;
+        guess.dismissed = menu.dismissed and menu.active and std.mem.eql(u8, typed, menu.word());
+        return guess;
+    }
+
+    fn word(guess: *const Guess) []const u8 {
+        return guess.word_bytes[0..guess.word_len];
+    }
+
+    fn type_text(guess: *Guess, bytes: []const u8) void {
+        if (bytes.len == 0) return;
+        if (!guess.active) {
+            if (guess.empty and std.mem.eql(u8, bytes, "/")) {
+                guess.active = true;
+                guess.word_len = 0;
+                guess.dismissed = false;
+            }
+            guess.empty = false;
+            return;
+        }
+        const fits = guess.word_len + bytes.len <= FILTER_BYTES_MAX;
+        if (!fits or has_space(bytes)) {
+            guess.active = false;
+            return;
+        }
+        @memcpy(guess.word_bytes[guess.word_len..][0..bytes.len], bytes);
+        guess.word_len += @intCast(bytes.len);
+        guess.dismissed = false;
+    }
+
+    fn backspace(guess: *Guess) void {
+        if (!guess.active) return;
+        if (guess.word_len == 0) {
+            guess.active = false;
+            guess.empty = true;
+            return;
+        }
+        guess.word_len = last_codepoint_start(guess.word());
+        guess.dismissed = false;
+    }
+
+    fn visible(guess: *const Guess, palette: *const Palette, status: *const Status) bool {
+        if (!guess.active or guess.dismissed) return false;
+        var buffer: [ROWS_MAX]Row = undefined;
+        return palette.top_rows(guess.word(), status, &buffer).len > 0;
+    }
+};
+
+/// The word after `/` when the text is `/` and a word with no space. Null: no such word.
+pub fn slash_word(text: []const u8) ?[]const u8 {
+    if (text.len == 0 or text[0] != '/') return null;
+    const typed = text[1..];
+    if (typed.len > FILTER_BYTES_MAX) return null;
+    if (has_space(typed)) return null;
+    return typed;
+}
+
+fn has_space(bytes: []const u8) bool {
+    for (bytes) |byte| {
+        if (std.ascii.isWhitespace(byte)) return true;
+    }
+    return false;
+}
+
+/// The start of the last codepoint of `bytes`.
+fn last_codepoint_start(bytes: []const u8) u8 {
+    assert(bytes.len > 0);
+    var len = bytes.len - 1;
+    // A continuation byte is part of the codepoint before it.
+    while (len > 0 and bytes[len] & 0xC0 == 0x80) len -= 1;
+    return @intCast(len);
+}
+
+fn menu_key_of(key: ymui.event.Key) ?MenuKey {
+    if (!key.mods.is_none()) return null;
+    return switch (key.code) {
+        .up => .up,
+        .down => .down,
+        .escape => .escape,
+        .tab => .tab,
+        .enter => .enter,
+        else => null,
+    };
+}
+
+/// A key that types into the composer: a character or Backspace.
+fn typed_key(key: ymui.event.Key) bool {
+    if (key.mods.ctrl or key.mods.alt or key.mods.super) return false;
+    return key.code == .codepoint or key.code == .backspace;
+}
+
+/// A key that may edit the text or move the caret in ways the menu does not follow.
+fn edit_key(key: ymui.event.Key) bool {
+    return switch (key.code) {
+        .codepoint, .backspace => false,
+        .up, .down, .escape, .tab, .enter => key.mods.shift or key.mods.alt,
+        else => true,
+    };
+}
+
+/// `text` when it fits in `width`, else its longest start with "…" that fits; whole codepoints.
+pub fn fit_text(
+    ctx: *const Context,
+    text: []const u8,
+    width: f32,
+    buffer: *[DETAIL_BYTES_MAX]u8,
+) []const u8 {
+    if (ctx.text_size(.small, text).width <= width) return text;
+    const ellipsis = "…";
+    const kept_max = @min(text.len, buffer.len - ellipsis.len);
+    // The longest start that fits: a binary search over the byte count, at codepoint starts.
+    var low: usize = 0;
+    var high: usize = kept_max;
+    var best: ?[]const u8 = null;
+    for (0..64) |_| {
+        if (low > high) break;
+        var middle = low + (high - low) / 2;
+        while (middle > 0 and middle < text.len and text[middle] & 0xC0 == 0x80) middle -= 1;
+        @memcpy(buffer[0..middle], text[0..middle]);
+        @memcpy(buffer[middle..][0..ellipsis.len], ellipsis);
+        const candidate = buffer[0 .. middle + ellipsis.len];
+        if (ctx.text_size(.small, candidate).width <= width) {
+            best = text[0..middle];
+            low = middle + 1;
+        } else {
+            if (middle == 0) break;
+            high = middle - 1;
+        }
+    }
+    const kept = best orelse return "";
+    @memcpy(buffer[0..kept.len], kept);
+    @memcpy(buffer[kept.len..][0..ellipsis.len], ellipsis);
+    return buffer[0 .. kept.len + ellipsis.len];
+}
+
+const testing = std.testing;
+
+test "slash menu: the word after / at the start of the text, with no space" {
+    try testing.expectEqualStrings("", slash_word("/").?);
+    try testing.expectEqualStrings("comp", slash_word("/comp").?);
+    try testing.expectEqualStrings("skill:zig", slash_word("/skill:zig").?);
+    try testing.expectEqual(null, slash_word(""));
+    try testing.expectEqual(null, slash_word("a/b"));
+    try testing.expectEqual(null, slash_word("/compact now"));
+    try testing.expectEqual(null, slash_word("/compact\n"));
+    try testing.expectEqual(1, last_codepoint_start("aé"));
+}
+
+test "slash menu: a new word puts the cursor on the first row and opens a closed menu" {
+    var menu: SlashMenu = .{};
+    try testing.expect(menu.follow("/co"));
+    try testing.expect(!menu.follow("/co"));
+    menu.cursor = 2;
+    menu.dismissed = true;
+    try testing.expect(!menu.follow("/co"));
+    try testing.expect(menu.dismissed);
+    try testing.expect(menu.follow("/com"));
+    try testing.expectEqual(0, menu.cursor);
+    try testing.expect(!menu.dismissed);
+    try testing.expect(menu.follow("/com x"));
+    try testing.expect(!menu.active);
+}

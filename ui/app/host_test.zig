@@ -90,6 +90,81 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
     try expect_golden("host_timeline_cells.txt", t.recorded());
 }
 
+test "app: a real host: the prompt takes keys after a click, after a send and after a new session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    {
+        var dir = try std.Io.Dir.cwd().openDir(io, fixture.project(), .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const a = 1;\n" });
+        try dir.writeFile(io, .{ .sub_path = "b.py", .data = "a = 1\n" });
+    }
+
+    var client: Client = try .init(gpa, io, .{ .name = "app-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project = hello.host.?.projects[0].id;
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try link.load_sessions(&app, &client, arena, project);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 600 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+
+    // A click on the prompt gives it the keys.
+    try t.click_tag(ctx, "prompt");
+    try t.write_text("oi");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqualStrings("oi", app.composer.text());
+
+    // Enter sends: with no open session the app makes one. The prompt keeps the keys.
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    _ = try t.settle(ctx, &app);
+    // The project's missing grammars show a notice; the prompt keeps the keys.
+    try testing.expect(app.grammars.notice());
+    try testing.expect(app.current() != null);
+    try testing.expectEqualStrings("", app.composer.text());
+    try t.write_text("next");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqualStrings("next", app.composer.text());
+
+    // The turn's reply fills the timeline; a click on the prompt keeps the keys there.
+    var ended = false;
+    for (0..MESSAGES_MAX) |_| {
+        const message = try client.next_message(arena);
+        _ = try link.apply(&app, arena, message);
+        switch (message) {
+            .event => |event| if (event.type == .@"turn.completed") {
+                ended = true;
+                break;
+            },
+            .request, .unknown => {},
+        }
+    }
+    try testing.expect(ended);
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "prompt");
+    try t.write_text("!");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Pane.composer, app.focus);
+    try testing.expectEqualStrings("next!", app.composer.text());
+}
+
 test "app: a real host keeps the grammar card's never for the project" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
