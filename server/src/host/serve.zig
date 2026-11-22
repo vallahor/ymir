@@ -20,6 +20,35 @@ const IDLE_ENV = "YMIR_HOST_RUNNER_IDLE_S";
 const OUT_LIMIT_ENV = "YMIR_HOST_OUT_LIMIT";
 const ENV_MAX = 4096;
 
+/// The bench's variables: each changes what every session of this host does (tools mode,
+/// codemode stream, explore and outcome pieces, fold trigger) or writes bench files. A shell that keeps one
+/// set passes it to every server it starts, so the host names them at its start.
+const BENCH_ENV = [_][]const u8{
+    "YMIR_TOOLS",
+    "YMIR_CODEMODE_STREAM",
+    "YMIR_EXPLORE",
+    "YMIR_OUTCOME",
+    "CTX_AT",
+    "YMIR_RUN_STATS",
+    "YMIR_CALL_BODY",
+    "YMIR_HTTP_LOG",
+};
+/// Bytes of one value the warning shows at most.
+const BENCH_VALUE_BYTES_MAX = 80;
+
+/// Writes one warning line that names each bench variable set in `env` with its value (cut at
+/// BENCH_VALUE_BYTES_MAX). Nothing when none is set.
+fn write_bench_env(w: *std.Io.Writer, env: *const std.process.Environ.Map) std.Io.Writer.Error!void {
+    var count: u32 = 0;
+    for (BENCH_ENV) |name| {
+        const value = env.get(name) orelse continue;
+        try w.writeAll(if (count == 0) "ymir-server --host: warning: bench variables set:" else ",");
+        try w.print(" {s}={s}", .{ name, value[0..@min(value.len, BENCH_VALUE_BYTES_MAX)] });
+        count += 1;
+    }
+    if (count > 0) try w.writeAll("; every session of this host runs with them\n");
+}
+
 const ReadyContext = struct { out: *std.Io.Writer };
 
 fn on_ready(context: ?*anyopaque, socket_path: []const u8) void {
@@ -87,6 +116,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         }
     }
 
+    try write_bench_env(err_out, init.environ_map);
+    try err_out.flush();
     const current = paths.real_path(arena, io, ".") catch {
         try err_out.writeAll("ymir-server --host: no working folder\n");
         return 1;
@@ -183,4 +214,25 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .worker_exe = exe,
         .worker_env = env.items,
     });
+}
+
+test "host serve: a bench variable at the start gives one warning line; none gives nothing" {
+    const testing = std.testing;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try env.put("YMIR_STATE_DIR", "/s");
+    try write_bench_env(&out.writer, &env);
+    try testing.expectEqualStrings("", out.written());
+    try env.put("YMIR_TOOLS", "codemode");
+    try write_bench_env(&out.writer, &env);
+    try testing.expectEqualStrings("ymir-server --host: warning: bench variables set: YMIR_TOOLS=codemode; every session of this host runs with them\n", out.written());
+    out.clearRetainingCapacity();
+    try env.put("CTX_AT", "24000");
+    const long: [100]u8 = @splat('x');
+    const kept: [77]u8 = @splat('x');
+    try env.put("YMIR_RUN_STATS", "/w/" ++ long);
+    try write_bench_env(&out.writer, &env);
+    try testing.expectEqualStrings("ymir-server --host: warning: bench variables set: YMIR_TOOLS=codemode, CTX_AT=24000, YMIR_RUN_STATS=/w/" ++ kept ++ "; every session of this host runs with them\n", out.written());
 }

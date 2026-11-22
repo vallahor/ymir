@@ -180,7 +180,8 @@ the items of the turn that are still open end `failed`, and an open tool call en
 
 **Folds.** Before each request the agent compares the context tokens of the last answer with the fold trigger
 (`server/src/agent/fold.zig:trigger`): 85 % of the model's window, at most 180,000 tokens
-(`server/src/agent/fold.zig:AT_DEFAULT_MAX`). Past it, one side request summarizes the history before the newest
+(`server/src/agent/fold.zig:AT_DEFAULT_MAX`). The `at` field of the `context` setting replaces it, up to 85 % of the
+window (in a main session the environment variable `CTX_AT` replaces both). Past it, one side request summarizes the history before the newest
 step. Each tool result in the summary input is cut to its first and last 2,000 characters
 (`server/src/agent/fold.zig:RESULT_CUT_CHARS`). The fold id is the 64-bit FNV-1a hash of the rendered span. The
 history then starts with one note, which begins with `[ymir summary] The conversation before this point was

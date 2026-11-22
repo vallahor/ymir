@@ -32,6 +32,7 @@ const tools_module = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
 const keepwarm_module = @import("keepwarm.zig");
 const guide_module = @import("guide.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 pub const effort_escalate = @import("effort_escalate.zig");
 pub const thinking_module = @import("thinking.zig");
 const policy_section = @import("../policy/section.zig");
@@ -118,6 +119,11 @@ pub const Config = struct {
     /// The policy text (H18): after the pin, at the end of the system tail. Empty: 0 bytes.
     policy_block: []const u8 = "",
     window: u64 = WINDOW_DEFAULT,
+    /// The fold trigger in tokens (the `context` setting's `at`, or `CTX_AT`); 0: the default
+    /// (`fold.trigger`).
+    fold_at: u64 = 0,
+    /// The outcome pieces on (`YMIR_OUTCOME`): the guide reads them.
+    outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
     transport: transport.Options = .{},
     /// Cache keepwarm (the descriptor must offer it too).
     keepwarm: bool = true,
@@ -331,6 +337,9 @@ pub const Native = struct {
     /// runner's thread; the next request reads them.
     thinking_level: std.atomic.Value(thinking_module.Level),
     tools_mode: std.atomic.Value(tools_module.Mode),
+    /// The fold trigger in force (`Config.fold_at`): a settings change sets it from the
+    /// runner's thread; the next fold check reads it.
+    fold_at: std.atomic.Value(u64),
     /// The tools mode of the last request's tool set (task thread): its answer's direct calls
     /// are refused in `codemode`.
     sent_tools_mode: tools_module.Mode = .all,
@@ -405,9 +414,11 @@ pub const Native = struct {
             .effort = .init(config.effort_escalate),
             .thinking_level = .init(config.thinking),
             .tools_mode = .init(config.tools_mode),
+            .fold_at = .init(config.fold_at),
             .payload_arena = .init(gpa),
         };
         native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
+        native.guide.pieces = config.outcome;
         native.totals.model = config.model;
         native.totals.provider = config.descriptor.id;
         native.totals.context_window = @intCast(config.window);
@@ -617,6 +628,11 @@ pub const Native = struct {
     /// The `thinking` setting in force from the next request (any thread).
     pub fn set_thinking(native: *Native, level: thinking_module.Level) void {
         native.thinking_level.store(level, .release);
+    }
+
+    /// The fold trigger in force from the next fold check (any thread); 0: the default.
+    pub fn set_fold_at(native: *Native, at: u64) void {
+        native.fold_at.store(at, .release);
     }
 
     /// The tools mode in force from the next request (any thread). A change sends a fresh
@@ -1210,7 +1226,7 @@ pub const Native = struct {
     /// When the last context passed the trigger: one summary call over the span before the
     /// newest step, then the history is the `[ymir summary]` note and that step.
     fn fold_if_due(native: *Native) TurnError!void {
-        if (!fold.due(native.context_tokens, native.config.window)) return;
+        if (!fold.due(native.context_tokens, native.config.window, native.fold_at.load(.acquire))) return;
         const messages = native.history.items();
         const keep = fold.keep_from(messages);
         if (keep == 0) return;

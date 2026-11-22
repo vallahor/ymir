@@ -731,6 +731,36 @@ test "agent core: an answer to another call id leaves the ask open" {
     try h.finish();
 }
 
+test "agent core: the fold trigger in force: a context past it folds, one under it does not" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first", .prompt_tokens = 30_000 } },
+        .{ .script = .{ .text = "second", .prompt_tokens = 30_000 } },
+        .{ .script = .{ .text = "the summary" } },
+        .{ .script = .{ .text = "third" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    // 30,000 tokens are under the default trigger (170,000 of a 200,000 window): no fold.
+    try h.native.agent().prompt("one");
+    try pull(&h.native, &out, null);
+    try h.native.agent().prompt("two");
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(@as(u32, 0), h.native.folds);
+    // The context setting's 24,000: the next request folds first.
+    h.native.set_fold_at(24_000);
+    try h.native.agent().prompt("three");
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(@as(u32, 1), h.native.folds);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 4), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[2], "Write a handoff note") != null);
+    try testing.expect(std.mem.find(u8, bodies[3], "[ymir summary]") != null);
+}
+
 test "agent core: a fold summarizes the span before the newest step" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },

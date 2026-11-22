@@ -60,6 +60,8 @@ pub const Options = struct {
     cwd: []const u8 = "",
     /// The codemode has mark{} and revert(m): the C1 and C4 snippets use them.
     revert: bool = false,
+    /// The codemode takes expect=: the C9 snippet uses it.
+    expect: bool = true,
 };
 
 /// The composite of the phase's signal (its introduction, a line feed, its filled snippet), or
@@ -77,8 +79,8 @@ pub fn composite(state: *State, arena: Allocator, options: Options) error{OutOfM
         },
         .changed, .done => {
             if (state.signal == .compile_pass and std.mem.startsWith(u8, state.verify_call, "check")) return c7(state, arena);
-            // The expect outcome rule is on in this server: the red run can use it.
-            if (state.phase == .changed and state.signal == .edit and !state.tested) return c9(state, arena);
+            // The red run uses the expect outcome rule.
+            if (state.phase == .changed and state.signal == .edit and !state.tested and options.expect) return c9(state, arena);
         },
         .none, .explore, .hard, .checked => {},
     }

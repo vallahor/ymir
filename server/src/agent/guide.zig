@@ -15,6 +15,7 @@ const phase_module = @import("guide_phase.zig");
 const composite_module = @import("guide_composite.zig");
 const tree_print = @import("tree_print.zig");
 const effort_escalate = @import("effort_escalate.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 
 pub const Kind = enum {
     /// A grep whose matches lie in at most 3 definitions of at most 2 files: read them by name.
@@ -147,6 +148,9 @@ pub const Guide = struct {
     print: ?tree_print.Print = null,
     /// The last batch's structured outcome: the effort escalation reads it.
     outcome: effort_escalate.Outcome = .none,
+    /// The outcome pieces on (`YMIR_OUTCOME`): without `guide` no text, without `composite` the
+    /// loose line, without `expect` neither the why clause nor the snippet that uses expect=.
+    pieces: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
 
     pub fn init(gpa: Allocator) Guide {
         return .{ .gpa = gpa, .phase = .init(gpa) };
@@ -192,12 +196,15 @@ pub const Guide = struct {
         try state.read_done(arena, context.answer);
         var ops = try ops_of(arena, context, calls);
         guide.outcome = effort_escalate.outcome_of(ops.items);
+        // Off: the batch still gives its outcome to the effort escalation.
+        if (!guide.pieces.contains(.guide)) return "";
         if (guide.print) |before| {
             try guide.shell_change(&ops, arena, context, before);
             // The next batch's baseline, this batch's changes in it.
             guide.print = try tree_print.of(guide.gpa, context.io, context.cwd, .{});
         }
         state.declared = declared(context);
+        state.expect = guide.pieces.contains(.expect);
         state.batch_edit = false;
         for (ops.items) |op| state.batch_edit = state.batch_edit or op.kind == .mutation;
         for (ops.items) |op| try state.step(arena, op);
@@ -218,9 +225,10 @@ pub const Guide = struct {
         }
         const pair = try guide.lines(arena, context, ran_buffer[0..ran_count], explored);
         if (pair.hint.len > 0) return join(arena, pair.hint, pair.edits);
-        const options: composite_module.Options = .{ .io = context.io, .cwd = context.cwd, .revert = context.revert };
+        const options: composite_module.Options = .{ .io = context.io, .cwd = context.cwd, .revert = context.revert, .expect = state.expect };
+        const composites = guide.pieces.contains(.composite);
         var line: []const u8 = undefined;
-        if (state.phase == .failed and try composite_module.c1_resume(state, arena, options, context.results)) {
+        if (composites and state.phase == .failed and try composite_module.c1_resume(state, arena, options, context.results)) {
             // The failed check stopped a kept run: its resume line holds the C1 fix; the head alone here.
             var head: Writer.Allocating = .init(arena);
             head.writer.writeAll(PREFIX) catch return error.OutOfMemory;
@@ -228,7 +236,7 @@ pub const Guide = struct {
             head.writer.writeByte('.') catch return error.OutOfMemory;
             line = head.written();
         } else {
-            const composite = try composite_module.composite(state, arena, options);
+            const composite = if (composites) try composite_module.composite(state, arena, options) else "";
             line = try std.fmt.allocPrint(arena, "{s}{s}", .{ PREFIX, try state.line(arena, composite) });
         }
         // The line the last result ended with is still in the context: not again.
@@ -1549,4 +1557,26 @@ test "guide: a failed check that stopped a kept run keeps the line's head; the r
     try testing.expectEqualStrings(PREFIX ++ "The verification failed at src/a.zig:2 after the edits of src/a.zig.", line);
     try testing.expect(std.mem.find(u8, texts[0], "the failed check at s2 stopped it before s3") != null);
     try testing.expect(std.mem.endsWith(u8, texts[0], "\nresume{run=\"r1\", code=[[do\nlocal m = mark{}\ntools.edit{path=\"src/a.zig\", oldText=[=[const b = x;]=], newText=[=[<the fix>]=]}\nlocal ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); text(tools.read{path=\"src/a.zig\", offset=1, limit=11}); revert(m); return end\nend]]}"));
+}
+
+test "guide: without the composite and expect pieces the loose line without the why clause; without guide no text" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const edit = [_]Call{.{ .name = "edit", .args = "{\"path\":\"/p/src/a.zig\"}" }};
+    const check = [_]Call{.{ .name = "check", .args = "{\"paths\":[\"src\"]}", .text = "src/a.zig:2:1: error: x", .failed = true }};
+    const context: Context = .{ .io = testing.io, .cwd = "/p", .revert = true };
+    var loose: Guide = .init(testing.allocator);
+    defer loose.deinit();
+    loose.pieces = outcome_pieces.DEFAULT.differenceWith(.initMany(&.{ .composite, .expect }));
+    _ = try loose.turn(arena.allocator(), context, &edit, false);
+    const line = try loose.turn(arena.allocator(), context, &check, false);
+    try testing.expectStringStartsWith(line, PREFIX ++ "The verification failed after the edits of src/a.zig. Next, one call: fix from this output,");
+    try testing.expectStringEndsWith(line, phase_module.WHY ++ ".");
+    var off: Guide = .init(testing.allocator);
+    defer off.deinit();
+    off.pieces = .empty;
+    try testing.expectEqualStrings("", try off.turn(arena.allocator(), context, &edit, false));
+    try testing.expectEqualStrings("", try off.turn(arena.allocator(), context, &check, false));
+    // The effort escalation still reads the batch.
+    try testing.expectEqual(effort_escalate.Outcome.failed, off.outcome);
 }

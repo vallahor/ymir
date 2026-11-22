@@ -1296,6 +1296,31 @@ fn expect_has(text: []const u8, part: []const u8) !void {
     }
 }
 
+test "codemode: without the outcome pieces an unread failure does not stop, no trace and no mark" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    try disk.put("a.txt", "one\n");
+    const source =
+        \\tools.edit{path="a.txt", oldText="one", newText="two"}
+        \\tools.bash({command="fail"}, {structured=true})
+        \\tools.write{path="b.txt", content="new"}
+        \\return tostring(mark)
+    ;
+    var stop: std.atomic.Value(bool) = .init(false);
+    const on = try codemode.run(testing.allocator, arena_state.allocator(), disk.catalog(), source, .{ .stop = &stop, .files = disk.workspace() });
+    try testing.expect(on.failed);
+    try testing.expect(!disk.files.contains("b.txt"));
+    try expect_has(on.text, "trace[");
+    try disk.put("a.txt", "one\n");
+    const off = try codemode.run(testing.allocator, arena_state.allocator(), disk.catalog(), source, .{ .stop = &stop, .files = disk.workspace(), .outcome = .empty });
+    try testing.expectEqualStrings("new", disk.files.get("b.txt").?);
+    try expect_has(off.text, "nil");
+    try testing.expect(std.mem.find(u8, off.text, "trace[") == null);
+    try testing.expect(std.mem.find(u8, off.text, "net: ") == null);
+}
+
 test "codemode revert: e:revert() restores the file one edit changed; a second call reverts nothing" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1671,6 +1696,36 @@ test "codemode explore: the start evidence takes the brief's one block; its firs
     try testing.expectEqualStrings("grep ok", (try codemode.run(testing.allocator, arena, searches.catalog(), "text(tools.grep{pattern='x'})", options)).text);
     // The block was shown: a mapped notice keeps the map line, an unmapped one gets no section.
     try testing.expectEqualStrings(explore_module.HANDOFF_HEAD ++ explore_module.HANDOFF_MAPPED ++ explore_module.HANDOFF_END, try tool.start_evidence(arena, true, &stop));
+    try testing.expectEqualStrings("", try tool.start_evidence(arena, false, &stop));
+}
+
+test "codemode explore: without handoff no start evidence, the brief's first search gets the block; without first none" {
+    const explore_module = @import("../harness/explore.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.zig", .data = "pub fn add_two() void {}\n" });
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    var searches: Searches = .{};
+    defer searches.pending.deinit(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = searches.catalog(), .workspace = .{ .io = testing.io, .root = root } };
+    defer tool.deinit();
+    // EXPLORE=-handoff: the notice is the brief alone, mapped or not.
+    tool.explore.pieces = explore_module.pieces_of("-handoff");
+    const brief = "Change add_two.";
+    try testing.expectEqualStrings(brief, try tool.start_notice(arena, brief, &stop));
+    try testing.expectEqualStrings("", try tool.start_evidence(arena, true, &stop));
+    const options: codemode.Options = .{ .stop = &stop, .io = testing.io, .root = root, .explore = &tool.explore };
+    const block = "grep ok\n" ++ explore_module.HEAD ++ "a.zig:1-1 function add_two\n";
+    try testing.expect(std.mem.startsWith(u8, (try codemode.run(testing.allocator, arena, searches.catalog(), "text(tools.grep{pattern='x'})", options)).text, block));
+    // EXPLORE=none: the first search of a new request gets no block.
+    tool.explore.pieces = explore_module.pieces_of("none");
+    tool.tools().request("Change add_two again.");
+    try testing.expectEqualStrings("grep ok", (try codemode.run(testing.allocator, arena, searches.catalog(), "text(tools.grep{pattern='x'})", options)).text);
     try testing.expectEqualStrings("", try tool.start_evidence(arena, false, &stop));
 }
 

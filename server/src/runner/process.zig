@@ -79,6 +79,8 @@ const oracle_seed = @import("oracle_seed.zig");
 const worker_tools = @import("../workers/tools.zig");
 const planner = @import("../workers/planner.zig");
 const focus = @import("../agent/focus.zig");
+const explore_module = @import("../harness/explore.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend ymir|claude-code|fake] [--cwd DIR] [--state DIR]\n";
 pub const WORKER_USAGE = "usage: ymir-server --run --worker --session RUN --cwd DIR --session-db FILE [--model M]\n";
@@ -588,6 +590,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_catalog.deinit();
     session_catalog.codemode.notes = loads.notes;
+    session_catalog.codemode.explore.pieces = explore_module.pieces_of(init.environ_map.get(explore_module.ENV));
+    // The bench's outcome arm: one set for the codemode runs, the edit tool, the codemode
+    // description and the guide.
+    const outcome = outcome_pieces.pieces_of(init.environ_map.get(outcome_pieces.ENV));
+    session_catalog.codemode.outcome = outcome;
+    session_tools.harness.context.outcome = outcome;
     {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
@@ -644,9 +652,13 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .transport = .{ .call_body = bench_files.call_body, .http_log = bench_files.http_log },
         .run_stats = bench_files.run_stats,
         .thinking = try settings_layers.thinking_level(arena, &loaded.stack),
+        .outcome = outcome,
     });
     defer models.deinit();
     models.put_tools_settings(try models.tools_settings_of(&loaded.stack));
+    // The bench's context size folds a main session early; a worker keeps its settings.
+    if (worker_run == null) models.fold_at_env = env_fold_at(init.environ_map);
+    models.set_fold_at(try settings_layers.context_at(arena, &loaded.stack));
     models.hooks = undo.hooks();
     models.registry = &plugins.registry;
     models.tools = session_catalog.tools();
@@ -770,6 +782,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             .report = if (worker_run) |run_row| worker_status.report_expected(&run_row) else false,
             .preferred = try settings_layers.codemode_preferred(scratch.allocator(), &loaded.stack),
             .project_lines = if (loads.notes) try description.project_lines(scratch.allocator(), io, launch) else &.{},
+            .outcome = outcome,
         });
     }
     var pin_kv: PinKv = .{ .db = runner.writer.db };
@@ -950,6 +963,16 @@ const ModelConfig = struct {
     model: []const u8,
     secret: []const u8,
 };
+
+/// The bench runner's context size in tokens: a main session folds past it, over the `context`
+/// setting's `at`.
+const CTX_AT_ENV = "CTX_AT";
+
+/// The fold trigger that `CTX_AT` gives; 0: not set, 0 or not a number.
+fn env_fold_at(env: *const std.process.Environ.Map) u64 {
+    const text = env.get(CTX_AT_ENV) orelse return 0;
+    return std.fmt.parseInt(u64, std.mem.trim(u8, text, " \t"), 10) catch 0;
+}
 
 /// The words of an on/off environment switch (`YMIR_KEEPWARM`); another word is on.
 const EnvSwitch = enum { @"0", @"1" };
@@ -1202,6 +1225,7 @@ const PolicyFeed = struct {
         const effort = try settings_layers.effort_escalate(scratch.allocator(), stack);
         const search_order = try settings_layers.search_order(scratch.allocator(), stack);
         const thinking = try settings_layers.thinking_level(scratch.allocator(), stack);
+        const fold_at = try settings_layers.context_at(scratch.allocator(), stack);
         var tools_settings = try feed.models.tools_settings_of(stack);
         errdefer tools_settings.arena.deinit();
         var next = try feed.gate.build(stack, mode_written);
@@ -1215,6 +1239,7 @@ const PolicyFeed = struct {
         feed.models.set_policy_block(block);
         feed.models.set_effort_escalate(effort);
         feed.models.set_thinking(thinking);
+        feed.models.set_fold_at(fold_at);
         feed.models.put_tools_settings(tools_settings);
         if (feed.grammars) |grammars| grammars.set_auto_download(auto_download);
         if (feed.catalog) |catalog| catalog.set_preferred(preferred);
@@ -1280,6 +1305,8 @@ const Models = struct {
     /// each select gives the new model its tools mode.
     tools_stack: settings_layers.Stack,
     tools_arena: std.heap.ArenaAllocator,
+    /// The fold trigger of `CTX_AT` (a main session only); 0: the `context` setting decides.
+    fold_at_env: u64 = 0,
 
     /// The settings keys of the tools mode, and the environment variable over them.
     const TOOLS_KEYS = [_][]const u8{ "tools_mode", "tools_mode_models" };
@@ -1321,6 +1348,14 @@ const Models = struct {
 
     fn tools_mode_for(models: *const Models, stack: *const settings_layers.Stack, model: []const u8) error{OutOfMemory}!tools_module.Mode {
         return settings_layers.tools_mode_of(models.gpa, stack, model, models.env.get(TOOLS_ENV));
+    }
+
+    /// The fold trigger in force from the next fold check: `CTX_AT` when it is set, else the
+    /// `context` setting's `at` (0: the default).
+    fn set_fold_at(models: *Models, setting_at: u64) void {
+        const at = if (models.fold_at_env > 0) models.fold_at_env else setting_at;
+        models.base.fold_at = at;
+        if (models.native_ready) models.native.set_fold_at(at);
     }
 
     /// The `thinking` setting in force from the next request.
@@ -2293,6 +2328,43 @@ test "runner process: the tools mode: YMIR_TOOLS first, then the model's row, th
     // The thinking setting reaches the live agent.
     models.set_thinking(.high);
     try testing.expectEqual(native_module.thinking_module.Level.high, models.native.thinking_level.load(.acquire));
+}
+
+test "runner process: the fold trigger: CTX_AT over the context setting; each settings change" {
+    const testing = std.testing;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("YMIR_PROVIDER_FAKE_URL", "http://127.0.0.1:9/v1");
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var models: Models = .init(testing.allocator, testing.io, clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = "/p", .date = "2026-01-01" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    // The setting before the agent starts: the new agent takes it.
+    var stack = settings_layers.empty_stack();
+    stack.set(.global, .{ .members = &.{.{ .key = "context", .value = "{\"at\":90000}" }} });
+    models.set_fold_at(try settings_layers.context_at(testing.allocator, &stack));
+    try models.agent().select_model("fake/m1");
+    try testing.expectEqual(@as(u64, 90_000), models.native.fold_at.load(.acquire));
+    // A settings change reaches the live agent; no `at` is the default again.
+    models.set_fold_at(50_000);
+    try testing.expectEqual(@as(u64, 50_000), models.native.fold_at.load(.acquire));
+    models.set_fold_at(0);
+    try testing.expectEqual(@as(u64, 0), models.native.fold_at.load(.acquire));
+    // CTX_AT: a number is the trigger over the setting; 0 and words are not set.
+    try testing.expectEqual(@as(u64, 0), env_fold_at(&env));
+    try env.put("CTX_AT", "nope");
+    try testing.expectEqual(@as(u64, 0), env_fold_at(&env));
+    try env.put("CTX_AT", "0");
+    try testing.expectEqual(@as(u64, 0), env_fold_at(&env));
+    try env.put("CTX_AT", "24000");
+    models.fold_at_env = env_fold_at(&env);
+    models.set_fold_at(90_000);
+    try testing.expectEqual(@as(u64, 24_000), models.native.fold_at.load(.acquire));
 }
 
 test "runner process: the model in force picks the agent and its provider model" {

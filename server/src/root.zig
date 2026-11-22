@@ -169,6 +169,7 @@ test {
     _ = @import("host/host_test.zig");
     _ = host.host;
     _ = host.session_index;
+    _ = host.serve;
     _ = wire.codec;
     _ = wire.document;
     _ = wire.members;

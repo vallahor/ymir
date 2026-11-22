@@ -27,6 +27,7 @@ const trace_module = @import("trace.zig");
 const helpers = @import("helpers.zig");
 const checks_config = @import("checks_config.zig");
 const resume_module = @import("resume.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 
 const Catalog = catalog_module.Catalog;
 
@@ -86,6 +87,8 @@ pub const Config = struct {
     rewrite_noted: ?*std.atomic.Value(bool) = null,
     /// The request's explore state (codemode Options.explore).
     explore: ?*codemode.Explore = null,
+    /// The outcome pieces on (codemode Options.outcome).
+    outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
 };
 
 /// The JSON `{"code":"..."}` of a codemode call, decoded as its bytes arrive.
@@ -363,7 +366,7 @@ pub const Stream = struct {
     fn run_main(stream: *Stream) void {
         const source: lexer.Source = .{ .context = stream, .more = more };
         const hold: codemode.Hold = .{ .context = stream, .check = held, .reads = held_reads };
-        const options: codemode.Options = .{ .stop = &stream.stop, .io = stream.io, .prerun = stream.config.prerun, .gate = stream.config.gate, .coordination = stream.config.coordination, .checks = stream.config.checks, .log_dir = stream.config.log_dir, .files = stream.config.files, .root = stream.config.root, .notes = stream.config.notes, .rewrite_noted = stream.config.rewrite_noted, .explore = stream.config.explore };
+        const options: codemode.Options = .{ .stop = &stream.stop, .io = stream.io, .prerun = stream.config.prerun, .gate = stream.config.gate, .coordination = stream.config.coordination, .checks = stream.config.checks, .log_dir = stream.config.log_dir, .files = stream.config.files, .root = stream.config.root, .notes = stream.config.notes, .rewrite_noted = stream.config.rewrite_noted, .explore = stream.config.explore, .outcome = stream.config.outcome };
         codemode.stream_run(stream.gpa, stream.run_memory.allocator(), stream.catalog, source, options, hold, &stream.run) catch |e| switch (e) {
             error.OutOfMemory => stream.run_failed = true,
         };

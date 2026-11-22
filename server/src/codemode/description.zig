@@ -3,10 +3,11 @@
 //!
 //! The bench numbers and the payload ceilings were measured with these bytes, so a change of a
 //! text is a hypothesis to measure before it ships.
-//! The outcome lines are those of the default pieces: `order` and `expect` (docs 03b section 7).
+//! The outcome lines are those of the pieces on: `order` and `expect` (docs 03b section 7).
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 
 /// The preference head, first when the setting `codemode_preferred` is on (or absent).
 pub const PREFERENCE_HEAD = "Prefer codemode over bash and single calls for 2+ reads, searches or lsp calls, loops, output filtering and any ;, && or | chain. ";
@@ -143,6 +144,8 @@ pub const Options = struct {
     tree_sitter: bool = false,
     /// The run must file a report: a worker only.
     report: bool = false,
+    /// The outcome pieces on (`YMIR_OUTCOME`): `order` and `expect` give their lines.
+    outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
 };
 
 /// The codemode description, in `arena`. The order of the pieces: the preference head, the head
@@ -156,7 +159,9 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         if (!options.tools_only) try out.appendSlice(arena, DIRECT_CLAUSE);
         try out.appendSlice(arena, PREFERENCE_TAIL ++ "\n");
     }
-    try out.appendSlice(arena, HEAD_CALLS ++ ORDER ++ HEAD_FAILURES);
+    try out.appendSlice(arena, HEAD_CALLS);
+    try out.appendSlice(arena, if (options.outcome.contains(.order)) ORDER else ORDER_FROM);
+    try out.appendSlice(arena, HEAD_FAILURES);
     if (options.lsp) try out.appendSlice(arena, LSP_LINE);
     if (options.tree_sitter) try out.appendSlice(arena, TS_LINE);
     try out.appendSlice(arena, HEAD_SEARCH);
@@ -167,7 +172,7 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         try out.appendSlice(arena, PROJECT_HEAD);
         for (options.project_lines) |line| try out.print(arena, "\n  {s}", .{line});
     }
-    try out.appendSlice(arena, "\n" ++ EXPECT);
+    if (options.outcome.contains(.expect)) try out.appendSlice(arena, "\n" ++ EXPECT);
     return out.items;
 }
 
@@ -236,6 +241,21 @@ test "codemode description: tools-only drops the direct clause; the LSP line wit
 test "codemode description: the preference off leaves out the first line only" {
     const main = @embedFile("testdata/description_main.txt");
     try expect_form(.{ .form = .main, .preferred = false, .project_lines = &PROJECT_LINES, .tree_sitter = true }, main[std.mem.findScalar(u8, main, '\n').? + 1 ..]);
+}
+
+test "codemode description: without the order and expect pieces the parallel clause and no Outcomes line" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const full = try build(arena, .{ .form = .oracle });
+    const none = try build(arena, .{ .form = .oracle, .outcome = .empty });
+    try testing.expect(std.mem.find(u8, full, ORDER) != null);
+    try testing.expect(std.mem.endsWith(u8, full, "\n" ++ EXPECT));
+    try testing.expect(std.mem.find(u8, none, ORDER) == null);
+    try testing.expect(std.mem.find(u8, none, ORDER_FROM) != null);
+    try testing.expect(std.mem.find(u8, none, EXPECT) == null);
+    // Only those two pieces change the text.
+    try testing.expectEqual(full.len - ORDER.len - 1 - EXPECT.len + ORDER_FROM.len, none.len);
 }
 
 test "codemode description: the project lines are the codemode strings of .ymir/notes.json" {

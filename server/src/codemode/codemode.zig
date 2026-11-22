@@ -44,6 +44,7 @@ const resume_module = @import("resume.zig");
 const project_notes = @import("../harness/project_notes.zig");
 const explore_module = @import("../harness/explore.zig");
 const harness_files = @import("../harness/files.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const finder_module = @import("../scout/finder.zig");
 
@@ -128,6 +129,8 @@ pub const Explore = struct {
     done: std.atomic.Value(bool) = .init(false),
     /// The definitions; null: the line finder.
     finder: ?finder_module.Finder = null,
+    /// The pieces on (`YMIR_EXPLORE`): without `first` no search gets the block.
+    pieces: explore_module.Pieces = .full,
 };
 
 pub const Options = struct {
@@ -175,6 +178,10 @@ pub const Options = struct {
     script_wait_cap_ms: i64 = SCRIPT_WAIT_CAP_MS,
     /// Sees each call start and end; null: nobody.
     observer: ?catalog_module.Observer = null,
+    /// The outcome pieces on (`YMIR_OUTCOME`): without `expect` an unread failure stops
+    /// nothing; without `trace` no trace; without `revert` and `composite` no mark{} and
+    /// revert(m). The kept run of `resume` is the caller's: it gives no `kept`.
+    outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
 };
 
 /// A call that ended, for the failure summary or the "already ran" list.
@@ -555,6 +562,7 @@ fn check_names(ev: *Eval, tree: *const @import("../lua/ast.zig").Ast) value.Erro
 }
 
 fn trace_of(options: Options) ?trace_module.Trace {
+    if (!options.outcome.contains(.trace)) return null;
     const files = options.files orelse return null;
     return .{ .files_io = files };
 }
@@ -804,8 +812,10 @@ fn setup(ev: *Eval) LuaFailure!void {
     try lib.set_fn(ev, ev.globals, "lsp", lua_lsp);
     try lib.set_fn(ev, ev.globals, "edit_files", lua_edit_files);
     try lib.set_fn(ev, ev.globals, "outcome", lua_outcome);
-    try lib.set_fn(ev, ev.globals, "mark", lua_mark);
-    try lib.set_fn(ev, ev.globals, "revert", lua_revert);
+    if (outcome_pieces.revert_on(runner.options.outcome)) {
+        try lib.set_fn(ev, ev.globals, "mark", lua_mark);
+        try lib.set_fn(ev, ev.globals, "revert", lua_revert);
+    }
     for (helpers.COORDINATION) |helper| {
         const f = try lib.builtin(ev, @tagName(helper), lua_coordination);
         const vals = try ev.arena.alloc(Value, 1);
@@ -932,7 +942,7 @@ fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const change = runner.last_change;
     const out = try give_result(ev, runner, tool.name, result, form);
     if (form.structured) {
-        if (change) |change_index| try attach_revert(ev, out[0], change_index);
+        if (change) |change_index| if (outcome_pieces.revert_on(runner.options.outcome)) try attach_revert(ev, out[0], change_index);
     }
     return out;
 }
@@ -982,6 +992,7 @@ fn explore_first(runner: *Runner, name: []const u8, args_json: []const u8) Alloc
     const state = runner.options.explore orelse return;
     const io = runner.options.io orelse return;
     if (runner.options.root.len == 0 or state.request.len == 0) return;
+    if (!state.pieces.contains(.first)) return;
     const path = try call_path(runner.arena, args_json);
     if (path.len == 0 and std.mem.eql(u8, name, "scout")) return;
     if (state.done.swap(true, .acq_rel)) return;
@@ -1835,7 +1846,7 @@ fn outcome_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
 fn outcome_gate(ev: *Eval, runner: *Runner, name: []const u8) LuaFailure!void {
     const miss = &runner.miss;
     if (!miss.set) return;
-    if (miss.implicit and miss.handled) {
+    if (!runner.options.outcome.contains(.expect) or (miss.implicit and miss.handled)) {
         miss.* = .{};
         return;
     }
