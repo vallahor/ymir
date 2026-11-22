@@ -9,10 +9,12 @@ pub const paint = @import("paint.zig");
 pub const renderer = @import("renderer.zig");
 pub const input = @import("input.zig");
 pub const tty = @import("tty.zig");
+pub const oneshot = @import("oneshot.zig");
 
 test {
     std.testing.refAllDecls(@This());
     _ = @import("cells_test.zig");
     _ = @import("paint_test.zig");
     _ = @import("app_screen_test.zig");
+    _ = @import("oneshot_test.zig");
 }

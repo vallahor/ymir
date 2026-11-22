@@ -1,0 +1,300 @@
+//! The one-shot run against a real host (`ymir_client.fixture`) with the fake provider: the
+//! exit code of a pass, a failed turn, the spend cap and a denied approval, the three output
+//! formats, and `ymir-tui -p -` as a program. The command line has its own tests, with no host.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const ymir_client = @import("ymir_client");
+const test_options = @import("test_options");
+const oneshot = @import("oneshot.zig");
+
+const testing = std.testing;
+const Client = ymir_client.Client;
+const Fixture = ymir_client.fixture.Fixture;
+const Exit = oneshot.Exit;
+
+const TIMEOUT_MS = ymir_client.fixture.TIMEOUT_MS;
+const OUTPUT_BYTES_MAX = 1 << 20;
+const LINES_MAX = 10_000;
+const PATH_BYTES_MAX = 1024;
+
+/// What one run wrote and how it ended; the slices are owned by the test allocator.
+const Ran = struct {
+    exit: Exit,
+    out: []u8,
+    err: []u8,
+
+    fn deinit(ran: *Ran) void {
+        testing.allocator.free(ran.out);
+        testing.allocator.free(ran.err);
+    }
+};
+
+/// One run of `options` with a host and a fake provider of its own. The fake provider serves one
+/// connection at a time and each session's runner keeps its connection, so a second session
+/// on one fixture can wait for the provider forever.
+fn run_alone(fake_args: []const []const u8, options: oneshot.Options) !Ran {
+    var fixture: Fixture = .{};
+    defer fixture.stop(testing.io);
+    try fixture.start(testing.allocator, testing.io, fake_args);
+    return run_in(&fixture, options);
+}
+
+/// One run of `options` in the fixture's project, in this process: one session per fixture.
+fn run_in(fixture: *const Fixture, options: oneshot.Options) !Ran {
+    const gpa = testing.allocator;
+    var client: Client = try .init(gpa, testing.io, .{ .name = "oneshot-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    try client.connect(fixture.host.?.socket_path());
+    _ = try client.handshake(arena_state.allocator());
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const exit = try oneshot.run(gpa, &client, options, fixture.project(), &out.writer, &err.writer);
+    const out_bytes = try out.toOwnedSlice();
+    errdefer gpa.free(out_bytes);
+    return .{ .exit = exit, .out = out_bytes, .err = try err.toOwnedSlice() };
+}
+
+/// A recorded provider stream in a file of its own under /tmp, for `--replay`.
+const Replay = struct {
+    path_buffer: [64]u8 = undefined,
+    path_len: usize = 0,
+
+    fn write(replay: *Replay, bytes: []const u8) !void {
+        var random: [4]u8 = undefined;
+        testing.io.random(&random);
+        const written = try std.mem.print(&replay.path_buffer, "/tmp/yo_{x:0>8}.sse", .{std.mem.readInt(u32, &random, .little)});
+        replay.path_len = written.len;
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = written, .data = bytes });
+    }
+
+    fn path(replay: *const Replay) []const u8 {
+        return replay.path_buffer[0..replay.path_len];
+    }
+
+    fn delete(replay: *const Replay) void {
+        if (replay.path_len == 0) return;
+        std.Io.Dir.cwd().deleteFile(testing.io, replay.path()) catch |err|
+            std.log.warn("oneshot test: {s} stays: {t}", .{ replay.path(), err });
+    }
+};
+
+/// The result object with the session id as "S".
+fn expect_result(expected: []const u8, line: []const u8) !void {
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
+    defer parsed.deinit();
+    const session = parsed.value.object.get("session_id").?.string;
+    const normal = try std.mem.replaceOwned(u8, testing.allocator, line, session, "S");
+    defer testing.allocator.free(normal);
+    try testing.expectEqualStrings(expected, normal);
+}
+
+test "oneshot: a pass prints the answer on stdout and exits 0" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var ran = try run_alone(&.{ "--text", "t ", "--deltas", "3" }, .{ .prompt = "hello" });
+    defer ran.deinit();
+    try testing.expectEqual(Exit.done, ran.exit);
+    try testing.expectEqualStrings("t t t \n", ran.out);
+    try testing.expectEqualStrings("", ran.err);
+}
+
+test "oneshot: json writes one result object; stream-json writes each event of the session, then the result" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const fake_args: []const []const u8 = &.{ "--text", "t ", "--deltas", "3" };
+    const result_golden =
+        \\{"type":"result","result":"t t t ","session_id":"S","status":"completed","cost":0,"tokens":103,"turns":1,"is_error":false}
+    ;
+
+    var json = try run_alone(fake_args, .{ .prompt = "hello", .format = .json });
+    defer json.deinit();
+    try testing.expectEqual(Exit.done, json.exit);
+    try testing.expectEqualStrings("", json.err);
+    try testing.expect(std.mem.endsWith(u8, json.out, "}\n"));
+    try testing.expectEqual(1, std.mem.countScalar(u8, json.out, '\n'));
+    try expect_result(result_golden, json.out[0 .. json.out.len - 1]);
+
+    var stream = try run_alone(fake_args, .{ .prompt = "hello", .format = .@"stream-json" });
+    defer stream.deinit();
+    try testing.expectEqual(Exit.done, stream.exit);
+    try testing.expectEqualStrings("", stream.err);
+    // The durable events of the turn, in seq order; the ephemeral ones (status, deltas,
+    // usage, presence) come between them as the host sends them.
+    const durable_golden =
+        \\1 turn.started
+        \\2 queue.updated
+        \\3 item.started
+        \\4 item.completed
+        \\5 item.started
+        \\6 item.completed
+        \\7 turn.completed
+        \\
+    ;
+    var durable: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer durable.deinit();
+    var lines = std.mem.splitScalar(u8, stream.out[0 .. stream.out.len - 1], '\n');
+    var last: []const u8 = "";
+    var session: []const u8 = "";
+    var usage_lines: u32 = 0;
+    for (0..LINES_MAX) |_| {
+        const line = lines.next() orelse break;
+        if (last.len > 0) {
+            const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, last, .{});
+            defer parsed.deinit();
+            const event = parsed.value.object;
+            if (session.len == 0) session = try testing.allocator.dupe(u8, event.get("session").?.string);
+            try testing.expectEqualStrings(session, event.get("session").?.string);
+            const kind = event.get("type").?.string;
+            if (std.mem.eql(u8, kind, "x-ymir/usage")) usage_lines += 1;
+            if (event.get("seq")) |seq| try durable.writer.print("{d} {s}\n", .{ seq.integer, kind });
+        }
+        last = line;
+    } else return error.TooManyLines;
+    defer if (session.len > 0) testing.allocator.free(session);
+    try testing.expectEqualStrings(durable_golden, durable.written());
+    try testing.expectEqual(1, usage_lines);
+    try expect_result(result_golden, last);
+}
+
+test "oneshot: a turn that fails exits 1 with the provider's error on stderr" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var replay: Replay = .{};
+    defer replay.delete();
+    try replay.write("data: {\"error\":{\"message\":\"boom\",\"code\":400}}\n\n");
+    var text = try run_alone(&.{ "--replay", replay.path() }, .{ .prompt = "hello" });
+    defer text.deinit();
+    try testing.expectEqual(Exit.failed, text.exit);
+    try testing.expect(std.mem.startsWith(u8, text.err, "ymir-tui -p: "));
+    try testing.expect(std.mem.find(u8, text.err, "boom") != null);
+
+    var json = try run_alone(&.{ "--replay", replay.path() }, .{ .prompt = "hello", .format = .json });
+    defer json.deinit();
+    try testing.expectEqual(Exit.failed, json.exit);
+    try testing.expect(std.mem.find(u8, json.out, "\"is_error\":true") != null);
+    try testing.expect(std.mem.find(u8, json.out, "boom") != null);
+}
+
+test "oneshot: past --max-cost the run interrupts its turn and exits 3" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // Each model call asks for the same tool call and costs US$ 0.6: the turn never ends by
+    // itself, and the second call passes a cap of US$ 1.
+    const head = "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",";
+    var replay: Replay = .{};
+    defer replay.delete();
+    try replay.write(head ++ "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n" ++
+        head ++ "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\"," ++
+        "\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}}]},\"finish_reason\":null}]}\n\n" ++
+        head ++ "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        head ++ "\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":12,\"total_tokens\":112,\"cost\":0.6}}\n\n" ++
+        "data: [DONE]\n\n");
+    var ran = try run_alone(&.{ "--replay", replay.path() }, .{ .prompt = "loop", .format = .json, .max_cost = 1.0 });
+    defer ran.deinit();
+    try testing.expectEqual(Exit.capped, ran.exit);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, ran.out, .{});
+    defer parsed.deinit();
+    const result = parsed.value.object;
+    try testing.expectEqualStrings("cost_cap", result.get("status").?.string);
+    try testing.expect(result.get("is_error").?.bool);
+    try testing.expect(result.get("cost").?.float >= 1.0);
+    try testing.expect(std.mem.startsWith(u8, result.get("error").?.string, "the run reached its cost cap (--max-cost)"));
+    // The interrupt ended the turn: one turn, not a run to the end of the clock.
+    try testing.expectEqual(1, result.get("turns").?.integer);
+}
+
+test "oneshot: an approval is answered no; the run goes on and exits 0" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = .{};
+    defer fixture.stop(testing.io);
+    try fixture.start(testing.allocator, testing.io, &.{ "--tool", "touch denied.txt", "--text", "done" });
+
+    var ran = try run_in(&fixture, .{ .prompt = "make a file", .format = .@"stream-json", .mode = .ask });
+    defer ran.deinit();
+    try testing.expectEqual(Exit.done, ran.exit);
+    try testing.expect(std.mem.find(u8, ran.out, "\"type\":\"request.opened\"") != null);
+    try testing.expect(std.mem.find(u8, ran.out, "\"type\":\"request.resolved\"") != null);
+    try testing.expect(std.mem.find(u8, ran.out, "\"decision\":\"deny\"") != null);
+    var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const denied = try std.mem.print(&path_buffer, "{s}/denied.txt", .{fixture.project()});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, denied, .{}));
+}
+
+test "oneshot: ymir-tui -p - reads the prompt on stdin, finds the host of its state folder and exits 0" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "t ", "--deltas", "3" });
+
+    // The build gives a path from the build root; the child runs in the project.
+    var tui_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const tui_len = try std.Io.Dir.cwd().realPathFile(io, test_options.ymir_tui, &tui_buffer);
+    var environ_map: std.process.Environ.Map = .init(gpa);
+    defer environ_map.deinit();
+    var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    try environ_map.put("PATH", "/usr/bin:/bin");
+    try environ_map.put("HOME", try std.mem.print(&path_buffer, "{s}/h", .{fixture.root()}));
+    try environ_map.put("YMIR_STATE_DIR", fixture.root());
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ tui_buffer[0..tui_len], "-p", "-" },
+        .environ_map = &environ_map,
+        .cwd = .{ .path = fixture.project() },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+    try child.stdin.?.writeStreamingAll(io, "hello\n");
+    child.stdin.?.close(io);
+    child.stdin = null;
+    var read_buffer: [4096]u8 = undefined;
+    var reader = child.stdout.?.reader(io, &read_buffer);
+    const out = try reader.interface.allocRemaining(gpa, .limited(OUTPUT_BYTES_MAX));
+    defer gpa.free(out);
+    const term = try child.wait(io);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+    try testing.expectEqualStrings("t t t \n", out);
+}
+
+test "oneshot: the command line" {
+    try testing.expect(oneshot.wanted(&.{ "-p", "hi" }));
+    try testing.expect(oneshot.wanted(&.{ "--mode", "ask", "--print", "hi" }));
+    try testing.expect(!oneshot.wanted(&.{ "--", "-p" }));
+    try testing.expect(!oneshot.wanted(&.{"--gallery"}));
+
+    const options = try oneshot.parse(&.{ "-p", "-", "--output-format", "stream-json", "--mode", "read-only", "--model", "fake/m", "--max-cost", "0.5", "work" });
+    try testing.expectEqualStrings("-", options.prompt);
+    try testing.expectEqual(oneshot.OutputFormat.@"stream-json", options.format);
+    try testing.expectEqual(@as(?oneshot.Mode, .@"read-only"), options.mode);
+    try testing.expectEqualStrings("fake/m", options.model.?);
+    try testing.expectEqual(@as(?f64, 0.5), options.max_cost);
+    try testing.expectEqualStrings("work", options.dir);
+
+    const defaults = try oneshot.parse(&.{ "-p", "hi" });
+    try testing.expectEqual(oneshot.OutputFormat.text, defaults.format);
+    try testing.expectEqual(null, defaults.mode);
+    try testing.expectEqual(null, defaults.model);
+    try testing.expectEqual(null, defaults.max_cost);
+    try testing.expectEqualStrings(".", defaults.dir);
+    try testing.expect((try oneshot.parse(&.{"--help"})).help);
+    // After `--` a word that starts with a dash is the dir.
+    try testing.expectEqualStrings("-dir", (try oneshot.parse(&.{ "-p", "hi", "--", "-dir" })).dir);
+
+    try testing.expectError(error.MissingValue, oneshot.parse(&.{"-p"}));
+    try testing.expectError(error.TwoPrompts, oneshot.parse(&.{ "-p", "a", "--print", "b" }));
+    try testing.expectError(error.BadFormat, oneshot.parse(&.{ "-p", "a", "--output-format", "yaml" }));
+    try testing.expectError(error.BadMode, oneshot.parse(&.{ "-p", "a", "--mode", "yolo" }));
+    try testing.expectError(error.BadModel, oneshot.parse(&.{ "-p", "a", "--model", "m" }));
+    try testing.expectError(error.BadModel, oneshot.parse(&.{ "-p", "a", "--model", "/m" }));
+    try testing.expectError(error.BadModel, oneshot.parse(&.{ "-p", "a", "--model", "fake/" }));
+    try testing.expectError(error.BadCost, oneshot.parse(&.{ "-p", "a", "--max-cost", "0" }));
+    try testing.expectError(error.BadCost, oneshot.parse(&.{ "-p", "a", "--max-cost", "x" }));
+    try testing.expectError(error.BadCost, oneshot.parse(&.{ "-p", "a", "--max-cost", "2000000" }));
+    try testing.expectError(error.UnknownFlag, oneshot.parse(&.{ "-p", "a", "--fast" }));
+    try testing.expectError(error.TwoDirs, oneshot.parse(&.{ "-p", "a", "x", "y" }));
+    try testing.expectError(error.NoPrompt, oneshot.parse(&.{"x"}));
+}
