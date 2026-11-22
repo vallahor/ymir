@@ -342,8 +342,8 @@ test "tui app: the end of the terminal ends ymir-tui with exit 0" {
     var tui: Tui = try .start(&pty, &fixture, test_options.ymir_tui, fixture.root(), .ignored);
     defer tui.stop();
 
-    // The loop runs: the prompt shows. Then the terminal's other side goes away.
-    try screen.wait_for_text(&stream, &pty, &tui, "Prompt");
+    // The loop runs: the timeline's hint shows. Then the terminal's other side goes away.
+    try screen.wait_for_text(&stream, &pty, &tui, "Open a session");
     pty.close_master();
     try screen.wait_end(&stream, &pty, &tui);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
@@ -379,7 +379,7 @@ test "tui app: the host that ymir-tui starts outlives the end of its terminal" {
     defer stream.deinit();
     var tui: Tui = try .start(&pty, &fixture, tui_path, state_dir, .default);
     defer tui.stop();
-    try screen.wait_for_text(&stream, &pty, &tui, "Prompt");
+    try screen.wait_for_text(&stream, &pty, &tui, "Open a session");
     // The terminal goes away: the hang-up ends ymir-tui, which leads the terminal's session.
     pty.close_master();
     try screen.wait_end(&stream, &pty, &tui);
@@ -455,7 +455,7 @@ const Run = struct {
         // The sidebar lists the session; Enter opens it and gives the keys to the composer.
         try run.wait_for(run.session);
         try write_all(run.pty.master, "\r");
-        try run.wait_for("Prompt");
+        try run.wait_for("Send a prompt to start");
     }
 
     fn stop(run: *Run) void {
@@ -664,7 +664,7 @@ test "tui app: two ymir-tui for two folders on one host; FOLDER that the host do
     defer second.stop();
     try second.wait_for("Search");
     try second.write("n");
-    try second.wait_for("No items yet");
+    try second.wait_for("Send a prompt to start");
     // The new session's row shows with its status icon.
     try testing.expect(try second.shows("△"));
     try testing.expect(!try second.shows("failed"));
@@ -680,7 +680,7 @@ test "tui app: two ymir-tui for two folders on one host; FOLDER that the host do
     defer first.stop();
     try first.wait_for("Search");
     try first.write("n");
-    try first.wait_for("No items yet");
+    try first.wait_for("Send a prompt to start");
 
     // The host lists the second folder now, with its one session.
     var client: Client = try .init(gpa, io, .{

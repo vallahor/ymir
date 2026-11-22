@@ -57,7 +57,9 @@ const Spill = @import("../harness/spill.zig").Spill;
 const harness_files = @import("../harness/files.zig");
 const backends = @import("../search/backends.zig");
 const search_rank = @import("../search/rank.zig");
+const confine = @import("../search/confine.zig");
 const finds_module = @import("finds.zig");
+const symbols_module = @import("symbols.zig");
 const grammar_jobs = @import("grammar_jobs.zig");
 const grammars = @import("../syntax/grammars.zig");
 const installer = @import("../syntax/installer.zig");
@@ -2201,6 +2203,7 @@ pub const Runner = struct {
             .@"x-ymir/backlog/set" => runner.backlog_set(arena, message),
             .@"x-ymir/backlog/clear" => runner.backlog_clear(arena, message),
             .@"x-ymir/files/find" => runner.files_find(arena, message),
+            .@"x-ymir/symbols/find" => runner.symbols_find(arena, message),
             .@"x-ymir/grammars/status" => runner.grammars_status(arena, message),
             .@"x-ymir/grammars/install" => runner.grammars_install(arena, message),
             else => runner.reply_unsupported(message.id, message.method, "not served by the fake agent"),
@@ -2652,14 +2655,62 @@ pub const Runner = struct {
         const asked = params.limit orelse FIND_LIMIT_DEFAULT;
         if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
         const limit: u32 = @intCast(@min(asked, FIND_LIMIT_MAX));
-        const finds = runner.finds orelse made: {
-            const made = try finds_module.Finds.create(runner.gpa, runner.io, runner.search, runner.root);
-            runner.finds = made;
-            break :made made;
-        };
+        const finds = try runner.finds_of();
         finds.start(.{ .id = message.id.json, .query = query, .limit = limit }, runner.find_wake) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Busy => return runner.reply_find_overloaded(message.id, "Too many file searches run: ask again."),
+        };
+    }
+
+    fn finds_of(runner: *Runner) error{OutOfMemory}!*finds_module.Finds {
+        if (runner.finds) |finds| return finds;
+        const made = try finds_module.Finds.create(
+            runner.gpa,
+            runner.io,
+            runner.search,
+            runner.grammar_store,
+            runner.root,
+        );
+        runner.finds = made;
+        return made;
+    }
+
+    /// `x-ymir/symbols/find`: the definitions that a client's `@path:symbol` mention can name,
+    /// best first (symbols.zig). It shares the find threads of `x-ymir/files/find`.
+    fn symbols_find(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const params = try runner.params_of(
+            protocol.XSymbolsFindParams,
+            arena,
+            message,
+        ) orelse return;
+        const query = params.query orelse "";
+        if (query.len > symbols_module.QUERY_BYTES_MAX) return runner.reply_path(
+            message.id,
+            "query",
+            "query: at most 256 bytes",
+        );
+        const path = params.path orelse "";
+        confine.check_text(path) catch return runner.reply_path(
+            message.id,
+            "path",
+            "path: relative to the project root, without .., at most 1024 bytes",
+        );
+        const finds = try runner.finds_of();
+        finds.start(
+            .{
+                .id = message.id.json,
+                .kind = .symbols,
+                .query = query,
+                .limit = symbols_module.ROWS_MAX,
+                .path = path,
+            },
+            runner.find_wake,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Busy => return runner.reply_find_overloaded(
+                message.id,
+                "Too many file searches run: ask again.",
+            ),
         };
     }
 
@@ -2679,6 +2730,26 @@ pub const Runner = struct {
             switch (finds.outcome_of(index)) {
                 .out_of_memory => try runner.reply_kind(id, .internal, "The file search ran out of memory."),
                 .stopped => try runner.reply_find_overloaded(id, "The file search did not end in time (the first scan of a large project): ask again."),
+                .symbols => |found| {
+                    const rows = try runner.gpa.alloc(protocol.XSymbol, found.entries.len);
+                    defer runner.gpa.free(rows);
+                    for (rows, found.entries) |*row, entry| row.* = .{
+                        .path = entry.path,
+                        .name = entry.name,
+                        .kind = switch (entry.kind) {
+                            inline else => |kind| @field(protocol.XSymbolKind, @tagName(kind)),
+                        },
+                        .signature = entry.signature,
+                        .line = entry.line,
+                    };
+                    try runner.reply(id, protocol.XSymbolsFindResult{
+                        .symbols = rows,
+                        .state = switch (found.state) {
+                            inline else => |state| @field(protocol.XSymbolsState, @tagName(state)),
+                        },
+                        .bind_path = found.bind_path,
+                    });
+                },
                 .found => |found| try runner.reply(id, protocol.XFilesFindResult{
                     .paths = found.paths,
                     .backend = switch (found.backend) {

@@ -1,17 +1,21 @@
 //! The composer: the prompt box at the bottom of the app. Enter sends its text (`turn/start`,
 //! through `link.perform`); Shift+Enter or Alt+Enter types a new line; a paste goes in as one
-//! edit; Up on the first line and Down on the last line step through the texts sent before. A
-//! send the server refuses keeps the text, and the reason shows above the box.
+//! edit; Up on the first line and Down on the last line step through the prompts of the open
+//! session, and Escape gives the user's own text back. A send the server refuses keeps the
+//! text, and the reason shows above the box. Each session keeps its own draft: the box leaves
+//! it when another session opens, and gets it back when the session opens again.
 
 const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const markdown = @import("markdown.zig");
+const mention_file = @import("mention.zig");
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
 const TextBuffer = ymui.text_input.TextBuffer;
 const RemoteError = ymir_client.client.RemoteError;
+const Timeline = ymir_client.timeline.Timeline;
 const assert = std.debug.assert;
 
 /// The bytes of the text in the box; a longer paste keeps its start.
@@ -22,6 +26,9 @@ pub const HISTORY_BYTES_MAX: u32 = 256 * 1024;
 /// The most lines the box shows; a longer text scrolls in the box.
 pub const LINES_MAX: u16 = 8;
 pub const NOTICE_BYTES_MAX: u32 = 256;
+/// The drafts of the sessions the box left, and their bytes; the least recently left go first.
+pub const DRAFTS_MAX: u32 = 50;
+pub const DRAFTS_BYTES_MAX: u32 = 512 * 1024;
 
 pub const NoticeLevel = enum(u8) { info, failure };
 
@@ -39,9 +46,18 @@ pub const Span = struct {
     len: u32,
 };
 
+/// The text of a session the box left: its session id and its text in `draft_bytes`.
+pub const Draft = struct {
+    key: Span,
+    text: Span,
+    caret: u32,
+};
+
 pub const DrawOptions = struct {
     /// The composer takes the keys.
     focused: bool,
+    /// The open session's timeline: its user messages are the history of Up and Down.
+    timeline: *const Timeline,
     /// The frame lines the composer may take.
     lines_max: u16,
 };
@@ -53,18 +69,51 @@ pub const DrawResult = struct {
     focused: bool = false,
 };
 
+/// A big paste goes in as a chip and a space. A paste past the chips' limits goes in as text.
+const PasteChip = struct {
+    tokens: *mention_file.Tokens,
+    gpa: Allocator,
+    bytes: [mention_file.CHIP_BYTES_MAX + 1]u8 = undefined,
+    failed: ?Allocator.Error = null,
+
+    fn hook(context: *anyopaque, pasted: []const u8) ?[]const u8 {
+        const paste_chip: *PasteChip = @ptrCast(@alignCast(context));
+        if (!mention_file.big_paste(pasted)) return null;
+        const added = paste_chip.tokens.add_paste(paste_chip.gpa, pasted) catch |err| {
+            paste_chip.failed = err;
+            return null;
+        };
+        const chip = added orelse return null;
+        @memcpy(paste_chip.bytes[0..chip.len], chip);
+        paste_chip.bytes[chip.len] = ' ';
+        return paste_chip.bytes[0 .. chip.len + 1];
+    }
+};
+
 pub const Composer = struct {
     bytes: [TEXT_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
     /// Where the caret goes in the next frame, after a change from outside the box.
     caret_to: ?u32 = null,
-    /// The texts sent, oldest first.
+    /// The change from outside is an undo step (`apply`): the undo steps stay.
+    undo_kept: bool = false,
+    /// The chips of the run (big pastes) and the texts they stand for.
+    tokens: mention_file.Tokens = .{},
+    /// The caret of the box after the last frame.
+    caret: u32 = 0,
+    /// The prompts of the open session, oldest first.
     history: std.ArrayList(Span) = .empty,
     history_bytes: std.ArrayList(u8) = .empty,
     /// The history entry in the box; null: the user's own text.
     history_cursor: ?u32 = null,
     /// The user's own text while the box shows a history entry.
     draft: std.ArrayList(u8) = .empty,
+    draft_caret: u32 = 0,
+    /// The drafts of the sessions the box left, the least recently left first.
+    drafts: std.ArrayList(Draft) = .empty,
+    draft_bytes: std.ArrayList(u8) = .empty,
+    /// The undo steps of the text in the box; a text set from outside clears them.
+    undo: ymui.text_input.Undo = .{},
     notice_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
     notice_len: u32 = 0,
     notice_level: NoticeLevel = .info,
@@ -76,6 +125,10 @@ pub const Composer = struct {
         composer.history.deinit(gpa);
         composer.history_bytes.deinit(gpa);
         composer.draft.deinit(gpa);
+        composer.drafts.deinit(gpa);
+        composer.draft_bytes.deinit(gpa);
+        composer.undo.deinit(gpa);
+        composer.tokens.deinit(gpa);
         composer.* = undefined;
     }
 
@@ -89,16 +142,45 @@ pub const Composer = struct {
         @memcpy(composer.bytes[0..kept.len], kept);
         composer.len = @intCast(kept.len);
         composer.caret_to = composer.len;
+        composer.undo_kept = false;
     }
 
-    /// Replaces the last `drop` bytes of the text with `value`; a longer text keeps what fits.
-    pub fn replace_end(composer: *Composer, drop: u32, value: []const u8) void {
-        assert(drop <= composer.len);
-        const start = composer.len - drop;
-        const kept = markdown.clip_utf8(value, TEXT_BYTES_MAX - start);
-        @memcpy(composer.bytes[start..][0..kept.len], kept);
-        composer.len = start + @as(u32, @intCast(kept.len));
-        composer.caret_to = composer.len;
+    /// A row of the `@` popup changes the text as one undo step; the caret goes after it.
+    pub fn apply(
+        composer: *Composer,
+        gpa: Allocator,
+        edit: mention_file.Edit,
+        now_ms: u64,
+    ) Allocator.Error!void {
+        assert(edit.count > 0);
+        try composer.undo.reserve(gpa);
+        composer.undo.record(composer.text(), composer.caret, composer.caret, .step, true, now_ms);
+        var buffer: TextBuffer = .{ .bytes = &composer.bytes, .len = composer.len };
+        // The later part first: the offsets of the earlier one stay.
+        var index = edit.count;
+        while (index > 0) {
+            index -= 1;
+            const part = &edit.parts[index];
+            assert(part.end <= buffer.len);
+            _ = buffer.replace(part.start, part.end, part.text());
+        }
+        composer.len = buffer.len;
+        composer.caret_to = @min(edit.caret, composer.len);
+        composer.undo_kept = true;
+        composer.own_text();
+    }
+
+    /// The text that goes to the server: each chip becomes "[Context #n]" and its text
+    /// follows the prose.
+    pub fn send_text(composer: *const Composer, arena: Allocator) Allocator.Error![]const u8 {
+        return composer.tokens.expand(arena, composer.text());
+    }
+
+    /// An edit of a history entry makes it the user's own text.
+    fn own_text(composer: *Composer) void {
+        if (composer.history_cursor == null) return;
+        composer.history_cursor = null;
+        composer.draft.clearRetainingCapacity();
     }
 
     /// The kind of shell line the text is, or null for a prompt.
@@ -151,12 +233,14 @@ pub const Composer = struct {
         composer.notice_len = 0;
     }
 
-    /// The server took the text: it goes into the history and the box empties.
-    pub fn sent(composer: *Composer, gpa: Allocator, queued: bool) Allocator.Error!void {
-        try composer.push_history(gpa, composer.text());
-        composer.set_text("");
-        composer.history_cursor = null;
-        composer.draft.clearRetainingCapacity();
+    /// The server took the text: the box empties, or gets the user's own text back when it
+    /// showed a history entry.
+    pub fn sent(composer: *Composer, queued: bool) void {
+        if (composer.history_cursor != null) {
+            composer.history_cancel();
+        } else {
+            composer.set_text("");
+        }
         if (queued) {
             composer.set_notice(.info, "queued: the running turn takes it", .{});
         } else {
@@ -207,7 +291,24 @@ pub const Composer = struct {
         for (composer.history.items) |*span| span.start -= oldest.len;
     }
 
-    /// Up: the text sent before the one in the box; the user's own text waits in `draft`.
+    /// The history from the user messages of `timeline`, oldest first, without their outer
+    /// spaces: a blank one and a repeat of the one before it do not go in.
+    pub fn load_history(
+        composer: *Composer,
+        gpa: Allocator,
+        timeline: *const Timeline,
+    ) Allocator.Error!void {
+        composer.history.clearRetainingCapacity();
+        composer.history_bytes.clearRetainingCapacity();
+        for (0..timeline.row_count()) |index| {
+            const row = timeline.row(@intCast(index));
+            if (row.kind != .user_message) continue;
+            const prompt = std.mem.trim(u8, row.body, " \t\r\n");
+            try composer.push_history(gpa, markdown.clip_utf8(prompt, TEXT_BYTES_MAX));
+        }
+    }
+
+    /// Up: the prompt before the one in the box; the user's own text waits in `draft`.
     pub fn history_up(composer: *Composer, gpa: Allocator) Allocator.Error!void {
         const count = composer.history_count();
         if (count == 0) return;
@@ -217,20 +318,116 @@ pub const Composer = struct {
         } else {
             composer.draft.clearRetainingCapacity();
             try composer.draft.appendSlice(gpa, composer.text());
+            composer.draft_caret = composer.caret;
             composer.history_cursor = count - 1;
         }
         composer.set_text(composer.history_text(composer.history_cursor.?));
     }
 
-    /// Down: the text sent after the one in the box, and after the newest the user's own text.
+    /// Down: the prompt after the one in the box, and after the newest the user's own text.
     pub fn history_down(composer: *Composer) void {
         const cursor = composer.history_cursor orelse return;
         if (cursor + 1 < composer.history_count()) {
             composer.history_cursor = cursor + 1;
             composer.set_text(composer.history_text(cursor + 1));
         } else {
-            composer.history_cursor = null;
-            composer.set_text(composer.draft.items);
+            composer.history_cancel();
+        }
+    }
+
+    /// The box shows the user's own text again, with its caret.
+    pub fn history_cancel(composer: *Composer) void {
+        assert(composer.history_cursor != null);
+        composer.history_cursor = null;
+        composer.set_text(composer.draft.items);
+        composer.caret_to = @min(composer.draft_caret, composer.len);
+        composer.draft.clearRetainingCapacity();
+    }
+
+    /// The box leaves the session `key`: the user's own text waits in the session's draft, and
+    /// the box empties. A blank text keeps no draft.
+    pub fn leave(composer: *Composer, gpa: Allocator, key: []const u8) Allocator.Error!void {
+        const browsing = composer.history_cursor != null;
+        const own = if (browsing) composer.draft.items else composer.text();
+        const caret = if (browsing) composer.draft_caret else composer.caret;
+        if (composer.find_draft(key)) |index| composer.drop_draft(index);
+        if (std.mem.trim(u8, own, " \t\r\n").len > 0) {
+            try composer.put_draft(gpa, key, own, caret);
+        }
+        composer.history_cursor = null;
+        composer.draft.clearRetainingCapacity();
+        composer.set_text("");
+    }
+
+    /// The box comes to the session `key`: its draft comes back, unless the box got a text
+    /// meanwhile; that text belongs to the session now.
+    pub fn arrive(composer: *Composer, key: []const u8) void {
+        composer.history_cursor = null;
+        composer.draft.clearRetainingCapacity();
+        const index = composer.find_draft(key) orelse return;
+        if (composer.len == 0) {
+            const found = composer.drafts.items[index];
+            composer.set_text(composer.draft_bytes.items[found.text.start..][0..found.text.len]);
+            composer.caret_to = @min(found.caret, composer.len);
+        }
+        composer.drop_draft(index);
+    }
+
+    pub fn draft_count(composer: *const Composer) u32 {
+        return @intCast(composer.drafts.items.len);
+    }
+
+    fn find_draft(composer: *const Composer, key: []const u8) ?u32 {
+        assert(composer.drafts.items.len <= DRAFTS_MAX);
+        for (composer.drafts.items, 0..) |found, index| {
+            const found_key = composer.draft_bytes.items[found.key.start..][0..found.key.len];
+            if (std.mem.eql(u8, found_key, key)) return @intCast(index);
+        }
+        return null;
+    }
+
+    /// Adds the draft of `key` as the newest; at a limit the least recently left go.
+    fn put_draft(
+        composer: *Composer,
+        gpa: Allocator,
+        key: []const u8,
+        value: []const u8,
+        caret: u32,
+    ) Allocator.Error!void {
+        const need = key.len + value.len;
+        assert(need <= DRAFTS_BYTES_MAX);
+        try composer.drafts.ensureUnusedCapacity(gpa, 1);
+        try composer.draft_bytes.ensureUnusedCapacity(gpa, need);
+        // Each pass drops one draft: at most all of them.
+        for (0..DRAFTS_MAX + 1) |_| {
+            const full_count = composer.drafts.items.len >= DRAFTS_MAX;
+            const full_bytes = composer.draft_bytes.items.len + need > DRAFTS_BYTES_MAX;
+            if (!full_count and !full_bytes) break;
+            composer.drop_draft(0);
+        }
+        const start: u32 = @intCast(composer.draft_bytes.items.len);
+        composer.draft_bytes.appendSliceAssumeCapacity(key);
+        composer.draft_bytes.appendSliceAssumeCapacity(value);
+        composer.drafts.appendAssumeCapacity(.{
+            .key = .{ .start = start, .len = @intCast(key.len) },
+            .text = .{ .start = start + @as(u32, @intCast(key.len)), .len = @intCast(value.len) },
+            .caret = @min(caret, @as(u32, @intCast(value.len))),
+        });
+    }
+
+    fn drop_draft(composer: *Composer, index: u32) void {
+        assert(index < composer.drafts.items.len);
+        const dropped = composer.drafts.orderedRemove(index);
+        const start = dropped.key.start;
+        const len = dropped.key.len + dropped.text.len;
+        const bytes = composer.draft_bytes.items;
+        const rest = bytes[start + len ..];
+        @memmove(bytes[start..][0..rest.len], rest);
+        composer.draft_bytes.shrinkRetainingCapacity(bytes.len - len);
+        for (composer.drafts.items) |*found| {
+            if (found.key.start < start) continue;
+            found.key.start -= len;
+            found.text.start -= len;
         }
     }
 
@@ -303,10 +500,13 @@ pub const Composer = struct {
             });
             ymui.row_end(ctx);
         }
+        try composer.undo.reserve(gpa);
+        var paste_chip: PasteChip = .{ .tokens = &composer.tokens, .gpa = gpa };
         var buffer: TextBuffer = .{
             .bytes = &composer.bytes,
             .len = composer.len,
             .caret_to = composer.caret_to,
+            .undo_kept = composer.undo_kept,
         };
         const input = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
             .tag = "prompt",
@@ -315,21 +515,33 @@ pub const Composer = struct {
             .history_keys = true,
             .focus = options.focused,
             .lines = composer.text_lines(),
-            .placeholder = "Prompt",
+            .undo = &composer.undo,
+            .word_scope = mention_file.word_scope,
+            .chips = mention_file.chip_next,
+            .paste_hook = .{ .context = &paste_chip, .function = PasteChip.hook },
         });
+        if (paste_chip.failed) |err| return err;
         composer.len = buffer.len;
         composer.caret_to = buffer.caret_to;
+        composer.undo_kept = buffer.undo_kept;
+        composer.caret = input.caret;
+        if (input.changed) composer.own_text();
         ymui.column_end(ctx);
         // The frame placed the box for the text before the keys: the next frame fits the new
         // text.
         if (composer.frame_lines(ctx) != composer.lines_drawn) ctx.refresh(@src());
         if (input.changed and composer.notice_level == .info) composer.clear_notice();
-        if (input.focused) try composer.history_keys(gpa, ctx);
+        if (input.focused) try composer.history_keys(gpa, ctx, options.timeline);
         return .{ .submitted = input.submitted, .focused = input.focused };
     }
 
-    /// The Up and Down keys the box left: the history.
-    fn history_keys(composer: *Composer, gpa: Allocator, ctx: *Context) Allocator.Error!void {
+    /// The Up and Down keys the box left: the history. Escape gives the user's own text back.
+    fn history_keys(
+        composer: *Composer,
+        gpa: Allocator,
+        ctx: *Context,
+        timeline: *const Timeline,
+    ) Allocator.Error!void {
         for (ctx.frame_events()) |*event| {
             if (event.handled) continue;
             const key = switch (event.data) {
@@ -338,8 +550,15 @@ pub const Composer = struct {
             };
             if (!key.mods.is_none()) continue;
             switch (key.code) {
-                .up => try composer.history_up(gpa),
+                .up => {
+                    if (composer.history_cursor == null) try composer.load_history(gpa, timeline);
+                    try composer.history_up(gpa);
+                },
                 .down => composer.history_down(),
+                .escape => {
+                    if (composer.history_cursor == null) continue;
+                    composer.history_cancel();
+                },
                 else => continue,
             }
             ctx.handle(event, @src());
@@ -398,7 +617,70 @@ test "composer: Up and Down step the history and give back the draft" {
     try testing.expectEqual(null, composer.history_cursor);
 }
 
-test "composer: a sent text joins the history; a refused one stays with its reason" {
+test "composer: each session keeps its draft, with its caret" {
+    const gpa = testing.allocator;
+    var composer: Composer = .{};
+    defer composer.deinit(gpa);
+    composer.arrive("s_a");
+    composer.set_text("for a");
+    composer.caret = 3;
+    try composer.leave(gpa, "s_a");
+    try testing.expectEqualStrings("", composer.text());
+    composer.arrive("s_b");
+    try testing.expectEqualStrings("", composer.text());
+    composer.set_text("   ");
+    try composer.leave(gpa, "s_b");
+    // A blank text keeps no draft.
+    try testing.expectEqual(1, composer.draft_count());
+    composer.arrive("s_a");
+    try testing.expectEqualStrings("for a", composer.text());
+    try testing.expectEqual(@as(?u32, 3), composer.caret_to);
+    try testing.expectEqual(0, composer.draft_count());
+
+    // While the box shows a history entry, the user's own text is the draft.
+    try composer.push_history(gpa, "sent before");
+    composer.caret = 1;
+    try composer.history_up(gpa);
+    try composer.leave(gpa, "s_a");
+    composer.arrive("s_a");
+    try testing.expectEqualStrings("for a", composer.text());
+    try testing.expectEqual(@as(?u32, 1), composer.caret_to);
+
+    // A text that came in meanwhile wins over the draft.
+    try composer.leave(gpa, "s_a");
+    composer.set_text("new");
+    composer.arrive("s_a");
+    try testing.expectEqualStrings("new", composer.text());
+}
+
+test "composer: the drafts keep their count and byte limits; the oldest go" {
+    const gpa = testing.allocator;
+    var composer: Composer = .{};
+    defer composer.deinit(gpa);
+    for (0..DRAFTS_MAX + 2) |index| {
+        var buffer: [16]u8 = undefined;
+        const key = try std.mem.print(&buffer, "s_{d}", .{index});
+        composer.set_text("text");
+        try composer.leave(gpa, key);
+    }
+    try testing.expectEqual(DRAFTS_MAX, composer.draft_count());
+    composer.arrive("s_0");
+    try testing.expectEqualStrings("", composer.text());
+    composer.arrive("s_2");
+    try testing.expectEqualStrings("text", composer.text());
+
+    const long: [TEXT_BYTES_MAX]u8 = @splat('x');
+    for (0..DRAFTS_BYTES_MAX / TEXT_BYTES_MAX + 1) |index| {
+        var buffer: [16]u8 = undefined;
+        composer.set_text(&long);
+        try composer.leave(gpa, try std.mem.print(&buffer, "l_{d}", .{index}));
+    }
+    try testing.expect(composer.draft_bytes.items.len <= DRAFTS_BYTES_MAX);
+    composer.arrive("l_8");
+    try testing.expectEqual(TEXT_BYTES_MAX, composer.len);
+}
+
+test "composer: a sent text empties the box; a refused one stays with its reason" {
     const gpa = testing.allocator;
     var composer: Composer = .{};
     defer composer.deinit(gpa);
@@ -411,12 +693,20 @@ test "composer: a sent text joins the history; a refused one stays with its reas
     try testing.expectEqualStrings("hello", composer.text());
     try testing.expectEqualStrings("conflict: a command runs", composer.notice());
     try testing.expectEqual(NoticeLevel.failure, composer.notice_level);
-    try composer.sent(gpa, true);
+    composer.sent(true);
     try testing.expectEqualStrings("", composer.text());
-    try testing.expectEqualStrings("hello", composer.history_text(0));
     try testing.expectEqual(NoticeLevel.info, composer.notice_level);
-    try composer.sent(gpa, false);
+    composer.sent(false);
     try testing.expectEqual(0, composer.notice_len);
+    // A history entry sent: the user's own text comes back.
+    try composer.push_history(gpa, "old");
+    composer.set_text("mine");
+    composer.caret = 2;
+    try composer.history_up(gpa);
+    try testing.expectEqualStrings("old", composer.text());
+    composer.sent(false);
+    try testing.expectEqualStrings("mine", composer.text());
+    try testing.expectEqual(@as(?u32, 2), composer.caret_to);
     // A long notice keeps what fits.
     const long: [NOTICE_BYTES_MAX + 10]u8 = @splat('y');
     composer.set_notice(.failure, "{s}", .{&long});

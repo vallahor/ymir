@@ -116,15 +116,30 @@ test "app composer: a paste is one edit with its new lines" {
     try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
 }
 
+/// The open session's user messages: a blank one and a repeat do not join the history.
+const history_json =
+    \\{"snapshot_seq":4,"session":{"id":"s_alpha","status":"idle","last_seq":4},
+    \\ "items":[
+    \\  {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"first"}},
+    \\  {"id":"i_2","kind":"agent_message","status":"completed","data":{"text":"ok"}},
+    \\  {"id":"i_3","kind":"user_message","status":"completed","data":{"text":"  "}},
+    \\  {"id":"i_4","kind":"user_message","status":"completed","data":{"text":"second\nline "}},
+    \\  {"id":"i_5","kind":"user_message","status":"completed","data":{"text":"second\nline"}}
+    \\ ]}
+;
+
 test "app composer: Up and Down step the history from the edge lines" {
     var screen: Screen = .{};
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
-    app.composer.set_text("first");
-    try app.composer.sent(gpa, false);
-    app.composer.set_text("second\nline");
-    try app.composer.sent(gpa, false);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, history_json, .{
+        .ignore_unknown_fields = true,
+    });
+    try app.timeline.load(arena, snapshot);
     try screen.t.write_text("draft");
     try screen.t.press_key(.up, .{});
     try screen.settle();
@@ -144,6 +159,49 @@ test "app composer: Up and Down step the history from the edge lines" {
     try screen.t.press_key(.down, .{});
     try screen.settle();
     try testing.expectEqualStrings("draft", app.composer.text());
+
+    // Escape gives the draft back; an edit of a history entry keeps the edit.
+    try screen.t.press_key(.up, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("second\nline", app.composer.text());
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("draft", app.composer.text());
+    try screen.t.press_key(.up, .{});
+    try screen.settle();
+    try screen.t.write_text("!");
+    try screen.settle();
+    try screen.t.press_key(.down, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("second\nline!", app.composer.text());
+    try testing.expectEqual(null, app.composer.history_cursor);
+}
+
+test "app composer: each session keeps its draft when another one opens" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try screen.t.write_text("for alpha");
+    try screen.settle();
+    try app.set_current("s_beta");
+    try screen.settle();
+    try testing.expectEqualStrings("", app.composer.text());
+    try screen.t.write_text("x");
+    try screen.t.push(
+        .{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .super = true } } },
+    );
+    try screen.settle();
+    try testing.expectEqualStrings("", app.composer.text());
+    try app.set_current("s_alpha");
+    try screen.settle();
+    try testing.expectEqualStrings("for alpha", app.composer.text());
+    // The restored draft starts a new undo history.
+    try screen.t.push(
+        .{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .super = true } } },
+    );
+    try screen.settle();
+    try testing.expectEqualStrings("for alpha", app.composer.text());
 }
 
 test "app composer: Escape interrupts only a running turn, after a selection is gone" {

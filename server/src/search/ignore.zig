@@ -260,6 +260,30 @@ pub const Ignore = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return parent,
         };
+        return ignore.add_rules(arena, text, base, parent);
+    }
+
+    /// `enter` with the text of the ignore file, read by the caller (from a folder handle);
+    /// the text counts as one of the IGNORE_FILES_MAX files.
+    pub fn enter_text(
+        ignore: *Ignore,
+        arena: Allocator,
+        text: []const u8,
+        base: []const u8,
+        parent: Level,
+    ) Allocator.Error!Level {
+        if (ignore.files_read >= IGNORE_FILES_MAX) return parent;
+        ignore.files_read += 1;
+        return ignore.add_rules(arena, text, base, parent);
+    }
+
+    fn add_rules(
+        ignore: *Ignore,
+        arena: Allocator,
+        text: []const u8,
+        base: []const u8,
+        parent: Level,
+    ) Allocator.Error!Level {
         const first: u32 = @intCast(ignore.rules.items.len);
         var lines = std.mem.splitScalar(u8, text, '\n');
         var count: u32 = 0;

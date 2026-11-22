@@ -3440,6 +3440,72 @@ test "runner: x-ymir/files/find ranks the project's files for a query and checks
     defer testing.allocator.free(bad_query);
     try testing.expectEqual(@as(usize, 1), count(bad_query, "\"path\":\"query\""));
 }
+test "runner: x-ymir/symbols/find gives the definitions of a mention's file and checks its params" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, "src");
+    try fixture.tmp.dir.writeFile(
+        testing.io,
+        .{
+            .sub_path = "src/a.zig",
+            .data = "const Parser = struct {\n    fn next() void {}\n};\n",
+        },
+    );
+    var runner = try fixture.open();
+    defer runner.close();
+    const found = try send_find(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/symbols/find\"," ++
+            "\"params\":{\"session\":\"s_1\",\"path\":\"src/a.zig\",\"query\":\"next\"}}",
+        "\"id\":1,",
+        1,
+    );
+    defer testing.allocator.free(found);
+    try testing.expectEqual(
+        @as(usize, 1),
+        count(
+            found,
+            "\"id\":1,\"result\":{\"symbols\":[{\"path\":\"src/a.zig\",\"name\":\"Parser.next\"," ++
+                "\"kind\":\"method\",\"signature\":\"fn next() void {}\",\"line\":2}]," ++
+                "\"state\":\"ready\",\"bind_path\":false}",
+        ),
+    );
+    const hint = try send_find(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/symbols/find\"," ++
+            "\"params\":{\"session\":\"s_1\"}}",
+        "\"id\":2,",
+        1,
+    );
+    defer testing.allocator.free(hint);
+    try testing.expectEqual(@as(usize, 1), count(hint, "\"symbols\":[],\"state\":\"hint\""));
+    const outside = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/symbols/find\"," ++
+            "\"params\":{\"session\":\"s_1\",\"path\":\"../x.zig\"}}",
+    );
+    defer testing.allocator.free(outside);
+    try testing.expectEqual(@as(usize, 1), count(outside, "\"path\":\"path\""));
+    var long: [300]u8 = @splat('a');
+    const long_line = try std.mem.concat(
+        testing.allocator,
+        u8,
+        &.{
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/symbols/find\"," ++
+                "\"params\":{\"session\":\"s_1\",\"query\":\"",
+            &long,
+            "\"}}",
+        },
+    );
+    defer testing.allocator.free(long_line);
+    const bad_query = try send(fixture, &runner, long_line);
+    defer testing.allocator.free(bad_query);
+    try testing.expectEqual(@as(usize, 1), count(bad_query, "\"path\":\"query\""));
+}
+
 /// Sends `line`, then takes the ended finds until the output holds `needle` `times` times (at
 /// most 10 s); the caller frees the output.
 fn send_find(fixture: *Fixture, runner: *Runner, line: []const u8, needle: []const u8, times: usize) ![]u8 {

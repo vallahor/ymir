@@ -47,7 +47,6 @@ scissor_end 0,0 0x0
 border 28,9 74x7 color=border kind=thin radius=round width=1,1,1,1 tag=card
 scissor_start 28,16 74x3
 rectangle 28,16 74x3 color=surface radius=none tag=prompt
-text 29,17 6x1 role=ui color=faint "Prompt"
 border 28,16 74x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
 scissor_start 28,19 74x1
