@@ -25,6 +25,8 @@ const grammar_card_file = @import("grammar_card.zig");
 const status_file = @import("status.zig");
 const frame_layout = @import("frame_layout.zig");
 const title_strip = @import("title_strip.zig");
+const diff_view = @import("diff_view.zig");
+const toasts_file = @import("toasts.zig");
 
 const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -154,6 +156,11 @@ pub const App = struct {
     /// The last frame showed a modal popup (the card or the palette in a layer): its box is
     /// in the last layout and keeps the presses from the panes under it.
     modal_shown: bool = false,
+    /// The right pane's Changes view, and the toasts at the frame's bottom right.
+    diff: diff_view.DiffView = .{},
+    toasts: toasts_file.Toasts = .{},
+    /// The right pane covers the frame (its expand button, Shift+Escape).
+    panel_maxed: bool = false,
 
     pub fn init(gpa: Allocator) App {
         return .{ .gpa = gpa, .timeline = .init(gpa) };
@@ -471,7 +478,11 @@ pub const App = struct {
             app.pointer_focus(ctx, keys_at, events_count);
         }
         app.modal_shown = modal;
-        const cards = frame_layout.widths(sizes, &app.panels, frame_metrics.size.width);
+        if (app.panel_maxed and !app.panels.shown(.right)) app.panel_maxed = false;
+        var cards = frame_layout.widths(sizes, &app.panels, frame_metrics.size.width);
+        if (app.panel_maxed) {
+            cards = .{ .sidebar = 0, .center = 0, .right = frame_metrics.size.width - 2 * sizes.gap };
+        }
         const cards_height = frame_metrics.size.height - sizes.title - 2 * sizes.gap;
         const lines_total = frame_metrics.lines_in(cards_height);
         const status_lines: u16 = @min(1, lines_total);
@@ -491,38 +502,31 @@ pub const App = struct {
             try sidebar.draw(app, ctx, lines_total, app.focus == .sidebar);
             frame_layout.card_end(ctx);
         }
-        try frame_layout.card_begin(ctx, @src(), .center, cards.center);
-        const below = prompt_lines + status_lines + flow_lines;
-        if (lines_total > below) {
-            try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
-                .lines = lines_total - below,
-                .focused = app.focus == .timeline,
-                .open = app.current() != null,
-                .width = cards.center,
-            });
-        }
-        if (popup != .none and !above) try app.draw_popup(ctx, popup, card_row);
-        // The menu, the file list and the grammar notice float above the composer: its box is
-        // their parent.
-        _ = try ymui.column_begin(ctx, @src(), .{ .tag = "composer_area", .width = .grow });
-        if (above) try app.draw_popup(ctx, popup, card_row);
-        const typed = try app.composer.draw(app.gpa, ctx, .{
-            .focused = app.focus == .composer and (popup == .none or above),
-            .lines_max = prompt_lines,
+        if (cards.center > 0) try app.draw_center(ctx, .{
+            .width = cards.center,
+            .lines_total = lines_total,
+            .prompt_lines = prompt_lines,
+            .status_lines = status_lines,
+            .flow_lines = flow_lines,
+            .popup = popup,
+            .above = above,
+            .card_row = card_row,
         });
-        ymui.column_end(ctx);
-        if (typed.focused) app.focus = .composer;
-        if (typed.submitted) app.ask(.submit);
-        app.follow_menu(ctx);
-        if (app.finder.follow(app.composer.text()) and app.current() != null) app.ask(.find_files);
-        if (status_lines > 0) try app.status.draw(ctx, app.turn_running());
-        frame_layout.card_end(ctx);
         if (cards.right > 0) {
             try frame_layout.card_begin(ctx, @src(), .right, cards.right);
-            try draw_right_pane(ctx);
+            const pane_action = try diff_view.draw(&app.diff, ctx, app.panel_maxed);
+            if (pane_action != .none) ctx.refresh(@src());
+            switch (pane_action) {
+                .none => {},
+                .close => app.toggle_side(.right),
+                .maximize => app.panel_maxed = true,
+                .restore => app.panel_maxed = false,
+            }
             frame_layout.card_end(ctx);
         }
         frame_layout.cards_end(ctx);
+        // The storage view comes with the settings.
+        _ = try toasts_file.draw(&app.toasts, ctx);
         frame_layout.frame_end(ctx);
         for (std.enums.values(Pane)) |pane| {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
@@ -533,6 +537,51 @@ pub const App = struct {
             .palette => {},
             .none, .menu, .finder => app.late_keys(ctx),
         }
+    }
+
+    const Center = struct {
+        width: f32,
+        lines_total: u16,
+        prompt_lines: u16,
+        status_lines: u16,
+        flow_lines: u16,
+        popup: Popup,
+        above: bool,
+        card_row: ?u32,
+    };
+
+    /// The center card: the timeline, a popup, the composer and the status row.
+    fn draw_center(app: *App, ctx: *Context, center: Center) Error!void {
+        const lines_total = center.lines_total;
+        const popup = center.popup;
+        const above = center.above;
+        const card_row = center.card_row;
+        try frame_layout.card_begin(ctx, @src(), .center, center.width);
+        const below = center.prompt_lines + center.status_lines + center.flow_lines;
+        if (lines_total > below) {
+            try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
+                .lines = lines_total - below,
+                .focused = app.focus == .timeline,
+                .open = app.current() != null,
+                .width = center.width,
+            });
+        }
+        if (popup != .none and !above) try app.draw_popup(ctx, popup, card_row);
+        // The menu, the file list and the grammar notice float above the composer: its box is
+        // their parent.
+        _ = try ymui.column_begin(ctx, @src(), .{ .tag = "composer_area", .width = .grow });
+        if (above) try app.draw_popup(ctx, popup, card_row);
+        const typed = try app.composer.draw(app.gpa, ctx, .{
+            .focused = app.focus == .composer and (popup == .none or above),
+            .lines_max = center.prompt_lines,
+        });
+        ymui.column_end(ctx);
+        if (typed.focused) app.focus = .composer;
+        if (typed.submitted) app.ask(.submit);
+        app.follow_menu(ctx);
+        if (app.finder.follow(app.composer.text()) and app.current() != null) app.ask(.find_files);
+        if (center.status_lines > 0) try app.status.draw(ctx, app.turn_running());
+        frame_layout.card_end(ctx);
     }
 
     /// The `/` menu shows over the composer of an open session.
@@ -591,19 +640,6 @@ pub const App = struct {
             .open, .chosen => unreachable,
         }
         _ = app.menu.follow(app.composer.text());
-    }
-
-    /// The right pane's head; the pane's views come in later slices.
-    fn draw_right_pane(ctx: *Context) Error!void {
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "right_head",
-            .width = .grow,
-            .height = .{ .fixed = ctx.metrics.line },
-            .padding = .sm,
-            .align_y = .center,
-        });
-        _ = try ymui.label(ctx, @src(), "Diff", .{ .wrap = .none });
-        ymui.row_end(ctx);
     }
 
     /// The lines a popup takes in the frame flow.
@@ -735,7 +771,9 @@ pub const App = struct {
         }
     }
 
-    /// The keys no element took: Escape interrupts the running shell line or turn.
+    /// The keys no element took: Shift+Escape expands the right pane over the frame or gives
+    /// the place back, Escape gives it back; else Escape interrupts the running shell line or
+    /// turn.
     fn late_keys(app: *App, ctx: *Context) void {
         for (ctx.frame_events()) |*event| {
             if (event.handled) continue;
@@ -743,7 +781,20 @@ pub const App = struct {
                 .key => |key| key,
                 else => continue,
             };
-            if (key.code != .escape or !key.mods.is_none()) continue;
+            if (key.code != .escape or key.action != .press) continue;
+            if (key.mods.eql(.{ .shift = true }) and app.panels.shown(.right)) {
+                ctx.handle(event, @src());
+                app.panel_maxed = !app.panel_maxed;
+                ctx.refresh(@src());
+                continue;
+            }
+            if (!key.mods.is_none()) continue;
+            if (app.panel_maxed) {
+                ctx.handle(event, @src());
+                app.panel_maxed = false;
+                ctx.refresh(@src());
+                continue;
+            }
             if (!app.turn_running() and !app.command_running()) continue;
             ctx.handle(event, @src());
             app.ask(.interrupt);
