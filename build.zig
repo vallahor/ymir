@@ -51,6 +51,16 @@ pub fn build(b: *std.Build) void {
         }),
     });
     fixture_options.addOptionPath("fake_claude", fake_claude.getEmittedBin());
+    // The fake `rg` that hangs, for the search stop tests (server/src/search/backends.zig).
+    const fake_rg = b.addExecutable(.{
+        .name = "fake-rg",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("server/tests/search/fake_rg.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    fixture_options.addOptionPath("fake_rg", fake_rg.getEmittedBin());
 
     // The native plugin ABI: the server reads the header's own translation.
     const plugin_header = b.addTranslateC(.{
@@ -108,6 +118,17 @@ pub fn build(b: *std.Build) void {
     hello_c.root_module.addIncludePath(b.path("sdk/plugin"));
     hello_c.root_module.addCSourceFile(.{ .file = b.path("examples/plugins/hello_c/plugin.c"), .flags = &.{"-std=c11"} });
     fixture_options.addOptionPath("hello_c", hello_c.getEmittedBin());
+    // A library with fff's functions whose index never opens (server/src/search/fff.zig).
+    const fake_fff = b.addLibrary(.{
+        .name = "fake_fff",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("server/tests/fff/fake_fff.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    fixture_options.addOptionPath("fake_fff", fake_fff.getEmittedBin());
 
     const exe = b.addExecutable(.{
         .name = "ymir-server",
@@ -166,12 +187,12 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&check_exe.step);
     check.dependOn(&check_tests.step);
 
-    add_ui(b, target, optimize, test_filters, test_step, check);
+    add_ui(b, target, optimize, test_filters, test_step, check, exe);
 }
 
-/// The ui layer (`ui/ymui`) and the TUI client (`ui/tui`, binary `ymir-tui`). They never import
-/// server code: a client talks to the server only through the wire. `zig build ui_test` runs
-/// their tests, and `zig build test` runs them too.
+/// The ui layer (`ui/ymui`), the wire client (`ui/client`) and the TUI client (`ui/tui`, binary
+/// `ymir-tui`). They never import server code: a client talks to the server only through the
+/// wire. `zig build ui_test` runs their tests, and `zig build test` runs them too.
 fn add_ui(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -179,6 +200,7 @@ fn add_ui(
     test_filters: []const []const u8,
     test_step: *std.Build.Step,
     check: *std.Build.Step,
+    server_exe: *std.Build.Step.Compile,
 ) void {
     const ymui = b.addModule("ymui", .{
         .root_source_file = b.path("ui/ymui/root.zig"),
@@ -191,6 +213,27 @@ fn add_ui(
     test_step.dependOn(ui_test);
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ymui, .filters = test_filters })).step);
     check.dependOn(&b.addTest(.{ .root_module = ymui }).step);
+
+    // The wire client the TUI and the GUI share. Its tests start the server binary built here
+    // as a real host; the check module gets an empty path.
+    const client = b.addModule("ymir_client", .{
+        .root_source_file = b.path("ui/client/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const client_test = b.createModule(.{
+        .root_source_file = b.path("ui/client/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const client_fixture_options = b.addOptions();
+    client_fixture_options.addOptionPath("ymir_server", server_exe.getEmittedBin());
+    const client_no_fixture_options = b.addOptions();
+    client_no_fixture_options.addOption([]const u8, "ymir_server", "");
+    client.addOptions("test_options", client_no_fixture_options);
+    client_test.addOptions("test_options", client_fixture_options);
+    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = client_test, .filters = test_filters })).step);
+    check.dependOn(&b.addTest(.{ .root_module = client }).step);
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
     if (target.result.os.tag == .windows) return;
@@ -274,7 +317,7 @@ fn link_clay(b: *std.Build, module: *std.Build.Module, target: std.Build.Resolve
 }
 
 /// The fixture paths of `test_options`: binaries and libraries the tests start or load.
-const FIXTURE_NAMES = [_][]const u8{ "fake_lsp", "fake_mcp", "fake_claude", "custom_wire_native", "hello_c" };
+const FIXTURE_NAMES = [_][]const u8{ "fake_lsp", "fake_mcp", "fake_claude", "custom_wire_native", "hello_c", "fake_fff", "fake_rg" };
 
 /// `ymir-server script FILE BIN`: FILE gets the binary's path as arg[1].
 fn script_step(b: *std.Build, exe: *std.Build.Step.Compile, file: []const u8) *std.Build.Step.Run {

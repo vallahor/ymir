@@ -54,6 +54,9 @@ const checks_config = @import("../codemode/checks_config.zig");
 const procs_module = @import("../harness/procs.zig");
 const bash_tool = @import("../harness/bash.zig");
 const Spill = @import("../harness/spill.zig").Spill;
+const harness_files = @import("../harness/files.zig");
+const backends = @import("../search/backends.zig");
+const search_rank = @import("../search/rank.zig");
 const file_undo = @import("../agent/file_undo.zig");
 const guard_module = @import("../sandbox/guard.zig");
 
@@ -120,6 +123,12 @@ const UNDO_FILES_MAX = 1000;
 /// `files/history`: the entries of a reply without a limit, and the most of one.
 const HISTORY_LIMIT_DEFAULT = 20;
 const HISTORY_LIMIT_MAX = 100;
+/// `x-ymir/files/find`: the paths of a reply by default and at most.
+const FIND_LIMIT_DEFAULT = 50;
+const FIND_LIMIT_MAX = 500;
+/// The longest a file search holds the runner's loop; fff's first scan goes on after it.
+const FIND_MS_MAX: u64 = 2_000;
+const FIND_RETRY_AFTER_MS: i64 = 500;
 /// The code of the note an undo writes to the log.
 const UNDO_NOTE_CODE = "file_undo";
 /// `/ymir-skill {"name","path"}` (the client's skills menu): the skill's text goes to the agent
@@ -235,6 +244,8 @@ pub const Options = struct {
     /// The agent's file undo (`files/history`, `files/undo`); it outlives the runner. Null:
     /// the session takes no snapshots.
     undo: ?*file_undo.Undo = null,
+    /// The backends of `x-ymir/files/find`; null: the walk alone.
+    search: ?*backends.Searcher = null,
     /// The global state folder: an oracle's seed file goes in its `oracle` folder. Empty: no
     /// seed file, so a main session asks for no oracle.
     state_root: []const u8 = "",
@@ -416,6 +427,7 @@ pub const Runner = struct {
     shells: ?*procs_module.Procs,
     gate: agent_module.Gate,
     undo: ?*file_undo.Undo,
+    search: ?*backends.Searcher,
     /// The user's shell line that waits for its card or runs; null: none.
     user_command: ?UserCommand = null,
     /// The user's ended shell lines that the next turn's prompt starts with; at most
@@ -554,6 +566,7 @@ pub const Runner = struct {
             .shells = options.shells,
             .gate = options.gate,
             .undo = options.undo,
+            .search = options.search,
             .clock = options.clock,
             .out = out,
             .agent = options.agent,
@@ -2063,6 +2076,7 @@ pub const Runner = struct {
             .@"x-ymir/backlog/answer" => runner.backlog_answer(arena, message),
             .@"x-ymir/backlog/set" => runner.backlog_set(arena, message),
             .@"x-ymir/backlog/clear" => runner.backlog_clear(arena, message),
+            .@"x-ymir/files/find" => runner.files_find(arena, message),
             else => runner.reply_unsupported(message.id, message.method, "not served by the fake agent"),
         };
     }
@@ -2460,6 +2474,35 @@ pub const Runner = struct {
     // File undo
 
     /// `files/history`: the session's turns that wrote and its undos, newest first.
+    /// `x-ymir/files/find`: the project's files for a client's file finder, best first. The
+    /// backends go in the order of the `search` setting.
+    fn files_find(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const params = try runner.params_of(protocol.XFilesFindParams, arena, message) orelse return;
+        const query = params.query orelse "";
+        if (query.len > search_rank.QUERY_BYTES_MAX) return runner.reply_path(message.id, "query", "query: at most 256 bytes");
+        const asked = params.limit orelse FIND_LIMIT_DEFAULT;
+        if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
+        const limit: u32 = @intCast(@min(asked, FIND_LIMIT_MAX));
+        const search: harness_files.Search = .{ .searcher = runner.search, .stop = .after_ms(runner.io, null, FIND_MS_MAX) };
+        const found = harness_files.ranked_files(arena, runner.io, search, runner.root, query, limit) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // The stop has no cancel flag: only its deadline ends the search.
+            error.Canceled, error.Timeout => {
+                var rpc_error = errors.rpc_error(.overloaded, "The file search did not end in time (the first scan of a large project): ask again.");
+                rpc_error.data.?.retry_after_ms = FIND_RETRY_AFTER_MS;
+                return runner.reply_error(message.id, rpc_error);
+            },
+        };
+        try runner.reply(message.id, protocol.XFilesFindResult{
+            .paths = found.paths,
+            .backend = switch (found.backend) {
+                .fff => .fff,
+                .rg => .rg,
+                .builtin => .builtin,
+            },
+        });
+    }
+
     fn files_history(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         const params = try runner.params_of(protocol.FilesHistoryParams, arena, message) orelse return;
         const asked = params.limit orelse HISTORY_LIMIT_DEFAULT;

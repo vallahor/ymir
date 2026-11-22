@@ -138,6 +138,7 @@ later `initialize` replies.
 | `x-ymir/backlog/answer` | drive | runner | `session`, `id`, `state`, `answer`, `answer_ref` | `{item}` |
 | `x-ymir/backlog/set` | drive | runner | `session`, `op`, `id`, `kind`, `text`, `ref`, `need` | `{item}` |
 | `x-ymir/backlog/clear` | drive | runner | `session`, `state`, `id`, `confirm` | `{removed}` |
+| `x-ymir/files/find` | view | runner | `session`, `query`, `limit` | `{paths, backend}` |
 | `session/policy_log` | view | runner | `session`, `limit` | `{events}` |
 | `session/items` | view | unsupported | `session`, `before`, `limit`, `kinds` | `{items, next}` |
 | `session/end` | admin | unsupported | `session` | `{}` |
@@ -232,6 +233,13 @@ Notes on the served methods:
   `x-ymir/backlog.changed` and one notice line to the running agent. The event is not stored, so the replies have
   no `seq`. Test:
   `server/src/runner/runner_test.zig` "runner: the backlog methods add, answer, set, list and clear; each change sends backlog.changed".
+- `x-ymir/files/find` gives a client's file finder the files of the session's project root, best first for `query`
+  (at most 256 bytes; empty: the files nearest the root first). `limit` is 50 by default, at most 500. `paths` are
+  relative to the root, with `/` separators. `backend` says who found them: `fff`, `rg` or `builtin` (the server's
+  own walk), in the order of the `search` setting. fff ranks its paths; the server ranks the others. A search that
+  does not end in 2 s (the first fff scan of a large project) gets `overloaded` with `retry_after_ms` 500; the scan
+  goes on. A bad `query` or `limit` gets `invalid_params` with `path`. Test:
+  `server/src/runner/runner_test.zig` "runner: x-ymir/files/find ranks the project's files for a query and checks its params".
 
 The method table is tested in `server/src/wire/methods.zig` "methods: table lookups and the advertised list".
 
@@ -278,8 +286,9 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `x-ymir/grammar.notice` | no | XGrammarNoticeData: `id`, `version`, `extensions` of a pinned grammar that is not installed while `auto_download` is off (the Install notice) |
 | `x-ymir/backlog.changed` | no | XBacklogChangedData: `change` (`added`, `answered`, `set`, `cleared`), `id` of the item, or `removed` of a clear |
 
-`x-ymir/usage`, `files/history`, `files/undo`, the `x-ymir/backlog/*` methods and `x-ymir/backlog.changed` are not in the schema file: until the extensions join the schema,
-the schema file and its wire id stay the ones of the app (`server/src/host/host_test.zig` "host: the wire id is the app's wire id").
+`x-ymir/usage`, `files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find` and
+`x-ymir/backlog.changed` are not in the schema file: until the extensions join the schema, the schema file
+and its wire id stay the ones of the app (`server/src/host/host_test.zig` "host: the wire id is the app's wire id").
 
 Order rules:
 

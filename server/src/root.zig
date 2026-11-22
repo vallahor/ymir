@@ -7,6 +7,13 @@ pub const store = @import("store/store.zig");
 pub const search = struct {
     pub const index = @import("search/search.zig");
     pub const sources = @import("search/sources.zig");
+    /// The fff library behind the file search's first backend.
+    pub const fff = @import("search/fff.zig");
+    pub const stop = @import("search/stop.zig");
+    /// The order of the file search backends: fff, rg, the walk.
+    pub const backends = @import("search/backends.zig");
+    /// The file finder's ranking when fff does not rank.
+    pub const rank = @import("search/rank.zig");
 };
 /// The lesson store behind lessons{} and lesson{}.
 pub const lessons = struct {
@@ -134,6 +141,10 @@ test {
     _ = store;
     _ = search.index;
     _ = search.sources;
+    _ = search.fff;
+    _ = search.stop;
+    _ = search.backends;
+    _ = search.rank;
     _ = lessons.lesson;
     _ = lessons.store;
     _ = lessons.match;

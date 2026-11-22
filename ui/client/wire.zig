@@ -1,0 +1,647 @@
+//! The wire messages the clients use: the vocabularies as enums, and the params and results of
+//! the methods the TUI and the GUI call. The client decodes them from the wire text itself; it
+//! imports no server code. A member the client does not read is skipped at decode.
+
+const std = @import("std");
+
+pub const Value = std.json.Value;
+
+pub const PROTOCOL_VERSION: i64 = 1;
+/// The longest message line the server sends or takes, without its LF.
+pub const MESSAGE_BYTES_MAX: u32 = 4 * 1024 * 1024;
+/// The server's output limit per client: a replay stops after the event that crosses it.
+pub const OUTPUT_BYTES_MAX: u32 = 8 * 1024 * 1024;
+
+// Vocabularies: each tag is its wire name.
+
+pub const SessionStatus = enum { idle, running, interrupted };
+pub const TurnStatus = enum { running, completed, interrupted, failed };
+pub const ItemStatus = enum { running, completed, failed };
+pub const TurnMode = enum { steer, queue };
+/// `session/subscribe` `snapshot`: `auto` sends a snapshot only to a client with no state.
+pub const SnapshotMode = enum { auto, full, none };
+pub const WriteScope = enum { session, project, global };
+pub const Level = enum { view, mail, drive, admin };
+pub const NoticeLevel = enum { info, warning, @"error" };
+pub const RequestKind = enum { tool, command, file_change, select, confirm, input, editor };
+pub const ApprovalDecision = enum { once, session, project, deny, cancel };
+pub const FileChangeKind = enum { add, modify, delete, rename };
+pub const ItemKind = enum {
+    user_message,
+    agent_message,
+    reasoning,
+    tool_call,
+    command,
+    file_change,
+    request,
+    notice,
+    mail,
+    compaction,
+    reference,
+    worker,
+    @"x-ymir/custom",
+};
+pub const EventType = enum {
+    @"session.updated",
+    @"turn.started",
+    @"turn.completed",
+    @"item.started",
+    @"item.delta",
+    @"item.updated",
+    @"item.completed",
+    @"queue.updated",
+    @"request.opened",
+    @"request.resolved",
+    @"settings.updated",
+    @"inbox.updated",
+    @"worker.updated",
+    @"presence.updated",
+    @"status.updated",
+    @"stats.updated",
+    resync,
+    @"x-ymir/pty.output",
+    @"x-ymir/oracle",
+    @"x-ymir/usage",
+    @"x-ymir/grammar.notice",
+    @"x-ymir/backlog.changed",
+};
+/// The `data.kind` of an error reply.
+pub const ErrorKind = enum {
+    parse,
+    invalid_request,
+    method_not_found,
+    invalid_params,
+    internal,
+    overloaded,
+    not_initialized,
+    forbidden,
+    unsupported,
+    cursor_gone,
+    conflict,
+    setting_scope,
+    not_found,
+    unauthorized,
+};
+
+/// The client methods this client calls. The tag is the wire name.
+pub const Method = enum {
+    initialize,
+    @"project/sessions",
+    @"session/create",
+    @"session/fork",
+    @"session/subscribe",
+    @"session/unsubscribe",
+    @"session/stats",
+    @"turn/start",
+    @"turn/interrupt",
+    @"queue/clear",
+    @"command/exec",
+    @"command/interrupt",
+    @"request/respond",
+    @"commands/list",
+    @"model/list",
+    @"settings/write",
+};
+
+/// The methods the server sends to this client.
+pub const ServerMethod = enum { event, @"request/approval", @"request/dialog" };
+
+// Model
+
+pub const Author = struct {
+    id: []const u8,
+    name: []const u8 = "",
+    via: []const u8 = "",
+};
+
+pub const ParentRef = struct {
+    session: []const u8,
+    item: []const u8,
+};
+
+pub const Session = struct {
+    id: []const u8,
+    project: []const u8 = "",
+    title: []const u8 = "",
+    parent: ?ParentRef = null,
+    created_at: []const u8 = "",
+    status: SessionStatus,
+    settings_rev: i64 = 0,
+    last_seq: i64,
+};
+
+pub const Usage = struct {
+    input: i64 = 0,
+    output: i64 = 0,
+    cache_read: i64 = 0,
+    cache_write: i64 = 0,
+    cost: f64 = 0,
+};
+
+pub const Turn = struct {
+    id: []const u8,
+    started_seq: i64 = 0,
+    status: TurnStatus,
+    input_item: []const u8 = "",
+    author: ?Author = null,
+    started_at: []const u8 = "",
+    ended_at: ?[]const u8 = null,
+};
+
+/// An item with its data as JSON: `timeline.zig` decodes the data of its kind.
+pub const Item = struct {
+    id: []const u8,
+    turn: ?[]const u8 = null,
+    kind: ItemKind,
+    author: ?Author = null,
+    status: ItemStatus,
+    at: []const u8 = "",
+    data: Value = .null,
+};
+
+/// An approval or a dialog: the params of `request/approval` and `request/dialog`, a snapshot
+/// entry and the data of `request.opened`.
+pub const Request = struct {
+    request: []const u8,
+    session: []const u8,
+    item: ?[]const u8 = null,
+    kind: RequestKind,
+    reason: []const u8 = "",
+    title: []const u8 = "",
+    message: []const u8 = "",
+    options: []const []const u8 = &.{},
+    default: Value = .null,
+    available_decisions: []const ApprovalDecision = &.{},
+};
+
+pub const QueueEntry = struct {
+    id: []const u8,
+    author: ?Author = null,
+    text: []const u8,
+    mode: TurnMode,
+    at: []const u8 = "",
+};
+
+/// A session id. `session/create` and `session/fork` reply with the id, or with an object
+/// that has it.
+pub const SessionRef = struct {
+    id: []const u8,
+
+    pub fn jsonParseFromValue(
+        arena: std.mem.Allocator,
+        source: Value,
+        options: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!SessionRef {
+        _ = arena;
+        _ = options;
+        const id = switch (source) {
+            .string => source,
+            .object => |object| object.get("id") orelse return error.MissingField,
+            else => return error.UnexpectedToken,
+        };
+        return switch (id) {
+            .string => |text| .{ .id = text },
+            else => error.UnexpectedToken,
+        };
+    }
+};
+
+// Params and results
+
+pub const Empty = struct {};
+
+pub const ClientInfo = struct {
+    name: []const u8,
+    version: []const u8,
+};
+
+pub const ClientCapabilities = struct {
+    /// The server requests this client answers: "approval" and "dialog".
+    requests: []const []const u8 = &.{},
+};
+
+pub const InitializeParams = struct {
+    protocol_version: i64 = PROTOCOL_VERSION,
+    client_info: ClientInfo,
+    capabilities: ClientCapabilities = .{},
+};
+
+pub const ServerInfo = struct {
+    name: []const u8,
+    version: []const u8,
+    backend: []const u8 = "",
+    build: []const u8 = "",
+    /// The id of the wire schema the server speaks.
+    wire: []const u8 = "",
+    pid: i64 = 0,
+};
+
+pub const ClientIdent = struct {
+    id: []const u8,
+    level: Level,
+};
+
+pub const ProjectRef = struct {
+    id: []const u8,
+    name: []const u8 = "",
+    root: []const u8 = "",
+};
+
+pub const HostInfo = struct {
+    id: []const u8,
+    projects: []const ProjectRef = &.{},
+};
+
+pub const InitializeResult = struct {
+    protocol_version: i64,
+    server_info: ServerInfo,
+    client: ClientIdent,
+    host: ?HostInfo = null,
+};
+
+pub const ProjectSessionsParams = struct {
+    project: []const u8,
+    limit: ?i64 = null,
+    before: ?[]const u8 = null,
+};
+
+pub const SessionSummary = struct {
+    id: []const u8,
+    title: []const u8 = "",
+    parent: ?ParentRef = null,
+    last_active: []const u8 = "",
+    status: SessionStatus,
+};
+
+pub const ProjectSessionsResult = struct {
+    sessions: []const SessionSummary = &.{},
+    next: ?[]const u8 = null,
+};
+
+/// `project` (an id) or `root` (an absolute folder) names the project.
+pub const SessionCreateParams = struct {
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+    title: ?[]const u8 = null,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const SessionResult = struct {
+    session: SessionRef,
+};
+
+/// One of `before_item` and `through_turn`.
+pub const ForkParams = struct {
+    session: []const u8,
+    before_item: ?[]const u8 = null,
+    through_turn: ?[]const u8 = null,
+    title: ?[]const u8 = null,
+};
+
+pub const SubscribeParams = struct {
+    session: []const u8,
+    after_seq: ?i64 = null,
+    snapshot: SnapshotMode = .auto,
+};
+
+pub const Snapshot = struct {
+    snapshot_seq: i64,
+    session: Session,
+    turn: ?Turn = null,
+    items: []const Item = &.{},
+    queue: []const QueueEntry = &.{},
+    requests: []const Request = &.{},
+    history_cursor: ?[]const u8 = null,
+};
+
+/// No snapshot: the events after `after_seq` follow. A snapshot: the events after
+/// `snapshot_seq` follow.
+pub const SubscribeResult = struct {
+    last_seq: i64,
+    snapshot: ?Snapshot = null,
+};
+
+pub const SessionParams = struct {
+    session: []const u8,
+};
+
+pub const SessionStats = struct {
+    tokens: i64 = 0,
+    cost: f64 = 0,
+    /// Null: not measured, which differs from 0.
+    context_tokens: ?i64 = null,
+    context_window: i64 = 0,
+    input: i64 = 0,
+    output: i64 = 0,
+    cache_read: i64 = 0,
+    cache_write: i64 = 0,
+    turns: i64 = 0,
+};
+
+pub const Input = struct {
+    text: []const u8,
+};
+
+pub const TurnStartParams = struct {
+    session: []const u8,
+    input: Input,
+    /// Null: steer while a turn runs, else start a turn.
+    mode: ?TurnMode = null,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const TurnStartResult = struct {
+    item: []const u8,
+    queued: bool,
+    seq: i64,
+};
+
+pub const TurnInterruptParams = struct {
+    session: []const u8,
+    /// The next turn to start.
+    then: ?Input = null,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const SeqResult = struct {
+    seq: i64,
+};
+
+pub const MutateParams = struct {
+    session: []const u8,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const QueueClearResult = struct {
+    withdrawn: []const QueueEntry = &.{},
+    seq: i64,
+};
+
+/// `!cmd` runs under the policies and the sandbox; `!!cmd` (`x-ymir/bypass`) with neither.
+pub const CommandExecParams = struct {
+    session: []const u8,
+    command: []const u8,
+    exclude: bool = false,
+    @"x-ymir/bypass": bool = false,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const ItemResult = struct {
+    item: []const u8,
+    seq: i64,
+};
+
+pub const CommandInterruptParams = struct {
+    session: []const u8,
+    item: []const u8,
+};
+
+/// `decision`: an approval decision name (`ApprovalDecision`) or a dialog answer
+/// (`{value}` or `{cancelled: true}`).
+pub const RespondParams = struct {
+    session: []const u8,
+    request: []const u8,
+    decision: Value,
+};
+
+pub const CommandInfo = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    source: []const u8 = "",
+};
+
+pub const SkillInfo = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    path: []const u8 = "",
+    on: bool = false,
+};
+
+pub const CommandsListResult = struct {
+    commands: []const CommandInfo = &.{},
+    skills: []const SkillInfo = &.{},
+};
+
+pub const ModelInfo = struct {
+    provider: []const u8,
+    id: []const u8,
+    name: []const u8 = "",
+    context_window: i64 = 0,
+};
+
+pub const ModelListResult = struct {
+    models: []const ModelInfo = &.{},
+};
+
+/// `values` (an object of keys) or `key` and `value`.
+pub const SettingsWriteParams = struct {
+    session: []const u8,
+    scope: WriteScope,
+    key: ?[]const u8 = null,
+    value: ?Value = null,
+    values: ?Value = null,
+    client_request_id: ?[]const u8 = null,
+};
+
+pub const SettingsWriteResult = struct {
+    rev: i64,
+    seq: i64,
+};
+
+/// The params type of a method.
+pub fn Params(comptime method: Method) type {
+    return switch (method) {
+        .initialize => InitializeParams,
+        .@"project/sessions" => ProjectSessionsParams,
+        .@"session/create" => SessionCreateParams,
+        .@"session/fork" => ForkParams,
+        .@"session/subscribe" => SubscribeParams,
+        .@"session/unsubscribe", .@"session/stats", .@"commands/list", .@"model/list" => SessionParams,
+        .@"turn/start" => TurnStartParams,
+        .@"turn/interrupt" => TurnInterruptParams,
+        .@"queue/clear" => MutateParams,
+        .@"command/exec" => CommandExecParams,
+        .@"command/interrupt" => CommandInterruptParams,
+        .@"request/respond" => RespondParams,
+        .@"settings/write" => SettingsWriteParams,
+    };
+}
+
+/// The result type of a method.
+pub fn Result(comptime method: Method) type {
+    return switch (method) {
+        .initialize => InitializeResult,
+        .@"project/sessions" => ProjectSessionsResult,
+        .@"session/create", .@"session/fork" => SessionResult,
+        .@"session/subscribe" => SubscribeResult,
+        .@"session/unsubscribe" => Empty,
+        .@"session/stats" => SessionStats,
+        .@"turn/start" => TurnStartResult,
+        .@"turn/interrupt", .@"command/interrupt", .@"request/respond" => SeqResult,
+        .@"queue/clear" => QueueClearResult,
+        .@"command/exec" => ItemResult,
+        .@"commands/list" => CommandsListResult,
+        .@"model/list" => ModelListResult,
+        .@"settings/write" => SettingsWriteResult,
+    };
+}
+
+// Events
+
+/// The params of the `event` notification, with its data as JSON. `seq` is set on durable
+/// events only.
+pub const Event = struct {
+    seq: ?i64 = null,
+    session: []const u8,
+    turn: ?[]const u8 = null,
+    item: ?[]const u8 = null,
+    type: EventType,
+    author: ?Author = null,
+    at: []const u8 = "",
+    data: Value = .null,
+};
+
+pub const TurnCompletedData = struct {
+    status: TurnStatus,
+    usage: Usage = .{},
+};
+
+pub const ItemDeltaData = struct {
+    item: []const u8,
+    field: []const u8,
+    /// The byte offset in `field` where `text` goes.
+    offset: i64,
+    text: []const u8,
+};
+
+pub const ItemUpdatedData = struct {
+    item: []const u8,
+    status_text: ?[]const u8 = null,
+    progress: ?f64 = null,
+};
+
+pub const RequestResolvedData = struct {
+    request: []const u8,
+    decision: Value = .null,
+};
+
+pub const ResyncData = struct {
+    reason: []const u8 = "",
+    last_seq: i64,
+};
+
+pub const StatusUpdatedData = struct {
+    busy: bool,
+    title: ?[]const u8 = null,
+    status_line: ?[]const u8 = null,
+};
+
+pub const StatsUpdatedData = struct {
+    context_tokens: ?i64 = null,
+    context_window: i64 = 0,
+    cost: f64 = 0,
+};
+
+pub const SessionUpdatedData = struct {
+    title: ?[]const u8 = null,
+    status: ?SessionStatus = null,
+};
+
+// Item data, one type per kind (the ones the timeline shows).
+
+/// `user_message` and `reasoning`.
+pub const TextData = struct {
+    text: []const u8 = "",
+};
+
+pub const AgentMessageData = struct {
+    text: []const u8 = "",
+    /// The request failed after this text (status failed).
+    @"x-ymir/error": []const u8 = "",
+};
+
+pub const ToolCallData = struct {
+    tool: []const u8 = "",
+    args: Value = .null,
+    output: []const u8 = "",
+    @"error": ?[]const u8 = null,
+    /// The item of the tool that runs this one.
+    parent: ?[]const u8 = null,
+    /// The model asked for the call and it has not started.
+    @"x-ymir/pending": bool = false,
+    /// The agent's id of the call; a script's call is `<parent call id>/<n>`.
+    @"x-ymir/call_id": []const u8 = "",
+};
+
+pub const CommandData = struct {
+    command: []const u8 = "",
+    exclude: bool = false,
+    output: []const u8 = "",
+    exit: ?i64 = null,
+    @"x-ymir/bypass": bool = false,
+};
+
+pub const NoticeData = struct {
+    level: NoticeLevel = .info,
+    text: []const u8 = "",
+    /// What said it.
+    code: ?[]const u8 = null,
+};
+
+pub const FileChangeData = struct {
+    path: []const u8 = "",
+    kind: FileChangeKind = .modify,
+    diff: []const u8 = "",
+};
+
+pub const MailData = struct {
+    from: []const u8 = "",
+    text: []const u8 = "",
+};
+
+pub const CompactionData = struct {
+    summary: []const u8 = "",
+};
+
+pub const ReferenceData = struct {
+    ref: []const u8 = "",
+    summary: ?[]const u8 = null,
+};
+
+pub const WorkerData = struct {
+    session: []const u8 = "",
+};
+
+/// `x-ymir/custom`: an agent's own row.
+pub const CustomData = struct {
+    custom_type: []const u8 = "",
+    display: bool = false,
+    text: []const u8 = "",
+};
+
+/// A dialog's answer: the `decision` of `request/respond` and of `request.resolved`.
+pub const DialogResult = struct {
+    value: Value = .null,
+    cancelled: bool = false,
+};
+
+pub const RequestData = struct {
+    request: Request,
+    answer: ?RequestResolvedData = null,
+};
+
+test "wire: a session ref is a string or an object with an id" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    // The client decodes a result from its JSON value.
+    const texts = [_][]const u8{ "{\"session\":\"s_1\"}", "{\"session\":{\"id\":\"s_2\",\"title\":\"\"}}", "{\"session\":7}" };
+    var values: [texts.len]Value = undefined;
+    for (texts, &values) |text, *value| value.* = try std.json.parseFromSliceLeaky(Value, arena, text, .{});
+    const as_string = try std.json.parseFromValueLeaky(SessionResult, arena, values[0], options);
+    try std.testing.expectEqualStrings("s_1", as_string.session.id);
+    const as_object = try std.json.parseFromValueLeaky(SessionResult, arena, values[1], options);
+    try std.testing.expectEqualStrings("s_2", as_object.session.id);
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromValueLeaky(SessionResult, arena, values[2], options));
+}
