@@ -9,7 +9,7 @@ const event = @import("event.zig");
 pub const Unit = enum(u8) { cell, pixel };
 
 /// The spacing scale.
-pub const Space = enum(u8) { none, xs, sm, md, lg, xl, tab_gap, toolbar_pad, row_gap };
+pub const Space = enum(u8) { none, xs, sm, md, lg, xl, tab_gap, toolbar_pad, row_gap, file_icon_gap };
 
 /// A border: none, a thin line, or the focus ring.
 pub const BorderKind = enum(u8) { none, thin, focus };
@@ -70,6 +70,7 @@ pub const ChatSpacing = struct {
     reply: f32 = 4,
     run: f32 = 8,
     tool_row: f32 = 2,
+    work_disclosure_lane: f32 = 14,
     notice: f32 = 3,
     queue: f32 = 12,
     worker_row: f32 = 24,
@@ -126,6 +127,7 @@ pub const Metrics = struct {
                 .tab_gap = 0,
                 .toolbar_pad = 1,
                 .row_gap = 1,
+                .file_icon_gap = 0,
             }),
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 1 }),
             .radii = .init(.{
@@ -145,7 +147,7 @@ pub const Metrics = struct {
     /// A window of `size` logical pixels at the UI `scale`.
     pub fn pixels(size: Size, scale: f32) Metrics {
         std.debug.assert(scale > 0);
-        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10 };
+        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 6 };
         var spacing: std.EnumArray(Space, u16) = .initFill(0);
         for (std.enums.values(Space), base) |token, value| {
             spacing.set(token, @intFromFloat(@round(value * scale)));
@@ -199,8 +201,8 @@ test "ymui metrics: the cell and pixel scales" {
     const cells = Metrics.cells(80, 24);
     try std.testing.expectEqual(Unit.cell, cells.unit);
     try std.testing.expectEqual(80, cells.size.width);
-    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1 };
-    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10 };
+    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1, 0 };
+    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 6 };
     const pixels = Metrics.pixels(.{ .width = 800, .height = 600 }, 1);
     const doubled = Metrics.pixels(.{ .width = 800, .height = 600 }, 2);
     for (std.enums.values(Space), cell_steps, pixel_steps) |token, cell_step, pixel_step| {

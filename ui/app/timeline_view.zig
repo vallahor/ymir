@@ -1220,6 +1220,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 .script, .text, .heading, .list, .quote, .table_head, .table_body, .code => .none,
                 else => .sm,
             },
+            .align_y = if (line.kind == .work or line.kind == .tool) .center else .start,
             .fill = if (selected and !keeps_fill(line.kind)) .selection else fill_of(line.kind),
         });
         try draw_line(view, ctx, line, row, if (view.shifted(line)) shift_width else 0);
@@ -1410,7 +1411,13 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
             _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
             if (expanded) {
                 try ymui.spacer(ctx, @src(), .none);
+                // Clay starts an oversized label at the lane edge. Reserve the distance
+                // from the centered glyph's left edge to the end of the disclosure lane.
+                const arrow: ymui.command.Icon = .chevron_down;
+                const width = if (ctx.metrics.unit == .cell) ctx.metrics.line else (ctx.metrics.chat.work_disclosure_lane + arrow.side(&ctx.metrics)) / 2;
+                _ = try ymui.row_begin(ctx, @src(), .{ .width = .{ .fixed = width } });
                 try icon_label(ctx, @src(), .chevron_down);
+                ymui.row_end(ctx);
             }
         },
         .user => unreachable, // A bubble holds all its visible lines.
@@ -1507,7 +1514,13 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
                 const file = verb == .read or verb == .edit or verb == .write;
                 const subject = first_line(row.subject);
                 if (subject.len > 0) {
-                    _ = try ymui.row_begin(ctx, @src(), .{ .align_y = .center, .fill = if (file) .raised else .none, .radius = .round });
+                    _ = try ymui.row_begin(ctx, @src(), .{
+                        .align_y = .center,
+                        .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
+                        .gap = if (file) .file_icon_gap else .none,
+                        .fill = if (file) .raised else .none,
+                        .radius = .round,
+                    });
                     if (file) try file_badge(ctx, @src(), subject);
                     _ = try ymui.label(ctx, @src(), clip(subject), .{ .role = if (file or verb == .list) .ui else .mono, .wrap = .none });
                     ymui.row_end(ctx);
