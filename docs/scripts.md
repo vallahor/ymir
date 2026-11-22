@@ -43,6 +43,7 @@ A script has the base libraries of the evaluator (`string`, `table`, `math`, `ut
 | `fs.cwd()` | the current folder as an absolute path |
 | `fs.copy(from, to)` | copies a file with its permissions (an executable stays one) and replaces `to`; true, or nil and a message |
 | `fs.sha256(path)` | the sha256 of the file's bytes as 64 lower-case hex digits, or nil and a message |
+| `fs.zip(folder, archive)` | packs the folder into a zip file; each entry is named `FOLDER/PATH` (the folder's last part), in byte order, with a fixed date: the same files give the same bytes. A link is an error. True, or nil and a message |
 | `path.join(a, b, ...)` | the parts joined by `/`; an absolute part starts the path again |
 | `path.dir(p)` | the part before the last separator, or `.` |
 | `path.base(p)` | the last part |

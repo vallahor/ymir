@@ -36,6 +36,10 @@ ymir deletes no session history. A file stays until you delete it.
 - **Update check:** only when you run `ymir-server update --check`. It sends one request to `api.github.com` for the
   latest release of the repository that the build names. The request holds the user agent `ymir-server/VERSION` and
   nothing about your projects.
+- **Update install:** only when you run `ymir-server update --install`. It sends the same request; when the release is
+  newer, it downloads two files of that release from `github.com`: `SHA256SUMS` and the archive for your system. GitHub
+  can redirect them to its file hosts (`objects.githubusercontent.com`, `release-assets.githubusercontent.com`). The
+  requests hold the same user agent and nothing about your projects.
 - **MCP servers and plugins** that you install and trust can send data where they are built to send it.
 - **Commands that the agent runs** can use the network as the `sandbox_net` setting allows.
 

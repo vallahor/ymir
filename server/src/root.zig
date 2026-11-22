@@ -165,6 +165,8 @@ test {
     _ = server_db;
     _ = spend.prices;
     _ = update;
+    _ = @import("zip_pack.zig");
+    _ = @import("update_install.zig");
     _ = wire.scan;
     _ = @import("host/host_test.zig");
     _ = host.host;
