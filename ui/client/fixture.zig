@@ -21,6 +21,7 @@ pub const Fixture = struct {
     url_buffer: [128]u8 = undefined,
     /// The server binary's absolute path: the host starts in the project folder.
     server_buffer: [1024]u8 = undefined,
+    server_len: usize = 0,
     fake: ?std.process.Child = null,
     host: ?discover.Host = null,
 
@@ -32,11 +33,16 @@ pub const Fixture = struct {
         return fixture.project_buffer[0..fixture.project_len];
     }
 
+    /// The server binary's absolute path.
+    pub fn server_path(fixture: *const Fixture) []const u8 {
+        return fixture.server_buffer[0..fixture.server_len];
+    }
+
     /// Makes the root, starts `ymir-server fake-provider FAKE_ARGS`, then the host.
     pub fn start(fixture: *Fixture, gpa: std.mem.Allocator, io: std.Io, fake_args: []const []const u8) !void {
         if (test_options.ymir_server.len == 0) return error.SkipZigTest;
-        const server_len = try std.Io.Dir.cwd().realPathFile(io, test_options.ymir_server, &fixture.server_buffer);
-        const server = fixture.server_buffer[0..server_len];
+        fixture.server_len = try std.Io.Dir.cwd().realPathFile(io, test_options.ymir_server, &fixture.server_buffer);
+        const server = fixture.server_path();
         var random: [4]u8 = undefined;
         io.random(&random);
         const root_path = try std.mem.print(&fixture.root_buffer, "/tmp/yc_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});

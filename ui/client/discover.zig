@@ -97,14 +97,19 @@ pub fn start_host(io: Io, options: StartOptions) StartError!Host {
     argv_buffer[0] = options.server_path;
     argv_buffer[1] = "--host";
     @memcpy(argv_buffer[2..][0..options.args.len], options.args);
-    var host: Host = .{ .child = try std.process.spawn(io, .{
-        .argv = argv_buffer[0 .. options.args.len + 2],
-        .environ_map = options.environ_map,
-        .cwd = if (options.cwd) |cwd| .{ .path = cwd } else .inherit,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .ignore,
-    }) };
+    var host: Host = .{
+        .child = try std.process.spawn(io, .{
+            .argv = argv_buffer[0 .. options.args.len + 2],
+            .environ_map = options.environ_map,
+            .cwd = if (options.cwd) |cwd| .{ .path = cwd } else .inherit,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+            // Its own process group: the hang-up of the client's terminal goes to the terminal's
+            // foreground group, and the host outlives the client that started it.
+            .pgid = if (builtin.os.tag == .windows) null else 0,
+        }),
+    };
     errdefer host.child.kill(io);
     var line_buffer: [LINE_BYTES_MAX]u8 = undefined;
     const path = try wait_line(io, host.child.stdout.?, READY_PREFIX, &line_buffer, timeout_of(io, options.timeout_ms));

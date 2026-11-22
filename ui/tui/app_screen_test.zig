@@ -42,11 +42,13 @@ const Tui = struct {
     ended: bool = false,
     status: u32 = 0,
 
-    fn start(pty: *const Pty, fixture: *const Fixture, hangup: Hangup) !Tui {
+    /// `tui_path`: the ymir-tui binary; it starts the server next to it when no host listens.
+    /// `state_dir`: its YMIR_STATE_DIR, where it looks for the host's socket.
+    fn start(pty: *const Pty, fixture: *const Fixture, tui_path: []const u8, state_dir: []const u8, hangup: Hangup) !Tui {
         // The child gets everything ready before the fork: after it, the child calls only
         // async-signal-safe functions, then exec.
         var tui_buffer: [PATH_BYTES_MAX]u8 = undefined;
-        const tui_len = try std.Io.Dir.cwd().realPathFile(testing.io, test_options.ymir_tui, &tui_buffer);
+        const tui_len = try std.Io.Dir.cwd().realPathFile(testing.io, tui_path, &tui_buffer);
         var program_buffer: [PATH_BYTES_MAX]u8 = undefined;
         const program = try std.mem.printSentinel(&program_buffer, "{s}", .{tui_buffer[0..tui_len]}, 0);
         var project_buffer: [PATH_BYTES_MAX]u8 = undefined;
@@ -54,7 +56,7 @@ const Tui = struct {
         var home_buffer: [PATH_BYTES_MAX]u8 = undefined;
         const home = try std.mem.printSentinel(&home_buffer, "HOME={s}/h", .{fixture.root()}, 0);
         var state_buffer: [PATH_BYTES_MAX]u8 = undefined;
-        const state = try std.mem.printSentinel(&state_buffer, "YMIR_STATE_DIR={s}", .{fixture.root()}, 0);
+        const state = try std.mem.printSentinel(&state_buffer, "YMIR_STATE_DIR={s}", .{state_dir}, 0);
         const argv = [_:null]?[*:0]const u8{program.ptr};
         const envp = [_:null]?[*:0]const u8{ home.ptr, state.ptr, "PATH=/usr/bin:/bin", "TERM=xterm-256color" };
         const terminal = pty.path();
@@ -220,7 +222,7 @@ test "tui app: the sidebar lists a session, a turn shows in the timeline, Ctrl+C
     defer screen.terminal.deinit(gpa);
     var stream = screen.terminal.vtStream();
     defer stream.deinit();
-    var tui: Tui = try .start(&pty, &fixture, .default);
+    var tui: Tui = try .start(&pty, &fixture, test_options.ymir_tui, fixture.root(), .default);
     defer tui.stop();
 
     // The sidebar lists the session the test made before the start (by its id: it has no
@@ -266,7 +268,7 @@ test "tui app: the end of the terminal ends ymir-tui with exit 0" {
     defer screen.terminal.deinit(gpa);
     var stream = screen.terminal.vtStream();
     defer stream.deinit();
-    var tui: Tui = try .start(&pty, &fixture, .ignored);
+    var tui: Tui = try .start(&pty, &fixture, test_options.ymir_tui, fixture.root(), .ignored);
     defer tui.stop();
 
     // The loop runs: the prompt shows. Then the terminal's other side goes away.
@@ -274,4 +276,62 @@ test "tui app: the end of the terminal ends ymir-tui with exit 0" {
     pty.close_master();
     try screen.wait_end(&stream, &pty, &tui);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+}
+
+test "tui app: the host that ymir-tui starts outlives the end of its terminal" {
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    // No host listens: ymir-tui starts the server next to it, so both go into one folder.
+    var fixture_host = fixture.host.?;
+    fixture.host = null;
+    _ = try fixture_host.stop(io);
+    const cwd = std.Io.Dir.cwd();
+    var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    try cwd.copyFile(fixture.server_path(), cwd, try std.mem.print(&path_buffer, "{s}/bin/ymir-server", .{fixture.root()}), io, .{ .make_path = true });
+    var tui_path_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const tui_path = try std.mem.print(&tui_path_buffer, "{s}/bin/ymir-tui", .{fixture.root()});
+    try cwd.copyFile(test_options.ymir_tui, cwd, tui_path, io, .{});
+    // The state folder may not hold the project: it is a folder of its own.
+    var state_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const state_dir = try std.mem.print(&state_buffer, "{s}/s", .{fixture.root()});
+
+    var pty: Pty = undefined;
+    try pty.open(COLUMNS, ROWS);
+    defer pty.close();
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = COLUMNS, .rows = ROWS }) };
+    defer screen.terminal.deinit(gpa);
+    var stream = screen.terminal.vtStream();
+    defer stream.deinit();
+    var tui: Tui = try .start(&pty, &fixture, tui_path, state_dir, .default);
+    defer tui.stop();
+    try screen.wait_for_text(&stream, &pty, &tui, "Prompt");
+    // The terminal goes away: the hang-up ends ymir-tui, which leads the terminal's session.
+    pty.close_master();
+    try screen.wait_end(&stream, &pty, &tui);
+
+    // The host it started still answers on the socket of the state folder.
+    var environ_map: std.process.Environ.Map = .init(gpa);
+    defer environ_map.deinit();
+    try environ_map.put("YMIR_STATE_DIR", state_dir);
+    var socket_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const socket_path = try ymir_client.discover.default_socket_path(&socket_buffer, &environ_map);
+    var client: Client = try .init(gpa, io, .{ .name = "tui-host-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    try client.connect(socket_path);
+    const hello = try client.handshake(arena_state.allocator());
+    try testing.expect(hello.host != null);
+    const pid: posix.pid_t = @intCast(hello.server_info.pid);
+    try testing.expect(pid > 0);
+    // The test stops it (SIGTERM) and waits until it is gone, before the root goes.
+    try testing.expectEqual(0, c.kill(pid, .TERM));
+    for (0..POLLS_MAX) |_| {
+        if (c.kill(pid, @fromBackingInt(@intCast(0))) != 0) break;
+        try testing.io.sleep(.fromMilliseconds(POLL_MS), .awake);
+    } else return error.HostStillRuns;
 }
