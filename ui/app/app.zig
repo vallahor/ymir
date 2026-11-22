@@ -84,6 +84,9 @@ pub const KeyCommand = enum(u8) {
     /// Copy the text of the timeline's cursor row (OSC 52 in a terminal, the system clipboard
     /// in a window).
     copy,
+    /// Move the blocks of the timeline's cursor row sideways.
+    left,
+    right,
 };
 
 pub const Span = struct {
@@ -511,7 +514,7 @@ pub const App = struct {
                     show_sidebar = !show_sidebar;
                 },
                 .switch_pane => app.focus = next_pane(app.focus, show_sidebar),
-                .up, .down, .enter, .new_session, .follow, .copy => switch (pane) {
+                .up, .down, .enter, .new_session, .follow, .copy, .left, .right => switch (pane) {
                     .sidebar => app.sidebar_key(key_command),
                     .timeline => app.view.key(&app.timeline, key_command),
                     // The composer's keys go to its text input.
@@ -545,7 +548,7 @@ pub const App = struct {
                 app.intent = .create;
                 app.focus = .composer;
             },
-            .toggle_sidebar, .switch_pane, .follow, .copy => {},
+            .toggle_sidebar, .switch_pane, .follow, .copy, .left, .right => {},
         }
     }
 };
@@ -560,8 +563,8 @@ fn next_pane(pane: Pane, show_sidebar: bool) Pane {
     };
 }
 
-/// The key map: Ctrl+B and Tab in every pane, `n` in the sidebar, End, `c` and Ctrl+C or
-/// Cmd+C in the timeline; the composer's other keys go to its text input.
+/// The key map: Ctrl+B and Tab in every pane, `n` in the sidebar, End, `c`, Ctrl+C or Cmd+C,
+/// Left and Right in the timeline; the composer's other keys go to its text input.
 pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
     const ctrl_only: ymui.event.Modifiers = .{ .ctrl = true };
     const ctrl_b = key.code == .codepoint and key.codepoint == 'b' and key.mods.eql(ctrl_only);
@@ -576,6 +579,8 @@ pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
         .down => .down,
         .enter => .enter,
         .end => if (pane == .timeline) .follow else null,
+        .left => if (pane == .timeline) .left else null,
+        .right => if (pane == .timeline) .right else null,
         .codepoint => switch (pane) {
             .sidebar => if (key.codepoint == 'n') .new_session else null,
             .timeline => if (key.codepoint == 'c') .copy else null,
