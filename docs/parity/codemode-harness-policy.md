@@ -1,6 +1,6 @@
 # Codemode, harness and policy inventory
 
-This is a source audit, not a test run. The inventory source is Zig `0ff4233` on
+This section records the initial source audit, not a test run. See [the integrated results and open gates](handoff-1551.md) for the review and execution counts. The inventory source is Zig `0ff4233` on
 `ymir/yw_eaba5572851bc0c6`; the integration baseline is `b1d171b`. Do not merge
 all of the former branch to acquire these IDs. Its 22 other ledger files contain
 3,709 dispositions (3,549 missing, 61 mapped, 47 excluded, 33 differs, 19 blocked,
@@ -10,8 +10,10 @@ all of the former branch to acquire these IDs. Its 22 other ledger files contain
 
 `discovered_codemode_harness_policy.tsv` at the inventory source has 923 data rows.
 60 are **lua**, `native_eval/vm_golden/1` through `/60`. Keep those with their owner.
-This checkout imports the other 863 rows unchanged. The parser's assertion snippets
+This checkout imports the other 863 IDs, with a provenance note in the evidence column. The parser's assertion snippets
 can be truncated; open the named Odin procedure before making a mapping.
+
+Initial snapshot (before assertion review):
 
 | Area | Source entries without a table-row marker | Extracted table rows | Discovery IDs | Already in policy ledger | Unreviewed discoveries |
 |---|---:|---:|---:|---:|---:|
@@ -73,9 +75,8 @@ baseline). To see one queue, use `--scope harness`, `codemode` or `policy` alone
 An empty `--scope ''` is invalid (exit 2). The build wrapper, when builds are
 allowed, is `zig build parity_ledger -- --scope codemode,harness,policy`.
 
-Keep the discovery file as the checklist. Add `docs/parity/ledger_codemode.tsv`
-and `docs/parity/ledger_harness.tsv` for reviewed IDs, with the existing seven-column
-header. For policy update only `docs/parity/ledger_policy.tsv`: match column 2
+Keep the discovery file as the checklist. `docs/parity/ledger_codemode.tsv`
+and `docs/parity/ledger_harness.tsv` now contain the reviewed IDs. For policy update only `docs/parity/ledger_policy.tsv`: match column 2
 exactly, reuse existing IDs, and append new policy IDs there, **not** in a second
 ledger. Discovery IDs automatically yield to their same-area dispositions. An
 exact test declaration is necessary but not sufficient: inspect its case inputs

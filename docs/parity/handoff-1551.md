@@ -1,0 +1,54 @@
+# Entrega #1551 — codemode, harness e política
+
+**Não integrar em `main`.** Todos os 923 IDs da lista de descoberta receberam uma disposição. Isso não significa paridade: faltam conjuntos de asserções para 793 IDs na união dos quatro escopos. Há duas diferenças observadas no texto entregue ao provedor. Não são 793 falhas de execução.
+
+## Cobertura
+
+| Escopo | Inventário revisto / descoberto ou unido | Verificado / exige comportamento igual | Sem asserções equivalentes | Decisão de diferença | Excluído | Bloqueado |
+|---|---:|---:|---:|---:|---:|---:|
+| Codemode | 258/258 | 9/258 | 249 | 0 | 0 | 0 |
+| Harness | 422/422 | 15/420 | 405 | 0 | 2 | 0 |
+| Política | 390/390 | 251/389 | 138 | 0 | 1 | 0 |
+| Lua no escopo | 71/71 | 32/34 | 1 | 37 | 0 | 1 |
+| Projeto Zig, fora da paridade | 5/5 | 5/5 | 0 | 0 | 0 | 0 |
+
+**Mapeado e não executado:** 0 nesta união. **Não revisto:** 0 nesta união. Cada TSV identifica o caso, a entrada, as asserções e a evidência. Para dividir o trabalho, selecionar a coluna 6 `missing` e agrupar pelo procedimento na coluna 2. O gate estrutural valida os nomes dos testes; não infere equivalência a partir deles. Um teste que cobre apenas parte de um procedimento não verifica o procedimento.
+
+A lista de 923 consiste em 258 IDs de codemode, 422 de harness, 183 de política e 60 de VM. Os 390 de política já incluem a união com os casos por entrada e por rota; não somar 183 novamente. Os 71 de Lua incluem os 60 de VM e 11 procedimentos. Oito destes procedimentos apontam para um caso de VM: não são oito execuções adicionais. Os 60 têm 31 resultados equivalentes e 29 com decisão documentada no teste com host simulado. As duas exclusões de harness são `harness/test_peak` (texto de fixture) e `testdata/scout_query/tests/price_test` (aritmética de fixture). Não excluir procedimentos por serem lentos nem converter skips em passes.
+
+Inventário global de origem `0ff4233`, não validado nesta execução: 3.368 procedimentos, 827 entradas de tabela, 302 scripts headless, 60 VM, 22 de conformidade, 19 hostlink e 33 scripts de ferramentas. São denominadores diferentes; esta entrega não verifica o projeto todo. Pin de código `65c4b63f8d29afa775b10b0654ff8569d5ca18d3`; referência `main` observada `2b6ac804915d9451f3e9d76b622e6df3fceb7ba6`. Apenas quatro documentos mudaram, não os testes nem o código (`ref_delta.log`). A extração original não registrou seu próprio SHA da referência. `8bf72455a` e `c56297da0` são decisões de projeto posteriores ao pin.
+
+## Matriz de contrato
+
+| Doc section | Required behavior | Production path | Test/evidence | Status | Next action |
+|---|---|---|---|---|---|
+| 03 §2.12 B1/B2/B6 | Preservar as janelas de leitura, chamadas ordenadas e erros pertinentes | `codemode/helpers.zig`, `codemode/codemode.zig`, `harness/read_defs.zig`, `harness/files.zig:open_error` | Casos 9 e 43; `vm_codemode_metrics.log`; no host, os erros de leitura de 43 coincidem até a última sugestão | ✓ leitura; ✗ caso 43 integral | Verificar os resultados de Git e o rastreio, não apagar as linhas |
+| 03 §2.12 e #447 | Reescrever 35/52 com `wait`, `plan`, `start`; `tools.read_mail` ausente; manter provas de recusa e paginação | `codemode/codemode.zig:lua_coordination`, `runner/process.zig` | `control-assertions.md`: 51 sondas originais de 35; casos 35/52 e testes de produção | ✓ casos da VM | Manter as asserções de erro independentes das de sucesso |
+| 03 §2.12 B3 | Assinaturas públicas atuais para nomes existentes; erro exato para nomes ausentes | `codemode/helpers.zig`, registro do catálogo | VM 42/56; no host, primeiro byte diferente de 42: 23 | ✓ VM; ✗ provedor 42 | `provider-assertions.md`: resolver `tools.check` e as consultas aos nomes removidos; B3 não autoriza o caso inteiro |
+| 03 §2.12 B4, `c56297da0` | 57–59: falha real de parser, duas falhas em cinco, com e sem frame; marcador privado `-`, resultado do job inteiro inalterado; 60 sem exceção adicional | Opções dos runners e parser em `codemode` e `checks` | `ledger_vm.tsv` 57–60; `differential_final.log`: 57 só retira o `test_run` interno e renumera | ✓ no escopo ensaiado | Manter o mesmo script e comparar o resto da resposta |
+| 03 §2.12 B5 | Manter o número 17, sem `parallel`, antes de qualquer efeito | Verificação prévia do avaliador | VM 17 e resposta exata do provedor, com `is_error` diferente | ✓ diferença intencional | Não acrescentar alias; o comparador consulta o texto da fixture revisada |
+| 03 §2.12 B6/B9 e 03b §8 | Manter resultados e traços salvo exceções expressas | Wrappers de `git`, `search`, `lesson`, `claim` e catálogo de sessão | Host 43: byte 1081; 4 mudanças de validação explicadas. Os cinco resultados Git e nove entradas `bash` não estão justificados byte a byte | ✗ | Fixar a expectativa por operação ou obter decisão explícita; não usar a saída Zig como oráculo |
+| 03b §8 | Texto normalizado e `is_error` dos casos do provedor | `runner/codemode_text_golden_test.zig` exercita o lote do agente | 40/40 na rota normal; mesmo blob de entrada `daa7557d3b60a9574ed669d989867445c4b15e6b` | ✓ rota normal; ✗ procedimento completo | Verificar presença individual dos casos e asserção do modo de escrita sem gravar na referência |
+| 03c, Lua nativa | Igualdade de valores, não só número de linhas; recusar efeitos sem host | `codemode/native_eval_test.zig` e registro de efeitos | `lua:87`: 2.940 bytes, SHA-256 `714b7dd8463c0965d581e025d019af383423e0b98854318596e0250d554860e4`; `lua:86`: 166 linhas, sem comparação de conteúdo com Lua 5.4 | ✓ 87; ✗ 86 bloqueado; ✗ uma asserção de registro ausente | Usar Lua 5.4 confiável e testar todas as entradas de efeito sem host |
+| 07, política de sessão e hard locks | Recusar literal antes de efeitos; verificar chamada calculada no despacho; conservar layer e rule; proteger home de sessão e de conta | `policy/check.zig`, `policy/gate.zig`, `policy/bash.zig`, `platform/paths.zig`, `runner/process.zig` | `policy_integrated.log`, `six_routes.log`, `hint_dispatch.log`, `account_route.log`; seis formas pelos dois caminhos, nenhum marcador | ✓ casos listados; ✗ 138 conjuntos ausentes | Priorizar eventos serializados, rastreamento do utilitário de projeto, saída comum e gate padrão. O teste de mensagem tipada não verifica o JSON de fio |
+| 07 §§3, 7, 14, só relatório | Confinar a abertura, inclusive após troca de link | `server/src/search/confine.zig` ausente; resolução atual em `policy/bash.zig:real_path` | Testes de symlink antes da abertura; nenhuma prova da abertura final após troca | ✗ | Atribuir a correção e o teste de corrida ao responsável. Não confundir `real_path` com garantia no `open` |
+| 01 §3.1 e 08 §4.1, só relatório | Lista vazia de métodos anuncia nenhum; expor cinco métodos de gestão de plugins | `ui/client/client.zig:135–145` (`served_of`); host/plugin | No baseline, vazia vira `full`; `x-ymir/plugin/{list,install,enable,disable,remove}` pendentes no acompanhamento `9d582e64d` | ✗ cliente; ✗ cinco métodos | Encaminhar aos responsáveis; nenhuma mudança nessas rotas aqui |
+
+## Verificação e reprodução
+
+Branch `ymir/yw_b93885aadffaac3d`, base `262f410`, merge de integração `7efa787` com `400f677`. Não houve push, merge em `main`, GUI, sessão real nem benchmark de modelo. Para revisar: abrir `PolicyCall` e `run_policy_call` em `server/src/runner/process.zig`, depois o teste `runner process: a computed inline-code call is refused at dispatch and starts nothing`. O mesmo JSON vai para o bash direto e o script calculado; o teste verifica a ausência de `root/marker` **entre** os dois despachos. A revisão de resultados do provedor tem as âncoras de todas as linhas no [relatório dos casos 42 e 43](provider-assertions.md).
+
+Logs persistentes: `.ymir/local/runs/yw_b93885aadffaac3d/` na raiz do projeto principal (`L`). `Z` é `/Users/vallahor/.asdf/installs/zig/0.17.1/bin/zig`; `S` é o `ymir-server` de teste. Usar HOME, estado, temporários e projeto privados. `policy_filters.command`, `harness_filters.command` e `vm_codemode_filters.command` contêm os comandos completos com filtros. Não interpretar um resumo de steps como quantidade de casos.
+
+| Comando ou seleção | Resultado e log |
+|---|---|
+| `$Z build -j1 --summary all`; `$Z build check -j1 --summary all` | `06f4264`: 89/89 e 75/75 steps, `integrated_install.log`, `integrated_native.log` |
+| `$Z build check -j1 --summary all -Dtarget=x86_64-linux-gnu` e `x86_64-windows-gnu` | 76/76 e 37/37 steps em `06f4264`, antes dos ajustes de testes; não executados nesses sistemas. ✗ runtime e contenção de ambas as plataformas não verificados |
+| `$Z build test -j1 --summary all` | ✗ `06f4264`: 2.119/2.130 passaram, 9 skips sem identidade comprovada, 2 falharam (`integrated_full.log`). `e6493be`: os dois testes corrigidos passaram na seleção 20/20 (`control_fixed.log`). O resultado completo não ficou verde por inferência; próxima suíte completa cabe à integração |
+| Seleções de política, despacho, harness, codemode/VM | `3a146bd`: 55/55; `84907b4`: 19/19; `91e16ad`: 25/25 e 36/36, nenhum skip. `vm_codemode_metrics.log`: VM 60/60, texto 40/40. Estes números incluem testes das dependências da seleção |
+| `$Z build conformance -j1 --summary all`; `$Z build doc_check -j1 --summary all` | `e6493be`: ambos exit 0, 65/65 steps cada. `integrated_conformance.log`, `integrated_docs.log` |
+| `$S script tools/codemode_parity.lua REF ZIG --fake FAKE --out DIR vm/57 vm/42 vm/43 vm/17` | ✗ Exit 1: 0 iguais, 2 diferenças autorizadas (17, 57), 2 não autorizadas como casos integrais (42, 43), 0 não executados. `differential_final.log` e `provider_bytes_final/`. Outros 104 dos 108 casos disponíveis não executados nesta seleção. Seletor inexistente: exit 2 |
+| `$S script tools/parity_ledger.lua` com e sem `--scope` e `--test-log` | Estrutura exit 0; ✗ `--scope policy` e `--scope codemode,harness,policy,lua` exit 1 nas lacunas reais; ✗ log completo rejeitado mesmo com os dois testes posteriormente corrigidos; `--scope ''` exit 2. `final_ledger_{structure,policy,scope,skips,empty,no_case}.log` |
+| `$Z fmt --check --exclude zig-pkg .`; `git diff --check 262f410..HEAD` | Ambos exit 0. ✗ O limite separado de 100 colunas tem 26 linhas Zig acrescentadas acima do limite; ver `added_zig_lines_over_100.txt`. Não reformatar strings de protocolo de modo a alterar os bytes |
+
+O binário Zig do diferencial é o de `06f4264` (SHA-256 `e270eb1331d62b5a4703b79920713dac91e7025ed3bafc56a6861237c097edf7`, UUID `358DA045-694A-3C5B-8015-635FA1AB3468`). Os únicos deltas Zig posteriores a essa compilação são nos testes. A referência tem SHA-256 `f97e30355f03bf048b41778914af158653942940fb00ae22510312ff716af6e2`, UUID `7BD67AFB-B0FF-39A1-AF1C-1F4080BFDA22`; o provedor simulado tem SHA-256 `d920b108bb94889cb3a4e876d70622e2fb3c0b1aedbee692d031aa110476f4a3`, UUID `8559C488-87F3-34FE-BA6C-0BC87DE7FD7F`. As oito capturas permanecem nos artefatos. Os hashes identificam o que rodou, não uma compilação posterior não testada.
