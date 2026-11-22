@@ -102,6 +102,16 @@ pub const Store = struct {
         return value;
     }
 
+    /// The value of `T` at `key`, or null when the key holds none. The read marks it used.
+    pub fn find(store: *Store, comptime T: type, key: Key) Error!?*T {
+        const type_hash = comptime std.hash.Wyhash.hash(0, @typeName(T));
+        const index = store.map.get(key) orelse return null;
+        const slot = &store.slots[index];
+        if (slot.type_hash != type_hash) return error.TypeMismatch;
+        slot.last_frame = store.frame;
+        return @ptrCast(&slot.bytes);
+    }
+
     /// Ends a frame: drops the values that no frame read in the last `keep_frames + 1` frames.
     pub fn sweep(store: *Store) void {
         for (store.slots, 0..) |*slot, index| {

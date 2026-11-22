@@ -14,6 +14,14 @@ pub const id = @import("id.zig");
 pub const state = @import("state.zig");
 pub const context = @import("context.zig");
 pub const element = @import("element.zig");
+pub const style = @import("style.zig");
+pub const focus = @import("focus.zig");
+pub const layer = @import("layer.zig");
+pub const animation = @import("animation.zig");
+pub const component = @import("component.zig");
+pub const text_input = @import("text_input.zig");
+pub const scroll = @import("scroll.zig");
+pub const gallery = @import("gallery.zig");
 pub const renderer = @import("renderer.zig");
 pub const cells = @import("cells.zig");
 pub const testing = @import("testing.zig");
@@ -32,8 +40,22 @@ pub const box_begin = element.box_begin;
 pub const box_end = element.box_end;
 pub const label = element.label;
 pub const button = element.button;
+pub const row_begin = component.row_begin;
+pub const row_end = component.row_end;
+pub const column_begin = component.column_begin;
+pub const column_end = component.column_end;
+pub const spacer = component.spacer;
+pub const divider = component.divider;
+pub const icon_button = component.icon_button;
+pub const list_item = component.list_item;
+pub const toggle = component.toggle;
+pub const segmented = component.segmented;
+pub const layer_begin = layer.layer_begin;
+pub const layer_end = layer.layer_end;
 
 test {
     std.testing.refAllDecls(@This());
     _ = @import("frame_test.zig");
+    _ = @import("component_test.zig");
+    _ = @import("gallery_test.zig");
 }
