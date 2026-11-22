@@ -132,9 +132,11 @@ pub const Store = struct {
     index: []u8,
     input: []u8,
     key: []u8,
-    /// The environment of every git call: the caller's without `GIT_*` and `LC_ALL`, then the
-    /// store's own.
-    env: Environ.Map,
+    /// The caller's environment; it outlives the store.
+    parent: *const Environ.Map,
+    /// The environment of every git call: the parent's without `GIT_*` and `LC_ALL`, then the
+    /// store's own. Made at the first git call: a session that never writes makes none.
+    env: ?Environ.Map = null,
     limits: Limits,
     why_buffer: [WHY_BYTES_MAX]u8 = undefined,
     why_len: u16 = 0,
@@ -153,21 +155,6 @@ pub const Store = struct {
         errdefer gpa.free(index);
         const input = try std.fmt.allocPrint(gpa, "{s}.in", .{index});
         errdefer gpa.free(input);
-        var env: Environ.Map = .init(gpa);
-        errdefer env.deinit();
-        var entries = parent.iterator();
-        var copied: u32 = 0;
-        while (entries.next()) |entry| : (copied += 1) {
-            assert(copied < 1 << 20);
-            const name = entry.key_ptr.*;
-            if (std.mem.startsWith(u8, name, "GIT_") or std.mem.eql(u8, name, "LC_ALL")) continue;
-            try env.put(name, entry.value_ptr.*);
-        }
-        try env.put("GIT_DIR", git_dir);
-        try env.put("GIT_WORK_TREE", owned_root);
-        try env.put("GIT_INDEX_FILE", index);
-        try env.put("GIT_TERMINAL_PROMPT", "0");
-        try env.put("LC_ALL", "C");
         return .{
             .gpa = gpa,
             .io = io,
@@ -177,14 +164,14 @@ pub const Store = struct {
             .index = index,
             .input = input,
             .key = owned_key,
-            .env = env,
+            .parent = parent,
             .limits = limits,
         };
     }
 
     pub fn deinit(store: *Store) void {
         const gpa = store.gpa;
-        store.env.deinit();
+        if (store.env) |*env| env.deinit();
         gpa.free(store.root);
         gpa.free(store.dir);
         gpa.free(store.git_dir);
@@ -596,6 +583,28 @@ pub const Store = struct {
         failed: []u8,
     };
 
+    /// The environment of the git calls, made on first use.
+    fn environment(store: *Store) error{OutOfMemory}!*const Environ.Map {
+        if (store.env) |*env| return env;
+        var env: Environ.Map = .init(store.gpa);
+        errdefer env.deinit();
+        var entries = store.parent.iterator();
+        var copied: u32 = 0;
+        while (entries.next()) |entry| : (copied += 1) {
+            assert(copied < 1 << 20);
+            const name = entry.key_ptr.*;
+            if (std.mem.startsWith(u8, name, "GIT_") or std.mem.eql(u8, name, "LC_ALL")) continue;
+            try env.put(name, entry.value_ptr.*);
+        }
+        try env.put("GIT_DIR", store.git_dir);
+        try env.put("GIT_WORK_TREE", store.root);
+        try env.put("GIT_INDEX_FILE", store.index);
+        try env.put("GIT_TERMINAL_PROMPT", "0");
+        try env.put("LC_ALL", "C");
+        store.env = env;
+        return &store.env.?;
+    }
+
     /// Runs git in the root with the store's environment; stdin from `stdin_path` when set.
     fn git(store: *Store, arena: Allocator, args: []const []const u8, stdin_path: ?[]const u8) Error!Outcome {
         const head = [_][]const u8{
@@ -619,10 +628,11 @@ pub const Store = struct {
             stdin_file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| return store.fail(error.FileSystem, "cannot open {s}: {t}", .{ path, err });
         }
         defer if (stdin_file) |file| file.close(io);
+        const env = try store.environment();
         var child = std.process.spawn(io, .{
             .argv = argv[0 .. head.len + args.len],
             .cwd = .{ .path = store.root },
-            .environ_map = &store.env,
+            .environ_map = env,
             .stdin = if (stdin_file) |file| .{ .file = file } else .ignore,
             .stdout = .pipe,
             .stderr = .pipe,
