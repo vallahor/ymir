@@ -280,8 +280,8 @@ test "app slash menu: the word after / filters; Up and Down wrap; a new word put
     try screen.settle();
     var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
     const all = app.menu.rows(&app.palette, &app.status, &buffer).len;
-    // Three builtins and two session commands; no navigation or skill rows.
-    try testing.expectEqual(5, all);
+    // Three builtins, two session commands and one terminal skill; no navigation rows.
+    try testing.expectEqual(6, all);
     try screen.t.press_key(.up, .{});
     try screen.settle();
     try testing.expectEqual(all - 1, app.menu.cursor);
