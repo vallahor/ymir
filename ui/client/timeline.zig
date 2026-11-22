@@ -178,6 +178,7 @@ pub const Row = struct {
     /// The item id; the request id for a request row.
     id: Span,
     turn: Span = .{},
+    at_s: ?i64 = null,
     kind: wire.ItemKind,
     state: State,
     /// The tool, the command, the path, the sender, the notice code, the reference, the
@@ -230,6 +231,7 @@ pub const RowView = struct {
     index: u32,
     id: []const u8,
     turn: []const u8,
+    at_s: ?i64 = null,
     kind: wire.ItemKind,
     state: State,
     title: []const u8,
@@ -376,6 +378,7 @@ pub const Timeline = struct {
             .index = index,
             .id = timeline.text(data.id),
             .turn = timeline.text(data.turn),
+            .at_s = data.at_s,
             .kind = data.kind,
             .state = data.state,
             .title = timeline.text(data.title),
@@ -490,6 +493,7 @@ pub const Timeline = struct {
         var data = timeline.rows.get(index);
         try timeline.set(&data.turn, item.turn orelse "");
         data.kind = item.kind;
+        data.at_s = @import("time.zig").epoch_seconds(item.at);
         data.state = state_of(item.status);
         const detail_old = data.detail;
         // The code spans of each text; null: none.
