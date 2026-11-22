@@ -83,6 +83,11 @@ local docs = {
       "No model", "The keys", "The state and the log", "Stop the host" },
   },
   { path = "docs/gui.md", headings = { "Build", "Start the GUI", "Flags", "Checks with no display" } },
+  {
+    path = "docs/gui-parity.md",
+    headings = { "User decisions (2026-11-22)", "1. Feature table", "2. Visual targets", "3. Slices",
+      "4. Server gaps" },
+  },
   { path = "docs/privacy.md", headings = { "What is stored where", "What leaves your machine", "How to delete it" } },
   { path = "CONTRIBUTING.md", headings = { "Before you start", "Build and test", "Rules", "Commits and pull requests", "Security problems" } },
   { path = "SECURITY.md", headings = { "Supported versions", "Report a problem", "What ymir protects", "What ymir does not protect" } },

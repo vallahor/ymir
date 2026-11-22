@@ -150,12 +150,12 @@ later `initialize` replies.
 | `session/revert` | admin | unsupported | `session`, `to_item` | `{seq}` |
 | `session/unrevert` | admin | unsupported | `session` | `{seq}` |
 | `context/attach` | drive | unsupported | `session`, `ref`, `range`, `summary` | `{item, seq}` |
-| `workers/list` | view | unsupported | `session` | `{workers}` |
-| `workers/start` | admin | unsupported | `session`, `task`, `plan`, `step`, `model` | `{session}` |
-| `workers/resume` | admin | unsupported | `session` | `{}` |
-| `workers/pause` | admin | unsupported | `session` | `{}` |
-| `workers/cancel` | admin | unsupported | `session` | `{}` |
-| `workers/discard` | admin | unsupported | `session` | `{}` |
+| `workers/list` | view | host | `session` | `{workers}` |
+| `workers/start` | admin | host | `session`, `task`, `plan`, `step`, `model` | `{session}` |
+| `workers/resume` | admin | host | `session` | `{}` |
+| `workers/pause` | admin | host | `session` | `{}` |
+| `workers/cancel` | admin | host | `session` | `{}` |
+| `workers/discard` | admin | host | `session` | `{}` |
 | `plan/read` | view | unsupported | `project`, `plan` | `{plans}` |
 | `inbox/list` | view | unsupported | `session` | `{items}` |
 | `inbox/release` | drive | unsupported | `session`, `ids` | `{seq}` |
