@@ -185,7 +185,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .secret_grants = .{ .kind = .paths, .layers = PROJECT_AND_SESSION, .effect = "Hidden paths the user allowed. The project local and session lists add up." },
         .policy_grants = .{ .kind = .grants, .layers = PROJECT_AND_SESSION, .effect = "Asked actions the user allowed (\"<kind> <target>\"). The project local and session lists add up." },
         .env = .{ .kind = .object, .layers = NO_SESSION, .effect = "Environment variables for the agent's processes." },
-        .secrets = .{ .kind = .any, .layers = NO_SESSION, .effect = "Secret values the server masks and passes to tools." },
+        .secrets = .{ .kind = .any, .layers = NO_SESSION, .effect = "Secret values the server masks in tool results and spill files; tools do not get them." },
         .roots_file = .{ .kind = .file, .layers = NO_SESSION, .effect = "The user's library roots file, in place of ~/.ymir/roots.json." },
         .codemode_stream = .{ .kind = .choice, .choices = &CODEMODE_STREAM_VALUES, .default = "\"on\"", .layers = ALL, .effect = "What a codemode call runs while the model still writes it: on runs each complete statement at once, effects too, while no policy layer is set (under a layer, as reads); reads starts its literal reads early and the rest at the end; off runs it all at the end. The environment variable YMIR_CODEMODE_STREAM overrides it." },
         .codemode_preferred = .{ .kind = .boolean, .default = "true", .layers = ALL, .effect = "The codemode description starts with the line that prefers codemode for chains of calls, and bash's description ends with one. It is prompt text only: it allows or refuses no tool." },

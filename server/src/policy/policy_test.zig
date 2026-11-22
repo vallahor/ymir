@@ -77,6 +77,9 @@ test "policy_floor: nothing overrides the floor, full mode keeps it" {
     try testing.expectEqual(policy_module.Layer.floor, state.layer);
     try testing.expectEqualStrings("deny file.write @ymir_state", state.rule);
     try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_write, "/p/.ymir/local/settings.json").decision);
+    // A session's settings file holds its mode and its sandbox switch.
+    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_write, "/p/.ymir/local/sessions/s_1/settings.json").decision);
+    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_write, "/p/.ymir/local/runs/yw_1/settings.json").decision);
     try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .exec, "sudo rm -rf /").decision);
     try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_read, "/h/.ssh/id_ed25519").decision);
     try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_read, "/p/.env").decision);

@@ -89,7 +89,7 @@ table.
 | `secret_grants` | an array of absolute paths | none | project local, session | Hidden paths the user allowed. The project local and session lists add up. |
 | `policy_grants` | an array of non-empty strings | none | project local, session | Asked actions the user allowed ("<kind> <target>"). The project local and session lists add up. |
 | `env` | a JSON object | none | global, project local | Environment variables for the agent's processes. |
-| `secrets` | any JSON value | none | global, project local | Secret values the server masks and passes to tools. |
+| `secrets` | any JSON value | none | global, project local | Secret values the server masks in tool results and spill files; tools do not get them. |
 | `roots_file` | a string: an absolute path or one that starts with "~/" | none | global, project local | The user's library roots file, in place of ~/.ymir/roots.json. |
 | `codemode_stream` | one of "on", "reads", "off" | `"on"` | global, project shared, project local, session | What a codemode call runs while the model still writes it: on runs each complete statement at once, effects too, while no policy layer is set (under a layer, as reads); reads starts its literal reads early and the rest at the end; off runs it all at the end. The environment variable YMIR_CODEMODE_STREAM overrides it. |
 | `codemode_preferred` | true or false | `true` | global, project shared, project local, session | The codemode description starts with the line that prefers codemode for chains of calls, and bash's description ends with one. It is prompt text only: it allows or refuses no tool. |

@@ -438,6 +438,9 @@ pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Err
             "/.ymir/*.db*",
             "/.ymir/local/settings.json",
             "/.ymir/local/*.db*",
+            // A session's own settings (mode, sandbox): the runner reads them again.
+            "/.ymir/local/sessions/*/settings.json",
+            "/.ymir/local/runs/*/settings.json",
         }) |suffix| {
             try out.append(arena, .{ .set = .ymir_state, .glob = try std.mem.concat(arena, u8, &.{ project, suffix }) });
         }
