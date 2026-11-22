@@ -1008,11 +1008,17 @@ pub fn reply_session(h: *Host, ref: Ref, id: []const u8, session: []const u8) vo
 }
 
 pub fn write_author(h: *Host, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try write_local_author(w, h.config.user);
+}
+
+/// The author of a client on the local socket: the OS user. An empty user name is `local`.
+fn write_local_author(w: *std.Io.Writer, user: []const u8) std.Io.Writer.Error!void {
+    const name = if (user.len > 0) user else "local";
     try w.writeAll("{\"id\":");
     try w.writeAll("\"local:");
-    try std.json.Stringify.encodeJsonStringChars(h.config.user, .{}, w);
+    try std.json.Stringify.encodeJsonStringChars(name, .{}, w);
     try w.writeAll("\",\"name\":");
-    try quote(w, h.config.user);
+    try quote(w, name);
     try w.writeAll(",\"via\":\"local\"}");
 }
 
@@ -1173,6 +1179,16 @@ fn work_folder(arena: std.mem.Allocator, io: std.Io, cwd: []const u8, root: []co
     var dir = std.Io.Dir.cwd().openDir(io, real, .{}) catch return "";
     dir.close(io);
     return real;
+}
+
+test "host: a local client's author is the OS user; an empty user name is local" {
+    var buffer: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try write_local_author(&w, "ann");
+    try std.testing.expectEqualStrings("{\"id\":\"local:ann\",\"name\":\"ann\",\"via\":\"local\"}", w.buffered());
+    w = .fixed(&buffer);
+    try write_local_author(&w, "");
+    try std.testing.expectEqualStrings("{\"id\":\"local:local\",\"name\":\"local\",\"via\":\"local\"}", w.buffered());
 }
 
 test "host: the working folder is the real path of a folder below the root; .. and a link out of the root are refused" {
