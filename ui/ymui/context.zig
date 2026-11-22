@@ -1000,6 +1000,10 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
         .custom => .{ .custom = .{ .color = rgba(render.custom.background_color) } },
     };
     var box = source.bounding_box;
+    if (kind == .rectangle and data.snap_fill_origin) {
+        box.x = @round(box.x);
+        box.y = @round(box.y);
+    }
     if (kind == .rectangle or kind == .border) {
         const inset = @min(data.paint_inset_y, box.height / 2);
         box.y += inset;
