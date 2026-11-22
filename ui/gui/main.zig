@@ -518,7 +518,11 @@ fn fail(
 }
 
 fn window_options(title: [:0]const u8, options: Arguments) gui.window.Options {
-    var window: gui.window.Options = .{ .title = title, .display = options.display, .paint_mode = options.paint_mode };
+    var window: gui.window.Options = .{
+        .title = title,
+        .display = options.display,
+        .paint_mode = options.paint_mode,
+    };
     if (options.size_given) {
         window.width = options.width;
         window.height = options.height;
@@ -635,7 +639,9 @@ fn app_loop(
                 if (schedule.input) .input else .deadline;
             const frame = try renderer.draw(ctx, app, loop.report, reason);
             schedule = .after_frame(&frame, renderer.now_ms());
-            pending = if (app.intent != .none) .intent else if (frames_max != null) .forced else null;
+            pending = if (app.intent != .none)
+                .intent
+            else if (frames_max != null) .forced else null;
             frames += 1;
             link.perform(app, client, arena, project) catch |err| switch (err) {
                 error.Closed, error.NotConnected => try link.relink(app, client, arena, project),

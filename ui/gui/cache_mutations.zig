@@ -26,7 +26,10 @@ fn fill(box: Rect, color: Color) Command {
 }
 
 fn label(box: Rect) Command {
-    return .{ .box = box, .kind = .{ .text = .{ .text = .{ .start = 0, .len = LABEL.len }, .color = WHITE } } };
+    return .{ .box = box, .kind = .{ .text = .{
+        .text = .{ .start = 0, .len = LABEL.len },
+        .color = WHITE,
+    } } };
 }
 
 fn draw(r: *Renderer, case: Case, changed: bool) !void {
@@ -41,13 +44,17 @@ fn draw(r: *Renderer, case: Case, changed: bool) !void {
     var scene: std.ArrayList(Command) = .initBuffer(&storage);
     // A tiled backplate remains under the object, clip and popup. The overlay stays
     // in place as the backplate changes, so it must be blended onto the new pixels.
-    scene.appendAssumeCapacity(fill(rect(12, 16, 204, 72), if (case == .overlay and changed) RED else BLUE));
+    const base = if (case == .overlay and changed) RED else BLUE;
+    scene.appendAssumeCapacity(fill(rect(12, 16, 204, 72), base));
     switch (case) {
         .moved, .removed => if (case != .removed or !changed) {
             scene.appendAssumeCapacity(fill(rect(if (changed) 166 else 22, 26, 20, 18), RED));
         },
         .clip => {
-            scene.appendAssumeCapacity(.{ .box = rect(34, 20, if (changed) 58 else 22, 31), .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } } });
+            scene.appendAssumeCapacity(.{
+                .box = rect(34, 20, if (changed) 58 else 22, 31),
+                .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } },
+            });
             scene.appendAssumeCapacity(fill(rect(16, 17, 150, 62), RED));
             scene.appendAssumeCapacity(.{ .box = .{}, .kind = .scissor_end });
         },
@@ -59,12 +66,22 @@ fn draw(r: *Renderer, case: Case, changed: bool) !void {
         .font, .scale => scene.appendAssumeCapacity(label(rect(20, 30, 150, 32))),
         .theme => {},
     }
-    try r.end_frame(&.{ .metrics = r.metrics(), .commands = scene.items, .text = LABEL, .data = &.{} });
+    try r.end_frame(&.{
+        .metrics = r.metrics(),
+        .commands = scene.items,
+        .text = LABEL,
+        .data = &.{},
+    });
 }
 
 fn pass(case: Case, mode: Mode, reference: *[2]?Image) !void {
     var renderer: Renderer = undefined;
-    try renderer.init(gpa, testing.io, .{ .width = 320, .height = 192, .target = .offscreen, .paint_mode = mode });
+    try renderer.init(gpa, testing.io, .{
+        .width = 320,
+        .height = 192,
+        .target = .offscreen,
+        .paint_mode = mode,
+    });
     defer renderer.deinit();
     for (reference, 0..) |*slot, step| {
         errdefer std.debug.print("{t}: {t} frame {d}\n", .{ case, mode, step });
@@ -89,7 +106,8 @@ fn pass(case: Case, mode: Mode, reference: *[2]?Image) !void {
             try testing.expect(work.dirty_tiles > 0);
             try testing.expect(work.dirty_tiles < work.total_tiles);
             // Bottom-right is outside even the backplate. It must stay clean.
-            try testing.expect(!renderer.grid.is_dirty(renderer.grid.columns - 1, renderer.grid.rows - 1));
+            const last_col = renderer.grid.columns - 1;
+            try testing.expect(!renderer.grid.is_dirty(last_col, renderer.grid.rows - 1));
         }
     }
 }

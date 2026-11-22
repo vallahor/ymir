@@ -89,7 +89,9 @@ pub const Report = struct {
             const kind = std.meta.activeTag(cmd.kind);
             kinds.set(kind, kinds.get(kind) + 1);
         }
-        for (std.enums.values(Kind)) |kind| try out.print(" cmd_{t}={d}", .{ kind, kinds.get(kind) });
+        for (std.enums.values(Kind)) |kind| {
+            try out.print(" cmd_{t}={d}", .{ kind, kinds.get(kind) });
+        }
         for (std.enums.values(Zone)) |zone| {
             report.windows.getPtr(zone)[report.count] = sample.ns.get(zone);
             try out.print(" {t}_ns={d}", .{ zone, sample.ns.get(zone) });
@@ -100,10 +102,19 @@ pub const Report = struct {
         try out.print(" measure_calls={d} measure_bytes={d} atlas_entries={d} atlas_rows={d}" ++
             " atlas_resets_total={d} atlas_misses_total={d} allocations={d} live_bytes={d}" ++
             " peak_bytes={d} gpu_ns=na hardware_draws=na", .{
-            sample.measure_calls, sample.measure_bytes,                      atlas.entries,  atlas.rows,     atlas.resets,
-            atlas.misses,         mem.allocations - report.first_allocation, mem.live_bytes, mem.peak_bytes,
+            sample.measure_calls,
+            sample.measure_bytes,
+            atlas.entries,
+            atlas.rows,
+            atlas.resets,
+            atlas.misses,
+            mem.allocations - report.first_allocation,
+            mem.live_bytes,
+            mem.peak_bytes,
         });
-        if (frame.refresh) |source| try out.print(" refresh={s}:{d}", .{ source.file, source.line });
+        if (frame.refresh) |source| {
+            try out.print(" refresh={s}:{d}", .{ source.file, source.line });
+        }
         try out.print(" wake_at_ms={?d}\n", .{frame.wake_at_ms});
         try out.flush();
         report.count += 1;
@@ -163,8 +174,16 @@ test "gui frame stats: idle wakes are not builds or presents" {
     try report.add(&frame, &sample, .input, 2, .{});
     try report.finish();
     try std.testing.expectEqual(0, report.count);
-    try std.testing.expect(std.mem.find(u8, out.buffered(), "build=2 present=2 reason=input ymui_commands=0") != null);
-    try std.testing.expect(std.mem.find(u8, out.buffered(), "samples=2 frame_ns_p50=100 frame_ns_p95=1000 frame_ns_max=1000") != null);
+    try std.testing.expect(std.mem.find(
+        u8,
+        out.buffered(),
+        "build=2 present=2 reason=input ymui_commands=0",
+    ) != null);
+    try std.testing.expect(std.mem.find(
+        u8,
+        out.buffered(),
+        "samples=2 frame_ns_p50=100 frame_ns_p95=1000 frame_ns_max=1000",
+    ) != null);
 }
 
 /// The atlas use of `atlas` now.
