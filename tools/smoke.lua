@@ -166,7 +166,7 @@ local function tui_screen(vars)
     return ok
   end
   local started = time.clock()
-  if not wait_for("tui: the sidebar shows", "Sessions") then return h:kill() end
+  if not wait_for("tui: the sidebar shows", "Search") then return h:kill() end
   h:send("n")
   -- The new session's project has Python files and no Python grammar: the card of the first open is a notice above
   -- the prompt, and the prompt keeps the keys. `/grammars` opens the menu above the prompt; Enter asks for the card
@@ -201,7 +201,7 @@ local function tui_screen(vars)
   for _ = 1, 6 do h:send("\x1b[A\r") end
   wait_for("tui: the read row under the tool row opens and shows its text", "return f'{GREETING}, {name}'")
   h:send("\x02")
-  local gone, why = h:wait_gone("Sessions", SCREEN_MS)
+  local gone, why = h:wait_gone("Search", SCREEN_MS)
   check("tui: Ctrl+B hides the sidebar", gone, tostring(why) .. shot())
   h:send("\x03")
   local code, how = h:wait(SCREEN_MS)
