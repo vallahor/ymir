@@ -692,6 +692,7 @@ pub const App = struct {
         if (lines_total > below) {
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = lines_total - below,
+                .diff = &app.diff,
                 .focused = app.focus == .timeline,
                 .open = app.current() != null,
                 .width = center.width,
