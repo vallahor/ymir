@@ -1,0 +1,14 @@
+# Diff: stacked branch changes
+
+Expected values are independent of the candidate: `85cf67b:docs/parity/visual/reference/draw.txt` (line numbers below), `scene.png`, and the literal context/removal/additions in `30416e4:docs/parity/visual/inputs/changes.patch`. Reference app `a0301b53d`, 1400 × 900 pt, density 2. Same oracle for `92cb75c`, `817ede2`, `975bd5f`, `07cebf8`.
+
+| Checks (all prefixed `diff-`) | Reference and measurement |
+|---|---|
+| tab, source, head, base, total-add/del, toolbar-* | Draw 9, 18–28: text boxes, font family/role and six visible toolbar icon identities/boxes. Check the branch names in the Diff pane, not the sidebar. |
+| added-file, folder, name, notes/main-add/del, arrow/file-icon/copy | Draw 37–46, 52–60: notes above main, basename and path prefix, count labels, disclosure and row artwork. Copy icon here means file-header action, **not** a selected line. |
+| note, context, blank-gutter, declaration, removed, added-hello/world, end | Draw 49–50, 61–63, 67, 70–78, 82–87, 91–96, 98–105. Inspect gutter position and color, left/top of code, monospace runs and the exact assembled row. Include the four displayed spaces on each `println`; no raw patch marks or metadata. Syntax spans are not required to split identically for the line-text check. |
+| syntax-package/hi/hello/world | Draw 62, 86, 95, 102. Require a keyword run and distinct string runs with the correct spelling, not merely a highlighted data model. |
+| notes/main-click-target, stable-header, closed/restores-chevron, hides/restores-material, keeps-sibling | 15a §2 Diff; expanded draw 37–60, 98–103. Click the rendered basename, not a model flag. Header label box must not jump on its own collapse. Where initially drawn, the file's material must disappear, the other file's must stay, and a second click must restore the material's exact bounds. |
+| copy-code-only | `a0301b53d:testdata/headless/diff_copy.txt:1–3,23–24`: drag across displayed note text and issue Cmd+C. Read the driver clipboard; do not inspect a selection index. Requires the note text to be drawn. |
+
+Logical geometry allows 0.5 pt per edge/coordinate (the dump rounds to integral points); same-candidate restoration requires zero drift. Exact text, icon identities, mono-vs-UI roles and semantic colors; not exact RGB across palettes. Mono_Sm uses the `mono` family check plus the reference dimensions. Colors map green/red to diff_add/diff_remove, grey context numbers to faint, and dim paths to muted. Measured commands must sit in the actual diff pane. Glyph shape and the full-row tint need raster comparison; command identities and semantic gutter colors alone do not prove them. This short fixture fits without overflow; independent scrolling requires another fixture and is **not verified** here. Missing material fails its expanded-frame checks; it cannot earn a hide/restore/copy pass. The oracle makes no candidate verdict without a driver run.
