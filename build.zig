@@ -7,11 +7,14 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const build_id = b.option([]const u8, "build_id", "Build id that the server reports") orelse
         "dev";
+    const release_repo = b.option([]const u8, "release_repo", "GitHub repository (OWNER/REPO) " ++
+        "whose releases `ymir-server update --check` reads") orelse "";
     const test_filters = b.option([]const []const u8, "filter", "Run only tests whose name " ++
         "contains this text (repeatable)") orelse &.{};
 
     const options = b.addOptions();
     options.addOption([]const u8, "build_id", build_id);
+    options.addOption([]const u8, "release_repo", release_repo);
     // The zig that runs this build: the grammar compile test runs it (a zig found on PATH can be a
     // version manager's shim that needs more than PATH).
     options.addOption([]const u8, "zig_exe", b.graph.zig_exe);
@@ -175,6 +178,13 @@ pub fn build(b: *std.Build) void {
     smoke.has_side_effects = true;
     const smoke_text = "Run the one-shot client in a throwaway project with the fake provider";
     b.step("smoke", smoke_text).dependOn(&smoke.step);
+    // `zig build release_dry`: the release plan for this machine with the inputs of this repository
+    // checked (licence files, packages); it builds and writes nothing.
+    const release_dry = b.addRunArtifact(exe);
+    release_dry.setCwd(b.path("."));
+    release_dry.addArgs(&.{ "script", "tools/release.lua", "--dry", "--zig", b.graph.zig_exe });
+    release_dry.has_side_effects = true;
+    b.step("release_dry", "Print the release plan and check its inputs").dependOn(&release_dry.step);
 
     // The parse bench: the Lua parser alone on the vm_golden scripts (and the files after --).
     const parse_bench_module = b.createModule(.{

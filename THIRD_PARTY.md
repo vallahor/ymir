@@ -1,0 +1,59 @@
+ Third-party notices
+
+ymir is MIT licensed (`LICENSE`). This file lists the third-party code that the build uses: the packages of
+`build.zig.zon` and of the packages they pull in (the `zig-pkg/` folder after `zig build --fetch`), and the fff
+library that a release ships beside `ymir-server`. `tools/release.lua` copies the licence file of each package
+that goes into a binary into the `licenses/` folder of the release.
+
+## Shipped in the binaries or beside them
+
+| Package | Version or source | Where it goes | Licence | Licence file |
+| --- | --- | --- | --- | --- |
+| tree-sitter runtime | crate 0.27.1 | ymir-server | MIT | `LICENSE` of the package |
+| ICU headers in the tree-sitter runtime | `src/unicode` of the crate | ymir-server | Unicode licence (ICU 58 and later) | `src/unicode/LICENSE` of the package |
+| tree-sitter-lua | tree-sitter-grammars, pinned commit | ymir-server | MIT | `LICENSE.md` of the package |
+| tree-sitter-go | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-rust | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-cpp | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-java | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-c-sharp | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-ruby | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-php | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-yaml | tree-sitter-grammars, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-zig | crate 1.1.2 | ymir-server | MIT | `licenses/tree-sitter-zig-LICENSE` (the crate has no licence file) |
+| SQLite | amalgamation 3.51.0 | ymir-server on Linux and Windows (macOS uses the system library) | public domain | none: the source says the author disclaims copyright |
+| clay | pinned commit | ymir-server, ymir-tui | zlib | `LICENSE.md` of the package |
+| ghostty (the `ghostty-vt` module) | 1.4.1-dev, pinned commit | ymir-tui | MIT | `LICENSE` of the package |
+| uucode | 0.2.0, the copy Ghostty pins | ymir-tui | MIT | `LICENSE.md` of the package |
+| fff (`libfff_c`) | 0.11.0 | beside ymir-server in a release | MIT | `licenses/fff-LICENSE` |
+
+## Used by the build only
+
+These packages are in `zig-pkg/` because Ghostty's build names them. No code of them goes into a ymir binary.
+
+| Package | What it is | Licence |
+| --- | --- | --- |
+| translate_c 2.0.0 | the C header translation of the build | MIT |
+| aro 0.0.0 | the C front end of translate_c | MIT, and the Unicode licence V3 for its Unicode data (`LICENSE-UNICODE`) |
+| zigimg 0.1.0 | an image library, through vaxis | MIT |
+| uucode 0.2.0 (second copy) | the copy that zf's vaxis pins | MIT |
+| zlib (Ghostty `pkg/zlib`) | compression | zlib |
+| highway (Ghostty `pkg/highway`) | SIMD library | Apache-2.0 or BSD-3-Clause |
+| wuffs (Ghostty `pkg/wuffs`) | image decoders | MIT or Apache-2.0 |
+| pixels (Ghostty `pkg/wuffs` test images) | 1x1 test images | CC0-1.0 |
+
+## Flags
+
+Each of these is not MIT, BSD, Apache, zlib or ISC, or misses a file. Read the item before a release.
+
+- **Unicode licence (ICU 58 and later)** of the ICU headers in the tree-sitter runtime: a permissive licence that
+  asks to keep the notice. The release ships it (`licenses/tree-sitter-icu-LICENSE`).
+- **uucode's other licences.** Its `LICENSE.md` names two more files: `licenses/LICENSE_unicode` (the Unicode data
+  in `ucd/`, under the Unicode terms of use) and `licenses/LICENSE_Bjoern_Hoehrmann` (the UTF-8 decoder in
+  `src/utf8.zig`, MIT). The package holds neither file, so the release does not ship them yet. Add them from the
+  uucode repository before a public release.
+- **SQLite** is public domain. It asks for nothing; no file ships.
+- **tree-sitter-zig** has no licence file in its crate. `licenses/tree-sitter-zig-LICENSE` is the `LICENSE` of the
+  grammar repository (github.com/tree-sitter-grammars/tree-sitter-zig).
+- **aro**: the Unicode licence V3 for its data. Build only.
+- **pixels**: CC0-1.0, a public-domain dedication. Build only, and only for Ghostty's image tests.
