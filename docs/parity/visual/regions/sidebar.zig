@@ -4,11 +4,11 @@ const title = "explain the main file";
 const Mark = struct { rect: a.Rect, face: []const u8, ink: []const u8 };
 
 // Restrict observations to this pane: title and branch also occur elsewhere in the frame.
-fn mark(ctx: *const a.Context, key: []const u8, icon: bool) ?Mark {
+fn mark(ctx: *const a.Context, key: []const u8, is_icon: bool) ?Mark {
     for (ctx.commands.items) |c| {
         if (c.data == .none or !a.box(2, 32, 256, 866).contains(c.box.center())) continue;
         const data = ctx.data.items[@backingInt(c.data)];
-        if (icon) {
+        if (is_icon) {
             if (!std.mem.eql(u8, @tagName(data.icon), key)) continue;
         } else if (c.kind != .text or !std.mem.eql(u8, ctx.event_text(c.kind.text.text), key)) continue;
         return .{ .rect = c.box, .face = @tagName(data.role), .ink = @tagName(data.color) };
