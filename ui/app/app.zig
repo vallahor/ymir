@@ -497,7 +497,8 @@ pub const App = struct {
             };
         }
         const cards_height = frame_metrics.size.height - sizes.title - 2 * sizes.gap;
-        const lines_total = frame_metrics.lines_in(cards_height);
+        const tab_height = if (frame_metrics.unit == .pixel) diff_view.Sizes.of(frame_metrics).strip else 0;
+        const lines_total = frame_metrics.lines_in(@max(0, cards_height - tab_height));
         const status_lines: u16 = @min(1, lines_total);
         const prompt_lines = @min(app.composer.frame_lines(ctx), lines_total - status_lines);
         const flow_lines: u16 = switch (app.popup_style) {
@@ -512,11 +513,17 @@ pub const App = struct {
         try frame_layout.cards_begin(ctx, @src());
         if (cards.sidebar > 0) {
             try frame_layout.card_begin(ctx, @src(), .sidebar, cards.sidebar);
+            if (frame_metrics.unit == .pixel) {
+                _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.gap } });
+                ymui.box_end(ctx);
+                try frame_layout.body_begin(ctx, @src());
+            }
             try sidebar.draw(app, ctx, .{
                 .width = cards.sidebar,
-                .height = cards_height,
+                .height = cards_height - sizes.gap,
                 .focused = app.focus == .sidebar,
             });
+            if (frame_metrics.unit == .pixel) ymui.column_end(ctx);
             frame_layout.card_end(ctx);
         }
         if (cards.center > 0) try app.draw_center(ctx, .{
@@ -574,6 +581,10 @@ pub const App = struct {
         const above = center.above;
         const card_row = center.card_row;
         try frame_layout.card_begin(ctx, @src(), .center, center.width);
+        if (ctx.metrics.unit == .pixel) {
+            try diff_view.main_strip(ctx, .of(&ctx.metrics));
+            try frame_layout.body_begin(ctx, @src());
+        }
         const below = center.prompt_lines + center.status_lines + center.flow_lines;
         if (lines_total > below) {
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
@@ -598,6 +609,7 @@ pub const App = struct {
         app.follow_menu(ctx);
         if (app.finder.follow(app.composer.text()) and app.current() != null) app.ask(.find_files);
         if (center.status_lines > 0) try app.status.draw(ctx, app.turn_running());
+        if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
         frame_layout.card_end(ctx);
     }
 

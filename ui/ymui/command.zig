@@ -293,7 +293,7 @@ pub const Command = struct {
     kind: Kind,
 
     pub const Kind = union(enum) {
-        rectangle: struct { color: Rgba, radius: f32 = 0 },
+        rectangle: struct { color: Rgba, radius: f32 = 0, square_bottom: bool = false },
         border: struct { color: Rgba, width: Sides, radius: f32 = 0 },
         text: struct { text: Span, color: Rgba },
         image: struct { color: Rgba },

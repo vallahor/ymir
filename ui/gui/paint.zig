@@ -229,7 +229,7 @@ pub fn Painter(comptime Backend: type) type {
             if (radius == 0) return p.backend.fill(rect, payload.color);
             const mask = p.resources.atlas.disc(radius);
             try p.upload();
-            try p.corners(rect, mask.area, radius, payload.color);
+            try p.corners(rect, mask.area, radius, payload.color, payload.square_bottom);
             const r: i32 = radius;
             const parts = [_]PixelRect{
                 .{ .x = rect.x + r, .y = rect.y, .width = rect.width - 2 * r, .height = r },
@@ -302,7 +302,7 @@ pub fn Painter(comptime Backend: type) type {
             const line: u16 = @intCast(@min(thickness, radius));
             const mask = p.resources.atlas.ring(radius, line);
             try p.upload();
-            try p.corners(box, mask.area, radius, color);
+            try p.corners(box, mask.area, radius, color, false);
             const r: i32 = radius;
             const sides = [_]PixelRect{
                 .{ .x = box.x + r, .y = box.y, .width = box.width - 2 * r, .height = thickness },
@@ -326,7 +326,7 @@ pub fn Painter(comptime Backend: type) type {
         }
 
         /// The four quarters of a 2 × radius mask at the four corners of `box`.
-        fn corners(p: *P, box: PixelRect, mask: Area, radius: u16, color: Rgba) Error!void {
+        fn corners(p: *P, box: PixelRect, mask: Area, radius: u16, color: Rgba, square_bottom: bool) Error!void {
             assert(mask.width == 2 * radius and mask.height == 2 * radius);
             const r: i32 = radius;
             const right = box.x + box.width - r;
@@ -354,9 +354,13 @@ pub fn Painter(comptime Backend: type) type {
                     .{ .x = right, .y = bottom, .width = r, .height = r },
                 },
             };
-            for (quarters) |quarter| {
+            for (quarters, 0..) |quarter, index| {
                 const source, const target = quarter;
-                try p.backend.image(source, target, color);
+                if (square_bottom and index >= 2) {
+                    try p.backend.fill(target, color);
+                } else {
+                    try p.backend.image(source, target, color);
+                }
             }
         }
 
