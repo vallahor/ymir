@@ -78,7 +78,8 @@ pub const MeasureText = struct {
                 return typed.measure_text(role, text);
             }
         };
-        const generation = if (@hasDecl(R, "measure_generation")) renderer.measure_generation() else 0;
+        const has_generation = @hasDecl(R, "measure_generation");
+        const generation = if (has_generation) renderer.measure_generation() else 0;
         return .{ .function = Adapter.measure, .renderer = renderer, .generation = generation };
     }
 };
