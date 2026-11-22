@@ -519,7 +519,8 @@ pub const Renderer = struct {
         const view: PixelRect = .{ .x = 0, .y = 0, .width = width, .height = height };
         const missing_before = r.notdef_drawn;
         r.primitives.reset(view);
-        var recorder: Recorder = .{ .list = &r.primitives, .backend = b };
+        const hint = scroll_hint.resolve(frame, r.scale.density, view);
+        var recorder: Recorder = .{ .list = &r.primitives, .backend = b, .hint = hint };
         try paint.paint(frame, &recorder, resources, r.scale, r.theme.rgba(.text));
         if (r.atlas.coverage_generation != coverage_generation or r.primitives.overflow) {
             r.grid.invalidate();
@@ -527,12 +528,11 @@ pub const Renderer = struct {
             r.notdef_drawn = missing_before;
             return false;
         }
-        const hint = scroll_hint.resolve(frame, r.scale.density, view);
         if (r.grid.all_dirty) r.cells.invalidate();
         var move: ?scroll_hint.Pixels = null;
         if (hint) |h| {
             if (r.cells.begin(h.box, h.offset_y, background)) {
-                r.primitives.scroll_cells(&r.cells);
+                r.primitives.scroll_cells(&r.cells, recorder.first, recorder.end);
                 if (r.cells.finish()) move = h;
             }
         } else r.cells.invalidate();
@@ -590,22 +590,17 @@ pub const Renderer = struct {
         // A target switch need not report a failed submission of the overlap copy.
         try b.flush();
         r.last_paint.scroll_copies += 1;
-        return .{ .source = source, .offset = hint.offset_y };
+        return .{ .source = source };
     }
 
     fn update_dirty(r: *Renderer, b: *Backend, background: Rgba, copied: ?Copy) Error!void {
-        const side: i32 = damage.TILE_SIZE;
         for (0..r.grid.rows) |row| {
             const tile_y: u32 = @intCast(row);
             const first = r.grid.tile_rect(0, tile_y);
             const bottom = first.y + first.height;
             var top = first.y;
             while (top < bottom) {
-                // A screen tile intersects at most two rows of content-aligned cells.
-                const end = if (copied) |copy|
-                    @min(bottom, top + side - @mod(top + copy.offset, side))
-                else
-                    bottom;
+                const end = if (copied != null) r.cells.row_end(top, bottom) else bottom;
                 var x: u32 = 0;
                 while (x < r.grid.columns) {
                     if (!r.grid.is_dirty(x, tile_y)) {
@@ -615,33 +610,40 @@ pub const Renderer = struct {
                     var dst = r.grid.tile_rect(x, tile_y);
                     dst.y = top;
                     dst.height = end - top;
-                    const reuse = copied != null and r.cells.source_at(dst.x, top) != null;
                     x += 1;
                     while (x < r.grid.columns and r.grid.is_dirty(x, tile_y)) : (x += 1) {
-                        const next = r.grid.tile_rect(x, tile_y);
-                        if (copied != null) {
-                            const can_copy = r.cells.source_at(next.x, top) != null;
-                            if (can_copy != reuse) break;
-                        }
-                        dst.width += next.width;
+                        dst.width += r.grid.tile_rect(x, tile_y).width;
                     }
-                    if (reuse) {
-                        const origin = copied.?.source;
-                        var src = dst;
-                        src.x -= origin.x;
-                        src.y += r.cells.dy - origin.y;
-                        if (!c.SDL_RenderTexture(
-                            r.sdl_renderer,
-                            r.scroll_scratch,
-                            &frect(src),
-                            &frect(dst),
-                        )) return sdl_error("restore scroll pixels");
-                        r.last_paint.scroll_pixels += pixel_count(dst);
-                        r.last_paint.scroll_copies += 1;
-                    } else {
-                        try b.clear_part(dst, background);
-                        try replay.replay(&r.primitives, b, dst, &r.last_paint);
-                        r.last_paint.repaint_pixels += pixel_count(dst);
+                    const right = dst.x + dst.width;
+                    while (dst.x < right) {
+                        const reuse = copied != null and r.cells.source_at(dst.x, top) != null;
+                        var edge = right;
+                        if (copied != null) {
+                            edge = r.cells.column_end(dst.x, right);
+                            while (edge < right and (r.cells.source_at(edge, top) != null) == reuse) {
+                                edge = r.cells.column_end(edge, right);
+                            }
+                        }
+                        dst.width = edge - dst.x;
+                        if (reuse) {
+                            const origin = copied.?.source;
+                            var src = dst;
+                            src.x -= origin.x;
+                            src.y += r.cells.dy - origin.y;
+                            if (!c.SDL_RenderTexture(
+                                r.sdl_renderer,
+                                r.scroll_scratch,
+                                &frect(src),
+                                &frect(dst),
+                            )) return sdl_error("restore scroll pixels");
+                            r.last_paint.scroll_pixels += pixel_count(dst);
+                            r.last_paint.scroll_copies += 1;
+                        } else {
+                            try b.clear_part(dst, background);
+                            try replay.replay(&r.primitives, b, dst, &r.last_paint);
+                            r.last_paint.repaint_pixels += pixel_count(dst);
+                        }
+                        dst.x = edge;
                     }
                 }
                 top = end;
@@ -895,9 +897,18 @@ fn system_cursor(shape: PointerShape) c.SDL_SystemCursor {
 const Recorder = struct {
     list: *replay.List,
     backend: *Backend,
+    hint: ?scroll_hint.Pixels,
+    ordinal: usize = 0,
+    first: u32 = 0,
+    end: u32 = 0,
     pub const Error = Backend.Error;
     pub fn clip(r: *Recorder, rect: ?PixelRect) Recorder.Error!void {
         r.list.set_clip(rect);
+        if (r.hint) |h| {
+            r.ordinal += 1;
+            if (r.ordinal == h.push) r.first = r.list.op_count;
+            if (r.ordinal == h.pop) r.end = r.list.op_count;
+        }
     }
     pub fn fill(r: *Recorder, rect: PixelRect, color: Rgba) Recorder.Error!void {
         r.list.add_fill(rect, color);
@@ -1030,7 +1041,7 @@ const Backend = struct {
     }
 };
 
-const Copy = struct { source: PixelRect, offset: i32 };
+const Copy = struct { source: PixelRect };
 
 fn pixel_count(rect: PixelRect) u64 {
     assert(!rect.is_empty());
