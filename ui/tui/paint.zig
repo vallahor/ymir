@@ -340,7 +340,7 @@ const Painter = struct {
     /// No custom drawing in cells yet: nothing.
     pub fn custom(painter: *Painter, frame: *const Frame, item: *const Command, effect: @FieldType(Command.Kind, "custom")) Error!void {
         switch (effect) {
-            .color => {},
+            .color, .shimmer => {},
             .popup_shadow => |shadow| {
                 // Leave the terminal palette and its unknown default background alone.
                 if (frame.source == .terminal) return;
