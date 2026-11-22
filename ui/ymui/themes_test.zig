@@ -81,15 +81,28 @@ test "themes: Targino has the values of its source table" {
         errdefer std.debug.print("{t}\n", .{row[0]});
         try testing.expectEqual(try parse_hex(row[1]), targino.colors.get(row[0]));
     }
-    // The tree-sitter groups of targino.nvim.
+    // The tree-sitter groups of targino.nvim: a row for each role.
     const code_rows = [_]struct { CodeRole, []const u8 }{
-        .{ .plain, "#a98d92" }, // Normal
+        .{ .plain, "#a98d92" }, // Normal, @variable
         .{ .keyword, "#a1495c" }, // @keyword
         .{ .keyword_control, "#794966" }, // @keyword.return, .conditional, .repeat
+        .{ .keyword_import, "#96674e" }, // @keyword.import
+        .{ .type, "#806292" }, // @type
+        .{ .function, "#c58d5d" }, // @function, @function.call, @function.builtin
+        .{ .constant, "#a8899c" }, // @constant
+        .{ .constant_builtin, "#9b668f" }, // @constant.builtin
         .{ .string, "#b16d8a" }, // @string
+        .{ .string_escape, "#794966" }, // @string.escape
         .{ .number, "#d16d8a" }, // @number
+        .{ .boolean, "#d16d8a" }, // @boolean
         .{ .comment, "#445544" }, // @comment
+        .{ .punctuation, "#794966" }, // @punctuation.delimiter, @operator
+        .{ .punct_bracket, "#95667c" }, // @punctuation.bracket
+        .{ .variable_builtin, "#806292" }, // @variable.builtin
+        .{ .property, "#926c83" }, // @property, @variable.member
+        .{ .attribute, "#a8899c" }, // @attribute
     };
+    try testing.expectEqual(@typeInfo(CodeRole).@"enum".field_names.len - 1, code_rows.len);
     for (code_rows) |row| {
         errdefer std.debug.print("{t}\n", .{row[0]});
         try testing.expectEqual(try parse_hex(row[1]), targino.code.get(row[0]));
@@ -119,6 +132,27 @@ test "themes: each preset has readable text and dim text, and a selection apart 
     }
 }
 
+test "themes: each preset has an opaque color for every code role; the terminal's are ANSI 16 or its default" {
+    for (std.enums.values(themes.ThemeId)) |id| {
+        const chosen = themes.preset(id);
+        errdefer std.debug.print("{t}\n", .{id});
+        for (std.enums.values(CodeRole)) |role| {
+            if (role == .none) continue;
+            errdefer std.debug.print("{t}\n", .{role});
+            const color = chosen.code.get(role);
+            if (chosen.source == .terminal) {
+                var ansi = color.a == 1;
+                for (themes.ANSI_16) |entry| {
+                    if (std.meta.eql(entry, color)) ansi = true;
+                }
+                try testing.expect(ansi);
+            } else {
+                try testing.expectEqual(0xff, color.a);
+            }
+        }
+    }
+}
+
 test "themes: an id parses from its name in the setting; another name is no id" {
     for (std.enums.values(themes.ThemeId)) |id| {
         try testing.expectEqual(id, themes.parse(themes.id_name(id)).?);
@@ -135,6 +169,32 @@ test "themes: the window default is Catppuccin Mocha with its palette values" {
     try testing.expectEqual(try parse_hex("#a6adc8"), mocha.rgba(.muted)); // subtext0
     try testing.expectEqual(try parse_hex("#cba6f7"), mocha.code.get(.keyword)); // mauve
     try testing.expectEqual(command.ColorSource.rgb, mocha.source);
+}
+
+test "themes: Tokyo Night and Gruvbox keep the values of their sources" {
+    const rows = [_]struct { themes.ThemeId, ColorToken, []const u8 }{
+        .{ .tokyo_night, .background, "#1a1b26" }, // bg
+        .{ .tokyo_night_storm, .background, "#24283b" },
+        .{ .tokyo_night_day, .background, "#e1e2e7" },
+        .{ .tokyo_night_day, .text, "#3760bf" }, // fg
+        .{ .gruvbox_dark, .background, "#282828" }, // dark0
+        .{ .gruvbox_dark, .text, "#ebdbb2" }, // light1
+        .{ .gruvbox_light, .background, "#fbf1c7" }, // light0
+        .{ .gruvbox_light, .text, "#3c3836" }, // dark1
+    };
+    for (rows) |row| {
+        try testing.expectEqual(try parse_hex(row[2]), themes.preset(row[0]).colors.get(row[1]));
+    }
+    const code_rows = [_]struct { themes.ThemeId, CodeRole, []const u8 }{
+        .{ .tokyo_night, .keyword, "#9d7cd8" }, // @keyword: purple
+        .{ .tokyo_night_storm, .string, "#9ece6a" }, // String: green
+        .{ .tokyo_night_day, .function, "#2e7de9" }, // Function: blue
+        .{ .gruvbox_dark, .keyword, "#fb4934" }, // Keyword: bright_red
+        .{ .gruvbox_light, .type, "#b57614" }, // Type: faded_yellow
+    };
+    for (code_rows) |row| {
+        try testing.expectEqual(try parse_hex(row[2]), themes.preset(row[0]).code.get(row[1]));
+    }
 }
 
 test "themes: mix rounds to the nearest" {
