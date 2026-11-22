@@ -1,6 +1,11 @@
 //! The ymir-server library: every server process links it.
 
 pub const build_id: []const u8 = @import("build_options").build_id;
+/// The GitHub repository (OWNER/REPO) whose releases `ymir-server update --check` reads; empty
+/// when the build names none.
+pub const release_repo: []const u8 = @import("build_options").release_repo;
+/// `ymir-server update --check`: the latest release against this build.
+pub const update = @import("update.zig");
 pub const sqlite = @import("store/sqlite.zig");
 pub const store = @import("store/store.zig");
 /// The project search index behind search{}.
@@ -159,6 +164,7 @@ test {
     _ = lessons.hints;
     _ = server_db;
     _ = spend.prices;
+    _ = update;
     _ = wire.scan;
     _ = @import("host/host_test.zig");
     _ = host.host;

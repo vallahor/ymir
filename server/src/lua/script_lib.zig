@@ -143,7 +143,7 @@ pub fn setup(ev: *Eval) Error!void {
     _ = try add_table(ev, "fs", &.{
         .{ "read", fs_read },               .{ "write", fs_write }, .{ "exists", fs_exists },
         .{ "is_dir", fs_is_dir },           .{ "list", fs_list },   .{ "mkdir", fs_mkdir },
-        .{ "remove_tree", fs_remove_tree }, .{ "cwd", fs_cwd },   .{ "copy", fs_copy },
+        .{ "remove_tree", fs_remove_tree }, .{ "cwd", fs_cwd },     .{ "copy", fs_copy },
         .{ "sha256", fs_sha256 },
     });
     const p = try add_table(ev, "path", &.{

@@ -65,6 +65,20 @@ local docs = {
     headings = { "What a plugin can add", "The C ABI", "Lua plugins", "Life cycle", "Policy", "Operations", "Provider",
       "Tool", "Context", "Command", "Limit", "A minimal example", "How to test", "Checklist before publishing" },
   },
+  {
+    path = "README.md",
+    headings = { "What it is", "Install", "Quick start", "Providers", "Clients", "Configuration", "Security", "Extending",
+      "Scripts and CI", "Privacy", "How it works", "Contributing", "Licence" },
+  },
+  {
+    path = "docs/install.md",
+    headings = { "Systems", "The release folder", "Verify the download", "Unsigned binaries", "Put it on PATH",
+      "Build from source", "Updates", "Uninstall" },
+  },
+  { path = "docs/privacy.md", headings = { "What is stored where", "What leaves your machine", "How to delete it" } },
+  { path = "CONTRIBUTING.md", headings = { "Before you start", "Build and test", "Rules", "Commits and pull requests", "Security problems" } },
+  { path = "SECURITY.md", headings = { "Supported versions", "Report a problem", "What ymir protects", "What ymir does not protect" } },
+  { path = "THIRD_PARTY.md", headings = { "Shipped in the binaries or beside them", "Used by the build only", "Flags" } },
 }
 
 -- Words the docs must not use: code is described in its own terms, never as derived from
