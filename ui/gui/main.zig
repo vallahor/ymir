@@ -325,7 +325,8 @@ fn conformance(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options:
         return 1;
     }
     const steps = ymui.conformance.gallery_script.len;
-    const message = "conformance at {d}x{d} scale {d}: {d} steps, the trace equals the cell trace\n";
+    const message = "conformance at {d}x{d} scale {d}: {d} steps, " ++
+        "the trace equals the cell trace\n";
     try out.print(message, size ++ .{steps});
     return 0;
 }

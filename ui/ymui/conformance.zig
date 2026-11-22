@@ -81,7 +81,8 @@ pub fn run_gallery(ctx: *Context, r: anytype, script: *Script, writer: *std.Io.W
         _ = try testing_file.settle_frames(ctx, r, &gallery);
         const frame = try renderer.run_frame(ctx, r, &gallery);
         const focus = ctx.tag_of(ctx.focus) orelse "";
-        try writer.print("step {d} {t} focus={s} ring={}\n", .{ index, step, focus, ctx.tabs.visible });
+        const ring = ctx.tabs.visible;
+        try writer.print("step {d} {t} focus={s} ring={}\n", .{ index, step, focus, ring });
         try write_text(&frame, writer);
     }
     try writer.writeAll("actions");
