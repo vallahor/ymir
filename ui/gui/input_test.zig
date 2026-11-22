@@ -57,6 +57,40 @@ test "gui input: text with no key before it (an IME commit) is a key of its own"
     try std.testing.expectEqualStrings("日本", list.text(typed.text));
 }
 
+fn editing(bytes: [*:0]const u8, start: i32) c.SDL_Event {
+    var sdl_event = blank(c.SDL_EVENT_TEXT_EDITING);
+    sdl_event.edit.text = bytes;
+    sdl_event.edit.start = start;
+    sdl_event.edit.length = 0;
+    return sdl_event;
+}
+
+test "gui input: the IME's text editing is a compose with its cursor in bytes" {
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    // SDL's start counts codepoints: 1 is after "に", 3 bytes.
+    try std.testing.expectEqual(.none, try feed(&list, editing("にほ", 1), .{}));
+    // No start: the cursor is at the end.
+    _ = try feed(&list, editing("にほん", -1), .{});
+    // An empty text ends the composition.
+    _ = try feed(&list, editing("", 0), .{});
+    try std.testing.expectEqual(3, list.events.items.len);
+    const first = list.events.items[0].data.compose;
+    try std.testing.expectEqualStrings("にほ", list.text(first.text));
+    try std.testing.expectEqual(3, first.cursor);
+    const second = list.events.items[1].data.compose;
+    try std.testing.expectEqual(9, second.cursor);
+    const last = list.events.items[2].data.compose;
+    try std.testing.expectEqual(0, last.text.len);
+    try std.testing.expectEqual(0, last.cursor);
+}
+
+test "gui input: a codepoint index past the text is its end" {
+    try std.testing.expectEqual(0, input.byte_of_codepoint("", 2));
+    try std.testing.expectEqual(3, input.byte_of_codepoint("aé日", 2));
+    try std.testing.expectEqual(6, input.byte_of_codepoint("aé日", 9));
+}
+
 test "gui input: a Ctrl key keeps no text, and a repeat is a repeat" {
     var list: EventList = .empty;
     defer list.deinit(gpa);

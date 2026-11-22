@@ -19,6 +19,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("screens_test.zig");
     _ = @import("composer_test.zig");
+    _ = @import("pointer_test.zig");
     _ = @import("host_test.zig");
     _ = @import("popup_test.zig");
     _ = @import("status.zig");

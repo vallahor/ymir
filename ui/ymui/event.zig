@@ -23,6 +23,12 @@ pub const Modifiers = packed struct(u8) {
     pub fn is_none(mods: Modifiers) bool {
         return mods.eql(.none);
     }
+
+    /// The modifier of the edit shortcuts (copy, cut, select all) alone: Ctrl, or Super (the
+    /// Command key of macOS, which a window gets; a terminal sends Ctrl).
+    pub fn is_command(mods: Modifiers) bool {
+        return mods.eql(.{ .ctrl = true }) or mods.eql(.{ .super = true });
+    }
 };
 
 /// What a key is. `codepoint` keys carry their codepoint in `Key.codepoint`.
@@ -114,6 +120,15 @@ pub const Paste = struct {
     truncated: bool = false,
 };
 
+/// The text an input method composes and has not committed yet (the marked text of an IME).
+/// Each one takes the place of the one before; an empty text ends the composition. The
+/// committed text comes after it as a key with its text.
+pub const Compose = struct {
+    text: Span,
+    /// The IME's cursor in `text`, in bytes.
+    cursor: u32 = 0,
+};
+
 /// A size in the renderer's unit.
 pub const Size = struct { width: f32, height: f32 };
 
@@ -123,6 +138,7 @@ pub const Data = union(enum) {
     motion: Motion,
     wheel: Wheel,
     paste: Paste,
+    compose: Compose,
     resize: Size,
     focus_gained,
     focus_lost,
@@ -221,6 +237,10 @@ pub const EventList = struct {
                 try w.print("paste {f}", .{std.json.fmt(list.text(paste.text), .{})});
                 if (paste.truncated) try w.writeAll(" truncated");
             },
+            .compose => |compose| try w.print(
+                "compose {f} at {d}",
+                .{ std.json.fmt(list.text(compose.text), .{}), compose.cursor },
+            ),
             .resize => |size| try w.print("resize {d}x{d}", .{ size.width, size.height }),
             .focus_gained => try w.writeAll("focus_gained"),
             .focus_lost => try w.writeAll("focus_lost"),
