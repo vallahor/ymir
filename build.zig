@@ -531,6 +531,14 @@ fn add_gui(
     b.step("visual_test", "Compare the production composer with the pinned visual scene")
         .dependOn(&b.addRunArtifact(visual_tests).step);
 
+    var region_options = main_options;
+    region_options.root_source_file = b.path("docs/parity/visual/region_test.zig");
+    const region_module = b.createModule(region_options);
+    region_module.linkLibrary(sdl_host.artifact("SDL3"));
+    const region_tests = b.addTest(.{ .root_module = region_module, .filters = test_filters });
+    b.step("visual_regions", "Check the six first-screen regions in the production app")
+        .dependOn(&b.addRunArtifact(region_tests).step);
+
     // Run only on request. Use the same modules and SDL library as the GUI.
     var scene_options = main_options;
     scene_options.root_source_file = b.path("docs/parity/visual/visual_scene.zig");

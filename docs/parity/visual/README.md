@@ -16,9 +16,13 @@ Use `inputs/` unchanged. The selected session in `repo` on `feat` has one comple
 
 Coordinates are window-relative **logical points**. Primary frames have 1400 × 900 points at density 2 (2800 × 1800 physical pixels). Keep exact integral geometry. Allow at most 0.5 pt on edges derived from rounded text. Candidate theme: Catppuccin Mocha. The reference profile chip is intentionally absent in the candidate; `sandbox` is on here. The reference and candidate README files pin platform, font paths, grammar availability, locale, clocks and capture limits. Wall time and disk capacity could not be injected into the reference; the observable state was `now` with no toast. Matched Zig frames have a fixed clock and private inputs. Neither absence of a toast nor a blank Diff proves a successful service request.
 
+## Thinking setting
+
+The reference sets only the model (`reference/scene.txt:3`). Its host returns `thinkingLevel=adaptive` with `thinkingSource=default` (`a0301b53d:src/gui/app_headless_host.odin:293–309`, `api_events.odin:777–778`). `app_thinking_levels.odin:69` hides that default. The original Zig fixture instead specified `medium` without a scope. The corrected wire record is `{"key":"thinking","value":"adaptive","scope":"default"}` (`server/src/wire/protocol.zig:467–473`). The snapshot SHA-256 is now `4dfce8a25deca38bf21313fca11534ea1fb1466174bfffd1dab1cb4fede2c964`. No message, fence, patch or expected oracle value changed. The original captures and Step 1 ledger still describe the old input (`30416e4`, SHA-256 `ada96e28d0cb16ccd53b4af51dc3d9136ca078fe916fdbc2551fd7a54d48aa8b`); do not attribute them to the corrected fixture. An older client that ignores `scope` is still measured as shipped.
+
 ## Reproduce the assertion matrix
 
-Use one disposable local clone under `$YMIR_SCRATCH`, not a live worker tree. Use a private HOME, state directory, TMPDIR and Zig caches. From the audit tree, save `git diff 460645b^ 460645b -- build.zig` as `test-build.patch` in scratch. For each pin in `candidates/`, check out the full SHA from its `identity.txt` in the disposable clone. Apply just that patch with `git apply`. Copy `composer_test.zig`, `scene.zig` and `inputs/snapshot.json` from this audit into the same paths under `docs/parity/visual/` in the clone. Keep all production modules at the selected SHA, including font backends. Use the dependencies from its `build.zig.zon`.
+Use one disposable local clone under `$YMIR_SCRATCH`, not a live worker tree. Use a private HOME, state directory, TMPDIR and Zig caches. From the audit tree, save `git diff 460645b^ 460645b -- build.zig` as `test-build.patch` in scratch. For each pin in `candidates/`, check out the full SHA from its `identity.txt` in the disposable clone. Apply just that patch with `git apply`. To reproduce the historical Step 1 counts, copy `composer_test.zig`, `scene.zig` and `inputs/snapshot.json` from `d064efb` into the same paths under `docs/parity/visual/` in the clone. Keep all production modules at the selected SHA, including font backends. Use the dependencies from its `build.zig.zon`.
 
 ```
 /Users/vallahor/.asdf/installs/zig/0.17.1/bin/zig build visual_test -Dgui -Dfilter='visual acceptance' -j1
@@ -30,7 +34,7 @@ The four editor insets refer to its *slot*, not the entire composer card. `openi
 
 ## Results at density 2
 
-Each pin ran all 39 mapped app assertions: 13 for composer geometry, 13 for the open popup and 13 for input or displacement. Counts are assertions within this scene, not feature counts. `Pass / fail` includes the input checks. All six `visual_test` invocations exited 1 on the final failed-count check, not on a compile error, crash or fixture failure. `observations/<sha>.txt` contains the build output followed by the SHA-256 of the acceptance test executable. This is a third binary identity, distinct from the original GUI and matched scene driver. [SHA256SUMS](SHA256SUMS) covers all 56 PNGs, including the fixed crops.
+Each pin ran all 39 mapped app assertions: 13 for composer geometry, 13 for the open popup and 13 for input or displacement. Counts are assertions within this scene, not feature counts. `Pass / fail` includes the input checks. All six `visual_test` invocations exited 1 on the final failed-count check, not on a compile error, crash or fixture failure. `observations/<sha>.txt` contains the build output followed by the SHA-256 of the acceptance test executable. This is a third binary identity, distinct from the original GUI and matched scene driver. [SHA256SUMS](SHA256SUMS) covers the 56 Step 1 PNGs, including the fixed crops. The Step 2 region comparisons have separate manifests.
 
 | Candidate | Pin | Pass / fail | Input checks passed | Card and footer |
 |---|---|---:|---:|---|
@@ -47,4 +51,4 @@ Gap routing for main: `ymir/yw_396fbf4489b7b561` owns the composer card, four ed
 
 ## Review scope
 
-Use the candidate paths above to see which inputs were observable. `work_press=null` is not expanded work. An opened diff header is not a rendered patch. Geometry at density 1 in `matched/SHA/1x/` is a separate observation, not a scaled screenshot or a pass of the density-2 assertions. Narrow and accessibility-scale predictions in the oracle have not been accepted. No tabs, bubble, work, rich-reply, sidebar or expanded-Diff region is under review in this step.
+Use the candidate paths above to see which inputs were observable. `work_press=null` is not expanded work. An opened diff header is not a rendered patch. Geometry at density 1 in `matched/SHA/1x/` is a separate observation, not a scaled screenshot or a pass of the density-2 assertions. Narrow and accessibility-scale predictions in the oracle have not been accepted. The composer and slash results do not cover other regions. For the next pass, see the [six region oracles and pinned replay matrix](regions/README.md) and the [aligned region comparisons](comparisons/regions/README.md).

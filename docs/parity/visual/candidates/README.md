@@ -2,6 +2,10 @@
 
 `frame.png` is the result of replaying user input. `dump.txt` is stdout from `dump-color` immediately before `shot` in that run. `snapshot.png` is a **separate diagnostic**, not another view of the replayed state. `static.txt` is the snapshot command's stdout. Never splice the two images: neither path supplies the full reference scene. The first line in `identity.txt` is the exact source revision. The second line identifies the actual executable by SHA-256. `build.txt` records the successful compilation for that revision.
 
+## Step 2: four pinned executables
+
+Audit base: `d064efb`. Use `92cb75c` (main), `817ede2` (timeline), `975bd5f` (Diff), and `07cebf8` (foundation). The main and foundation captures are unchanged from step 1. To reproduce the two new builds, run the build loop below with `817ede2 975bd5f` and use the same frozen inputs and capture commands. `817ede2/slash.txt` opens Show Work, clicks the prompt at (450, 848) logical points to restore focus, then types `/`. The recorded frame shows Hide Work, Read and Listed. `975bd5f` has separate read/list rows, no Work disclosure, and uses the unmodified input `slash.txt` with initial composer focus. Both replay dumps show the prompt slash and `settings` as the first suggestion. Neither snapshot is a replay.
+
 ## Build
 
 macOS 26.6.2 (25G83), Darwin 25.6.0, arm64. Native Zig 0.17.1. Use an empty scratch directory `R`, not a running app's directory. From a repository containing the commits:
