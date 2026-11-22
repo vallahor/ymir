@@ -106,6 +106,26 @@ pub const Symbol = enum(u8) {
     panel_right,
     /// ⋯ (U+22EF), a menu of more actions: three dots on the middle line.
     ellipsis,
+    /// ⤢ (U+2922), expand: a diagonal with a head at each end.
+    expand,
+    /// ↻ (U+21BB), refresh: an open ring with a head at its start.
+    refresh,
+    /// ⊟ (U+229F), collapse all: a box with a minus.
+    collapse_all,
+    /// ⊞ (U+229E), expand all: a box with a plus.
+    expand_all,
+    /// ☰ (U+2630), the stacked view: a box of three rows.
+    stacked,
+    /// ◫ (U+25EB), the split view: a box of two columns.
+    split,
+    /// ↩ (U+21A9), wrap: a line that turns down and back, with a head.
+    wrap,
+    /// ⊢ (U+22A2), the file tree: a stem with two branches.
+    tree,
+    /// ⧉ (U+29C9), copy: two boxes, one over the other.
+    copy,
+    /// ▯ (U+25AF), a file: a page higher than wide.
+    file,
 };
 
 /// A glyph of a bundled face, by its index in the font.
@@ -270,6 +290,16 @@ fn shape_glyph(codepoint: u21) ?Glyph {
         0x25e7 => .{ .symbol = .panel_left },
         0x25e8 => .{ .symbol = .panel_right },
         0x22ef => .{ .symbol = .ellipsis },
+        0x2922 => .{ .symbol = .expand },
+        0x21bb => .{ .symbol = .refresh },
+        0x229f => .{ .symbol = .collapse_all },
+        0x229e => .{ .symbol = .expand_all },
+        0x2630 => .{ .symbol = .stacked },
+        0x25eb => .{ .symbol = .split },
+        0x21a9 => .{ .symbol = .wrap },
+        0x22a2 => .{ .symbol = .tree },
+        0x29c9 => .{ .symbol = .copy },
+        0x25af => .{ .symbol = .file },
         0x2800...0x28ff => .{ .braille = @intCast(codepoint - 0x2800) },
         else => null,
     };
@@ -478,6 +508,9 @@ const Part = union(enum) {
     ring: struct { x: f32, y: f32, radius: f32, width: ?f32 },
     /// The left half of a filled disc.
     half_disc: struct { x: f32, y: f32, radius: f32 },
+    /// A part of a ring: from the angle `start` (radians, clockwise from the right, y down)
+    /// over `sweep`.
+    arc: struct { x: f32, y: f32, radius: f32, width: f32, start: f32, sweep: f32 },
     /// A line with round ends.
     segment: struct { x0: f32, y0: f32, x1: f32, y1: f32, width: f32 },
     /// The outline of a box, its line inside the box.
@@ -497,6 +530,12 @@ const Part = union(enum) {
                 disc.y - disc.radius - 1,
                 disc.x + 1,
                 disc.y + disc.radius + 1,
+            },
+            .arc => |arc| .{
+                arc.x - arc.radius - 1,
+                arc.y - arc.radius - 1,
+                arc.x + arc.radius + 1,
+                arc.y + arc.radius + 1,
             },
             .segment => |line| .{
                 @min(line.x0, line.x1) - line.width - 1,
@@ -519,6 +558,14 @@ const Part = union(enum) {
                 const distance = std.math.hypot(x - disc.x, y - disc.y);
                 const left = std.math.clamp(disc.x - x + 0.5, 0, 1);
                 return ring_fraction(disc.radius, null, distance) * left;
+            },
+            .arc => |arc| {
+                const distance = std.math.hypot(x - arc.x, y - arc.y);
+                const angle = std.math.atan2(y - arc.y, x - arc.x);
+                const turn = 2 * std.math.pi;
+                const from_start = @mod(angle - arc.start, turn);
+                if (from_start > arc.sweep) return 0;
+                return ring_fraction(arc.radius, arc.width, distance);
             },
             .segment => |line| {
                 const dx = line.x1 - line.x0;
@@ -554,6 +601,32 @@ fn box_fraction(x0: f32, y0: f32, x1: f32, y1: f32, x: f32, y: f32) f32 {
     const down = std.math.clamp(@min(y + 0.5, y1) - @max(y - 0.5, y0), 0, 1);
     return across * down;
 }
+
+/// The square of an icon shape around the middle of the lowercase letters, inside one cell.
+const IconBox = struct {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+
+    fn of(em: f32, cell: f32, middle_x: f32, middle_y: f32) IconBox {
+        const half = @min(0.3 * em, cell / 2 - 0.5);
+        return .{
+            .x0 = middle_x - half,
+            .y0 = middle_y - half,
+            .x1 = middle_x + half,
+            .y1 = middle_y + half,
+        };
+    }
+
+    fn frame(box: IconBox, width: f32) Part {
+        return .{ .frame = .{ .x0 = box.x0, .y0 = box.y0, .x1 = box.x1, .y1 = box.y1, .width = width } };
+    }
+
+    fn line(_: IconBox, x0: f32, y0: f32, x1: f32, y1: f32, width: f32) Part {
+        return .{ .segment = .{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1, .width = width } };
+    }
+};
 
 /// The parts of a shape glyph.
 const Shape = struct {
@@ -634,6 +707,104 @@ fn shape_of(item: Glyph, pixels: u16, cell: f32) Shape {
                         .width = null,
                     } });
                 }
+            },
+            .expand => {
+                const box = IconBox.of(em, cell, middle_x, middle_y);
+                const head = 0.4 * (box.x1 - box.x0);
+                shape.add(box.line(box.x0, box.y1, box.x1, box.y0, line));
+                shape.add(box.line(box.x1 - head, box.y0, box.x1, box.y0, line));
+                shape.add(box.line(box.x1, box.y0, box.x1, box.y0 + head, line));
+                shape.add(box.line(box.x0, box.y1 - head, box.x0, box.y1, line));
+                shape.add(box.line(box.x0, box.y1, box.x0 + head, box.y1, line));
+            },
+            .refresh => {
+                const box = IconBox.of(em, cell, middle_x, middle_y);
+                const radius = (box.x1 - box.x0) / 2;
+                // The ring is open at the top right; the head sits at the start of the gap.
+                const start = -0.25 * std.math.pi;
+                shape.add(.{ .arc = .{
+                    .x = middle_x,
+                    .y = middle_y,
+                    .radius = radius,
+                    .width = line,
+                    .start = start,
+                    .sweep = 1.6 * std.math.pi,
+                } });
+                const tip_x = middle_x + (radius - line / 2) * @cos(start);
+                const tip_y = middle_y + (radius - line / 2) * @sin(start);
+                const head = 0.45 * radius;
+                shape.add(box.line(tip_x, tip_y, tip_x, tip_y - head, line));
+                shape.add(box.line(tip_x, tip_y, tip_x - head, tip_y, line));
+            },
+            .collapse_all, .expand_all => {
+                const box = IconBox.of(em, cell, middle_x, middle_y);
+                const inset = 0.3 * (box.x1 - box.x0);
+                shape.add(box.frame(line));
+                shape.add(box.line(box.x0 + inset, middle_y, box.x1 - inset, middle_y, line));
+                if (symbol == .expand_all) {
+                    shape.add(box.line(middle_x, box.y0 + inset, middle_x, box.y1 - inset, line));
+                }
+            },
+            .stacked => {
+                const box = IconBox.of(em, cell, middle_x, middle_y);
+                const third = (box.y1 - box.y0) / 3;
+                shape.add(box.frame(line));
+                shape.add(box.line(box.x0, box.y0 + third, box.x1, box.y0 + third, line));
+                shape.add(box.line(box.x0, box.y1 - third, box.x1, box.y1 - third, line));
+            },
+            .split => {
+                const box = IconBox.of(em, cell, middle_x, middle_y);
+                shape.add(box.frame(line));
+                shape.add(box.line(middle_x, box.y0, middle_x, box.y1, line));
+            },
+            .wrap => {
+                const box = IconBox.of(em, cell, middle_x, middle_y);
+                const top = box.y0 + 0.15 * (box.y1 - box.y0);
+                const bottom = box.y1 - 0.2 * (box.y1 - box.y0);
+                const head = 0.3 * (box.x1 - box.x0);
+                const end = box.x0 + 0.1 * (box.x1 - box.x0);
+                shape.add(box.line(box.x0, top, box.x1, top, line));
+                shape.add(box.line(box.x1, top, box.x1, bottom, line));
+                shape.add(box.line(box.x1, bottom, end, bottom, line));
+                shape.add(box.line(end, bottom, end + head, bottom - head, line));
+                shape.add(box.line(end, bottom, end + head, bottom + head, line));
+            },
+            .tree => {
+                const box = IconBox.of(em, cell, middle_x, middle_y);
+                const stem = box.x0 + 0.2 * (box.x1 - box.x0);
+                shape.add(box.line(stem, box.y0, stem, box.y1, line));
+                shape.add(box.line(stem, middle_y, box.x1, middle_y, line));
+                shape.add(box.line(stem, box.y1, box.x1, box.y1, line));
+                shape.add(box.line(box.x0, box.y0, box.x1, box.y0, line));
+            },
+            .copy => {
+                const box = IconBox.of(em, cell, middle_x, middle_y);
+                const offset = 0.3 * (box.x1 - box.x0);
+                shape.add(.{ .frame = .{
+                    .x0 = box.x0,
+                    .y0 = box.y0,
+                    .x1 = box.x1 - offset,
+                    .y1 = box.y1 - offset,
+                    .width = line,
+                } });
+                shape.add(.{ .frame = .{
+                    .x0 = box.x0 + offset,
+                    .y0 = box.y0 + offset,
+                    .x1 = box.x1,
+                    .y1 = box.y1,
+                    .width = line,
+                } });
+            },
+            .file => {
+                const box = IconBox.of(em, cell, middle_x, middle_y);
+                const side = 0.15 * (box.x1 - box.x0);
+                shape.add(.{ .frame = .{
+                    .x0 = box.x0 + side,
+                    .y0 = box.y0 - side,
+                    .x1 = box.x1 - side,
+                    .y1 = box.y1 + side,
+                    .width = line,
+                } });
             },
         },
         .braille => |dots| {
