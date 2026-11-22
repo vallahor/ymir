@@ -5,7 +5,7 @@ const highlight = @import("syntax/highlight.zig");
 const protocol = @import("wire/protocol.zig");
 const Allocator = std.mem.Allocator;
 const Span = protocol.HighlightSpan;
-const SNAPSHOT_SHA256 = "ada96e28d0cb16ccd53b4af51dc3d9136ca078fe916fdbc2551fd7a54d48aa8b";
+const SNAPSHOT_SHA256 = "4dfce8a25deca38bf21313fca11534ea1fb1466174bfffd1dab1cb4fede2c964";
 
 const Input = struct {
     snapshot: struct { items: []const struct { id: []const u8, data: struct { text: ?[]const u8 = null } } },
