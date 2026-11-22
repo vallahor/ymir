@@ -3699,6 +3699,7 @@ test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemod
 const PolicyScriptRun = struct {
     output: []const u8,
     is_error: bool,
+    details: []const u8,
     nested_ends: []const agent_module.ToolEnd,
     /// Each `policy_event` row as `call_id|tool|decision|layer`.
     audit: []const []const u8,
@@ -3710,6 +3711,8 @@ const PolicyCall = struct {
     arg: []const u8 = "code",
     value: []const u8,
     mode: ?policy_layers.Mode = null,
+    /// Dispatch a complete call with the stop flag already set, without a model thread.
+    stopped: bool = false,
 };
 
 fn run_policy_script(
@@ -3790,6 +3793,22 @@ fn run_policy_call(
     });
     defer session_catalog.deinit();
 
+    if (call.stopped) {
+        const stop: std.atomic.Value(bool) = .init(true);
+        const result = session_catalog.tools().run(arena, .{
+            .id = "cancelled",
+            .name = call.name,
+            .args_json = call.value,
+        }, &stop);
+        return .{
+            .output = result.text,
+            .is_error = result.is_error,
+            .details = result.details,
+            .nested_ends = &.{},
+            .audit = try policy_audit_rows(arena, db),
+        };
+    }
+
     const replies = [_]fake.Reply{
         .{ .script = .{
             .tool = call.value,
@@ -3823,6 +3842,7 @@ fn run_policy_call(
     try agent.prompt("write");
     var result_text: ?[]const u8 = null;
     var result_error = false;
+    var result_details: []const u8 = "";
     var nested_ends: std.ArrayList(agent_module.ToolEnd) = .empty;
     var waited: u32 = 0;
     while (waited < 30_000) {
@@ -3839,8 +3859,10 @@ fn run_policy_call(
                         .call_id = try arena.dupe(u8, end.call_id),
                         .output = try arena.dupe(u8, end.output),
                         .is_error = end.is_error,
+                        .details = try arena.dupe(u8, end.details),
                     });
                 } else {
+                    result_details = try arena.dupe(u8, end.details);
                     result_text = try arena.dupe(u8, end.output);
                     result_error = end.is_error;
                 }
@@ -3849,6 +3871,16 @@ fn run_policy_call(
             else => {},
         }
     }
+    return .{
+        .output = result_text orelse return error.TestUnexpectedResult,
+        .is_error = result_error,
+        .details = result_details,
+        .nested_ends = nested_ends.items,
+        .audit = try policy_audit_rows(arena, db),
+    };
+}
+
+fn policy_audit_rows(arena: std.mem.Allocator, db: sqlite.Db) ![]const []const u8 {
     var rows: std.ArrayList([]const u8) = .empty;
     var statement = try db.prepare(
         "SELECT call_id, tool, decision, layer FROM policy_event ORDER BY id",
@@ -3863,12 +3895,7 @@ fn run_policy_call(
             statement.column_text(3),
         }));
     }
-    return .{
-        .output = result_text orelse return error.TestUnexpectedResult,
-        .is_error = result_error,
-        .nested_ends = nested_ends.items,
-        .audit = rows.items,
-    };
+    return rows.items;
 }
 
 test "runner process: a literal denied call refuses the script before it runs; one audit row" {
@@ -4116,6 +4143,79 @@ test "runner process: a hard lock refuses the call in full mode, direct and nest
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, worktrees ++ "/root/.env", .{}));
     var buffer: [64]u8 = undefined;
     try testing.expectEqualStrings("mode=auto", try tmp.dir.readFile(io, state, &buffer));
+}
+
+test "runner process: read-only mode refuses direct and computed bash at dispatch" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "root");
+    try tmp.dir.createDirPath(testing.io, "home");
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const direct = try run_policy_call(arena, base, "{}", .{
+        .mode = .read_only,
+        .name = "bash",
+        .arg = "command",
+        .value = "printf forbidden",
+    });
+    const nested = try run_policy_call(arena, base, "{}", .{
+        .mode = .read_only,
+        .value =
+        \\local args = json.decode('{"command":"printf forbidden"}')
+        \\return tools.bash(args)
+        ,
+    });
+    try testing.expect(direct.is_error);
+    try testing.expect(nested.is_error);
+    try testing.expectEqual(@as(usize, 1), nested.nested_ends.len);
+    const child = nested.nested_ends[0];
+    try testing.expect(child.is_error);
+    try testing.expectEqualStrings("call_fake_1/1", child.call_id);
+    try testing.expectEqualStrings("Blocked by ymir's read-only mode (the user did not allow it).", direct.output);
+    try testing.expectEqualStrings(direct.output, child.output);
+    try testing.expectEqualStrings("", direct.details);
+    try testing.expectEqualStrings("", child.details);
+    for ([_]PolicyScriptRun{ direct, nested }) |result| {
+        try testing.expectEqual(@as(usize, 1), result.audit.len);
+        try testing.expect(std.mem.endsWith(u8, result.audit[0], "|bash|deny|mode"));
+    }
+}
+
+test "runner process: cancellation stops direct and nested bash before their marker writes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "root");
+    try tmp.dir.createDirPath(testing.io, "home");
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const direct = try run_policy_call(arena, base, "{}", .{
+        .stopped = true,
+        .name = "bash",
+        .value =
+        \\{"command":"printf ran > cancelled-marker","timeout":2}
+        ,
+    });
+    try testing.expect(direct.is_error);
+    try testing.expectEqualStrings("interrupted", direct.output);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "root/cancelled-marker", .{}));
+
+    const nested = try run_policy_call(arena, base, "{}", .{
+        .stopped = true,
+        .value =
+        \\{"code":"text(tools.bash{command='printf ran > cancelled-cm-marker', timeout=2})"}
+        ,
+    });
+    try testing.expect(nested.is_error);
+    try testing.expect(std.mem.startsWith(u8, nested.output, "[stopped]\ncancelled"));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "root/cancelled-cm-marker", .{}));
 }
 
 test "runner process: project scripts with -c in their arguments run" {
