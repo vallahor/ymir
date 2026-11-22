@@ -25,6 +25,8 @@ test "gui font: each role has its face and size, at the physical size" {
     // HiDPI: twice the pixels at density 2, not a scaled bitmap.
     try std.testing.expectEqual(28, fonts.sized(.ui, 2).pixels);
     try std.testing.expect(ui.line > ui.ascent and ui.ascent > 0);
+    try std.testing.expect(ui.cap > ui.x_height and ui.x_height > 0);
+    try std.testing.expectEqual(2 * ui.cap, fonts.sized(.ui, 2).cap);
     // The size range holds at any scale.
     try std.testing.expectEqual(font.PIXELS_MAX, fonts.sized(.h1, 100).pixels);
     try std.testing.expectEqual(font.PIXELS_MIN, fonts.sized(.small, 0.01).pixels);
