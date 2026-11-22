@@ -62,6 +62,8 @@ local LICENSES = {
   { name = "kanagawa-nvim", repo = "licenses/kanagawa-nvim-LICENSE" },
   { name = "everforest", repo = "licenses/everforest-LICENSE" },
   { name = "onedark-vim", repo = "licenses/onedark-vim-LICENSE" },
+  { name = "solarized", repo = "licenses/solarized-LICENSE" },
+  { name = "github-nvim-theme", repo = "licenses/github-nvim-theme-LICENSE" },
   { name = "ghostty", package = "ghostty", file = "LICENSE", tui = true },
   { name = "uucode", package = "ghostty/uucode", file = "LICENSE.md", tui = true },
 }
@@ -177,6 +179,8 @@ local GUI_LICENSES = {
   "kanagawa-nvim-LICENSE",
   "everforest-LICENSE",
   "onedark-vim-LICENSE",
+  "solarized-LICENSE",
+  "github-nvim-theme-LICENSE",
 }
 
 local build = { zig, "build", "-Doptimize=" .. optimize, "-Dbuild_id=" .. version, "--prefix", stage }

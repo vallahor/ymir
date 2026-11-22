@@ -36,6 +36,8 @@ that goes into a binary into the `licenses/` folder of the release.
 | Kanagawa palette (the Wave colors in `ui/ymui/themes.zig`) | https://github.com/rebelot/kanagawa.nvim/blob/bb85e4bfc8d89b0e62c8fa53ccdd13d12e2f77b3/lua/kanagawa/colors.lua | ymir-tui, ymir (the GUI) | MIT | `licenses/kanagawa-nvim-LICENSE` |
 | Everforest palette (the dark, medium colors in `ui/ymui/themes.zig`) | https://github.com/sainnhe/everforest/blob/85a86eb62409e3ec88713bff3d1b9d7374e112e4/autoload/everforest.vim | ymir-tui, ymir (the GUI) | MIT | `licenses/everforest-LICENSE` |
 | One Dark palette (the colors in `ui/ymui/themes.zig`) | https://github.com/joshdick/onedark.vim/blob/47bec7a6196a843dad195d2666c3ac84c6e80c78/autoload/onedark.vim | ymir-tui, ymir (the GUI) | MIT | `licenses/onedark-vim-LICENSE` |
+| Solarized palette (the dark and light colors in `ui/ymui/themes.zig`) | https://github.com/altercation/solarized/blob/62f656a02f93c5190a8753159e34b385588d5ff3/README.md | ymir-tui, ymir (the GUI) | MIT | `licenses/solarized-LICENSE` |
+| GitHub palette (the Dark Default and Light Default colors in `ui/ymui/themes.zig`) | https://github.com/projekt0n/github-nvim-theme/blob/c106c9472154d6b2c74b74565616b877ae8ed31d/lua/github-theme/palette/github_dark_default.lua and `github_light_default.lua` | ymir-tui, ymir (the GUI) | MIT | `licenses/github-nvim-theme-LICENSE` |
 
 ## Used by the build only
 

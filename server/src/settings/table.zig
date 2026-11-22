@@ -147,6 +147,10 @@ pub const THEME_VALUES = [_][]const u8{
     "kanagawa_wave",
     "everforest_dark",
     "one_dark",
+    "solarized_dark",
+    "solarized_light",
+    "github_dark",
+    "github_light",
 };
 
 /// Keys that no layer may set any more: they are not merged and a write of them is refused.

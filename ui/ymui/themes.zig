@@ -34,6 +34,10 @@ pub const ThemeId = enum(u8) {
     kanagawa_wave,
     everforest_dark,
     one_dark,
+    solarized_dark,
+    solarized_light,
+    github_dark,
+    github_light,
 };
 
 /// A dark theme has light text on a dark canvas; a light theme the reverse.
@@ -84,22 +88,30 @@ pub const ANSI_16 = [16]Rgba{
 /// this color, so a popup still covers what is under it.
 const TERMINAL_DEFAULT: Rgba = .{ .a = 1 };
 
-pub const PRESETS: std.EnumArray(ThemeId, Preset) = .init(.{
-    .terminal = TERMINAL,
-    .targino = TARGINO,
-    .catppuccin_mocha = catppuccin(CATPPUCCIN_MOCHA, "Catppuccin Mocha", .dark),
-    .catppuccin_macchiato = catppuccin(CATPPUCCIN_MACCHIATO, "Catppuccin Macchiato", .dark),
-    .catppuccin_frappe = catppuccin(CATPPUCCIN_FRAPPE, "Catppuccin Frappé", .dark),
-    .catppuccin_latte = catppuccin(CATPPUCCIN_LATTE, "Catppuccin Latte", .light),
-    .rose_pine = rose_pine(ROSE_PINE_MAIN, "Rosé Pine", .dark),
-    .rose_pine_moon = rose_pine(ROSE_PINE_MOON, "Rosé Pine Moon", .dark),
-    .rose_pine_dawn = rose_pine(ROSE_PINE_DAWN, "Rosé Pine Dawn", .light),
-    .nord = NORD,
-    .dracula = DRACULA,
-    .kanagawa_wave = KANAGAWA_WAVE,
-    .everforest_dark = EVERFOREST_DARK,
-    .one_dark = ONE_DARK,
-});
+pub const PRESETS: std.EnumArray(ThemeId, Preset) = presets: {
+    // Each preset fills two enum arrays at compile time.
+    @setEvalBranchQuota(20_000);
+    break :presets .init(.{
+        .terminal = TERMINAL,
+        .targino = TARGINO,
+        .catppuccin_mocha = catppuccin(CATPPUCCIN_MOCHA, "Catppuccin Mocha", .dark),
+        .catppuccin_macchiato = catppuccin(CATPPUCCIN_MACCHIATO, "Catppuccin Macchiato", .dark),
+        .catppuccin_frappe = catppuccin(CATPPUCCIN_FRAPPE, "Catppuccin Frappé", .dark),
+        .catppuccin_latte = catppuccin(CATPPUCCIN_LATTE, "Catppuccin Latte", .light),
+        .rose_pine = rose_pine(ROSE_PINE_MAIN, "Rosé Pine", .dark),
+        .rose_pine_moon = rose_pine(ROSE_PINE_MOON, "Rosé Pine Moon", .dark),
+        .rose_pine_dawn = rose_pine(ROSE_PINE_DAWN, "Rosé Pine Dawn", .light),
+        .nord = NORD,
+        .dracula = DRACULA,
+        .kanagawa_wave = KANAGAWA_WAVE,
+        .everforest_dark = EVERFOREST_DARK,
+        .one_dark = ONE_DARK,
+        .solarized_dark = solarized(SOLARIZED_DARK, "Solarized Dark", .dark),
+        .solarized_light = solarized(SOLARIZED_LIGHT, "Solarized Light", .light),
+        .github_dark = github(GITHUB_DARK, "GitHub Dark", .dark),
+        .github_light = github(GITHUB_LIGHT, "GitHub Light", .light),
+    });
+};
 
 pub fn preset(id: ThemeId) *const Preset {
     return PRESETS.getPtrConst(id);
@@ -878,6 +890,255 @@ const ONE_DARK: Preset = one_dark: {
         }),
     };
 };
+
+/// The monotones of Solarized in the order of its `rebase` mixin: `rebase03` is the canvas,
+/// `rebase0` the body text. A light mode passes the same tones in the reverse order.
+pub const SolarizedBase = struct {
+    rebase03: Rgba,
+    rebase02: Rgba,
+    rebase01: Rgba,
+    rebase00: Rgba,
+    rebase0: Rgba,
+    rebase1: Rgba,
+    rebase2: Rgba,
+};
+
+/// Solarized (MIT): https://github.com/altercation/solarized/blob/
+/// 62f656a02f93c5190a8753159e34b385588d5ff3/README.md, the table of the 16 colors.
+const SOLARIZED_BASE03 = hex("#002b36");
+const SOLARIZED_BASE02 = hex("#073642");
+const SOLARIZED_BASE01 = hex("#586e75");
+const SOLARIZED_BASE00 = hex("#657b83");
+const SOLARIZED_BASE0 = hex("#839496");
+const SOLARIZED_BASE1 = hex("#93a1a1");
+const SOLARIZED_BASE2 = hex("#eee8d5");
+const SOLARIZED_BASE3 = hex("#fdf6e3");
+const SOLARIZED_YELLOW = hex("#b58900");
+const SOLARIZED_RED = hex("#dc322f");
+const SOLARIZED_BLUE = hex("#268bd2");
+const SOLARIZED_CYAN = hex("#2aa198");
+const SOLARIZED_GREEN = hex("#859900");
+
+/// The `.dark` mixin of the README.
+const SOLARIZED_DARK: SolarizedBase = .{
+    .rebase03 = SOLARIZED_BASE03,
+    .rebase02 = SOLARIZED_BASE02,
+    .rebase01 = SOLARIZED_BASE01,
+    .rebase00 = SOLARIZED_BASE00,
+    .rebase0 = SOLARIZED_BASE0,
+    .rebase1 = SOLARIZED_BASE1,
+    .rebase2 = SOLARIZED_BASE2,
+};
+
+/// The `.light` mixin of the README: the same tones in the reverse order.
+const SOLARIZED_LIGHT: SolarizedBase = .{
+    .rebase03 = SOLARIZED_BASE3,
+    .rebase02 = SOLARIZED_BASE2,
+    .rebase01 = SOLARIZED_BASE1,
+    .rebase00 = SOLARIZED_BASE0,
+    .rebase0 = SOLARIZED_BASE00,
+    .rebase1 = SOLARIZED_BASE01,
+    .rebase2 = SOLARIZED_BASE02,
+};
+
+/// The Solarized rule, from the README (the monotones) and from
+/// vim-colors-solarized/colors/solarized.vim at the same commit (the highlight groups): the
+/// canvas is `rebase03`, panels, raised elements and the hover `rebase02` (the background
+/// highlights, CursorLine), the border and the faint text `rebase01` (the comments), the
+/// selection `rebase01` (Visual, which is reverse video of `rebase01`). The body text
+/// `rebase0` on the light canvas reaches a contrast of 4.1, below the 4.5 that ymir asks: the
+/// text is the emphasized tone `rebase1` in both modes, the body tone `rebase0` is the dim
+/// text, and `rebase2` the strong text. The accent is blue (Identifier), the focus ring cyan,
+/// errors red, warnings yellow, success green. The README has no fill for the selected text
+/// of an input or for the diff: they are blue at 25 %, and green and red at 15 %. The code:
+/// keywords, control keywords and operators green (Statement), types yellow (Type), functions
+/// blue (Identifier), strings, numbers and constants cyan (Constant), comments `rebase01`, the
+/// rest `rebase0` (Normal). The scrim is `rebase03`, dimmed.
+fn solarized(base: SolarizedBase, name: []const u8, tone: Tone) Preset {
+    return .{
+        .name = name,
+        .tone = tone,
+        .colors = .init(.{
+            .none = .{},
+            .background = base.rebase03,
+            .surface = base.rebase02,
+            .raised = base.rebase02,
+            .border = base.rebase01,
+            .text = base.rebase1,
+            .muted = base.rebase0,
+            .accent = SOLARIZED_BLUE,
+            .focus = SOLARIZED_CYAN,
+            .danger = SOLARIZED_RED,
+            .success = SOLARIZED_GREEN,
+            .warning = SOLARIZED_YELLOW,
+            .selection = base.rebase01,
+            .text_selection = mix(base.rebase03, SOLARIZED_BLUE, 25),
+            .diff_add = mix(base.rebase03, SOLARIZED_GREEN, 15),
+            .diff_remove = mix(base.rebase03, SOLARIZED_RED, 15),
+            .hover = base.rebase02,
+            .strong = base.rebase2,
+            .faint = base.rebase01,
+            .scrim = with_alpha(base.rebase03, 0xa0),
+        }),
+        .code = .init(.{
+            .none = .{},
+            .plain = base.rebase0,
+            .keyword = SOLARIZED_GREEN,
+            .keyword_control = SOLARIZED_GREEN,
+            .type = SOLARIZED_YELLOW,
+            .function = SOLARIZED_BLUE,
+            .string = SOLARIZED_CYAN,
+            .number = SOLARIZED_CYAN,
+            .constant = SOLARIZED_CYAN,
+            .comment = base.rebase01,
+            .punctuation = SOLARIZED_GREEN,
+        }),
+    };
+}
+
+/// The colors of one GitHub variant, by their names in github-nvim-theme: the primitives
+/// (`canvas`, `fg`, `prettylights.syntax`) and the palette and spec keys of the variant.
+pub const GitHubPalette = struct {
+    canvas_default: Rgba,
+    canvas_inset: Rgba,
+    canvas_subtle: Rgba,
+    /// `canvas.backdrop`, with its alpha.
+    canvas_backdrop: Rgba,
+    border_default: Rgba,
+    fg_default: Rgba,
+    fg_disabled: Rgba,
+    /// spec.fg3: line numbers.
+    fg3: Rgba,
+    accent_fg: Rgba,
+    danger_fg: Rgba,
+    success_fg: Rgba,
+    attention_fg: Rgba,
+    /// spec.bg3: the cursor line.
+    bg3: Rgba,
+    /// spec.sel0: `accent.fg` at this percent over the canvas.
+    selection_percent: u8,
+    /// spec.diff.add and .delete: these colors at `diff_percent` over the canvas.
+    diff_add: Rgba,
+    diff_delete: Rgba,
+    diff_percent: u8,
+    syntax_comment: Rgba,
+    syntax_constant: Rgba,
+    syntax_entity: Rgba,
+    syntax_keyword: Rgba,
+    syntax_string: Rgba,
+    syntax_variable: Rgba,
+};
+
+/// GitHub Dark Default (MIT): https://github.com/projekt0n/github-nvim-theme/blob/
+/// c106c9472154d6b2c74b74565616b877ae8ed31d/lua/github-theme/palette/github_dark_default.lua
+/// and palette/primitives/dark.lua.
+const GITHUB_DARK: GitHubPalette = .{
+    .canvas_default = hex("#0d1117"),
+    .canvas_inset = hex("#010409"),
+    .canvas_subtle = hex("#161b22"),
+    .canvas_backdrop = with_alpha(hex("#010409"), 204), // rgba(1,4,9,0.8)
+    .border_default = hex("#30363d"), // scale.gray[9]
+    .fg_default = hex("#e6edf3"),
+    .fg_disabled = hex("#484f58"),
+    .fg3 = hex("#6e7681"), // scale.gray[5]
+    .accent_fg = hex("#2f81f7"),
+    .danger_fg = hex("#f85149"), // scale.red[5]
+    .success_fg = hex("#3fb950"), // scale.green[4]
+    .attention_fg = hex("#d29922"), // scale.yellow[4]
+    .bg3 = hex("#484f58"), // scale.gray[6]
+    .selection_percent = 30,
+    .diff_add = hex("#238636"), // scale.green[6]
+    .diff_delete = hex("#da3633"), // scale.red[6]
+    .diff_percent = 15,
+    .syntax_comment = hex("#8b949e"),
+    .syntax_constant = hex("#79c0ff"),
+    .syntax_entity = hex("#d2a8ff"),
+    .syntax_keyword = hex("#ff7b72"),
+    .syntax_string = hex("#a5d6ff"),
+    .syntax_variable = hex("#ffa657"),
+};
+
+/// GitHub Light Default (MIT): the same repository and commit,
+/// lua/github-theme/palette/github_light_default.lua and palette/primitives/light.lua.
+const GITHUB_LIGHT: GitHubPalette = .{
+    .canvas_default = hex("#ffffff"),
+    .canvas_inset = hex("#f6f8fa"),
+    .canvas_subtle = hex("#f6f8fa"),
+    .canvas_backdrop = with_alpha(hex("#1f2328"), 128), // rgba(31,35,40,0.5)
+    .border_default = hex("#d0d7de"), // scale.gray[3]
+    .fg_default = hex("#1f2328"), // scale.black
+    .fg_disabled = hex("#8c959f"),
+    .fg3 = hex("#57606a"), // scale.gray[7]
+    .accent_fg = hex("#0969da"), // scale.blue[6]
+    .danger_fg = hex("#d1242f"),
+    .success_fg = hex("#1a7f37"), // scale.green[6]
+    .attention_fg = hex("#9a6700"), // scale.yellow[6]
+    .bg3 = mix(hex("#ffffff"), hex("#0a3069"), 10), // scale.blue[9] at 0.1
+    .selection_percent = 15,
+    .diff_add = hex("#116329"), // scale.green[7]
+    .diff_delete = hex("#a40e26"), // scale.red[7]
+    .diff_percent = 30,
+    .syntax_comment = hex("#57606a"),
+    .syntax_constant = hex("#0550ae"),
+    .syntax_entity = hex("#6639ba"),
+    .syntax_keyword = hex("#cf222e"),
+    .syntax_string = hex("#0a3069"),
+    .syntax_variable = hex("#953800"),
+};
+
+/// The GitHub rule, from the spec of github-nvim-theme (`generate_spec`): the canvas is
+/// spec.bg1 (`canvas.default`), the text spec.fg1 (`fg.default`), the dim text spec.fg3 (line
+/// numbers), the hover spec.bg3 (the cursor line), the selection spec.sel0 (`accent.fg` over
+/// the canvas), the diff fills spec.diff.add and .delete, errors, warnings and success
+/// spec.diag (`danger.fg`, `attention.fg`) and `success.fg`. The code is spec.syntax:
+/// keywords and control keywords `keyword`, types `variable`, functions `entity`, strings
+/// `string`, numbers, constants and operators `constant`, comments `comment`. The spec has
+/// no panel, raised, border, focus, faint, strong or scrim color: they are `canvas.inset`,
+/// `canvas.subtle`, `border.default`, `accent.fg`, `fg.disabled`, `fg.default` and
+/// `canvas.backdrop`; the selected text of an input is `accent.fg` at 50 %. A blend of the
+/// source is `mix` here, rounded to the nearest.
+fn github(palette: GitHubPalette, name: []const u8, tone: Tone) Preset {
+    const canvas = palette.canvas_default;
+    return .{
+        .name = name,
+        .tone = tone,
+        .colors = .init(.{
+            .none = .{},
+            .background = canvas,
+            .surface = palette.canvas_inset,
+            .raised = palette.canvas_subtle,
+            .border = palette.border_default,
+            .text = palette.fg_default,
+            .muted = palette.fg3,
+            .accent = palette.accent_fg,
+            .focus = palette.accent_fg,
+            .danger = palette.danger_fg,
+            .success = palette.success_fg,
+            .warning = palette.attention_fg,
+            .selection = mix(canvas, palette.accent_fg, palette.selection_percent),
+            .text_selection = mix(canvas, palette.accent_fg, 50),
+            .diff_add = mix(canvas, palette.diff_add, palette.diff_percent),
+            .diff_remove = mix(canvas, palette.diff_delete, palette.diff_percent),
+            .hover = palette.bg3,
+            .strong = palette.fg_default,
+            .faint = palette.fg_disabled,
+            .scrim = palette.canvas_backdrop,
+        }),
+        .code = .init(.{
+            .none = .{},
+            .plain = palette.fg_default,
+            .keyword = palette.syntax_keyword,
+            .keyword_control = palette.syntax_keyword,
+            .type = palette.syntax_variable,
+            .function = palette.syntax_entity,
+            .string = palette.syntax_string,
+            .number = palette.syntax_constant,
+            .constant = palette.syntax_constant,
+            .comment = palette.syntax_comment,
+            .punctuation = palette.syntax_constant,
+        }),
+    };
+}
 
 comptime {
     std.debug.assert(@typeInfo(ThemeId).@"enum".field_names.len <= std.math.maxInt(u8));
