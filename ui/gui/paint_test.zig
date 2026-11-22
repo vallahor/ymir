@@ -188,6 +188,24 @@ test "gui paint: each command kind at density 2, in the frame's order" {
     try std.testing.expectEqual(bold.y, bold_again.y);
 }
 
+test "popup drag: the GUI shadow paints outside the card before the fill" {
+    const box: ymui.metrics.Rect = .{ .x = 30, .y = 30, .width = 30, .height = 20 };
+    const commands = [_]Command{
+        .{ .box = box, .kind = .{ .custom = .{ .popup_shadow = .{ .color = .{ .a = 110 }, .offset_y = 6, .blur = 12, .radius = 4 } } } },
+        .{ .box = box, .kind = .{ .rectangle = .{ .color = RED } } },
+    };
+    const frame: Frame = .{ .metrics = .pixels(.{ .width = 100, .height = 100 }, 1), .commands = &commands, .data = &.{}, .text = "" };
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    try paint.paint(&frame, &recorder, fixture.resources(), scale_of(1), CLEAR);
+    const ink = recorder.written();
+    const shadow = std.mem.find(u8, ink, "#0000000d") orelse return error.MissingShadow;
+    const card = std.mem.find(u8, ink, "fill 30,30 30x20") orelse return error.MissingCard;
+    try std.testing.expect(shadow < card);
+}
+
 test "gui paint: a scissor end with no start and a clip past the depth limit are errors" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();

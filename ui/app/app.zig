@@ -496,7 +496,7 @@ pub const App = struct {
     /// `/` menu and the `@` list take theirs before the composer.
     pub fn run(app: *App, ctx: *Context) Error!void {
         const frame_metrics = &ctx.metrics;
-        const sizes: frame_layout.Sizes = .of(frame_metrics);
+        var sizes: frame_layout.Sizes = .of(frame_metrics);
         app.panels.fit(sizes, frame_metrics.size.width);
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
@@ -578,6 +578,7 @@ pub const App = struct {
         }
         app.modal_shown = modal;
         if (app.panel_maxed and !app.panels.shown(.right)) app.panel_maxed = false;
+        try app.panels.splitters(ctx, &sizes, !app.panel_maxed and !modal);
         var cards = frame_layout.widths(sizes, &app.panels, frame_metrics.size.width);
         if (app.panel_maxed) {
             cards = .{
@@ -754,7 +755,11 @@ pub const App = struct {
             }
             try frame_layout.body_begin(ctx, @src());
         } else if (lines_total > 1) {
-            try tabs.draw(ctx, sizes);
+            if (app.worker_tab_count() > 0) {
+                if (try diff_view.main_strip(&app.diff, ctx, sizes, app)) {
+                    if (!app.panels.shown(.right)) app.toggle_side(.right);
+                }
+            } else try tabs.draw(ctx, sizes);
             below += 1;
         }
         // Main owns the writable connection and draft. A worker shows its real run state,

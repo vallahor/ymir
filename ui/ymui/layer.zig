@@ -7,6 +7,7 @@
 const std = @import("std");
 const clay = @import("clay.zig");
 const context = @import("context.zig");
+const metrics = @import("metrics.zig");
 const element = @import("element.zig");
 const id_file = @import("id.zig");
 
@@ -28,6 +29,7 @@ pub const Layer = enum(u8) {
     modal,
     /// Over everything.
     tooltip,
+    drag_preview,
 
     pub fn z(layer: Layer) i16 {
         return switch (layer) {
@@ -36,6 +38,7 @@ pub const Layer = enum(u8) {
             .menu => 10,
             .modal => 20,
             .tooltip => 30,
+            .drag_preview => 40,
         };
     }
 };
@@ -59,6 +62,9 @@ pub const LayerOptions = struct {
     placement: Placement = .below,
     /// A dim box over the whole frame under the card; it occludes the whole page.
     backdrop: bool = false,
+    occlusion: context.Occlusion = .block,
+    /// Null selects a shadow for menu and modal cards.
+    shadow: ?bool = null,
     /// Tab stays in the layer; null: a modal traps, the others do not.
     trap: ?bool = null,
     /// The card: its key, tag, direction, padding and look.
@@ -91,9 +97,51 @@ fn on_frame(placement: Placement) bool {
     };
 }
 
+/// Prefer the requested edge. Flip if the other edge fits, else keep the nearest
+/// position that shows the whole card. Work in layout units, before rounding.
+fn anchor_offset(placement: Placement, parent: metrics.Rect, card: metrics.Size, window: metrics.Size) clay.Vector2 {
+    const x = if (placement == .below_right) parent.x + parent.width - card.width else parent.x;
+    const above = parent.y - card.height;
+    const below = parent.y + parent.height;
+    const prefer_up = placement == .above;
+    const wanted = if (prefer_up) above else below;
+    const other = if (prefer_up) below else above;
+    const y = if ((wanted < 0 or wanted + card.height > window.height) and
+        other >= 0 and other + card.height <= window.height) other else wanted;
+    return .{
+        .x = std.math.clamp(x, 0, @max(0, window.width - card.width)) - x,
+        .y = std.math.clamp(y, 0, @max(0, window.height - card.height)) - wanted,
+    };
+}
+
+pub const Anchor = struct {
+    id: Id,
+    placement: Placement,
+    offset: clay.Vector2,
+
+    /// A resized or moved opener may change the best offset after Clay solves this frame.
+    pub fn settle(anchor: Anchor, ctx: *Context, card: metrics.Rect) void {
+        const parent = ctx.box_of(anchor.id) orelse return;
+        const next = anchor_offset(anchor.placement, parent, .{ .width = card.width, .height = card.height }, ctx.metrics.size);
+        if (@abs(next.x - anchor.offset.x) > 0.01 or @abs(next.y - anchor.offset.y) > 0.01) ctx.refresh(@src());
+    }
+};
+
+fn cap_axis(axis: *clay.SizingAxis, extent: f32) void {
+    switch (axis.type) {
+        .percent => {}, // Relative to the opener.
+        .fit, .grow, .fixed => {
+            const range = &axis.size.min_max;
+            range.min = @min(range.min, extent);
+            range.max = if (range.max > 0) @min(range.max, extent) else extent;
+        },
+    }
+}
+
 /// Opens a layer; the elements until `layer_end` are in its card. Returns the card's id.
 pub fn layer_begin(ctx: *Context, src: SourceLocation, options: LayerOptions) Error!Id {
     if (options.backdrop) assert(on_frame(options.placement));
+    const shadow = options.shadow orelse (options.layer == .menu or options.layer == .modal);
     const trap = options.trap orelse (options.layer == .modal);
     const floating: clay.FloatingElementConfig = .{
         .z_index = options.layer.z(),
@@ -104,9 +152,42 @@ pub fn layer_begin(ctx: *Context, src: SourceLocation, options: LayerOptions) Er
         const id = try ctx.make_id(src, options.card.key);
         var declaration = element.box_declaration(ctx, options.card);
         declaration.floating = floating;
+        const anchored = switch (options.placement) {
+            .above, .below, .below_right => ctx.scope.items.len != 0,
+            else => false,
+        };
+        const parent_id: Id = if (anchored) ctx.scope.items[ctx.scope.items.len - 1] else .none;
+        if (anchored) {
+            const window = ctx.metrics.size;
+            cap_axis(&declaration.layout.sizing.width, window.width);
+            cap_axis(&declaration.layout.sizing.height, window.height);
+            const parent = ctx.box_of(parent_id);
+            const prior = ctx.box_of(id);
+            if (parent) |anchor| {
+                const size: metrics.Size = .{
+                    .width = @min(window.width, switch (options.card.width) {
+                        .fixed => |w| w,
+                        else => if (prior) |r| r.width else 0,
+                    }),
+                    .height = @min(window.height, switch (options.card.height) {
+                        .fixed => |h| h,
+                        else => if (prior) |r| r.height else 0,
+                    }),
+                };
+                declaration.floating.offset = anchor_offset(options.placement, anchor, size, window);
+            }
+            // A fit-sized popup first needs its Clay measure. Settle on its corrected edge.
+            if (prior == null or parent == null) ctx.refresh(@src());
+        }
         const tag = try ctx.add_tag(id, options.card.tag);
-        try ctx.open(id, declaration, card_data(options.card, tag));
-        try ctx.layer_push(options.layer, id, 1, trap);
+        try ctx.open(id, declaration, card_data(options.card, tag, shadow));
+        errdefer ctx.close();
+        try ctx.layer_push(options.layer, id, 1, trap, options.occlusion);
+        if (anchored) ctx.layer_ids.items[ctx.layer_ids.items.len - 1].anchor = .{
+            .id = parent_id,
+            .placement = options.placement,
+            .offset = declaration.floating.offset,
+        };
         return id;
     }
     const size = ctx.metrics.size;
@@ -128,19 +209,12 @@ pub fn layer_begin(ctx: *Context, src: SourceLocation, options: LayerOptions) Er
     var declaration = element.box_declaration(ctx, backdrop_options);
     declaration.floating = floating;
     try ctx.open(backdrop, declaration, .{ .color = .scrim });
-    const id = ctx.make_id(src, options.card.key) catch |err| {
-        ctx.close();
-        return err;
-    };
-    element.box_open(ctx, id, options.card) catch |err| {
-        ctx.close();
-        return err;
-    };
-    ctx.layer_push(options.layer, backdrop, 2, trap) catch |err| {
-        ctx.close();
-        ctx.close();
-        return err;
-    };
+    errdefer ctx.close();
+    const id = try ctx.make_id(src, options.card.key);
+    const tag = try ctx.add_tag(id, options.card.tag);
+    try ctx.open(id, element.box_declaration(ctx, options.card), card_data(options.card, tag, shadow));
+    errdefer ctx.close();
+    try ctx.layer_push(options.layer, backdrop, 2, trap, options.occlusion);
     return id;
 }
 
@@ -148,8 +222,9 @@ pub fn layer_end(ctx: *Context) void {
     ctx.layer_pop();
 }
 
-fn card_data(options: element.BoxOptions, tag: @import("event.zig").Span) @import("command.zig").UserData {
+fn card_data(options: element.BoxOptions, tag: @import("event.zig").Span, shadow: bool) @import("command.zig").UserData {
     return .{
+        .popup_shadow = shadow,
         .color = options.fill,
         .border_color = options.border_color,
         .border = options.border,
