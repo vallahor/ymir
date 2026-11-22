@@ -1,7 +1,11 @@
 //! Owned rows for a stacked diff. Load once; drawing needs only indexed slices.
 const std = @import("std");
 pub const Span = @import("ymir_client").timeline.CodeSpan;
-pub const FileInput = struct { path: []const u8, patch: []const u8 = "", spans: []const Span = &.{} };
+pub const FileInput = struct {
+    path: []const u8,
+    patch: []const u8 = "",
+    spans: []const Span = &.{},
+};
 pub const RowKind = enum(u8) { context, added, removed, gap, note };
 pub const Row = struct { number: u32, kind: RowKind };
 pub const Section = struct {
@@ -10,7 +14,15 @@ pub const Section = struct {
     digits: u8 = 1,
     kind: enum { changed, added, deleted } = .changed,
 };
-pub const LoadError = error{ OutOfMemory, TooManyFiles, PatchTooLarge, TooManyRows, TooManySpans, InvalidPatch, InvalidSpan };
+pub const LoadError = error{
+    OutOfMemory,
+    TooManyFiles,
+    PatchTooLarge,
+    TooManyRows,
+    TooManySpans,
+    InvalidPatch,
+    InvalidSpan,
+};
 const Range = struct {
     start: u32,
     len: u32,
@@ -44,20 +56,21 @@ fn decimal(s: []const u8) LoadError!u32 {
 }
 
 pub const Store = struct {
-    data: ?*Data = null,
-    sections: []const Section = &.{},
+    data: []Data = &.{},
+    section_count: u32 = 0,
     row_count: u32 = 0,
 
     pub fn deinit(s: *Store, gpa: std.mem.Allocator) void {
-        if (s.data) |data| gpa.destroy(data);
+        gpa.free(s.data);
         s.* = .{};
     }
     /// Each input has one file's patch. Span offsets count bytes in that patch,
     /// including its metadata, marks and line endings. Errors retain the old snapshot.
     pub fn load(s: *Store, gpa: std.mem.Allocator, files: anytype) LoadError!void {
         if (files.len > 256) return error.TooManyFiles;
-        const scratch = try gpa.create(Data);
-        errdefer gpa.destroy(scratch);
+        const backing = try gpa.alloc(Data, 1);
+        errdefer gpa.free(backing);
+        const scratch = &backing[0];
         scratch.* = .{};
         var budget: usize = 256 << 10;
         for (files, 0..) |file, i| {
@@ -67,23 +80,31 @@ pub const Store = struct {
             try scratch.parse(&scratch.sections[i], file.patch, file.spans);
         }
         s.deinit(gpa);
-        s.* = .{ .data = scratch, .sections = scratch.sections[0..files.len], .row_count = scratch.row_count };
+        s.* = .{
+            .data = backing,
+            .section_count = @intCast(files.len),
+            .row_count = scratch.row_count,
+        };
+    }
+    pub fn section(s: *const Store, i: u32) Section {
+        std.debug.assert(i < s.section_count);
+        return s.data[0].sections[i];
     }
     pub fn row(s: *const Store, i: u32) Row {
         std.debug.assert(i < s.row_count);
-        return s.data.?.rows[i];
+        return s.data[0].rows[i];
     }
     pub fn text(s: *const Store, i: u32) []const u8 {
         std.debug.assert(i < s.row_count);
-        return s.data.?.display[i].slice(s.data.?.bytes[0..]);
+        return s.data[0].display[i].slice(s.data[0].bytes[0..]);
     }
     pub fn original(s: *const Store, i: u32) []const u8 {
         std.debug.assert(i < s.row_count);
-        return s.data.?.raw[i].slice(s.data.?.bytes[0..]);
+        return s.data[0].raw[i].slice(s.data[0].bytes[0..]);
     }
     pub fn spans(s: *const Store, i: u32) []const Span {
         std.debug.assert(i < s.row_count);
-        return s.data.?.colors[i].slice(s.data.?.highlights[0..]);
+        return s.data[0].colors[i].slice(s.data[0].highlights[0..]);
     }
 };
 
@@ -103,7 +124,10 @@ const Data = struct {
         if (input.len > s.highlights.len) return error.TooManySpans;
         var end: u32 = 0;
         for (input) |span| {
-            if (span.start < end or span.len == 0 or @as(u64, span.start) + span.len > patch.len) return error.InvalidSpan;
+            const past = @as(u64, span.start) + span.len;
+            if (span.start < end or span.len == 0 or past > patch.len) {
+                return error.InvalidSpan;
+            }
             end = span.start + span.len;
         }
         var colors = input;
@@ -122,15 +146,24 @@ const Data = struct {
                 if (!std.mem.eql(u8, words.next().?, "@@")) return error.InvalidPatch;
                 const a = try Side.parse(words.next() orelse return error.InvalidPatch, '-');
                 const b = try Side.parse(words.next() orelse return error.InvalidPatch, '+');
-                if (!std.mem.eql(u8, words.next() orelse return error.InvalidPatch, "@@")) return error.InvalidPatch;
+                const close = words.next() orelse return error.InvalidPatch;
+                if (!std.mem.eql(u8, close, "@@")) return error.InvalidPatch;
                 if (a.next < old.next or b.next < new.next) return error.InvalidPatch;
                 if (a.next > old.next or b.next > new.next) try s.append(.gap, 0, "", 0, &colors);
                 old = a;
                 new = b;
                 hunk = true;
             } else if (!hunk) {
-                if (std.mem.eql(u8, line, "--- /dev/null") or std.mem.startsWith(u8, line, "new file mode ")) section.kind = .added;
-                if (std.mem.eql(u8, line, "+++ /dev/null") or std.mem.startsWith(u8, line, "deleted file mode ")) section.kind = .deleted;
+                if (std.mem.eql(u8, line, "--- /dev/null") or
+                    std.mem.startsWith(u8, line, "new file mode "))
+                {
+                    section.kind = .added;
+                }
+                if (std.mem.eql(u8, line, "+++ /dev/null") or
+                    std.mem.startsWith(u8, line, "deleted file mode "))
+                {
+                    section.kind = .deleted;
+                }
             } else if (std.mem.eql(u8, line, "\\ No newline at end of file")) {
                 try s.append(.note, 0, line, start - 1, &colors);
             } else {
@@ -151,7 +184,14 @@ const Data = struct {
         section.count = s.row_count - section.first;
     }
 
-    fn append(s: *Data, kind: RowKind, number: u32, line: []const u8, offset: u32, colors: *[]const Span) LoadError!void {
+    fn append(
+        s: *Data,
+        kind: RowKind,
+        number: u32,
+        line: []const u8,
+        offset: u32,
+        colors: *[]const Span,
+    ) LoadError!void {
         const i = s.row_count;
         if (i == s.rows.len) return error.TooManyRows;
         if (line.len > s.bytes.len - s.bytes_used) return error.PatchTooLarge;
@@ -162,7 +202,6 @@ const Data = struct {
         const expanded = std.mem.findScalar(u8, line, '\t') != null;
         const first = s.bytes_used;
         const first_span = s.spans_used;
-        var column: u32 = 0;
         var active = false;
         for (line, 0..) |c, j| {
             const pos = offset + j;
@@ -171,7 +210,7 @@ const Data = struct {
                 colors.* = colors.*[1..];
                 active = false;
             }
-            const width: u32 = if (c == '\t') 4 - column % 4 else 1;
+            const width: u32 = if (c == '\t') 4 else 1;
             if (expanded) {
                 if (width > s.bytes.len - s.bytes_used) return error.PatchTooLarge;
                 @memset(s.bytes[s.bytes_used..][0..width], if (c == '\t') ' ' else c);
@@ -180,13 +219,16 @@ const Data = struct {
             if (kind != .note and colors.len != 0 and colors.*[0].start <= pos) {
                 if (!active) {
                     if (s.spans_used == s.highlights.len) return error.TooManySpans;
-                    s.highlights[s.spans_used] = .{ .start = if (expanded) s.bytes_used - first - width else @intCast(j), .len = 0, .role = colors.*[0].role };
+                    s.highlights[s.spans_used] = .{
+                        .start = if (expanded) s.bytes_used - first - width else @intCast(j),
+                        .len = 0,
+                        .role = colors.*[0].role,
+                    };
                     s.spans_used += 1;
                     active = true;
                 }
                 s.highlights[s.spans_used - 1].len += width;
             }
-            if (c & 0xc0 != 0x80) column += width;
         }
         s.display[i] = if (expanded) .{ .start = first, .len = s.bytes_used - first } else s.raw[i];
         s.colors[i] = .{ .start = first_span, .len = s.spans_used - first_span };
@@ -198,20 +240,50 @@ const testing = std.testing;
 test "diff patch: frozen changes scene" {
     // Per-file slices of 30416e4:docs/parity/visual/inputs/changes.patch.
     const files = [_]FileInput{
-        .{ .path = "src/main.odin", .patch = "diff --git a/src/main.odin b/src/main.odin\n--- a/src/main.odin\n+++ b/src/main.odin\n@@ -1,5 +1,6 @@\n package main\n \n main :: proc() {\n-\tprintln(\"hi\")\n+\tprintln(\"hello\")\n+\tprintln(\"world\")\n }\n" },
-        .{ .path = "notes.txt", .patch = "diff --git a/notes.txt b/notes.txt\nnew file mode 100644\n--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1 @@\n+Review the main procedure.\n" },
+        .{
+            .path = "src/main.odin",
+            .patch = "diff --git a/src/main.odin b/src/main.odin\n" ++
+                "--- a/src/main.odin\n" ++
+                "+++ b/src/main.odin\n" ++
+                "@@ -1,5 +1,6 @@\n" ++
+                " package main\n" ++
+                " \n" ++
+                " main :: proc() {\n" ++
+                "-\tprintln(\"hi\")\n" ++
+                "+\tprintln(\"hello\")\n" ++
+                "+\tprintln(\"world\")\n" ++
+                " }\n",
+        },
+        .{
+            .path = "notes.txt",
+            .patch = "diff --git a/notes.txt b/notes.txt\n" ++
+                "new file mode 100644\n" ++
+                "--- /dev/null\n" ++
+                "+++ b/notes.txt\n" ++
+                "@@ -0,0 +1 @@\n" ++
+                "+Review the main procedure.\n",
+        },
         .{ .path = "empty" },
     };
     var s: Store = .{};
     defer s.deinit(testing.allocator);
     try s.load(testing.allocator, &files);
-    try testing.expectEqual(.changed, s.sections[0].kind);
-    try testing.expectEqual(7, s.sections[0].count);
-    try testing.expectEqual(.added, s.sections[1].kind);
-    try testing.expectEqual(7, s.sections[1].first);
-    try testing.expectEqual(1, s.sections[1].count);
-    try testing.expectEqual(0, s.sections[2].count);
-    const kinds = [_]RowKind{ .context, .context, .context, .removed, .added, .added, .context, .added };
+    try testing.expectEqual(.changed, s.section(0).kind);
+    try testing.expectEqual(7, s.section(0).count);
+    try testing.expectEqual(.added, s.section(1).kind);
+    try testing.expectEqual(7, s.section(1).first);
+    try testing.expectEqual(1, s.section(1).count);
+    try testing.expectEqual(0, s.section(2).count);
+    const kinds = [_]RowKind{
+        .context,
+        .context,
+        .context,
+        .removed,
+        .added,
+        .added,
+        .context,
+        .added,
+    };
     const numbers = [_]u32{ 1, 2, 3, 4, 4, 5, 6, 1 };
     for (kinds, numbers, 0..) |kind, n, i| {
         try testing.expectEqual(kind, s.row(@intCast(i)).kind);
@@ -226,10 +298,17 @@ test "diff patch: frozen changes scene" {
 test "diff patch: wire byte ranges after a tab and multibyte text" {
     const patch = "@@ -1 +1 @@\r\n-\tlocal x\r\n+\tlocal é = 2\r\n";
     const local: u32 = @intCast(std.mem.find(u8, patch, "local é").?);
-    const highlights = [_]Span{ .{ .start = local, .len = 5, .role = .keyword }, .{ .start = local + 11, .len = 1, .role = .number } };
+    const highlights = [_]Span{
+        .{ .start = local, .len = 5, .role = .keyword },
+        .{ .start = local + 11, .len = 1, .role = .number },
+    };
     var s: Store = .{};
     defer s.deinit(testing.allocator);
-    try s.load(testing.allocator, &[_]FileInput{.{ .path = "x.lua", .patch = patch, .spans = &highlights }});
+    try s.load(testing.allocator, &[_]FileInput{.{
+        .path = "x.lua",
+        .patch = patch,
+        .spans = &highlights,
+    }});
     try testing.expectEqual(0, s.spans(0).len);
     try testing.expectEqual(2, s.spans(1).len);
     for (s.spans(1), [_][]const u8{ "local", "2" }, highlights) |span, want, wire| {
@@ -238,14 +317,33 @@ test "diff patch: wire byte ranges after a tab and multibyte text" {
     }
 }
 
+test "diff patch: a midline tab shows four spaces but copies as one byte" {
+    const header = "@@ -0,0 +1 @@\n+";
+    const files = [_]FileInput{.{
+        .path = "x",
+        .patch = header ++ "a\tb",
+        .spans = &.{.{ .start = header.len + 1, .len = 2, .role = .string }},
+    }};
+    var s: Store = .{};
+    defer s.deinit(testing.allocator);
+    try s.load(testing.allocator, &files);
+    try testing.expectEqualStrings("a    b", s.text(0));
+    try testing.expectEqualStrings("a\tb", s.original(0));
+    try testing.expectEqual(1, s.spans(0).len);
+    try testing.expectEqual(1, s.spans(0)[0].start);
+    try testing.expectEqual(5, s.spans(0)[0].len);
+}
+
 test "diff patch: gaps, adjacent hunks, deletion and EOF note" {
-    const patch = "+++ /dev/null\n@@ -9 +0,0 @@\n-old\n@@ -10 +0,0 @@\n-more\n@@ -13 +0,0 @@\n-end\n\\ No newline at end of file";
+    const patch = "+++ /dev/null\n@@ -9 +0,0 @@\n-old\n" ++
+        "@@ -10 +0,0 @@\n-more\n" ++
+        "@@ -13 +0,0 @@\n-end\n\\ No newline at end of file";
     var s: Store = .{};
     defer s.deinit(testing.allocator);
     try s.load(testing.allocator, &[_]FileInput{.{ .path = "x", .patch = patch }});
-    try testing.expectEqual(.deleted, s.sections[0].kind);
-    try testing.expectEqual(2, s.sections[0].digits);
-    try testing.expectEqual(6, s.sections[0].count);
+    try testing.expectEqual(.deleted, s.section(0).kind);
+    try testing.expectEqual(2, s.section(0).digits);
+    try testing.expectEqual(6, s.section(0).count);
     try testing.expectEqual(.gap, s.row(0).kind);
     try testing.expectEqual(10, s.row(2).number);
     try testing.expectEqual(.gap, s.row(3).kind);
@@ -263,9 +361,15 @@ test "diff patch: refused loads retain the previous rows" {
     try w.writeAll("@@ -0,0 +1,2049 @@\n");
     for (0..2049) |_| try w.writeAll("+\n");
     const too_many = w.buffered();
-    try testing.expectError(error.TooManyRows, s.load(testing.allocator, &[_]FileInput{.{ .path = "y", .patch = too_many }}));
-    try testing.expectError(error.InvalidPatch, s.load(testing.allocator, &[_]FileInput{ old, .{ .path = "y", .patch = "@@ -8 +2 @@\n" } }));
-    try testing.expectError(error.InvalidSpan, s.load(testing.allocator, &[_]FileInput{.{ .path = "y", .spans = &.{.{ .start = 0, .len = 1, .role = .keyword }} }}));
+    const large = [_]FileInput{.{ .path = "y", .patch = too_many }};
+    try testing.expectError(error.TooManyRows, s.load(testing.allocator, &large));
+    const incomplete = [_]FileInput{ old, .{ .path = "y", .patch = "@@ -8 +2 @@\n" } };
+    try testing.expectError(error.InvalidPatch, s.load(testing.allocator, &incomplete));
+    const outside = [_]FileInput{.{
+        .path = "y",
+        .spans = &.{.{ .start = 0, .len = 1, .role = .keyword }},
+    }};
+    try testing.expectError(error.InvalidSpan, s.load(testing.allocator, &outside));
     try testing.expectEqual(1, s.row_count);
     try testing.expectEqualStrings("keep", s.text(0));
 }
