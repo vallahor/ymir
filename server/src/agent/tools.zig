@@ -133,7 +133,8 @@ pub const codemode = @import("../codemode/agent_tool.zig");
 
 /// The points where later layers (file undo, secret masking) attach. Each gets the calls of
 /// its batch; none changes the order. `idle` runs after the turn's end went out, on the turn's
-/// thread: its work holds no turn.
+/// thread: its work holds no turn. Its `stop` is set when the next turn starts: a long idle work
+/// looks at it between its steps and ends early.
 pub const Hooks = struct {
     context: *anyopaque,
     vtable: *const VTable,
@@ -142,7 +143,7 @@ pub const Hooks = struct {
         before_writes: *const fn (context: *anyopaque, calls: []const Call) void,
         after_writes: *const fn (context: *anyopaque, calls: []const Call) void,
         turn_end: *const fn (context: *anyopaque) void,
-        idle: *const fn (context: *anyopaque) void,
+        idle: *const fn (context: *anyopaque, stop: *const std.atomic.Value(bool)) void,
         /// A checkpoint call ran: a rewind with files goes back to the files of now. Null: no
         /// file snapshots.
         checkpoint: ?*const fn (context: *anyopaque) void = null,
@@ -155,10 +156,11 @@ pub const Hooks = struct {
     pub const none: Hooks = .{ .context = @ptrCast(@constCast(&none_state)), .vtable = &hooks_none_vtable };
 };
 
-const hooks_none_vtable: Hooks.VTable = .{ .before_writes = hooks_none_calls, .after_writes = hooks_none_calls, .turn_end = hooks_none_end, .idle = hooks_none_end };
+const hooks_none_vtable: Hooks.VTable = .{ .before_writes = hooks_none_calls, .after_writes = hooks_none_calls, .turn_end = hooks_none_end, .idle = hooks_none_idle };
 
 fn hooks_none_calls(_: *anyopaque, _: []const Call) void {}
 fn hooks_none_end(_: *anyopaque) void {}
+fn hooks_none_idle(_: *anyopaque, _: *const std.atomic.Value(bool)) void {}
 
 /// One step of a batch's run order: calls `first .. first + count` of `order`.
 pub const Step = struct {

@@ -469,8 +469,9 @@ pub const Store = struct {
     /// Drops the groups older than `keep_age_ns` before `now_ns`, then the oldest half of the
     /// rest while the objects take more than `keep_bytes_max`; git gc removes the trees only
     /// they kept. gc reads no key's index, so every index goes too (the next take adds all
-    /// again): an index must not name objects gc removed. Returns the groups dropped.
-    pub fn prune(store: *Store, scratch: Allocator, now_ns: u64, keep_age_ns: u64, keep_bytes_max: u64) Error!u32 {
+    /// again): an index must not name objects gc removed. A `stop` ends it after its current
+    /// round, so a next turn waits for one round at most. Returns the groups dropped.
+    pub fn prune(store: *Store, scratch: Allocator, now_ns: u64, keep_age_ns: u64, keep_bytes_max: u64, stop: *const std.atomic.Value(bool)) Error!u32 {
         if (!store.made(scratch)) return 0;
         const snapshots = try store.list(scratch, .all);
         var groups: std.ArrayList(u64) = .empty;
@@ -498,6 +499,7 @@ pub const Store = struct {
             }
             _ = try store.run_ok(scratch, &.{ "gc", "-q", "--prune=now" }, null);
             if (try store.objects_bytes(scratch) <= keep_bytes_max or gone >= groups.items.len) break;
+            if (stop.load(.acquire)) break;
             gone += @max((groups.items.len - gone) / 2, 1);
         }
         try store.drop_indexes(scratch);
@@ -506,7 +508,7 @@ pub const Store = struct {
 
     /// Prunes at most once per `PRUNE_EVERY_NS` (the change time of `<store>/pruned`) with
     /// the store's limits. Null: not due, or no store yet.
-    pub fn prune_due(store: *Store, scratch: Allocator, now_ns: u64) Error!?u32 {
+    pub fn prune_due(store: *Store, scratch: Allocator, now_ns: u64, stop: *const std.atomic.Value(bool)) Error!?u32 {
         if (!store.made(scratch)) return null;
         const stamp = try std.fs.path.join(scratch, &.{ store.dir, "pruned" });
         if (Io.Dir.cwd().statFile(store.io, stamp, .{})) |stat| {
@@ -514,7 +516,7 @@ pub const Store = struct {
             if (now_ns -| then < PRUNE_EVERY_NS) return null;
         } else |_| {}
         Io.Dir.cwd().writeFile(store.io, .{ .sub_path = stamp, .data = "" }) catch |err| return store.fail(error.FileSystem, "cannot write {s}: {t}", .{ stamp, err });
-        return try store.prune(scratch, now_ns, KEEP_AGE_NS, KEEP_BYTES_MAX);
+        return try store.prune(scratch, now_ns, KEEP_AGE_NS, KEEP_BYTES_MAX, stop);
     }
 
     /// The store exists: its git folder has a HEAD.
@@ -1007,16 +1009,37 @@ test "snapshot store: prune drops old groups, then the oldest over the byte boun
     try store.pin(f.arena(), 1000, .after, tree);
     try store.pin(f.arena(), now - 1, .before, tree);
     try testing.expect(f.exists(".ymir/local/snapshots/index-s_1"));
-    try testing.expectEqual(1, try store.prune(f.arena(), now, KEEP_AGE_NS, KEEP_BYTES_MAX));
+    const no_stop: std.atomic.Value(bool) = .init(false);
+    try testing.expectEqual(1, try store.prune(f.arena(), now, KEEP_AGE_NS, KEEP_BYTES_MAX, &no_stop));
     const left = try store.list(f.arena(), .all);
     try testing.expectEqual(1, left.len);
     try testing.expectEqual(now - 1, left[0].group_ns);
     try testing.expect(!f.exists(".ymir/local/snapshots/index-s_1"));
     // Over the byte bound every group goes, in bounded rounds.
-    try testing.expectEqual(1, try store.prune(f.arena(), now, KEEP_AGE_NS, 0));
+    try testing.expectEqual(1, try store.prune(f.arena(), now, KEEP_AGE_NS, 0, &no_stop));
     try testing.expectEqual(0, (try store.list(f.arena(), .all)).len);
     // A take after a prune adds the work tree again.
     try testing.expectEqualSlices(u8, &tree, &(try store.take(f.arena())));
+}
+
+test "snapshot store: a stop ends the prune after its first round" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.put("a.txt", "one\n");
+    var store = try f.store("s_1", .{});
+    defer store.deinit();
+    const tree = try store.take(f.arena());
+    const now = clock_ns();
+    try store.pin(f.arena(), now - 2, .before, tree);
+    try store.pin(f.arena(), now - 1, .before, tree);
+    // Over the byte bound the rounds would drop both groups; the stop (a next turn's start)
+    // ends the prune after the first round, which drops no young group.
+    const stop: std.atomic.Value(bool) = .init(true);
+    try testing.expectEqual(0, try store.prune(f.arena(), now, KEEP_AGE_NS, 0, &stop));
+    try testing.expectEqual(2, (try store.list(f.arena(), .all)).len);
+    // The first round's gc ran: every index went.
+    try testing.expect(!f.exists(".ymir/local/snapshots/index-s_1"));
 }
 
 test "snapshot store: prune_due prunes at most once a day and not before the store exists" {
@@ -1026,10 +1049,11 @@ test "snapshot store: prune_due prunes at most once a day and not before the sto
     try f.put("a.txt", "one\n");
     var store = try f.store("s_1", .{});
     defer store.deinit();
-    try testing.expectEqual(null, try store.prune_due(f.arena(), clock_ns()));
+    const no_stop: std.atomic.Value(bool) = .init(false);
+    try testing.expectEqual(null, try store.prune_due(f.arena(), clock_ns(), &no_stop));
     _ = try store.take(f.arena());
-    try testing.expectEqual(0, (try store.prune_due(f.arena(), clock_ns())).?);
-    try testing.expectEqual(null, try store.prune_due(f.arena(), clock_ns()));
+    try testing.expectEqual(0, (try store.prune_due(f.arena(), clock_ns(), &no_stop)).?);
+    try testing.expectEqual(null, try store.prune_due(f.arena(), clock_ns(), &no_stop));
 }
 
 test "snapshot store: a key keeps A-Z a-z 0-9 - _, cuts at the bound, and an empty one is main" {
