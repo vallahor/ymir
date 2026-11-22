@@ -235,7 +235,9 @@ test "app pointer: the wheel scrolls the timeline under it, not over the sidebar
 
 test "app pointer: the pixel timeline hint follows the measured wheel displacement" {
     var screen: Screen = undefined;
-    try screen.init(.pixels(.{ .width = 1200, .height = 260 }, 1));
+    var metrics: Metrics = .pixels(.{ .width = 1200, .height = 380 }, 1);
+    metrics.density = 2;
+    try screen.init(metrics);
     defer screen.deinit();
     screen.app.view.cursor = 0;
     try screen.settle();
@@ -243,8 +245,9 @@ test "app pointer: the pixel timeline hint follows the measured wheel displaceme
     const before = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     try testing.expectEqual(list, before.scroll_hint.?.box);
     try testing.expectEqual(0, before.scroll_hint.?.offset_y);
+    // Scroll to end floats over the bottom center of the list. Wheel on exposed content.
     try screen.t.push(.{ .wheel = .{
-        .position = try Testing.center_of(screen.ctx, "timeline"),
+        .position = .{ .x = list.x + 2, .y = list.y + 2 },
         .delta = .{ .x = 0, .y = 1 },
     } });
     const after = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
@@ -252,6 +255,12 @@ test "app pointer: the pixel timeline hint follows the measured wheel displaceme
     // The first of the two user lines includes the bubble's top padding.
     try testing.expectEqual(chat.bubble_inner + chat.body_line, after.scroll_hint.?.offset_y);
     try testing.expectEqual(list, after.scroll_hint.?.box);
+    const displacement = after.scroll_hint.?.offset_y * metrics.density;
+    try testing.expectEqual(59, displacement);
+    for ([_]f32{ list.x, list.y, list.x + list.width, list.y + list.height }) |edge| {
+        const physical = edge * metrics.density;
+        try testing.expectEqual(@trunc(physical), physical);
+    }
     for (after.commands) |item| {
         if (item.kind == .scissor_start and std.meta.eql(list, item.box)) break;
     } else return error.MissingTimelineScissor;
