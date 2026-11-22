@@ -23,7 +23,11 @@ test "gui font: native optical size follows logical size, not density" {
         .density = 2,
     };
     const measured = @import("paint.zig").measure(&fonts, .small, "A", scale);
-    try std.testing.expectEqual(@ceil(a.pen) / 2, measured.width);
+    try std.testing.expectEqual(a.pen / scale.density, measured.width);
+    const frame = @import("ymui").Metrics.pixels(scale.logical, scale.ui);
+    const metrics = frame.with_density(scale.density);
+    const label = metrics.text_width(measured.width);
+    try std.testing.expectEqual(@ceil(a.pen - 0.01) / scale.density, label);
 }
 
 test "gui font: native pairs move the painted origin and measured pen together" {
