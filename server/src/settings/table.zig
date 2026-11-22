@@ -128,6 +128,8 @@ pub const OFF_ON = [_][]const u8{ "off", "on" };
 pub const CODEMODE_STREAM_VALUES = [_][]const u8{ "on", "reads", "off" };
 pub const EFFORT_ESCALATE_VALUES = [_][]const u8{ "off", "on", "force" };
 pub const SESSION_START_VALUES = [_][]const u8{ "launch_folder", "git_root" };
+/// The tags of `backends.Order` (search/backends.zig; layers.zig checks that they agree).
+pub const SEARCH_VALUES = [_][]const u8{ "fff", "rg", "builtin" };
 
 /// Keys that no layer may set any more: they are not merged and a write of them is refused.
 pub const REMOVED = [_][]const u8{"workers_budget"};
@@ -166,6 +168,7 @@ pub const Key = enum(u8) {
     languages,
     test_parsers,
     auto_download,
+    search,
 };
 
 /// Every setting by its key: its check, its default and the layers that may set it.
@@ -203,6 +206,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .languages = .{ .kind = .languages, .layers = ALL, .effect = "What the server knows per language, merged over the built-in list: an entry with a known id replaces the fields it gives, \"remove\": true removes the id, a new id goes first." },
         .test_parsers = .{ .kind = .test_parsers, .layers = ALL, .effect = "Test-output parsers in Lua by format name, over the bundled ones; null removes a name. Only the global layer may name a .lua file." },
         .auto_download = .{ .kind = .choice, .choices = &OFF_ON, .default = "\"off\"", .layers = NO_SESSION, .effect = "Install a pinned tree-sitter grammar the first time a file needs it: the server downloads its files and compiles them. Off, nothing downloads or compiles by itself; the grammar stays not installed and its files get the line finder." },
+        .search = .{ .kind = .choice, .choices = &SEARCH_VALUES, .default = "\"fff\"", .layers = ALL, .effect = "Where grep and find look for files first: fff, then rg, then the server's own walk. rg starts at rg, builtin uses the walk alone. A backend that is missing or cannot take a search gives way to the next one; fff and rg follow .gitignore, the walk does not." },
     });
     for (std.enums.values(Key)) |key| keys.getPtr(key).name = @tagName(key);
     break :keys keys;

@@ -13,6 +13,7 @@ const Procs = procs_module.Procs;
 const spill_module = @import("spill.zig");
 const shell_hints = @import("shell_hints.zig");
 const checks_config = @import("../codemode/checks_config.zig");
+const backends = @import("../search/backends.zig");
 
 const Result = catalog.Result;
 
@@ -47,6 +48,8 @@ pub const Harness = struct {
     /// The project's test runners (checks.json), for the runner line of a bash call; the
     /// strings outlive the harness. Set after `init`.
     checks: checks_config.Config = .{},
+    /// The backends of grep and find: the walk alone until `search.configure`.
+    search: backends.Searcher,
 
     /// Starts the process thread (when `options.bash` is not empty). `harness` must not move
     /// until `deinit`.
@@ -59,7 +62,9 @@ pub const Harness = struct {
             .gpa = options.gpa,
             .context = .{ .io = options.io, .root = root },
             .spill = .{ .io = options.io, .dir = options.spill_dir, .run = options.spill_run, .secrets = options.secrets },
+            .search = .init(options.gpa, options.io, root),
         };
+        errdefer harness.search.deinit();
         if (options.bash.len > 0) {
             try harness.procs.start(options);
             harness.has_bash = true;
@@ -70,6 +75,7 @@ pub const Harness = struct {
     pub fn deinit(harness: *Harness) void {
         for (harness.calls) |call| assert(!call.used);
         if (harness.has_bash) harness.procs.deinit();
+        harness.search.deinit();
         harness.gpa.free(harness.context.root);
         harness.* = undefined;
     }
@@ -84,12 +90,18 @@ pub const Harness = struct {
         if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
         const args = files.Args.parse(arena, args_json);
         const context = &harness.context;
+        const search: files.Search = .{ .searcher = &harness.search, .stop = .after_ms(context.io, stop, files.SEARCH_MS_MAX) };
+        // A tool that can change files: fff's index rescans before its next search.
+        switch (kind) {
+            .write, .edit, .bash => harness.search.note_change(),
+            .read, .grep, .find, .ls => {},
+        }
         var result = switch (kind) {
             .read => files.read(arena, context, args, structured),
             .write => files.write(arena, context, args, structured),
             .edit => files.edit(arena, context, args, structured),
-            .grep => files.grep(arena, context, args, structured),
-            .find => files.find(arena, context, args, structured),
+            .grep => files.grep(arena, context, args, structured, search),
+            .find => files.find(arena, context, args, structured, search),
             .ls => files.ls(arena, context, args, structured),
             .bash => bash.run(arena, harness.shells(), &harness.spill, args, structured, stop),
         } catch return .{ .text = OUT_OF_MEMORY, .failed = true };

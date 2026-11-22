@@ -321,8 +321,8 @@ pub const Glob = struct { files: []const IndexedFile, total: u64 };
 /// One file or folder of a path search; a folder's path ends with `/`.
 pub const Entry = struct { path: []const u8, folder: bool };
 
+/// An index of one folder. Its calls take the `Api` of the library that opened it.
 pub const Index = struct {
-    api: *const Api,
     handle: *anyopaque,
 
     /// An index of the folder `root` (absolute). Its first scan starts at once on fff's threads.
@@ -338,44 +338,45 @@ pub const Index = struct {
         const result = api.create_instance_with(&create) orelse return error.Failed;
         defer api.free_result(result);
         if (!result.success) return error.Failed;
-        return .{ .api = api, .handle = result.handle orelse return error.Failed };
+        return .{ .handle = result.handle orelse return error.Failed };
     }
 
-    pub fn close(index: *Index) void {
-        index.api.destroy(index.handle);
+    /// fff's threads stop; the library may close after.
+    pub fn close(index: *Index, api: *const Api) void {
+        api.destroy(index.handle);
         index.* = undefined;
     }
 
     /// True when the scan ended within `timeout_ms`.
-    pub fn scanned(index: Index, timeout_ms: u64) bool {
-        const result = index.api.wait_for_scan(index.handle, timeout_ms) orelse return false;
-        defer index.api.free_result(result);
+    pub fn scanned(index: Index, api: *const Api, timeout_ms: u64) bool {
+        const result = api.wait_for_scan(index.handle, timeout_ms) orelse return false;
+        defer api.free_result(result);
         return result.success and result.int_value != 0;
     }
 
     /// Waits for the scan in slices, the stop checked between them.
-    pub fn wait_scan(index: Index, stop: Stop) Stop.Error!void {
+    pub fn wait_scan(index: Index, api: *const Api, stop: Stop) Stop.Error!void {
         var slices: u64 = 0;
         // The deadline ends the wait; the slice count bounds it without one (one hour).
         while (slices < 3_600_000 / SCAN_SLICE_MS) : (slices += 1) {
             try stop.check();
-            if (index.scanned(stop.left_ms(SCAN_SLICE_MS))) return;
+            if (index.scanned(api, stop.left_ms(SCAN_SLICE_MS))) return;
         }
         return error.Timeout;
     }
 
-    /// Scans the folder again (an index that does not watch).
-    pub fn rescan(index: Index) void {
-        const result = index.api.scan_files(index.handle) orelse return;
-        index.api.free_result(result);
+    /// Scans the folder again: the changes the watcher did not give yet are in the next search.
+    pub fn rescan(index: Index, api: *const Api) void {
+        const result = api.scan_files(index.handle) orelse return;
+        api.free_result(result);
     }
 
-    /// The lines that `query` matches, at most `limit`, in fff's order. `query` uses fff's
-    /// grammar: a word with `/` or a glob is a path filter. Case sensitive. The stop is
-    /// checked between pages of at most GREP_PAGE_MS.
-    pub fn grep(index: Index, arena: Allocator, query: []const u8, mode: GrepMode, limit: u32, stop: Stop) (CallError || Stop.Error)!Grep {
+    /// The lines that `query` matches, at most `limit` and at most `per_file` a file (0: no
+    /// limit a file), in fff's order. `query` uses fff's grammar: a word with `/` or a glob is
+    /// a path filter. Case sensitive. The stop is checked between pages of at most
+    /// GREP_PAGE_MS.
+    pub fn grep(index: Index, api: *const Api, arena: Allocator, query: []const u8, mode: GrepMode, limit: u32, per_file: u32, stop: Stop) (CallError || Stop.Error)!Grep {
         assert(limit >= 1 and limit <= RESULTS_MAX);
-        const api = index.api;
         const text = try arena.dupeSentinel(u8, query, 0);
         var hits: std.ArrayList(Hit) = .empty;
         var total: u64 = 0;
@@ -386,7 +387,7 @@ pub const Index = struct {
         while (pages < GREP_PAGES_MAX) : (pages += 1) {
             try stop.check();
             const wanted: u32 = limit - @as(u32, @intCast(hits.items.len));
-            const result = api.live_grep_ex(index.handle, text.ptr, @backingInt(mode), 0, 0, false, offset, wanted, stop.left_ms(GREP_PAGE_MS), true, 0, 0, 0) orelse return error.Failed;
+            const result = api.live_grep_ex(index.handle, text.ptr, @backingInt(mode), 0, per_file, false, offset, wanted, stop.left_ms(GREP_PAGE_MS), true, 0, 0, 0) orelse return error.Failed;
             defer api.free_result(result);
             if (!result.success) return error.Failed;
             const page: *GrepResult = @ptrCast(@alignCast(result.handle orelse return error.Failed));
@@ -414,9 +415,8 @@ pub const Index = struct {
     }
 
     /// The indexed files that `pattern` matches (`*` also crosses `/`), at most `limit`.
-    pub fn glob(index: Index, arena: Allocator, pattern: []const u8, limit: u32) CallError!Glob {
+    pub fn glob(index: Index, api: *const Api, arena: Allocator, pattern: []const u8, limit: u32) CallError!Glob {
         assert(limit >= 1 and limit <= RESULTS_MAX);
-        const api = index.api;
         const text = try arena.dupeSentinel(u8, pattern, 0);
         const result = api.glob(index.handle, text.ptr, null, 0, 0, limit) orelse return error.Failed;
         defer api.free_result(result);
@@ -435,9 +435,8 @@ pub const Index = struct {
     }
 
     /// The best `limit` files and folders for `query`, best first.
-    pub fn search(index: Index, arena: Allocator, query: []const u8, limit: u32) CallError![]const Entry {
+    pub fn search(index: Index, api: *const Api, arena: Allocator, query: []const u8, limit: u32) CallError![]const Entry {
         assert(limit >= 1 and limit <= RESULTS_MAX);
-        const api = index.api;
         const text = try arena.dupeSentinel(u8, query, 0);
         const result = api.search_mixed(index.handle, text.ptr, "", 0, 0, limit, 0, 0) orelse return error.Failed;
         defer api.free_result(result);
@@ -636,8 +635,8 @@ test "fff: grep reads every page; the limit, a failure, a cancel and the deadlin
     const arena = arena_state.allocator();
     const open: Stop = .{ .io = testing.io };
     var fake: Fake = .{ .pages = 3, .per_page = 2 };
-    const index: Index = .{ .api = &Fake.API, .handle = &fake };
-    const all = try index.grep(arena, "word", .plain, 100, open);
+    const index: Index = .{ .handle = &fake };
+    const all = try index.grep(&Fake.API, arena, "word", .plain, 100, 0, open);
     try testing.expect(all.complete);
     try testing.expectEqual(6, all.hits.len);
     try testing.expectEqual(3, fake.calls);
@@ -646,25 +645,25 @@ test "fff: grep reads every page; the limit, a failure, a cancel and the deadlin
     try testing.expectEqual(GREP_PAGE_MS, fake.budget_ms);
     // The limit inside a page: cut, not complete.
     fake.calls = 0;
-    const cut = try index.grep(arena, "word", .plain, 3, open);
+    const cut = try index.grep(&Fake.API, arena, "word", .plain, 3, 0, open);
     try testing.expect(!cut.complete);
     try testing.expectEqual(3, cut.hits.len);
     try testing.expectEqual(2, fake.calls);
     fake.fail = true;
-    try testing.expectError(error.Failed, index.grep(arena, "word", .plain, 100, open));
+    try testing.expectError(error.Failed, index.grep(&Fake.API, arena, "word", .plain, 100, 0, open));
     fake.fail = false;
     // A cancel set while a page runs ends the grep before the next page.
     var flag: std.atomic.Value(bool) = .init(false);
     fake.stop_flag = &flag;
     fake.calls = 0;
-    try testing.expectError(error.Canceled, index.grep(arena, "word", .plain, 100, .{ .io = testing.io, .flag = &flag }));
+    try testing.expectError(error.Canceled, index.grep(&Fake.API, arena, "word", .plain, 100, 0, .{ .io = testing.io, .flag = &flag }));
     try testing.expectEqual(1, fake.calls);
     fake.stop_flag = null;
     // The deadline: each page gets at most the time left, and the grep ends after it.
     var slow: Fake = .{ .pages = 1000, .per_page = 0, .page_ms = 20 };
-    const slow_index: Index = .{ .api = &Fake.API, .handle = &slow };
+    const slow_index: Index = .{ .handle = &slow };
     const start = Io.Clock.Timestamp.now(testing.io, .awake);
-    try testing.expectError(error.Timeout, slow_index.grep(arena, "word", .plain, 100, Stop.after_ms(testing.io, null, 60)));
+    try testing.expectError(error.Timeout, slow_index.grep(&Fake.API, arena, "word", .plain, 100, 0, Stop.after_ms(testing.io, null, 60)));
     const took = start.untilNow(testing.io).raw.toMilliseconds();
     try testing.expect(took < 500);
     try testing.expect(slow.calls < 10);
@@ -692,25 +691,29 @@ test "fff: the real library indexes a folder, greps a word, globs and ranks path
     const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
     try tmp.dir.createDirPath(testing.io, "src");
     try tmp.dir.createDirPath(testing.io, "docs");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/trigger.zig", .data = "const a = 1;\nymir probe word here\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/trigger.zig", .data = "const a = 1;\nymir probe word here\nprobe word again\n" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "docs/other.md", .data = "nothing\n" });
     var index = try Index.open(&library.api, arena, root, .{ .content = true });
-    defer index.close();
-    try index.wait_scan(Stop.after_ms(testing.io, null, 20_000));
-    const found = try index.grep(arena, "probe word", .plain, 10, .{ .io = testing.io });
+    defer index.close(&library.api);
+    try index.wait_scan(&library.api, Stop.after_ms(testing.io, null, 20_000));
+    const api = &library.api;
+    const found = try index.grep(api, arena, "probe word", .plain, 10, 0, .{ .io = testing.io });
     try testing.expect(found.complete);
-    try testing.expectEqual(1, found.hits.len);
+    try testing.expectEqual(2, found.hits.len);
     try testing.expectEqualStrings("src/trigger.zig", found.hits[0].path);
     try testing.expectEqual(2, found.hits[0].line);
     try testing.expectEqual(5, found.hits[0].column);
     try testing.expectEqualStrings("ymir probe word here", found.hits[0].text);
-    const none = try index.grep(arena, "absentword", .plain, 10, .{ .io = testing.io });
+    // One hit a file: the files that hold a match.
+    const per_file = try index.grep(api, arena, "probe word", .plain, 10, 1, .{ .io = testing.io });
+    try testing.expectEqual(1, per_file.hits.len);
+    const none = try index.grep(api, arena, "absentword", .plain, 10, 0, .{ .io = testing.io });
     try testing.expect(none.complete);
     try testing.expectEqual(0, none.hits.len);
-    const zig_files = try index.glob(arena, "**/*.zig", 10);
+    const zig_files = try index.glob(api, arena, "**/*.zig", 10);
     try testing.expectEqual(1, zig_files.files.len);
     try testing.expectEqualStrings("src/trigger.zig", zig_files.files[0].path);
-    const ranked = try index.search(arena, "trigger", 8);
+    const ranked = try index.search(api, arena, "trigger", 8);
     var seen = false;
     for (ranked) |entry| {
         if (std.mem.eql(u8, entry.path, "src/trigger.zig") and !entry.folder) seen = true;

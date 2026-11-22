@@ -905,7 +905,10 @@ const Fixture = struct {
 
     fn call(fixture: *Fixture, comptime tool: anytype, args_json: []const u8, structured: bool) !Result {
         const arena = fixture.arena_state.allocator();
-        return tool(arena, &fixture.context, Args.parse(arena, args_json), structured);
+        const args = Args.parse(arena, args_json);
+        // grep and find take a search: the walk alone here.
+        if (@typeInfo(@TypeOf(tool)).@"fn".param_types.len == 5) return tool(arena, &fixture.context, args, structured, .{ .stop = .{ .io = testing.io } });
+        return tool(arena, &fixture.context, args, structured);
     }
 
     fn put(fixture: *Fixture, path: []const u8, data: []const u8) !void {
