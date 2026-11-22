@@ -1,14 +1,15 @@
-//! The pixel painter: the commands of a ymui frame as fills, clips and text on a backend, in
+//! The pixel painter: the commands of a ymui frame as fills, clips and images on a backend, in
 //! physical pixels. The painter decides every coordinate; a backend only draws (the SDL
 //! renderer in `window.zig`, a recorder in the tests).
 //!
-//! Text: the 8 × 8 bitmap font that SDL3 has built in (`SDL_RenderDebugText`), drawn at an
-//! integer scale, so it needs no font file and no other library. It draws ASCII; other
-//! codepoints draw as one cell each. A font with shaping comes with the painter parts (G-R2).
-//! Corners are square for now: the radius comes with the shapes (G-R2).
+//! Text: each glyph of the role's font (`font.zig`) is one image from the atlas, placed by the
+//! same run as the measure, so the drawn text matches the layout and the caret. Shapes: a fill
+//! or a border with a radius takes its four corners from an antialiased mask in the atlas and
+//! its straight parts from fills.
 
 const std = @import("std");
 const ymui = @import("ymui");
+const font = @import("font.zig");
 
 const assert = std.debug.assert;
 const Frame = ymui.Frame;
@@ -17,11 +18,9 @@ const Rect = ymui.metrics.Rect;
 const Size = ymui.metrics.Size;
 const TextRole = ymui.metrics.TextRole;
 const Rgba = ymui.command.Rgba;
-const Icon = ymui.command.Icon;
 const Caret = ymui.command.Caret;
+const Area = font.Area;
 
-/// The cell of SDL's built-in font, in its own pixels.
-pub const GLYPH_PIXELS = 8;
 /// The deepest nesting of clips: Clay nests one per scroll area.
 pub const CLIP_DEPTH_MAX = 32;
 /// The width of a bar caret and the height of an underline caret, in logical pixels.
@@ -82,32 +81,6 @@ pub fn pixel_rect(box: Rect, density: f32) PixelRect {
     return .{ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0 };
 }
 
-/// The size of a role's text against the ui font size.
-fn role_size(role: TextRole) f32 {
-    return switch (role) {
-        .ui, .mono, .bold => 1.5,
-        .small => 1.25,
-        .h1 => 2.5,
-        .h2 => 2,
-        .h3 => 1.75,
-    };
-}
-
-/// The integer scale of the bitmap font for `role`, in physical pixels per font pixel.
-pub fn glyph_scale(role: TextRole, scale: Scale) u8 {
-    const wanted = @round(role_size(role) * scale.ui * scale.density);
-    return @intFromFloat(std.math.clamp(wanted, 1, 32));
-}
-
-/// The cells of `text`: one per codepoint start; a byte that is not UTF-8 is a cell too.
-pub fn cell_count(text: []const u8) u32 {
-    var count: u32 = 0;
-    for (text) |byte| {
-        if (byte & 0xc0 != 0x80) count += 1;
-    }
-    return count;
-}
-
 /// The longest start of `text` that has at most `bytes_max` bytes, no NUL, and does not cut
 /// a codepoint.
 pub fn utf8_prefix(text: []const u8, bytes_max: usize) []const u8 {
@@ -122,38 +95,39 @@ pub fn utf8_prefix(text: []const u8, bytes_max: usize) []const u8 {
     return text[0..end];
 }
 
-/// The text measure in logical pixels: one line, the font's cells at the role's scale, and at
-/// least the line of the metrics in height.
-pub fn measure(role: TextRole, text: []const u8, scale: Scale) Size {
-    const cell: f32 = @as(f32, @floatFromInt(@as(u32, GLYPH_PIXELS) * glyph_scale(role, scale))) / scale.density;
+/// The text measure in logical pixels: one line of the role's font at the physical size, and
+/// at least the line of the metrics in height. The paint places the glyphs with the same run.
+pub fn measure(fonts: *const font.Fonts, role: TextRole, text: []const u8, scale: Scale) Size {
+    const sized = fonts.sized(role, scale.ui * scale.density);
+    var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = text };
+    // The run ends at the text's end or at RUN_CODEPOINTS_MAX.
+    while (run.next()) |_| {}
     const line = ymui.Metrics.pixels(scale.logical, scale.ui).line;
     return .{
-        .width = @as(f32, @floatFromInt(cell_count(text))) * cell,
-        .height = @max(line, cell * 1.25),
+        .width = run.pen / scale.density,
+        .height = @max(line, @ceil(sized.line) / scale.density),
     };
 }
 
-/// The ASCII text of an icon: the bitmap font has no other glyphs.
-pub fn icon_text(icon: Icon) []const u8 {
-    return switch (icon) {
-        .none => "",
-        .close => "x",
-        .menu => "=",
-        .plus => "+",
-        .minus => "-",
-        .check => "*",
-        .search => "/",
-        .chevron_left => "<",
-        .chevron_right => ">",
-        .chevron_up => "^",
-        .chevron_down => "v",
-    };
-}
+/// What the text and the shapes draw with. The atlas fills as the paint asks for glyphs and
+/// masks.
+pub const Resources = struct {
+    fonts: *const font.Fonts,
+    atlas: *font.Atlas,
+};
 
 /// Paints `frame` and its caret on `backend`, which has `fill(PixelRect, Rgba)`,
-/// `clip(?PixelRect)`, `text(x, y, glyph_scale, Rgba, bytes)` and an `Error` set.
-pub fn paint(frame: *const Frame, backend: anytype, scale: Scale, caret_color: Rgba) Painter(@TypeOf(backend.*)).Error!void {
-    var painter: Painter(@TypeOf(backend.*)) = .{ .backend = backend, .scale = scale };
+/// `clip(?PixelRect)`, `upload(*const font.Atlas, font.Area)` (the atlas area changed),
+/// `image(font.Area, PixelRect, Rgba)` (an atlas area as coverage in the color) and an
+/// `Error` set. An image comes after the upload of every atlas change before it.
+pub fn paint(
+    frame: *const Frame,
+    backend: anytype,
+    resources: Resources,
+    scale: Scale,
+    caret_color: Rgba,
+) Painter(@TypeOf(backend.*)).Error!void {
+    var painter: Painter(@TypeOf(backend.*)) = .{ .backend = backend, .resources = resources, .scale = scale };
     try ymui.dispatch(frame, &painter);
     if (painter.depth != 0) try backend.clip(null);
     if (frame.extras.caret) |caret| try paint_caret(backend, caret, scale, caret_color);
@@ -170,6 +144,15 @@ fn paint_caret(backend: anytype, caret: Caret, scale: Scale, color: Rgba) !void 
     if (!rect.is_empty()) try backend.fill(rect, color);
 }
 
+/// The corner radius of `rect` in physical pixels: at most half of each side and at most
+/// RADIUS_PIXELS_MAX.
+pub fn corner_pixels(radius: f32, rect: PixelRect, density: f32) u16 {
+    if (radius <= 0) return 0;
+    const wanted = @max(0, to_pixel(radius, density));
+    const fit = @min(wanted, @divFloor(rect.width, 2), @divFloor(rect.height, 2), font.RADIUS_PIXELS_MAX);
+    return @intCast(@max(0, fit));
+}
+
 /// The dispatch target of `paint`: one handler per command kind.
 pub fn Painter(comptime Backend: type) type {
     return struct {
@@ -177,19 +160,36 @@ pub fn Painter(comptime Backend: type) type {
 
         /// Valid for one `paint` call.
         backend: *Backend,
+        resources: Resources,
         scale: Scale,
         clips: [CLIP_DEPTH_MAX]PixelRect = undefined,
         depth: u8 = 0,
 
         pub const Error = Backend.Error || error{ ClipTooDeep, ClipUnbalanced };
 
+        /// A fill, with round corners when the command has a radius: the selection and
+        /// focus fills take the same path.
         pub fn rectangle(p: *P, _: *const Frame, command: *const Command, payload: anytype) Error!void {
             const rect = pixel_rect(command.box, p.scale.density);
             if (rect.is_empty() or payload.color.a == 0) return;
-            try p.backend.fill(rect, payload.color);
+            const radius = corner_pixels(payload.radius, rect, p.scale.density);
+            if (radius == 0) return p.backend.fill(rect, payload.color);
+            const mask = p.resources.atlas.disc(radius);
+            try p.upload();
+            try p.corners(rect, mask.area, radius, payload.color);
+            const r: i32 = radius;
+            const parts = [_]PixelRect{
+                .{ .x = rect.x + r, .y = rect.y, .width = rect.width - 2 * r, .height = r },
+                .{ .x = rect.x, .y = rect.y + r, .width = rect.width, .height = rect.height - 2 * r },
+                .{ .x = rect.x + r, .y = rect.y + rect.height - r, .width = rect.width - 2 * r, .height = r },
+            };
+            for (parts) |part| {
+                if (!part.is_empty()) try p.backend.fill(part, payload.color);
+            }
         }
 
-        /// Four bands inside the box; the top and bottom bands take the corners.
+        /// Four bands inside the box; the top and bottom bands take the corners. A border with a
+        /// radius and one width on all sides takes its corners from a ring mask.
         pub fn border(p: *P, _: *const Frame, command: *const Command, payload: anytype) Error!void {
             if (payload.color.a == 0) return;
             const box = pixel_rect(command.box, p.scale.density);
@@ -198,6 +198,9 @@ pub fn Painter(comptime Backend: type) type {
             const bottom = band(width.bottom, p.scale.density);
             const left = band(width.left, p.scale.density);
             const right = band(width.right, p.scale.density);
+            const radius = corner_pixels(payload.radius, box, p.scale.density);
+            const even = top > 0 and top == bottom and top == left and top == right;
+            if (radius > 0 and even) return p.round_border(box, radius, top, payload.color);
             const middle = box.height - top - bottom;
             const bands = [_]PixelRect{
                 .{ .x = box.x, .y = box.y, .width = box.width, .height = top },
@@ -210,26 +213,92 @@ pub fn Painter(comptime Backend: type) type {
             }
         }
 
-        /// The text starts at the box's left edge and sits in the middle of its height. Bold
-        /// draws twice, one physical pixel apart.
+        fn round_border(p: *P, box: PixelRect, radius: u16, thickness: i32, color: Rgba) Error!void {
+            assert(radius > 0 and thickness > 0);
+            const line: u16 = @intCast(@min(thickness, radius));
+            const mask = p.resources.atlas.ring(radius, line);
+            try p.upload();
+            try p.corners(box, mask.area, radius, color);
+            const r: i32 = radius;
+            const sides = [_]PixelRect{
+                .{ .x = box.x + r, .y = box.y, .width = box.width - 2 * r, .height = thickness },
+                .{ .x = box.x + r, .y = box.y + box.height - thickness, .width = box.width - 2 * r, .height = thickness },
+                .{ .x = box.x, .y = box.y + r, .width = thickness, .height = box.height - 2 * r },
+                .{ .x = box.x + box.width - thickness, .y = box.y + r, .width = thickness, .height = box.height - 2 * r },
+            };
+            for (sides) |side| {
+                if (!side.is_empty()) try p.backend.fill(side, color);
+            }
+        }
+
+        /// The four quarters of a 2 × radius mask at the four corners of `box`.
+        fn corners(p: *P, box: PixelRect, mask: Area, radius: u16, color: Rgba) Error!void {
+            assert(mask.width == 2 * radius and mask.height == 2 * radius);
+            const r: i32 = radius;
+            const right = box.x + box.width - r;
+            const bottom = box.y + box.height - r;
+            const quarters = [_]struct { Area, PixelRect }{
+                .{ .{ .x = mask.x, .y = mask.y, .width = radius, .height = radius }, .{ .x = box.x, .y = box.y, .width = r, .height = r } },
+                .{ .{ .x = mask.x + radius, .y = mask.y, .width = radius, .height = radius }, .{ .x = right, .y = box.y, .width = r, .height = r } },
+                .{ .{ .x = mask.x, .y = mask.y + radius, .width = radius, .height = radius }, .{ .x = box.x, .y = bottom, .width = r, .height = r } },
+                .{ .{ .x = mask.x + radius, .y = mask.y + radius, .width = radius, .height = radius }, .{ .x = right, .y = bottom, .width = r, .height = r } },
+            };
+            for (quarters) |quarter| {
+                const source, const target = quarter;
+                try p.backend.image(source, target, color);
+            }
+        }
+
+        /// The atlas changes go to the backend before the next image.
+        fn upload(p: *P) Error!void {
+            if (p.resources.atlas.take_dirty()) |area| try p.backend.upload(p.resources.atlas, area);
+        }
+
+        /// The text starts at the box's left edge and its line sits in the middle of the box.
+        /// A bold mark on a role whose face is not bold draws twice, one physical pixel apart,
+        /// so the measure (by the role) stays right.
         pub fn text(p: *P, frame: *const Frame, command: *const Command, payload: anytype) Error!void {
             const data = frame.user_data(command);
             const role: TextRole = if (data) |item| item.role else .ui;
-            const icon: Icon = if (data) |item| item.icon else .none;
-            const bold = role == .bold or (if (data) |item| item.mods.bold else false);
-            const bytes = if (icon != .none) icon_text(icon) else frame.bytes(payload.text);
+            const fonts = p.resources.fonts;
+            const bold_mark = if (data) |item| item.mods.bold else false;
+            const twice = bold_mark and fonts.roles.get(role).face != .sans_bold;
+            const bytes = frame.bytes(payload.text);
             if (bytes.len == 0 or payload.color.a == 0) return;
             const box = pixel_rect(command.box, p.scale.density);
-            const glyph = glyph_scale(role, p.scale);
-            const height: i32 = @as(i32, GLYPH_PIXELS) * glyph;
-            const y = box.y + @divFloor(box.height - height, 2);
-            try p.backend.text(box.x, y, glyph, payload.color, bytes);
-            if (bold) try p.backend.text(box.x + 1, y, glyph, payload.color, bytes);
+            const sized = fonts.sized(role, p.scale.ui * p.scale.density);
+            const top = @as(f32, @floatFromInt(box.y)) + (@as(f32, @floatFromInt(box.height)) - sized.line) / 2;
+            const baseline: i32 = @intFromFloat(@round(top + sized.ascent));
+            // Glyphs past the clip's right edge do not show: the run stops there.
+            const clip_right: i32 = if (p.depth > 0) p.clips[p.depth - 1].x + p.clips[p.depth - 1].width else std.math.maxInt(i32);
+            var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = bytes };
+            while (run.next()) |placed| {
+                const origin = box.x + @as(i32, @intFromFloat(@round(placed.x)));
+                if (origin > clip_right) break;
+                const entry = p.resources.atlas.glyph(fonts, placed.glyph, sized.pixels);
+                if (entry.area.is_empty()) continue;
+                try p.upload();
+                const target: PixelRect = .{
+                    .x = origin + entry.offset_x,
+                    .y = baseline + entry.offset_y,
+                    .width = entry.area.width,
+                    .height = entry.area.height,
+                };
+                try p.backend.image(entry.area, target, payload.color);
+                if (twice) try p.backend.image(entry.area, .{
+                    .x = target.x + 1,
+                    .y = target.y,
+                    .width = target.width,
+                    .height = target.height,
+                }, payload.color);
+            }
         }
 
         /// No images yet: the box shows its color.
-        pub fn image(p: *P, frame: *const Frame, command: *const Command, payload: anytype) Error!void {
-            return p.rectangle(frame, command, payload);
+        pub fn image(p: *P, _: *const Frame, command: *const Command, payload: anytype) Error!void {
+            const rect = pixel_rect(command.box, p.scale.density);
+            if (rect.is_empty() or payload.color.a == 0) return;
+            try p.backend.fill(rect, payload.color);
         }
 
         /// A clip is the box inside the clip around it.

@@ -398,6 +398,13 @@ fn add_gui(
     });
     sdl_header.addIncludePath(sdl_host.path("include"));
     const sdl = sdl_header.createModule();
+    const stb = b.dependency("stb", .{});
+    const stb_header = b.addTranslateC(.{
+        .root_source_file = b.path("ui/gui/stb_truetype_api.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    stb_header.addIncludePath(stb.path("."));
     const gui = b.createModule(.{
         .root_source_file = b.path("ui/gui/root.zig"),
         .target = target,
@@ -406,9 +413,16 @@ fn add_gui(
         .imports = &.{
             .{ .name = "ymui", .module = modules.ymui },
             .{ .name = "sdl", .module = sdl },
+            .{ .name = "stb_truetype", .module = stb_header.createModule() },
+            .{ .name = "fonts", .module = fonts_module(b) },
         },
     });
+    const rasterizer = c_library(b, target, "stb_truetype");
+    rasterizer.root_module.addIncludePath(stb.path("."));
+    rasterizer.root_module.addCSourceFile(.{ .file = b.path("ui/gui/stb_truetype.c"), .flags = &.{"-std=c11"} });
+    gui.linkLibrary(rasterizer);
     // The tests use the SDL types and constants only: no window, and no SDL library to link.
+    // They link the rasterizer: the font tests draw glyphs.
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gui, .filters = test_filters })).step);
     check.dependOn(&b.addTest(.{ .root_module = gui }).step);
     const main_options: std.Build.Module.CreateOptions = .{
@@ -441,15 +455,43 @@ fn add_gui(
     main.linkLibrary(sdl_host.artifact("SDL3"));
     const exe = b.addExecutable(.{ .name = "ymir", .root_module = main });
     gui_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
-    // The licence of SDL (zlib) goes with the binary.
-    const licence = b.addInstallFile(sdl_host.path("LICENSE.txt"), "share/licenses/ymir/SDL-LICENSE.txt");
-    gui_step.dependOn(&licence.step);
+    // The licences of SDL (zlib), stb_truetype (MIT or public domain) and the fonts (SIL Open
+    // Font License 1.1) go with the binary.
+    const licences = [_]struct { std.Build.LazyPath, []const u8 }{
+        .{ sdl_host.path("LICENSE.txt"), "SDL-LICENSE.txt" },
+        .{ stb.path("LICENSE"), "stb-LICENSE.txt" },
+        .{ b.path("ui/gui/fonts/SourceSans3-LICENSE.md"), "SourceSans3-LICENSE.md" },
+        .{ b.path("ui/gui/fonts/SourceCodePro-LICENSE.md"), "SourceCodePro-LICENSE.md" },
+    };
+    for (licences) |licence| {
+        const path, const name = licence;
+        gui_step.dependOn(&b.addInstallFile(path, b.fmt("share/licenses/ymir/{s}", .{name})).step);
+    }
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     // ymir starts the ymir-server next to it.
     run.step.dependOn(b.getInstallStep());
     run.step.dependOn(gui_step);
     run_step.dependOn(&run.step);
+}
+
+/// The GUI's fonts, from their packages (build.zig.zon), as a module of embedded files:
+/// `@embedFile` reads only inside a module's own folder, so the files go next to its root.
+fn fonts_module(b: *std.Build) *std.Build.Module {
+    const sans = b.dependency("font_sans", .{});
+    const mono = b.dependency("font_mono", .{});
+    const files = b.addWriteFiles();
+    _ = files.addCopyFile(sans.path("TTF/SourceSans3-Regular.ttf"), "sans.ttf");
+    _ = files.addCopyFile(sans.path("TTF/SourceSans3-Semibold.ttf"), "sans_bold.ttf");
+    _ = files.addCopyFile(mono.path("SourceCodePro-Regular.ttf"), "mono.ttf");
+    const root = files.add("fonts.zig",
+        \\//! The bundled fonts (SIL Open Font License 1.1): Source Sans 3 and Source Code Pro.
+        \\pub const sans = @embedFile("sans.ttf");
+        \\pub const sans_bold = @embedFile("sans_bold.ttf");
+        \\pub const mono = @embedFile("mono.ttf");
+        \\
+    );
+    return b.createModule(.{ .root_source_file = root });
 }
 
 /// Clay (layout) from its C source, pinned by its build.zig.zon hash. Its licence (zlib) goes
