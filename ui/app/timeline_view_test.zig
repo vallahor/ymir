@@ -243,10 +243,18 @@ test "timeline_view: a new user mark width at the same width and measure wraps t
     defer view.deinit(gpa);
     var measure: ScaledMeasure = .{};
     // 13 cells of text in 15 less the mark: one line with a mark of 2, two with a mark of 4.
-    const narrow_mark: timeline_view.Layout = .{ .measure = .of(&measure), .width = 15, .user_mark = 2 };
+    const narrow_mark: timeline_view.Layout = .{
+        .measure = .of(&measure),
+        .width = 15,
+        .user_mark = 2,
+    };
     try view.build(gpa, &timeline, narrow_mark);
     try testing.expectEqual(1, view.row_lines(0).len);
-    const wide_mark: timeline_view.Layout = .{ .measure = .of(&measure), .width = 15, .user_mark = 4 };
+    const wide_mark: timeline_view.Layout = .{
+        .measure = .of(&measure),
+        .width = 15,
+        .user_mark = 4,
+    };
     try view.build(gpa, &timeline, wide_mark);
     try testing.expectEqual(1, view.stats.rows_laid_out);
     try testing.expectEqual(2, view.row_lines(0).len);

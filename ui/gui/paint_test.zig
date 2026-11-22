@@ -442,7 +442,8 @@ test "gui paint: each wrapped line measures at most the width as drawn; the next
     const fonts: font.Fonts = try .init();
     const text_wrap = ymui.text_wrap;
     const text = "AVA To Wave, Ty. Yo AWAY! LTA Pa Va We Yo To Av. Tw Ty Fa Po Te " ++
-        "Wo Yu Ke Ry Vo AT TA LY. Ta Ve Wa Yo P. V. W. Y. \u{1f469}\u{200d}\u{1f4bb} 1\u{fe0f}\u{20e3} " ++
+        "Wo Yu Ke Ry Vo AT TA LY. Ta Ve Wa Yo P. V. W. Y. " ++
+        "\u{1f469}\u{200d}\u{1f4bb} 1\u{fe0f}\u{20e3} " ++
         "AVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAV To.";
     for ([_]f32{ 1, 2 }) |density| {
         var measure_state: WrapMeasure = .{ .fonts = &fonts, .scale = scale_of(density) };
@@ -466,7 +467,8 @@ test "gui paint: each wrapped line measures at most the width as drawn; the next
                 const next = pieces.items[index + 1];
                 if (next.start == piece.end) continue;
                 const word_end = std.mem.findScalarPos(u8, text, next.start, ' ') orelse text.len;
-                const longer = paint.measure(&fonts, .ui, text[piece.start..word_end], measure_state.scale);
+                const with_next = text[piece.start..word_end];
+                const longer = paint.measure(&fonts, .ui, with_next, measure_state.scale);
                 try std.testing.expect(longer.width > width);
             }
         }
