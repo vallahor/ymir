@@ -1659,7 +1659,12 @@ pub fn run(
         .display = options.display,
     });
     defer screen.deinit();
-    const ctx = try ymui.Context.create(gpa, options.display.context_options());
+    var context_options = options.display.context_options();
+    if (options.environ_map) |env| {
+        const compare = env.get("YMIR_VIEW_COMPARE") orelse "";
+        context_options.view_compare = std.mem.eql(u8, compare, "1");
+    }
+    const ctx = try ymui.Context.create(gpa, context_options);
     defer ctx.destroy(gpa);
     var app: App = .init(gpa);
     defer app.deinit();
@@ -1752,6 +1757,14 @@ pub fn run(
         };
         try out.flush();
         if (runner.quit) break;
+    }
+    if (context_options.view_compare) {
+        const totals = ctx.views.total;
+        try out.print("views: {d} builds, {d} replays, {d} compares, {d} mismatches\n", .{
+            totals.builds, totals.replays, totals.compares, totals.mismatches,
+        });
+        try out.flush();
+        if (totals.mismatches != 0) return 1;
     }
     return 0;
 }

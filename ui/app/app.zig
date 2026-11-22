@@ -631,7 +631,7 @@ pub const App = struct {
         });
         if (cards.right > 0) {
             try frame_layout.card_begin(ctx, @src(), .right, cards.right);
-            const pane_action = try diff_view.draw(&app.diff, ctx, app.panel_maxed);
+            const pane_action = try diff_view.draw(&app.diff, ctx, app.panel_maxed, cards.right);
             if (pane_action != .none) ctx.refresh(@src());
             switch (pane_action) {
                 .none => {},

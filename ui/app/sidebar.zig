@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const view_key = @import("view_key.zig");
 const app_file = @import("app.zig");
 const markdown = @import("markdown.zig");
 
@@ -432,7 +433,7 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
         .height = .grow,
         .padding_x = padding,
     });
-    try draw_search(app, ctx, sizes);
+    try draw_search(app, ctx, sizes, frame.width);
     const search_gap: f32 = if (cells) 0 else @floatFromInt(ctx.metrics.space(.toolbar_pad));
     try gap_box(ctx, @src(), search_gap);
     const list_height = frame.height - search_gap - sizes.search - sizes.foot;
@@ -449,7 +450,7 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
 }
 
 /// The Search field, then the eye, open a folder and a new session.
-fn draw_search(app: *App, ctx: *Context, sizes: Sizes) Error!void {
+fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "side_search_row",
         .width = .grow,
@@ -457,39 +458,43 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes) Error!void {
         .gap = .xs,
         .align_y = .center,
     });
-    const id = try ctx.make_id(@src(), .none);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "side_search",
-        .semantic = .button,
-        .padding_x = if (ctx.metrics.unit == .pixel) .md else .none,
-        .width = .grow,
-        .height = .{ .fixed = sizes.search },
-        .gap = .md,
-        .fill = if (hit.hovered) .hover else .none,
-        .radius = .round,
-        .align_y = .center,
-    });
-    const color: ColorToken = if (hit.hovered) .strong else .muted;
-    const search: Icon = .oct_search;
-    _ = try ymui.label(ctx, @src(), search.glyph(), .{
-        .color = color,
-        .icon = search,
-        .wrap = .none,
-    });
-    _ = try ymui.label(ctx, @src(), "Search", .{ .color = color, .wrap = .none });
-    ymui.box_end(ctx);
-    const eye: Icon = if (app.side.active_only) .eye_off else .eye;
-    if (try icon_button(ctx, @src(), eye, sizes.search, "side_active_only")) {
-        app.side.active_only = !app.side.active_only;
-        app.side.first = 0;
-        ctx.refresh(@src());
-    }
-    // Opening another folder needs a host call that does not exist yet: the button only shows.
-    _ = try icon_button(ctx, @src(), .folder_plus, sizes.search, "side_open_folder");
-    if (try icon_button(ctx, @src(), .square_pen, sizes.search, "side_new_session")) {
-        app.intent = .create;
-        app.focus = .composer;
+    const key = view_key.hash(.{ .width = width, .active_only = app.side.active_only });
+    if (try ymui.view.begin(ctx, key)) {
+        defer ymui.view.end(ctx);
+        const id = try ctx.make_id(@src(), .none);
+        const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+        try ymui.element.box_open(ctx, id, .{
+            .tag = "side_search",
+            .semantic = .button,
+            .padding_x = if (ctx.metrics.unit == .pixel) .md else .none,
+            .width = .grow,
+            .height = .{ .fixed = sizes.search },
+            .gap = .md,
+            .fill = if (hit.hovered) .hover else .none,
+            .radius = .round,
+            .align_y = .center,
+        });
+        const color: ColorToken = if (hit.hovered) .strong else .muted;
+        const search: Icon = .oct_search;
+        _ = try ymui.label(ctx, @src(), search.glyph(), .{
+            .color = color,
+            .icon = search,
+            .wrap = .none,
+        });
+        _ = try ymui.label(ctx, @src(), "Search", .{ .color = color, .wrap = .none });
+        ymui.box_end(ctx);
+        const eye: Icon = if (app.side.active_only) .eye_off else .eye;
+        if (try icon_button(ctx, @src(), eye, sizes.search, "side_active_only")) {
+            app.side.active_only = !app.side.active_only;
+            app.side.first = 0;
+            ctx.refresh(@src());
+        }
+        // Opening another folder needs a host call that does not exist yet: the button only shows.
+        _ = try icon_button(ctx, @src(), .folder_plus, sizes.search, "side_open_folder");
+        if (try icon_button(ctx, @src(), .square_pen, sizes.search, "side_new_session")) {
+            app.intent = .create;
+            app.focus = .composer;
+        }
     }
     ymui.row_end(ctx);
 }

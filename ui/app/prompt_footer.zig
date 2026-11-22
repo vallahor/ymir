@@ -1,6 +1,7 @@
 //! Controls inside the prompt card. The host supplies the model, access mode and sandbox.
 const std = @import("std");
 const ymui = @import("ymui");
+const view_key = @import("view_key.zig");
 const status_file = @import("status.zig");
 const Context = ymui.Context;
 const Error = ymui.context.Error;
@@ -39,30 +40,42 @@ pub fn draw(
         .clip_x = true,
     });
     var action: Action = .none;
-    _ = try control(ctx, .attach, .paperclip, "", d, false);
-    const mode = status.access_label();
-    var access_buffer: [64]u8 = undefined;
-    const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
-    const model_name = status.model();
-    const name = if (model_name.len == 0) "no model" else model_name;
-    var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
-    const model = if (status.value_name(THINKING_SETTING)) |level|
-        std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, level }) catch unreachable
-    else
-        std.mem.print(&model_buffer, "{s} ▾", .{name}) catch unreachable;
-    const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
-    const inset: f32 = @floatFromInt(ctx.metrics.space(.md));
-    const chip_pad = gap * 2;
-    const room = @max(0, width - 2 * inset - 3 * d - 5 * gap);
-    const access_width = @min(ctx.text_size(.small, access).width + chip_pad, room);
-    const model_width = @min(ctx.text_size(.small, model).width + chip_pad, room - access_width);
-    if (try control(ctx, .model, .none, model, model_width, true)) action = .model;
-    try ymui.spacer(ctx, @src(), .none);
-    if (try control(ctx, .access, .none, access, access_width, true)) action = .access;
-    _ = try control(ctx, .mic, .mic, "", d, false);
-    if (running and !has_text) {
-        if (try control(ctx, .stop, .square, "", d, true)) action = .stop;
-    } else if (try control(ctx, .send, .arrow_up, "", d, has_text)) action = .send;
+    const key = view_key.hash(.{
+        .width = width,
+        .model = status.model(),
+        .mode = status.current[status_file.MODE_SETTING],
+        .sandbox = status.current[status_file.SANDBOX_SETTING],
+        .thinking = status.current[THINKING_SETTING],
+        .running = running,
+        .has_text = has_text,
+    });
+    if (try ymui.view.begin(ctx, key)) {
+        defer ymui.view.end(ctx);
+        _ = try control(ctx, .attach, .paperclip, "", d, false);
+        const mode = status.access_label();
+        var access_buffer: [64]u8 = undefined;
+        const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
+        const model_name = status.model();
+        const name = if (model_name.len == 0) "no model" else model_name;
+        var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
+        const model = if (status.value_name(THINKING_SETTING)) |level|
+            std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, level }) catch unreachable
+        else
+            std.mem.print(&model_buffer, "{s} ▾", .{name}) catch unreachable;
+        const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        const inset: f32 = @floatFromInt(ctx.metrics.space(.md));
+        const chip_pad = gap * 2;
+        const room = @max(0, width - 2 * inset - 3 * d - 5 * gap);
+        const access_width = @min(ctx.text_size(.small, access).width + chip_pad, room);
+        const model_width = @min(ctx.text_size(.small, model).width + chip_pad, room - access_width);
+        if (try control(ctx, .model, .none, model, model_width, true)) action = .model;
+        try ymui.spacer(ctx, @src(), .none);
+        if (try control(ctx, .access, .none, access, access_width, true)) action = .access;
+        _ = try control(ctx, .mic, .mic, "", d, false);
+        if (running and !has_text) {
+            if (try control(ctx, .stop, .square, "", d, true)) action = .stop;
+        } else if (try control(ctx, .send, .arrow_up, "", d, has_text)) action = .send;
+    }
     ymui.row_end(ctx);
     return action;
 }
