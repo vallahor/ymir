@@ -1,0 +1,33 @@
+frame cell 80x16
+rectangle 0,0 80x16 color=background radius=none tag=app
+scissor_start 0,0 80x13
+text 0,0 1x1 role=ui color=accent "›"
+text 2,0 13x1 role=ui color=strong "Run the tests"
+text 0,1 1x0 role=ui color=accent " "
+text 2,1 12x1 role=ui color=strong "and fix them"
+text 0,3 11x1 role=ui color=text "I run them:"
+rectangle 0,4 80x1 color=surface radius=none
+text 0,4 14x1 role=mono color=text "zig build test"
+text 0,5 5x1 role=ui color=text "Done."
+rectangle 0,6 80x1 color=selection radius=none
+text 0,6 1x1 role=ui color=muted "▾" icon=chevron_down
+text 2,6 1x1 role=ui color=success "✓"
+text 4,6 6x1 role=bold color=text "script"
+text 11,6 12x1 role=ui color=muted "{\"code\":\"x\"}"
+rectangle 0,7 80x1 color=selection radius=none
+text 0,7 2x0 role=ui color=text "  "
+text 3,7 3x1 role=mono color=muted "two"
+rectangle 0,8 80x1 color=selection radius=none
+text 0,8 2x0 role=ui color=text "  "
+text 3,8 5x1 role=mono color=muted "lines"
+text 0,9 2x0 role=ui color=text "  "
+text 3,9 1x1 role=ui color=muted "›" icon=chevron_right
+text 5,9 1x1 role=ui color=danger "✗"
+text 7,9 4x1 role=bold color=text "bash"
+text 12,9 19x1 role=ui color=muted "{\"command\":\"false\"}"
+text 0,10 6x1 role=ui color=faint "notice"
+text 7,10 14x1 role=ui color=muted "Context folded"
+scissor_end 0,0 0x0
+rectangle 0,13 80x3 color=surface radius=round tag=prompt
+text 1,14 6x1 role=ui color=faint "Prompt"
+border 0,13 80x3 color=border kind=thin radius=round width=1,1,1,1 tag=prompt

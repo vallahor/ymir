@@ -71,6 +71,11 @@ pub const Metrics = struct {
     radii: std.EnumArray(Radius, f32),
     /// One text line in the unit: the step of one wheel line.
     line: f32,
+    /// The width of a side panel (a session list) next to the main column.
+    side_panel_width: f32,
+    /// The narrowest frame that shows a side panel by default: narrower, the main column takes
+    /// the whole frame.
+    side_panel_frame_min: f32,
 
     /// A terminal of `columns` × `rows` cells.
     pub fn cells(columns: u16, rows: u16) Metrics {
@@ -81,6 +86,8 @@ pub const Metrics = struct {
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 1 }),
             .radii = .init(.{ .none = 0, .round = 1 }),
             .line = 1,
+            .side_panel_width = 28,
+            .side_panel_frame_min = 100,
         };
     }
 
@@ -99,6 +106,8 @@ pub const Metrics = struct {
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 2 }),
             .radii = .init(.{ .none = 0, .round = 6 * scale }),
             .line = 20 * scale,
+            .side_panel_width = 224 * scale,
+            .side_panel_frame_min = 800 * scale,
         };
     }
 
@@ -112,6 +121,18 @@ pub const Metrics = struct {
 
     pub fn radius(metrics: *const Metrics, token: Radius) f32 {
         return metrics.radii.get(token);
+    }
+
+    /// The frame is wide enough for a side panel next to the main column.
+    pub fn side_panel_fits(metrics: *const Metrics) bool {
+        return metrics.size.width >= metrics.side_panel_frame_min;
+    }
+
+    /// The whole text lines that `extent` holds.
+    pub fn lines_in(metrics: *const Metrics, extent: f32) u16 {
+        std.debug.assert(metrics.line > 0);
+        const lines = @floor(@max(0, extent) / metrics.line);
+        return @intFromFloat(@min(lines, std.math.maxInt(u16)));
     }
 };
 
@@ -132,6 +153,17 @@ test "ymui metrics: the cell and pixel scales" {
     try std.testing.expectEqual(1, cells.border(.focus));
     try std.testing.expectEqual(2, pixels.border(.focus));
     try std.testing.expectEqual(1, cells.line);
+}
+
+test "ymui metrics: a side panel fits from 100 columns, and from 800 pixels at scale 1" {
+    try std.testing.expect(!Metrics.cells(99, 24).side_panel_fits());
+    try std.testing.expect(Metrics.cells(100, 24).side_panel_fits());
+    try std.testing.expect(!Metrics.pixels(.{ .width = 799, .height = 600 }, 1).side_panel_fits());
+    try std.testing.expect(Metrics.pixels(.{ .width = 800, .height = 600 }, 1).side_panel_fits());
+    try std.testing.expect(!Metrics.pixels(.{ .width = 1000, .height = 600 }, 2).side_panel_fits());
+    try std.testing.expectEqual(24, Metrics.cells(80, 24).lines_in(24));
+    try std.testing.expectEqual(2, Metrics.pixels(.{ .width = 800, .height = 600 }, 1).lines_in(59));
+    try std.testing.expectEqual(0, Metrics.cells(80, 24).lines_in(-3));
 }
 
 test "ymui metrics: a rect holds its left and top edges only" {

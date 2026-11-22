@@ -1,0 +1,16 @@
+frame cell 80x16
+rectangle 0,0 80x16 color=background radius=none tag=app
+scissor_start 0,0 80x13
+text 0,0 1x1 role=ui color=accent "›"
+text 2,0 5x1 role=ui color=strong "hello"
+text 0,1 1x1 role=ui color=muted "›" icon=chevron_right
+text 2,1 1x1 role=ui color=success "✓"
+text 4,1 4x1 role=bold color=text "bash"
+text 9,1 21x1 role=ui color=muted "{\"command\":\"echo hi\"}"
+text 0,3 5x1 role=ui color=text "Done:"
+rectangle 0,4 80x1 color=surface radius=none
+text 0,4 2x1 role=mono color=text "hi"
+scissor_end 0,0 0x0
+rectangle 0,13 80x3 color=surface radius=round tag=prompt
+text 1,14 6x1 role=ui color=faint "Prompt"
+border 0,13 80x3 color=border kind=thin radius=round width=1,1,1,1 tag=prompt

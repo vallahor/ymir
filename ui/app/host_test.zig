@@ -1,0 +1,90 @@
+//! The app against a real host (`ymir_client.fixture`): `n` in the sidebar makes a session
+//! through the wire, a scripted turn of the fake provider runs, and the timeline frame shows
+//! the user message, the tool call and the agent's text with its code block.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const ymui = @import("ymui");
+const ymir_client = @import("ymir_client");
+const app_file = @import("app.zig");
+const link = @import("link.zig");
+
+const wire = ymir_client.wire;
+const testing = std.testing;
+const Client = ymir_client.Client;
+const Fixture = ymir_client.fixture.Fixture;
+const Testing = ymui.testing.Testing;
+const Context = ymui.Context;
+const App = app_file.App;
+
+const TIMEOUT_MS = ymir_client.fixture.TIMEOUT_MS;
+/// The messages the test reads before it gives up on the turn's end.
+const MESSAGES_MAX: u32 = 20_000;
+
+/// The frame record must equal the golden file `testdata/NAME`.
+fn expect_golden(comptime name: []const u8, actual: []const u8) !void {
+    try std.testing.expectEqualStrings(@embedFile("testdata/" ++ name), actual);
+}
+
+test "app: a real host: n makes a session, a turn shows in the timeline" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--tool", "echo hi", "--text", "Done:\n```\nhi\n```" });
+
+    var client: Client = try .init(gpa, io, .{ .name = "app-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project = hello.host.?.projects[0].id;
+
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try link.load_sessions(&app, &client, arena, project);
+    try testing.expectEqual(0, app.session_count());
+
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(120, 16));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try t.type_char('n');
+    _ = try t.settle(ctx, &app);
+    try link.perform(&app, &client, arena, project);
+    try testing.expectEqual(1, app.session_count());
+    try testing.expect(app.is_current(0));
+    const session = app.current().?;
+
+    _ = try client.call(arena, .@"turn/start", .{ .session = session, .input = .{ .text = "hello" } });
+    var ended = false;
+    for (0..MESSAGES_MAX) |_| {
+        const message = try client.next_message(arena);
+        try testing.expect(try link.apply(&app, arena, message) != .resync);
+        switch (message) {
+            .event => |event| if (event.type == .@"turn.completed") {
+                ended = true;
+                break;
+            },
+            .request, .unknown => {},
+        }
+    }
+    try testing.expect(ended);
+    try testing.expectEqual(@as(?wire.TurnStatus, .completed), app.timeline.turn_status);
+
+    // The host lists the session it made, idle after its turn.
+    try link.load_sessions(&app, &client, arena, project);
+    try testing.expectEqual(1, app.session_count());
+    try testing.expectEqualStrings(session, app.session_id(0));
+    try testing.expectEqual(wire.SessionStatus.idle, app.session_status(0));
+    try testing.expect(app.is_current(0));
+
+    // A narrow frame: the timeline takes the whole width, and its frame has no random id.
+    t.frame_metrics = .cells(80, 16);
+    _ = try t.settle(ctx, &app);
+    try expect_golden("host_timeline_cells.txt", t.recorded());
+}

@@ -1,0 +1,6 @@
+frame pixel 700x200
+rectangle 0,0 700x200 color=background radius=none tag=app
+text 0,0 96x16 role=ui color=muted "No items yet"
+rectangle 0,160 700x40 color=surface radius=round tag=prompt
+text 1,172 48x16 role=ui color=faint "Prompt"
+border 0,160 700x40 color=border kind=thin radius=round width=1,1,1,1 tag=prompt

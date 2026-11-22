@@ -1,0 +1,305 @@
+//! The timeline screen: the client's timeline model as text lines in a ymui scroll list. User
+//! and agent messages show their text (agent text with the markdown subset: plain lines and
+//! code blocks); a tool call, a command or a file change is one line with its status, a nested
+//! call indented under its parent, and Enter opens its output below it. The lines come again
+//! from the model each frame, so a streamed delta shows in the next frame.
+
+const std = @import("std");
+const ymui = @import("ymui");
+const ymir_client = @import("ymir_client");
+const app_file = @import("app.zig");
+const markdown = @import("markdown.zig");
+
+const wire = ymir_client.wire;
+const timeline_file = ymir_client.timeline;
+const Allocator = std.mem.Allocator;
+const Context = ymui.Context;
+const ColorToken = ymui.command.ColorToken;
+const Timeline = timeline_file.Timeline;
+const RowView = timeline_file.RowView;
+const Error = app_file.Error;
+const KeyCommand = app_file.KeyCommand;
+
+/// The lines of one timeline; more do not show.
+pub const LINES_MAX: u32 = 1 << 20;
+/// The bytes of one drawn line; a longer line shows its start.
+pub const LINE_BYTES_MAX: u32 = 1024;
+
+pub const LineKind = enum(u8) {
+    /// The space before a message.
+    blank,
+    user,
+    text,
+    code,
+    /// The one line of a tool call, a command or a file change.
+    tool,
+    /// A line of an open call's output.
+    output,
+    /// The first line of another item (reasoning, a notice, mail).
+    note,
+    /// An agent message's error.
+    failure,
+};
+
+/// A line: its row, and its part of the row's body (or of its extra for `failure`).
+pub const Line = struct {
+    row: u32,
+    kind: LineKind,
+    start: u32 = 0,
+    len: u32 = 0,
+    /// The first line of its row.
+    first: bool = false,
+};
+
+pub const View = struct {
+    /// The row under the cursor; null: the view follows the end.
+    cursor: ?u32 = null,
+    /// The rows whose output shows.
+    open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
+    lines: std.ArrayList(Line) = .empty,
+
+    pub fn deinit(view: *View, gpa: Allocator) void {
+        view.lines.deinit(gpa);
+        view.* = undefined;
+    }
+
+    pub fn reset(view: *View) void {
+        view.cursor = null;
+        view.open = .empty;
+        view.lines.clearRetainingCapacity();
+    }
+
+    pub fn key(view: *View, timeline: *const Timeline, key_command: KeyCommand) void {
+        const count = timeline.row_count();
+        if (count == 0) {
+            view.cursor = null;
+            return;
+        }
+        switch (key_command) {
+            .up => view.cursor = if (view.cursor) |row| row -| 1 else count - 1,
+            .down => if (view.cursor) |row| {
+                view.cursor = if (row + 1 < count) row + 1 else null;
+            },
+            .enter => if (view.cursor) |row| {
+                if (row < count and openable(timeline.row(row).kind)) view.open.toggle(row);
+            },
+            .follow => view.cursor = null,
+            .toggle_sidebar, .switch_pane, .new_session => {},
+        }
+        if (view.cursor) |row| {
+            if (row >= count) view.cursor = null;
+        }
+    }
+
+    /// The lines of `timeline` now.
+    pub fn build(view: *View, gpa: Allocator, timeline: *const Timeline) Allocator.Error!void {
+        view.lines.clearRetainingCapacity();
+        const count = timeline.row_count();
+        for (0..count) |index_usize| {
+            const index: u32 = @intCast(index_usize);
+            const row = timeline.row(index);
+            const full = switch (row.kind) {
+                .user_message => try view.add_text(gpa, row, .user, false),
+                .agent_message => full: {
+                    if (!try view.add_text(gpa, row, .text, true)) break :full false;
+                    if (row.extra.len == 0) break :full true;
+                    break :full try view.add(gpa, .{ .row = index, .kind = .failure, .len = first_line_len(row.extra) });
+                },
+                .tool_call, .command, .file_change => full: {
+                    if (!try view.add(gpa, .{ .row = index, .kind = .tool, .first = true })) break :full false;
+                    if (!view.open.isSet(index)) break :full true;
+                    break :full try view.add_lines(gpa, row, .output, false);
+                },
+                .reasoning, .request, .notice, .mail, .compaction, .reference, .worker, .@"x-ymir/custom" => try view.add(gpa, .{
+                    .row = index,
+                    .kind = .note,
+                    .len = first_line_len(row.body),
+                    .first = true,
+                }),
+            };
+            if (!full) return;
+        }
+    }
+
+    /// A message: a blank line before it (not before the first line), then its lines.
+    fn add_text(view: *View, gpa: Allocator, row: RowView, kind: LineKind, with_markdown: bool) Allocator.Error!bool {
+        if (view.lines.items.len > 0) {
+            if (!try view.add(gpa, .{ .row = row.index, .kind = .blank })) return false;
+        }
+        const before = view.lines.items.len;
+        if (!try view.add_lines(gpa, row, kind, with_markdown)) return false;
+        if (view.lines.items.len == before) {
+            if (!try view.add(gpa, .{ .row = row.index, .kind = kind })) return false;
+        }
+        view.lines.items[before].first = true;
+        return true;
+    }
+
+    /// The body's lines; false at `LINES_MAX`.
+    fn add_lines(view: *View, gpa: Allocator, row: RowView, kind: LineKind, with_markdown: bool) Allocator.Error!bool {
+        var lines: markdown.Lines = .init(row.body, with_markdown);
+        while (lines.next()) |line| {
+            const line_kind: LineKind = switch (line.kind) {
+                .fence => continue,
+                .code => .code,
+                .text => kind,
+            };
+            if (!try view.add(gpa, .{ .row = row.index, .kind = line_kind, .start = line.start, .len = line.len })) return false;
+        }
+        return true;
+    }
+
+    fn add(view: *View, gpa: Allocator, line: Line) Allocator.Error!bool {
+        if (view.lines.items.len >= LINES_MAX) return false;
+        try view.lines.append(gpa, line);
+        return true;
+    }
+
+    /// The first line of the cursor's row, or the last line when the view follows the end.
+    fn reveal(view: *const View) ?u32 {
+        if (view.lines.items.len == 0) return null;
+        const row = view.cursor orelse return @intCast(view.lines.items.len - 1);
+        for (view.lines.items, 0..) |line, index| {
+            if (line.row == row and line.kind != .blank) return @intCast(index);
+        }
+        return null;
+    }
+};
+
+fn openable(kind: wire.ItemKind) bool {
+    return switch (kind) {
+        .tool_call, .command, .file_change => true,
+        else => false,
+    };
+}
+
+fn first_line_len(text: []const u8) u32 {
+    return @intCast(std.mem.findScalar(u8, text, '\n') orelse text.len);
+}
+
+pub const DrawOptions = struct {
+    /// The text lines in view.
+    lines: u16,
+    /// The timeline takes the keys: the cursor's row shows.
+    focused: bool,
+    /// A session is open.
+    open: bool,
+};
+
+pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Context, options: DrawOptions) Error!void {
+    std.debug.assert(options.lines > 0);
+    try view.build(gpa, timeline);
+    const count: u32 = @intCast(view.lines.items.len);
+    if (count == 0) {
+        _ = try ymui.box_begin(ctx, @src(), .{
+            .tag = "timeline",
+            .width = .grow,
+            .height = .{ .fixed = @as(f32, @floatFromInt(options.lines)) * ctx.metrics.line },
+        });
+        const hint = if (options.open) "No items yet" else "Open a session, or press n for a new one";
+        _ = try ymui.label(ctx, @src(), hint, .{ .color = .muted, .wrap = .none });
+        ymui.box_end(ctx);
+        return;
+    }
+    const window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
+        .tag = "timeline",
+        .rows = options.lines,
+        .reveal = view.reveal(),
+    });
+    for (window.first..window.end) |index| {
+        const line = view.lines.items[index];
+        const row = timeline.row(line.row);
+        const selected = options.focused and view.cursor == line.row and line.kind != .blank;
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = index },
+            // The list's width, not `.grow`: a grow row in a clipped list takes the width of
+            // the longest line.
+            .width = .{ .percent = 1 },
+            .height = .{ .fixed = ctx.metrics.line },
+            .gap = .sm,
+            .fill = if (selected) .selection else if (line.kind == .code) .surface else .none,
+        });
+        try draw_line(view, ctx, line, row);
+        ymui.row_end(ctx);
+    }
+    ymui.scroll.scroll_list_end(ctx);
+}
+
+fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!void {
+    const part = row.body[line.start..][0..line.len];
+    switch (line.kind) {
+        .blank => {},
+        .user => {
+            _ = try ymui.label(ctx, @src(), if (line.first) "›" else " ", .{ .color = .accent, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), clip(part), .{ .color = .strong, .wrap = .none });
+        },
+        .text => _ = try ymui.label(ctx, @src(), clip(part), .{ .wrap = .none }),
+        .code => _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .wrap = .none }),
+        .failure => _ = try ymui.label(ctx, @src(), clip(row.extra[0..line.len]), .{ .color = .danger, .wrap = .none }),
+        .note => {
+            _ = try ymui.label(ctx, @src(), @tagName(row.kind), .{ .color = .faint, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), clip(if (part.len > 0) part else row.title), .{ .color = .muted, .wrap = .none });
+        },
+        .tool => {
+            if (depth_of(row) > 0) _ = try ymui.label(ctx, @src(), indent(depth_of(row)), .{ .wrap = .none });
+            const chevron: ymui.command.Icon = if (view.open.isSet(row.index)) .chevron_down else .chevron_right;
+            _ = try ymui.label(ctx, @src(), chevron.glyph(), .{ .color = .muted, .icon = chevron, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), state_glyph(row.state), .{ .color = state_color(row.state), .wrap = .none });
+            _ = try ymui.label(ctx, @src(), clip(row.title), .{ .role = .bold, .wrap = .none });
+            const summary = summary_of(row);
+            if (summary.len > 0) _ = try ymui.label(ctx, @src(), clip(summary), .{ .color = .muted, .wrap = .none });
+        },
+        .output => {
+            _ = try ymui.label(ctx, @src(), indent(depth_of(row) + 1), .{ .wrap = .none });
+            _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .color = .muted, .wrap = .none });
+        },
+    }
+}
+
+fn clip(text: []const u8) []const u8 {
+    return markdown.clip_utf8(text, LINE_BYTES_MAX);
+}
+
+fn depth_of(row: RowView) u8 {
+    return switch (row.detail) {
+        .tool => |tool| tool.depth,
+        else => 0,
+    };
+}
+
+/// Two spaces per level of nesting.
+fn indent(depth: u8) []const u8 {
+    const spaces: [2 * (timeline_file.DEPTH_MAX + 1)]u8 = @splat(' ');
+    return spaces[0 .. 2 * @as(usize, @min(depth, timeline_file.DEPTH_MAX + 1))];
+}
+
+/// The arguments of a tool call; the kind of a file change.
+fn summary_of(row: RowView) []const u8 {
+    return switch (row.detail) {
+        .tool => first_line(row.extra),
+        .file_change => |kind| @tagName(kind),
+        else => "",
+    };
+}
+
+fn first_line(text: []const u8) []const u8 {
+    return text[0..first_line_len(text)];
+}
+
+fn state_glyph(state: timeline_file.State) []const u8 {
+    return switch (state) {
+        .pending => "○",
+        .running => "◐",
+        .completed => "✓",
+        .failed => "✗",
+    };
+}
+
+fn state_color(state: timeline_file.State) ColorToken {
+    return switch (state) {
+        .pending => .muted,
+        .running => .accent,
+        .completed => .success,
+        .failed => .danger,
+    };
+}
