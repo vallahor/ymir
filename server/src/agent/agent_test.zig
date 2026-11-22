@@ -163,6 +163,10 @@ const TestTools = struct {
     script_call: bool = false,
     /// The set also has codemode.
     with_codemode: bool = false,
+    /// The idle hook waits for its stop.
+    idle_block: bool = false,
+    idle_started: std.atomic.Value(bool) = .init(false),
+    idle_stopped: std.atomic.Value(bool) = .init(false),
 
     const NESTED = [_]tools_module.Nested{
         .{ .name = "read", .args_json = "{}", .text = "", .failed = false },
@@ -238,8 +242,38 @@ const TestTools = struct {
         from(context).ends += 1;
     }
 
-    fn idle(_: *anyopaque) void {}
+    fn idle(context: *anyopaque, stop: *const std.atomic.Value(bool)) void {
+        const t = from(context);
+        if (!t.idle_block) return;
+        t.idle_started.store(true, .release);
+        var waited: u32 = 0;
+        while (!stop.load(.acquire) and waited < 10_000) : (waited += 1) testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        t.idle_stopped.store(stop.load(.acquire), .release);
+    }
 };
+
+test "agent core: two sessions on one fake provider both finish a turn" {
+    const replies = [_]fake.Reply{ .{ .script = .{ .text = "ok" } }, .{ .script = .{ .text = "ok" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var other: Native = .init(testing.allocator, testing.io, h.clock.clock(), h.native.config);
+    var other_open = true;
+    defer if (other_open) other.deinit();
+    // Both turns run at once; each client keeps its own connection open.
+    try h.native.agent().prompt("first");
+    try other.agent().prompt("second");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try pull(&h.native, &out, null);
+    try pull(&other, &out, null);
+    try testing.expectEqualStrings("start\ndelta ok\nend ok\ndone\nstart\ndelta ok\nend ok\ndone\n", out.written());
+    other_open = false;
+    other.deinit();
+    try h.finish();
+    try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
+    try testing.expectEqual(@as(u32, 2), h.server.accepted);
+}
 
 /// A recorded chat stream whose answer makes two calls: `bash` first, then `read`.
 const TWO_CALLS =
@@ -288,6 +322,34 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     try testing.expectEqual(@as(i64, 2), stats.unknown);
     try h.finish();
     try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
+}
+
+test "agent core: the turn's end and the next turn do not wait for the idle work past its stop" {
+    const replies = [_]fake.Reply{ .{ .script = .{ .text = "one" } }, .{ .script = .{ .text = "two" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .idle_block = true };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("first");
+    try pull(&h.native, &out, null);
+    // The idle work runs after the turn's end went out, and nothing stops it yet.
+    var waited: u32 = 0;
+    while (!t.idle_started.load(.acquire) and waited < 5_000) : (waited += 1) try testing.io.sleep(.fromMilliseconds(1), .awake);
+    try testing.expect(t.idle_started.load(.acquire));
+    try testing.expect(!t.idle_stopped.load(.acquire));
+    // The next turn's start stops it and goes on at once.
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    try h.native.agent().prompt("second");
+    try testing.expect(start.untilNow(testing.io, .awake).toMilliseconds() < 5_000);
+    try testing.expect(t.idle_stopped.load(.acquire));
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("start\ndelta one\nend one\ndone\nstart\ndelta two\nend two\ndone\n", out.written());
+    try h.finish();
 }
 
 test "agent core: the tool's result details go out with its end" {

@@ -174,6 +174,9 @@ pub const ToolCall = struct {
     name: []const u8,
     /// The arguments as a JSON object.
     args: []const u8,
+    /// The stop of the turn that makes the call, valid for the check; null: none. A stop ends
+    /// a check that waits for an answer.
+    stop: ?*const std.atomic.Value(bool) = null,
 };
 
 /// The policy's answer to a tool call. The texts are valid until the next check.

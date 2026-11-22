@@ -357,8 +357,9 @@ pub const Undo = struct {
         undo.clear_turn();
     }
 
-    /// After the turn's end went out: the store's prune, once per agent, when due.
-    fn idle(context: *anyopaque) void {
+    /// After the turn's end went out: the store's prune, once per agent, when due. A stop (the
+    /// next turn's start) ends it after its current round.
+    fn idle(context: *anyopaque, stop: *const std.atomic.Value(bool)) void {
         const undo = from(context);
         if (undo.store == null) return;
         undo.mutex.lockUncancelable(undo.io);
@@ -368,7 +369,7 @@ pub const Undo = struct {
         var scratch: std.heap.ArenaAllocator = .init(undo.gpa);
         defer scratch.deinit();
         const store = &undo.store.?;
-        _ = store.prune_due(scratch.allocator(), undo.now_ns()) catch |err| std.log.warn("file undo: the snapshot prune failed ({t}): {s}", .{ err, store.why() });
+        _ = store.prune_due(scratch.allocator(), undo.now_ns(), stop) catch |err| std.log.warn("file undo: the snapshot prune failed ({t}): {s}", .{ err, store.why() });
     }
 
     fn clear_turn(undo: *Undo) void {
@@ -1032,7 +1033,8 @@ test "file undo: a session start and a turn that does not write run no git" {
     hooks.vtable.before_writes(hooks.context, &reads);
     hooks.vtable.after_writes(hooks.context, &reads);
     hooks.vtable.turn_end(hooks.context);
-    hooks.vtable.idle(hooks.context);
+    const no_stop: std.atomic.Value(bool) = .init(false);
+    hooks.vtable.idle(hooks.context, &no_stop);
     try testing.expectEqual(0, undo.taken);
     // The git environment is made at the first git call: there was none.
     try testing.expect(undo.store.?.env == null);
@@ -1053,7 +1055,8 @@ test "file undo: the prune runs after the turn's end, not in a turn's hooks" {
     try testing.expect(!undo.pruned);
     try testing.expect(!f.exists(stamp));
     const hooks = undo.hooks();
-    hooks.vtable.idle(hooks.context);
+    const no_stop: std.atomic.Value(bool) = .init(false);
+    hooks.vtable.idle(hooks.context, &no_stop);
     try testing.expect(undo.pruned);
     try testing.expect(f.exists(stamp));
     try testing.expectEqual(0, undo.failures);
@@ -1061,7 +1064,7 @@ test "file undo: the prune runs after the turn's end, not in a turn's hooks" {
     try f.tmp.dir.deleteFile(testing.io, stamp);
     try write_batch(&f, &undo, &.{.{ "a.txt", "2\n" }});
     end_turn(&undo);
-    hooks.vtable.idle(hooks.context);
+    hooks.vtable.idle(hooks.context, &no_stop);
     try testing.expect(!f.exists(stamp));
 }
 

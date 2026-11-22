@@ -99,6 +99,9 @@ pub const Reply = union(enum) {
 /// The most bytes of a request body that the server reads.
 pub const REQUEST_BYTES_MAX: u32 = 64 * 1024 * 1024;
 
+/// The most connections the server serves at once; it closes one more at once.
+pub const CONNECTIONS_MAX: u32 = 16;
+
 pub const Server = struct {
     listener: net.Server,
     port: u16,
@@ -114,6 +117,17 @@ pub const Server = struct {
     accepted: u32 = 0,
     /// Set when the server got a `hang` request and sends nothing.
     hanging: std.Io.Event = .unset,
+    /// Guards `served`, `bodies`, `accepted`, `open`, `responding` and `failure`: each
+    /// connection runs on its own task.
+    mutex: std.Io.Mutex = .init,
+    /// The connections that a task serves now.
+    open: u32 = 0,
+    /// The replies that a task writes now.
+    responding: u32 = 0,
+    /// The first failure of a task; `serve` returns it.
+    failure: ?anyerror = null,
+    /// Set when every reply went out or a task failed: `serve` ends the connections.
+    finished: std.Io.Event = .unset,
 
     /// Listens on 127.0.0.1 (port 0: any free port).
     pub fn init(io: std.Io, port: u16, replies: []const Reply) !Server {
@@ -135,21 +149,62 @@ pub const Server = struct {
         return std.fmt.bufPrint(buffer, "http://127.0.0.1:{d}/v1", .{server.port}) catch unreachable;
     }
 
-    /// Serves every reply once, then returns. One connection at a time; a connection serves
-    /// requests until the client closes it.
+    /// Serves every reply once, then returns. Each connection runs on its own task (at most
+    /// `CONNECTIONS_MAX` at once), so clients that each keep a connection open all get their
+    /// replies. A connection serves requests until the client closes it or the replies end.
     pub fn serve(server: *Server, io: std.Io, gpa: std.mem.Allocator) !void {
-        // Each pass serves at least one reply or ends a connection; the reply count bounds it.
-        var connections: u32 = 0;
-        while (server.more() and (server.forever or connections <= server.replies.len * 2)) : (connections += 1) {
-            const connection = try server.listener.accept(io);
-            defer connection.close(io);
+        if (!server.more()) return;
+        var connections: std.Io.Group = .init;
+        defer connections.cancel(io);
+        // The accept loop stops before the connections end: it adds no task after that.
+        var accepting = try io.concurrent(accept_loop, .{ server, io, gpa, &connections });
+        defer accepting.cancel(io);
+        try server.finished.wait(io);
+        server.mutex.lockUncancelable(io);
+        defer server.mutex.unlock(io);
+        if (server.failure) |err| return err;
+    }
+
+    fn accept_loop(server: *Server, io: std.Io, gpa: std.mem.Allocator, connections: *std.Io.Group) void {
+        // Each connection serves at least one reply or ends; the reply count bounds them.
+        var count: u32 = 0;
+        while (server.forever or count <= server.replies.len * 2) : (count += 1) {
+            const connection = server.listener.accept(io) catch |err| switch (err) {
+                error.Canceled => return,
+                else => |other| return server.fail(io, other),
+            };
+            server.mutex.lockUncancelable(io);
             server.accepted += 1;
-            // A client that stops reading (a cancel) ends its connection, not the server.
-            server.serve_connection(io, gpa, connection) catch |err| switch (err) {
-                error.WriteFailed => {},
-                else => |other| return other,
+            const room = server.open < CONNECTIONS_MAX;
+            if (room) server.open += 1;
+            server.mutex.unlock(io);
+            if (!room) {
+                connection.close(io);
+                continue;
+            }
+            connections.concurrent(io, serve_task, .{ server, io, gpa, connection }) catch |err| {
+                server.close_connection(io, connection);
+                return server.fail(io, err);
             };
         }
+        server.finished.set(io);
+    }
+
+    fn serve_task(server: *Server, io: std.Io, gpa: std.mem.Allocator, connection: net.Stream) void {
+        defer server.close_connection(io, connection);
+        // A client that stops reading (a cancel) ends its connection, not the server.
+        server.serve_connection(io, gpa, connection) catch |err| switch (err) {
+            error.WriteFailed, error.Canceled => {},
+            else => |other| server.fail(io, other),
+        };
+    }
+
+    fn close_connection(server: *Server, io: std.Io, connection: net.Stream) void {
+        connection.close(io);
+        server.mutex.lockUncancelable(io);
+        defer server.mutex.unlock(io);
+        assert(server.open > 0);
+        server.open -= 1;
     }
 
     fn serve_connection(server: *Server, io: std.Io, gpa: std.mem.Allocator, connection: net.Stream) !void {
@@ -158,7 +213,7 @@ pub const Server = struct {
         var reader = connection.reader(io, &in_buffer);
         var writer = connection.writer(io, &out_buffer);
         var http: std.http.Server = .init(&reader.interface, &writer.interface);
-        while (server.more()) {
+        while (server.more_now(io)) {
             var request = http.receiveHead() catch |err| switch (err) {
                 error.HttpConnectionClosing => return,
                 error.ReadFailed => return,
@@ -168,19 +223,51 @@ pub const Server = struct {
             const body_reader = request.readerExpectNone(&body_buffer);
             const body = try body_reader.allocRemaining(gpa, .limited(REQUEST_BYTES_MAX));
             const has_result = std.mem.find(u8, body, "\"role\":\"tool\"") != null;
-            // A server that runs forever keeps no bodies.
-            if (server.forever) {
-                gpa.free(body);
-            } else {
-                server.bodies.append(gpa, body) catch |err| {
-                    gpa.free(body);
-                    return err;
-                };
-            }
-            const reply = server.replies[server.served % server.replies.len];
-            server.served +%= 1;
-            try server.respond(io, gpa, &request, reply, has_result);
+            const index = (try server.claim(io, gpa, body)) orelse return;
+            defer server.responded(io);
+            try server.respond(io, gpa, &request, server.replies[index], has_result);
         }
+    }
+
+    /// Takes the next reply for a request with this body, which the server keeps (a server that
+    /// runs forever keeps none). Null when another connection took the last reply.
+    fn claim(server: *Server, io: std.Io, gpa: std.mem.Allocator, body: []u8) error{OutOfMemory}!?u32 {
+        server.mutex.lockUncancelable(io);
+        defer server.mutex.unlock(io);
+        if (!server.more() or server.forever) gpa.free(body);
+        if (!server.more()) return null;
+        if (!server.forever) {
+            server.bodies.append(gpa, body) catch |err| {
+                gpa.free(body);
+                return err;
+            };
+        }
+        const index: u32 = @intCast(server.served % server.replies.len);
+        server.served +%= 1;
+        server.responding += 1;
+        return index;
+    }
+
+    /// A reply went out or failed: the last one finishes the server.
+    fn responded(server: *Server, io: std.Io) void {
+        server.mutex.lockUncancelable(io);
+        defer server.mutex.unlock(io);
+        assert(server.responding > 0);
+        server.responding -= 1;
+        if (!server.more() and server.responding == 0) server.finished.set(io);
+    }
+
+    fn fail(server: *Server, io: std.Io, err: anyerror) void {
+        server.mutex.lockUncancelable(io);
+        if (server.failure == null) server.failure = err;
+        server.mutex.unlock(io);
+        server.finished.set(io);
+    }
+
+    fn more_now(server: *Server, io: std.Io) bool {
+        server.mutex.lockUncancelable(io);
+        defer server.mutex.unlock(io);
+        return server.more();
     }
 
     fn more(server: *const Server) bool {

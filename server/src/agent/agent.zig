@@ -469,10 +469,10 @@ pub const Native = struct {
         native.current = native.queue.orderedRemove(0);
         native.unlock();
         const kind = native.current.?.kind;
-        if (kind == .done or kind == .failure) {
-            _ = native.end_task();
-            native.running = false;
-        }
+        // The turn's thread may still run its idle work (the snapshot prune): the next prompt,
+        // model change or ping stops it after its current step and joins it, so the turn's end
+        // does not wait for it.
+        if (kind == .done or kind == .failure) native.running = false;
         return native.current.?.output();
     }
 
@@ -825,7 +825,7 @@ pub const Native = struct {
                     error.OutOfMemory, error.QueueFull => std.log.warn("agent: the turn end was not queued: {t}", .{err}),
                 };
                 native.wake.call();
-                if (!native.stopped()) native.hooks.vtable.idle(native.hooks.context);
+                if (!native.stopped()) native.hooks.vtable.idle(native.hooks.context, &native.stop);
             },
         }
     }
@@ -963,15 +963,15 @@ pub const Native = struct {
             mark[0] = @intCast(messages.len - 1);
             marks = mark;
         }
-        const sent = thinking_module.sent(native.config.descriptor, native.config.model, native.thinking_level.load(.acquire));
-        const effort = native.effort.request_effort(native.config.descriptor, native.config.model, sent.effort);
+        const level = native.thinking_level.load(.acquire);
+        const sent = thinking_module.sent(native.config.descriptor, native.config.model, level);
         return .{
             .model = native.config.model,
             .system = try native.system_of(arena, pin),
             .messages = messages,
             .tools = pin.tools,
             .thinking = sent.thinking,
-            .effort = if (sent.thinking == .off) null else effort,
+            .effort = thinking_module.request_effort(native.config.descriptor, native.config.model, level, &native.effort),
             .cache_marks = marks,
             .cache_key = native.config.session,
         };
@@ -1504,7 +1504,7 @@ pub const Native = struct {
             slot.refused = true;
             return false;
         }
-        switch (native.gate.check(.{ .id = slot.call.id, .name = slot.call.name, .args = slot.call.args_json })) {
+        switch (native.gate.check(.{ .id = slot.call.id, .name = slot.call.name, .args = slot.call.args_json, .stop = &native.stop })) {
             .allow => return true,
             .deny => |why| {
                 slot.result = .{ .text = try arena.dupe(u8, why), .is_error = true };
@@ -1653,9 +1653,11 @@ pub const Native = struct {
     // Keepwarm
 
     /// When the runner's loop should fire the keepwarm timer (wall ms); null: no ping is due.
-    /// No ping while a turn runs or an approval waits.
+    /// No ping while a turn or a ping runs or an approval waits; a turn's idle work does not
+    /// hold it.
     pub fn keepwarm_due_ms(native: *Native) ?i64 {
-        if (native.running or native.thread != null) return null;
+        if (native.running) return null;
+        if (native.thread != null and native.task == .ping) return null;
         native.lock();
         const waiting = native.waiting_approval;
         native.unlock();
@@ -1666,7 +1668,7 @@ pub const Native = struct {
     pub fn keepwarm_fire(native: *Native, now_ms: i64) bool {
         if (native.running) return false;
         if (native.thread != null) {
-            // A ping that ended: collect its thread first.
+            // A ping that ended, or a turn's idle work: stop and collect its thread first.
             _ = native.end_task();
         }
         if (!native.keepwarm.fire(now_ms, false)) return false;
