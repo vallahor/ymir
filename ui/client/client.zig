@@ -1,0 +1,552 @@
+//! One connection to the host socket: JSON-RPC requests with ids and their replies, the event
+//! stream, and the reconnect after a link loss. It speaks the wire only and imports no server
+//! code.
+//!
+//! The client is single-threaded: one caller calls `call` and `next_message`. A line that comes
+//! while a call waits for its reply (an event, a server request) waits in a bounded queue for
+//! `next_message`. Results and messages live in the arena the caller passes.
+
+const std = @import("std");
+const wire = @import("wire.zig");
+
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
+/// The read buffer holds one whole line: the server's message limit, its CR and its LF.
+pub const READ_BYTES_MAX: u32 = wire.MESSAGE_BYTES_MAX + 2;
+/// The lines that may wait for `next_message`: a full replay (16,384 lines) and a margin.
+pub const PENDING_LINES_MAX: u32 = 16_384 + 1024;
+/// The bytes that may wait for `next_message`: twice the server's output limit per client.
+pub const PENDING_BYTES_MAX: u32 = 2 * wire.OUTPUT_BYTES_MAX;
+/// Stale replies (of calls that timed out) a wait skips before it gives up.
+pub const STALE_REPLIES_MAX: u32 = 1024;
+/// The server's limit of subscriptions per client.
+pub const SUBSCRIPTIONS_MAX: u32 = 64;
+pub const SESSION_ID_BYTES_MAX: u32 = 64;
+/// A Unix socket path is at most about 100 bytes on every system.
+pub const SOCKET_PATH_BYTES_MAX: u32 = 108;
+pub const ERROR_MESSAGE_BYTES_MAX: u32 = 256;
+
+pub const Config = struct {
+    /// `client_info` of `initialize`; the slices outlive the client.
+    name: []const u8 = "ymir-client",
+    version: []const u8 = "0",
+    /// The longest wait for one reply or one message.
+    timeout_ms: u32 = 30_000,
+};
+
+pub const Error = error{
+    /// The link is gone: `reconnect`.
+    Closed,
+    NotConnected,
+    Timeout,
+    /// No concurrent wait is possible on this `Io`: a timeout needs one.
+    ConcurrencyUnavailable,
+    Canceled,
+    /// The server sent a line longer than its own message limit.
+    LineTooLong,
+    /// Too many lines wait for `next_message`.
+    Backlog,
+    /// The reply is an error: `last_error` has its kind.
+    Remote,
+    /// A line that is not a JSON-RPC message, or a reply this client cannot decode.
+    BadMessage,
+    TooManySubscriptions,
+    SessionIdTooLong,
+    OutOfMemory,
+};
+
+pub const ConnectError = std.Io.net.UnixAddress.ConnectError || error{SocketPathTooLong};
+
+/// The error reply of the last call that failed with `error.Remote`.
+pub const RemoteError = struct {
+    /// Null: a kind this client does not know.
+    kind: ?wire.ErrorKind = null,
+    code: i64 = 0,
+    message_buffer: [ERROR_MESSAGE_BYTES_MAX]u8 = undefined,
+    message_len: u32 = 0,
+
+    pub fn message(remote: *const RemoteError) []const u8 {
+        return remote.message_buffer[0..remote.message_len];
+    }
+};
+
+/// A server request (`request/approval`, `request/dialog`): its id, to answer it, and the
+/// request.
+pub const ServerRequest = struct {
+    id: wire.Value,
+    method: wire.ServerMethod,
+    request: wire.Request,
+};
+
+/// A line from the server that is not a reply.
+pub const Message = union(enum) {
+    event: wire.Event,
+    request: ServerRequest,
+    /// A notification, a server request or an event type this client does not know: its
+    /// method or its event type. A client ignores it.
+    unknown: []const u8,
+};
+
+const Subscription = struct {
+    session_buffer: [SESSION_ID_BYTES_MAX]u8 = undefined,
+    session_len: u8 = 0,
+    /// The seq of the last durable event given to the caller: a reconnect replays after it.
+    delivered_seq: i64 = 0,
+
+    fn session(subscription: *const Subscription) []const u8 {
+        return subscription.session_buffer[0..subscription.session_len];
+    }
+};
+
+/// The members that tell a reply from a message; the rest of the line is skipped.
+const Head = struct {
+    id: ?wire.Value = null,
+    method: ?[]const u8 = null,
+};
+
+const ErrorObject = struct {
+    code: i64 = 0,
+    message: []const u8 = "",
+    data: ?struct { kind: []const u8 = "" } = null,
+};
+
+const Reply = struct {
+    id: i64,
+    result: ?wire.Value = null,
+    @"error": ?ErrorObject = null,
+};
+
+const Notification = struct {
+    id: ?wire.Value = null,
+    method: []const u8,
+    params: wire.Value = .null,
+};
+
+const DECODE: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+const ENCODE: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+
+pub const Client = struct {
+    gpa: Allocator,
+    io: Io,
+    config: Config,
+    stream: ?std.Io.net.Stream = null,
+    /// Why the link closed, when a read or a write failed.
+    link_error: ?anyerror = null,
+    socket_path_buffer: [SOCKET_PATH_BYTES_MAX]u8 = undefined,
+    socket_path_len: u8 = 0,
+    next_id: i64 = 1,
+    read_buffer: []u8,
+    read_start: u32 = 0,
+    read_end: u32 = 0,
+    /// The unread bytes before this offset hold no LF.
+    read_scanned: u32 = 0,
+    /// The request line being written.
+    out: std.Io.Writer.Allocating,
+    /// Head decodes; reset per line.
+    scratch: std.heap.ArenaAllocator,
+    pending_bytes: std.ArrayList(u8) = .empty,
+    /// The end of each waiting line in `pending_bytes`.
+    pending_ends: std.ArrayList(u32) = .empty,
+    pending_head: u32 = 0,
+    subscriptions: [SUBSCRIPTIONS_MAX]Subscription = undefined,
+    subscription_count: u32 = 0,
+    last_error: RemoteError = .{},
+
+    pub fn init(gpa: Allocator, io: Io, config: Config) error{OutOfMemory}!Client {
+        const read_buffer = try gpa.alloc(u8, READ_BYTES_MAX);
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .config = config,
+            .read_buffer = read_buffer,
+            .out = .init(gpa),
+            .scratch = .init(gpa),
+        };
+    }
+
+    pub fn deinit(client: *Client) void {
+        client.close_link();
+        client.gpa.free(client.read_buffer);
+        client.out.deinit();
+        client.scratch.deinit();
+        client.pending_bytes.deinit(client.gpa);
+        client.pending_ends.deinit(client.gpa);
+        client.* = undefined;
+    }
+
+    /// Connects to the host socket at `socket_path`; `handshake` follows.
+    pub fn connect(client: *Client, path: []const u8) ConnectError!void {
+        if (path.len > SOCKET_PATH_BYTES_MAX) return error.SocketPathTooLong;
+        const address = std.Io.net.UnixAddress.init(path) catch |err| switch (err) {
+            error.NameTooLong => return error.SocketPathTooLong,
+        };
+        client.close_link();
+        client.stream = try address.connect(client.io);
+        @memcpy(client.socket_path_buffer[0..path.len], path);
+        client.socket_path_len = @intCast(path.len);
+        client.link_error = null;
+        client.read_start = 0;
+        client.read_end = 0;
+        client.read_scanned = 0;
+        client.pending_bytes.clearRetainingCapacity();
+        client.pending_ends.clearRetainingCapacity();
+        client.pending_head = 0;
+    }
+
+    pub fn socket_path(client: *const Client) []const u8 {
+        return client.socket_path_buffer[0..client.socket_path_len];
+    }
+
+    /// Ends the link; the subscriptions stay for `reconnect`.
+    pub fn close_link(client: *Client) void {
+        const stream = client.stream orelse return;
+        stream.close(client.io);
+        client.stream = null;
+    }
+
+    /// `initialize`, then `initialized`.
+    pub fn handshake(client: *Client, arena: Allocator) Error!wire.InitializeResult {
+        const result = try client.call(arena, .initialize, .{
+            .client_info = .{ .name = client.config.name, .version = client.config.version },
+            .capabilities = .{ .requests = &.{ "approval", "dialog" } },
+        });
+        try client.send_line("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n");
+        return result;
+    }
+
+    /// After a link loss: connects again to the same socket, initializes, and subscribes each
+    /// session again after the last seq given to the caller, with no snapshot. The lines that
+    /// waited are dropped: the replay sends their durable events again.
+    pub fn reconnect(client: *Client, arena: Allocator) (Error || ConnectError)!wire.InitializeResult {
+        var path_buffer: [SOCKET_PATH_BYTES_MAX]u8 = undefined;
+        const path = path_buffer[0..client.socket_path_len];
+        @memcpy(path, client.socket_path());
+        try client.connect(path);
+        const result = try client.handshake(arena);
+        for (client.subscriptions[0..client.subscription_count]) |*subscription| {
+            _ = try client.call(arena, .@"session/subscribe", .{
+                .session = subscription.session(),
+                .after_seq = subscription.delivered_seq,
+                .snapshot = .none,
+            });
+        }
+        return result;
+    }
+
+    /// `session/subscribe`. The client keeps the session and its seq for `reconnect`.
+    pub fn subscribe(client: *Client, arena: Allocator, params: wire.SubscribeParams) Error!wire.SubscribeResult {
+        if (params.session.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
+        const known = client.find_subscription(params.session);
+        if (known == null and client.subscription_count == SUBSCRIPTIONS_MAX) return error.TooManySubscriptions;
+        const result = try client.call(arena, .@"session/subscribe", params);
+        const subscription = known orelse add: {
+            const added = &client.subscriptions[client.subscription_count];
+            added.* = .{ .session_len = @intCast(params.session.len) };
+            @memcpy(added.session_buffer[0..params.session.len], params.session);
+            client.subscription_count += 1;
+            break :add added;
+        };
+        if (result.snapshot) |snapshot| {
+            subscription.delivered_seq = snapshot.snapshot_seq;
+        } else if (params.after_seq) |after_seq| {
+            subscription.delivered_seq = after_seq;
+        } else {
+            subscription.delivered_seq = result.last_seq;
+        }
+        return result;
+    }
+
+    /// `session/unsubscribe`; the session leaves the reconnect list.
+    pub fn unsubscribe(client: *Client, arena: Allocator, session: []const u8) Error!void {
+        _ = try client.call(arena, .@"session/unsubscribe", .{ .session = session });
+        const subscription = client.find_subscription(session) orelse return;
+        const index = subscription - &client.subscriptions[0];
+        client.subscription_count -= 1;
+        client.subscriptions[index] = client.subscriptions[client.subscription_count];
+    }
+
+    /// The seq of the last durable event of `session` given to the caller.
+    pub fn delivered_seq(client: *Client, session: []const u8) ?i64 {
+        const subscription = client.find_subscription(session) orelse return null;
+        return subscription.delivered_seq;
+    }
+
+    /// Sends a request and waits for its reply. The lines that come before the reply wait for
+    /// `next_message`. An error reply is `error.Remote`, with `last_error` set.
+    pub fn call(
+        client: *Client,
+        arena: Allocator,
+        comptime method: wire.Method,
+        params: wire.Params(method),
+    ) Error!wire.Result(method) {
+        const id = client.next_id;
+        client.next_id += 1;
+        try client.send_request(@tagName(method), id, params);
+        const deadline = client.deadline_from_now();
+        var stale: u32 = 0;
+        while (stale <= STALE_REPLIES_MAX) {
+            const line = try client.read_line(deadline);
+            const head = client.decode_head(line) catch return error.BadMessage;
+            if (head.method != null) {
+                try client.push_pending(line);
+                continue;
+            }
+            const reply_id = if (head.id) |value| switch (value) {
+                .integer => |number| number,
+                else => null,
+            } else null;
+            if (reply_id != id) {
+                stale += 1;
+                continue;
+            }
+            const reply = std.json.parseFromSliceLeaky(Reply, arena, line, DECODE) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.BadMessage,
+            };
+            if (reply.@"error") |failure| {
+                client.set_last_error(failure);
+                return error.Remote;
+            }
+            const result = reply.result orelse return error.BadMessage;
+            return std.json.parseFromValueLeaky(wire.Result(method), arena, result, DECODE) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => error.BadMessage,
+            };
+        }
+        return error.Backlog;
+    }
+
+    /// The next event or server request: a line that waited, else the next line read. A
+    /// durable event at or under the session's delivered seq (sent twice across a reconnect)
+    /// is skipped. Waits at most `config.timeout_ms`.
+    pub fn next_message(client: *Client, arena: Allocator) Error!Message {
+        const deadline = client.deadline_from_now();
+        var skipped: u32 = 0;
+        while (skipped <= STALE_REPLIES_MAX) {
+            const line = if (client.pop_pending()) |waiting| waiting else try client.read_line(deadline);
+            const message = decode_message(arena, line) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.BadMessage => return error.BadMessage,
+            } orelse {
+                skipped += 1;
+                continue;
+            };
+            switch (message) {
+                .event => |event| if (event.seq) |seq| {
+                    if (client.find_subscription(event.session)) |subscription| {
+                        if (seq <= subscription.delivered_seq) {
+                            skipped += 1;
+                            continue;
+                        }
+                        subscription.delivered_seq = seq;
+                    }
+                },
+                .request, .unknown => {},
+            }
+            return message;
+        }
+        return error.Backlog;
+    }
+
+    fn find_subscription(client: *Client, session: []const u8) ?*Subscription {
+        for (client.subscriptions[0..client.subscription_count]) |*subscription| {
+            if (std.mem.eql(u8, subscription.session(), session)) return subscription;
+        }
+        return null;
+    }
+
+    fn deadline_from_now(client: *const Client) Io.Timeout {
+        const timeout: Io.Timeout = .{ .duration = .{
+            .raw = .fromMilliseconds(client.config.timeout_ms),
+            .clock = .awake,
+        } };
+        return timeout.toDeadline(client.io);
+    }
+
+    fn set_last_error(client: *Client, failure: ErrorObject) void {
+        const kind_text = if (failure.data) |data| data.kind else "";
+        const length = @min(failure.message.len, ERROR_MESSAGE_BYTES_MAX);
+        client.last_error = .{
+            .kind = std.meta.stringToEnum(wire.ErrorKind, kind_text),
+            .code = failure.code,
+            .message_len = @intCast(length),
+        };
+        @memcpy(client.last_error.message_buffer[0..length], failure.message[0..length]);
+    }
+
+    fn send_request(client: *Client, method: []const u8, id: i64, params: anytype) Error!void {
+        client.out.clearRetainingCapacity();
+        const w = &client.out.writer;
+        w.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":", .{ id, method }) catch
+            return error.OutOfMemory;
+        std.json.Stringify.value(params, ENCODE, w) catch return error.OutOfMemory;
+        w.writeAll("}\n") catch return error.OutOfMemory;
+        const line = client.out.written();
+        if (line.len > wire.MESSAGE_BYTES_MAX + 1) return error.LineTooLong;
+        try client.send_line(line);
+    }
+
+    fn send_line(client: *Client, line: []const u8) Error!void {
+        assert(line.len > 0 and line[line.len - 1] == '\n');
+        const stream = client.stream orelse return error.NotConnected;
+        var writer = stream.writer(client.io, &.{});
+        writer.interface.writeAll(line) catch {
+            client.link_error = writer.err orelse error.WriteFailed;
+            client.close_link();
+            return error.Closed;
+        };
+    }
+
+    /// The next line without its CR LF, valid until the next read.
+    fn read_line(client: *Client, deadline_at: Io.Timeout) Error![]const u8 {
+        // Each round finds a line or reads at least one byte into a buffer of fixed size.
+        for (0..client.read_buffer.len + 1) |_| {
+            const unread = client.read_buffer[client.read_start..client.read_end];
+            const scan_from = client.read_scanned - client.read_start;
+            if (std.mem.findScalar(u8, unread[scan_from..], '\n')) |offset| {
+                const end = scan_from + offset;
+                client.read_start += @intCast(end + 1);
+                client.read_scanned = client.read_start;
+                return std.mem.trimEnd(u8, unread[0..end], "\r");
+            }
+            client.read_scanned = client.read_end;
+            if (client.read_start > 0) {
+                @memmove(client.read_buffer[0..unread.len], unread);
+                client.read_end = @intCast(unread.len);
+                client.read_scanned = client.read_end;
+                client.read_start = 0;
+            }
+            if (client.read_end == client.read_buffer.len) return error.LineTooLong;
+            try client.fill(deadline_at);
+        }
+        return error.LineTooLong;
+    }
+
+    fn fill(client: *Client, deadline_at: Io.Timeout) Error!void {
+        const stream = client.stream orelse return error.NotConnected;
+        var vectors = [1][]u8{client.read_buffer[client.read_end..]};
+        assert(vectors[0].len > 0);
+        const operation: Io.Operation = .{ .net_read = .{
+            .socket_handle = stream.socket.handle,
+            .data = &vectors,
+        } };
+        const result = client.io.operateTimeout(operation, deadline_at) catch |err| switch (err) {
+            error.Timeout => return error.Timeout,
+            error.Canceled => return error.Canceled,
+            error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+        };
+        const read = result.net_read catch |err| {
+            client.link_error = err;
+            client.close_link();
+            return error.Closed;
+        };
+        if (read.data_len == 0) {
+            client.close_link();
+            return error.Closed;
+        }
+        client.read_end += @intCast(read.data_len);
+    }
+
+    fn decode_head(client: *Client, line: []const u8) !Head {
+        _ = client.scratch.reset(.retain_capacity);
+        return std.json.parseFromSliceLeaky(Head, client.scratch.allocator(), line, .{ .ignore_unknown_fields = true });
+    }
+
+    fn push_pending(client: *Client, line: []const u8) Error!void {
+        if (client.pending_ends.items.len >= PENDING_LINES_MAX) return error.Backlog;
+        if (client.pending_bytes.items.len + line.len > PENDING_BYTES_MAX) return error.Backlog;
+        try client.pending_ends.ensureUnusedCapacity(client.gpa, 1);
+        try client.pending_bytes.appendSlice(client.gpa, line);
+        client.pending_ends.appendAssumeCapacity(@intCast(client.pending_bytes.items.len));
+    }
+
+    /// The oldest waiting line, valid until the next push.
+    fn pop_pending(client: *Client) ?[]const u8 {
+        if (client.pending_head == client.pending_ends.items.len) {
+            client.pending_bytes.clearRetainingCapacity();
+            client.pending_ends.clearRetainingCapacity();
+            client.pending_head = 0;
+            return null;
+        }
+        const head = client.pending_head;
+        const start = if (head == 0) 0 else client.pending_ends.items[head - 1];
+        client.pending_head += 1;
+        return client.pending_bytes.items[start..client.pending_ends.items[head]];
+    }
+};
+
+/// Decodes a line that is not a reply. Null: a reply (no method), which a wait skips.
+pub fn decode_message(arena: Allocator, line: []const u8) error{ OutOfMemory, BadMessage }!?Message {
+    const head = std.json.parseFromSliceLeaky(Head, arena, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadMessage,
+    };
+    if (head.method == null) return null;
+    const notification = std.json.parseFromSliceLeaky(Notification, arena, line, DECODE) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadMessage,
+    };
+    const method = std.meta.stringToEnum(wire.ServerMethod, notification.method) orelse
+        return .{ .unknown = notification.method };
+    switch (method) {
+        .event => {
+            const type_value = switch (notification.params) {
+                .object => |object| object.get("type") orelse return error.BadMessage,
+                else => return error.BadMessage,
+            };
+            const type_text = switch (type_value) {
+                .string => |text| text,
+                else => return error.BadMessage,
+            };
+            if (std.meta.stringToEnum(wire.EventType, type_text) == null) return .{ .unknown = type_text };
+            const event = std.json.parseFromValueLeaky(wire.Event, arena, notification.params, DECODE) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.BadMessage,
+            };
+            return .{ .event = event };
+        },
+        .@"request/approval", .@"request/dialog" => {
+            const id = notification.id orelse return error.BadMessage;
+            const request = std.json.parseFromValueLeaky(wire.Request, arena, notification.params, DECODE) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.BadMessage,
+            };
+            return .{ .request = .{ .id = id, .method = method, .request = request } };
+        },
+    }
+}
+
+test "client: decode a reply, an event, an unknown event type and a server request" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqual(null, try decode_message(arena, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}"));
+
+    const event = (try decode_message(arena,
+        \\{"jsonrpc":"2.0","method":"event","params":{"seq":12,"session":"s_1","type":"turn.completed","at":"t","data":{"status":"completed"},"x-ymir/new":1}}
+    )).?;
+    try std.testing.expectEqual(wire.EventType.@"turn.completed", event.event.type);
+    try std.testing.expectEqual(@as(?i64, 12), event.event.seq);
+    const data = try std.json.parseFromValueLeaky(wire.TurnCompletedData, arena, event.event.data, DECODE);
+    try std.testing.expectEqual(wire.TurnStatus.completed, data.status);
+
+    const unknown = (try decode_message(arena,
+        \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"x-ymir/later","at":"t","data":{}}}
+    )).?;
+    try std.testing.expectEqualStrings("x-ymir/later", unknown.unknown);
+
+    const request = (try decode_message(arena,
+        \\{"jsonrpc":"2.0","id":"h_7","method":"request/approval","params":{"request":"r1","session":"s_1","kind":"command","reason":"rm","available_decisions":["once","deny"]}}
+    )).?;
+    try std.testing.expectEqual(wire.ServerMethod.@"request/approval", request.request.method);
+    try std.testing.expectEqual(wire.RequestKind.command, request.request.request.kind);
+    try std.testing.expectEqual(2, request.request.request.available_decisions.len);
+
+    try std.testing.expectError(error.BadMessage, decode_message(arena, "not json"));
+    try std.testing.expectError(error.BadMessage, decode_message(arena,
+        \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"turn.completed","at":"t","data":{},"seq":"x"}}
+    ));
+}

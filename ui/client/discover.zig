@@ -1,0 +1,192 @@
+//! How a client finds the host: the socket of the state folder, or a host it starts. A started
+//! host prints `ready unix:PATH` when its socket listens.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const client_module = @import("client.zig");
+
+const Io = std.Io;
+const Client = client_module.Client;
+
+pub const READY_PREFIX = "ready unix:";
+pub const START_TIMEOUT_MS: u32 = 10_000;
+/// The longest line `wait_line` reads.
+pub const LINE_BYTES_MAX: u32 = 4096;
+/// The lines `wait_line` skips before it gives up.
+pub const LINES_MAX: u32 = 256;
+/// The arguments after `--host`.
+pub const HOST_ARGS_MAX: u32 = 16;
+pub const SERVER_NAME = if (builtin.os.tag == .windows) "ymir-server.exe" else "ymir-server";
+pub const STATE_ENV = "YMIR_STATE_DIR";
+
+pub const WaitLineError = error{ Timeout, Closed, LineTooLong, TooManyLines, ConcurrencyUnavailable, Canceled };
+
+/// The host socket of the state layout: `STATE/run/host/server.sock`. STATE is YMIR_STATE_DIR,
+/// else `~/.ymir` (macOS, Linux) or `%LOCALAPPDATA%\ymir` (Windows).
+pub fn default_socket_path(buffer: []u8, environ_map: *const std.process.Environ.Map) error{ NoStateFolder, NoSpaceLeft }![]const u8 {
+    const separator: u8 = if (builtin.os.tag == .windows) '\\' else '/';
+    if (environ_map.get(STATE_ENV)) |state| {
+        if (state.len > 0) return std.mem.print(buffer, "{s}{c}run{c}host{c}server.sock", .{ state, separator, separator, separator });
+    }
+    if (builtin.os.tag == .windows) {
+        const local = environ_map.get("LOCALAPPDATA") orelse return error.NoStateFolder;
+        if (local.len == 0) return error.NoStateFolder;
+        return std.mem.print(buffer, "{s}\\ymir\\run\\host\\server.sock", .{local});
+    }
+    const home = environ_map.get("HOME") orelse return error.NoStateFolder;
+    if (home.len == 0) return error.NoStateFolder;
+    return std.mem.print(buffer, "{s}/.ymir/run/host/server.sock", .{home});
+}
+
+/// The ymir-server binary next to this program's binary.
+pub fn server_next_to_self(io: Io, buffer: []u8) (std.process.ExecutablePathError || error{NoSpaceLeft})![]const u8 {
+    const length = try std.process.executableDirPath(io, buffer);
+    const separator: u8 = if (builtin.os.tag == .windows) '\\' else '/';
+    const rest = buffer[length..];
+    const tail = try std.mem.print(rest, "{c}{s}", .{ separator, SERVER_NAME });
+    return buffer[0 .. length + tail.len];
+}
+
+/// A host process this client started.
+pub const Host = struct {
+    child: std.process.Child,
+    socket_path_buffer: [client_module.SOCKET_PATH_BYTES_MAX]u8 = undefined,
+    socket_path_len: u8 = 0,
+
+    pub fn socket_path(host: *const Host) []const u8 {
+        return host.socket_path_buffer[0..host.socket_path_len];
+    }
+
+    /// Asks the host to stop (SIGTERM: it ends its runners and exits 0) and waits for it.
+    pub fn stop(host: *Host, io: Io) std.process.Child.WaitError!std.process.Child.Term {
+        if (builtin.os.tag == .windows) {
+            host.child.kill(io);
+            return .{ .unknown = 0 };
+        } else {
+            const pid = host.child.id orelse return .{ .unknown = 0 };
+            std.posix.kill(pid, .TERM) catch |err| switch (err) {
+                error.ProcessNotFound => {},
+                error.PermissionDenied, error.Unexpected => {
+                    host.child.kill(io);
+                    return .{ .unknown = 0 };
+                },
+            };
+            return host.child.wait(io);
+        }
+    }
+};
+
+pub const StartOptions = struct {
+    /// The ymir-server binary.
+    server_path: []const u8,
+    /// The arguments after `--host`.
+    args: []const []const u8 = &.{},
+    /// Null: this process's environment.
+    environ_map: ?*const std.process.Environ.Map = null,
+    /// Null: this process's working folder.
+    cwd: ?[]const u8 = null,
+    timeout_ms: u32 = START_TIMEOUT_MS,
+};
+
+pub const StartError = std.process.SpawnError || WaitLineError || error{ TooManyArgs, SocketPathTooLong };
+
+/// Starts `ymir-server --host ARGS` and waits for its ready line.
+pub fn start_host(io: Io, options: StartOptions) StartError!Host {
+    if (options.args.len > HOST_ARGS_MAX) return error.TooManyArgs;
+    var argv_buffer: [HOST_ARGS_MAX + 2][]const u8 = undefined;
+    argv_buffer[0] = options.server_path;
+    argv_buffer[1] = "--host";
+    @memcpy(argv_buffer[2..][0..options.args.len], options.args);
+    var host: Host = .{ .child = try std.process.spawn(io, .{
+        .argv = argv_buffer[0 .. options.args.len + 2],
+        .environ_map = options.environ_map,
+        .cwd = if (options.cwd) |cwd| .{ .path = cwd } else .inherit,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    }) };
+    errdefer host.child.kill(io);
+    var line_buffer: [LINE_BYTES_MAX]u8 = undefined;
+    const path = try wait_line(io, host.child.stdout.?, READY_PREFIX, &line_buffer, timeout_of(io, options.timeout_ms));
+    if (path.len > host.socket_path_buffer.len) return error.SocketPathTooLong;
+    @memcpy(host.socket_path_buffer[0..path.len], path);
+    host.socket_path_len = @intCast(path.len);
+    // Nothing reads the host's output after the ready line: a later write gets a closed pipe,
+    // never a full one.
+    host.child.stdout.?.close(io);
+    host.child.stdout = null;
+    return host;
+}
+
+/// Connects `client` to the host at `socket_path`; when nothing listens there, starts a host
+/// with `options` and connects to its socket. Returns the started host, or null.
+pub fn connect_or_start(client: *Client, io: Io, socket_path: []const u8, options: StartOptions) (StartError || client_module.ConnectError)!?Host {
+    if (client.connect(socket_path)) {
+        return null;
+    } else |err| switch (err) {
+        error.FileNotFound, error.ConnectionRefused => {},
+        else => |other| return other,
+    }
+    var host = try start_host(io, options);
+    errdefer host.child.kill(io);
+    try client.connect(host.socket_path());
+    return host;
+}
+
+/// Reads lines from `file` until one starts with `prefix`; returns the rest of that line,
+/// in `buffer`.
+pub fn wait_line(io: Io, file: Io.File, prefix: []const u8, buffer: []u8, deadline: Io.Timeout) WaitLineError![]const u8 {
+    var start: usize = 0;
+    var end: usize = 0;
+    var lines: u32 = 0;
+    // Each round takes a line or reads at least one byte into a buffer of fixed size.
+    for (0..buffer.len + LINES_MAX + 1) |_| {
+        if (std.mem.findScalar(u8, buffer[start..end], '\n')) |offset| {
+            const line = std.mem.trimEnd(u8, buffer[start .. start + offset], "\r");
+            start += offset + 1;
+            if (std.mem.startsWith(u8, line, prefix)) return line[prefix.len..];
+            lines += 1;
+            if (lines == LINES_MAX) return error.TooManyLines;
+            continue;
+        }
+        if (start > 0) {
+            @memmove(buffer[0 .. end - start], buffer[start..end]);
+            end -= start;
+            start = 0;
+        }
+        if (end == buffer.len) return error.LineTooLong;
+        var vectors = [1][]u8{buffer[end..]};
+        const result = io.operateTimeout(.{ .file_read_streaming = .{ .file = file, .data = &vectors } }, deadline) catch |err| switch (err) {
+            error.Timeout => return error.Timeout,
+            error.Canceled => return error.Canceled,
+            error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+        };
+        const count = result.file_read_streaming catch return error.Closed;
+        if (count == 0) return error.Closed;
+        end += count;
+    }
+    return error.TooManyLines;
+}
+
+pub fn timeout_of(io: Io, timeout_ms: u32) Io.Timeout {
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
+    return timeout.toDeadline(io);
+}
+
+test "discover: the default socket path follows the state folder" {
+    var environ_map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ_map.deinit();
+    var buffer: [256]u8 = undefined;
+    try std.testing.expectError(error.NoStateFolder, default_socket_path(&buffer, &environ_map));
+    if (builtin.os.tag == .windows) {
+        try environ_map.put("LOCALAPPDATA", "C:\\Users\\u\\AppData\\Local");
+        try std.testing.expectEqualStrings("C:\\Users\\u\\AppData\\Local\\ymir\\run\\host\\server.sock", try default_socket_path(&buffer, &environ_map));
+    } else {
+        try environ_map.put("HOME", "/home/u");
+        try std.testing.expectEqualStrings("/home/u/.ymir/run/host/server.sock", try default_socket_path(&buffer, &environ_map));
+        try environ_map.put(STATE_ENV, "/s");
+        try std.testing.expectEqualStrings("/s/run/host/server.sock", try default_socket_path(&buffer, &environ_map));
+        try environ_map.put(STATE_ENV, "");
+        try std.testing.expectEqualStrings("/home/u/.ymir/run/host/server.sock", try default_socket_path(&buffer, &environ_map));
+    }
+}
