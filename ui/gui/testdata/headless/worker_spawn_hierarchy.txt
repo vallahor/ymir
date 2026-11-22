@@ -1,0 +1,25 @@
+# Actual immediate spawn ids, not inferred names. Explicit reviewer targets the child.
+size 1400 900
+expect-not "Private execution instructions"
+wait "Send a prompt to start"
+click "alpha one"
+wait "Leaf job" 8000
+dump
+# Build is also a top tab. Select its sidebar occurrence.
+expect-indent "Build the doorbell" 2 "Child job" 1 1
+expect-indent "Child job" 1 "Leaf job" 1 1
+expect-indent "Child job" 1 "Check job" 1 1
+# Each row's hit target must retain its worker index after forest reordering.
+click "Leaf job"
+wait "Leaf job"
+click "Child job"
+wait "Child job"
+# Close the opened Leaf tab first. A folded sidebar must not hide an open tab.
+rclick "Leaf job"
+click "=Close tab"
+# The session's workers fold as one unit, including all nested descendants.
+click "7"
+wait-gone "Leaf job"
+click "7"
+wait "Leaf job"
+quit

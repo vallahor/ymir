@@ -1,0 +1,16 @@
+# No plan, no assigned step: the popup is the same fixed card, showing the worker's title, status and task.
+size 1400 900
+density 1
+wait "Supervise the stats" 5000
+wait "=worker: Count" #2 5000
+click "=worker: Count" #2
+wait "planner" 8000
+click "planner"
+wait "Running"
+dump
+expect "Task:"
+expect "No plan: it works from the task above."
+expect-not "P1 ·"
+shot build/headless-shots/worker_plan_task_page.png 290 40 540 330 scale 1
+key Escape
+expect "planner"

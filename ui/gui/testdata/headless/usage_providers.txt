@@ -1,0 +1,16 @@
+# {usage} for a plan without percent windows only (OpenRouter): the app reads its credits and its key's limit from the
+# provider (a local server here, usage_providers.sh) once a session runs one of its models; the row shows the
+# monthly limit as a meter and the credits left as an amount (warn: under $5); the popover names both.
+wait "Send a prompt to start"
+fake-model openrouter x-ai/some-model
+wait "$2.50" 5000
+expect "25%"
+move "$2.50"
+wait "OpenRouter usage"
+expect "Credits left"
+expect "Monthly limit"
+expect "25% used"
+shot build/headless-shots/usage_providers-usage_providers.png 0 700 900 200 scale 1
+move 10 10
+wait-gone "Credits left"
+quit

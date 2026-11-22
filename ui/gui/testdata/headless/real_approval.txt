@@ -1,0 +1,16 @@
+# real --rules testdata/headless/real_approval.rules --text DONE
+# The real agents on the app folder's ymir-server (tools/headless_check.sh: YMIR_HEADLESS_REAL=1, model fake/m on
+# tools/fake_provider with the ARGS of the "# real" line; YMIR_HEADLESS_APP picks the app folder).
+# Approval: in Ask mode the model's write call (real_approval.rules) waits for the user; Approve runs it and the turn ends.
+wait "Send a prompt to start"
+click "Auto · sandbox"
+click "=Ask"
+wait "Ask · sandbox"
+type "make out.txt"
+key enter
+wait "Allow write?" 20000
+click "=Approve"
+wait "=DONE" 20000
+idle 30000
+expect-not "Allow write?"
+expect "=out.txt"

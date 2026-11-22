@@ -1,0 +1,22 @@
+# Stop hands agent's pending steers back to the composer with their images: each "[Image #k]" agent gives back becomes the
+# chip of that steer's own image (it used to stay literal text, with the chip added again at the end).
+include lib/start_turn.txt
+call start_turn "go"
+wait "Working for"
+type "look at "
+drop testdata/headless/dot.png
+key enter
+wait "look at"
+click "=Send now"
+agent-expect prompt 3000 "look at [Image #1]"
+agent {"type":"response","command":"prompt","success":true}
+agent {"type":"queue_update","steering":["look at [Image #1]"],"followUp":[]}
+click "<Square>"
+agent-expect clear_queue
+agent-expect abort
+call end_turn
+wait "dot.png"
+expect-not "[Image #1]"
+key enter
+agent-expect prompt 3000 "look at [Image #1]"
+quit

@@ -1,0 +1,22 @@
+# A menu row the keys lit shows its tooltip as the hovered row does (docs/design/ui-gpui.md wave 5): after the delay,
+# with the pointer away from it; a pointer move gives the menu (and its tooltip) back to the mouse.
+size 1400 900
+wait "Send a prompt to start"
+click "alpha one"
+agent-expect get_messages 3000
+wait-session aaa 3000
+wait 300
+# the open session's … menu: Hide is off (it stays listed); ↑ from End lights it and its reason shows
+click "<Ellipsis>"
+wait "Move to Trash"
+key end up
+expect-not "The session on screen stays listed"
+advance 600
+wait "The session on screen stays listed"
+# ↑ again: Pin has no tooltip
+key up
+advance 600
+expect-not "The session on screen stays listed"
+key esc
+wait-gone "Move to Trash"
+quit

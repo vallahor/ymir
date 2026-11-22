@@ -1,0 +1,38 @@
+# agent failing and agent dying. A refused prompt says why and keeps the text; agent exiting mid-run ends the run, moves the
+# queued rows into the composer (a dead session is dropped or restarted with its rows) and says so; a click on the
+# session in the sidebar starts its agent again, and what was queued is sent from the composer.
+wait "Send a prompt to start"
+wait "alpha one" # the sidebar fixture loads asynchronously
+click "alpha one"
+wait 300
+agent-fail prompt "model overloaded (529)"
+type "first try"
+key enter
+agent-expect prompt
+wait "model overloaded (529)"
+expect "first try"
+key enter
+agent-expect prompt
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"first try"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"first try"}],"timestamp":1761700000000}}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Half an answ"}}
+wait "Working for"
+type "queued later"
+key enter
+wait "Send now"
+agent-exit
+wait "The agent exited"
+expect-not "Working for"
+expect-not "Send now"
+expect "queued later"
+expect-not "Fake Model"
+# the session in the sidebar: its agent starts again, the composer keeps the text
+click "alpha one" #3
+agent-expect get_state
+wait "Fake Model"
+wait "queued later" # the draft binding can arrive after the model label
+expect "queued later"
+key enter
+agent-expect prompt 2000 "queued later"

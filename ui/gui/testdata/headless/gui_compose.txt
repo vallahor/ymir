@@ -1,0 +1,20 @@
+# The composer: a click gives it the keys; typed text, Backspace, the arrows and a selection edit it.
+size 1400 900
+wait "Prompt"
+click "Prompt"
+type "alpha beta"
+wait "alpha beta"
+key backspace
+wait "=alpha bet"
+key left left
+type "X"
+wait "=alpha bXet"
+key shift+home
+key backspace
+wait "=et"
+key cmd+a
+key backspace
+wait-gone "=et"
+# The focused empty composer draws its caret, not the placeholder.
+expect-not "Prompt"
+quit

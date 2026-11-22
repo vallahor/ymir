@@ -1,0 +1,10 @@
+# The sidebar lists the open session; Tab goes from the sidebar to the timeline, then to the composer.
+size 1400 900
+wait "=Sessions"
+expect "s_headless_1"
+expect-order "●" "s_headless_1" "=idle"
+key tab
+key tab
+type "typed after two tabs"
+wait "typed after two tabs"
+quit
