@@ -1,0 +1,209 @@
+//! Black-box tests of a retained row. The reference builds the same children without a view.
+const std = @import("std");
+const context = @import("context.zig");
+const component = @import("component.zig");
+const element = @import("element.zig");
+const renderer = @import("renderer.zig");
+const Testing = @import("testing.zig").Testing;
+const view = @import("view.zig");
+const Context = context.Context;
+const gpa = std.testing.allocator;
+
+const Row = struct {
+    retained: bool = true,
+    top: f32 = 1,
+    generation: u64 = 1,
+    title: []const u8 = "First",
+    builds: u32 = 0,
+    clicks: u32 = 0,
+
+    pub fn run(row: *Row, ctx: *Context) context.Error!void {
+        _ = try component.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+        _ = try element.box_begin(ctx, @src(), .{ .height = .{ .fixed = row.top } });
+        element.box_end(ctx);
+        _ = try component.row_begin(ctx, @src(), .{
+            .width = .{ .fixed = 40 },
+            .height = .{ .fixed = 4 },
+            .fill = .surface,
+            .clip_x = true,
+        });
+        if (!row.retained or try view.begin(ctx, row.generation)) {
+            defer if (row.retained) view.end(ctx);
+            row.builds += 1;
+            _ = try element.label(ctx, @src(), row.title, .{ .tag = "caption" });
+            if (try element.button(ctx, @src(), "Open", .{ .tag = "open" })) row.clicks += 1;
+        }
+        component.row_end(ctx);
+        _ = try element.label(ctx, @src(), "After the row", .{});
+        component.column_end(ctx);
+    }
+};
+
+const Probe = struct {
+    ctx: *Context,
+    screen: Testing,
+
+    fn init(options: context.Options) !Probe {
+        return .{ .ctx = try Context.create(gpa, options), .screen = .init(gpa, .cells(80, 40)) };
+    }
+
+    fn deinit(p: *Probe) void {
+        p.screen.deinit();
+        p.ctx.destroy(gpa);
+    }
+
+    fn frame(p: *Probe, scene: anytype) !void {
+        _ = try renderer.run_frame(p.ctx, &p.screen, scene);
+    }
+};
+
+/// Compare the public geometry while its Clay context is current, not after the other frame.
+fn compare_frame(full: *Probe, full_row: *Row, kept: *Probe, kept_row: *Row) !void {
+    try full.frame(full_row);
+    const expected = try Testing.center_of(full.ctx, "open");
+    try kept.frame(kept_row);
+    try std.testing.expectEqualStrings(full.screen.recorded(), kept.screen.recorded());
+    try std.testing.expectEqual(expected, try Testing.center_of(kept.ctx, "open"));
+    const id = kept.ctx.find_tag("open") orelse return error.MissingTag;
+    try std.testing.expectEqual(1, kept.ctx.tabs.stops.items.len);
+    try std.testing.expectEqual(id, kept.ctx.tabs.stops.items[0].id);
+}
+
+test "ymui view: replay moves commands, tags and tab stops with the row" {
+    var full = try Probe.init(.{});
+    defer full.deinit();
+    var kept = try Probe.init(.{});
+    defer kept.deinit();
+    var full_row: Row = .{ .retained = false };
+    var kept_row: Row = .{};
+    try compare_frame(&full, &full_row, &kept, &kept_row);
+    try compare_frame(&full, &full_row, &kept, &kept_row);
+    const before = try Testing.center_of(kept.ctx, "open");
+    const builds = kept_row.builds;
+    const replays = kept.ctx.views.total.replays;
+    full_row.top += 5;
+    kept_row.top = full_row.top;
+    try compare_frame(&full, &full_row, &kept, &kept_row);
+    try std.testing.expectEqual(builds, kept_row.builds);
+    try std.testing.expectEqual(replays + 1, kept.ctx.views.total.replays);
+    const moved = try Testing.center_of(kept.ctx, "open");
+    try std.testing.expectEqual(before.y + 5, moved.y);
+
+    // Both runs receive the same physical click after the retained button moved.
+    try full.screen.click(moved);
+    try kept.screen.click_tag(kept.ctx, "open");
+    try compare_frame(&full, &full_row, &kept, &kept_row);
+    try std.testing.expectEqual(1, full_row.clicks);
+    try std.testing.expectEqual(1, kept_row.clicks);
+}
+
+test "ymui view: a changed input rebuilds once and replays the new output" {
+    var full = try Probe.init(.{});
+    defer full.deinit();
+    var kept = try Probe.init(.{});
+    defer kept.deinit();
+    var full_row: Row = .{ .retained = false };
+    var kept_row: Row = .{};
+    try compare_frame(&full, &full_row, &kept, &kept_row);
+    try compare_frame(&full, &full_row, &kept, &kept_row);
+    const builds = kept_row.builds;
+    full_row.title = "Second and longer";
+    kept_row.title = full_row.title;
+    kept_row.generation += 1;
+    try compare_frame(&full, &full_row, &kept, &kept_row);
+    try std.testing.expectEqual(builds + 1, kept_row.builds);
+    const replays = kept.ctx.views.total.replays;
+    try compare_frame(&full, &full_row, &kept, &kept_row);
+    try std.testing.expectEqual(replays + 1, kept.ctx.views.total.replays);
+    try std.testing.expectEqual(builds + 1, kept_row.builds);
+}
+
+test "ymui view: compare detects a missed input generation" {
+    var p = try Probe.init(.{ .view_compare = true });
+    defer p.deinit();
+    var row: Row = .{};
+    try p.frame(&row);
+    try p.frame(&row);
+    try std.testing.expect(p.ctx.views.total.compares > 0);
+    try std.testing.expectEqual(0, p.ctx.views.total.mismatches);
+    const compares = p.ctx.views.total.compares;
+    row.title = "Wrong"; // Same length and unchanged generation; the text bytes still matter.
+    try p.frame(&row);
+    try std.testing.expectEqual(compares + 1, p.ctx.views.total.compares);
+    try std.testing.expectEqual(1, p.ctx.views.total.mismatches);
+}
+
+const ManyRows = struct {
+    count: u32,
+
+    pub fn run(scene: ManyRows, ctx: *Context) context.Error!void {
+        for (0..scene.count) |i| {
+            _ = try component.row_begin(ctx, @src(), .{
+                .key = .{ .number = i },
+                .width = .{ .fixed = 3 },
+                .height = .{ .fixed = 1 },
+            });
+            if (try view.begin(ctx, 0)) {
+                defer view.end(ctx);
+                _ = try element.label(ctx, @src(), "x", .{});
+            }
+            component.row_end(ctx);
+        }
+    }
+};
+
+test "ymui view: simultaneous rows fit through VIEWS_MAX only" {
+    var p = try Probe.init(.{});
+    defer p.deinit();
+    try p.frame(ManyRows{ .count = view.VIEWS_MAX });
+    try std.testing.expectError(error.ViewsFull, p.frame(ManyRows{ .count = view.VIEWS_MAX + 1 }));
+}
+
+const Budget = struct {
+    suffix: bool = false,
+    builds: u32 = 0,
+
+    pub fn run(scene: *Budget, ctx: *Context) context.Error!void {
+        _ = try component.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+        _ = try component.row_begin(ctx, @src(), .{
+            .width = .{ .fixed = 40 },
+            .height = .{ .fixed = 1 },
+        });
+        if (try view.begin(ctx, 0)) {
+            defer view.end(ctx);
+            scene.builds += 1;
+            for (0..8) |i| {
+                _ = try element.label(ctx, @src(), "a", .{ .key = .{ .number = i } });
+            }
+        }
+        component.row_end(ctx);
+        if (scene.suffix) {
+            for (0..9) |i| {
+                _ = try element.label(ctx, @src(), "b", .{ .key = .{ .number = i } });
+            }
+        }
+        component.column_end(ctx);
+    }
+};
+
+fn expect_budget(options: context.Options, expected: context.Error) !void {
+    var p = try Probe.init(options);
+    defer p.deinit();
+    var scene: Budget = .{};
+    try p.frame(&scene);
+    try p.frame(&scene);
+    try std.testing.expect(p.ctx.views.total.replays > 0);
+    const builds = scene.builds;
+    // Each group fits alone, but all 17 labels cannot fit a budget of 16.
+    scene.suffix = true;
+    try std.testing.expectError(expected, p.frame(&scene));
+    try std.testing.expectEqual(builds, scene.builds);
+}
+
+test "ymui view: replayed commands share the command budget with immediate siblings" {
+    try expect_budget(.{ .commands_max = 16 }, error.CommandsFull);
+}
+
+test "ymui view: replayed elements share the element budget with immediate siblings" {
+    try expect_budget(.{ .elements_max = 16 }, error.ElementsFull);
+}
