@@ -1,5 +1,7 @@
-//! ymir-tui. For now only the event inspector: `ymir-tui --inspect-events` prints each input
-//! event on its own line, to check what the terminal sends and how the parser reads it.
+//! ymir-tui. For now the checks of the renderer: `--inspect-events` prints each input event on
+//! its own line, to check what the terminal sends and how the parser reads it; `--gallery`
+//! draws the ymui gallery on the terminal; `--bench` draws the gallery off screen at 200 × 60
+//! cells and prints the cost of a frame.
 
 const std = @import("std");
 const tui = @import("tui");
@@ -7,8 +9,12 @@ const ymui = @import("ymui");
 
 pub const panic = std.debug.FullPanic(tui.tty.panic);
 
-const USAGE = "usage: ymir-tui --inspect-events\n";
+const USAGE = "usage: ymir-tui --inspect-events | --gallery | --bench\n";
 const READ_BYTES_MAX = 4096;
+/// The frames of the bench after the first one.
+const BENCH_FRAMES = 200;
+const BENCH_COLS = 200;
+const BENCH_ROWS = 60;
 
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -16,11 +22,92 @@ pub fn main(init: std.process.Init) !u8 {
         try inspect_events(init.gpa, init.io);
         return 0;
     }
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--gallery")) {
+        try gallery(init.gpa, init.io, init.environ_map);
+        return 0;
+    }
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--bench")) {
+        try bench(init.gpa, init.io);
+        return 0;
+    }
     var stderr_buffer: [256]u8 = undefined;
     var stderr = std.Io.File.stderr().writer(init.io, &stderr_buffer);
     try stderr.interface.writeAll(USAGE);
     try stderr.interface.flush();
     return 2;
+}
+
+/// Draw the gallery until Ctrl+C.
+fn gallery(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map) !void {
+    const depth = tui.diff.depth_from_environment(
+        environ.get("NO_COLOR"),
+        environ.get("COLORTERM"),
+        environ.get("TERM"),
+        environ.get("TERM_PROGRAM"),
+    );
+    var renderer: tui.renderer.Renderer = undefined;
+    try renderer.init(gpa, io, 1, 1, .{ .depth = depth });
+    defer renderer.deinit();
+    try renderer.open_terminal(.{});
+    try renderer.probe();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var screen: ymui.gallery.Gallery = .{};
+    try tui.renderer.run(&renderer, ctx, &screen);
+}
+
+/// The cost of a gallery frame at 200 × 60 cells, off screen: the first frame, frames with one
+/// toggle changed, and a frame with no change. Build is the elements and the Clay layout.
+fn bench(gpa: std.mem.Allocator, io: std.Io) !void {
+    var renderer: tui.renderer.Renderer = undefined;
+    try renderer.init(gpa, io, BENCH_COLS, BENCH_ROWS, .{});
+    defer renderer.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var screen: ymui.gallery.Gallery = .{};
+
+    var stdout_buffer: [1024]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
+    const out = &stdout.interface;
+    try out.print("tui bench: gallery {d}x{d} cells, {t} build\n", .{ BENCH_COLS, BENCH_ROWS, @import("builtin").mode });
+
+    const first_ns = try timed_frame(io, ctx, &renderer, &screen);
+    try out.print("first frame: {d} bytes, {d} cells, build {d} us, paint {d} us, diff {d} us\n", .{
+        renderer.last.bytes,
+        renderer.last.cells,
+        (first_ns - renderer.last.paint_ns - renderer.last.diff_ns) / 1000,
+        renderer.last.paint_ns / 1000,
+        renderer.last.diff_ns / 1000,
+    });
+    var bytes: u64 = 0;
+    var build_ns: u64 = 0;
+    var paint_ns: u64 = 0;
+    var diff_ns: u64 = 0;
+    for (0..BENCH_FRAMES) |_| {
+        screen.wrap = !screen.wrap;
+        const total_ns = try timed_frame(io, ctx, &renderer, &screen);
+        bytes += renderer.last.bytes;
+        build_ns += total_ns - renderer.last.paint_ns - renderer.last.diff_ns;
+        paint_ns += renderer.last.paint_ns;
+        diff_ns += renderer.last.diff_ns;
+    }
+    try out.print("one toggle changed, mean of {d}: {d} bytes, build {d} us, paint {d} us, diff {d} us\n", .{
+        BENCH_FRAMES,
+        bytes / BENCH_FRAMES,
+        build_ns / BENCH_FRAMES / 1000,
+        paint_ns / BENCH_FRAMES / 1000,
+        diff_ns / BENCH_FRAMES / 1000,
+    });
+    _ = try timed_frame(io, ctx, &renderer, &screen);
+    try out.print("no change: {d} bytes\n", .{renderer.last.bytes});
+    try out.flush();
+}
+
+fn timed_frame(io: std.Io, ctx: *ymui.Context, renderer: *tui.renderer.Renderer, screen: *ymui.gallery.Gallery) !u64 {
+    const started = std.Io.Timestamp.now(io, .awake);
+    _ = try ymui.renderer.run_frame(ctx, renderer, screen);
+    const ended = std.Io.Timestamp.now(io, .awake);
+    return @intCast(@max(started.durationTo(ended).toNanoseconds(), 0));
 }
 
 /// Print the events until Ctrl+C or q.
