@@ -2,6 +2,19 @@
 //! captures with them. These tests need no display: they check that each golden decodes at
 //! its size, holds a drawn screen (not one flat color) and that scale 2 draws the same screen
 //! with four times the pixels.
+//!
+//! A change of the fonts, the theme or the layout changes the captures, and the smoke run
+//! fails. Then write the goldens again from the repository root (no display is needed), look
+//! at them, and commit them with the change:
+//!
+//!     zig build gui -Dgui
+//!     D=ui/gui/testdata F=$D/app_fixture.json
+//!     for s in 1 2; do
+//!       ./zig-out/bin/ymir --gallery --capture $D/gallery_1280x800_s$s.png --scale $s
+//!       ./zig-out/bin/ymir --fixture $F --capture $D/app_1280x800_s$s.png --scale $s
+//!     done
+//!
+//! The goldens come from macOS on aarch64; another platform can need `--diff --tolerance N`.
 
 const std = @import("std");
 const png = @import("png.zig");
