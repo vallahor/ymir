@@ -11,6 +11,8 @@
 -- yet) and deletes only a root it made. YMIR_HEADLESS_ROOT=DIR names the root; else the run
 -- picks a new /tmp/yhc-N.
 --
+-- YMIR_VIEW_COMPARE=1 compares retained views with immediate output and reports totals.
+--
 -- SKIP: one line per script, `NAME: reason`; `#` lines are comments. Every skipped script needs
 -- a reason.
 --
@@ -55,6 +57,8 @@ local TIMEOUT_S = 180
 local TAIL_LINES = 8
 local POLL_MS = 20
 local READY_MS = 10000
+local VIEW_COMPARE = env.get("YMIR_VIEW_COMPARE") == "1"
+local view_totals = { 0, 0, 0, 0 }
 local REAL = env.get("YMIR_HEADLESS_REAL") == "1"
 local SERVER = absolute(env.get("YMIR_SERVER") or path.join(path.dir(gui), "ymir-server"))
 -- The fixture builders (`tools/headless_fixture.lua`): a script with one starts in its
@@ -164,7 +168,7 @@ end
 local function clean(argv, vars)
   local out = { "env", "-i", "PATH=" .. PATH }
   for _, name in ipairs({ "HOME", "TMPDIR", "YMIR_STATE_DIR", "YMIR_PROVIDER_FAKE_URL",
-    "YMIR_PROVIDER_FAKE_MODELS", "YMIR_MODEL", "YMIR_HEADLESS_REAL" }) do
+    "YMIR_PROVIDER_FAKE_MODELS", "YMIR_MODEL", "YMIR_HEADLESS_REAL", "YMIR_VIEW_COMPARE" }) do
     if vars[name] then out[#out + 1] = name .. "=" .. vars[name] end
   end
   for _, a in ipairs(argv) do out[#out + 1] = a end
@@ -182,6 +186,19 @@ local function tail_of(lines, stderr)
 end
 
 local function finish(job, exit, why)
+  if VIEW_COMPARE then
+    local counts = {}
+    for _, line in ipairs(job.lines) do
+      counts = { line:match("^views: (%d+) builds, (%d+) replays, (%d+) compares, (%d+) mismatches$") }
+      if counts[1] then break end
+    end
+    if counts[1] then
+      for i = 1, 4 do view_totals[i] = view_totals[i] + tonumber(counts[i]) end
+      if tonumber(counts[4]) ~= 0 then exit, why = 1, "view comparison failed" end
+    elseif exit == 0 then
+      exit, why = 1, "no view comparison totals"
+    end
+  end
   if exit == 0 then
     passed = passed + 1
     print("ok   " .. job.name)
@@ -237,6 +254,7 @@ local function build_fixture(job, index, vars)
 end
 
 local function start(job, index, vars, work)
+  if VIEW_COMPARE then vars.YMIR_VIEW_COMPARE = "1" end
   local argv = { "nice", "-n", "10", gui, "--headless", job.file }
   if job.fixture then
     argv[#argv + 1] = "--fixture"
@@ -389,5 +407,8 @@ if not ok then
 end
 for _, h in ipairs(handles) do h:kill() end
 if root then fs.remove_tree(root) end
+if VIEW_COMPARE then
+  print(("views: %d builds, %d replays, %d compares, %d mismatches"):format(table.unpack(view_totals)))
+end
 print(("headless: %d passed, %d failed, %d skipped"):format(passed, failed, skipped))
 os.exit(failed == 0 and 0 or 1)
