@@ -786,6 +786,12 @@ fn grep_skips(io: Io, path: []const u8) bool {
     return has_nul(probe[0..length]);
 }
 
+/// The project's files under `root` from the first backend that lists them, else from the walk,
+/// with the ignore rules and at most WALK_FILES_MAX of them: the grammar census reads them.
+pub fn listed_files(arena: std.mem.Allocator, io: Io, search: Search, root: []const u8) backends.Error!Walk {
+    return search_files(arena, io, search, root, root, .list);
+}
+
 /// A client's file finder: at most `limit` files under `root`, best first for `query`.
 pub const Ranked = struct { paths: []const []const u8, backend: backends.Backend };
 

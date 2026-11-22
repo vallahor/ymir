@@ -10,6 +10,7 @@ const grammars = @import("grammars.zig");
 const ts = @import("ts.zig");
 const tree_finder = @import("tree_finder.zig");
 const installer = @import("installer.zig");
+const census = @import("census.zig");
 const finder_module = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 
@@ -179,6 +180,7 @@ const FakeNetwork = struct {
             .{ "/src/tree_sitter/alloc.h", @embedFile("testdata/json/src/tree_sitter/alloc.h") },
             .{ "/src/tree_sitter/array.h", @embedFile("testdata/json/src/tree_sitter/array.h") },
             .{ "/LICENSE", @embedFile("testdata/json/LICENSE") },
+            .{ "/queries/highlights.scm", @embedFile("testdata/json/queries/highlights.scm") },
         };
         for (files) |file| {
             if (std.mem.endsWith(u8, url, file[0])) return file[1];
@@ -407,6 +409,49 @@ test "syntax store: only an installed grammar with an outline query counts as in
     try testing.expectEqual(@as(u32, 0), network.fetches);
     // No grammar at all: no.
     try testing.expect(!fixture.store.has_installed("odin"));
+}
+
+test "syntax census: the status of each language: built in, installed, a user grammar, missing, unknown" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var network: FakeNetwork = .{};
+    defer network.deinit();
+    var compiler: FakeCompiler = .{ .mode = .none };
+    var fixture: StoreFixture = undefined;
+    try fixture.init_with(arena, network.network(), compiler.compiler(), false);
+    defer fixture.deinit();
+    // The json library is in the store; the user brings an odin grammar with its own query.
+    const library = try std.fs.path.join(arena, &.{ fixture.root, "json", grammars.DOWNLOADS.get(.json).rev, installer.library_name(builtin.os.tag) });
+    try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(library).?);
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = library, .data = "" });
+    const local = try std.fs.path.join(arena, &.{ fixture.root, "odin", "local" });
+    try Io.Dir.cwd().createDirPath(testing.io, try std.fs.path.join(arena, &.{ local, "queries" }));
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ local, "meta.json" }), .data = "{\"extensions\":[\"odin\"]}" });
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ local, "queries", "outline.scm" }), .data = "" });
+    // The store reads the user grammars at its start.
+    fixture.store.deinit();
+    try fixture.store.init(.{ .gpa = testing.allocator, .io = testing.io, .root = fixture.root, .network = network.network(), .compiler = compiler.compiler() });
+    const counted = try census.count(arena, &.{ "a.zig", "b.json", "c.json", "d.c", "e.h", "f.odin", "g.md" });
+    census.classify(counted.languages, &fixture.store);
+    const expected = [_]struct { []const u8, census.Status, u32 }{
+        .{ "c", .missing, 2 },
+        .{ "json", .installed, 2 },
+        .{ "zig", .builtin, 1 },
+        .{ "md", .unknown, 1 },
+        .{ "odin", .installed, 1 },
+    };
+    try testing.expectEqual(expected.len, counted.languages.len);
+    for (expected) |want| {
+        const language = for (counted.languages) |language| {
+            if (std.mem.eql(u8, language.name, want[0])) break language;
+        } else return error.TestExpectedLanguage;
+        try testing.expectEqual(want[1], language.status);
+        try testing.expectEqual(want[2], language.files);
+    }
+    // Nothing was fetched or compiled to tell.
+    try testing.expectEqual(@as(u32, 0), network.fetches);
+    try testing.expect(census.has_missing(counted.languages));
 }
 
 test "syntax store: no compiler gives one line and the line finder" {

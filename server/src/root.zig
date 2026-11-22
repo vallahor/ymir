@@ -243,6 +243,7 @@ test {
     _ = @import("syntax/grammars.zig");
     _ = @import("syntax/tree_finder.zig");
     _ = @import("syntax/installer.zig");
+    _ = @import("syntax/census.zig");
     _ = @import("syntax/install_tools.zig");
     _ = @import("syntax/syntax_test.zig");
     _ = @import("scout/store.zig");

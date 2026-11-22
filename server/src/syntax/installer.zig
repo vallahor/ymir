@@ -509,8 +509,9 @@ pub const Store = struct {
         return store.open(scratch, slot, library_path, diagnostics);
     }
 
-    /// A pinned grammar: `<root>/<id>/<rev>/` holds its files and its library. A missing library
-    /// is installed in five steps: 1. every file is fetched into `<rev>.download`; 2. each file
+    /// A pinned grammar: `<root>/<id>/<rev>/` holds its files, its queries (`queries/*.scm`) and
+    /// its library. A missing library is installed in five steps: 1. every file and query is
+    /// fetched into `<rev>.download`; 2. each file
     /// is checked against its sha256 and only then copied into `<rev>.tmp`; 3. the compiler
     /// builds the library in `<rev>.tmp`, the one folder it may write; 4. the outline query is
     /// checked against the built parser; 5. `<rev>.tmp` is renamed to `<rev>`, the store index
@@ -530,8 +531,9 @@ pub const Store = struct {
         store.remove_tree(temporary);
         defer store.remove_tree(download);
         defer store.remove_tree(temporary);
-        // 1. Fetch.
-        for (entry.files) |file| {
+        const lists = [_][]const grammars.PinnedFile{ entry.files, entry.queries };
+        // 1. Fetch the sources and the queries.
+        for (lists) |list| for (list) |file| {
             const url = try std.fmt.allocPrint(scratch, "https://raw.githubusercontent.com/{s}/{s}/{s}", .{ entry.repo, entry.rev, file.path });
             const path = try std.fs.path.join(scratch, &.{ download, file.path });
             if (std.fs.path.dirname(path)) |parent| cwd.createDirPath(store.io, parent) catch |err|
@@ -541,9 +543,9 @@ pub const Store = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Refused, error.NotRun, error.Failed => return failure(diagnostics, file.path, tool.line, error.DownloadFailed),
             };
-        }
+        };
         // 2. Check the sha256 of each file.
-        for (entry.files) |file| {
+        for (lists) |list| for (list) |file| {
             const from = try std.fs.path.join(scratch, &.{ download, file.path });
             const data = cwd.readFileAlloc(store.io, from, scratch, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -552,7 +554,7 @@ pub const Store = struct {
             if (!sha256_matches(data, file.sha256)) return failure(diagnostics, file.path, "", error.HashMismatch);
             const path = try std.fs.path.join(scratch, &.{ temporary, file.path });
             store.write(path, data) catch |err| return failure(diagnostics, path, @errorName(err), error.WriteFailed);
-        }
+        };
         // 3. Compile.
         const source = try std.fs.path.join(scratch, &.{ temporary, "src" });
         const temporary_library = try std.fs.path.join(scratch, &.{ temporary, library_name(store.os) });

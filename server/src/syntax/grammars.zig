@@ -80,6 +80,11 @@ pub const DownloadEntry = struct {
     extensions: []const []const u8,
     /// The sources (`src/*.c` are compiled), their headers and the licence.
     files: []const PinnedFile,
+    /// The grammar's own queries (`queries/*.scm`): the highlight query and the tags and locals
+    /// queries the harness reads. They install next to the library, in `<rev>/queries/`.
+    queries: []const PinnedFile,
+    /// The bytes of `files` and `queries` together: the size a client shows before an install.
+    bytes: u32,
 };
 
 const PARSER_H = "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2";
@@ -100,6 +105,11 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
             .{ .path = "src/tree_sitter/array.h", .sha256 = "31e60a1bff6f715afacce03b5b70efe42b58371b4f9595dd4af52a577ff9608c" },
             .{ .path = "LICENSE", .sha256 = MIT },
         },
+        .queries = &.{
+            .{ .path = "queries/highlights.scm", .sha256 = "3378d854dda695b2b282b9468247524ed4271ef74af691033d2e36883379409c" },
+            .{ .path = "queries/tags.scm", .sha256 = "774ca67cfe23b0e0d1d3a4f01788049a822beb1311feee72b20a595a37be1e28" },
+        },
+        .bytes = 3_896_777,
     },
     .python = .{
         .repo = "tree-sitter/tree-sitter-python",
@@ -115,6 +125,11 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
             .{ .path = "src/tree_sitter/array.h", .sha256 = "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94" },
             .{ .path = "LICENSE", .sha256 = "d724405ce238a22c0d35769c5a36b386ad5958192efe8bbb304fb2896254575f" },
         },
+        .queries = &.{
+            .{ .path = "queries/highlights.scm", .sha256 = "a6708f209381618e2b398972c8f1ccd892f0c064eab35a2a3f911c3e22e79a7e" },
+            .{ .path = "queries/tags.scm", .sha256 = "d0f3e577878167bfabc30e526e497bce58d1699b9bcabf8ab3a50698efb5ca3e" },
+        },
+        .bytes = 3_477_543,
     },
     .javascript = .{
         .repo = "tree-sitter/tree-sitter-javascript",
@@ -130,6 +145,12 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
             .{ .path = "src/tree_sitter/array.h", .sha256 = "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94" },
             .{ .path = "LICENSE", .sha256 = MIT },
         },
+        .queries = &.{
+            .{ .path = "queries/highlights.scm", .sha256 = "d3630ae6dc9b2b27b230b5f8bb92b05cd491fb12bff353dae62a0a6d780461ee" },
+            .{ .path = "queries/locals.scm", .sha256 = "c1dd2cfa1400d397fa974208fc9edfe817be4a3c8b42bb99af5c8d193b1bb753" },
+            .{ .path = "queries/tags.scm", .sha256 = "6ef988cce5a428a15b5460e3ee96f1478705f965fc6e848a91a18bfa6c6f0212" },
+        },
+        .bytes = 2_891_923,
     },
     .json = .{
         .repo = "tree-sitter/tree-sitter-json",
@@ -144,6 +165,10 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
             .{ .path = "src/tree_sitter/array.h", .sha256 = "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1" },
             .{ .path = "LICENSE", .sha256 = MIT },
         },
+        .queries = &.{
+            .{ .path = "queries/highlights.scm", .sha256 = "0511524465b56aed122580792254e68b6abbbfde7119f1d02b135acbe278233f" },
+        },
+        .bytes = 47_396,
     },
 });
 
@@ -178,23 +203,40 @@ pub fn extension_of(path: []const u8) []const u8 {
     return base[dot + 1 ..];
 }
 
-fn has_extension(extensions: []const []const u8, extension: []const u8) bool {
-    for (extensions) |candidate| {
-        if (std.ascii.eqlIgnoreCase(candidate, extension)) return true;
-    }
-    return false;
-}
+/// The longest extension a grammar reads; a longer one is no grammar's.
+pub const EXTENSION_BYTES_MAX = 16;
 
-/// The known grammar that reads a file with this extension, or null.
+/// The one table from a file extension (lower case) to its grammar, built from the extensions
+/// of BUILTINS and DOWNLOADS: the tools and the project census read the same map.
+const BY_EXTENSION = blk: {
+    var count: usize = 0;
+    for (std.enums.values(Builtin)) |builtin| count += BUILTINS.get(builtin).extensions.len;
+    for (std.enums.values(Download)) |download| count += DOWNLOADS.get(download).extensions.len;
+    var pairs: [count]struct { []const u8, Known } = undefined;
+    var index: usize = 0;
+    for (std.enums.values(Builtin)) |builtin| {
+        for (BUILTINS.get(builtin).extensions) |extension| {
+            pairs[index] = .{ extension, .{ .builtin = builtin } };
+            index += 1;
+        }
+    }
+    for (std.enums.values(Download)) |download| {
+        for (DOWNLOADS.get(download).extensions) |extension| {
+            pairs[index] = .{ extension, .{ .download = download } };
+            index += 1;
+        }
+    }
+    for (pairs) |pair| {
+        if (pair[0].len > EXTENSION_BYTES_MAX) @compileError("extension too long: " ++ pair[0]);
+    }
+    break :blk std.StaticStringMap(Known).initComptime(pairs);
+};
+
+/// The known grammar that reads a file with this extension (any case), or null.
 pub fn known_of_extension(extension: []const u8) ?Known {
-    if (extension.len == 0) return null;
-    inline for (comptime std.enums.values(Builtin)) |builtin| {
-        if (has_extension(BUILTINS.get(builtin).extensions, extension)) return .{ .builtin = builtin };
-    }
-    inline for (comptime std.enums.values(Download)) |download| {
-        if (has_extension(DOWNLOADS.get(download).extensions, extension)) return .{ .download = download };
-    }
-    return null;
+    if (extension.len == 0 or extension.len > EXTENSION_BYTES_MAX) return null;
+    var buffer: [EXTENSION_BYTES_MAX]u8 = undefined;
+    return BY_EXTENSION.get(std.ascii.lowerString(&buffer, extension));
 }
 
 pub fn extensions_of(known: Known) []const []const u8 {
@@ -244,6 +286,16 @@ test "syntax grammars: ids, extensions and node kinds" {
     try testing.expectEqual(Known{ .builtin = .rust }, known_of_extension("rs").?);
     try testing.expectEqual(Known{ .download = .python }, known_of_extension("py").?);
     try testing.expectEqual(@as(?Known, null), known_of_extension("odin"));
+    try testing.expectEqual(Known{ .download = .c }, known_of_extension("H").?);
+    try testing.expectEqual(@as(?Known, null), known_of_extension("a_very_long_extension_name"));
+    // Each extension of a grammar maps back to it.
+    for (std.enums.values(Builtin)) |builtin| {
+        for (BUILTINS.get(builtin).extensions) |extension| try testing.expectEqual(Known{ .builtin = builtin }, known_of_extension(extension).?);
+    }
+    for (std.enums.values(Download)) |download| {
+        for (DOWNLOADS.get(download).extensions) |extension| try testing.expectEqual(Known{ .download = download }, known_of_extension(extension).?);
+        try testing.expect(DOWNLOADS.get(download).queries.len > 0);
+    }
     try testing.expectEqual(Known{ .builtin = .csharp }, known_of_id("csharp").?);
     try testing.expectEqualStrings("rs", extension_of("src/a.b/main.rs"));
     try testing.expectEqualStrings("", extension_of("src/a.b/Makefile"));
