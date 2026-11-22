@@ -119,8 +119,16 @@ pub const MANIFEST = [_]ManifestEntry{
     .{ .package = "tree_sitter", .path = "src/lib.c", .sha256 = "a9830f5a1e72db564afef45f690510cf0aa751075ed855789e26c9f25f087b80" },
     .{ .package = "grammar_lua", .path = "src/parser.c", .sha256 = "933206d96a78f7785c13b2600182f1527dcd755c200b1271bb5bc4d8da4b17b3" },
     .{ .package = "grammar_lua", .path = "src/scanner.c", .sha256 = "35bbd630b5a7421d46d2e91185eeea09bf78565d44cb676b63ca20d0f1b54bbd" },
-    .{ .package = "grammar_odin", .path = "src/parser.c", .sha256 = "f868d2f5d30ce78764b9476a76f07be4d425cb2ac9740c7bde84501281adc332" },
-    .{ .package = "grammar_odin", .path = "src/scanner.c", .sha256 = "e342d07d3e35c3865a6bda0587f3a3b46a7b2411fd93cbee01dc40ab7631c93b" },
+    .{
+        .package = "grammar_odin",
+        .path = "src/parser.c",
+        .sha256 = "f868d2f5d30ce78764b9476a76f07be4d425cb2ac9740c7bde84501281adc332",
+    },
+    .{
+        .package = "grammar_odin",
+        .path = "src/scanner.c",
+        .sha256 = "e342d07d3e35c3865a6bda0587f3a3b46a7b2411fd93cbee01dc40ab7631c93b",
+    },
     .{ .package = "grammar_go", .path = "src/parser.c", .sha256 = "3dbf6ed1238b5dfcf2be4d2f2d4cb27a14d34f34d7784eccccbfd532fd4a6d85" },
     .{ .package = "grammar_rust", .path = "src/parser.c", .sha256 = "9602518f9e57919910bf0e777e52f6bfc9325d4c182e998bdb4efd5682b76e4a" },
     .{ .package = "grammar_rust", .path = "src/scanner.c", .sha256 = "9609a2f92dbb7c32bc056fd8fb94e5478428f04496696aa08b048a9b66caf283" },

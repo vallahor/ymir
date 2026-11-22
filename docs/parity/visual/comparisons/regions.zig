@@ -8,10 +8,21 @@ const Allocator = std.mem.Allocator;
 const ROOT = "docs/parity/visual/";
 const OUTPUT = ROOT ++ "comparisons/regions";
 const TIMELINE_OUTPUT = ROOT ++ "comparisons/timeline-9ccb58b";
-const Pin = struct { revision: []const u8, frame_hash: []const u8, trace_hash: []const u8, replay_hash: []const u8, static_hash: []const u8 };
+const Pin = struct {
+    revision: []const u8,
+    frame_hash: []const u8,
+    trace_hash: []const u8,
+    replay_hash: []const u8,
+    static_hash: []const u8,
+};
 const Anchor = struct { name: []const u8, draw: u16, trace: []const u16 };
 const Region = struct { name: []const u8, window: [4]u32, anchors: []const Anchor };
-const Spec = struct { reference_hash: []const u8, draw_hash: []const u8, pins: []const Pin, regions: []const Region };
+const Spec = struct {
+    reference_hash: []const u8,
+    draw_hash: []const u8,
+    pins: []const Pin,
+    regions: []const Region,
+};
 const Rect = [4]f32;
 const Color = [4]u8;
 const EXPECTED: Color = .{ 88, 220, 222, 255 };
@@ -20,7 +31,13 @@ const INK: Color = .{ 221, 231, 243, 255 };
 const PX = 48;
 const PY = 56;
 
-fn pinned_bytes(gpa: Allocator, io: std.Io, path: []const u8, hash: []const u8, limit: usize) ![]u8 {
+fn pinned_bytes(
+    gpa: Allocator,
+    io: std.Io,
+    path: []const u8,
+    hash: []const u8,
+    limit: usize,
+) ![]u8 {
     const bytes = try Dir.cwd().readFileAlloc(io, path, gpa, .limited(limit));
     errdefer gpa.free(bytes);
     var digest: [32]u8 = undefined;
@@ -75,10 +92,24 @@ fn read_rect(line: []const u8, side: Side) !Rect {
         },
         .trace => {
             const kind = fields.next() orelse return error.ShortRecord;
-            if (!std.mem.eql(u8, kind, "text") and !std.mem.eql(u8, kind, "rectangle")) return error.NotDrawCommand;
-            const point = std.mem.cutScalar(u8, fields.next() orelse return error.ShortRecord, ',') orelse return error.BadPoint;
-            const size = std.mem.cutScalar(u8, fields.next() orelse return error.ShortRecord, 'x') orelse return error.BadSize;
-            r = .{ try std.fmt.parseFloat(f32, point[0]), try std.fmt.parseFloat(f32, point[1]), try std.fmt.parseFloat(f32, size[0]), try std.fmt.parseFloat(f32, size[1]) };
+            if (!std.mem.eql(u8, kind, "text") and !std.mem.eql(u8, kind, "rectangle"))
+                return error.NotDrawCommand;
+            const point = std.mem.cutScalar(
+                u8,
+                fields.next() orelse return error.ShortRecord,
+                ',',
+            ) orelse return error.BadPoint;
+            const size = std.mem.cutScalar(
+                u8,
+                fields.next() orelse return error.ShortRecord,
+                'x',
+            ) orelse return error.BadSize;
+            r = .{
+                try std.fmt.parseFloat(f32, point[0]),
+                try std.fmt.parseFloat(f32, point[1]),
+                try std.fmt.parseFloat(f32, size[0]),
+                try std.fmt.parseFloat(f32, size[1]),
+            };
         },
     }
     return r;
@@ -90,7 +121,9 @@ fn outline(image: Image, win: [4]u32, rect: Rect, side: Side) !void {
     const bottom: i32 = @intFromFloat(@round((rect[1] + rect[3]) * 2));
     const ox: i32 = @intCast(win[0] * 2);
     const oy: i32 = @intCast(win[1] * 2);
-    if (x < ox or y < oy or right > ox + @as(i32, @intCast(win[2] * 2)) or bottom > oy + @as(i32, @intCast(win[3] * 2))) return error.OutsideCrop;
+    if (x < ox or y < oy or right > ox + @as(i32, @intCast(win[2] * 2)) or
+        bottom > oy + @as(i32, @intCast(win[3] * 2)))
+        return error.OutsideCrop;
     const l: u32 = @intCast(x - ox + PX);
     const t: u32 = @intCast(y - oy + PY);
     const r: u32 = @intCast(right - ox + PX);
@@ -105,12 +138,24 @@ fn outline(image: Image, win: [4]u32, rect: Rect, side: Side) !void {
         paint.block(image, r - 2, @intCast(j), 2, 1, color);
     };
 }
-fn diagram(gpa: Allocator, region: Region, pin_index: usize, sha: []const u8, draw: []const u8, trace: []const u8, evidence: *std.Io.Writer) !Image {
+fn diagram(
+    gpa: Allocator,
+    region: Region,
+    pin_index: usize,
+    sha: []const u8,
+    draw: []const u8,
+    trace: []const u8,
+    evidence: *std.Io.Writer,
+) !Image {
     const win = region.window;
     const w = win[2] * 2;
     const h = win[3] * 2;
     const base = PY + h + 16;
-    const image = try Image.init(gpa, @max(670, PX + w + 24), base + 45 + @as(u32, @intCast(region.anchors.len)) * 17);
+    const image = try Image.init(
+        gpa,
+        @max(670, PX + w + 24),
+        base + 45 + @as(u32, @intCast(region.anchors.len)) * 17,
+    );
     errdefer {
         var owned = image;
         owned.deinit(gpa);
@@ -137,19 +182,31 @@ fn diagram(gpa: Allocator, region: Region, pin_index: usize, sha: []const u8, dr
     for ([_]Side{ .draw, .trace }, 0..) |side, k| {
         const col = @as(u32, @intCast(k)) * 175 + 315;
         const color = if (side == .draw) EXPECTED else ACTUAL;
-        paint.label(image, col, base, if (side == .draw) "SOLID DRAW LINE" else "DASH TRACE LINE", color);
+        paint.label(
+            image,
+            col,
+            base,
+            if (side == .draw) "SOLID DRAW LINE" else "DASH TRACE LINE",
+            color,
+        );
         for (region.anchors, 0..) |anchor, i| {
             const y = base + 21 + @as(u32, @intCast(i)) * 17;
             if (side == .draw) paint.label(image, PX, y, anchor.name, INK);
             const number = if (side == .draw) anchor.draw else anchor.trace[pin_index];
             if (number == 0) {
                 paint.label(image, col, y, "NO BOUND", color);
-                try evidence.print("{s}\t{s}\t{t}\t-\tNO BOUND\n", .{ region.name, anchor.name, side });
+                try evidence.print(
+                    "{s}\t{s}\t{t}\t-\tNO BOUND\n",
+                    .{ region.name, anchor.name, side },
+                );
             } else {
                 const line = try source_line(if (side == .draw) draw else trace, number);
                 try outline(image, win, try read_rect(line, side), side);
                 paint.label(image, col, y, try std.mem.print(&buf, "{d}", .{number}), color);
-                try evidence.print("{s}\t{s}\t{t}\t{d}\t{s}\n", .{ region.name, anchor.name, side, number, line });
+                try evidence.print(
+                    "{s}\t{s}\t{t}\t{d}\t{s}\n",
+                    .{ region.name, anchor.name, side, number, line },
+                );
             }
         }
     }
@@ -166,7 +223,12 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
     const cwd = Dir.cwd();
-    const bytes = try cwd.readFileAlloc(io, try std.fs.path.join(arena, &.{ output, "anchors.json" }), arena, .limited(128 << 10));
+    const bytes = try cwd.readFileAlloc(
+        io,
+        try std.fs.path.join(arena, &.{ output, "anchors.json" }),
+        arena,
+        .limited(128 << 10),
+    );
     const spec = try std.json.parseFromSliceLeaky(Spec, arena, bytes, .{});
     if (timeline) {
         if (spec.pins.len != 1 or spec.regions.len != 4 or
@@ -184,22 +246,52 @@ pub fn main(init: std.process.Init) !void {
     for (spec.pins, 0..) |pin, i| {
         const external = roots.len == 2 and (timeline or i == 1 or i == 2);
         const matched = if (external) roots[0] else ROOT ++ "matched";
-        const trace = try pinned_bytes(arena, io, try std.fs.path.join(arena, &.{ matched, pin.revision, "trace.txt" }), pin.trace_hash, 1 << 20);
-        var actual = try frame(gpa, io, try std.fs.path.join(arena, &.{ matched, pin.revision, "frame.png" }), pin.frame_hash);
+        const trace = try pinned_bytes(
+            arena,
+            io,
+            try std.fs.path.join(arena, &.{ matched, pin.revision, "trace.txt" }),
+            pin.trace_hash,
+            1 << 20,
+        );
+        var actual = try frame(
+            gpa,
+            io,
+            try std.fs.path.join(arena, &.{ matched, pin.revision, "frame.png" }),
+            pin.frame_hash,
+        );
         defer actual.deinit(gpa);
         const candidates = if (external) roots[1] else ROOT ++ "candidates";
-        var replay = try frame(gpa, io, try std.fs.path.join(arena, &.{ candidates, pin.revision, "frame.png" }), pin.replay_hash);
+        var replay = try frame(
+            gpa,
+            io,
+            try std.fs.path.join(arena, &.{ candidates, pin.revision, "frame.png" }),
+            pin.replay_hash,
+        );
         defer replay.deinit(gpa);
-        var snapshot = try frame(gpa, io, try std.fs.path.join(arena, &.{ candidates, pin.revision, "snapshot.png" }), pin.static_hash);
+        var snapshot = try frame(
+            gpa,
+            io,
+            try std.fs.path.join(arena, &.{ candidates, pin.revision, "snapshot.png" }),
+            pin.static_hash,
+        );
         defer snapshot.deinit(gpa);
         var evidence: std.Io.Writer.Allocating = .init(arena);
-        try evidence.writer.writeAll("region\tlandmark\tsource\tline\tverbatim draw command (logical points)\n");
+        try evidence.writer.writeAll(
+            "region\tlandmark\tsource\tline\tverbatim draw command (logical points)\n",
+        );
         for (spec.regions) |region| {
             const dir = try arena.print("{s}/{s}", .{ region.name, pin.revision });
             try out.createDirPath(io, dir);
             var left = try crop(gpa, reference, region.window);
             defer left.deinit(gpa);
-            if (i == 0) try paint.save(gpa, io, out, try arena.print("{s}/reference.png", .{region.name}), left, &sums.writer);
+            if (i == 0) try paint.save(
+                gpa,
+                io,
+                out,
+                try arena.print("{s}/reference.png", .{region.name}),
+                left,
+                &sums.writer,
+            );
             var right = try crop(gpa, actual, region.window);
             defer right.deinit(gpa);
             var both = try pair(gpa, left, right);
@@ -210,8 +302,17 @@ pub fn main(init: std.process.Init) !void {
             defer replay_crop.deinit(gpa);
             var static_crop = try crop(gpa, snapshot, region.window);
             defer static_crop.deinit(gpa);
-            inline for (.{ right, both, geometry, replay_crop, static_crop }, .{ "crop", "pair", "geometry", "replay", "static" }) |image, name| {
-                try paint.save(gpa, io, out, try arena.print("{s}/{s}.png", .{ dir, name }), image, &sums.writer);
+            inline for (.{ right, both, geometry, replay_crop, static_crop }, .{
+                "crop", "pair", "geometry", "replay", "static",
+            }) |image, name| {
+                try paint.save(
+                    gpa,
+                    io,
+                    out,
+                    try arena.print("{s}/{s}.png", .{ dir, name }),
+                    image,
+                    &sums.writer,
+                );
             }
         }
         const name = try arena.print("{s}.tsv", .{pin.revision});

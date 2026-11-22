@@ -126,7 +126,12 @@ const PatchTool = enum { edit, write };
 /// The status of a record of `x-ymir/nested`.
 const NestedStatus = enum { ok, @"error" };
 
+pub const ToolVerb = enum { read, edit, write, bash, list, shell_list, codemode, other };
+
 pub const Tool = struct {
+    verb: ToolVerb = .other,
+    retained: u32 = 0,
+    subject: Span = .{},
     /// The agent's id of the call; a script's call is `<parent call id>/<n>`.
     call_id: Span = .{},
     block: Span = .{},
@@ -173,6 +178,7 @@ pub const Row = struct {
     /// The item id; the request id for a request row.
     id: Span,
     turn: Span = .{},
+    at_s: ?i64 = null,
     kind: wire.ItemKind,
     state: State,
     /// The tool, the command, the path, the sender, the notice code, the reference, the
@@ -225,6 +231,7 @@ pub const RowView = struct {
     index: u32,
     id: []const u8,
     turn: []const u8,
+    at_s: ?i64 = null,
     kind: wire.ItemKind,
     state: State,
     title: []const u8,
@@ -232,6 +239,7 @@ pub const RowView = struct {
     extra: []const u8,
     /// A tool row's block (`Tool.block`); empty for other rows.
     block: []const u8,
+    subject: []const u8 = "",
     /// A tool row's patch (`Tool.patch`); empty for other rows.
     patch: []const u8,
     detail: Detail,
@@ -370,11 +378,13 @@ pub const Timeline = struct {
             .index = index,
             .id = timeline.text(data.id),
             .turn = timeline.text(data.turn),
+            .at_s = data.at_s,
             .kind = data.kind,
             .state = data.state,
             .title = timeline.text(data.title),
             .body = timeline.text(data.body),
             .extra = timeline.text(data.extra),
+            .subject = if (data.detail == .tool) timeline.text(data.detail.tool.subject) else "",
             .block = if (data.detail == .tool) timeline.text(data.detail.tool.block) else "",
             .patch = if (data.detail == .tool) timeline.text(data.detail.tool.patch) else "",
             .detail = data.detail,
@@ -483,6 +493,7 @@ pub const Timeline = struct {
         var data = timeline.rows.get(index);
         try timeline.set(&data.turn, item.turn orelse "");
         data.kind = item.kind;
+        data.at_s = @import("time.zig").epoch_seconds(item.at);
         data.state = state_of(item.status);
         const detail_old = data.detail;
         // The code spans of each text; null: none.
@@ -510,6 +521,33 @@ pub const Timeline = struct {
                 try timeline.set(&data.extra, args);
                 if (fields.@"x-ymir/pending" and item.status == .running) data.state = .pending;
                 var tool: Tool = if (detail_old == .tool) detail_old.tool else .{};
+                tool.verb = std.meta.stringToEnum(ToolVerb, fields.tool) orelse .other;
+                tool.retained = 0;
+                const nested = fields.@"x-ymir/nested";
+                if (nested == .object) {
+                    if (nested.object.get("calls")) |calls| {
+                        if (calls == .array) {
+                            const count = @min(calls.array.items.len, std.math.maxInt(u32));
+                            tool.retained = @intCast(count);
+                        }
+                    }
+                }
+                var subject: []const u8 = "";
+                if (fields.args == .object) {
+                    const object = fields.args.object;
+                    subject = switch (tool.verb) {
+                        .read, .edit, .write, .list => string_field(object, "path") orelse "",
+                        .bash, .shell_list => string_field(object, "command") orelse "",
+                        .codemode => string_field(object, "code") orelse "",
+                        .other => "",
+                    };
+                    if (tool.verb == .bash) {
+                        const end = std.mem.findAny(u8, subject, " \t") orelse subject.len;
+                        const shell_verb = std.meta.stringToEnum(enum { ls }, subject[0..end]);
+                        if (shell_verb != null) tool.verb = .shell_list;
+                    }
+                }
+                try timeline.set(&tool.subject, subject);
                 try timeline.set(&tool.call_id, fields.@"x-ymir/call_id");
                 var starts: PatchStarts = @splat(NOT_SHOWN);
                 const patch = try tool_patch(scratch, fields, &starts);
@@ -594,6 +632,7 @@ pub const Timeline = struct {
             _ = try timeline.set_code(data.code.getPtr(target), found.get(target) orelse &.{});
         }
         if (detail_old == .tool and data.detail != .tool) {
+            timeline.drop(detail_old.tool.subject);
             timeline.drop(detail_old.tool.call_id);
             timeline.drop(detail_old.tool.block);
             timeline.drop(detail_old.tool.patch);
@@ -816,6 +855,7 @@ pub const Timeline = struct {
         }
         for (timeline.rows.items(.detail)) |*detail| switch (detail.*) {
             .tool => |*tool| {
+                move(old, &fresh, &tool.subject);
                 move(old, &fresh, &tool.call_id);
                 move(old, &fresh, &tool.block);
                 move(old, &fresh, &tool.patch);
@@ -1329,7 +1369,7 @@ test "timeline: a full snapshot loads items, a request item and the open request
         \\{"snapshot_seq":12,"session":{"id":"s","status":"running","last_seq":12},
         \\ "turn":{"id":"t_1","status":"running"},
         \\ "items":[
-        \\  {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"hi","mode":"steer","client":"c"}},
+        \\  {"id":"i_1","kind":"user_message","status":"completed","at":"1970-01-01T01:02:00Z","data":{"text":"hi","mode":"steer","client":"c"}},
         \\  {"id":"t_a","kind":"tool_call","status":"running","data":{"tool":"bash","args":{"command":"ls"},"x-ymir/pending":true}},
         \\  {"id":"i_2","kind":"command","status":"completed","data":{"command":"ls","output":"a","exit":0,"x-ymir/bypass":true}},
         \\  {"id":"i_3","kind":"request","status":"completed","data":{"request":{"request":"r_0","session":"s","kind":"confirm","title":"Go?"},"answer":{"request":"r_0","decision":{"value":true}}}},
@@ -1346,6 +1386,8 @@ test "timeline: a full snapshot loads items, a request item and the open request
     try testing.expectEqual(wire.SessionStatus.running, timeline.session_status);
     try testing.expectEqual(@as(?wire.TurnStatus, .running), timeline.turn_status);
     try testing.expectEqualStrings("hi", timeline.row(0).body);
+    try testing.expectEqual(@as(?i64, 3720), timeline.row(0).at_s);
+    try testing.expectEqual(null, timeline.row(1).at_s);
     try testing.expectEqual(State.pending, timeline.row(1).state);
     try testing.expectEqualStrings("ls", timeline.row(2).title);
     try testing.expectEqual(Command{ .exit = 0, .bypass = true }, timeline.row(2).detail.command);

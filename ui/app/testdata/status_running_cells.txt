@@ -31,18 +31,42 @@ text 0,19 1x1 role=ui color=muted "⚙" icon=oct_gear
 border 0,1 28x19 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
 scissor_end 0,0 0x0
 scissor_start 28,1 72x19
-text 30,1 22x1 role=ui color=muted "Send a prompt to start"
-scissor_start 28,16 72x3
-rectangle 28,16 72x3 color=surface radius=none tag=prompt
-border 28,16 72x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
+rectangle 28,1 72x1 color=background radius=none tag=center_tabs
+rectangle 28,1 6x1 color=surface radius=round tag=main_tab
+text 29,1 4x1 role=small color=text "Main"
+text 35,1 1x1 role=ui color=muted "+" icon=plus
+scissor_start 29,2 70x13
+text 29,2 14x1 role=ui color=muted "Working for 0s"
+scissor_end 0,0 0x0
+scissor_start 29,15 70x4
+rectangle 29,15 70x4 color=background radius=pill tag=prompt_card
+scissor_start 30,16 68x1
+scissor_end 0,0 0x0
+scissor_start 30,17 68x1
+scissor_start 30,17 1x1
+text 30,17 1x1 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 32,17 10x1
+text 33,17 8x1 role=small color=muted "fake/m ▾"
+scissor_end 0,0 0x0
+scissor_start 87,17 7x1
+text 88,17 5x1 role=small color=muted "Ask ▾"
+scissor_end 0,0 0x0
+scissor_start 95,17 1x1
+text 95,17 1x1 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 97,17 1x1
+rectangle 97,17 1x1 color=text radius=pill tag=stop
+text 97,17 1x1 role=ui color=danger "■" icon=square
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 29,15 70x4 color=focus kind=focus radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_start 28,19 72x1
 text 28,19 1x1 role=ui color=accent "⠋" tag=spinner
-text 30,19 7x1 role=ui color=muted "running"
-text 64,19 6x1 role=ui color=text "fake/m" tag=status_model
-text 71,19 3x1 role=ui color=accent "ask" tag=status_mode
-text 75,19 19x1 role=ui color=muted "12.3k/200.0k tokens" tag=status_tokens
-text 95,19 5x1 role=ui color=muted "$0.50" tag=status_cost
+text 30,19 17x1 role=small color=muted "◔ 6% · 12.3k/200k"
+text 48,19 5x1 role=small color=muted "$0.50"
+text 54,19 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 29,17 1x1 shape=bar
+caret 30,16 1x1 shape=bar

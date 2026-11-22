@@ -23,8 +23,17 @@ const Input = struct {
 /// Do not seed the draft: the slash menu must receive the same key event as the live app.
 pub fn load(app: *App, arena: std.mem.Allocator) !void {
     const snapshot = @embedFile("inputs/snapshot.json");
-    var input = try std.json.parseFromSliceLeaky(Input, arena, snapshot, .{ .ignore_unknown_fields = true });
-    const files = try highlights.materialize(ymir_app.diff_view.FileInput, arena, snapshot, @embedFile("inputs/highlights.json"), &input.snapshot, input.diff.files);
+    var input = try std.json.parseFromSliceLeaky(Input, arena, snapshot, .{
+        .ignore_unknown_fields = true,
+    });
+    const files = try highlights.materialize(
+        ymir_app.diff_view.FileInput,
+        arena,
+        snapshot,
+        @embedFile("inputs/highlights.json"),
+        &input.snapshot,
+        input.diff.files,
+    );
     app.set_project(input.project);
     try app.set_sessions(input.sessions);
     try app.set_current(input.current);

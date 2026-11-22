@@ -334,6 +334,7 @@ pub const Snapshot = struct {
     queue: []const QueueEntry = &.{},
     requests: []const Request = &.{},
     history_cursor: ?[]const u8 = null,
+    workers: []const WorkerInfo = &.{},
 };
 
 /// No snapshot: the events after `after_seq` follow. A snapshot: the events after

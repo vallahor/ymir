@@ -241,11 +241,9 @@ pub const Renderer = struct {
     }
 
     pub fn metrics(r: *const Renderer) ymui.Metrics {
-        return .pixels(r.scale.logical, r.scale.ui);
-    }
-
-    pub fn measure_label(r: *const Renderer, kind: ymui.metrics.LabelType, text: []const u8) ymui.metrics.Size {
-        return paint.measure_label(&r.fonts, kind, text, r.scale);
+        var result = ymui.Metrics.pixels(r.scale.logical, r.scale.ui);
+        result.density = r.scale.density;
+        return result;
     }
 
     pub fn measure_text(

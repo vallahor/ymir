@@ -5,6 +5,7 @@
 const std = @import("std");
 
 pub const diff = @import("diff.zig");
+pub const time = @import("time.zig");
 pub const wire = @import("wire.zig");
 pub const client = @import("client.zig");
 pub const discover = @import("discover.zig");

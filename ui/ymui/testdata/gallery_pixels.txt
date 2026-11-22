@@ -11,7 +11,7 @@ text 46,35 48x16 role=ui color=text "Cancel"
 rectangle 100,33 28x20 color=surface radius=round tag=off
 text 102,35 24x16 role=ui color=faint "Off"
 border 100,33 28x20 color=border kind=thin radius=round width=1,1,1,1 tag=off
-text 134,35 16x16 role=ui color=muted "+" icon=plus
+text 134,36 14x14 role=ui color=muted "+" icon=plus
 rectangle 6,59 16x16 color=accent radius=round
 text 6,59 16x16 role=ui color=strong " ●"
 text 26,59 80x16 role=ui color=text "Wrap lines"

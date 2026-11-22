@@ -31,48 +31,66 @@ text 18,468 16x16 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 260,32 638x466
 rectangle 260,32 638x32 color=background radius=none tag=center_tabs
-rectangle 260,34 52x30 color=surface radius=round tag=main_tab
-text 270,41 32x16 role=ui color=strong "Main"
-text 319,38 16x16 role=ui color=muted "+" icon=plus
+rectangle 260,34 48x30 color=surface radius=round tag=main_tab
+text 270,41.5 28x14 role=small color=text "Main"
+text 316,39 14x14 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x434 color=surface radius=card
 text 272,66 176x16 role=ui color=muted "Send a prompt to start"
-scissor_start 260,444 638x20
-rectangle 260,444 638x20 color=surface radius=none tag=prompt
-text 262,446 8x16 role=ui color=text "/"
-border 260,444 638x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+scissor_start 268,364 622x100
+rectangle 268,364 622x100 color=background radius=pill tag=prompt_card
+scissor_start 276,372 606x16
+text 276,372 8x16 role=ui color=text "/"
+scissor_end 0,0 0x0
+scissor_start 276,428 606x28
+scissor_start 276,428 28x28
+text 282,434 16x16 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 308,428 78x28
+text 312,435 70x14 role=small color=muted "no model ▾"
+scissor_end 0,0 0x0
+scissor_start 754,428 64x28
+text 758,435 56x14 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 822,428 28x28
+text 828,434 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 854,428 28x28
+rectangle 854,428 28x28 color=text radius=pill tag=send
+text 860,434 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 268,364 622x100 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_start 260,464 638x20
-text 706,466 64x16 role=ui color=muted "no model" tag=status_model
-text 774,466 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 858,466 40x16 role=ui color=muted "$0.00" tag=status_cost
+text 260,467 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-rectangle 260,336 584x108 z=10 color=raised radius=round tag=menu
-scissor_start 264,340 576x20 z=10
-rectangle 264,340 576x20 z=10 color=selection radius=none tag=menu_selected
-text 264,340 8x16 z=10 role=mono color=strong "/"
-text 272,340 48x16 z=10 role=mono color=strong "review"
-text 324,340 105x14 z=10 role=small color=faint "Review the diff" tag=menu_detail
+rectangle 268,256 584x108 z=10 color=raised radius=round tag=menu
+scissor_start 272,260 576x20 z=10
+rectangle 272,260 576x20 z=10 color=selection radius=none tag=menu_selected
+text 272,260 8x16 z=10 role=mono color=strong "/"
+text 280,260 48x16 z=10 role=mono color=strong "review"
+text 332,260 105x14 z=10 role=small color=faint "Review the diff" tag=menu_detail
 scissor_end 0,0 0x0
-scissor_start 264,360 576x20 z=10
-text 264,360 8x16 z=10 role=mono color=text "/"
-text 272,360 112x16 z=10 role=mono color=text "skill:zig-lang"
-text 388,360 196x14 z=10 role=small color=faint "Zig 0.17.1 core for any task" tag=menu_detail
+scissor_start 272,280 576x20 z=10
+text 272,280 8x16 z=10 role=mono color=text "/"
+text 280,280 112x16 z=10 role=mono color=text "skill:zig-lang"
+text 396,280 196x14 z=10 role=small color=faint "Zig 0.17.1 core for any task" tag=menu_detail
 scissor_end 0,0 0x0
-scissor_start 264,380 576x20 z=10
-text 264,380 8x16 z=10 role=mono color=text "/"
-text 272,380 64x16 z=10 role=mono color=text "settings"
-text 340,380 203x14 z=10 role=small color=faint "the settings and their values" tag=menu_detail
+scissor_start 272,300 576x20 z=10
+text 272,300 8x16 z=10 role=mono color=text "/"
+text 280,300 64x16 z=10 role=mono color=text "settings"
+text 348,300 203x14 z=10 role=small color=faint "the settings and their values" tag=menu_detail
 scissor_end 0,0 0x0
-scissor_start 264,400 576x20 z=10
-text 264,400 8x16 z=10 role=mono color=text "/"
-text 272,400 40x16 z=10 role=mono color=text "theme"
-text 316,400 217x14 z=10 role=small color=faint "the color theme, with a preview" tag=menu_detail
+scissor_start 272,320 576x20 z=10
+text 272,320 8x16 z=10 role=mono color=text "/"
+text 280,320 40x16 z=10 role=mono color=text "theme"
+text 324,320 217x14 z=10 role=small color=faint "the color theme, with a preview" tag=menu_detail
 scissor_end 0,0 0x0
-scissor_start 264,420 576x20 z=10
-text 264,420 8x16 z=10 role=mono color=text "/"
-text 272,420 64x16 z=10 role=mono color=text "grammars"
-text 340,420 357x14 z=10 role=small color=faint "the tree-sitter grammars of the project's languages" tag=menu_detail
+scissor_start 272,340 576x20 z=10
+text 272,340 8x16 z=10 role=mono color=text "/"
+text 280,340 64x16 z=10 role=mono color=text "grammars"
+text 348,340 357x14 z=10 role=small color=faint "the tree-sitter grammars of the project's languages" tag=menu_detail
 scissor_end 0,0 0x0
-border 260,336 584x108 color=border kind=thin radius=round width=1,1,1,1 tag=menu
-caret 270,446 1x16 shape=bar
+border 268,256 584x108 color=border kind=thin radius=round width=1,1,1,1 tag=menu
+caret 284,372 1x16 shape=bar

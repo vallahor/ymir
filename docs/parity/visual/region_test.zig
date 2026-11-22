@@ -62,6 +62,10 @@ fn exercise(comptime region: a.Region) !void {
     try std.testing.expectEqual(0, report.failed);
 }
 
+test "visual regions: tabs reference mask" {
+    try @import("regions/tab_pixels.zig").reference_control();
+}
+
 test "visual regions: tabs" {
     try exercise(.tabs);
 }

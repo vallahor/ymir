@@ -31,7 +31,18 @@ const EXPECTED = [_][4]f32{
     .{ 773, 850, 28, 28 },  .{ 812, 850, 28, 28 },  .{ 281, 707, 560, 86 },
     .{ 285, 711, 552, 26 },
 };
-const NAMES = [_][]const u8{ "CARD", "EDITOR HIT", "FOOTER", "ATTACH", "MODEL", "ACCESS", "MIC", "SEND", "POPUP", "SELECTED ROW" };
+const NAMES = [_][]const u8{
+    "CARD",
+    "EDITOR HIT",
+    "FOOTER",
+    "ATTACH",
+    "MODEL",
+    "ACCESS",
+    "MIC",
+    "SEND",
+    "POPUP",
+    "SELECTED ROW",
+};
 
 fn load_crop(gpa: Allocator, io: std.Io, path: []const u8, pinned: ?[32]u8) !Image {
     const bytes = try Dir.cwd().readFileAlloc(io, path, gpa, .limited(png.FILE_BYTES_MAX));
@@ -47,12 +58,22 @@ fn load_crop(gpa: Allocator, io: std.Io, path: []const u8, pinned: ?[32]u8) !Ima
     const crop = try Image.init(gpa, WIDTH, HEIGHT);
     for (0..HEIGHT) |y| {
         const start = ((TOP * 2 + y) * full.width + LEFT * 2) * 4;
-        @memcpy(crop.pixels[y * WIDTH * 4 ..][0 .. WIDTH * 4], full.pixels[start..][0 .. WIDTH * 4]);
+        @memcpy(
+            crop.pixels[y * WIDTH * 4 ..][0 .. WIDTH * 4],
+            full.pixels[start..][0 .. WIDTH * 4],
+        );
     }
     return crop;
 }
 
-pub fn save(gpa: Allocator, io: std.Io, out: Dir, name: []const u8, image: Image, sums: *std.Io.Writer) !void {
+pub fn save(
+    gpa: Allocator,
+    io: std.Io,
+    out: Dir,
+    name: []const u8,
+    image: Image,
+    sums: *std.Io.Writer,
+) !void {
     var file: std.Io.Writer.Allocating = .init(gpa);
     defer file.deinit();
     try png.encode(gpa, image, &file.writer);
@@ -117,13 +138,23 @@ pub fn label(image: Image, x: u32, y: u32, value: []const u8, color: Color) void
             else => unreachable,
         };
         for (0..15) |i| if (((bits >> @intCast(14 - i)) & 1) != 0) {
-            block(image, x + @as(u32, @intCast(index * 8 + i % 3 * 2)), y + @as(u32, @intCast(i / 3 * 2)), 2, 2, color);
+            block(
+                image,
+                x + @as(u32, @intCast(index * 8 + i % 3 * 2)),
+                y + @as(u32, @intCast(i / 3 * 2)),
+                2,
+                2,
+                color,
+            );
         };
     }
 }
 
 fn outline(image: Image, rect: Rect, dashed: bool) !void {
-    if (!(rect.width > 0 and rect.height > 0 and rect.x >= LEFT and rect.y >= TOP and rect.x + rect.width <= 900 and rect.y + rect.height <= 900)) return error.BoundsOutsideWindow;
+    if (!(rect.width > 0 and rect.height > 0 and
+        rect.x >= LEFT and rect.y >= TOP and
+        rect.x + rect.width <= 900 and rect.y + rect.height <= 900))
+        return error.BoundsOutsideWindow;
     const x: u32 = @intFromFloat(@round((rect.x - LEFT) * 2));
     const y: u32 = @intFromFloat(@round((rect.y - TOP) * 2));
     const r: u32 = @intFromFloat(@round((rect.x + rect.width - LEFT) * 2));
@@ -195,7 +226,10 @@ pub fn main(init: std.process.Init) !void {
     defer out.close(io);
     var sums: std.Io.Writer.Allocating = .init(arena);
     var pin: [32]u8 = undefined;
-    _ = try std.fmt.hexToBytes(&pin, "26a8eac3ccafa3d8442b3c3979ccbea673e20a7c5fc19b31c6ee9aef57d689a7");
+    _ = try std.fmt.hexToBytes(
+        &pin,
+        "26a8eac3ccafa3d8442b3c3979ccbea673e20a7c5fc19b31c6ee9aef57d689a7",
+    );
     var reference = try load_crop(gpa, io, args[1], pin);
     defer reference.deinit(gpa);
     try save(gpa, io, out, "reference.png", reference, &sums.writer);
@@ -205,7 +239,12 @@ pub fn main(init: std.process.Init) !void {
         const static_path = try std.fs.path.join(arena, &.{ args[3], sha, "snapshot.png" });
         const rect_path = try std.fs.path.join(arena, &.{ args[2], sha, "boxes.json" });
         const json = try Dir.cwd().readFileAlloc(io, rect_path, arena, .limited(16 << 10));
-        const boxes = try std.json.parseFromSliceLeaky(Boxes, arena, json, .{ .ignore_unknown_fields = true });
+        const boxes = try std.json.parseFromSliceLeaky(
+            Boxes,
+            arena,
+            json,
+            .{ .ignore_unknown_fields = true },
+        );
         var matched = try load_crop(gpa, io, matched_path, null);
         defer matched.deinit(gpa);
         var original = try load_crop(gpa, io, original_path, null);
@@ -217,8 +256,17 @@ pub fn main(init: std.process.Init) !void {
         var plot = try diagram(gpa, sha, boxes);
         defer plot.deinit(gpa);
         try out.createDirPath(io, sha);
-        inline for (.{ matched, original, snapshot, side, plot }, .{ "matched", "executable", "static", "side-by-side", "geometry" }) |image, name| {
-            try save(gpa, io, out, try arena.print("{s}/{s}.png", .{ sha, name }), image, &sums.writer);
+        inline for (.{ matched, original, snapshot, side, plot }, .{
+            "matched", "executable", "static", "side-by-side", "geometry",
+        }) |image, name| {
+            try save(
+                gpa,
+                io,
+                out,
+                try arena.print("{s}/{s}.png", .{ sha, name }),
+                image,
+                &sums.writer,
+            );
         }
     }
     try out.writeFile(io, .{ .sub_path = "SHA256SUMS", .data = sums.written() });

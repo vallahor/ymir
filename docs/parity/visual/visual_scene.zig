@@ -1,14 +1,31 @@
-//! Replay the frozen inputs through a candidate's app. Never draw a substitute for a missing widget.
+//! Replay the frozen inputs through a candidate's app.
+//! Never draw a substitute for a missing widget.
 const std = @import("std");
 const gui = @import("gui");
 const ymui = @import("ymui");
 const App = @import("ymir_app").App;
 const Driver = ymui.testing.Driver(gui.window.Renderer);
-const tags = [_][]const u8{ "center_card", "composer", "composer_area", "prompt_card", "prompt", "composer_footer", "attach", "model", "access", "mic", "send", "menu", "menu_body", "menu_selected" };
+const tags = [_][]const u8{
+    "center_card",
+    "composer",
+    "composer_area",
+    "prompt_card",
+    "prompt",
+    "composer_footer",
+    "attach",
+    "model",
+    "access",
+    "mic",
+    "send",
+    "menu",
+    "menu_body",
+    "menu_selected",
+};
 
 fn caption_box(frame: ymui.Frame, prefix: []const u8) ?ymui.metrics.Rect {
     for (frame.commands) |item| switch (item.kind) {
-        .text => |payload| if (std.mem.startsWith(u8, frame.bytes(payload.text), prefix)) return item.box,
+        .text => |payload| if (std.mem.startsWith(u8, frame.bytes(payload.text), prefix))
+            return item.box,
         else => {},
     };
     return null;
@@ -25,8 +42,18 @@ pub fn main(init: std.process.Init) !void {
     var app = App.init(init.gpa);
     defer app.deinit();
     try @import("scene.zig").load(&app, arena);
-    var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = init.gpa }, .clock_ms = 1000, .frame_ms = 0 };
-    try driver.inner.init(init.gpa, init.io, .{ .width = 1400, .height = 900, .density = density, .target = .offscreen });
+    var driver: Driver = .{
+        .inner = undefined,
+        .script = .{ .gpa = init.gpa },
+        .clock_ms = 1000,
+        .frame_ms = 0,
+    };
+    try driver.inner.init(init.gpa, init.io, .{
+        .width = 1400,
+        .height = 900,
+        .density = density,
+        .target = .offscreen,
+    });
     defer driver.inner.deinit();
     defer driver.script.deinit();
     const ctx = try ymui.Context.create(init.gpa, .{ .reduce_motion = true });
@@ -46,14 +73,18 @@ pub fn main(init: std.process.Init) !void {
     try driver.script.type_char('/');
     _ = try driver.settle(ctx, &app);
     frame = try ymui.renderer.run_frame(ctx, &driver, &app);
-    if (app.focus != .composer or !std.mem.eql(u8, app.composer.text(), "/")) return error.BadInputState;
-    if (!app.menu.visible(&app.palette, &app.status) or app.menu.cursor != 0) return error.BadMenuState;
-    if (app.diff.count != 2 or !app.diff.files[0].open or !app.diff.files[1].open) return error.BadDiffState;
+    if (app.focus != .composer or !std.mem.eql(u8, app.composer.text(), "/"))
+        return error.BadInputState;
+    if (!app.menu.visible(&app.palette, &app.status) or app.menu.cursor != 0)
+        return error.BadMenuState;
+    if (app.diff.count != 2 or !app.diff.files[0].open or !app.diff.files[1].open)
+        return error.BadDiffState;
     if (app.toasts.count != 0) return error.UnexpectedToast;
 
     var trace: std.Io.Writer.Allocating = .init(arena);
     try trace.writer.print("clock_ms={d} density={d} theme={t} work_press={f} " ++
-        "focus={t} typed=/ cursor={d} diff_open=2 toasts=0 timeline_cursor={?d} timeline_shift={d}\n", .{
+        "focus={t} typed=/ cursor={d} diff_open=2 toasts=0 " ++
+        "timeline_cursor={?d} timeline_shift={d}\n", .{
         driver.clock_ms, density,         app.status.theme(), std.json.fmt(work, .{}),
         app.focus,       app.menu.cursor, app.view.cursor,    app.view.shift,
     });
@@ -63,13 +94,18 @@ pub fn main(init: std.process.Init) !void {
     try geometry.writer.writeAll("{\n");
     for (tags, 0..) |tag, i| {
         const rect = if (ctx.find_tag(tag)) |id| ctx.box_of(id) else null;
-        try geometry.writer.print("  \"{s}\": {f}{s}\n", .{ tag, std.json.fmt(rect, .{}), if (i + 1 == tags.len) "" else "," });
+        try geometry.writer.print("  \"{s}\": {f}{s}\n", .{
+            tag,
+            std.json.fmt(rect, .{}),
+            if (i + 1 == tags.len) "" else ",",
+        });
     }
     try geometry.writer.writeAll("}\n");
     try dir.writeFile(init.io, .{ .sub_path = "boxes.json", .data = geometry.written() });
     var image = try driver.inner.capture(init.gpa);
     defer image.deinit(init.gpa);
-    if (image.width != 1400 * @as(u32, density) or image.height != 900 * @as(u32, density)) return error.WrongPixelSize;
+    if (image.width != 1400 * @as(u32, density) or image.height != 900 * @as(u32, density))
+        return error.WrongPixelSize;
     const png = try dir.createFile(init.io, "frame.png", .{});
     defer png.close(init.io);
     var buffer: [64 << 10]u8 = undefined;

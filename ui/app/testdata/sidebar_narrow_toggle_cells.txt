@@ -36,14 +36,36 @@ text 0,9 1x1 role=ui color=muted "⚙" icon=oct_gear
 border 0,1 8x9 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
 scissor_end 0,0 0x0
 scissor_start 8,1 72x9
-text 10,1 22x1 role=ui color=muted "Send a prompt to start"
-scissor_start 8,6 72x3
-rectangle 8,6 72x3 color=surface radius=none tag=prompt
-border 8,6 72x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+rectangle 8,1 72x1 color=background radius=none tag=center_tabs
+rectangle 8,1 6x1 color=surface radius=round tag=main_tab
+text 9,1 4x1 role=small color=text "Main"
+text 15,1 1x1 role=ui color=muted "+" icon=plus
+text 33,2 22x1 role=ui color=muted "Send a prompt to start"
+scissor_start 9,5 70x4
+rectangle 9,5 70x4 color=background radius=pill tag=prompt_card
+scissor_start 10,6 68x1
+scissor_end 0,0 0x0
+scissor_start 10,7 68x1
+scissor_start 10,7 1x1
+text 10,7 1x1 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 12,7 12x1
+text 13,7 10x1 role=small color=muted "no model ▾"
+scissor_end 0,0 0x0
+scissor_start 64,7 10x1
+text 65,7 8x1 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 75,7 1x1
+text 75,7 1x1 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 77,7 1x1
+rectangle 77,7 1x1 color=border radius=pill tag=send
+text 77,7 1x1 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 9,5 70x4 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_start 8,9 72x1
-text 55,9 8x1 role=ui color=muted "no model" tag=status_model
-text 64,9 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
-text 75,9 5x1 role=ui color=muted "$0.00" tag=status_cost
+text 8,9 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

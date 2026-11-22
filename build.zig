@@ -539,6 +539,14 @@ fn add_gui(
     b.step("visual_regions", "Check the six first-screen regions in the production app")
         .dependOn(&b.addRunArtifact(region_tests).step);
 
+    var tab_options = main_options;
+    tab_options.root_source_file = b.path("ui/gui/tab_paint_test.zig");
+    const tab_module = b.createModule(tab_options);
+    tab_module.linkLibrary(sdl_host.artifact("SDL3"));
+    const tab_run = b.addRunArtifact(b.addTest(.{ .root_module = tab_module, .filters = test_filters }));
+    b.step("tab_paint_test", "Check tab interactions and paint on the offscreen GUI").dependOn(&tab_run.step);
+    ui_test.dependOn(&tab_run.step);
+
     // Run only on request. Use the same modules and SDL library as the GUI.
     var scene_options = main_options;
     scene_options.root_source_file = b.path("docs/parity/visual/visual_scene.zig");
@@ -549,7 +557,8 @@ fn add_gui(
     scene_run.addPassthruArgs();
     scene_run.has_side_effects = true;
     scene_run.step.dependOn(&b.addInstallArtifact(scene, .{}).step);
-    b.step("visual_scene", "Capture the real GUI scene (-Dgui -- OUTPUT_DIR)").dependOn(&scene_run.step);
+    b.step("visual_scene", "Capture the real GUI scene (-Dgui -- OUTPUT_DIR)")
+        .dependOn(&scene_run.step);
 
     const main = b.createModule(main_options);
     main.linkLibrary(sdl_host.artifact("SDL3"));

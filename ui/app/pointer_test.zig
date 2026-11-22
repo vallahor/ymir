@@ -165,6 +165,9 @@ test "app pointer: a press selects a timeline row; a double press or the chevron
     try testing.expect(!screen.app.view.open.isSet(1));
 
     // A double press on the call's text opens it, and one more closes it.
+    const work = try screen.line_of(2, .work);
+    try screen.press(try screen.timeline_point(work, 0, 4), 1);
+    try screen.settle();
     const call = try screen.line_of(2, .tool);
     try screen.press(try screen.timeline_point(call, 0, 6), 1);
     try screen.press(try screen.timeline_point(call, 0, 6), 2);
@@ -276,9 +279,8 @@ test "app pointer: a press places the composer's caret; a drag selects and Cmd+C
     screen.app.composer.set_text("hello world");
     try screen.settle();
     const prompt = try screen.box("prompt");
-    const padding: f32 = @floatFromInt(ymui.element.box_padding(&screen.ctx.metrics, .xs, .thin));
-    const y = prompt.y + padding + 0.5;
-    const x = prompt.x + padding;
+    const y = prompt.y + 0.5;
+    const x = prompt.x;
     try screen.t.click(.{ .x = x + 5.2, .y = y });
     try screen.settle();
     try testing.expectEqual(.composer, screen.app.focus);

@@ -31,22 +31,42 @@ text 18,468 16x16 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 260,32 638x466
 rectangle 260,32 638x32 color=background radius=none tag=center_tabs
-rectangle 260,34 52x30 color=surface radius=round tag=main_tab
-text 270,41 32x16 role=ui color=strong "Main"
-text 319,38 16x16 role=ui color=muted "+" icon=plus
+rectangle 260,34 48x30 color=surface radius=round tag=main_tab
+text 270,41.5 28x14 role=small color=text "Main"
+text 316,39 14x14 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x434 color=surface radius=card
-text 272,66 176x16 role=ui color=muted "Send a prompt to start"
-scissor_start 260,444 638x20
-rectangle 260,444 638x20 color=surface radius=none tag=prompt
-border 260,444 638x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+scissor_start 284,80 590x280
+text 284,80 112x16 role=ui color=muted "Working for 0s"
+scissor_end 0,0 0x0
+scissor_start 268,364 622x100
+rectangle 268,364 622x100 color=background radius=pill tag=prompt_card
+scissor_start 276,372 606x16
+scissor_end 0,0 0x0
+scissor_start 276,428 606x28
+scissor_start 276,428 28x28
+text 282,434 16x16 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 308,428 64x28
+text 312,435 56x14 role=small color=muted "fake/m ▾"
+scissor_end 0,0 0x0
+scissor_start 775,428 43x28
+text 779,435 35x14 role=small color=muted "Ask ▾"
+scissor_end 0,0 0x0
+scissor_start 822,428 28x28
+text 828,434 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 854,428 28x28
+rectangle 854,428 28x28 color=text radius=pill tag=stop
+text 860,434 16x16 role=ui color=danger "■" icon=square
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 268,364 622x100 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_start 260,464 638x20
 text 260,466 8x16 role=ui color=accent "⠋" tag=spinner
-text 272,466 56x16 role=ui color=muted "running"
-text 622,466 48x16 role=ui color=text "fake/m" tag=status_model
-text 674,466 24x16 role=ui color=accent "ask" tag=status_mode
-text 702,466 152x16 role=ui color=muted "12.3k/200.0k tokens" tag=status_tokens
-text 858,466 40x16 role=ui color=muted "$0.50" tag=status_cost
+text 272,467 119x14 role=small color=muted "◔ 6% · 12.3k/200k"
+text 395,467 35x14 role=small color=muted "$0.50"
+text 434,467 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 262,446 1x16 shape=bar
+caret 276,372 1x16 shape=bar
