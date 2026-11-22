@@ -4,7 +4,7 @@ These are **scene-driver captures, not original `ymir` binary captures**. Each d
 
 ## Replay
 
-Use a private source export (`git archive REV`) under `$YMIR_SCRATCH`. Do not build in a candidate worktree. Copy `scene.zig`, `visual_scene.zig` and `inputs/snapshot.json` into `docs/parity/visual/` with the same relative paths. Apply **only** the `visual_scene` build-step insertion before `const main = b.createModule(main_options);` in the exported `build.zig`. This retains each revision's own GUI dependencies, including native font linkage. Use the dependencies pinned in its `build.zig.zon`.
+Use a private source export (`git archive REV`) under `$YMIR_SCRATCH`. Do not build in a candidate worktree. For the original capture sets, copy `scene.zig`, `visual_scene.zig` and `inputs/snapshot.json` from `d064efb` into `docs/parity/visual/` with the same relative paths. Apply **only** the `visual_scene` build-step insertion before `const main = b.createModule(main_options);` in the exported `build.zig`. This retains each revision's own GUI dependencies, including native font linkage. Use the dependencies pinned in its `build.zig.zon`.
 
 Set `HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `ZIG_LOCAL_CACHE_DIR` and `ZIG_GLOBAL_CACHE_DIR` to private directories under `$YMIR_SCRATCH`; set `LC_ALL=C`. From each export, one at a time, with existing output directories and the direct Zig 0.17.1 binary:
 
