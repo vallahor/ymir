@@ -166,12 +166,12 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&check_exe.step);
     check.dependOn(&check_tests.step);
 
-    add_ui(b, target, optimize, test_filters, test_step, check);
+    add_ui(b, target, optimize, test_filters, test_step, check, exe);
 }
 
-/// The ui layer (`ui/ymui`) and the TUI client (`ui/tui`, binary `ymir-tui`). They never import
-/// server code: a client talks to the server only through the wire. `zig build ui_test` runs
-/// their tests, and `zig build test` runs them too.
+/// The ui layer (`ui/ymui`), the wire client (`ui/client`) and the TUI client (`ui/tui`, binary
+/// `ymir-tui`). They never import server code: a client talks to the server only through the
+/// wire. `zig build ui_test` runs their tests, and `zig build test` runs them too.
 fn add_ui(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -179,6 +179,7 @@ fn add_ui(
     test_filters: []const []const u8,
     test_step: *std.Build.Step,
     check: *std.Build.Step,
+    server_exe: *std.Build.Step.Compile,
 ) void {
     const ymui = b.addModule("ymui", .{
         .root_source_file = b.path("ui/ymui/root.zig"),
@@ -191,6 +192,27 @@ fn add_ui(
     test_step.dependOn(ui_test);
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ymui, .filters = test_filters })).step);
     check.dependOn(&b.addTest(.{ .root_module = ymui }).step);
+
+    // The wire client the TUI and the GUI share. Its tests start the server binary built here
+    // as a real host; the check module gets an empty path.
+    const client = b.addModule("ymir_client", .{
+        .root_source_file = b.path("ui/client/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const client_test = b.createModule(.{
+        .root_source_file = b.path("ui/client/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const client_fixture_options = b.addOptions();
+    client_fixture_options.addOptionPath("ymir_server", server_exe.getEmittedBin());
+    const client_no_fixture_options = b.addOptions();
+    client_no_fixture_options.addOption([]const u8, "ymir_server", "");
+    client.addOptions("test_options", client_no_fixture_options);
+    client_test.addOptions("test_options", client_fixture_options);
+    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = client_test, .filters = test_filters })).step);
+    check.dependOn(&b.addTest(.{ .root_module = client }).step);
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
     if (target.result.os.tag == .windows) return;

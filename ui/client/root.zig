@@ -1,0 +1,18 @@
+//! The wire client the TUI and the GUI share: the connection to the host, the typed methods,
+//! the event stream and the host discovery. It talks to ymir-server only through the wire and
+//! imports no server code.
+
+const std = @import("std");
+
+pub const wire = @import("wire.zig");
+pub const client = @import("client.zig");
+pub const discover = @import("discover.zig");
+pub const timeline = @import("timeline.zig");
+
+pub const Client = client.Client;
+pub const Message = client.Message;
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = @import("client_test.zig");
+}
