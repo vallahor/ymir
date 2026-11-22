@@ -542,7 +542,15 @@ fn view_launcher(
 ) Error!bool {
     assert(owner != .closed);
     const tag = if (owner == .center) "center_plus" else "surf_plus";
-    _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .text = tag } });
+    // Center the launcher in the same content lane as the tab label. Its hit box
+    // remains the button size; the strip, not the icon, provides the alignment.
+    const center = owner == .center;
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .key = .{ .text = tag },
+        .height = if (center) .{ .fixed = sizes.tab_height } else .fit,
+        .insets = if (center) .{ .top = .xs, .bottom = .tab_gap } else .{},
+        .align_y = .center,
+    });
     defer ymui.row_end(ctx);
     if (try square(ctx, @src(), .plus, sizes.strip_button, view.launcher == owner, false, tag)) {
         view.launcher = if (view.launcher == owner) .closed else owner;
@@ -610,6 +618,7 @@ fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32) E
         .align_y = .center,
         .border = .thin,
         .border_sides = .{ .left = false, .right = false, .top = false },
+        .reserve_border = ctx.metrics.unit == .cell,
         .clip_x = true,
     });
     // The source picker's menu (Uncommitted, All recorded edits, Last run) comes with the

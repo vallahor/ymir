@@ -23,12 +23,13 @@ pub const Geometry = struct {
     number_lead: f32,
 
     pub fn of(ctx: *const Context) Geometry {
-        const mono = ctx.text_size(.mono, "0");
+        // A pen advances fractionally between glyphs, even when a whole label is rounded.
+        const advance = ctx.text_advance(.mono, "0");
         const scale = ctx.metrics.line / 20;
         const pixel = ctx.metrics.unit == .pixel;
         return .{
             .pitch = if (pixel) HUNK_LINE_PT * scale else 1,
-            .advance = @max(1, mono.width),
+            .advance = @max(1, advance),
             .bar = if (pixel) 3 * scale else 1,
             .number_pad = if (pixel) 8 * scale else 0,
             .separator = if (pixel) 2 * scale else 1,
