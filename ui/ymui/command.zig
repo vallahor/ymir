@@ -183,7 +183,13 @@ pub const Icon = enum(u8) {
     pub fn pixels(icon: Icon) f32 {
         return switch (icon) {
             .none => 0,
-            .oct_folder, .oct_pin, .oct_search, .oct_chevron_right, .oct_chevron_down, .pyramid => 14,
+            .oct_folder,
+            .oct_pin,
+            .oct_search,
+            .oct_chevron_right,
+            .oct_chevron_down,
+            .pyramid,
+            => 14,
             else => 16,
         };
     }

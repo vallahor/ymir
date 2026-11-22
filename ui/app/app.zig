@@ -519,7 +519,10 @@ pub const App = struct {
             };
         }
         const cards_height = frame_metrics.size.height - sizes.title - 2 * sizes.gap;
-        const tab_height = if (frame_metrics.unit == .pixel) diff_view.Sizes.of(frame_metrics).strip else 0;
+        const tab_height = if (frame_metrics.unit == .pixel)
+            diff_view.Sizes.of(frame_metrics).strip
+        else
+            0;
         const lines_total = frame_metrics.lines_in(@max(0, cards_height - tab_height));
         const status_lines: u16 = @min(1, lines_total);
         const prompt_lines = @min(app.composer.frame_lines(ctx), lines_total - status_lines);

@@ -628,7 +628,11 @@ fn draw_line(app: *App, ctx: *Context, sizes: Sizes, item: Item, frame: Frame) E
                 .align_y = .center,
             });
             try space(ctx, @src(), sizes.row_left);
-            _ = try ymui.label(ctx, @src(), Icon.oct_pin.glyph(), .{ .icon = .oct_pin, .color = .faint, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), Icon.oct_pin.glyph(), .{
+                .icon = .oct_pin,
+                .color = .faint,
+                .wrap = .none,
+            });
             _ = try ymui.label(ctx, @src(), "Pinned", .{
                 .role = .small,
                 .color = .muted,
@@ -667,7 +671,11 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     });
     try space(ctx, @src(), sizes.row_left);
     const folder_color: ColorToken = if (hit.hovered) .text else .muted;
-    _ = try ymui.label(ctx, @src(), Icon.oct_folder.glyph(), .{ .icon = .oct_folder, .color = folder_color, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), Icon.oct_folder.glyph(), .{
+        .icon = .oct_folder,
+        .color = folder_color,
+        .wrap = .none,
+    });
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .grow,
         .gap = .md,
@@ -759,7 +767,11 @@ fn draw_session(
     var icon_color = status_color(status);
     if (status == .idle and hit.hovered) icon_color = .muted;
     if (current and status != .interrupted) icon_color = .focus;
-    _ = try ymui.label(ctx, @src(), Icon.pyramid.glyph(), .{ .icon = .pyramid, .color = icon_color, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), Icon.pyramid.glyph(), .{
+        .icon = .pyramid,
+        .color = icon_color,
+        .wrap = .none,
+    });
     // The title takes the room the icon, the project and the age leave, with a gap after
     // each box before it and before the age.
     const gap: f32 = @floatFromInt(ctx.metrics.space(.row_gap));
