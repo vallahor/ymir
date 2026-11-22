@@ -8,7 +8,11 @@ rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
 text 77,0 1x1 role=ui color=muted "◧" icon=panel_left
 text 78,0 1x1 role=ui color=muted "◨" icon=panel_right
 scissor_start 0,1 80x9
-text 2,1 22x1 role=ui color=muted "Send a prompt to start"
+rectangle 0,1 80x1 color=background radius=none tag=center_tabs
+rectangle 0,1 6x1 color=surface radius=round tag=main_tab
+text 1,1 4x1 role=small color=text "Main"
+text 7,1 1x1 role=ui color=muted "+" icon=plus
+text 29,2 22x1 role=ui color=muted "Send a prompt to start"
 scissor_start 0,6 80x3
 rectangle 0,6 80x3 color=surface radius=none tag=prompt
 border 0,6 80x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt

@@ -31,18 +31,22 @@ text 22,460 8x16 role=ui color=muted "⚙"
 scissor_end 0,0 0x0
 scissor_start 260,32 638x466
 rectangle 260,32 638x466 color=surface radius=round tag=center_card
-scissor_start 260,32 638x420
-text 260,32 56x16 role=ui color=faint "request"
-text 320,32 144x16 role=ui color=muted "bash: rm -rf build"
+rectangle 260,32 638x32 color=background radius=none tag=center_tabs
+rectangle 260,35.5 48x25 color=surface radius=round tag=main_tab
+text 270,41 28x14 role=small color=text "Main"
+text 312,40 8x16 role=ui color=muted "+" icon=plus
+scissor_start 284,80 590x360
+text 284,80 56x16 role=ui color=faint "request"
+text 344,80 144x16 role=ui color=muted "bash: rm -rf build"
 scissor_end 0,0 0x0
-scissor_start 260,452 638x20
-rectangle 260,452 638x20 color=surface radius=none tag=prompt
-border 260,452 638x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_start 260,444 638x20
+rectangle 260,444 638x20 color=surface radius=none tag=prompt
+border 260,444 638x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
-scissor_start 260,472 638x20
-text 706,474 64x16 role=ui color=muted "no model" tag=status_model
-text 774,474 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 858,474 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_start 260,464 638x20
+text 706,466 64x16 role=ui color=muted "no model" tag=status_model
+text 774,466 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 858,466 40x16 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 rectangle 158,192 584x116 z=20 color=raised radius=round tag=card

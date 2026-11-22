@@ -31,18 +31,24 @@ text 22,460 8x16 role=ui color=muted "⚙"
 scissor_end 0,0 0x0
 scissor_start 260,32 638x466
 rectangle 260,32 638x466 color=surface radius=round tag=center_card
-text 272,34 176x16 role=ui color=muted "Send a prompt to start"
-scissor_start 260,452 638x20
-rectangle 260,452 638x20 color=surface radius=none tag=prompt
-border 260,452 638x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+rectangle 260,32 638x32 color=background radius=none tag=center_tabs
+rectangle 260,35.5 48x25 color=surface radius=round tag=main_tab
+text 270,41 28x14 role=small color=text "Main"
+text 312,40 8x16 role=ui color=muted "+" icon=plus
+scissor_start 284,80 590x360
+text 284,80 112x16 role=ui color=muted "Working for 0s"
 scissor_end 0,0 0x0
-scissor_start 260,472 638x20
-text 260,474 8x16 role=ui color=accent "⠋" tag=spinner
-text 272,474 56x16 role=ui color=muted "running"
-text 622,474 48x16 role=ui color=text "fake/m" tag=status_model
-text 674,474 24x16 role=ui color=accent "ask" tag=status_mode
-text 702,474 152x16 role=ui color=muted "12.3k/200.0k tokens" tag=status_tokens
-text 858,474 40x16 role=ui color=muted "$0.50" tag=status_cost
+scissor_start 260,444 638x20
+rectangle 260,444 638x20 color=surface radius=none tag=prompt
+border 260,444 638x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 260,464 638x20
+text 260,466 8x16 role=ui color=accent "⠋" tag=spinner
+text 272,466 56x16 role=ui color=muted "running"
+text 622,466 48x16 role=ui color=text "fake/m" tag=status_model
+text 674,466 24x16 role=ui color=accent "ask" tag=status_mode
+text 702,466 152x16 role=ui color=muted "12.3k/200.0k tokens" tag=status_tokens
+text 858,466 40x16 role=ui color=muted "$0.50" tag=status_cost
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 262,454 1x16 shape=bar
+caret 262,446 1x16 shape=bar

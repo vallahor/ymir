@@ -39,32 +39,41 @@ text 22,360 8x16 role=ui color=muted "⚙"
 scissor_end 0,0 0x0
 scissor_start 164,32 634x366
 rectangle 164,32 634x366 color=surface radius=round tag=center_card
-scissor_start 164,32 634x320
-text 164,32 48x24 role=h1 color=strong "Plan"
-text 164,52 50x20 role=h2 color=strong "Steps"
-text 164,72 45x18 role=h3 color=strong "Notes"
-text 164,92 16x16 role=ui color=accent "• "
-text 180,92 32x16 role=ui color=text "Run "
-text 212,92 72x16 role=mono color=warning "zig build"
-text 292,92 24x16 role=bold color=strong "now"
-text 180,112 16x16 role=ui color=accent "• "
-text 196,112 32x16 role=ui color=text "see "
-text 228,112 64x16 role=ui color=accent "the docs" underline link="https://ziglang.org"
-text 164,132 24x16 role=ui color=accent "2. "
-text 188,132 32x16 role=ui color=text "done"
-text 164,152 16x16 role=ui color=text "A "
-text 180,152 96x16 role=mono color=warning "**not bold**"
-text 276,152 144x16 role=ui color=text " and an open `tick"
-rectangle 164,172 634x20 color=surface radius=none
-text 164,172 120x16 role=mono color=text "# not a heading"
+rectangle 164,32 634x32 color=background radius=none tag=center_tabs
+rectangle 164,35.5 48x25 color=surface radius=round tag=main_tab
+text 174,41 28x14 role=small color=text "Main"
+text 216,40 8x16 role=ui color=muted "+" icon=plus
+scissor_start 188,80 586x260
+text 188,80 48x24 role=h1 color=strong "Plan"
+text 188,100 50x20 role=h2 color=strong "Steps"
+text 188,120 45x18 role=h3 color=strong "Notes"
+text 188,140 16x16 role=ui color=accent "• "
+text 204,140 32x16 role=ui color=text "Run "
+rectangle 236,140 72x20 color=raised radius=round
+text 236,142 72x16 role=mono color=text "zig build"
+text 316,140 24x16 role=bold color=strong "now"
+text 204,160 16x16 role=ui color=accent "• "
+text 220,160 32x16 role=ui color=text "see "
+text 252,160 64x16 role=ui color=accent "the docs" underline link="https://ziglang.org"
+text 188,180 24x16 role=ui color=accent "2. "
+text 212,180 32x16 role=ui color=text "done"
+text 188,200 16x16 role=ui color=text "A "
+rectangle 204,200 96x20 color=raised radius=round
+text 204,202 96x16 role=mono color=text "**not bold**"
+text 300,200 144x16 role=ui color=text " and an open `tick"
+rectangle 188,220 586x20 color=raised radius=none
+text 188,220 8x16 role=ui color=muted "▯" icon=file
+text 200,220 28x14 role=small color=muted "text"
+rectangle 188,240 586x20 color=raised radius=none
+text 188,240 120x16 role=mono color=text "# not a heading"
 scissor_end 0,0 0x0
-scissor_start 164,352 634x20
-rectangle 164,352 634x20 color=surface radius=none tag=prompt
-border 164,352 634x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_start 164,344 634x20
+rectangle 164,344 634x20 color=surface radius=none tag=prompt
+border 164,344 634x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
-scissor_start 164,372 634x20
-text 606,374 64x16 role=ui color=muted "no model" tag=status_model
-text 674,374 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 758,374 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_start 164,364 634x20
+text 606,366 64x16 role=ui color=muted "no model" tag=status_model
+text 674,366 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 758,366 40x16 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

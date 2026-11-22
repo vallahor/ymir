@@ -8,29 +8,29 @@ rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
 text 77,0 1x1 role=ui color=muted "◧" icon=panel_left
 text 78,0 1x1 role=ui color=muted "◨" icon=panel_right
 scissor_start 0,1 80x15
-scissor_start 0,1 80x11
-text 0,1 1x1 role=ui color=accent "›"
-text 2,1 13x1 role=ui color=strong "Run the tests"
-text 2,2 12x1 role=ui color=strong "and fix them"
-text 0,4 11x1 role=ui color=text "I run them:"
-rectangle 0,5 80x1 color=surface radius=none
-text 0,5 14x1 role=mono color=text "zig build test"
-text 0,6 5x1 role=ui color=text "Done."
-rectangle 0,7 80x1 color=selection radius=none
-text 0,7 1x1 role=ui color=muted "▾" icon=chevron_down
-text 2,7 1x1 role=ui color=success "✓"
-text 4,7 6x1 role=bold color=text "script"
-text 11,7 12x1 role=ui color=muted "{\"code\":\"x\"}"
-rectangle 0,8 80x1 color=selection radius=none
-text 3,8 3x1 role=mono color=muted "two"
-rectangle 0,9 80x1 color=selection radius=none
-text 3,9 5x1 role=mono color=muted "lines"
-text 3,10 1x1 role=ui color=muted "›" icon=chevron_right
-text 5,10 1x1 role=ui color=danger "✗"
-text 7,10 4x1 role=bold color=text "bash"
-text 12,10 19x1 role=ui color=muted "{\"command\":\"false\"}"
-text 0,11 6x1 role=ui color=faint "notice"
-text 7,11 14x1 role=ui color=muted "Context folded"
+rectangle 0,1 80x1 color=background radius=none tag=center_tabs
+rectangle 0,1 6x1 color=surface radius=round tag=main_tab
+text 1,1 4x1 role=small color=text "Main"
+text 7,1 1x1 role=ui color=muted "+" icon=plus
+scissor_start 1,2 78x10
+rectangle 65,2 14x2 color=raised radius=round tag=user_bubble
+text 65.5,2 13x1 role=ui color=text "Run the tests"
+text 65.5,3 12x1 role=ui color=text "and fix them"
+text 1,5 11x1 role=ui color=text "I run them:"
+rectangle 1,6 78x1 color=raised radius=none
+text 1,6 1x1 role=ui color=muted "▯" icon=file
+text 3,6 3x1 role=small color=muted "zig"
+rectangle 1,7 78x1 color=raised radius=none
+text 1,7 14x1 role=mono color=text "zig build test"
+text 1,8 5x1 role=ui color=text "Done."
+rectangle 1,9 78x1 color=selection radius=none
+text 1,9 1x1 role=ui color=muted "▾" icon=chevron_down
+text 3,9 56x1 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
+rectangle 1,10 78x1 color=selection radius=none
+text 1,10 1x1 role=ui color=muted "▾" icon=chevron_down
+text 3,10 6x1 role=ui color=muted "script"
+rectangle 1,11 78x1 color=selection radius=none
+text 4,11 3x1 role=mono color=muted "two"
 scissor_end 0,0 0x0
 scissor_start 0,12 80x3
 rectangle 0,12 80x3 color=surface radius=none tag=prompt
@@ -42,3 +42,7 @@ text 64,15 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
 text 75,15 5x1 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
+rectangle 32.5,9 15x3 z=10 color=raised radius=round
+rectangle 32.5,9 15x3 z=10 color=raised radius=round
+text 33.5,10 13x1 z=10 role=ui color=text "Scroll to end"
+border 32.5,9 15x3 color=border kind=thin radius=round width=1,1,1,1

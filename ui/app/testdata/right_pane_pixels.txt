@@ -45,15 +45,19 @@ text 22,860 8x16 role=ui color=muted "⚙"
 scissor_end 0,0 0x0
 scissor_start 260,32 596x866
 rectangle 260,32 596x866 color=surface radius=round tag=center_card
-text 272,34 176x16 role=ui color=muted "Send a prompt to start"
-scissor_start 260,852 596x20
-rectangle 260,852 596x20 color=surface radius=none tag=prompt
-border 260,852 596x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+rectangle 260,32 596x32 color=background radius=none tag=center_tabs
+rectangle 260,35.5 48x25 color=surface radius=round tag=main_tab
+text 270,41 28x14 role=small color=text "Main"
+text 312,40 8x16 role=ui color=muted "+" icon=plus
+text 470,82 176x16 role=ui color=muted "Send a prompt to start"
+scissor_start 260,844 596x20
+rectangle 260,844 596x20 color=surface radius=none tag=prompt
+border 260,844 596x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
-scissor_start 260,872 596x20
-text 664,874 64x16 role=ui color=muted "no model" tag=status_model
-text 732,874 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 816,874 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_start 260,864 596x20
+text 664,866 64x16 role=ui color=muted "no model" tag=status_model
+text 732,866 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 816,866 40x16 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 858,32 540x866
