@@ -38,7 +38,12 @@ fn hunk(r: *a.Report, ctx: *const a.Context, comptime id: []const u8, marker: []
         .removed => "danger",
         .context => "faint",
     };
-    const anchor = find(ctx, marker, null, false, false) orelse find(ctx, if (std.mem.eql(u8, marker, "proc")) "proc()" else marker, null, false, true);
+    // The declaration is the only line 3 in this patch. Its code can split anywhere.
+    // Use the drawn gutter for its baseline, then compare the complete row below.
+    const anchor = if (std.mem.eql(u8, marker, "proc"))
+        find(ctx, n, null, false, false) orelse find(ctx, marker, null, false, false)
+    else
+        find(ctx, marker, null, false, false) orelse find(ctx, marker, null, false, true);
     const g = if (anchor) |v| find(ctx, n, v.box, false, false) else null;
     r.rect(id ++ "-gutter", a.box(869, y, 8, 20), hit_box(g), 0.5);
     r.string(id ++ "-gutter-color", ink, if (g) |v| v.color else "missing");
@@ -131,7 +136,7 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     hunk(r, ctx, "diff-added-world", "\"world\"", "    println(\"world\")", "5", 279, .added);
     hunk(r, ctx, "diff-end", "}", "}", "6", 298, .context);
     compare(r, ctx, "diff-blank-gutter", "2", a.box(869, 201, 8, 20), "mono", "faint", null);
-    inline for (.{ "package", "\"hi\"", "\"hello\"", "\"world\"" }, .{ "keyword", "string", "string", "string" }, .{ "package", "hi", "hello", "world" }) |token, role, id| {
+    inline for (.{ "package", "\"hi\"", "\"hello\"", "\"world\"" }, .{ "keyword_import", "string", "string", "string" }, .{ "package", "hi", "hello", "world" }) |token, role, id| {
         const hit = find(ctx, token, null, false, false);
         r.string("diff-syntax-" ++ id, role, if (hit) |v| v.code else "missing");
     }
