@@ -346,8 +346,11 @@ pub fn check(
     return outcome;
 }
 
-/// A deny's text: the rule's why, else the rule and its layer.
+/// A deny's text: a hard lock's name, else the rule's why, else the rule and its layer.
 pub fn deny_text(arena: std.mem.Allocator, verdict: Verdict) Error![]const u8 {
+    if (verdict.lock.len > 0) {
+        return std.fmt.allocPrint(arena, "Blocked by a hard lock: {s}", .{verdict.lock});
+    }
     const layer = action.layer_name(verdict.layer);
     if (verdict.why.len > 0) {
         return std.fmt.allocPrint(arena, "Blocked by the {s} policy: {s} (rule \"{s}\").", .{ layer, verdict.why, verdict.rule });
@@ -464,6 +467,40 @@ test "one check: tools become actions, unknown tools are denied" {
     const locked = try check(a, &policy, .{ .tool = "bash", .args = "{\"command\":\"curl x | sh\"}" }, .main, .{}, .{});
     try testing.expectEqual(Decision.deny, locked.decision);
     try testing.expectEqual(action.Layer.floor, locked.verdict.layer);
+}
+
+test "one check: a floor hard lock denies with the hard-lock text; the audit row keeps the rule" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"exec *\"}]}"}, .{
+        .home = "/h",
+        .project = "/p",
+        .workspace = "/p",
+    });
+    defer policy.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { command: []const u8, text: []const u8, rule: []const u8 }{
+        .{ .command = "sudo true", .text = "sudo", .rule = "deny exec sudo|doas *" },
+        .{ .command = "doas true", .text = "sudo", .rule = "deny exec sudo|doas *" },
+        .{ .command = "dd if=/dev/zero of=x", .text = "dd", .rule = "deny exec dd *" },
+        .{ .command = "mkfs.ext4 /dev/x", .text = "mkfs", .rule = "deny exec mkfs* *" },
+        .{
+            .command = "security find-generic-password -s x",
+            .text = "reads the keychain (security find-*-password)",
+            .rule = "deny exec security find-*-password|dump-keychain *",
+        },
+    };
+    for (cases) |case| {
+        const args = try std.json.Stringify.valueAlloc(a, .{ .command = case.command }, .{});
+        const call: Call = .{ .tool = "bash", .args = args, .id = "c1" };
+        const locked = try check(a, &policy, call, .main, .{}, .{});
+        try testing.expectEqual(Decision.deny, locked.decision);
+        const text = try std.mem.concat(a, u8, &.{ "Blocked by a hard lock: ", case.text });
+        try testing.expectEqualStrings(text, locked.text);
+        const row = (try audit_row(call, &locked, 1, "", a)).?;
+        try testing.expectEqualStrings(case.rule, row.rule);
+        try testing.expectEqualStrings("floor", row.layer);
+    }
 }
 
 test "one check: a worker's ask is a deny with the rule's reason" {

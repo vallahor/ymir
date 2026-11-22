@@ -86,6 +86,8 @@ pub const Verdict = struct {
     layer: Layer,
     /// The text the model sees on a deny: the rule's `why`, else empty.
     why: []const u8 = "",
+    /// A floor hard lock: the name its deny text gives ("": not a hard lock).
+    lock: []const u8 = "",
 };
 
 /// A path denied to one kind, for the OS sandbox.
@@ -404,7 +406,13 @@ pub fn basename(word: []const u8) []const u8 {
 }
 
 fn rule_verdict(rule: *const Rule) Verdict {
-    return .{ .decision = rule.decision, .rule = rule.text, .layer = rule.layer, .why = rule.why };
+    return .{
+        .decision = rule.decision,
+        .rule = rule.text,
+        .layer = rule.layer,
+        .why = rule.why,
+        .lock = rule.lock,
+    };
 }
 
 /// `<root>/**`; empty when the root is empty.
@@ -466,7 +474,14 @@ pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Err
     return out.items;
 }
 
-const FloorRule = struct { decision: Decision = .deny, text: []const u8, why: []const u8 };
+/// `lock`: a hard lock; its deny text is "Blocked by a hard lock: <lock>", the text the model
+/// knows for it. The audit row keeps the floor layer and the rule.
+const FloorRule = struct {
+    decision: Decision = .deny,
+    text: []const u8,
+    why: []const u8,
+    lock: []const u8 = "",
+};
 
 /// The floor: nobody removes it, and `full` mode keeps it.
 const FLOOR = [_]FloorRule{
@@ -475,10 +490,14 @@ const FLOOR = [_]FloorRule{
     .{ .text = "file.write @secrets", .why = "credentials stay out of the agent's reach" },
     .{ .text = "secret *", .why = "credentials stay out of the agent's reach" },
     .{ .text = "signal ymir", .why = "the agent does not stop ymir itself" },
-    .{ .text = "exec sudo|doas *", .why = "no command runs as another user" },
-    .{ .text = "exec dd *", .why = "dd writes raw devices" },
-    .{ .text = "exec mkfs* *", .why = "mkfs erases a file system" },
-    .{ .text = "exec security find-*-password|dump-keychain *", .why = "the keychain stays out of the agent's reach" },
+    .{ .text = "exec sudo|doas *", .why = "no command runs as another user", .lock = "sudo" },
+    .{ .text = "exec dd *", .why = "dd writes raw devices", .lock = "dd" },
+    .{ .text = "exec mkfs* *", .why = "mkfs erases a file system", .lock = "mkfs" },
+    .{
+        .text = "exec security find-*-password|dump-keychain *",
+        .why = "the keychain stays out of the agent's reach",
+        .lock = "reads the keychain (security find-*-password)",
+    },
 };
 
 const Builder = struct {
@@ -499,6 +518,7 @@ const Builder = struct {
         for (FLOOR) |entry| {
             const target = rules.parse_target(entry.text).?;
             try builder.add(.floor, entry.decision, target, entry.why);
+            builder.rules.items[builder.rules.items.len - 1].lock = entry.lock;
         }
         builder.finish(.floor, start);
     }

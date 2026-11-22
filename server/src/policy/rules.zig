@@ -28,6 +28,8 @@ pub const Rule = struct {
     /// How specific the pattern is: its length, or for a file rule its longest glob's length.
     weight: u32 = 0,
     why: []const u8 = "",
+    /// A floor hard lock: the name its deny text gives ("": not a hard lock).
+    lock: []const u8 = "",
     layer: Layer,
     /// The file kinds: the expanded globs, a range of `Policy.globs`.
     glob_start: u32 = 0,

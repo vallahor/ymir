@@ -3911,15 +3911,18 @@ test "runner process: a computed inline-code call is refused at dispatch and sta
     );
     try testing.expect(!caught.is_error);
     try testing.expect(std.mem.startsWith(u8, caught.output, "false\n" ++ inline_text ++ "\n"));
-    // A hard lock refuses the same way, with its own text.
+    // A hard lock refuses the same way, with its own text and no guide line; its audit row
+    // keeps the floor layer.
     const locked = try run_policy_script(arena, base, policy,
         \\local ok, e = pcall(tools.bash, json.decode('{"command":"sudo false"}'))
         \\text(tostring(ok)) text(e)
     );
     try testing.expect(!locked.is_error);
-    const floor_text = "false\nBlocked by the floor policy: " ++
-        "no command runs as another user (rule \"deny exec sudo|doas *\").";
-    try testing.expect(std.mem.startsWith(u8, locked.output, floor_text));
+    const lock_text = "false\nBlocked by a hard lock: sudo\n\n";
+    try testing.expect(std.mem.startsWith(u8, locked.output, lock_text));
+    try testing.expect(std.mem.find(u8, locked.output, "[ymir guide]") == null);
+    try testing.expectEqual(@as(usize, 1), locked.audit.len);
+    try testing.expect(std.mem.endsWith(u8, locked.audit[0], "|bash|deny|floor"));
     const handled = try run_policy_script(arena, base, policy,
         \\if not pcall(tools.bash, {command="python3 -c x"}) then text("handled denial") end
     );

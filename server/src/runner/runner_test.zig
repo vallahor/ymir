@@ -2161,7 +2161,7 @@ test "runner: command/exec and command/interrupt get conflict while a turn runs"
     try testing.expect(!runner.command_runs());
 }
 
-test "runner: a shell line that the policy denies ends failed with the rule and its layer; nothing runs" {
+test "runner: a shell line that a hard lock denies ends failed with the lock text; nothing runs" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -2178,8 +2178,9 @@ test "runner: a shell line that the policy denies ends failed with the rule and 
     try testing.expect(!runner.command_runs());
     try testing.expectEqual(@as(usize, 1), count(denied, "\"type\":\"item.completed\""));
     try testing.expectEqual(@as(usize, 1), count(denied, "\"status\":\"failed\""));
-    // The layer and the rule that denied it.
-    try testing.expectEqual(@as(usize, 1), count(denied, "\"output\":\"Blocked by the floor policy: no command runs as another user (rule \\\"deny exec sudo|doas *\\\").\""));
+    // The floor's hard lock that denied it.
+    const lock_text = "\"output\":\"Blocked by a hard lock: sudo\"";
+    try testing.expectEqual(@as(usize, 1), count(denied, lock_text));
     try testing.expectEqual(@as(usize, 1), count(denied, "\"id\":1,\"result\":{\"item\":\"c1767"));
     try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
 }
