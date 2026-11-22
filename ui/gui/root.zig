@@ -1,0 +1,18 @@
+//! The GUI client's renderer on SDL3: the pixel painter of the ymui commands (`paint`), the
+//! SDL events as ymui events (`input`) and the window with its frame loop (`window`). It
+//! imports no server code; the app screens and the wire client come from `ui/app` and
+//! `ui/client`.
+
+const std = @import("std");
+
+pub const paint = @import("paint.zig");
+pub const input = @import("input.zig");
+pub const window = @import("window.zig");
+
+test {
+    // Not `window`: it calls SDL, and the tests link no SDL.
+    _ = paint;
+    _ = input;
+    _ = @import("paint_test.zig");
+    _ = @import("input_test.zig");
+}
