@@ -2,6 +2,7 @@
 //! card of an approval and of a select dialog (a trap with its keys), the `/` palette with its
 //! levels and Escape back, the `@` file list, the tag of a shell line, and the status row with
 //! the spinner that stops when the terminal loses the focus, and its model with a "no key" mark.
+//! The theme picker: its filter, its preview, Escape back to the theme in force and Enter.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -9,6 +10,7 @@ const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const card_file = @import("card.zig");
 const status_file = @import("status.zig");
+const palette_file = @import("palette.zig");
 
 const wire = ymir_client.wire;
 const testing = std.testing;
@@ -229,6 +231,7 @@ fn palette_frames(
     // Again, down to a value: Enter writes it.
     try t.type_char('/');
     try t.press_key(.down, .{});
+    try t.press_key(.down, .{});
     try t.press_key(.enter, .{});
     try t.write_text("sea");
     try t.press_key(.enter, .{});
@@ -286,6 +289,149 @@ test "app palette: with no model listed the models level says to type provider/i
     try testing.expect(!app.palette.shown);
     try testing.expectEqual(Intent{ .write_setting = .typed }, app.take_intent());
     try testing.expectEqualStrings("anthropic/claude-x", app.palette.typed_model());
+}
+
+/// `/theme` and Enter: the themes, with the cursor on the theme in force. The palette asks for
+/// its lists first.
+fn open_themes(screen: *Screen) !void {
+    try screen.t.type_char('/');
+    try screen.t.write_text("theme");
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqual(.themes, screen.app.palette.level);
+    try testing.expectEqual(Intent.palette_load, screen.app.take_intent());
+}
+
+fn background(screen: *const Screen) ymui.command.Rgba {
+    return screen.ctx.options.theme.rgba(.background);
+}
+
+fn background_of(id: ymui.themes.ThemeId) ymui.command.Rgba {
+    return ymui.themes.theme(id).colors.get(.background);
+}
+
+test "app themes: /theme shows the chip and the placeholder; the filter keeps names in any case" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try open_themes(&screen);
+    try testing.expect(screen.ctx.find_tag("theme_chip") != null);
+    try testing.expect(screen.ctx.find_tag("theme_placeholder") != null);
+    const recorded = screen.t.recorded();
+    try testing.expect(std.mem.find(u8, recorded, palette_file.THEME_PLACEHOLDER) != null);
+    // A window does not list the terminal's colors. The theme in force is marked, under the
+    // cursor.
+    var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
+    const listed = app.palette.rows(&app.status, &buffer);
+    try testing.expectEqual(2, listed.len);
+    try testing.expectEqualStrings("Targino", listed[0].label);
+    try testing.expectEqualStrings("Catppuccin Mocha", listed[1].label);
+    try testing.expect(!listed[0].marked);
+    try testing.expect(listed[1].marked);
+    try testing.expectEqual(1, app.palette.cursor);
+    try screen.t.write_text("MOCHA");
+    try screen.settle();
+    const kept = app.palette.rows(&app.status, &buffer);
+    try testing.expectEqual(1, kept.len);
+    try testing.expectEqualStrings("Catppuccin Mocha", kept[0].label);
+    try testing.expect(screen.ctx.find_tag("theme_placeholder") == null);
+    try screen.t.press_key(.backspace, .{});
+    try screen.t.write_text("x");
+    try screen.settle();
+    try testing.expectEqual(0, app.palette.rows(&app.status, &buffer).len);
+}
+
+test "app themes: an arrow shows the theme at once; Escape shows the theme in force again" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try open_themes(&screen);
+    try testing.expectEqual(background_of(.catppuccin_mocha), background(&screen));
+    try screen.t.press_key(.up, .{});
+    try screen.settle();
+    try testing.expectEqual(background_of(.targino), background(&screen));
+    // A filter with no match previews nothing.
+    try screen.t.write_text("zz");
+    try screen.settle();
+    try testing.expectEqual(background_of(.catppuccin_mocha), background(&screen));
+    try screen.t.press_key(.backspace, .{});
+    try screen.t.press_key(.backspace, .{});
+    try screen.settle();
+    try testing.expectEqual(background_of(.targino), background(&screen));
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expectEqual(.root, app.palette.level);
+    try testing.expectEqual(background_of(.catppuccin_mocha), background(&screen));
+    try testing.expectEqual(Intent.none, app.take_intent());
+}
+
+test "app themes: Enter writes the theme; the server's value keeps it" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try open_themes(&screen);
+    try screen.t.press_key(.up, .{});
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(!app.palette.shown);
+    const targino = @backingInt(ymui.themes.ThemeId.targino);
+    const setting: palette_file.Chosen = .{
+        .setting = .{ .setting = status_file.THEME_SETTING, .value = targino },
+    };
+    try testing.expectEqual(Intent{ .write_setting = setting }, app.take_intent());
+    app.take_setting("theme", status_file.value_json(&status_file.SETTINGS[status_file.THEME_SETTING], targino));
+    try screen.settle();
+    try testing.expectEqual(ymui.themes.ThemeId.targino, app.status.theme());
+    try testing.expectEqual(background_of(.targino), background(&screen));
+    try testing.expectEqualStrings("", app.composer.notice());
+}
+
+test "app themes: the settings open the picker; Escape goes back to the theme setting" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try screen.t.type_char('/');
+    try screen.t.write_text("set");
+    try screen.t.press_key(.enter, .{});
+    try screen.t.write_text("theme");
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqual(.themes, app.palette.level);
+    try testing.expect(screen.ctx.find_tag("theme_chip") != null);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expectEqual(.settings, app.palette.level);
+    try testing.expectEqual(@as(u32, status_file.THEME_SETTING), app.palette.cursor);
+}
+
+test "app themes: a theme this front end does not list shows the default and a notice" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    app.take_setting("theme", .{ .string = "nope" });
+    try screen.settle();
+    try testing.expectEqual(ymui.themes.ThemeId.catppuccin_mocha, app.status.theme());
+    const unknown = "theme nope is not a theme here: Catppuccin Mocha shows";
+    try testing.expectEqualStrings(unknown, app.composer.notice());
+    // A window has no terminal colors.
+    app.take_setting("theme", .{ .string = "terminal" });
+    try screen.settle();
+    try testing.expectEqual(ymui.themes.ThemeId.catppuccin_mocha, app.status.theme());
+    const terminal = "theme terminal is not a theme here: Catppuccin Mocha shows";
+    try testing.expectEqualStrings(terminal, app.composer.notice());
+    try testing.expectEqual(background_of(.catppuccin_mocha), background(&screen));
+    // A terminal has them; its default is its own colors.
+    app.status.host = .terminal;
+    try testing.expectEqual(ymui.themes.ThemeId.terminal, app.status.theme());
+    app.take_setting("theme", .{ .string = "nope" });
+    try testing.expectEqual(ymui.themes.ThemeId.terminal, app.status.theme());
+    app.take_setting("theme", .{ .string = "targino" });
+    try testing.expectEqual(ymui.themes.ThemeId.targino, app.status.theme());
 }
 
 /// The `@` word asks for files; the list shows over the composer and Tab puts the path after

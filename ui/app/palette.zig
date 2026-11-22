@@ -1,9 +1,11 @@
 //! The `/` palette: a list over the session's commands and skills (`commands/list`), the models
-//! (`model/list`) and the settings of the session layer. Typing filters the list of the level
-//! that shows; Up and Down move; Enter opens a level (the models, the settings, a setting's
-//! values) or chooses; Escape goes back one level and closes the palette at the top. A command
-//! goes into the composer; a model or a setting's value waits in `chosen` for `settings/write`.
-//! The palette is a trap: while it shows it takes every key.
+//! (`model/list`), the themes and the settings of the session layer. Typing filters the list of
+//! the level that shows; Up and Down move; Enter opens a level (the models, the themes, the
+//! settings, a setting's values) or chooses; Escape goes back one level and closes the palette
+//! at the top. A command goes into the composer; a model, a theme or a setting's value waits in
+//! `chosen` for `settings/write`. The theme under the cursor shows at once (`preview`); Escape
+//! from the themes ends the preview, so the theme in force shows again. The palette is a trap:
+//! while it shows it takes every key.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -17,6 +19,8 @@ const Context = ymui.Context;
 const Error = ymui.context.Error || Allocator.Error;
 const Status = status_file.Status;
 const SETTINGS = status_file.SETTINGS;
+const THEME_SETTING = status_file.THEME_SETTING;
+const themes = ymui.themes;
 const assert = std.debug.assert;
 
 /// The bytes of the filter.
@@ -29,11 +33,18 @@ pub const STORE_BYTES_MAX = 256 * 1024;
 const TEXT_BYTES_MAX = 160;
 /// The rows of a level in view.
 pub const ROWS_SHOWN = 10;
-/// The rows of the top level that are not entries: the models and the settings.
-const ROOT_FIXED = 2;
+/// The rows of the top level that are not entries: the models, the themes and the settings.
+const ROOT_FIXED = 3;
 pub const ROWS_MAX = ENTRIES_MAX + ROOT_FIXED + SETTINGS.len;
 
-pub const Level = enum(u8) { root, models, settings, values };
+comptime {
+    assert(std.enums.values(ymui.themes.ThemeId).len <= ROWS_MAX);
+}
+
+pub const Level = enum(u8) { root, models, themes, settings, values };
+
+/// The filter line of the themes when it is empty.
+pub const THEME_PLACEHOLDER = "Select Theme...";
 
 pub const EntryKind = enum(u8) { command, skill, model };
 
@@ -82,6 +93,8 @@ pub const Palette = struct {
     level: Level = .root,
     /// The setting whose values show (`values`).
     setting: u8 = 0,
+    /// The level that opened the themes: Escape goes back to it.
+    themes_from: Level = .root,
     filter_bytes: [FILTER_BYTES_MAX]u8 = undefined,
     filter_len: u8 = 0,
     cursor: u32 = 0,
@@ -133,11 +146,41 @@ pub const Palette = struct {
         switch (palette.level) {
             .root => palette.close(),
             .models, .settings => palette.go(.root),
+            .themes => {
+                const from = palette.themes_from;
+                palette.go(from);
+                if (from == .settings) palette.cursor = THEME_SETTING;
+            },
             .values => {
                 palette.go(.settings);
                 palette.cursor = palette.setting;
             },
         }
+    }
+
+    /// The themes, from the level that shows, with the cursor on the theme in force.
+    pub fn open_themes(palette: *Palette, status: *const Status) void {
+        palette.themes_from = palette.level;
+        palette.go(.themes);
+        var buffer: [ROWS_MAX]Row = undefined;
+        for (palette.rows(status, &buffer), 0..) |row, index| {
+            if (row.marked) palette.cursor = @intCast(index);
+        }
+    }
+
+    /// The theme under the cursor while the themes show; null: none, the theme in force shows.
+    pub fn preview(palette: *const Palette, status: *const Status) ?themes.ThemeId {
+        if (!palette.shown or palette.level != .themes) return null;
+        var buffer: [ROWS_MAX]Row = undefined;
+        const listed = palette.rows(status, &buffer);
+        if (listed.len == 0) return null;
+        return switch (listed[@min(palette.cursor, listed.len - 1)].action) {
+            .chosen => |chosen| switch (chosen) {
+                .setting => |setting| @fromBackingInt(setting.value),
+                .model, .typed => null,
+            },
+            .level, .values, .insert => null,
+        };
     }
 
     /// The lists of another session do not hold for this one.
@@ -212,6 +255,12 @@ pub const Palette = struct {
                 };
                 count += 1;
                 buffer[count] = .{
+                    .label = "theme",
+                    .detail = themes.preset(status.theme()).name,
+                    .action = .{ .level = .themes },
+                };
+                count += 1;
+                buffer[count] = .{
                     .label = "settings",
                     .detail = "the settings of this session",
                     .action = .{ .level = .settings },
@@ -251,11 +300,29 @@ pub const Palette = struct {
                     count += 1;
                 }
             },
+            .themes => for (std.enums.values(themes.ThemeId)) |id| {
+                if (!themes.listed(id, status.host)) continue;
+                const chosen: Chosen = .{
+                    .setting = .{ .setting = THEME_SETTING, .value = @backingInt(id) },
+                };
+                buffer[count] = .{
+                    .label = themes.preset(id).name,
+                    .detail = themes.id_name(id),
+                    .marked = id == status.theme(),
+                    .action = .{ .chosen = chosen },
+                };
+                count += 1;
+            },
             .settings => for (SETTINGS, 0..) |setting, index| {
+                // The theme's values are the themes, with their preview.
+                const action: Action = if (index == THEME_SETTING)
+                    .{ .level = .themes }
+                else
+                    .{ .values = @intCast(index) };
                 buffer[count] = .{
                     .label = setting.key,
                     .detail = status.value_name(@intCast(index)) orelse setting.about,
-                    .action = .{ .values = @intCast(index) },
+                    .action = action,
                 };
                 count += 1;
             },
@@ -320,7 +387,10 @@ pub const Palette = struct {
                 if (listed.len == 0) return null;
                 const action = listed[@min(palette.cursor, listed.len - 1)].action;
                 switch (action) {
-                    .level => |level| palette.go(level),
+                    .level => |level| switch (level) {
+                        .themes => palette.open_themes(status),
+                        .root, .models, .settings, .values => palette.go(level),
+                    },
                     .values => |setting| {
                         palette.go(.values);
                         palette.setting = setting;
@@ -377,18 +447,32 @@ pub const Palette = struct {
             .height = .{ .fixed = line },
             .gap = .sm,
         });
-        _ = try ymui.label(ctx, @src(), path(palette), .{ .color = .accent, .wrap = .none });
+        if (palette.level == .themes) {
+            _ = try ymui.box_begin(ctx, @src(), .{ .tag = "theme_chip", .fill = .raised });
+            _ = try ymui.label(ctx, @src(), path(palette), .{ .color = .accent, .wrap = .none });
+            ymui.box_end(ctx);
+        } else {
+            _ = try ymui.label(ctx, @src(), path(palette), .{ .color = .accent, .wrap = .none });
+        }
         const filter_options: ymui.element.LabelOptions = .{
             .tag = "palette_filter",
             .wrap = .none,
         };
         _ = try ymui.label(ctx, @src(), palette.filter(), filter_options);
         _ = try ymui.label(ctx, @src(), "▏", .{ .color = .focus, .wrap = .none });
+        if (palette.level == .themes and palette.filter_len == 0) {
+            const placeholder: ymui.element.LabelOptions = .{
+                .tag = "theme_placeholder",
+                .color = .faint,
+                .wrap = .none,
+            };
+            _ = try ymui.label(ctx, @src(), THEME_PLACEHOLDER, placeholder);
+        }
         ymui.row_end(ctx);
         if (listed.len == 0) {
             const empty = switch (palette.level) {
                 .models => if (palette.loaded) NO_MODEL_TEXT else "Loading",
-                .root, .settings, .values => "No match",
+                .root, .themes, .settings, .values => "No match",
             };
             _ = try ymui.label(ctx, @src(), empty, .{ .color = .muted, .wrap = .none });
         }
@@ -423,6 +507,8 @@ fn path(palette: *const Palette) []const u8 {
     return switch (palette.level) {
         .root => "/",
         .models => "/ model ›",
+        // The chip of the themes.
+        .themes => "Theme",
         .settings => "/ settings ›",
         .values => switch (palette.setting) {
             inline 0...SETTINGS.len - 1 => |index| "/ settings › " ++
@@ -436,6 +522,7 @@ fn hint(level: Level) []const u8 {
     return switch (level) {
         .root => "type to filter · ↑↓ · Enter open · Esc close",
         .models, .values => "type to filter · ↑↓ · Enter choose · Esc back",
+        .themes => "type to filter · ↑↓ preview · Enter choose · Esc restore",
         .settings => "type to filter · ↑↓ · Enter open · Esc back",
     };
 }
@@ -492,7 +579,7 @@ test "palette: the filter keeps rows by label; Escape goes back one level, then 
     try palette.fill(gpa, commands, models);
     palette.open();
     var buffer: [ROWS_MAX]Row = undefined;
-    try testing.expectEqual(4, palette.rows(&status, &buffer).len);
+    try testing.expectEqual(5, palette.rows(&status, &buffer).len);
     palette.go(.settings);
     @memcpy(palette.filter_bytes[0..3], "SEA");
     palette.filter_len = 3;

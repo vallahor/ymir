@@ -46,11 +46,12 @@ fn frame_text(arena: std.mem.Allocator, depth: diff.Depth) ![]const u8 {
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, snapshot_json, options);
     try app.timeline.load(arena, snapshot);
+    // The colors of one preset, whatever the default.
+    app.take_setting("theme", .{ .string = "targino" });
     var r: Renderer = undefined;
     try r.init(gpa, testing.io, COLS, ROWS, .{ .depth = depth });
     defer r.deinit();
-    // The colors of one preset, whatever the default.
-    const ctx = try ymui.Context.create(gpa, .{ .theme = ymui.themes.theme(.targino) });
+    const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
     var settled = false;
     for (0..SETTLE_FRAMES_MAX) |_| {
@@ -103,6 +104,44 @@ fn expect_frame(comptime name: []const u8, depth: diff.Depth) ![]const u8 {
     const actual = try frame_text(arena_state.allocator(), depth);
     try testing.expectEqualStrings(@embedFile("testdata/" ++ name), actual);
     return @embedFile("testdata/" ++ name);
+}
+
+/// Runs frames until the layout settles; true when some frame's bytes hold `needle`.
+fn settle_holds(ctx: *ymui.Context, r: *Renderer, app: *App, needle: []const u8) !bool {
+    var found = false;
+    for (0..SETTLE_FRAMES_MAX) |_| {
+        const frame = try ymui.renderer.run_frame(ctx, r, app);
+        r.event_list.clear();
+        if (std.mem.find(u8, r.output.written(), needle) != null) found = true;
+        if (frame.refresh == null) return found;
+    }
+    return error.TestFrameNotSettled;
+}
+
+test "tui theme: the picker's preview changes the canvas color of the cells at once" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const sessions = [_]wire.SessionSummary{.{ .id = "s_a", .status = .idle }};
+    try app.set_sessions(&sessions);
+    try app.set_current("s_a");
+    app.take_setting("theme", .{ .string = "catppuccin_mocha" });
+    var r: Renderer = undefined;
+    try r.init(gpa, testing.io, COLS, ROWS, .{ .depth = .truecolor });
+    defer r.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    // The canvas of Catppuccin Mocha (#1e1e2e), then of Targino (#121112).
+    const mocha = "48;2;30;30;46m";
+    const targino = "48;2;18;17;18m";
+    try testing.expect(try settle_holds(ctx, &r, &app, mocha));
+    app.palette.open();
+    app.palette.open_themes(&app.status);
+    try r.event_list.append(gpa, .{ .key = .{ .code = .up } });
+    try testing.expect(try settle_holds(ctx, &r, &app, targino));
+    try testing.expectEqual(ymui.themes.ThemeId.targino, app.theme_shown.?);
+    // Escape: the theme in force again.
+    try r.event_list.append(gpa, .{ .key = .{ .code = .escape } });
+    try testing.expect(try settle_holds(ctx, &r, &app, mocha));
 }
 
 test "tui depth: the app frames at truecolor" {
