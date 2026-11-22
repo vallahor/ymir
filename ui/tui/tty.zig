@@ -17,6 +17,8 @@ const MODES_BYTES_MAX = 160;
 const CANCEL = "\x18";
 /// Partial writes per flush before the flush gives up.
 const WRITES_MAX = 1024;
+/// The handles a wait watches besides the terminal: one bit each in `Ready.handles`.
+pub const HANDLES_MAX = 8;
 
 pub const Options = struct {
     /// The device. `/dev/tty`, not stdin and stdout, so the TUI works when stdout is a pipe.
@@ -34,16 +36,22 @@ pub const Error = error{
     ReadFailed,
     WriteFailed,
     WaitFailed,
+    TooManyHandles,
 };
 
 pub const CellSize = struct { columns: u16, rows: u16 };
 
 /// What woke `wait`.
-pub const Ready = packed struct(u8) {
+pub const Ready = struct {
     input: bool = false,
     resize: bool = false,
-    _: u6 = 0,
+    /// Bit i: handle i of the wait can be read.
+    handles: u8 = 0,
 };
+
+comptime {
+    assert(HANDLES_MAX <= @bitSizeOf(@FieldType(Ready, "handles")));
+}
 
 /// The state the restore needs. Written before the signal handlers go in and read by them.
 const Saved = struct {
@@ -121,26 +129,38 @@ pub const Tty = struct {
         return .{ .columns = window.col, .rows = window.row };
     }
 
-    /// Wait for input or a resize, at most `timeout_ms` (null: no limit).
-    pub fn wait(t: *Tty, timeout_ms: ?u32) Error!Ready {
+    /// Wait for input, a resize or one of `handles` (descriptors to read, at most
+    /// HANDLES_MAX), at most `timeout_ms` (null: no limit).
+    pub fn wait(t: *Tty, timeout_ms: ?u32, handles: []const posix.fd_t) Error!Ready {
+        if (handles.len > HANDLES_MAX) return error.TooManyHandles;
         var ready: Ready = .{};
         if (!resized.load(.acquire)) {
             const timeout: i32 = if (timeout_ms) |ms| @intCast(@min(ms, std.math.maxInt(i32))) else -1;
-            const readable = try wait_readable(.{ t.fd, t.wake_read }, timeout);
-            ready.input = readable[0];
-            if (readable[1]) drain(t.wake_read);
+            var fds: [HANDLES_MAX + 2]posix.fd_t = undefined;
+            fds[0] = t.fd;
+            fds[1] = t.wake_read;
+            @memcpy(fds[2..][0..handles.len], handles);
+            const readable = try wait_readable(fds[0 .. handles.len + 2], timeout);
+            ready.input = readable & 1 != 0;
+            if (readable & 2 != 0) drain(t.wake_read);
+            ready.handles = @truncate(readable >> 2);
         }
         ready.resize = resized.swap(false, .acq_rel);
         return ready;
     }
 
-    /// Read what the terminal sent; 0 when nothing waits.
-    pub fn read(t: *Tty, buffer: []u8) Error!usize {
+    /// Read what the terminal sent: 0 when nothing waits, null when the terminal is gone (the
+    /// end of the file, or the hang-up of a pseudo terminal whose other side closed). After
+    /// null the descriptor stays readable, so a loop that goes on would spin: it must end.
+    pub fn read(t: *Tty, buffer: []u8) Error!?usize {
         assert(buffer.len > 0);
-        return posix.read(t.fd, buffer) catch |err| switch (err) {
-            error.WouldBlock => 0,
-            else => error.ReadFailed,
+        const count = posix.read(t.fd, buffer) catch |err| switch (err) {
+            error.WouldBlock => return 0,
+            error.InputOutput => return null,
+            else => return error.ReadFailed,
         };
+        if (count == 0) return null;
+        return count;
     }
 
     /// Queue bytes for the next flush.
@@ -288,37 +308,55 @@ fn drain(fd: posix.fd_t) void {
     }
 }
 
-/// Wait until one of two descriptors can be read. macOS uses `select`: its `poll` does not
-/// work on terminal devices. An interrupt by a signal returns with nothing ready.
-fn wait_readable(fds: [2]posix.fd_t, timeout_ms: i32) Error![2]bool {
+/// The descriptors one wait watches: the terminal, the wake pipe and the handles.
+const WAIT_FDS_MAX = HANDLES_MAX + 2;
+/// Bit i of the result: descriptor i.
+const ReadableMask = u16;
+
+comptime {
+    assert(WAIT_FDS_MAX <= @bitSizeOf(ReadableMask));
+}
+
+/// Wait until one of the descriptors can be read; bit i of the result is `fds[i]`. A hang-up
+/// or an error counts as readable: the read then tells it. macOS uses `select`: its `poll`
+/// does not work on terminal devices. An interrupt by a signal returns with nothing ready.
+fn wait_readable(fds: []const posix.fd_t, timeout_ms: i32) Error!ReadableMask {
+    assert(fds.len > 0 and fds.len <= WAIT_FDS_MAX);
+    var readable: ReadableMask = 0;
     if (builtin.os.tag.isDarwin()) {
         var set: FdSet = .{};
+        var fd_max: posix.fd_t = 0;
         for (fds) |fd| {
-            if (fd >= FdSet.FDS_MAX) return error.WaitFailed;
+            if (fd < 0 or fd >= FdSet.FDS_MAX) return error.WaitFailed;
             set.add(fd);
+            fd_max = @max(fd_max, fd);
         }
         var timeout: c.timeval = .{
             .sec = @divTrunc(timeout_ms, 1000),
             .usec = @rem(timeout_ms, 1000) * 1000,
         };
-        const rc = select(@max(fds[0], fds[1]) + 1, &set, null, null, if (timeout_ms < 0) null else &timeout);
+        const rc = select(fd_max + 1, &set, null, null, if (timeout_ms < 0) null else &timeout);
         if (rc < 0) {
-            if (c.errno(rc) == .INTR) return .{ false, false };
+            if (c.errno(rc) == .INTR) return 0;
             return error.WaitFailed;
         }
-        return .{ set.has(fds[0]), set.has(fds[1]) };
+        for (fds, 0..) |fd, index| {
+            if (set.has(fd)) readable |= @as(ReadableMask, 1) << @intCast(index);
+        }
+        return readable;
     }
-    var poll_fds = [2]posix.pollfd{
-        .{ .fd = fds[0], .events = posix.POLL.IN, .revents = 0 },
-        .{ .fd = fds[1], .events = posix.POLL.IN, .revents = 0 },
-    };
-    const rc = c.poll(&poll_fds, poll_fds.len, timeout_ms);
+    var poll_fds: [WAIT_FDS_MAX]posix.pollfd = undefined;
+    for (fds, 0..) |fd, index| poll_fds[index] = .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 };
+    const rc = c.poll(&poll_fds, @intCast(fds.len), timeout_ms);
     if (rc < 0) {
-        if (c.errno(rc) == .INTR) return .{ false, false };
+        if (c.errno(rc) == .INTR) return 0;
         return error.WaitFailed;
     }
     const ready_mask = posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR;
-    return .{ poll_fds[0].revents & ready_mask != 0, poll_fds[1].revents & ready_mask != 0 };
+    for (poll_fds[0..fds.len], 0..) |poll_fd, index| {
+        if (poll_fd.revents & ready_mask != 0) readable |= @as(ReadableMask, 1) << @intCast(index);
+    }
+    return readable;
 }
 
 /// The Darwin `fd_set`: 1024 bits in 32-bit words.

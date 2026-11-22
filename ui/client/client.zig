@@ -199,6 +199,13 @@ pub const Client = struct {
         return client.socket_path_buffer[0..client.socket_path_len];
     }
 
+    /// The socket of the link, for a wait on more than one handle (a renderer's wait); null
+    /// when not connected.
+    pub fn socket_handle(client: *const Client) ?std.Io.net.Socket.Handle {
+        const stream = client.stream orelse return null;
+        return stream.socket.handle;
+    }
+
     /// Ends the link; the subscriptions stay for `reconnect`.
     pub fn close_link(client: *Client) void {
         const stream = client.stream orelse return;
@@ -323,31 +330,45 @@ pub const Client = struct {
     /// is skipped. Waits at most `config.timeout_ms`.
     pub fn next_message(client: *Client, arena: Allocator) Error!Message {
         const deadline = client.deadline_from_now();
-        var skipped: u32 = 0;
-        while (skipped <= STALE_REPLIES_MAX) {
+        for (0..STALE_REPLIES_MAX + 1) |_| {
             const line = if (client.pop_pending()) |waiting| waiting else try client.read_line(deadline);
-            const message = decode_message(arena, line) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.BadMessage => return error.BadMessage,
-            } orelse {
-                skipped += 1;
-                continue;
-            };
-            switch (message) {
-                .event => |event| if (event.seq) |seq| {
-                    if (client.find_subscription(event.session)) |subscription| {
-                        if (seq <= subscription.delivered_seq) {
-                            skipped += 1;
-                            continue;
-                        }
-                        subscription.delivered_seq = seq;
-                    }
-                },
-                .request, .unknown => {},
-            }
-            return message;
+            if (try client.take_message(arena, line)) |message| return message;
         }
         return error.Backlog;
+    }
+
+    /// The next event or server request when one is ready, else null: it never waits. It
+    /// reads the socket at most once, the bytes that came up to the free space of the read
+    /// buffer; a partial line stays in the buffer for the next call. A frame loop calls it
+    /// after its wait on `socket_handle`, and again until null.
+    pub fn poll_message(client: *Client, arena: Allocator) Error!?Message {
+        var did_read = false;
+        for (0..STALE_REPLIES_MAX + 1) |_| {
+            const line = client.pop_pending() orelse (try client.buffered_line()) orelse line: {
+                if (did_read) return null;
+                did_read = true;
+                if (!try client.fill_ready()) return null;
+                break :line (try client.buffered_line()) orelse return null;
+            };
+            if (try client.take_message(arena, line)) |message| return message;
+        }
+        return error.Backlog;
+    }
+
+    /// The message of `line`, or null for a line a reader skips: a reply (no method), or a
+    /// durable event at or under its session's delivered seq (sent twice across a reconnect).
+    fn take_message(client: *Client, arena: Allocator, line: []const u8) Error!?Message {
+        const message = (try decode_message(arena, line)) orelse return null;
+        switch (message) {
+            .event => |event| if (event.seq) |seq| {
+                if (client.find_subscription(event.session)) |subscription| {
+                    if (seq <= subscription.delivered_seq) return null;
+                    subscription.delivered_seq = seq;
+                }
+            },
+            .request, .unknown => {},
+        }
+        return message;
     }
 
     fn find_subscription(client: *Client, session: []const u8) ?*Subscription {
@@ -403,25 +424,43 @@ pub const Client = struct {
     fn read_line(client: *Client, deadline_at: Io.Timeout) Error![]const u8 {
         // Each round finds a line or reads at least one byte into a buffer of fixed size.
         for (0..client.read_buffer.len + 1) |_| {
-            const unread = client.read_buffer[client.read_start..client.read_end];
-            const scan_from = client.read_scanned - client.read_start;
-            if (std.mem.findScalar(u8, unread[scan_from..], '\n')) |offset| {
-                const end = scan_from + offset;
-                client.read_start += @intCast(end + 1);
-                client.read_scanned = client.read_start;
-                return std.mem.trimEnd(u8, unread[0..end], "\r");
-            }
-            client.read_scanned = client.read_end;
-            if (client.read_start > 0) {
-                @memmove(client.read_buffer[0..unread.len], unread);
-                client.read_end = @intCast(unread.len);
-                client.read_scanned = client.read_end;
-                client.read_start = 0;
-            }
-            if (client.read_end == client.read_buffer.len) return error.LineTooLong;
+            if (try client.buffered_line()) |line| return line;
             try client.fill(deadline_at);
         }
         return error.LineTooLong;
+    }
+
+    /// The next whole line of the read buffer without its CR LF, valid until the next read;
+    /// null when the buffer holds no whole line. Then the partial line moves to the buffer's
+    /// start, so the next read has room.
+    fn buffered_line(client: *Client) Error!?[]const u8 {
+        const unread = client.read_buffer[client.read_start..client.read_end];
+        const scan_from = client.read_scanned - client.read_start;
+        if (std.mem.findScalar(u8, unread[scan_from..], '\n')) |offset| {
+            const end = scan_from + offset;
+            client.read_start += @intCast(end + 1);
+            client.read_scanned = client.read_start;
+            return std.mem.trimEnd(u8, unread[0..end], "\r");
+        }
+        client.read_scanned = client.read_end;
+        if (client.read_start > 0) {
+            @memmove(client.read_buffer[0..unread.len], unread);
+            client.read_end = @intCast(unread.len);
+            client.read_scanned = client.read_end;
+            client.read_start = 0;
+        }
+        if (client.read_end == client.read_buffer.len) return error.LineTooLong;
+        return null;
+    }
+
+    /// Reads what the socket holds now, with no wait; false when nothing came.
+    fn fill_ready(client: *Client) Error!bool {
+        const now: Io.Timeout = .{ .duration = .{ .raw = .zero, .clock = .awake } };
+        client.fill(now.toDeadline(client.io)) catch |err| switch (err) {
+            error.Timeout => return false,
+            else => |other| return other,
+        };
+        return true;
     }
 
     fn fill(client: *Client, deadline_at: Io.Timeout) Error!void {
