@@ -533,11 +533,27 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
     });
 }
 
+/// check's false that no outcome field read: the note at the end of the run.
+const CHECK_MISS = "\n\n[outcome] line 1: check failed (expected ok)";
+
 test "codemode helpers: check runs the check tool, the others say they are not available" {
     try expect_cases(&.{
-        .{ .source = "local ok, t, items = check{paths={'a.zig'}} return tostring(ok)..' '..t..' '..#items", .text = "false 1 error 1", .calls = "check {\"paths\":[\"a.zig\"]}\n" },
-        .{ .source = "local ok = check('a.zig') return tostring(ok)", .text = "false", .calls = "check {\"paths\":[\"a.zig\"]}\n" },
-        .{ .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)", .text = "false", .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n" },
+        .{
+            .source = "local ok, t, items = check{paths={'a.zig'}} " ++
+                "return tostring(ok)..' '..t..' '..#items",
+            .text = "false 1 error 1" ++ CHECK_MISS,
+            .calls = "check {\"paths\":[\"a.zig\"]}\n",
+        },
+        .{
+            .source = "local ok = check('a.zig') return tostring(ok)",
+            .text = "false" ++ CHECK_MISS,
+            .calls = "check {\"paths\":[\"a.zig\"]}\n",
+        },
+        .{
+            .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)",
+            .text = "false" ++ CHECK_MISS,
+            .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n",
+        },
         .{ .source = "return select(2, pcall(check, 5))", .text = "check{...}: give a table with fields paths", .calls = "" },
         .{ .source = "return select(2, pcall(check, true))", .text = "check{...}: give a table with fields paths", .calls = "" },
         .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: the project has no tests runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest, zig)." },
@@ -592,7 +608,7 @@ test "codemode helpers: an unread failed steps stops the next call; a read one d
     try testing.expect(std.mem.startsWith(
         u8,
         unread.text,
-        "[tool error: steps]\nline 1: steps failed (expected ok); tools.bash not run",
+        "[script error]\nline 1: steps failed (expected ok); print(pcall(steps, {'make'})) not run",
     ));
     // A helper called inside a script function: the line is the statement's, not the function's.
     const inside, const inside_calls = try run_once(arena,
@@ -602,8 +618,12 @@ test "codemode helpers: an unread failed steps stops the next call; a read one d
     );
     try testing.expect(inside.failed);
     try testing.expectEqualStrings(make_fail, inside_calls);
-    const inside_head = "[tool error: steps]\nline 2: steps failed";
+    // The stop comes before the statement with effects; it names it and the helper's last call.
+    const inside_head = "[script error]\nline 2: steps failed (expected ok); " ++
+        "try(steps, {'make'}) not run";
     try testing.expect(std.mem.startsWith(u8, inside.text, inside_head));
+    const summary = "\nsummary: call 1 failed (line 2): bash";
+    try testing.expect(std.mem.find(u8, inside.text, summary) != null);
     // Read: r.ok handles the failure; the next steps runs and the run does not fail.
     const read, const read_calls = try run_once(arena,
         \\local r = steps{'make fail'}
@@ -621,6 +641,23 @@ test "codemode helpers: an unread failed steps stops the next call; a read one d
     try testing.expect(!fail.failed);
     const passed, _ = try run_once(arena, "steps{'make', expect='fail'}");
     try testing.expectEqualStrings("[outcome] line 1: steps passed (expected fail)", passed.text);
+    // check's false is its outcome: a read of the local that holds it handles it.
+    const unread_check, const unread_check_calls = try run_once(arena,
+        \\local ok = check('a.zig')
+        \\steps{'make'}
+    );
+    try testing.expect(unread_check.failed);
+    try testing.expectEqualStrings("check {\"paths\":[\"a.zig\"]}\n", unread_check_calls);
+    try testing.expect(std.mem.startsWith(u8, unread_check.text, "[script error]\n" ++
+        "line 1: check failed (expected ok); steps{'make'} not run"));
+    const read_check, const read_check_calls = try run_once(arena,
+        \\local ok = check('a.zig')
+        \\if not ok then print('bad') end
+        \\steps{'make'}
+    );
+    try testing.expect(!read_check.failed);
+    try testing.expectEqualStrings("check {\"paths\":[\"a.zig\"]}\n" ++
+        "bash {\"command\":\"make\"}\n", read_check_calls);
     const bad, _ = try run_once(arena, "steps{'make', expect='maybe'}");
     try testing.expect(std.mem.find(u8, bad.text, "steps: expect is \"ok\", \"fail\" or " ++
         "\"any\", not \"maybe\"") != null);

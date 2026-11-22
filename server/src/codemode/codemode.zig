@@ -265,6 +265,13 @@ const Miss = struct {
     set: bool = false,
     /// The line of the top-level statement that made the call.
     line: i32 = 0,
+    /// The index of that statement.
+    stmt: u32 = 0,
+    /// The number of the call: the last call of a helper (0: none ran).
+    call: u32 = 0,
+    /// The outcome is the value itself (check's false): a read of the name that holds it, or a
+    /// condition that holds the call, handles it.
+    value: bool = false,
     name: []const u8 = "",
     text: []const u8 = "",
     /// The default expect: a read of an outcome field handles it.
@@ -353,8 +360,15 @@ const Runner = struct {
     revert: revert_module.Revert,
     /// The change of the last call when it was an edit or write; null: another call.
     last_change: ?u32 = null,
-    /// The line of the call whose unread outcome stopped the run (outcome_gate); 0: none.
+    /// The line of the call whose unread outcome stopped the run (statement_gate); 0: none.
     gate_line: i32 = 0,
+    /// The number of that call, for the failure summary; 0: none.
+    gate_call: u32 = 0,
+    /// The text of the outcome stop while the statements that hold always=true still run;
+    /// "": none. The run ends failed with it.
+    gate_err: []const u8 = "",
+    /// The line of the always=true statement that runs after the stop.
+    always_line: u32 = 0,
 };
 
 /// The navigation lines one run shows.
@@ -446,7 +460,7 @@ fn run_parsed(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []cons
         error.LuaError => unreachable,
     };
     if (runner.write_failed) return error.OutOfMemory;
-    var result = try report(&runner, end, source);
+    var result = try report(&runner, try gate_end(&runner, end), source);
     if (kept) |k| try keep_run(&runner, k, options.kept.?, end, &parser.ast, &result);
     return result;
 }
@@ -494,7 +508,7 @@ fn resume_run(gpa: Allocator, arena: Allocator, catalog: Catalog, slot: *resume_
         error.LuaError => unreachable,
     };
     if (runner.write_failed) return error.OutOfMemory;
-    var result = try report(&runner, end, ready.source);
+    var result = try report(&runner, try gate_end(&runner, end), ready.source);
     const kept_line = switch (ready.from) {
         0 => try std.fmt.allocPrint(arena, "(resumed run r{d} from s1)", .{id}),
         1 => try std.fmt.allocPrint(arena, "(resumed run r{d} from s2: s1 did not run again)", .{id}),
@@ -654,8 +668,8 @@ fn stream_verdict(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!engi
         return .{ .stop = problem };
     }
     if (!s.held) {
-        const hold = s.hold orelse return .run;
-        if (!hold.check(hold.context)) return .run;
+        const hold = s.hold orelse return stream_go(s, batch);
+        if (!hold.check(hold.context)) return stream_go(s, batch);
         s.held = true;
     }
     if (!batch.last) return .hold;
@@ -669,6 +683,18 @@ fn stream_verdict(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!engi
     }
     const hold = s.hold.?;
     s.runner.options.prefetched = hold.reads(hold.context);
+    return stream_go(s, batch);
+}
+
+/// A batch runs: the statements so far, for the outcome gate.
+fn stream_go(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!engine.StreamGate.Verdict {
+    const runner = &s.runner;
+    runner.statements = try failure_module.statements_of(
+        runner.arena,
+        batch.tree,
+        batch.statements,
+        runner.catalog,
+    );
     return .run;
 }
 
@@ -683,6 +709,8 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
     defer parser.deinit();
     const parsed = try parser.parse(source, .{});
     runner.top_spans = parser.ast.top_spans.items;
+    // The statements of the last batch served the outcome gate; the report takes the whole parse.
+    runner.statements = &.{};
     if (s.end.syntax_error) {
         const body = if (runner.err.len > 0) runner.err else "the script does not parse";
         if (s.end.statements == 0) return syntax_refusal(arena, source, body, runner.catalog);
@@ -693,7 +721,7 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
         runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
     }
     runner.streamed = true;
-    return report(runner, s.end.end, source);
+    return report(runner, try gate_end(runner, s.end.end), source);
 }
 
 /// The result of a script that did not run.
@@ -1040,9 +1068,8 @@ fn entry_expect(
     return out;
 }
 
-/// A helper's result table whose ok is not the expected outcome: the run's miss. A result
-/// with no ok field misses only expect="fail". check's true or false is not noted: whether
-/// the script read it needs the uses of its local.
+/// A helper's result table whose ok is not the expected outcome, or check's true or false that
+/// is not: the run's miss. A result with no ok field misses only expect="fail".
 fn entry_miss(
     ev: *Eval,
     runner: *Runner,
@@ -1051,9 +1078,11 @@ fn entry_miss(
     out: []const Value,
 ) LuaFailure!void {
     if (runner.miss.set) return;
-    if (out.len == 0 or out[0].kind != .table) return;
-    const t = out[0].u.t;
-    const ok = value.raw_get_str(&ev.o, t, "ok");
+    if (out.len == 0) return;
+    const is_value = out[0].kind == .bool and helper == .check;
+    if (!is_value and out[0].kind != .table) return;
+    const t: TableId = if (is_value) .none else out[0].u.t;
+    const ok = if (is_value) out[0] else value.raw_get_str(&ev.o, t, "ok");
     const has = ok.kind == .bool;
     if (!has and form.expect != .fail) return;
     const failed = has and !value.truthy(ok);
@@ -1063,6 +1092,9 @@ fn entry_miss(
     runner.miss = .{
         .set = true,
         .line = @intCast(ev.stmt_line),
+        .stmt = ev.stmt_index,
+        .call = @intCast(runner.calls.items.len),
+        .value = is_value,
         .name = name,
         .text = try std.fmt.allocPrint(runner.arena, "{s} {s} (expected {s})", .{
             name,
@@ -1072,7 +1104,7 @@ fn entry_miss(
         .implicit = !form.explicit,
         .watch = t,
     };
-    ev.watch = t;
+    if (!is_value) ev.watch = t;
 }
 
 /// A read of the watched helper result (Eval.on_watch): an outcome field marks the miss read.
@@ -1100,9 +1132,25 @@ fn entry_failed(ev: *Eval, helper: helpers.Helper, out: []const Value) bool {
     return ok.kind == .bool and !value.truthy(ok);
 }
 
-/// Records the top-level statement that starts, for the executed structure.
+/// Before a top-level statement: the outcome gate; then records the statement for the executed
+/// structure.
 fn record_stmt(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
+    const k = ev.stmt_index;
+    if (runner.gate_err.len == 0) try statement_gate(runner, k);
+    if (runner.gate_err.len > 0) {
+        // After an outcome stop only the statements that hold always=true run.
+        const stmts = runner.statements;
+        if (k >= stmts.len or !stmts[k].always) {
+            if (!always_after(stmts, k)) {
+                ev.unsupported = true;
+                return eval.throw(ev, runner.gate_err);
+            }
+            ev.skip_stmt = true;
+            return;
+        }
+        runner.always_line = ev.stmt_line;
+    }
     runner.top_started +|= 1;
     if (runner.top_ran.items.len < executed.RUNS_MAX) try runner.top_ran.append(runner.arena, ev.stmt_index);
 }
@@ -1212,11 +1260,7 @@ fn explore_first(runner: *Runner, name: []const u8, args_json: []const u8) Alloc
 /// One catalog call of the script or of a helper: the outcome gate before an effect, the call
 /// limit, the stop, the call, and its line in the "already ran" list.
 fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool, effect: catalog_module.Effect, expect: Expect) LuaFailure!Result {
-    if (effect != .read) {
-        // A revert's restore runs like always=true: after a failure the script did not read.
-        if (!runner.revert.busy) try outcome_gate(ev, runner, name);
-        runner.effect_ran = true;
-    }
+    if (effect != .read) runner.effect_ran = true;
     try eval.check_stop(ev, 0);
     // A steer reaches a running script at its next call: the run stops with its output so far.
     if (runner.options.steered) |steered| {
@@ -2015,6 +2059,8 @@ fn give_result(ev: *Eval, runner: *Runner, name: []const u8, result: Result, for
         runner.miss = .{
             .set = true,
             .line = @intCast(ev.stmt_line),
+            .stmt = ev.stmt_index,
+            .call = @intCast(runner.calls.items.len),
             .name = try runner.arena.dupe(u8, name),
             .text = try std.fmt.allocPrint(runner.arena, "{s} {s} (expected {s})", .{ name, if (result.failed) "failed" else "passed", if (form.expect == .ok) "ok" else "fail" }),
             .implicit = !form.explicit,
@@ -2069,22 +2115,80 @@ fn outcome_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     return lib.ret1(ev, value.raw_get(&ev.o, outcome.u.t, k));
 }
 
-/// Before a call with an effect: a failure the script did not read stops the run here. pcall
-/// does not catch the stop.
-fn outcome_gate(ev: *Eval, runner: *Runner, name: []const u8) LuaFailure!void {
+/// Before the top-level statement `k`: a failure the script did not read stops the run here
+/// when the statement has effects (reads still run); `gate_err` gets the stop's text.
+fn statement_gate(runner: *Runner, k: u32) Allocator.Error!void {
     const miss = &runner.miss;
     if (!miss.set) return;
-    if (!runner.options.outcome.contains(.expect) or (miss.implicit and miss.handled)) {
+    if (!runner.options.outcome.contains(.expect)) {
         miss.* = .{};
         return;
     }
-    const message = try std.fmt.allocPrint(runner.arena, "line {d}: {s}; tools.{s} not run", .{ miss.line, miss.text, name });
-    runner.failed_tool = miss.name;
+    const stmts = runner.statements;
+    if (k <= miss.stmt or k >= stmts.len) return;
+    const st = stmts[k];
+    if (st.effect != .write) return;
+    if (miss.implicit and miss_handled(runner, k)) {
+        miss.* = .{};
+        return;
+    }
+    const message = try std.fmt.allocPrint(
+        runner.arena,
+        "line {d}: {s}; {s} not run",
+        .{ miss.line, miss.text, st.head },
+    );
     runner.failed_err = message;
     runner.gate_line = miss.line;
+    runner.gate_call = miss.call;
+    runner.gate_err = message;
     miss.* = .{};
-    ev.unsupported = true;
-    return eval.throw(ev, message);
+}
+
+/// A statement after `k` holds always=true.
+fn always_after(stmts: []const failure_module.Stmt, k: u32) bool {
+    if (k >= stmts.len) return false;
+    for (stmts[k + 1 ..]) |st| {
+        if (st.always) return true;
+    }
+    return false;
+}
+
+/// The end of a run the outcome gate stopped while always=true statements ran: failed with
+/// the gate's text; an error of an always=true statement is a line of the output.
+fn gate_end(runner: *Runner, end: engine.End) Allocator.Error!engine.End {
+    if (runner.gate_err.len == 0) return end;
+    switch (end) {
+        .done => {},
+        .failed => if (!std.mem.eql(u8, runner.err, runner.gate_err)) {
+            if (runner.texts.items.len > 0) try runner.texts.append(runner.arena, '\n');
+            try runner.texts.print(runner.arena, "[always] line {d} failed: {s}", .{
+                runner.always_line,
+                runner.err,
+            });
+        },
+        .exited, .stopped => return end,
+    }
+    runner.err = runner.gate_err;
+    return .failed;
+}
+
+/// The miss's outcome was read before the statement `k`: a field of its result, or (an outcome
+/// that is the value) the name its statement put it in, or a condition that holds the call.
+fn miss_handled(runner: *const Runner, k: u32) bool {
+    const miss = runner.miss;
+    if (miss.handled) return true;
+    if (!miss.value) return false;
+    const stmts = runner.statements;
+    assert(miss.stmt < k and k < stmts.len);
+    const made = stmts[miss.stmt];
+    if (made.condition) return true;
+    if (made.binds == 0) return false;
+    for (stmts[miss.stmt + 1 .. k + 1]) |st| {
+        for (st.reads) |name| {
+            if (name == made.binds) return true;
+        }
+    }
+    return false;
 }
 
 // ---- the report
@@ -2227,6 +2331,7 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
         }
     }
     // The statement of the failed call; else the one the error names, or the last one with a call.
+    if (runner.gate_call > 0 and runner.gate_call <= calls.len) failed = runner.gate_call;
     var at: usize = calls[calls.len - 1].stmt;
     if (failed > 0) {
         at = calls[failed - 1].stmt;

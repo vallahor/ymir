@@ -433,7 +433,23 @@ test "codemode: an unread structured failure stops the next call with an effect;
     , r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
-    try testing.expect(std.mem.startsWith(u8, r.result.text, "[tool error: bash]\nline 1: bash failed (expected ok); tools.write not run"));
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n" ++
+        "line 1: bash failed (expected ok); print(pcall(tools.write, {path=\"b\"})) not run"));
+}
+
+test "codemode: after an outcome stop only the statements that hold always=true run" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local b = tools.bash({command="t", fail=true}, {structured=true})
+        \\tools.write{path="skipped"}
+        \\tools.write{path="restored", always=true}
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+    try testing.expect(std.mem.find(u8, r.fake.calls.items[1], "restored") != null);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n" ++
+        "line 1: bash failed (expected ok); tools.write{path=\"skipped\"} not run"));
 }
 
 test "codemode: a read outcome field handles the failure; expect fail and any" {
@@ -1134,6 +1150,24 @@ test "codemode streamed run: a write runs before the rest arrives; an unknown to
         \\calls[1]{n,status,tool,arg:raw}:
         \\  1,ok,write,b.txt
     , result.text);
+}
+
+test "codemode streamed run: an unread failure stops before a later statement with effects" {
+    var r: Run = .init();
+    defer r.deinit();
+    const first = "local b = tools.bash({command='t', fail=true}, {structured=true})\n" ++
+        "print('one')\n";
+    const text = first ++ "tools.write{path='b.txt', content='x'}\n";
+    var pieces: Pieces = .{ .text = text, .ends = &.{ first.len, text.len }, .fake = &r.fake };
+    var s: codemode.Streamed = undefined;
+    const arena = r.arena.allocator();
+    const catalog = r.fake.catalog();
+    try codemode.stream_run(testing.allocator, arena, catalog, pieces.source(), r.opts(), null, &s);
+    const result = try codemode.stream_report(&s, r.arena.allocator(), text);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expect(result.failed);
+    try testing.expect(std.mem.startsWith(u8, result.text, "one\n\n[script error]\n" ++
+        "line 1: bash failed (expected ok); tools.write{path='b.txt', content='x'} not run"));
 }
 
 test "codemode: same_args leaves out expect, always and nulls, and compares numbers by value" {
