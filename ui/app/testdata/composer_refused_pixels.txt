@@ -1,31 +1,43 @@
 frame pixel 900x300
 rectangle 0,0 900x300 color=background radius=none tag=app
-rectangle 0,0 224x300 color=surface radius=none tag=sidebar
-text 12,2 64x16 role=bold color=text "Sessions"
-text 183,2 40x16 role=ui color=muted "n new"
-scissor_start 0,20 223x280
-rectangle 0,20 223x20 color=raised radius=none tag=session_0
-text 0,22 8x16 role=ui color=accent "●"
-scissor_start 12,22 175x16
-text 12,22 112x16 role=ui color=strong "Fix the parser"
+scissor_start 378.5,5 122x24
+text 382.5,9 112x16 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
-text 191,22 32x16 role=ui color=muted "idle"
+text 510.5,9 8x16 role=ui color=muted "⋯" icon=more
+rectangle 849,5 46x24 color=surface radius=round tag=panel_pair
+rectangle 851,7 20x20 color=selection radius=round tag=toggle_side
+text 857,9 8x16 role=ui color=strong "◧" icon=panel_left
+text 879,9 8x16 role=ui color=muted "◨" icon=panel_right
+scissor_start 2,32 256x266
+rectangle 2,32 256x266 color=surface radius=round tag=sidebar_card
+text 2,34 64x16 role=bold color=text "Sessions"
+text 218,34 40x16 role=ui color=muted "n new"
+scissor_start 2,52 256x240
+rectangle 2,52 256x20 color=raised radius=none tag=session_0
+text 2,54 8x16 role=ui color=accent "●"
+scissor_start 14,54 208x16
+text 14,54 112x16 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
-border 0,0 224x300 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
-text 236,2 96x16 role=ui color=muted "No items yet"
-scissor_start 224,208 676x20
-text 224,208 192x16 role=ui color=danger "conflict: a command runs" tag=notice
+text 226,54 32x16 role=ui color=muted "idle"
 scissor_end 0,0 0x0
-scissor_start 224,228 676x52
-rectangle 224,228 676x52 color=surface radius=none tag=prompt
-text 226,230 56x16 role=ui color=text "Fix the"
-text 226,246 48x16 role=ui color=text "parser"
-text 226,262 24x16 role=ui color=text "now"
-border 224,228 676x52 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
 scissor_end 0,0 0x0
-scissor_start 224,280 676x20
-text 708,282 64x16 role=ui color=muted "no model" tag=status_model
-text 776,282 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 860,282 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_start 260,32 638x266
+rectangle 260,32 638x266 color=surface radius=round tag=center_card
+text 260,32 96x16 role=ui color=muted "No items yet"
+scissor_start 260,200 638x20
+text 260,200 192x16 role=ui color=danger "conflict: a command runs" tag=notice
 scissor_end 0,0 0x0
-caret 250,262 1x16 shape=bar
+scissor_start 260,220 638x52
+rectangle 260,220 638x52 color=surface radius=none tag=prompt
+text 262,222 56x16 role=ui color=text "Fix the"
+text 262,238 48x16 role=ui color=text "parser"
+text 262,254 24x16 role=ui color=text "now"
+border 260,220 638x52 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 260,272 638x20
+text 706,274 64x16 role=ui color=muted "no model" tag=status_model
+text 774,274 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 858,274 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+caret 286,254 1x16 shape=bar

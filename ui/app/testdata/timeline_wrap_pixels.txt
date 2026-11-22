@@ -1,28 +1,60 @@
 frame pixel 760x800
 rectangle 0,0 760x800 color=background radius=none tag=app
-scissor_start 0,0 760x760
-text 0,0 8x16 role=ui color=accent "›"
-text 12,0 568x16 role=ui color=strong "Please explain why the timeline cuts long lines at the edge of the pane"
-text 0,40 312x16 role=ui color=text "The view gives each line one row, so a "
-text 312,40 32x16 role=bold color=strong "long"
-text 344,40 88x16 role=ui color=text " line with "
-text 432,40 88x16 role=mono color=warning "inline code"
-text 520,40 232x16 role=ui color=text " ends at the edge of the pane"
-text 0,60 208x16 role=ui color=text "and the last word is lost."
-text 0,80 16x16 role=ui color=accent "• "
-text 16,80 608x16 role=ui color=text "A list item that is long enough to wrap keeps its later lines under its text"
-text 0,100 560x16 role=ui color=text "supercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pane"
-rectangle 0,120 760x20 color=surface radius=none
-text 0,120 672x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do, not, fit, here);"
-text 0,140 616x16 role=ui color=danger "The model stopped: the provider closed the stream before the end of the reply"
+scissor_start 320.5,5 98x24
+text 324.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-scissor_start 0,760 760x20
-rectangle 0,760 760x20 color=surface radius=none tag=prompt
-border 0,760 760x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+text 428.5,9 8x16 role=ui color=muted "⋯" icon=more
+rectangle 709,5 46x24 color=surface radius=round tag=panel_pair
+rectangle 711,7 20x20 color=selection radius=round tag=toggle_side
+text 717,9 8x16 role=ui color=strong "◧" icon=panel_left
+text 739,9 8x16 role=ui color=muted "◨" icon=panel_right
+scissor_start 2,32 120x766
+rectangle 2,32 120x766 color=surface radius=round tag=sidebar_card
+text 2,34 64x16 role=bold color=text "Sessions"
+text 82,34 40x16 role=ui color=muted "n new"
+scissor_start 2,52 120x740
+scissor_start 14,54 48x16
+text 14,54 112x16 role=ui color=text "Fix the parser"
 scissor_end 0,0 0x0
-scissor_start 0,780 760x20
-text 568,782 64x16 role=ui color=muted "no model" tag=status_model
-text 636,782 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 720,782 40x16 role=ui color=muted "$0.00" tag=status_cost
+text 66,54 56x16 role=ui color=accent "running"
+rectangle 2,72 120x20 color=selection radius=none tag=session_1
+text 2,74 8x16 role=ui color=accent "●"
+scissor_start 14,74 72x16
+text 14,74 48x16 role=ui color=strong "s_beta"
 scissor_end 0,0 0x0
-caret 2,762 1x16 shape=bar
+text 90,74 32x16 role=ui color=muted "idle"
+scissor_start 14,94 16x16
+text 14,94 112x16 role=ui color=text "Write the docs"
+scissor_end 0,0 0x0
+text 34,94 88x16 role=ui color=warning "interrupted"
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+scissor_start 124,32 634x766
+rectangle 124,32 634x766 color=surface radius=round tag=center_card
+scissor_start 124,32 634x720
+text 124,32 8x16 role=ui color=accent "›"
+text 136,32 568x16 role=ui color=strong "Please explain why the timeline cuts long lines at the edge of the pane"
+text 124,72 312x16 role=ui color=text "The view gives each line one row, so a "
+text 436,72 32x16 role=bold color=strong "long"
+text 468,72 88x16 role=ui color=text " line with "
+text 556,72 88x16 role=mono color=warning "inline code"
+text 644,72 96x16 role=ui color=text " ends at the"
+text 124,92 344x16 role=ui color=text "edge of the pane and the last word is lost."
+text 124,112 16x16 role=ui color=accent "• "
+text 140,112 608x16 role=ui color=text "A list item that is long enough to wrap keeps its later lines under its text"
+text 124,132 560x16 role=ui color=text "supercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pane"
+rectangle 124,152 634x20 color=surface radius=none
+text 124,152 672x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do, not, fit, here);"
+text 124,172 616x16 role=ui color=danger "The model stopped: the provider closed the stream before the end of the reply"
+scissor_end 0,0 0x0
+scissor_start 124,752 634x20
+rectangle 124,752 634x20 color=surface radius=none tag=prompt
+text 126,754 48x16 role=ui color=faint "Prompt"
+border 124,752 634x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 124,772 634x20
+text 566,774 64x16 role=ui color=muted "no model" tag=status_model
+text 634,774 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 718,774 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0

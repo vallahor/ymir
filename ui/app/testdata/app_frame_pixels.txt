@@ -1,0 +1,54 @@
+frame pixel 1400x900
+rectangle 0,0 1400x900 color=background radius=none tag=app
+scissor_start 609.5,5 42x24
+text 613.5,9 32x16 role=ui color=muted "ymir"
+scissor_end 0,0 0x0
+text 658,10 7x14 role=small color=faint "›" icon=chevron_right
+scissor_start 671.5,5 98x24
+text 675.5,9 88x16 role=ui color=strong "New session"
+scissor_end 0,0 0x0
+text 779.5,9 8x16 role=ui color=muted "⋯" icon=more
+rectangle 1349,5 46x24 color=surface radius=round tag=panel_pair
+rectangle 1351,7 20x20 color=selection radius=round tag=toggle_side
+text 1357,9 8x16 role=ui color=strong "◧" icon=panel_left
+rectangle 1373,7 20x20 color=selection radius=round tag=toggle_diff
+text 1379,9 8x16 role=ui color=strong "◨" icon=panel_right
+scissor_start 2,32 256x866
+rectangle 2,32 256x866 color=surface radius=round tag=sidebar_card
+text 2,34 64x16 role=bold color=text "Sessions"
+text 218,34 40x16 role=ui color=muted "n new"
+scissor_start 2,52 256x840
+scissor_start 14,54 184x16
+text 14,54 112x16 role=ui color=text "Fix the parser"
+scissor_end 0,0 0x0
+text 202,54 56x16 role=ui color=accent "running"
+rectangle 2,72 256x20 color=selection radius=none tag=session_1
+text 2,74 8x16 role=ui color=accent "●"
+scissor_start 14,74 208x16
+text 14,74 48x16 role=ui color=strong "s_beta"
+scissor_end 0,0 0x0
+text 226,74 32x16 role=ui color=muted "idle"
+scissor_start 14,94 152x16
+text 14,94 112x16 role=ui color=text "Write the docs"
+scissor_end 0,0 0x0
+text 170,94 88x16 role=ui color=warning "interrupted"
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+scissor_start 260,32 596x866
+rectangle 260,32 596x866 color=surface radius=round tag=center_card
+text 260,32 96x16 role=ui color=muted "No items yet"
+scissor_start 260,852 596x20
+rectangle 260,852 596x20 color=surface radius=none tag=prompt
+text 262,854 48x16 role=ui color=faint "Prompt"
+border 260,852 596x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 260,872 596x20
+text 664,874 64x16 role=ui color=muted "no model" tag=status_model
+text 732,874 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 816,874 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+scissor_start 858,32 540x866
+rectangle 858,32 540x866 color=surface radius=round tag=right_card
+text 862,34 32x16 role=ui color=text "Diff"
+scissor_end 0,0 0x0
