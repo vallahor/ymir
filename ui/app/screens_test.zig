@@ -1196,6 +1196,32 @@ test "app right pane: design gaps: refresh, `+`, the source button and the disk 
     try testing.expect(ctx.find_tag("diff_list") != null);
 }
 
+test "app toasts: hovering at expiry holds the toast until the new deadline" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    t.frame_ms = 0;
+    app.toasts.push_error("Held error", 0);
+    _ = try t.settle(ctx, &app);
+    try t.move_to(ctx, "toast");
+    t.clock_ms = toasts_file.ERROR_MS;
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(1, app.toasts.count);
+    const deadline = toasts_file.ERROR_MS + toasts_file.HOLD_MS;
+    try testing.expectEqual(deadline, app.toasts.items()[0].until_ms);
+    try t.move_to(ctx, "diff_list");
+    t.clock_ms = deadline - 1;
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(1, app.toasts.count);
+    t.clock_ms = deadline;
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(0, app.toasts.count);
+}
+
 test "app toasts: Copy, then Copied; the ✕ closes; the time runs out" {
     var app: App = undefined;
     try diff_app(&app);
@@ -1217,6 +1243,7 @@ test "app toasts: Copy, then Copied; the ✕ closes; the time runs out" {
     app.toasts.push_error("second failure", t.clock_ms);
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("toast") != null);
+    try t.move_to(ctx, "diff_list");
     t.clock_ms += toasts_file.ERROR_MS;
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(0, app.toasts.count);

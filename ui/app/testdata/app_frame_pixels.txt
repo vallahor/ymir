@@ -67,7 +67,7 @@ text 949,40 8x16 role=ui color=muted "+" icon=plus
 text 1380,40 8x16 role=ui color=muted "⤢" icon=expand
 scissor_start 858,64 540x34
 text 866,73 56x16 role=ui color=text "Changes"
-text 924,74 7x14 role=small color=faint "▾" icon=chevron_down
+text 924,73 8x16 role=small color=faint "▾" icon=chevron_down
 text 1252,73 8x16 role=ui color=muted "↻" icon=refresh
 rectangle 1270,69 46x24 color=background radius=round tag=views
 rectangle 1272,71 20x20 color=selection radius=round tag=stacked
