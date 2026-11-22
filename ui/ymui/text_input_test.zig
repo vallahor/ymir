@@ -111,7 +111,12 @@ const CASES = [_]Case{
     .{ .caret = 18, .code = .backspace, .mods = .{ .alt = true }, .expected = "one two\nthree |" },
     .{ .caret = 18, .code = .backspace, .mods = .{ .ctrl = true }, .expected = "one two\nthree |" },
     .{ .caret = 18, .code = .backspace, .mods = .{ .super = true }, .expected = "one two\n|" },
-    .{ .caret = 8, .code = .backspace, .mods = .{ .super = true }, .expected = "one two|three four" },
+    .{
+        .caret = 8,
+        .code = .backspace,
+        .mods = .{ .super = true },
+        .expected = "one two|three four",
+    },
     .{ .caret = 8, .code = .backspace, .mods = .{ .alt = true }, .expected = "one |three four" },
     // Delete forward: the same units after the caret; at a line end the new line.
     .{ .caret = 8, .code = .delete, .expected = "one two\n|hree four" },
@@ -120,8 +125,20 @@ const CASES = [_]Case{
     .{ .caret = 8, .code = .delete, .mods = .{ .super = true }, .expected = "one two\n|" },
     .{ .caret = 7, .code = .delete, .mods = .{ .super = true }, .expected = "one two|three four" },
     // Ctrl+K: to the line end; at its end the new line.
-    .{ .caret = 4, .code = .codepoint, .codepoint = 'k', .mods = .{ .ctrl = true }, .expected = "one |\nthree four" },
-    .{ .caret = 7, .code = .codepoint, .codepoint = 'k', .mods = .{ .ctrl = true }, .expected = "one two|three four" },
+    .{
+        .caret = 4,
+        .code = .codepoint,
+        .codepoint = 'k',
+        .mods = .{ .ctrl = true },
+        .expected = "one |\nthree four",
+    },
+    .{
+        .caret = 7,
+        .code = .codepoint,
+        .codepoint = 'k',
+        .mods = .{ .ctrl = true },
+        .expected = "one two|three four",
+    },
     // Moves.
     .{ .caret = 18, .code = .left, .expected = "one two\nthree fou|r" },
     .{ .caret = 18, .code = .left, .mods = .{ .alt = true }, .expected = "one two\nthree |four" },
@@ -137,19 +154,56 @@ const CASES = [_]Case{
     .{ .caret = 2, .code = .down, .mods = .{ .super = true }, .expected = "one two\nthree four|" },
     // Shift with each move selects; the typed `|` replaces the selection.
     .{ .caret = 18, .code = .left, .mods = .{ .shift = true }, .expected = "one two\nthree fou|" },
-    .{ .caret = 18, .code = .left, .mods = .{ .shift = true, .alt = true }, .expected = "one two\nthree |" },
-    .{ .caret = 18, .code = .left, .mods = .{ .shift = true, .ctrl = true }, .expected = "one two\nthree |" },
-    .{ .caret = 18, .code = .left, .mods = .{ .shift = true, .super = true }, .expected = "one two\n|" },
+    .{
+        .caret = 18,
+        .code = .left,
+        .mods = .{ .shift = true, .alt = true },
+        .expected = "one two\nthree |",
+    },
+    .{
+        .caret = 18,
+        .code = .left,
+        .mods = .{ .shift = true, .ctrl = true },
+        .expected = "one two\nthree |",
+    },
+    .{
+        .caret = 18,
+        .code = .left,
+        .mods = .{ .shift = true, .super = true },
+        .expected = "one two\n|",
+    },
     .{ .caret = 8, .code = .right, .mods = .{ .shift = true }, .expected = "one two\n|hree four" },
-    .{ .caret = 8, .code = .right, .mods = .{ .shift = true, .alt = true }, .expected = "one two\n| four" },
-    .{ .caret = 8, .code = .right, .mods = .{ .shift = true, .super = true }, .expected = "one two\n|" },
+    .{
+        .caret = 8,
+        .code = .right,
+        .mods = .{ .shift = true, .alt = true },
+        .expected = "one two\n| four",
+    },
+    .{
+        .caret = 8,
+        .code = .right,
+        .mods = .{ .shift = true, .super = true },
+        .expected = "one two\n|",
+    },
     .{ .caret = 12, .code = .home, .mods = .{ .shift = true }, .expected = "one two\n|e four" },
     .{ .caret = 9, .code = .end, .mods = .{ .shift = true }, .expected = "one two\nt|" },
     .{ .caret = 12, .code = .up, .mods = .{ .shift = true, .super = true }, .expected = "|e four" },
     .{ .caret = 2, .code = .down, .mods = .{ .shift = true, .super = true }, .expected = "on|" },
     // Select all.
-    .{ .caret = 3, .code = .codepoint, .codepoint = 'a', .mods = .{ .super = true }, .expected = "|" },
-    .{ .caret = 3, .code = .codepoint, .codepoint = 'a', .mods = .{ .ctrl = true }, .expected = "|" },
+    .{
+        .caret = 3,
+        .code = .codepoint,
+        .codepoint = 'a',
+        .mods = .{ .super = true },
+        .expected = "|",
+    },
+    .{
+        .caret = 3,
+        .code = .codepoint,
+        .codepoint = 'a',
+        .mods = .{ .ctrl = true },
+        .expected = "|",
+    },
 };
 
 test "ymui text keys: each edit key of the table, and its Shift selection" {

@@ -204,7 +204,13 @@ pub const TreeFinder = struct {
 
     /// `grammar_defs` that `stop` ends inside the parse and inside the outline query too, so a
     /// slow file ends a few hundred parse steps after the stop.
-    pub fn grammar_defs_until(tree_finder: *TreeFinder, arena: Allocator, grammar: Grammar, data: []const u8, stop: Stop) (Allocator.Error || Stop.Error)!?[]const Def {
+    pub fn grammar_defs_until(
+        tree_finder: *TreeFinder,
+        arena: Allocator,
+        grammar: Grammar,
+        data: []const u8,
+        stop: Stop,
+    ) (Allocator.Error || Stop.Error)!?[]const Def {
         try stop.check();
         var watch: Watch = .{ .stop = stop };
         const found = try tree_finder.defs_watched(arena, grammar, data, &watch);
@@ -212,7 +218,13 @@ pub const TreeFinder = struct {
         return found;
     }
 
-    fn defs_watched(tree_finder: *TreeFinder, arena: Allocator, grammar: Grammar, data: []const u8, watch: ?*Watch) Allocator.Error!?[]const Def {
+    fn defs_watched(
+        tree_finder: *TreeFinder,
+        arena: Allocator,
+        grammar: Grammar,
+        data: []const u8,
+        watch: ?*Watch,
+    ) Allocator.Error!?[]const Def {
         const parsed = tree_finder.open(grammar, data, watch) orelse return null;
         defer tree_finder.close(parsed);
         const items = try outline(arena, parsed, data, watch) orelse return null;
@@ -344,10 +356,25 @@ const Watch = struct {
 /// The tree of `data`; with a watch, its progress callback can end the parse (null).
 fn parse(parser: *ts.Parser, data: []const u8, watch: ?*Watch) ?*ts.Tree {
     assert(data.len <= SOURCE_BYTES_MAX);
-    const held = watch orelse return ts.ts_parser_parse_string(parser, null, data.ptr, @intCast(data.len));
+    const held = watch orelse return ts.ts_parser_parse_string(
+        parser,
+        null,
+        data.ptr,
+        @intCast(data.len),
+    );
     var source = data;
-    const input: ts.Input = .{ .payload = @ptrCast(&source), .read = read_input, .encoding = .utf8, .decode = null };
-    return ts.ts_parser_parse_with_options(parser, null, input, .{ .payload = held, .progress_callback = Watch.parse_progress });
+    const input: ts.Input = .{
+        .payload = @ptrCast(&source),
+        .read = read_input,
+        .encoding = .utf8,
+        .decode = null,
+    };
+    return ts.ts_parser_parse_with_options(
+        parser,
+        null,
+        input,
+        .{ .payload = held, .progress_callback = Watch.parse_progress },
+    );
 }
 
 test "syntax finder: a stop ends a slow parse and a slow outline query from inside" {
@@ -362,7 +389,10 @@ test "syntax finder: a stop ends a slow parse and a slow outline query from insi
     var finder_state: TreeFinder = .{ .io = io };
     defer finder_state.deinit();
     const grammar = grammars.builtin_grammar(.zig);
-    const passed: Stop = .{ .io = io, .deadline = .fromNow(io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }) };
+    const passed: Stop = .{
+        .io = io,
+        .deadline = .fromNow(io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }),
+    };
 
     // The parse's own callback sees the passed deadline: no tree.
     var parse_watch: Watch = .{ .stop = passed };
@@ -370,23 +400,50 @@ test "syntax finder: a stop ends a slow parse and a slow outline query from insi
     try testing.expectEqual(error.Timeout, parse_watch.ended.?);
 
     // A whole tree, then the query's callback cuts the outline.
-    const parsed = finder_state.open(grammar, source.items, null) orelse return error.TestUnexpectedResult;
+    const parsed = finder_state.open(
+        grammar,
+        source.items,
+        null,
+    ) orelse return error.TestUnexpectedResult;
     defer finder_state.close(parsed);
     var query_watch: Watch = .{ .stop = passed };
-    const cut = (try outline(arena, parsed, source.items, &query_watch)) orelse return error.TestUnexpectedResult;
+    const cut = (try outline(
+        arena,
+        parsed,
+        source.items,
+        &query_watch,
+    )) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(error.Timeout, query_watch.ended.?);
-    const whole = (try outline(arena, parsed, source.items, null)) orelse return error.TestUnexpectedResult;
+    const whole = (try outline(
+        arena,
+        parsed,
+        source.items,
+        null,
+    )) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(FUNCTIONS, whole.len);
     try testing.expect(cut.len < whole.len);
 
     var flag: std.atomic.Value(bool) = .init(true);
-    try testing.expectError(error.Canceled, finder_state.grammar_defs_until(arena, grammar, source.items, .{ .io = io, .flag = &flag }));
-    const defs = (try finder_state.grammar_defs_until(arena, grammar, source.items, .after_ms(io, null, 60_000))) orelse return error.TestUnexpectedResult;
+    try testing.expectError(
+        error.Canceled,
+        finder_state.grammar_defs_until(arena, grammar, source.items, .{ .io = io, .flag = &flag }),
+    );
+    const defs = (try finder_state.grammar_defs_until(
+        arena,
+        grammar,
+        source.items,
+        .after_ms(io, null, 60_000),
+    )) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(FUNCTIONS, defs.len);
 }
 
 /// tree-sitter's read of a parse input: the rest of the source from `byte_index`, in one chunk.
-fn read_input(payload: ?*anyopaque, byte_index: u32, _: ts.Point, bytes_read: *u32) callconv(.c) [*]const u8 {
+fn read_input(
+    payload: ?*anyopaque,
+    byte_index: u32,
+    _: ts.Point,
+    bytes_read: *u32,
+) callconv(.c) [*]const u8 {
     const source: *const []const u8 = @ptrCast(@alignCast(payload.?));
     const start = @min(byte_index, source.len);
     bytes_read.* = @intCast(source.len - start);
@@ -432,13 +489,26 @@ const Item = struct {
 
 /// The outline items of a parse, sorted, each once; null: no query cursor. With a watch, its
 /// progress callback can end the query: the items are then partial and `watch.ended` says why.
-fn outline(arena: Allocator, parsed: Parsed, data: []const u8, watch: ?*Watch) Allocator.Error!?[]const Item {
+fn outline(
+    arena: Allocator,
+    parsed: Parsed,
+    data: []const u8,
+    watch: ?*Watch,
+) Allocator.Error!?[]const Item {
     const query = parsed.query;
     const cursor = parsed.worker.cursor;
     // The cursor keeps a pointer to the options until the next exec: they live to the end.
-    const options: ts.QueryCursorOptions = .{ .payload = watch, .progress_callback = Watch.query_progress };
+    const options: ts.QueryCursorOptions = .{
+        .payload = watch,
+        .progress_callback = Watch.query_progress,
+    };
     if (watch != null) {
-        ts.ts_query_cursor_exec_with_options(cursor, query, ts.ts_tree_root_node(parsed.tree), &options);
+        ts.ts_query_cursor_exec_with_options(
+            cursor,
+            query,
+            ts.ts_tree_root_node(parsed.tree),
+            &options,
+        );
     } else {
         ts.ts_query_cursor_exec(cursor, query, ts.ts_tree_root_node(parsed.tree));
     }

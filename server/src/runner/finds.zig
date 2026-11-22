@@ -1,7 +1,7 @@
-//! `x-ymir/files/find` and `x-ymir/symbols/find` off the runner's thread. Each find runs on its own thread with the
-//! FIND_MS_MAX deadline and the cancel flag of the close; the runner's loop takes the ended finds
-//! and replies. So a slow backend (fff's first scan of a large project, a slow rg, a long walk)
-//! holds only its own thread: the loop never waits on a search.
+//! `x-ymir/files/find` and `x-ymir/symbols/find` off the runner's thread. Each find runs on its
+//! own thread with the FIND_MS_MAX deadline and the cancel flag of the close; the runner's loop
+//! takes the ended finds and replies. So a slow backend (fff's first scan of a large project, a
+//! slow rg, a long walk) holds only its own thread: the loop never waits on a search.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -68,7 +68,13 @@ pub const Finds = struct {
 
     /// The finds of `root` with `searcher` (null: the walk alone) and the grammars of `store`
     /// (null: the built-ins). The searcher and the store outlive them.
-    pub fn create(gpa: std.mem.Allocator, io: std.Io, searcher: ?*backends.Searcher, store: ?*installer.Store, root: []const u8) error{OutOfMemory}!*Finds {
+    pub fn create(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        searcher: ?*backends.Searcher,
+        store: ?*installer.Store,
+        root: []const u8,
+    ) error{OutOfMemory}!*Finds {
         assert(root.len > 0);
         const finds = try gpa.create(Finds);
         errdefer gpa.destroy(finds);
@@ -163,15 +169,25 @@ pub const Finds = struct {
         const arena = slot.arena.allocator();
         slot.outcome = switch (request.kind) {
             .files => files: {
-                const search: harness_files.Search = .{ .searcher = finds.searcher, .stop = slot.stop };
-                break :files if (harness_files.ranked_files(arena, finds.io, search, finds.root, request.query, request.limit)) |found|
+                const search: harness_files.Search = .{
+                    .searcher = finds.searcher,
+                    .stop = slot.stop,
+                };
+                break :files if (harness_files.ranked_files(
+                    arena,
+                    finds.io,
+                    search,
+                    finds.root,
+                    request.query,
+                    request.limit,
+                )) |found|
                     .{ .found = found }
                 else |err| switch (err) {
                     error.OutOfMemory => .out_of_memory,
                     error.Canceled, error.Timeout => |stop| .{ .stopped = stop },
                 };
             },
-            .symbols => if (symbols.search(arena, finds.io, &finds.trees, finds.searcher, .{
+            .symbols => if (symbols.search(arena, finds.io, &finds.trees, .{
                 .root = finds.root,
                 .path = request.path,
                 .query = request.query,

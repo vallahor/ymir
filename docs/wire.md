@@ -255,7 +255,10 @@ Notes on the served methods:
   root with no symbolic link followed, at the last part or at a folder on the way: a path through a link is not read
   and makes the answer `partial`. `path` is: a file, whose tree-sitter outline is read; a folder, whose files that hold the
   query (all its files for an empty query) are read, and `bind_path` is true; empty, the project's files that hold
-  the query's last dotted part. Each of the at most 8 `symbols` has `path`, `name` (dotted with its enclosing
+  the query's last dotted part. The server finds these files with its own walk from the folder's handle, nearest
+  folders first: no link is followed, a FIFO or a device is never read (a file opens without a block and must be a
+  regular file), and hidden entries, `node_modules`, `zig-out`, `target`, `__pycache__` and the `.gitignore` rules
+  under the folder leave paths out. Each of the at most 8 `symbols` has `path`, `name` (dotted with its enclosing
   definitions, `Parser.next`), `kind`, `signature` (the first line, at most 160 bytes) and `line` (from 1). Only an
   installed or built-in grammar is used: nothing downloads. The search reads at most 48 candidate files of at most
   256 KiB, 4 MiB in all (the bytes read count, not a size from an earlier stat), finds the candidates in 100 ms and

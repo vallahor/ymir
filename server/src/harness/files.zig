@@ -610,7 +610,7 @@ pub const Walk = struct {
     backend: backends.Backend = .builtin,
 };
 
-fn skipped_folder(name: []const u8) bool {
+pub fn skipped_folder(name: []const u8) bool {
     if (name.len > 0 and name[0] == '.') return true;
     for (SKIPPED_FOLDERS) |skipped| {
         if (std.mem.eql(u8, name, skipped)) return true;
@@ -816,17 +816,29 @@ pub fn ranked_files(arena: std.mem.Allocator, io: Io, search: Search, root: []co
             for (paths) |path| {
                 if (!in_skipped_folder(path)) kept.appendAssumeCapacity(path);
             }
-            return .{ .paths = try plain_files(arena, io, root, kept.items, search.stop), .backend = .fff };
+            return .{
+                .paths = try plain_files(arena, io, root, kept.items, search.stop),
+                .backend = .fff,
+            };
         }
     }
     const listed = try search_files(arena, io, search, root, root, .list);
     const best = try rank.best(arena, query, listed.files.items, limit);
-    return .{ .paths = try plain_files(arena, io, root, best, search.stop), .backend = listed.backend };
+    return .{
+        .paths = try plain_files(arena, io, root, best, search.stop),
+        .backend = listed.backend,
+    };
 }
 
 /// The paths of `paths`, in order, that name a regular file under `root` with no link at any
 /// part; none when the root does not open.
-fn plain_files(arena: std.mem.Allocator, io: Io, root: []const u8, paths: []const []const u8, stop: Stop) backends.Error![]const []const u8 {
+fn plain_files(
+    arena: std.mem.Allocator,
+    io: Io,
+    root: []const u8,
+    paths: []const []const u8,
+    stop: Stop,
+) backends.Error![]const []const u8 {
     var dir = Io.Dir.cwd().openDir(io, root, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return &.{},
@@ -1872,7 +1884,7 @@ test "harness files: the file finder skips the files an ignore rule excludes, fr
     try testing.expectEqualStrings("main.txt", ranked.paths[0]);
 }
 
-test "harness files: the file finder leaves out a link to a file outside and a file under a linked folder" {
+test "harness files: the file finder leaves out a link outside and a file under a linked folder" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1884,9 +1896,21 @@ test "harness files: the file finder leaves out a link to a file outside and a f
     defer other.cleanup();
     try other.dir.writeFile(testing.io, .{ .sub_path = "secret.txt", .data = "word\n" });
     const outside = try other.dir.realPathFileAlloc(testing.io, ".", arena);
-    try fixture.tmp.dir.symLink(testing.io, try std.fs.path.join(arena, &.{ outside, "secret.txt" }), "link.txt", .{});
+    try fixture.tmp.dir.symLink(
+        testing.io,
+        try std.fs.path.join(arena, &.{ outside, "secret.txt" }),
+        "link.txt",
+        .{},
+    );
     try fixture.tmp.dir.symLink(testing.io, outside, "linked", .{ .is_directory = true });
-    const ranked = try ranked_files(arena, testing.io, .{ .stop = Stop.after_ms(testing.io, null, 20_000) }, root, "txt", 10);
+    const ranked = try ranked_files(
+        arena,
+        testing.io,
+        .{ .stop = Stop.after_ms(testing.io, null, 20_000) },
+        root,
+        "txt",
+        10,
+    );
     try testing.expectEqual(1, ranked.paths.len);
     try testing.expectEqualStrings("main.txt", ranked.paths[0]);
 }

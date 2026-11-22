@@ -110,7 +110,16 @@ test "gui input: with the emacs keys, Ctrl and a letter is the key it stands for
     defer list.deinit(gpa);
     const emacs: input.Options = .{ .emacs_keys = true };
     const letters = "aebfnpdh";
-    const codes = [_]ymui.event.KeyCode{ .home, .end, .left, .right, .down, .up, .delete, .backspace };
+    const codes = [_]ymui.event.KeyCode{
+        .home,
+        .end,
+        .left,
+        .right,
+        .down,
+        .up,
+        .delete,
+        .backspace,
+    };
     for (letters, codes, 0..) |letter, code, index| {
         _ = try feed(&list, key(letter, c.SDL_KMOD_LCTRL), emacs);
         const got = list.events.items[index].data.key;

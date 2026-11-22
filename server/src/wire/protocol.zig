@@ -1072,7 +1072,24 @@ pub const XSymbolsFindParams = struct {
 };
 
 /// What a definition is.
-pub const XSymbolKind = enum { function, method, procedure, type, class, constant, @"test", module, macro, heading, @"struct", @"enum", @"union", interface, variable, section };
+pub const XSymbolKind = enum {
+    function,
+    method,
+    procedure,
+    type,
+    class,
+    constant,
+    @"test",
+    module,
+    macro,
+    heading,
+    @"struct",
+    @"enum",
+    @"union",
+    interface,
+    variable,
+    section,
+};
 
 /// `ready`: every candidate file was read. `partial`: a limit cut the answer or a file was not
 /// read. `unavailable`: no installed grammar reads the file. `hint`: no path and no query.

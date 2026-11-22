@@ -188,14 +188,18 @@ test "app composer: each session keeps its draft when another one opens" {
     try screen.settle();
     try testing.expectEqualStrings("", app.composer.text());
     try screen.t.write_text("x");
-    try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .super = true } } });
+    try screen.t.push(
+        .{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .super = true } } },
+    );
     try screen.settle();
     try testing.expectEqualStrings("", app.composer.text());
     try app.set_current("s_alpha");
     try screen.settle();
     try testing.expectEqualStrings("for alpha", app.composer.text());
     // The restored draft starts a new undo history.
-    try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .super = true } } });
+    try screen.t.push(
+        .{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .super = true } } },
+    );
     try screen.settle();
     try testing.expectEqualStrings("for alpha", app.composer.text());
 }

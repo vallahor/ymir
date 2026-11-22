@@ -2664,7 +2664,13 @@ pub const Runner = struct {
 
     fn finds_of(runner: *Runner) error{OutOfMemory}!*finds_module.Finds {
         if (runner.finds) |finds| return finds;
-        const made = try finds_module.Finds.create(runner.gpa, runner.io, runner.search, runner.grammar_store, runner.root);
+        const made = try finds_module.Finds.create(
+            runner.gpa,
+            runner.io,
+            runner.search,
+            runner.grammar_store,
+            runner.root,
+        );
         runner.finds = made;
         return made;
     }
@@ -2672,15 +2678,39 @@ pub const Runner = struct {
     /// `x-ymir/symbols/find`: the definitions that a client's `@path:symbol` mention can name,
     /// best first (symbols.zig). It shares the find threads of `x-ymir/files/find`.
     fn symbols_find(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.XSymbolsFindParams, arena, message) orelse return;
+        const params = try runner.params_of(
+            protocol.XSymbolsFindParams,
+            arena,
+            message,
+        ) orelse return;
         const query = params.query orelse "";
-        if (query.len > symbols_module.QUERY_BYTES_MAX) return runner.reply_path(message.id, "query", "query: at most 256 bytes");
+        if (query.len > symbols_module.QUERY_BYTES_MAX) return runner.reply_path(
+            message.id,
+            "query",
+            "query: at most 256 bytes",
+        );
         const path = params.path orelse "";
-        confine.check_text(path) catch return runner.reply_path(message.id, "path", "path: relative to the project root, without .., at most 1024 bytes");
+        confine.check_text(path) catch return runner.reply_path(
+            message.id,
+            "path",
+            "path: relative to the project root, without .., at most 1024 bytes",
+        );
         const finds = try runner.finds_of();
-        finds.start(.{ .id = message.id.json, .kind = .symbols, .query = query, .limit = symbols_module.ROWS_MAX, .path = path }, runner.find_wake) catch |err| switch (err) {
+        finds.start(
+            .{
+                .id = message.id.json,
+                .kind = .symbols,
+                .query = query,
+                .limit = symbols_module.ROWS_MAX,
+                .path = path,
+            },
+            runner.find_wake,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Busy => return runner.reply_find_overloaded(message.id, "Too many file searches run: ask again."),
+            error.Busy => return runner.reply_find_overloaded(
+                message.id,
+                "Too many file searches run: ask again.",
+            ),
         };
     }
 

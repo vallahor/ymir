@@ -489,7 +489,24 @@ pub const SymbolsFindParams = struct {
 };
 
 /// What a definition is.
-pub const SymbolKind = enum { function, method, procedure, type, class, constant, @"test", module, macro, heading, @"struct", @"enum", @"union", interface, variable, section };
+pub const SymbolKind = enum {
+    function,
+    method,
+    procedure,
+    type,
+    class,
+    constant,
+    @"test",
+    module,
+    macro,
+    heading,
+    @"struct",
+    @"enum",
+    @"union",
+    interface,
+    variable,
+    section,
+};
 
 /// `ready`: every candidate file was read; `partial`: a limit cut the answer; `unavailable`: no
 /// grammar reads the file; `hint`: no path and no query.
