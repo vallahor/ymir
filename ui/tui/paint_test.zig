@@ -439,11 +439,19 @@ test "tui paint: the selection fill differs from the focus fill at every depth" 
     var data: [tokens.len + 1]UserData = undefined;
     for (tokens, 0..) |token, y| {
         const box: ymui.metrics.Rect = .{ .y = @floatFromInt(y), .width = 4, .height = 1 };
-        commands[y] = .{ .box = box, .data = data_at(@intCast(y)), .kind = .{ .rectangle = .{ .color = theme.rgba(token) } } };
+        commands[y] = .{
+            .box = box,
+            .data = data_at(@intCast(y)),
+            .kind = .{ .rectangle = .{ .color = theme.rgba(token) } },
+        };
         data[y] = .{ .color = token };
     }
     const text_box: ymui.metrics.Rect = .{ .x = 2, .width = 1, .height = 1 };
-    commands[tokens.len] = .{ .box = text_box, .data = data_at(tokens.len), .kind = .{ .text = .{ .text = .{ .start = 0, .len = 1 }, .color = theme.rgba(.text) } } };
+    commands[tokens.len] = .{
+        .box = text_box,
+        .data = data_at(tokens.len),
+        .kind = .{ .text = .{ .text = .{ .start = 0, .len = 1 }, .color = theme.rgba(.text) } },
+    };
     data[tokens.len] = .{ .color = .text };
     var buffer: Buffer = try .init(gpa, 4, tokens.len);
     defer buffer.deinit(gpa);
@@ -451,7 +459,7 @@ test "tui paint: the selection fill differs from the focus fill at every depth" 
     // The text keeps the fill under it.
     try std.testing.expect(buffer.cell(2, 0).style.mods.selection);
     try std.testing.expect(!buffer.cell(0, 1).style.mods.selection);
-    for ([_]diff.Depth{ .truecolor, .palette_256, .palette_16 }) |depth| {
+    for ([_]diff.Depth{ .truecolor, .palette_256, .palette_16, .none }) |depth| {
         const selection = diff.resolve(buffer.cell(0, 0).style, depth);
         const under_text = diff.resolve(buffer.cell(2, 0).style, depth);
         try expectEqual(selection.bg, under_text.bg);

@@ -143,7 +143,12 @@ const Painter = struct {
         style.mods.selection = false;
     }
 
-    pub fn rectangle(painter: *Painter, frame: *const Frame, item: *const Command, payload: anytype) Error!void {
+    pub fn rectangle(
+        painter: *Painter,
+        frame: *const Frame,
+        item: *const Command,
+        payload: anytype,
+    ) Error!void {
         const color: Rgba = payload.color;
         if (color.a == 0) return;
         const area = clip_of(ymui.cells.round_edges(item.box));

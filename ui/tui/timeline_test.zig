@@ -54,7 +54,8 @@ const Run = struct {
         try run.app.set_current("s_a");
         const arena = run.arena_state.allocator();
         const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, snapshot_json, options);
+        const snapshot =
+            try std.json.parseFromSliceLeaky(wire.Snapshot, arena, snapshot_json, options);
         try run.app.timeline.load(arena, snapshot);
         run.app.focus = .timeline;
         try run.r.init(gpa, testing.io, COLS, ROWS, .{});
@@ -98,12 +99,39 @@ const Run = struct {
         return out[0..len];
     }
 
+    /// A left press (and its release) on the screen row `y`.
+    fn click(run: *Run, y: u16) !void {
+        const position: ymui.metrics.Point = .{ .x = 10.5, .y = @as(f32, @floatFromInt(y)) + 0.5 };
+        try run.r.event_list.append(gpa, .{ .mouse = .{
+            .button = .left,
+            .action = .press,
+            .position = position,
+        } });
+        try run.r.event_list.append(gpa, .{ .mouse = .{
+            .button = .left,
+            .action = .release,
+            .position = position,
+        } });
+        try run.settle();
+    }
+
+    /// The screen row whose text holds `needle`.
+    fn row_with(run: *const Run, needle: []const u8) !u16 {
+        var out: [ROW_BYTES_MAX]u8 = undefined;
+        for (0..run.r.front.rows) |y| {
+            if (std.mem.find(u8, run.row(@intCast(y), &out), needle) != null) return @intCast(y);
+        }
+        return error.LineNotShown;
+    }
+
     /// The row of the added line: the one that starts with its mark after the indent.
     fn added_line(run: *const Run, out: *[ROW_BYTES_MAX]u8) ![]const u8 {
         for (0..run.r.front.rows) |y| {
             const text = run.row(@intCast(y), out);
             if (std.mem.startsWith(u8, text, "   +")) return text;
-            if (std.mem.startsWith(u8, text, "   ") and std.mem.find(u8, text, "0123") != null) return text;
+            const moved = std.mem.startsWith(u8, text, "   ") and
+                std.mem.find(u8, text, "0123") != null;
+            if (moved) return text;
         }
         return error.LineNotShown;
     }
@@ -122,10 +150,28 @@ test "tui timeline: Right shows the later columns of a long diff line" {
     try run.press(.right);
     try testing.expectEqual(SHIFT_STEP_COLUMNS, run.app.view.shift);
     const shift = SHIFT_STEP_COLUMNS;
-    try testing.expectEqualStrings("   " ++ ("+" ++ LONG)[shift..][0 .. COLS - 3], try run.added_line(&out));
+    const moved = "   " ++ ("+" ++ LONG)[shift..][0 .. COLS - 3];
+    try testing.expectEqualStrings(moved, try run.added_line(&out));
     // Left moves it back.
     try run.press(.left);
     try testing.expectEqualStrings("   +" ++ LONG[0 .. COLS - 4], try run.added_line(&out));
+}
+
+test "tui timeline: a press on the moved row keeps the move; a press on another row resets it" {
+    var run: Run = undefined;
+    try run.init();
+    defer run.deinit();
+    try run.press(.up);
+    try run.press(.right);
+    try testing.expectEqual(SHIFT_STEP_COLUMNS, run.app.view.shift);
+    // A press on the diff line of the cursor's row: the same row, the move stays.
+    try run.click(try run.row_with("0123"));
+    try testing.expectEqual(@as(?u32, 1), run.app.view.cursor);
+    try testing.expectEqual(SHIFT_STEP_COLUMNS, run.app.view.shift);
+    // A press on the user message: another row, the move is gone.
+    try run.click(try run.row_with("Change it"));
+    try testing.expectEqual(@as(?u32, 0), run.app.view.cursor);
+    try testing.expectEqual(0, run.app.view.shift);
 }
 
 test "tui timeline: the move stops when the longest line ends at the edge; another row starts at the left" {

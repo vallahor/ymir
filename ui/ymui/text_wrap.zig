@@ -110,7 +110,13 @@ fn measure_width(measure: MeasureText, role: TextRole, bytes: []const u8) f32 {
 }
 
 /// The end of the grapheme at `position`: the next codepoints that add no width.
-fn grapheme_end(measure: MeasureText, role: TextRole, text: []const u8, position: u32, stop: u32) u32 {
+fn grapheme_end(
+    measure: MeasureText,
+    role: TextRole,
+    text: []const u8,
+    position: u32,
+    stop: u32,
+) u32 {
     assert(position < stop);
     var end = codepoint_end(text, position, stop);
     // An ASCII byte before an ASCII byte (or the end): nothing joins it.
@@ -233,7 +239,8 @@ const Wrapper = struct {
             const stop = @min(end, run.end());
             // Each round moves on at least one byte.
             while (position < stop) {
-                const unit_end = grapheme_end(wrapper.measure, run.role, wrapper.text, position, stop);
+                const unit_end =
+                    grapheme_end(wrapper.measure, run.role, wrapper.text, position, stop);
                 const unit_width = wrapper.width_of(run.role, wrapper.text[position..unit_end]);
                 if (wrapper.filled and wrapper.x + wrapper.pending + unit_width > wrapper.width) {
                     try wrapper.emit(position);
