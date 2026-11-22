@@ -59,6 +59,16 @@
 333 480 28 20 bold "Kind" #cdd6f4
 287 500 31 20 ui "main" #cdd6f4
 333 500 26 20 ui "proc" #cdd6f4
+264 760 5 20 mono "/" #f5e0dc
+269 760 62 20 mono "settings" #f5e0dc
+335 760 140 20 small "the settings and their values" #7f849c
+264 780 5 20 mono "/" #cdd6f4
+269 780 39 20 mono "theme" #cdd6f4
+312 780 158 20 small "the color theme, with a preview" #7f849c
+264 800 5 20 mono "/" #cdd6f4
+269 800 62 20 mono "grammars" #cdd6f4
+335 800 253 20 small "the tree-sitter grammars of the project's languages" #7f849c
+262 842 5 20 ui "/" #cdd6f4
 22 858 8 20 ui "⚙" #a6adc8
 624 864 106 20 ui "claude-sonnet-4-5" #cdd6f4
 734 864 27 20 ui "auto" #89b4fa
