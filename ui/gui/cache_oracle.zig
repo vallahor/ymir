@@ -17,6 +17,7 @@ const Captures = [stages.len]?gui.png.Image;
 
 test {
     _ = @import("cache_retry_test.zig");
+    _ = @import("cache_scroll_test.zig");
     _ = @import("cache_target_test.zig");
     _ = @import("cache_coverage_test.zig");
     _ = @import("cache_mutations.zig");

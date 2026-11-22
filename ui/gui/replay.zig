@@ -90,6 +90,19 @@ pub const List = struct {
             std.meta.eql(a.primitive[new], b.primitive[old]);
     }
 
+    /// Fold what was really drawn, including pinned content and overlays, into translated
+    /// cells. Their local ink and cropped atlas coordinates, not screen command identities,
+    /// decide whether a copy is equivalent to a repaint.
+    pub fn scroll_cells(list: *const List, cells: anytype) void {
+        std.debug.assert(!list.overflow);
+        const s = list.storage;
+        for (s.ink[0..list.op_count], 0..) |ink, i| switch (s.primitive[i]) {
+            .fill => cells.add_fill(ink, s.rgba[i]),
+            .image => |source| cells.add_image(ink, source, s.rgba[i]),
+        };
+    }
+
+    /// Grid.add(self, ink: Rect, fingerprint: u64) void folds entries in paint order.
     /// Call only on a complete list; on overflow the caller must paint the frame directly.
     pub fn fingerprint(list: *const List, grid: anytype) void {
         std.debug.assert(!list.overflow);
