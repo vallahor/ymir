@@ -78,7 +78,7 @@ scissor_end 0,0 0x0
 text 982,72.5 16x16 role=small color=faint "→" icon=arrow_right
 text 1006,73.5 28x14 role=small color=text "main"
 text 1036,72.5 16x16 role=small color=faint "▾" icon=chevron_down
-text 1170,72.5 32x16 role=mono color=diff_add "+238"
+text 1170,72.5 32x16 role=mono color=success "+238"
 text 1210,72.5 16x16 role=ui color=muted "↻" icon=refresh
 text 1238,72.5 16x16 role=ui color=muted "⊟" icon=collapse_all
 rectangle 1262,68.5 46x24 color=background radius=round tag=views
@@ -94,50 +94,50 @@ scissor_end 0,0 0x0
 scissor_start 858,98 540x800
 scissor_start 858,98 540x32
 rectangle 858,98 540x32 color=raised radius=none tag=file_0
-text 862,106 16x16 role=ui color=muted "▾" icon=chevron_down
-text 878,106 16x16 role=ui color=muted "▯" icon=file
-scissor_start 894,106 160x16
-text 894,106 56x16 role=ui color=muted "ui/app/"
-text 950,106 104x16 role=ui color=strong "diff_view.zig"
+text 866,106 16x16 role=ui color=muted "▾" icon=chevron_down
+text 882,106 16x16 role=ui color=muted "▯" icon=file
+scissor_start 904,106 160x16
+text 904,106 56x16 role=ui color=muted "ui/app/"
+text 960,106 104x16 role=ui color=strong "diff_view.zig"
 scissor_end 0,0 0x0
-text 1056,106 16x16 role=ui color=muted "⧉" icon=copy
-text 1076,106 16x16 role=ui color=muted "▯" icon=file
-text 1362,106 32x16 role=mono color=diff_add "+142"
+text 1066,106 16x16 role=ui color=muted "⧉" icon=copy
+text 1086,106 16x16 role=ui color=muted "▯" icon=file
+text 1358,106 32x16 role=mono color=success "+142"
 scissor_end 0,0 0x0
 scissor_start 858,130 540x32
 rectangle 858,130 540x32 color=raised radius=none tag=file_1
-text 862,138 16x16 role=ui color=muted "▾" icon=chevron_down
-text 878,138 16x16 role=ui color=muted "▯" icon=file
-scissor_start 894,138 136x16
-text 894,138 56x16 role=ui color=muted "ui/app/"
-text 950,138 80x16 role=ui color=strong "toasts.zig"
+text 866,138 16x16 role=ui color=muted "▾" icon=chevron_down
+text 882,138 16x16 role=ui color=muted "▯" icon=file
+scissor_start 904,138 136x16
+text 904,138 56x16 role=ui color=muted "ui/app/"
+text 960,138 80x16 role=ui color=strong "toasts.zig"
 scissor_end 0,0 0x0
-text 1032,138 16x16 role=ui color=muted "⧉" icon=copy
-text 1052,138 16x16 role=ui color=muted "▯" icon=file
-text 1370,138 24x16 role=mono color=diff_add "+61"
+text 1042,138 16x16 role=ui color=muted "⧉" icon=copy
+text 1062,138 16x16 role=ui color=muted "▯" icon=file
+text 1366,138 24x16 role=mono color=success "+61"
 scissor_end 0,0 0x0
 scissor_start 858,162 540x32
 rectangle 858,162 540x32 color=raised radius=none tag=file_2
-text 862,170 16x16 role=ui color=muted "▾" icon=chevron_down
-text 878,170 16x16 role=ui color=muted "▯" icon=file
-scissor_start 894,170 144x16
-text 894,170 40x16 role=ui color=muted "docs/"
-text 934,170 104x16 role=ui color=strong "gui-parity.md"
+text 866,170 16x16 role=ui color=muted "▾" icon=chevron_down
+text 882,170 16x16 role=ui color=muted "▯" icon=file
+scissor_start 904,170 144x16
+text 904,170 40x16 role=ui color=muted "docs/"
+text 944,170 104x16 role=ui color=strong "gui-parity.md"
 scissor_end 0,0 0x0
-text 1040,170 16x16 role=ui color=muted "⧉" icon=copy
-text 1060,170 16x16 role=ui color=muted "▯" icon=file
-text 1370,170 24x16 role=mono color=diff_add "+23"
+text 1050,170 16x16 role=ui color=muted "⧉" icon=copy
+text 1070,170 16x16 role=ui color=muted "▯" icon=file
+text 1366,170 24x16 role=mono color=success "+23"
 scissor_end 0,0 0x0
 scissor_start 858,194 540x32
 rectangle 858,194 540x32 color=raised radius=none tag=file_3
-text 862,202 16x16 role=ui color=muted "▾" icon=chevron_down
-text 878,202 16x16 role=ui color=muted "▯" icon=file
-scissor_start 894,202 72x16
-text 894,202 72x16 role=ui color=strong "build.zig"
+text 866,202 16x16 role=ui color=muted "▾" icon=chevron_down
+text 882,202 16x16 role=ui color=muted "▯" icon=file
+scissor_start 904,202 72x16
+text 904,202 72x16 role=ui color=strong "build.zig"
 scissor_end 0,0 0x0
-text 968,202 16x16 role=ui color=muted "⧉" icon=copy
-text 988,202 16x16 role=ui color=muted "▯" icon=file
-text 1370,202 24x16 role=mono color=diff_add "+12"
+text 978,202 16x16 role=ui color=muted "⧉" icon=copy
+text 998,202 16x16 role=ui color=muted "▯" icon=file
+text 1366,202 24x16 role=mono color=success "+12"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
