@@ -436,13 +436,24 @@ pub const Run = struct {
                 system.ym_fonts_lookup(run.fonts.native.?, run.sized.slot, codepoint)
             else
                 0;
-            const single: Glyph = if (key != 0) .{ .font = .{ .face = run.sized.face, .index = key } } else run.fonts.glyph(run.sized.face, codepoint);
+            const single: Glyph = if (key != 0)
+                .{ .font = .{ .face = run.sized.face, .index = key } }
+            else
+                run.fonts.glyph(run.sized.face, codepoint);
             const item = run.join_emoji(run.index - len, codepoint, single);
             if (run.previous) |previous| {
                 if (system.available and run.sized.slot != 0 and run.sized.face.kerns() and
-                    previous == .font and item == .font and previous.font.index >> 16 == run.sized.slot and item.font.index >> 16 == run.sized.slot)
+                    previous == .font and item == .font and
+                    previous.font.index >> 16 == run.sized.slot and
+                    item.font.index >> 16 == run.sized.slot)
                 {
-                    run.pen += system.ym_fonts_pair(run.fonts.native.?, run.sized.slot, run.sized.pixels, run.previous_scalar, codepoint);
+                    run.pen += system.ym_fonts_pair(
+                        run.fonts.native.?,
+                        run.sized.slot,
+                        run.sized.pixels,
+                        run.previous_scalar,
+                        codepoint,
+                    );
                 } else run.pen += run.fonts.kern(previous, item, run.sized.pixels);
             }
             const x = run.pen;

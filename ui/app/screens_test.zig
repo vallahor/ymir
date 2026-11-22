@@ -573,7 +573,8 @@ test "timeline: pixel rhythm between messages, work rows and headings" {
     try testing.expectEqual(32.5, intro - (bubble.y + bubble.height)); // action line + footer
     // Work icons and labels share a centered row. The recorder uses a 16-point UI face.
     const leading = (ctx.metrics.chat.body_line - t.measure_text(.ui, "Read").height) / 2;
-    try testing.expectEqual(46, header - leading - intro); // paragraph + action line + reply + run lead
+    // paragraph + action line + reply + run lead
+    try testing.expectEqual(46, header - leading - intro);
     try t.click(.{ .x = (try box_of(ctx, "timeline")).x + 32, .y = header + 10 });
     _ = try t.settle(ctx, &app);
     const open = try text_y(t.recorded(), "\"Hide Work");
@@ -584,7 +585,8 @@ test "timeline: pixel rhythm between messages, work rows and headings" {
     try testing.expectEqual(header, open);
     try testing.expectEqual(23.5, read - open);
     try testing.expectEqual(23.5, listed - read);
-    try testing.expectEqual(31.5, heading - (listed - leading)); // run end; no margin above first block
+    // run end; no margin above first block
+    try testing.expectEqual(31.5, heading - (listed - leading));
     try testing.expectEqual(37.5, prose - heading); // H2 + block margin
     try testing.expectEqual(37.5, try text_y(t.recorded(), "\"Details\"") - prose); // body + 10 + 6
     try testing.expectApproxEqAbs(@as(f32, 196), open - leading, 0.5);

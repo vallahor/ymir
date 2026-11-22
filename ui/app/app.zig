@@ -502,7 +502,10 @@ pub const App = struct {
         app.track_focus(ctx);
         app.dismiss_view_menu(ctx);
         const worker_view = app.active_worker_tab() != null;
-        const card_row: ?u32 = if (!worker_view and app.current() != null) app.card.sync(&app.timeline) else null;
+        const card_row: ?u32 = if (!worker_view and app.current() != null)
+            app.card.sync(&app.timeline)
+        else
+            null;
         // The grammar card waits while a request's card shows. Its notice takes no key: the
         // prompt keeps them.
         const grammars_shown = card_row == null and app.grammars.visible() and
@@ -647,7 +650,10 @@ pub const App = struct {
         }
         if (app.diff.launcher != .closed) {
             const tag = if (app.diff.launcher == .center) "center_plus" else "surf_plus";
-            app.launcher_button = if (app.diff.launcher == .worker) app.diff.worker_menu_owner else ctx.find_tag(tag) orelse .none;
+            app.launcher_button = if (app.diff.launcher == .worker)
+                app.diff.worker_menu_owner
+            else
+                ctx.find_tag(tag) orelse .none;
             app.launcher_menu = ctx.find_tag("view_menu") orelse .none;
             if (app.launcher_menu == .none) app.diff.launcher = .closed;
         }
