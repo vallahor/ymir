@@ -98,6 +98,10 @@ pub const Renderer = struct {
     surface: ?*c.SDL_Surface = null,
     /// The missing-glyph boxes drawn since the start or the last reset (the headless check).
     notdef_drawn: u32 = 0,
+    observing: bool = false,
+    sample: frame_stats.Sample = .{},
+    presents: u64 = 0,
+    wait_events: u32 = 0,
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -232,6 +236,45 @@ pub const Renderer = struct {
         r.scale = r.display.scaled(.of(logical, @floatFromInt(pixel_width), display_scale));
     }
 
+    pub fn zone_start(r: *const Renderer) frame_stats.Clock {
+        return if (r.observing) std.Io.Timestamp.now(r.io, .awake) else null;
+    }
+
+    pub fn zone_end(r: *Renderer, zone: frame_stats.Zone, start: frame_stats.Clock) void {
+        const stamp = start orelse return;
+        const elapsed: u64 = @intCast(@max(stamp.untilNow(r.io, .awake).toNanoseconds(), 0));
+        r.sample.ns.set(zone, r.sample.ns.get(zone) + elapsed);
+    }
+
+    pub fn draw(
+        r: *Renderer,
+        ctx: *ymui.Context,
+        screen: anytype,
+        report: ?*frame_stats.Report,
+        reason: frame_stats.Reason,
+    ) !Frame {
+        const item = report orelse return ymui.renderer.run_frame(ctx, r, screen);
+        r.observing = true;
+        defer r.observing = false;
+        r.sample = .{};
+        item.begin();
+        const start = r.zone_start();
+        const frame = try ymui.renderer.run_frame(ctx, r, screen);
+        r.zone_end(.frame, start);
+        try item.add(&frame, &r.sample, reason, r.presents, r.atlas_use());
+        var w: c_int = 0;
+        var h: c_int = 0;
+        var vsync: c_int = 0;
+        if (!c.SDL_GetCurrentRenderOutputSize(r.sdl_renderer, &w, &h))
+            return sdl_error("SDL_GetCurrentRenderOutputSize");
+        if (!c.SDL_GetRenderVSync(r.sdl_renderer, &vsync)) return sdl_error("SDL_GetRenderVSync");
+        try item.out.print("metrics_target window logical={d}x{d} drawable={d}x{d} vsync={d}\n", .{
+            r.scale.logical.width, r.scale.logical.height, w, h, vsync,
+        });
+        try item.out.flush();
+        return frame;
+    }
+
     pub fn atlas_use(r: *const Renderer) frame_stats.AtlasUse {
         return frame_stats.atlas_use(&r.atlas);
     }
@@ -245,10 +288,16 @@ pub const Renderer = struct {
     }
 
     pub fn measure_text(
-        r: *const Renderer,
+        r: *Renderer,
         role: ymui.metrics.TextRole,
         text: []const u8,
     ) ymui.metrics.Size {
+        const start = r.zone_start();
+        if (start != null) {
+            r.sample.measure_calls += 1;
+            r.sample.measure_bytes += text.len;
+        }
+        defer r.zone_end(.measure, start);
         return paint.measure(&r.fonts, role, text, r.scale);
     }
 
@@ -266,21 +315,28 @@ pub const Renderer = struct {
         r: *Renderer,
         frame: *const Frame,
     ) (Error || paint.Painter(Backend).Error)!void {
+        const paint_start = r.zone_start();
         var backend: Backend = .{
+            .calls = if (r.observing) &r.sample.calls else null,
             .renderer = r.sdl_renderer,
             .atlas = r.atlas_texture,
             .upload_buffer = r.upload_buffer,
         };
         try backend.color(r.theme.rgba(.background));
         if (!c.SDL_RenderClear(r.sdl_renderer)) return sdl_error("SDL_RenderClear");
+        if (backend.calls) |calls| calls.clear += 1;
         const resources: paint.Resources = .{
             .fonts = &r.fonts,
             .atlas = &r.atlas,
             .notdef_drawn = &r.notdef_drawn,
         };
         try paint.paint(frame, &backend, resources, r.scale, r.theme.rgba(.text));
+        r.zone_end(.paint, paint_start);
         if (r.surface == null) {
+            const start = r.zone_start();
             if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
+            r.zone_end(.present, start);
+            r.presents += 1;
         } else {
             // A surface has no present: the draws only have to reach its pixels.
             if (!c.SDL_FlushRenderer(r.sdl_renderer)) return sdl_error("SDL_FlushRenderer");
@@ -376,10 +432,12 @@ pub const Renderer = struct {
             c.SDL_WaitEventTimeout(&sdl_event, @intCast(@min(limit, std.math.maxInt(i32))))
         else
             c.SDL_WaitEvent(&sdl_event);
+        r.wait_events = @intFromBool(got);
         if (got) {
             if (try r.take(&sdl_event)) woke = true;
             for (0..EVENTS_PER_WAIT_MAX) |_| {
                 if (!c.SDL_PollEvent(&sdl_event)) break;
+                r.wait_events += 1;
                 if (try r.take(&sdl_event)) woke = true;
             }
         } else if (timeout_is_wake) woke = true;
@@ -515,22 +573,26 @@ const Backend = struct {
     upload_buffer: []u8,
     /// The color and alpha mod of the atlas texture now.
     tint: ?Rgba = null,
+    calls: ?*frame_stats.Calls,
 
     pub const Error = error{SdlFailed};
 
     fn color(b: *Backend, rgba: Rgba) Backend.Error!void {
         if (!c.SDL_SetRenderDrawColor(b.renderer, rgba.r, rgba.g, rgba.b, rgba.a))
             return sdl_error("SDL_SetRenderDrawColor");
+        if (b.calls) |calls| calls.draw_color += 1;
     }
 
     pub fn fill(b: *Backend, rect: PixelRect, rgba: Rgba) Backend.Error!void {
         try b.color(rgba);
         if (!c.SDL_RenderFillRect(b.renderer, &frect(rect))) return sdl_error("SDL_RenderFillRect");
+        if (b.calls) |calls| calls.fill += 1;
     }
 
     /// The queued draws go to the target before the atlas texture changes under them.
     pub fn flush(b: *Backend) Backend.Error!void {
         if (!c.SDL_FlushRenderer(b.renderer)) return sdl_error("SDL_FlushRenderer");
+        if (b.calls) |calls| calls.flush += 1;
     }
 
     pub fn clip(b: *Backend, rect: ?PixelRect) Backend.Error!void {
@@ -542,6 +604,7 @@ const Backend = struct {
         else
             c.SDL_SetRenderClipRect(b.renderer, null);
         if (!ok) return sdl_error("SDL_SetRenderClipRect");
+        if (b.calls) |calls| calls.clip += 1;
     }
 
     /// The coverage of `area` as white RGBA with the coverage as alpha, UPLOAD_ROWS rows per
@@ -568,6 +631,10 @@ const Backend = struct {
             };
             if (!c.SDL_UpdateTexture(b.atlas, &rect, b.upload_buffer.ptr, @intCast(pitch)))
                 return sdl_error("SDL_UpdateTexture");
+            if (b.calls) |calls| {
+                calls.upload += 1;
+                calls.upload_rgba_bytes += rows * pitch;
+            }
             row += rows;
         }
     }
@@ -579,6 +646,7 @@ const Backend = struct {
                 return sdl_error("SDL_SetTextureColorMod");
             if (!c.SDL_SetTextureAlphaMod(b.atlas, rgba.a))
                 return sdl_error("SDL_SetTextureAlphaMod");
+            if (b.calls) |calls| calls.tint += 2;
             b.tint = rgba;
         }
         const from: c.SDL_FRect = .{
@@ -589,6 +657,7 @@ const Backend = struct {
         };
         if (!c.SDL_RenderTexture(b.renderer, b.atlas, &from, &frect(target)))
             return sdl_error("SDL_RenderTexture");
+        if (b.calls) |calls| calls.texture += 1;
     }
 };
 
@@ -663,12 +732,10 @@ pub fn run(
     // The program's loop: it ends when the window closes, after `frames_max` or on an error.
     while (!r.quit_requested) {
         if (schedule.due(r.now_ms())) {
-            const start = std.Io.Timestamp.now(r.io, .awake);
-            const frame = try ymui.renderer.run_frame(ctx, r, screen);
-            if (report) |item| {
-                const time_us = frame_stats.elapsed_us(r.io, start);
-                try item.add(&frame, time_us, r.atlas_use());
-            }
+            const reason: frame_stats.Reason = if (frames == 0) .initial else if (frames_max != null)
+                .forced
+            else if (schedule.input) .input else .deadline;
+            const frame = try r.draw(ctx, screen, report, reason);
             schedule = .after_frame(&frame, r.now_ms());
             frames += 1;
             if (frames_max) |limit| {
@@ -677,7 +744,9 @@ pub fn run(
         }
         // A smoke run draws its frames one after the other.
         const timeout_ms: ?u32 = if (frames_max != null) 0 else schedule.timeout_ms(r.now_ms());
+        if (report) |item| try item.wait(timeout_ms);
         const wake = try r.wait(timeout_ms, &.{});
+        if (report) |item| try item.wake(wake, r.wait_events);
         schedule.input = wake == .input or frames_max != null;
     }
 }
