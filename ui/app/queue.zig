@@ -1,0 +1,342 @@
+//! The open session's pending inputs. Wire ids survive reordering. An action keeps a
+//! local key, not an index into a list that another client can change.
+const std = @import("std");
+const wire = @import("ymir_client").wire;
+const ymui = @import("ymui");
+const Allocator = std.mem.Allocator;
+const Piece = ymui.text_wrap.Piece;
+pub const ROWS_MAX: u32 = 64;
+const GROUP_LIMIT = 3;
+pub const Key = enum(u32) { none = 0, _ };
+pub const Source = enum { local, remote };
+pub const Action = struct { source: Source, key: Key, kind: enum { remove, send, back, edit } };
+pub const Editor = union(enum) { none, queue: Key, steer: Key };
+const Span = struct { at: u32, len: u32 };
+pub const Error = Allocator.Error || error{ InvalidQueue, QueueTooLarge, QueueSessionsFull };
+
+pub const Queue = struct {
+    keys: [ROWS_MAX]Key = undefined,
+    ids: [ROWS_MAX]Span = undefined,
+    texts: [ROWS_MAX]Span = undefined,
+    modes: [ROWS_MAX]wire.TurnMode = undefined,
+    expanded: [ROWS_MAX]bool = undefined,
+    ranges: [ROWS_MAX]Span = undefined,
+    bytes: std.ArrayList(u8) = .empty,
+    pieces: std.ArrayList(Piece) = .empty,
+    recovered: std.ArrayList(u8) = .empty,
+    count: u32 = 0,
+    next: u32 = 1,
+    due: bool = false,
+    floor_seq: i64 = 0,
+    all: bool = false,
+    width: f32 = -1,
+    line: f32 = 0,
+
+    pub fn deinit(q: *Queue, gpa: Allocator) void {
+        q.bytes.deinit(gpa);
+        q.pieces.deinit(gpa);
+        q.recovered.deinit(gpa);
+    }
+
+    pub fn reset(q: *Queue) void {
+        q.count = 0;
+        q.all = false;
+        q.width = -1;
+        q.floor_seq = 0;
+        q.due = false;
+        q.bytes.clearRetainingCapacity();
+        q.pieces.clearRetainingCapacity();
+    }
+
+    pub fn find(q: *const Queue, key: Key) ?u32 {
+        for (q.keys[0..q.count], 0..) |other, i| if (other == key) return @intCast(i);
+        return null;
+    }
+
+    pub fn id(q: *const Queue, i: u32) []const u8 {
+        const s = q.ids[i];
+        return q.bytes.items[s.at..][0..s.len];
+    }
+
+    pub fn text(q: *const Queue, i: u32) []const u8 {
+        const s = q.texts[i];
+        return q.bytes.items[s.at..][0..s.len];
+    }
+
+    pub fn load(q: *Queue, gpa: Allocator, rows: []const wire.QueueEntry) Error!void {
+        if (rows.len > ROWS_MAX) return error.QueueTooLarge;
+        var keys: [ROWS_MAX]Key = undefined;
+        var expanded: [ROWS_MAX]bool = @splat(false);
+        var total: usize = 0;
+        var next = q.next;
+        for (rows, 0..) |row, i| {
+            if (row.id.len == 0) return error.InvalidQueue;
+            for (rows[0..i]) |prior| {
+                if (std.mem.eql(u8, row.id, prior.id)) return error.InvalidQueue;
+            }
+            total += row.id.len + row.text.len;
+            if (total > wire.MESSAGE_BYTES_MAX) return error.QueueTooLarge;
+            for (0..q.count) |j| {
+                if (!std.mem.eql(u8, q.id(@intCast(j)), row.id)) continue;
+                keys[i] = q.keys[j];
+                expanded[i] = q.expanded[j];
+                break;
+            } else {
+                if (next == std.math.maxInt(u32)) return error.QueueTooLarge;
+                keys[i] = @fromBackingInt(@intCast(next));
+                next += 1;
+            }
+        }
+        try q.bytes.ensureTotalCapacity(gpa, total);
+        errdefer comptime unreachable;
+        q.bytes.clearRetainingCapacity();
+        for (rows, 0..) |row, i| {
+            q.ids[i] = q.append(row.id);
+            q.texts[i] = q.append(row.text);
+            q.modes[i] = row.mode;
+        }
+        q.count = @intCast(rows.len);
+        q.next = next;
+        q.keys = keys;
+        q.expanded = expanded;
+        q.width = -1;
+        if (q.count <= GROUP_LIMIT) q.all = false;
+    }
+
+    fn append(q: *Queue, bytes: []const u8) Span {
+        const at: u32 = @intCast(q.bytes.items.len);
+        q.bytes.appendSliceAssumeCapacity(bytes);
+        return .{ .at = at, .len = @intCast(bytes.len) };
+    }
+
+    pub fn reserve_prompt(q: *Queue, gpa: Allocator, body: []const u8) Error!void {
+        if (q.count == ROWS_MAX or q.next == std.math.maxInt(u32)) return error.QueueTooLarge;
+        if (q.bytes.items.len + body.len > wire.MESSAGE_BYTES_MAX) return error.QueueTooLarge;
+        try q.bytes.ensureUnusedCapacity(gpa, body.len);
+    }
+
+    pub fn push(q: *Queue, body: []const u8) Key {
+        const i = q.count;
+        const key: Key = @fromBackingInt(q.next);
+        q.next += 1;
+        q.keys[i] = key;
+        q.ids[i] = .{ .at = 0, .len = 0 };
+        q.texts[i] = q.append(body);
+        q.modes[i] = .queue;
+        q.expanded[i] = false;
+        q.count += 1;
+        q.width = -1;
+        return key;
+    }
+
+    /// Local prompt bytes follow row order. Reserve before moving the suffix of the store.
+    pub fn replace(q: *Queue, gpa: Allocator, i: u32, body: []const u8) Error!void {
+        const old = q.texts[i];
+        const n = q.bytes.items.len - old.len + body.len;
+        if (n > wire.MESSAGE_BYTES_MAX) return error.QueueTooLarge;
+        try q.bytes.ensureTotalCapacity(gpa, n);
+        const bytes = q.bytes.allocatedSlice();
+        const tail = q.bytes.items[old.at + old.len ..];
+        @memmove(bytes[old.at + body.len ..][0..tail.len], tail);
+        @memcpy(bytes[old.at..][0..body.len], body);
+        q.bytes.items.len = n;
+        q.texts[i].len = @intCast(body.len);
+        for (q.texts[i + 1 .. q.count]) |*s| s.at = s.at - old.len + @as(u32, @intCast(body.len));
+        q.width = -1;
+    }
+
+    pub fn remove(q: *Queue, i: u32, source: Source) void {
+        if (source == .local) {
+            const s = q.texts[i];
+            const tail = q.bytes.items[s.at + s.len ..];
+            @memmove(q.bytes.items[s.at..][0..tail.len], tail);
+            q.bytes.items.len -= s.len;
+            for (q.texts[i + 1 .. q.count]) |*later| later.at -= s.len;
+        }
+        inline for (.{ "keys", "ids", "texts", "modes", "expanded" }) |field| {
+            const items = @field(q, field)[0..q.count];
+            @memmove(items[i .. q.count - 1], items[i + 1 ..]);
+        }
+        q.count -= 1;
+        q.width = -1;
+    }
+
+    fn shown(q: *const Queue) u32 {
+        return if (q.count <= GROUP_LIMIT or q.all) q.count else GROUP_LIMIT - 1;
+    }
+
+    pub fn prepare(q: *Queue, gpa: Allocator, ctx: *ymui.Context, width: f32) Allocator.Error!u32 {
+        if (q.count == 0) return 0;
+        if (q.width != width or q.line != ctx.metrics.line) {
+            q.width = -1;
+            q.pieces.clearRetainingCapacity();
+            for (0..q.count) |i| {
+                const start: u32 = @intCast(q.pieces.items.len);
+                const body = q.text(@intCast(i));
+                var lines = std.mem.splitScalar(u8, body, '\n');
+                while (lines.next()) |part| {
+                    const before = q.pieces.items.len;
+                    try ymui.text_wrap.wrap_plain(gpa, ctx.measure.?, part, width, &q.pieces);
+                    const offset: u32 = @intCast(@intFromPtr(part.ptr) - @intFromPtr(body.ptr));
+                    for (q.pieces.items[before..]) |*p| {
+                        p.start += offset;
+                        p.end += offset;
+                    }
+                }
+                q.ranges[i] = .{ .at = start, .len = @intCast(q.pieces.items.len - start) };
+            }
+            q.width = width;
+            q.line = ctx.metrics.line;
+        }
+        var lines: u32 = @intFromBool(q.count > GROUP_LIMIT);
+        for (0..q.shown()) |i| lines += 1 + if (q.expanded[i]) q.ranges[i].len else @as(u32, 1);
+        return lines;
+    }
+
+    pub fn draw(
+        q: *Queue,
+        ctx: *ymui.Context,
+        source: Source,
+        lines: u32,
+        budget: u16,
+    ) ymui.context.Error!?Action {
+        if (budget == 0) return null;
+        const window = try ymui.scroll.scroll_list_begin(ctx, @src(), lines, .{
+            .tag = if (source == .local) "queue_list" else "pending_list",
+            .key = .{ .number = @backingInt(source) },
+            .rows = budget,
+        });
+        var action: ?Action = null;
+        var cursor: u32 = 0;
+        if (q.count > GROUP_LIMIT) {
+            if (window.first == 0) {
+                const title = if (q.all) "Show fewer queued messages" else "Show all queued messages";
+                if (try control(ctx, @src(), title, "queue_group")) {
+                    q.all = !q.all;
+                    ctx.refresh(@src());
+                }
+            }
+            cursor = 1;
+        }
+        for (0..q.shown()) |i| {
+            if (cursor >= window.end) break;
+            const key = q.keys[i];
+            const range = q.ranges[i];
+            const count = if (q.expanded[i]) range.len else 1;
+            if (cursor >= window.first) {
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = @backingInt(key) },
+                    .height = .{ .fixed = ctx.metrics.line },
+                    .width = .grow,
+                    .gap = .sm,
+                    .fill = .surface,
+                    .clip_x = true,
+                });
+                const steer = q.modes[i] == .steer;
+                _ = try ymui.label(ctx, @src(), if (steer) "Pending steer" else "Queued", .{
+                    .role = .small,
+                    .color = .accent,
+                });
+                if (try control(ctx, @src(), "Remove", "queue_remove"))
+                    action = .{ .source = source, .key = key, .kind = .remove };
+                if (steer) {
+                    if (try control(ctx, @src(), "Edit", "steer_edit"))
+                        action = .{ .source = source, .key = key, .kind = .edit };
+                    if (try control(ctx, @src(), "Back to queue", "steer_back"))
+                        action = .{ .source = source, .key = key, .kind = .back };
+                } else if (source == .local) {
+                    if (try control(ctx, @src(), "Edit", "queue_edit"))
+                        action = .{ .source = source, .key = key, .kind = .edit };
+                    if (try control(ctx, @src(), "Send now", "queue_send"))
+                        action = .{ .source = source, .key = key, .kind = .send };
+                }
+                if (range.len > 1) {
+                    const title = if (q.expanded[i]) "Show less" else "Show more";
+                    if (try control(ctx, @src(), title, "queue_expand")) {
+                        q.expanded[i] = !q.expanded[i];
+                        ctx.refresh(@src());
+                    }
+                }
+                ymui.row_end(ctx);
+            }
+            cursor += 1;
+            const start = @min(count, window.first -| cursor);
+            const end = @min(count, window.end -| cursor);
+            for (start..end) |j| {
+                const piece = q.pieces.items[range.at + j];
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = range.at + j },
+                    .height = .{ .fixed = ctx.metrics.line },
+                    .width = .grow,
+                    .fill = .surface,
+                });
+                _ = try ymui.label(ctx, @src(), q.text(@intCast(i))[piece.start..piece.end], .{
+                    .wrap = .none,
+                });
+                ymui.row_end(ctx);
+            }
+            cursor += count;
+        }
+        ymui.scroll.scroll_list_end(ctx);
+        return action;
+    }
+};
+
+/// A session keeps its prompts when another session opens. Empty slots are reused, never
+/// evicted while they hold unsent text.
+pub const Sessions = struct {
+    const Slot = struct { id: [64]u8, len: u32, queue: Queue };
+    const SESSIONS_MAX = 50;
+    slots: std.ArrayList(Slot) = .empty,
+
+    pub fn deinit(s: *Sessions, gpa: Allocator) void {
+        for (s.slots.items) |*slot| slot.queue.deinit(gpa);
+        s.slots.deinit(gpa);
+    }
+
+    pub fn find(s: *Sessions, id: []const u8) ?*Queue {
+        for (s.slots.items) |*slot| {
+            if (std.mem.eql(u8, id, slot.id[0..slot.len])) return &slot.queue;
+        }
+        return null;
+    }
+
+    pub fn get(s: *Sessions, gpa: Allocator, id: []const u8) Error!*Queue {
+        if (s.find(id)) |q| return q;
+        const slot = for (s.slots.items) |*slot| {
+            if (slot.queue.count == 0 and slot.queue.recovered.items.len == 0) {
+                slot.queue.reset();
+                slot.queue.due = false;
+                break slot;
+            }
+        } else blk: {
+            if (s.slots.items.len == SESSIONS_MAX) return error.QueueSessionsFull;
+            const fresh = try s.slots.addOne(gpa);
+            fresh.queue = .{};
+            break :blk fresh;
+        };
+        std.debug.assert(id.len <= slot.id.len);
+        slot.len = @intCast(id.len);
+        @memcpy(slot.id[0..id.len], id);
+        return &slot.queue;
+    }
+};
+
+pub fn control(
+    ctx: *ymui.Context,
+    src: std.lang.SourceLocation,
+    label: []const u8,
+    tag: []const u8,
+) ymui.context.Error!bool {
+    const id = try ctx.make_id(src, .none);
+    const hit = try ymui.element.interact(ctx, src, id, .{});
+    try ymui.element.box_open(ctx, id, .{
+        .tag = tag,
+        .semantic = .button,
+        .height = .{ .fixed = ctx.metrics.line },
+        .fill = if (hit.hovered or hit.focused) .hover else .none,
+    });
+    _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .muted, .wrap = .none });
+    ymui.box_end(ctx);
+    return hit.fired();
+}

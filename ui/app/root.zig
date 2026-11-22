@@ -34,6 +34,7 @@ test {
     _ = @import("drag_test.zig");
     _ = @import("host_test.zig");
     _ = @import("link_test.zig");
+    _ = @import("queue_test.zig");
     _ = @import("popup_test.zig");
     _ = @import("status.zig");
     _ = @import("card.zig");

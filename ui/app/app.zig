@@ -34,6 +34,7 @@ const diff_view = @import("diff_view.zig");
 const toasts_file = @import("toasts.zig");
 
 const wire = ymir_client.wire;
+const queue_file = @import("queue.zig");
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
 const Metrics = ymui.Metrics;
@@ -83,6 +84,7 @@ pub const Intent = union(enum) {
     create,
     /// Send the composer's text: `turn/start` (with no open session, make one first).
     submit: wire.TurnMode,
+    queue_action: queue_file.Action,
     /// Interrupt the running shell line, else the running turn.
     interrupt,
     /// Answer the request of the card: `request/respond`.
@@ -170,6 +172,8 @@ pub const App = struct {
     timeline: Timeline,
     view: timeline_view.View = .{},
     composer: composer_file.Composer = .{},
+    queues: queue_file.Sessions = .{},
+    pending: queue_file.Queue = .{},
     side: sidebar.Side = .{},
     popup_style: PopupStyle = .modal,
     card: card_file.Card = .{},
@@ -216,6 +220,8 @@ pub const App = struct {
         app.store.deinit(app.gpa);
         app.timeline.deinit();
         app.view.deinit(app.gpa);
+        app.queues.deinit(app.gpa);
+        app.pending.deinit(app.gpa);
         app.composer.deinit(app.gpa);
         app.palette.deinit(app.gpa);
         app.mention.deinit(app.gpa);
@@ -456,6 +462,9 @@ pub const App = struct {
         // The composer keeps a draft per session.
         const same = if (app.current()) |old| std.mem.eql(u8, old, id) else false;
         if (!same) {
+            if (app.intent == .queue_action) app.intent = .none;
+            app.composer.end_edit();
+            app.pending.reset();
             const at = app.view_index(id);
             if (at == null) try app.views.ensureUnusedCapacity(app.gpa, 1);
             if (app.current()) |old| {
@@ -736,8 +745,11 @@ pub const App = struct {
                     &app.palette,
                 )) |choice| try app.skills_choice(ctx, choice);
             } else if (app.focus == .composer) {
-                try app.menu_keys(ctx);
-                try app.mention_keys(ctx);
+                if (app.composer.editing == .none) {
+                    try app.menu_keys(ctx);
+                    try app.mention_keys(ctx);
+                }
+                if (!app.menu.active and !app.mention.active) app.queue_keys(ctx);
             }
             try app.take_keys(ctx);
             // The menu opened the navigation: it takes the keys of this frame that came after.
@@ -1073,14 +1085,40 @@ pub const App = struct {
             frame_layout.card_end(ctx);
             return;
         }
-        if (center.timeline_lines > center.flow_lines) {
+        const local = app.local_queue();
+        const rows = if (local) |q| try q.prepare(app.gpa, ctx, center.width) else 0;
+        const steers = try app.pending.prepare(app.gpa, ctx, center.width);
+        const restore = if (local) |q| q.recovered.items.len != 0 else false;
+        const room = center.timeline_lines -| center.flow_lines;
+        const available = room / 2;
+        const recover_lines: u16 = @intFromBool(restore and available > 0);
+        const budget = available - recover_lines;
+        const steer_lines: u16 = @intCast(@min(steers, if (rows == 0) budget else budget / 2));
+        const queue_lines: u16 = @intCast(@min(rows, budget - steer_lines));
+        const timeline_lines = room - steer_lines - queue_lines - recover_lines;
+        if (timeline_lines > 0) {
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
-                .lines = center.timeline_lines - center.flow_lines,
+                .lines = timeline_lines,
                 .diff = &app.diff,
                 .focused = app.focus == .timeline,
                 .open = app.current() != null,
                 .width = center.width,
             });
+        }
+        if (try app.pending.draw(ctx, .remote, steers, steer_lines)) |action|
+            app.ask(.{ .queue_action = action });
+        if (local) |q| {
+            if (try q.draw(ctx, .local, rows, queue_lines)) |action|
+                app.ask(.{ .queue_action = action });
+            if (recover_lines != 0) {
+                if (try queue_file.control(ctx, @src(), "Restore more text", "queue_restore")) {
+                    if (app.composer.editing == .none) app.composer.restore(&q.recovered);
+                    ctx.refresh(@src());
+                }
+            }
+            if (q.due and !app.turn_running() and q.count != 0 and popup == .none and
+                app.composer.editing == .none and !app.command_running())
+                app.ask(.{ .queue_action = .{ .source = .local, .key = q.keys[0], .kind = .send } });
         }
         if (pixels) {
             ymui.column_end(ctx);
@@ -1128,8 +1166,10 @@ pub const App = struct {
         }
         if (typed.focused) app.focus = .composer;
         if (typed.submitted) |mode| app.ask(.{ .submit = mode });
-        try app.follow_menu(ctx);
-        try app.follow_mention(ctx);
+        if (app.composer.editing == .none) {
+            try app.follow_menu(ctx);
+            try app.follow_mention(ctx);
+        }
         if (!pixels and center.status_lines > 0) try app.draw_status(ctx);
         if (pixels) ymui.column_end(ctx);
         frame_layout.card_end(ctx);
@@ -1138,6 +1178,37 @@ pub const App = struct {
     fn draw_status(app: *App, ctx: *Context) Error!void {
         if (try app.status.draw(ctx, app.turn_running(), app.skills_button())) {
             app.toggle_skills(ctx);
+        }
+    }
+
+    pub fn local_queue(app: *App) ?*queue_file.Queue {
+        return app.queues.find(app.current() orelse return null);
+    }
+
+    fn queue_keys(app: *App, ctx: *Context) void {
+        const q = app.local_queue() orelse return;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled or event.data != .key) continue;
+            const key = event.data.key;
+            if (key.action != .press) continue;
+            if (app.composer.editing != .none) {
+                if (key.code != .escape or !key.mods.is_none()) continue;
+                app.composer.end_edit();
+            } else if (q.count != 0 and key.code == .up and key.mods.eql(.{ .alt = true })) {
+                app.ask(.{ .queue_action = .{
+                    .source = .local,
+                    .key = q.keys[q.count - 1],
+                    .kind = .edit,
+                } });
+            } else if (q.count != 0 and key.code == .enter and key.mods.shift) {
+                var mods = key.mods;
+                mods.shift = false;
+                if (!mods.is_command()) continue;
+                if (std.mem.trim(u8, app.composer.text(), " \t\r\n").len != 0) continue;
+                app.ask(.{ .queue_action = .{ .source = .local, .key = q.keys[0], .kind = .send } });
+            } else continue;
+            ctx.handle(event, @src());
+            ctx.refresh(@src());
         }
     }
 
