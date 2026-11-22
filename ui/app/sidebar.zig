@@ -27,7 +27,12 @@ pub fn draw(app: *App, ctx: *Context, lines: u16, focused: bool) Error!void {
         .border_sides = .{ .left = false, .top = false, .bottom = false },
     });
     // The header and the empty list start where a row's title starts: after the open mark.
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .{ .fixed = line }, .gap = .sm, .align_y = .center });
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .grow,
+        .height = .{ .fixed = line },
+        .gap = .sm,
+        .align_y = .center,
+    });
     try app_file.blank(ctx, @src(), OPEN_MARK);
     _ = try ymui.label(ctx, @src(), "Sessions", .{ .role = .bold, .wrap = .none });
     try ymui.spacer(ctx, @src(), .none);
@@ -35,7 +40,11 @@ pub fn draw(app: *App, ctx: *Context, lines: u16, focused: bool) Error!void {
     ymui.row_end(ctx);
     const count = app.session_count();
     if (lines > 1 and count == 0) {
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .{ .fixed = line }, .gap = .sm });
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .{ .fixed = line },
+            .gap = .sm,
+        });
         try app_file.blank(ctx, @src(), OPEN_MARK);
         _ = try ymui.label(ctx, @src(), "No sessions", .{ .color = .muted, .wrap = .none });
         ymui.row_end(ctx);

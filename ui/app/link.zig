@@ -67,8 +67,14 @@ pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: Proj
 
 /// The first page of the sessions when the app starts. A failure shows as a notice and the
 /// list stays empty: a host that does not serve `project/sessions` still gets a screen.
-pub fn start_sessions(app: *App, client: *Client, arena: Allocator, project: Project) LinkError!void {
-    load_sessions(app, client, arena, project) catch |err| return report(app, client, "project/sessions", err);
+pub fn start_sessions(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+) LinkError!void {
+    load_sessions(app, client, arena, project) catch |err|
+        return report(app, client, "project/sessions", err);
 }
 
 /// One line on the host when it is not the host of this build: its name, version and build.
@@ -131,10 +137,17 @@ fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
 /// Does what the last frame asked. A failure is a notice; only a lost link is an error.
 pub fn perform(app: *App, client: *Client, arena: Allocator, project: Project) LinkError!void {
     const intent = app.take_intent();
-    perform_intent(app, client, arena, project, intent) catch |err| return report(app, client, @tagName(intent), err);
+    perform_intent(app, client, arena, project, intent) catch |err|
+        return report(app, client, @tagName(intent), err);
 }
 
-fn perform_intent(app: *App, client: *Client, arena: Allocator, project: Project, intent: app_file.Intent) Error!void {
+fn perform_intent(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+    intent: app_file.Intent,
+) Error!void {
     switch (intent) {
         .none => {},
         .open => |index| {
