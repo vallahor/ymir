@@ -117,6 +117,8 @@ const CONSULT_ROUNDS_MAX: u32 = 100_000;
 const CONSULT_SLICE_MS: i64 = 500;
 /// The head of the notice that tells main what its oracle answered.
 pub const ORACLE_PREFIX = "[ymir oracle] ";
+/// msg's refusal of an approval's wake mail or its prefix.
+pub const MSG_APPROVAL_REFUSED = "msg refused: ymir answers approvals in code; a message is never an approval";
 
 /// The msg recipient that names the caller's parent.
 const SUPERVISOR = "supervisor";
@@ -400,8 +402,11 @@ pub const Coordinator = struct {
     fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Result {
         var to = args.to;
         var asked: ?Call = null;
+        // Only ymir's code posts and answers approvals: a model's mail is never one.
+        if (std.mem.startsWith(u8, args.text, db_module.APPROVAL_PREFIX)) return coordinator.refuse(arena, MSG_APPROVAL_REFUSED, .{});
         if (args.reply != 0) {
             asked = (try call_of(coordinator.db, arena, args.reply)) orelse return coordinator.refuse(arena, "no call {d}", .{args.reply});
+            if (std.mem.startsWith(u8, asked.?.text, db_module.APPROVAL_PREFIX)) return coordinator.refuse(arena, MSG_APPROVAL_REFUSED, .{});
             to = asked.?.sender;
         }
         if (to.len == 0) return coordinator.refuse(arena, "msg needs to= or reply=", .{});

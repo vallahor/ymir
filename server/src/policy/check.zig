@@ -54,7 +54,7 @@ pub const Grants = struct {
     context: ?*const anyopaque = null,
     granted_fn: ?*const fn (context: ?*const anyopaque, item: Action) bool = null,
 
-    fn granted(grants: Grants, item: Action) bool {
+    pub fn granted(grants: Grants, item: Action) bool {
         const granted_fn = grants.granted_fn orelse return false;
         return granted_fn(grants.context, item);
     }

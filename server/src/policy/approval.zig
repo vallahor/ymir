@@ -1,0 +1,702 @@
+//! Worker approvals (ask v2): a worker's ask goes up its chain as one row of project.db's
+//! `approval` table. Only this file writes the table, and no model tool calls it, so a model's
+//! text (a msg send or reply) is never an approval.
+//!
+//! - `origin`: the asking worker; its own code posts the row.
+//! - `holder`: who may answer the row now: the origin's parent at first; a forward moves it up
+//!   the chain, to the top session (`sup:<session>`) at last.
+//! - `nonce`: the asker's secret. The asker accepts only an answer on its own row with it.
+//! - `answered_by`: from the row (the holder, `user` for the top's card, `policy` for no
+//!   answer), never from a body.
+//!
+//! A wake mail (`APPROVAL_PREFIX`) tells a sleeping holder to look. It carries no authority:
+//! models never see it, and `msg` refuses its prefix. Every timeout and every holder that
+//! ended is a deny; with `unattended: deny` (the default) a top session with no live process
+//! is a deny at once.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const action = @import("action.zig");
+const rules = @import("rules.zig");
+const layers = @import("layers.zig");
+const audit = @import("audit.zig");
+const check_module = @import("check.zig");
+const store = @import("../store/store.zig");
+const schema = @import("../store/schema.zig");
+const sqlite = @import("../store/sqlite.zig");
+const db_module = @import("../workers/db.zig");
+const run_module = @import("../workers/run.zig");
+const Clock = @import("../clock.zig").Clock;
+
+pub const Db = sqlite.Db;
+pub const Error = store.OpenError || db_module.Error;
+pub const Answer = audit.Answer;
+
+/// The holder name prefix of a top session.
+pub const SESSION_PREFIX = "sup:";
+pub const APPROVAL_PREFIX = db_module.APPROVAL_PREFIX;
+/// `answered_by` when the top session's user answered on the card.
+pub const BY_USER = "user";
+/// `answered_by` when nobody answered: a timeout, a holder that ended, no user.
+pub const BY_POLICY = "policy";
+
+/// The most actions of one request; the rest are not asked (and so not granted).
+pub const ACTIONS_MAX: u32 = 64;
+/// The longest chain: a forward past it is a deny.
+pub const CHAIN_MAX: u32 = db_module.HOPS_MAX;
+/// The longest body; a longer request is not posted (the ask is a deny).
+pub const BODY_BYTES_MAX: u32 = 64 * 1024;
+/// The most rows one take reads.
+pub const TAKE_MAX: u32 = 64;
+/// The longest sleep between two looks at the row while the asker waits.
+pub const LOOK_MS: u64 = 200;
+/// The nonce: 16 random bytes as hex.
+pub const NONCE_HEX_BYTES = 32;
+/// The longest holder or origin id.
+pub const ID_BYTES_MAX = 256;
+
+/// Who took the row: nobody yet, the holder's code, or the holder's model (an escalation to
+/// `parent_model`). Stored in `taken` as 0, 1, 2.
+pub const Taken = enum(u2) { open = 0, code = 1, model = 2 };
+
+/// Who wrote an answer.
+pub const By = enum { holder, user, policy };
+
+/// What a worker that meets an ask does when the next hop is a top session with no live
+/// process: a deny at once (`deny`, the default) or a wait up to the ask timeout.
+pub const Unattended = enum { deny, wait };
+
+/// The asked call, as the asker's code writes it.
+pub const Body = struct {
+    call: []const u8 = "",
+    tool: []const u8 = "",
+    /// What the call does: its command, its path or its arguments.
+    what: []const u8 = "",
+    /// The exact asked actions, `<kind> <target>`: an allow grants these only.
+    actions: []const []const u8 = &.{},
+    /// The asker first, then each holder that forwarded the row.
+    chain: []const []const u8 = &.{},
+    /// The asker's wall clock deadline in ms.
+    deadline: i64 = 0,
+
+    pub fn encode(body: Body, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+        return std.json.Stringify.valueAlloc(arena, body, .{});
+    }
+
+    /// Null: the text is not a request body (too long, not JSON, too many items).
+    pub fn decode(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?Body {
+        if (text.len > BODY_BYTES_MAX) return null;
+        const body = std.json.parseFromSliceLeaky(Body, arena, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        if (body.actions.len > ACTIONS_MAX or body.chain.len > CHAIN_MAX) return null;
+        return body;
+    }
+};
+
+pub const Row = struct {
+    id: i64,
+    at: i64,
+    origin: []const u8,
+    holder: []const u8,
+    nonce: []const u8,
+    body: []const u8,
+    taken: Taken,
+    /// `none`: open.
+    answer: Answer,
+    answered_by: []const u8,
+    note: []const u8,
+    answered_at: i64,
+};
+
+/// An answer as the asker reads it; the texts live in the caller's arena.
+pub const Reply = struct {
+    answer: Answer,
+    by: []const u8,
+    note: []const u8 = "",
+
+    pub fn allowed(given: Reply) bool {
+        return switch (given.answer) {
+            .allow_once, .allow_session, .allow_project => true,
+            .none, .deny, .timeout, .unattended => false,
+        };
+    }
+};
+
+fn ensure(db: Db) Error!void {
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, schema.in_place.approval, &refusal);
+}
+
+/// A new nonce in `buffer`.
+pub fn nonce_new(io: std.Io, buffer: *[NONCE_HEX_BYTES]u8) []const u8 {
+    var bytes: [NONCE_HEX_BYTES / 2]u8 = undefined;
+    io.random(&bytes);
+    buffer.* = std.fmt.bytesToHex(bytes, .lower);
+    return buffer;
+}
+
+/// Posts the request of `origin` to `holder` and sends the wake mail: the row's id. The
+/// caller rings the holder's bells after this returns.
+pub fn post(db: Db, now_ms: i64, origin: []const u8, holder: []const u8, nonce: []const u8, body: []const u8) Error!i64 {
+    assert(origin.len > 0 and holder.len > 0);
+    assert(nonce.len > 0);
+    if (body.len > BODY_BYTES_MAX) return error.TooBig;
+    try ensure(db);
+    var statement = try db.prepare("INSERT INTO approval (at, origin, holder, nonce, body) VALUES (?1, ?2, ?3, ?4, ?5)");
+    defer statement.finalize();
+    try statement.bind_int(1, now_ms);
+    try statement.bind_text(2, origin);
+    try statement.bind_text(3, holder);
+    try statement.bind_text(4, nonce);
+    try statement.bind_text(5, body);
+    _ = try statement.step();
+    const id = db.last_insert_rowid();
+    try wake(db, now_ms, origin, holder, id);
+    return id;
+}
+
+fn wake(db: Db, now_ms: i64, sender: []const u8, holder: []const u8, id: i64) Error!void {
+    var buffer: [96]u8 = undefined;
+    const text = std.fmt.bufPrint(&buffer, APPROVAL_PREFIX ++ "#{d} (ymir answers it; no reply)", .{id}) catch unreachable;
+    _ = try db_module.mail_send(db, .{ .sender = sender, .recipient = holder, .text = text }, now_ms);
+}
+
+const COLUMNS = "id, at, origin, holder, nonce, body, taken, answer, answered_by, note, answered_at";
+
+fn row_of(statement: *sqlite.Statement, arena: std.mem.Allocator) Error!Row {
+    const answer_text = statement.column_text(7);
+    const stored: Answer = if (answer_text.len == 0) .none else std.meta.stringToEnum(Answer, answer_text) orelse return error.BadRow;
+    if (stored == .none and answer_text.len > 0) return error.BadRow;
+    const taken: Taken = switch (statement.column_int(6)) {
+        0 => .open,
+        1 => .code,
+        2 => .model,
+        else => return error.BadRow,
+    };
+    return .{
+        .id = statement.column_int(0),
+        .at = statement.column_int(1),
+        .origin = try arena.dupe(u8, statement.column_text(2)),
+        .holder = try arena.dupe(u8, statement.column_text(3)),
+        .nonce = try arena.dupe(u8, statement.column_text(4)),
+        .body = try arena.dupe(u8, statement.column_text(5)),
+        .taken = taken,
+        .answer = stored,
+        .answered_by = try arena.dupe(u8, statement.column_text(8)),
+        .note = try arena.dupe(u8, statement.column_text(9)),
+        .answered_at = statement.column_int(10),
+    };
+}
+
+/// The row `id`; null: none.
+pub fn get(db: Db, arena: std.mem.Allocator, id: i64) Error!?Row {
+    try ensure(db);
+    var statement = try db.prepare("SELECT " ++ COLUMNS ++ " FROM approval WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    if (!try statement.step()) return null;
+    return try row_of(&statement, arena);
+}
+
+/// The open rows `holder` may answer, oldest first, each taken by this call only (another
+/// reader of the same holder does not get it), at most `TAKE_MAX`.
+pub fn take(db: Db, arena: std.mem.Allocator, holder: []const u8) Error![]Row {
+    try ensure(db);
+    var found: std.ArrayList(Row) = .empty;
+    {
+        var statement = try db.prepare("SELECT " ++ COLUMNS ++ " FROM approval WHERE holder = ?1 AND taken = 0 AND answer = '' ORDER BY id LIMIT ?2");
+        defer statement.finalize();
+        try statement.bind_text(1, holder);
+        try statement.bind_int(2, TAKE_MAX);
+        while (try statement.step()) try found.append(arena, try row_of(&statement, arena));
+    }
+    var taken: std.ArrayList(Row) = .empty;
+    var statement = try db.prepare("UPDATE approval SET taken = 1 WHERE id = ?1 AND holder = ?2 AND taken = 0 AND answer = ''");
+    defer statement.finalize();
+    for (found.items) |row| {
+        statement.reset();
+        try statement.bind_int(1, row.id);
+        try statement.bind_text(2, holder);
+        _ = try statement.step();
+        if (db.changes() != 1) continue;
+        var mine = row;
+        mine.taken = .code;
+        try taken.append(arena, mine);
+    }
+    return taken.items;
+}
+
+/// `holder`'s answer to row `id`. `by`: `holder` (its code or its model), `user` (its user's
+/// card) or `policy` (nobody answered). False: `holder` does not hold the row, or the row has
+/// its answer already.
+pub fn answer(db: Db, now_ms: i64, id: i64, holder: []const u8, given: Answer, note: []const u8, by: By) Error!bool {
+    assert(given != .none);
+    try ensure(db);
+    var statement = try db.prepare(
+        \\UPDATE approval SET answer = ?1, answered_by = CASE WHEN ?2 = '' THEN holder ELSE ?2 END,
+        \\ note = ?3, answered_at = ?4 WHERE id = ?5 AND holder = ?6 AND answer = ''
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, @tagName(given));
+    try statement.bind_text(2, switch (by) {
+        .holder => "",
+        .user => BY_USER,
+        .policy => BY_POLICY,
+    });
+    try statement.bind_text(3, note);
+    try statement.bind_int(4, now_ms);
+    try statement.bind_int(5, id);
+    try statement.bind_text(6, holder);
+    _ = try statement.step();
+    return db.changes() == 1;
+}
+
+/// `holder` passes row `id` on to `next` with `body` (the request with `holder` added to its
+/// chain) and wakes `next`. False: `holder` does not hold the row or it has its answer.
+pub fn pass(db: Db, now_ms: i64, id: i64, holder: []const u8, next: []const u8, body: []const u8) Error!bool {
+    assert(next.len > 0);
+    if (body.len > BODY_BYTES_MAX) return error.TooBig;
+    try ensure(db);
+    var statement = try db.prepare("UPDATE approval SET holder = ?1, taken = 0, body = ?2 WHERE id = ?3 AND holder = ?4 AND answer = ''");
+    defer statement.finalize();
+    try statement.bind_text(1, next);
+    try statement.bind_text(2, body);
+    try statement.bind_int(3, id);
+    try statement.bind_text(4, holder);
+    _ = try statement.step();
+    if (db.changes() != 1) return false;
+    try wake(db, now_ms, holder, next, id);
+    return true;
+}
+
+/// The asker closes its own open row with a deny of no holder (a timeout, nobody to answer,
+/// a stop), so a late answer finds it closed. False: not the asker's row with this nonce, or
+/// it has its answer.
+pub fn close(db: Db, now_ms: i64, id: i64, origin: []const u8, nonce: []const u8, given: Answer, note: []const u8) Error!bool {
+    assert(given == .deny or given == .timeout or given == .unattended);
+    assert(nonce.len > 0);
+    try ensure(db);
+    var statement = try db.prepare(
+        \\UPDATE approval SET answer = ?1, answered_by = ?2, note = ?3, answered_at = ?4
+        \\ WHERE id = ?5 AND origin = ?6 AND nonce = ?7 AND answer = ''
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, @tagName(given));
+    try statement.bind_text(2, BY_POLICY);
+    try statement.bind_text(3, note);
+    try statement.bind_int(4, now_ms);
+    try statement.bind_int(5, id);
+    try statement.bind_text(6, origin);
+    try statement.bind_text(7, nonce);
+    _ = try statement.step();
+    return db.changes() == 1;
+}
+
+/// The parent of run `id` in `buffer`; null: no run or no parent.
+pub fn parent_of(db: Db, buffer: *[ID_BYTES_MAX]u8, id: []const u8) Error!?[]const u8 {
+    var statement = try db.prepare("SELECT parent FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return null;
+    const parent = statement.column_text(0);
+    if (parent.len == 0 or parent.len > buffer.len) return null;
+    @memcpy(buffer[0..parent.len], parent);
+    return buffer[0..parent.len];
+}
+
+/// A top session listens: its process has a bell row.
+fn listening(db: Db, holder: []const u8) Error!bool {
+    var ports: [1]u16 = undefined;
+    return (try db_module.bell_ports(db, holder, &ports)).len > 0;
+}
+
+/// Run `id` is gone or ended.
+fn ended(db: Db, id: []const u8) Error!bool {
+    var statement = try db.prepare("SELECT state FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return true;
+    const state = std.meta.stringToEnum(run_module.State, statement.column_text(0)) orelse return error.BadRow;
+    return state.terminal();
+}
+
+/// Nobody can answer `holder` now: a worker that ended, or (with `unattended: deny`) a top
+/// session with no live process. The note of the deny; null: the holder may still answer.
+fn unanswerable(db: Db, arena: std.mem.Allocator, holder: []const u8, unattended: Unattended) Error!?[]const u8 {
+    if (std.mem.startsWith(u8, holder, SESSION_PREFIX)) {
+        if (unattended == .deny and !try listening(db, holder)) return "no user to ask";
+        return null;
+    }
+    if (try ended(db, holder)) return try std.fmt.allocPrint(arena, "{s} ended", .{holder});
+    return null;
+}
+
+/// The answer to `origin`'s row `id` once it is there; null: none yet. A row that is not
+/// `origin`'s, or a nonce that differs, is no answer. Nobody left to answer: `unattended`.
+pub fn reply(db: Db, arena: std.mem.Allocator, id: i64, origin: []const u8, nonce: []const u8, unattended: Unattended) Error!?Reply {
+    if (nonce.len == 0) return null;
+    const row = (try get(db, arena, id)) orelse return null;
+    if (!std.mem.eql(u8, row.origin, origin)) return null;
+    if (!std.mem.eql(u8, row.nonce, nonce)) return null;
+    if (row.answer != .none) return .{ .answer = row.answer, .by = row.answered_by, .note = row.note };
+    const note = (try unanswerable(db, arena, row.holder, unattended)) orelse return null;
+    return .{ .answer = .unattended, .by = BY_POLICY, .note = note };
+}
+
+/// The start of an ask: the row posted for the asker's parent, or the answer at once when
+/// nobody can answer (no parent, a parent that ended, no user).
+pub const Begin = union(enum) {
+    posted: i64,
+    answered: Reply,
+};
+
+pub fn begin(db: Db, arena: std.mem.Allocator, now_ms: i64, origin: []const u8, nonce: []const u8, body: Body, unattended: Unattended) Error!Begin {
+    var buffer: [ID_BYTES_MAX]u8 = undefined;
+    const parent = (try parent_of(db, &buffer, origin)) orelse
+        return .{ .answered = .{ .answer = .unattended, .by = BY_POLICY, .note = "no parent to ask" } };
+    if (try unanswerable(db, arena, parent, unattended)) |note| {
+        return .{ .answered = .{ .answer = .unattended, .by = BY_POLICY, .note = note } };
+    }
+    var chained = body;
+    if (chained.chain.len == 0) chained.chain = try arena.dupe([]const u8, &.{origin});
+    const text = try chained.encode(arena);
+    if (text.len > BODY_BYTES_MAX) return .{ .answered = .{ .answer = .deny, .by = BY_POLICY, .note = "the request is too long" } };
+    return .{ .posted = try post(db, now_ms, origin, parent, nonce, text) };
+}
+
+pub const Settle = struct {
+    unattended: Unattended = .deny,
+    timeout_ms: u64,
+};
+
+/// Waits for the answer to the asker's row `id`, up to `options.timeout_ms`: a timeout, a
+/// holder that ended and a stop are each a deny, and close the row.
+pub fn settle(db: Db, arena: std.mem.Allocator, io: std.Io, clock: Clock, id: i64, origin: []const u8, nonce: []const u8, options: Settle, stop: ?*const std.atomic.Value(bool)) Error!Reply {
+    const start_ns = clock.monotonic_ns();
+    const timeout_ns = options.timeout_ms * std.time.ns_per_ms;
+    // A look per LOOK_MS at least: the bound of the loop, with room for early wakes.
+    const looks_max = options.timeout_ms / LOOK_MS * 4 + 8;
+    var looks: u64 = 0;
+    while (looks < looks_max) : (looks += 1) {
+        if (try reply(db, arena, id, origin, nonce, options.unattended)) |got| {
+            if (got.answer == .unattended) _ = try close(db, clock.wall_ms(), id, origin, nonce, .unattended, got.note);
+            return got;
+        }
+        if (stop) |flag| if (flag.load(.acquire)) {
+            _ = try close(db, clock.wall_ms(), id, origin, nonce, .deny, "the run was stopped");
+            return .{ .answer = .deny, .by = BY_POLICY, .note = "the run was stopped" };
+        };
+        const spent = clock.monotonic_ns() -| start_ns;
+        if (spent >= timeout_ns) break;
+        const left_ms = (timeout_ns - spent) / std.time.ns_per_ms + 1;
+        io.sleep(.fromMilliseconds(@intCast(@min(left_ms, LOOK_MS))), .awake) catch break;
+    }
+    // The answer may have come during the last sleep.
+    if (try reply(db, arena, id, origin, nonce, options.unattended)) |got| if (got.answer != .unattended) return got;
+    _ = try close(db, clock.wall_ms(), id, origin, nonce, .timeout, "nobody answered in time");
+    return .{ .answer = .timeout, .by = BY_POLICY, .note = "nobody answered in time" };
+}
+
+/// A holder's decision on a request, by its own policy and grants.
+pub const Verdict = union(enum) {
+    allow,
+    /// The rule's why, else the rule.
+    deny: []const u8,
+    /// The rule that asks; null: no action parses, or there are none.
+    ask: ?layers.Verdict,
+};
+
+/// The strictest decision of the holder's policy on the asked actions. An ask that a grant
+/// covers is an allow; a grant never turns a deny. No actions, or one that does not parse: an
+/// ask with no rule.
+pub fn decide(arena: std.mem.Allocator, policy: *const layers.Policy, grants: check_module.Grants, actions: []const []const u8) error{OutOfMemory}!Verdict {
+    if (actions.len == 0) return .{ .ask = null };
+    var strongest: action.Decision = .allow;
+    var deciding: ?layers.Verdict = null;
+    for (actions[0..@min(actions.len, ACTIONS_MAX)]) |text| {
+        const target = rules.parse_target(text) orelse return .{ .ask = null };
+        const item: action.Action = .{ .kind = target.kind, .target = target.pattern };
+        var verdict = policy.decide(item);
+        if (verdict.decision == .ask and grants.granted(item)) verdict.decision = .allow;
+        if (deciding == null or verdict.decision.stronger(strongest)) {
+            strongest = verdict.decision;
+            deciding = verdict;
+        }
+    }
+    const verdict = deciding.?;
+    return switch (strongest) {
+        .allow => .allow,
+        .ask => .{ .ask = verdict },
+        .deny => .{ .deny = if (verdict.why.len > 0) verdict.why else try std.fmt.allocPrint(arena, "the {s} policy rule \"{s}\"", .{ action.layer_name(verdict.layer), verdict.rule }) },
+    };
+}
+
+/// The holder that answers: its id, its parent (empty: a top session, which asks its user),
+/// its policy and grants.
+pub const Holder = struct {
+    id: []const u8,
+    parent: []const u8 = "",
+    policy: *const layers.Policy,
+    grants: check_module.Grants = .{},
+};
+
+/// A row that only the top session's user can answer, with the rule of the top's policy that
+/// asks (null: none).
+pub const ForUser = struct {
+    row: Row,
+    body: Body,
+    rule: ?layers.Verdict,
+};
+
+/// Answers by code the rows `holder` holds: allow gives `allow_once`, deny gives the rule's
+/// why, an ask goes on to the parent (the chain grows). At the top an ask is for the user: the
+/// rows come back for the card. Each row is taken first, so it is answered once.
+pub fn serve(db: Db, arena: std.mem.Allocator, now_ms: i64, holder: Holder) Error![]ForUser {
+    var for_user: std.ArrayList(ForUser) = .empty;
+    for (try take(db, arena, holder.id)) |row| {
+        const body = (try Body.decode(arena, row.body)) orelse {
+            _ = try answer(db, now_ms, row.id, holder.id, .deny, "the request did not parse", .holder);
+            continue;
+        };
+        switch (try decide(arena, holder.policy, holder.grants, body.actions)) {
+            .allow => _ = try answer(db, now_ms, row.id, holder.id, .allow_once, "", .holder),
+            .deny => |why| _ = try answer(db, now_ms, row.id, holder.id, .deny, why, .holder),
+            .ask => |rule| {
+                if (holder.parent.len == 0) {
+                    try for_user.append(arena, .{ .row = row, .body = body, .rule = rule });
+                    continue;
+                }
+                if (body.chain.len >= CHAIN_MAX) {
+                    _ = try answer(db, now_ms, row.id, holder.id, .deny, "the approval chain is too long", .holder);
+                    continue;
+                }
+                var next = body;
+                next.chain = try std.mem.concat(arena, []const u8, &.{ body.chain, &.{holder.id} });
+                _ = try pass(db, now_ms, row.id, holder.id, holder.parent, try next.encode(arena));
+            },
+        }
+    }
+    return for_user.items;
+}
+
+/// The top card's text: the worker, the exact actions an allow grants, what the call does,
+/// the top's own rule (not the asker's words) and the chain.
+pub fn card_text(arena: std.mem.Allocator, origin: []const u8, body: Body, rule: ?layers.Verdict) error{OutOfMemory}![]const u8 {
+    const why = if (rule) |verdict|
+        try std.fmt.allocPrint(arena, "The {s} policy asks: {s}", .{ action.layer_name(verdict.layer), verdict.rule })
+    else
+        "No rule of this session's policy covers it.";
+    return std.fmt.allocPrint(arena, "Allow for worker {s} ({s}): {s}?\n\n{s}\n\n{s}\nChain: {s}", .{
+        origin,
+        body.tool,
+        try std.mem.join(arena, ", ", body.actions),
+        body.what,
+        why,
+        try std.mem.join(arena, " -> ", body.chain),
+    });
+}
+
+// ---- tests ------------------------------------------------------------------------------
+
+const testing = std.testing;
+const FakeClock = @import("../clock.zig").FakeClock;
+const SystemClock = @import("../clock.zig").SystemClock;
+
+const Tree = struct {
+    t: db_module.TestDb,
+    arena_state: std.heap.ArenaAllocator,
+
+    /// The top session `sup:s1` (listening when `listening`), `mid` (its worker) and
+    /// `builder` (mid's worker).
+    fn init(top_listens: bool) !Tree {
+        var t = try db_module.TestDb.init();
+        errdefer t.deinit();
+        try db_module.run_put(t.db, testing.allocator, &.{ .id = "mid", .parent = "sup:s1", .state = .running }, "s1", null);
+        try db_module.run_put(t.db, testing.allocator, &.{ .id = "builder", .parent = "mid", .state = .running }, "s1", null);
+        if (top_listens) try db_module.bell_put(t.db, 40001, "sup:s1", 1);
+        return .{ .t = t, .arena_state = .init(testing.allocator) };
+    }
+
+    fn deinit(tree: *Tree) void {
+        tree.arena_state.deinit();
+        tree.t.deinit();
+    }
+
+    fn arena(tree: *Tree) std.mem.Allocator {
+        return tree.arena_state.allocator();
+    }
+
+    fn ask(tree: *Tree, nonce: []const u8, actions: []const []const u8) !i64 {
+        const body: Body = .{ .call = "c1", .tool = "bash", .what = "make all", .actions = actions };
+        return switch (try begin(tree.t.db, tree.arena(), 10, "builder", nonce, body, .deny)) {
+            .posted => |id| id,
+            .answered => error.TestUnexpectedResult,
+        };
+    }
+};
+
+const PARENT_POLICY =
+    \\{"rules":[{"allow":"exec make *"},{"deny":"exec npm pack *","why":"no tarballs"},{"ask":"exec npm publish *"}]}
+;
+
+test "approval: post, take once, the wake mail names the row and is no model mail" {
+    var tree: Tree = try .init(true);
+    defer tree.deinit();
+    const id = try tree.ask("n1", &.{"exec make all"});
+    const row = (try get(tree.t.db, tree.arena(), id)).?;
+    try testing.expectEqualStrings("builder", row.origin);
+    try testing.expectEqualStrings("mid", row.holder);
+    try testing.expectEqual(Taken.open, row.taken);
+    try testing.expectEqual(Answer.none, row.answer);
+    const body = (try Body.decode(tree.arena(), row.body)).?;
+    try testing.expectEqualStrings("builder", body.chain[0]);
+    // one taker only
+    try testing.expectEqual(1, (try take(tree.t.db, tree.arena(), "mid")).len);
+    try testing.expectEqual(0, (try take(tree.t.db, tree.arena(), "mid")).len);
+    try testing.expectEqual(0, (try take(tree.t.db, tree.arena(), "builder")).len);
+    const mails = try db_module.mail_take(tree.t.db, tree.arena(), "mid", 8);
+    try testing.expectEqual(1, mails.len);
+    try testing.expectEqual(db_module.MailKind.approval, mails[0].kind());
+    try testing.expect(std.mem.startsWith(u8, mails[0].text, APPROVAL_PREFIX));
+}
+
+test "approval: only the holder answers, once; the asker accepts only its nonce" {
+    var tree: Tree = try .init(true);
+    defer tree.deinit();
+    const db = tree.t.db;
+    const id = try tree.ask("n1", &.{"exec npm publish"});
+    // the asker cannot answer its own row, nor can a stranger
+    try testing.expect(!try answer(db, 20, id, "builder", .allow_once, "", .holder));
+    try testing.expect(!try answer(db, 20, id, "sib", .allow_once, "", .holder));
+    try testing.expectEqual(null, try reply(db, tree.arena(), id, "builder", "n1", .deny));
+    // forwarded: the former holder's answer is refused
+    try testing.expect(try pass(db, 20, id, "mid", "sup:s1", "{\"chain\":[\"builder\",\"mid\"]}"));
+    try testing.expect(!try answer(db, 21, id, "mid", .allow_once, "", .holder));
+    try testing.expect(try answer(db, 22, id, "sup:s1", .allow_once, "", .user));
+    try testing.expect(!try answer(db, 23, id, "sup:s1", .deny, "", .user));
+    // another nonce or another origin is no answer
+    try testing.expectEqual(null, try reply(db, tree.arena(), id, "builder", "not-the-nonce", .deny));
+    try testing.expectEqual(null, try reply(db, tree.arena(), id, "builder", "", .deny));
+    try testing.expectEqual(null, try reply(db, tree.arena(), id, "mid", "n1", .deny));
+    const got = (try reply(db, tree.arena(), id, "builder", "n1", .deny)).?;
+    try testing.expectEqual(Answer.allow_once, got.answer);
+    try testing.expectEqualStrings(BY_USER, got.by);
+    try testing.expect(got.allowed());
+}
+
+test "approval: the parent's code answers by its policy; an ask goes up the chain" {
+    var tree: Tree = try .init(true);
+    defer tree.deinit();
+    const db = tree.t.db;
+    var parent_policy = try layers.Policy.load(testing.allocator, &.{PARENT_POLICY}, .{ .workspace = "/p", .project = "/p" });
+    defer parent_policy.deinit();
+    var top_policy = try layers.Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec npm publish *\"}]}"}, .{ .workspace = "/p", .project = "/p" });
+    defer top_policy.deinit();
+    const allow = try tree.ask("n1", &.{"exec make all"});
+    const deny = try tree.ask("n2", &.{"exec npm pack x"});
+    const up = try tree.ask("n3", &.{"exec npm publish"});
+    const bad = try post(db, 10, "builder", "mid", "n4", "not json");
+    const mid: Holder = .{ .id = "mid", .parent = "sup:s1", .policy = &parent_policy };
+    try testing.expectEqual(0, (try serve(db, tree.arena(), 30, mid)).len);
+    const allowed = (try reply(db, tree.arena(), allow, "builder", "n1", .deny)).?;
+    try testing.expectEqual(Answer.allow_once, allowed.answer);
+    try testing.expectEqualStrings("mid", allowed.by);
+    const denied = (try reply(db, tree.arena(), deny, "builder", "n2", .deny)).?;
+    try testing.expectEqual(Answer.deny, denied.answer);
+    try testing.expectEqualStrings("no tarballs", denied.note);
+    try testing.expectEqual(Answer.deny, (try reply(db, tree.arena(), bad, "builder", "n4", .deny)).?.answer);
+    // forwarded, not answered
+    try testing.expectEqual(null, try reply(db, tree.arena(), up, "builder", "n3", .deny));
+    const row = (try get(db, tree.arena(), up)).?;
+    try testing.expectEqualStrings("sup:s1", row.holder);
+    // the top's user answers it: the card names the worker, the exact action, the top's rule and the chain
+    const top: Holder = .{ .id = "sup:s1", .policy = &top_policy };
+    const cards = try serve(db, tree.arena(), 40, top);
+    try testing.expectEqual(1, cards.len);
+    const text = try card_text(tree.arena(), cards[0].row.origin, cards[0].body, cards[0].rule);
+    try testing.expect(std.mem.find(u8, text, "worker builder (bash): exec npm publish?") != null);
+    try testing.expect(std.mem.find(u8, text, "The global policy asks: ask exec npm publish *") != null);
+    try testing.expect(std.mem.find(u8, text, "Chain: builder -> mid") != null);
+    try testing.expect(try answer(db, 41, up, "sup:s1", .allow_once, "", .user));
+    try testing.expectEqualStrings(BY_USER, (try reply(db, tree.arena(), up, "builder", "n3", .deny)).?.by);
+}
+
+test "approval: a grant turns the holder's ask into an allow, never a deny" {
+    var policy = try layers.Policy.load(testing.allocator, &.{PARENT_POLICY}, .{ .workspace = "/p", .project = "/p" });
+    defer policy.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const list: check_module.GrantList = .{ .items = &.{ "exec npm publish", "exec npm pack x" } };
+    const arena = arena_state.allocator();
+    try testing.expectEqual(.allow, std.meta.activeTag(try decide(arena, &policy, list.grants(), &.{"exec npm publish"})));
+    try testing.expectEqual(.deny, std.meta.activeTag(try decide(arena, &policy, list.grants(), &.{"exec npm pack x"})));
+    // the strictest action decides; no actions or one that does not parse: an ask
+    try testing.expectEqual(.deny, std.meta.activeTag(try decide(arena, &policy, .{}, &.{ "exec make all", "exec npm pack x" })));
+    try testing.expectEqual(.ask, std.meta.activeTag(try decide(arena, &policy, .{}, &.{})));
+    try testing.expectEqual(.ask, std.meta.activeTag(try decide(arena, &policy, .{}, &.{"nonsense"})));
+}
+
+test "approval: unattended is a deny by default; wait posts the row" {
+    var tree: Tree = try .init(false);
+    defer tree.deinit();
+    const db = tree.t.db;
+    try db_module.run_put(db, testing.allocator, &.{ .id = "top_worker", .parent = "sup:s1", .state = .running }, "s1", null);
+    try db_module.run_put(db, testing.allocator, &.{ .id = "orphan", .state = .running }, "s1", null);
+    const body: Body = .{ .actions = &.{"exec make all"} };
+    const none = try begin(db, tree.arena(), 10, "top_worker", "n1", body, .deny);
+    try testing.expectEqual(Answer.unattended, none.answered.answer);
+    try testing.expectEqualStrings(BY_POLICY, none.answered.by);
+    try testing.expectEqualStrings("no user to ask", none.answered.note);
+    try testing.expectEqualStrings("no parent to ask", (try begin(db, tree.arena(), 10, "orphan", "n1", body, .deny)).answered.note);
+    const id = (try begin(db, tree.arena(), 10, "top_worker", "n2", body, .wait)).posted;
+    try testing.expectEqual(null, try reply(db, tree.arena(), id, "top_worker", "n2", .wait));
+    // the top's process went away while the row waits: unattended at its next look
+    try testing.expectEqual(Answer.unattended, (try reply(db, tree.arena(), id, "top_worker", "n2", .deny)).?.answer);
+}
+
+test "approval: a holder that ended is a deny at once" {
+    var tree: Tree = try .init(true);
+    defer tree.deinit();
+    const db = tree.t.db;
+    const id = try tree.ask("n1", &.{"exec make all"});
+    try db_module.run_put(db, testing.allocator, &.{ .id = "mid", .parent = "sup:s1", .state = .done }, "s1", null);
+    var clock: SystemClock = .init(testing.io);
+    const got = try settle(db, tree.arena(), testing.io, clock.clock(), id, "builder", "n1", .{ .timeout_ms = 60_000 }, null);
+    try testing.expectEqual(Answer.unattended, got.answer);
+    try testing.expectEqualStrings("mid ended", got.note);
+    // a parent that ended before the ask: no row
+    try testing.expectEqual(Answer.unattended, (try begin(db, tree.arena(), 10, "builder", "n2", .{}, .deny)).answered.answer);
+}
+
+test "approval: every timeout is a deny and closes the row" {
+    var tree: Tree = try .init(true);
+    defer tree.deinit();
+    const db = tree.t.db;
+    const id = try tree.ask("n1", &.{"exec make all"});
+    var clock: SystemClock = .init(testing.io);
+    const got = try settle(db, tree.arena(), testing.io, clock.clock(), id, "builder", "n1", .{ .timeout_ms = 30 }, null);
+    try testing.expectEqual(Answer.timeout, got.answer);
+    try testing.expect(!got.allowed());
+    // a late answer finds the row closed
+    try testing.expect(!try answer(db, 99, id, "mid", .allow_once, "", .holder));
+    try testing.expectEqual(Answer.timeout, (try reply(db, tree.arena(), id, "builder", "n1", .deny)).?.answer);
+    // a stop is a deny too
+    const stopped_id = try tree.ask("n2", &.{"exec make all"});
+    var stop: std.atomic.Value(bool) = .init(true);
+    try testing.expectEqual(Answer.deny, (try settle(db, tree.arena(), testing.io, clock.clock(), stopped_id, "builder", "n2", .{ .timeout_ms = 60_000 }, &stop)).answer);
+}
+
+test "approval: settle returns the holder's answer" {
+    var tree: Tree = try .init(true);
+    defer tree.deinit();
+    const db = tree.t.db;
+    const id = try tree.ask("n1", &.{"exec make all"});
+    try testing.expect(try answer(db, 20, id, "mid", .deny, "not now", .holder));
+    var clock: FakeClock = .{};
+    const got = try settle(db, tree.arena(), testing.io, clock.clock(), id, "builder", "n1", .{ .timeout_ms = 1000 }, null);
+    try testing.expectEqual(Answer.deny, got.answer);
+    try testing.expectEqualStrings("not now", got.note);
+    try testing.expectEqualStrings("mid", got.by);
+}
