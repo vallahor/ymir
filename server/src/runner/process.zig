@@ -719,7 +719,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .trust = trust_feed.sink(),
         .db_path = session_db,
         .plugins = &plugins,
-        .backend = backend,
+        .backend = backend orelse first_backend(if (start_model.len > 0) start_model else init.environ_map.get("YMIR_MODEL") orelse "", worker_run != null),
         .home = folders.home,
         .limit = if (worker_run == null) limit_route.hook() else null,
         .shells = session_tools.harness.shells(),
@@ -996,6 +996,17 @@ fn model_of(arena: std.mem.Allocator, full: []const u8, env: *const std.process.
         .model = model,
         .secret = secret,
     };
+}
+
+/// The backend of a new session that names none: Claude Code when its first model (the model
+/// setting, else YMIR_MODEL) is `claude-code/<id>`, so that the Claude subscription route needs
+/// no backend choice in the client; else null (ymir). A worker keeps ymir's agent. The runner
+/// keeps the backend of the first open, so a later model change does not move a session.
+fn first_backend(model: []const u8, worker: bool) ?Backend {
+    if (worker) return null;
+    const slash = std.mem.findScalar(u8, model, '/') orelse return null;
+    if (!std.mem.eql(u8, model[0..slash], claude_module.PROVIDER)) return null;
+    return .@"claude-code";
 }
 
 /// Why no model runs the session's turns.
@@ -2463,6 +2474,15 @@ test "runner process: a turn with no usable model fails with the next step, and 
     try testing.expectEqualStrings("anthropic", agent.stats().provider);
 }
 
+test "runner process: a new main session on a claude-code model opens on the Claude Code backend" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(?Backend, .@"claude-code"), first_backend("claude-code/sonnet", false));
+    // A worker keeps ymir's agent.
+    try testing.expectEqual(@as(?Backend, null), first_backend("claude-code/sonnet", true));
+    try testing.expectEqual(@as(?Backend, null), first_backend("anthropic/claude-x", false));
+    try testing.expectEqual(@as(?Backend, null), first_backend("", false));
+    try testing.expectEqual(@as(?Backend, null), first_backend("claude-code", false));
+}
 
 test "runner process: a custom provider of the environment: its models, the usable models and its chat descriptor" {
     const testing = std.testing;
