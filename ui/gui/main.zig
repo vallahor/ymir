@@ -13,6 +13,10 @@
 //! - `--diff A B` compares two PNG captures: a pixel changed when a channel differs by more
 //!   than `--tolerance N` (0). It writes the diff image to `--out FILE` and exits 1 when more
 //!   than `--changed-max N` (0) pixels changed.
+//!
+//! `--metrics` writes, for the frames in a window, one line per 120 frames and one at the end
+//! on the standard error: the frame time, the draw commands of each kind and the glyph atlas
+//! use. Nothing leaves the machine.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -34,8 +38,8 @@ const wire = ymir_client.wire;
 pub const std_options: std.Options = .{ .log_level = .warn };
 
 const USAGE =
-    \\usage: ymir [--frames N] [FOLDER]
-    \\       ymir (--gallery | --fixture FILE) [--frames N]
+    \\usage: ymir [--frames N] [--metrics] [FOLDER]
+    \\       ymir (--gallery | --fixture FILE) [--frames N] [--metrics]
     \\       ymir (--gallery | --fixture FILE) --capture FILE [--size WxH] [--scale N] [--frames N]
     \\       ymir --conformance [--size WxH] [--scale N]
     \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
@@ -61,7 +65,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer out.flush() catch {};
     const options = options_of(args[1..]) catch return fail(err_out, USAGE, .{});
     switch (options.mode) {
-        .app => return app_screen(init, err_out, options.folder, options.frames_max),
+        .app => return app_screen(init, err_out, options),
         .gallery => {
             var screen: ymui.gallery.Gallery = .{};
             return show(init.gpa, init.io, err_out, out, &screen, options);
@@ -99,6 +103,8 @@ const Arguments = struct {
     out: ?[]const u8 = null,
     tolerance: u8 = 0,
     changed_max: u64 = 0,
+    /// Write the frame stats of a window (`gui.frame_stats`) on the standard error.
+    metrics: bool = false,
 };
 
 /// The flags that take a value, and which mode or flag they need.
@@ -171,6 +177,8 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
                 options.second = args[index + 2];
             }
             index += values;
+        } else if (std.mem.eql(u8, arg, "--metrics")) {
+            options.metrics = true;
         } else if (!folder_given and !std.mem.startsWith(u8, arg, "-")) {
             options.folder = arg;
             folder_given = true;
@@ -193,6 +201,8 @@ fn check_options(
     if (options.capture != null and !screen) return error.Usage;
     const drawn_offscreen = options.capture != null or options.mode == .conformance;
     if (offscreen_given and !drawn_offscreen) return error.Usage;
+    // The stats are of the frames in a window.
+    if (options.metrics and (drawn_offscreen or options.mode == .diff)) return error.Usage;
     const frames = options.mode != .conformance and options.mode != .diff;
     if (options.frames_max != null and !frames) return error.Usage;
     if (options.scale < 1 or options.scale > gui.window.DENSITY_MAX) return error.Usage;
@@ -217,7 +227,10 @@ fn show(
         defer renderer.deinit();
         const ctx = try ymui.Context.create(gpa, .{});
         defer ctx.destroy(gpa);
-        try gui.window.run(&renderer, ctx, screen, options.frames_max);
+        var report: gui.frame_stats.Report = .{ .out = err_out };
+        const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
+        try gui.window.run(&renderer, ctx, screen, options.frames_max, report_or_null);
+        try report.finish();
         return 0;
     };
     var driver: Driver = try offscreen(gpa, io, title, options);
@@ -389,12 +402,8 @@ fn fail(
 
 /// The app screen until the window closes. It connects to the host of the state folder, or
 /// starts one that serves `folder`.
-fn app_screen(
-    init: std.process.Init,
-    err_out: *std.Io.Writer,
-    folder: []const u8,
-    frames_max: ?u32,
-) !u8 {
+fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, options: Arguments) !u8 {
+    const folder = options.folder;
     const gpa = init.gpa;
     const io = init.io;
     var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
@@ -447,9 +456,20 @@ fn app_screen(
     defer renderer.deinit();
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    try app_loop(&renderer, ctx, &app, &client, &arena_state, project, frames_max);
+    var report: gui.frame_stats.Report = .{ .out = err_out };
+    const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
+    try app_loop(&renderer, ctx, &app, &client, &arena_state, project, .{
+        .frames_max = options.frames_max,
+        .report = report_or_null,
+    });
+    try report.finish();
     return 0;
 }
+
+const Loop = struct {
+    frames_max: ?u32,
+    report: ?*gui.frame_stats.Report,
+};
 
 /// The frame loop of the app screen. It draws when an event came, a timer is due or the host
 /// changed the app; after each frame it does what the frame asked (`link.perform`); before each
@@ -462,8 +482,9 @@ fn app_loop(
     client: *Client,
     arena_state: *std.heap.ArenaAllocator,
     project: []const u8,
-    frames_max: ?u32,
+    loop: Loop,
 ) !void {
+    const frames_max = loop.frames_max;
     var schedule: ymui.renderer.Schedule = .{ .input = true };
     // A frame is due at once: the host or the last intent changed the app.
     var dirty = true;
@@ -473,7 +494,12 @@ fn app_loop(
         defer _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
         if (dirty or schedule.due(renderer.now_ms())) {
+            const start = std.Io.Timestamp.now(renderer.io, .awake);
             const frame = try ymui.renderer.run_frame(ctx, renderer, app);
+            if (loop.report) |report| {
+                const time_us = gui.frame_stats.elapsed_us(renderer.io, start);
+                try report.add(&frame, time_us, renderer.atlas_use());
+            }
             schedule = .after_frame(&frame, renderer.now_ms());
             dirty = app.intent != .none or frames_max != null;
             frames += 1;
