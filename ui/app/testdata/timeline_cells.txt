@@ -17,11 +17,11 @@ rectangle 0,5 80x1 color=surface radius=none
 text 0,5 14x1 role=mono color=text "zig build test"
 text 0,6 5x1 role=ui color=text "Done."
 text 0,7 1x1 role=ui color=muted "›" icon=chevron_right
-text 2,7 1x1 role=ui color=success "✓"
+text 2,7 1x1 role=ui color=success "✓" icon=check
 text 4,7 6x1 role=bold color=text "script"
 text 11,7 12x1 role=ui color=muted "{\"code\":\"x\"}"
 text 3,8 1x1 role=ui color=muted "›" icon=chevron_right
-text 5,8 1x1 role=ui color=danger "✗"
+text 5,8 1x1 role=ui color=danger "✗" icon=circle_x
 text 7,8 4x1 role=bold color=text "bash"
 text 12,8 19x1 role=ui color=muted "{\"command\":\"false\"}"
 text 0,9 6x1 role=ui color=faint "notice"

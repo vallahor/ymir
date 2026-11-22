@@ -14,6 +14,8 @@
 //!       ./zig-out/bin/ymir --fixture $F --capture $D/app_1280x800_s$s.png --scale $s
 //!     done
 //!
+//! If a capture exceeds the file budget, compress it losslessly as 8-bit RGB. Verify that
+//! `ymir --diff` reports zero changed pixels before replacing the file.
 //! The goldens come from macOS on aarch64; another platform can need `--diff --tolerance N`.
 
 const std = @import("std");
@@ -83,8 +85,8 @@ test "gui goldens: the gallery at 1280x800 is a drawn screen at scale 1 and scal
 }
 
 test "gui goldens: the app screen at 1280x800 is a drawn screen at scale 1 and scale 2" {
-    // The bottom left of the sidebar card, under its list.
-    _ = try check_screen(&app, .{ .x = 20, .y_from_bottom = 20 });
+    // Sample the empty footer surface, not the antialiased settings icon on its left.
+    _ = try check_screen(&app, .{ .x = 120, .y_from_bottom = 20 });
 }
 
 test "gui goldens: the gallery and the app screen differ" {
