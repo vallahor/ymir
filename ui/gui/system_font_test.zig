@@ -26,6 +26,22 @@ test "gui font: native optical size follows logical size, not density" {
     try std.testing.expectEqual(@ceil(a.pen) / 2, measured.width);
 }
 
+test "gui font: native pairs move the painted origin and measured pen together" {
+    if (!@import("system_font.zig").available) return error.SkipZigTest;
+    var fonts = try font.Fonts.init_system();
+    defer fonts.deinit();
+    for ([_]bool{ false, true }) |mono| {
+        const sized = fonts.sized(if (mono) .mono else .small, 2);
+        try std.testing.expect(sized.slot != 0);
+        var run: font.Run = .{ .fonts = &fonts, .sized = sized, .bytes = "To" };
+        _ = run.next().?;
+        const nominal = run.pen;
+        const second = run.next().?;
+        if (mono) try std.testing.expectEqual(nominal, second.x) else try std.testing.expect(second.x < nominal);
+        try std.testing.expectEqual(second.x + fonts.advance(second.glyph, sized.pixels), run.pen);
+    }
+}
+
 test "gui font: native text uses the system face and its CJK fallback in the atlas" {
     if (!@import("system_font.zig").available) return error.SkipZigTest;
     var fonts = try font.Fonts.init_system();
