@@ -16,6 +16,7 @@ const stages = std.enums.values(Stage);
 const Captures = [stages.len]?gui.png.Image;
 
 test {
+    _ = @import("cache_retry_test.zig");
     _ = @import("cache_target_test.zig");
     _ = @import("cache_mutations.zig");
 }
