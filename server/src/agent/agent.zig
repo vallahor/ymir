@@ -1288,7 +1288,6 @@ pub const Native = struct {
         }
     }
 
-    /// Runs one call: checkpoint and rewind here, any other name with the tools.
     /// The bytes of a script call's id: the id of the call that runs the script, "/" and the
     /// call's number.
     const SCRIPT_CALL_ID_MAX = 256;
@@ -1299,6 +1298,17 @@ pub const Native = struct {
         native: *Native,
         /// The id of the call that runs the script.
         parent: []const u8,
+        /// The call events that did not fit; the first one is logged.
+        dropped: u32 = 0,
+
+        const DropError = error{ NoSpaceLeft, OutOfMemory, QueueFull };
+
+        /// The items only show the script's progress: an event that does not fit is not shown,
+        /// and the client misses that item. The first one of a script is logged.
+        fn drop(calls: *ScriptCalls, number: u32, err: DropError) void {
+            calls.dropped += 1;
+            if (calls.dropped == 1) std.log.warn("agent: the item of script call {s}/{d} is not shown: {t}", .{ calls.parent, number, err });
+        }
 
         fn observer(calls: *ScriptCalls) tools_module.Observer {
             return .{ .context = calls, .started = started, .ended = ended };
@@ -1307,16 +1317,9 @@ pub const Native = struct {
         fn started(context: *anyopaque, number: u32, name: []const u8, args_json: []const u8) void {
             const calls: *ScriptCalls = @ptrCast(@alignCast(context));
             var id_buffer: [SCRIPT_CALL_ID_MAX]u8 = undefined;
-            // The items only show the script's progress: a call that does not fit is not shown.
-            const id = std.fmt.bufPrint(&id_buffer, "{s}/{d}", .{ calls.parent, number }) catch |err| switch (err) {
-                error.NoSpaceLeft => return,
-            };
-            const item = Item.copy(calls.native.gpa, .tool_start, &.{ id, name, args_json, calls.parent }) catch |err| switch (err) {
-                error.OutOfMemory => return,
-            };
-            calls.native.push(item) catch |err| switch (err) {
-                error.OutOfMemory, error.QueueFull => return,
-            };
+            const id = std.fmt.bufPrint(&id_buffer, "{s}/{d}", .{ calls.parent, number }) catch |err| return calls.drop(number, err);
+            const item = Item.copy(calls.native.gpa, .tool_start, &.{ id, name, args_json, calls.parent }) catch |err| return calls.drop(number, err);
+            calls.native.push(item) catch |err| return calls.drop(number, err);
             calls.native.wake.call();
         }
 
@@ -1324,33 +1327,24 @@ pub const Native = struct {
             const calls: *ScriptCalls = @ptrCast(@alignCast(context));
             const native = calls.native;
             var id_buffer: [SCRIPT_CALL_ID_MAX]u8 = undefined;
-            const id = std.fmt.bufPrint(&id_buffer, "{s}/{d}", .{ calls.parent, number }) catch |err| switch (err) {
-                error.NoSpaceLeft => return,
-            };
+            const id = std.fmt.bufPrint(&id_buffer, "{s}/{d}", .{ calls.parent, number }) catch |err| return calls.drop(number, err);
             var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
             // The item shows the call's result: its secrets are masked as the script's are.
-            const masked_text = secret_mask.replace(arena, text, native.config.secrets) catch |err| switch (err) {
-                error.OutOfMemory => return,
-            };
+            const masked_text = secret_mask.replace(arena, text, native.config.secrets) catch |err| return calls.drop(number, err);
             var masked_details = details_json;
             if (details_json.len > 0) {
-                masked_details = (secret_mask.mask_json(arena, details_json, native.config.secrets) catch |err| switch (err) {
-                    error.OutOfMemory => return,
-                }).text;
+                masked_details = (secret_mask.mask_json(arena, details_json, native.config.secrets) catch |err| return calls.drop(number, err)).text;
             }
-            var item = Item.copy(native.gpa, .tool_end, &.{ id, masked_text.text, masked_details }) catch |err| switch (err) {
-                error.OutOfMemory => return,
-            };
+            var item = Item.copy(native.gpa, .tool_end, &.{ id, masked_text.text, masked_details }) catch |err| return calls.drop(number, err);
             item.flag = failed;
-            native.push(item) catch |err| switch (err) {
-                error.OutOfMemory, error.QueueFull => return,
-            };
+            native.push(item) catch |err| return calls.drop(number, err);
             native.wake.call();
         }
     };
 
+    /// Runs one call: checkpoint and rewind here, any other name with the tools.
     fn run_tool(native: *Native, arena: Allocator, call: tools_module.Call) tools_module.Result {
         const name = rewind_module.name_of(call.name) orelse return native.tools.run(arena, call, &native.stop);
         const result = native.rewind.call(native.gpa, arena, name, call.args_json) catch return .{ .text = "out of memory", .is_error = true };
