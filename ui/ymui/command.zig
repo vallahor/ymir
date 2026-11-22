@@ -264,6 +264,10 @@ pub const FileIcon = @import("file_icon.zig").FileIcon;
 /// the labels in its box; a box with no semantic is a part of the layout only.
 pub const Semantic = enum(u8) { none, button, toggle, list_item, segmented, text_field };
 
+/// A complete label reserves whole device pixels. Adjacent spans use fractional
+/// advances so a color or emphasis change does not move the rest of the line.
+pub const TextWidth = enum { label, advance };
+
 /// What a command carries beyond Clay's data. A box and its texts each have one.
 pub const UserData = struct {
     id: Id = .none,
@@ -278,6 +282,7 @@ pub const UserData = struct {
     border: metrics.BorderKind = .none,
     radius: metrics.Radius = .none,
     contents: Span = .empty,
+    text_width: TextWidth = .label,
     link: Span = .empty,
     icon: Icon = .none,
     file_icon: ?FileIcon = null,
