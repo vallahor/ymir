@@ -20,7 +20,13 @@ Step 2 extends the [composer and slash record](../README.md). It uses the same s
 
 `REG` records the region, assertion, expected value, tolerance, measured value and result. `TOTAL` ends each region and reports checked and failed counts. An expected red decision requires actual output, not just a failed process. Pass/fail applies to the named check, not the whole window. Read the region documents for the independent expectations and any limits on what the captured scene exercises.
 
+## Draw dump precision
+
+At `a0301b53d:src/gui/app_headless.odin:1227–1228`, the reference prints `x`, `y`, `width` and `height` separately with zero decimal places after dividing by density. `draw_rect` therefore allows 0.5 pt per printed field, not per sum. A row at y=219.5 with height 21.5 fits a dump of `(220, 22)` even though its bottom is 241, not 242. PNG boundaries, layout-derived boxes and exact restoration still use edge comparisons.
+
 ## Measured candidate results
+
+The table and ledger below retain the outcomes of the original pinned runs, before the dump rounding correction. They have not been rescored. See the [targeted current-head runs](../observations/rounding/README.md) for the corrected comparisons.
 
 Each cell is **pass / fail** for exercised assertions. A dash means that the region was not requested on that pin. Click the region for its per-candidate table, including blocked interactions and checks outside the frozen scene. Only main can accept a region.
 
