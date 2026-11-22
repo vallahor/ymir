@@ -356,7 +356,7 @@ fn leftover_repair(job: *Job) std.process.RunError!Repair {
             .succeeded => {},
             .failed => |stderr| return refuse(job, "the leftover worktree was not removed: {s}", .{first_line(stderr)}),
         }
-    } else if (folder_used(job.io, job.path)) {
+    } else if (try folder_used(job.io, job.path)) {
         return refuse(job, "the worktree path {s} exists and is not a worktree of this run", .{job.path});
     }
     fixed.reset();
@@ -428,16 +428,21 @@ fn same_path(a: []const u8, b: []const u8) bool {
     return true;
 }
 
-/// The path holds a file, or a folder with an entry. An empty folder does not stop git.
-fn folder_used(io: Io, path: []const u8) bool {
+/// The path holds a file, or a folder with an entry. An empty folder does not stop git. The
+/// host's stop is not an answer: it goes back to the caller.
+fn folder_used(io: Io, path: []const u8) Io.Cancelable!bool {
     var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return false,
+        error.Canceled => |canceled| return canceled,
         // A file, or a folder that cannot be read: not the run's to touch.
         else => return true,
     };
     defer dir.close(io);
     var entries = dir.iterate();
-    const first = entries.next(io) catch return true;
+    const first = entries.next(io) catch |err| switch (err) {
+        error.Canceled => |canceled| return canceled,
+        else => return true,
+    };
     return first != null;
 }
 
@@ -993,4 +998,60 @@ test "workers prep: a folder or a branch that is not the run's own is refused an
     try testing.expectEqual(run_module.State.failed, scheduler.actor.get(d).state);
     try testing.expectEqualStrings("the branch ymir/yw_d has commits that HEAD does not have", scheduler.actor.get(d).@"error");
     try git(io, root, &.{ "rev-parse", "--verify", "-q", "ymir/yw_d" });
+}
+
+/// `testing.io`, except that each folder open ends as the host's stop ends it.
+const CanceledOpen = struct {
+    vtable: Io.VTable,
+
+    fn init() CanceledOpen {
+        var vtable = testing.io.vtable.*;
+        vtable.dirOpenDir = open_dir;
+        return .{ .vtable = vtable };
+    }
+
+    fn io(canceled_open: *const CanceledOpen) Io {
+        return .{ .userdata = testing.io.userdata, .vtable = &canceled_open.vtable };
+    }
+
+    fn open_dir(_: ?*anyopaque, _: Io.Dir, _: []const u8, _: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+        return error.Canceled;
+    }
+};
+
+test "workers prep: a stop while the repair reads the run's folder keeps the run queued with no failure" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try test_repository(io, root, tmp.dir);
+    // A folder at the run's path: git refuses the add, and the repair reads the folder.
+    try tmp.dir.createDirPath(io, TREES_DIR ++ "/yw_c");
+    try tmp.dir.writeFile(io, .{ .sub_path = TREES_DIR ++ "/yw_c/mine.txt", .data = "mine" });
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var inline_executor: InlineExecutor = .{};
+    const canceled_open: CanceledOpen = .init();
+    var prep: Prep = try .init(gpa, canceled_open.io(), inline_executor.executor(), root, "", 500);
+    defer prep.deinit();
+    var context: u8 = 0;
+    var scheduler: Scheduler = .init(gpa, t.db, fake_clock.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .preparer = prep.preparer(),
+    });
+    defer scheduler.deinit();
+
+    const c = try scheduler.start(try owned("yw_c"));
+    try prep.finish(&scheduler, inline_executor.tokens[0]);
+    // Not a failure of the run: it stays queued with no tree, and the next host prepares it.
+    const run = scheduler.actor.get(c);
+    try testing.expectEqualStrings("", run.@"error");
+    try testing.expectEqual(run_module.State.queued, run.state);
+    try testing.expectEqual(@as(usize, 1), prep.waiting.items.len);
+    var buffer: [16]u8 = undefined;
+    try testing.expectEqualStrings("mine", try tmp.dir.readFile(io, TREES_DIR ++ "/yw_c/mine.txt", &buffer));
 }
