@@ -49,7 +49,8 @@ A release has ymir-server and ymir-tui (ymir-server only on Windows). `tools/rel
 the GUI, and puts the licences of clay, SDL, stb_truetype, Source Sans 3 and Source Code Pro into the release's
 `licenses/` folder (`clay-LICENSE.md`, `SDL-LICENSE.txt`, `stb_truetype-LICENSE`, `SourceSans3-LICENSE.md`,
 `SourceCodePro-LICENSE.md`); clay's licence ships also on Windows, where no ymir-tui ships. `zig build gui -Dgui`
-installs the same files in `share/licenses/ymir/`.
+installs the same files in `share/licenses/ymir/`. The licences of the theme palettes go into `licenses/` with
+ymir-tui or ymir; the install puts them beside each client's other licences.
 
 ## Used by the build only
 

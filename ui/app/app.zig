@@ -283,7 +283,8 @@ pub const App = struct {
         }
         const shown = ymui.themes.preset(app.status.theme()).name;
         const kept = markdown.clip_utf8(name, THEME_NAME_BYTES_MAX);
-        app.composer.set_notice(.info, "theme {s} is not a theme here: {s} shows", .{ kept, shown });
+        const note = "theme {s} is not a theme here: {s} shows";
+        app.composer.set_notice(.info, note, .{ kept, shown });
     }
 
     /// The theme of the palette's preview, else the theme in force, into the context.

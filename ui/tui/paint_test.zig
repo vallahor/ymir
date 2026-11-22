@@ -97,13 +97,23 @@ test "tui paint: the terminal's own colors, a selection apart from the focus and
     defer buffer.deinit(gpa);
     const colors = ymui.themes.theme(.terminal).colors;
     const row: ymui.metrics.Rect = .{ .width = 4, .height = 1 };
-    const data = [_]UserData{ .{ .color = .selection }, .{ .color = .focus }, .{ .color = .hover }, .{ .color = .diff_add } };
+    const data = [_]UserData{
+        .{ .color = .selection },
+        .{ .color = .focus },
+        .{ .color = .hover },
+        .{ .color = .diff_add },
+    };
     var commands: [8]Command = undefined;
     for (data, 0..) |item, index| {
         var box = row;
         box.y = @floatFromInt(index);
-        commands[index * 2] = .{ .box = box, .data = data_at(@intCast(index)), .kind = .{ .rectangle = .{ .color = colors.get(item.color) } } };
-        commands[index * 2 + 1] = .{ .box = box, .kind = .{ .text = .{ .text = .{ .start = 0, .len = 1 }, .color = colors.get(.text) } } };
+        const fill: Command.Kind = .{ .rectangle = .{ .color = colors.get(item.color) } };
+        commands[index * 2] = .{ .box = box, .data = data_at(@intCast(index)), .kind = fill };
+        const letter: Command.Kind = .{ .text = .{
+            .text = .{ .start = 0, .len = 1 },
+            .color = colors.get(.text),
+        } };
+        commands[index * 2 + 1] = .{ .box = box, .kind = letter };
     }
     var frame = frame_of(&commands, &data, "a");
     frame.source = .terminal;
