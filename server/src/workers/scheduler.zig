@@ -632,9 +632,13 @@ pub const Scheduler = struct {
         const down = if (watchers.len != 0) try down_text(gpa, run) else "";
         defer if (watchers.len != 0) gpa.free(down);
         // The notices and the told mark go in one transaction: a crash between the mail and
-        // the mark rolls the mail back, and the restart sends the notice once. A mark that
-        // does not write (a failed row write, not a crash) does not stop the notice: the run
-        // row with `told` is written again with the run's other unsaved changes.
+        // the mark rolls the mail back, and the restart sends the notice once. A run that a
+        // restart holds again while its row is not told (`held_on_load`) needs the mark: when
+        // it does not write, the notice rolls back too and `release` holds it for a later try,
+        // so no restart sends it a second time. For any other run a restart never sends the
+        // notice again: a mark that does not write does not stop it, and the run row with
+        // `told` is written again with the run's other unsaved changes.
+        const mark_needed = db_module.held_on_load(run);
         try scheduler.db.begin_immediate();
         {
             errdefer scheduler.db.rollback();
@@ -652,6 +656,7 @@ pub const Scheduler = struct {
             told_mark(scheduler.db, run.id) catch |err| {
                 const warning = "workers: the told mark of run {s} did not reach project.db: {t}";
                 std.log.warn(warning, .{ run.id, err });
+                if (mark_needed) return err;
             };
         }
         try scheduler.db.commit();
@@ -683,12 +688,16 @@ pub const Scheduler = struct {
         if (scheduler.options.ring) |r| r.ring(run.parent);
     }
 
-    /// Sends a notice the hook held. False when it is not held.
+    /// Sends a notice the hook held. False when it is not held. A notice that did not go
+    /// stays held: the next step tries again.
     pub fn release(scheduler: *Scheduler, index: u32) Error!bool {
         for (scheduler.held.items, 0..) |held, i| {
             if (held != index) continue;
             _ = scheduler.held.orderedRemove(i);
-            try scheduler.tell(index);
+            scheduler.tell(index) catch |err| {
+                scheduler.held.insertAssumeCapacity(i, index);
+                return err;
+            };
             return true;
         }
         return false;

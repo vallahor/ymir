@@ -1356,6 +1356,8 @@ test "risk review: a crash between the held notice and its told mark sends the n
         try testing.expectEqual(null, scheduler_module.fail_points.armed);
         try testing.expect(!s.actor.get(c).told);
         try testing.expectEqual(0, try db_module.mail_unread(t.db, "yw_p"));
+        // The notice did not go: it stays held for the next step.
+        try testing.expectEqualSlices(u32, &.{c}, s.held.items);
     }
     // The restart holds the notice again and sends it once.
     {
@@ -1384,7 +1386,7 @@ test "risk review: a crash between the held notice and its told mark sends the n
     try testing.expect(std.mem.find(u8, mails[0].text, "Verdict: approve") != null);
 }
 
-test "risk review: a told mark that does not write still sends the notice once; a restart sends nothing more" {
+test "risk review: a told mark that does not write keeps the notice held; a crash and a restart send it once" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1408,21 +1410,34 @@ test "risk review: a told mark that does not write still sends the notice once; 
         step(&s, &reads);
         const r = try reviewer_of(&s, arena, c);
         try s.send(.{ .turn_ended = .{ .run = r, .end = .{ .done = "Verdict: approve" } } });
-        // The told mark fails as a row write: the notice still goes, and the run is told.
+        // The told mark fails as a row write: the notice rolls back with it and stays held,
+        // so a crash before the next run row write cannot send it a second time.
         scheduler_module.fail_points.armed = .told_write;
         const level = testing.log_level;
         testing.log_level = .err;
         step(&s, &reads);
         testing.log_level = level;
         try testing.expectEqual(null, scheduler_module.fail_points.armed);
+        try testing.expect(!s.actor.get(c).told);
+        try testing.expectEqual(0, try db_module.mail_unread(t.db, "yw_p"));
+        try testing.expectEqualSlices(u32, &.{c}, s.held.items);
+        // The host crashes here: no later row write and no later step.
+    }
+    // The restart holds the notice again and sends it once.
+    {
+        var s = test_scheduler(&t, fake_clock.clock(), &context);
+        defer s.deinit();
+        var hold: HoldExecutor = .{};
+        var reads = hold.reads();
+        _ = try s.recover();
+        const c = s.actor.find("yw_c") orelse return error.NotRecovered;
+        try testing.expectEqualSlices(u32, &.{c}, s.held.items);
+        step(&s, &reads);
         try testing.expect(s.actor.get(c).told);
-        try testing.expectEqual(1, try db_module.mail_unread(t.db, "yw_p"));
-        // Later rounds send no second notice.
-        step(&s, &reads);
-        step(&s, &reads);
+        try testing.expectEqual(0, s.held.items.len);
         try testing.expectEqual(1, try db_module.mail_unread(t.db, "yw_p"));
     }
-    // The run row got `told` with the run's later write: a restart holds nothing.
+    // A later restart sends nothing more.
     var again = test_scheduler(&t, fake_clock.clock(), &context);
     defer again.deinit();
     var hold: HoldExecutor = .{};
@@ -1430,6 +1445,43 @@ test "risk review: a told mark that does not write still sends the notice once; 
     _ = try again.recover();
     step(&again, &reads);
     try testing.expectEqual(0, again.held.items.len);
+    try testing.expectEqual(1, try db_module.mail_unread(t.db, "yw_p"));
+}
+
+test "risk review: a told mark that does not write once goes with the notice at the next step" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var context: u8 = 0;
+    var s = test_scheduler(&t, fake_clock.clock(), &context);
+    defer s.deinit();
+    var hold: HoldExecutor = .{};
+    var reads = hold.reads();
+    const p = try s.start(try test_run("yw_p", "sup:s1"));
+    const c = try s.start(try test_run("yw_c", "yw_p"));
+    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{
+        .kind = .worker,
+        .arg = "yw_c",
+    } } } });
+    try report_risky(&s, arena, "yw_c");
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
+    step(&s, &reads);
+    const r = try reviewer_of(&s, arena, c);
+    try s.send(.{ .turn_ended = .{ .run = r, .end = .{ .done = "Verdict: approve" } } });
+    scheduler_module.fail_points.armed = .told_write;
+    const level = testing.log_level;
+    testing.log_level = .err;
+    step(&s, &reads);
+    testing.log_level = level;
+    try testing.expectEqual(0, try db_module.mail_unread(t.db, "yw_p"));
+    // The next step sends the notice with its told mark, once.
+    step(&s, &reads);
+    try testing.expect(s.actor.get(c).told);
+    try testing.expectEqual(0, s.held.items.len);
+    step(&s, &reads);
     try testing.expectEqual(1, try db_module.mail_unread(t.db, "yw_p"));
 }
 
