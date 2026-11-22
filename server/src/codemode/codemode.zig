@@ -1057,8 +1057,12 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     });
     const searched = std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "scout");
     if (searched and !result.failed) try explore_first(runner, name, args_json);
-    const patch = if (patched and !result.failed) try details_patch(ev.arena, result.details_json) else "";
-    try nested_record(runner, owned_name, args_json, if (result.failed or searched) result.text else "", result.failed, patch);
+    const patch = if (patched and !result.failed)
+        try details_patch(ev.arena, result.details_json)
+    else
+        "";
+    const kept_text = if (result.failed or searched) result.text else "";
+    try nested_record(runner, owned_name, args_json, kept_text, result.failed, patch);
     // A refused result stops the script here: it never takes it.
     try eval.check_stop(ev, 0);
     return result;
@@ -1068,7 +1072,9 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
 fn details_patch(arena: Allocator, details_json: []const u8) Allocator.Error![]const u8 {
     if (details_json.len == 0) return "";
     const Patched = struct { patch: []const u8 = "" };
-    const parsed = std.json.parseFromSliceLeaky(Patched, arena, details_json, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const decoded = std.json.parseFromSliceLeaky(Patched, arena, details_json, options);
+    const parsed = decoded catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return "",
     };
@@ -1084,7 +1090,14 @@ const NESTED_TEXT_HEAD: usize = 4096;
 /// holds less than JOB_BYTES; past it the call keeps the argument fields of at most
 /// NESTED_FIELD_MAX bytes and the head of its text, and no patch, so a loop of large writes does
 /// not grow the record with each one.
-fn nested_record(runner: *Runner, name: []const u8, args_json: []const u8, text: []const u8, failed: bool, patch: []const u8) Allocator.Error!void {
+fn nested_record(
+    runner: *Runner,
+    name: []const u8,
+    args_json: []const u8,
+    text: []const u8,
+    failed: bool,
+    patch: []const u8,
+) Allocator.Error!void {
     const arena = runner.arena;
     var args = args_json;
     var kept_text = text;
