@@ -12,7 +12,7 @@ scissor_end 0,0 0x0
 text 23,1 4x1 role=ui color=muted "idle"
 scissor_end 0,0 0x0
 border 0,0 28x12 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
-text 28,0 12x1 role=ui color=muted "No items yet"
+text 28,0 22x1 role=ui color=muted "Send a prompt to start"
 scissor_start 28,5 72x1
 text 28,5 24x1 role=ui color=danger "conflict: a command runs" tag=notice
 scissor_end 0,0 0x0
