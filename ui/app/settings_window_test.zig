@@ -1,0 +1,323 @@
+//! Exercise the real entry point, not an isolated instance of the page widget. Each frame goes
+//! through App.run so a missing adapter, an obscured gear, or background key handling fails.
+const std = @import("std");
+const ymui = @import("ymui");
+const application = @import("app.zig");
+const palette = @import("palette.zig");
+const testing = std.testing;
+const gpa = testing.allocator;
+const wide: ymui.Metrics = .pixels(.{ .width = 1000, .height = 550 }, 1);
+const narrow: ymui.Metrics = .pixels(.{ .width = 360, .height = 240 }, 1);
+
+const Screen = struct {
+    app: application.App,
+    ctx: *ymui.Context,
+    renderer: ymui.testing.Testing,
+
+    fn init(s: *Screen) !void {
+        s.app = .init(gpa);
+        errdefer s.app.deinit();
+        try s.app.set_sessions(&.{.{ .id = "s_settings", .title = "Draft", .status = .idle }});
+        try s.app.set_current("s_settings");
+        s.app.composer.set_text("Keep my draft");
+        s.ctx = try ymui.Context.create(gpa, .{});
+        errdefer s.ctx.destroy(gpa);
+        s.renderer = .init(gpa, wide);
+        errdefer s.renderer.deinit();
+        try s.settle();
+        try s.click("side_settings");
+        try testing.expect(s.has("settings_window"));
+        try testing.expectEqual(.palette_load, s.app.take_intent());
+    }
+
+    fn deinit(s: *Screen) void {
+        s.renderer.deinit();
+        s.ctx.destroy(gpa);
+        s.app.deinit();
+    }
+
+    fn settle(s: *Screen) !void {
+        _ = try s.renderer.settle(s.ctx, &s.app);
+    }
+
+    fn click(s: *Screen, tag: []const u8) !void {
+        try s.renderer.click_tag(s.ctx, tag);
+        try s.settle();
+    }
+
+    fn press(s: *Screen, key: ymui.event.KeyCode) !void {
+        try s.renderer.press_key(key, .{});
+        try s.settle();
+    }
+
+    fn query(s: *Screen, text: []const u8) !void {
+        try s.renderer.type_char('/');
+        try s.renderer.write_text(text);
+        try s.settle();
+    }
+
+    fn has(s: *const Screen, tag: []const u8) bool {
+        return s.ctx.find_tag(tag) != null;
+    }
+
+    fn shows(s: *const Screen, text: []const u8) bool {
+        return std.mem.find(u8, s.renderer.recorded(), text) != null;
+    }
+
+    fn rect(s: *const Screen, tag: []const u8) !ymui.metrics.Rect {
+        const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
+        return s.ctx.box_of(id) orelse error.TagNotFound;
+    }
+
+    fn on_screen(s: *const Screen, tag: []const u8) !void {
+        const box = try s.rect(tag);
+        const size = s.renderer.frame_metrics.size;
+        try testing.expect(box.width > 0 and box.height > 0);
+        try testing.expect(box.x >= 0 and box.y >= 0);
+        try testing.expect(box.x + box.width <= size.width);
+        try testing.expect(box.y + box.height <= size.height);
+    }
+
+    fn take_write(s: *Screen) !palette.Write {
+        const action = s.app.take_intent();
+        if (action != .write_setting) return error.MissingWrite;
+        return s.app.palette.write_of(action.write_setting) orelse error.MissingWrite;
+    }
+};
+
+test "settings window: gear replaces the workspace and keeps every shell region inside the window" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    for ([_]ymui.Metrics{ wide, narrow }) |metrics| {
+        s.renderer.frame_metrics = metrics;
+        try s.settle();
+        const root = try s.rect("settings_window");
+        try testing.expectEqual(metrics.size.width, root.width);
+        try testing.expectEqual(metrics.size.height, root.height);
+        for ([_][]const u8{
+            "settings_header",  "settings_close", "settings_search", "settings_nav",
+            "settings_content", "settings_page",  "settings_rows",   "model",
+        }) |tag| try s.on_screen(tag);
+        try testing.expect(!s.has("sidebar") and !s.has("composer") and !s.has("palette_body"));
+        try testing.expect(s.shows("Session model"));
+    }
+}
+
+test "settings window: grouped page buttons and narrow icons select only live fields" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try testing.expect(s.shows("\"Agent\"") and s.shows("\"Environment\""));
+    try testing.expect(!s.has("advanced"));
+    try s.click("appearance");
+    try testing.expect(s.has("theme") and !s.has("model"));
+    const before = try s.rect("settings_nav");
+    s.renderer.frame_metrics = narrow;
+    try s.settle();
+    try testing.expect((try s.rect("settings_nav")).width < before.width);
+    try testing.expect(s.shows("icon=eye") and !s.shows("\"Environment\""));
+    try s.click("access");
+    try testing.expect(s.has("mode") and !s.has("theme"));
+    try testing.expectEqual(.none, s.app.take_intent());
+}
+
+test "settings window: slash focuses navigation search and does not edit the prompt" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.query("");
+    try testing.expectEqual(s.ctx.find_tag("settings_search").?, s.ctx.focus);
+    try testing.expect(!s.has("settings_hits") and !s.has("menu_body"));
+    try testing.expectEqualStrings("Keep my draft", s.app.composer.text());
+}
+
+test "settings window: Tab visits search then Close and Shift Tab returns to the field" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.press(.tab);
+    try testing.expectEqual(s.ctx.find_tag("settings_search").?, s.ctx.focus);
+    try s.press(.tab);
+    try testing.expectEqual(s.ctx.find_tag("settings_close").?, s.ctx.focus);
+    try s.renderer.press_key(.tab, .{ .shift = true });
+    try s.settle();
+    try testing.expectEqual(s.ctx.find_tag("settings_search").?, s.ctx.focus);
+}
+
+test "settings window: search matches page section and field titles without opening the editor" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    const queries = [_][]const u8{ "aPPEarance", "shell isolation", "thinking level" };
+    const titles = [_][]const u8{ "Color theme", "Enable sandbox", "Thinking level" };
+    for (queries, titles) |query, title| {
+        try s.query(query);
+        try testing.expect(s.has("settings_hit_selected") and s.shows(title));
+        try testing.expect(!s.has("palette_body"));
+        try s.press(.escape);
+        try s.press(.escape);
+    }
+}
+
+test "settings window: Down and Up change the selected destination and stop at either end" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.query("model selection");
+    const first = (try s.rect("settings_hit_selected")).y;
+    try s.press(.up);
+    try testing.expectEqual(first, (try s.rect("settings_hit_selected")).y);
+    try s.press(.down);
+    const last = (try s.rect("settings_hit_selected")).y;
+    try testing.expect(last > first);
+    try s.press(.down);
+    try testing.expectEqual(last, (try s.rect("settings_hit_selected")).y);
+    try s.press(.up);
+    try testing.expectEqual(first, (try s.rect("settings_hit_selected")).y);
+    try s.press(.enter);
+    try testing.expect(s.has("settings_anchor") and s.shows("Model selection"));
+    try testing.expect(!s.has("settings_hits"));
+}
+
+test "settings window: Enter or click reveals an offscreen row without writing its value" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 360, .height = 175 }, 1);
+    try s.settle();
+    for ([_]bool{ false, true }) |click| {
+        try s.query("File search backend");
+        if (click) try s.click("settings_hit_selected") else try s.press(.enter);
+        try s.on_screen("search");
+        try s.on_screen("settings_anchor");
+        try testing.expect(!s.has("settings_hits") and !s.has("palette_body"));
+        try testing.expectEqual(.none, s.app.take_intent());
+        try s.click("models");
+        try testing.expect(!s.has("search"));
+    }
+}
+
+test "settings window: hovering a clipped hit shows its complete title and page until departure" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.query("increase effort");
+    try testing.expect(!s.has("settings_hit_detail"));
+    try s.renderer.move_to(s.ctx, "settings_hit_selected");
+    try s.settle();
+    try s.on_screen("settings_hit_detail");
+    try testing.expect(s.shows("Increase effort after a failure") and s.shows("Models"));
+    try s.renderer.move_to(s.ctx, "settings_close");
+    try s.settle();
+    try testing.expect(!s.has("settings_hit_detail"));
+}
+
+test "settings window: an empty result list explains the miss and ignores Enter" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.query("nothing matches this text");
+    try s.press(.down);
+    try s.press(.enter);
+    try testing.expect(s.has("settings_no_hits") and s.shows("No settings found"));
+    try testing.expect(!s.has("settings_hit_selected") and !s.has("settings_anchor"));
+    try testing.expectEqual(.none, s.app.take_intent());
+}
+
+test "settings window: Escape clears the query then releases focus before closing" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.query("theme");
+    try s.press(.escape);
+    try testing.expect(!s.has("settings_hits"));
+    try testing.expectEqual(s.ctx.find_tag("settings_search").?, s.ctx.focus);
+    try s.press(.escape);
+    try testing.expectEqual(.none, s.ctx.focus);
+    try testing.expect(s.has("settings_window"));
+    try s.press(.escape);
+    try testing.expect(!s.has("settings_window") and s.has("side_settings"));
+}
+
+test "settings window: Close restores the workspace without changing its draft" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.query("theme");
+    try s.click("settings_close");
+    try testing.expect(s.has("sidebar") and !s.has("settings_header"));
+    try testing.expectEqualStrings("Keep my draft", s.app.composer.text());
+    try testing.expectEqual(.none, s.app.take_intent());
+}
+
+test "settings window: Escape cancels the nested selector before the page" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.click("appearance");
+    try s.click("theme");
+    try testing.expect(s.has("palette_selected") and !s.has("settings_search"));
+    try s.press(.down);
+    try s.press(.escape);
+    try testing.expect(s.has("theme") and s.has("settings_window"));
+    try testing.expect(!s.has("palette_body"));
+    try testing.expectEqual(.none, s.app.take_intent());
+    try s.press(.escape);
+    try testing.expect(!s.has("settings_window"));
+}
+
+test "settings window: page edits keep boolean number text model theme and choice write contracts" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{ .key = "codemode_preferred", .type = .boolean, .scopes = &.{.project} },
+        .{ .key = "review_timeout", .type = .integer, .scopes = &.{.global} },
+        .{ .key = "fallback", .type = .string, .scopes = &.{.global} },
+        .{ .key = "model", .type = .string, .scopes = &.{.session} },
+        .{ .key = "theme", .type = .string, .scopes = &.{.project} },
+        .{ .key = "mode", .type = .string, .scopes = &.{.session} },
+    });
+    try s.settle();
+    try s.click("tools");
+    try s.click("codemode_preferred");
+    const toggle = try s.take_write();
+    try testing.expectEqual(.project, toggle.scope);
+    try testing.expect(toggle.value.bool);
+    try s.click("review_timeout");
+    try s.renderer.type_char('0');
+    try s.press(.enter);
+    try testing.expect(s.has("palette_note"));
+    try testing.expectEqual(.none, s.app.take_intent());
+    try s.press(.backspace);
+    try s.renderer.type_char('5');
+    try s.press(.enter);
+    const number = try s.take_write();
+    try testing.expectEqual(.global, number.scope);
+    try testing.expectEqual(5, number.value.integer);
+    try s.click("models");
+    try s.click("fallback");
+    try s.renderer.write_text("fake/backup");
+    try s.press(.enter);
+    const fallback = try s.take_write();
+    try testing.expectEqualStrings("fallback", fallback.key);
+    try testing.expectEqualStrings("fake/backup", fallback.value.string);
+    try s.click("model");
+    try s.renderer.write_text("fake/primary");
+    try s.press(.enter);
+    try testing.expectEqualStrings("fake/primary", (try s.take_write()).value.string);
+    try s.click("appearance");
+    try s.click("theme");
+    try s.press(.down);
+    try s.click("palette_selected");
+    const theme = try s.take_write();
+    try testing.expectEqualStrings("theme", theme.key);
+    try testing.expectEqual(.project, theme.scope);
+    try s.click("access");
+    try s.click("mode");
+    try s.press(.down);
+    try s.press(.enter);
+    try testing.expectEqualStrings("ask", (try s.take_write()).value.string);
+    try testing.expect(s.has("settings_window") and !s.has("palette_body"));
+}
