@@ -1466,3 +1466,125 @@ test "agent core: the code tooling is checked again at a request at most every 3
     try h.finish();
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "notice [ymir tooling] The code tooling changed"));
 }
+
+/// Fails when a field of `object` is missing or has another JSON kind.
+fn expect_kinds(object: std.json.ObjectMap, names: []const []const u8, kind: std.meta.Tag(std.json.Value)) !void {
+    for (names) |name| {
+        const value = object.get(name) orelse {
+            std.debug.print("missing field {s}\n", .{name});
+            return error.TestExpectedEqual;
+        };
+        if (value != kind) {
+            std.debug.print("field {s}: {t}, not {t}\n", .{ name, value, kind });
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+/// The lines of a JSON lines file, parsed; `arena` owns them.
+fn json_lines(arena: std.mem.Allocator, dir: std.Io.Dir, name: []const u8) ![]std.json.ObjectMap {
+    const text = try dir.readFileAlloc(testing.io, name, arena, .limited(1 << 20));
+    var lines: std.ArrayList(std.json.ObjectMap) = .empty;
+    var rest = std.mem.splitScalar(u8, text, '\n');
+    while (rest.next()) |line| {
+        if (line.len == 0) continue;
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+        try lines.append(arena, value.object);
+    }
+    return lines.items;
+}
+
+test "agent core: bench telemetry: a call_stats line per request, the run_stats line, the last body and an HTTP line per attempt" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folder = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "done", .deltas = 2 } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.config.run_stats = try std.fmt.allocPrint(arena, "{s}/run_stats.jsonl", .{folder});
+    h.native.config.transport.call_body = try std.fmt.allocPrint(arena, "{s}/body.json", .{folder});
+    h.native.config.transport.http_log = try std.fmt.allocPrint(arena, "{s}/http.jsonl", .{folder});
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("list the files");
+    try pull(&h.native, &out, null);
+    try testing.expect(std.mem.endsWith(u8, out.written(), "done\n"));
+    try h.finish();
+
+    // YMIR_RUN_STATS: the two calls in order, then the run.
+    const stats = try json_lines(arena, tmp.dir, "run_stats.jsonl");
+    try testing.expectEqual(@as(usize, 3), stats.len);
+    for (stats[0..2], 0..) |call, n| {
+        try testing.expectEqualStrings("call_stats", call.get("type").?.string);
+        try expect_kinds(call, &.{ "type", "model", "session", "error", "cacheWhy", "effort" }, .string);
+        try expect_kinds(call, &.{ "ts", "n", "status", "input", "output", "cacheRead", "cacheWrite", "thinkingChars", "textChars", "bodyBytes", "cacheWhyBytes" }, .integer);
+        try expect_kinds(call, &.{ "build_ms", "pre_ms", "prepare_ms", "body_ms", "ttfb_ms", "ttft_ms", "first_delta_ms", "stream_ms", "post_ms", "after_ms", "tool_ms", "ymir_ms", "emit_stream_ms", "emit_after_ms", "outTokS" }, .float);
+        try testing.expectEqual(@as(i64, @intCast(n)), call.get("n").?.integer);
+        try testing.expectEqual(@as(i64, 200), call.get("status").?.integer);
+        try testing.expectEqualStrings("", call.get("error").?.string);
+        // The session is the session id: the agent has no session path.
+        try testing.expectEqualStrings("s_test", call.get("session").?.string);
+        // The fake reports 100 prompt tokens; adaptive thinking sends no effort ("").
+        try testing.expectEqual(@as(i64, 100), call.get("input").?.integer);
+        try testing.expectEqualStrings("", call.get("effort").?.string);
+        try testing.expect(call.get("bodyBytes").?.integer > 0);
+        try testing.expect(call.get("ttfb_ms").?.float >= 0);
+        try testing.expectEqual(@as(i64, 0), call.get("cacheWhyBytes").?.integer);
+    }
+    // The first call of a run has no previous call: no after, tool or emit-after time.
+    try testing.expectEqual(@as(f64, -1), stats[0].get("after_ms").?.float);
+    try testing.expectEqual(@as(f64, -1), stats[0].get("tool_ms").?.float);
+    try testing.expectEqual(@as(f64, -1), stats[0].get("emit_after_ms").?.float);
+    try testing.expect(stats[1].get("tool_ms").?.float >= 0);
+    // The first prefix is fresh (a reason); the second request sends the pin as it was ("").
+    try testing.expect(stats[0].get("cacheWhy").?.string.len > 0);
+    try testing.expectEqualStrings("", stats[1].get("cacheWhy").?.string);
+    try testing.expectEqual(@as(i64, 8), stats[1].get("textChars").?.integer);
+
+    const run = stats[2];
+    try testing.expectEqualStrings("run_stats", run.get("type").?.string);
+    try expect_kinds(run, &.{ "model", "session", "cwd" }, .string);
+    try expect_kinds(run, &.{ "ts", "ms", "requests", "input", "output", "cacheRead", "cacheWrite", "ctxMax", "folds", "ctxFreed", "summaryInput", "summaryOutput", "pings", "pingRead", "pingWrite", "pingErrors", "pingInput", "pingOutput", "gapWrites", "gapWriteTokens", "retries", "fallbacks", "stops", "rules", "rewinds", "rewoundMsgs", "reviews", "reviewNotes", "reviewSkipped" }, .integer);
+    try expect_kinds(run, &.{ "cost", "pingCost" }, .float);
+    try expect_kinds(run, &.{ "costAccounting", "cacheDiagnostics", "tools" }, .object);
+    try testing.expectEqual(@as(i64, 2), run.get("requests").?.integer);
+    try testing.expectEqual(@as(i64, 200), run.get("input").?.integer);
+    try testing.expectEqualStrings("/p", run.get("cwd").?.string);
+    // No cost reported and no price: two unknown calls.
+    try testing.expectEqual(@as(i64, 2), run.get("costAccounting").?.object.get("unknown").?.integer);
+    // The agent keeps no cache diagnostics, and its pings run only between turns.
+    try testing.expectEqual(@as(usize, 0), run.get("cacheDiagnostics").?.object.count());
+    try testing.expectEqual(@as(i64, 0), run.get("pings").?.integer);
+    const bash = run.get("tools").?.object.get("bash").?.object;
+    try testing.expectEqual(@as(i64, 1), bash.get("calls").?.integer);
+    try testing.expectEqual(@as(i64, 0), bash.get("errors").?.integer);
+    try testing.expect(bash.get("bytes").?.integer > 0);
+
+    // YMIR_CALL_BODY: the last request's body, without the headers and so without the key.
+    const body = try tmp.dir.readFileAlloc(testing.io, "body.json", arena, .limited(1 << 20));
+    try testing.expectEqualStrings(h.server.bodies.items[1], body);
+    try testing.expect(std.mem.find(u8, body, "test-key") == null);
+
+    // YMIR_HTTP_LOG: one line per attempt; plain HTTP to an IP address has no lookup and no TLS.
+    const http = try json_lines(arena, tmp.dir, "http.jsonl");
+    try testing.expectEqual(@as(usize, 2), http.len);
+    for (http) |line| {
+        try expect_kinds(line, &.{"origin"}, .string);
+        try expect_kinds(line, &.{ "status", "rc", "new_conns" }, .integer);
+        try expect_kinds(line, &.{ "dns_ms", "connect_ms", "tls_ms", "ttfb_ms", "total_ms" }, .float);
+        try testing.expect(std.mem.startsWith(u8, line.get("origin").?.string, "http://127.0.0.1:"));
+        try testing.expectEqual(@as(i64, 200), line.get("status").?.integer);
+        try testing.expectEqual(@as(i64, 0), line.get("rc").?.integer);
+        try testing.expectEqual(@as(f64, 0), line.get("dns_ms").?.float);
+        try testing.expectEqual(@as(f64, 0), line.get("tls_ms").?.float);
+    }
+    try testing.expectEqual(@as(i64, 1), http[0].get("new_conns").?.integer);
+}

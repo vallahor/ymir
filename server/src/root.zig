@@ -30,6 +30,8 @@ pub const spend = struct {
     pub const prices = @import("spend/prices.zig");
 };
 pub const clock = @import("clock.zig");
+/// The bench telemetry files (YMIR_RUN_STATS, YMIR_CALL_BODY, YMIR_HTTP_LOG).
+pub const telemetry = @import("telemetry.zig");
 pub const loop = @import("loop/root.zig");
 pub const process = @import("process/root.zig");
 /// The sandbox layer: every agent process starts through it.
@@ -169,6 +171,7 @@ test {
     _ = wire.envelope;
     _ = @import("wire/golden_test.zig");
     _ = clock;
+    _ = telemetry;
     _ = loop;
     _ = process;
     _ = sandbox;

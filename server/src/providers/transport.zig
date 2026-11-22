@@ -42,6 +42,7 @@ const assert = std.debug.assert;
 const types = @import("types.zig");
 const descriptor_mod = @import("descriptor.zig");
 const adapter = @import("adapter.zig");
+const telemetry = @import("../telemetry.zig");
 
 const Descriptor = descriptor_mod.Descriptor;
 const Request = types.Request;
@@ -334,6 +335,10 @@ pub const Options = struct {
     renew: ?Renew = null,
     /// Overrides the descriptor's base URL (the fake provider, a proxy).
     base_url: ?[]const u8 = null,
+    /// `YMIR_CALL_BODY`: each request body, not a ping's, replaces this file. Empty: off.
+    call_body: []const u8 = "",
+    /// `YMIR_HTTP_LOG`: one line per attempt goes to this file. Empty: off.
+    http_log: []const u8 = "",
 };
 
 /// What happened, for the caller's stats. The events went to the sink.
@@ -348,6 +353,14 @@ pub const Outcome = struct {
     first_delta_ns: u64 = 0,
     total_ns: u64 = 0,
     body_bytes: u32 = 0,
+    /// The last attempt's HTTP status; 0: no response head.
+    status: u16 = 0,
+    /// Nanoseconds to build the body, before the send.
+    body_ns: u64 = 0,
+    /// Nanoseconds from the send to the first body bytes, and to the first delta of text,
+    /// thinking, a signature or tool arguments.
+    first_frame_ns: u64 = 0,
+    first_data_ns: u64 = 0,
 };
 
 pub const Error = adapter.BuildError || adapter.Parser.Error || std.mem.Allocator.Error ||
@@ -387,9 +400,11 @@ pub fn call(
     options: Options,
 ) Error!Outcome {
     const io = client.io;
+    const entered = std.Io.Timestamp.now(io, .awake);
     const sent = try request_for(request, descriptor, options.mode);
     const body = try adapter.body_alloc(gpa, &sent, descriptor);
     defer gpa.free(body);
+    if (options.mode != .ping) telemetry.replace(io, .call_body, options.call_body, body);
     var target = descriptor.*;
     if (options.base_url) |base| target.base_url = base;
     var url_buffer: [adapter.URL_BYTES_MAX]u8 = undefined;
@@ -399,6 +414,7 @@ pub fn call(
     var outcome: Outcome = .{ .body_bytes = @intCast(@min(body.len, std.math.maxInt(u32))) };
     var credential = credential_first;
     const start = std.Io.Timestamp.now(io, .awake);
+    outcome.body_ns = @intCast(@max(0, entered.durationTo(start).toNanoseconds()));
     // Each pass is one attempt; the retry limit and one renewal bound the loop.
     while (outcome.attempts <= options.retry_max + 1) {
         if (abort.is_set()) {
@@ -408,7 +424,7 @@ pub fn call(
         outcome.attempts += 1;
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        const result = try attempt(client, detached, lookups, arena.allocator(), gpa, &sent, &target, credential, url, uri, options.connect_timeout_ms, body, abort, sink, start, &outcome);
+        const result = try attempt(client, detached, lookups, arena.allocator(), gpa, &sent, &target, credential, url, uri, options.connect_timeout_ms, options.http_log, body, abort, sink, start, &outcome);
         switch (result) {
             .done => break,
             .failure => |failure| {
@@ -465,6 +481,7 @@ fn attempt(
     url: []const u8,
     uri: std.Uri,
     connect_timeout_ms: u32,
+    http_log: []const u8,
     body: []u8,
     abort: *Abort,
     sink: Sink,
@@ -482,17 +499,37 @@ fn attempt(
         extra_buffer[extra_count] = header;
         extra_count += 1;
     }
-    const connection = switch (try connect(client, detached, lookups, url, abort, connect_timeout_ms)) {
+    const attempt_start = std.Io.Timestamp.now(io, .awake);
+    var http: telemetry.Http = .{ .origin = telemetry.origin_of(url) };
+    defer if (http_log.len > 0) log_http(io, http_log, &http, attempt_start, abort);
+    var times: ConnectTimes = .{};
+    const connection = switch (try connect_timed(client, detached, lookups, url, abort, connect_timeout_ms, &times)) {
         .connection => |connection| connection,
         .cancelled => return cancel_early(sink, outcome),
-        .failed => |err| return transport_failure(arena, "connect", err),
+        .failed => |err| {
+            http.rc = switch (err) {
+                error.Timeout => .timeout,
+                else => if (times.lookup_failed) .resolve else .connect,
+            };
+            return transport_failure(arena, "connect", err);
+        },
     };
+    if (!times.reused) {
+        const connected_ns = elapsed(io, attempt_start);
+        http.new_conns = 1;
+        http.dns_ns = times.lookup_ns;
+        switch (times.protocol) {
+            .plain => http.connect_ns = connected_ns,
+            .tls => http.tls_ns = connected_ns,
+        }
+    }
     var http_request = client.request(.POST, uri, .{
         .redirect_behavior = .not_allowed,
         .headers = .{ .content_type = .{ .override = "application/json" } },
         .extra_headers = extra_buffer[0..extra_count],
         .connection = connection,
     }) catch |err| {
+        http.rc = .connect;
         // No request holds the connection yet: give it back as it is.
         client.connection_pool.release(connection, io);
         return switch (err) {
@@ -513,11 +550,13 @@ fn attempt(
     http_request.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
     http_request.sendBodyComplete(body) catch |err| {
         if (abort.is_set()) return cancel_early(sink, outcome);
+        http.rc = .send;
         return transport_failure(arena, "send", err);
     };
     var redirect_buffer: [0]u8 = undefined;
     var response = http_request.receiveHead(&redirect_buffer) catch |err| {
         if (abort.is_set()) return cancel_early(sink, outcome);
+        http.rc = .receive;
         return switch (err) {
             error.ReadFailed => transport_failure(arena, "receive", connection.getReadError() orelse error.ReadFailed),
             else => transport_failure(arena, "receive", err),
@@ -525,6 +564,9 @@ fn attempt(
     };
     if (outcome.head_ns == 0) outcome.head_ns = elapsed(io, start);
     const status: u16 = @backingInt(response.head.status);
+    http.ttfb_ns = elapsed(io, attempt_start);
+    http.status = status;
+    outcome.status = status;
     var transfer_buffer: [CHUNK_BYTES]u8 = undefined;
     const reader = response.reader(&transfer_buffer);
     if (status != 200) {
@@ -549,6 +591,7 @@ fn attempt(
             },
             error.ReadFailed => {
                 if (abort.is_set()) return cancel(&parser, sink, outcome);
+                http.rc = .receive;
                 const cause = response.bodyErr() orelse error.ReadFailed;
                 if (forwarded == 0) return transport_failure(arena, "read", cause);
                 sink.send(.{ .@"error" = .{ .class = .fatal, .message = "the connection failed during the stream" } });
@@ -556,12 +599,14 @@ fn attempt(
                 return .done;
             },
         };
+        if (outcome.first_frame_ns == 0) outcome.first_frame_ns = elapsed(io, start);
         try parser.push(chunk);
         reader.toss(chunk.len);
         while (try parser.next()) |events| {
             for (events) |event| {
                 if (abort.is_set()) return cancel(&parser, sink, outcome);
                 if (event.is_content() and outcome.first_delta_ns == 0) outcome.first_delta_ns = elapsed(io, start);
+                if (is_delta(event) and outcome.first_data_ns == 0) outcome.first_data_ns = elapsed(io, start);
                 if (event == .@"error") outcome.failed = true;
                 sink.send(event);
                 forwarded += 1;
@@ -581,6 +626,21 @@ fn attempt(
         sink.send(event);
     }
     return .done;
+}
+
+/// A piece of the answer's text, thinking, signature or tool arguments.
+fn is_delta(event: Event) bool {
+    return switch (event) {
+        .text_delta, .thinking_delta, .signature, .tool_args_delta => true,
+        .thinking_start, .redacted_thinking, .tool_start, .tool_end, .usage, .stop, .@"error" => false,
+    };
+}
+
+/// The attempt's `YMIR_HTTP_LOG` line; a cancel is libcurl's "aborted".
+fn log_http(io: std.Io, path: []const u8, http: *telemetry.Http, attempt_start: std.Io.Timestamp, abort: *const Abort) void {
+    http.total_ns = elapsed(io, attempt_start);
+    if (abort.is_set() and http.rc == .ok) http.rc = .aborted;
+    telemetry.append_http(io, path, http);
 }
 
 /// The connect of one attempt, run by a connect task in the caller's `detached` group.
@@ -641,20 +701,21 @@ const Target = struct {
     fn of(client: *const std.http.Client, uri: std.Uri) Target {
         var target: Target = .{};
         const protocol = std.http.Client.Protocol.fromUri(uri) orelse return target;
-        const name = HostName.fromUri(uri, &target.host_buffer) catch return target;
-        if (IpAddress.parse(name.bytes, 0)) |_| return target else |_| {}
+        target.protocol = protocol;
         const proxy = switch (protocol) {
             .plain => client.http_proxy,
             .tls => client.https_proxy,
         };
         if (proxy != null) return target;
+        const name = HostName.fromUri(uri, &target.host_buffer) catch return target;
         if (name.bytes.ptr != &target.host_buffer) @memcpy(target.host_buffer[0..name.bytes.len], name.bytes);
         target.host_len = @intCast(name.bytes.len);
-        target.protocol = protocol;
         target.port = uri.port orelse switch (protocol) {
             .plain => 80,
             .tls => 443,
         };
+        // An IP address needs no lookup: the client connects to it as it is.
+        if (IpAddress.parse(name.bytes, 0)) |_| return target else |_| {}
         target.by_name = true;
         return target;
     }
@@ -676,20 +737,47 @@ pub const Connected = union(enum) {
     failed: ConnectFailure,
 };
 
+/// What one connect did, for the HTTP log.
+pub const ConnectTimes = struct {
+    /// A free pooled connection: no lookup, no connect.
+    reused: bool = false,
+    lookup_ns: u64 = 0,
+    lookup_failed: bool = false,
+    protocol: std.http.Client.Protocol = .plain,
+};
+
 /// Connects for one attempt. A cancel ends the wait at once and leaves the connect task to
 /// end alone (see `ConnectJob`).
 pub fn connect(client: *std.http.Client, detached: *std.Io.Group, lookups: *Lookups, url: []const u8, abort: *Abort, timeout_ms: u32) Error!Connected {
+    var times: ConnectTimes = .{};
+    return connect_timed(client, detached, lookups, url, abort, timeout_ms, &times);
+}
+
+/// `connect`, and what it did in `times`.
+pub fn connect_timed(client: *std.http.Client, detached: *std.Io.Group, lookups: *Lookups, url: []const u8, abort: *Abort, timeout_ms: u32, times: *ConnectTimes) Error!Connected {
     const io = client.io;
     assert(url.len <= adapter.URL_BYTES_MAX);
     const target: Target = .of(client, try std.Uri.parse(url));
+    times.protocol = target.protocol;
     var addresses: Addresses = .{};
-    if (target.by_name) {
+    if (target.host_len > 0) {
         const criteria: std.http.Client.ConnectionPool.Criteria = .{ .host = .{ .bytes = target.host() }, .port = target.port, .protocol = target.protocol };
-        if (try client.connection_pool.findConnection(io, criteria)) |connection| return connected(client, abort, connection, false);
-        switch (try lookups.resolve(io, detached, target.host(), target.port, abort)) {
+        if (try client.connection_pool.findConnection(io, criteria)) |connection| {
+            times.reused = true;
+            return connected(client, abort, connection, false);
+        }
+    }
+    if (target.by_name) {
+        const lookup_start = std.Io.Timestamp.now(io, .awake);
+        const resolved = try lookups.resolve(io, detached, target.host(), target.port, abort);
+        times.lookup_ns = elapsed(io, lookup_start);
+        switch (resolved) {
             .addresses => |found| addresses = found,
             .cancelled => return .cancelled,
-            .failed => |err| return .{ .failed = err },
+            .failed => |err| {
+                times.lookup_failed = true;
+                return .{ .failed = err };
+            },
         }
     }
     const job = try client.allocator.create(ConnectJob);
