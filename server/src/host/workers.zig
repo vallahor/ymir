@@ -168,6 +168,8 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
         return false;
     };
     project.* = .{ .open = true, .h = h, .index = index, .db = db, .prep = prep, .cleaner = cleaner };
+    // The sessions of older servers get their rows for project/sessions.
+    _ = host.session_index.backfill(h.gpa, h.io, db, root);
     open_plugins(h, project, root);
     project.scheduler = .init(h.gpa, db, h.config.clock, .{
         .runners = .{ .context = project, .vtable = &RUNNERS },

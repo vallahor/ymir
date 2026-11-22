@@ -19,6 +19,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const sqlite = @import("../store/sqlite.zig");
+const store = @import("../store/store.zig");
+const paths = @import("../platform/paths.zig");
 const Backend = @import("../runner/claude.zig").Backend;
 
 pub const Db = sqlite.Db;
@@ -163,6 +165,79 @@ pub fn list(db: Db, arena: std.mem.Allocator, before: ?Cursor, limit: u32) Error
         });
     }
     return .{ .rows = rows.items, .more = more };
+}
+
+/// The most session folders that one backfill reads.
+pub const BACKFILL_MAX: u32 = 4096;
+
+pub const BackfillError = Error || store.OpenError || paths.Error;
+
+/// Adds a row for each session folder of `root` that has none: the sessions made before the
+/// host wrote rows, or by a server that writes none. The row comes from the folder's
+/// session.db: `meta` (created, title, parent) and its last event (seq and time). At most
+/// BACKFILL_MAX folders; a folder that does not read is skipped. Returns the rows added.
+pub fn backfill(gpa: std.mem.Allocator, io: std.Io, db: Db, root: []const u8) u32 {
+    const state = paths.project_file(gpa, .native, root, .state) catch return 0;
+    defer gpa.free(state);
+    const folder_path = paths.join(gpa, .native, &.{ state, "sessions" }) catch return 0;
+    defer gpa.free(folder_path);
+    var folder = std.Io.Dir.cwd().openDir(io, folder_path, .{ .iterate = true }) catch return 0;
+    defer folder.close(io);
+    var iterator = folder.iterate();
+    var added: u32 = 0;
+    var count: u32 = 0;
+    while (count < BACKFILL_MAX) : (count += 1) {
+        const entry = (iterator.next(io) catch return added) orelse return added;
+        if (entry.kind != .directory) continue;
+        if (!std.mem.startsWith(u8, entry.name, "s_") or entry.name.len > ID_BYTES_MAX) continue;
+        const done = backfill_one(gpa, db, folder_path, entry.name) catch |err| {
+            std.log.warn("host: the session row of {s} was not filled: {t}", .{ entry.name, err });
+            continue;
+        };
+        if (done) added += 1;
+    }
+    return added;
+}
+
+/// The row of session folder `id`; false when it has a row, or no session.db yet.
+fn backfill_one(gpa: std.mem.Allocator, db: Db, folder: []const u8, id: []const u8) BackfillError!bool {
+    {
+        var statement = try db.prepare("SELECT 1 FROM session WHERE id = ?1");
+        defer statement.finalize();
+        try statement.bind_text(1, id);
+        if (try statement.step()) return false;
+    }
+    const path = try paths.join(gpa, .native, &.{ folder, id, "session.db" });
+    defer gpa.free(path);
+    const path_z = try gpa.dupeSentinel(u8, path, 0);
+    defer gpa.free(path_z);
+    var refusal: store.Refusal = undefined;
+    var session_db = store.open(.session, path_z, .read_only, &refusal) catch |err| switch (err) {
+        error.CantOpen => return false,
+        else => |other| return other,
+    };
+    defer session_db.close();
+    // The last event by its key: no scan of the events.
+    var meta = try session_db.prepare(
+        \\SELECT created, title, parent, COALESCE(MAX(seq), 0), COALESCE(MAX(at), 0) FROM meta
+        \\ LEFT JOIN (SELECT seq, at FROM event ORDER BY seq DESC LIMIT 1) WHERE k = 0
+    );
+    defer meta.finalize();
+    if (!try meta.step()) return false;
+    const created_ms = meta.column_int(0);
+    var insert = try db.prepare(
+        \\INSERT OR IGNORE INTO session (id, kind, title, parent, created, last_seq, last_active)
+        \\ VALUES (?1, 'user', ?2, ?3, ?4, ?5, ?6)
+    );
+    defer insert.finalize();
+    try insert.bind_text(1, id);
+    try insert.bind_text(2, meta.column_text(1));
+    try insert.bind_text(3, meta.column_text(2));
+    try insert.bind_int(4, created_ms);
+    try insert.bind_int(5, meta.column_int(3));
+    try insert.bind_int(6, @max(created_ms, meta.column_int(4)));
+    _ = try insert.step();
+    return true;
 }
 
 // ---- the host side ---------------------------------------------------------------------
@@ -330,7 +405,6 @@ fn page_json_of(arena: std.mem.Allocator, result: protocol.ProjectSessionsResult
 }
 
 const testing = std.testing;
-const store = @import("../store/store.zig");
 
 fn open_test_db(tmp: *testing.TmpDir, buffer: *[std.fs.max_path_bytes]u8) !Db {
     const io = testing.io;
@@ -422,6 +496,66 @@ test "session index: activity moves forward only; a fork takes its parent's titl
     const page = try list(db, arena, null, LIMIT_MAX);
     try testing.expectEqualStrings("s_p", page.rows[0].id);
     try testing.expectEqualStrings("plan", page.rows[0].title);
+}
+
+test "session index: a backfill adds the rows of older session folders once" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buffer[0..try tmp.dir.realPathFile(io, ".", &path_buffer)];
+    var db_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const db_path = try std.mem.printSentinel(&db_path_buffer, "{s}/.ymir/local/project.db", .{root}, 0);
+    // Folders: two older sessions, one with a row, a side session and one with no session.db.
+    const Folder = struct { id: []const u8, sql: [:0]const u8 };
+    const folders = [_]Folder{
+        .{ .id = "s_old", .sql = "INSERT INTO meta (k, id, created, title) VALUES (0, 's_old', 100, 'old');" ++
+            "INSERT INTO event (seq, type, at, data) VALUES (1, 'turn.started', 150, '{}'), (2, 'turn.completed', 250, '{}')" },
+        .{ .id = "s_fork", .sql = "INSERT INTO meta (k, id, parent, created) VALUES (0, 's_fork', 's_old', 300)" },
+        .{ .id = "s_kept", .sql = "INSERT INTO meta (k, id, created, title) VALUES (0, 's_kept', 50, 'other')" },
+        .{ .id = "b_side", .sql = "INSERT INTO meta (k, id, created) VALUES (0, 'b_side', 400)" },
+    };
+    for (folders) |folder| {
+        var session_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        try tmp.dir.createDirPath(io, try std.mem.print(&session_path_buffer, ".ymir/local/sessions/{s}", .{folder.id}));
+        const session_path = try std.mem.printSentinel(&session_path_buffer, "{s}/.ymir/local/sessions/{s}/session.db", .{ root, folder.id }, 0);
+        var refusal: store.Refusal = undefined;
+        var session_db = try store.open(.session, session_path, .read_write, &refusal);
+        defer session_db.close();
+        try session_db.exec(folder.sql);
+    }
+    try tmp.dir.createDirPath(io, ".ymir/local/sessions/s_new");
+    var refusal: store.Refusal = undefined;
+    var db = try store.open(.project, db_path, .read_write, &refusal);
+    defer db.close();
+    try add(db, .{ .id = "s_kept", .at_ms = 999 });
+    try set_title(db, "s_kept", "kept");
+
+    try testing.expectEqual(2, backfill(gpa, io, db, root));
+    // A second backfill finds a row for each session.
+    try testing.expectEqual(0, backfill(gpa, io, db, root));
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const page = try list(db, arena_state.allocator(), null, LIMIT_MAX);
+    try testing.expectEqual(3, page.rows.len);
+    try testing.expectEqualStrings("s_kept", page.rows[0].id);
+    try testing.expectEqualStrings("kept", page.rows[0].title);
+    try testing.expectEqual(999, page.rows[0].last_active);
+    // No event: the last activity is the creation.
+    try testing.expectEqualStrings("s_fork", page.rows[1].id);
+    try testing.expectEqualStrings("s_old", page.rows[1].parent);
+    try testing.expectEqual(300, page.rows[1].last_active);
+    // The last activity is the time of the last event.
+    try testing.expectEqualStrings("s_old", page.rows[2].id);
+    try testing.expectEqualStrings("old", page.rows[2].title);
+    try testing.expectEqual(250, page.rows[2].last_active);
+    var statement = try db.prepare("SELECT last_seq, created FROM session WHERE id = 's_old'");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqual(2, statement.column_int(0));
+    try testing.expectEqual(100, statement.column_int(1));
 }
 
 test "session index: a cursor is digits, a colon and an id" {
