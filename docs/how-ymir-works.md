@@ -585,7 +585,9 @@ the end (`server/src/workers/risk_review.zig`).
   of the worker clears the review: its next `done{}` classifies again. A cancel of the worker while its notice is
   held stops the reviewer, and the notice goes at once with `review failed: cancelled`.
 - The held notice survives a host restart: the run row keeps the review and `told`. At `recover()`, a done run
-  whose review notice was not told is held again, and the review goes on.
+  whose review notice was not told is held again, and the review goes on. The notice's mail rows and the `told`
+  mark of the run row go in one transaction (`server/src/workers/scheduler.zig:Scheduler.tell`): a crash between
+  them leaves neither, so the restart sends the notice exactly once.
 
 A reviewer never stops the end: every outcome releases the notice. Tests:
 `server/src/workers/risk_review.zig` "risk review: a safe diff gives no reasons; each risky path gives its kind",
@@ -594,6 +596,7 @@ A reviewer never stops the end: every outcome releases the notice. Tests:
 `server/src/workers/risk_review.zig` "risk review: a reviewer that dies or times out gives review failed, and the end still goes",
 `server/src/workers/risk_review.zig` "risk review: a cancel of a held worker stops its reviewer and sends the notice at once",
 `server/src/workers/risk_review.zig` "risk review: a held notice survives a host restart; the review goes on and releases it",
+`server/src/workers/risk_review.zig` "risk review: a crash between the held notice and its told mark sends the notice once after a restart",
 `server/src/workers/risk_review.zig` "risk review: the reviewer's model is the next listed model of the worker's provider, else the worker's own",
 `server/src/workers/risk_review.zig` "risk review: a head that moves during a round starts the next one; after the last the notice says review again",
 `server/src/workers/risk_review.zig` "risk review: a slow head read holds only its review; the step does not wait, and at most 4 reads run",

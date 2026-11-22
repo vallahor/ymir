@@ -198,6 +198,22 @@ pub const LOST = "no scheduler held it (its record was lost); its agent is gone"
 /// How often the live rows are compared with the run table in memory: the tree check interval.
 pub const ADOPT_CHECK_MS: i64 = cleanup_module.CHECK_MS;
 
+/// The named points between two writes where a test injects a failure (a crash).
+pub const FailPoint = enum { notice_before_told };
+
+/// The fail points: a no-op outside tests.
+pub const fail_points = struct {
+    pub var armed: ?FailPoint = null;
+
+    fn check(comptime point: FailPoint) error{Injected}!void {
+        if (!@import("builtin").is_test) return;
+        if (armed == point) {
+            armed = null;
+            return error.Injected;
+        }
+    }
+};
+
 /// The head of the mail that asks a parent to approve a cleanup.
 pub const CLEANUP_ASK_PREFIX = "[ymir cleanup] ";
 
@@ -264,7 +280,7 @@ pub const Scheduler = struct {
         scheduler.* = undefined;
     }
 
-    pub const Error = actor_module.Error || db_module.Error || error{LimitRefused};
+    pub const Error = actor_module.Error || db_module.Error || error{ LimitRefused, Injected };
 
     /// The reasons of the last start that a limit refused.
     pub fn refused(scheduler: *const Scheduler) []const u8 {
@@ -584,20 +600,34 @@ pub const Scheduler = struct {
         // the ring still ends the caller's wait. A risk reviewer's answer is its parent's
         // verdict, which goes in the parent's own end notice.
         const read = run.agent == .consultant or risk_review.is_reviewer(run);
-        _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = recipient, .text = text, .read = read }, now);
-        if (scheduler.options.ring) |r| r.ring(run.parent);
         const watchers = try db_module.monitors_of(scheduler.db, gpa, run.id);
         defer {
             for (watchers) |watcher| gpa.free(watcher);
             gpa.free(watchers);
         }
-        if (watchers.len != 0) {
-            const down = try down_text(gpa, run);
-            defer gpa.free(down);
+        const down = if (watchers.len != 0) try down_text(gpa, run) else "";
+        defer if (watchers.len != 0) gpa.free(down);
+        // The notices and the told mark go in one transaction: a crash between the mail and
+        // the mark rolls the mail back, and the restart sends the notice once. A mark that
+        // does not write (a failed row write, not a crash) does not stop the notice: the run
+        // row with `told` is written again with the run's other unsaved changes.
+        try scheduler.db.begin_immediate();
+        {
+            errdefer scheduler.db.rollback();
+            _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = recipient, .text = text, .read = read }, now);
             for (watchers) |watcher| {
                 _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = watcher, .text = down }, now);
-                if (scheduler.options.ring) |r| r.ring(watcher);
             }
+            try fail_points.check(.notice_before_told);
+            db_module.run_told_mark(scheduler.db, run.id) catch |err| {
+                std.log.warn("workers: the told mark of run {s} did not reach project.db: {t}", .{ run.id, err });
+            };
+        }
+        try scheduler.db.commit();
+        // The rings follow the commit: a ring before the rows is a lost wake.
+        if (scheduler.options.ring) |r| {
+            r.ring(run.parent);
+            for (watchers) |watcher| r.ring(watcher);
         }
         scheduler.send_end(.{ .told = .{ .run = index } });
     }
