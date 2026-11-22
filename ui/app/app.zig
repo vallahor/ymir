@@ -67,7 +67,7 @@ pub const Intent = union(enum) {
     respond: card_file.Answer,
     /// Load the palette's lists: `commands/list` and `model/list`.
     palette_load,
-    /// The palette's choice: `settings/write` at the session layer.
+    /// The palette's choice: `settings/write` at the scope of its key.
     write_setting: palette_file.Chosen,
     /// The files for the composer's `@` word: `x-ymir/files/find`.
     find_files,
@@ -272,6 +272,7 @@ pub const App = struct {
     /// its default theme and a notice.
     pub fn take_setting(app: *App, key: []const u8, value: wire.Value) void {
         app.status.set_setting(key, value);
+        app.palette.schema.take(key, value);
         if (!std.mem.eql(u8, key, "theme")) return;
         const name = switch (value) {
             .string => |name| name,
@@ -533,7 +534,8 @@ pub const App = struct {
                 app.focus = .composer;
             },
             .chosen => |chosen| app.ask(.{ .write_setting = chosen }),
-            .level, .values => {},
+            // The palette opens its own levels.
+            .settings, .open => {},
         }
     }
 

@@ -24,8 +24,8 @@ text 84,19 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
 text 95,19 5x1 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0
 rectangle 13,0 74x7 z=20 color=raised radius=round tag=palette
-text 14,1 21x1 z=20 role=ui color=accent "/ settings › search ›"
-text 37,1 1x1 z=20 role=ui color=focus "▏"
+text 14,1 17x1 z=20 role=ui color=accent "Settings › search" tag=palette_path
+text 33,1 1x1 z=20 role=ui color=focus "▏"
 scissor_start 14,2 72x1 z=20
 rectangle 14,2 72x1 z=20 color=selection radius=none tag=palette_selected
 text 14,2 1x0 z=20 role=ui color=accent " "

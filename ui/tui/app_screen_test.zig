@@ -489,13 +489,12 @@ test "tui app: an approval card opens and y answers it; the / palette sets a set
     defer testing.allocator.free(shown);
     try testing.expect(std.mem.find(u8, shown, "Allow this tool call?") == null);
 
-    // `/` opens the palette; "set" and Enter open the settings, "search" and Enter its
-    // values; Down and Enter write the second value.
+    // `/` opens the palette with the settings in it; "search" and Enter open its values;
+    // Down and Enter write the second value and go back to the top.
     try run.write("/");
     try run.wait_for("type to filter");
-    try run.write("set\r");
-    try run.wait_for("/ settings ›");
     try run.write("search\r");
+    try run.wait_for("Settings › search");
     try run.wait_for("builtin");
     try run.write("\x1b[B\r");
     try run.wait_for("search: rg for this session");
