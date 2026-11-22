@@ -1,6 +1,7 @@
 //! What the app asks of the server, through the wire client: the session list, a new session,
-//! the open session's subscription, and its events into the timeline. A client's loop calls
-//! `perform` after each frame and `apply` for each message it reads.
+//! the open session's subscription and its events into the timeline, a prompt and an
+//! interrupt. A client's loop calls `perform` after each frame and `apply` for each message it
+//! reads.
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
@@ -54,12 +55,41 @@ pub fn perform(app: *App, client: *Client, arena: Allocator, project: []const u8
             const id = try arena.dupe(u8, app.session_id(index));
             try open(app, client, arena, id);
         },
-        .create => {
-            const created = try client.call(arena, .@"session/create", .{ .project = project });
-            try load_sessions(app, client, arena, project);
-            try open(app, client, arena, created.session.id);
-        },
+        .create => try create(app, client, arena, project),
+        .submit => try submit(app, client, arena, project),
+        .interrupt => try interrupt(app, client, arena),
     }
+}
+
+fn create(app: *App, client: *Client, arena: Allocator, project: []const u8) Error!void {
+    const created = try client.call(arena, .@"session/create", .{ .project = project });
+    try load_sessions(app, client, arena, project);
+    try open(app, client, arena, created.session.id);
+}
+
+/// `turn/start` with the composer's text; while a turn runs the server queues it. With no open
+/// session one is made first. A refusal keeps the text and shows the reason.
+fn submit(app: *App, client: *Client, arena: Allocator, project: []const u8) Error!void {
+    const typed = app.composer.text();
+    if (std.mem.trim(u8, typed, " \t\r\n").len == 0) return;
+    const text = try arena.dupe(u8, typed);
+    if (app.current() == null) try create(app, client, arena, project);
+    const session = try arena.dupe(u8, app.current().?);
+    const params: wire.Params(.@"turn/start") = .{ .session = session, .input = .{ .text = text } };
+    const started = client.call(arena, .@"turn/start", params) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    try app.composer.sent(app.gpa, started.queued);
+}
+
+/// `turn/interrupt` of the open session; a refusal (no turn runs) shows its reason.
+fn interrupt(app: *App, client: *Client, arena: Allocator) Error!void {
+    const session = try arena.dupe(u8, app.current() orelse return);
+    _ = client.call(arena, .@"turn/interrupt", .{ .session = session }) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
 }
 
 /// An event of the open session goes into its timeline; its status goes to the list. On

@@ -55,7 +55,7 @@ fn draw_list(app: *App, ctx: *Context, lines: u16, focused: bool) Error!void {
         if (hit.clicked) {
             app.selected = index;
             app.intent = .{ .open = index };
-            app.focus = .timeline;
+            app.focus = .composer;
         }
         const selected = index == app.selected;
         var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;

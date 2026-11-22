@@ -253,6 +253,55 @@ test "tui app: the sidebar lists a session, a turn shows in the timeline, Ctrl+C
     try testing.expectEqualSlices(u8, &before.cc, &after.cc);
 }
 
+test "tui app: a prompt typed in the composer and sent with Enter starts a turn that shows" {
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "Reply from the fake provider" });
+
+    var client: Client = try .init(gpa, io, .{ .name = "tui-prompt-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const created = try client.call(arena, .@"session/create", .{ .project = hello.host.?.projects[0].id });
+
+    var pty: Pty = undefined;
+    try pty.open(COLUMNS, ROWS);
+    defer pty.close();
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = COLUMNS, .rows = ROWS }) };
+    defer screen.terminal.deinit(gpa);
+    var stream = screen.terminal.vtStream();
+    defer stream.deinit();
+    var tui: Tui = try .start(&pty, &fixture, test_options.ymir_tui, fixture.root(), .default);
+    defer tui.stop();
+
+    try screen.wait_for_text(&stream, &pty, &tui, created.session.id);
+    // Enter opens the session and gives the keys to the composer; the text shows before the
+    // send, and Enter sends it.
+    try write_all(pty.master, "\r");
+    try write_all(pty.master, "hello from the composer");
+    try screen.wait_for_text(&stream, &pty, &tui, "hello from the composer");
+    try write_all(pty.master, "\r");
+    try screen.wait_for_text(&stream, &pty, &tui, "Reply from the fake provider");
+    // The text is now the timeline's user message, and the composer is empty.
+    const text = try screen.terminal.plainString(gpa);
+    defer gpa.free(text);
+    try testing.expectEqual(1, std.mem.count(u8, text, "hello from the composer"));
+
+    try write_all(pty.master, "\x03");
+    try screen.wait_end(&stream, &pty, &tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+    // While the screen was up the log went to a file in the state folder, not over the frame.
+    var log_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const log_path = try std.mem.print(&log_buffer, "{s}/run/host/ymir-tui.log", .{fixture.root()});
+    try std.Io.Dir.cwd().access(io, log_path, .{});
+}
+
 test "tui app: the end of the terminal ends ymir-tui with exit 0" {
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     const gpa = testing.allocator;

@@ -1,6 +1,8 @@
 frame cell 80x10
 rectangle 0,0 80x10 color=background radius=none tag=app
 text 0,0 12x1 role=ui color=muted "No items yet"
-rectangle 0,7 80x3 color=surface radius=round tag=prompt
-text 1,8 6x1 role=ui color=faint "Prompt"
-border 0,7 80x3 color=border kind=thin radius=round width=1,1,1,1 tag=prompt
+scissor_start 0,7 80x3
+rectangle 0,7 80x3 color=surface radius=none tag=prompt
+border 0,7 80x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+caret 1,8 1x1 shape=bar

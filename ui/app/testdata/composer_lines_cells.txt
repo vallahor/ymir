@@ -1,0 +1,23 @@
+frame cell 100x12
+rectangle 0,0 100x12 color=background radius=none tag=app
+rectangle 0,0 28x12 color=surface radius=none tag=sidebar
+text 0,0 8x1 role=bold color=text "Sessions"
+text 22,0 5x1 role=ui color=muted "n new"
+scissor_start 0,1 27x11
+rectangle 0,1 27x1 color=raised radius=none tag=session_0
+text 0,1 1x1 role=ui color=accent "●"
+scissor_start 2,1 20x1
+text 2,1 14x1 role=ui color=strong "Fix the parser"
+scissor_end 0,0 0x0
+text 23,1 4x1 role=ui color=muted "idle"
+scissor_end 0,0 0x0
+border 0,0 28x12 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
+text 28,0 12x1 role=ui color=muted "No items yet"
+scissor_start 28,7 72x5
+rectangle 28,7 72x5 color=surface radius=none tag=prompt
+text 29,8 7x1 role=ui color=text "Fix the"
+text 29,9 6x1 role=ui color=text "parser"
+text 29,10 3x1 role=ui color=text "now"
+border 28,7 72x5 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+caret 32,10 1x1 shape=bar

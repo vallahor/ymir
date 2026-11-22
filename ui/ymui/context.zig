@@ -194,6 +194,9 @@ pub const Context = struct {
     occluders: std.ArrayList(Occluder),
     reduce_motion: bool,
     extras: command.Extras = .{},
+    /// The element whose box the caret's box is relative to, until `end` places it in this
+    /// frame's layout.
+    caret_owner: Id = .none,
     refresh_source: ?SourceLocation = null,
     wake_at_ms: ?u64 = null,
 
@@ -384,6 +387,15 @@ pub const Context = struct {
     /// Puts `bytes` on the clipboard at the end of the frame (`Extras.clipboard`).
     pub fn copy(ctx: *Context, bytes: []const u8) Error!void {
         ctx.extras.clipboard = try ctx.add_text(bytes);
+    }
+
+    /// The caret of the focused input, with its box relative to the box of `owner`: the end of
+    /// the frame places it in this frame's layout, so a box that moved takes its caret along.
+    pub fn set_caret(ctx: *Context, owner: Id, caret: command.Caret) void {
+        assert(ctx.in_frame);
+        assert(owner != .none);
+        ctx.caret_owner = owner;
+        ctx.extras.caret = caret;
     }
 
     /// The box of an element in the last layout, or null when it was not in it.
@@ -654,6 +666,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.scope.clearRetainingCapacity();
     ctx.duplicate_ids = 0;
     ctx.extras = .{};
+    ctx.caret_owner = .none;
     ctx.refresh_source = null;
     ctx.wake_at_ms = null;
     ctx.clay_error = null;
@@ -716,6 +729,7 @@ pub fn end(ctx: *Context) (Error || error{LayoutFailed})!Frame {
         const box = ctx.box_of(entry.id) orelse continue;
         ctx.occluders.appendAssumeCapacity(.{ .box = box, .layer = entry.layer });
     }
+    place_caret(ctx);
 
     const length: usize = @intCast(clay_commands.length);
     if (length > ctx.options.commands_max) return error.CommandsFull;
@@ -732,6 +746,20 @@ pub fn end(ctx: *Context) (Error || error{LayoutFailed})!Frame {
         .refresh = ctx.refresh_source,
         .wake_at_ms = ctx.wake_at_ms,
     };
+}
+
+/// A caret set relative to its owner goes to the owner's box in this frame's layout; an owner
+/// not in the layout drops it.
+fn place_caret(ctx: *Context) void {
+    if (ctx.caret_owner == .none) return;
+    if (ctx.extras.caret) |*caret| {
+        if (ctx.box_of(ctx.caret_owner)) |box| {
+            caret.box.x += box.x;
+            caret.box.y += box.y;
+        } else {
+            ctx.extras.caret = null;
+        }
+    }
 }
 
 /// The end of the frame for the focus and the capture, after every element: a focus event that

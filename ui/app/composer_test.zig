@@ -1,0 +1,189 @@
+//! The composer through the ymui testing renderer, in both metric sets: new lines with
+//! Shift+Enter and Alt+Enter, Enter as a send intent, a paste as one edit, the history with Up
+//! and Down, a refused send with its reason, Escape as an interrupt while a turn runs, and Tab
+//! through the panes.
+
+const std = @import("std");
+const ymui = @import("ymui");
+const ymir_client = @import("ymir_client");
+const app_file = @import("app.zig");
+
+const wire = ymir_client.wire;
+const testing = std.testing;
+const Testing = ymui.testing.Testing;
+const Context = ymui.Context;
+const Metrics = ymui.Metrics;
+const App = app_file.App;
+const gpa = testing.allocator;
+
+const cells: Metrics = .cells(100, 12);
+const pixels: Metrics = .pixels(.{ .width = 900, .height = 300 }, 1);
+
+const sessions = [_]wire.SessionSummary{
+    .{ .id = "s_alpha", .title = "Fix the parser", .status = .idle },
+};
+
+/// The frame record must equal the golden file `testdata/NAME`.
+fn expect_golden(comptime name: []const u8, actual: []const u8) !void {
+    try std.testing.expectEqualStrings(@embedFile("testdata/" ++ name), actual);
+}
+
+/// The app with one open session and the keys in the composer.
+fn composer_app(app: *App) !void {
+    app.* = .init(gpa);
+    errdefer app.deinit();
+    try app.set_sessions(&sessions);
+    try app.set_current("s_alpha");
+    app.focus = .composer;
+}
+
+const Screen = struct {
+    app: App = undefined,
+    ctx: *Context = undefined,
+    t: Testing = undefined,
+
+    fn init(screen: *Screen, frame_metrics: Metrics) !void {
+        try composer_app(&screen.app);
+        errdefer screen.app.deinit();
+        screen.ctx = try Context.create(gpa, .{});
+        errdefer screen.ctx.destroy(gpa);
+        screen.t = .init(gpa, frame_metrics);
+        _ = try screen.t.settle(screen.ctx, &screen.app);
+    }
+
+    fn deinit(screen: *Screen) void {
+        screen.t.deinit();
+        screen.ctx.destroy(gpa);
+        screen.app.deinit();
+    }
+
+    fn settle(screen: *Screen) !void {
+        _ = try screen.t.settle(screen.ctx, &screen.app);
+    }
+};
+
+/// Three lines typed with Shift+Enter and Alt+Enter, then a refused send with its reason.
+fn composer_frames(
+    frame_metrics: Metrics,
+    comptime lines_golden: []const u8,
+    comptime refused_golden: []const u8,
+) !void {
+    var screen: Screen = .{};
+    try screen.init(frame_metrics);
+    defer screen.deinit();
+    const t = &screen.t;
+    try t.write_text("Fix the");
+    try t.press_key(.enter, .{ .shift = true });
+    try t.write_text("parser");
+    try t.press_key(.enter, .{ .alt = true });
+    try t.write_text("now");
+    try screen.settle();
+    try testing.expectEqualStrings("Fix the\nparser\nnow", screen.app.composer.text());
+    try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
+    try expect_golden(lines_golden, t.recorded());
+
+    // Enter asks for the send; the text stays until the server takes it.
+    try t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent.submit, screen.app.take_intent());
+    try testing.expectEqualStrings("Fix the\nparser\nnow", screen.app.composer.text());
+    var remote: ymir_client.client.RemoteError = .{ .kind = .conflict };
+    const message = "a command runs";
+    @memcpy(remote.message_buffer[0..message.len], message);
+    remote.message_len = message.len;
+    screen.app.composer.refused(&remote);
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("notice") != null);
+    try expect_golden(refused_golden, t.recorded());
+}
+
+test "app composer: new lines and a refused send, in cells" {
+    try composer_frames(cells, "composer_lines_cells.txt", "composer_refused_cells.txt");
+}
+
+test "app composer: new lines and a refused send, in pixels" {
+    try composer_frames(pixels, "composer_lines_pixels.txt", "composer_refused_pixels.txt");
+}
+
+test "app composer: a paste is one edit with its new lines" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    try screen.t.write_text("see: ");
+    try screen.t.paste("line one\nline two");
+    try screen.settle();
+    try testing.expectEqualStrings("see: line one\nline two", screen.app.composer.text());
+    try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
+}
+
+test "app composer: Up and Down step the history from the edge lines" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    app.composer.set_text("first");
+    try app.composer.sent(gpa, false);
+    app.composer.set_text("second\nline");
+    try app.composer.sent(gpa, false);
+    try screen.t.write_text("draft");
+    try screen.t.press_key(.up, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("second\nline", app.composer.text());
+    // The caret is at the end of the recalled text: Up moves to its first line, then the
+    // next Up recalls the older text.
+    try screen.t.press_key(.up, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("second\nline", app.composer.text());
+    try screen.t.press_key(.up, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("first", app.composer.text());
+    try screen.t.press_key(.down, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("second\nline", app.composer.text());
+    try screen.t.press_key(.down, .{});
+    try screen.t.press_key(.down, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("draft", app.composer.text());
+}
+
+test "app composer: Escape interrupts only a running turn, after a selection is gone" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+
+    app.timeline.turn_status = .running;
+    try screen.t.write_text("ab");
+    try screen.t.press_key(.left, .{ .shift = true });
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    // The first Escape drops the selection.
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent.interrupt, app.take_intent());
+}
+
+test "app composer: Tab goes from the sidebar to the timeline, to the composer, and back" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    app.focus = .sidebar;
+    const order = [_]app_file.Pane{ .timeline, .composer, .sidebar };
+    for (order) |expected| {
+        try screen.t.press_key(.tab, .{});
+        try screen.settle();
+        try testing.expectEqual(expected, app.focus);
+    }
+    // In the composer `n` is text, not a new session.
+    try screen.t.press_key(.tab, .{});
+    try screen.t.press_key(.tab, .{});
+    try screen.t.type_char('n');
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+    try testing.expectEqualStrings("n", app.composer.text());
+}

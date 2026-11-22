@@ -24,6 +24,8 @@ text 12,9 19x1 role=ui color=muted "{\"command\":\"false\"}"
 text 0,10 6x1 role=ui color=faint "notice"
 text 7,10 14x1 role=ui color=muted "Context folded"
 scissor_end 0,0 0x0
-rectangle 0,13 80x3 color=surface radius=round tag=prompt
+scissor_start 0,13 80x3
+rectangle 0,13 80x3 color=surface radius=none tag=prompt
 text 1,14 6x1 role=ui color=faint "Prompt"
-border 0,13 80x3 color=border kind=thin radius=round width=1,1,1,1 tag=prompt
+border 0,13 80x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
