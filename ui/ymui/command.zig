@@ -33,7 +33,11 @@ pub const ColorToken = enum(u8) {
     danger,
     success,
     warning,
+    /// The fill of a chosen or pressed element, and of the focused row of a list.
     selection,
+    /// The fill of the selected text in a text input: it stays apart from the `selection`
+    /// fill of a chosen or focused row around the input.
+    text_selection,
     diff_add,
     diff_remove,
     /// The fill under the pointer.
@@ -65,6 +69,7 @@ pub const Theme = struct {
         .success = .{ .r = 0x7c, .g = 0xc4, .b = 0x7f, .a = 0xff },
         .warning = .{ .r = 0xe5, .g = 0xb8, .b = 0x5c, .a = 0xff },
         .selection = .{ .r = 0x2c, .g = 0x40, .b = 0x5e, .a = 0xff },
+        .text_selection = .{ .r = 0x3e, .g = 0x5f, .b = 0x96, .a = 0xff },
         .diff_add = .{ .r = 0x1f, .g = 0x3d, .b = 0x2a, .a = 0xff },
         .diff_remove = .{ .r = 0x4a, .g = 0x22, .b = 0x26, .a = 0xff },
         .hover = .{ .r = 0x2f, .g = 0x35, .b = 0x40, .a = 0xff },
