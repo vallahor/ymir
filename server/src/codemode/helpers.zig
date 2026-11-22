@@ -3708,21 +3708,56 @@ const git_report = @import("git_report.zig");
 
 /// Collect delimited Git records, not the human-facing output of diff --stat. Keep all
 /// commands in one public tool call so policy and the trace see the complete read.
-fn git_worktree(arena: Allocator, g: []const u8, scope: []const u8, base: ?[]const u8, log: i64, context: i64, hunks: bool) Allocator.Error![]const u8 {
+fn git_worktree(
+    arena: Allocator,
+    g: []const u8,
+    scope: []const u8,
+    base: ?[]const u8,
+    log: i64,
+    context: i64,
+    hunks: bool,
+) Allocator.Error![]const u8 {
     var cmd: std.ArrayList(u8) = .empty;
-    try cmd.print(arena, "{s} rev-parse --abbrev-ref HEAD && {s} rev-parse --short HEAD", .{ g, g });
+    try cmd.print(
+        arena,
+        "{s} rev-parse --abbrev-ref HEAD && {s} rev-parse --short HEAD",
+        .{ g, g },
+    );
     if (base) |name| {
         const q = try quote(arena, name);
-        try cmd.print(arena, " && fork=$({s} merge-base {s} HEAD) && printf '%s\\n' \"$fork\" && {s} rev-list --left-right --count {s}...HEAD", .{ g, q, g, q });
+        try cmd.print(
+            arena,
+            " && fork=$({s} merge-base {s} HEAD) && printf '%s\\n' \"$fork\"" ++
+                " && {s} rev-list --left-right --count {s}...HEAD",
+            .{ g, q, g, q },
+        );
     }
     const sep = git_report.NEXT;
     const diff = if (base != null) "\"$fork\"" else "HEAD";
-    try cmd.print(arena, "{s}{s} status --porcelain=v1{s}{s}{s} log --format='%h%x09%s' -n {d}{s}{s}", .{ sep, g, scope, sep, g, log, if (base != null) " \"$fork\"..HEAD" else "", scope });
-    try cmd.print(arena, "{s}{s} diff --numstat {s}{s}{s}{{ {s} diff --check {s}{s} || test $? -eq 2; }}", .{ sep, g, diff, scope, sep, g, diff, scope });
+    try cmd.print(
+        arena,
+        "{s}{s} status --porcelain=v1{s}" ++
+            "{s}{s} log --format='%h%x09%s' -n {d}{s}{s}",
+        .{ sep, g, scope, sep, g, log, if (base != null) " \"$fork\"..HEAD" else "", scope },
+    );
+    try cmd.print(
+        arena,
+        "{s}{s} diff --numstat {s}{s}" ++
+            "{s}{{ {s} diff --check {s}{s} || test $? -eq 2; }}",
+        .{ sep, g, diff, scope, sep, g, diff, scope },
+    );
     if (hunks) {
         // Only a complete patch has the end record. A cut or a failed producer must not
         // look like an empty patch even when head exits successfully.
-        try cmd.print(arena, "{s}{{ {s} diff --no-color --no-ext-diff --no-textconv -U{d} {s}{s}{s}; }} | head -n {d} | head -c {d}", .{ sep, g, context, diff, scope, git_report.FINISH, git_report.PATCH_LINES_MAX + 2, git_report.BYTES_MAX + 1 });
+        try cmd.print(
+            arena,
+            "{s}{{ {s} diff --no-color --no-ext-diff --no-textconv -U{d} {s}{s}{s}; }}" ++
+                " | head -n {d} | head -c {d}",
+            .{
+                sep,                            g,                        context, diff, scope, git_report.FINISH,
+                git_report.PATCH_LINES_MAX + 2, git_report.BYTES_MAX + 1,
+            },
+        );
     } else try cmd.appendSlice(arena, git_report.FINISH);
     return cmd.items;
 }
@@ -3775,15 +3810,46 @@ fn git_command(c: Call, t: TableId) LuaFailure![]const u8 {
     if (rev.kind == .string) {
         const r = try quote(arena, value.as_str(&ev.o, rev));
         const dir_text = if (dir.kind == .string) value.as_str(&ev.o, dir) else ".";
-        const location = if (std.fs.path.isAbsolute(dir_text)) try quote(arena, dir_text) else if (dir.kind == .string) try arena.print("\"$PWD\"/{s}", .{try quote(arena, dir_text)}) else "\"$PWD\"";
-        try command.print(arena, "why=$(LC_ALL=C {s} rev-parse --git-dir 2>&1) || {{ code=$?; case \"$why\" in *'No such file or directory'|*'not a git repository'*) printf 'git status failed in %s (exit %s): not a git repository?' {s} \"$code\"; exit 121;; *) printf '%s' \"$why\"; exit \"$code\";; esac; }}; ", .{ g, location });
-        try command.print(arena, "commit=$({s} rev-parse --verify --quiet --end-of-options {s}'^{{commit}}') || {{ code=$?; test \"$code\" -ne 1 || exit 122; exit \"$code\"; }}; {s} show --stat --format=medium \"$commit\"{s}", .{ g, r, g, scope.items });
-        patch_of = try arena.print("{s} show -U{d} --format= \"$commit\"{s}", .{ g, context, scope.items });
+        const location = if (std.fs.path.isAbsolute(dir_text))
+            try quote(arena, dir_text)
+        else if (dir.kind == .string)
+            try arena.print("\"$PWD\"/{s}", .{try quote(arena, dir_text)})
+        else
+            "\"$PWD\"";
+        try command.print(
+            arena,
+            "why=$(LC_ALL=C {s} rev-parse --git-dir 2>&1)" ++
+                " || {{ code=$?; case \"$why\" in " ++
+                "*'No such file or directory'|*'not a git repository'*)" ++
+                " printf 'git status failed in %s (exit %s): not a git repository?'" ++
+                " {s} \"$code\"; exit 121;;" ++
+                " *) printf '%s' \"$why\"; exit \"$code\";; esac; }}; ",
+            .{ g, location },
+        );
+        try command.print(
+            arena,
+            "commit=$({s} rev-parse --verify --quiet --end-of-options" ++
+                " {s}'^{{commit}}')" ++
+                " || {{ code=$?; test \"$code\" -ne 1 || exit 122; exit \"$code\"; }}" ++
+                "; {s} show --stat --format=medium \"$commit\"{s}",
+            .{ g, r, g, scope.items },
+        );
+        patch_of = try arena.print("{s} show -U{d} --format= \"$commit\"{s}", .{
+            g, context, scope.items,
+        });
     } else if (range.kind == .string) {
         const r = try quote(arena, value.as_str(&ev.o, range));
         try command.print(arena, "{s} log --oneline -n {d} {s}{s} && {s} diff --stat {s}{s}", .{ g, log, r, scope.items, g, r, scope.items });
         patch_of = try std.fmt.allocPrint(arena, "{s} diff -U{d} {s}{s}", .{ g, context, r, scope.items });
-    } else return git_worktree(arena, g, scope.items, if (base.kind == .string) value.as_str(&ev.o, base) else null, log, context, hunks);
+    } else return git_worktree(
+        arena,
+        g,
+        scope.items,
+        if (base.kind == .string) value.as_str(&ev.o, base) else null,
+        log,
+        context,
+        hunks,
+    );
     if (hunks) try command.print(arena, " && {s} | head -n 2000", .{patch_of});
     return command.items;
 }
@@ -3793,7 +3859,11 @@ fn git_command(c: Call, t: TableId) LuaFailure![]const u8 {
 fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const given = try wrapped(ev, lib.arg(args, 0), null, null);
-    const named = try c.named_noted(if (is_table(ev, given)) value.table_value(try git_aliases(ev, given.u.t)) else given);
+    const input = if (is_table(ev, given))
+        value.table_value(try git_aliases(ev, given.u.t))
+    else
+        given;
+    const named = try c.named_noted(input);
     const t = named.table;
     const command = try git_command(c, t);
     const bash_args = try new_table(ev);
@@ -3805,18 +3875,39 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
         const exit = try get_field(ev, r, "exit");
         const state = try get_field(ev, r, "state");
         const State = @import("../harness/outcome.zig").State;
-        if (exit.kind != .int or (state.kind == .string and std.meta.stringToEnum(State, value.as_str(&ev.o, state)) != .failed) or value.truthy(try get_field(ev, r, "truncated"))) return c.fail(try text_of(ev, try get_field(ev, r, "text")));
+        if (exit.kind != .int or (state.kind == .string and
+            std.meta.stringToEnum(State, value.as_str(&ev.o, state)) != .failed) or
+            value.truthy(try get_field(ev, r, "truncated")))
+        {
+            return c.fail(try text_of(ev, try get_field(ev, r, "text")));
+        }
         if (get(ev, t, "rev").kind == .string) switch (exit.u.i) {
-            121 => if (std.mem.startsWith(u8, output, "git status failed in ")) return c.fail(std.mem.trimEnd(u8, output, "\r\n")),
-            122 => if (std.mem.trim(u8, output, " \t\r\n").len == 0) return c.failf("unknown commit {s}", .{try json.encode(ev, &.{get(ev, t, "rev")})}),
+            121 => if (std.mem.startsWith(u8, output, "git status failed in ")) {
+                return c.fail(std.mem.trimEnd(u8, output, "\r\n"));
+            },
+            122 => if (std.mem.trim(u8, output, " \t\r\n").len == 0) {
+                return c.failf("unknown commit {s}", .{
+                    try json.encode(ev, &.{get(ev, t, "rev")}),
+                });
+            },
             else => {},
         };
         return c.failf("{s}: {s}", .{ c.name(), output });
     }
-    if (value.truthy(try get_field(ev, r, "truncated"))) return c.failf("{s}: incomplete git report", .{c.name()});
+    if (value.truthy(try get_field(ev, r, "truncated"))) {
+        return c.failf("{s}: incomplete git report", .{c.name()});
+    }
     const base = get(ev, t, "base");
-    const report = if (get(ev, t, "show").kind != .string and !is_table(ev, get(ev, t, "blame")) and get(ev, t, "range").kind != .string and get(ev, t, "rev").kind != .string)
-        git_report.render(ev.arena, output, if (base.kind == .string) value.as_str(&ev.o, base) else null, value.truthy(get(ev, t, "hunks"))) catch |err| switch (err) {
+    const worktree = get(ev, t, "show").kind != .string and
+        !is_table(ev, get(ev, t, "blame")) and get(ev, t, "range").kind != .string and
+        get(ev, t, "rev").kind != .string;
+    const report = if (worktree)
+        git_report.render(
+            ev.arena,
+            output,
+            if (base.kind == .string) value.as_str(&ev.o, base) else null,
+            value.truthy(get(ev, t, "hunks")),
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return c.failf("{s}: incomplete git report", .{c.name()}),
         }
@@ -3829,7 +3920,10 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
             try put_text(ev, out, "command", command);
             return lib.ret1(ev, try with_note(ev, text_result(ev, out), named.note));
         },
-        else => return lib.ret1(ev, try with_note(ev, try value.str_copy(&ev.o, ev.arena, report), named.note)),
+        else => {
+            const result = try value.str_copy(&ev.o, ev.arena, report);
+            return lib.ret1(ev, try with_note(ev, result, named.note));
+        },
     }
 }
 
