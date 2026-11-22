@@ -1,0 +1,543 @@
+//! The file search behind grep and find: which files a search reads. fff answers first, then
+//! rg, then the server's own walk (harness/files.zig); the `search` setting can start the order
+//! at rg or at the walk. A backend that cannot answer (missing, broken, a request it cannot
+//! take, a failure) gives way to the next one. A cancel or the deadline ends the search on every
+//! backend: it is an error, never a fallback.
+//!
+//! A backend only picks files: for grep a superset of the files with a matching line, for find
+//! every file. The caller reads them and matches each line itself, so every backend gives the
+//! same lines for the same files. fff and rg follow .gitignore; the walk does not.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const fff = @import("fff.zig");
+const Stop = @import("stop.zig").Stop;
+const find_program = @import("../lsp/config.zig").find_program;
+
+pub const Backend = enum(u8) { fff, rg, builtin };
+
+/// The `search` setting: the first backend; each one falls back to the ones after it.
+pub const Order = enum(u8) {
+    fff,
+    rg,
+    builtin,
+
+    pub fn backends(order: Order) []const Backend {
+        return switch (order) {
+            .fff => &.{ .fff, .rg, .builtin },
+            .rg => &.{ .rg, .builtin },
+            .builtin => &.{.builtin},
+        };
+    }
+};
+
+pub const Query = union(enum) {
+    /// The files that may hold a line that matches.
+    grep: Grep,
+    /// Every file.
+    list,
+
+    pub const Grep = struct { pattern: []const u8, literal: bool, ignore_case: bool };
+};
+
+pub const Found = struct {
+    /// Relative to the search folder, with `/` separators, in no set order.
+    paths: []const []const u8,
+    /// More files than the limit: `paths` holds some of them.
+    truncated: bool,
+    backend: Backend,
+};
+
+pub const Error = Allocator.Error || Stop.Error;
+
+/// The program name of rg.
+const RG_NAME = if (builtin.os.tag == .windows) "rg.exe" else "rg";
+/// The most bytes of rg's file list; more ends the search, cut.
+const RG_OUTPUT_BYTES_MAX: usize = 64 << 20;
+/// rg's output is waited for in slices of this length; the stop is checked between them.
+const RG_READ_MS: u64 = 50;
+/// The most reads of rg's output: the deadline or the output limit normally ends it first.
+const RG_READS_MAX: u32 = 1_000_000;
+/// The most arguments of one rg call.
+const RG_ARGS_MAX = 16;
+
+pub const Setup = struct {
+    order: Order = .fff,
+    /// rg: a path, or a name looked for in `path_env`.
+    rg: []const u8 = RG_NAME,
+    path_env: []const u8 = "",
+    fff: fff.Places = .{},
+};
+
+pub const Searcher = struct {
+    gpa: Allocator,
+    io: Io,
+    /// The project folder: absolute, without a trailing separator. Borrowed.
+    root: []const u8,
+    /// Set from another thread when the settings change.
+    order: std.atomic.Value(Order) = .init(.builtin),
+    /// The strings of `configure`.
+    setup_arena: std.heap.ArenaAllocator,
+    rg: ?[]const u8 = null,
+    places: fff.Places = .{},
+    mutex: Io.Mutex = .init,
+    fff_state: FffState = .untried,
+    /// A tool may have changed files since the last fff search: the next one rescans first.
+    changed: std.atomic.Value(bool) = .init(false),
+
+    const FffState = union(enum) {
+        untried,
+        /// No library loads, or its index did not open: fff is skipped.
+        absent,
+        open: Open,
+    };
+
+    const Open = struct { library: fff.Library, index: fff.Index, scanned: bool };
+
+    /// A searcher that uses the walk alone until `configure`.
+    pub fn init(gpa: Allocator, io: Io, root: []const u8) Searcher {
+        assert(root.len > 0);
+        return .{ .gpa = gpa, .io = io, .root = root, .setup_arena = .init(gpa) };
+    }
+
+    pub fn deinit(searcher: *Searcher) void {
+        switch (searcher.fff_state) {
+            .open => |*open| {
+                open.index.close(&open.library.api);
+                open.library.close();
+            },
+            .untried, .absent => {},
+        }
+        searcher.setup_arena.deinit();
+        searcher.* = undefined;
+    }
+
+    /// Once, before the first search: finds rg and keeps where fff is looked for.
+    pub fn configure(searcher: *Searcher, setup: Setup) Allocator.Error!void {
+        assert(searcher.fff_state == .untried);
+        assert(searcher.rg == null);
+        const arena = searcher.setup_arena.allocator();
+        if (setup.rg.len > 0) searcher.rg = try find_program(arena, searcher.io, setup.path_env, setup.rg);
+        // rg runs in the search folder: a relative path must not depend on the server's folder.
+        if (searcher.rg) |path| searcher.rg = Io.Dir.cwd().realPathFileAlloc(searcher.io, path, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        searcher.places = .{
+            .override = if (setup.fff.override) |path| try arena.dupe(u8, path) else null,
+            .installed = if (setup.fff.installed) |path| try arena.dupe(u8, path) else null,
+            .program = if (setup.fff.program) |path| try arena.dupe(u8, path) else null,
+        };
+        searcher.set_order(setup.order);
+    }
+
+    pub fn set_order(searcher: *Searcher, order: Order) void {
+        searcher.order.store(order, .release);
+    }
+
+    /// A tool wrote files (write, edit, a shell): fff rescans before its next search.
+    pub fn note_change(searcher: *Searcher) void {
+        searcher.changed.store(true, .release);
+    }
+
+    /// The files under `start` (an absolute folder) that `query` reads, at most `files_max`;
+    /// null: the walk answers.
+    pub fn files(searcher: *Searcher, arena: Allocator, start: []const u8, query: Query, files_max: u32, stop: Stop) Error!?Found {
+        assert(files_max >= 1 and files_max <= fff.RESULTS_MAX);
+        try stop.check();
+        for (searcher.order.load(.acquire).backends()) |backend| {
+            const found = switch (backend) {
+                .fff => try searcher.by_fff(arena, start, query, files_max, stop),
+                .rg => try searcher.by_rg(arena, start, query, files_max, stop),
+                .builtin => return null,
+            };
+            if (found) |answer| {
+                assert(answer.backend == backend);
+                return answer;
+            }
+        }
+        return null;
+    }
+
+    /// fff's best `limit` paths for `query`, best first, files only; null: fff is not the first
+    /// backend, or it is absent, and the caller ranks.
+    pub fn ranked(searcher: *Searcher, arena: Allocator, query: []const u8, limit: u32, stop: Stop) Error!?[]const []const u8 {
+        assert(limit >= 1 and limit <= fff.RESULTS_MAX);
+        try stop.check();
+        switch (searcher.order.load(.acquire)) {
+            .fff => {},
+            .rg, .builtin => return null,
+        }
+        const open = try searcher.fff_open(arena, stop) orelse return null;
+        const entries = blk: {
+            try searcher.mutex.lock(searcher.io);
+            defer searcher.mutex.unlock(searcher.io);
+            break :blk open.index.search(&open.library.api, arena, query, limit) catch |err| switch (err) {
+                error.Failed => return null,
+                else => |rest| return rest,
+            };
+        };
+        var paths: std.ArrayList([]const u8) = try .initCapacity(arena, entries.len);
+        for (entries) |entry| {
+            if (entry.folder) continue;
+            paths.appendAssumeCapacity(try normal_separators(arena, entry.path));
+        }
+        return paths.items;
+    }
+
+    // fff --------------------------------------------------------------------------------------
+
+    fn by_fff(searcher: *Searcher, arena: Allocator, start: []const u8, query: Query, files_max: u32, stop: Stop) Error!?Found {
+        const scope = scope_of(searcher.root, start) orelse return null;
+        if (!fff_scope(scope)) return null;
+        switch (query) {
+            .grep => |grep| if (grep.ignore_case or !fff_word(grep.pattern, grep.literal)) return null,
+            .list => {},
+        }
+        const open = try searcher.fff_open(arena, stop) orelse return null;
+        const api = &open.library.api;
+        // A slash ends a path filter in fff's query grammar.
+        const prefix = if (scope.len > 0) try std.mem.concat(arena, u8, &.{ scope, "/" }) else "";
+        var paths: std.ArrayList([]const u8) = .empty;
+        var truncated = false;
+        switch (query) {
+            .grep => |grep| {
+                const text = if (scope.len > 0) try std.mem.concat(arena, u8, &.{ prefix, " ", grep.pattern }) else grep.pattern;
+                // One hit a file: the files that hold a match.
+                const result = blk: {
+                    try searcher.mutex.lock(searcher.io);
+                    defer searcher.mutex.unlock(searcher.io);
+                    break :blk open.index.grep(api, arena, text, .plain, files_max, 1, stop) catch |err| switch (err) {
+                        error.Failed => return null,
+                        else => |rest| return rest,
+                    };
+                };
+                if (result.regex_error != null) return null;
+                truncated = !result.complete;
+                try paths.ensureTotalCapacity(arena, result.hits.len);
+                for (result.hits) |hit| {
+                    // A library that reads the scope another way must not widen the search.
+                    if (!std.mem.startsWith(u8, hit.path, prefix)) return null;
+                    paths.appendAssumeCapacity(hit.path[prefix.len..]);
+                }
+            },
+            .list => {
+                const pattern = try std.mem.concat(arena, u8, &.{ prefix, "**" });
+                const result = blk: {
+                    try searcher.mutex.lock(searcher.io);
+                    defer searcher.mutex.unlock(searcher.io);
+                    break :blk open.index.glob(api, arena, pattern, files_max) catch |err| switch (err) {
+                        error.Failed => return null,
+                        else => |rest| return rest,
+                    };
+                };
+                truncated = result.total > result.files.len;
+                try paths.ensureTotalCapacity(arena, result.files.len);
+                for (result.files) |file| {
+                    if (!std.mem.startsWith(u8, file.path, prefix)) return null;
+                    paths.appendAssumeCapacity(file.path[prefix.len..]);
+                }
+            },
+        }
+        return .{ .paths = paths.items, .truncated = truncated, .backend = .fff };
+    }
+
+    /// The index of the root, scanned and with the latest changes; null: fff is absent. The
+    /// library loads and the index opens at the first call. The scan is waited for without the
+    /// lock: a stop ends the wait, the scan goes on.
+    fn fff_open(searcher: *Searcher, arena: Allocator, stop: Stop) Error!?*Open {
+        const open, const scanned = blk: {
+            try searcher.mutex.lock(searcher.io);
+            defer searcher.mutex.unlock(searcher.io);
+            switch (searcher.fff_state) {
+                .absent => return null,
+                .open => |*open| break :blk .{ open, open.scanned },
+                .untried => {},
+            }
+            searcher.fff_state = .absent;
+            const loaded = try fff.load_first(arena, searcher.io, searcher.places) orelse return null;
+            var library = loaded.library;
+            const index = fff.Index.open(&library.api, arena, searcher.root, .{ .watch = true, .content = true }) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    library.close();
+                    return error.OutOfMemory;
+                },
+                error.Failed => {
+                    std.log.debug("fff: {s} did not open an index of {s}", .{ loaded.path, searcher.root });
+                    library.close();
+                    return null;
+                },
+            };
+            // The index starts with every file: the changes before it need no rescan.
+            searcher.changed.store(false, .release);
+            searcher.fff_state = .{ .open = .{ .library = library, .index = index, .scanned = false } };
+            break :blk .{ &searcher.fff_state.open, false };
+        };
+        const api = &open.library.api;
+        if (searcher.changed.swap(false, .acq_rel)) {
+            {
+                try searcher.mutex.lock(searcher.io);
+                defer searcher.mutex.unlock(searcher.io);
+                open.index.rescan(api);
+            }
+            open.index.wait_scan(api, stop) catch |err| {
+                // The next search waits again.
+                searcher.note_change();
+                return err;
+            };
+        } else if (!scanned) {
+            try open.index.wait_scan(api, stop);
+            try searcher.mutex.lock(searcher.io);
+            defer searcher.mutex.unlock(searcher.io);
+            open.scanned = true;
+        }
+        return open;
+    }
+
+    // rg ---------------------------------------------------------------------------------------
+
+    fn by_rg(searcher: *Searcher, arena: Allocator, start: []const u8, query: Query, files_max: u32, stop: Stop) Error!?Found {
+        const program = searcher.rg orelse return null;
+        const io = searcher.io;
+        // Under the root rg starts there, so the root's ignore files apply; the folders above
+        // the root never apply.
+        const scope = scope_of(searcher.root, start);
+        const cwd = if (scope != null) searcher.root else start;
+        const path = if (scope) |inside| (if (inside.len > 0) inside else ".") else ".";
+        var argv_buffer: [RG_ARGS_MAX][]const u8 = undefined;
+        var argv: std.ArrayList([]const u8) = .initBuffer(&argv_buffer);
+        argv.appendSliceAssumeCapacity(&.{ program, "--no-config", "--no-messages", "--no-ignore-parent", "--null", "--color=never" });
+        // The walk's files: hidden files, but no hidden folder.
+        argv.appendSliceAssumeCapacity(&.{ "--hidden", "--glob=!.*/" });
+        switch (query) {
+            .grep => |grep| {
+                argv.appendAssumeCapacity("--files-with-matches");
+                if (grep.literal) argv.appendAssumeCapacity("--fixed-strings");
+                if (grep.ignore_case) argv.appendAssumeCapacity("--ignore-case");
+                argv.appendSliceAssumeCapacity(&.{ "--regexp", grep.pattern });
+            },
+            .list => argv.appendAssumeCapacity("--files"),
+        }
+        argv.appendSliceAssumeCapacity(&.{ "--", path });
+        var child = std.process.spawn(io, .{
+            .argv = argv.items,
+            .cwd = .{ .path = cwd },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        }) catch |err| {
+            std.log.debug("search: rg did not start: {t}", .{err});
+            return null;
+        };
+        defer child.kill(io);
+        var buffer: Io.File.MultiReader.Buffer(1) = undefined;
+        var multi: Io.File.MultiReader = undefined;
+        multi.init(arena, io, buffer.toStreams(), &.{child.stdout.?});
+        defer multi.deinit();
+        var cut = false;
+        var reads: u32 = 0;
+        read: while (reads < RG_READS_MAX) : (reads += 1) {
+            try stop.check();
+            const slice_ms: i64 = @intCast(stop.left_ms(RG_READ_MS));
+            multi.fill(4096, .{ .duration = .{ .raw = .fromMilliseconds(slice_ms), .clock = .awake } }) catch |err| switch (err) {
+                error.EndOfStream => break :read,
+                error.Timeout => continue :read,
+                error.Canceled => return error.Canceled,
+                else => |rest| {
+                    std.log.debug("search: rg output: {t}", .{rest});
+                    return null;
+                },
+            };
+            if (multi.reader(0).buffered().len > RG_OUTPUT_BYTES_MAX) {
+                cut = true;
+                break :read;
+            }
+        } else return null;
+        const output = try multi.toOwnedSlice(0);
+        if (!cut) {
+            multi.checkAnyError() catch return null;
+            const term = child.wait(io) catch return null;
+            switch (term) {
+                // 1: no file matched.
+                .exited => |code| if (code > 1) return null,
+                else => return null,
+            }
+        }
+        var paths: std.ArrayList([]const u8) = .empty;
+        var truncated = cut;
+        const strip: []const u8 = if (std.mem.eql(u8, path, ".")) "./" else try std.mem.concat(arena, u8, &.{ path, "/" });
+        var parts = std.mem.splitScalar(u8, output, 0);
+        while (parts.next()) |part| {
+            // The text after the last NUL is empty, or a path that the cut ended.
+            if (parts.index == null) break;
+            if (part.len == 0) continue;
+            if (paths.items.len >= files_max) {
+                truncated = true;
+                break;
+            }
+            const relative = if (std.mem.startsWith(u8, part, strip)) part[strip.len..] else part;
+            try paths.append(arena, try normal_separators(arena, relative));
+        }
+        return .{ .paths = paths.items, .truncated = truncated, .backend = .rg };
+    }
+};
+
+/// `start` relative to `root`: "" for the root itself; null when it is not under it.
+pub fn scope_of(root: []const u8, start: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, start, root)) return "";
+    if (start.len > root.len and std.mem.startsWith(u8, start, root) and std.fs.path.isSep(start[root.len])) {
+        return start[root.len + 1 ..];
+    }
+    return null;
+}
+
+/// A scope fff's grammar reads as a path filter only: plain ASCII folder names.
+fn fff_scope(scope: []const u8) bool {
+    for (scope) |byte| {
+        if (!(std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '/')) return false;
+    }
+    return true;
+}
+
+/// A pattern fff searches as the same text as the line matcher: letters, digits and `_`, and
+/// `.` when literal. Other bytes can be fff's query grammar.
+fn fff_word(pattern: []const u8, literal: bool) bool {
+    if (pattern.len == 0) return false;
+    for (pattern) |byte| {
+        if (std.ascii.isAlphanumeric(byte) or byte == '_') continue;
+        if (literal and byte == '.') continue;
+        return false;
+    }
+    return true;
+}
+
+/// `/` separators (rg gives `\` on Windows).
+fn normal_separators(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    if (std.fs.path.sep == '/' or std.mem.findScalar(u8, path, '\\') == null) return path;
+    const copy = try arena.dupe(u8, path);
+    std.mem.replaceScalar(u8, copy, '\\', '/');
+    return copy;
+}
+
+// Tests ----------------------------------------------------------------------------------------
+
+const testing = std.testing;
+const test_options = @import("test_options");
+
+test "search backends: the order, the scope and what fff takes" {
+    try testing.expectEqualSlices(Backend, &.{ .fff, .rg, .builtin }, Order.fff.backends());
+    try testing.expectEqualSlices(Backend, &.{ .rg, .builtin }, Order.rg.backends());
+    try testing.expectEqualSlices(Backend, &.{.builtin}, Order.builtin.backends());
+    try testing.expectEqualStrings("", scope_of("/a/b", "/a/b").?);
+    try testing.expectEqualStrings("c/d", scope_of("/a/b", "/a/b/c/d").?);
+    try testing.expectEqual(null, scope_of("/a/b", "/a/bc"));
+    try testing.expectEqual(null, scope_of("/a/b", "/a"));
+    try testing.expect(fff_word("main_1", false));
+    try testing.expect(fff_word("a.b", true));
+    try testing.expect(!fff_word("a.b", false));
+    try testing.expect(!fff_word("a b", true));
+    try testing.expect(!fff_word("", true));
+    try testing.expect(fff_scope("src/sub_1"));
+    try testing.expect(!fff_scope("src/a-b"));
+}
+
+/// The searcher of a test folder with `setup`.
+fn test_searcher(root: []const u8, setup: Setup) !Searcher {
+    var searcher: Searcher = .init(testing.allocator, testing.io, root);
+    errdefer searcher.deinit();
+    try searcher.configure(setup);
+    return searcher;
+}
+
+test "search backends: a missing rg and a missing fff fall back to the walk" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const missing = try std.fs.path.join(arena, &.{ root, "none" });
+    var searcher = try test_searcher(root, .{ .rg = missing, .fff = .{ .override = missing } });
+    defer searcher.deinit();
+    try testing.expectEqual(null, try searcher.files(arena, root, .list, 10, .{ .io = testing.io }));
+    // A library whose index does not open: fff stays skipped.
+    var broken = try test_searcher(root, .{ .rg = missing, .fff = .{ .override = test_options.fake_fff } });
+    defer broken.deinit();
+    try testing.expectEqual(null, try broken.files(arena, root, .list, 10, .{ .io = testing.io }));
+    try testing.expect(broken.fff_state == .absent);
+}
+
+fn set_after(flag: *std.atomic.Value(bool), ms: i64) void {
+    testing.io.sleep(.fromMilliseconds(ms), .awake) catch return;
+    flag.store(true, .release);
+}
+
+test "search backends: a cancel and the deadline end an rg that hangs, and its process ends" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The fake rg prints one file and hangs.
+    var searcher = try test_searcher(root, .{ .order = .rg, .rg = test_options.fake_rg });
+    defer searcher.deinit();
+    const query: Query = .{ .grep = .{ .pattern = "word", .literal = false, .ignore_case = false } };
+    var flag: std.atomic.Value(bool) = .init(false);
+    const setter = try std.Thread.spawn(.{}, set_after, .{ &flag, 100 });
+    const start = Io.Clock.Timestamp.now(testing.io, .awake);
+    const canceled = searcher.files(arena, root, query, 10, .{ .io = testing.io, .flag = &flag });
+    setter.join();
+    try testing.expectError(error.Canceled, canceled);
+    try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 2_000);
+    const timed = Io.Clock.Timestamp.now(testing.io, .awake);
+    try testing.expectError(error.Timeout, searcher.files(arena, root, query, 10, Stop.after_ms(testing.io, null, 150)));
+    try testing.expect(timed.untilNow(testing.io).raw.toMilliseconds() < 2_000);
+    // A stop set before the search: no backend starts.
+    try testing.expectError(error.Canceled, searcher.files(arena, root, query, 10, .{ .io = testing.io, .flag = &flag }));
+}
+
+test "search backends: a cancel and the deadline end an fff search (YMIR_FFF_LIB)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => return err,
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "word\n" });
+    var searcher = try test_searcher(root, .{ .rg = "", .fff = .{ .override = library } });
+    defer searcher.deinit();
+    const query: Query = .{ .grep = .{ .pattern = "word", .literal = false, .ignore_case = false } };
+    var flag: std.atomic.Value(bool) = .init(true);
+    try testing.expectError(error.Canceled, searcher.files(arena, root, query, 10, .{ .io = testing.io, .flag = &flag }));
+    const passed: Stop = .{ .io = testing.io, .deadline = .fromNow(testing.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }) };
+    try testing.expectError(error.Timeout, searcher.files(arena, root, query, 10, passed));
+    // The stops came before the index opened: this search opens it, waits for its scan and answers.
+    const found = (try searcher.files(arena, root, query, 10, Stop.after_ms(testing.io, null, 20_000))).?;
+    try testing.expectEqual(Backend.fff, found.backend);
+    try testing.expectEqual(1, found.paths.len);
+    try testing.expectEqualStrings("a.txt", found.paths[0]);
+    // A file written after the scan: a noted change rescans before the next search.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.txt", .data = "word\n" });
+    searcher.note_change();
+    const again = (try searcher.files(arena, root, query, 10, Stop.after_ms(testing.io, null, 20_000))).?;
+    try testing.expectEqual(2, again.paths.len);
+    // The file finder: fff ranks the paths; another order leaves the ranking to the caller.
+    const best = (try searcher.ranked(arena, "b.txt", 5, Stop.after_ms(testing.io, null, 20_000))).?;
+    try testing.expect(best.len >= 1);
+    try testing.expectEqualStrings("b.txt", best[0]);
+    const empty = (try searcher.ranked(arena, "", 5, Stop.after_ms(testing.io, null, 20_000))).?;
+    try testing.expectEqual(2, empty.len);
+    searcher.set_order(.rg);
+    try testing.expectEqual(null, try searcher.ranked(arena, "b.txt", 5, .{ .io = testing.io }));
+}

@@ -15,6 +15,7 @@ const Index = document_module.Index;
 const codec = @import("../wire/codec.zig");
 const StreamMode = @import("../codemode/stream.zig").Mode;
 const EffortMode = @import("../agent/effort_escalate.zig").Mode;
+const SearchOrder = @import("../search/backends.zig").Order;
 
 pub const Layer = table.Layer;
 pub const Layers = table.Layers;
@@ -628,6 +629,18 @@ comptime {
     for (table.EFFORT_ESCALATE_VALUES) |text| assert(std.meta.stringToEnum(EffortMode, text) != null);
 }
 
+/// The `search` setting as the order of the file search backends.
+pub fn search_order(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!SearchOrder {
+    const merged = try merge(gpa, stack, "search");
+    // merge gives only one of the table's choices, and they are the order's tags.
+    return std.meta.stringToEnum(SearchOrder, plain_string(merged.value.?).?).?;
+}
+
+comptime {
+    assert(table.SEARCH_VALUES.len == std.enums.values(SearchOrder).len);
+    for (table.SEARCH_VALUES) |text| assert(std.meta.stringToEnum(SearchOrder, text) != null);
+}
+
 /// The trust of the working tree that the shared project file comes from.
 pub const Tree = union(enum) {
     untrusted,
@@ -758,7 +771,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         .secret_grants, .policy_grants, .env, .secrets, .roots_file, .codemode_stream, .codemode_preferred => null,
         .effort_escalate => null,
         .session_start, .claim_policy, .checks, .gate, .share_policy, .review_risky, .review_model => null,
-        .review_timeout, .languages, .test_parsers, .auto_download => null,
+        .review_timeout, .languages, .test_parsers, .auto_download, .search => null,
     };
 }
 

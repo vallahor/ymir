@@ -46,6 +46,7 @@ const NoteSources = @import("note_sources.zig").NoteSources;
 const notes_module = @import("../agent/notes.zig");
 const procs_module = @import("../harness/procs.zig");
 const spill_module = @import("../harness/spill.zig");
+const backends = @import("../search/backends.zig");
 const tools_module = @import("../agent/tools.zig");
 const file_undo = @import("../agent/file_undo.zig");
 const guard_module = @import("../sandbox/guard.zig");
@@ -105,6 +106,8 @@ const PENDING_BYTES_MAX = 2 * frame.MESSAGE_BYTES_MAX;
 const CLAUDE_SESSION_KEY = "x-ymir/claude-session";
 /// The grammar store's folder in the global state root (13-state-layout).
 const GRAMMARS_FOLDER = "grammars";
+/// The installed fff versions under the state folder (search/fff.zig `Places.installed`).
+const FFF_FOLDER = "fff";
 /// The instruction files of the system tail, looked for in the launch folder.
 const INSTRUCTION_FILES = [_][]const u8{ "AGENTS.md", "CLAUDE.md" };
 
@@ -538,6 +541,22 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     checks_with_parsers.io = io;
     checks_with_parsers.files = loads.checks_files;
     session_tools.harness.checks = checks_with_parsers;
+    // The backends of grep and find: fff from YMIR_FFF_LIB, the installed version or the one
+    // beside the binary, then rg from PATH.
+    var program_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const program_folder: ?[]const u8 = if (std.process.executableDirPath(io, &program_buffer)) |length| program_buffer[0..length] else |err| folder: {
+        std.log.debug("search: no program folder: {t}", .{err});
+        break :folder null;
+    };
+    try session_tools.harness.search.configure(.{
+        .order = try settings_layers.search_order(arena, &loaded.stack),
+        .path_env = init.environ_map.get("PATH") orelse "",
+        .fff = .{
+            .override = init.environ_map.get("YMIR_FFF_LIB"),
+            .installed = try layout.file(arena, os, FFF_FOLDER),
+            .program = program_folder,
+        },
+    });
     // The agent's tools: the harness and MCP tools, and codemode over them plus scout, lsp and
     // the coordination tools. They outlive the agent (the defer of `models` runs first).
     var session_catalog: SessionCatalog = undefined;
@@ -668,7 +687,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // claude-subscription strategy, else in the claude child. A plugin reload settles the
     // route again at the next turn.
     var backend_agent: claude_module.BackendAgent = .{ .native = models.agent(), .claude = &claude_agent, .registry = &plugins.registry };
-    var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on, .grammars = &session_catalog.store, .catalog = &session_catalog };
+    var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on, .grammars = &session_catalog.store, .catalog = &session_catalog, .search = &session_tools.harness.search };
     // A worker's session events go to its session.db only; its stdout has the end line.
     var discard_buffer: [256]u8 = undefined;
     var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
@@ -696,6 +715,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .shells = session_tools.harness.shells(),
         .gate = gate.user_gate(),
         .undo = &undo,
+        .search = &session_tools.harness.search,
         .state_root = layout.root,
         .approvals = gate.approval_server(),
         .untrusted_root = if (workspace_trust.trusted) null else loads.untrusted_root,
@@ -1154,6 +1174,8 @@ const PolicyFeed = struct {
     grammars: ?*installer.Store = null,
     /// The session's tools: they get the new `codemode_preferred`.
     catalog: ?*SessionCatalog = null,
+    /// grep's and find's backends: they get the new `search` order.
+    search: ?*backends.Searcher = null,
 
     fn sink(feed: *PolicyFeed) agent_module.PolicySink {
         return .{ .context = feed, .swap_fn = swap };
@@ -1166,6 +1188,7 @@ const PolicyFeed = struct {
         const auto_download = try settings_layers.auto_download(scratch.allocator(), stack);
         const preferred = try settings_layers.codemode_preferred(scratch.allocator(), stack);
         const effort = try settings_layers.effort_escalate(scratch.allocator(), stack);
+        const search_order = try settings_layers.search_order(scratch.allocator(), stack);
         var next = try feed.gate.build(stack, mode_written);
         errdefer next.deinit();
         const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
@@ -1178,6 +1201,7 @@ const PolicyFeed = struct {
         feed.models.set_effort_escalate(effort);
         if (feed.grammars) |grammars| grammars.set_auto_download(auto_download);
         if (feed.catalog) |catalog| catalog.set_preferred(preferred);
+        if (feed.search) |searcher| searcher.set_order(search_order);
         if (feed.claude) |claude| {
             claude.set_settings(settings.?);
             claude.set_mode(mode);

@@ -3171,3 +3171,30 @@ test "runner: the backlog methods add, answer, set, list and clear; each change 
     }
     try testing.expectEqualStrings(runner.root, runner.backlog_project());
 }
+
+test "runner: x-ymir/files/find ranks the project's files for a query and checks its params" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, "src/deep");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/main.zig", .data = "" });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/deep/main.zig", .data = "" });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "README.md", .data = "" });
+    var runner = try fixture.open();
+    defer runner.close();
+    // No searcher: the walk lists the files and the server ranks them.
+    const found = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\",\"query\":\"main\",\"limit\":2}}");
+    defer testing.allocator.free(found);
+    try testing.expectEqual(@as(usize, 1), count(found, "\"id\":1,\"result\":{\"paths\":[\"src/main.zig\",\"src/deep/main.zig\"],\"backend\":\"builtin\"}"));
+    const all = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\"}}");
+    defer testing.allocator.free(all);
+    try testing.expectEqual(@as(usize, 1), count(all, "\"paths\":[\"README.md\",\"src/main.zig\",\"src/deep/main.zig\"]"));
+    const bad_limit = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\",\"limit\":0}}");
+    defer testing.allocator.free(bad_limit);
+    try testing.expectEqual(@as(usize, 1), count(bad_limit, "\"path\":\"limit\""));
+    var long: [300]u8 = @splat('a');
+    const long_line = try std.mem.concat(testing.allocator, u8, &.{ "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\",\"query\":\"", &long, "\"}}" });
+    defer testing.allocator.free(long_line);
+    const bad_query = try send(fixture, &runner, long_line);
+    defer testing.allocator.free(bad_query);
+    try testing.expectEqual(@as(usize, 1), count(bad_query, "\"path\":\"query\""));
+}

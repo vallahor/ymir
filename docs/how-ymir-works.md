@@ -330,12 +330,38 @@ message, `[ymir tooling] The code tooling changed; this list replaces the one in
 stores as a session item (`server/src/agent/agent.zig:Native`, `set_tooling_block`). The server has no tree-sitter
 grammar and no language server yet, so the block is empty today.
 
+**Search backends.** grep and find ask a backend for the files to read, then match the lines themselves
+(`server/src/harness/files.zig:grep`, `server/src/harness/files.zig:find`). So each backend gives the same answer
+text. The order is fff, then ripgrep (rg), then the server's own walk; the `search` setting starts it at `rg` or uses
+the walk alone (`server/src/search/backends.zig:Order`).
+
+- fff is a dynamic library with a C ABI that loads at the first search (`server/src/search/fff.zig:load_first`). It
+  is looked for at `YMIR_FFF_LIB`, then the installed version (`<state>/fff/<version>/`, named by `<state>/fff/current`),
+  then beside the server binary. A library that does not load, or whose index does not open, is skipped for the
+  session. fff takes a grep of a plain word with case, under a folder with a plain name; another grep goes to the next
+  backend. After write, edit or bash, the index rescans before its next search.
+- rg runs from PATH as `rg --files` or `rg --files-with-matches`, with hidden files but no hidden folders. A missing
+  rg, or an exit code over 1, goes to the next backend.
+- The walk reads every folder except the hidden ones and `node_modules`, `zig-out`, `target` and `__pycache__`.
+
+fff and rg follow `.gitignore`; the walk does not. The files of fff and rg get the walk's folder rules and order. A
+cancel and the deadline (120 s, `server/src/harness/files.zig:SEARCH_MS_MAX`) stop each backend: fff searches in pages
+of 100 ms, an rg process is killed, the walk checks at each folder (`server/src/search/stop.zig:Stop`).
+
+**File finder.** Clients get the file finder (`@`) from the server with `x-ymir/files/find`
+(`server/src/harness/files.zig:ranked_files`). The backends go in the same order. fff ranks its own paths; for rg and
+the walk the server ranks the list (`server/src/search/rank.zig:best`): the query's characters in order, ASCII case
+aside, a match in the file name, at a word start or next to the last match first.
+
 The tests: `server/src/codemode/codemode_test.zig` "codemode: an unread structured failure stops the next call with an effect; reads still run",
 `server/src/codemode/codemode_test.zig` "codemode stream: reads start while the arguments stream; effects wait; a read after a write runs again",
 `server/src/codemode/file_helpers_test.zig` "file helpers: replace_all kinds keep code, comment or string matches",
 `server/src/codemode/helpers_test.zig` "codemode helpers: the coordination helpers bind through the interface passed in",
-`server/src/scout/scout_test.zig` "scout tool: a result starts with its recall id; recall checks the session and the files" and
-`server/src/agent/agent_test.zig` "agent core: a tooling change sends one notice and keeps the prefix".
+`server/src/scout/scout_test.zig` "scout tool: a result starts with its recall id; recall checks the session and the files",
+`server/src/agent/agent_test.zig` "agent core: a tooling change sends one notice and keeps the prefix",
+`server/src/harness/files.zig` "harness files: grep and find give the walk's answer from fff and from rg",
+`server/src/search/backends.zig` "search backends: a cancel and the deadline end an rg that hangs, and its process ends" and
+`server/src/runner/runner_test.zig` "runner: x-ymir/files/find ranks the project's files for a query and checks its params".
 
 ## 5. Payload and prompt cache
 
