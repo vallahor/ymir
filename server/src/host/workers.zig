@@ -351,7 +351,8 @@ pub fn head_read(h: *Host, index: u32, token: host.Token) void {
     if (index >= h.workers.len) return;
     const project = &h.workers[index];
     if (!project.open or !project.heads.owns(token)) return;
-    project.heads.finish(token);
+    // A read that the stop cancelled moves no review.
+    if (!project.heads.finish(token)) return;
     risk_review.step(&project.scheduler, &project.heads);
     start_pending(h);
 }

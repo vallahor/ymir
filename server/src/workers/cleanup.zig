@@ -217,6 +217,8 @@ const Job = struct {
     cleanup: Cleanup = .none,
     why: []const u8 = "",
     ask_parent: bool = false,
+    /// The host's stop cancelled git: the job has no result.
+    canceled: bool = false,
 };
 
 /// Checks the runs whose cleanup waits, off the scheduler's thread, and removes an approved
@@ -302,6 +304,8 @@ pub const Cleaner = struct {
         std.debug.assert(job.used);
         defer job.* = .{};
         if (job.index >= scheduler.actor.entries.items.len) return;
+        // Not a result of the check: the next sweep, of this host or the next one, checks again.
+        if (job.canceled) return;
         // A decision or a resume came while git ran: look again with the new state.
         if (scheduler.actor.get(job.index).cleanup != job.from) cleaner.kick();
         try scheduler.send(.{ .cleaned = .{ .run = job.index, .from = job.from, .cleanup = job.cleanup, .why = job.why, .ask_parent = job.ask_parent } });
@@ -318,9 +322,15 @@ fn run_job(context: *anyopaque) void {
     const job: *Job = @ptrCast(@alignCast(context));
     job.cleanup = job.from;
     if (job.force) {
-        const outcome = remove(job.io, job.memory, job.root, job.path, job.branch, true) catch |err| {
-            job.why = std.fmt.bufPrint(&job.why_buffer, Why.PENDING ++ "git did not run: {t}", .{err}) catch Why.PENDING ++ "git did not run";
-            return;
+        const outcome = remove(job.io, job.memory, job.root, job.path, job.branch, true) catch |err| switch (err) {
+            error.Canceled => {
+                job.canceled = true;
+                return;
+            },
+            else => {
+                job.why = std.fmt.bufPrint(&job.why_buffer, Why.PENDING ++ "git did not run: {t}", .{err}) catch Why.PENDING ++ "git did not run";
+                return;
+            },
         };
         switch (outcome) {
             .removed => {
@@ -331,9 +341,15 @@ fn run_job(context: *anyopaque) void {
         }
         return;
     }
-    const facts = facts_of(job.io, job.memory, job.root, job.path, job.branch, job.base) catch |err| {
-        job.why = std.fmt.bufPrint(&job.why_buffer, Why.PENDING ++ "git status failed in {s}: {t}", .{ job.path, err }) catch Why.PENDING ++ "git status failed";
-        return;
+    const facts = facts_of(job.io, job.memory, job.root, job.path, job.branch, job.base) catch |err| switch (err) {
+        error.Canceled => {
+            job.canceled = true;
+            return;
+        },
+        else => {
+            job.why = std.fmt.bufPrint(&job.why_buffer, Why.PENDING ++ "git status failed in {s}: {t}", .{ job.path, err }) catch Why.PENDING ++ "git status failed";
+            return;
+        },
     };
     const run: Run = .{ .state = job.state, .wt_path = job.path, .cleanup = job.from, .cleanup_asks = job.asks };
     const step = next(&run, facts);
@@ -341,9 +357,15 @@ fn run_job(context: *anyopaque) void {
     job.why = step.why;
     job.ask_parent = step.ask_parent;
     if (step.cleanup != .approved or facts.dirty) return;
-    const outcome = remove(job.io, job.memory, job.root, job.path, job.branch, false) catch |err| {
-        job.why = std.fmt.bufPrint(&job.why_buffer, Why.PENDING ++ "git did not run: {t}", .{err}) catch Why.PENDING ++ "git did not run";
-        return;
+    const outcome = remove(job.io, job.memory, job.root, job.path, job.branch, false) catch |err| switch (err) {
+        error.Canceled => {
+            job.canceled = true;
+            return;
+        },
+        else => {
+            job.why = std.fmt.bufPrint(&job.why_buffer, Why.PENDING ++ "git did not run: {t}", .{err}) catch Why.PENDING ++ "git did not run";
+            return;
+        },
     };
     switch (outcome) {
         .removed => |branch_deleted| {

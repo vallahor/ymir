@@ -347,6 +347,8 @@ const HeadRead = struct {
     stat_buffer: [STAT_MAX]u8 = undefined,
     stat_len: u32 = 0,
     stat_read: bool = false,
+    /// The host's stop cancelled git: the result is not the head's.
+    canceled: bool = false,
 
     fn checkout(read: *const HeadRead) []const u8 {
         return read.checkout_buffer[0..read.checkout_len];
@@ -398,12 +400,18 @@ pub const HeadReads = struct {
         return token >= reads.token_base and token < reads.token_base + HEAD_READS_MAX;
     }
 
-    /// On the loop thread, after the executor gave `token` back: the result is ready.
-    pub fn finish(reads: *HeadReads, token: Token) void {
+    /// On the loop thread, after the executor gave `token` back: the result is ready. False:
+    /// the host's stop cancelled the read; its result is dropped and the slot is free.
+    pub fn finish(reads: *HeadReads, token: Token) bool {
         assert(reads.owns(token));
         const read = &reads.reads[@intCast(token - reads.token_base)];
         assert(read.state == .running);
+        if (read.canceled) {
+            read.* = .{};
+            return false;
+        }
         read.state = .ready;
+        return true;
     }
 
     /// The head of now of held run `index` for `review`, in `arena`; null while its read runs
@@ -474,6 +482,11 @@ fn head_read_run(context: *anyopaque) void {
     read.head_len = 0;
     read.stat_len = 0;
     read.stat_read = false;
+    read.canceled = false;
+    // `git` keeps a stop's cancelation armed: it is seen here once git ended.
+    defer read.io.checkCancel() catch |err| switch (err) {
+        error.Canceled => read.canceled = true,
+    };
     var arena_state: std.heap.ArenaAllocator = .init(read.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -516,6 +529,11 @@ pub fn git(
         .timeout = timeout.toDeadline(io),
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => {
+            // Keep the request: the task's next cancelation point sees it too.
+            io.recancel();
+            return null;
+        },
         else => return null,
     };
     return if (result.term.success()) result.stdout else null;
@@ -1036,7 +1054,8 @@ const HoldExecutor = struct {
     fn run_all(hold: *HoldExecutor, head_reads: *HeadReads) void {
         for (hold.jobs[0..hold.count]) |job| {
             job.run(job.context);
-            head_reads.finish(job.token);
+            // No stop cancels these reads.
+            assert(head_reads.finish(job.token));
         }
         hold.count = 0;
     }

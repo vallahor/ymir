@@ -82,6 +82,8 @@ const Job = struct {
     notice: []const u8 = "",
     /// Null until the job ends; its texts live in the job's buffers.
     outcome: ?actor_module.Prepared = null,
+    /// The host's stop cancelled git: the job has no outcome.
+    canceled: bool = false,
 
     fn id(job: *const Job) []const u8 {
         return job.id_buffer[0..job.id_len];
@@ -171,7 +173,13 @@ pub const Prep = struct {
         const job = &prep.jobs[@intCast(token - prep.token_base)];
         std.debug.assert(job.used);
         defer job.* = .{};
-        // `run_job` sets the outcome on every path.
+        if (job.canceled) {
+            // Not the run's failure: it stays queued with no tree and waits for a job again.
+            // After the host's stop, the next host prepares it.
+            prep.wait(job.index);
+            return;
+        }
+        // `run_job` sets the outcome on every other path.
         try scheduler.send(.{ .prepared = .{ .run = job.index, .outcome = job.outcome.? } });
         prep.retry(scheduler);
     }
@@ -230,9 +238,15 @@ fn run_job(context: *anyopaque) void {
         .stdout_limit = .limited(OUTPUT_MAX),
         .stderr_limit = .limited(OUTPUT_MAX),
         .timeout = git_deadline(job.io),
-    }) catch |err| {
-        job.outcome = .{ .failed = std.fmt.bufPrint(&job.error_buffer, "git did not run: {t}", .{err}) catch "git did not run" };
-        return;
+    }) catch |err| switch (err) {
+        error.Canceled => {
+            job.canceled = true;
+            return;
+        },
+        else => {
+            job.outcome = .{ .failed = std.fmt.bufPrint(&job.error_buffer, "git did not run: {t}", .{err}) catch "git did not run" };
+            return;
+        },
     };
     if (result.term.success()) {
         include_copy(job);
@@ -517,6 +531,36 @@ const NoRunners = struct {
     fn kill(_: *anyopaque, _: *const Run) void {}
 };
 
+/// Runs each job in a task whose cancelation came before the job started, as the host's stop
+/// cancels a running pool job, and keeps its token for the test to finish.
+const CancelExecutor = struct {
+    tokens: [PREP_MAX]Token = undefined,
+    count: usize = 0,
+
+    fn executor(cancel_executor: *CancelExecutor) Executor {
+        return .{ .context = cancel_executor, .submit_fn = submit };
+    }
+
+    fn submit(context: *anyopaque, job: pool_module.Job) error{ QueueFull, Stopping }!void {
+        const self: *CancelExecutor = @ptrCast(@alignCast(context));
+        if (self.count >= self.tokens.len) return error.QueueFull;
+        var task = testing.io.concurrent(run_canceled, .{job}) catch return error.QueueFull;
+        task.cancel(testing.io);
+        self.tokens[self.count] = job.token;
+        self.count += 1;
+    }
+
+    fn run_canceled(job: pool_module.Job) void {
+        // Never set: only the cancelation ends the wait.
+        var never: Io.Event = .unset;
+        never.wait(testing.io) catch |err| switch (err) {
+            // Armed again: the job's next cancelation point sees the stop.
+            error.Canceled => testing.io.recancel(),
+        };
+        job.run(job.context);
+    }
+};
+
 fn git(io: Io, cwd: []const u8, args: []const []const u8) !void {
     var argv: [16][]const u8 = undefined;
     argv[0] = "git";
@@ -629,4 +673,37 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     prep.retry(&scheduler);
     try prep.finish(&scheduler, inline_executor.tokens[3]);
     try testing.expectEqual(run_module.State.running, scheduler.actor.get(c).state);
+}
+
+test "workers prep: a stop that cancels git worktree add keeps the run queued with no failure" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    try git(io, root, &.{ "init", "-q" });
+    try git(io, root, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init" });
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var cancel_executor: CancelExecutor = .{};
+    var prep: Prep = try .init(testing.allocator, io, cancel_executor.executor(), root, "", 500);
+    defer prep.deinit();
+    var context: u8 = 0;
+    var scheduler: Scheduler = .init(testing.allocator, t.db, fake_clock.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .preparer = prep.preparer(),
+    });
+    defer scheduler.deinit();
+
+    const a = try scheduler.start(try owned("yw_a"));
+    try testing.expectEqual(@as(usize, 1), cancel_executor.count);
+    try prep.finish(&scheduler, cancel_executor.tokens[0]);
+    // Not a failure of the run: it stays queued with no tree, and the next host prepares it.
+    const run = scheduler.actor.get(a);
+    try testing.expectEqual(run_module.State.queued, run.state);
+    try testing.expectEqualStrings("", run.@"error");
+    try testing.expectEqualStrings("", run.wt_path);
+    try testing.expectEqual(@as(usize, 1), prep.waiting.items.len);
 }
