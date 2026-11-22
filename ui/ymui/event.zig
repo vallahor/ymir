@@ -129,6 +129,12 @@ pub const Compose = struct {
     cursor: u32 = 0,
 };
 
+/// A file dropped on the window: its path, at a point of the window.
+pub const Drop = struct {
+    path: Span,
+    position: Point,
+};
+
 /// A size in the renderer's unit.
 pub const Size = struct { width: f32, height: f32 };
 
@@ -139,6 +145,7 @@ pub const Data = union(enum) {
     wheel: Wheel,
     paste: Paste,
     compose: Compose,
+    drop: Drop,
     resize: Size,
     focus_gained,
     focus_lost,
@@ -189,7 +196,11 @@ pub const EventList = struct {
     }
 
     /// Copy text into the list; the span names it in later events.
-    pub fn append_text(list: *EventList, gpa: std.mem.Allocator, text_bytes: []const u8) Error!Span {
+    pub fn append_text(
+        list: *EventList,
+        gpa: std.mem.Allocator,
+        text_bytes: []const u8,
+    ) Error!Span {
         if (text_bytes.len > bytes_max - list.bytes.items.len) return error.EventTextFull;
         const start: u32 = @intCast(list.bytes.items.len);
         try list.bytes.appendSlice(gpa, text_bytes);
@@ -203,7 +214,11 @@ pub const EventList = struct {
 
     /// One line for a person (the event inspector, test goldens), for example `key ctrl+a`,
     /// `key 'é'`, `mouse left press 3,4 x2` or `paste "abc"`.
-    pub fn describe(list: *const EventList, index: u32, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub fn describe(
+        list: *const EventList,
+        index: u32,
+        w: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
         const item = list.events.items[index];
         switch (item.data) {
             .key => |key| {
@@ -214,12 +229,19 @@ pub const EventList = struct {
                     else => try w.writeAll(@tagName(key.code)),
                 }
                 if (key.action == .repeat) try w.writeAll(" repeat");
-                if (key.text.len > 0) try w.print(" text={f}", .{std.json.fmt(list.text(key.text), .{})});
+                if (key.text.len > 0) {
+                    try w.print(" text={f}", .{std.json.fmt(list.text(key.text), .{})});
+                }
             },
             .mouse => |mouse| {
                 try w.writeAll("mouse ");
                 try write_mods(w, mouse.mods);
-                try w.print("{t} {t} {d},{d}", .{ mouse.button, mouse.action, mouse.position.x, mouse.position.y });
+                try w.print("{t} {t} {d},{d}", .{
+                    mouse.button,
+                    mouse.action,
+                    mouse.position.x,
+                    mouse.position.y,
+                });
                 if (mouse.clicks > 1) try w.print(" x{d}", .{mouse.clicks});
             },
             .motion => |motion| {
@@ -231,7 +253,12 @@ pub const EventList = struct {
             .wheel => |wheel| {
                 try w.writeAll("wheel ");
                 try write_mods(w, wheel.mods);
-                try w.print("{d},{d} by {d},{d}", .{ wheel.position.x, wheel.position.y, wheel.delta.x, wheel.delta.y });
+                try w.print("{d},{d} by {d},{d}", .{
+                    wheel.position.x,
+                    wheel.position.y,
+                    wheel.delta.x,
+                    wheel.delta.y,
+                });
             },
             .paste => |paste| {
                 try w.print("paste {f}", .{std.json.fmt(list.text(paste.text), .{})});
@@ -241,6 +268,11 @@ pub const EventList = struct {
                 "compose {f} at {d}",
                 .{ std.json.fmt(list.text(compose.text), .{}), compose.cursor },
             ),
+            .drop => |drop| try w.print("drop {f} at {d},{d}", .{
+                std.json.fmt(list.text(drop.path), .{}),
+                drop.position.x,
+                drop.position.y,
+            }),
             .resize => |size| try w.print("resize {d}x{d}", .{ size.width, size.height }),
             .focus_gained => try w.writeAll("focus_gained"),
             .focus_lost => try w.writeAll("focus_lost"),
@@ -264,12 +296,24 @@ test "the event list keeps text by span and describes each event" {
     defer list.deinit(gpa);
 
     const text_span = try list.append_text(gpa, "A");
-    try list.append(gpa, .{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{ .shift = true }, .text = text_span } });
+    try list.append(gpa, .{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'a',
+        .mods = .{ .shift = true },
+        .text = text_span,
+    } });
     try list.append(gpa, .{ .key = .{ .code = .up, .mods = .{ .ctrl = true } } });
-    try list.append(gpa, .{ .mouse = .{ .button = .left, .action = .press, .position = .{ .x = 3, .y = 4 }, .clicks = 2 } });
+    try list.append(gpa, .{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = 3, .y = 4 },
+        .clicks = 2,
+    } });
     const paste_span = try list.append_text(gpa, "a\nb");
     try list.append(gpa, .{ .paste = .{ .text = paste_span } });
     try list.append(gpa, .focus_lost);
+    const drop_span = try list.append_text(gpa, "a.png");
+    try list.append(gpa, .{ .drop = .{ .path = drop_span, .position = .{ .x = 5, .y = 6 } } });
 
     var buffer: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
@@ -278,7 +322,8 @@ test "the event list keeps text by span and describes each event" {
         try w.writeByte('|');
     }
     try testing.expectEqualStrings(
-        "key shift+'a' text=\"A\"|key ctrl+up|mouse left press 3,4 x2|paste \"a\\nb\"|focus_lost|",
+        "key shift+'a' text=\"A\"|key ctrl+up|mouse left press 3,4 x2|" ++
+            "paste \"a\\nb\"|focus_lost|drop \"a.png\" at 5,6|",
         w.buffered(),
     );
 

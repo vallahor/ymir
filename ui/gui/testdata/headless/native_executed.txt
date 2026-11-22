@@ -1,0 +1,28 @@
+# A native codemode run (P854 step 4): its result details keep the executed structure; the expanded row toggles
+# between it and the model's script. The details come as the native engine writes them (src/native_eval/executed.odin).
+include lib/start_turn.txt
+density 1
+size 1400 1200
+call start_turn "show the executed structure"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"nat1","name":"codemode","arguments":{"code":"local a = tools.read{path=\"a.odin\"}\nlocal b = tools.read{path=\"b.odin\"}\ntext(a, b)\ntools.edit{path=\"a.odin\", oldText=\"x\", newText=\"y\"}"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"nat1","toolName":"codemode","args":{"code":"local a = tools.read{path=\"a.odin\"}\nlocal b = tools.read{path=\"b.odin\"}\ntext(a, b)\ntools.edit{path=\"a.odin\", oldText=\"x\", newText=\"y\"}"}}
+agent {"type":"tool_execution_end","toolCallId":"nat1","toolName":"codemode","result":{"content":[{"type":"text","text":"done"}],"details":{"engine":"native","executed":"-- executed structure (native engine): the statements as they ran, a blank line between groups\n-- a group: the statements whose calls started between two waits for a result (approximate start times)\n-- parallel: read a.odin, read b.odin\nlocal a = tools.read{path=\"a.odin\"}\nlocal b = tools.read{path=\"b.odin\"}\ntext(a, b)\n\ntools.edit{path=\"a.odin\", oldText=\"x\", newText=\"y\"}\n","calls":3}},"isError":false}
+call end_turn
+click "1 tools"
+click "local a = tools.read"
+# the script, as the model wrote it
+wait "=Show as executed"
+expect "=text"
+expect-not "parallel:"
+dump "Show as executed"
+click "=Show as executed"
+# the executed structure: plain top-level Lua, a parallel comment before the group of the two reads
+wait "=Show the script"
+expect "parallel: read a.odin, read b.odin"
+expect "approximate"
+expect-not "await"
+dump "parallel"
+click "=Show the script"
+wait "=Show as executed"
+expect-not "parallel:"

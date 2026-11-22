@@ -1,0 +1,15 @@
+# Ctrl+` opens a terminal with the focus: typed text and Enter reach the shell, its output is drawn.
+size 1400 900
+wait "Main"
+key ctrl+`
+wait "=Terminal 1"
+wait "ymir$" 10000
+type "echo h''i"
+key enter
+wait "=hi" 10000
+type "printf 'a\\tb'"
+key ctrl+c
+type "echo af''ter"
+key enter
+wait "=after" 10000
+quit

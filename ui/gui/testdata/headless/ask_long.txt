@@ -1,0 +1,33 @@
+# A question longer than the card: the question scrolls in its own box (fades at the cut edges), long option labels
+# and descriptions wrap instead of being cut, and a short window still shows the options and the buttons.
+# ask_user's questions (agent/ymir.ts): one select request whose title carries them; ymir shows a card above the composer
+# (digits pick, a radio moves on by itself, Enter never skips an unanswered question, an "Other" row takes the user's
+# own answer, the composer stays as it is) and answers once with every answer. Then the "Asked" row: question · answer, expanded Q and A.
+size 1400 900
+wait "Send a prompt to start"
+type "go"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t1", "name": "ask_user", "arguments": {"questions": [{"question": "Which database?"}]}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t1", "toolName": "ask_user", "args": {"questions": [{"question": "Which **database** should the service use?"}, {"question": "Which features go in the first release?"}]}}
+# past the typing guard of "go"
+advance 1700
+agent {"type": "extension_ui_request", "id": "q1", "method": "select", "options": [], "title": "ymir.ask_user {\"questions\": [{\"question\": \"Which **database** should the service use? We need to think about concurrency, backups, migrations, the hosting provider limits and how the team already works with SQL in other services. We need to think about concurrency, backups, migrations, the hosting provider limits and how the team already works with SQL in other services. We need to think about concurrency, backups, migrations, the hosting provider limits and how the team already works with SQL in other services. We need to think about concurrency, backups, migrations, the hosting provider limits and how the team already works with SQL in other services. We need to think about concurrency, backups, migrations, the hosting provider limits and how the team already works with SQL in other services. We need to think about concurrency, backups, migrations, the hosting provider limits and how the team already works with SQL in other services.\", \"header\": \"Database\", \"options\": [{\"label\": \"Postgres with a very long label that keeps going past the width of the card so it has to wrap onto another line\", \"description\": \"Relational, runs as a separate server; best for many writers and JSON queries. Relational, runs as a separate server; best for many writers and JSON queries. Relational, runs as a separate server; best for many writers and JSON queries. \"}, {\"label\": \"SQLite\", \"description\": \"One file next to the app, nothing to run.\"}, {\"label\": \"MySQL\"}]}]}"}
+wait "Database"
+expect "Postgres with a very long"
+size 900 600
+wait 300
+wheel "Which" -3
+wait 400
+expect "Postgres with a very long"
+expect "=Select"
+# SQLite is below the cut here: the arrows bring it into view
+expect-not "SQLite"
+key down
+key down
+expect "SQLite"
+key enter
+agent-expect extension_ui_response 3000 "[1]"
+quit

@@ -1,0 +1,38 @@
+# Settings → Models → Tools: the global tools mode (all tools, or codemode only) and a row per configured model (the
+# session's on screen here) with its own mode or the default; another model of the list gets a row with the other mode.
+size 1400 1200
+wait "Send a prompt to start"
+agent {"type":"response","command":"get_available_models","success":true,"data":{"models":[{"provider":"zai","id":"glm-5","name":"GLM 5","contextWindow":200000},{"provider":"openai-chatgpt","id":"gpt-6","name":"GPT 6","contextWindow":400000}]}}
+fake-model zai glm-5
+settle
+click "<Oct_Gear>"
+click "=Models"
+wait "=Tools"
+# The explicit model-price section adds content above Tools. Scroll its controls into view.
+wheel "=Tools" -5
+settle
+expect "=Tools for GLM 5 · zai"
+expect "=Default · All"
+expect "=Tools for another model"
+# the global mode: codemode only; the model's default follows it
+click "=Codemode only" #1
+settle
+expect "=Default · Codemode"
+# the model's own row: all tools (↺ removes it)
+click "=All" #1
+settle
+# another model: a row with the other mode (all tools under a global codemode)
+click "=Pick a model"
+wait "GPT 6 · openai-chatgpt"
+click "GPT 6 · openai-chatgpt"
+settle
+wait "=Tools for GPT 6 · openai-chatgpt"
+expect "=Tools for GLM 5 · zai"
+shot build/headless-shots/settings_tools_mode.png 480 735 400 420 scale 1
+# a narrow column: the rows put the controls under their titles, each segment keeps its label whole
+size 700 1200
+settle
+expect "=Default · Codemode"
+expect "=Codemode only"
+shot build/headless-shots/settings_tools_mode_narrow.png 280 735 400 420 scale 1
+quit

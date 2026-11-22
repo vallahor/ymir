@@ -1,0 +1,15 @@
+# Hiding and showing the side panels from their header buttons (a toggle inside the layout once crashed the frame).
+size 1400 900
+wait "Send a prompt to start"
+click "<Panel_Right>"
+wait 300
+expect-not "=Diff"
+click "<Panel_Right>"
+wait 300
+expect "=Diff"
+click "<Panel_Left>"
+wait 300
+click "<Panel_Left>"
+wait 300
+expect "Search"
+quit

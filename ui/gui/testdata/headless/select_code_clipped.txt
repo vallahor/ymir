@@ -1,0 +1,24 @@
+# A streamed answer with code blocks: the language as a file icon, Copy / Wrap on hover only, Copy → "Copied", Wrap
+# re-lays the block out; a long line scrolls sideways when the block does not wrap.
+include lib/start_turn.txt
+# the Changes panel off: its file headers have Copy buttons of their own
+wait "Send a prompt to start"
+key cmd+d
+wait-gone "=Changes"
+call start_turn "show code"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Use `greet` from [the docs](https://example.com):\n\n```python\ndef greet(name):\n    print(\"hello\", name)\n```\n"}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"\nAnd a long one:\n\n```zork\nzork_text_that_is_long_too = one + two + three + four + five + six + seven + eight + nine + ten + eleven + twelve\n```\n\n```python\nthis_is_a_very_long_line_of_code_that_does_not_fit = one + two + three + four + five + six + seven + eight + nine + ten + \"LASTWORD\"\n```\n"}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Use `greet` from [the docs](https://example.com):\n\n```python\ndef greet(name):\n    print(\"hello\", name)\n```\n\nAnd a long one:\n\n```zork\nzork_text_that_is_long_too = one + two + three + four + five + six + seven + eight + nine + ten + eleven + twelve\n```\n\n```python\nthis_is_a_very_long_line_of_code_that_does_not_fit = one + two + three + four + five + six + seven + eight + nine + ten + \"LASTWORD\"\n```\n"}],"timestamp":1761700001000}}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+expect "print"
+expect "zork"
+expect-not "<Copy>"
+expect-not "LASTWORD"
+# Drag beyond the viewport: hidden LASTWORD must not be selected.
+drag 491 422 1700 422
+key cmd+c
+expect-clip "this_is_a_very_long_line_of_code_that_does_not_fit = one"
+# Horizontal drag-autoscroll can move the exact endpoint, but must not reach hidden text.
+expect-not-clip "LASTWORD"

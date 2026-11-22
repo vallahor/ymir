@@ -1,0 +1,10 @@
+# The launch's session is lazy: agent-start starts it before its first prompt, so the sidebar lists it; the agent gets
+# no command.
+size 1400 900
+wait "Send a prompt to start"
+wait "=Sessions"
+expect-not "s_headless_1"
+agent-start
+wait "s_headless_1"
+agent-expect-not prompt
+quit

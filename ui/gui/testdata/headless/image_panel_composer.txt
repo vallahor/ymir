@@ -1,0 +1,29 @@
+# A right click on an image chip in the composer, or on a queued message's image chip, opens it in the panel (asked:
+# "which image is this?" before sending). The composer shows no images, so its menu has only the panel.
+size 1400 900
+wait "Send a prompt to start"
+type "see "
+drop testdata/headless/dot.png
+wait "dot.png"
+rclick "dot.png"
+wait "Open in panel"
+expect-not "Show in chat"
+click "Open in panel"
+wait "Fit"
+expect "=Image"
+# Target the leading text at x277–300, not the image chip that starts at x309.
+rclick "see" x=285
+wait "Select All"
+expect-not "Open in panel"
+key escape
+# a right click leaves the caret where it is (asked: it jumped to the chip): typing goes on at the end
+type " end"
+rclick "dot.png"
+wait "Open in panel"
+key escape
+rclick "see" x=285
+wait "Select All"
+key escape
+type "!"
+wait "end!"
+quit

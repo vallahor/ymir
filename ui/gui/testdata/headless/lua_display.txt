@@ -1,0 +1,33 @@
+# Normal tool input path, real Lua grammar. Runtime-repaired escapes format without changing Copy.
+include lib/start_turn.txt
+# Fix density and leave room for the entire expanded formatted block.
+density 1
+size 1400 1200
+call start_turn "show the Lua input"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"lua1","name":"codemode","arguments":{"code":"local display_sample={first=1,second=2};if display_sample.first then text(display_sample.first);text(display_sample.second) else text('not ready') end;for i=1,2 do text(i) end;local pattern=\"close\\(&.*db\";text(pattern)"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"lua1","toolName":"codemode","args":{"code":"local display_sample={first=1,second=2};if display_sample.first then text(display_sample.first);text(display_sample.second) else text('not ready') end;for i=1,2 do text(i) end;local pattern=\"close\\(&.*db\";text(pattern)"}}
+agent {"type":"tool_execution_end","toolCallId":"lua1","toolName":"codemode","result":{"content":[{"type":"text","text":"done"}]},"isError":false}
+call end_turn
+click "1 tools"
+click "local display_sample"
+wait "=second"
+expect "=first"
+# Identifier highlighting can expose second before the formatting answer arrives.
+wait "=for"
+expect "=for"
+expect "=text"
+expect-indent "local" 1 "first" 1 8
+expect-indent "if" 1 "text" 1 8
+move "=first"
+click "<Copy>"
+expect-clip "=local display_sample={first=1,second=2};if display_sample.first then text(display_sample.first);text(display_sample.second) else text('not ready') end;for i=1,2 do text(i) end;local pattern=\"close\\(&.*db\";text(pattern)"
+expect-not-clip "first = 1"
+density 1
+expect "=first"
+dump "for"
+shot build/headless-shots/lua_display.png 260 0 900 1000
+density 2
+wait "=for"
+expect-indent "if" 1 "text" 1 8
+shot build/headless-shots/lua_display_density_2.png 520 0 1800 2000

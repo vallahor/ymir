@@ -1,0 +1,23 @@
+# Settings → Appearance → Spacing (docs/spacing.md): the slider scales every gap, each gap has its own stepper,
+# ↺ puts it back.
+wait "Send a prompt to start"
+click "<Oct_Gear>"
+click "=Appearance"
+wait "Reduce motion"
+# Theme controls extend Appearance before the font and spacing controls.
+wheel "Reduce motion" -28
+wait "=Spacing"
+expect "=100%"
+expect "Between tool rows"
+expect "Sidebar worker rows"
+expect "=24 px"
+shot build/headless-shots/spacing-spacing.png
+# the slider: the knob dragged to the track's left end = the minimum; ↺ brings 100% back
+drag "=100%" x=562 "=100%" x=470
+expect "=25%"
+click "<Rotate_Ccw>"
+expect "=100%"
+# The first visible + is Code font size; the second is Above a sent message (8 px).
+# Target the drawn plus glyph, not a fixed x inside the value label.
+click "=+" #2
+expect "=9 px"

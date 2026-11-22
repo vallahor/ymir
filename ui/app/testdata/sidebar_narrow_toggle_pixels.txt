@@ -9,7 +9,7 @@ text 657,9 8x16 role=ui color=muted "◧" icon=panel_left
 text 679,9 8x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 696x166
 rectangle 2,32 696x166 color=surface radius=round tag=center_card
-text 14,34 96x16 role=ui color=muted "No items yet"
+text 14,34 176x16 role=ui color=muted "Send a prompt to start"
 scissor_start 2,152 696x20
 rectangle 2,152 696x20 color=surface radius=none tag=prompt
 border 2,152 696x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt

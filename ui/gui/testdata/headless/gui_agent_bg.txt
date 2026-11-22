@@ -1,0 +1,17 @@
+# agent-bg reaches a session off screen: its lines land while another session is open and draw when it opens again.
+size 1400 900
+wait "Send a prompt to start"
+agent-start
+wait "s_headless_1"
+key tab
+key n
+wait "s_headless_2"
+agent-bg headless_1 {"type":"agent_start"}
+agent-bg headless_1 {"type":"message_start","message":{"role":"assistant","content":[]}}
+agent-bg headless_1 {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Off screen reply."}],"stopReason":"stop"}}
+agent-bg headless_1 {"type":"agent_end"}
+agent-bg headless_1 {"type":"agent_settled"}
+expect-not "Off screen reply."
+click "s_headless_1"
+wait "Off screen reply."
+quit

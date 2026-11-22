@@ -1,0 +1,16 @@
+# A tooltip hides when its button is clicked with the pointer still on it (it would cover the menu it opened), and
+# shows again once the pointer left and came back.
+size 1400 900
+wait "alpha two"
+click "alpha two"
+wait "<Ellipsis>" 5000
+move "<Ellipsis>"
+wait "Session actions" 3000
+click "<Ellipsis>"
+wait "Copy session id" 3000
+expect-not "Session actions"
+key escape
+wait-gone "Copy session id"
+move 700 400
+move "<Ellipsis>"
+wait "Session actions" 3000
