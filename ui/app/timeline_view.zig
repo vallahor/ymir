@@ -1587,11 +1587,12 @@ fn draw_grid(view: *View, ctx: *Context, row: RowView, first: u32, end: u32, dif
         .direction = .column,
         .width = .{ .fixed = grid.total },
         .height = .{ .fixed = height },
+        .fill = .surface,
         .border = .thin,
         .radius = .round,
     });
     card.layout.padding = .{};
-    try ctx.open(try ctx.make_id(@src(), .{ .number = first }), card, .{ .border = .thin, .border_color = .border, .radius = .round });
+    try ctx.open(try ctx.make_id(@src(), .{ .number = first }), card, .{ .color = .surface, .border = .thin, .border_color = .border, .radius = .round });
     var x: f32 = 0;
     for (grid.widths[0 .. columns - 1], 0..) |column, i| {
         x += column;
@@ -1898,7 +1899,7 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, diff: ?*DiffV
                         .align_y = .center,
                         .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
                         .gap = if (file) .file_icon_gap else .none,
-                        .fill = if (file) .raised else .none,
+                        .fill = if (file and ctx.metrics.unit == .cell) .raised else .none,
                         .radius = .round,
                     });
                     if (file) try file_badge(ctx, @src(), subject);
@@ -2033,6 +2034,31 @@ fn icon_label(ctx: *Context, src: std.lang.SourceLocation, icon: ymui.command.Ic
     _ = try ymui.label(ctx, src, icon.glyph(), .{ .icon = icon, .color = .muted, .wrap = .none });
 }
 
+/// The fill and outline share a box. Neither changes the line's advance or the icon inset.
+fn chip_begin(ctx: *Context, count: u32, file: bool) Error!ymui.Id {
+    const pixels = ctx.metrics.unit == .pixel;
+    const options: ymui.element.BoxOptions = .{
+        .key = .{ .number = count },
+        .fill = if (pixels and !file) .text else .raised,
+        .radius = if (pixels) .chip else .round,
+        .border = if (pixels and file) .thin else .none,
+        .align_y = .center,
+        .height = .{ .fixed = if (pixels) ctx.metrics.chat.body_line else ctx.metrics.line },
+    };
+    const id = try ctx.make_id(@src(), options.key);
+    var decl = ymui.element.box_declaration(ctx, options);
+    decl.layout.padding = .{};
+    try ctx.open(id, decl, .{
+        .color = options.fill,
+        .radius = options.radius,
+        .border = options.border,
+        .border_color = options.border_color,
+        .paint_inset_y = if (pixels) rich.CHIP_INSET_Y * rich_scale(ctx) else 0,
+        .fill_alpha_max = if (pixels and !file) rich.CODE_FILL_ALPHA else 255,
+    });
+    return id;
+}
+
 /// The inline parts of a markdown line in `[from, to)` (a piece of its wrap) as labels side by
 /// side: code in mono, bold text in bold, a link underlined with its target.
 fn draw_inline(ctx: *Context, diff: ?*DiffView, bytes: []const u8, from: u32, to: u32) Error!void {
@@ -2070,15 +2096,8 @@ fn draw_inline(ctx: *Context, diff: ?*DiffView, bytes: []const u8, from: u32, to
                 continue;
             },
             .code, .path => {
-                const pitch = if (ctx.metrics.unit == .pixel) ctx.metrics.chat.body_line else ctx.metrics.line;
-                const chip = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = count },
-                    .fill = .raised,
-                    .radius = .round,
-                    .align_y = .center,
-                    .height = .{ .fixed = pitch },
-                });
                 const file = span.kind == .path and span.start >= from and span_end <= to;
+                const chip = try chip_begin(ctx, count, file);
                 const pixels = ctx.metrics.unit == .pixel;
                 const pad: f32 = if (file) rich.FILE_PAD else rich.CODE_PAD;
                 if (pixels) try horizontal_gap(ctx, @src(), pad * rich_scale(ctx));

@@ -934,7 +934,11 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
     const kind: Command.Kind = switch (source.command_type) {
         .none => return null,
         .rectangle => .{ .rectangle = .{
-            .color = theme.rgba(data.color),
+            .color = color: {
+                var fill = theme.rgba(data.color);
+                fill.a = @min(fill.a, data.fill_alpha_max);
+                break :color fill;
+            },
             .radius = render.rectangle.corner_radius.top_left,
             .square_bottom = render.rectangle.corner_radius.top_left >
                 render.rectangle.corner_radius.bottom_left,
@@ -965,7 +969,12 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
         .overlay_color_end => .overlay_end,
         .custom => .{ .custom = .{ .color = rgba(render.custom.background_color) } },
     };
-    const box = source.bounding_box;
+    var box = source.bounding_box;
+    if (kind == .rectangle or kind == .border) {
+        const inset = @min(data.paint_inset_y, box.height / 2);
+        box.y += inset;
+        box.height -= 2 * inset;
+    }
     return .{
         .box = .{ .x = box.x, .y = box.y, .width = box.width, .height = box.height },
         .z = source.z_index,
