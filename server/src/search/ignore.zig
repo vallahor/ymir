@@ -1,0 +1,465 @@
+//! The `.gitignore` rules of the server's walk (harness/files.zig), so the walk keeps the files
+//! that fff and rg keep. The forms: `#` comments, `!` negation, a trailing `/` for folders only,
+//! a `/` at the start or in the middle anchors the pattern at the folder of its file, `*` and
+//! `?` inside one path part, `**` across parts, `[...]` classes and `\` escapes. A `.gitignore`
+//! applies below its folder; a deeper file wins over a higher one, a later line over an earlier
+//! one. `.git/info/exclude` of the walk's top folder applies under every `.gitignore`.
+//!
+//! Bounded: at most IGNORE_FILES_MAX files a walk, FILE_BYTES_MAX bytes and LINES_MAX lines a
+//! file, PATTERN_BYTES_MAX bytes a pattern. A longer pattern is left out, the lines and files
+//! after their limit are not read, and a larger file is not read.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+/// The ignore files one walk reads at most.
+pub const IGNORE_FILES_MAX: u32 = 1_000;
+/// The largest ignore file read.
+pub const FILE_BYTES_MAX: usize = 1 << 20;
+/// The lines of one ignore file read at most.
+pub const LINES_MAX: u32 = 10_000;
+/// The longest pattern kept.
+pub const PATTERN_BYTES_MAX: usize = 1_024;
+/// The largest `.git` file and `commondir` file read.
+const GIT_LINK_BYTES_MAX: usize = 4_096;
+
+pub const FILE_NAME = ".gitignore";
+
+pub const Rule = struct {
+    /// The pattern without its `!`, its leading `/` and its trailing `/`.
+    glob: []const u8,
+    negate: bool,
+    folder_only: bool,
+    /// Matched against the path from the rule's folder; else against the path's last part.
+    anchored: bool,
+};
+
+/// One line of an ignore file as a rule; null: a blank line, a comment, or a pattern past
+/// PATTERN_BYTES_MAX.
+pub fn parse_line(raw: []const u8) ?Rule {
+    var line = raw;
+    if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+    // Trailing spaces go, unless a `\` escapes the last one.
+    while (line.len > 0 and line[line.len - 1] == ' ') {
+        if (line.len >= 2 and line[line.len - 2] == '\\') break;
+        line = line[0 .. line.len - 1];
+    }
+    if (line.len == 0 or line[0] == '#') return null;
+    var negate = false;
+    if (line[0] == '!') {
+        negate = true;
+        line = line[1..];
+    } else if (line.len >= 2 and line[0] == '\\' and (line[1] == '!' or line[1] == '#')) {
+        line = line[1..];
+    }
+    var folder_only = false;
+    if (line.len > 0 and line[line.len - 1] == '/') {
+        folder_only = true;
+        line = line[0 .. line.len - 1];
+    }
+    const anchored = std.mem.findScalar(u8, line, '/') != null;
+    if (anchored and line[0] == '/') line = line[1..];
+    if (line.len == 0 or line.len > PATTERN_BYTES_MAX) return null;
+    return .{ .glob = line, .negate = negate, .folder_only = folder_only, .anchored = anchored };
+}
+
+/// `rule` decides `path` (from the rule's folder, `/` separators; `folder`: a folder).
+pub fn rule_matches(rule: Rule, path: []const u8, folder: bool) bool {
+    assert(path.len > 0);
+    if (rule.folder_only and !folder) return false;
+    if (rule.anchored) return path_match(rule.glob, path);
+    const name = if (std.mem.findScalarLast(u8, path, '/')) |at| path[at + 1 ..] else path;
+    return part_match(rule.glob, name);
+}
+
+/// The end of the part of `text` that starts at `start`: the next `/` or the text's end.
+fn part_end(text: []const u8, start: usize) usize {
+    return if (std.mem.findScalarPos(u8, text, start, '/')) |at| at else text.len;
+}
+
+/// `glob` against `path`, part by part: a `**` part is any count of parts (also none); a final
+/// `**` needs one part at least. One backtrack point: the last `**`.
+fn path_match(glob: []const u8, path: []const u8) bool {
+    // A position at `len + 1` is past the last part.
+    var g: usize = 0;
+    var p: usize = 0;
+    var star_g: ?usize = null;
+    var star_p: usize = 0;
+    const steps_max = (glob.len + 2) * (path.len + 2);
+    var steps: usize = 0;
+    while (steps < steps_max) : (steps += 1) {
+        if (g <= glob.len) {
+            const g_end = part_end(glob, g);
+            const part = glob[g..g_end];
+            if (std.mem.eql(u8, part, "**")) {
+                if (g_end == glob.len) return p <= path.len;
+                g = g_end + 1;
+                star_g = g;
+                star_p = p;
+                continue;
+            }
+            if (p <= path.len) {
+                const p_end = part_end(path, p);
+                if (part_match(part, path[p..p_end])) {
+                    g = g_end + 1;
+                    p = p_end + 1;
+                    continue;
+                }
+            }
+        } else if (p > path.len) return true;
+        const at = star_g orelse return false;
+        if (star_p > path.len) return false;
+        star_p = part_end(path, star_p) + 1;
+        p = star_p;
+        g = at;
+    }
+    return false;
+}
+
+/// `glob` against one path part: `*` any text, `?` one byte, `[...]` a class, `\` escapes.
+fn part_match(glob: []const u8, name: []const u8) bool {
+    var g: usize = 0;
+    var n: usize = 0;
+    var star_g: ?usize = null;
+    var star_n: usize = 0;
+    const steps_max = (glob.len + 2) * (name.len + 2);
+    var steps: usize = 0;
+    while (steps < steps_max) : (steps += 1) {
+        if (g < glob.len) {
+            switch (glob[g]) {
+                '*' => {
+                    while (g < glob.len and glob[g] == '*') g += 1;
+                    star_g = g;
+                    star_n = n;
+                    continue;
+                },
+                '?' => if (n < name.len) {
+                    g += 1;
+                    n += 1;
+                    continue;
+                },
+                '[' => if (class_match(glob, g, if (n < name.len) name[n] else null)) |class| {
+                    if (class.hit) {
+                        g = class.end;
+                        n += 1;
+                        continue;
+                    }
+                } else if (n < name.len and name[n] == '[') {
+                    // No closing `]`: a plain byte.
+                    g += 1;
+                    n += 1;
+                    continue;
+                },
+                '\\' => if (g + 1 < glob.len and n < name.len and glob[g + 1] == name[n]) {
+                    g += 2;
+                    n += 1;
+                    continue;
+                },
+                else => |byte| if (n < name.len and byte == name[n]) {
+                    g += 1;
+                    n += 1;
+                    continue;
+                },
+            }
+        } else if (n == name.len) return true;
+        const at = star_g orelse return false;
+        if (star_n >= name.len) return false;
+        star_n += 1;
+        n = star_n;
+        g = at;
+    }
+    return false;
+}
+
+const Class = struct { end: usize, hit: bool };
+
+/// The class that starts at `glob[start]` (a `[`): its end and whether `byte` is in it (no
+/// byte: never); null: no closing `]`.
+fn class_match(glob: []const u8, start: usize, byte: ?u8) ?Class {
+    assert(glob[start] == '[');
+    var i = start + 1;
+    var negate = false;
+    if (i < glob.len and (glob[i] == '!' or glob[i] == '^')) {
+        negate = true;
+        i += 1;
+    }
+    var hit = false;
+    var first = true;
+    while (i < glob.len) : (first = false) {
+        if (glob[i] == ']' and !first) {
+            const inside = hit != negate;
+            return .{ .end = i + 1, .hit = byte != null and inside };
+        }
+        var low = glob[i];
+        if (low == '\\' and i + 1 < glob.len) {
+            i += 1;
+            low = glob[i];
+        }
+        if (i + 2 < glob.len and glob[i + 1] == '-' and glob[i + 2] != ']') {
+            const high = glob[i + 2];
+            if (byte) |value| {
+                if (value >= low and value <= high) hit = true;
+            }
+            i += 3;
+        } else {
+            if (byte == low) hit = true;
+            i += 1;
+        }
+    }
+    return null;
+}
+
+/// The rules of one folder's ignore file, chained to the folder above.
+pub const Level = enum(u32) { none = std.math.maxInt(u32), _ };
+
+/// The ignore rules one walk read: every file's rules in one list, a level per file.
+pub const Ignore = struct {
+    rules: std.ArrayList(Rule) = .empty,
+    levels: std.ArrayList(LevelData) = .empty,
+    files_read: u32 = 0,
+
+    const LevelData = struct {
+        parent: Level,
+        /// The folder of the file, from the walk's top; "": the top.
+        base: []const u8,
+        first: u32,
+        count: u32,
+    };
+
+    /// The level of `.git/info/exclude` of `top` (a worktree's `.git` file leads to its common
+    /// folder): the level under the top's `.gitignore`. `.none`: no such file or no rule.
+    pub fn exclude(ignore: *Ignore, arena: Allocator, io: Io, top: []const u8) Allocator.Error!Level {
+        const path = try exclude_path(arena, io, top) orelse return .none;
+        return ignore.enter(arena, io, path, "", .none);
+    }
+
+    /// The level of the folder `scope` (from `top`, `/` separators; "": the top itself) before
+    /// its own file: `.git/info/exclude` of the top, then the `.gitignore` files of the folders
+    /// from the top down to the one above `scope`.
+    pub fn above(ignore: *Ignore, arena: Allocator, io: Io, top: []const u8, scope: []const u8) Allocator.Error!Level {
+        var level = try ignore.exclude(arena, io, top);
+        if (scope.len == 0) return level;
+        level = try ignore.enter(arena, io, try std.fs.path.join(arena, &.{ top, FILE_NAME }), "", level);
+        var from: usize = 0;
+        while (std.mem.findScalarPos(u8, scope, from, '/')) |slash| {
+            const base = scope[0..slash];
+            level = try ignore.enter(arena, io, try std.fs.path.join(arena, &.{ top, base, FILE_NAME }), base, level);
+            from = slash + 1;
+        }
+        return level;
+    }
+
+    /// The level of the folder `base` (from the top) whose ignore file is `file`, under
+    /// `parent`; `parent` when the file is missing, has no rule or is past a limit.
+    pub fn enter(ignore: *Ignore, arena: Allocator, io: Io, file: []const u8, base: []const u8, parent: Level) Allocator.Error!Level {
+        if (ignore.files_read >= IGNORE_FILES_MAX) return parent;
+        ignore.files_read += 1;
+        const text = Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return parent,
+        };
+        const first: u32 = @intCast(ignore.rules.items.len);
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var count: u32 = 0;
+        while (lines.next()) |line| : (count += 1) {
+            if (count >= LINES_MAX) break;
+            if (parse_line(line)) |rule| try ignore.rules.append(arena, rule);
+        }
+        const added: u32 = @as(u32, @intCast(ignore.rules.items.len)) - first;
+        if (added == 0) return parent;
+        try ignore.levels.append(arena, .{ .parent = parent, .base = base, .first = first, .count = added });
+        return @fromBackingInt(@as(u32, @intCast(ignore.levels.items.len - 1)));
+    }
+
+    /// `path` (from the top) is ignored at `level`: the deepest file's last matching rule
+    /// decides; a `!` rule keeps the path.
+    pub fn ignored(ignore: *const Ignore, level: Level, path: []const u8, folder: bool) bool {
+        var current = level;
+        var hops: usize = 0;
+        while (current != .none) : (hops += 1) {
+            assert(hops < ignore.levels.items.len);
+            const data = ignore.levels.items[@backingInt(current)];
+            const relative = if (data.base.len == 0) path else path[data.base.len + 1 ..];
+            assert(data.base.len == 0 or (std.mem.startsWith(u8, path, data.base) and path[data.base.len] == '/'));
+            var index = data.count;
+            while (index > 0) {
+                index -= 1;
+                const rule = ignore.rules.items[data.first + index];
+                if (rule_matches(rule, relative, folder)) return !rule.negate;
+            }
+            current = data.parent;
+        }
+        return false;
+    }
+};
+
+/// `<top>/.git/info/exclude`, or for a `.git` file (a worktree, a submodule) the `info/exclude`
+/// of the folder it names, or of that folder's `commondir`; null: no git folder.
+pub fn exclude_path(arena: Allocator, io: Io, top: []const u8) Allocator.Error!?[]const u8 {
+    const dot_git = try std.fs.path.join(arena, &.{ top, ".git" });
+    const stat = Io.Dir.cwd().statFile(io, dot_git, .{}) catch return null;
+    switch (stat.kind) {
+        .directory => return try std.fs.path.join(arena, &.{ dot_git, "info", "exclude" }),
+        .file => {},
+        else => return null,
+    }
+    const link = try read_small(arena, io, dot_git) orelse return null;
+    const named = std.mem.trim(u8, link, " \t\r\n");
+    if (!std.mem.startsWith(u8, named, "gitdir:")) return null;
+    const folder_text = std.mem.trim(u8, named["gitdir:".len..], " \t");
+    if (folder_text.len == 0) return null;
+    const folder = if (std.fs.path.isAbsolute(folder_text)) folder_text else try std.fs.path.join(arena, &.{ top, folder_text });
+    const common_file = try std.fs.path.join(arena, &.{ folder, "commondir" });
+    const common_text = try read_small(arena, io, common_file) orelse return try std.fs.path.join(arena, &.{ folder, "info", "exclude" });
+    const common = std.mem.trim(u8, common_text, " \t\r\n");
+    if (common.len == 0) return null;
+    const common_folder = if (std.fs.path.isAbsolute(common)) common else try std.fs.path.join(arena, &.{ folder, common });
+    return try std.fs.path.join(arena, &.{ common_folder, "info", "exclude" });
+}
+
+fn read_small(arena: Allocator, io: Io, path: []const u8) Allocator.Error!?[]const u8 {
+    return Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(GIT_LINK_BYTES_MAX)) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+}
+
+// Tests ----------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn matches(line: []const u8, path: []const u8, folder: bool) bool {
+    return rule_matches(parse_line(line).?, path, folder);
+}
+
+test "ignore: a line parses to its rule; blanks, comments and long patterns give none" {
+    try testing.expectEqual(null, parse_line(""));
+    try testing.expectEqual(null, parse_line("   "));
+    try testing.expectEqual(null, parse_line("# note"));
+    try testing.expectEqual(null, parse_line("/"));
+    try testing.expectEqual(null, parse_line("!"));
+    const long: [PATTERN_BYTES_MAX + 1]u8 = @splat('a');
+    try testing.expectEqual(null, parse_line(&long));
+    const kept: [PATTERN_BYTES_MAX]u8 = @splat('a');
+    try testing.expect(parse_line(&kept) != null);
+    const negated = parse_line("!keep.log\r").?;
+    try testing.expect(negated.negate);
+    try testing.expectEqualStrings("keep.log", negated.glob);
+    const folder = parse_line("build/  ").?;
+    try testing.expect(folder.folder_only);
+    try testing.expect(!folder.anchored);
+    try testing.expectEqualStrings("build", folder.glob);
+    const anchored = parse_line("/out").?;
+    try testing.expect(anchored.anchored);
+    try testing.expectEqualStrings("out", anchored.glob);
+    try testing.expect(parse_line("doc/a.txt").?.anchored);
+    try testing.expectEqualStrings("#hash", parse_line("\\#hash").?.glob);
+    try testing.expectEqualStrings("!bang", parse_line("\\!bang").?.glob);
+    try testing.expect(!parse_line("\\!bang").?.negate);
+    try testing.expectEqualStrings("a\\ ", parse_line("a\\ ").?.glob);
+}
+
+test "ignore: each pattern form matches its paths and no other" {
+    // A name with no slash: the last part at any depth.
+    try testing.expect(matches("*.log", "a.log", false));
+    try testing.expect(matches("*.log", "deep/x/a.log", false));
+    try testing.expect(!matches("*.log", "a.log.txt", false));
+    // `*` stays inside one part.
+    try testing.expect(!matches("src/*.zig", "src/deep/a.zig", false));
+    try testing.expect(matches("src/*.zig", "src/a.zig", false));
+    // `?`: one byte.
+    try testing.expect(matches("a?c", "abc", false));
+    try testing.expect(!matches("a?c", "ac", false));
+    // A trailing `/`: folders only.
+    try testing.expect(matches("build/", "x/build", true));
+    try testing.expect(!matches("build/", "x/build", false));
+    // A leading `/`: from the file's folder only.
+    try testing.expect(matches("/out", "out", true));
+    try testing.expect(!matches("/out", "x/out", true));
+    // A middle `/` anchors too.
+    try testing.expect(matches("doc/a.txt", "doc/a.txt", false));
+    try testing.expect(!matches("doc/a.txt", "x/doc/a.txt", false));
+    // `**`: any count of parts.
+    try testing.expect(matches("**/gen", "gen", true));
+    try testing.expect(matches("**/gen", "a/b/gen", true));
+    try testing.expect(matches("a/**/z", "a/z", false));
+    try testing.expect(matches("a/**/z", "a/b/c/z", false));
+    try testing.expect(!matches("a/**/z", "b/z", false));
+    try testing.expect(matches("logs/**", "logs/a/b.txt", false));
+    try testing.expect(!matches("logs/**", "logs", true));
+    // Classes and escapes.
+    try testing.expect(matches("file[0-9].txt", "file7.txt", false));
+    try testing.expect(!matches("file[0-9].txt", "filex.txt", false));
+    try testing.expect(matches("file[!0-9].txt", "filex.txt", false));
+    try testing.expect(matches("\\*star", "*star", false));
+    try testing.expect(!matches("\\*star", "xstar", false));
+    try testing.expect(matches("odd[", "odd[", false));
+}
+
+test "ignore: a deeper file and a later line win; a negation keeps the path" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const top = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.createDirPath(testing.io, "sub");
+    try tmp.dir.createDirPath(testing.io, ".git/info");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".git/info/exclude", .data = "*.tmp\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".gitignore", .data = "*.log\n!keep.log\n*.tmp\n!top.tmp\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/.gitignore", .data = "!sub.log\nkeep.log\n" });
+    var ignore: Ignore = .{};
+    const excluded = try ignore.exclude(arena, testing.io, top);
+    try testing.expect(excluded != .none);
+    const root = try ignore.enter(arena, testing.io, try std.fs.path.join(arena, &.{ top, FILE_NAME }), "", excluded);
+    const sub = try ignore.enter(arena, testing.io, try std.fs.path.join(arena, &.{ top, "sub", FILE_NAME }), "sub", root);
+    try testing.expect(ignore.ignored(root, "a.log", false));
+    try testing.expect(!ignore.ignored(root, "keep.log", false));
+    try testing.expect(!ignore.ignored(root, "top.tmp", false));
+    try testing.expect(ignore.ignored(excluded, "x.tmp", false));
+    try testing.expect(!ignore.ignored(sub, "sub/sub.log", false));
+    try testing.expect(ignore.ignored(sub, "sub/keep.log", false));
+    try testing.expect(ignore.ignored(sub, "sub/other.log", false));
+    // Negative: a path no rule names stays.
+    try testing.expect(!ignore.ignored(sub, "sub/a.zig", false));
+    // A missing file adds no level.
+    const missing = try ignore.enter(arena, testing.io, try std.fs.path.join(arena, &.{ top, "none", FILE_NAME }), "none", root);
+    try testing.expectEqual(root, missing);
+}
+
+test "ignore: a worktree's .git file leads to the common folder's exclude" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const top = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.createDirPath(testing.io, "main/.git/info");
+    try tmp.dir.createDirPath(testing.io, "main/.git/worktrees/w");
+    try tmp.dir.createDirPath(testing.io, "w");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main/.git/info/exclude", .data = "secret.txt\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main/.git/worktrees/w/commondir", .data = "../..\n" });
+    const gitdir = try std.mem.concat(arena, u8, &.{ "gitdir: ", top, "/main/.git/worktrees/w\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "w/.git", .data = gitdir });
+    var ignore: Ignore = .{};
+    const level = try ignore.exclude(arena, testing.io, try std.fs.path.join(arena, &.{ top, "w" }));
+    try testing.expect(level != .none);
+    try testing.expect(ignore.ignored(level, "secret.txt", false));
+    try testing.expect(!ignore.ignored(level, "open.txt", false));
+}
+
+test "ignore: the files past IGNORE_FILES_MAX are not read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const top = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = FILE_NAME, .data = "*.log\n" });
+    var ignore: Ignore = .{ .files_read = IGNORE_FILES_MAX };
+    const level = try ignore.enter(arena, testing.io, try std.fs.path.join(arena, &.{ top, FILE_NAME }), "", .none);
+    try testing.expectEqual(Level.none, level);
+    try testing.expect(!ignore.ignored(level, "a.log", false));
+}

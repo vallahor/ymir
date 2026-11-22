@@ -340,11 +340,18 @@ the walk alone (`server/src/search/backends.zig:Order`).
   named by `<state>/fff/current`), then beside the server binary. A library that does not load, or whose index does
   not open, is skipped for the session. fff takes a grep of a plain word with case, under a folder with a plain
   name; another grep goes to the next backend. After write, edit or bash, the index rescans before its next search.
-- rg runs from PATH as `rg --files` or `rg --files-with-matches`, with hidden files but no hidden folders. A missing
-  rg, or an exit code over 1, goes to the next backend.
+- rg runs from PATH as `rg --files` or `rg --files-with-matches`, with hidden files but no hidden folders, and with
+  `.gitignore` and `.git/info/exclude` also outside a git repository (no `.ignore`, `.rgignore` or global file). For a
+  folder under the root, the root's exclude and `.gitignore` go in as `--ignore-file`; a `.gitignore` between the root
+  and that folder sends the search to the walk. A missing rg, or an exit code over 1, goes to the next backend.
 - The walk reads every folder except the hidden ones and `node_modules`, `zig-out`, `target` and `__pycache__`.
 
-fff and rg follow `.gitignore`; the walk does not. The files of fff and rg get the walk's folder rules and order. A
+All three skip the files that git ignores: the `.gitignore` files from the project root down (never above it) and
+the root's `.git/info/exclude` (through a worktree's `.git` file to its common folder). The walk reads them with a
+bounded parser (`server/src/search/ignore.zig`): `!`, a leading and a trailing `/`, `*`, `?`, `[...]`, `**` and `\`;
+at most 1000 ignore files per walk, 1 MiB and 10000 lines per file, patterns of up to 1024 bytes. It does not read
+`core.excludesFile`, the global git config, or the exclude of a nested repository. read and edit still take an
+ignored file by path. The files of fff and rg get the walk's folder rules and order. A
 cancel and the deadline (120 s, `server/src/harness/files.zig:SEARCH_MS_MAX`) stop each backend: fff searches in pages
 of 100 ms, an rg process is killed, the walk checks at each folder (`server/src/search/stop.zig:Stop`).
 
@@ -360,6 +367,8 @@ The tests: `server/src/codemode/codemode_test.zig` "codemode: an unread structur
 `server/src/scout/scout_test.zig` "scout tool: a result starts with its recall id; recall checks the session and the files",
 `server/src/agent/agent_test.zig` "agent core: a tooling change sends one notice and keeps the prefix",
 `server/src/harness/files.zig` "harness files: grep and find give the walk's answer from fff and from rg",
+`server/src/harness/files.zig` "harness files: grep and find skip the .gitignore'd files on every backend; read and edit still take them",
+`server/src/search/ignore.zig` "ignore: each pattern form matches its paths and no other",
 `server/src/search/backends.zig` "search backends: a cancel and the deadline end an rg that hangs, and its process ends" and
 `server/src/runner/runner_test.zig` "runner: x-ymir/files/find ranks the project's files for a query and checks its params".
 

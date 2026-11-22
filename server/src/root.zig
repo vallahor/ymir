@@ -12,6 +12,8 @@ pub const search = struct {
     pub const stop = @import("search/stop.zig");
     /// The order of the file search backends: fff, rg, the walk.
     pub const backends = @import("search/backends.zig");
+    /// The .gitignore rules of the server's walk.
+    pub const ignore = @import("search/ignore.zig");
     /// The file finder's ranking when fff does not rank.
     pub const rank = @import("search/rank.zig");
 };
@@ -145,6 +147,7 @@ test {
     _ = search.fff;
     _ = search.stop;
     _ = search.backends;
+    _ = search.ignore;
     _ = search.rank;
     _ = lessons.lesson;
     _ = lessons.store;
