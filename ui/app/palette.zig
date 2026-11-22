@@ -63,7 +63,7 @@ comptime {
 /// A level of rows. `root` holds the commands, the skills and the own rows: the slash menu shows
 /// it. The navigation shows the others: `settings` lists the settings alone; `models`, `themes`,
 /// `values` and `edit` belong to one setting (`Palette.setting`).
-pub const Level = enum(u8) { root, settings, models, themes, values, edit };
+pub const Level = enum(u8) { root, settings, models, access, themes, values, edit };
 
 /// The filter line of the themes when it is empty.
 pub const THEME_PLACEHOLDER = "Select Theme...";
@@ -144,6 +144,7 @@ const Frame = struct {
 pub const Palette = struct {
     /// The navigation shows.
     shown: bool = false,
+    from_footer: bool = false,
     level: Level = .settings,
     /// The index in `schema` of the setting whose level shows.
     setting: u8 = 0,
@@ -197,12 +198,32 @@ pub const Palette = struct {
         palette.top();
     }
 
+    pub const FooterMenu = enum { model, access };
+
+    pub fn open_footer(palette: *Palette, menu: FooterMenu) void {
+        palette.open_settings();
+        for (palette.schema.slice(), 0..) |entry, i| {
+            const matches = switch (menu) {
+                .model => entry.edit == .models,
+                .access => entry.edit == .choices and entry.known == status_file.MODE_SETTING,
+            };
+            if (matches) {
+                palette.from_footer = true;
+                palette.setting = @intCast(i);
+                palette.level = if (menu == .model) .models else .access;
+                return;
+            }
+        }
+        palette.close();
+    }
+
     pub fn close(palette: *Palette) void {
         palette.shown = false;
         palette.top();
     }
 
     fn top(palette: *Palette) void {
+        palette.from_footer = false;
         palette.depth = 0;
         palette.level = .settings;
         palette.filter_len = 0;
@@ -248,6 +269,7 @@ pub const Palette = struct {
         return switch (palette.level) {
             .root => "/",
             .settings => "Settings",
+            .access => "Access",
             .models, .themes, .values, .edit => {
                 const key = palette.schema.entries[palette.setting].key();
                 return std.mem.print(buffer, "Settings › {s}", .{key}) catch "Settings";
@@ -413,6 +435,7 @@ pub const Palette = struct {
         palette.schema.fill(settings);
         switch (palette.level) {
             .root, .settings => {},
+            .access => palette.open_footer(.access),
             .models, .themes, .values, .edit => {
                 palette.setting = palette.schema.find(key_buffer[0..key.len]) orelse
                     return palette.top();
@@ -553,6 +576,29 @@ pub const Palette = struct {
                     .action = .{ .chosen = chosen },
                 };
                 count += 1;
+            },
+            .access => {
+                for (status_file.MODE_NAMES, 0..) |label, index| {
+                    const value: u8 = @intCast(index);
+                    const mode = status_file.MODE_SETTING;
+                    const chosen: Chosen = .{ .setting = .{ .setting = mode, .value = value } };
+                    buffer[count] = .{
+                        .label = label,
+                        .marked = status.current[mode] == value,
+                        .action = .{ .chosen = chosen },
+                    };
+                    count += 1;
+                }
+                for (palette.schema.slice()) |entry| {
+                    if (entry.edit != .choices) continue;
+                    if (entry.known != status_file.SANDBOX_SETTING) continue;
+                    const on = status.current[entry.known] == 0;
+                    buffer[count] = .{ .label = "Sandbox", .marked = on, .action = .{ .chosen = .{
+                        .setting = .{ .setting = entry.known, .value = @intFromBool(on) },
+                    } } };
+                    count += 1;
+                    break;
+                }
             },
             .values => {
                 const known = palette.schema.entries[palette.setting].known;
@@ -729,7 +775,8 @@ pub const Palette = struct {
     }
 
     /// The breadcrumb and the filter line, the rows in view and the hint.
-    pub fn draw(palette: *Palette, ctx: *Context, status: *const Status) Error!void {
+    pub fn draw(palette: *Palette, ctx: *Context, status: *const Status) Error!?Action {
+        var picked: ?Action = null;
         var buffer: [ROWS_MAX]Row = undefined;
         const listed = palette.rows(status, &buffer);
         if (listed.len > 0) {
@@ -783,7 +830,7 @@ pub const Palette = struct {
         } else if (listed.len == 0) {
             const empty = switch (palette.level) {
                 .models => if (palette.loaded) NO_MODEL_TEXT else "Loading",
-                .root, .settings, .themes, .values, .edit => "No match",
+                .root, .settings, .access, .themes, .values, .edit => "No match",
             };
             _ = try ymui.label(ctx, @src(), empty, .{ .color = .muted, .wrap = .none });
         }
@@ -799,7 +846,7 @@ pub const Palette = struct {
         const end = @min(listed.len, first + ROWS_SHOWN);
         for (listed[first..end], first..) |row, index| {
             const selected = index == palette.cursor;
-            _ = try ymui.row_begin(ctx, @src(), .{
+            const row_id = try ymui.row_begin(ctx, @src(), .{
                 .key = .{ .number = @intCast(index) },
                 .tag = if (selected) "palette_selected" else "",
                 .width = .grow,
@@ -808,6 +855,10 @@ pub const Palette = struct {
                 .clip_x = true,
                 .fill = if (selected) .selection else .none,
             });
+            if (palette.from_footer) {
+                const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
+                if (hit.fired()) picked = row.action;
+            }
             const mark = if (row.marked) "●" else " ";
             _ = try ymui.label(ctx, @src(), mark, .{ .color = .accent, .wrap = .none });
             const color: ymui.command.ColorToken = if (selected) .strong else .text;
@@ -817,6 +868,12 @@ pub const Palette = struct {
         }
         _ = try ymui.label(ctx, @src(), hint(palette.level), .{ .color = .faint, .wrap = .none });
         ymui.column_end(ctx);
+        if (picked) |action| {
+            if (action.chosen == .typed) palette.keep_typed(palette.filter());
+            palette.close();
+            ctx.refresh(@src());
+        }
+        return picked;
     }
 
     /// What the typed value of the `edit` level takes.
@@ -908,7 +965,7 @@ fn hint(level: Level) []const u8 {
     return switch (level) {
         .root => "type to filter · ↑↓ · Enter run · Esc close",
         .settings => "type to filter · ↑↓ · Enter open or toggle · Esc close",
-        .models, .values => "type to filter · ↑↓ · Enter choose · Esc back",
+        .models, .access, .values => "type to filter · ↑↓ · Enter choose · Esc back",
         .themes => "type to filter · ↑↓ preview · Enter choose · Esc restore",
         .edit => "type a value · Enter set · Esc back",
     };

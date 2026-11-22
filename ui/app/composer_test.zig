@@ -105,6 +105,66 @@ test "app composer: new lines and a refused send, in pixels" {
     try composer_frames(pixels, "composer_lines_pixels.txt", "composer_refused_pixels.txt");
 }
 
+test "status row and prompt footer: chips open their lists; send and stop use the session" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    app.take_setting("model", .{ .string = "claude-sonnet-4-5" });
+    app.take_setting("mode", .{ .string = "auto" });
+    app.take_setting("sandbox", .{ .string = "on" });
+    app.status.set_stats(.{
+        .context_tokens = 132_000,
+        .context_window = 1_000_000,
+        .input = 4500,
+        .output = 1_100_000,
+        .cost = 1.67,
+    });
+    app.status.weekly_percent = 61;
+    try app.palette.fill(gpa, .{}, .{ .models = &.{.{ .provider = "test", .id = "one" }} }, &.{});
+    try screen.settle();
+    try expect_golden("prompt_footer_cells.txt", screen.t.recorded());
+    const model_only = "claude-sonnet-4-5 ▾";
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), model_only) != null);
+    app.take_setting("thinking", .{ .string = "high" });
+    try screen.settle();
+    const model_with_thinking = "claude-sonnet-4-5 · high ▾";
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), model_with_thinking) != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "Balanced") == null);
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expectEqual(.models, app.palette.level);
+    try screen.t.click_tag(screen.ctx, "palette_selected");
+    try screen.settle();
+    const model = app.take_intent().write_setting;
+    try testing.expectEqualStrings("test/one", app.palette.write_of(model).?.value.string);
+    try screen.t.click_tag(screen.ctx, "access");
+    try screen.settle();
+    try testing.expectEqual(.access, app.palette.level);
+    try screen.t.press_key(.up, .{});
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    const sandbox = app.palette.write_of(app.take_intent().write_setting).?;
+    try testing.expectEqualStrings("sandbox", sandbox.key);
+    try testing.expectEqualStrings("off", sandbox.value.string);
+    app.take_setting("sandbox", sandbox.value);
+    try testing.expectEqualStrings("Auto", app.status.access_label());
+    try screen.t.click_tag(screen.ctx, "send");
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+    app.composer.set_text("go");
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "send");
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent.submit, app.take_intent());
+    app.composer.sent(false);
+    app.timeline.turn_status = .running;
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "stop");
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent.interrupt, app.take_intent());
+}
+
 test "app composer: a paste is one edit with its new lines" {
     var screen: Screen = .{};
     try screen.init(cells);

@@ -276,9 +276,8 @@ test "app pointer: a press places the composer's caret; a drag selects and Cmd+C
     screen.app.composer.set_text("hello world");
     try screen.settle();
     const prompt = try screen.box("prompt");
-    const padding: f32 = @floatFromInt(ymui.element.box_padding(&screen.ctx.metrics, .xs, .thin));
-    const y = prompt.y + padding + 0.5;
-    const x = prompt.x + padding;
+    const y = prompt.y + 0.5;
+    const x = prompt.x;
     try screen.t.click(.{ .x = x + 5.2, .y = y });
     try screen.settle();
     try testing.expectEqual(.composer, screen.app.focus);
