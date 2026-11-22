@@ -23,7 +23,7 @@ text 708,482 64x16 role=ui color=muted "no model" tag=status_model
 text 776,482 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
 text 860,482 40x16 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0
-rectangle 158,0 584x124 z=20 color=raised radius=round tag=palette
+rectangle 158,0 584x144 z=20 color=raised radius=round tag=palette
 text 162,4 8x16 z=20 role=ui color=accent "/"
 text 178,4 8x16 z=20 role=ui color=focus "▏"
 scissor_start 162,24 576x20 z=20
@@ -43,8 +43,13 @@ text 242,64 224x16 z=20 role=ui color=muted "the settings of this session"
 scissor_end 0,0 0x0
 scissor_start 162,84 576x20 z=20
 text 162,84 8x0 z=20 role=ui color=accent " "
-text 174,84 48x16 z=20 role=ui color=text "review"
-text 226,84 120x16 z=20 role=ui color=muted "Review the diff"
+text 174,84 64x16 z=20 role=ui color=text "grammars"
+text 242,84 408x16 z=20 role=ui color=muted "the tree-sitter grammars of the project's languages"
 scissor_end 0,0 0x0
-text 162,104 352x16 z=20 role=ui color=faint "type to filter · ↑↓ · Enter open · Esc close"
-border 158,0 584x124 color=border kind=thin radius=round width=1,1,1,1 tag=palette
+scissor_start 162,104 576x20 z=20
+text 162,104 8x0 z=20 role=ui color=accent " "
+text 174,104 48x16 z=20 role=ui color=text "review"
+text 226,104 120x16 z=20 role=ui color=muted "Review the diff"
+scissor_end 0,0 0x0
+text 162,124 352x16 z=20 role=ui color=faint "type to filter · ↑↓ · Enter open · Esc close"
+border 158,0 584x144 color=border kind=thin radius=round width=1,1,1,1 tag=palette

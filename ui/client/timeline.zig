@@ -406,6 +406,8 @@ pub const Timeline = struct {
             .@"x-ymir/usage",
             .@"x-ymir/grammar.notice",
             .@"x-ymir/backlog.changed",
+            .@"x-ymir/grammar.progress",
+            .@"x-ymir/grammars.installed",
             => .ignored,
         };
         if (event.seq) |seq| timeline.last_seq = seq;

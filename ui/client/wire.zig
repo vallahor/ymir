@@ -66,6 +66,8 @@ pub const EventType = enum {
     @"x-ymir/usage",
     @"x-ymir/grammar.notice",
     @"x-ymir/backlog.changed",
+    @"x-ymir/grammar.progress",
+    @"x-ymir/grammars.installed",
 };
 /// The `data.kind` of an error reply.
 pub const ErrorKind = enum {
@@ -107,6 +109,8 @@ pub const Method = enum {
     @"settings/write",
     @"settings/schema",
     @"x-ymir/files/find",
+    @"x-ymir/grammars/status",
+    @"x-ymir/grammars/install",
     @"workers/list",
     @"workers/cancel",
 };
@@ -467,6 +471,55 @@ pub const FilesFindResult = struct {
     backend: SearchBackend,
 };
 
+/// `builtin`: compiled into the server; `installed`: in the global grammar store; `missing`:
+/// pinned, not installed; `unknown`: no grammar.
+pub const GrammarStatus = enum { builtin, installed, missing, unknown };
+
+/// A language of the project: the grammar id, or the extension of an unknown one.
+pub const GrammarLanguage = struct {
+    name: []const u8,
+    status: GrammarStatus,
+    files: i64 = 0,
+    /// The pinned version and the download size of a pinned grammar.
+    version: ?[]const u8 = null,
+    bytes: ?i64 = null,
+};
+
+pub const GrammarsStatusResult = struct {
+    languages: []const GrammarLanguage = &.{},
+    files: i64 = 0,
+    truncated: bool = false,
+};
+
+pub const GrammarsInstallParams = struct {
+    session: []const u8,
+    ids: []const []const u8,
+};
+
+pub const GrammarsInstallResult = struct {
+    ids: []const []const u8 = &.{},
+};
+
+pub const GrammarProgressState = enum { running, installed, failed };
+
+/// One grammar of an install: `note` says why it failed.
+pub const GrammarProgressData = struct {
+    id: []const u8,
+    state: GrammarProgressState,
+    note: ?[]const u8 = null,
+};
+
+pub const GrammarFailure = struct {
+    id: []const u8,
+    note: []const u8 = "",
+};
+
+/// The end of an install.
+pub const GrammarsInstalledData = struct {
+    installed: []const []const u8 = &.{},
+    failed: []const GrammarFailure = &.{},
+};
+
 /// The values in force of `keys`; no keys: all of them.
 pub const SettingsReadParams = struct {
     session: []const u8,
@@ -533,6 +586,8 @@ pub fn Params(comptime method: Method) type {
         .@"settings/read" => SettingsReadParams,
         .@"settings/write" => SettingsWriteParams,
         .@"x-ymir/files/find" => FilesFindParams,
+        .@"x-ymir/grammars/status" => SessionParams,
+        .@"x-ymir/grammars/install" => GrammarsInstallParams,
     };
 }
 
@@ -557,6 +612,8 @@ pub fn Result(comptime method: Method) type {
         .@"settings/write" => SettingsWriteResult,
         .@"settings/schema" => SettingsSchemaResult,
         .@"x-ymir/files/find" => FilesFindResult,
+        .@"x-ymir/grammars/status" => GrammarsStatusResult,
+        .@"x-ymir/grammars/install" => GrammarsInstallResult,
     };
 }
 

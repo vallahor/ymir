@@ -1,7 +1,8 @@
 //! What the app asks of the server, through the wire client: the session list, a new session,
 //! the open session's subscription, settings and stats, its events into the timeline and the
 //! status row, a prompt or a shell line, an interrupt, a request's answer, the palette's lists
-//! and its setting writes, and the files of the `@` list. A client's loop calls `perform` after
+//! and its setting writes, the files of the `@` list, and the project's grammars (their census,
+//! an install with its steps, the `never` of the offer). A client's loop calls `perform` after
 //! each frame and `apply` for each message it reads.
 
 const std = @import("std");
@@ -12,6 +13,7 @@ const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
 const finder_file = @import("finder.zig");
+const grammar_card_file = @import("grammar_card.zig");
 
 const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -28,6 +30,8 @@ const RECONNECT_TRIES_MAX = 50;
 const RECONNECT_DELAY_MS = 100;
 /// The paths one `x-ymir/files/find` asks for.
 const FIND_LIMIT: i64 = finder_file.PATHS_MAX;
+/// The project setting that hides the grammar card on open (`ask` or `never`).
+pub const GRAMMAR_OFFER_KEY = "grammar_offer";
 
 pub const Error = ymir_client.client.Error || ymir_client.timeline.Error ||
     app_file.SessionsError || error{NoSnapshot};
@@ -57,6 +61,7 @@ pub fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!
     try app.set_current(id);
     app.set_status(id, snapshot.session.status);
     try read_session(app, client, arena, id);
+    app.offer_grammars();
     const before = before_bytes[0..before_len];
     if (before.len > 0 and !std.mem.eql(u8, before, id)) try client.unsubscribe(arena, before);
 }
@@ -88,6 +93,9 @@ pub fn perform(app: *App, client: *Client, arena: Allocator, project: []const u8
         .palette_load => try load_palette(app, client, arena),
         .write_setting => |chosen| try write_setting(app, client, arena, chosen),
         .find_files => try find_files(app, client, arena),
+        .grammars_status => |reason| try grammars_status(app, client, arena, reason),
+        .grammars_install => try grammars_install(app, client, arena),
+        .grammars_never => try grammars_never(app, client, arena),
     }
 }
 
@@ -259,6 +267,91 @@ fn find_files(app: *App, client: *Client, arena: Allocator) Error!void {
     try app.finder.set_paths(app.gpa, found.paths);
 }
 
+/// `x-ymir/grammars/status` for the grammar card. On the first open the card shows only when a
+/// grammar is missing and `grammar_offer` is not `never`; a refusal then shows nothing. Asked
+/// from the palette, it shows always, and a refusal shows its reason.
+fn grammars_status(app: *App, client: *Client, arena: Allocator, reason: grammar_card_file.Reason) Error!void {
+    const session = try arena.dupe(u8, app.current() orelse return);
+    const params: wire.SessionParams = .{ .session = session };
+    const census = client.call(arena, .@"x-ymir/grammars/status", params) catch |err| switch (err) {
+        error.Remote => {
+            if (reason == .asked) app.composer.refused(&client.last_error);
+            return;
+        },
+        else => |other| return other,
+    };
+    var never = false;
+    if (reason == .open) {
+        const keys = [_][]const u8{GRAMMAR_OFFER_KEY};
+        const read_params: wire.SettingsReadParams = .{ .session = session, .keys = &keys };
+        const read = client.call(arena, .@"settings/read", read_params) catch |err| switch (err) {
+            error.Remote => return,
+            else => |other| return other,
+        };
+        never = offer_never(read.settings);
+    }
+    app.grammars.fill(census, reason, never);
+}
+
+/// The project said `never` to the grammar offer.
+pub fn offer_never(settings: []const wire.SettingValue) bool {
+    for (settings) |setting| {
+        if (!std.mem.eql(u8, setting.key, GRAMMAR_OFFER_KEY)) continue;
+        return switch (setting.value) {
+            .string => |value| std.mem.eql(u8, value, "never"),
+            else => false,
+        };
+    }
+    return false;
+}
+
+/// The params of the install of the card's queued grammars; null: none waits.
+pub fn install_params(
+    app: *const App,
+    session: []const u8,
+    buffer: *[grammar_card_file.LANGUAGES_MAX][]const u8,
+) ?wire.GrammarsInstallParams {
+    const ids = app.grammars.queued_ids(buffer);
+    if (ids.len == 0) return null;
+    return .{ .session = session, .ids = ids };
+}
+
+/// The `settings/write` of the card's `never`: the project scope, so only this project's card
+/// hides.
+pub fn never_params(session: []const u8) wire.SettingsWriteParams {
+    return .{
+        .session = session,
+        .scope = .project,
+        .key = GRAMMAR_OFFER_KEY,
+        .value = .{ .string = "never" },
+    };
+}
+
+/// `x-ymir/grammars/install` of the card's queued grammars. The steps come as events; a
+/// refusal (another install runs) shows its reason and the card offers them again.
+fn grammars_install(app: *App, client: *Client, arena: Allocator) Error!void {
+    const session = try arena.dupe(u8, app.current() orelse return);
+    var buffer: [grammar_card_file.LANGUAGES_MAX][]const u8 = undefined;
+    const params = install_params(app, session, &buffer) orelse return;
+    _ = client.call(arena, .@"x-ymir/grammars/install", params) catch |err| switch (err) {
+        error.Remote => {
+            app.grammars.refused();
+            return app.composer.refused(&client.last_error);
+        },
+        else => |other| return other,
+    };
+}
+
+/// `grammar_offer` `never` for this project; the palette's `grammars` row still shows the card.
+fn grammars_never(app: *App, client: *Client, arena: Allocator) Error!void {
+    const session = try arena.dupe(u8, app.current() orelse return);
+    _ = client.call(arena, .@"settings/write", never_params(session)) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    app.composer.set_notice(.info, "grammars: no offer for this project; / grammars shows them", .{});
+}
+
 /// An event of the open session goes into its timeline; its status goes to the list. On
 /// `resync` the caller calls `open` again for a new snapshot.
 pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!Change {
@@ -279,6 +372,18 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         .@"stats.updated" => {
             const data = decode(wire.StatsUpdatedData, scratch, event.data) orelse return change;
             app.status.update_stats(data);
+            return .applied;
+        },
+        .@"x-ymir/grammar.progress" => {
+            const data = decode(wire.GrammarProgressData, scratch, event.data) orelse return change;
+            app.grammars.progress(data);
+            return .applied;
+        },
+        .@"x-ymir/grammars.installed" => {
+            const data = decode(wire.GrammarsInstalledData, scratch, event.data) orelse return change;
+            app.grammars.ended(data);
+            const note = "grammars: {d} installed, {d} failed";
+            app.composer.set_notice(.info, note, .{ data.installed.len, data.failed.len });
             return .applied;
         },
         else => return change,

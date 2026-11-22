@@ -1,9 +1,10 @@
 //! The app state and its frame: the session sidebar, the timeline of the open session, the
 //! composer and the status row at the bottom, and one popup over them: the card of an open
-//! request, the `/` palette or the `@` file list. The frame reads its keys from the ymui context
+//! request, the grammar card, the `/` palette or the `@` file list. The frame reads its keys from the ymui context
 //! and draws with ymui elements and the frame's Metrics only; it does no I/O. What needs the
 //! server (open a session, make one, send a prompt or a shell line, interrupt, answer a
-//! request, load the palette, write a setting, find files) waits in `intent` for
+//! request, load the palette, write a setting, find files, the project's grammars) waits in
+//! `intent` for
 //! `link.perform`.
 
 const std = @import("std");
@@ -16,6 +17,7 @@ const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
 const finder_file = @import("finder.zig");
+const grammar_card_file = @import("grammar_card.zig");
 const status_file = @import("status.zig");
 
 const wire = ymir_client.wire;
@@ -50,7 +52,7 @@ pub const SidebarChoice = enum(u8) { auto, shown, hidden };
 pub const PopupStyle = enum(u8) { modal, flow };
 
 /// The popup of a frame; at most one shows.
-pub const Popup = enum(u8) { none, card, palette, finder };
+pub const Popup = enum(u8) { none, card, grammars, palette, finder };
 
 /// What the frame asks of the server.
 pub const Intent = union(enum) {
@@ -71,6 +73,12 @@ pub const Intent = union(enum) {
     write_setting: palette_file.Chosen,
     /// The files for the composer's `@` word: `x-ymir/files/find`.
     find_files,
+    /// The project's languages for the grammar card: `x-ymir/grammars/status`.
+    grammars_status: grammar_card_file.Reason,
+    /// The grammar card's queued grammars: `x-ymir/grammars/install`.
+    grammars_install,
+    /// The grammar card's `never`: `grammar_offer` at the project scope.
+    grammars_never,
 };
 
 /// What a key does in the app.
@@ -121,6 +129,7 @@ pub const App = struct {
     card: card_file.Card = .{},
     palette: palette_file.Palette = .{},
     finder: finder_file.Finder = .{},
+    grammars: grammar_card_file.GrammarCard = .{},
     status: status_file.Status = .{},
     /// The item of the last shell line this app sent, for Escape.
     shell_item_bytes: [ITEM_ID_BYTES_MAX]u8 = undefined,
@@ -303,6 +312,14 @@ pub const App = struct {
         if (app.intent == .none) app.intent = intent;
     }
 
+    /// The first open session of the run asks for the project's languages: the grammar card
+    /// shows when a grammar is missing.
+    pub fn offer_grammars(app: *App) void {
+        if (app.grammars.checked) return;
+        app.grammars.checked = true;
+        app.ask(.{ .grammars_status = .open });
+    }
+
     /// The intent of the last frames, which the caller now performs.
     pub fn take_intent(app: *App) Intent {
         const intent = app.intent;
@@ -331,17 +348,21 @@ pub const App = struct {
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
         const card_row: ?u32 = if (app.current() != null) app.card.sync(&app.timeline) else null;
+        // The grammar card waits while a request's card shows.
+        const grammars_shown = card_row == null and app.grammars.visible();
         // A modal popup that opens in this frame has no box in the last layout, so no occluder
         // keeps the frame's presses from the panes under it. The presses before the first key
         // go first (a press gives a pane the keys); the later ones wait for the keys, because a
         // key can open the palette.
         const events_count: u32 = @intCast(ctx.frame_events().len);
         const keys_at = first_key(ctx);
-        const card_opens = card_row != null and app.popup_style == .modal and !app.modal_shown;
+        const card_opens = (card_row != null or grammars_shown) and app.popup_style == .modal and !app.modal_shown;
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (card_row) |row| {
             const view = app.timeline.row(row);
             if (app.card.take_keys(ctx, view)) |answer| app.ask(.{ .respond = answer });
+        } else if (grammars_shown) {
+            if (app.grammars.take_keys(ctx)) |answer| app.grammar_answer(answer);
         } else if (app.palette.shown) {
             if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
         } else {
@@ -355,13 +376,15 @@ pub const App = struct {
         app.show_theme(ctx);
         const popup: Popup = if (card_row != null)
             .card
+        else if (app.grammars.visible())
+            .grammars
         else if (app.palette.shown)
             .palette
         else if (app.finder.visible() and app.focus == .composer)
             .finder
         else
             .none;
-        const modal = app.popup_style == .modal and (popup == .card or popup == .palette);
+        const modal = app.popup_style == .modal and (popup == .card or popup == .grammars or popup == .palette);
         if (modal and !app.modal_shown) {
             ctx.drop_presses(@src());
         } else {
@@ -394,7 +417,7 @@ pub const App = struct {
                 .width = frame_metrics.size.width - sidebar_width,
             });
         }
-        if (popup == .card or popup == .palette) try app.draw_popup(ctx, popup, card_row);
+        if (popup == .card or popup == .grammars or popup == .palette) try app.draw_popup(ctx, popup, card_row);
         // The file list floats above the composer: its box is the list's parent.
         _ = try ymui.column_begin(ctx, @src(), .{ .tag = "composer_area", .width = .grow });
         if (popup == .finder) try app.draw_popup(ctx, popup, card_row);
@@ -414,6 +437,7 @@ pub const App = struct {
         }
         switch (popup) {
             .card => app.card.swallow_keys(ctx),
+            .grammars => app.grammars.swallow_keys(ctx),
             .palette => {},
             .none, .finder => app.late_keys(ctx),
         }
@@ -424,6 +448,7 @@ pub const App = struct {
         return switch (popup) {
             .none => 0,
             .card => app.card.frame_lines(app.timeline.row(card_row.?)),
+            .grammars => app.grammars.frame_lines(),
             .palette => app.palette.frame_lines(&app.status),
             .finder => app.finder.frame_lines(),
         };
@@ -433,7 +458,7 @@ pub const App = struct {
     fn draw_popup(app: *App, ctx: *Context, popup: Popup, card_row: ?u32) Error!void {
         var options: ymui.layer.LayerOptions = switch (popup) {
             .none => return,
-            .card => .{ .layer = .modal, .placement = .center },
+            .card, .grammars => .{ .layer = .modal, .placement = .center },
             .palette => .{ .layer = .modal, .placement = .top },
             .finder => .{ .layer = .menu, .placement = .above },
         };
@@ -452,6 +477,7 @@ pub const App = struct {
                 const view = app.timeline.row(card_row.?);
                 if (try app.card.draw(ctx, view)) |answer| app.ask(.{ .respond = answer });
             },
+            .grammars => try app.grammars.draw(ctx),
             .palette => try app.palette.draw(ctx, &app.status),
             .finder => try app.finder.draw(ctx),
         }
@@ -534,7 +560,17 @@ pub const App = struct {
                 app.focus = .composer;
             },
             .chosen => |chosen| app.ask(.{ .write_setting = chosen }),
+            .grammars => app.ask(.{ .grammars_status = .asked }),
             .level, .values => {},
+        }
+    }
+
+    /// What a key of the grammar card asks of the server.
+    fn grammar_answer(app: *App, answer: grammar_card_file.Answer) void {
+        switch (answer) {
+            .install => app.ask(.grammars_install),
+            .never => app.ask(.grammars_never),
+            .later => {},
         }
     }
 
