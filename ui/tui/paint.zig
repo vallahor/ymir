@@ -127,22 +127,29 @@ const Painter = struct {
         return if (frame.user_data(item)) |data| data.* else .{};
     }
 
-    /// The background under a grapheme of `width` at x, y: of its first cell in the clip.
-    fn background_at(painter: *const Painter, x: i32, y: i32, width: u2) cells.Color {
+    /// The fill under a grapheme of `width` at x, y: of its first cell in the clip, in `style`.
+    fn put_fill(painter: *const Painter, x: i32, y: i32, width: u2, style: *Style) void {
         const buffer = painter.buffer;
         for (0..width) |offset| {
             const column = x + @as(i32, @intCast(offset));
-            if (buffer.clip.contains(column, y)) return buffer.cell(@intCast(column), @intCast(y)).style.bg;
+            if (buffer.clip.contains(column, y)) {
+                const under = buffer.cell(@intCast(column), @intCast(y)).style;
+                style.bg = under.bg;
+                style.mods.selection = under.mods.selection;
+                return;
+            }
         }
-        return .default;
+        style.bg = .default;
+        style.mods.selection = false;
     }
 
-    pub fn rectangle(painter: *Painter, _: *const Frame, item: *const Command, payload: anytype) Error!void {
+    pub fn rectangle(painter: *Painter, frame: *const Frame, item: *const Command, payload: anytype) Error!void {
         const color: Rgba = payload.color;
         if (color.a == 0) return;
         const area = clip_of(ymui.cells.round_edges(item.box));
         if (color.a == 0xff) {
-            painter.buffer.fill(area, .{ .bg = rgb(color) });
+            const selection = data_of(frame, item).color == .selection;
+            painter.buffer.fill(area, .{ .bg = rgb(color), .mods = .{ .selection = selection } });
             return;
         }
         // A translucent fill keeps the text and mixes its color into both colors of a cell.
@@ -202,7 +209,8 @@ const Painter = struct {
                     if (x < right) x = right - 1;
                     continue;
                 };
-                const style: Style = .{ .fg = rgb(color), .bg = painter.background_at(x, y, 1) };
+                var style: Style = .{ .fg = rgb(color) };
+                painter.put_fill(x, y, 1, &style);
                 painter.buffer.put(x, y, .codepoint(glyph), 1, style);
             }
         }
@@ -217,7 +225,7 @@ const Painter = struct {
             if (column >= buffer.clip.right) return;
             const grapheme = segmenter.next() orelse return;
             var cell_style = style;
-            cell_style.bg = painter.background_at(column, y, grapheme.width);
+            painter.put_fill(column, y, grapheme.width, &cell_style);
             buffer.put_grapheme(column, y, &grapheme, cell_style);
             column += grapheme.width;
         }

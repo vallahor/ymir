@@ -201,12 +201,26 @@ pub fn resolve_color(color: Color, depth: Depth) Color {
 }
 
 /// The style the terminal gets: colors at the depth, no link, and an underline color only
-/// while underlined.
+/// while underlined. At 16 colors and with no colors, a cell on the selection fill is in
+/// reverse video in the terminal's own colors: the fill of a selection and the fills around
+/// it (the hover and focus fills, the selected text of an input) fall to the same few base
+/// colors there.
 pub fn resolve(style: Style, depth: Depth) Style {
     var result = style.without_link();
+    result.mods.selection = false;
     result.fg = resolve_color(style.fg, depth);
     result.bg = resolve_color(style.bg, depth);
     result.underline_color = if (style.mods.underline == .none) .default else resolve_color(style.underline_color, depth);
+    if (style.mods.selection) {
+        switch (depth) {
+            .truecolor, .palette_256 => {},
+            .palette_16, .none => {
+                result.mods.reverse = true;
+                result.fg = .default;
+                result.bg = .default;
+            },
+        }
+    }
     return result;
 }
 

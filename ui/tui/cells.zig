@@ -51,7 +51,10 @@ pub const Mods = packed struct(u16) {
     strike: bool = false,
     overline: bool = false,
     underline: Underline = .none,
-    _padding: u5 = 0,
+    /// The cell is on the selection fill. It is no SGR attribute: `diff.resolve` shows it in
+    /// reverse video where the colors cannot set it apart (16 colors, no colors).
+    selection: bool = false,
+    _padding: u4 = 0,
 };
 
 /// An index into the URL table of one buffer, plus one; `none` is no link.
