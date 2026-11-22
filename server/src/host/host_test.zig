@@ -768,6 +768,15 @@ fn request_and_update(client: *LineIn, buffer: []u8, reply_buffer: []u8, id: u32
             @memcpy(reply_buffer[0..line.len], line);
             reply = reply_buffer[0..line.len];
         } else if (std.mem.find(u8, line, "\"type\":\"worker.updated\"") != null and std.mem.find(u8, line, state_text) != null) {
+            // The whole line is one JSON value: no closing brace is missing.
+            const Event = struct {
+                params: struct { type: []const u8, data: struct { state: []const u8 } },
+            };
+            const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+            const parsed = try std.json.parseFromSlice(Event, testing.allocator, line, options);
+            defer parsed.deinit();
+            try testing.expectEqualStrings("worker.updated", parsed.value.params.type);
+            try testing.expectEqualStrings(state, parsed.value.params.data.state);
             updated = true;
         }
         if (updated) if (reply) |text| return text;

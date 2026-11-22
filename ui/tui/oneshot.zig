@@ -657,7 +657,8 @@ fn cancel_workers(state: *Run, client: *Client, arena: Allocator) !void {
     for (state.workers[0..state.worker_count]) |*worker| {
         if (!worker.live or worker.cancel_sent) continue;
         worker.cancel_sent = true;
-        _ = client.call(arena, .@"workers/cancel", .{ .session = worker.id() }) catch |err| switch (err) {
+        const params: wire.SessionParams = .{ .session = worker.id() };
+        _ = client.call(arena, .@"workers/cancel", params) catch |err| switch (err) {
             error.Remote => {},
             else => |other| return other,
         };

@@ -404,7 +404,9 @@ pub const Scheduler = struct {
     fn run_effect(scheduler: *Scheduler, effect: Effect) Error!void {
         switch (effect) {
             .persist => |index| {
-                defer if (scheduler.options.updated) |sink| sink.publish(scheduler.actor.get(index), scheduler.actor.session_of(index));
+                defer if (scheduler.options.updated) |sink| {
+                    sink.publish(scheduler.actor.get(index), scheduler.actor.session_of(index));
+                };
                 try scheduler.persist(index);
             },
             .prepare => |index| scheduler.options.preparer.begin(index, scheduler.actor.get(index)),

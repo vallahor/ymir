@@ -445,7 +445,12 @@ fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) voi
     };
     const w = h.begin();
     (struct {
-        fn build(host_ptr: *Host, out: *std.Io.Writer, root: []const u8, update: *const protocol.WorkerUpdatedData) codec.EncodeError!void {
+        fn build(
+            host_ptr: *Host,
+            out: *std.Io.Writer,
+            root: []const u8,
+            update: *const protocol.WorkerUpdatedData,
+        ) codec.EncodeError!void {
             try out.writeAll(host.EVENT_PREFIX ++ "{\"session\":");
             try host.quote(out, root);
             try out.writeAll(",\"type\":\"worker.updated\",\"at\":");
@@ -526,8 +531,15 @@ pub fn serve_list(h: *Host, ref: host.Ref, id: []const u8, session: []const u8) 
 
 /// workers/cancel, pause, resume or discard {session}: `session` is the worker's own session
 /// (its run id). A cancel or a pause of an ended run changes nothing and succeeds.
-pub fn serve_action(h: *Host, ref: host.Ref, id: []const u8, session: []const u8, action: Action) void {
-    const found = find_run(h, session) orelse return host.reply_error(h, ref, id, .not_found, "no such worker");
+pub fn serve_action(
+    h: *Host,
+    ref: host.Ref,
+    id: []const u8,
+    session: []const u8,
+    action: Action,
+) void {
+    const found = find_run(h, session) orelse
+        return host.reply_error(h, ref, id, .not_found, "no such worker");
     const project = &h.workers[found.project];
     const why = act(project, h.arena.allocator(), found.index, action) catch |err| {
         std.log.warn("workers: {t} of run {s} failed: {t}", .{ action, session, err });
@@ -539,7 +551,12 @@ pub fn serve_action(h: *Host, ref: host.Ref, id: []const u8, session: []const u8
 }
 
 /// Sends `action` on run `index` to the scheduler. Returns why it does not apply, or null.
-fn act(project: *Project, arena: std.mem.Allocator, index: u32, action: Action) Scheduler.Error!?[]const u8 {
+fn act(
+    project: *Project,
+    arena: std.mem.Allocator,
+    index: u32,
+    action: Action,
+) Scheduler.Error!?[]const u8 {
     const scheduler = &project.scheduler;
     const run = scheduler.actor.get(index);
     switch (action) {
@@ -547,7 +564,8 @@ fn act(project: *Project, arena: std.mem.Allocator, index: u32, action: Action) 
         .pause => try scheduler.send(.{ .pause = .{ .run = index } }),
         .@"resume" => {
             const held_start = run.state == .queued and run.wait_kind == .limit;
-            if (run.state != .sleeping and !held_start) return "the worker is not paused, held or asleep";
+            if (run.state != .sleeping and !held_start)
+                return "the worker is not paused, held or asleep";
             try scheduler.send(.{ .@"resume" = .{ .run = index, .text = RESUME_TEXT } });
         },
         // It ends first; then a tree it made is removed, its branch too.
