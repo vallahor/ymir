@@ -1270,7 +1270,8 @@ test "app right pane: wheel over the diff does not move the timeline" {
     try with_hunks(&app);
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
-    var t: Testing = .init(gpa, .cells(150, 7));
+    // Keep a timeline row below the center tabs while the Diff body overflows.
+    var t: Testing = .init(gpa, .cells(150, 8));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
     const list = (try box_of(ctx, "diff_list")).center();
