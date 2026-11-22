@@ -37,6 +37,9 @@ package and its licence, and its table `NOT_LINKED` gives the reason for each pa
 | stb_truetype | nothings/stb, pinned commit | ymir (the GUI) | MIT or public domain | `LICENSE` of the package (installed as `share/licenses/ymir/stb-LICENSE.txt`) |
 | Source Sans 3 (Regular, Semibold) | 3.052R | ymir (the GUI), embedded | SIL OFL 1.1 | `ui/gui/fonts/SourceSans3-LICENSE.md` |
 | Source Code Pro (Regular) | 2.042R | ymir (the GUI), embedded | SIL OFL 1.1 | `ui/gui/fonts/SourceCodePro-LICENSE.md` |
+| lucide (action icon font) | `ui/gui/icons/lucide.ttf` | ymir (the GUI), embedded | ISC; MIT for the Feather subset | `ui/gui/icons/LICENSE` |
+| octicons (action icon subset) | `ui/gui/icons/lucide.ttf` | ymir (the GUI), embedded | MIT | `ui/gui/icons/LICENSE-octicons` |
+| JetBrains-icons (file badges) | `ui/gui/icons/files.ttf` | ymir (the GUI), embedded | Apache-2.0 and MIT | `ui/gui/icons/LICENSE-jetbrains-icons` |
 | Catppuccin palette (the colors of the four flavors in `ui/ymui/themes.zig`) | v1.8.0, https://github.com/catppuccin/palette/blob/07d02aa110ef9eb7e7427afca5c73ba9cf7f8ebd/palette.json | ymir-tui, ymir (the GUI) | MIT | `licenses/catppuccin-palette-LICENSE` |
 | Rosé Pine palette (the main, Moon and Dawn colors in `ui/ymui/themes.zig`) | https://github.com/rose-pine/neovim/blob/ff483051a47e27d84bdef47703538df1ed9f4a47/lua/rose-pine/palette.lua | ymir-tui, ymir (the GUI) | MIT | `licenses/rose-pine-neovim-LICENSE` |
 | Nord palette (the colors in `ui/ymui/themes.zig`) | https://github.com/nordtheme/nord/blob/1cef71605416a222e57225b544540ce0fcec18d4/src/nord.css | ymir-tui, ymir (the GUI) | MIT | `licenses/nord-LICENSE` |
@@ -53,7 +56,8 @@ A release has ymir-server and ymir-tui (ymir-server only on Windows). `tools/rel
 the GUI, and puts the licences of clay, SDL, stb_truetype, Source Sans 3 and Source Code Pro into the release's
 `licenses/` folder (`clay-LICENSE.md`, `SDL-LICENSE.txt`, `stb_truetype-LICENSE`, `SourceSans3-LICENSE.md`,
 `SourceCodePro-LICENSE.md`); clay's licence ships also on Windows, where no ymir-tui ships. `zig build gui -Dgui`
-installs the same files in `share/licenses/ymir/`. The licences of the theme palettes go into `licenses/` with
+installs the same files in `share/licenses/ymir/`. Both forms also ship the three icon notices listed above.
+The licences of the theme palettes go into `licenses/` with
 ymir-tui or ymir; the install puts them beside each client's other licences.
 
 ## Used by the build only
