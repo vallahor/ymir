@@ -9,7 +9,7 @@ const event = @import("event.zig");
 pub const Unit = enum(u8) { cell, pixel };
 
 /// The spacing scale.
-pub const Space = enum(u8) { none, xs, sm, md, lg, xl, tab_gap, toolbar_pad, row_gap };
+pub const Space = enum(u8) { none, xs, sm, md, lg, xl, tab_gap, toolbar_pad, row_gap, text_pad };
 
 /// A border: none, a thin line, or the focus ring.
 pub const BorderKind = enum(u8) { none, thin, focus };
@@ -66,6 +66,8 @@ pub const Metrics = struct {
     unit: Unit,
     /// The layout area of the frame, in the unit.
     size: Size,
+    /// Physical pixels per layout unit; independent of interface zoom.
+    density: f32 = 1,
     spacing: std.EnumArray(Space, u16),
     borders: std.EnumArray(BorderKind, u16),
     radii: std.EnumArray(Radius, f32),
@@ -92,16 +94,10 @@ pub const Metrics = struct {
                 .tab_gap = 0,
                 .toolbar_pad = 1,
                 .row_gap = 1,
+                .text_pad = 0,
             }),
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 1 }),
-            .radii = .init(.{
-                .none = 0,
-                .round = 1,
-                .card = 1,
-                .group = 1,
-                .inner = 1,
-                .pill = 1,
-            }),
+            .radii = .init(.{ .none = 0, .round = 1, .card = 1, .group = 1, .inner = 1, .pill = 1 }),
             .line = 1,
             .side_panel_width = 28,
             .side_panel_frame_min = 100,
@@ -111,7 +107,7 @@ pub const Metrics = struct {
     /// A window of `size` logical pixels at the UI `scale`.
     pub fn pixels(size: Size, scale: f32) Metrics {
         std.debug.assert(scale > 0);
-        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10 };
+        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 6 };
         var spacing: std.EnumArray(Space, u16) = .initFill(0);
         for (std.enums.values(Space), base) |token, value| {
             spacing.set(token, @intFromFloat(@round(value * scale)));
@@ -121,18 +117,19 @@ pub const Metrics = struct {
             .size = size,
             .spacing = spacing,
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 2 }),
-            .radii = .init(.{
-                .none = 0,
-                .round = 6 * scale,
-                .card = 8 * scale,
-                .group = 7 * scale,
-                .inner = 5 * scale,
-                .pill = 16 * scale,
-            }),
+            .radii = .init(.{ .none = 0, .round = 6 * scale, .card = 8 * scale, .group = 7 * scale, .inner = 5 * scale, .pill = 16 * scale }),
             .line = 20 * scale,
             .side_panel_width = 224 * scale,
             .side_panel_frame_min = 800 * scale,
         };
+    }
+
+    pub fn with_density(frame: Metrics, density: f32) Metrics {
+        std.debug.assert(density > 0);
+        var result = frame;
+        result.density = density;
+        result.spacing.set(.text_pad, @intFromFloat(@round(6 / density)));
+        return result;
     }
 
     pub fn space(metrics: *const Metrics, token: Space) u16 {
@@ -164,8 +161,8 @@ test "ymui metrics: the cell and pixel scales" {
     const cells = Metrics.cells(80, 24);
     try std.testing.expectEqual(Unit.cell, cells.unit);
     try std.testing.expectEqual(80, cells.size.width);
-    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1 };
-    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10 };
+    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1, 0 };
+    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 6 };
     const pixels = Metrics.pixels(.{ .width = 800, .height = 600 }, 1);
     const doubled = Metrics.pixels(.{ .width = 800, .height = 600 }, 2);
     for (std.enums.values(Space), cell_steps, pixel_steps) |token, cell_step, pixel_step| {

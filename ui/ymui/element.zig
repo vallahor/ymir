@@ -60,7 +60,15 @@ pub const BoxOptions = struct {
     width: Sizing = .fit,
     height: Sizing = .fit,
     padding: metrics.Space = .none,
+    /// Each edge overrides its axis, and each axis overrides uniform padding.
     padding_x: ?metrics.Space = null,
+    padding_y: ?metrics.Space = null,
+    padding_left: ?metrics.Space = null,
+    padding_right: ?metrics.Space = null,
+    padding_top: ?metrics.Space = null,
+    padding_bottom: ?metrics.Space = null,
+    /// A decorative pixel border leaves the content rect unchanged. Cell borders need room.
+    overlay_border: bool = false,
     gap: metrics.Space = .none,
     fill: ColorToken = .none,
     border: metrics.BorderKind = .none,
@@ -109,11 +117,12 @@ pub fn box_padding(frame_metrics: *const Metrics, padding: metrics.Space, border
 /// The Clay declaration of a box in the frame's unit.
 pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDeclaration {
     const frame_metrics = &ctx.metrics;
-    const space = frame_metrics.space(options.padding);
-    const framed = box_padding(frame_metrics, options.padding, options.border);
     const horizontal = options.padding_x orelse options.padding;
-    const x = frame_metrics.space(horizontal);
-    const framed_x = box_padding(frame_metrics, horizontal, options.border);
+    const vertical = options.padding_y orelse options.padding;
+    const border: metrics.BorderKind = if (options.overlay_border and frame_metrics.unit == .pixel)
+        .none
+    else
+        options.border;
     const border_width = frame_metrics.border(options.border);
     const sides = options.border_sides;
     const radius = frame_metrics.radius(options.radius);
@@ -121,10 +130,26 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
         .layout = .{
             .sizing = .{ .width = sizing_axis(options.width), .height = sizing_axis(options.height) },
             .padding = .{
-                .left = if (sides.left) framed_x else x,
-                .right = if (sides.right) framed_x else x,
-                .top = if (sides.top) framed else space,
-                .bottom = if (sides.bottom) framed else space,
+                .left = box_padding(
+                    frame_metrics,
+                    options.padding_left orelse horizontal,
+                    if (sides.left) border else .none,
+                ),
+                .right = box_padding(
+                    frame_metrics,
+                    options.padding_right orelse horizontal,
+                    if (sides.right) border else .none,
+                ),
+                .top = box_padding(
+                    frame_metrics,
+                    options.padding_top orelse vertical,
+                    if (sides.top) border else .none,
+                ),
+                .bottom = box_padding(
+                    frame_metrics,
+                    options.padding_bottom orelse vertical,
+                    if (sides.bottom) border else .none,
+                ),
             },
             .child_gap = frame_metrics.space(options.gap),
             .child_alignment = .{

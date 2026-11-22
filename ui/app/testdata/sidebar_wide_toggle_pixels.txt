@@ -14,32 +14,32 @@ rectangle 2,34 52x30 color=surface radius=round tag=main_tab
 text 12,41 32x16 role=ui color=strong "Main"
 text 61,38 16x16 role=ui color=muted "+" icon=plus
 rectangle 2,64 454x134 color=surface radius=card
-scissor_start 10,64 438x100
-rectangle 10,64 438x100 color=background radius=pill tag=prompt_card
-scissor_start 18,72 422x16
+scissor_start 2,70 454x20
+text 2,73 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
-scissor_start 18,128 422x28
-scissor_start 18,128 28x28
-text 24,134 16x16 role=ui color=muted "&" icon=paperclip
+scissor_start 10,90 438x96
+rectangle 10,90 438x96 color=background radius=pill tag=prompt_card
+scissor_start 16,94 426x56
 scissor_end 0,0 0x0
-scissor_start 50,128 78x28
-text 54,135 70x14 role=small color=muted "no model ▾"
+scissor_start 10,150 438x36
+scissor_start 18,150 28x28
+text 24,156 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 312,128 64x28
-text 316,135 56x14 role=small color=muted "Access ▾"
+scissor_start 51,150 88x28
+text 59,157 70x14 role=small color=muted "no model ▾"
 scissor_end 0,0 0x0
-scissor_start 380,128 28x28
-text 386,134 16x16 role=ui color=muted "♪" icon=mic
+scissor_start 298,150 74x28
+text 306,157 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 412,128 28x28
-rectangle 412,128 28x28 color=border radius=pill tag=send
-text 418,134 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_start 373,150 28x28
+text 379,156 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 412,150 28x28
+rectangle 412,150 28x28 color=border radius=pill tag=send
+text 418,156 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-border 10,64 438x100 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
-scissor_end 0,0 0x0
-scissor_start 2,164 454x20
-text 2,167 7x14 role=small color=muted "…"
+border 10,90 438x96 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 458,32 540x166
@@ -68,4 +68,4 @@ scissor_end 0,0 0x0
 scissor_start 458,98 540x100
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 18,72 1x16 shape=bar
+caret 22,100 1x16 shape=bar

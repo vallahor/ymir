@@ -49,6 +49,8 @@ pub const LayerOptions = struct {
     placement: Placement = .below,
     /// A dim box over the whole frame under the card; it occludes the whole page.
     backdrop: bool = false,
+    /// Absolute origin of a floating card, for popovers tied to a text caret.
+    origin: ?@import("metrics.zig").Point = null,
     /// Tab stays in the layer; null: a modal traps, the others do not.
     trap: ?bool = null,
     /// The card: its key, tag, direction, padding and look.
@@ -84,11 +86,17 @@ fn on_frame(placement: Placement) bool {
 pub fn layer_begin(ctx: *Context, src: SourceLocation, options: LayerOptions) Error!Id {
     if (options.backdrop) assert(on_frame(options.placement));
     const trap = options.trap orelse (options.layer == .modal);
-    const floating: clay.FloatingElementConfig = .{
+    var floating: clay.FloatingElementConfig = .{
         .z_index = options.layer.z(),
         .attach_points = if (options.backdrop) .{} else attach_points(options.placement),
         .attach_to = if (on_frame(options.placement)) .root else .parent,
     };
+    if (options.origin) |point| {
+        assert(!options.backdrop);
+        floating.attach_to = .root;
+        floating.attach_points = .{ .element = .left_top, .parent = .left_top };
+        floating.offset = .{ .x = point.x, .y = point.y };
+    }
     if (!options.backdrop) {
         const id = try ctx.make_id(src, options.card.key);
         var declaration = element.box_declaration(ctx, options.card);

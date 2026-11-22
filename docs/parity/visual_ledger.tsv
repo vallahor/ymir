@@ -1,0 +1,237 @@
+scene	region	state	ref	expected	tolerance	zig_test	actual	result	decision
+repo-feat@48da5c6	composer	focused /; selection 0	visual/oracle.md:7-24	268.00,790.00,580.00,96.00	0	visual/composer_test.zig::card	260.00,848.00,596.00,24.00	fail	Card/controls: ymir/yw_396fbf4489b7b561. The field is the only bordered editor surface; no separate card.
+repo-feat@48da5c6	composer	focused /; selection 0	visual/oracle.md:7-24	6.00	0	visual/composer_test.zig::editor-inset-left	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@48da5c6	composer	focused /; selection 0	visual/oracle.md:7-24	6.00	0	visual/composer_test.zig::editor-inset-right	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@48da5c6	composer	focused /; selection 0	visual/oracle.md:7-24	4.00	0	visual/composer_test.zig::editor-inset-top	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@48da5c6	composer	focused /; selection 0	visual/oracle.md:7-24	0.00	0	visual/composer_test.zig::editor-inset-bottom	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@48da5c6	composer	focused /; selection 0	visual/oracle.md:7-24	true	0	visual/composer_test.zig::editor-above-footer	false	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@48da5c6	composer	focused /; selection 0	visual/oracle.md:7-24	274.00,794.00,568.00,56.00	0	visual/composer_test.zig::editor-hit	260.00,848.00,596.00,24.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@48da5c6	composer	focused /; selection 0	visual/oracle.md:7-24	268.00,850.00,580.00,36.00	0	visual/composer_test.zig::footer	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@48da5c6	composer	focused /; selection 0	visual/oracle.md:25-29,53	276.00,850.00,28.00,28.00	0	visual/composer_test.zig::attach-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@48da5c6	composer	focused /; selection 0	visual/oracle.md:25-29,53	309.00,850.00,135.00,28.00	0.5	visual/composer_test.zig::model-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@48da5c6	composer	focused /; selection 0	visual/oracle.md:25-29,53	662.00,850.00,110.00,28.00	0.5	visual/composer_test.zig::access-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@48da5c6	composer	focused /; selection 0	visual/oracle.md:25-29,53	773.00,850.00,28.00,28.00	0	visual/composer_test.zig::mic-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@48da5c6	composer	focused /; selection 0	visual/oracle.md:25-29,53	812.00,850.00,28.00,28.00	0	visual/composer_test.zig::send-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@48da5c6	slash	focused /; selection 0	visual/oracle.md:31-39,53	281.00,707.00,560.00,86.00	0.5	visual/composer_test.zig::popup	260.00,704.00,457.57,128.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@48da5c6	slash	focused /; selection 0	visual/oracle.md:31-39,53	13.00	0.5	visual/composer_test.zig::popup-inset-left	0.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@48da5c6	slash	focused /; selection 0	visual/oracle.md:31-39,53	7.00	0.5	visual/composer_test.zig::popup-inset-right	138.43	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@48da5c6	slash	focused /; selection 0	visual/oracle.md:31-39,53	4.00	0	visual/composer_test.zig::popup-anchor-gap	18.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@48da5c6	slash	focused /; selection 0	visual/oracle.md:31-39,53	285.00,711.00,552.00,26.00	0.5	visual/composer_test.zig::selected-hit	264.00,708.00,449.57,20.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@48da5c6	slash	focused /; selection 0	visual/oracle.md:31-39,53	3.00	0	visual/composer_test.zig::visible-rows	6.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@48da5c6	slash	focused /; selection 0	visual/oracle.md:31-39,53	/compact	0	visual/composer_test.zig::compact-label	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	focused /; selection 0	visual/oracle.md:31-39,53	Compress the context now (one summary of the older steps; not sent)	0	visual/composer_test.zig::compact-description	Compress the context now (one summary of the older steps; not sent)	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	focused /; selection 0	visual/oracle.md:31-39,53	/btw	0	visual/composer_test.zig::btw-label	/btw	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	focused /; selection 0	visual/oracle.md:31-39,53	Ask on the side, in a copy of this session (⌘N)	0	visual/composer_test.zig::btw-description	Ask on the side, in a copy of this session (⌘N)	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	focused /; selection 0	visual/oracle.md:31-39,53	/plan	0	visual/composer_test.zig::plan-label	/plan	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	focused /; selection 0	visual/oracle.md:31-39,53	Show the project's plan here (not sent)	0	visual/composer_test.zig::plan-description	Show the project's plan here (not sent)	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	focused /; selection 0	visual/oracle.md:31-39,53	/compact	0	visual/composer_test.zig::first-selection	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	closed to open	visual/oracle.md:41-46	260.00,848.00,596.00,24.00	0	visual/composer_test.zig::opening-keeps-card	260.00,848.00,596.00,24.00	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	down input	visual/oracle.md:41-46	/btw	0	visual/composer_test.zig::down-selects-btw	/btw	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	down input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::down-keeps-timeline	true	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	up input	visual/oracle.md:41-46	/compact	0	visual/composer_test.zig::up-selects-compact	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	up input	visual/oracle.md:41-46	/plan	0	visual/composer_test.zig::up-wraps-to-plan	/grammars	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@48da5c6	slash	up input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::up-keeps-timeline	true	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	escape input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::escape-closes	true	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	escape input	visual/oracle.md:41-46	/	0	visual/composer_test.zig::escape-keeps-text	/	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	escape input	visual/oracle.md:41-46	/b	0	visual/composer_test.zig::escape-returns-focus	/b	pass	Keep on this pin; verify on merge.
+repo-feat@48da5c6	slash	click input	visual/oracle.md:41-46	/btw 	0	visual/composer_test.zig::click-inserts-btw	/	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@48da5c6	slash	click input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::click-closes	false	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@48da5c6	slash	click input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::click-does-not-submit	true	pass	Negative only: no submit intent. The row did not insert.
+repo-feat@48da5c6	slash	click input	visual/oracle.md:41-46	/btw x	0	visual/composer_test.zig::click-returns-focus	/x	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@92cb75c	composer	focused /; selection 0	visual/oracle.md:7-24	268.00,790.00,580.00,96.00	0	visual/composer_test.zig::card	260.00,848.00,596.00,24.00	fail	Card/controls: ymir/yw_396fbf4489b7b561. The field is the only bordered editor surface; no separate card.
+repo-feat@92cb75c	composer	focused /; selection 0	visual/oracle.md:7-24	6.00	0	visual/composer_test.zig::editor-inset-left	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@92cb75c	composer	focused /; selection 0	visual/oracle.md:7-24	6.00	0	visual/composer_test.zig::editor-inset-right	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@92cb75c	composer	focused /; selection 0	visual/oracle.md:7-24	4.00	0	visual/composer_test.zig::editor-inset-top	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@92cb75c	composer	focused /; selection 0	visual/oracle.md:7-24	0.00	0	visual/composer_test.zig::editor-inset-bottom	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@92cb75c	composer	focused /; selection 0	visual/oracle.md:7-24	true	0	visual/composer_test.zig::editor-above-footer	false	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@92cb75c	composer	focused /; selection 0	visual/oracle.md:7-24	274.00,794.00,568.00,56.00	0	visual/composer_test.zig::editor-hit	260.00,848.00,596.00,24.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@92cb75c	composer	focused /; selection 0	visual/oracle.md:7-24	268.00,850.00,580.00,36.00	0	visual/composer_test.zig::footer	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@92cb75c	composer	focused /; selection 0	visual/oracle.md:25-29,53	276.00,850.00,28.00,28.00	0	visual/composer_test.zig::attach-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@92cb75c	composer	focused /; selection 0	visual/oracle.md:25-29,53	309.00,850.00,135.00,28.00	0.5	visual/composer_test.zig::model-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@92cb75c	composer	focused /; selection 0	visual/oracle.md:25-29,53	662.00,850.00,110.00,28.00	0.5	visual/composer_test.zig::access-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@92cb75c	composer	focused /; selection 0	visual/oracle.md:25-29,53	773.00,850.00,28.00,28.00	0	visual/composer_test.zig::mic-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@92cb75c	composer	focused /; selection 0	visual/oracle.md:25-29,53	812.00,850.00,28.00,28.00	0	visual/composer_test.zig::send-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@92cb75c	slash	focused /; selection 0	visual/oracle.md:31-39,53	281.00,707.00,560.00,86.00	0.5	visual/composer_test.zig::popup	260.00,704.00,457.57,128.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@92cb75c	slash	focused /; selection 0	visual/oracle.md:31-39,53	13.00	0.5	visual/composer_test.zig::popup-inset-left	0.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@92cb75c	slash	focused /; selection 0	visual/oracle.md:31-39,53	7.00	0.5	visual/composer_test.zig::popup-inset-right	138.43	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@92cb75c	slash	focused /; selection 0	visual/oracle.md:31-39,53	4.00	0	visual/composer_test.zig::popup-anchor-gap	18.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@92cb75c	slash	focused /; selection 0	visual/oracle.md:31-39,53	285.00,711.00,552.00,26.00	0.5	visual/composer_test.zig::selected-hit	264.00,708.00,449.57,20.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@92cb75c	slash	focused /; selection 0	visual/oracle.md:31-39,53	3.00	0	visual/composer_test.zig::visible-rows	6.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@92cb75c	slash	focused /; selection 0	visual/oracle.md:31-39,53	/compact	0	visual/composer_test.zig::compact-label	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	focused /; selection 0	visual/oracle.md:31-39,53	Compress the context now (one summary of the older steps; not sent)	0	visual/composer_test.zig::compact-description	Compress the context now (one summary of the older steps; not sent)	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	focused /; selection 0	visual/oracle.md:31-39,53	/btw	0	visual/composer_test.zig::btw-label	/btw	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	focused /; selection 0	visual/oracle.md:31-39,53	Ask on the side, in a copy of this session (⌘N)	0	visual/composer_test.zig::btw-description	Ask on the side, in a copy of this session (⌘N)	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	focused /; selection 0	visual/oracle.md:31-39,53	/plan	0	visual/composer_test.zig::plan-label	/plan	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	focused /; selection 0	visual/oracle.md:31-39,53	Show the project's plan here (not sent)	0	visual/composer_test.zig::plan-description	Show the project's plan here (not sent)	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	focused /; selection 0	visual/oracle.md:31-39,53	/compact	0	visual/composer_test.zig::first-selection	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	closed to open	visual/oracle.md:41-46	260.00,848.00,596.00,24.00	0	visual/composer_test.zig::opening-keeps-card	260.00,848.00,596.00,24.00	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	down input	visual/oracle.md:41-46	/btw	0	visual/composer_test.zig::down-selects-btw	/btw	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	down input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::down-keeps-timeline	true	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	up input	visual/oracle.md:41-46	/compact	0	visual/composer_test.zig::up-selects-compact	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	up input	visual/oracle.md:41-46	/plan	0	visual/composer_test.zig::up-wraps-to-plan	/grammars	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@92cb75c	slash	up input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::up-keeps-timeline	true	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	escape input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::escape-closes	true	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	escape input	visual/oracle.md:41-46	/	0	visual/composer_test.zig::escape-keeps-text	/	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	escape input	visual/oracle.md:41-46	/b	0	visual/composer_test.zig::escape-returns-focus	/b	pass	Keep on this pin; verify on merge.
+repo-feat@92cb75c	slash	click input	visual/oracle.md:41-46	/btw 	0	visual/composer_test.zig::click-inserts-btw	/	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@92cb75c	slash	click input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::click-closes	false	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@92cb75c	slash	click input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::click-does-not-submit	true	pass	Negative only: no submit intent. The row did not insert.
+repo-feat@92cb75c	slash	click input	visual/oracle.md:41-46	/btw x	0	visual/composer_test.zig::click-returns-focus	/x	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@6d74454	composer	focused /; selection 0	visual/oracle.md:7-24	268.00,790.00,580.00,96.00	0	visual/composer_test.zig::card	260.00,840.00,596.00,24.00	fail	Card/controls: ymir/yw_396fbf4489b7b561. The field is the only bordered editor surface; no separate card.
+repo-feat@6d74454	composer	focused /; selection 0	visual/oracle.md:7-24	6.00	0	visual/composer_test.zig::editor-inset-left	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@6d74454	composer	focused /; selection 0	visual/oracle.md:7-24	6.00	0	visual/composer_test.zig::editor-inset-right	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@6d74454	composer	focused /; selection 0	visual/oracle.md:7-24	4.00	0	visual/composer_test.zig::editor-inset-top	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@6d74454	composer	focused /; selection 0	visual/oracle.md:7-24	0.00	0	visual/composer_test.zig::editor-inset-bottom	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@6d74454	composer	focused /; selection 0	visual/oracle.md:7-24	true	0	visual/composer_test.zig::editor-above-footer	false	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@6d74454	composer	focused /; selection 0	visual/oracle.md:7-24	274.00,794.00,568.00,56.00	0	visual/composer_test.zig::editor-hit	260.00,840.00,596.00,24.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@6d74454	composer	focused /; selection 0	visual/oracle.md:7-24	268.00,850.00,580.00,36.00	0	visual/composer_test.zig::footer	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@6d74454	composer	focused /; selection 0	visual/oracle.md:25-29,53	276.00,850.00,28.00,28.00	0	visual/composer_test.zig::attach-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@6d74454	composer	focused /; selection 0	visual/oracle.md:25-29,53	309.00,850.00,135.00,28.00	0.5	visual/composer_test.zig::model-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@6d74454	composer	focused /; selection 0	visual/oracle.md:25-29,53	662.00,850.00,110.00,28.00	0.5	visual/composer_test.zig::access-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@6d74454	composer	focused /; selection 0	visual/oracle.md:25-29,53	773.00,850.00,28.00,28.00	0	visual/composer_test.zig::mic-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@6d74454	composer	focused /; selection 0	visual/oracle.md:25-29,53	812.00,850.00,28.00,28.00	0	visual/composer_test.zig::send-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@6d74454	slash	focused /; selection 0	visual/oracle.md:31-39,53	281.00,707.00,560.00,86.00	0.5	visual/composer_test.zig::popup	260.00,696.00,525.78,128.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@6d74454	slash	focused /; selection 0	visual/oracle.md:31-39,53	13.00	0.5	visual/composer_test.zig::popup-inset-left	0.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@6d74454	slash	focused /; selection 0	visual/oracle.md:31-39,53	7.00	0.5	visual/composer_test.zig::popup-inset-right	70.22	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@6d74454	slash	focused /; selection 0	visual/oracle.md:31-39,53	4.00	0	visual/composer_test.zig::popup-anchor-gap	18.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@6d74454	slash	focused /; selection 0	visual/oracle.md:31-39,53	285.00,711.00,552.00,26.00	0.5	visual/composer_test.zig::selected-hit	264.00,700.00,517.78,20.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@6d74454	slash	focused /; selection 0	visual/oracle.md:31-39,53	3.00	0	visual/composer_test.zig::visible-rows	6.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@6d74454	slash	focused /; selection 0	visual/oracle.md:31-39,53	/compact	0	visual/composer_test.zig::compact-label	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	focused /; selection 0	visual/oracle.md:31-39,53	Compress the context now (one summary of the older steps; not sent)	0	visual/composer_test.zig::compact-description	Compress the context now (one summary of the older steps; not sent)	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	focused /; selection 0	visual/oracle.md:31-39,53	/btw	0	visual/composer_test.zig::btw-label	/btw	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	focused /; selection 0	visual/oracle.md:31-39,53	Ask on the side, in a copy of this session (⌘N)	0	visual/composer_test.zig::btw-description	Ask on the side, in a copy of this session (⌘N)	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	focused /; selection 0	visual/oracle.md:31-39,53	/plan	0	visual/composer_test.zig::plan-label	/plan	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	focused /; selection 0	visual/oracle.md:31-39,53	Show the project's plan here (not sent)	0	visual/composer_test.zig::plan-description	Show the project's plan here (not sent)	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	focused /; selection 0	visual/oracle.md:31-39,53	/compact	0	visual/composer_test.zig::first-selection	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	closed to open	visual/oracle.md:41-46	260.00,840.00,596.00,24.00	0	visual/composer_test.zig::opening-keeps-card	260.00,840.00,596.00,24.00	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	down input	visual/oracle.md:41-46	/btw	0	visual/composer_test.zig::down-selects-btw	/btw	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	down input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::down-keeps-timeline	true	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	up input	visual/oracle.md:41-46	/compact	0	visual/composer_test.zig::up-selects-compact	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	up input	visual/oracle.md:41-46	/plan	0	visual/composer_test.zig::up-wraps-to-plan	/grammars	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@6d74454	slash	up input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::up-keeps-timeline	true	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	escape input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::escape-closes	true	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	escape input	visual/oracle.md:41-46	/	0	visual/composer_test.zig::escape-keeps-text	/	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	escape input	visual/oracle.md:41-46	/b	0	visual/composer_test.zig::escape-returns-focus	/b	pass	Keep on this pin; verify on merge.
+repo-feat@6d74454	slash	click input	visual/oracle.md:41-46	/btw 	0	visual/composer_test.zig::click-inserts-btw	/	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@6d74454	slash	click input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::click-closes	false	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@6d74454	slash	click input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::click-does-not-submit	true	pass	Negative only: no submit intent. The row did not insert.
+repo-feat@6d74454	slash	click input	visual/oracle.md:41-46	/btw x	0	visual/composer_test.zig::click-returns-focus	/x	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@07cebf8	composer	focused /; selection 0	visual/oracle.md:7-24	268.00,790.00,580.00,96.00	0	visual/composer_test.zig::card	260.00,840.00,596.00,24.00	fail	Card/controls: ymir/yw_396fbf4489b7b561. The field is the only bordered editor surface; no separate card.
+repo-feat@07cebf8	composer	focused /; selection 0	visual/oracle.md:7-24	6.00	0	visual/composer_test.zig::editor-inset-left	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@07cebf8	composer	focused /; selection 0	visual/oracle.md:7-24	6.00	0	visual/composer_test.zig::editor-inset-right	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@07cebf8	composer	focused /; selection 0	visual/oracle.md:7-24	4.00	0	visual/composer_test.zig::editor-inset-top	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@07cebf8	composer	focused /; selection 0	visual/oracle.md:7-24	0.00	0	visual/composer_test.zig::editor-inset-bottom	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@07cebf8	composer	focused /; selection 0	visual/oracle.md:7-24	true	0	visual/composer_test.zig::editor-above-footer	false	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@07cebf8	composer	focused /; selection 0	visual/oracle.md:7-24	274.00,794.00,568.00,56.00	0	visual/composer_test.zig::editor-hit	260.00,840.00,596.00,24.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@07cebf8	composer	focused /; selection 0	visual/oracle.md:7-24	268.00,850.00,580.00,36.00	0	visual/composer_test.zig::footer	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@07cebf8	composer	focused /; selection 0	visual/oracle.md:25-29,53	276.00,850.00,28.00,28.00	0	visual/composer_test.zig::attach-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@07cebf8	composer	focused /; selection 0	visual/oracle.md:25-29,53	309.00,850.00,135.00,28.00	0.5	visual/composer_test.zig::model-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@07cebf8	composer	focused /; selection 0	visual/oracle.md:25-29,53	662.00,850.00,110.00,28.00	0.5	visual/composer_test.zig::access-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@07cebf8	composer	focused /; selection 0	visual/oracle.md:25-29,53	773.00,850.00,28.00,28.00	0	visual/composer_test.zig::mic-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@07cebf8	composer	focused /; selection 0	visual/oracle.md:25-29,53	812.00,850.00,28.00,28.00	0	visual/composer_test.zig::send-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@07cebf8	slash	focused /; selection 0	visual/oracle.md:31-39,53	281.00,707.00,560.00,86.00	0.5	visual/composer_test.zig::popup	260.00,696.00,525.78,128.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@07cebf8	slash	focused /; selection 0	visual/oracle.md:31-39,53	13.00	0.5	visual/composer_test.zig::popup-inset-left	0.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@07cebf8	slash	focused /; selection 0	visual/oracle.md:31-39,53	7.00	0.5	visual/composer_test.zig::popup-inset-right	70.22	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@07cebf8	slash	focused /; selection 0	visual/oracle.md:31-39,53	4.00	0	visual/composer_test.zig::popup-anchor-gap	18.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@07cebf8	slash	focused /; selection 0	visual/oracle.md:31-39,53	285.00,711.00,552.00,26.00	0.5	visual/composer_test.zig::selected-hit	264.00,700.00,517.78,20.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@07cebf8	slash	focused /; selection 0	visual/oracle.md:31-39,53	3.00	0	visual/composer_test.zig::visible-rows	6.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@07cebf8	slash	focused /; selection 0	visual/oracle.md:31-39,53	/compact	0	visual/composer_test.zig::compact-label	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	focused /; selection 0	visual/oracle.md:31-39,53	Compress the context now (one summary of the older steps; not sent)	0	visual/composer_test.zig::compact-description	Compress the context now (one summary of the older steps; not sent)	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	focused /; selection 0	visual/oracle.md:31-39,53	/btw	0	visual/composer_test.zig::btw-label	/btw	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	focused /; selection 0	visual/oracle.md:31-39,53	Ask on the side, in a copy of this session (⌘N)	0	visual/composer_test.zig::btw-description	Ask on the side, in a copy of this session (⌘N)	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	focused /; selection 0	visual/oracle.md:31-39,53	/plan	0	visual/composer_test.zig::plan-label	/plan	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	focused /; selection 0	visual/oracle.md:31-39,53	Show the project's plan here (not sent)	0	visual/composer_test.zig::plan-description	Show the project's plan here (not sent)	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	focused /; selection 0	visual/oracle.md:31-39,53	/compact	0	visual/composer_test.zig::first-selection	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	closed to open	visual/oracle.md:41-46	260.00,840.00,596.00,24.00	0	visual/composer_test.zig::opening-keeps-card	260.00,840.00,596.00,24.00	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	down input	visual/oracle.md:41-46	/btw	0	visual/composer_test.zig::down-selects-btw	/btw	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	down input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::down-keeps-timeline	true	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	up input	visual/oracle.md:41-46	/compact	0	visual/composer_test.zig::up-selects-compact	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	up input	visual/oracle.md:41-46	/plan	0	visual/composer_test.zig::up-wraps-to-plan	/grammars	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@07cebf8	slash	up input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::up-keeps-timeline	true	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	escape input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::escape-closes	true	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	escape input	visual/oracle.md:41-46	/	0	visual/composer_test.zig::escape-keeps-text	/	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	escape input	visual/oracle.md:41-46	/b	0	visual/composer_test.zig::escape-returns-focus	/b	pass	Keep on this pin; verify on merge.
+repo-feat@07cebf8	slash	click input	visual/oracle.md:41-46	/btw 	0	visual/composer_test.zig::click-inserts-btw	/	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@07cebf8	slash	click input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::click-closes	false	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@07cebf8	slash	click input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::click-does-not-submit	true	pass	Negative only: no submit intent. The row did not insert.
+repo-feat@07cebf8	slash	click input	visual/oracle.md:41-46	/btw x	0	visual/composer_test.zig::click-returns-focus	/x	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@1921157	composer	focused /; selection 0	visual/oracle.md:7-24	268.00,790.00,580.00,96.00	0	visual/composer_test.zig::card	260.00,840.00,596.00,24.00	fail	Card/controls: ymir/yw_396fbf4489b7b561. The field is the only bordered editor surface; no separate card.
+repo-feat@1921157	composer	focused /; selection 0	visual/oracle.md:7-24	6.00	0	visual/composer_test.zig::editor-inset-left	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@1921157	composer	focused /; selection 0	visual/oracle.md:7-24	6.00	0	visual/composer_test.zig::editor-inset-right	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@1921157	composer	focused /; selection 0	visual/oracle.md:7-24	4.00	0	visual/composer_test.zig::editor-inset-top	0.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@1921157	composer	focused /; selection 0	visual/oracle.md:7-24	0.00	0	visual/composer_test.zig::editor-inset-bottom	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@1921157	composer	focused /; selection 0	visual/oracle.md:7-24	true	0	visual/composer_test.zig::editor-above-footer	false	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@1921157	composer	focused /; selection 0	visual/oracle.md:7-24	274.00,794.00,568.00,56.00	0	visual/composer_test.zig::editor-hit	260.00,840.00,596.00,24.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@1921157	composer	focused /; selection 0	visual/oracle.md:7-24	268.00,850.00,580.00,36.00	0	visual/composer_test.zig::footer	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@1921157	composer	focused /; selection 0	visual/oracle.md:25-29,53	276.00,850.00,28.00,28.00	0	visual/composer_test.zig::attach-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@1921157	composer	focused /; selection 0	visual/oracle.md:25-29,53	309.00,850.00,135.00,28.00	0.5	visual/composer_test.zig::model-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@1921157	composer	focused /; selection 0	visual/oracle.md:25-29,53	662.00,850.00,110.00,28.00	0.5	visual/composer_test.zig::access-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@1921157	composer	focused /; selection 0	visual/oracle.md:25-29,53	773.00,850.00,28.00,28.00	0	visual/composer_test.zig::mic-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@1921157	composer	focused /; selection 0	visual/oracle.md:25-29,53	812.00,850.00,28.00,28.00	0	visual/composer_test.zig::send-hit	missing	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@1921157	slash	focused /; selection 0	visual/oracle.md:31-39,53	281.00,707.00,560.00,86.00	0.5	visual/composer_test.zig::popup	260.00,696.00,457.57,128.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@1921157	slash	focused /; selection 0	visual/oracle.md:31-39,53	13.00	0.5	visual/composer_test.zig::popup-inset-left	0.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@1921157	slash	focused /; selection 0	visual/oracle.md:31-39,53	7.00	0.5	visual/composer_test.zig::popup-inset-right	138.43	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@1921157	slash	focused /; selection 0	visual/oracle.md:31-39,53	4.00	0	visual/composer_test.zig::popup-anchor-gap	18.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@1921157	slash	focused /; selection 0	visual/oracle.md:31-39,53	285.00,711.00,552.00,26.00	0.5	visual/composer_test.zig::selected-hit	264.00,700.00,449.57,20.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@1921157	slash	focused /; selection 0	visual/oracle.md:31-39,53	3.00	0	visual/composer_test.zig::visible-rows	6.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@1921157	slash	focused /; selection 0	visual/oracle.md:31-39,53	/compact	0	visual/composer_test.zig::compact-label	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	focused /; selection 0	visual/oracle.md:31-39,53	Compress the context now (one summary of the older steps; not sent)	0	visual/composer_test.zig::compact-description	Compress the context now (one summary of the older steps; not sent)	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	focused /; selection 0	visual/oracle.md:31-39,53	/btw	0	visual/composer_test.zig::btw-label	/btw	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	focused /; selection 0	visual/oracle.md:31-39,53	Ask on the side, in a copy of this session (⌘N)	0	visual/composer_test.zig::btw-description	Ask on the side, in a copy of this session (⌘N)	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	focused /; selection 0	visual/oracle.md:31-39,53	/plan	0	visual/composer_test.zig::plan-label	/plan	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	focused /; selection 0	visual/oracle.md:31-39,53	Show the project's plan here (not sent)	0	visual/composer_test.zig::plan-description	Show the project's plan here (not sent)	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	focused /; selection 0	visual/oracle.md:31-39,53	/compact	0	visual/composer_test.zig::first-selection	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	closed to open	visual/oracle.md:41-46	260.00,840.00,596.00,24.00	0	visual/composer_test.zig::opening-keeps-card	260.00,840.00,596.00,24.00	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	down input	visual/oracle.md:41-46	/btw	0	visual/composer_test.zig::down-selects-btw	/btw	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	down input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::down-keeps-timeline	true	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	up input	visual/oracle.md:41-46	/compact	0	visual/composer_test.zig::up-selects-compact	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	up input	visual/oracle.md:41-46	/plan	0	visual/composer_test.zig::up-wraps-to-plan	/grammars	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@1921157	slash	up input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::up-keeps-timeline	true	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	escape input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::escape-closes	true	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	escape input	visual/oracle.md:41-46	/	0	visual/composer_test.zig::escape-keeps-text	/	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	escape input	visual/oracle.md:41-46	/b	0	visual/composer_test.zig::escape-returns-focus	/b	pass	Keep on this pin; verify on merge.
+repo-feat@1921157	slash	click input	visual/oracle.md:41-46	/btw 	0	visual/composer_test.zig::click-inserts-btw	/	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@1921157	slash	click input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::click-closes	false	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@1921157	slash	click input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::click-does-not-submit	true	pass	Negative only: no submit intent. The row did not insert.
+repo-feat@1921157	slash	click input	visual/oracle.md:41-46	/btw x	0	visual/composer_test.zig::click-returns-focus	/x	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@7ad3d3e	composer	focused /; selection 0	visual/oracle.md:7-24	268.00,790.00,580.00,96.00	0	visual/composer_test.zig::card	268.00,772.00,580.00,100.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@7ad3d3e	composer	focused /; selection 0	visual/oracle.md:7-24	6.00	0	visual/composer_test.zig::editor-inset-left	8.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@7ad3d3e	composer	focused /; selection 0	visual/oracle.md:7-24	6.00	0	visual/composer_test.zig::editor-inset-right	8.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@7ad3d3e	composer	focused /; selection 0	visual/oracle.md:7-24	4.00	0	visual/composer_test.zig::editor-inset-top	8.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@7ad3d3e	composer	focused /; selection 0	visual/oracle.md:7-24	0.00	0	visual/composer_test.zig::editor-inset-bottom	36.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@7ad3d3e	composer	focused /; selection 0	visual/oracle.md:7-24	true	0	visual/composer_test.zig::editor-above-footer	true	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	composer	focused /; selection 0	visual/oracle.md:7-24	274.00,794.00,568.00,56.00	0	visual/composer_test.zig::editor-hit	276.00,780.00,564.00,20.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@7ad3d3e	composer	focused /; selection 0	visual/oracle.md:7-24	268.00,850.00,580.00,36.00	0	visual/composer_test.zig::footer	276.00,836.00,564.00,28.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@7ad3d3e	composer	focused /; selection 0	visual/oracle.md:25-29,53	276.00,850.00,28.00,28.00	0	visual/composer_test.zig::attach-hit	276.00,836.00,28.00,28.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@7ad3d3e	composer	focused /; selection 0	visual/oracle.md:25-29,53	309.00,850.00,135.00,28.00	0.5	visual/composer_test.zig::model-hit	308.00,836.00,105.25,28.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@7ad3d3e	composer	focused /; selection 0	visual/oracle.md:25-29,53	662.00,850.00,110.00,28.00	0.5	visual/composer_test.zig::access-hit	688.20,836.00,87.80,28.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@7ad3d3e	composer	focused /; selection 0	visual/oracle.md:25-29,53	773.00,850.00,28.00,28.00	0	visual/composer_test.zig::mic-hit	780.00,836.00,28.00,28.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@7ad3d3e	composer	focused /; selection 0	visual/oracle.md:25-29,53	812.00,850.00,28.00,28.00	0	visual/composer_test.zig::send-hit	812.00,836.00,28.00,28.00	fail	Card/controls: ymir/yw_396fbf4489b7b561.
+repo-feat@7ad3d3e	slash	focused /; selection 0	visual/oracle.md:31-39,53	281.00,707.00,560.00,86.00	0.5	visual/composer_test.zig::popup	268.00,644.00,457.57,128.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@7ad3d3e	slash	focused /; selection 0	visual/oracle.md:31-39,53	13.00	0.5	visual/composer_test.zig::popup-inset-left	0.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@7ad3d3e	slash	focused /; selection 0	visual/oracle.md:31-39,53	7.00	0.5	visual/composer_test.zig::popup-inset-right	122.43	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@7ad3d3e	slash	focused /; selection 0	visual/oracle.md:31-39,53	4.00	0	visual/composer_test.zig::popup-anchor-gap	8.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@7ad3d3e	slash	focused /; selection 0	visual/oracle.md:31-39,53	285.00,711.00,552.00,26.00	0.5	visual/composer_test.zig::selected-hit	272.00,648.00,449.57,20.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@7ad3d3e	slash	focused /; selection 0	visual/oracle.md:31-39,53	3.00	0	visual/composer_test.zig::visible-rows	6.00	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@7ad3d3e	slash	focused /; selection 0	visual/oracle.md:31-39,53	/compact	0	visual/composer_test.zig::compact-label	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	focused /; selection 0	visual/oracle.md:31-39,53	Compress the context now (one summary of the older steps; not sent)	0	visual/composer_test.zig::compact-description	Compress the context now (one summary of the older steps; not sent)	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	focused /; selection 0	visual/oracle.md:31-39,53	/btw	0	visual/composer_test.zig::btw-label	/btw	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	focused /; selection 0	visual/oracle.md:31-39,53	Ask on the side, in a copy of this session (⌘N)	0	visual/composer_test.zig::btw-description	Ask on the side, in a copy of this session (⌘N)	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	focused /; selection 0	visual/oracle.md:31-39,53	/plan	0	visual/composer_test.zig::plan-label	/plan	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	focused /; selection 0	visual/oracle.md:31-39,53	Show the project's plan here (not sent)	0	visual/composer_test.zig::plan-description	Show the project's plan here (not sent)	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	focused /; selection 0	visual/oracle.md:31-39,53	/compact	0	visual/composer_test.zig::first-selection	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	closed to open	visual/oracle.md:41-46	268.00,772.00,580.00,100.00	0	visual/composer_test.zig::opening-keeps-card	268.00,772.00,580.00,100.00	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	down input	visual/oracle.md:41-46	/btw	0	visual/composer_test.zig::down-selects-btw	/btw	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	down input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::down-keeps-timeline	true	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	up input	visual/oracle.md:41-46	/compact	0	visual/composer_test.zig::up-selects-compact	/compact	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	up input	visual/oracle.md:41-46	/plan	0	visual/composer_test.zig::up-wraps-to-plan	/grammars	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@7ad3d3e	slash	up input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::up-keeps-timeline	true	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	escape input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::escape-closes	true	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	escape input	visual/oracle.md:41-46	/	0	visual/composer_test.zig::escape-keeps-text	/	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	escape input	visual/oracle.md:41-46	/b	0	visual/composer_test.zig::escape-returns-focus	/b	pass	Keep on this pin; verify on merge.
+repo-feat@7ad3d3e	slash	click input	visual/oracle.md:41-46	/btw 	0	visual/composer_test.zig::click-inserts-btw	/	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@7ad3d3e	slash	click input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::click-closes	false	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@7ad3d3e	slash	click input	visual/oracle.md:41-46	true	0	visual/composer_test.zig::click-does-not-submit	true	pass	Negative only: no submit intent. The row did not insert.
+repo-feat@7ad3d3e	slash	click input	visual/oracle.md:41-46	/btw x	0	visual/composer_test.zig::click-returns-focus	/x	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
+repo-feat@a0301b53d	environment	sidebar age	visual/reference/README.md:56	fixed wall clock	0	not available	UI shows now; process wall clock not injected	blocked	Audit owner: no supported injection; exclude numeric age from this comparison.
+repo-feat@a0301b53d	environment	disk	visual/reference/README.md:56	64 GiB free	0	not available	headless skips disk probe; no low-disk toast	blocked	Audit owner: no supported injection; do not credit disk value.

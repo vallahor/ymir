@@ -63,30 +63,40 @@ scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 rectangle 29,8 70x7 z=10 color=raised radius=round tag=menu
 scissor_start 30,9 68x1 z=10
-rectangle 30,9 68x1 z=10 color=selection radius=none tag=menu_selected
-text 30,9 1x1 z=10 role=mono color=strong "/"
-text 31,9 6x1 z=10 role=mono color=strong "review"
-text 38,9 15x1 z=10 role=small color=faint "Review the diff" tag=menu_detail
+rectangle 30,9 68x1 z=10 color=selection radius=round tag=menu_selected
+scissor_start 30,9 8x1 z=10
+text 30,9 1x1 z=10 role=mono color=text "/"
+text 31,9 7x1 z=10 role=mono color=text "compact"
+scissor_end 0,0 0x0
+text 39,9 59x1 z=10 role=small color=faint "Compress the context now (one summary of the older steps; …" tag=menu_detail
 scissor_end 0,0 0x0
 scissor_start 30,10 68x1 z=10
+scissor_start 30,10 4x1 z=10
 text 30,10 1x1 z=10 role=mono color=text "/"
-text 31,10 14x1 z=10 role=mono color=text "skill:zig-lang"
-text 46,10 28x1 z=10 role=small color=faint "Zig 0.17.1 core for any task" tag=menu_detail
+text 31,10 3x1 z=10 role=mono color=text "btw"
+scissor_end 0,0 0x0
+text 35,10 47x1 z=10 role=small color=faint "Ask on the side, in a copy of this session (⌘N)" tag=menu_detail
 scissor_end 0,0 0x0
 scissor_start 30,11 68x1 z=10
+scissor_start 30,11 5x1 z=10
 text 30,11 1x1 z=10 role=mono color=text "/"
-text 31,11 8x1 z=10 role=mono color=text "settings"
-text 40,11 29x1 z=10 role=small color=faint "the settings and their values" tag=menu_detail
+text 31,11 4x1 z=10 role=mono color=text "plan"
+scissor_end 0,0 0x0
+text 36,11 39x1 z=10 role=small color=faint "Show the project's plan here (not sent)" tag=menu_detail
 scissor_end 0,0 0x0
 scissor_start 30,12 68x1 z=10
+scissor_start 30,12 7x1 z=10
 text 30,12 1x1 z=10 role=mono color=text "/"
-text 31,12 5x1 z=10 role=mono color=text "theme"
-text 37,12 31x1 z=10 role=small color=faint "the color theme, with a preview" tag=menu_detail
+text 31,12 6x1 z=10 role=mono color=text "review"
+scissor_end 0,0 0x0
+text 38,12 15x1 z=10 role=small color=faint "Review the diff" tag=menu_detail
 scissor_end 0,0 0x0
 scissor_start 30,13 68x1 z=10
+scissor_start 30,13 15x1 z=10
 text 30,13 1x1 z=10 role=mono color=text "/"
-text 31,13 8x1 z=10 role=mono color=text "grammars"
-text 40,13 51x1 z=10 role=small color=faint "the tree-sitter grammars of the project's languages" tag=menu_detail
+text 31,13 14x1 z=10 role=mono color=text "skill:zig-lang"
+scissor_end 0,0 0x0
+text 46,13 28x1 z=10 role=small color=faint "Zig 0.17.1 core for any task" tag=menu_detail
 scissor_end 0,0 0x0
 border 29,8 70x7 color=border kind=thin radius=round width=1,1,1,1 tag=menu
 caret 31,16 1x1 shape=bar
