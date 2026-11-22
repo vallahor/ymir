@@ -90,6 +90,36 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
     try expect_golden("host_timeline_cells.txt", t.recorded());
 }
 
+test "app: a real host keeps the grammar card's never for the project" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+
+    var client: Client = try .init(gpa, io, .{ .name = "app-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project = hello.host.?.projects[0].id;
+    const created = try client.call(arena, .@"session/create", .{ .project = project });
+    const session = created.session.id;
+    const keys = [_][]const u8{link.GRAMMAR_OFFER_KEY};
+    const before = try client.call(arena, .@"settings/read", .{ .session = session, .keys = &keys });
+    try testing.expect(!link.offer_never(before.settings));
+
+    _ = client.call(arena, .@"settings/write", link.never_params(session)) catch |err| {
+        std.debug.print("settings/write: {s}\n", .{client.last_error.message()});
+        return err;
+    };
+    const after = try client.call(arena, .@"settings/read", .{ .session = session, .keys = &keys });
+    try testing.expect(link.offer_never(after.settings));
+}
+
 test "app: settings/schema of a real host has every key of the status settings, with its type" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
