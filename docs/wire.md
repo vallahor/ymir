@@ -171,7 +171,7 @@ later `initialize` replies.
 | `fs/read` | view | unsupported | `session`, `path`, `range` | `{text or base64, size}` |
 | `fs/write` | drive | unsupported | `session`, `path`, `base64` | `{}` |
 | `vcs/status` | view | unsupported | `session` | `{kind, branch, changes}` |
-| `vcs/diff` | view | unsupported | `session`, `path`, `against` | `{diff}` |
+| `vcs/diff` | view | runner | `session`, `path?`, `against?` | `{diff}` |
 | `x-ymir/pty/open` | drive | unsupported | `session`, `cols`, `rows`, `command` | `{pty}` |
 | `x-ymir/pty/write` | drive | unsupported | `session`, `pty`, `base64` | `{}` |
 | `x-ymir/pty/resize` | drive | unsupported | `session`, `pty`, `cols`, `rows` | `{}` |
@@ -179,6 +179,13 @@ later `initialize` replies.
 | `x-ymir/oracle` | drive | unsupported | `session`, `value` | `{value}` |
 | `x-ymir/continue_at` | drive | unsupported | `session`, `value` | `{value}` |
 | `x-ymir/usage` | view | unsupported | `session`, `value` | `{value}` |
+
+`vcs/diff` reads tracked Git changes in the session's working folder. Omit `path` for all
+files, or name a literal relative path. Omit `against` to compare with the index; pass
+`HEAD`, a commit ID or a ref name to compare with that revision. Untracked files and submodule
+contents are not included. The reply contains one UTF-8 unified patch, empty for no changes.
+The runner refuses untrusted trees, non-UTF-8 patches and output over 512 KiB. Recorded tool
+edits retain their event patches and `x-ymir/highlight` spans independently of this request.
 
 The server sends three methods to clients:
 
