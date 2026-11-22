@@ -13,9 +13,10 @@ rectangle 0,1 6x1 color=surface radius=round tag=main_tab
 text 1,1 4x1 role=small color=text "Main"
 text 7,1 1x1 role=ui color=muted "+" icon=plus
 scissor_start 1,2 78x18
-text 1,2 1x1 role=ui color=muted "▾" icon=chevron_down
+text 1,2 1x1 role=ui color=muted "‹" icon=chevron_left
 text 3,2 56x1 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
-text 1,3 1x1 role=ui color=muted "›" icon=chevron_right
+text 78,2 1x1 role=ui color=muted "▾" icon=chevron_down
+text 1,3 1x1 role=ui color=muted ">" icon=terminal
 text 3,3 6x1 role=ui color=muted "Script"
 text 10,3 22x1 role=mono color=text "-- rename in two files"
 text 4,4 22x1 role=mono color=text "-- rename in two files" code=comment
@@ -47,7 +48,7 @@ text 23,11 5x1 role=mono color=text " 0x1F" code=number
 text 28,11 3x1 role=mono color=text " + "
 text 31,11 5x1 role=mono color=text "2.5e3" code=number
 text 4,12 13x1 role=mono color=faint "… 1 more line"
-text 4,13 1x1 role=ui color=muted "›" icon=chevron_right
+text 4,13 1x1 role=ui color=muted "✎" icon=square_pen
 text 6,13 6x1 role=ui color=muted "Edited"
 rectangle 13,13 6x1 color=raised radius=round
 text 13,13 1x1 role=ui color=muted "▯" icon=file

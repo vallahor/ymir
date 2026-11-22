@@ -1003,8 +1003,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     const cells = ctx.metrics.unit == .cell;
     const inset = @min(options.width / 8, if (cells) @as(f32, 1) else ctx.metrics.line * 1.2);
     const width = @max(1, options.width - 2 * inset);
-    const top = if (cells) @as(f32, 0) else ctx.metrics.line * 0.8;
-    const row_budget = options.lines - @as(u16, @intFromBool(!cells and options.lines > 1));
+    const empty = timeline.row_count() == 0 and timeline.turn_status != .running;
+    const top = if (cells or empty) @as(f32, 0) else ctx.metrics.line * 0.8;
+    const row_budget = options.lines - @as(u16, @intFromBool(top > 0 and options.lines > 1));
     _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .align_x = .center, .height = .{ .fixed = @as(f32, @floatFromInt(options.lines)) * ctx.metrics.line } });
     defer ymui.column_end(ctx);
     _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = top } });
@@ -1048,9 +1049,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .gap = .sm,
             .align_y = .center,
         });
-        try ymui.spacer(ctx, @src(), .none);
+        if (cells) try ymui.spacer(ctx, @src(), .none) else try app_file.blank(ctx, @src(), app_file.OPEN_MARK);
         _ = try ymui.label(ctx, @src(), hint, .{ .color = .muted, .wrap = .none });
-        try ymui.spacer(ctx, @src(), .none);
+        if (cells) try ymui.spacer(ctx, @src(), .none);
         ymui.row_end(ctx);
         ymui.box_end(ctx);
         return;

@@ -35,7 +35,9 @@ rectangle 260,34 52x30 color=surface radius=round tag=main_tab
 text 270,41 32x16 role=ui color=strong "Main"
 text 319,38 16x16 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x434 color=surface radius=card
-text 272,66 176x16 role=ui color=muted "Send a prompt to start"
+scissor_start 284,80 590x360
+text 284,80 112x16 role=ui color=muted "Working for 0s"
+scissor_end 0,0 0x0
 scissor_start 260,444 638x20
 rectangle 260,444 638x20 color=surface radius=none tag=prompt
 border 260,444 638x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt

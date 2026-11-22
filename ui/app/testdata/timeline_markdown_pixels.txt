@@ -38,11 +38,11 @@ scissor_end 0,0 0x0
 text 18,368 16x16 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 164,32 634x366
-rectangle 164,32 634x366 color=surface radius=round tag=center_card
 rectangle 164,32 634x32 color=background radius=none tag=center_tabs
-rectangle 164,35.5 48x25 color=surface radius=round tag=main_tab
-text 174,41 28x14 role=small color=text "Main"
-text 216,40 8x16 role=ui color=muted "+" icon=plus
+rectangle 164,34 52x30 color=surface radius=round tag=main_tab
+text 174,41 32x16 role=ui color=strong "Main"
+text 223,38 16x16 role=ui color=muted "+" icon=plus
+rectangle 164,64 634x334 color=surface radius=card
 scissor_start 188,80 586x260
 text 188,80 48x24 role=h1 color=strong "Plan"
 text 188,100 50x20 role=h2 color=strong "Steps"
@@ -62,8 +62,8 @@ rectangle 204,200 96x20 color=raised radius=round
 text 204,202 96x16 role=mono color=text "**not bold**"
 text 300,200 144x16 role=ui color=text " and an open `tick"
 rectangle 188,220 586x20 color=raised radius=none
-text 188,220 8x16 role=ui color=muted "▯" icon=file
-text 200,220 28x14 role=small color=muted "text"
+text 188,220 16x16 role=ui color=muted "▯" icon=file
+text 208,220 28x14 role=small color=muted "text"
 rectangle 188,240 586x20 color=raised radius=none
 text 188,240 120x16 role=mono color=text "# not a heading"
 scissor_end 0,0 0x0

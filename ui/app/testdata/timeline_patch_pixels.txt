@@ -38,17 +38,17 @@ scissor_end 0,0 0x0
 text 18,608 16x16 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 164,32 634x606
-rectangle 164,32 634x606 color=surface radius=round tag=center_card
 rectangle 164,32 634x32 color=background radius=none tag=center_tabs
-rectangle 164,35.5 48x25 color=surface radius=round tag=main_tab
-text 174,41 28x14 role=small color=text "Main"
-text 216,40 8x16 role=ui color=muted "+" icon=plus
+rectangle 164,34 52x30 color=surface radius=round tag=main_tab
+text 174,41 32x16 role=ui color=strong "Main"
+text 223,38 16x16 role=ui color=muted "+" icon=plus
+rectangle 164,64 634x574 color=surface radius=card
 scissor_start 188,80 586x500
 rectangle 662,80 112x20 color=raised radius=round tag=user_bubble
 text 674,82 88x16 role=ui color=text "Change them"
-text 188,100 8x16 role=ui color=muted "›" icon=chevron_right
-text 200,100 48x16 role=ui color=muted "Script"
-text 252,100 416x16 role=mono color=text "tools.edit{path=\"a.zig\",oldText=\"one\",newText=\"two\"}"
+text 192,102 16x16 role=ui color=muted ">" icon=terminal
+text 216,100 48x16 role=ui color=muted "Script"
+text 268,100 416x16 role=mono color=text "tools.edit{path=\"a.zig\",oldText=\"one\",newText=\"two\"}"
 text 208,120 40x16 role=bold color=strong "a.zig"
 text 208,140 120x16 role=mono color=faint "@@ -1,3 +1,3 @@"
 text 208,160 104x16 role=mono color=text " const a = 0;"
@@ -67,16 +67,16 @@ text 208,320 280x16 role=mono color=faint "\\ patch cut: 3 more lines not shown"
 text 208,340 200x16 role=mono color=faint "\\ 1 more change not shown"
 text 212,360 416x16 role=mono color=text "tools.edit{path=\"a.zig\",oldText=\"one\",newText=\"two\"}"
 text 212,380 296x16 role=mono color=text "tools.write{path=\"b.zig\",content=\"x\"}"
-text 208,400 8x16 role=ui color=muted "›" icon=chevron_right
-text 220,400 48x16 role=ui color=muted "Edited"
-rectangle 272,400 48x16 color=raised radius=round
-text 272,400 8x16 role=ui color=muted "▯" icon=file
-text 280,400 40x16 role=ui color=text "a.zig"
-text 188,420 8x16 role=ui color=muted "›" icon=chevron_right
-text 200,420 48x16 role=ui color=muted "Edited"
-rectangle 252,420 48x16 color=raised radius=round
-text 252,420 8x16 role=ui color=muted "▯" icon=file
-text 260,420 40x16 role=ui color=text "c.zig"
+text 212,402 16x16 role=ui color=muted "✎" icon=square_pen
+text 236,400 48x16 role=ui color=muted "Edited"
+rectangle 288,400 56x16 color=raised radius=round
+text 288,400 16x16 role=ui color=muted "▯" icon=file
+text 304,400 40x16 role=ui color=text "a.zig"
+text 192,422 16x16 role=ui color=muted "✎" icon=square_pen
+text 216,420 48x16 role=ui color=muted "Edited"
+rectangle 268,420 56x16 color=raised radius=round
+text 268,420 16x16 role=ui color=muted "▯" icon=file
+text 284,420 40x16 role=ui color=text "c.zig"
 text 208,440 120x16 role=mono color=faint "@@ -3,3 +3,3 @@"
 text 208,460 24x16 role=mono color=text " fn" code=keyword
 text 236,460 16x16 role=mono color=text " f" code=function
@@ -92,8 +92,8 @@ text 208,500 40x16 role=mono color=text "+    "
 text 252,500 24x16 role=mono color=text "new" code=function
 text 280,500 24x16 role=mono color=text "();"
 text 208,520 16x16 role=mono color=text " }"
-text 188,540 8x16 role=ui color=muted "‹" icon=chevron_left
-text 200,540 448x16 role=ui color=muted "Show Work · 1 tools · 0 retained calls · 0 running shown"
+text 192,542 16x16 role=ui color=muted "‹" icon=chevron_left
+text 216,540 448x16 role=ui color=muted "Show Work · 1 tools · 0 retained calls · 0 running shown"
 scissor_end 0,0 0x0
 scissor_start 164,584 634x20
 rectangle 164,584 634x20 color=surface radius=none tag=prompt
