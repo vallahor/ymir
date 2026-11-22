@@ -200,6 +200,13 @@ pub fn actions_of(arena: std.mem.Allocator, policy: *const Policy, call: Call, r
     var out: std.ArrayList(Action) = .empty;
     // The home as the targets are: its real path when the targets are real.
     const home = try resolver.resolve(arena, policy.roots.home);
+    const account = if (std.mem.eql(u8, policy.roots.home, policy.roots.account_home))
+        home
+    else if (policy.roots.account_home.len != 0)
+        try resolver.resolve(arena, policy.roots.account_home)
+    else
+        "";
+    const other_home = account.len != 0 and !std.mem.eql(u8, home, account);
     if (class) |known| switch (known) {
         .free => unreachable,
         .read, .write => {
@@ -211,7 +218,8 @@ pub fn actions_of(arena: std.mem.Allocator, policy: *const Policy, call: Call, r
             if (kind == .file_write and in_git(target)) {
                 return .{ .actions = out.items, .refusal = GIT_LOCK };
             }
-            const refusal = try path_refusal(arena, home, tool, known, item);
+            const refusal = try path_refusal(arena, home, tool, known, item) orelse
+                if (other_home) try path_refusal(arena, account, tool, known, item) else null;
             return .{ .actions = out.items, .refusal = refusal };
         },
         .bash => {
@@ -219,6 +227,7 @@ pub fn actions_of(arena: std.mem.Allocator, policy: *const Policy, call: Call, r
             const parsed = try bash.parse(arena, command, .{
                 .cwd = policy.roots.workspace,
                 .home = policy.roots.home,
+                .account_home = account,
                 .io = resolver.io,
             });
             if (parsed.hard_lock) |why| return .{
@@ -238,7 +247,9 @@ pub fn actions_of(arena: std.mem.Allocator, policy: *const Policy, call: Call, r
             }
             if (git_write) return .{ .actions = out.items, .refusal = GIT_LOCK };
             for (out.items) |item| {
-                const found = (try path_lock(arena, home, .bash, item)) orelse continue;
+                const lock = try path_lock(arena, home, .bash, item) orelse
+                    if (other_home) try path_lock(arena, account, .bash, item) else null;
+                const found = lock orelse continue;
                 const refusal: Refusal = .{ .rule = found.rule, .why = found.text, .lock = true };
                 return .{ .actions = out.items, .refusal = refusal };
             }
@@ -446,7 +457,7 @@ fn secret_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) Erro
     if (home.len == 0) return null;
     for (SECRET_FLOOR) |entry| {
         const stem = std.mem.trimEnd(u8, entry, "*");
-        const full = try std.mem.concat(arena, u8, &.{ home, "/", stem });
+        const full = try std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, home, "/"), "/", stem });
         const prefix = stem.len < entry.len;
         const hit = if (prefix) std.mem.startsWith(u8, low, full) else inside(low, full);
         if (hit) return try std.mem.concat(arena, u8, &.{ "~/", entry });
@@ -489,8 +500,8 @@ fn path_lock(
     item: Action,
 ) Error!?PathLock {
     if (!action.is_file(item.kind)) return null;
-    const low = try std.ascii.allocLowerString(arena, item.target);
-    const home = try std.ascii.allocLowerString(arena, home_path);
+    const low = try bash.lock_path(arena, item.target);
+    const home = try bash.lock_path(arena, home_path);
     const secret = try secret_name(arena, home, low);
     const state = try bash.state_name(arena, home, low);
     const hint = bash.STATE_HINT;
@@ -550,8 +561,8 @@ fn path_refusal(
         return .{ .rule = found.rule, .why = found.text, .lock = true };
     }
     if (class != .read or std.mem.eql(u8, tool, "read") or home_path.len == 0) return null;
-    const low = try std.ascii.allocLowerString(arena, item.target);
-    const home = try std.ascii.allocLowerString(arena, home_path);
+    const low = try bash.lock_path(arena, item.target);
+    const home = try bash.lock_path(arena, home_path);
     if (!inside(home, low)) return null;
     const why = try std.fmt.allocPrint(arena, "{s} on {s} (it holds ~/.ssh and ~/.aws)", .{
         tool, item.target,
@@ -1066,6 +1077,63 @@ fn lock_policy_in(workspace: []const u8, home: []const u8) Error!Policy {
         error.OutOfMemory => return error.OutOfMemory,
         else => unreachable,
     };
+}
+
+test "account home: locks survive a private or absent session home" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const paths = @import("../platform/paths.zig");
+    const account = try paths.account_home(a);
+    const windows = paths.Os.native == .windows;
+    const workspace = if (windows) "C:/private/project" else "/private/project";
+    const private = if (windows) "C:/private/fixture-home" else "/private/fixture-home";
+    try testing.expect(!paths.equal(.native, private, account));
+    // Lexical checks only: neither the tool nor the file system resolver runs.
+    const benign = try paths.join(a, .native, &.{ account, "ymir-nonexistent-probe-1167" });
+    const secret = try paths.join(a, .native, &.{ account, ".netrc" });
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    try env.put("HOME", private);
+    try env.put("USERPROFILE", private);
+    try env.put("LOCALAPPDATA", private);
+    const folders = try paths.native_folders(a, &env);
+    try testing.expectEqualStrings(private, folders.home);
+    for ([_][]const u8{ folders.home, "" }) |home| {
+        var policy = try Policy.load(testing.allocator, &.{}, .{
+            .workspace = workspace,
+            .home = home,
+            .account_home = account,
+        });
+        defer policy.deinit();
+        var failures: std.ArrayList(u8) = .empty;
+        try lock_mismatches(a, &policy, "ls", &.{account}, true, &failures);
+        try lock_mismatches(a, &policy, "read", &.{secret}, true, &failures);
+        try lock_mismatches(a, &policy, "write", &.{secret}, true, &failures);
+        const shell_path = try a.dupe(u8, secret);
+        if (windows) std.mem.replaceScalar(u8, shell_path, '\\', '/');
+        const state = try paths.join(a, .native, &.{ account, ".ymir", "ymir-nonexistent-probe-1167" });
+        const verdict = policy.decide(.{ .kind = .file_write, .target = state });
+        try testing.expectEqual(Decision.deny, verdict.decision);
+        try testing.expectEqual(action.Layer.floor, verdict.layer);
+        const command = try a.print("cat '{s}'", .{shell_path});
+        try lock_mismatches(a, &policy, "bash", &.{command}, true, &failures);
+        const args = try std.json.Stringify.valueAlloc(a, .{ .path = benign }, .{});
+        const found = try actions_of(a, &policy, .{ .tool = "read", .args = args }, .{});
+        try testing.expect(found.refusal == null);
+        try testing.expect(paths.equal(.native, benign, found.actions[0].target));
+        if (home.len != 0) {
+            const relative = try actions_of(a, &policy, .{
+                .tool = "read",
+                .args = "{\"path\":\"~/ymir-nonexistent-probe-1167\"}",
+            }, .{});
+            const expected = try paths.join(a, .native, &.{ private, "ymir-nonexistent-probe-1167" });
+            try testing.expect(paths.equal(.native, expected, relative.actions[0].target));
+            try lock_mismatches(a, &policy, "read", &.{"~/.netrc"}, true, &failures);
+            try lock_mismatches(a, &policy, "bash", &.{"cat $HOME/.netrc"}, true, &failures);
+        }
+        try testing.expectEqualStrings("", failures.items);
+    }
 }
 
 test "one check: the hard locks, one blocked case per lock and look-alikes that stay allowed" {

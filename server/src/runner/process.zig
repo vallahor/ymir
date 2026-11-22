@@ -422,7 +422,14 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const loaded = files.load(arena, io, std.Io.Dir.cwd(), settings_files, workspace_trust.tree()) catch return fail.send(out, session_id, "the session runner did not open: the settings did not load");
     const tmp = paths.temp_folder(arena, os, init.environ_map, folders) catch return fail.send(out, session_id, "the session runner did not open: no temporary folder");
     // A worker writes only in its own folder (its worktree): that is its workspace.
-    const roots: policy_gate.Roots = .{ .home = folders.home, .project = root, .workspace = if (worker_run != null) launch else root, .tmp = tmp };
+    const account_home = paths.account_home(arena) catch return fail.send(out, session_id, "the session runner did not open: no account home for hard locks");
+    const roots: policy_gate.Roots = .{
+        .home = folders.home,
+        .account_home = account_home,
+        .project = root,
+        .workspace = if (worker_run != null) launch else root,
+        .tmp = tmp,
+    };
     const security_word = init.environ_map.get("YMIR_SECURITY") orelse "";
     var mode_override: ?policy_layers.Mode = null;
     if (security_word.len > 0) {

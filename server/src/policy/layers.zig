@@ -437,13 +437,7 @@ pub fn is_absolute(path: []const u8) bool {
 /// empty gives no glob.
 pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Error![]const FloorPath {
     var out: std.ArrayList(FloorPath) = .empty;
-    const home = trim_separator(roots.home);
     const project = trim_separator(roots.project);
-    if (home.len > 0) {
-        for ([_][]const u8{"/.ymir/**"}) |suffix| {
-            try out.append(arena, .{ .set = .ymir_state, .glob = try std.mem.concat(arena, u8, &.{ home, suffix }) });
-        }
-    }
     if (project.len > 0) {
         for ([_][]const u8{
             "/.ymir/settings.json",
@@ -457,7 +451,10 @@ pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Err
             try out.append(arena, .{ .set = .ymir_state, .glob = try std.mem.concat(arena, u8, &.{ project, suffix }) });
         }
     }
-    if (home.len > 0) {
+    for ([_][]const u8{ roots.home, roots.account_home }, 0..) |root, i| {
+        const home = trim_separator(root);
+        if (home.len == 0 or (i == 1 and std.mem.eql(u8, home, trim_separator(roots.home)))) continue;
+        try out.append(arena, .{ .set = .ymir_state, .glob = try std.mem.concat(arena, u8, &.{ home, "/.ymir/**" }) });
         for ([_][]const u8{
             "/.ssh/**",
             "/.aws/**",

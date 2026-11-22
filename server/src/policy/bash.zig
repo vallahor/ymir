@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const paths = @import("../platform/paths.zig");
 const action = @import("action.zig");
 const Action = action.Action;
 
@@ -33,6 +34,8 @@ pub const Parsed = struct {
 pub const Context = struct {
     cwd: []const u8,
     home: []const u8 = "",
+    /// Real account root, for locks only.
+    account_home: []const u8 = "",
     io: ?std.Io = null,
 };
 
@@ -999,11 +1002,18 @@ fn find_lock(parser: *Parser, args: []const []const u8) Error!void {
     }
 }
 
+/// Use the same case and separator for the lock root and the file action.
+pub fn lock_path(arena: std.mem.Allocator, path: []const u8) Error![]const u8 {
+    const low = try std.ascii.allocLowerString(arena, path);
+    if (@import("builtin").os.tag == .windows) std.mem.replaceScalar(u8, low, '\\', '/');
+    return low;
+}
+
 /// ymir's own state at `low`: `~/.ymir/settings*` and `~/.ymir/rules`, or a database in a
 /// `.ymir` folder that is not a worker's worktree. Null: none. `low` and `home` are lower case.
 pub fn state_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) Error!?[]const u8 {
     if (home.len > 0) {
-        const dir = try std.mem.concat(arena, u8, &.{ home, "/.ymir/" });
+        const dir = try std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, home, "/"), "/.ymir/" });
         if (std.mem.startsWith(u8, low, dir)) {
             const rest = low[dir.len..];
             const first = rest[0 .. std.mem.findScalar(u8, rest, '/') orelse rest.len];
@@ -1095,9 +1105,13 @@ fn file_actions(
             !std.mem.startsWith(u8, item, "${HOME}") and !std.mem.startsWith(u8, item, "$PWD")) continue;
         const path = try resolve(parser, item);
         if (listing) {
-            const low = try std.ascii.allocLowerString(parser.arena, path);
-            const home = try std.ascii.allocLowerString(parser.arena, parser.context.home);
+            const low = try lock_path(parser.arena, path);
+            const home = try lock_path(parser.arena, parser.context.home);
             if (try state_name(parser.arena, home, low) != null) continue;
+            if (parser.context.account_home.len != 0) {
+                const account = try lock_path(parser.arena, parser.context.account_home);
+                if (try state_name(parser.arena, account, low) != null) continue;
+            }
         }
         try parser.add(.file_read, path);
     }
@@ -1118,9 +1132,8 @@ fn rm_lock(parser: *Parser, args: []const []const u8, items: []const []const u8)
         const path = try resolve(parser, if (trimmed.len == 0) "." else trimmed);
         const cwd = parser.context.cwd;
         const home = parser.context.home;
-        const holds_cwd = std.mem.eql(u8, path, "/") or (cwd.len > 0 and (std.mem.eql(u8, path, cwd) or
-            (std.mem.startsWith(u8, cwd, path) and cwd.len > path.len and cwd[path.len] == '/')));
-        const is_home = home.len > 0 and std.mem.eql(u8, path, home);
+        const holds_cwd = std.mem.eql(u8, path, "/") or paths.is_inside(.native, cwd, path);
+        const is_home = paths.equal(.native, path, home) or paths.equal(.native, path, parser.context.account_home);
         if (holds_cwd or is_home) {
             const why = "rm -r on {s} (it holds the project or your home)";
             parser.lock(try std.fmt.allocPrint(parser.arena, why, .{item}));
@@ -1205,6 +1218,12 @@ pub fn resolve_path(arena: std.mem.Allocator, context: Context, word: []const u8
             base = context.cwd;
             rest = word[prefix.len..];
         }
+    }
+    if (@import("builtin").os.tag == .windows and
+        paths.is_absolute(.windows, context.cwd))
+    {
+        const tail = if (rest.ptr == word.ptr) rest else std.mem.trimStart(u8, rest, "/");
+        return std.fs.path.resolveAllocWindows(arena, &.{ base, tail });
     }
     if (rest.len > 0 and rest[0] == '/' and rest.ptr == word.ptr) base = "";
     var parts: std.ArrayList([]const u8) = .empty;
