@@ -58,7 +58,7 @@ pub const MODELS = [_]agent_module.Model{
     .{ .provider = PROVIDER, .id = "opus", .name = "Claude Opus (Claude Code)", .context_window = WINDOW },
     .{ .provider = PROVIDER, .id = "haiku", .name = "Claude Haiku (Claude Code)", .context_window = WINDOW },
 };
-pub const MISSING_TEXT = "Claude Code did not start: Claude Code (claude) is not on PATH; install it and log in (claude auth login)";
+pub const MISSING_TEXT = "Claude Code did not start: Claude Code (claude) is not on PATH.\nInstall it and log in (claude auth login), then send the prompt again.";
 const START_FAILED_TEXT = "Claude Code did not start";
 const UNSUPPORTED_TEXT = "Claude Code did not start: this system cannot run the claude child yet";
 const SETTINGS_FAILED_TEXT = "Claude Code did not start: ymir's policy settings file was not written";
