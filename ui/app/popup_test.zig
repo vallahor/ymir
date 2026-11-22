@@ -382,7 +382,8 @@ test "app themes: Enter writes the theme; the server's value keeps it" {
         .setting = .{ .setting = status_file.THEME_SETTING, .value = targino },
     };
     try testing.expectEqual(Intent{ .write_setting = setting }, app.take_intent());
-    app.take_setting("theme", status_file.value_json(&status_file.SETTINGS[status_file.THEME_SETTING], targino));
+    const theme_setting = &status_file.SETTINGS[status_file.THEME_SETTING];
+    app.take_setting("theme", status_file.value_json(theme_setting, targino));
     try screen.settle();
     try testing.expectEqual(ymui.themes.ThemeId.targino, app.status.theme());
     try testing.expectEqual(background_of(.targino), background(&screen));
