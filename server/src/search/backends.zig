@@ -162,6 +162,32 @@ pub const Searcher = struct {
         return null;
     }
 
+    /// fff's best `limit` paths for `query`, best first, files only; null: fff is not the first
+    /// backend, or it is absent, and the caller ranks.
+    pub fn ranked(searcher: *Searcher, arena: Allocator, query: []const u8, limit: u32, stop: Stop) Error!?[]const []const u8 {
+        assert(limit >= 1 and limit <= fff.RESULTS_MAX);
+        try stop.check();
+        switch (searcher.order.load(.acquire)) {
+            .fff => {},
+            .rg, .builtin => return null,
+        }
+        const open = try searcher.fff_open(arena, stop) orelse return null;
+        const entries = blk: {
+            try searcher.mutex.lock(searcher.io);
+            defer searcher.mutex.unlock(searcher.io);
+            break :blk open.index.search(&open.library.api, arena, query, limit) catch |err| switch (err) {
+                error.Failed => return null,
+                else => |rest| return rest,
+            };
+        };
+        var paths: std.ArrayList([]const u8) = try .initCapacity(arena, entries.len);
+        for (entries) |entry| {
+            if (entry.folder) continue;
+            paths.appendAssumeCapacity(try normal_separators(arena, entry.path));
+        }
+        return paths.items;
+    }
+
     // fff --------------------------------------------------------------------------------------
 
     fn by_fff(searcher: *Searcher, arena: Allocator, start: []const u8, query: Query, files_max: u32, stop: Stop) Error!?Found {
@@ -506,4 +532,12 @@ test "search backends: a cancel and the deadline end an fff search (YMIR_FFF_LIB
     searcher.note_change();
     const again = (try searcher.files(arena, root, query, 10, Stop.after_ms(testing.io, null, 20_000))).?;
     try testing.expectEqual(2, again.paths.len);
+    // The file finder: fff ranks the paths; another order leaves the ranking to the caller.
+    const best = (try searcher.ranked(arena, "b.txt", 5, Stop.after_ms(testing.io, null, 20_000))).?;
+    try testing.expect(best.len >= 1);
+    try testing.expectEqualStrings("b.txt", best[0]);
+    const empty = (try searcher.ranked(arena, "", 5, Stop.after_ms(testing.io, null, 20_000))).?;
+    try testing.expectEqual(2, empty.len);
+    searcher.set_order(.rg);
+    try testing.expectEqual(null, try searcher.ranked(arena, "b.txt", 5, .{ .io = testing.io }));
 }

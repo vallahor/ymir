@@ -712,6 +712,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .shells = session_tools.harness.shells(),
         .gate = gate.user_gate(),
         .undo = &undo,
+        .search = &session_tools.harness.search,
         .state_root = layout.root,
         .approvals = gate.approval_server(),
         .untrusted_root = if (workspace_trust.trusted) null else loads.untrusted_root,

@@ -17,6 +17,7 @@ const missing_path = @import("missing.zig");
 const hit_role = @import("hit_role.zig");
 const edit_match = @import("edit_match.zig");
 const backends = @import("../search/backends.zig");
+const rank = @import("../search/rank.zig");
 pub const Stop = @import("../search/stop.zig").Stop;
 
 const Result = catalog.Result;
@@ -543,6 +544,8 @@ pub const Walk = struct {
     /// Paths relative to the walk's start, in name order (depth first).
     files: std.ArrayList([]const u8) = .empty,
     truncated: bool = false,
+    /// Who listed the files.
+    backend: backends.Backend = .builtin,
 };
 
 fn skipped_folder(name: []const u8) bool {
@@ -625,7 +628,7 @@ fn search_files(arena: std.mem.Allocator, io: Io, search: Search, start: []const
     const searcher = search.searcher orelse return walk_until(arena, io, start, search.stop);
     const found = try searcher.files(arena, start, query, WALK_FILES_MAX, search.stop) orelse
         return walk_until(arena, io, start, search.stop);
-    var result: Walk = .{ .truncated = found.truncated };
+    var result: Walk = .{ .truncated = found.truncated, .backend = found.backend };
     try result.files.ensureTotalCapacity(arena, found.paths.len);
     for (found.paths) |path| {
         if (in_skipped_folder(path)) continue;
@@ -633,6 +636,27 @@ fn search_files(arena: std.mem.Allocator, io: Io, search: Search, start: []const
     }
     std.mem.sort([]const u8, result.files.items, {}, walk_order);
     return result;
+}
+
+/// A client's file finder: at most `limit` files under `root`, best first for `query`.
+pub const Ranked = struct { paths: []const []const u8, backend: backends.Backend };
+
+/// The files of a client's file finder: fff ranks them when it is the first backend, else
+/// the first backend that lists them (or the walk) gives them and `rank` orders them.
+pub fn ranked_files(arena: std.mem.Allocator, io: Io, search: Search, root: []const u8, query: []const u8, limit: u32) backends.Error!Ranked {
+    assert(limit >= 1);
+    assert(query.len <= rank.QUERY_BYTES_MAX);
+    if (search.searcher) |searcher| {
+        if (try searcher.ranked(arena, query, limit, search.stop)) |paths| {
+            var kept: std.ArrayList([]const u8) = try .initCapacity(arena, paths.len);
+            for (paths) |path| {
+                if (!in_skipped_folder(path)) kept.appendAssumeCapacity(path);
+            }
+            return .{ .paths = kept.items, .backend = .fff };
+        }
+    }
+    const listed = try search_files(arena, io, search, root, .list);
+    return .{ .paths = try rank.best(arena, query, listed.files.items, limit), .backend = listed.backend };
 }
 
 /// A folder of `relative` (a file path with `/` separators) is one a walk never enters.

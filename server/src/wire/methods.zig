@@ -133,6 +133,8 @@ pub const table = [_]Method{
     entry("x-ymir/backlog/answer", .drive, .client, experimental, .runner),
     entry("x-ymir/backlog/set", .drive, .client, experimental, .runner),
     entry("x-ymir/backlog/clear", .drive, .client, experimental, .runner),
+    // The file finder of clients (`@`): the project's files ranked for a query.
+    entry("x-ymir/files/find", .view, .client, experimental, .runner),
 };
 
 /// A method of `table`: the tag is the method name and the value is its position in `table`.
@@ -187,7 +189,7 @@ comptime {
 
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    try testing.expectEqual(@as(usize, 77), table.len);
+    try testing.expectEqual(@as(usize, 78), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -199,7 +201,11 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.none, get(find("session/items").?).served);
     try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
-    try testing.expectEqual(@as(usize, 39), advertised.len);
+    try testing.expectEqual(@as(usize, 40), advertised.len);
+    const finder = get(find("x-ymir/files/find").?);
+    try testing.expectEqual(Level.view, finder.level);
+    try testing.expect(finder.flags.experimental);
+    try testing.expectEqual(Served.runner, finder.served);
     // The backlog methods are x-ymir extensions: experimental, not mutating, served by the runner.
     for ([_][]const u8{ "x-ymir/backlog/list", "x-ymir/backlog/answer", "x-ymir/backlog/set", "x-ymir/backlog/clear" }) |name| {
         const backlog = get(find(name).?);

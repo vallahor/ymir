@@ -962,6 +962,24 @@ pub const XBacklogListParams = struct {
     limit: ?i64 = null,
 };
 
+pub const XFilesFindParams = struct {
+    session: []const u8,
+    /// The text typed for a file; null or empty: the files nearest the project root first.
+    /// At most 256 bytes.
+    query: ?[]const u8 = null,
+    /// Default 50, at most 500.
+    limit: ?i64 = null,
+};
+
+/// Who found the files: the fff library, ripgrep or the server's own walk.
+pub const SearchBackend = enum { fff, rg, builtin };
+
+pub const XFilesFindResult = struct {
+    /// Relative to the project root, with `/` separators, best first.
+    paths: []const []const u8,
+    backend: SearchBackend,
+};
+
 pub const XBacklogListResult = struct {
     /// Newest first.
     items: []const BacklogItem,
@@ -1550,6 +1568,7 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/backlog/answer", XBacklogAnswerParams, XBacklogItemResult),
     types("x-ymir/backlog/set", XBacklogSetParams, XBacklogItemResult),
     types("x-ymir/backlog/clear", XBacklogClearParams, XBacklogClearResult),
+    types("x-ymir/files/find", XFilesFindParams, XFilesFindResult),
 };
 
 comptime {
