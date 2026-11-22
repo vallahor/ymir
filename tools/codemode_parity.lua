@@ -90,10 +90,17 @@ local ENV_PATH = "PATH=/usr/bin:/bin:/usr/sbin:/sbin"
 -- The cases: { set, name, code }.
 local cases = {}
 local tree = {}
+-- The cases each filter selects: a filter that selects none stops the run.
+local selected = {}
 local function add(set, name, code)
   local id = set .. "/" .. name
   local keep = #filters == 0
-  for _, f in ipairs(filters) do keep = keep or id:find(f, 1, true) ~= nil end
+  for i, f in ipairs(filters) do
+    if id:find(f, 1, true) ~= nil then
+      keep = true
+      selected[i] = (selected[i] or 0) + 1
+    end
+  end
   if keep then
     assert(#cases < CASES_MAX, "more than " .. CASES_MAX .. " cases")
     cases[#cases + 1] = { set = set, name = name, code = code }
@@ -113,6 +120,16 @@ for i, line in ipairs(lines_of(VM_GOLDEN)) do add("vm", ("%02d"):format(i), json
 -- The bench chunks: `{ name = "N", code = [[...]] }`; a newline right after `[[` is not part of the string.
 for name, code in assert(fs.read(BENCH)):gmatch('{ name = "([%w_]+)", code = %[%[\n?(.-)%]%] }') do
   add("bench", name, code)
+end
+for i, f in ipairs(filters) do
+  if not selected[i] then
+    io.stderr:write("codemode_parity: the filter " .. f .. " selects no case\n")
+    os.exit(2)
+  end
+end
+if #cases == 0 then
+  io.stderr:write("codemode_parity: no case\n")
+  os.exit(2)
 end
 
 -- The short root: the host socket path has about 100 bytes at most. Its real path, because /tmp is a link on macOS.

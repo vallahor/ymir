@@ -14,6 +14,7 @@ const approval = @import("approval.zig");
 const prerun_module = @import("prerun.zig");
 const sqlite = @import("../store/sqlite.zig");
 const settings_layers = @import("../settings/layers.zig");
+const settings_languages = @import("../settings/languages.zig");
 const agent_module = @import("../runner/agent.zig");
 const Clock = @import("../clock.zig").Clock;
 
@@ -159,7 +160,16 @@ pub const PolicyGate = struct {
         gate.mutex.lockUncancelable(gate.io);
         defer gate.mutex.unlock(gate.io);
         const list: check_module.GrantList = .{ .items = gate.granted.items };
-        const result = try prerun_module.prerun(arena, &gate.policy, calls, gate.session, gate.resolver, list.grants(), call_id);
+        const result = try prerun_module.prerun(
+            arena,
+            gate.io,
+            &gate.policy,
+            calls,
+            gate.session,
+            gate.resolver,
+            list.grants(),
+            call_id,
+        );
         if (gate.db) |db| _ = prerun_module.write_audit(db, arena, &result, gate.clock.wall_ms(), gate.run) catch 0;
         return result.text;
     }
@@ -210,13 +220,22 @@ pub const PolicyGate = struct {
         _ = gate.arena.reset(.retain_capacity);
         const arena = gate.arena.allocator();
         const call: check_module.Call = .{ .tool = tool_call.name, .args = tool_call.args, .id = tool_call.id };
-        if (try check_module.inline_code_outcome(arena, gate.io, &gate.policy, call)) |refused| {
-            _ = try gate.write_audit(arena, call, &refused);
-            return .{ .result = .{ .deny = refused.text } };
-        }
         const list: check_module.GrantList = .{ .items = gate.granted.items };
-        const outcome = try check_module.check(arena, &gate.policy, call, gate.session, gate.resolver, list.grants());
+        const outcome = try check_module.check_call(
+            arena,
+            gate.io,
+            &gate.policy,
+            call,
+            gate.session,
+            gate.resolver,
+            list.grants(),
+        );
         if (outcome.decision == .allow) return .{ .result = .allow };
+        if (outcome.verdict.layer == .inline_code) {
+            // Its own text names what to use instead: no guide line, the same for the user.
+            _ = try gate.write_audit(arena, call, &outcome);
+            return .{ .result = .{ .deny = outcome.text } };
+        }
         if (gate.session == .worker and gate.asker != null and outcome.decision == .deny and outcome.verdict.decision == .ask) {
             // The ask goes up: its audit row is an ask that the chain's answer closes.
             var as_ask = outcome;
@@ -396,6 +415,8 @@ pub fn load_settings(
     var policy = try Policy.load(gpa, &texts, roots);
     errdefer policy.deinit();
     policy.role = role;
+    // The inline-code policy reads the project's language from the table in force.
+    policy.languages = try settings_languages.of_stack(policy.arena_state.allocator(), stack);
     if (mode_override) |mode| {
         policy.mode = mode;
         return policy;
@@ -442,10 +463,14 @@ test "policy gate: allow, deny and ask, each refusal audited" {
     try testing.expectEqual(@as(i64, 2), statement.column_int(0));
 }
 
-test "policy gate: inline code is refused before the rules, with one audit row of layer inline_code" {
+test "policy gate: inline code is refused before the rules, one audit row of layer inline_code" {
     var clock: FakeClock = .{ .wall = 5 };
     const workspace = "/nonexistent/ymir-gate-inline-code";
-    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"exec *\"}]}"}, .{ .workspace = workspace, .project = workspace });
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"allow\":\"exec *\"}]}"},
+        .{ .workspace = workspace, .project = workspace },
+    );
     var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
     defer gate.deinit();
     var db = try sqlite.Db.open(":memory:", .read_write_create);
@@ -455,17 +480,80 @@ test "policy gate: inline code is refused before the rules, with one audit row o
     }
     gate.db = db;
     const inline_code = @import("inline_code.zig");
-    const want = inline_code.REFUSAL_HEAD ++ "recognized inline Python (-c)" ++ inline_code.REFUSAL_TAIL;
+    const want = inline_code.REFUSAL_HEAD ++ "recognized inline Python (-c)" ++
+        inline_code.REFUSAL_TAIL;
+    const inline_args = "{\"command\":\"python3 -c x\"}";
     // An allow rule does not open it, and the user's own line gets the same text.
-    const model = gate.agent_gate().check(.{ .id = "c1", .name = "bash", .args = "{\"command\":\"python3 -c x\"}" });
+    const model = gate.agent_gate().check(.{ .id = "c1", .name = "bash", .args = inline_args });
     try testing.expectEqualStrings(want, model.deny);
-    const user = gate.user_gate().check(.{ .id = "c2", .name = "bash", .args = "{\"command\":\"python3 -c x\"}" });
+    const user = gate.user_gate().check(.{ .id = "c2", .name = "bash", .args = inline_args });
     try testing.expectEqualStrings(want, user.deny);
-    try testing.expect(gate.agent_gate().check(.{ .id = "c3", .name = "bash", .args = "{\"command\":\"python3 tools/project.py\"}" }) == .allow);
-    var statement = try db.prepare("SELECT count(*) FROM policy_event WHERE layer = 'inline_code' AND decision = 'deny' AND rule = ''");
+    const script_args = "{\"command\":\"python3 tools/project.py\"}";
+    const script = gate.agent_gate().check(.{ .id = "c3", .name = "bash", .args = script_args });
+    try testing.expect(script == .allow);
+    var statement = try db.prepare("SELECT count(*) FROM policy_event " ++
+        "WHERE layer = 'inline_code' AND decision = 'deny' AND rule = ''");
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 2), statement.column_int(0));
+}
+
+test "policy gate: the inline-code policy reads the project languages in force, also after a swap" {
+    var clock: FakeClock = .{ .wall = 5 };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, "own/.git");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "own/ymir.lang", .data = "" });
+    try tmp.dir.createDirPath(testing.io, "py/.git");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "py/setup.py", .data = "" });
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const own = try arena.print("{s}/own", .{base});
+    const py = try arena.print("{s}/py", .{base});
+    const allow = "{\"rules\":[{\"allow\":\"exec *\"}]}";
+    const call: agent_module.ToolCall = .{
+        .id = "c1",
+        .name = "bash",
+        .args = "{\"command\":\"python3 -c x\"}",
+    };
+    const inline_code = @import("inline_code.zig");
+
+    // A marker a settings layer adds: allowed in that project.
+    var added = settings_layers.empty_stack();
+    added.set(.global, .{ .members = &.{
+        .{ .key = "policy", .value = allow },
+        .{
+            .key = "languages",
+            .value = "[{\"id\":\"pyx\",\"markers\":[\"ymir.lang\"],\"interpreters\":[\"python\"]}]",
+        },
+    } });
+    const roots: Roots = .{ .workspace = own, .project = own };
+    const loaded = try load_settings(testing.allocator, &added, roots, null, .main, null);
+    var gate: PolicyGate = .init(testing.allocator, testing.io, loaded, .main, clock.clock());
+    defer gate.deinit();
+    gate.roots = roots;
+    try testing.expect(gate.agent_gate().check(call) == .allow);
+    // The swap takes the marker out: refused.
+    var plain = settings_layers.empty_stack();
+    plain.set(.global, .{ .members = &.{.{ .key = "policy", .value = allow }} });
+    try gate.swap_settings(&plain, false);
+    const refused = gate.agent_gate().check(call).deny;
+    try testing.expect(std.mem.startsWith(u8, refused, inline_code.REFUSAL_HEAD));
+
+    // A built-in marker (setup.py): allowed, until a layer removes the language.
+    gate.roots = .{ .workspace = py, .project = py };
+    try gate.swap_settings(&plain, false);
+    try testing.expect(gate.agent_gate().check(call) == .allow);
+    var removed = settings_layers.empty_stack();
+    removed.set(.global, .{ .members = &.{
+        .{ .key = "policy", .value = allow },
+        .{ .key = "languages", .value = "[{\"id\":\"python\",\"remove\":true}]" },
+    } });
+    try gate.swap_settings(&removed, false);
+    const no_language = gate.agent_gate().check(call).deny;
+    try testing.expect(std.mem.startsWith(u8, no_language, inline_code.REFUSAL_HEAD));
 }
 
 test "policy gate: the first refusal by a rule gets the guide line, a worker its own, the switch none" {

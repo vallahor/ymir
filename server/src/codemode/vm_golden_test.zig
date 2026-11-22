@@ -1,8 +1,9 @@
 //! The recorded codemode golden: 60 scripts with the text and the calls the codemode
-//! evaluator must give on one fake catalog. A case that calls a helper this server does not
-//! have yet counts as not run, not as a failure. The diffs and the counts go to the metric file
-//! (metric.zig). A case whose recording depends on the old evaluator's internals keeps its
-//! number and has the expected value of this server, with the reason in its `reason` field.
+//! evaluator must give on one fake catalog. Every case runs, and any other text or calls is a
+//! failure: a helper that is missing fails its case, nothing is skipped. The diffs and the
+//! counts go to the metric file (metric.zig). A case whose recording depends on the old
+//! evaluator's internals keeps its number and has the expected value of this server, with the
+//! reason in its `reason` field: an intended difference is that exact text, not a kind of error.
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -11,12 +12,32 @@ const catalog_module = @import("catalog.zig");
 const metric = @import("../metric.zig");
 const helpers = @import("helpers.zig");
 const checks_config = @import("checks_config.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
 const CallId = catalog_module.CallId;
 
 const GOLDEN = @embedFile("testdata/vm_golden.jsonl");
+
+/// The recordings ran without the expect piece: a failure a script does not read does not
+/// stop them. The runs here take the same pieces.
+const RECORDED_OUTCOME: outcome_pieces.Pieces = blk: {
+    var pieces = outcome_pieces.DEFAULT;
+    pieces.remove(.expect);
+    break :blk pieces;
+};
+
+/// The options of a run on a fake and its desk, with the recorded outcome pieces.
+fn golden_options(stop: *std.atomic.Value(bool), desk: *Desk) codemode.Options {
+    return .{
+        .stop = stop,
+        .coordination = desk.coordination(),
+        .checks = CHECKS,
+        .log_dir = LOG_DIR,
+        .outcome = RECORDED_OUTCOME,
+    };
+}
 
 const Row = struct {
     code: []const u8,
@@ -27,8 +48,6 @@ const Row = struct {
     reason: []const u8 = "",
     /// The exact bytes of the files of this case, by path, over the ones of FILES.
     files: ?std.json.Value = null,
-    /// The later step that builds what this case needs ("": this one); such a case is not run.
-    later: []const u8 = "",
 };
 
 /// The tools of the golden catalog when a case gives none: the public tools of this server.
@@ -403,17 +422,9 @@ fn tools_of(arena: Allocator, catalog_json: []const u8) ![]const Tool {
     return out;
 }
 
-/// The texts a case gives when it calls a helper or tool this server does not have yet.
-fn not_run(text: []const u8) bool {
-    const MISSING = [_][]const u8{
-        "not available in this server yet",
-        "attempt to call a nil value (global '",
-        "bad argument #1 to 'pcall' (function expected, got nil)",
-    };
-    for (MISSING) |m| {
-        if (has(text, m)) return true;
-    }
-    return false;
+/// A case passes only with the recorded text and calls; there is no other outcome.
+fn case_passes(row: Row, text: []const u8, calls: []const u8) bool {
+    return std.mem.eql(u8, row.text, text) and std.mem.eql(u8, row.calls, calls);
 }
 
 /// The bytes of a diff line: an escaped window fits a metric line.
@@ -438,7 +449,6 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
     var got_buffer: [DIFF_BYTES_MAX]u8 = undefined;
     var passed: u32 = 0;
     var failed: u32 = 0;
-    var skipped: u32 = 0;
     var lines = std.mem.splitScalar(u8, GOLDEN, '\n');
     var number: u32 = 0;
     while (lines.next()) |line| {
@@ -451,14 +461,16 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, row.catalog), .files = row.files };
         var desk: Desk = .{ .fake = &fake };
         var stop: std.atomic.Value(bool) = .init(false);
-        const result = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            row.code,
+            golden_options(&stop, &desk),
+        );
         const same_text = std.mem.eql(u8, row.text, result.text);
-        const same_calls = std.mem.eql(u8, row.calls, fake.calls.items);
-        if (same_text and same_calls) {
+        if (case_passes(row, result.text, fake.calls.items)) {
             passed += 1;
-        } else if (row.later.len > 0 or not_run(result.text)) {
-            skipped += 1;
-            try metric.line("vm_golden {d}: not run", .{number});
         } else {
             failed += 1;
             const want = if (!same_text) row.text else row.calls;
@@ -469,9 +481,53 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             try metric.line("  got:  {s}", .{escaped(&got_buffer, window(got, at))});
         }
     }
-    try metric.line("vm_golden: {d} passed, {d} failed, {d} not run, of {d}", .{ passed, failed, skipped, number });
+    try metric.line("vm_golden: {d} passed, {d} failed, of {d}", .{ passed, failed, number });
     try testing.expectEqual(@as(u32, 60), number);
     try testing.expectEqual(@as(u32, 0), failed);
+    try testing.expectEqual(number, passed);
+}
+
+test "codemode vm_golden: a missing helper fails; only an intended difference's own text passes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
+    var desk: Desk = .{ .fake = &fake };
+    var stop: std.atomic.Value(bool) = .init(false);
+    // A row that needs a helper the run does not have: its nil-global error is a failure.
+    const row: Row = .{ .code = "text(no_such_helper{})", .text = "ok", .calls = "" };
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .coordination = desk.coordination(),
+        .checks = CHECKS,
+        .log_dir = LOG_DIR,
+        .outcome = RECORDED_OUTCOME,
+    };
+    const missing = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, options);
+    try testing.expect(has(missing.text, "no_such_helper"));
+    try testing.expect(!case_passes(row, missing.text, fake.calls.items));
+    // Case 17: `parallel` is an unknown name by decision; the recorded text is the one exemption.
+    var lines = std.mem.splitScalar(u8, GOLDEN, '\n');
+    for (0..16) |_| _ = lines.next();
+    const parsing: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const parallel = try std.json.parseFromSliceLeaky(Row, arena, lines.next().?, parsing);
+    const b5 = "B5: this server has no parallel helper";
+    try testing.expect(std.mem.startsWith(u8, parallel.reason, b5));
+    var fake_17: Fake = .{
+        .arena = arena,
+        .tools = try tools_of(arena, parallel.catalog),
+        .files = parallel.files,
+    };
+    var desk_17: Desk = .{ .fake = &fake_17 };
+    var options_17 = options;
+    options_17.coordination = desk_17.coordination();
+    const got =
+        try codemode.run(testing.allocator, arena, fake_17.catalog(), parallel.code, options_17);
+    try testing.expect(case_passes(parallel, got.text, fake_17.calls.items));
+    try testing.expect(has(got.text, "attempt to call a nil value (global 'parallel')"));
+    // Another nil global in the same case is no exemption.
+    const other = try std.mem.replaceOwned(u8, arena, got.text, "'parallel'", "'edit_files'");
+    try testing.expect(!case_passes(parallel, other, fake_17.calls.items));
 }
 
 test "codemode vm_golden: gate names a job that did not start and the state of a job that did not end" {
@@ -482,7 +538,13 @@ test "codemode vm_golden: gate names a job that did not start and the state of a
     var desk: Desk = .{ .fake = &fake };
     var stop: std.atomic.Value(bool) = .init(false);
     const code = "text(select(2, pcall(gate, {seconds = 7}))) text(gate{job = 'g3'}.text)";
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        code,
+        golden_options(&stop, &desk),
+    );
     try testing.expect(std.mem.startsWith(u8, result.text, "gate: the background job did not start: bash is busy\n"));
     try testing.expect(std.mem.find(u8, result.text, "\ngate: FAIL at build (1 of 3 steps ran)\nthe job g3: timeout\nbuild FAIL") != null);
 }
@@ -495,7 +557,13 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
     var desk: Desk = .{ .fake = &fake };
     var stop: std.atomic.Value(bool) = .init(false);
     const code = "tests{packages={'src'}, names={'t1'}} gate{job = 'g2'} gate{job = 'g1'}";
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        code,
+        golden_options(&stop, &desk),
+    );
     const nested = result.nested;
     try testing.expectEqual(@as(usize, 3), nested.len);
     // tests{} records its packages and names, and its report.
@@ -518,7 +586,13 @@ fn run_desk(arena: Allocator, code: []const u8) ![]const u8 {
     var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
     var desk: Desk = .{ .fake = &fake };
     var stop: std.atomic.Value(bool) = .init(false);
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        code,
+        golden_options(&stop, &desk),
+    );
     return result.text;
 }
 
@@ -553,7 +627,13 @@ test "codemode vm_golden: a gate runner step reads its report from the log its s
     var desk: Desk = .{ .fake = &fake };
     var stop: std.atomic.Value(bool) = .init(false);
     const code = "local s = gate{job = 'g4'}.steps[1] text(s.spill) text(s.exit) text(s.tail)";
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        code,
+        golden_options(&stop, &desk),
+    );
     try testing.expect(std.mem.startsWith(u8, result.text, "/tmp/g4.log\n1\n"));
     try testing.expect(std.mem.find(u8, result.text, "t9") != null);
     try testing.expect(std.mem.find(u8, fake.calls.items, "/tmp/g4.log") != null);
@@ -568,7 +648,13 @@ test "codemode vm_golden: the gate script makes each runner step's log in the lo
     var stop: std.atomic.Value(bool) = .init(false);
     var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
     var desk: Desk = .{ .fake = &fake };
-    _ = try codemode.run(testing.allocator, arena, fake.catalog(), "text(gate{wait = 0}.text)", .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+    _ = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "text(gate{wait = 0}.text)",
+        golden_options(&stop, &desk),
+    );
     const prelude = "\"command\":\"mkdir -p -m 700 '/s/spill' && log2=$(mktemp '/s/spill/gate-XXXXXX') || { echo 'test_run: no private folder for the log'; exit 1; }\\necho '@@ymir-gate 1 command - build'";
     try testing.expect(std.mem.find(u8, fake.calls.items, prelude) != null);
     // A runner whose exit file is missing ends its step with 127.
@@ -589,7 +675,13 @@ test "codemode vm_golden: with no private folder for the log the whole gate fail
     // The folder did not open when the job ran: the job ran no step, and gate fails the same way.
     var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
     var desk: Desk = .{ .fake = &fake };
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), "text(select(2, pcall(gate, {job = 'g5'})))", .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "text(select(2, pcall(gate, {job = 'g5'})))",
+        golden_options(&stop, &desk),
+    );
     try testing.expect(std.mem.find(u8, result.text, "test_run: no private folder for the log") != null);
     try testing.expect(std.mem.find(u8, result.text, "steps ran") == null);
 }

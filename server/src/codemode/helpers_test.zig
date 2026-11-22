@@ -568,6 +568,64 @@ test "codemode helpers: steps runs each command until one fails" {
     });
 }
 
+/// One run of `source` on a fresh fake: its result and its calls.
+fn run_once(arena: Allocator, source: []const u8) !struct { Result, []const u8 } {
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result =
+        try codemode.run(testing.allocator, arena, fake.catalog(), source, .{ .stop = &stop });
+    return .{ result, fake.calls.items };
+}
+
+test "codemode helpers: an unread failed steps stops the next call; a read one does not" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const make_fail = "bash {\"command\":\"make fail\"}\n";
+    // Unread: the second steps does not start, pcall does not catch the stop, the run fails.
+    const unread, const unread_calls = try run_once(arena,
+        \\steps{'make fail'}
+        \\print(pcall(steps, {'make'}))
+    );
+    try testing.expect(unread.failed);
+    try testing.expectEqualStrings(make_fail, unread_calls);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        unread.text,
+        "[tool error: steps]\nline 1: steps failed (expected ok); tools.bash not run",
+    ));
+    // A helper called inside a script function: the line is the statement's, not the function's.
+    const inside, const inside_calls = try run_once(arena,
+        \\local function try(f, ...) return pcall(f, ...) end
+        \\try(steps, {'make fail'})
+        \\try(steps, {'make'})
+    );
+    try testing.expect(inside.failed);
+    try testing.expectEqualStrings(make_fail, inside_calls);
+    const inside_head = "[tool error: steps]\nline 2: steps failed";
+    try testing.expect(std.mem.startsWith(u8, inside.text, inside_head));
+    // Read: r.ok handles the failure; the next steps runs and the run does not fail.
+    const read, const read_calls = try run_once(arena,
+        \\local r = steps{'make fail'}
+        \\print(r.ok)
+        \\steps{'make'}
+    );
+    try testing.expect(!read.failed);
+    try testing.expectEqualStrings("false", read.text);
+    try testing.expectEqualStrings(make_fail ++ "bash {\"command\":\"make\"}\n", read_calls);
+    // expect="fail" and "any" take the failure; expect="fail" of a step that passes is a miss.
+    const fail, _ = try run_once(arena,
+        \\steps{'make fail', expect='fail'}
+        \\steps{'make', expect='any'}
+    );
+    try testing.expect(!fail.failed);
+    const passed, _ = try run_once(arena, "steps{'make', expect='fail'}");
+    try testing.expectEqualStrings("[outcome] line 1: steps passed (expected fail)", passed.text);
+    const bad, _ = try run_once(arena, "steps{'make', expect='maybe'}");
+    try testing.expect(std.mem.find(u8, bad.text, "steps: expect is \"ok\", \"fail\" or " ++
+        "\"any\", not \"maybe\"") != null);
+}
+
 test "codemode helpers: tail, wait_for and procs read a log and the processes" {
     try expect_cases(&.{
         .{

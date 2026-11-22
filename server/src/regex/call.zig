@@ -81,7 +81,11 @@ const BAD_REGEX_TEXT = "bad regex: check ( ) [ ] { } and escapes; RE2-like synta
 
 /// The rewrite a script needs (a model that knows "no lookaround" otherwise reaches for perl):
 /// match the neighbour too and put it back from a group.
-const LOOKAROUND_TEXT = "bad regex: no lookaround; match the neighbour too and put it back from a group: (?<=_)x -> (_)x with %1y; x(?=_) -> x(_) with y%1; (?<![A-Za-z])x -> ([^A-Za-z])x with %1y (or \\bx when a word edge is enough)";
+const LOOKAROUND_TEXT = "bad regex: no lookaround; " ++ LOOKAROUND_HELP;
+/// The rewrite alone: signature("re.find") gives it too.
+pub const LOOKAROUND_HELP = "match the neighbour too and put it back from a group: " ++
+    "(?<=_)x -> (_)x with %1y; x(?=_) -> x(_) with y%1; (?<![A-Za-z])x -> " ++
+    "([^A-Za-z])x with %1y (or \\bx when a word edge is enough)";
 
 /// The script's text of a failed call.
 pub fn describe(err: Error, diagnostics: Diagnostics) []const u8 {
@@ -378,10 +382,24 @@ test "gsub requests replace with captures, counts and limits" {
 }
 
 test "a pattern with lookaround gets the rewrite; another bad pattern the syntax text" {
-    // Goal: the rewrite, not only "no lookaround"; method: each lookaround form and one plain error.
-    const cases = [_]struct { op: u8, s: []const u8, p: []const u8, r: []const u8 = "", want: []const u8 }{
+    // Goal: the rewrite, not only "no lookaround"; method: each lookaround form and one plain
+    // error.
+    const Case = struct {
+        op: u8,
+        s: []const u8,
+        p: []const u8,
+        r: []const u8 = "",
+        want: []const u8,
+    };
+    const cases = [_]Case{
         .{ .op = 'f', .s = "a", .p = "(a", .want = "bad regex: check" },
-        .{ .op = 's', .s = "a_rune", .p = "(?<=_)rune\\b", .r = "x", .want = "(?<=_)x -> (_)x with %1y" },
+        .{
+            .op = 's',
+            .s = "a_rune",
+            .p = "(?<=_)rune\\b",
+            .r = "x",
+            .want = "(?<=_)x -> (_)x with %1y",
+        },
         .{ .op = 'f', .s = "rune_a", .p = "rune(?=_)", .want = "x(?=_) -> x(_) with y%1" },
         .{ .op = 'f', .s = "a", .p = "(?<![A-Za-z])rune", .want = "([^A-Za-z])x with %1y" },
         .{ .op = 'f', .s = "a", .p = "(?!x)a", .want = "no lookaround" },
@@ -390,7 +408,8 @@ test "a pattern with lookaround gets the rewrite; another bad pattern the syntax
         var res: Result = .{};
         defer res.deinit(testing.allocator);
         var diagnostics: Diagnostics = .{};
-        const failed = run(testing.allocator, .{ .op = c.op, .pattern = c.p, .repl = c.r, .s = c.s }, &res, &diagnostics);
+        const request: Request = .{ .op = c.op, .pattern = c.p, .repl = c.r, .s = c.s };
+        const failed = run(testing.allocator, request, &res, &diagnostics);
         if (failed) |_| return error.TestExpectedError else |err| {
             const text = describe(@errorCast(err), diagnostics);
             if (std.mem.find(u8, text, c.want) == null) {

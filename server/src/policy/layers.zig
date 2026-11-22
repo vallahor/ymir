@@ -12,6 +12,7 @@ const rules = @import("rules.zig");
 const Program = @import("bash.zig").Program;
 const Document = @import("../wire/document.zig").Document;
 const Index = @import("../wire/document.zig").Index;
+const languages = @import("../settings/languages.zig");
 
 pub const Kind = action.Kind;
 pub const Action = action.Action;
@@ -131,6 +132,9 @@ pub const Policy = struct {
     ask_timeout_s: u32 = ASK_TIMEOUT_S_DEFAULT,
     /// The `escalate` entries of every layer that parses, in layer order.
     escalations: []const Escalation = &.{},
+    /// The language table of the settings in force, in the policy's arena; null: the built-in
+    /// table. The inline-code policy reads the project's language from it.
+    languages: ?languages.Table = null,
 
     /// Reads the policy of each layer. `layers_json[i]` is the `policy` JSON text of
     /// `action.TEXT_LAYERS[i]` (global, project shared, project local, session, worker

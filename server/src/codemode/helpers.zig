@@ -20,6 +20,7 @@ const checks_config = @import("checks_config.zig");
 const test_report = @import("test_report.zig");
 const lua_parsers = @import("lua_parsers.zig");
 const DefKind = @import("../scout/finder.zig").DefKind;
+const regex_call = @import("../regex/call.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -2066,10 +2067,24 @@ fn lua_signature(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     const v = lib.arg(args, 0);
     if (v.kind != .string) return unknown_tool(ev, try text_of(ev, try meta.tostring_value(ev, v)));
     const name = try text_of(ev, v);
+    if (RE_NAMES.has(name)) return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, RE_SIGNATURE));
     const named = lookup(c, name);
     if (named == .none) return unknown_tool(ev, tool_part(name));
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, try signature_text(ev.arena, named)));
 }
+
+/// The names signature() takes for the re library: its call forms and the regex syntax, with
+/// the lookaround rewrite a bad regex names.
+const RE_NAMES = std.StaticStringMap(void).initComptime(.{
+    .{"re"}, .{"re.find"}, .{"re.match"}, .{"re.gmatch"}, .{"re.gsub"},
+});
+const RE_SIGNATURE = "re.find(s, re, init?, flags?) -> start, end, captures... | nil; " ++
+    "re.match -> captures | nil; re.gmatch(s, re, flags?) -> iterator; " ++
+    "re.gsub(s, re, repl, n?, flags?) -> string, count (repl: string with %0-%9, table or " ++
+    "function). Regex: \\d \\w \\s \\b . [a-z] (...) (?:...) * + ? {n,m} *? | ^ $; " ++
+    "no backreferences or lookaround; " ++ regex_call.LOOKAROUND_HELP ++ "; at most 9 groups. " ++
+    "flags: i (ignore case), m (^ and $ at line bounds), x (ignore spaces). Linear time. " ++
+    "string.find/match/gmatch/gsub: Lua patterns.";
 
 /// The signature of a tool or helper: its call form, or why a script cannot call the tool.
 fn signature_text(arena: Allocator, named: Named) Allocator.Error![]const u8 {

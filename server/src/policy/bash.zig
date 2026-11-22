@@ -17,9 +17,10 @@ pub const COMMAND_BYTES_MAX: u32 = 64 * 1024;
 pub const ACTIONS_MAX: u32 = 512;
 /// The most words of one simple command.
 pub const WORDS_MAX: u32 = 256;
-/// The most nested texts (`sh -c`, `eval`, `$(...)`) of one command line, and their depth.
+/// The most nested texts (`sh -c`, `eval`, `$(...)`) of one command line, and their depth:
+/// the command line is depth 0, texts down to depth 4 are read, a text at depth 5 locks.
 pub const SOURCES_MAX: u32 = 64;
-pub const DEPTH_MAX: u32 = 8;
+pub const DEPTH_MAX: u32 = 5;
 
 pub const Parsed = struct {
     actions: []const Action,

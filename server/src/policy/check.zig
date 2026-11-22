@@ -246,17 +246,28 @@ pub fn actions_of(arena: std.mem.Allocator, policy: *const Policy, call: Call, r
 
 /// The inline-code refusal of a bash call (`inline_code.zig`): a deny outcome, or null. It
 /// comes before the actions, so nothing of a refused command runs. Texts live in `arena`.
-pub fn inline_code_outcome(arena: std.mem.Allocator, io: std.Io, policy: *const Policy, call: Call) Error!?Outcome {
+pub fn inline_code_outcome(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    policy: *const Policy,
+    call: Call,
+) Error!?Outcome {
     const class = TOOL_CLASSES.get(call.tool) orelse return null;
     if (class != .bash) return null;
-    var document = Document.parse(arena, if (call.args.len == 0) "{}" else call.args) catch |err| switch (err) {
+    const args = if (call.args.len == 0) "{}" else call.args;
+    var document = Document.parse(arena, args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // The check refuses arguments that are not JSON.
         else => return null,
     };
     if (document.tag(@fromBackingInt(0)) != .object) return null;
     const command = string_member(&document, "command") orelse return null;
-    const context: inline_code.Context = .{ .io = io, .cwd = policy.roots.workspace, .home = policy.roots.home };
+    const context: inline_code.Context = .{
+        .io = io,
+        .cwd = policy.roots.workspace,
+        .home = policy.roots.home,
+        .languages = if (policy.languages) |*table| table else null,
+    };
     const text = (try inline_code.refusal(arena, context, command)) orelse return null;
     return .{
         .decision = .deny,
@@ -266,7 +277,23 @@ pub fn inline_code_outcome(arena: std.mem.Allocator, io: std.Io, policy: *const 
     };
 }
 
-/// The decision on one call. Texts live in `arena`.
+/// The decision on one call with the inline-code refusal first: the one entry of the per-call
+/// gate and of the pre-run check, so both refuse the same calls with the same text and layer.
+/// Texts live in `arena`.
+pub fn check_call(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    policy: *const Policy,
+    call: Call,
+    session: Session,
+    resolver: Resolver,
+    grants: Grants,
+) Error!Outcome {
+    if (try inline_code_outcome(arena, io, policy, call)) |refused| return refused;
+    return check(arena, policy, call, session, resolver, grants);
+}
+
+/// The decision on one call by the rules. Texts live in `arena`.
 pub fn check(
     arena: std.mem.Allocator,
     policy: *const Policy,
