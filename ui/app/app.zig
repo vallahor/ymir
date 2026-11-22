@@ -715,6 +715,11 @@ pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
     };
 }
 
+/// The mark of the open session in the sidebar. The sidebar's header and the empty timeline's
+/// hint start after a blank place as wide, with the gap of a row: a session row's title starts
+/// there too.
+pub const OPEN_MARK = "●";
+
 /// An empty place as wide as `sample` in the text role `.ui`, one line high. A label of only
 /// spaces has no height, so a blank place is a box, not a text.
 pub fn blank(ctx: *Context, src: std.builtin.SourceLocation, sample: []const u8) Error!void {
