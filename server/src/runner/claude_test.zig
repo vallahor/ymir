@@ -192,6 +192,8 @@ test "runner claude: missing: no claude on PATH fails the turn with the install 
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try run_turn(&runner);
     try testing.expect(count(fixture.out.written(), "Claude Code (claude) is not on PATH") >= 1);
+    // The next step is on its own line: a client clips a long line.
+    try testing.expect(count(fixture.out.written(), "\\nInstall it and log in (claude auth login), then send the prompt again.") >= 1);
 }
 
 test "runner claude: backend unknown: a name that is not a backend is an error" {

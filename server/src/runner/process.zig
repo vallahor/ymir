@@ -701,6 +701,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         },
         .secrets = &secrets.known,
         .secrets_refresh = secrets.refresher(),
+        .default_model = init.environ_map.get("YMIR_MODEL") orelse "",
     });
     defer claude_agent.deinit();
     claude_agent.gate = gate.agent_gate();
@@ -732,7 +733,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .trust = trust_feed.sink(),
         .db_path = session_db,
         .plugins = &plugins,
-        .backend = backend,
+        .backend = backend orelse first_backend(if (start_model.len > 0) start_model else init.environ_map.get("YMIR_MODEL") orelse "", worker_run != null),
         .home = folders.home,
         .limit = if (worker_run == null) limit_route.hook() else null,
         .shells = session_tools.harness.shells(),
@@ -1022,6 +1023,66 @@ fn model_of(arena: std.mem.Allocator, full: []const u8, env: *const std.process.
     };
 }
 
+/// The backend of a new session that names none: Claude Code when its first model (the model
+/// setting, else YMIR_MODEL) is `claude-code/<id>`, so that the Claude subscription route needs
+/// no backend choice in the client; else null (ymir). A worker keeps ymir's agent. The runner
+/// keeps the backend of the first open, so a later model change does not move a session.
+fn first_backend(model: []const u8, worker: bool) ?Backend {
+    if (worker) return null;
+    const slash = std.mem.findScalar(u8, model, '/') orelse return null;
+    if (!std.mem.eql(u8, model[0..slash], claude_module.PROVIDER)) return null;
+    return .@"claude-code";
+}
+
+/// Why no model runs the session's turns.
+const NoModel = enum {
+    /// No `model` setting and no `YMIR_MODEL`.
+    unset,
+    /// Not `provider/id`, or a provider that this host does not know.
+    no_provider,
+    /// A `claude-code/<id>` model in a session of ymir's own agent with no claude-subscription
+    /// provider plugin: it runs in a Claude Code session.
+    claude_code,
+    /// The provider's key variable is not set.
+    no_key,
+};
+
+fn no_model_of(full: []const u8, found: ?ModelConfig) NoModel {
+    if (full.len == 0) return .unset;
+    if (found != null) return .no_key;
+    const slash = std.mem.findScalar(u8, full, '/') orelse return .no_provider;
+    if (std.mem.eql(u8, full[0..slash], claude_module.PROVIDER)) return .claude_code;
+    return .no_provider;
+}
+
+/// The failure text of a turn that no model can run: why, and the next step. `key_env`: the
+/// variable of the provider's key (`no_key`). Short lines: a client shows each line of an error
+/// and clips a long one.
+fn no_model_text(arena: std.mem.Allocator, reason: NoModel, full: []const u8, key_env: []const u8, env: *const std.process.Environ.Map) error{OutOfMemory}![]const u8 {
+    const palette = "type /, choose model, type provider/id, press Enter.";
+    var text: std.Io.Writer.Allocating = .init(arena);
+    const w = &text.writer;
+    switch (reason) {
+        .unset => {
+            w.print("No model is set.\nTo choose one: {s}\nOr set the model setting or YMIR_MODEL to provider/id.\n", .{palette}) catch return error.OutOfMemory;
+            var found: u32 = 0;
+            for (descriptor_module.BUILT_IN) |descriptor| {
+                const value = env.get(descriptor.key_env) orelse continue;
+                if (value.len == 0) continue;
+                const lead = if (found == 0) "Keys set:" else ",";
+                w.print("{s} {s} ({s}/MODEL)", .{ lead, descriptor.key_env, descriptor.id }) catch return error.OutOfMemory;
+                found += 1;
+            }
+            const end = if (found == 0) "No provider key is set. Set one, such as ANTHROPIC_API_KEY,\nthen stop the host and start again (docs/quickstart.md)." else ".";
+            w.writeAll(end) catch return error.OutOfMemory;
+        },
+        .no_provider => w.print("The model {s} has no known provider.\nA model is provider/id, such as anthropic/MODEL or openai/MODEL.\nTo choose another one: {s}", .{ full, palette }) catch return error.OutOfMemory,
+        .claude_code => w.print("{s} runs in a Claude Code session (the Claude subscription).\nSet \"model\": \"{s}\" in ~/.ymir/settings.json or YMIR_MODEL,\nthen start a new session. claude must be on PATH and logged in.", .{ full, full }) catch return error.OutOfMemory,
+        .no_key => w.print("The model {s} needs {s}.\nThe host has no value for it. Set it, then stop the host and start again.\nOr choose another model: {s}", .{ full, key_env, palette }) catch return error.OutOfMemory,
+    }
+    return text.written();
+}
+
 /// The environment of a custom provider: `YMIR_PROVIDER_<NAME>_URL`, `_KEY` and `_MODELS` (a
 /// comma list). NAME is the provider id in capitals; a byte that is not a letter or a digit
 /// is `_`.
@@ -1277,6 +1338,9 @@ const Models = struct {
     model_arena: std.heap.ArenaAllocator,
     /// The model text in force (`provider/model`); empty: none.
     selected: std.ArrayList(u8) = .empty,
+    /// A `select` ran: an empty `selected` is the empty setting, so the fake agent has its
+    /// guide.
+    selected_once: bool = false,
     /// The policy block of the last policy change (owned); empty: the one in `base`.
     policy_text: []u8 = &.{},
     /// The code tooling block (owned); empty: none.
@@ -1458,17 +1522,30 @@ const Models = struct {
             }
         }
         const full = if (setting.len > 0) setting else models.env.get("YMIR_MODEL") orelse "";
-        if (std.mem.eql(u8, full, models.selected.items)) return;
+        if (models.selected_once and std.mem.eql(u8, full, models.selected.items)) return;
         try models.selected.ensureTotalCapacity(models.gpa, full.len);
         var next_arena: std.heap.ArenaAllocator = .init(models.gpa);
         errdefer next_arena.deinit();
         const entries: []const plugin.registry.Entry = if (models.registry) |registry| registry.entries else &.{};
         const found = try model_of(next_arena.allocator(), full, models.env, entries);
         const tools_mode = try models.tools_mode_for(&models.tools_stack, full);
+        // A provider whose key is not set gets no request: the guide says which key to set. A
+        // subscription renews its credential from the Claude Code login on the first request.
+        const usable = if (found) |config| config.descriptor.auth == .subscription or
+            config.descriptor.key_env.len == 0 or config.secret.len > 0 else false;
+        const guide: []u8 = if (usable) &.{} else try models.gpa.dupe(u8, try no_model_text(
+            next_arena.allocator(),
+            no_model_of(full, found),
+            full,
+            if (found) |config| config.descriptor.key_env else "",
+            models.env,
+        ));
         errdefer comptime unreachable;
         models.selected.clearRetainingCapacity();
         models.selected.appendSliceAssumeCapacity(full);
-        const config = found orelse {
+        models.selected_once = true;
+        models.fake.put_guide(guide);
+        const config = if (usable) found.? else {
             models.use_native = false;
             next_arena.deinit();
             return;
@@ -2404,6 +2481,81 @@ test "runner process: the model in force picks the agent and its provider model"
     try testing.expectEqualStrings("", agent.stats().provider);
     // The agent still names the model that it is set to run.
     try testing.expectEqualStrings("nowhere/x", try agent.selected(testing.allocator));
+}
+
+/// The text of the failure that ends the next turn of `models`; each line fits 80 columns.
+fn guide_of(models: *Models) ![]const u8 {
+    const agent = models.agent();
+    try agent.prompt("hello");
+    const text = agent.next().?.failure;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| try std.testing.expect(line.len <= 80);
+    return text;
+}
+
+test "runner process: a turn with no usable model fails with the next step, and a provider with no key gets no request" {
+    const testing = std.testing;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var models: Models = .init(testing.allocator, testing.io, clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = "/p", .date = "2026-01-01" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    const agent = models.agent();
+
+    // No model and no key: the guide names the palette, the setting, the variable and a key.
+    try agent.select_model("");
+    const unset = try guide_of(&models);
+    try testing.expect(std.mem.startsWith(u8, unset, "No model is set.\nTo choose one: type /, choose model, type provider/id, press Enter.\n"));
+    try testing.expect(std.mem.find(u8, unset, "the model setting or YMIR_MODEL") != null);
+    try testing.expect(std.mem.find(u8, unset, "No provider key is set. Set one, such as ANTHROPIC_API_KEY,\nthen stop the host") != null);
+
+    // A model with no key: no native agent (no request), and the guide names the key.
+    try agent.select_model("anthropic/claude-x");
+    try testing.expectEqualStrings("", agent.stats().provider);
+    try testing.expect(!models.use_native);
+    const no_key = try guide_of(&models);
+    try testing.expect(std.mem.startsWith(u8, no_key, "The model anthropic/claude-x needs ANTHROPIC_API_KEY"));
+    try testing.expect(std.mem.endsWith(u8, no_key, "Or choose another model: type /, choose model, type provider/id, press Enter."));
+
+    // An unknown provider and a name with no provider.
+    try agent.select_model("nowhere/x");
+    try testing.expect(std.mem.startsWith(u8, try guide_of(&models), "The model nowhere/x has no known provider.\nA model is provider/id"));
+    try agent.select_model("sonnet");
+    try testing.expect(std.mem.startsWith(u8, try guide_of(&models), "The model sonnet has no known provider."));
+
+    // A claude-code model in a session of ymir's agent: the guide names the new session and claude.
+    try agent.select_model("claude-code/sonnet");
+    const claude = try guide_of(&models);
+    try testing.expect(std.mem.startsWith(u8, claude, "claude-code/sonnet runs in a Claude Code session (the Claude subscription).\n"));
+    try testing.expect(std.mem.find(u8, claude, "start a new session") != null);
+    try testing.expect(std.mem.find(u8, claude, "\"model\": \"claude-code/sonnet\" in ~/.ymir/settings.json") != null);
+    try testing.expect(std.mem.find(u8, claude, "claude must be on PATH") != null);
+
+    // A key in the environment: the guide of no model names it, and its model runs natively.
+    try env.put("ANTHROPIC_API_KEY", "fake-key");
+    try env.put("OPENAI_API_KEY", "fake-key");
+    try agent.select_model("");
+    const keyed = try guide_of(&models);
+    try testing.expect(std.mem.endsWith(u8, keyed, "\nKeys set: ANTHROPIC_API_KEY (anthropic/MODEL), OPENAI_API_KEY (openai/MODEL)."));
+    try agent.select_model("anthropic/claude-x");
+    try testing.expect(models.use_native);
+    try testing.expectEqualStrings("anthropic", agent.stats().provider);
+}
+
+test "runner process: a new main session on a claude-code model opens on the Claude Code backend" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(?Backend, .@"claude-code"), first_backend("claude-code/sonnet", false));
+    // A worker keeps ymir's agent.
+    try testing.expectEqual(@as(?Backend, null), first_backend("claude-code/sonnet", true));
+    try testing.expectEqual(@as(?Backend, null), first_backend("anthropic/claude-x", false));
+    try testing.expectEqual(@as(?Backend, null), first_backend("", false));
+    try testing.expectEqual(@as(?Backend, null), first_backend("claude-code", false));
 }
 
 test "runner process: a custom provider of the environment: its models, the usable models and its chat descriptor" {
