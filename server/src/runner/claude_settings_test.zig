@@ -13,7 +13,7 @@ const ROOTS: policy_layers.Roots = .{ .home = "/h", .project = "/p", .workspace 
 fn settings_of(global: ?[]const u8, session: ?[]const u8) !claude_settings.Settings {
     var policy = try Policy.load(testing.allocator, &.{ global, null, null, session }, ROOTS);
     defer policy.deinit();
-    return claude_settings.build(testing.allocator, &policy);
+    return claude_settings.build(testing.allocator, &policy, .inherit);
 }
 
 /// True when the settings' `list` ("deny" or "ask") holds `entry`.
@@ -55,6 +55,43 @@ test "claude settings: overridden: a global deny that a session allow can undo i
     var settings = try settings_of("{\"rules\":[{\"deny\":\"exec curl *\"}]}", "{\"rules\":[{\"allow\":\"exec curl example.com\"}]}");
     defer settings.deinit(testing.allocator);
     try testing.expect(!try has(settings, "deny", "Bash(curl:*)"));
+}
+
+/// The settings text of an empty policy with `attribution`.
+fn attribution_text(attribution: claude_settings.Attribution) !claude_settings.Settings {
+    var policy = try Policy.load(testing.allocator, &.{ null, null, null, null }, ROOTS);
+    defer policy.deinit();
+    return claude_settings.build(testing.allocator, &policy, attribution);
+}
+
+test "claude settings: attribution inherit: the file has no attribution keys" {
+    var settings = try attribution_text(.inherit);
+    defer settings.deinit(testing.allocator);
+    try testing.expect(std.mem.find(u8, settings.text, "attribution") == null);
+    try testing.expect(std.mem.find(u8, settings.text, "includeCoAuthoredBy") == null);
+}
+
+test "claude settings: attribution off: empty commit and pr texts, no co-author line" {
+    var settings = try attribution_text(.off);
+    defer settings.deinit(testing.allocator);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, settings.text, .{});
+    defer parsed.deinit();
+    const attribution = parsed.value.object.get("attribution").?.object;
+    try testing.expectEqual(2, attribution.count());
+    try testing.expectEqualStrings("", attribution.get("commit").?.string);
+    try testing.expectEqualStrings("", attribution.get("pr").?.string);
+    try testing.expectEqual(false, parsed.value.object.get("includeCoAuthoredBy").?.bool);
+    // The permissions stay.
+    try testing.expect(try has(settings, "deny", "Bash(sudo:*)"));
+}
+
+test "claude settings: attribution on: Claude's default stays, the file has no attribution keys" {
+    var settings = try attribution_text(.on);
+    defer settings.deinit(testing.allocator);
+    var inherit = try attribution_text(.inherit);
+    defer inherit.deinit(testing.allocator);
+    try testing.expectEqualStrings(inherit.text, settings.text);
+    try testing.expect(std.mem.find(u8, settings.text, "includeCoAuthoredBy") == null);
 }
 
 test "claude settings: bash entries: alternatives give one entry each, a glob word gives none" {

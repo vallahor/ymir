@@ -769,7 +769,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         };
         if (stored_id) |id| try claude_agent.set_session(id);
         claude_agent.keep = claude_session.keep();
-        claude_agent.set_settings(try claude_settings.build(gpa, &gate.policy));
+        const attribution = try settings_layers.claude_attribution(arena, &loaded.stack);
+        claude_agent.set_settings(try claude_settings.build(gpa, &gate.policy, attribution));
         claude_agent.set_mode(gate.policy.mode);
         try claude_agent.agent().select_model(start_model);
         policy_feed.claude = &claude_agent;
@@ -1317,13 +1318,14 @@ const PolicyFeed = struct {
         const search_order = try settings_layers.search_order(scratch.allocator(), stack);
         const thinking = try settings_layers.thinking_level(scratch.allocator(), stack);
         const fold_at = try settings_layers.context_at(scratch.allocator(), stack);
+        const attribution = try settings_layers.claude_attribution(scratch.allocator(), stack);
         var tools_settings = try feed.models.tools_settings_of(stack);
         errdefer tools_settings.arena.deinit();
         var next = try feed.gate.build(stack, mode_written);
         errdefer next.deinit();
         const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
         errdefer feed.models.gpa.free(block);
-        const settings: ?claude_settings.Settings = if (feed.claude != null) try claude_settings.build(feed.models.gpa, &next) else null;
+        const settings: ?claude_settings.Settings = if (feed.claude != null) try claude_settings.build(feed.models.gpa, &next, attribution) else null;
         errdefer comptime unreachable;
         const mode = next.mode;
         feed.gate.put(next, mode_written);

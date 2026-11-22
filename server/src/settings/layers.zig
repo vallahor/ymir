@@ -18,6 +18,7 @@ const EffortMode = @import("../agent/effort_escalate.zig").Mode;
 const ToolsMode = @import("../agent/tools.zig").Mode;
 const ThinkingLevel = @import("../agent/thinking.zig").Level;
 const SearchOrder = @import("../search/backends.zig").Order;
+const ClaudeAttribution = @import("../runner/claude_settings.zig").Attribution;
 
 pub const Layer = table.Layer;
 pub const Layers = table.Layers;
@@ -726,6 +727,18 @@ comptime {
     for (table.SEARCH_VALUES) |text| assert(std.meta.stringToEnum(SearchOrder, text) != null);
 }
 
+/// The `claude_attribution` setting as the Claude Code backend's attribution.
+pub fn claude_attribution(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!ClaudeAttribution {
+    const merged = try merge(gpa, stack, "claude_attribution");
+    // merge gives only one of the table's choices, and they are the attribution's tags.
+    return std.meta.stringToEnum(ClaudeAttribution, plain_string(merged.value.?).?).?;
+}
+
+comptime {
+    assert(table.CLAUDE_ATTRIBUTION_VALUES.len == std.enums.values(ClaudeAttribution).len);
+    for (table.CLAUDE_ATTRIBUTION_VALUES) |text| assert(std.meta.stringToEnum(ClaudeAttribution, text) != null);
+}
+
 /// The trust of the working tree that the shared project file comes from.
 pub const Tree = union(enum) {
     untrusted,
@@ -857,6 +870,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         .effort_escalate => null,
         .session_start, .claim_policy, .checks, .gate, .share_policy, .review_risky, .review_model => null,
         .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
+        .claude_attribution => null,
     };
 }
 
@@ -1058,6 +1072,21 @@ test "settings merge: effort escalate is off unless a layer sets a known value" 
         try testing.expectEqual(EffortMode.on, try effort_escalate(gpa, &stack));
         try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "effort_escalate", value));
     }
+}
+
+test "settings merge: claude attribution is inherit unless global or project local sets it" {
+    const gpa = testing.allocator;
+    var stack = empty_stack();
+    try testing.expectEqual(ClaudeAttribution.inherit, try claude_attribution(gpa, &stack));
+    stack.set(.global, .{ .members = &.{.{ .key = "claude_attribution", .value = "\"off\"" }} });
+    try testing.expectEqual(ClaudeAttribution.off, try claude_attribution(gpa, &stack));
+    stack.set(.project, .{ .members = &.{.{ .key = "claude_attribution", .value = "\"on\"" }} });
+    try testing.expectEqual(ClaudeAttribution.on, try claude_attribution(gpa, &stack));
+    // The session layer may not set it: project local holds.
+    stack.set(.session, .{ .members = &.{.{ .key = "claude_attribution", .value = "\"off\"" }} });
+    try testing.expectEqual(ClaudeAttribution.on, try claude_attribution(gpa, &stack));
+    try testing.expect(table.layers_of("claude_attribution").eql(.initMany(&.{ .global, .project })));
+    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "claude_attribution", "\"yes\""));
 }
 
 test "settings merge: codemode preferred" {
