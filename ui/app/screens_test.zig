@@ -508,6 +508,41 @@ test "center: tabs, bubble and working line" {
     try testing.expect(std.mem.find(u8, t.recorded(), "Working for") == null);
 }
 
+test "timeline: show work fold and script rows" {
+    const json =
+        \\{"session":{"id":"s_beta","status":"idle","last_seq":4},"snapshot_seq":4,"items":[
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"check the files"}},
+        \\{"id":"a","kind":"tool_call","status":"completed","data":{"tool":"read","args":{"path":"src/main.zig"}}},
+        \\{"id":"b","kind":"tool_call","status":"completed","data":{"tool":"bash","args":{"command":"ls -la"}}},
+        \\{"id":"c","kind":"tool_call","status":"completed","data":{"tool":"codemode","args":{"code":"local a = 1\ntext(a)"}}}]}
+    ;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), json, .{});
+    try app.timeline.load(arena.allocator(), snapshot);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(80, 24));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Show Work · 3 tools · 0 retained calls") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "main.zig") == null);
+    const list = try box_of(ctx, "timeline");
+    const click: ymui.metrics.Point = .{ .x = list.x + 3, .y = list.y + 1.5 };
+    try t.click(click);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Hide Work · 3 tools") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "main.zig") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Listed") != null);
+    try expect_golden("work_open_cells.txt", t.recorded());
+    try t.click(click);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Hide Work") == null);
+}
+
 test "app timeline: messages, a code block, nested tool rows, and Enter opens a call" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -527,6 +562,9 @@ test "app timeline: messages, a code block, nested tool rows, and Enter opens a 
 
     // Up from the end reaches the notice, then the nested call, then its parent.
     for (0..3) |_| try t.press_key(.up, .{});
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.view.groups_open.isSet(2));
     try t.press_key(.enter, .{});
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(@as(?u32, 2), app.view.cursor);

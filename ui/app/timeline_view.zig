@@ -88,6 +88,7 @@ pub const LineKind = enum(u8) {
     quote,
     table_head,
     table_body,
+    work,
     /// The one line of a tool call, a command or a file change.
     tool,
     /// A line of an open call's output.
@@ -155,6 +156,11 @@ const RowLines = struct {
     patch: bool = false,
     /// The lines are set.
     laid: bool = false,
+    foldable: bool = false,
+    group: timeline_file.RowIndex = .none,
+    tools: u32 = 0,
+    retained: u32 = 0,
+    running: u32 = 0,
 };
 
 /// What the last frame did, in rows: the cost of a frame depends on these, not on the length
@@ -175,6 +181,7 @@ pub const View = struct {
     /// The row under the cursor; null: the view follows the end.
     cursor: ?u32 = null,
     /// The rows whose output shows; `set_open` changes it.
+    groups_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// The width of the cached lines.
     wrap_width: f32 = 0,
@@ -223,6 +230,7 @@ pub const View = struct {
     pub fn reset(view: *View) void {
         view.cursor = null;
         view.open = .empty;
+        view.groups_open = .empty;
         view.working_since_ms = null;
         view.follow_requested = false;
         view.copy_pending = false;
@@ -256,12 +264,19 @@ pub const View = struct {
             return;
         }
         const before = view.cursor;
+        const group = if (before != null and before.? < view.rows.items.len) view.rows.items[before.?].group.get() else null;
         switch (key_command) {
             .up => view.cursor = if (view.cursor) |row| row -| 1 else count - 1,
             .down => if (view.cursor) |row| {
                 view.cursor = if (row + 1 < count) row + 1 else null;
             },
             .enter => if (view.cursor) |row| {
+                if (group) |head| {
+                    if (!view.groups_open.isSet(head)) {
+                        view.toggle_group(head);
+                        return;
+                    }
+                }
                 if (row < count and openable(timeline.row(row).kind)) {
                     view.set_open(row, !view.open.isSet(row));
                 }
@@ -274,6 +289,18 @@ pub const View = struct {
         }
         if (view.cursor) |row| {
             if (row >= count) view.cursor = null;
+        }
+        if (view.cursor) |row| {
+            if (row < view.rows.items.len) {
+                if (view.rows.items[row].group.get()) |head| {
+                    if (!view.groups_open.isSet(head)) {
+                        if (key_command == .down and group == head) {
+                            const next = view.line_starts.items[head] + 1;
+                            view.cursor = if (next < view.line_count()) view.row_of_line(next) else null;
+                        } else view.cursor = head;
+                    }
+                }
+            }
         }
         if (!std.meta.eql(view.cursor, before)) view.shift = 0;
     }
@@ -309,7 +336,7 @@ pub const View = struct {
             .patch_path,
             .script,
             => true,
-            .blank, .user, .text, .heading, .list, .tool, .note, .failure, .more, .language, .quote, .table_head, .table_body => false,
+            .blank, .user, .text, .heading, .list, .tool, .note, .failure, .more, .work, .language, .quote, .table_head, .table_body => false,
         };
     }
 
@@ -385,7 +412,7 @@ pub const View = struct {
         }
         view.check_from = CHECK_NONE;
         view.revision = timeline.revision;
-        view.sum_starts();
+        view.sum_starts(timeline);
         try view.compact_if_needed(gpa);
     }
 
@@ -417,7 +444,10 @@ pub const View = struct {
     /// A line that shows, `line` below `line_count()`.
     pub fn line_at(view: *const View, line: u32) Line {
         const row = view.row_of_line(line);
-        return view.row_lines(row)[line - view.line_starts.items[row]];
+        const offset = line - view.line_starts.items[row];
+        const header = view.rows.items[row].group.get() == row;
+        if (header and offset == 0) return .{ .row = row, .kind = .work };
+        return view.row_lines(row)[offset - @intFromBool(header)];
     }
 
     /// Lays `row` out again when its cache does not match it: its revision, its open state
@@ -459,11 +489,13 @@ pub const View = struct {
             view.cached.shrinkRetainingCapacity(start + LINES_MAX);
         }
         var entry = fresh_key;
+        entry.foldable = row.kind == .tool_call and row.state != .failed and row.patch.len == 0;
+        entry.group = old.group;
         entry.start = start;
         entry.count = @intCast(view.cached.items.len - start);
         assert(entry.count > 0);
         view.rows.items[index] = entry;
-        if (old.count != entry.count) view.starts_valid = @min(view.starts_valid, index);
+        if (old.count != entry.count or old.foldable or entry.foldable) view.starts_valid = @min(view.starts_valid, index);
         if (old.laid and old.patch != entry.patch) {
             view.check_from = @min(view.check_from, index + 1);
         }
@@ -511,14 +543,45 @@ pub const View = struct {
     }
 
     /// Sums the line counts from the first row whose count changed.
-    fn sum_starts(view: *View) void {
+    fn sum_starts(view: *View, timeline: *const Timeline) void {
         const starts = view.line_starts.items;
         const count: u32 = @intCast(view.rows.items.len);
         assert(starts.len == @as(usize, count) + 1);
-        for (view.starts_valid..count) |index| {
-            starts[index + 1] = starts[index] +| view.rows.items[index].count;
+        if (view.starts_valid == count) return;
+        // A new or changed member can split a group or extend the previous one.
+        var i = view.starts_valid;
+        if (i > 0) i = view.rows.items[i - 1].group.get() orelse i;
+        while (i < count) {
+            const first = i;
+            const entry = &view.rows.items[first];
+            if (!entry.foldable) {
+                entry.group = .none;
+                starts[i + 1] = starts[i] +| entry.count;
+                i += 1;
+                continue;
+            }
+            entry.retained = 0;
+            entry.running = 0;
+            entry.tools = 0;
+            while (i < count and view.rows.items[i].foldable) : (i += 1) {
+                const member = &view.rows.items[i];
+                member.group = .of(first);
+                const row = timeline.row(i);
+                if (row.detail.tool.depth == 0) entry.tools += 1;
+                entry.retained +|= row.detail.tool.retained;
+                if (row.state == .running) entry.running += 1;
+                const body = if (view.groups_open.isSet(first)) member.count else 0;
+                starts[i + 1] = starts[i] +| body +| @intFromBool(i == first);
+            }
         }
         view.starts_valid = count;
+    }
+
+    pub fn toggle_group(view: *View, head: u32) void {
+        assert(view.rows.items[head].group.get() == head);
+        view.groups_open.toggle(head);
+        view.starts_valid = @min(view.starts_valid, head);
+        view.cursor = head;
     }
 
     /// Moves the live lines to a fresh list when half of `cached` is stale.
@@ -984,26 +1047,20 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     view.follow_requested = false;
     const end = @min(window.end, message_count);
     // The rows of the window, from the row of its first line: no row before or after it.
-    var row_index = if (window.first < end) view.row_of_line(window.first) else 0;
-    var offset = window.first -| view.line_starts.items[row_index];
-    if (window.first < window.end) view.stats.rows_drawn = 1;
+    var last_row: ?u32 = null;
     if (window.sideways != 0) view.wheel_sideways(window.sideways);
     view.clamp_shift(ctx, timeline, window.first, end, width);
     const shift_width = @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width;
     var index = window.first;
     while (index < end) : (index += 1) {
-        if (offset == view.rows.items[row_index].count) {
-            row_index += 1;
-            offset = 0;
-            view.stats.rows_drawn += 1;
-        }
-        const entry = view.rows.items[row_index];
-        assert(offset < entry.count);
-        const line = view.cached.items[entry.start + offset];
-        offset += 1;
+        const line = view.line_at(index);
+        if (last_row != line.row) view.stats.rows_drawn += 1;
+        last_row = line.row;
+        const entry = view.rows.items[line.row];
         const row = timeline.row(line.row);
         if (line.kind == .user) {
-            const start = offset - 1;
+            const start = index - view.line_starts.items[line.row];
+            var offset = start + 1;
             while (offset < entry.count and index + offset - start < end and
                 view.cached.items[entry.start + offset].kind == .user) offset += 1;
             try bubble(ctx, index, row, view.cached.items[entry.start + start .. entry.start + offset], inset);
@@ -1072,6 +1129,11 @@ fn list_press(
         ctx.handle(event, @src());
         const line = view.line_at(@intCast(index));
         if (line.kind == .blank) continue;
+        if (line.kind == .work) {
+            view.toggle_group(line.row);
+            ctx.refresh(@src());
+            continue;
+        }
         view.point(line.row);
         if (mouse.clicks == 2 and openable(timeline.row(line.row).kind)) {
             view.set_open(line.row, !view.open.isSet(line.row));
@@ -1184,6 +1246,15 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
     const visible = cut(ctx, block_role(line.kind), clip(part), offset);
     switch (line.kind) {
         .blank => {},
+        .work => {
+            const entry = view.rows.items[line.row];
+            const expanded = view.groups_open.isSet(line.row);
+            const icon: ymui.command.Icon = if (expanded) .chevron_down else .chevron_left;
+            try icon_label(ctx, @src(), icon);
+            var buffer: [128]u8 = undefined;
+            const caption = std.mem.print(&buffer, "{s} Work · {d} tools · {d} retained calls · {d} running shown", .{ if (expanded) "Hide" else "Show", entry.tools, entry.retained, entry.running }) catch unreachable;
+            _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
+        },
         .user => unreachable, // A bubble holds all its visible lines.
         .quote => {
             _ = try ymui.label(ctx, @src(), "│ ", .{ .color = .faint, .wrap = .none });
@@ -1257,10 +1328,40 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
             });
             ymui.box_end(ctx);
             chevron_press(view, ctx, chevron_id, row.index);
-            _ = try ymui.label(ctx, @src(), state_glyph(row.state), .{ .color = state_color(row.state), .wrap = .none });
-            _ = try ymui.label(ctx, @src(), clip(row.title), .{ .role = .bold, .wrap = .none });
-            const summary = summary_of(row);
-            if (summary.len > 0) _ = try ymui.label(ctx, @src(), clip(summary), .{ .color = .muted, .wrap = .none });
+            if (row.state == .failed) {
+                _ = try ymui.label(ctx, @src(), "✗", .{ .color = .danger, .wrap = .none });
+            }
+            if (row.detail == .tool) {
+                const verb = row.detail.tool.verb;
+                const active = row.state == .running or row.state == .pending;
+                const caption = switch (verb) {
+                    .read => if (active) "Reading" else "Read",
+                    .list => if (active) "Listing" else "Listed",
+                    .bash => if (active) "Running" else "Ran",
+                    .edit => if (active) "Editing" else "Edited",
+                    .write => if (active) "Writing" else "Wrote",
+                    .codemode => "Script",
+                    .other => clip(row.title),
+                };
+                _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
+                const file = verb == .read or verb == .edit or verb == .write;
+                const subject = first_line(row.subject);
+                if (subject.len > 0) {
+                    _ = try ymui.row_begin(ctx, @src(), .{ .align_y = .center, .fill = if (file) .raised else .none, .radius = .round });
+                    if (file) try icon_label(ctx, @src(), .file);
+                    _ = try ymui.label(ctx, @src(), clip(if (file) std.fs.path.basenamePosix(subject) else subject), .{ .role = if (file) .ui else .mono, .wrap = .none });
+                    ymui.row_end(ctx);
+                }
+            } else {
+                _ = try ymui.label(ctx, @src(), clip(row.title), .{ .role = .bold, .wrap = .none });
+                if (row.detail == .command) if (row.detail.command.exit) |exit| {
+                    if (exit != 0) {
+                        var buffer: [40]u8 = undefined;
+                        const code = std.mem.print(&buffer, "exit {d}", .{exit}) catch unreachable;
+                        _ = try ymui.label(ctx, @src(), code, .{ .color = .danger, .wrap = .none });
+                    }
+                };
+            }
         },
         .output => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
@@ -1499,34 +1600,6 @@ fn indent_and_space(depth: u8) []const u8 {
     return spaces[0 .. 2 * @as(usize, @min(depth, timeline_file.DEPTH_MAX + 1)) + 1];
 }
 
-/// The arguments of a tool call (none for a codemode call: its script shows under it); the
-/// kind of a file change.
-fn summary_of(row: RowView) []const u8 {
-    return switch (row.detail) {
-        .tool => |tool| if (tool.block_kind == .script) "" else first_line(row.extra),
-        .file_change => |kind| @tagName(kind),
-        else => "",
-    };
-}
-
 fn first_line(text: []const u8) []const u8 {
     return text[0..first_line_len(text)];
-}
-
-fn state_glyph(state: timeline_file.State) []const u8 {
-    return switch (state) {
-        .pending => "○",
-        .running => "◐",
-        .completed => "✓",
-        .failed => "✗",
-    };
-}
-
-fn state_color(state: timeline_file.State) ColorToken {
-    return switch (state) {
-        .pending => .muted,
-        .running => .accent,
-        .completed => .success,
-        .failed => .danger,
-    };
 }
