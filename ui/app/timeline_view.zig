@@ -153,6 +153,7 @@ const RowLines = struct {
     /// The row's revision in the timeline.
     revision: u32 = 0,
     fence_changed: bool = false,
+    bubble_text_width: f32 = 0,
     start: u32 = 0,
     count: u32 = 0,
     /// The row's output shows.
@@ -225,6 +226,7 @@ pub const View = struct {
     follow_requested: bool = false,
     last_list: ymui.Id = .none,
     last_first: u32 = 0,
+    drawn_origin: f32 = 0,
     // Sum of measured band heights before pixel_first. A wheel visits only crossed bands.
     pixel_first: u32 = 0,
     pixel_offset: f64 = 0,
@@ -548,6 +550,15 @@ pub const View = struct {
         entry.group = old.group;
         entry.start = start;
         entry.count = @intCast(view.cached.items.len - start);
+        if (row.kind == .user_message and layout.pixel_scale > 0) {
+            // Cache the width of the wrapped message, not just its visible suffix.
+            for (view.cached.items[start..]) |line| {
+                if (line.kind != .user) continue;
+                const piece = piece_of(part_of(line, row), line);
+                const advance = measure_width(layout.measure, piece);
+                entry.bubble_text_width = @max(entry.bubble_text_width, advance);
+            }
+        }
         assert(entry.count > 0);
         view.rows.items[index] = entry;
         if (old.count != entry.count or old.foldable or entry.foldable or
@@ -1317,11 +1328,29 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .reveal_first = if (reveal) |r| first_ending_at(view, ctx, r, height) else 0,
         },
     });
-    ctx.scroll_viewport = .{ .id = window.id, .offset_y = view.content_offset(ctx, window.first) };
+    const measured = view.content_offset(ctx, window.first);
+    const density = ctx.metrics.density;
+    const snap = !cells and density > 0;
+    const drawn = if (snap) @round(measured * density) / density else measured;
+    ctx.scroll_viewport = .{ .id = window.id, .offset_y = drawn };
+    view.drawn_origin = measured - drawn;
+    if (snap) {
+        // Recycling already moved the rows by `measured`. Apply only the residual to
+        // their layout, not to the list's hit box, viewport clip or sticky button.
+        // Allow a device pixel of overdraw below the outer clip for fractional origins.
+        var content = ymui.element.box_declaration(ctx, .{
+            .direction = .column,
+            .width = .{ .percent = 1 },
+            .height = if (view.drawn_origin == 0) .fit else .{ .fixed = height + 1 / density },
+            .clip_y = view.drawn_origin != 0,
+        });
+        content.clip.child_offset.y = view.drawn_origin;
+        try ctx.open(try ctx.make_id(@src(), .none), content, .{});
+    }
     view.follow_requested = false;
     if (!cells) {
         window.end = window.first;
-        var used: f32 = 0;
+        var used = view.drawn_origin;
         while (window.end < count and used < height) : (window.end += 1)
             used += band(view, ctx, window.end).height();
     }
@@ -1352,7 +1381,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 ctx,
                 row,
                 lines,
-                width,
+                @min(
+                    width * BUBBLE_FRACTION,
+                    ctx.metrics.text_width(entry.bubble_text_width) + bubble_padding(ctx),
+                ),
                 bubble_edge(ctx, line.first),
                 bubble_edge(ctx, last),
                 band(view, ctx, last_index).after - if (last) bubble_edge(ctx, true) else 0,
@@ -1412,6 +1444,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
         ctx.wake_at(ctx.now_ms +| (1000 - elapsed % 1000), @src());
     }
+    if (snap) ctx.close();
     if (window.end < count) {
         _ = try ymui.layer.layer_begin(ctx, @src(), .{
             .placement = .parent_bottom,
@@ -1449,7 +1482,7 @@ fn list_press(
         };
         if (mouse.button != .left or mouse.action != .press) continue;
         if (ctx.match(event, target) != .yes) continue;
-        var offset = mouse.position.y - target.box.y;
+        var offset = mouse.position.y - target.box.y - view.drawn_origin;
         var index = first;
         while (index < view.line_count()) : (index += 1) {
             const b = band(view, ctx, index);
@@ -1924,13 +1957,9 @@ fn bubble(
         .align_x = .end,
     });
     defer ymui.column_end(ctx);
-    var longest: f32 = 0;
-    for (lines) |line| {
-        longest = @max(longest, ctx.text_size(.ui, piece_of(part_of(line, row), line)).width);
-    }
     const border: f32 = @floatFromInt(ctx.metrics.border(.thin));
     _ = try ymui.column_begin(ctx, @src(), .{
-        .width = .{ .fixed = @min(width * BUBBLE_FRACTION, longest + bubble_padding(ctx)) },
+        .width = .{ .fixed = width },
         .padding_x = .lg,
         .border = .thin,
         .fill = .raised,
