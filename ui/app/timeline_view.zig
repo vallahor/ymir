@@ -85,6 +85,7 @@ pub const LineKind = enum(u8) {
     /// A markdown heading or list item of an agent message.
     heading,
     list,
+    rule,
     language,
     quote,
     table_head,
@@ -374,6 +375,7 @@ pub const View = struct {
             .text,
             .heading,
             .list,
+            .rule,
             .tool,
             .note,
             .failure,
@@ -808,6 +810,11 @@ pub const View = struct {
                     try view.cached.append(gpa, base);
                     continue;
                 },
+                .rule => {
+                    base.kind = .rule;
+                    try view.cached.append(gpa, base);
+                    continue;
+                },
                 .heading => runs: {
                     base.kind = .heading;
                     const heading = markdown.heading_of(part).?;
@@ -885,6 +892,7 @@ pub const View = struct {
             const line_kind: LineKind = switch (line.kind) {
                 .fence => continue,
                 .code => .code,
+                .rule => .rule,
                 .heading => .heading,
                 .list => .list,
                 .text, .quote, .table_head, .table_body => kind,
@@ -1193,7 +1201,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
         else => {},
     }
     const message = switch (line.kind) {
-        .text, .list, .heading, .code, .language, .quote, .table_head, .table_body => true,
+        .text, .list, .rule, .heading, .code, .language, .quote, .table_head, .table_body => true,
         else => false,
     };
     if (message) {
@@ -1421,7 +1429,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 .script, .text, .heading, .list, .quote, .table_head, .table_body, .code => .none,
                 else => .sm,
             },
-            .align_y = if (line.kind == .work or line.kind == .tool) .center else .start,
+            .align_y = switch (line.kind) {
+                .work, .tool, .rule => .center,
+                else => .start,
+            },
             .fill = if (selected and !keeps_fill(line.kind)) .selection else fill_of(line.kind),
         });
         try draw_line(
@@ -2028,6 +2039,7 @@ fn draw_line(
     const visible = cut(ctx, block_role(line.kind), clip(part), offset);
     switch (line.kind) {
         .blank => {},
+        .rule => try ymui.divider(ctx, @src(), .{}),
         .work => {
             const entry = view.rows.items[line.row];
             const expanded = view.groups_open.isSet(line.row);

@@ -344,3 +344,65 @@ test "timeline_view: the cache after deltas, new rows, Enter and a parent's patc
     try testing.expectEqual(2, view.stats.rows_laid_out);
     try expect_fresh_equal(&view, &timeline, layout);
 }
+const MarkdownFrame = struct {
+    arena: std.heap.ArenaAllocator = .init(gpa),
+    timeline: Timeline = .init(gpa),
+    view: timeline_view.View = .{},
+    renderer: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1)),
+    ctx: *Context,
+
+    fn init(body: []const u8) !MarkdownFrame {
+        var f: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+        errdefer f.deinit();
+        const arena = f.arena.allocator();
+        const json = try arena.print(
+            "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+                "\"items\":[{{\"id\":\"a\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
+                "\"data\":{{\"text\":{f}}}}}]}}",
+            .{std.json.fmt(body, .{})},
+        );
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, .{
+            .ignore_unknown_fields = true,
+        });
+        try f.timeline.load(arena, snapshot);
+        return f;
+    }
+
+    fn deinit(f: *MarkdownFrame) void {
+        f.renderer.deinit();
+        f.ctx.destroy(gpa);
+        f.view.deinit(gpa);
+        f.timeline.deinit();
+        f.arena.deinit();
+    }
+
+    pub fn run(f: *MarkdownFrame, ctx: *Context) !void {
+        try timeline_view.draw(&f.view, gpa, &f.timeline, ctx, .{
+            .lines = 24,
+            .open = true,
+            .focused = false,
+            .width = ctx.metrics.size.width,
+        });
+    }
+
+    fn record(f: *MarkdownFrame) ![]const u8 {
+        _ = try ymui.renderer.run_frame(f.ctx, &f.renderer, f);
+        return f.renderer.recorded();
+    }
+};
+
+test "markdown: paint a rule between paragraphs but not inside a fence" {
+    var f = try MarkdownFrame.init("before\n- - -\nafter\n--\n```\n___\n```");
+    defer f.deinit();
+    const output = try f.record();
+    const before = std.mem.find(u8, output, "\"before\"") orelse return error.MissingParagraph;
+    const after = std.mem.find(u8, output, "\"after\"") orelse return error.MissingParagraph;
+    try testing.expect(before < after);
+    const between = output[before..after];
+    try testing.expect(std.mem.find(u8, between, "border ") != null);
+    try testing.expect(std.mem.find(u8, between, "592x1 ") != null);
+    try testing.expect(std.mem.find(u8, between, "width=0,0,1,0") != null);
+    try testing.expect(std.mem.find(u8, output, "\"- - -\"") == null);
+    try testing.expect(std.mem.find(u8, output, "\"--\"") != null);
+    try testing.expect(std.mem.find(u8, output, "\"___\"") != null);
+}
