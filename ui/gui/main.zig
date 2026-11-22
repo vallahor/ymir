@@ -370,6 +370,12 @@ fn read_png(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Image {
 
 /// A fixture file: what a host would send, for a capture with no host.
 const Fixture = struct {
+    draft: []const u8 = "",
+    settings: []const wire.SettingValue = &.{},
+    stats: ?wire.SessionStats = null,
+    weekly_percent: ?u8 = null,
+    commands: wire.CommandsListResult = .{},
+    models: wire.ModelListResult = .{},
     sessions: []const wire.SessionSummary = &.{},
     current: ?[]const u8 = null,
     snapshot: ?wire.Snapshot = null,
@@ -398,6 +404,15 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     if (fixture.current) |id| try app.set_current(id);
     try ymir_app.sidebar.load_fixture(app, fixture.sidebar);
     if (fixture.snapshot) |snapshot| try app.timeline.load(arena, snapshot);
+    app.composer.set_text(fixture.draft);
+    if (fixture.settings.len > app.palette.schema.entries.len) return error.TooManySettings;
+    for (fixture.settings) |setting| app.take_setting(setting.key, setting.value);
+    if (fixture.stats) |stats| app.status.set_stats(stats);
+    if (fixture.weekly_percent) |pct| {
+        if (pct > 100) return error.InvalidQuota;
+        app.status.weekly_percent = pct;
+    }
+    try app.palette.fill(app.gpa, fixture.commands, fixture.models, &.{});
     if (fixture.focus) |pane| app.focus = pane;
     if (fixture.diff) |diff| try app.diff.load(diff.files, diff.head, diff.base);
     for (fixture.errors) |text| app.toasts.push_error(text, 0);
