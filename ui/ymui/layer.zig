@@ -1,0 +1,148 @@
+//! Deferred layers: a toast, a menu or a modal is declared next to its opener, where its state
+//! lives, and draws after the page, in the order of the layers' priority (Clay floats it with
+//! the layer's z). Its box occludes the layers under it from the next frame: nothing there
+//! takes hover, clicks or the wheel. A modal is a trap for Tab and can have a backdrop that
+//! covers the whole frame.
+
+const std = @import("std");
+const clay = @import("clay.zig");
+const context = @import("context.zig");
+const element = @import("element.zig");
+const id_file = @import("id.zig");
+
+const Context = context.Context;
+const Error = context.Error;
+const Id = id_file.Id;
+const SourceLocation = std.lang.SourceLocation;
+
+const assert = std.debug.assert;
+
+/// The layers from the page up. A higher layer draws later and occludes the lower ones.
+pub const Layer = enum(u8) {
+    page,
+    /// Notifications: over the page, under the menus that a user opened.
+    toast,
+    /// Menus, dropdowns and popovers.
+    menu,
+    /// Modal cards: over the menus.
+    modal,
+    /// Over everything.
+    tooltip,
+
+    pub fn z(layer: Layer) i16 {
+        return switch (layer) {
+            .page => 0,
+            .toast => 5,
+            .menu => 10,
+            .modal => 20,
+            .tooltip => 30,
+        };
+    }
+};
+
+/// Where a layer's card goes: on the frame (the first five), or next to its opener (the box
+/// open around `layer_begin`).
+pub const Placement = enum(u8) { center, top, bottom, top_right, bottom_right, below, above };
+
+pub const LayerOptions = struct {
+    layer: Layer = .menu,
+    placement: Placement = .below,
+    /// A dim box over the whole frame under the card; it occludes the whole page.
+    backdrop: bool = false,
+    /// Tab stays in the layer; null: a modal traps, the others do not.
+    trap: ?bool = null,
+    /// The card: its key, tag, direction, padding and look.
+    card: element.BoxOptions = .{
+        .direction = .column,
+        .padding = .sm,
+        .fill = .raised,
+        .border = .thin,
+        .radius = .round,
+    },
+};
+
+fn attach_points(placement: Placement) clay.FloatingAttachPoints {
+    return switch (placement) {
+        .center => .{ .element = .center_center, .parent = .center_center },
+        .top => .{ .element = .center_top, .parent = .center_top },
+        .bottom => .{ .element = .center_bottom, .parent = .center_bottom },
+        .top_right => .{ .element = .right_top, .parent = .right_top },
+        .bottom_right => .{ .element = .right_bottom, .parent = .right_bottom },
+        .below => .{ .element = .left_top, .parent = .left_bottom },
+        .above => .{ .element = .left_bottom, .parent = .left_top },
+    };
+}
+
+fn on_frame(placement: Placement) bool {
+    return switch (placement) {
+        .center, .top, .bottom, .top_right, .bottom_right => true,
+        .below, .above => false,
+    };
+}
+
+/// Opens a layer; the elements until `layer_end` are in its card. Returns the card's id.
+pub fn layer_begin(ctx: *Context, src: SourceLocation, options: LayerOptions) Error!Id {
+    if (options.backdrop) assert(on_frame(options.placement));
+    const trap = options.trap orelse (options.layer == .modal);
+    const floating: clay.FloatingElementConfig = .{
+        .z_index = options.layer.z(),
+        .attach_points = if (options.backdrop) .{} else attach_points(options.placement),
+        .attach_to = if (on_frame(options.placement)) .root else .parent,
+    };
+    if (!options.backdrop) {
+        const id = try ctx.make_id(src, options.card.key);
+        var declaration = element.box_declaration(ctx, options.card);
+        declaration.floating = floating;
+        const tag = try ctx.add_tag(id, options.card.tag);
+        try ctx.open(id, declaration, card_data(options.card, tag));
+        try ctx.layer_push(options.layer, id, 1, trap);
+        return id;
+    }
+    const size = ctx.metrics.size;
+    const backdrop_options: element.BoxOptions = .{
+        .width = .{ .fixed = size.width },
+        .height = .{ .fixed = size.height },
+        .fill = .scrim,
+        .align_x = switch (options.placement) {
+            .top_right, .bottom_right => .end,
+            else => .center,
+        },
+        .align_y = switch (options.placement) {
+            .top, .top_right => .start,
+            .bottom, .bottom_right => .end,
+            else => .center,
+        },
+    };
+    const backdrop = try ctx.make_id(src, .{ .text = "backdrop" });
+    var declaration = element.box_declaration(ctx, backdrop_options);
+    declaration.floating = floating;
+    try ctx.open(backdrop, declaration, .{ .color = .scrim });
+    const id = ctx.make_id(src, options.card.key) catch |err| {
+        ctx.close();
+        return err;
+    };
+    element.box_open(ctx, id, options.card) catch |err| {
+        ctx.close();
+        return err;
+    };
+    ctx.layer_push(options.layer, backdrop, 2, trap) catch |err| {
+        ctx.close();
+        ctx.close();
+        return err;
+    };
+    return id;
+}
+
+pub fn layer_end(ctx: *Context) void {
+    ctx.layer_pop();
+}
+
+fn card_data(options: element.BoxOptions, tag: @import("event.zig").Span) @import("command.zig").UserData {
+    return .{
+        .color = options.fill,
+        .border_color = options.border_color,
+        .border = options.border,
+        .radius = options.radius,
+        .tag = tag,
+    };
+}

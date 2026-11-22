@@ -1,0 +1,280 @@
+//! The components through whole frames: golden frames of list items, a toggle and the focus
+//! ring in both metric sets, and the rules of focus, tab stops, layers and animations.
+
+const std = @import("std");
+const metrics = @import("metrics.zig");
+const context = @import("context.zig");
+const component = @import("component.zig");
+const element = @import("element.zig");
+const renderer = @import("renderer.zig");
+const layer_file = @import("layer.zig");
+const animation = @import("animation.zig");
+const Id = @import("id.zig").Id;
+const Testing = @import("testing.zig").Testing;
+
+const Context = context.Context;
+const Error = context.Error;
+const Metrics = metrics.Metrics;
+const gpa = std.testing.allocator;
+
+const pixels: Metrics = .pixels(.{ .width = 320, .height = 200 }, 1);
+
+const Items = struct {
+    on: *bool,
+
+    pub fn run(screen: Items, ctx: *Context) Error!void {
+        _ = try component.column_begin(ctx, @src(), .{ .padding = .xs, .gap = .xs, .width = .grow });
+        _ = try component.list_item(ctx, @src(), "inbox", .{ .tag = "inbox", .selected = true, .icon = .check });
+        _ = try component.list_item(ctx, @src(), "sent", .{ .tag = "sent" });
+        _ = try component.toggle(ctx, @src(), "wrap", screen.on, .{ .tag = "wrap" });
+        component.column_end(ctx);
+    }
+};
+
+fn expect_items(frame_metrics: Metrics, tabs: u32, golden: []const u8) !void {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var on = true;
+    const screen: Items = .{ .on = &on };
+    _ = try t.settle(ctx, screen);
+    for (0..tabs) |_| try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, screen);
+    try std.testing.expectEqualStrings(golden, t.recorded());
+}
+
+test "ymui component: list items and a toggle in cells" {
+    try expect_items(.cells(20, 5), 0, @embedFile("testdata/items_cells.txt"));
+}
+
+test "ymui component: list items and a toggle in pixels" {
+    try expect_items(pixels, 0, @embedFile("testdata/items_pixels.txt"));
+}
+
+test "ymui component: the focus ring after Tab in cells" {
+    try expect_items(.cells(20, 5), 1, @embedFile("testdata/ring_cells.txt"));
+}
+
+test "ymui component: the focus ring after Tab in pixels" {
+    try expect_items(pixels, 1, @embedFile("testdata/ring_pixels.txt"));
+}
+
+const Probe = struct {
+    ctx: *Context,
+    t: Testing,
+
+    fn init(frame_metrics: Metrics, options: context.Options) !Probe {
+        return .{ .ctx = try Context.create(gpa, options), .t = .init(gpa, frame_metrics) };
+    }
+
+    fn deinit(probe: *Probe) void {
+        probe.t.deinit();
+        probe.ctx.destroy(gpa);
+    }
+
+    fn frame(probe: *Probe, screen: anytype) !void {
+        _ = try renderer.run_frame(probe.ctx, &probe.t, screen);
+    }
+
+    fn settle(probe: *Probe, screen: anytype) !u32 {
+        return probe.t.settle(probe.ctx, screen);
+    }
+
+    fn id_of(probe: *Probe, tag: []const u8) !Id {
+        return probe.ctx.find_tag(tag) orelse error.TagNotFound;
+    }
+};
+
+test "ymui component: a click flips the toggle and shows no ring; Space after Tab flips it" {
+    var probe: Probe = try .init(.cells(20, 5), .{});
+    defer probe.deinit();
+    var on = false;
+    const screen: Items = .{ .on = &on };
+    _ = try probe.settle(screen);
+    try probe.t.click_tag(probe.ctx, "wrap");
+    _ = try probe.settle(screen);
+    try std.testing.expect(on);
+    // G3: the press gives the focus, and the ring stays hidden.
+    try std.testing.expectEqual(try probe.id_of("wrap"), probe.ctx.focus);
+    try std.testing.expect(!probe.ctx.tabs.visible);
+    try std.testing.expect(std.mem.indexOf(u8, probe.t.recorded(), "kind=focus") == null);
+    // Tab from the toggle wraps to the first stop; two more reach the toggle; Space flips it.
+    try probe.t.press_key(.tab, .{});
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(try probe.id_of("inbox"), probe.ctx.focus);
+    try std.testing.expect(probe.ctx.tabs.visible);
+    try probe.t.press_key(.tab, .{});
+    try probe.t.press_key(.tab, .{});
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(try probe.id_of("wrap"), probe.ctx.focus);
+    try probe.t.type_char(' ');
+    _ = try probe.settle(screen);
+    try std.testing.expect(!on);
+    // Shift+Tab goes back; Escape drops the focus and the ring.
+    try probe.t.press_key(.tab, .{ .shift = true });
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(try probe.id_of("sent"), probe.ctx.focus);
+    try probe.t.press_key(.escape, .{});
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(Id.none, probe.ctx.focus);
+    try std.testing.expect(!probe.ctx.tabs.visible);
+}
+
+test "ymui component: a press outside every element clears the focus" {
+    var probe: Probe = try .init(.cells(20, 5), .{});
+    defer probe.deinit();
+    var on = false;
+    const screen: Items = .{ .on = &on };
+    _ = try probe.settle(screen);
+    try probe.t.click_tag(probe.ctx, "sent");
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(try probe.id_of("sent"), probe.ctx.focus);
+    try probe.t.click(.{ .x = 15, .y = 4 });
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(Id.none, probe.ctx.focus);
+}
+
+const Menu = struct {
+    clicks: *u32,
+    menu_clicks: *u32,
+    layer: layer_file.Layer,
+
+    pub fn run(screen: Menu, ctx: *Context) Error!void {
+        if (try element.button(ctx, @src(), "go", .{ .tag = "go" })) screen.clicks.* += 1;
+        _ = try layer_file.layer_begin(ctx, @src(), .{
+            .layer = screen.layer,
+            .placement = .top,
+            .card = .{ .tag = "card", .width = .{ .fixed = 20 }, .fill = .raised, .align_x = .end },
+        });
+        if (try element.button(ctx, @src(), "ok", .{ .tag = "ok" })) screen.menu_clicks.* += 1;
+        layer_file.layer_end(ctx);
+    }
+};
+
+test "ymui component: a layer draws after the page and occludes it" {
+    var probe: Probe = try .init(.cells(20, 5), .{});
+    defer probe.deinit();
+    var clicks: u32 = 0;
+    var menu_clicks: u32 = 0;
+    const screen: Menu = .{ .clicks = &clicks, .menu_clicks = &menu_clicks, .layer = .menu };
+    _ = try probe.settle(screen);
+    // The card covers the page button: its commands come later, with the layer's z.
+    const recorded = probe.t.recorded();
+    const page = std.mem.indexOf(u8, recorded, "\"go\"").?;
+    const card = std.mem.indexOf(u8, recorded, "tag=card").?;
+    try std.testing.expect(page < card);
+    try std.testing.expect(std.mem.indexOf(u8, recorded, "z=10") != null);
+    // The card covers the page button; the menu's button is at its right end.
+    try probe.t.click_tag(probe.ctx, "go");
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(0, clicks);
+    try probe.t.click_tag(probe.ctx, "ok");
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(1, menu_clicks);
+    try std.testing.expectEqual(0, clicks);
+}
+
+test "ymui component: the layers keep their order of priority" {
+    const order = [_]layer_file.Layer{ .page, .toast, .menu, .modal, .tooltip };
+    for (order[0 .. order.len - 1], order[1..]) |low, high| {
+        try std.testing.expect(@backingInt(low) < @backingInt(high));
+        try std.testing.expect(low.z() < high.z());
+    }
+}
+
+test "ymui component: a modal traps Tab" {
+    var probe: Probe = try .init(.cells(20, 5), .{});
+    defer probe.deinit();
+    var clicks: u32 = 0;
+    var menu_clicks: u32 = 0;
+    const screen: Menu = .{ .clicks = &clicks, .menu_clicks = &menu_clicks, .layer = .modal };
+    _ = try probe.settle(screen);
+    for (0..3) |_| {
+        try probe.t.press_key(.tab, .{});
+        _ = try probe.settle(screen);
+        try std.testing.expectEqual(try probe.id_of("ok"), probe.ctx.focus);
+    }
+    // Escape does not leave a trap.
+    try probe.t.press_key(.escape, .{});
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(try probe.id_of("ok"), probe.ctx.focus);
+}
+
+const Choice = struct {
+    selected: *u32,
+
+    pub fn run(screen: Choice, ctx: *Context) Error!void {
+        _ = try component.segmented(ctx, @src(), &.{ "a", "b", "c" }, screen.selected, .{ .tag = "choice" });
+    }
+};
+
+test "ymui component: the segmented control moves with the arrows while focused" {
+    var probe: Probe = try .init(.cells(20, 5), .{});
+    defer probe.deinit();
+    var selected: u32 = 0;
+    const screen: Choice = .{ .selected = &selected };
+    _ = try probe.settle(screen);
+    try probe.t.press_key(.right, .{});
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(0, selected);
+    try probe.t.press_key(.tab, .{});
+    _ = try probe.settle(screen);
+    try probe.t.press_key(.right, .{});
+    try probe.t.press_key(.right, .{});
+    try probe.t.press_key(.right, .{});
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(2, selected);
+    try probe.t.press_key(.left, .{});
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(1, selected);
+}
+
+const Fader = struct {
+    on: bool,
+    value: *f32,
+
+    pub fn run(screen: Fader, ctx: *Context) Error!void {
+        const id = try element.box_begin(ctx, @src(), .{});
+        element.box_end(ctx);
+        screen.value.* = try animation.fade(ctx, @src(), id, 0, screen.on, 100);
+    }
+};
+
+test "ymui component: G6, a fade runs over frames, and reduce motion ends it at once" {
+    var value: f32 = -1;
+    var probe: Probe = try .init(.cells(20, 5), .{});
+    defer probe.deinit();
+    try std.testing.expectEqual(1, try probe.settle(Fader{ .on = false, .value = &value }));
+    try std.testing.expectEqual(0, value);
+    const frames = try probe.settle(Fader{ .on = true, .value = &value });
+    try std.testing.expect(frames > 2);
+    try std.testing.expectEqual(1, value);
+
+    var still: Probe = try .init(.cells(20, 5), .{ .reduce_motion = true });
+    defer still.deinit();
+    _ = try still.settle(Fader{ .on = false, .value = &value });
+    try std.testing.expectEqual(1, try still.settle(Fader{ .on = true, .value = &value }));
+    try std.testing.expectEqual(1, value);
+}
+
+const Delay = struct {
+    fired: *u32,
+
+    pub fn run(screen: Delay, ctx: *Context) Error!void {
+        const id = try element.box_begin(ctx, @src(), .{});
+        element.box_end(ctx);
+        if (try animation.timer_done(ctx, id, 0)) screen.fired.* += 1;
+        if (screen.fired.* == 0) try animation.timer(ctx, @src(), id, 0, 50);
+    }
+};
+
+test "ymui component: G7, a timer asks for a frame at its time and fires once" {
+    var probe: Probe = try .init(.cells(20, 5), .{});
+    defer probe.deinit();
+    var fired: u32 = 0;
+    const first = try renderer.run_frame(probe.ctx, &probe.t, Delay{ .fired = &fired });
+    try std.testing.expectEqual(50, first.wake_at_ms.?);
+    for (0..10) |_| try probe.frame(Delay{ .fired = &fired });
+    try std.testing.expectEqual(1, fired);
+}

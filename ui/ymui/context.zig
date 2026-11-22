@@ -14,6 +14,8 @@ const event_file = @import("event.zig");
 const command = @import("command.zig");
 const id_file = @import("id.zig");
 const state_file = @import("state.zig");
+const focus_file = @import("focus.zig");
+const Layer = @import("layer.zig").Layer;
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.ymui);
@@ -46,7 +48,12 @@ pub const Options = struct {
     depth_max: u32 = 64,
     state_slots_max: u32 = 1024,
     state_keep_frames: u32 = 0,
+    /// The deferred layers (toasts, menus, modals) of one frame.
+    layers_max: u32 = 64,
     theme: command.Theme = .default,
+    /// Every animation ends in the frame that starts it (G6). The app can change
+    /// `Context.reduce_motion` at any time.
+    reduce_motion: bool = false,
     /// Log the source of each refresh (scope `.ymui_refresh`): the answer to "why did this
     /// frame draw". The app sets it from its settings or environment.
     log_refresh: bool = false,
@@ -85,6 +92,7 @@ pub const Error = error{
     ElementsFull,
     CommandsFull,
     TooDeep,
+    LayersFull,
 } || state_file.Error;
 
 /// Why an event does not go to an element (G2). `yes` is a match.
@@ -100,6 +108,8 @@ pub const Match = enum(u8) {
     outside,
     /// The pointer is inside the box but outside the visible part (the clip).
     clipped,
+    /// The pointer is over a layer above the element's layer (a popup, a modal).
+    occluded,
 };
 
 /// An element as `match` sees it: its id, its box and its clip, from the last layout.
@@ -107,7 +117,41 @@ pub const Target = struct {
     id: Id,
     box: Rect,
     clip: ?Rect = null,
+    layer: Layer = .page,
 };
+
+/// A box of a layer from the last layout: nothing under it in a lower layer takes the pointer.
+pub const Occluder = struct {
+    box: Rect,
+    layer: Layer,
+};
+
+/// The focus event that comes before a left press (G3): an element can take the focus and
+/// leave the press to another one.
+const PointerFocus = struct {
+    position: Point,
+    handled: bool = false,
+};
+
+const Tagged = struct {
+    id: Id,
+    tag: Span,
+};
+
+const LayerEntry = struct {
+    id: Id,
+    layer: Layer,
+};
+
+const OpenLayer = struct {
+    previous: Layer,
+    /// The elements that `layer_end` closes: the card, and the backdrop when there is one.
+    closes: u8,
+    trap: bool,
+};
+
+/// Layers open inside layers (a menu in a modal) at most this deep.
+pub const layer_depth_max = 4;
 
 pub const Context = struct {
     options: Options,
@@ -137,6 +181,18 @@ pub const Context = struct {
     pointer: Point = .{ .x = -1, .y = -1 },
     pointer_down: bool = false,
     store: state_file.Store,
+    tabs: focus_file.Tabs,
+    pointer_focus: std.ArrayList(PointerFocus),
+    /// The test tags of this frame (G9).
+    tags: std.ArrayList(Tagged),
+    /// The layer of the elements that open now.
+    layer: Layer = .page,
+    layer_stack: std.ArrayList(OpenLayer),
+    /// The layers of this frame; their boxes become the occluders at `end`.
+    layer_ids: std.ArrayList(LayerEntry),
+    /// From the last layout.
+    occluders: std.ArrayList(Occluder),
+    reduce_motion: bool,
     extras: command.Extras = .{},
     refresh_source: ?SourceLocation = null,
     wake_at_ms: ?u64 = null,
@@ -163,6 +219,18 @@ pub const Context = struct {
         errdefer scope.deinit(gpa);
         var store: state_file.Store = try .init(gpa, options.state_slots_max, options.state_keep_frames);
         errdefer store.deinit(gpa);
+        var tabs: focus_file.Tabs = try .init(gpa, options.elements_max);
+        errdefer tabs.deinit(gpa);
+        var pointer_focus: std.ArrayList(PointerFocus) = try .initCapacity(gpa, options.events_max);
+        errdefer pointer_focus.deinit(gpa);
+        var tags: std.ArrayList(Tagged) = try .initCapacity(gpa, options.elements_max);
+        errdefer tags.deinit(gpa);
+        var layer_stack: std.ArrayList(OpenLayer) = try .initCapacity(gpa, layer_depth_max);
+        errdefer layer_stack.deinit(gpa);
+        var layer_ids: std.ArrayList(LayerEntry) = try .initCapacity(gpa, options.layers_max);
+        errdefer layer_ids.deinit(gpa);
+        var occluders: std.ArrayList(Occluder) = try .initCapacity(gpa, options.layers_max);
+        errdefer occluders.deinit(gpa);
 
         // Clay can call the error handler from `Clay_Initialize`.
         ctx.clay_error = null;
@@ -186,6 +254,13 @@ pub const Context = struct {
             .ids = ids,
             .scope = scope,
             .store = store,
+            .tabs = tabs,
+            .pointer_focus = pointer_focus,
+            .tags = tags,
+            .layer_stack = layer_stack,
+            .layer_ids = layer_ids,
+            .occluders = occluders,
+            .reduce_motion = options.reduce_motion,
         };
         return ctx;
     }
@@ -193,6 +268,12 @@ pub const Context = struct {
     pub fn destroy(ctx: *Context, gpa: std.mem.Allocator) void {
         assert(!ctx.in_frame);
         if (clay.Clay_GetCurrentContext() == ctx.clay_context) clay.Clay_SetCurrentContext(null);
+        ctx.occluders.deinit(gpa);
+        ctx.layer_ids.deinit(gpa);
+        ctx.layer_stack.deinit(gpa);
+        ctx.tags.deinit(gpa);
+        ctx.pointer_focus.deinit(gpa);
+        ctx.tabs.deinit(gpa);
         ctx.store.deinit(gpa);
         ctx.scope.deinit(gpa);
         ctx.ids.deinit(gpa);
@@ -328,11 +409,144 @@ pub const Context = struct {
             if (ctx.capture != target.id) return .captured;
             if (event.data != .wheel) return .yes;
         }
+        return ctx.match_point(position, target);
+    }
+
+    /// Whether a point is on the visible part of `target`, with no layer above it there.
+    pub fn match_point(ctx: *const Context, position: Point, target: Target) Match {
         if (!target.box.contains(position)) return .outside;
         if (target.clip) |clip| {
             if (!clip.contains(position)) return .clipped;
         }
+        for (ctx.occluders.items) |occluder| {
+            if (@backingInt(occluder.layer) <= @backingInt(target.layer)) continue;
+            if (occluder.box.contains(position)) return .occluded;
+        }
         return .yes;
+    }
+
+    /// The pointer is over `target`, and no other element holds the capture.
+    pub fn hovered(ctx: *const Context, target: Target) bool {
+        if (ctx.capture != .none and ctx.capture != target.id) return false;
+        return ctx.match_point(ctx.pointer, target) == .yes;
+    }
+
+    /// Takes the focus events (G3) on `target`: the element gets the focus; the press after
+    /// each one stays in the list for any element.
+    pub fn take_focus(ctx: *Context, target: Target) bool {
+        var taken = false;
+        for (ctx.pointer_focus.items) |*item| {
+            if (item.handled) continue;
+            if (ctx.capture != .none and ctx.capture != target.id) continue;
+            if (ctx.match_point(item.position, target) != .yes) continue;
+            item.handled = true;
+            ctx.focus = target.id;
+            taken = true;
+        }
+        return taken;
+    }
+
+    /// Moves the focus from the keyboard: the ring shows (G3 and the tab order).
+    pub fn focus_from_keyboard(ctx: *Context, id: Id, src: SourceLocation) void {
+        ctx.focus = id;
+        ctx.tabs.visible = true;
+        ctx.refresh(src);
+    }
+
+    /// Until `capture_release` or the left release, `id` gets every pointer event but the
+    /// wheel, also outside its box (G4). An element that is not drawn loses it.
+    pub fn capture_set(ctx: *Context, id: Id) void {
+        assert(id != .none);
+        ctx.capture = id;
+    }
+
+    pub fn capture_release(ctx: *Context, id: Id) void {
+        if (ctx.capture == id) ctx.capture = .none;
+    }
+
+    /// The target of an element in the current layer, with its box from the last layout.
+    pub fn target_of(ctx: *const Context, id: Id) ?Target {
+        const box = ctx.box_of(id) orelse return null;
+        return .{ .id = id, .box = box, .layer = ctx.layer };
+    }
+
+    /// Adds `id` as a tab stop and answers its focus. A stop takes an unused Enter or Space
+    /// while it holds the focus: `activated`.
+    pub fn tab_stop(ctx: *Context, id: Id, kind: focus_file.TabKind, index: u16) Error!TabHit {
+        try ctx.tabs.add(id, index);
+        var hit: TabHit = .{ .focused = ctx.focus == id };
+        hit.ring = hit.focused and ctx.tabs.visible;
+        if (!hit.focused) return hit;
+        if (kind == .field) return hit;
+        for (ctx.events.items) |*event| {
+            if (event.handled) continue;
+            const key = switch (event.data) {
+                .key => |key| key,
+                else => continue,
+            };
+            if (!key.mods.is_none()) continue;
+            const activates = switch (key.code) {
+                .enter => true,
+                .codepoint => key.codepoint == ' ',
+                else => false,
+            };
+            if (!activates) continue;
+            event.handled = true;
+            hit.activated = true;
+        }
+        return hit;
+    }
+
+    pub fn tab_group_begin(ctx: *Context, index: u16, trap: bool) void {
+        ctx.tabs.group_begin(index, trap);
+    }
+
+    pub fn tab_group_end(ctx: *Context) void {
+        ctx.tabs.group_end();
+    }
+
+    /// Records the test tag of `id` (G9) and gives its span for the user data.
+    pub fn add_tag(ctx: *Context, id: Id, tag: []const u8) Error!Span {
+        if (tag.len == 0) return .empty;
+        if (ctx.tags.items.len >= ctx.tags.capacity) return error.ElementsFull;
+        const span = try ctx.add_text(tag);
+        ctx.tags.appendAssumeCapacity(.{ .id = id, .tag = span });
+        return span;
+    }
+
+    /// The element with `tag` in the last frame.
+    pub fn find_tag(ctx: *const Context, tag: []const u8) ?Id {
+        for (ctx.tags.items) |item| {
+            if (std.mem.eql(u8, ctx.event_text(item.tag), tag)) return item.id;
+        }
+        return null;
+    }
+
+    /// The tag of `id` in the last frame.
+    pub fn tag_of(ctx: *const Context, id: Id) ?[]const u8 {
+        for (ctx.tags.items) |item| {
+            if (item.id == id) return ctx.event_text(item.tag);
+        }
+        return null;
+    }
+
+    /// Opens a layer: the elements until `layer_pop` draw after the page, in the order of the
+    /// layers' priority, and a trap keeps Tab in it.
+    pub fn layer_push(ctx: *Context, layer: Layer, id: Id, closes: u8, trap: bool) Error!void {
+        assert(closes > 0);
+        if (ctx.layer_stack.items.len >= layer_depth_max) return error.TooDeep;
+        if (ctx.layer_ids.items.len >= ctx.layer_ids.capacity) return error.LayersFull;
+        ctx.layer_ids.appendAssumeCapacity(.{ .id = id, .layer = layer });
+        ctx.layer_stack.appendAssumeCapacity(.{ .previous = ctx.layer, .closes = closes, .trap = trap });
+        ctx.layer = layer;
+        if (trap) ctx.tabs.group_begin(0, true);
+    }
+
+    pub fn layer_pop(ctx: *Context) void {
+        const open_layer = ctx.layer_stack.pop().?;
+        if (open_layer.trap) ctx.tabs.group_end();
+        for (0..open_layer.closes) |_| ctx.close();
+        ctx.layer = open_layer.previous;
     }
 
     /// Marks `event` as taken by the element at `src`.
@@ -408,6 +622,15 @@ fn measure_text(
     return .{ .width = size.width, .height = size.height };
 }
 
+/// What `tab_stop` answers for this frame.
+pub const TabHit = struct {
+    focused: bool = false,
+    /// Focused, and the focus came from the keyboard: draw the focus look.
+    ring: bool = false,
+    /// Focused, and Enter or Space came: act as on a click.
+    activated: bool = false,
+};
+
 /// Starts a frame: copies the events and their text, and opens Clay's layout.
 pub fn begin(ctx: *Context, input: Input) Error!void {
     assert(!ctx.in_frame);
@@ -423,6 +646,12 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.wake_at_ms = null;
     ctx.clay_error = null;
     ctx.clay_error_count = 0;
+    ctx.tabs.begin_frame();
+    ctx.pointer_focus.clearRetainingCapacity();
+    ctx.tags.clearRetainingCapacity();
+    ctx.layer = .page;
+    ctx.layer_stack.clearRetainingCapacity();
+    ctx.layer_ids.clearRetainingCapacity();
 
     const events = input.events.events.items;
     if (events.len > ctx.options.events_max) return error.EventListFull;
@@ -434,6 +663,10 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
             .mouse => |mouse| {
                 ctx.pointer = mouse.position;
                 if (mouse.button == .left) ctx.pointer_down = mouse.action == .press;
+                if (mouse.action == .press) ctx.tabs.visible = false;
+                if (mouse.button == .left and mouse.action == .press) {
+                    ctx.pointer_focus.appendAssumeCapacity(.{ .position = mouse.position });
+                }
             },
             .motion => |motion| ctx.pointer = motion.position,
             .wheel => |wheel| ctx.pointer = wheel.position,
@@ -457,12 +690,20 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
 pub fn end(ctx: *Context) (Error || error{LayoutFailed})!Frame {
     assert(ctx.in_frame);
     assert(ctx.scope.items.len == 0);
+    assert(ctx.layer_stack.items.len == 0);
+    end_focus(ctx);
     const clay_commands = clay.Clay_EndLayout(0);
     ctx.in_frame = false;
     ctx.measure = null;
     ctx.store.sweep();
     ctx.frame_index += 1;
     if (ctx.clay_error_count > 0) return error.LayoutFailed;
+
+    ctx.occluders.clearRetainingCapacity();
+    for (ctx.layer_ids.items) |entry| {
+        const box = ctx.box_of(entry.id) orelse continue;
+        ctx.occluders.appendAssumeCapacity(.{ .box = box, .layer = entry.layer });
+    }
 
     const length: usize = @intCast(clay_commands.length);
     if (length > ctx.options.commands_max) return error.CommandsFull;
@@ -481,10 +722,48 @@ pub fn end(ctx: *Context) (Error || error{LayoutFailed})!Frame {
     };
 }
 
+/// The end of the frame for the focus and the capture, after every element: a focus event that
+/// no element took clears the focus; the stops and the unused Tab, Shift+Tab and Escape move it;
+/// a capture of an element that is not drawn, or with no element to take the release, ends.
+fn end_focus(ctx: *Context) void {
+    const before = ctx.focus;
+    for (ctx.pointer_focus.items) |item| {
+        if (!item.handled) ctx.focus = .none;
+    }
+    ctx.focus = ctx.tabs.drop_missing(ctx.focus);
+    for (ctx.events.items) |*event| {
+        if (event.handled) continue;
+        const key = switch (event.data) {
+            .key => |key| key,
+            .mouse => |mouse| {
+                if (mouse.button == .left and mouse.action == .release) ctx.capture = .none;
+                continue;
+            },
+            else => continue,
+        };
+        if (key.mods.ctrl or key.mods.alt or key.mods.super) continue;
+        const tab_key: focus_file.TabKey = switch (key.code) {
+            .tab => if (key.mods.shift) .shift_tab else .tab,
+            .escape => .escape,
+            else => continue,
+        };
+        if (ctx.tabs.key(ctx.focus, tab_key)) |next| {
+            event.handled = true;
+            ctx.focus = next;
+        }
+    }
+    ctx.tabs.finish(ctx.focus);
+    if (ctx.capture != .none and !ctx.ids.contains(ctx.capture)) ctx.capture = .none;
+    // The new focus look shows in the next frame.
+    if (ctx.focus != before) ctx.refresh(@src());
+}
+
 /// Ends a frame that an element call left with an error: closes the open elements and drops
 /// the layout.
 pub fn cancel(ctx: *Context) void {
     assert(ctx.in_frame);
+    ctx.layer_stack.clearRetainingCapacity();
+    ctx.layer = .page;
     while (ctx.scope.items.len > 0) ctx.close();
     _ = clay.Clay_EndLayout(0);
     ctx.in_frame = false;

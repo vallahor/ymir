@@ -24,6 +24,9 @@ pub const Testing = struct {
     script: event.EventList = .empty,
     output: std.Io.Writer.Allocating,
     frames: u32 = 0,
+    /// The clock of the frames: each frame is `frame_ms` after the one before.
+    clock_ms: u64 = 0,
+    frame_ms: u32 = 16,
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -69,6 +72,11 @@ pub const Testing = struct {
         try record(frame, &t.output.writer);
         t.script.clear();
         t.frames += 1;
+        t.clock_ms += t.frame_ms;
+    }
+
+    pub fn now_ms(t: *Testing) u64 {
+        return t.clock_ms;
     }
 
     pub fn events(t: *Testing) *const event.EventList {
@@ -115,6 +123,41 @@ pub const Testing = struct {
         try t.push(.{ .key = .{ .code = .codepoint, .codepoint = codepoint, .text = span } });
     }
 
+    /// A key with no text (Tab, an arrow, Enter), in the next frame.
+    pub fn press_key(t: *Testing, code: event.KeyCode, mods: event.Modifiers) event.Error!void {
+        try t.push(.{ .key = .{ .code = code, .mods = mods } });
+    }
+
+    /// Keys that type `text`, one per codepoint, in the next frame.
+    pub fn write_text(t: *Testing, text: []const u8) !void {
+        const view = try std.unicode.Utf8View.init(text);
+        var codepoints = view.iterator();
+        while (codepoints.nextCodepoint()) |codepoint| try t.type_char(codepoint);
+    }
+
+    /// A paste of `text` as one event, in the next frame.
+    pub fn paste(t: *Testing, text: []const u8) event.Error!void {
+        const span = try t.script.append_text(t.gpa, text);
+        try t.push(.{ .paste = .{ .text = span } });
+    }
+
+    /// The center of the element with `tag` in the last frame.
+    pub fn center_of(ctx: *const context.Context, tag: []const u8) error{TagNotFound}!Point {
+        const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+        const box = ctx.box_of(id) orelse return error.TagNotFound;
+        return box.center();
+    }
+
+    /// A click on the center of the element with `tag` in the last frame (G9).
+    pub fn click_tag(t: *Testing, ctx: *const context.Context, tag: []const u8) !void {
+        try t.click(try center_of(ctx, tag));
+    }
+
+    /// The pointer moves to the center of the element with `tag` (G9).
+    pub fn move_to(t: *Testing, ctx: *const context.Context, tag: []const u8) !void {
+        try t.push(.{ .motion = .{ .position = try center_of(ctx, tag) } });
+    }
+
     /// Runs frames until one asks for no refresh; returns the number of frames.
     pub fn settle(t: *Testing, ctx: *context.Context, build: anytype) !u32 {
         for (1..settle_frames_max + 1) |count| {
@@ -143,26 +186,36 @@ const Recorder = struct {
     pub fn rectangle(recorder: *Recorder, frame: *const Frame, item: *const Command, _: anytype) Error!void {
         const data = data_of(frame, item);
         try recorder.head("rectangle", item);
-        try recorder.writer.print(" color={t} radius={t}\n", .{ data.color, data.radius });
+        try recorder.writer.print(" color={t} radius={t}", .{ data.color, data.radius });
+        try recorder.tag(frame, data);
     }
     pub fn border(recorder: *Recorder, frame: *const Frame, item: *const Command, payload: anytype) Error!void {
         const data = data_of(frame, item);
         try recorder.head("border", item);
         const width = payload.width;
-        try recorder.writer.print(" color={t} kind={t} radius={t} width={d},{d},{d},{d}\n", .{
+        try recorder.writer.print(" color={t} kind={t} radius={t} width={d},{d},{d},{d}", .{
             data.border_color, data.border, data.radius,
             width.left,        width.right, width.top,
             width.bottom,
         });
+        try recorder.tag(frame, data);
     }
     pub fn text(recorder: *Recorder, frame: *const Frame, item: *const Command, payload: anytype) Error!void {
         const data = data_of(frame, item);
         try recorder.head("text", item);
-        try recorder.writer.print(" role={t} color={t} {f}\n", .{
+        try recorder.writer.print(" role={t} color={t} {f}", .{
             data.role,
             data.color,
             std.json.fmt(frame.bytes(payload.text), .{}),
         });
+        if (data.icon != .none) try recorder.writer.print(" icon={t}", .{data.icon});
+        try recorder.tag(frame, data);
+    }
+
+    /// Ends the line of a command: its element's tag, if it has one.
+    fn tag(recorder: *Recorder, frame: *const Frame, data: command.UserData) Error!void {
+        if (data.tag.len > 0) try recorder.writer.print(" tag={s}", .{frame.bytes(data.tag)});
+        try recorder.writer.writeByte('\n');
     }
     pub fn image(recorder: *Recorder, _: *const Frame, item: *const Command, _: anytype) Error!void {
         try recorder.head("image", item);

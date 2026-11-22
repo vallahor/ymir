@@ -1,6 +1,7 @@
-//! The elements that screens call: `box_begin` / `box_end`, `label` and `button`. Each takes
-//! `@src()` first and tokens only (spacing, border kind, radius, color token, text role); the
-//! frame's Metrics turns the tokens into numbers.
+//! The elements that screens call: `box_begin` / `box_end`, `label` and `button`, and the
+//! interaction that every component shares (`interact`). Each takes `@src()` first and tokens
+//! only (spacing, border kind, radius, color token, text role, style); the frame's Metrics turns
+//! the tokens into numbers.
 
 const std = @import("std");
 const clay = @import("clay.zig");
@@ -8,12 +9,19 @@ const metrics = @import("metrics.zig");
 const command = @import("command.zig");
 const id_file = @import("id.zig");
 const context = @import("context.zig");
+const style_file = @import("style.zig");
+const focus_file = @import("focus.zig");
 
 const Context = context.Context;
 const Error = context.Error;
 const Id = id_file.Id;
 const Key = id_file.Key;
 const ColorToken = command.ColorToken;
+const Rect = metrics.Rect;
+const Metrics = metrics.Metrics;
+const Style = style_file.Style;
+const StyleId = style_file.StyleId;
+const States = style_file.States;
 const SourceLocation = std.lang.SourceLocation;
 
 pub const Direction = enum(u8) { row, column };
@@ -26,10 +34,26 @@ pub const Sizing = union(enum) {
     grow,
     /// A part (0 to 1) of the parent.
     percent: f32,
+    /// A size in the frame's unit. Only components use it, with a number from the Metrics
+    /// (a border width, the frame size); screens use the tokens.
+    fixed: f32,
+};
+
+/// The sides of a box that have its border.
+pub const Sides = packed struct(u8) {
+    left: bool = true,
+    right: bool = true,
+    top: bool = true,
+    bottom: bool = true,
+    _padding: u4 = 0,
+
+    pub const all: Sides = .{};
 };
 
 pub const BoxOptions = struct {
     key: Key = .none,
+    /// The test tag (G9): tests find the element by it.
+    tag: []const u8 = "",
     direction: Direction = .row,
     width: Sizing = .fit,
     height: Sizing = .fit,
@@ -38,6 +62,7 @@ pub const BoxOptions = struct {
     fill: ColorToken = .none,
     border: metrics.BorderKind = .none,
     border_color: ColorToken = .border,
+    border_sides: Sides = .all,
     radius: metrics.Radius = .none,
     align_x: Align = .start,
     align_y: Align = .start,
@@ -49,17 +74,20 @@ pub const Wrap = enum(u8) { words, newlines, none };
 
 pub const LabelOptions = struct {
     key: Key = .none,
+    tag: []const u8 = "",
     role: metrics.TextRole = .ui,
     color: ColorToken = .text,
     mods: metrics.Modifiers = .{},
     wrap: Wrap = .words,
+    icon: command.Icon = .none,
 };
 
-fn sizing_axis(sizing: Sizing) clay.SizingAxis {
+pub fn sizing_axis(sizing: Sizing) clay.SizingAxis {
     return switch (sizing) {
         .fit => .{ .type = .fit },
         .grow => .{ .type = .grow },
         .percent => |part| .{ .size = .{ .percent = part }, .type = .percent },
+        .fixed => |size| .{ .size = .{ .min_max = .{ .min = size, .max = size } }, .type = .fixed },
     };
 }
 
@@ -69,18 +97,23 @@ pub fn box_padding(frame_metrics: *const Metrics, padding: metrics.Space, border
     return @max(frame_metrics.space(padding), frame_metrics.border(border));
 }
 
-const Metrics = metrics.Metrics;
-
 /// The Clay declaration of a box in the frame's unit.
 pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDeclaration {
     const frame_metrics = &ctx.metrics;
-    const padding = box_padding(frame_metrics, options.padding, options.border);
+    const space = frame_metrics.space(options.padding);
+    const framed = box_padding(frame_metrics, options.padding, options.border);
     const border_width = frame_metrics.border(options.border);
+    const sides = options.border_sides;
     const radius = frame_metrics.radius(options.radius);
     return .{
         .layout = .{
             .sizing = .{ .width = sizing_axis(options.width), .height = sizing_axis(options.height) },
-            .padding = .{ .left = padding, .right = padding, .top = padding, .bottom = padding },
+            .padding = .{
+                .left = if (sides.left) framed else space,
+                .right = if (sides.right) framed else space,
+                .top = if (sides.top) framed else space,
+                .bottom = if (sides.bottom) framed else space,
+            },
             .child_gap = frame_metrics.space(options.gap),
             .child_alignment = .{
                 .x = switch (options.align_x) {
@@ -110,24 +143,31 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
         .border = .{
             .color = if (options.border == .none) .{} else ctx.rgba_of(options.border_color),
             .width = .{
-                .left = border_width,
-                .right = border_width,
-                .top = border_width,
-                .bottom = border_width,
+                .left = if (sides.left) border_width else 0,
+                .right = if (sides.right) border_width else 0,
+                .top = if (sides.top) border_width else 0,
+                .bottom = if (sides.bottom) border_width else 0,
             },
         },
     };
 }
 
-/// Opens a box; the elements until `box_end` are in it and in its id scope.
-pub fn box_begin(ctx: *Context, src: SourceLocation, options: BoxOptions) Error!Id {
-    const id = try ctx.make_id(src, options.key);
+/// Opens a box with an id that the caller made.
+pub fn box_open(ctx: *Context, id: Id, options: BoxOptions) Error!void {
+    const tag = try ctx.add_tag(id, options.tag);
     try ctx.open(id, box_declaration(ctx, options), .{
         .color = options.fill,
         .border_color = options.border_color,
         .border = options.border,
         .radius = options.radius,
+        .tag = tag,
     });
+}
+
+/// Opens a box; the elements until `box_end` are in it and in its id scope.
+pub fn box_begin(ctx: *Context, src: SourceLocation, options: BoxOptions) Error!Id {
+    const id = try ctx.make_id(src, options.key);
+    try box_open(ctx, id, options);
     return id;
 }
 
@@ -138,6 +178,7 @@ pub fn box_end(ctx: *Context) void {
 /// A text in the open box.
 pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: LabelOptions) Error!Id {
     const id = try ctx.make_id(src, options.key);
+    const tag = try ctx.add_tag(id, options.tag);
     try ctx.text_element(id, text, .{
         .text_color = ctx.rgba_of(options.color),
         .wrap_mode = switch (options.wrap) {
@@ -145,40 +186,131 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
             .newlines => .newlines,
             .none => .none,
         },
-    }, .{ .role = options.role, .mods = options.mods, .color = options.color });
+    }, .{ .role = options.role, .mods = options.mods, .color = options.color, .icon = options.icon, .tag = tag });
     return id;
+}
+
+pub const InteractOptions = struct {
+    /// How Tab reaches the element; null: Tab does not.
+    tab: ?focus_file.TabKind = .stop,
+    /// The place of the stop in its group (the declaration order breaks ties).
+    tab_index: u16 = 0,
+    disabled: bool = false,
+};
+
+/// What an element answers in this frame: its events are taken before it draws, so the frame
+/// shows what they changed.
+pub const Interaction = struct {
+    id: Id,
+    /// From the last layout; null in the element's first frame.
+    target: ?context.Target = null,
+    hovered: bool = false,
+    /// It holds the capture with the left button down.
+    pressed: bool = false,
+    focused: bool = false,
+    /// Focused from the keyboard: the focus look shows.
+    ring: bool = false,
+    /// A left press and its release on it.
+    clicked: bool = false,
+    /// Enter or Space while it holds the focus.
+    activated: bool = false,
+
+    pub fn states(interaction: Interaction, on: bool, disabled: bool) States {
+        return .{
+            .hover = interaction.hovered,
+            .active = interaction.pressed,
+            .on = on,
+            .focus = interaction.ring,
+            .disabled = disabled,
+        };
+    }
+
+    /// A click or a key activation.
+    pub fn fired(interaction: Interaction) bool {
+        return interaction.clicked or interaction.activated;
+    }
+};
+
+/// The shared interaction of a component: its tab stop, the focus from a press (G3), the click
+/// with the capture (G4), the hover and the press.
+pub fn interact(ctx: *Context, src: SourceLocation, id: Id, options: InteractOptions) Error!Interaction {
+    var result: Interaction = .{ .id = id };
+    if (options.disabled) return result;
+    if (options.tab) |kind| {
+        const hit = try ctx.tab_stop(id, kind, options.tab_index);
+        result.focused = hit.focused;
+        result.ring = hit.ring;
+        result.activated = hit.activated;
+    }
+    const target = ctx.target_of(id) orelse return result;
+    result.target = target;
+    if (ctx.take_focus(target)) {
+        result.focused = true;
+        result.ring = false;
+    }
+    result.clicked = clicked(ctx, src, target);
+    result.hovered = ctx.hovered(target);
+    result.pressed = ctx.capture == id and ctx.pointer_down;
+    return result;
+}
+
+/// The colors and the border of an element in `states`.
+pub const Resolved = struct {
+    look: style_file.Look,
+    border: metrics.BorderKind,
+    radius: metrics.Radius,
+
+    pub fn text(resolved: Resolved) ColorToken {
+        return if (resolved.look.text == .none) .text else resolved.look.text;
+    }
+};
+
+pub fn resolve(ctx: *const Context, style_id: StyleId, padding: metrics.Space, states: States) Resolved {
+    const style = ctx.options.theme.style_of(style_id);
+    const look = style.resolve(states);
+    return .{
+        .look = look,
+        .border = style.border_kind(&ctx.metrics, padding, states),
+        .radius = style.radius,
+    };
+}
+
+/// A box with the look of `resolved`; the rest of `options` as given.
+pub fn styled_open(ctx: *Context, id: Id, resolved: Resolved, options: BoxOptions) Error!void {
+    var with_style = options;
+    with_style.fill = resolved.look.fill;
+    with_style.border = resolved.border;
+    with_style.border_color = if (resolved.look.border == .none) .border else resolved.look.border;
+    with_style.radius = resolved.radius;
+    try box_open(ctx, id, with_style);
 }
 
 pub const ButtonOptions = struct {
     key: Key = .none,
+    tag: []const u8 = "",
     role: metrics.TextRole = .ui,
+    style: StyleId = .filled,
+    /// The chosen look (a pressed toolbar button).
+    on: bool = false,
+    disabled: bool = false,
+    tab_index: u16 = 0,
 };
 
-/// A bordered box with a label. True when a left press and its release both fall on it: in
-/// one frame or in two (the press takes the focus and the capture).
+/// A box with a label in the look of its style. True on a click (a left press and its release
+/// on it, in one frame or in two) and on Enter or Space while it holds the focus.
 pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: ButtonOptions) Error!bool {
     const id = try ctx.make_id(src, options.key);
-    const focused = ctx.focus == id;
-    try ctx.open(id, box_declaration(ctx, .{
-        .padding = .xs,
-        .border = if (focused) .focus else .thin,
-        .border_color = if (focused) .focus else .border,
-        .fill = .raised,
-        .radius = .round,
-    }), .{
-        .color = .raised,
-        .border_color = if (focused) .focus else .border,
-        .border = if (focused) .focus else .thin,
-        .radius = .round,
-    });
-    _ = try label(ctx, src, text, .{ .role = options.role });
+    const hit = try interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
+    const resolved = resolve(ctx, options.style, .xs, hit.states(options.on, options.disabled));
+    try styled_open(ctx, id, resolved, .{ .padding = .xs, .tag = options.tag });
+    _ = try label(ctx, src, text, .{ .role = options.role, .color = resolved.text() });
     ctx.close();
-    const box = ctx.box_of(id) orelse return false;
-    return clicked(ctx, src, .{ .id = id, .box = box });
+    return hit.fired();
 }
 
 /// Takes the left presses and releases of `target` in time order; true when a release ends a
-/// press of the target inside its box.
+/// press of the target inside its box. The press takes the capture (G4); the focus comes from
+/// the focus event before it (G3).
 pub fn clicked(ctx: *Context, src: SourceLocation, target: context.Target) bool {
     var result = false;
     for (ctx.frame_events()) |*event| {
@@ -190,13 +322,10 @@ pub fn clicked(ctx: *Context, src: SourceLocation, target: context.Target) bool 
         if (ctx.match(event, target) != .yes) continue;
         ctx.handle(event, src);
         switch (mouse.action) {
-            .press => {
-                ctx.capture = target.id;
-                ctx.focus = target.id;
-            },
+            .press => ctx.capture_set(target.id),
             .release => {
                 if (ctx.capture == target.id) {
-                    ctx.capture = .none;
+                    ctx.capture_release(target.id);
                     if (target.box.contains(mouse.position)) result = true;
                 }
             },

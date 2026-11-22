@@ -7,6 +7,7 @@ const std = @import("std");
 const metrics = @import("metrics.zig");
 const event = @import("event.zig");
 const Id = @import("id.zig").Id;
+const style = @import("style.zig");
 
 const Rect = metrics.Rect;
 const Span = event.Span;
@@ -35,12 +36,21 @@ pub const ColorToken = enum(u8) {
     selection,
     diff_add,
     diff_remove,
+    /// The fill under the pointer.
+    hover,
+    /// Text that stands out: a hovered, chosen or focused element.
+    strong,
+    /// The text of a disabled element.
+    faint,
+    /// The dim fill under a modal.
+    scrim,
 };
 
 pub const Theme = struct {
     colors: std.EnumArray(ColorToken, Rgba),
+    styles: std.EnumArray(style.StyleId, style.Style) = style.defaults,
 
-    /// The one theme for now: a dark theme.
+    /// The one theme for now: a dark theme. Themes from JSON files come later.
     pub const default: Theme = .{ .colors = .init(.{
         .none = .{},
         .background = .{ .r = 0x16, .g = 0x18, .b = 0x1d, .a = 0xff },
@@ -57,14 +67,53 @@ pub const Theme = struct {
         .selection = .{ .r = 0x2c, .g = 0x40, .b = 0x5e, .a = 0xff },
         .diff_add = .{ .r = 0x1f, .g = 0x3d, .b = 0x2a, .a = 0xff },
         .diff_remove = .{ .r = 0x4a, .g = 0x22, .b = 0x26, .a = 0xff },
+        .hover = .{ .r = 0x2f, .g = 0x35, .b = 0x40, .a = 0xff },
+        .strong = .{ .r = 0xf2, .g = 0xf4, .b = 0xf8, .a = 0xff },
+        .faint = .{ .r = 0x5c, .g = 0x63, .b = 0x70, .a = 0xff },
+        .scrim = .{ .r = 0x0b, .g = 0x0c, .b = 0x0f, .a = 0xa0 },
     }) };
 
     pub fn rgba(theme: *const Theme, token: ColorToken) Rgba {
         return theme.colors.get(token);
     }
+
+    pub fn style_of(theme: *const Theme, id: style.StyleId) *const style.Style {
+        return theme.styles.getPtrConst(id);
+    }
 };
 
-pub const IconId = enum(u16) { none, _ };
+/// The icons of the components. A renderer with an icon font draws the icon; the others draw
+/// the text of the command, which is the icon's glyph.
+pub const Icon = enum(u8) {
+    none,
+    close,
+    menu,
+    plus,
+    minus,
+    check,
+    search,
+    chevron_left,
+    chevron_right,
+    chevron_up,
+    chevron_down,
+
+    /// One cell wide in a terminal.
+    pub fn glyph(icon: Icon) []const u8 {
+        return switch (icon) {
+            .none => "",
+            .close => "×",
+            .menu => "≡",
+            .plus => "+",
+            .minus => "−",
+            .check => "✓",
+            .search => "⌕",
+            .chevron_left => "‹",
+            .chevron_right => "›",
+            .chevron_up => "▴",
+            .chevron_down => "▾",
+        };
+    }
+};
 
 /// What a command carries beyond Clay's data. A box and its texts each have one.
 pub const UserData = struct {
@@ -77,7 +126,9 @@ pub const UserData = struct {
     border: metrics.BorderKind = .none,
     radius: metrics.Radius = .none,
     link: Span = .empty,
-    icon: IconId = .none,
+    icon: Icon = .none,
+    /// The test tag of the element (G9), in the frame's text.
+    tag: Span = .empty,
 };
 
 pub const DataIndex = enum(u32) { none = std.math.maxInt(u32), _ };

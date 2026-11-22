@@ -1,0 +1,8 @@
+frame pixel 320x200
+rectangle 2,2 316x20 color=selection radius=round tag=inbox
+text 4,4 8x16 role=ui color=strong "✓" icon=check
+text 16,4 40x16 role=ui color=strong "inbox"
+text 4,26 32x16 role=ui color=text "sent"
+rectangle 4,48 16x16 color=accent radius=round
+text 4,48 16x16 role=ui color=strong " ●"
+text 24,48 32x16 role=ui color=text "wrap"
