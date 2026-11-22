@@ -6,7 +6,8 @@
 //!
 //! A backend only picks files: for grep a superset of the files with a matching line, for find
 //! every file. The caller reads them and matches each line itself, so every backend gives the
-//! same lines for the same files. fff and rg follow .gitignore; the walk does not.
+//! same lines for the same files. All three follow `.gitignore` and `.git/info/exclude`
+//! (search/ignore.zig for the walk), so they pick the same files.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -16,6 +17,7 @@ const Allocator = std.mem.Allocator;
 const fff = @import("fff.zig");
 const Stop = @import("stop.zig").Stop;
 const find_program = @import("../lsp/config.zig").find_program;
+const ignore_module = @import("ignore.zig");
 
 pub const Backend = enum(u8) { fff, rg, builtin };
 
@@ -62,7 +64,9 @@ const RG_READ_MS: u64 = 50;
 /// The most reads of rg's output: the deadline or the output limit normally ends it first.
 const RG_READS_MAX: u32 = 1_000_000;
 /// The most arguments of one rg call.
-const RG_ARGS_MAX = 16;
+const RG_ARGS_MAX = 24;
+/// The most folders between the root and a scoped rg search; a deeper scope goes to the walk.
+const RG_SCOPE_DEPTH_MAX = 256;
 
 pub const Setup = struct {
     order: Order = .fff,
@@ -146,11 +150,20 @@ pub const Searcher = struct {
     /// The files under `start` (an absolute folder) that `query` reads, at most `files_max`;
     /// null: the walk answers.
     pub fn files(searcher: *Searcher, arena: Allocator, start: []const u8, query: Query, files_max: u32, stop: Stop) Error!?Found {
+        return searcher.files_from(arena, start, query, files_max, stop, true);
+    }
+
+    /// `files` from the backends after fff: fff's answer did not cover the search.
+    pub fn files_after_fff(searcher: *Searcher, arena: Allocator, start: []const u8, query: Query, files_max: u32, stop: Stop) Error!?Found {
+        return searcher.files_from(arena, start, query, files_max, stop, false);
+    }
+
+    fn files_from(searcher: *Searcher, arena: Allocator, start: []const u8, query: Query, files_max: u32, stop: Stop, with_fff: bool) Error!?Found {
         assert(files_max >= 1 and files_max <= fff.RESULTS_MAX);
         try stop.check();
         for (searcher.order.load(.acquire).backends()) |backend| {
             const found = switch (backend) {
-                .fff => try searcher.by_fff(arena, start, query, files_max, stop),
+                .fff => if (with_fff) try searcher.by_fff(arena, start, query, files_max, stop) else null,
                 .rg => try searcher.by_rg(arena, start, query, files_max, stop),
                 .builtin => return null,
             };
@@ -189,6 +202,32 @@ pub const Searcher = struct {
     }
 
     // fff --------------------------------------------------------------------------------------
+
+    /// fff's indexed files under `start`, relative to it with `/` separators; null: fff is
+    /// absent or fails, `start` is outside the root, or it holds more than `files_max`.
+    pub fn fff_indexed(searcher: *Searcher, arena: Allocator, start: []const u8, files_max: u32, stop: Stop) Error!?[]const fff.IndexedFile {
+        assert(files_max >= 1 and files_max <= fff.RESULTS_MAX);
+        const scope = scope_of(searcher.root, start) orelse return null;
+        if (!fff_scope(scope)) return null;
+        const open = try searcher.fff_open(arena, stop) orelse return null;
+        const prefix = if (scope.len > 0) try std.mem.concat(arena, u8, &.{ scope, "/" }) else "";
+        const pattern = try std.mem.concat(arena, u8, &.{ prefix, "**" });
+        const result = blk: {
+            try searcher.mutex.lock(searcher.io);
+            defer searcher.mutex.unlock(searcher.io);
+            break :blk open.index.glob(&open.library.api, arena, pattern, files_max) catch |err| switch (err) {
+                error.Failed => return null,
+                else => |rest| return rest,
+            };
+        };
+        if (result.total > result.files.len) return null;
+        const indexed = try arena.alloc(fff.IndexedFile, result.files.len);
+        for (result.files, indexed) |file, *out| {
+            if (!std.mem.startsWith(u8, file.path, prefix)) return null;
+            out.* = .{ .path = file.path[prefix.len..], .binary = file.binary };
+        }
+        return indexed;
+    }
 
     fn by_fff(searcher: *Searcher, arena: Allocator, start: []const u8, query: Query, files_max: u32, stop: Stop) Error!?Found {
         const scope = scope_of(searcher.root, start) orelse return null;
@@ -302,14 +341,37 @@ pub const Searcher = struct {
     fn by_rg(searcher: *Searcher, arena: Allocator, start: []const u8, query: Query, files_max: u32, stop: Stop) Error!?Found {
         const program = searcher.rg orelse return null;
         const io = searcher.io;
-        // Under the root rg starts there, so the root's ignore files apply; the folders above
-        // the root never apply.
+        // Under the root rg starts there; the folders above the root never apply.
         const scope = scope_of(searcher.root, start);
+        // rg reads no ignore file above its path: for a folder under the root, the root's
+        // exclude and `.gitignore` go in as `--ignore-file` (matched from the root, the later
+        // file wins, as in git). A `.gitignore` between the root and the folder sends the
+        // search to the walk: rg would match its lines from the root.
+        var ignore_files: [2][]const u8 = undefined;
+        var ignore_count: u32 = 0;
+        if (scope) |inside| if (inside.len > 0) {
+            if (try ignore_between(arena, io, searcher.root, inside)) return null;
+            if (try ignore_module.exclude_path(arena, io, searcher.root)) |exclude| {
+                if (exists(io, exclude)) {
+                    ignore_files[ignore_count] = exclude;
+                    ignore_count += 1;
+                }
+            }
+            const top_file = try std.fs.path.join(arena, &.{ searcher.root, ignore_module.FILE_NAME });
+            if (exists(io, top_file)) {
+                ignore_files[ignore_count] = top_file;
+                ignore_count += 1;
+            }
+        };
         const cwd = if (scope != null) searcher.root else start;
         const path = if (scope) |inside| (if (inside.len > 0) inside else ".") else ".";
         var argv_buffer: [RG_ARGS_MAX][]const u8 = undefined;
         var argv: std.ArrayList([]const u8) = .initBuffer(&argv_buffer);
         argv.appendSliceAssumeCapacity(&.{ program, "--no-config", "--no-messages", "--no-ignore-parent", "--null", "--color=never" });
+        // The walk's ignore files: `.gitignore` and `.git/info/exclude`, also outside a git
+        // repository; no `.ignore`, `.rgignore` or global file.
+        argv.appendSliceAssumeCapacity(&.{ "--no-ignore-dot", "--no-ignore-global", "--no-require-git" });
+        for (ignore_files[0..ignore_count]) |file| argv.appendSliceAssumeCapacity(&.{ "--ignore-file", file });
         // The walk's files: hidden files, but no hidden folder.
         argv.appendSliceAssumeCapacity(&.{ "--hidden", "--glob=!.*/" });
         switch (query) {
@@ -384,6 +446,26 @@ pub const Searcher = struct {
         return .{ .paths = paths.items, .truncated = truncated, .backend = .rg };
     }
 };
+
+/// A `.gitignore` in a folder between `root` and `root/scope` (both excluded); true too for a
+/// scope deeper than RG_SCOPE_DEPTH_MAX folders, which the walk then takes.
+fn ignore_between(arena: Allocator, io: Io, root: []const u8, scope: []const u8) Allocator.Error!bool {
+    var parts = std.mem.tokenizeAny(u8, scope, "/\\");
+    var base: []const u8 = root;
+    var depth: u32 = 0;
+    while (parts.next()) |part| : (depth += 1) {
+        if (depth >= RG_SCOPE_DEPTH_MAX) return true;
+        if (parts.peek() == null) return false;
+        base = try std.fs.path.join(arena, &.{ base, part });
+        if (exists(io, try std.fs.path.join(arena, &.{ base, ignore_module.FILE_NAME }))) return true;
+    }
+    return false;
+}
+
+fn exists(io: Io, path: []const u8) bool {
+    Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
 
 /// `start` relative to `root`: "" for the root itself; null when it is not under it.
 pub fn scope_of(root: []const u8, start: []const u8) ?[]const u8 {

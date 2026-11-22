@@ -221,7 +221,7 @@ pub const Library = struct {
 
 /// Where the library is looked for.
 pub const Places = struct {
-    /// A path the user named (a setting or YMIR_FFF_LIB): when set, the only candidate.
+    /// The path of YMIR_FFF_LIB: when set, the only candidate.
     override: ?[]const u8 = null,
     /// The folder of installed versions (`<state>/fff`): its `current` file names the version
     /// in use on its first line, and `<version>/LIBRARY_NAME` is that library.
