@@ -57,7 +57,9 @@ end
 -- environment for the host (nil: none).
 -- `exe`: the host binary (nil: BIN).
 local function host_start(home, url, extra, exe)
-  local env = { HOME = home, YMIR_PROVIDER_FAKE_URL = url, YMIR_PROVIDER_FAKE_MODELS = "m", YMIR_MODEL = "fake/m" }
+  -- YMIR_TOOLS pinned: a value from the caller's environment would refuse the cases' direct calls.
+  local env = { HOME = home, YMIR_PROVIDER_FAKE_URL = url, YMIR_PROVIDER_FAKE_MODELS = "m", YMIR_MODEL = "fake/m",
+    YMIR_TOOLS = "all" }
   for k, v in pairs(extra or {}) do env[k] = v end
   local host = assert(proc.spawn({ exe or bin, "--host", "--listen", "unix:" .. path.join(home, "s"),
     "--state", path.join(home, "state") }, { cwd = home, env = env }))
