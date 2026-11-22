@@ -23,7 +23,7 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     const tab = a.bounds(ctx, "main_tab");
     r.rect("tabs.strip", center, a.bounds(ctx, "center_tabs"), 0);
     r.rect("tabs.active-tab", a.box(260, 34, 48, 30), tab, 0.5);
-    r.rect("tabs.Main", a.box(270, 39, 28, 18), if (main) |m| m.rect else null, 0.5);
+    r.draw_rect("tabs.Main", a.box(270, 39, 28, 18), if (main) |m| m.rect else null);
     r.string("tabs.Main-face", "small", if (main) |m| m.role else "missing");
     var fill: []const u8 = "missing";
     var radius: ?f32 = null;
@@ -34,11 +34,12 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     };
     r.string("tabs.active-surface", "surface", fill);
     r.number("tabs.active-radius", 6, radius, 0);
+    try @import("tab_pixels.zig").inspect(r, d, ctx, "tabs.frozen-main-active", if (main != null and tab != null and tab.?.contains(main.?.rect.center())) tab else null, .active, true);
     const plus = mark(ctx, center, "", true);
     r.flag("tabs.plus-after-Main", if (plus != null and tab != null) plus.?.rect.x >= tab.?.x + tab.?.width and plus.?.rect.x <= tab.?.x + tab.?.width + 32 else false);
     r.string("tabs.plus-ink", "muted", if (plus) |p| p.color else "missing");
     const right = mark(ctx, a.box(858, 32, 540, 32), "", true);
-    r.rect("tabs.right-plus-not-launcher", a.box(1352, 39, 14, 14), if (right) |p| p.rect else null, 0.5);
+    r.draw_rect("tabs.right-plus-not-launcher", a.box(1352, 39, 14, 14), if (right) |p| p.rect else null);
 
     try d.script.press_key(.escape, .{});
     _ = try d.settle(ctx, app);
@@ -56,4 +57,5 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
         _ = try d.settle(ctx, app);
         r.flag("tabs.escape-closes-view-menu", mark(ctx, pane, "Files", false) == null and mark(ctx, pane, "Plan", false) == null);
     }
+    try @import("tab_states.zig").run(r, d, app, ctx);
 }

@@ -4,11 +4,11 @@ const title = "explain the main file";
 const Mark = struct { rect: a.Rect, face: []const u8, ink: []const u8 };
 
 // Restrict observations to this pane: title and branch also occur elsewhere in the frame.
-fn mark(ctx: *const a.Context, key: []const u8, icon: bool) ?Mark {
+fn mark(ctx: *const a.Context, key: []const u8, is_icon: bool) ?Mark {
     for (ctx.commands.items) |c| {
         if (c.data == .none or !a.box(2, 32, 256, 866).contains(c.box.center())) continue;
         const data = ctx.data.items[@backingInt(c.data)];
-        if (icon) {
+        if (is_icon) {
             if (!std.mem.eql(u8, @tagName(data.icon), key)) continue;
         } else if (c.kind != .text or !std.mem.eql(u8, ctx.event_text(c.kind.text.text), key)) continue;
         return .{ .rect = c.box, .face = @tagName(data.role), .ink = @tagName(data.color) };
@@ -18,15 +18,33 @@ fn mark(ctx: *const a.Context, key: []const u8, icon: bool) ?Mark {
 
 fn caption(r: *a.Report, ctx: *const a.Context, comptime name: []const u8, label: []const u8, rect: a.Rect, face: []const u8, ink: []const u8) void {
     const m = mark(ctx, label, false);
-    r.rect(name ++ ".run", rect, if (m) |v| v.rect else null, 0.5);
+    r.draw_rect(name ++ ".run", rect, if (m) |v| v.rect else null);
     r.string(name ++ ".face", face, if (m) |v| v.face else "missing");
     r.string(name ++ ".ink", ink, if (m) |v| v.ink else "missing");
 }
 
 fn icon(r: *a.Report, ctx: *const a.Context, comptime name: []const u8, x: f32, y: f32, ink: []const u8) void {
     const m = mark(ctx, name, true);
-    r.rect(name ++ ".icon", a.box(x, y, 14, 14), if (m) |v| v.rect else null, 0.5);
+    r.draw_rect(name ++ ".icon", a.box(x, y, 14, 14), if (m) |v| v.rect else null);
     r.string(name ++ ".ink", ink, if (m) |v| v.ink else "missing");
+}
+
+// The interaction needs the disclosure direction, not the artwork family checked above.
+fn project_folded(ctx: *const a.Context) ?bool {
+    const header = a.bounds(ctx, "project_0") orelse return null;
+    for (ctx.commands.items) |c| {
+        if (c.kind != .text or c.data == .none or !header.contains(c.box.center())) continue;
+        const name = @tagName(ctx.data.items[@backingInt(c.data)].icon);
+        if (std.mem.eql(u8, name, "oct_chevron_right") or std.mem.eql(u8, name, "chevron_right")) return true;
+        if (std.mem.eql(u8, name, "oct_chevron_down") or std.mem.eql(u8, name, "chevron_down")) return false;
+    }
+    return null;
+}
+
+fn current_visible(ctx: *const a.Context) bool {
+    const row = a.bounds(ctx, "session_0") orelse return false;
+    const label = mark(ctx, title, false) orelse return false;
+    return row.contains(label.rect.center());
 }
 
 fn click(d: *a.Driver, app: *a.App, ctx: *a.Context, x: f32, y: f32) !void {
@@ -57,26 +75,42 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     r.rect("project.row", a.box(14, 72, 232, 32), a.bounds(ctx, "project_0"), 0);
     const row = a.bounds(ctx, "session_0");
     r.rect("session.row", a.box(14, 104, 232, 30), row, 0);
+    const surfaces = @import("surfaces.zig");
+    const gpa = std.testing.allocator;
+    var frame = try d.inner.capture(gpa);
+    defer frame.deinit(gpa);
+    const card = [4]usize{ 20, 144, 500, 276 };
+    r.flag("card.top-r8", surfaces.corners(frame, card, 8, false, false));
+    r.flag("card.bottom-r8", surfaces.corners(frame, card, 8, true, false));
+    r.flag("card.square-join", surfaces.card_join(frame));
+    r.flag("project.rest-clear", surfaces.unfilled(ctx, "project_0"));
     var radius: ?f32 = null;
     var fill: []const u8 = "missing";
     if (row) |b| for (ctx.commands.items) |c| {
-        if (c.kind != .rectangle or c.data == .none or !std.meta.eql(c.box, b)) continue;
-        fill = @tagName(ctx.data.items[@backingInt(c.data)].color);
-        radius = c.kind.rectangle.radius;
+        if (c.z != 0 or c.kind != .rectangle or c.kind.rectangle.color.a == 0 or !std.meta.eql(c.box, b)) continue;
+        fill = if (c.data != .none) @tagName(ctx.data.items[@backingInt(c.data)].color) else "untagged";
+        radius = surfaces.lower_radius(c.kind.rectangle);
     };
     r.string("session.fill", "selection", fill);
     r.number("session.radius", 6, radius, 0);
 
     try d.script.press_key(.escape, .{});
     _ = try d.settle(ctx, app);
-    const before = mark(ctx, title, false);
+    if (a.bounds(ctx, "project_0") != null) {
+        try d.script.move_to(ctx, "project_0");
+        _ = try d.settle(ctx, app);
+    }
+    const project = a.bounds(ctx, "project_0");
+    r.number("project.hover-r8", 8, if (project) |b| surfaces.radius(ctx, b, .lower) else null, 0);
+    const open = project_folded(ctx) == false;
+    const visible = current_visible(ctx);
     try click(d, app, ctx, 55, 88);
-    const collapsed = before != null and mark(ctx, title, false) == null;
-    r.flag("project.click-hides-session", collapsed);
-    if (collapsed) {
+    const folded = open and project_folded(ctx) == true;
+    r.flag("project.click-folds", folded);
+    if (folded) {
+        r.flag("project.fold-keeps-current", visible and current_visible(ctx));
         try click(d, app, ctx, 55, 88);
-        const after = mark(ctx, title, false);
-        r.rect("project.click-restores-session", before.?.rect, if (after) |m| m.rect else null, 0);
+        r.flag("project.click-unfolds", project_folded(ctx) == false);
     }
     const all = !app.side.active_only;
     try click(d, app, ctx, 166, 50);

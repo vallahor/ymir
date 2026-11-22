@@ -20,7 +20,7 @@ fn inspect_label(r: *a.Report, ctx: *const a.Context, comptime name: []const u8,
     r.string(name ++ "-text", want, if (drawn) |v| v.text else "missing");
     r.string(name ++ "-face", "ui", if (drawn) |v| v.role else "missing");
     const actual = if (drawn) |v| v.box else null;
-    r.rect(name ++ "-rect", rect, actual, 0.5);
+    r.draw_rect(name ++ "-rect", rect, actual);
     return actual;
 }
 
@@ -35,13 +35,33 @@ fn icon_box(ctx: *const a.Context, row: ?a.Rect, icon: []const u8) ?a.Rect {
     return null;
 }
 
-fn chip(ctx: *const a.Context, path: ?a.Rect) bool {
-    const b = path orelse return false;
-    for (ctx.commands.items) |cmd| {
-        if (cmd.kind != .rectangle or cmd.kind.rectangle.radius <= 0 or cmd.z != 0) continue;
-        if (cmd.box.height >= b.height and cmd.box.height <= b.height * 2 and cmd.box.contains(b.center()) and cmd.box.width < b.width * 2) return true;
+// The header paints the path as icon + label. A path-sized paint operation, including a
+// square one, is extra. Do not count the timeline pane, the verb or the icon's own box.
+fn subject_paint(r: *a.Report, ctx: *const a.Context, comptime key: []const u8, row: ?a.Rect, subject: ?a.Rect) void {
+    var fills: ?f32 = null;
+    var borders: ?f32 = null;
+    if (row != null and subject != null and @abs(row.?.center().y - subject.?.center().y) <= 1 and subject.?.x >= row.?.x + row.?.width) {
+        const b = subject.?;
+        fills = 0;
+        borders = 0;
+        for (ctx.commands.items) |c| {
+            if (c.z != 0 or !c.box.contains(b.center()) or c.box.height > b.height + 16) continue;
+            const lead = b.x - c.box.x;
+            const trail = c.box.x + c.box.width - (b.x + b.width);
+            if (lead < -1 or lead > 40 or trail < -1 or trail > 20) continue;
+            switch (c.kind) {
+                .rectangle => |v| if (v.color.a > 0) {
+                    fills = fills.? + 1;
+                },
+                .border => |v| if (v.color.a > 0 and @max(v.width.top, v.width.bottom, v.width.left, v.width.right) > 0) {
+                    borders = borders.? + 1;
+                },
+                else => {},
+            }
+        }
     }
-    return false;
+    r.number(key ++ "-subject-fills", 0, fills, 0);
+    r.number(key ++ "-subject-outlines", 0, borders, 0);
 }
 
 pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
@@ -49,13 +69,14 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     const read = inspect_label(r, ctx, "work-read", "Read", "Read", a.box(312, 220, 33, 22));
     const path = inspect_label(r, ctx, "work-path", "src/main.odin", "src/main.odin", a.box(375, 220, 87, 22));
     const list = inspect_label(r, ctx, "work-list", "Listed", "Listed", a.box(312, 243, 40, 22));
-    _ = inspect_label(r, ctx, "work-directory", ".", ".", a.box(360, 243, 4, 22));
-    r.rect("work-leading-disclosure", a.box(288, 199, 16, 16), icon_box(ctx, head, "chevron_left"), 0.5);
-    r.rect("work-trailing-disclosure", a.box(817, 199, 16, 16), icon_box(ctx, head, "chevron_down"), 0.5);
-    r.rect("work-read-eye", a.box(288, 222, 16, 16), icon_box(ctx, read, "eye"), 0.5);
-    r.rect("work-file-icon", a.box(353, 222, 16, 16), icon_box(ctx, read, "file"), 0.5);
-    r.rect("work-list-search", a.box(288, 246, 16, 16), icon_box(ctx, list, "search"), 0.5);
-    r.flag("work-rounded-file-chip", chip(ctx, path));
+    const directory = inspect_label(r, ctx, "work-directory", ".", ".", a.box(360, 243, 4, 22));
+    r.draw_rect("work-leading-disclosure", a.box(288, 199, 16, 16), icon_box(ctx, head, "chevron_left"));
+    r.draw_rect("work-trailing-disclosure", a.box(817, 199, 16, 16), icon_box(ctx, head, "chevron_down"));
+    r.draw_rect("work-read-eye", a.box(288, 222, 16, 16), icon_box(ctx, read, "eye"));
+    r.draw_rect("work-file-icon", a.box(353, 222, 16, 16), icon_box(ctx, read, "file"));
+    r.draw_rect("work-list-search", a.box(288, 246, 16, 16), icon_box(ctx, list, "search"));
+    subject_paint(r, ctx, "work-read", read, path);
+    subject_paint(r, ctx, "work-listed", list, directory);
     try d.script.press_key(.escape, .{});
     _ = try d.settle(ctx, app);
     const before = label(ctx, "Summary");
