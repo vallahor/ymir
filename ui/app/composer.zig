@@ -25,6 +25,14 @@ pub const NOTICE_BYTES_MAX: u32 = 256;
 
 pub const NoticeLevel = enum(u8) { info, failure };
 
+/// A text that starts with `!` is a shell line (`command/exec`), not a prompt.
+pub const ShellLine = enum(u8) {
+    /// `!cmd`: the policy check and the sandbox of the agent's bash.
+    sandboxed,
+    /// `!!cmd`: no policy check and no sandbox (`x-ymir/bypass`).
+    bypass,
+};
+
 /// A text of the history in `history_bytes`.
 pub const Span = struct {
     start: u32,
@@ -81,6 +89,34 @@ pub const Composer = struct {
         @memcpy(composer.bytes[0..kept.len], kept);
         composer.len = @intCast(kept.len);
         composer.caret_to = composer.len;
+    }
+
+    /// Replaces the last `drop` bytes of the text with `value`; a longer text keeps what fits.
+    pub fn replace_end(composer: *Composer, drop: u32, value: []const u8) void {
+        assert(drop <= composer.len);
+        const start = composer.len - drop;
+        const kept = markdown.clip_utf8(value, TEXT_BYTES_MAX - start);
+        @memcpy(composer.bytes[start..][0..kept.len], kept);
+        composer.len = start + @as(u32, @intCast(kept.len));
+        composer.caret_to = composer.len;
+    }
+
+    /// The kind of shell line the text is, or null for a prompt.
+    pub fn shell(composer: *const Composer) ?ShellLine {
+        const typed = composer.text();
+        if (std.mem.startsWith(u8, typed, "!!")) return .bypass;
+        if (std.mem.startsWith(u8, typed, "!")) return .sandboxed;
+        return null;
+    }
+
+    /// The command of a shell line: the text after its `!` or `!!`.
+    pub fn shell_command(composer: *const Composer) []const u8 {
+        const kind = composer.shell() orelse return "";
+        const skip: usize = switch (kind) {
+            .sandboxed => 1,
+            .bypass => 2,
+        };
+        return std.mem.trim(u8, composer.text()[skip..], " \t\r\n");
     }
 
     pub fn history_count(composer: *const Composer) u32 {
@@ -210,7 +246,8 @@ pub const Composer = struct {
         const line_height = ctx.text_size(.ui, " ").height;
         const padding: f32 = @floatFromInt(ymui.element.box_padding(frame_metrics, .xs, .thin));
         const box = line_height * @as(f32, @floatFromInt(composer.text_lines())) + 2 * padding;
-        const notice_height: f32 = if (composer.notice_len > 0) frame_metrics.line else 0;
+        const tagged = composer.notice_len > 0 or composer.shell() != null;
+        const notice_height: f32 = if (tagged) frame_metrics.line else 0;
         return @intFromFloat(@ceil((box + notice_height) / frame_metrics.line));
     }
 
@@ -242,6 +279,25 @@ pub const Composer = struct {
                 .color = switch (composer.notice_level) {
                     .info => .muted,
                     .failure => .danger,
+                },
+                .wrap = .none,
+            });
+            ymui.row_end(ctx);
+        } else if (composer.shell()) |kind| {
+            // The tag says what Enter does before the line goes.
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .width = .grow,
+                .height = .{ .fixed = frame_metrics.line },
+                .clip_x = true,
+            });
+            _ = try ymui.label(ctx, @src(), switch (kind) {
+                .sandboxed => "! shell line: the policy check and the sandbox",
+                .bypass => "!! shell line: no policy check, no sandbox",
+            }, .{
+                .tag = "shell_tag",
+                .color = switch (kind) {
+                    .sandboxed => .accent,
+                    .bypass => .danger,
                 },
                 .wrap = .none,
             });

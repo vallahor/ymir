@@ -1,8 +1,13 @@
 frame pixel 700x200
 rectangle 0,0 700x200 color=background radius=none tag=app
 text 0,0 96x16 role=ui color=muted "No items yet"
-scissor_start 0,180 700x20
-rectangle 0,180 700x20 color=surface radius=none tag=prompt
-border 0,180 700x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+scissor_start 0,160 700x20
+rectangle 0,160 700x20 color=surface radius=none tag=prompt
+border 0,160 700x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
 scissor_end 0,0 0x0
-caret 2,182 1x16 shape=bar
+scissor_start 0,180 700x20
+text 508,182 64x16 role=ui color=muted "no model" tag=status_model
+text 576,182 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 660,182 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+caret 2,162 1x16 shape=bar

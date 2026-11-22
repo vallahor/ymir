@@ -21,6 +21,8 @@ pub const TurnMode = enum { steer, queue };
 /// `session/subscribe` `snapshot`: `auto` sends a snapshot only to a client with no state.
 pub const SnapshotMode = enum { auto, full, none };
 pub const WriteScope = enum { session, project, global };
+/// Who found the paths of `x-ymir/files/find`.
+pub const SearchBackend = enum { fff, rg, builtin };
 pub const Level = enum { view, mail, drive, admin };
 pub const NoticeLevel = enum { info, warning, @"error" };
 pub const RequestKind = enum { tool, command, file_change, select, confirm, input, editor };
@@ -92,6 +94,7 @@ pub const Method = enum {
     @"session/subscribe",
     @"session/unsubscribe",
     @"session/stats",
+    @"session/read",
     @"turn/start",
     @"turn/interrupt",
     @"queue/clear",
@@ -100,7 +103,9 @@ pub const Method = enum {
     @"request/respond",
     @"commands/list",
     @"model/list",
+    @"settings/read",
     @"settings/write",
+    @"x-ymir/files/find",
 };
 
 /// The methods the server sends to this client.
@@ -433,6 +438,42 @@ pub const ModelListResult = struct {
     models: []const ModelInfo = &.{},
 };
 
+/// A setting in force. The layer that gives it is not read here.
+pub const SettingValue = struct {
+    key: []const u8,
+    value: Value = .null,
+};
+
+pub const SessionReadResult = struct {
+    session: Session,
+    settings: []const SettingValue = &.{},
+    stats: SessionStats = .{},
+};
+
+/// `query`: at most 256 bytes; null or empty: the files nearest the project root first.
+/// `limit`: 50 by default, at most 500.
+pub const FilesFindParams = struct {
+    session: []const u8,
+    query: ?[]const u8 = null,
+    limit: ?i64 = null,
+};
+
+/// The paths are relative to the project root, with `/` separators, best first.
+pub const FilesFindResult = struct {
+    paths: []const []const u8 = &.{},
+    backend: SearchBackend,
+};
+
+/// The values in force of `keys`; no keys: all of them.
+pub const SettingsReadParams = struct {
+    session: []const u8,
+    keys: []const []const u8 = &.{},
+};
+
+pub const SettingsReadResult = struct {
+    settings: []const SettingValue = &.{},
+};
+
 /// `values` (an object of keys) or `key` and `value`.
 pub const SettingsWriteParams = struct {
     session: []const u8,
@@ -456,14 +497,21 @@ pub fn Params(comptime method: Method) type {
         .@"session/create" => SessionCreateParams,
         .@"session/fork" => ForkParams,
         .@"session/subscribe" => SubscribeParams,
-        .@"session/unsubscribe", .@"session/stats", .@"commands/list", .@"model/list" => SessionParams,
+        .@"session/unsubscribe",
+        .@"session/stats",
+        .@"session/read",
+        .@"commands/list",
+        .@"model/list",
+        => SessionParams,
         .@"turn/start" => TurnStartParams,
         .@"turn/interrupt" => TurnInterruptParams,
         .@"queue/clear" => MutateParams,
         .@"command/exec" => CommandExecParams,
         .@"command/interrupt" => CommandInterruptParams,
         .@"request/respond" => RespondParams,
+        .@"settings/read" => SettingsReadParams,
         .@"settings/write" => SettingsWriteParams,
+        .@"x-ymir/files/find" => FilesFindParams,
     };
 }
 
@@ -476,13 +524,16 @@ pub fn Result(comptime method: Method) type {
         .@"session/subscribe" => SubscribeResult,
         .@"session/unsubscribe" => Empty,
         .@"session/stats" => SessionStats,
+        .@"session/read" => SessionReadResult,
         .@"turn/start" => TurnStartResult,
         .@"turn/interrupt", .@"command/interrupt", .@"request/respond" => SeqResult,
         .@"queue/clear" => QueueClearResult,
         .@"command/exec" => ItemResult,
         .@"commands/list" => CommandsListResult,
         .@"model/list" => ModelListResult,
+        .@"settings/read" => SettingsReadResult,
         .@"settings/write" => SettingsWriteResult,
+        .@"x-ymir/files/find" => FilesFindResult,
     };
 }
 
@@ -540,6 +591,14 @@ pub const StatsUpdatedData = struct {
     context_tokens: ?i64 = null,
     context_window: i64 = 0,
     cost: f64 = 0,
+};
+
+pub const SettingsUpdatedData = struct {
+    scope: WriteScope,
+    key: []const u8,
+    value: Value = .null,
+    rev: i64 = 0,
+    stored: bool = false,
 };
 
 pub const SessionUpdatedData = struct {
