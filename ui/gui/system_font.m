@@ -8,6 +8,7 @@ enum { face_limit = 64, base_size = 14, bitmap_side_max = 512, lookup_count = 40
 typedef struct {
     CTFontRef face[face_limit + 1];
     unsigned count;
+    unsigned role[face_limit + 1];
     uint64_t kern_keys[lookup_count];
     float kern_values[lookup_count];
     uint32_t code[lookup_count], glyph[lookup_count];
@@ -117,13 +118,14 @@ uint32_t ym_fonts_lookup(Faces *set, unsigned slot, uint32_t scalar) {
 unsigned ym_fonts_slot(Faces *set, unsigned base, float points) {
     if (base == 3 || points == base_size) return base;
     for (unsigned i = 1; i <= set->count; ++i) {
-        if (CTFontGetSize(set->face[i]) != points) continue;
-        NSFont *font = [NSFont systemFontOfSize:points weight:base == 2 ? NSFontWeightSemibold : NSFontWeightRegular];
-        if (CFEqual(set->face[i], (CTFontRef)font)) return i;
+        if (!set->face[i] || CTFontGetSize(set->face[i]) != points) continue;
+        if (set->role[i] == base) return i;
     }
     if (set->count == face_limit) return base;
     NSFont *font = [NSFont systemFontOfSize:points weight:base == 2 ? NSFontWeightSemibold : NSFontWeightRegular];
+    if (!font) return base;
     set->face[++set->count] = CFRetain((CTFontRef)font);
+    set->role[set->count] = base;
     return set->count;
 }
 

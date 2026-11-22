@@ -277,6 +277,7 @@ pub const UserData = struct {
     border_color: ColorToken = .none,
     border: metrics.BorderKind = .none,
     radius: metrics.Radius = .none,
+    contents: Span = .empty,
     link: Span = .empty,
     icon: Icon = .none,
     file_icon: ?FileIcon = null,
