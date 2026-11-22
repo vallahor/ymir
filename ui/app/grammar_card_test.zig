@@ -236,7 +236,7 @@ test "grammar card: never keeps it hidden on open; nothing missing shows nothing
     try testing.expect(screen.ctx.find_tag("grammar_card") != null);
 }
 
-test "grammar card: the first open asks for the census once; the menu's grammars row asks again" {
+test "grammar card: the first open asks for the census once; an unmatched slash prefix submits text" {
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();
@@ -254,8 +254,9 @@ test "grammar card: the first open asks for the census once; the menu's grammars
     try screen.t.press_key(.enter, .{});
     try screen.settle();
     try testing.expect(!app.palette.shown);
-    try testing.expectEqualStrings("", app.composer.text());
-    try testing.expectEqual(Intent{ .grammars_status = .asked }, app.take_intent());
+    try testing.expectEqualStrings("/gramm", app.composer.text());
+    try testing.expectEqual(Intent.submit, app.take_intent());
+    try testing.expect(!app.grammars.take_census_wanted());
 }
 
 test "grammar card: the first open's card is a notice: the prompt keeps the keys, buttons answer" {

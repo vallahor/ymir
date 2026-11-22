@@ -103,31 +103,31 @@ text 208,682 16x16 role=mono color=text "-x"
 rectangle 188,703.5 586x21.5 color=diff_add radius=none
 text 208,703.5 16x16 role=mono color=text "+y"
 scissor_end 0,0 0x0
-scissor_start 172,744 618x100
-rectangle 172,744 618x100 color=background radius=pill tag=prompt_card
-scissor_start 180,752 602x16
+scissor_start 164,750 634x20
+text 164,753 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
-scissor_start 180,808 602x28
-scissor_start 180,808 28x28
-text 186,814 16x16 role=ui color=muted "&" icon=paperclip
+scissor_start 172,770 618x96
+rectangle 172,770 618x96 color=background radius=pill tag=prompt_card
+scissor_start 178,774 606x56
 scissor_end 0,0 0x0
-scissor_start 212,808 78x28
-text 216,815 70x14 role=small color=muted "no model ▾"
+scissor_start 172,830 618x36
+scissor_start 180,830 28x28
+text 186,836 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 654,808 64x28
-text 658,815 56x14 role=small color=muted "Access ▾"
+scissor_start 213,830 88x28
+text 221,837 70x14 role=small color=muted "no model ▾"
 scissor_end 0,0 0x0
-scissor_start 722,808 28x28
-text 728,814 16x16 role=ui color=muted "♪" icon=mic
+scissor_start 640,830 74x28
+text 648,837 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 754,808 28x28
-rectangle 754,808 28x28 color=border radius=pill tag=send
-text 760,814 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_start 715,830 28x28
+text 721,836 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 754,830 28x28
+rectangle 754,830 28x28 color=border radius=pill tag=send
+text 760,836 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-border 172,744 618x100 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
-scissor_end 0,0 0x0
-scissor_start 164,844 634x20
-text 164,847 7x14 role=small color=muted "…"
+border 172,770 618x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

@@ -408,12 +408,10 @@ test "app pointer: a press on an open popup stays in the popup, not in the pane 
     try screen.init(wide);
     defer screen.deinit();
     try testing.expectEqual(.modal, screen.app.popup_style);
-    screen.app.focus = .composer;
-    try screen.t.write_text("/settings");
-    try screen.settle();
-    try screen.t.press_key(.enter, .{});
+    try screen.t.click_tag(screen.ctx, "side_settings");
     try screen.settle();
     try testing.expect(screen.app.palette.shown);
+    const focus = screen.app.focus;
     const cursor = screen.app.view.cursor;
     // A point of the palette's layer over the timeline pane.
     const palette = try screen.box("palette");
@@ -427,7 +425,7 @@ test "app pointer: a press on an open popup stays in the popup, not in the pane 
     try testing.expect(timeline.contains(position));
     try screen.press(position, 1);
     try screen.settle();
-    try testing.expectEqual(.composer, screen.app.focus);
+    try testing.expectEqual(focus, screen.app.focus);
     try testing.expectEqual(cursor, screen.app.view.cursor);
 }
 
@@ -435,11 +433,8 @@ test "app pointer: a press after the key that opens a popup, in one frame, stays
     var screen: Screen = undefined;
     try screen.init(wide);
     defer screen.deinit();
-    screen.app.focus = .composer;
-    // The palette's box over the timeline pane, from an earlier opening.
-    try screen.t.write_text("/settings");
-    try screen.settle();
-    try screen.t.press_key(.enter, .{});
+    // Measure where the settings popup overlaps the timeline before reopening it.
+    try screen.t.click_tag(screen.ctx, "side_settings");
     try screen.settle();
     const palette = try screen.box("palette");
     const timeline = try screen.box("timeline");
@@ -455,10 +450,14 @@ test "app pointer: a press after the key that opens a popup, in one frame, stays
     try testing.expect(!screen.app.modal_shown);
     const cursor = screen.app.view.cursor;
 
-    // Enter on the menu's `/settings` and a press in one frame: the palette opens and takes
-    // the press.
-    try screen.t.write_text("/settings");
+    // Manage skills opens settings with a key, before the press in the same frame.
+    screen.app.palette.skill_rows = false;
+    try screen.app.palette.fill(gpa, .{ .skills = &.{.{ .name = "review" }} }, .{}, &.{});
     try screen.settle();
+    try screen.t.click_tag(screen.ctx, "status_skills");
+    try screen.settle();
+    try testing.expect(screen.app.skills.shown);
+    try screen.t.press_key(.end, .{});
     try screen.t.press_key(.enter, .{});
     try screen.press(position, 1);
     try screen.settle();

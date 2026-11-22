@@ -67,31 +67,31 @@ scissor_end 0,0 0x0
 text 148,388 568x16 role=ui color=danger "The model stopped: the provider closed the stream before the end of the"
 text 148,409.5 40x16 role=ui color=danger "reply"
 scissor_end 0,0 0x0
-scissor_start 132,664 618x100
-rectangle 132,664 618x100 color=background radius=pill tag=prompt_card
-scissor_start 140,672 602x16
+scissor_start 124,670 634x20
+text 124,673 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
-scissor_start 140,728 602x28
-scissor_start 140,728 28x28
-text 146,734 16x16 role=ui color=muted "&" icon=paperclip
+scissor_start 132,690 618x96
+rectangle 132,690 618x96 color=background radius=pill tag=prompt_card
+scissor_start 138,694 606x56
 scissor_end 0,0 0x0
-scissor_start 172,728 78x28
-text 176,735 70x14 role=small color=muted "no model ▾"
+scissor_start 132,750 618x36
+scissor_start 140,750 28x28
+text 146,756 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 614,728 64x28
-text 618,735 56x14 role=small color=muted "Access ▾"
+scissor_start 173,750 88x28
+text 181,757 70x14 role=small color=muted "no model ▾"
 scissor_end 0,0 0x0
-scissor_start 682,728 28x28
-text 688,734 16x16 role=ui color=muted "♪" icon=mic
+scissor_start 600,750 74x28
+text 608,757 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 714,728 28x28
-rectangle 714,728 28x28 color=border radius=pill tag=send
-text 720,734 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_start 675,750 28x28
+text 681,756 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 714,750 28x28
+rectangle 714,750 28x28 color=border radius=pill tag=send
+text 720,756 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-border 132,664 618x100 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
-scissor_end 0,0 0x0
-scissor_start 124,764 634x20
-text 124,767 7x14 role=small color=muted "…"
+border 132,690 618x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

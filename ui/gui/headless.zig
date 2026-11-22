@@ -98,6 +98,7 @@ pub const Key = enum(u8) {
     f1,
     f2,
     f5,
+    f6,
     char,
 };
 
@@ -127,6 +128,7 @@ const key_names = std.StaticStringMap(KeySpec).initComptime(.{
     .{ "f1", KeySpec{ .key = .f1 } },
     .{ "f2", KeySpec{ .key = .f2 } },
     .{ "f5", KeySpec{ .key = .f5 } },
+    .{ "f6", KeySpec{ .key = .f6 } },
 });
 
 const modifier_names = std.StaticStringMap(Mods).initComptime(.{
