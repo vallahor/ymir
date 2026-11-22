@@ -9,6 +9,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const markdown = @import("markdown.zig");
+const mention_file = @import("mention.zig");
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
@@ -68,11 +69,36 @@ pub const DrawResult = struct {
     focused: bool = false,
 };
 
+/// A big paste goes in as a chip and a space. A paste past the chips' limits goes in as text.
+const PasteChip = struct {
+    tokens: *mention_file.Tokens,
+    gpa: Allocator,
+    bytes: [mention_file.CHIP_BYTES_MAX + 1]u8 = undefined,
+    failed: ?Allocator.Error = null,
+
+    fn hook(context: *anyopaque, pasted: []const u8) ?[]const u8 {
+        const paste_chip: *PasteChip = @ptrCast(@alignCast(context));
+        if (!mention_file.big_paste(pasted)) return null;
+        const added = paste_chip.tokens.add_paste(paste_chip.gpa, pasted) catch |err| {
+            paste_chip.failed = err;
+            return null;
+        };
+        const chip = added orelse return null;
+        @memcpy(paste_chip.bytes[0..chip.len], chip);
+        paste_chip.bytes[chip.len] = ' ';
+        return paste_chip.bytes[0 .. chip.len + 1];
+    }
+};
+
 pub const Composer = struct {
     bytes: [TEXT_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
     /// Where the caret goes in the next frame, after a change from outside the box.
     caret_to: ?u32 = null,
+    /// The change from outside is an undo step (`apply`): the undo steps stay.
+    undo_kept: bool = false,
+    /// The chips of the run (big pastes) and the texts they stand for.
+    tokens: mention_file.Tokens = .{},
     /// The caret of the box after the last frame.
     caret: u32 = 0,
     /// The prompts of the open session, oldest first.
@@ -102,6 +128,7 @@ pub const Composer = struct {
         composer.drafts.deinit(gpa);
         composer.draft_bytes.deinit(gpa);
         composer.undo.deinit(gpa);
+        composer.tokens.deinit(gpa);
         composer.* = undefined;
     }
 
@@ -115,16 +142,45 @@ pub const Composer = struct {
         @memcpy(composer.bytes[0..kept.len], kept);
         composer.len = @intCast(kept.len);
         composer.caret_to = composer.len;
+        composer.undo_kept = false;
     }
 
-    /// Replaces the last `drop` bytes of the text with `value`; a longer text keeps what fits.
-    pub fn replace_end(composer: *Composer, drop: u32, value: []const u8) void {
-        assert(drop <= composer.len);
-        const start = composer.len - drop;
-        const kept = markdown.clip_utf8(value, TEXT_BYTES_MAX - start);
-        @memcpy(composer.bytes[start..][0..kept.len], kept);
-        composer.len = start + @as(u32, @intCast(kept.len));
-        composer.caret_to = composer.len;
+    /// A row of the `@` popup changes the text as one undo step; the caret goes after it.
+    pub fn apply(
+        composer: *Composer,
+        gpa: Allocator,
+        edit: mention_file.Edit,
+        now_ms: u64,
+    ) Allocator.Error!void {
+        assert(edit.count > 0);
+        try composer.undo.reserve(gpa);
+        composer.undo.record(composer.text(), composer.caret, composer.caret, .step, true, now_ms);
+        var buffer: TextBuffer = .{ .bytes = &composer.bytes, .len = composer.len };
+        // The later part first: the offsets of the earlier one stay.
+        var index = edit.count;
+        while (index > 0) {
+            index -= 1;
+            const part = &edit.parts[index];
+            assert(part.end <= buffer.len);
+            _ = buffer.replace(part.start, part.end, part.text());
+        }
+        composer.len = buffer.len;
+        composer.caret_to = @min(edit.caret, composer.len);
+        composer.undo_kept = true;
+        composer.own_text();
+    }
+
+    /// The text that goes to the server: each chip becomes "[Context #n]" and its text
+    /// follows the prose.
+    pub fn send_text(composer: *const Composer, arena: Allocator) Allocator.Error![]const u8 {
+        return composer.tokens.expand(arena, composer.text());
+    }
+
+    /// An edit of a history entry makes it the user's own text.
+    fn own_text(composer: *Composer) void {
+        if (composer.history_cursor == null) return;
+        composer.history_cursor = null;
+        composer.draft.clearRetainingCapacity();
     }
 
     /// The kind of shell line the text is, or null for a prompt.
@@ -445,10 +501,12 @@ pub const Composer = struct {
             ymui.row_end(ctx);
         }
         try composer.undo.reserve(gpa);
+        var paste_chip: PasteChip = .{ .tokens = &composer.tokens, .gpa = gpa };
         var buffer: TextBuffer = .{
             .bytes = &composer.bytes,
             .len = composer.len,
             .caret_to = composer.caret_to,
+            .undo_kept = composer.undo_kept,
         };
         const input = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
             .tag = "prompt",
@@ -458,15 +516,16 @@ pub const Composer = struct {
             .focus = options.focused,
             .lines = composer.text_lines(),
             .undo = &composer.undo,
+            .word_scope = mention_file.word_scope,
+            .chips = mention_file.chip_next,
+            .paste_hook = .{ .context = &paste_chip, .function = PasteChip.hook },
         });
+        if (paste_chip.failed) |err| return err;
         composer.len = buffer.len;
         composer.caret_to = buffer.caret_to;
+        composer.undo_kept = buffer.undo_kept;
         composer.caret = input.caret;
-        // An edit of a history entry makes it the user's own text.
-        if (input.changed and composer.history_cursor != null) {
-            composer.history_cursor = null;
-            composer.draft.clearRetainingCapacity();
-        }
+        if (input.changed) composer.own_text();
         ymui.column_end(ctx);
         // The frame placed the box for the text before the keys: the next frame fits the new
         // text.

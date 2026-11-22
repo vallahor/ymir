@@ -21,9 +21,9 @@ pub const Direction = enum(i8) { backward = -1, none = 0, forward = 1 };
 /// The code word scope at `caret` (an @mention), or null: in it the word keys step code words.
 pub const WordScope = *const fn (text: []const u8, caret: u32) ?Range;
 
-/// An atomic token (a chip): a caret that lands inside it goes to its edge in `direction` (none:
-/// the nearer edge); a position outside every token stays.
-pub const Snap = *const fn (text: []const u8, at: u32, direction: Direction) u32;
+/// The first atomic token (a chip) of `text` that starts at or after `from`, or null. A delete
+/// takes a chip whole, and the caret does not stop inside one.
+pub const Chips = *const fn (text: []const u8, from: u32) ?Range;
 
 /// The bytes a word step reads on each side of the caret: a longer word ends there.
 pub const WORD_WINDOW: u32 = 4096;
@@ -56,14 +56,14 @@ pub fn line_end(bytes: []const u8, at: u32) u32 {
 }
 
 /// The code point at `at`; U+FFFD for a byte that starts no valid one.
-fn code_point_at(text: []const u8, at: u32) u21 {
+pub fn code_point_at(text: []const u8, at: u32) u21 {
     assert(at < text.len);
     const length = std.unicode.utf8ByteSequenceLength(text[at]) catch return 0xfffd;
     if (at + length > text.len) return 0xfffd;
     return std.unicode.utf8Decode(text[at..][0..length]) catch 0xfffd;
 }
 
-fn is_space(code_point: u21) bool {
+pub fn is_space(code_point: u21) bool {
     return switch (code_point) {
         '\t', '\n', 0x0b, 0x0c, '\r', ' ', 0x85, 0xa0, 0x1680, 0x2000...0x200a => true,
         0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
@@ -72,7 +72,7 @@ fn is_space(code_point: u21) bool {
 }
 
 /// A combining mark, a joiner or a variation selector: it belongs to the code point before it.
-fn is_mark(code_point: u21) bool {
+pub fn is_mark(code_point: u21) bool {
     return switch (code_point) {
         0x300...0x36f, 0x483...0x489, 0x591...0x5bd, 0x610...0x61a, 0x64b...0x65f => true,
         0x1ab0...0x1aff, 0x1dc0...0x1dff, 0x200c, 0x200d, 0x20d0...0x20ff => true,
@@ -115,7 +115,7 @@ fn is_upper(code_point: u21) bool {
 }
 
 /// A letter or a digit: not a space, a mark or punctuation.
-fn is_alphanumeric(code_point: u21) bool {
+pub fn is_alphanumeric(code_point: u21) bool {
     return !is_space(code_point) and !is_mark(code_point) and !is_punctuation(code_point) and code_point >= 0x30;
 }
 
@@ -329,6 +329,27 @@ pub fn scoped_word_target(
     if (caret < range.start or caret > range.end) return null;
     const inside = text[range.start..range.end];
     return range.start + code_word_target(inside, caret - range.start, direction);
+}
+
+/// `at` moved out of the chip that holds it: to the chip's edge in `direction` (none: the nearer
+/// edge). A position outside every chip, or at a chip's edge, stays.
+pub fn snap_to_chip(chips: Chips, text: []const u8, at: u32, direction: Direction) u32 {
+    var from: u32 = 0;
+    // Each pass starts after the chip before it.
+    for (0..text.len + 1) |_| {
+        const chip = chips(text, from) orelse return at;
+        assert(chip.start >= from and chip.end > chip.start and chip.end <= text.len);
+        if (chip.start >= at) return at;
+        if (at < chip.end) {
+            return switch (direction) {
+                .backward => chip.start,
+                .forward => chip.end,
+                .none => if (at - chip.start < chip.end - at) chip.start else chip.end,
+            };
+        }
+        from = chip.end;
+    }
+    return at;
 }
 
 /// The undo and redo steps of an input: each holds the whole text before an edit, its caret and

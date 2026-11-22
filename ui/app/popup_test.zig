@@ -12,6 +12,7 @@ const app_file = @import("app.zig");
 const card_file = @import("card.zig");
 const status_file = @import("status.zig");
 const palette_file = @import("palette.zig");
+const mention_file = @import("mention.zig");
 
 const wire = ymir_client.wire;
 const testing = std.testing;
@@ -591,9 +592,9 @@ test "app themes: a theme this front end does not list shows the default and a n
     try testing.expectEqual(ymui.themes.ThemeId.targino, app.status.theme());
 }
 
-/// The `@` word asks for files; the list shows over the composer and Tab puts the path after
-/// the `@`.
-fn finder_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
+/// The `@` path asks for files; the popup shows over the composer, and Tab puts the path in
+/// place of the mention's path as one undo step.
+fn mention_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     var screen: Screen = .{};
     try screen.init(frame_metrics);
     defer screen.deinit();
@@ -601,26 +602,73 @@ fn finder_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     try screen.t.write_text("see @sr");
     try screen.settle();
     try testing.expectEqual(Intent.find_files, app.take_intent());
-    try testing.expectEqualStrings("sr", app.finder.query());
-    app.finder.asked = true;
-    try app.finder.set_paths(gpa, &.{ "src/main.zig", "src/app.zig" });
+    try testing.expectEqualStrings("sr", app.mention.query());
+    app.mention.asked = true;
+    try app.mention.set_paths(gpa, "sr", &.{ "src/main.zig", "src/app.zig" });
     try screen.settle();
-    try testing.expect(screen.ctx.find_tag("finder_selected") != null);
+    try testing.expect(screen.ctx.find_tag("mention_selected") != null);
     try expect_golden(golden, screen.t.recorded());
     try screen.t.press_key(.down, .{});
     try screen.t.press_key(.tab, .{});
     try screen.settle();
-    // The path keeps the `@`: the prompt names a file.
-    try testing.expectEqualStrings("see @src/app.zig ", app.composer.text());
+    // The path keeps the `@`: the prompt names a file, and a `:` goes on to its declarations.
+    try testing.expectEqualStrings("see @src/app.zig", app.composer.text());
     try testing.expectEqual(app_file.Pane.composer, app.focus);
+    try testing.expect(!app.mention.visible());
+    try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .ctrl = true } } });
+    try screen.settle();
+    try testing.expectEqualStrings("see @sr", app.composer.text());
 }
 
-test "app finder: the @ word lists files and Tab picks one, in cells" {
-    try finder_frames(cells, "finder_cells.txt");
+test "app mention: the @ path lists files and Tab picks one, in cells" {
+    try mention_frames(cells, "mention_cells.txt");
 }
 
-test "app finder: the @ word lists files and Tab picks one, in pixels" {
-    try finder_frames(pixels, "finder_pixels.txt");
+test "app mention: the @ path lists files and Tab picks one, in pixels" {
+    try mention_frames(pixels, "mention_pixels.txt");
+}
+
+test "app mention: a big paste is a chip that Backspace takes whole; the send expands it" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try screen.t.write_text("see ");
+    const line = "line\n";
+    var body: [mention_file.PASTE_LINES_MIN * line.len]u8 = undefined;
+    for (0..mention_file.PASTE_LINES_MIN) |index| @memcpy(body[index * line.len ..][0..line.len], line);
+    try screen.t.paste(&body);
+    try screen.settle();
+    const typed = app.composer.text();
+    try testing.expect(std.mem.startsWith(u8, typed, "see " ++ mention_file.TOK_PAD ++ "Pasted"));
+    try testing.expect(std.mem.endsWith(u8, typed, mention_file.TOK_END ++ " "));
+    try testing.expect(screen.ctx.find_tag("chip") != null);
+    const sent = try app.composer.send_text(screen.arena.allocator());
+    try testing.expect(std.mem.startsWith(u8, sent, "see [Context #1] " ++ mention_file.CONTEXT_HEADER));
+    try testing.expect(std.mem.endsWith(u8, sent, "ref 1 text:\n" ++ body ++ "\n"));
+    try screen.t.press_key(.backspace, .{});
+    try screen.t.press_key(.backspace, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("see ", app.composer.text());
+}
+
+test "app mention: after a colon the popup lists the kinds and Enter puts one" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try screen.t.write_text("@src/a.zig:$fun");
+    try screen.settle();
+    try testing.expect(app.mention.visible());
+    try testing.expect(screen.ctx.find_tag("mention_selected") != null);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("@src/a.zig:$functions", app.composer.text());
+    try testing.expectEqual(Intent.none, app.take_intent());
+    try screen.t.press_key(.escape, .{});
+    try screen.t.write_text(":ma@");
+    try screen.settle();
+    try testing.expect(!app.mention.visible());
 }
 
 /// `!!cmd` shows its tag before Enter; Enter asks for the send.

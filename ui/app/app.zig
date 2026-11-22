@@ -19,7 +19,7 @@ const markdown = @import("markdown.zig");
 const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
-const finder_file = @import("finder.zig");
+const mention_file = @import("mention.zig");
 const slash_menu_file = @import("slash_menu.zig");
 const grammar_card_file = @import("grammar_card.zig");
 const status_file = @import("status.zig");
@@ -57,7 +57,7 @@ pub const Pane = enum(u8) { sidebar, timeline, composer };
 pub const PopupStyle = enum(u8) { modal, flow };
 
 /// The popup of a frame; at most one shows.
-pub const Popup = enum(u8) { none, card, grammars, palette, menu, finder };
+pub const Popup = enum(u8) { none, card, grammars, palette, menu, mention };
 
 /// What the frame asks of the server.
 pub const Intent = union(enum) {
@@ -139,7 +139,7 @@ pub const App = struct {
     card: card_file.Card = .{},
     palette: palette_file.Palette = .{},
     menu: slash_menu_file.SlashMenu = .{},
-    finder: finder_file.Finder = .{},
+    mention: mention_file.Menu = .{},
     grammars: grammar_card_file.GrammarCard = .{},
     status: status_file.Status = .{},
     /// The item of the last shell line this app sent, for Escape.
@@ -166,7 +166,7 @@ pub const App = struct {
         app.view.deinit(app.gpa);
         app.composer.deinit(app.gpa);
         app.palette.deinit(app.gpa);
-        app.finder.deinit(app.gpa);
+        app.mention.deinit(app.gpa);
         app.* = undefined;
     }
 
@@ -442,7 +442,7 @@ pub const App = struct {
         } else {
             if (app.focus == .composer) {
                 app.menu_keys(ctx);
-                app.finder_keys(ctx);
+                try app.mention_keys(ctx);
             }
             app.take_keys(ctx);
             // The menu opened the navigation: it takes the keys of this frame that came after.
@@ -461,14 +461,14 @@ pub const App = struct {
             .palette
         else if (app.menu_shown())
             .menu
-        else if (app.finder.visible() and app.focus == .composer)
-            .finder
+        else if (app.mention.visible() and app.focus == .composer)
+            .mention
         else if (notice)
             .grammars
         else
             .none;
         // The popups that float above the composer leave it the keys.
-        const above = popup == .menu or popup == .finder or (popup == .grammars and notice);
+        const above = popup == .menu or popup == .mention or (popup == .grammars and notice);
         const modal = app.popup_style == .modal and
             (popup == .card or popup == .grammars or popup == .palette) and !above;
         if (modal and !app.modal_shown) {
@@ -521,7 +521,7 @@ pub const App = struct {
         if (typed.focused) app.focus = .composer;
         if (typed.submitted) app.ask(.submit);
         app.follow_menu(ctx);
-        if (app.finder.follow(app.composer.text()) and app.current() != null) app.ask(.find_files);
+        try app.follow_mention(ctx);
         if (status_lines > 0) try app.status.draw(ctx, app.turn_running());
         frame_layout.card_end(ctx);
         if (cards.right > 0) {
@@ -538,7 +538,7 @@ pub const App = struct {
             .card => app.card.swallow_keys(ctx),
             .grammars => if (notice) app.late_keys(ctx) else app.grammars.swallow_keys(ctx),
             .palette => {},
-            .none, .menu, .finder => app.late_keys(ctx),
+            .none, .menu, .mention => app.late_keys(ctx),
         }
     }
 
@@ -621,7 +621,7 @@ pub const App = struct {
             .grammars => app.grammars.frame_lines(),
             .palette => app.palette.frame_lines(&app.status),
             .menu => app.menu.frame_lines(&app.palette, &app.status),
-            .finder => app.finder.frame_lines(),
+            .mention => app.mention.frame_lines(),
         };
     }
 
@@ -635,7 +635,7 @@ pub const App = struct {
                 .{ .layer = .modal, .placement = .center },
             .card => .{ .layer = .modal, .placement = .center },
             .palette => .{ .layer = .modal, .placement = .top },
-            .menu, .finder => .{ .layer = .menu, .placement = .above },
+            .menu, .mention => .{ .layer = .menu, .placement = .above },
         };
         options.card.tag = @tagName(popup);
         switch (app.popup_style) {
@@ -657,7 +657,7 @@ pub const App = struct {
             },
             .palette => try app.palette.draw(ctx, &app.status),
             .menu => try app.menu.draw(ctx, &app.palette, &app.status),
-            .finder => try app.finder.draw(ctx),
+            .mention => try app.mention.draw(ctx),
         }
         switch (app.popup_style) {
             .modal => ymui.layer_end(ctx),
@@ -713,15 +713,32 @@ pub const App = struct {
         return @intCast(ctx.frame_events().len);
     }
 
-    /// The `@` list's keys; a chosen path takes the place of the word.
-    fn finder_keys(app: *App, ctx: *Context) void {
-        const chosen = app.finder.take_keys(ctx) orelse return;
-        const word = finder_file.at_word(app.composer.text()) orelse return;
-        var path_buffer: [finder_file.PATH_BYTES_MAX + 1]u8 = undefined;
-        const value = std.mem.print(&path_buffer, "{s} ", .{chosen}) catch return;
-        app.composer.replace_end(@intCast(word.len), value);
-        app.finder.active = false;
+    /// The `@` popup's keys, before the composer's.
+    fn mention_keys(app: *App, ctx: *Context) Error!void {
+        const text_now = app.composer.text();
+        const choice = app.mention.take_keys(ctx, text_now, app.composer.caret) orelse return;
+        try app.mention_choice(ctx, choice);
+    }
+
+    /// The popup follows the composer's new text and caret; the keys that waited for it act. A
+    /// new path asks the server for the files.
+    fn follow_mention(app: *App, ctx: *Context) Error!void {
+        const was_visible = app.mention.visible();
+        const text_now = app.composer.text();
+        const caret = app.composer.caret;
+        if (app.mention.follow(text_now, caret) and app.current() != null) app.ask(.find_files);
+        if (app.mention.visible() != was_visible) ctx.refresh(@src());
+        const choice = app.mention.take_pending(text_now, caret) orelse return;
+        try app.mention_choice(ctx, choice);
+    }
+
+    /// A row of the popup changes the text as one undo step; Enter with no row sends it.
+    fn mention_choice(app: *App, ctx: *Context, choice: mention_file.Choice) Error!void {
         ctx.refresh(@src());
+        switch (choice) {
+            .submit => app.ask(.submit),
+            .edit => |edit| try app.composer.apply(app.gpa, edit, ctx.now_ms),
+        }
     }
 
     /// What the navigation's Enter chose: a model or a value goes to the server.

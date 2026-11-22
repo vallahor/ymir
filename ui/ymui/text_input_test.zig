@@ -20,7 +20,7 @@ const Field = struct {
     buffer: *text_input.TextBuffer,
     undo: ?*text_input.Undo = null,
     word_scope: ?text_edit.WordScope = null,
-    snap: ?text_edit.Snap = null,
+    chips: ?text_edit.Chips = null,
 
     pub fn run(screen: Field, ctx: *Context) Error!void {
         _ = try text_input.text_input(ctx, @src(), screen.buffer, .{
@@ -30,7 +30,7 @@ const Field = struct {
             .focus = true,
             .undo = screen.undo,
             .word_scope = screen.word_scope,
-            .snap = screen.snap,
+            .chips = screen.chips,
         });
     }
 };
@@ -42,7 +42,7 @@ const Harness = struct {
     buffer: text_input.TextBuffer,
     undo: text_input.Undo = .{},
     word_scope: ?text_edit.WordScope = null,
-    snap: ?text_edit.Snap = null,
+    chips: ?text_edit.Chips = null,
 
     fn create() !*Harness {
         const harness = try gpa.create(Harness);
@@ -69,7 +69,7 @@ const Harness = struct {
             .buffer = &harness.buffer,
             .undo = &harness.undo,
             .word_scope = harness.word_scope,
-            .snap = harness.snap,
+            .chips = harness.chips,
         };
     }
 
@@ -223,22 +223,16 @@ test "ymui text keys: in a word scope Alt and Super step code words" {
 
 const TOKEN = "[paste #1]";
 
-/// One token, after "x ": a position inside it goes to its edge.
-fn token_snap(text: []const u8, at: u32, direction: text_edit.Direction) u32 {
-    const start: u32 = @intCast(std.mem.find(u8, text, TOKEN) orelse return at);
-    const end: u32 = start + @as(u32, TOKEN.len);
-    if (at <= start or at >= end) return at;
-    return switch (direction) {
-        .backward => start,
-        .forward => end,
-        .none => if (at - start < end - at) start else end,
-    };
+/// Each `TOKEN` is a chip.
+fn token_chips(text: []const u8, from: u32) ?text_edit.Range {
+    const start: u32 = @intCast(std.mem.findPos(u8, text, from, TOKEN) orelse return null);
+    return .{ .start = start, .end = start + @as(u32, TOKEN.len) };
 }
 
 test "ymui text keys: a token goes whole, and the caret does not stop in it" {
     const harness = try Harness.create();
     defer harness.destroy();
-    harness.snap = token_snap;
+    harness.chips = token_chips;
     try harness.start("x " ++ TOKEN, 12);
     try harness.key(.backspace, 0, .{});
     try harness.expect_marked("x |");
